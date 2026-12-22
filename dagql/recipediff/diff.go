@@ -162,6 +162,11 @@ func NewWalker(src Source) *Walker {
 // compared, and where one of those differs, the difference is looked for
 // inside it. What differs in the call itself, such as a plain value, its type,
 // its view or its list index, is reported as well: each is a cause of its own.
+//
+// Two differences between objects are one when the cache holds the results of
+// the first interchangeable with those of the second, on both sides, as two
+// loads of one module are: the first is reported. Such a difference still takes
+// one of the MaxDifferences places of its call while the walk looks for others.
 func (w *Walker) Compare(a, b uint64) (*Diff, error) {
 	na, err := w.resolve(&dagql.ResultCallRef{ResultID: a})
 	if err != nil {
@@ -184,7 +189,7 @@ func (w *Walker) Compare(a, b uint64) (*Diff, error) {
 		return nil, err
 	}
 	root := Step{Call: rootName, Module: moduleName(na.frame)}
-	for _, f := range out.diffs.list {
+	for _, f := range withoutInterchangeable(out.diffs.list) {
 		d := f.d
 		d.Path = []Step{root}
 		for s := f.path; s != nil; s = s.next {
@@ -246,6 +251,21 @@ type found struct {
 	d    Difference
 	key  string
 	path *step
+	// objects is the pair a difference of kind Objects is about, and nil for
+	// any other.
+	objects *objectPair
+}
+
+// objectPair is the two calls that a difference between objects is about.
+type objectPair struct {
+	w    *Walker
+	a, b nodeKey
+}
+
+// interchangeable reports whether each side of the pair is the same result as
+// the same side of the other, or one the cache holds interchangeable with it.
+func (p *objectPair) interchangeable(q *objectPair) bool {
+	return p.w.sameResult(p.a, q.a) && p.w.sameResult(p.b, q.b)
 }
 
 // differences are the distinct differences found at or below one call. Two
@@ -270,6 +290,27 @@ func (ds *differences) add(f found) {
 	}
 	ds.seen[f.key] = true
 	ds.list = append(ds.list, f)
+}
+
+// withoutInterchangeable returns the differences of the list but those between
+// objects that the cache holds interchangeable, on both sides, with the objects
+// of an earlier difference that is kept. A difference left out so has one in
+// the answer that the cache holds interchangeable with it as it is, and not
+// through a third result: the cache can hold two results interchangeable with a
+// third and not with each other. It is done once, for the whole answer, because
+// a difference left out at a call below could be the one that another is left
+// out for.
+func withoutInterchangeable(list []found) []found {
+	kept := make([]found, 0, len(list))
+	for _, f := range list {
+		if f.objects != nil && slices.ContainsFunc(kept, func(k found) bool {
+			return k.objects != nil && f.objects.interchangeable(k.objects)
+		}) {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept
 }
 
 // addUnder adds the differences of a call reached through the step to.
@@ -354,7 +395,24 @@ func (w *Walker) objects(a, b node, note string) found {
 	if tb := typeString(b.frame.Type); tb != d.Type {
 		d.Type += " / " + tb
 	}
-	return found{d: d, key: "objects " + a.String() + " " + b.String()}
+	return found{
+		d:       d,
+		key:     "objects " + a.String() + " " + b.String(),
+		objects: &objectPair{w: w, a: a.nodeKey, b: b.nodeKey},
+	}
+}
+
+// sameResult reports whether two calls are one result, or the cache holds their
+// results interchangeable. Two calls with no result of their own are the same
+// only where they are one call.
+func (w *Walker) sameResult(a, b nodeKey) bool {
+	switch {
+	case a == b:
+		return true
+	case a.id == 0 || b.id == 0:
+		return false
+	}
+	return w.src.EquivalentResults(a.id, b.id)
 }
 
 // handle is the ID a client can load the result with.

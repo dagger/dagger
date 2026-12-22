@@ -241,6 +241,94 @@ func (RecipeDifferencesSuite) TestModuleCodeChange(ctx context.Context, t *testc
 	require.Equal(t, 1, modules, "the module that differs is reported once, as a module")
 }
 
+// recipeChecksByAddress is recipeChecks for a workspace whose modules have more
+// than one check: it names each check by its address.
+func recipeChecksByAddress(ctx context.Context, t *testctx.T, c *dagger.Client, ws *core.Workspace) map[string]string {
+	t.Helper()
+	id, err := ws.ID(ctx)
+	require.NoError(t, err)
+	res, err := testutil.QueryWithClient[struct {
+		Node struct {
+			Artifacts struct {
+				FilterTypes struct {
+					Items []struct {
+						URI   string
+						Value struct{ ID string }
+					}
+				}
+			}
+		}
+	}](c, t, `query($ws: ID!) {
+  node(id: $ws) { ... on Workspace { artifacts { filterTypes(types: ["Check"]) {
+    items { uri value { id } }
+  } } } }
+}`, &testutil.QueryOptions{Variables: map[string]any{"ws": id}})
+	require.NoError(t, err)
+	checks := map[string]string{}
+	for _, item := range res.Node.Artifacts.FilterTypes.Items {
+		require.NotContains(t, checks, item.URI)
+		checks[item.URI] = item.Value.ID
+	}
+	return checks
+}
+
+// Two workspaces that hold the same module each make a part of it, so the
+// engine holds two results for the module, which the cache holds
+// interchangeable. A check whose recipe names both gets the module that changed
+// reported once, not once for each.
+func (RecipeDifferencesSuite) TestInterchangeableModulesAreOneDifference(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// The module's code differs from run to run, so that each run makes its
+	// objects anew.
+	salt := rand.Text()
+	const plain = "[modules.app]\nsource = \"./app\"\nsettings.greeting = \"hello\"\n"
+	workspace := func(config, verifies string) *core.Workspace {
+		return core.NewQuery(c).Directory().
+			WithNewFile("dagger.toml", config).
+			WithNewFile("src/a.txt", "a").
+			WithNewFile("src/b.txt", "b").
+			WithNewFile("app/dagger-module.toml", `name = "app"
+engineVersion = "v1.0.0-beta.20"
+[runtime]
+source = "dang"
+`).
+			WithNewFile("app/main.dang", "# "+salt+"\n"+`type App {
+  pub greeting: String!
+  pub source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!src"])
+  pub verify: Void @check { source.file("src/`+verifies+`").contents; null }
+  pub other: Void @check { source.file("src/b.txt").contents; null }
+}`).AsWorkspace()
+	}
+	verify := func(checks map[string]string) string {
+		for address, id := range checks {
+			if strings.Contains(address, "verify") {
+				return id
+			}
+		}
+		t.Fatalf("no verify check among %v", checks)
+		return ""
+	}
+
+	// In this order: a workspace that skips verify plans the module's other
+	// check, then a workspace that skips nothing plans verify.
+	skipped := recipeChecksByAddress(ctx, t, c, workspace(plain+"check.skip = [\"verify\"]\n", "a.txt"))
+	require.Len(t, skipped, 1)
+	appBefore := verify(recipeChecksByAddress(ctx, t, c, workspace(plain, "a.txt")))
+	appAfter := verify(recipeChecksByAddress(ctx, t, c, workspace(plain, "b.txt")))
+
+	pairs, raw := recipeDifferences(t, c, []string{appBefore}, []string{appAfter})
+	t.Logf("a change of app's code, after another workspace planned its other check:\n%s", raw)
+	require.Len(t, pairs, 1)
+	require.False(t, pairs[0].Same)
+	var modules int
+	for _, d := range pairs[0].Differences {
+		if d.Kind == recipediff.Objects && strings.HasPrefix(d.Type, "Module") {
+			modules++
+		}
+	}
+	require.Equal(t, 1, modules, "the module that differs is reported once, as a module")
+}
+
 // Two different inputs are both reported, though they stop at calls of the
 // same kind.
 func (RecipeDifferencesSuite) TestTwoInputsAreBothReported(ctx context.Context, t *testctx.T) {

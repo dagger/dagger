@@ -3,6 +3,7 @@ package recipediff_test
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -398,6 +399,167 @@ func TestOnePairReachedTwiceIsReportedOnce(t *testing.T) {
 	diff := compare(t, c, a, b)
 	require.Len(t, diff.Differences, 1)
 	require.Equal(t, `argument "src"`, diff.Differences[0].Path[1].Via)
+}
+
+// A check's recipe names a module twice, by the module of its receiver and by
+// its own. When the cache holds the two results interchangeable, on both sides
+// of the pair, the module that differs is one difference, not two.
+func TestInterchangeablePairsAreReportedOnce(t *testing.T) {
+	loadModule := func(c *cache, source string) uint64 {
+		return c.add(field("Module", "asModule", nil, str("source", source)), content)
+	}
+	check := func(c *cache, ofReceiver, own uint64) uint64 {
+		receiver := field("App", "app", nil)
+		receiver.Module = &dagql.ResultCallModule{Name: "app", ResultRef: ref(ofReceiver)}
+		verify := field("App", "verify", ref(c.add(receiver)))
+		verify.Module = &dagql.ResultCallModule{Name: "app", ResultRef: ref(own)}
+		return c.add(verify)
+	}
+	// differences compares the check of the first side, which names two results
+	// of its module, with the check of the second, which names two or one.
+	differences := func(t *testing.T, interchangeableA, interchangeableB, oneB bool) []recipediff.Difference {
+		c := newCache()
+		a1, a2 := loadModule(c, "app"), loadModule(c, "app again")
+		b1 := loadModule(c, "changed")
+		b2 := b1
+		if !oneB {
+			b2 = loadModule(c, "changed again")
+		}
+		if interchangeableA {
+			c.class[a1], c.class[a2] = 1, 1
+		}
+		if interchangeableB && !oneB {
+			c.class[b1], c.class[b2] = 2, 2
+		}
+		return compare(t, c, check(c, a1, a2), check(c, b1, b2)).Differences
+	}
+
+	t.Run("the other side names one result", func(t *testing.T) {
+		diffs := differences(t, true, false, true)
+		require.Len(t, diffs, 1)
+		require.Equal(t, "Module!", diffs[0].Type)
+	})
+	t.Run("interchangeable on both sides", func(t *testing.T) {
+		diffs := differences(t, true, true, false)
+		require.Len(t, diffs, 1)
+		require.Equal(t, "Module!", diffs[0].Type)
+	})
+	t.Run("interchangeable on one side only", func(t *testing.T) {
+		require.Len(t, differences(t, true, false, false), 2)
+		require.Len(t, differences(t, false, true, false), 2)
+	})
+	t.Run("not interchangeable", func(t *testing.T) {
+		require.Len(t, differences(t, false, false, false), 2)
+		require.Len(t, differences(t, false, false, true), 2)
+	})
+}
+
+// A call that has no result of its own has none for the cache to hold
+// interchangeable with another, so each pair of such calls that differs is
+// reported.
+func TestPairsOfCallsWithNoResultAreEachReported(t *testing.T) {
+	c := newCache()
+	inline := func(arg, call string) *dagql.ResultCallArg {
+		return &dagql.ResultCallArg{
+			Name: arg,
+			Value: &dagql.ResultCallLiteral{
+				Kind:      dagql.ResultCallLiteralKindResultRef,
+				ResultRef: &dagql.ResultCallRef{Call: field("Directory", call, nil)},
+			},
+		}
+	}
+	// The calls of each pair are of one type and have different fields, so the
+	// pair is two objects of that type.
+	a := c.add(field("Check", "run", nil, inline("src", "src"), inline("docs", "docs"), inline("tests", "tests")))
+	b := c.add(field("Check", "run", nil, inline("src", "source"), inline("docs", "documents"), inline("tests", "specs")))
+	diff := compare(t, c, a, b)
+	require.Len(t, diff.Differences, 3)
+}
+
+// memberships is a cache in which a result can be interchangeable with others
+// through more than one class, as a restored cache can have it: two results
+// are interchangeable when they share a class, and that is not transitive.
+type memberships struct {
+	*cache
+	of map[uint64][]int
+	// asked counts the questions about whether two results are interchangeable.
+	asked int
+}
+
+func (m *memberships) EquivalentResults(a, b uint64) bool {
+	m.asked++
+	for _, class := range m.of[a] {
+		if slices.Contains(m.of[b], class) {
+			return true
+		}
+	}
+	return false
+}
+
+// A difference is left out only for one that the cache holds interchangeable
+// with it, as it is, and that is in the answer. The shared result is
+// interchangeable with each of the other two, and those two are not with each
+// other, so a check that gives the pairs (left, changed) and (right, changed)
+// has two differences, wherever the walk finds them and whether or not the
+// walker compared the shared result before. Nested, the second pair is found
+// beside (shared, changed), which is interchangeable with both.
+func TestOneResultInterchangeableWithTwoOthersHidesNeither(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		for _, comparedBefore := range []bool{false, true} {
+			t.Run(fmt.Sprintf("nested: %v, shared result compared before: %v", nested, comparedBefore), func(t *testing.T) {
+				c := newCache()
+				dir := func(include string) uint64 {
+					return c.add(field("Directory", "filter", nil, str("include", include)), content)
+				}
+				shared, left, right, changed, unrelated := dir("shared"), dir("left"), dir("right"), dir("changed"), dir("unrelated")
+				w := recipediff.NewWalker(&memberships{cache: c, of: map[uint64][]int{
+					shared: {1, 2}, left: {1}, right: {2}, changed: {3}, unrelated: {4},
+				}})
+				if comparedBefore {
+					_, err := w.Compare(shared, unrelated)
+					require.NoError(t, err)
+				}
+				var before, after uint64
+				if nested {
+					inputs := func(first, second uint64) uint64 {
+						return c.add(field("Inputs", "inputs", nil, obj("first", first), obj("second", second)))
+					}
+					before = c.add(field("Check", "run", nil, obj("src", left), obj("more", inputs(shared, right))))
+					after = c.add(field("Check", "run", nil, obj("src", changed), obj("more", inputs(changed, changed))))
+				} else {
+					before = c.add(field("Check", "run", nil, obj("src", left), obj("docs", right)))
+					after = c.add(field("Check", "run", nil, obj("src", changed), obj("docs", changed)))
+				}
+				diff, err := w.Compare(before, after)
+				require.NoError(t, err)
+				require.Len(t, diff.Differences, 2)
+			})
+		}
+	}
+}
+
+// A walker serves a batch of pairs, and each asks the cache what it would ask
+// alone: what is learned of one pair does not make the next dearer.
+func TestQuestionsToTheCacheDoNotGrowWithTheBatch(t *testing.T) {
+	c := newCache()
+	m := &memberships{cache: c, of: map[uint64][]int{}}
+	w := recipediff.NewWalker(m)
+	var first int
+	for i := range 50 {
+		left := c.add(field("Directory", "filter", nil, str("include", fmt.Sprintf("left %d", i))), content)
+		right := c.add(field("Directory", "filter", nil, str("include", fmt.Sprintf("right %d", i))), content)
+		before := c.add(field("Check", "run", nil, obj("src", left)))
+		after := c.add(field("Check", "run", nil, obj("src", right)))
+		asked := m.asked
+		diff, err := w.Compare(before, after)
+		require.NoError(t, err)
+		require.Len(t, diff.Differences, 1)
+		if i == 0 {
+			first = m.asked - asked
+			require.Positive(t, first)
+		}
+		require.Equal(t, first, m.asked-asked, "pair %d", i)
+	}
 }
 
 func TestListIndexAndObjectFieldAreNamed(t *testing.T) {
