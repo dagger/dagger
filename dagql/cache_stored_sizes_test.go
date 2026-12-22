@@ -841,3 +841,47 @@ func TestStoredSizesLetTheLockGoUpADeepChain(t *testing.T) {
 	require.Equal(t, depth, got[0].Records)
 	require.GreaterOrEqual(t, yields, 2*depth/4, "a piece for each four steps down and back up")
 }
+
+// A price counts the calls kept on what a bundle carries, with their inputs'
+// lists, but none for a held row whose calls the recipient was sent, unless
+// the entry expires.
+func TestStoredSizesCountTheCallsKept(t *testing.T) {
+	t.Parallel()
+	for name, expires := range map[string]int64{"an entry that lasts": 0, "an entry that expires": time.Now().Add(time.Hour).Unix()} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cloud := storedPartTestCache(t, WithBlobStore())
+			test := newCallRecordTest(t, ctx, cloud)
+			test.attach(t, ctx, test.span(t, true, expires))
+			roots, now := []uint64{test.number}, time.Now().Unix()
+
+			built, err := cloud.StoredBundle(ctx, roots, now, nil)
+			require.NoError(t, err)
+			require.Len(t, built.Bundle.Calls, 1)
+			call, err := json.Marshal(built.Bundle.Calls[0])
+			require.NoError(t, err)
+
+			price := func(held *HeldBy) StoredSize {
+				t.Helper()
+				sizes, err := cloud.StoredSizes(ctx, roots, now, held)
+				require.NoError(t, err)
+				alone, err := cloud.StoredSizesAlone(ctx, roots, now, held)
+				require.NoError(t, err)
+				require.Equal(t, sizes, alone)
+				return sizes[0]
+			}
+			full := price(nil)
+			require.GreaterOrEqual(t, full.CallBytes, int64(len(call)))
+
+			holds := func(uint64) (uint64, bool) { return math.MaxUint64, true }
+			held := price(&HeldBy{Also: holds})
+			require.Equal(t, full.CallBytes, held.CallBytes, "a held row carries the calls")
+			sent := price(&HeldBy{Also: holds, CallsSent: func(uint64) bool { return true }})
+			if expires == 0 {
+				require.Zero(t, sent.CallBytes, "the recipient was sent them")
+			} else {
+				require.Equal(t, full.CallBytes, sent.CallBytes, "an entry that expires sends them again")
+			}
+		})
+	}
+}
