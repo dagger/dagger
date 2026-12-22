@@ -32,7 +32,13 @@ type PersistentMetadataRows struct {
 	SnapshotContent []SnapshotContentRow
 	ImportedByBlob  []ImportedLayerBlobRow
 	ImportedByDiff  []ImportedLayerDiffRow
+	Descriptions    []SnapshotDescriptionRow
 	ContentHashes   []SnapshotContentHashRow
+}
+
+type SnapshotDescriptionRow struct {
+	SnapshotID  string
+	Description string
 }
 
 type SnapshotContentHashRow struct {
@@ -78,6 +84,21 @@ func (cm *snapshotManager) LoadPersistentMetadata(rows PersistentMetadataRows) e
 	// their bytes (heapmodel.MapLayout) assumes: a size from the number of rows
 	// would give a map the tables of every row, where the rows of a snapshot are
 	// one entry of this map, and the rows that no map keeps are none.
+	cm.pendingDescriptions = make(map[string]string)
+	cm.mem.descriptions.Store(0)
+	for _, row := range rows.Descriptions {
+		if row.SnapshotID == "" {
+			continue
+		}
+		if md, ok := cm.getMetadata(row.SnapshotID); ok {
+			if err := md.SetDescription(row.Description); err != nil {
+				return err
+			}
+			continue
+		}
+		cm.setPendingDescriptionLocked(row.SnapshotID, row.Description)
+	}
+
 	cm.snapshotContentDigests = make(map[string]map[digest.Digest]struct{})
 	cm.mem.content.Store(0)
 	// The loaded blobs are attached to the owners again as they are
@@ -252,7 +273,7 @@ func (cm *snapshotManager) persistentMetadataRows() (PersistentMetadataRows, []s
 		})
 	}
 
-	// Keep hash records only for owned immutable snapshots. Mutable mirrors
+	// Keep descriptions and hash records only for owned immutable snapshots. Mutable mirrors
 	// and snapshots without owners do not belong in the durable checkpoint.
 	files := cm.metadataStore.hashFiles
 	var hashIDs []string
@@ -264,6 +285,17 @@ func (cm *snapshotManager) persistentMetadataRows() (PersistentMetadataRows, []s
 		}
 		if rec, ok := cm.records[snapshotID]; ok && rec.mutable {
 			continue
+		}
+		// Carry unopened snapshots forward. An empty description is distinct
+		// from a legacy checkpoint that had no description for this snapshot.
+		description, found := cm.pendingDescriptions[snapshotID]
+		if md := cm.metadataStore.refs[snapshotID]; md != nil {
+			description, found = md.getStringLocked(keyDescription), true
+		}
+		if found {
+			rows.Descriptions = append(rows.Descriptions, SnapshotDescriptionRow{
+				SnapshotID: snapshotID, Description: description,
+			})
 		}
 		if files != nil {
 			if files.has(snapshotID) {

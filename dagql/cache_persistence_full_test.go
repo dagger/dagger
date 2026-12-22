@@ -28,6 +28,7 @@ var persistCompareTables = []string{
 	"persisted_edges",
 	"result_snapshot_links",
 	"snapshot_content_links",
+	"snapshot_descriptions",
 	"snapshot_content_hashes",
 	"imported_layer_blob_index",
 	"imported_layer_diff_index",

@@ -219,11 +219,31 @@ type managerMemory struct {
 	// content the recorded blobs of each snapshot, owned those of them attached
 	// to every owner, and leases the leases of each snapshot and the snapshots
 	// of each lease.
-	records, imported, content, owned, leases atomic.Int64
+	records, imported, content, owned, leases, descriptions atomic.Int64
 }
 
 func (m *managerMemory) total() int64 {
-	return m.records.Load() + m.imported.Load() + m.content.Load() + m.owned.Load() + m.leases.Load()
+	return m.records.Load() + m.imported.Load() + m.content.Load() + m.owned.Load() + m.leases.Load() + m.descriptions.Load()
+}
+
+var descriptionMapLayout = heapmodel.MapLayout{SlotBytes: 2 * stringHeaderBytes}
+
+func (cm *snapshotManager) setPendingDescriptionLocked(id, description string) {
+	old, had := cm.pendingDescriptions[id]
+	cm.pendingDescriptions[id] = description
+	n := stringBytes(len(description)) - stringBytes(len(old))
+	if !had {
+		n += descriptionMapLayout.Step(len(cm.pendingDescriptions)) + stringBytes(len(id))
+	}
+	cm.mem.descriptions.Add(n)
+}
+
+func (cm *snapshotManager) deletePendingDescriptionLocked(id string) {
+	if description, ok := cm.pendingDescriptions[id]; ok {
+		n := descriptionMapLayout.Step(len(cm.pendingDescriptions)) + stringBytes(len(id)) + stringBytes(len(description))
+		delete(cm.pendingDescriptions, id)
+		cm.mem.descriptions.Add(-n)
+	}
 }
 
 // setEntryBytes is what a set takes in its map of sets when it is made, when

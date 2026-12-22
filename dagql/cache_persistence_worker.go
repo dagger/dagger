@@ -126,6 +126,12 @@ func (c *Cache) snapshotPersistState(ctx context.Context) (persistStateSnapshot,
 
 	if c.snapshotManager != nil {
 		rows := c.snapshotManager.PersistentMetadataRows()
+		for _, row := range rows.Descriptions {
+			snapshot.snapshotDescriptions = append(snapshot.snapshotDescriptions, persistdb.MirrorSnapshotDescription{
+				SnapshotID:  row.SnapshotID,
+				Description: row.Description,
+			})
+		}
 		for _, row := range rows.ContentHashes {
 			snapshot.snapshotContentHashes = append(snapshot.snapshotContentHashes, persistdb.MirrorSnapshotContentHash{
 				SnapshotID: row.SnapshotID,
@@ -158,6 +164,7 @@ func (c *Cache) snapshotPersistState(ctx context.Context) (persistStateSnapshot,
 		if err != nil {
 			return persistStateSnapshot{}, fmt.Errorf("the full save in the last hold: %w", err)
 		}
+		full.snapshotDescriptions = snapshot.snapshotDescriptions
 		full.snapshotContentHashes = snapshot.snapshotContentHashes
 		full.snapshotContentLinks = snapshot.snapshotContentLinks
 		full.importedLayerByBlob = snapshot.importedLayerByBlob
@@ -465,6 +472,11 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	for _, row := range snapshot.snapshotContentLinks {
 		if err := q.InsertMirrorSnapshotContentLink(ctx, row); err != nil {
 			return fmt.Errorf("insert snapshot_content_link (%s,%s): %w", row.SnapshotID, row.Digest, err)
+		}
+	}
+	for _, row := range snapshot.snapshotDescriptions {
+		if err := q.InsertMirrorSnapshotDescription(ctx, row); err != nil {
+			return fmt.Errorf("insert snapshot_description (%s): %w", row.SnapshotID, err)
 		}
 	}
 	for _, row := range snapshot.snapshotContentHashes {

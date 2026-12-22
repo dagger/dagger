@@ -161,6 +161,8 @@ type snapshotManager struct {
 	// inPlaceContent is SnapshotManagerOpt.InPlaceContent.
 	inPlaceContent func(digest.Digest) bool
 
+	// Descriptions restored from a checkpoint, until their snapshots are opened.
+	pendingDescriptions    map[string]string
 	snapshotContentDigests map[string]map[digest.Digest]struct{}
 	// snapshotContentOwned holds, of each snapshot's recorded blobs, those
 	// attached to every lease that owns the snapshot: a blob is added once
@@ -661,12 +663,17 @@ func (cm *snapshotManager) rehydrateSnapshotMetadataLocked(ctx context.Context, 
 	if err := md.queueCommitted(committed); err != nil {
 		return err
 	}
-	if err := md.queueDescription("rehydrated persisted snapshot"); err != nil {
+	description, ok := cm.pendingDescriptions[snapshotID]
+	if !ok {
+		description = "rehydrated persisted snapshot"
+	}
+	if err := md.queueDescription(description); err != nil {
 		return err
 	}
 	if err := md.commitMetadata(); err != nil {
 		return err
 	}
+	cm.deletePendingDescriptionLocked(snapshotID)
 	return nil
 }
 
