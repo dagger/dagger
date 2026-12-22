@@ -1089,36 +1089,47 @@ for state in shallow deepened; do echo "== $state"; cat "/tmp/$state.json"; done
 		// that it is shared when HEAD moves. One session reads the history of main
 		// through it, first without reading any history, and then after HEAD was
 		// replaced: the commit it was at is in no branch, so the checkout no longer
-		// has it. Nothing the second read asks for is gone, and it is answered.
+		// has it. Nothing the second read asks for is gone, and it is answered. A
+		// read of the commit that is gone is an error, and not a commit with no
+		// release tag.
 		clone := affectedWorkspace(t, c).
 			WithNewFile("README.md", "second").
 			WithExec([]string{"git", "commit", "-qam", "second"}).
+			WithExec([]string{"git", "tag", "v1.0.0"}).
 			WithExec([]string{"git", "checkout", "-q", "-b", "feature"}).
 			WithNewFile("src/a.txt", "changed").
 			WithExec([]string{"git", "commit", "-qam", "feature"}).
 			WithNewFile("/session.sh", `set -eu
 base=$(git rev-parse main)
-read_base() {
-  printf '{ currentWorkspace { git { __repository(commits: ["%s"]) { ref(name: "%s") { asWorkspace { git { head { %s } } } } } } } }' "$base" "$base" "$1" > /base.graphql
-  dagger query --no-load-module --doc /base.graphql
+replaced=$(git rev-parse HEAD)
+read_workspace() {
+  printf '{ currentWorkspace { git { __repository(commits: ["%s"]) { ref(name: "%s") { asWorkspace { git { head { %s } } } } } } } }' "$1" "$1" "$2" > /query.graphql
+  dagger query --no-load-module --doc /query.graphql
 }
-read_base 'commit' > /tmp/before.json 2> /tmp/before.err
+read_workspace "$base" 'commit' > /tmp/before.json 2> /tmp/before.err
 git commit -q --amend -m "feature, replaced"
-read_base 'log(limit: 2) { sha }' > /tmp/after.json 2> /tmp/after.err || echo "exit $?" >> /tmp/after.err
+read_workspace "$base" 'log(limit: 2) { sha }' > /tmp/after.json 2> /tmp/after.err || echo "exit $?" >> /tmp/after.err
+read_workspace "$replaced" 'targetCommit { ancestorReleaseTag { name } }' > /tmp/tag.json 2> /tmp/tag.err || echo "exit $?" >> /tmp/tag.err
 `)
 		out, err := clone.
 			WithEnvVariable("XDG_STATE_HOME", "/tmp").
 			WithMountedTemp("/tmp").
 			WithExec([]string{"sh", "-c", `set -eu
 dagger run sh /session.sh
-for state in before after; do echo "== $state"; cat "/tmp/$state.json" "/tmp/$state.err"; done
+for state in before after tag; do echo "== $state"; cat "/tmp/$state.json" "/tmp/$state.err"; done
 `}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		t.Logf("main, before and after HEAD was replaced, in one session\n%s", out)
-		_, after, ok := strings.Cut(out, "== after\n")
-		require.True(t, ok)
-		require.Equal(t, 2, strings.Count(after, `"sha"`), "the log of main, from the checkout that has it")
+		state := func(name string) string {
+			_, rest, ok := strings.Cut(out, "== "+name+"\n")
+			require.True(t, ok, name)
+			body, _, _ := strings.Cut(rest, "\n== ")
+			return body
+		}
+		require.Equal(t, 2, strings.Count(state("after"), `"sha"`), "the log of main, from the checkout that has it")
+		require.Contains(t, state("tag"), "the checkout does not hold commit", "the commit that was replaced")
+		require.NotContains(t, state("tag"), `"ancestorReleaseTag":`, "no answer for it")
 	})
 
 	t.Run("no module reads history", func(ctx context.Context, t *testctx.T) {

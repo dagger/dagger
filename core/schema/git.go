@@ -3504,6 +3504,15 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 
 	var selected *gitReleaseTag
 	err := commit.Mount(ctx, depth, includeTags, func(ctx context.Context, git *gitutil.GitCLI) error {
+		if includeTags {
+			// A workspace of a commit is shared by every HEAD of the checkout, so
+			// the checkout may no longer hold the commit it names (a HEAD that
+			// was replaced since). merge-base answers a missing commit as it
+			// answers one that is no ancestor, with no tag, so check it first.
+			if err := requireGitCommit(ctx, git, commit.Ref.SHA); err != nil {
+				return err
+			}
+		}
 		localTags := map[string]string{}
 		if _, ok := commit.Repo.Self().Backend.(*core.LocalGitRepository); ok {
 			var err error
@@ -3701,6 +3710,21 @@ func latestReachableGitReleaseTag(ctx context.Context, git *gitutil.GitCLI, comm
 		if isGitAncestor(ctx, git, tags[i].SHA, commitSHA) {
 			return &tags[i]
 		}
+	}
+	return nil
+}
+
+// requireGitCommit fails unless the repository holds the commit. It does not
+// fetch the commit from a promisor remote.
+func requireGitCommit(ctx context.Context, git *gitutil.GitCLI, sha string) error {
+	// --quiet: a missing commit is an answer, not an error worth logging.
+	out, err := git.New(gitutil.WithIgnoreError(), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1")).
+		Run(ctx, "rev-parse", "--verify", "--quiet", sha+"^{commit}")
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(strings.TrimSpace(string(out)), sha) {
+		return fmt.Errorf("the checkout does not hold commit %s", sha)
 	}
 	return nil
 }
