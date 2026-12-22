@@ -945,6 +945,8 @@ func listingContentType(listing ocispecs.Descriptor) string {
 func writeExpandedListing(ctx context.Context, w io.Writer, listing io.Reader, cs content.Provider, contentType string, l *listingTar) error {
 	tr := tar.NewReader(listing)
 	tw := tar.NewWriter(w)
+	buf := fileCopyBuffers.Get().(*[]byte)
+	defer fileCopyBuffers.Put(buf)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -961,7 +963,7 @@ func writeExpandedListing(ctx context.Context, w io.Writer, listing io.Reader, c
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
-			if _, err := io.CopyN(tw, tr, hdr.Size); err != nil {
+			if err := copyN(tw, tr, hdr.Size, *buf); err != nil {
 				return err
 			}
 			if hdr.Typeflag == tar.TypeReg {
@@ -998,17 +1000,29 @@ func writeExpandedListing(ctx context.Context, w io.Writer, listing io.Reader, c
 		if err := tw.WriteHeader(&out); err != nil {
 			return err
 		}
-		if err := copyContent(ctx, tw, cs, desc, raw); err != nil {
+		if err := copyContent(ctx, tw, cs, desc, raw, *buf); err != nil {
 			return errors.Wrapf(err, "content of %s", hdr.Name)
 		}
 	}
 	return tw.Close()
 }
 
-// copyContent writes a content blob's file bytes to w, checking the file
-// against its size. The content store checked the blob against its digest
-// when it was written, as it does every blob.
-func copyContent(ctx context.Context, w io.Writer, cs content.Provider, desc ocispecs.Descriptor, raw int64) error {
+// copyN is io.CopyN through buf.
+func copyN(dst io.Writer, src io.Reader, n int64, buf []byte) error {
+	written, err := io.CopyBuffer(dst, io.LimitReader(src, n), buf)
+	if written == n {
+		return nil
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	return err
+}
+
+// copyContent writes a content blob's file bytes to w through buf, checking
+// the file against its size. The content store checked the blob against its
+// digest when it was written, as it does every blob.
+func copyContent(ctx context.Context, w io.Writer, cs content.Provider, desc ocispecs.Descriptor, raw int64, buf []byte) error {
 	ra, err := cs.ReaderAt(ctx, desc)
 	if err != nil {
 		return err
@@ -1024,7 +1038,7 @@ func copyContent(ctx context.Context, w io.Writer, cs content.Provider, desc oci
 		r = ds
 	}
 	// One byte past the file's size shows a blob holding more than its file.
-	n, err := io.Copy(w, io.LimitReader(r, raw+1))
+	n, err := io.CopyBuffer(w, io.LimitReader(r, raw+1), buf)
 	if err != nil {
 		return err
 	}

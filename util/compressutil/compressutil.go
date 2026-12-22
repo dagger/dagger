@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"runtime"
+	"sync"
 
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/klauspost/compress/zstd"
@@ -46,13 +47,16 @@ var zstdDecoders = NewKept[zstd.Decoder](decodersKept)
 // sequence buffer at the most a block can hold, 2.3 MB, for every stream, and
 // a kept decoder holds all of them.
 func DecompressStream(r io.Reader) (compression.DecompressReadCloser, error) {
-	buf := bufio.NewReaderSize(r, 32*1024)
+	buf := streamBuffers.Get().(*bufio.Reader)
+	buf.Reset(r)
 	bs, err := buf.Peek(10)
 	if err != nil && !errors.Is(err, io.EOF) {
 		// An empty stream is uncompressed, as containerd treats it.
 		return nil, err
 	}
 	if compression.DetectCompression(bs) != compression.Zstd {
+		// containerd's reader may go on reading buf after it is closed, so
+		// this one is not given back.
 		return compression.DecompressStream(buf)
 	}
 	dec := zstdDecoders.Get()
@@ -69,6 +73,11 @@ func DecompressStream(r io.Reader) (compression.DecompressReadCloser, error) {
 	}
 	return &zstdReader{dec: dec, buf: buf}, nil
 }
+
+// streamBuffers keeps the buffers that zstd streams are read through.
+var streamBuffers = sync.Pool{New: func() any {
+	return bufio.NewReaderSize(nil, 32*1024)
+}}
 
 // zstdReader reads a zstd stream through a reused decoder.
 type zstdReader struct {
@@ -88,8 +97,9 @@ func (z *zstdReader) Read(p []byte) (int, error) {
 // Close stops the stream's decoding and returns its decoder for the next
 // stream. The decoder no longer reads the stream once Close returns: its
 // reset waits for the decoding of the stream to stop, as closing it would.
-// The decoder still refers to the buffered stream, so the buffer lets go of
-// the caller's reader before the decoder is kept.
+// The decoder still refers to the buffered stream, without reading it until
+// another reset, so the buffer lets go of the caller's reader before the
+// decoder is kept, and is given back for another stream.
 func (z *zstdReader) Close() error {
 	if z.dec == nil {
 		return nil
@@ -98,6 +108,7 @@ func (z *zstdReader) Close() error {
 		z.dec.Close()
 	} else {
 		z.buf.Reset(nil)
+		streamBuffers.Put(z.buf)
 		zstdDecoders.Put(z.dec)
 	}
 	z.dec, z.buf = nil, nil

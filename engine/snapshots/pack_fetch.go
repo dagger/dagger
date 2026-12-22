@@ -668,7 +668,9 @@ func readPackHeader(ctx context.Context, provider PackRangeProvider, id, blob di
 		if err != nil {
 			return nil, 0, nil, providerError(err)
 		}
-		list, err := pack.ReadHeader(bufio.NewReaderSize(bytes.NewReader(data), pack.MaxHeaderBytes), id)
+		// The bytes are in memory, and ReadHeader needs no more of a buffer
+		// than holds one line, which is under 100 bytes.
+		list, err := pack.ReadHeader(bufio.NewReader(bytes.NewReader(data)), id)
 		if errors.Is(err, io.ErrUnexpectedEOF) && int64(len(data)) == n && n < pack.MaxHeaderBytes {
 			continue
 		}
@@ -947,6 +949,11 @@ func (cm *snapshotManager) storePackMembers(ctx context.Context, members []pack.
 	return nil
 }
 
+// packSpanReaders keeps the buffered readers of pack spans.
+var packSpanReaders = sync.Pool{New: func() any {
+	return bufio.NewReaderSize(nil, 64<<10)
+}}
+
 // readPackSpan reads a span of the pack id by range and writes its members
 // into the content store, each checked against its digest, under ctx's lease.
 func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, provider PackRangeProvider, id, blob digest.Digest, st *packRoundStats) (rerr error) {
@@ -980,7 +987,12 @@ func (cm *snapshotManager) readPackSpan(ctx context.Context, span *packSpan, pro
 	}
 	defer body.Close()
 	read.r = body
-	r := bufio.NewReaderSize(read, 64<<10)
+	r := packSpanReaders.Get().(*bufio.Reader)
+	r.Reset(read)
+	defer func() {
+		r.Reset(nil)
+		packSpanReaders.Put(r)
+	}()
 	at := span.off
 	for _, m := range span.members {
 		if _, err := io.CopyN(io.Discard, r, m.off-at); err != nil {
@@ -1049,7 +1061,9 @@ func (cm *snapshotManager) writePackMember(ctx context.Context, r io.Reader, m p
 		return false, nil
 	}
 	source := &packMemberReader{r: r, digester: digest.SHA256.Digester()}
-	if _, err := io.CopyN(writer, source, m.Size); err != nil {
+	buf := fileCopyBuffers.Get().(*[]byte)
+	defer fileCopyBuffers.Put(buf)
+	if err := copyN(writer, source, m.Size, *buf); err != nil {
 		if source.err != nil {
 			return false, packReadError(source.err)
 		}
