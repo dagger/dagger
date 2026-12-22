@@ -170,6 +170,10 @@ func (s *workspaceSchema) moduleSource(
 	if err != nil {
 		return inst, err
 	}
+	ctx, err = s.withWorkspaceDotEnv(ctx, parent)
+	if err != nil {
+		return inst, err
+	}
 
 	switch ws.BaseSource().(type) {
 	case *core.WorkspaceSourceClientLocal:

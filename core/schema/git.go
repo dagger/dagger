@@ -2778,44 +2778,69 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 	if err != nil {
 		return none, err
 	}
-	asGitArgs := []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}}
-	if local.Scoped {
-		// The committed repository is as scoped as the one it is read from.
-		asGitArgs = append(asGitArgs, dagql.NamedInput{Name: "scoped", Value: dagql.NewBoolean(true)})
-	}
-	var committed dagql.ObjectResult[*core.GitRepository]
-	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{
-		Field: "asGit",
-		Args:  asGitArgs,
-	}); err != nil {
-		return none, fmt.Errorf("committed repository: %w", err)
+	committed, err := committedRepository(ctx, srv, local)
+	if err != nil {
+		return none, err
 	}
 	want := ref.Self().Ref
-	selector := dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(want.Name)}}}
-	if want.Name == "" {
-		// A detached HEAD has no name.
-		selector = dagql.Selector{Field: "head"}
-	}
-	var found dagql.ObjectResult[*core.GitRef]
-	if local.Scoped {
-		// A scoped repository lists HEAD, and the branch it is on, from its own
-		// storage; any other name is a read of the checkout's history. Take
-		// HEAD when it is what ref is.
-		var head dagql.ObjectResult[*core.GitRef]
-		if err := srv.Select(ctx, committed, &head, dagql.Selector{Field: "head"}); err != nil {
-			return none, fmt.Errorf("committed repository HEAD: %w", err)
-		}
-		if got := head.Self().Ref; got != nil && got.Name == want.Name && got.SHA == want.SHA {
-			return head, nil
-		}
-	}
-	if err := srv.Select(ctx, committed, &found, selector); err != nil {
+	found, err := sameNamedRef(ctx, srv, committed, want)
+	if err != nil {
 		return none, fmt.Errorf("committed repository ref %q: %w", want.Name, err)
 	}
 	if got := found.Self().Ref; got == nil || got.Name != want.Name || got.SHA != want.SHA {
 		return none, nil
 	}
 	return found, nil
+}
+
+// committedRepository is local's repository without the uncommitted changes of
+// the checkout it was read from, which local.Committed holds.
+func committedRepository(
+	ctx context.Context,
+	srv *dagql.Server,
+	local *core.LocalGitRepository,
+) (committed dagql.ObjectResult[*core.GitRepository], _ error) {
+	asGitArgs := []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}}
+	if local.Scoped {
+		// The committed repository is as scoped as the one it is read from.
+		asGitArgs = append(asGitArgs, dagql.NamedInput{Name: "scoped", Value: dagql.NewBoolean(true)})
+	}
+	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{
+		Field: "asGit",
+		Args:  asGitArgs,
+	}); err != nil {
+		return committed, fmt.Errorf("committed repository: %w", err)
+	}
+	return committed, nil
+}
+
+// sameNamedRef selects from repo the ref that has want's name, which may be of
+// another commit there.
+func sameNamedRef(
+	ctx context.Context,
+	srv *dagql.Server,
+	repo dagql.ObjectResult[*core.GitRepository],
+	want *gitutil.Ref,
+) (found dagql.ObjectResult[*core.GitRef], _ error) {
+	if local, ok := repo.Self().Backend.(*core.LocalGitRepository); ok && local.Scoped {
+		// A scoped repository lists HEAD, and the branch it is on, from its own
+		// storage; any other name is a read of the checkout's history. Take
+		// HEAD when it is what want is.
+		var head dagql.ObjectResult[*core.GitRef]
+		if err := srv.Select(ctx, repo, &head, dagql.Selector{Field: "head"}); err != nil {
+			return found, fmt.Errorf("HEAD: %w", err)
+		}
+		if got := head.Self().Ref; got != nil && got.Name == want.Name && got.SHA == want.SHA {
+			return head, nil
+		}
+	}
+	selector := dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(want.Name)}}}
+	if want.Name == "" {
+		// A detached HEAD has no name.
+		selector = dagql.Selector{Field: "head"}
+	}
+	err := srv.Select(ctx, repo, &found, selector)
+	return found, err
 }
 
 type withAuthTokenArgs struct {

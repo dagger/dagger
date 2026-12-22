@@ -44,6 +44,10 @@ type Query struct {
 	hostHistoryMu sync.Mutex
 	hostHistory   *hostHistoryRegistry
 
+	// checkoutRepos is reached through checkoutRepositories.
+	checkoutReposMu sync.Mutex
+	checkoutRepos   *CheckoutRegistry
+
 	// shared marks a root no client owns: the one a session's memo builds
 	// shared schema servers on (SchemaBuilderMemo.sharedBuilder), and its
 	// clones. It is only ever a receiver; reading a client's state from it
@@ -435,6 +439,9 @@ func (q *Query) Clone() *Query {
 	// none, and neither has its clone.
 	if hostHistory, err := q.hostHistories(); err == nil {
 		cp.hostHistory = hostHistory
+	}
+	if checkoutRepos, err := q.checkoutRepositories(); err == nil {
+		cp.checkoutRepos = checkoutRepos
 	}
 
 	return cp

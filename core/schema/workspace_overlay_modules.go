@@ -106,6 +106,14 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 	// A lock edit can repin any entry resolved through a lookup: those outside
 	// the workspace.
 	lockTouched := overlayTouchesLock(ws)
+	ctx, err = s.withWorkspaceDotEnv(ctx, parent)
+	if err != nil {
+		return nil, nil, err
+	}
+	// A .env edit can change the defaults of any entry.
+	if env := core.WorkspaceDotEnvFromContext(ctx); env != nil && env.Edited {
+		configTouched = true
+	}
 	lookupCtx := s.workspaceOverlayLookupContext(ctx, ws, lockTouched)
 
 	cfg, err := workspaceEffectiveConfig(ctx, ws)
@@ -369,7 +377,12 @@ func (s *workspaceSchema) withWorkspaceOwnLock(ctx context.Context, ws *core.Wor
 		return nil, fmt.Errorf("marshal workspace lock: %w", err)
 	}
 	ctx = withWorkspaceLookupLockOverride(ctx, lock)
-	return dagql.WithNamedPerClientCacheScope(ctx, hashutil.HashStrings("workspaceLock", string(data)).String()), nil
+	scope := []string{"workspaceLock", string(data)}
+	// The scope replaces the one set for the workspace's .env, so it holds both.
+	if env := core.WorkspaceDotEnvFromContext(ctx); env != nil {
+		scope = append(scope, env.Scope)
+	}
+	return dagql.WithNamedPerClientCacheScope(ctx, hashutil.HashStrings(scope...).String()), nil
 }
 
 // overlayTouchesLock reports whether the overlay edited the workspace's lock,
