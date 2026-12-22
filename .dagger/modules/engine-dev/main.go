@@ -244,7 +244,7 @@ func (dev *EngineDev) Container(
 	// development build of the commit
 	// +optional
 	version string,
-) (*dagger.Container, error) {
+) (_ *dagger.Container, rerr error) {
 	builder := dev.builder(version)
 	if platform != "" {
 		builder = builder.withPlatform(platform)
@@ -252,7 +252,19 @@ func (dev *EngineDev) Container(
 	if gpuSupport {
 		builder = builder.withGPUSupport()
 	}
-	base, err := dev.engineBase(ctx, builder)
+	// What the image holds builds side by side: the tools, the engine's
+	// binaries, the CLI and the client payloads. Nothing below waits for one
+	// of them to build before asking for the next, and the order they finish
+	// in doesn't change the image's layers. One that fails cancels the rest.
+	builds, ctx := errgroup.WithContext(ctx)
+	defer func() {
+		// The group's error comes first: what failed otherwise may only have
+		// been canceled by it.
+		if err := builds.Wait(); err != nil {
+			rerr = err
+		}
+	}()
+	base, err := dev.engineBase(ctx, builds, builder)
 	if err != nil {
 		return nil, err
 	}
@@ -262,28 +274,28 @@ func (dev *EngineDev) Container(
 	if err != nil {
 		return nil, err
 	}
+	// Making the entries is what reads the payloads: build them now, not
+	// when that starts.
+	for _, payload := range payloads {
+		builds.Go(func() error {
+			_, err := payload.Dir.Sync(ctx)
+			return err
+		})
+	}
 	// The entries are made by an engine of this build that runs here, for
 	// the image's platform: an engine runs its own platform's binaries, and
 	// every build the entries hold compiles for any platform.
 	native := dev.builder("")
 	// The image's engine and its CLI build while the entries are made, and
 	// nothing in them waits for the entries.
-	var engineBuilt errgroup.Group
-	engineBuilt.Go(func() error {
-		ctr, err := dev.withEngine(ctx, base, builder, platform, version)
-		if err != nil {
-			return err
-		}
-		_, err = ctr.Sync(ctx)
+	engine := dev.withEngine(ctx, builds, base, builder, platform, version)
+	builds.Go(func() error {
+		_, err := engine.Sync(ctx)
 		return err
 	})
-	entries, digests, err := dev.imageEntries(ctx, native, builder.Platform(), payloads, dev.ImageEntries)
-	builtErr := engineBuilt.Wait()
+	entries, digests, err := dev.imageEntries(ctx, builds, native, builder.Platform(), payloads, dev.ImageEntries)
 	if err != nil {
 		return nil, fmt.Errorf("engine image entries: %w", err)
-	}
-	if builtErr != nil {
-		return nil, builtErr
 	}
 	// The entries go under the binaries a commit changes and over
 	// everything else: first their blobs, which change only when what they
@@ -292,10 +304,7 @@ func (dev *EngineDev) Container(
 	ctr := base.
 		WithDirectory(settings.EngineContainerImageEntriesDir, entries.WithoutFile(imageEntriesBundleFile)).
 		WithFile(path.Join(settings.EngineContainerImageEntriesDir, imageEntriesBundleFile), entries.File(imageEntriesBundleFile))
-	ctr, err = dev.withEngine(ctx, ctr, builder, platform, version)
-	if err != nil {
-		return nil, err
-	}
+	ctr = dev.withEngine(ctx, nil, ctr, builder, platform, version)
 	for _, payload := range payloads {
 		for _, name := range payload.EnvNames {
 			ctr = ctr.WithEnvVariable(name, digests[payload.Name])
@@ -315,18 +324,19 @@ func (dev *EngineDev) Container(
 const imageEntriesBundleFile = "bundle.json"
 
 // engine is the engine container builder builds, without the entries its
-// image ships.
-func (dev *EngineDev) engine(ctx context.Context, builder *Builder, platform dagger.Platform, version string) (*dagger.Container, error) {
-	base, err := dev.engineBase(ctx, builder)
+// image ships. Its binaries' platforms are checked in checks, which the
+// caller waits for.
+func (dev *EngineDev) engine(ctx context.Context, checks *errgroup.Group, builder *Builder, platform dagger.Platform, version string) (*dagger.Container, error) {
+	base, err := dev.engineBase(ctx, checks, builder)
 	if err != nil {
 		return nil, err
 	}
-	return dev.withEngine(ctx, base, builder, platform, version)
+	return dev.withEngine(ctx, checks, base, builder, platform, version), nil
 }
 
 // engineBase is the engine container builder builds, with its configuration,
 // without the binaries a commit of the source changes (withEngine).
-func (dev *EngineDev) engineBase(ctx context.Context, builder *Builder) (*dagger.Container, error) {
+func (dev *EngineDev) engineBase(ctx context.Context, checks *errgroup.Group, builder *Builder) (*dagger.Container, error) {
 	cfg, err := generateConfig()
 	if err != nil {
 		return nil, err
@@ -340,7 +350,7 @@ func (dev *EngineDev) engineBase(ctx context.Context, builder *Builder) (*dagger
 		return nil, err
 	}
 
-	ctr, err := builder.engineBase(ctx)
+	ctr, err := builder.engineBase(ctx, checks)
 	if err != nil {
 		return nil, err
 	}
@@ -359,17 +369,13 @@ func (dev *EngineDev) engineBase(ctx context.Context, builder *Builder) (*dagger
 // engine's (builder's withEngineBinaries), then the CLI. They are the image's
 // last layers, so that an image of another commit shares every layer below
 // them.
-func (dev *EngineDev) withEngine(ctx context.Context, ctr *dagger.Container, builder *Builder, platform dagger.Platform, version string) (*dagger.Container, error) {
-	ctr, err := builder.withEngineBinaries(ctx, ctr)
-	if err != nil {
-		return nil, err
-	}
+func (dev *EngineDev) withEngine(ctx context.Context, checks *errgroup.Group, ctr *dagger.Container, builder *Builder, platform dagger.Platform, version string) *dagger.Container {
 	cli := dev.cli(version).Binary(clidev.CLIDevBinaryOpts{
 		Platform: platform,
 	})
-	return ctr.
+	return builder.withEngineBinaries(ctx, checks, ctr).
 		WithFile(settings.DaggerCLIPath, cli).
-		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", settings.DefaultEngineSockAddr), nil
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", settings.DefaultEngineSockAddr)
 }
 
 // imageEntries are the cache entries an engine image of platform ships, which
@@ -393,8 +399,8 @@ func (dev *EngineDev) withEngine(ctx context.Context, ctr *dagger.Container, bui
 // build is (releaseEntries), and builds whatever they don't hold; what it
 // takes from them through an equivalent result it exports under its own
 // recipe or with its contents. builder builds what runs here.
-func (dev *EngineDev) imageEntries(ctx context.Context, builder *Builder, platform string, payloads []clientPayload, goBuilds bool) (*dagger.Directory, map[string]string, error) {
-	engine, err := dev.engine(ctx, builder, "", "")
+func (dev *EngineDev) imageEntries(ctx context.Context, checks *errgroup.Group, builder *Builder, platform string, payloads []clientPayload, goBuilds bool) (*dagger.Directory, map[string]string, error) {
+	engine, err := dev.engine(ctx, checks, builder, "", "")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -653,9 +659,15 @@ func tailLines(s string, n int) string {
 // makes the same blobs for every result its commit leaves alone, and a host
 // that holds one image pulls only what the next one changed. ReleaseDryRun
 // checks it.
-func (dev *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error {
+func (dev *EngineDev) ImageEntriesAfterPrune(ctx context.Context) (rerr error) {
 	builder := dev.builder("")
-	engine, err := dev.engine(ctx, builder, "", "")
+	checks, ctx := errgroup.WithContext(ctx)
+	defer func() {
+		if err := checks.Wait(); err != nil {
+			rerr = err
+		}
+	}()
+	engine, err := dev.engine(ctx, checks, builder, "", "")
 	if err != nil {
 		return err
 	}
