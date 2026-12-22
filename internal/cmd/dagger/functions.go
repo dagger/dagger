@@ -32,6 +32,7 @@ import (
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/client/pathutil"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/internal/cmd/dagger/llmconfig"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/patchpreview"
 	telemetry "github.com/dagger/otel-go"
@@ -1406,22 +1407,48 @@ func handleChangesetResponseWithApply(
 		fmt.Fprintln(previewOut, "Generated changes were not applied (--no-apply).")
 		return false, nil
 	case changesetDispositionPrompt:
-		var confirm bool
-		form := idtui.NewForm(
-			huh.NewGroup(
-				idtui.NewExplicitConfirm("Apply", "Discard", &confirm).
-					Title("Apply changes?").
-					Description(changesetPromptDescription(ctx, description)),
-			),
-		)
-		if err := Frontend.HandleForm(ctx, form); err != nil {
-			if errors.Is(err, idtui.ErrNonInteractive) {
-				return false, fmt.Errorf("%w; pass -y/--auto-apply to apply changes without prompting", err)
+		for {
+			choice := "discard"
+			form := idtui.NewForm(
+				huh.NewGroup(
+					idtui.NewExplicitChoice(&choice,
+						huh.NewOption("Apply", "apply"),
+						huh.NewOption("Discard", "discard"),
+						huh.NewOption("Show diff", "diff"),
+					).
+						Shortcut("apply", "y", "Y").
+						Shortcut("discard", "n", "N").
+						Title("Apply changes?").
+						Description(changesetPromptDescription(ctx, description)),
+				),
+			)
+			if err := Frontend.HandleForm(ctx, form); err != nil {
+				if errors.Is(err, idtui.ErrNonInteractive) {
+					return false, fmt.Errorf("%w; pass -y/--auto-apply to apply changes without prompting", err)
+				}
+				return false, err
 			}
-			return false, err
-		}
-		if !confirm {
-			return false, nil
+			if choice == "apply" {
+				break
+			}
+			if choice == "discard" {
+				return false, nil
+			}
+			diffCtx, diffSpan := Tracer().Start(ctx, "loading diff")
+			patch, err := changeset.AsPatch().Contents(diffCtx)
+			telemetry.EndWithCause(diffSpan, &err)
+			if err != nil {
+				patch = "failed to load diff: " + err.Error() + "\n"
+			}
+			patch = idtui.SanitizeDiffText(patch)
+			// Print into the scrollback rather than spawn a pager: the TUI
+			// keeps reading stdin while suspended, so a pager would lose
+			// keystrokes to it.
+			if printer, ok := Frontend.(llmconfig.AbovePrinter); ok {
+				printer.PrintAbove(patch)
+			} else {
+				fmt.Fprint(os.Stderr, patch)
+			}
 		}
 	case changesetDispositionApply:
 		// Apply below without prompting.
