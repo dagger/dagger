@@ -237,6 +237,32 @@ func TestPackedDownloadOverlappingSiblingReadReadsNothing(t *testing.T) {
 	require.Zero(t, later.opens.Load(), "the sibling's read stored the blob")
 }
 
+// A download of a packed blob that looks for a read to join when the read
+// before it has ended, and its pack's queue has not yet gone, joins no read
+// when the store has the blob: a read stores its members before it ends.
+func TestPackedDownloadAfterReadEndsBeforeItsQueueGoesReadsNothing(t *testing.T) {
+	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
+	a, _ := producer.Build(t, nil, "a.txt", "first")
+	b, _ := producer.Build(t, nil, "b.txt", "second")
+	chainA, chainB := exportChain(t, a), exportChain(t, b)
+	provider := newPackProvider(t, chainA.Provider, chainA.Layers[0].Descriptor, chainB.Layers[0].Descriptor)
+	importChain(t, consumer, supplied(chainA, provider))
+
+	require.False(t, bkcache.JoinsPackRoundAfterItsLast(t.Context(), consumer.Manager, provider.id, provider, chainB.Layers[0].Descriptor.Digest), "the sibling's read stored the blob")
+}
+
+// A download of a packed blob that the store lacks joins a read when its
+// pack's queue has none, as a download does when the pack has no queue.
+func TestPackedDownloadOfMissingBlobJoinsReadWhenQueueHasNone(t *testing.T) {
+	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
+	a, _ := producer.Build(t, nil, "a.txt", "first")
+	b, _ := producer.Build(t, nil, "b.txt", "second")
+	chainA, chainB := exportChain(t, a), exportChain(t, b)
+	provider := newPackProvider(t, chainA.Provider, chainA.Layers[0].Descriptor, chainB.Layers[0].Descriptor)
+
+	require.True(t, bkcache.JoinsPackRoundAfterItsLast(t.Context(), consumer.Manager, provider.id, provider, chainB.Layers[0].Descriptor.Digest), "the store lacks the blob")
+}
+
 // Two imports that need members of the same pack at once read it once.
 func TestImportChainsJoinPack(t *testing.T) {
 	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
