@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -34,6 +36,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 type PlatformExportInput struct {
@@ -66,10 +69,13 @@ type WriterOpt struct {
 
 type Writer struct {
 	opt WriterOpt
+	// rewriteSlots bounds the layers being rewritten at once, across every
+	// export.
+	rewriteSlots *semaphore.Weighted
 }
 
 func NewWriter(opt WriterOpt) (*Writer, error) {
-	return &Writer{opt: opt}, nil
+	return &Writer{opt: opt, rewriteSlots: semaphore.NewWeighted(int64(runtime.NumCPU()))}, nil
 }
 
 type ExportedImage struct {
@@ -149,22 +155,27 @@ func (w *Writer) Assemble(
 		return nil, err
 	}
 
+	platformChains := make([]*cache.ExportChain, len(chains))
+	for i := range chains {
+		if chains[i].Provider == nil {
+			chains[i].Provider = w.opt.ContentStore
+		}
+		platformChains[i] = &chains[i]
+	}
+	if opts.RewriteTimestamp {
+		platformChains, err = w.rewriteExportChainsWithEpoch(ctx, opts, platformChains, req.Platforms)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	provider := contentutil.NewMultiProvider(w.opt.ContentStore)
 	sourceAnnotations := map[digest.Digest]map[string]string{}
 	exportedPlatforms := make([]ExportedPlatform, 0, len(req.Platforms))
 
 	if len(req.Platforms) == 1 {
 		input := req.Platforms[0]
-		chain := &chains[0]
-		if chain.Provider == nil {
-			chain.Provider = w.opt.ContentStore
-		}
-		if opts.RewriteTimestamp {
-			chain, err = w.rewriteExportChainWithEpoch(ctx, opts, chain, input.BaseImage)
-			if err != nil {
-				return nil, err
-			}
-		}
+		chain := platformChains[0]
 		w.addExportChainProvider(provider, sourceAnnotations, chain)
 
 		inlineCache := req.InlineCache[input.Key]
@@ -200,16 +211,7 @@ func (w *Writer) Assemble(
 
 	gcLabels := map[string]string{}
 	for i, input := range req.Platforms {
-		chain := &chains[i]
-		if chain.Provider == nil {
-			chain.Provider = w.opt.ContentStore
-		}
-		if opts.RewriteTimestamp {
-			chain, err = w.rewriteExportChainWithEpoch(ctx, opts, chain, input.BaseImage)
-			if err != nil {
-				return nil, err
-			}
-		}
+		chain := platformChains[i]
 		w.addExportChainProvider(provider, sourceAnnotations, chain)
 
 		inlineCache := req.InlineCache[input.Key]
@@ -392,11 +394,55 @@ func rewriteImageLayerWithEpoch(ctx context.Context, cs content.Store, desc ocis
 	return converterFn(ctx, cs, desc)
 }
 
-func (w *Writer) rewriteExportChainWithEpoch(ctx context.Context, opts CommitOpts, chain *cache.ExportChain, baseImg *dockerspec.DockerOCIImage) (*cache.ExportChain, error) {
+// layerRewrites counts an export's layers that were rewritten, and those
+// that reused an earlier rewrite.
+type layerRewrites struct {
+	rewritten, reused atomic.Int64
+}
+
+// rewriteExportChainsWithEpoch returns chains with their layers' file times
+// clamped to opts.Epoch, rewriting the layers of all of them at once.
+// platforms are the chains' inputs, in order.
+func (w *Writer) rewriteExportChainsWithEpoch(ctx context.Context, opts CommitOpts, chains []*cache.ExportChain, platforms []PlatformExportInput) (_ []*cache.ExportChain, rerr error) {
 	if opts.Epoch == nil {
 		bklog.G(ctx).Warn("rewrite-timestamp is specified, but no source-date-epoch was found")
-		return chain, nil
+		return chains, nil
 	}
+	span, ctx := tracing.StartSpan(ctx, "rewrite layers")
+	var counts layerRewrites
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64("rewriteLayers.rewritten", counts.rewritten.Load()),
+			attribute.Int64("rewriteLayers.reused", counts.reused.Load()),
+		)
+		tracing.FinishWithError(span, rerr)
+	}()
+
+	out := make([]*cache.ExportChain, len(chains))
+	eg, ctx := errgroup.WithContext(ctx)
+	for i, chain := range chains {
+		eg.Go(func() (err error) {
+			out[i], err = w.rewriteExportChainWithEpoch(ctx, opts, chain, platforms[i].BaseImage, &counts)
+			return err
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// rewriteVariant names what rewriteImageLayerWithEpoch makes of a layer's
+// blob with these arguments.
+func rewriteVariant(comp compression.Config, epoch time.Time) string {
+	variant := fmt.Sprintf("%s.%s", epoch.UTC().Format(time.RFC3339Nano), comp.Type)
+	if comp.Level != nil {
+		variant += fmt.Sprintf(".level-%d", *comp.Level)
+	}
+	return variant
+}
+
+func (w *Writer) rewriteExportChainWithEpoch(ctx context.Context, opts CommitOpts, chain *cache.ExportChain, baseImg *dockerspec.DockerOCIImage, counts *layerRewrites) (*cache.ExportChain, error) {
 	layers := append([]cache.ExportLayer(nil), chain.Layers...)
 	descs := make([]ocispecs.Descriptor, len(layers))
 	for i, layer := range layers {
@@ -429,12 +475,33 @@ func (w *Writer) rewriteExportChainWithEpoch(ctx context.Context, opts CommitOpt
 		}
 
 		eg.Go(func() error {
-			rewrittenDesc, err := rewriteImageLayerWithEpoch(ctx, cs, desc, opts.RefCfg.Compression, opts.Epoch, immutableDiffID)
+			rewrite := func(ctx context.Context) (*ocispecs.Descriptor, error) {
+				if err := w.rewriteSlots.Acquire(ctx, 1); err != nil {
+					return nil, err
+				}
+				defer w.rewriteSlots.Release(1)
+				return rewriteImageLayerWithEpoch(ctx, cs, desc, opts.RefCfg.Compression, opts.Epoch, immutableDiffID)
+			}
+			var rewrittenDesc *ocispecs.Descriptor
+			var reused bool
+			var err error
+			// A layer compared with a base image's may stay as it is, which
+			// is not what its blob alone rewrites to.
+			if immutableDiffID != "" {
+				rewrittenDesc, err = rewrite(ctx)
+			} else {
+				rewrittenDesc, reused, err = chain.RewrittenLayer(ctx, i, rewriteVariant(opts.RefCfg.Compression, *opts.Epoch), rewrite)
+			}
 			if err != nil {
 				return errors.Wrapf(err, "failed to rewrite layer %d/%d to match source-date-epoch %d (%s)", i+1, len(descs), opts.Epoch.Unix(), opts.Epoch.String())
 			}
 			if rewrittenDesc != nil {
 				layers[i].Descriptor = *rewrittenDesc
+				if reused {
+					counts.reused.Add(1)
+				} else {
+					counts.rewritten.Add(1)
+				}
 			}
 			return nil
 		})
