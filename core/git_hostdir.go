@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
@@ -98,6 +99,63 @@ func MaterializeHostGitCheckout(
 	case err != nil:
 		return tree, fmt.Errorf("materialize git dir for %q: %w", hostPath, err)
 	}
+	return withCanonicalGitDir(ctx, dag, tree, gitDir)
+}
+
+// MaterializeHostGitTrees is MaterializeHostGitCheckout for a scoped read: the
+// .git directory it composes holds the trees of the checkout's HEAD and of
+// commits, and none of their history (see Host.__gitTrees). A partial clone
+// then fetches only the blobs of those trees, not those of its whole history.
+// The client's own refs are not part of it: its only ref is the branch HEAD is
+// on.
+//
+// cacheKey selects the state as in MaterializeHostGitCheckout. A client that
+// cannot pack trees reports engineutil.ErrGitPackUnsupported, for the caller
+// to read the whole checkout as before. A checkout that is not a git
+// repository reports ErrNoGitContext with the tree unchanged.
+func MaterializeHostGitTrees(
+	ctx context.Context,
+	dag *dagql.Server,
+	tree dagql.ObjectResult[*Directory],
+	hostPath string,
+	cacheKey string,
+	commits []string,
+) (dagql.ObjectResult[*Directory], error) {
+	var (
+		gitDir dagql.ObjectResult[*Directory]
+		err    error
+	)
+	if cacheKey == "" {
+		gitDir, _, err = SelectHostGitTrees(ctx, dag, hostPath, commits)
+	} else {
+		var pinned dagql.String
+		err = dag.Select(ctx, dag.Root(), &pinned,
+			dagql.Selector{Field: "host"},
+			dagql.Selector{
+				Field: "__gitCheckoutPin",
+				Args: []dagql.NamedInput{
+					{Name: "path", Value: dagql.String(hostPath)},
+					{Name: "token", Value: dagql.String(cacheKey)},
+					{Name: "commits", Value: dagql.Opt(dagql.ArrayInput[dagql.String](dagql.NewStringArray(commits...)))},
+				},
+			},
+		)
+		if err == nil {
+			gitDir, err = selectHostGitTreesAt(ctx, dag, hostPath, pinned.String(), commits)
+		}
+	}
+	switch {
+	case errors.Is(err, gitutil.ErrGitNoRepo):
+		return tree, ErrNoGitContext
+	case err != nil:
+		return tree, fmt.Errorf("materialize scoped git dir for %q: %w", hostPath, err)
+	}
+	return withCanonicalGitDir(ctx, dag, tree, gitDir)
+}
+
+// withCanonicalGitDir returns tree with gitDir as its .git, replacing whatever
+// .git the tree carries.
+func withCanonicalGitDir(ctx context.Context, dag *dagql.Server, tree, gitDir dagql.ObjectResult[*Directory]) (dagql.ObjectResult[*Directory], error) {
 	gitDirID, err := gitDir.ID()
 	if err != nil {
 		return tree, fmt.Errorf("git dir ID: %w", err)
@@ -141,6 +199,23 @@ func MaterializeHostGitCheckout(
 // the client checkout at hostPath, and returns that state's digest. A checkout
 // whose refs move while it is packed is read again.
 func SelectHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string) (dagql.ObjectResult[*Directory], string, error) {
+	return selectLiveHostGitDir(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
+		return selectHostGitDirAt(ctx, dag, hostPath, state)
+	})
+}
+
+// SelectHostGitTrees is SelectHostGitDir for the scoped .git directory of the
+// trees of HEAD and of commits (see MaterializeHostGitTrees).
+func SelectHostGitTrees(ctx context.Context, dag *dagql.Server, hostPath string, commits []string) (dagql.ObjectResult[*Directory], string, error) {
+	return selectLiveHostGitDir(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
+		return selectHostGitTreesAt(ctx, dag, hostPath, state, commits)
+	})
+}
+
+// selectLiveHostGitDir reads the state of the client checkout at hostPath and
+// selects its directory at that state, again when the checkout moved while the
+// client packed it.
+func selectLiveHostGitDir(ctx context.Context, hostPath string, selectAt func(state string) (dagql.ObjectResult[*Directory], error)) (dagql.ObjectResult[*Directory], string, error) {
 	var gitDir dagql.ObjectResult[*Directory]
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -156,7 +231,7 @@ func SelectHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string) (
 		if err != nil {
 			return gitDir, "", fmt.Errorf("git checkout state for %q: %w", hostPath, err)
 		}
-		gitDir, err = selectHostGitDirAt(ctx, dag, hostPath, state)
+		gitDir, err = selectAt(state)
 		if err == nil {
 			return gitDir, state, nil
 		}
@@ -175,6 +250,22 @@ func selectHostGitDirAt(ctx context.Context, dag *dagql.Server, hostPath, stateD
 			Args: []dagql.NamedInput{
 				{Name: "path", Value: dagql.String(hostPath)},
 				{Name: "stateDigest", Value: dagql.String(stateDigest)},
+			},
+		},
+	)
+	return gitDir, err
+}
+
+func selectHostGitTreesAt(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string, commits []string) (dagql.ObjectResult[*Directory], error) {
+	var gitDir dagql.ObjectResult[*Directory]
+	err := dag.Select(ctx, dag.Root(), &gitDir,
+		dagql.Selector{Field: "host"},
+		dagql.Selector{
+			Field: "__gitTrees",
+			Args: []dagql.NamedInput{
+				{Name: "path", Value: dagql.String(hostPath)},
+				{Name: "stateDigest", Value: dagql.String(stateDigest)},
+				{Name: "commits", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(commits...))},
 			},
 		},
 	)
@@ -315,13 +406,7 @@ func RecordHostGitCheckout(ctx context.Context, hostPath, stateDigest string) er
 // A pack relative to the ref targets of an earlier reconstruction is applied
 // to a copy-on-write child of base, that reconstruction's snapshot, so only
 // what the checkout gained since is fetched.
-func MaterializeGitCheckoutPack(ctx context.Context, pack *engineutil.GitCheckoutPack, originURL string, base bkcache.ImmutableRef) (_ *Directory, rerr error) {
-	query, err := CurrentQuery(ctx)
-	if err != nil {
-		return nil, err
-	}
-	cache := query.SnapshotManager()
-
+func MaterializeGitCheckoutPack(ctx context.Context, pack *engineutil.GitCheckoutPack, originURL string, base bkcache.ImmutableRef) (*Directory, error) {
 	reconstruct := reconstructGitDir
 	if pack.RelativeToHaves {
 		if base == nil {
@@ -331,9 +416,37 @@ func MaterializeGitCheckoutPack(ctx context.Context, pack *engineutil.GitCheckou
 	} else {
 		base = nil
 	}
+	return materializeGitDir(ctx, base, "git checkout pack repository", func(root string) error {
+		return reconstruct(ctx, root, pack, originURL)
+	})
+}
+
+// MaterializeGitTreesPack reconstructs the scoped git directory of the trees
+// of HEAD and of commits from a client trees pack (engineutil.PackGitTrees):
+// the packed commits, shallow, with HEAD on the checkout's branch or detached
+// and no other ref. The returned Directory is the git directory itself, as in
+// MaterializeGitCheckoutPack, never built on an earlier reconstruction.
+//
+// commits are those the pack was asked for, which with HEAD are the commits it
+// holds. The history of the checkout that the pack leaves out is recorded in
+// the directory as a digest (see checkoutHistoryDigest).
+func MaterializeGitTreesPack(ctx context.Context, pack *engineutil.GitCheckoutPack, commits []string) (*Directory, error) {
+	return materializeGitDir(ctx, nil, "git trees pack repository", func(root string) error {
+		return reconstructGitTreesDir(ctx, root, pack, commits)
+	})
+}
+
+// materializeGitDir runs reconstruct on a new snapshot, a copy-on-write child
+// of base when there is one, and returns the .git directory it leaves there.
+func materializeGitDir(ctx context.Context, base bkcache.ImmutableRef, description string, reconstruct func(root string) error) (_ *Directory, rerr error) {
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cache := query.SnapshotManager()
 	bkref, err := cache.New(ctx, base,
 		bkcache.WithRecordType(bkclient.UsageRecordTypeRegular),
-		bkcache.WithDescription("git checkout pack repository"))
+		bkcache.WithDescription(description))
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +457,7 @@ func MaterializeGitCheckoutPack(ctx context.Context, pack *engineutil.GitCheckou
 	}()
 
 	err = MountRef(ctx, bkref, func(root string, _ *mount.Mount) error {
-		return reconstruct(ctx, root, pack, originURL)
+		return reconstruct(root)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct git dir: %w", err)
@@ -529,6 +642,76 @@ func reconstructGitDir(ctx context.Context, root string, pack *engineutil.GitChe
 		}
 	}
 	return finishCanonicalGitDir(ctx, root, pack, originURL)
+}
+
+// ValidateGitTreesCommits reports whether commits name the trees of a scoped
+// read canonically: full lowercase object names, sorted, without repeats. The
+// list is part of the key of the reconstruction, so one set of commits is one
+// key.
+func ValidateGitTreesCommits(commits []string) error {
+	for i, commit := range commits {
+		if (len(commit) != 40 && len(commit) != 64) || strings.Trim(commit, "0123456789abcdef") != "" {
+			return fmt.Errorf("%q is not a full commit name", commit)
+		}
+		if i > 0 && commits[i-1] >= commit {
+			return fmt.Errorf("commits must be sorted, without repeats: %q after %q", commit, commits[i-1])
+		}
+	}
+	return nil
+}
+
+// gitTreesCommits is the sorted commits of a trees pack: HEAD and the commits
+// the request named, each once.
+func gitTreesCommits(head string, named []string) []string {
+	commits := append([]string{head}, named...)
+	slices.Sort(commits)
+	return slices.Compact(commits)
+}
+
+// reconstructGitTreesDir builds the scoped repository of a trees pack: its
+// history is cut at HEAD and the named commits, written first so that nothing
+// below checks for their parents, and the pack is indexed as it is. Those
+// commits, with their trees and blobs, must all be there: a torn pack fails
+// here, not as a missing object when a tree is read.
+//
+// The cut of the repository is its own, and not the cut of the checkout: the
+// pack of a checkout that is not shallow is cut too. What the checkout's own
+// cut and tags are is in the pack's metadata, and the repository keeps it as a
+// digest for the identity of what is read from it (see checkoutHistoryDigest).
+func reconstructGitTreesDir(ctx context.Context, root string, pack *engineutil.GitCheckoutPack, named []string) error {
+	if pack.HeadSHA == "" || pack.BundlePath == "" {
+		return fmt.Errorf("trees pack for %q is missing its commits or pack file", pack.HeadSHA)
+	}
+	commits := gitTreesCommits(pack.HeadSHA, named)
+	if err := initCanonicalGitDir(ctx, root, pack); err != nil {
+		return err
+	}
+	shallow := strings.Join(commits, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(root, ".git", "shallow"), []byte(shallow), 0o644); err != nil {
+		return fmt.Errorf("write shallow boundary: %w", err)
+	}
+	f, err := os.Open(pack.BundlePath)
+	if err != nil {
+		return err
+	}
+	// Without --strict, index-pack does not fsck the objects: the trees are
+	// pinned by their commits' names, as the remote path's are.
+	_, indexErr := runWorkspaceCommitGitInput(ctx, root, nil, f, "index-pack", "--stdin")
+	if err := errors.Join(indexErr, f.Close()); err != nil {
+		return fmt.Errorf("index trees pack: %w", err)
+	}
+	// Every object of the commits and their trees must have come with the pack.
+	closure := append([]string{"rev-list", "--objects", "--no-object-names", "--no-walk", "--missing=error"}, commits...)
+	if err := runWorkspaceCommitGitStream(ctx, root, nil, nil, io.Discard, closure...); err != nil {
+		return fmt.Errorf("trees pack is incomplete: %w", err)
+	}
+	if err := finishCanonicalGitHead(ctx, root, pack); err != nil {
+		return err
+	}
+	if err := writeGitCheckoutHistory(ctx, root, checkoutHistoryDigest(pack.Shallow, pack.Refs)); err != nil {
+		return err
+	}
+	return finishCanonicalGitDir(ctx, root, pack, "")
 }
 
 // reconstructGitDirIncremental brings a copy of an earlier reconstruction of

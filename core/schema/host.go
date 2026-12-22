@@ -194,6 +194,18 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("path").Doc(`Absolute host path of the client checkout to reconstruct a .git directory for.`),
 				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The pack must match it.`),
 			),
+		dagql.NodeFunc("__gitTrees", s.gitTrees).
+			NotReplayable("Reconstructs the trees of a Git checkout from the originating client").
+			WithInput(hostGitCheckoutInput).
+			IsPersistable().
+			Doc(`(Internal-only) A scoped .git directory for the client checkout at path: the trees of its HEAD and of the named commits, and none of their history.`,
+				`The client's own git packs only those trees. A partial clone fetches just their blobs from its promisor remote, in one request, where the whole checkout would fetch the blobs of its entire history.`,
+				`The directory is shallow at every commit it holds, and its only ref is the branch HEAD is on. It is kept per list of commits, and never serves as the base of a later __gitDir reconstruction.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path of the client checkout.`),
+				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The pack must match it.`),
+				dagql.Arg("commits").Doc(`Full names of the commits, besides HEAD, whose trees are packed: sorted, without repeats.`),
+			),
 		dagql.NodeFunc("__glob", s.glob).
 			WithInput(dagql.PerClientInput).
 			Doc(`(Internal-only) The paths under path on the client's host that match pattern.`,
@@ -206,10 +218,11 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			NotReplayable("Reads a Git checkout's state from the originating client").
 			WithInput(dagql.PerClientInput).
 			Doc(`(Internal-only) The ref state of the client checkout at path, read once per token: a session's stable view of a checkout that may move.`,
-				`Reading it also reconstructs that state (see __gitDir).`).
+				`Reading it also reconstructs that state: its .git directory (see __gitDir), or with commits its scoped .git directory (see __gitTrees).`).
 			Args(
 				dagql.Arg("path").Doc(`Absolute host path of the client checkout.`),
 				dagql.Arg("token").Doc(`Selects the pin. A new token reads the checkout's live state again.`),
+				dagql.Arg("commits").Doc(`Reconstruct the scoped .git directory of the trees of HEAD and of these commits, not the whole checkout's. A pin is kept per list of commits.`),
 			),
 	}.Install(srv)
 }
@@ -1100,8 +1113,9 @@ var hostGitCheckoutInput = dagql.ImplicitInput{
 }
 
 type hostGitCheckoutPinArgs struct {
-	Path  string
-	Token string
+	Path    string
+	Token   string
+	Commits dagql.Optional[dagql.ArrayInput[dagql.String]]
 }
 
 func (s *hostSchema) gitCheckoutPin(ctx context.Context, _ dagql.ObjectResult[*core.Host], args hostGitCheckoutPinArgs) (dagql.String, error) {
@@ -1109,11 +1123,69 @@ func (s *hostSchema) gitCheckoutPin(ctx context.Context, _ dagql.ObjectResult[*c
 	if err != nil {
 		return "", err
 	}
-	_, state, err := core.SelectHostGitDir(ctx, srv, args.Path)
+	var state string
+	if args.Commits.Valid {
+		_, state, err = core.SelectHostGitTrees(ctx, srv, args.Path, hostGitTreesCommits(args.Commits.Value))
+	} else {
+		_, state, err = core.SelectHostGitDir(ctx, srv, args.Path)
+	}
 	if err != nil {
 		return "", err
 	}
 	return dagql.NewString(state), nil
+}
+
+func hostGitTreesCommits(commits dagql.ArrayInput[dagql.String]) []string {
+	names := make([]string, len(commits))
+	for i, commit := range commits {
+		names[i] = commit.String()
+	}
+	return names
+}
+
+type hostGitTreesArgs struct {
+	Path        string
+	StateDigest string
+	Commits     []string
+}
+
+// gitTrees reconstructs the scoped .git directory of the client checkout at
+// Path from the client's own pack of the trees of HEAD and of Commits (see
+// core.MaterializeGitTreesPack). Unlike gitDir it never builds on an earlier
+// reconstruction, and no later gitDir builds on it: what each holds is not
+// what the other's state means.
+func (s *hostSchema) gitTrees(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostGitTreesArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get engine client: %w", err)
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+	if err := core.ValidateGitTreesCommits(args.Commits); err != nil {
+		return inst, err
+	}
+
+	packCtx, packSpan := core.Tracer(ctx).Start(ctx, "pack host git trees", telemetry.Internal())
+	pack, err := bk.PackGitTrees(packCtx, args.Path, args.StateDigest, args.Commits)
+	packSpan.End()
+	if err != nil {
+		return inst, fmt.Errorf("failed to pack git trees for %q: %w", args.Path, err)
+	}
+	defer func() { _ = pack.Close() }()
+
+	reconstructCtx, reconstructSpan := core.Tracer(ctx).Start(ctx, "reconstruct host git trees", telemetry.Internal())
+	dir, err := core.MaterializeGitTreesPack(reconstructCtx, pack, args.Commits)
+	reconstructSpan.End()
+	if err != nil {
+		return inst, fmt.Errorf("failed to materialize git trees pack for %q: %w", args.Path, err)
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
 }
 
 // gitDir reconstructs a canonical .git directory for the client checkout at

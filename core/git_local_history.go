@@ -83,6 +83,9 @@ func ownedShallowBoundary(gitDir, anchor string) (bool, error) {
 // Raw mounts intentionally do not call this. Complete-history consumers select
 // one replayable, owned union of the authorized source closure and local work.
 func (repo *LocalGitRepository) fullHistory(ctx context.Context) (*LocalGitRepository, error) {
+	if repo.Scoped {
+		return repo.scopedFullHistory(ctx)
+	}
 	if repo.HistorySource.Self() == nil {
 		return repo, nil
 	}
@@ -218,14 +221,18 @@ func copyGitShallowBoundary(sourceGitDir, destGitDir string) error {
 }
 
 func (ref *LocalGitRef) mountHistory(ctx context.Context, depth int, includeTags bool, fn func(context.Context, *gitutil.GitCLI) error) error {
-	if ref.repo.HistorySource.Self() == nil {
+	if !ref.repo.partialHistory() {
 		return ref.repo.mount(ctx, depth, includeTags, nil, fn)
 	}
-	need := depth <= 0
+	// A scoped repository holds no tags: a read of them is a read of history,
+	// whatever its depth.
+	need := depth <= 0 || (includeTags && ref.repo.Scoped)
 	if !need {
 		err := ref.repo.mount(ctx, 0, false, nil, func(ctx context.Context, git *gitutil.GitCLI) error {
-			if _, err := ref.repo.nativeGitDir(ctx, git.Dir()); err != nil {
-				return err
+			if ref.repo.HistorySource.Self() != nil {
+				if _, err := ref.repo.nativeGitDir(ctx, git.Dir()); err != nil {
+					return err
+				}
 			}
 			// Probe without swallowing real process errors or cancellation. An
 			// absent historical object is a request to hydrate, not a false root.

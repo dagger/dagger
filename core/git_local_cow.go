@@ -75,6 +75,11 @@ func (ref *LocalGitRef) cowTree(ctx context.Context, srv *dagql.Server, remotes 
 	if ref.repo.HistorySource.Self() != nil {
 		return nil, false, nativeCommitUnsupportedReason("owned-shallow-history")
 	}
+	// A scoped repository holds none of the history that a full checkout
+	// retains, and reads it from the repository it was scoped from.
+	if ref.repo.Scoped {
+		return nil, false, nativeCommitUnsupportedReason("scoped-history")
+	}
 	result, base, reason, err := ref.cowDeltaTree(ctx, srv, remotes, upstreamRemote)
 	if err != nil {
 		return nil, false, err

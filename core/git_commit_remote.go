@@ -22,6 +22,11 @@ import (
 // pointing into a mutable mirror or an operation-local mount.
 func nativeCommitRepository(ctx context.Context, parent dagql.ObjectResult[*GitRef]) (*LocalGitRepository, error) {
 	if local, ok := parent.Self().Backend.(*LocalGitRef); ok {
+		if local.repo.Scoped {
+			// A commit is made on the whole history of its parent, which a
+			// scoped repository does not hold.
+			return local.repo.scopedFullHistory(ctx)
+		}
 		return local.repo, nil
 	}
 	srv, err := CurrentDagqlServer(ctx)

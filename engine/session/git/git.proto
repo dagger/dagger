@@ -13,6 +13,9 @@ service Git {
   rpc PackCheckout(PackCheckoutRequest) returns (stream PackCheckoutResponse);
   // Exact local object closure only; never fetches or exports checkout refs.
   rpc PackCommit(PackCommitRequest) returns (stream PackCheckoutResponse);
+  // The trees of named commits and no history; fetches what a partial clone
+  // lacks from its promisor remote, in one batch.
+  rpc PackTrees(PackTreesRequest) returns (stream PackCheckoutResponse);
   rpc PackUncommitted(PackUncommittedRequest) returns (stream PackUncommittedResponse);
   rpc CaptureGit(CaptureGitRequest) returns (stream CaptureGitResponse);
   rpc ApplyBundle(stream ApplyBundleRequest) returns (ApplyBundleResponse);
@@ -135,6 +138,30 @@ message PackCommitRequest {
   reserved "expected_state_digest", "depth";
   string checkout_path = 1;
   string commit_sha = 3;
+}
+
+// PackTreesRequest asks the client for the trees of its checkout's HEAD and of
+// the named commits, without any history. The payload is a non-thin raw pack
+// of those commits with their trees and blobs. It holds none of the commits'
+// parents, and the metadata does not list the commits: they are HEAD and those
+// the request names.
+//
+// The metadata describes the history the pack leaves out, as the checkout has
+// it: its shallow field is where the checkout's own history is cut, when it is
+// a shallow clone, and its refs are the checkout's tags and no other ref.
+//
+// A blob a partial clone lacks is fetched from its promisor remote, all in one
+// request; an object only the local store has is read from it. The response
+// carries the state of the checkout like PackCheckout does, so a pack of one
+// ref state is never taken for another.
+message PackTreesRequest {
+  string checkout_path = 1;
+  // expected_state_digest, when set, requires the checkout to match a
+  // preceding CheckoutState response, as in PackCheckoutRequest.
+  string expected_state_digest = 2;
+  // commit_shas are full object names of commits the checkout has, besides
+  // HEAD, whose trees are packed. The commits of the pack are these and HEAD.
+  repeated string commit_shas = 3;
 }
 
 // PackCheckoutResponse streams one metadata message first, then the bundle

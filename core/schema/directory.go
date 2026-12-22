@@ -2174,6 +2174,10 @@ type directoryAsGitArgs struct {
 	// checkout's commit without its uncommitted changes (see
 	// core.LocalGitRepository.CommittedCheckout).
 	CommittedCheckout bool `internal:"true" default:"false"`
+	// Scoped is set by the engine alone, with CommittedCheckout, when the
+	// directory holds the trees of a scoped repository's commits and no more
+	// (see core.LocalGitRepository.Scoped).
+	Scoped bool `internal:"true" default:"false"`
 }
 
 func (s *directorySchema) asGit(
@@ -2184,6 +2188,7 @@ func (s *directorySchema) asGit(
 	backend := &core.LocalGitRepository{
 		Directory:         dir,
 		CommittedCheckout: args.CommittedCheckout,
+		Scoped:            args.Scoped,
 	}
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {

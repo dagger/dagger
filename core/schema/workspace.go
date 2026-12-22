@@ -652,7 +652,12 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.WorkspaceGit]{
 		dagql.NodeFunc("__repository", s.workspaceGitRepository).
-			Doc("(Internal-only) The git repository backing this workspace git state."),
+			Doc("(Internal-only) The git repository backing this workspace git state.",
+				"With commits, the repository of a local checkout is scoped: it holds the trees of the checkout's HEAD and of those commits, and none of their history. A partial clone then fetches only the blobs of those trees.",
+				"A scoped repository reads any other part of its history, such as its tags, a log or another commit, from the repository of the checkout of the client that reads it, which this field returns without commits, when a read first needs it.").
+			Args(
+				dagql.Arg("commits").Doc("Full names of the commits, besides HEAD, whose trees the repository holds: sorted, without repeats. Empty for HEAD's tree alone. Unset for the whole repository."),
+			),
 		dagql.NodeFunc("head", s.workspaceGitHead).
 			Doc("The checked-out HEAD of this workspace."),
 		dagql.NodeFunc("__checkout", s.workspaceGitFullCheckout).
@@ -4362,12 +4367,28 @@ func (s *workspaceSchema) ensureWorkspaceGitDirectory(ctx context.Context, ws *c
 	return nil
 }
 
+type workspaceGitRepositoryArgs struct {
+	Commits dagql.Optional[dagql.ArrayInput[dagql.String]]
+}
+
 func (s *workspaceSchema) workspaceGitRepository(
 	ctx context.Context,
 	parent dagql.ObjectResult[*core.WorkspaceGit],
-	_ struct{},
+	args workspaceGitRepositoryArgs,
 ) (dagql.ObjectResult[*core.GitRepository], error) {
 	var inst dagql.ObjectResult[*core.GitRepository]
+
+	// A scope names the commits whose trees the repository of a local
+	// checkout holds. A repository that is not read from a client's checkout
+	// has all of its history already, whatever it is asked.
+	var scope *[]string
+	if args.Commits.Valid {
+		commits := hostGitTreesCommits(args.Commits.Value)
+		if err := core.ValidateGitTreesCommits(commits); err != nil {
+			return inst, fmt.Errorf("workspace git repository: %w", err)
+		}
+		scope = &commits
+	}
 
 	ws := parent.Self().Workspace.Self()
 	if ref, ok := ws.SourceGitRef(); ok {
@@ -4380,7 +4401,7 @@ func (s *workspaceSchema) workspaceGitRepository(
 	var backend *core.LocalGitRepository
 	if ws.HostPath() != "" && ws.ClientLocalBase() {
 		var err error
-		backend, err = s.materializeWorkspaceGitUncommitted(ctx, ws)
+		backend, err = s.materializeWorkspaceGitUncommitted(ctx, ws, scope)
 		if err != nil {
 			return inst, fmt.Errorf("workspace git uncommitted: %w", err)
 		}
@@ -4460,9 +4481,14 @@ func overlayEditsGitDir(ctx context.Context, changes dagql.ObjectResult[*core.Ch
 // checkout of HEAD it was made from. It is nil when the client predates the
 // delta RPC (or the checkout has no canonical HEAD), in which case callers
 // retain the full-directory compatibility path.
+//
+// With a scope, the canonical pack holds only the trees of HEAD and of the
+// scope's commits, so the client packs no history (see Host.__gitTrees). A
+// client that predates that pack is read as without a scope.
 func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	ctx context.Context,
 	ws *core.Workspace,
+	scope *[]string,
 ) (*core.LocalGitRepository, error) {
 	clientCtx, err := s.withWorkspaceClientContext(ctx, ws)
 	if err != nil {
@@ -4483,7 +4509,18 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	if err := srv.Select(clientCtx, srv.Root(), &scratch, dagql.Selector{Field: "directory"}); err != nil {
 		return nil, err
 	}
-	canonical, err := core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
+	var canonical dagql.ObjectResult[*core.Directory]
+	scoped := false
+	if scope != nil {
+		canonical, err = core.MaterializeHostGitTrees(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch, *scope)
+		if errors.Is(err, engineutil.ErrGitPackUnsupported) {
+			canonical, err = core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
+		} else {
+			scoped = err == nil
+		}
+	} else {
+		canonical, err = core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4516,14 +4553,19 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	}
 
 	var clean dagql.ObjectResult[*core.Directory]
-	if err := srv.Select(clientCtx, headObject, &clean, dagql.Selector{
-		Field: "tree",
-		Args: []dagql.NamedInput{
-			{Name: "discardGitDir", Value: dagql.NewBoolean(false)},
-			{Name: "depth", Value: dagql.NewInt(0)},
-			{Name: "includeTags", Value: dagql.NewBoolean(true)},
-		},
-	}); err != nil {
+	if scoped {
+		clean, err = scopedHeadCheckout(clientCtx, srv, canonical, headObject)
+	} else {
+		err = srv.Select(clientCtx, headObject, &clean, dagql.Selector{
+			Field: "tree",
+			Args: []dagql.NamedInput{
+				{Name: "discardGitDir", Value: dagql.NewBoolean(false)},
+				{Name: "depth", Value: dagql.NewInt(0)},
+				{Name: "includeTags", Value: dagql.NewBoolean(true)},
+			},
+		})
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -4542,7 +4584,54 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	} else if err != nil {
 		return nil, err
 	}
-	return &core.LocalGitRepository{Directory: dirty, Committed: clean}, nil
+	return &core.LocalGitRepository{Directory: dirty, Committed: clean, Scoped: scoped}, nil
+}
+
+// scopedHeadCheckout is the retained checkout of HEAD for a scoped repository:
+// HEAD's tree with canonical's .git, which holds the trees of the scope's
+// commits as well.
+//
+// The retained checkout of a ref is made by fetching that ref alone from the
+// repository (GitRef.tree with discardGitDir false), and canonical is shallow,
+// so it would keep HEAD and lose the other commits of the scope: the merge base
+// --since reads would be gone from the repository it names it in. The index of
+// canonical's .git is HEAD's without stat data, as a retained checkout's is.
+func scopedHeadCheckout(
+	ctx context.Context,
+	srv *dagql.Server,
+	canonical dagql.ObjectResult[*core.Directory],
+	head dagql.ObjectResult[*core.GitRef],
+) (dagql.ObjectResult[*core.Directory], error) {
+	var none dagql.ObjectResult[*core.Directory]
+	var files dagql.ObjectResult[*core.Directory]
+	if err := srv.Select(ctx, head, &files, dagql.Selector{
+		Field: "tree",
+		Args:  []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.NewBoolean(true)}},
+	}); err != nil {
+		return none, fmt.Errorf("tree of HEAD: %w", err)
+	}
+	var gitDir dagql.ObjectResult[*core.Directory]
+	if err := srv.Select(ctx, canonical, &gitDir, dagql.Selector{
+		Field: "directory",
+		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(".git")}},
+	}); err != nil {
+		return none, fmt.Errorf("scoped .git: %w", err)
+	}
+	gitDirID, err := gitDir.ID()
+	if err != nil {
+		return none, err
+	}
+	var clean dagql.ObjectResult[*core.Directory]
+	if err := srv.Select(ctx, files, &clean, dagql.Selector{
+		Field: "withDirectory",
+		Args: []dagql.NamedInput{
+			{Name: "path", Value: dagql.NewString(".git")},
+			{Name: "source", Value: dagql.NewID[*core.Directory](gitDirID)},
+		},
+	}); err != nil {
+		return none, fmt.Errorf("compose HEAD's checkout: %w", err)
+	}
+	return clean, nil
 }
 
 // materializeWorkspaceGit replaces a host-backed workspace's synced .git with

@@ -56,11 +56,29 @@ type LocalGitRepository struct {
 	// contributes objects to this storage and is never a donor: it is the
 	// same capability the caller already held, retained for name resolution.
 	Upstream dagql.ObjectResult[*GitRepository]
+	// Scoped is set when Directory holds the trees of HEAD and of a few named
+	// commits, and none of their history (see Host.__gitTrees). The checkout it
+	// was read from holds all of it, and a read of the history is answered from
+	// that checkout's repository, never from this storage (see
+	// scopedFullHistory).
+	Scoped bool
+
+	// complete is the repository of the checkout of completeOwner, read once for
+	// that owner, under completeMu. This repository is shared by sessions, so
+	// an owner other than completeOwner reads its own.
+	completeMu    sync.Mutex
+	complete      *LocalGitRepository
+	completeOwner scopedOwner
 
 	// shallow is ShallowBoundary, read once: Directory doesn't change.
 	shallowMu     sync.Mutex
 	shallowLoaded bool
 	shallow       []string
+
+	// history is CheckoutHistory, read once.
+	historyMu     sync.Mutex
+	historyLoaded bool
+	history       string
 }
 
 // GitUpstream returns the remote repository that storage derived from repo
@@ -199,10 +217,21 @@ func (repo *LocalGitRepository) Remote(ctx context.Context) (*gitutil.Remote, er
 // authorized object database. The raw owned storage is tried first, so a prefix
 // of the anchor or of the workspace's own commits never fetches the remote.
 // Only when nothing matches there does owned shallow storage hydrate its
-// complete history and retry; ambiguity and other local errors are final.
+// complete history and retry; ambiguity and other local errors are final. A
+// scoped repository always resolves it in the checkout's complete repository.
 func (repo *LocalGitRepository) ResolveShortSHA(ctx context.Context, prefix string) (string, error) {
+	if repo.Scoped {
+		// The storage of a scoped repository holds a few commits, so a prefix it
+		// matches once may match another commit of the checkout, which only the
+		// checkout can say.
+		complete, err := repo.fullHistory(ctx)
+		if err != nil {
+			return "", err
+		}
+		return complete.ResolveShortSHA(ctx, prefix)
+	}
 	sha, err := repo.resolveShortSHA(ctx, prefix)
-	if err == nil || repo.HistorySource.Self() == nil || !errors.Is(err, gitutil.ErrShortSHANotFound) {
+	if err == nil || !repo.partialHistory() || !errors.Is(err, gitutil.ErrShortSHANotFound) {
 		return sha, err
 	}
 	complete, herr := repo.fullHistory(ctx)
@@ -446,7 +475,7 @@ func withTemporaryGitIndex(idx io.Reader, tmp *os.File, run func(string) error) 
 func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTags bool, refs []GitRefBackend, fn func(context.Context, *gitutil.GitCLI) error) error {
 	// A nil refs list is a raw-storage request (identity, staging, validation).
 	// Bundle/push/export callers explicitly request refs and complete history.
-	if len(refs) > 0 && repo.HistorySource.Self() != nil {
+	if len(refs) > 0 && repo.partialHistory() {
 		complete, err := repo.fullHistory(ctx)
 		if err != nil {
 			return err

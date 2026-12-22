@@ -145,7 +145,7 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 			return err
 		}
 		ws = core.Ref[*core.Workspace](core.NewQuery(dag), id)
-		change, err = newAffectedChange(ctx, ws, mode)
+		change, err = newAffectedChange(ctx, dag, ws, mode)
 		return err
 	}); err != nil {
 		return err
@@ -997,6 +997,35 @@ func moduleFacts(ctx context.Context, dag *dagger.Client, id string) (string, []
 	return response.Node.Name, dirs, nil
 }
 
+// scopedRepository is the Git repository of the local checkout of ws, scoped
+// to the trees of its HEAD and of commits. The engine reads those trees from
+// the checkout and none of its history, so a partial clone fetches only their
+// blobs, where the blobs of its whole history would be fetched into the
+// checkout and packed. The repository has nothing of the rest of the history,
+// so it serves only reads of the commits it is scoped to.
+//
+// commits are full commit names, sorted, without repeats, and a list that is
+// not nil, so that an empty one is sent as one.
+func scopedRepository(ctx context.Context, dag *dagger.Client, ws *core.Workspace, commits []string) (*core.GitRepository, error) {
+	git, err := ws.Git().ID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Node struct {
+			Repository struct{ ID core.ID } `json:"__repository"`
+		}
+	}
+	err = dag.Do(ctx, &dagger.Request{
+		Query:     `query($id: ID!, $commits: [String!]) { node(id: $id) { ... on WorkspaceGit { __repository(commits: $commits) { id } } } }`,
+		Variables: map[string]any{"id": git, "commits": commits},
+	}, &dagger.Response{Data: &response})
+	if err != nil {
+		return nil, err
+	}
+	return core.Ref[*core.GitRepository](core.NewQuery(dag), response.Node.Repository.ID), nil
+}
+
 // withoutURL is the workspace of the tree of a Git ref, with no URL. A module
 // of a workspace given by a Git URL is keyed by its commit, and one of a
 // repository with no URL is not. So the sides of a change to a workspace that
@@ -1008,30 +1037,38 @@ func withoutURL(ref *core.GitRef, cwd string) *core.Workspace {
 
 // newAffectedChange builds the two sides of the change the command was asked
 // about.
-func newAffectedChange(ctx context.Context, ws *core.Workspace, mode affectedMode) (*affectedChange, error) {
+func newAffectedChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace, mode affectedMode) (*affectedChange, error) {
 	switch mode {
 	case affectedUncommitted:
-		return uncommittedChange(ctx, ws)
+		return uncommittedChange(ctx, dag, ws)
 	case affectedSince:
-		return sinceChange(ctx, ws, checksSince)
+		return sinceChange(ctx, dag, ws, checksSince)
 	case affectedChanged:
 		return pathsChange(ctx, ws, checksChanged)
 	}
 	return nil, fmt.Errorf("no change to compare")
 }
 
-func uncommittedChange(ctx context.Context, ws *core.Workspace) (*affectedChange, error) {
+func uncommittedChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace) (*affectedChange, error) {
 	git := ws.Git()
 	address, err := ws.Address(ctx)
 	if err != nil {
 		return nil, err
 	}
-	repo := git.Head().AsRepository()
+	head := git.Head()
+	repo := head.AsRepository()
 	uncommitted := git.Uncommitted()
 	if root, local := localWorkspaceRoot(address); local {
 		if err := rejectChangedSubmodule(ctx, "--"+uncommittedFlag, root); err != nil {
 			return nil, err
 		}
+		// The sides are made of HEAD alone, so the engine reads only its tree
+		// from the checkout, not its history.
+		repo, err = scopedRepository(ctx, dag, ws, []string{})
+		if err != nil {
+			return nil, gitReadError("--"+uncommittedFlag, err)
+		}
+		head = repo.Head()
 		// The changes of a checkout are read from the repository the edited side
 		// is made of, so that the engine cleans its copy of the checkout once, and
 		// not for each. A workspace given by a URL has none to read.
@@ -1058,7 +1095,7 @@ func uncommittedChange(ctx context.Context, ws *core.Workspace) (*affectedChange
 	_, local := localWorkspaceRoot(address)
 	return &affectedChange{
 		mode:     affectedUncommitted,
-		before:   git.Head().AsWorkspace(core.GitRefAsWorkspaceOpts{Cwd: cwd}),
+		before:   head.AsWorkspace(core.GitRefAsWorkspaceOpts{Cwd: cwd}),
 		after:    repo.AsWorkspace(core.GitRepositoryAsWorkspaceOpts{Cwd: cwd}),
 		files:    files,
 		ignored:  true,
@@ -1066,7 +1103,7 @@ func uncommittedChange(ctx context.Context, ws *core.Workspace) (*affectedChange
 	}, nil
 }
 
-func sinceChange(ctx context.Context, ws *core.Workspace, rev string) (*affectedChange, error) {
+func sinceChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace, rev string) (*affectedChange, error) {
 	flag := "--" + sinceFlag
 	git := ws.Git()
 	cwd, err := ws.Cwd(ctx)
@@ -1087,12 +1124,19 @@ func sinceChange(ctx context.Context, ws *core.Workspace, rev string) (*affected
 		if err := rejectChangedSubmodule(ctx, flag, root); err != nil {
 			return nil, err
 		}
-		// The engine's copy of a checkout has HEAD, its branches and tags, but
-		// not what the checkout knows of its remotes, such as origin/main.
+		// The engine's copy of a checkout does not have what the checkout knows
+		// of its remotes, such as origin/main, so the merge base is found here.
 		sha, err := mergeBase(ctx, root, rev)
 		if err != nil {
 			return nil, fmt.Errorf("%s=%s: %w", flag, rev, err)
 		}
+		// The sides are made of the trees of HEAD and of the merge base, so the
+		// engine reads those two from the checkout, not its history.
+		repo, err = scopedRepository(ctx, dag, ws, []string{sha})
+		if err != nil {
+			return nil, gitReadError(flag, err)
+		}
+		head = repo.Head()
 		baseWorkspace = repo.Ref(sha).AsWorkspace(core.GitRefAsWorkspaceOpts{Cwd: cwd})
 		baseCommit = repo.Commit(sha)
 	} else {
