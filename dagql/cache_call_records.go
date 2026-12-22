@@ -156,6 +156,9 @@ type entryCalls struct {
 	// byRequest are the calls, by request digest, which StoredBundle sends
 	// with the entry. They own nothing and go with the entry. Persisted.
 	byRequest map[digest.Digest]*keptCall
+	// price is what byRequest's calls add to a bundle's message, the sum of
+	// their storedCallPrice. Not persisted.
+	price int64
 	// reads are what the calls that returned the entry read
 	// (cache_kept_reads.go), which StoredBundle sends on the entry's row.
 	// Persisted.
@@ -181,6 +184,15 @@ func (res *sharedResult) callsStateLocked() *entryCalls {
 		res.calls = &entryCalls{}
 	}
 	return res.calls
+}
+
+// callsPriceLocked returns what res's kept calls add to a bundle's message.
+// Requires egraphMu.
+func (res *sharedResult) callsPriceLocked() int64 {
+	if res.calls == nil {
+		return 0
+	}
+	return res.calls.price
 }
 
 // keptCallsLocked returns the calls kept on res, by request digest, or nil.
@@ -352,8 +364,9 @@ func oldestCall(calls map[digest.Digest]*keptCall) *keptCall {
 }
 
 // verifyCallTermIndexLocked, with verifyKeptCallTerms, checks entry's index
-// against its calls' terms taken fresh (joinedTermCallsLocked), and panics
-// if they differ. Requires egraphMu.
+// against its calls' terms taken fresh (joinedTermCallsLocked), and its
+// calls' price against their sum, and panics if they differ. Requires
+// egraphMu.
 func (c *Cache) verifyCallTermIndexLocked(entry *sharedResult) {
 	if !verifyKeptCallTerms || entry.calls == nil || entry.calls.termIndex == nil {
 		return
@@ -365,6 +378,13 @@ func (c *Cache) verifyCallTermIndexLocked(entry *sharedResult) {
 	fresh, joined := c.joinedTermCallsLocked(entry)
 	if len(joined) > 0 || !maps.Equal(fresh, entry.calls.termIndex) {
 		panic(fmt.Sprintf("entry %d: call term index %v, taken fresh %v and %d joined", entry.id, entry.calls.termIndex, fresh, len(joined)))
+	}
+	var price int64
+	for _, call := range entry.calls.byRequest {
+		price += storedCallPrice(call)
+	}
+	if price != entry.calls.price {
+		panic(fmt.Sprintf("entry %d: calls priced %d, their sum %d", entry.id, entry.calls.price, price))
 	}
 }
 
@@ -398,6 +418,7 @@ func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 	c.noteSavedEntryLocked(entry.id)
 	calls := entry.callsStateLocked()
 	delete(calls.byRequest, kept.id.recipe)
+	calls.price -= storedCallPrice(kept)
 	if calls.termIndex != nil {
 		delete(calls.termIndex, c.keptCallTermKeyLocked(kept))
 	}
@@ -643,7 +664,8 @@ func (c *Cache) callTermsLocked(res *sharedResult) [][]*keptCall {
 }
 
 // indexKeptCallLocked notes kept, newly kept on entry, under each of its
-// inputs, and drops entry's grouping. Requires egraphMu for writing.
+// inputs, adds it to the price of entry's calls, and drops entry's grouping.
+// Requires egraphMu for writing.
 func (c *Cache) indexKeptCallLocked(entry *sharedResult, kept *keptCall) {
 	for _, input := range kept.id.inputs {
 		entries := c.callInputEntries[input.String()]
@@ -656,7 +678,9 @@ func (c *Cache) indexKeptCallLocked(entry *sharedResult, kept *keptCall) {
 		}
 		entries[entry.id]++
 	}
-	entry.callsStateLocked().terms.Store(nil)
+	calls := entry.callsStateLocked()
+	calls.price += storedCallPrice(kept)
+	calls.terms.Store(nil)
 }
 
 // unindexKeptCallsLocked forgets the inputs of the calls kept on entry, which
