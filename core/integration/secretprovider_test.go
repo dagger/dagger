@@ -125,6 +125,10 @@ func (SecretProvider) TestCmd(ctx context.Context, t *testctx.T) {
 }
 
 func (SecretProvider) TestOnePasswordCache(ctx context.Context, t *testctx.T) {
+	// The fake op's plaintext starts with the subtest's name (CACHE_BUSTER).
+	// Secrets with equal plaintext have one handle, so the subtests' calls of the
+	// module function would be one call, which sessions that make it at the same
+	// time share as one run. Each subtest would then get the answer of another.
 	fakeOp := `#!/bin/sh
 set -eu
 if [ "$1" != "read" ] || [ "$2" != "-n" ]; then
@@ -150,7 +154,7 @@ if [ -f "$count_file" ]; then
 fi
 count=$((count + 1))
 printf '%s' "$count" > "$count_file"
-printf 'secret%s' "$count"
+printf '%s-secret%s' "$CACHE_BUSTER" "$count"
 `
 
 	baseContainer := func(c *dagger.Client) *core.Container {
