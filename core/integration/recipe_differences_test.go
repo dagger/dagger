@@ -635,7 +635,7 @@ func (RecipeDifferencesSuite) TestFailedComparisonKeepsTheReads(ctx context.Cont
 	c := connect(ctx, t)
 	src := core.NewQuery(c).Directory().
 		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
-		WithNewFile("reader-module/dagger-module.toml", "name = \"reader\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("reader-module/dagger-module.toml", "name = \"reader\"\nengineVersion = \"v1.0.2\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("reader-module/main.dang", `type Reader {
   let data: ObservedDirectory!
   new(ws: Workspace!) {
