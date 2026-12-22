@@ -1304,7 +1304,7 @@ type Item {
 				ctr = ctr.With(withModuleFixture(t, c, ".", tc.sdk+"/constructor-fields-only"))
 			}
 			out, err := ctr.
-				WithNewFile("dagger.json", fmt.Sprintf(`{"name":"test","engineVersion":"v1.0.0-beta.34","sdk":{"source":%q},"source":"."}`, tc.sdk)).
+				WithNewFile("dagger.json", fmt.Sprintf(`{"name":"test","engineVersion":"v1.0.1","sdk":{"source":%q},"source":"."}`, tc.sdk)).
 				WithNewFile(sdkSourceFile(tc.sdk), tc.source).
 				With(daggerQuery(`{ moduleSource(refString: ".") { asModule { objects { asObject { functions { name args { name batch } } } } } } }`)).
 				Stdout(ctx)

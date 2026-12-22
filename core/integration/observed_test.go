@@ -224,7 +224,7 @@ func (ObservedSuite) TestExecAnsweredAPromptIsNotReused(ctx context.Context, t *
 		c := connect(ctx, t, dagger.WithConn(queue))
 		query := sdkcore.NewQuery(c)
 		require.NoError(t, query.Directory().
-			WithNewFile("dagger.json", `{"name":"asker","sdk":"dang","engineVersion":"v1.0.0-beta.34"}`).
+			WithNewFile("dagger.json", `{"name":"asker","sdk":"dang","engineVersion":"v1.0.1"}`).
 			WithNewFile("main.dang", askerModule).
 			AsModule().Serve(ctx))
 		source, err := query.Directory().

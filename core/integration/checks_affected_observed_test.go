@@ -28,7 +28,7 @@ func observedReaderWorkspace(t testing.TB, c *dagger.Client) *core.Container {
 		WithNewFile("dagger.toml", `[modules.reader]
 source = "./reader-module"
 `).
-		WithNewFile("reader-module/dagger-module.toml", "name = \"reader\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("reader-module/dagger-module.toml", "name = \"reader\"\nengineVersion = \"v1.0.1\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("reader-module/main.dang", `type Reader {
   let data: ObservedDirectory!
   let other: ObservedDirectory!
@@ -128,7 +128,7 @@ func (ChecksAffectedSuite) TestObservedReads(ctx context.Context, t *testctx.T) 
 // @batch.
 func (ChecksAffectedSuite) TestBatchArgumentNotAffected(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := shelvesWorkspace(t, c, "v1.0.0-beta.34", "(books: Books! @batch)")
+	base := shelvesWorkspace(t, c, "v1.0.1", "(books: Books! @batch)")
 
 	// Book a changes, and with it the collection that book b's check takes.
 	_, info := affectedList(ctx, t, base.WithNewFile("books/a/page.md", "edited"), "--uncommitted")
@@ -147,7 +147,7 @@ func (ChecksAffectedSuite) TestBatchArgumentNotAffected(ctx context.Context, t *
 func (ChecksAffectedSuite) TestObservedReadsOfDependencyContext(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	toml := func(name string) string {
-		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n"
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.1\"\n[runtime]\nsource = \"dang\"\n"
 	}
 	const (
 		viaDefault = "Reads data and a default path."

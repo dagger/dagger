@@ -159,7 +159,7 @@ source = "./probe-module"
 `).
 		WithNewFile("app/dagger-module.toml", appToml).
 		WithNewFile("app/main.dang", appSource).
-		WithNewFile("probe-module/dagger-module.toml", "name = \"probe\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("probe-module/dagger-module.toml", "name = \"probe\"\nengineVersion = \"v1.0.1\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("probe-module/main.dang", diffProbeModule(nonce)).
 		WithNewFile("src/a.txt", "a").
 		WithNewFile("src/b.txt", "b").

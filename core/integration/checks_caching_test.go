@@ -376,7 +376,7 @@ if grep -q '"error' /out || ! grep -q '__recipeDifferences' /out; then cat /out;
 func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
 	t.Helper()
 	toml := func(name string) string {
-		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n"
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.1\"\n[runtime]\nsource = \"dang\"\n"
 	}
 	exec := `container.from("` + alpineImage + `").withMountedObservedDirectory("/src", `
 	// The nonce keeps this test's runs, and its record of them, apart from any

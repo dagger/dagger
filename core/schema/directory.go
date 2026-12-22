@@ -2405,7 +2405,7 @@ func keyFilterWithoutCopy(ctx context.Context, parent dagql.ObjectResult[*core.D
 
 // directoryKeyByContentVersion is the first version where Directory.sync can
 // key a directory by its content.
-const directoryKeyByContentVersion = "v1.0.0-beta.34"
+const directoryKeyByContentVersion = "v1.0.1"
 
 type directorySyncArgs struct {
 	// Unset unless the caller sets it, so no client sends it to an engine
@@ -2427,7 +2427,7 @@ func (s *directorySchema) sync(ctx context.Context, parent dagql.ObjectResult[*c
 }
 
 // observedDirectoryVersion is the first version with ObservedDirectory.
-const observedDirectoryVersion = "v1.0.0-beta.34"
+const observedDirectoryVersion = "v1.0.1"
 
 func (s *directorySchema) observed(ctx context.Context, parent dagql.ObjectResult[*core.Directory], _ struct{}) (inst dagql.ObjectResult[*core.ObservedDirectory], _ error) {
 	dir, _, err := contentHashed(ctx, parent)

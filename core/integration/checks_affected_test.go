@@ -1583,7 +1583,7 @@ func shelvesRuns(ctx context.Context, t *testctx.T, ctr *core.Container) []strin
 // runs only that item's checks again.
 func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := shelvesWorkspace(t, c, "v1.0.0-beta.34", "(books: Books! @batch)")
+	base := shelvesWorkspace(t, c, "v1.0.1", "(books: Books! @batch)")
 
 	checkShelves(ctx, t, base)
 	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
@@ -1596,7 +1596,7 @@ func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) 
 		{"(title: String! @batch)", "@batch is only for a check's required argument of a collection"},
 		{"(notes: Notes! @batch)", "@batch takes a collection that encloses the check"},
 	} {
-		out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", tc.args).
+		out, err := shelvesWorkspace(t, c, "v1.0.1", tc.args).
 			With(daggerNonNestedExecFail("--progress=report", "check")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
@@ -1604,7 +1604,7 @@ func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) 
 	}
 	// Nor is it enough that the check's object is reached nowhere else: here it
 	// takes a name to reach at all, so Notes does not enclose it.
-	out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", "").
+	out, err := shelvesWorkspace(t, c, "v1.0.1", "").
 		WithNewFile("shelves-module/main.dang", `type Shelves {
   book(title: String!): Book! { Book(name: title) }
   notes: Notes! { Notes(names: ["n"]) }

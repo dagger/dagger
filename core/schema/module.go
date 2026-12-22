@@ -56,7 +56,7 @@ func typeDefNamingView(ctx context.Context) call.View {
 var _ SchemaResolvers = &moduleSchema{}
 
 // batchArgVersion is the first version with @batch arguments.
-const batchArgVersion = "v1.0.0-beta.34"
+const batchArgVersion = "v1.0.1"
 
 var moduleDirectives = []dagql.DirectiveSpec{
 	{
