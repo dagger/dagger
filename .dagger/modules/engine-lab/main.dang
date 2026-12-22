@@ -771,23 +771,34 @@ type EngineLab {
     matching op) direct children and waits — id, start offset from the
     parent, duration, self, outcome, class — the view for "where did this
     op's time go?". `sortBy` start (default), dur or self.
-  - `critpath`: the critical path — the chain of work an op's end actually
-    waited on. Walking back from its end, each step takes the child or wait
-    that ran latest, and recurses into it; waits into shared work (a
+  - `critpath`: the critical path — an estimate of the chain of work that held
+    up an op's end. Walking back from its end, each step takes the child or
+    wait that ran latest, and recurses into it; waits into shared work (a
     singleflight join, a lazy result, an exec) follow that work. Time no
-    blocker covers is the op's own. Roots are `op`, or every outermost op
-    matching the filters; per class, their on-path own time (which sums to
-    the roots' duration, unlike summed self time), then the longest root's
-    path, `depth` levels deep. Runs of segments under 1% of the path are
-    hidden when their total is too; otherwise their largest members print
-    and the rest fold into one line. With `chain`, one path crosses roots that
-    have no common parent; it is estimated, as `chain` says. With `holds`, each
-    on-path wait on the lock `lock` is attributed to the kind of work of the
-    holds it waited behind (see the `holds` view).
+    blocker covers is the op's own. The walk assumes a nested client (a module
+    function, or an exec that calls the engine) waits for a request's complete
+    response before it goes on, so between its requests a step takes only one
+    that had ended when the next began; the view says so where that passed
+    over a running request. It can still be wrong for a client whose requests
+    signal each other through a side channel, such as a file in a shared cache
+    volume, and with many requests at once it can pick the wrong one of
+    several that ended close together. The requests of a CLI that a client
+    serves to its own child processes, as with `dagger api with-session`, are
+    not shown inside an op: they are outermost ops. Roots are `op`, or every
+    outermost op matching the filters; per class, their on-path own time
+    (which sums to the roots' duration, unlike summed self time), then the
+    longest root's path, `depth` levels deep. Runs of segments under 1% of the
+    path are hidden when their total is too; otherwise their largest members
+    print and the rest fold into one line. With `chain`, one path crosses
+    roots that have no common parent; it is estimated, as `chain` says. With
+    `holds`, each on-path wait on the lock `lock` is attributed to the kind of
+    work of the holds it waited behind (see the `holds` view).
   - `holds`: what the critical paths of the matching ops (as `critpath`
     walks them) waited behind on the lock `lock` (default dagql.egraph, the
     cache's graph lock), from the holds the engine records: each hold for
     writing, with the op and the kind of work that took it and its stack.
+    The view says so where part of those paths is estimated, as `critpath`
+    does for a nested client's requests.
     Per kind of work: the time the paths waited behind its holds, how many
     holds that was, their whole duration and the longest, beside all of the
     kind's holds in the capture; then the time behind no hold for writing,

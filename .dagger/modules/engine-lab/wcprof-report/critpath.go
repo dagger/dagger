@@ -8,15 +8,19 @@ import (
 
 // ---- critical path ---------------------------------------------------------
 //
-// The critical path of an op is the chain of work its end actually waited
-// for. Walking back from the op's end, at each instant the op was blocked on
-// the child or wait that ran latest; before that blocker started, repeat.
-// Time no blocker covers is the op's own. Each blocker is walked the same
-// way over the window it was on the path, so a wait into a shared execution
-// (a singleflight join, a lazy result another caller forced, an exec by
-// ident) follows that execution, not the waiter's own subtree. Summed per
-// class, on-path own time adds up to the root's duration: unlike summed self
-// time, concurrent work that never held anything up gets nothing.
+// The critical path of an op estimates the chain of work that held up its end.
+// Walking back from the op's end, at each instant the op was blocked on the
+// child or wait that ran latest; before that blocker started, repeat. Time no
+// blocker covers is the op's own. Each blocker is walked the same way over the
+// window it was on the path, so a wait into a shared execution (a singleflight
+// join, a lazy result another caller forced, an exec by ident) follows that
+// execution, not the waiter's own subtree. Summed per class, on-path own time
+// adds up to the root's duration: unlike summed self time, work off the path
+// gets nothing.
+//
+// A nested client's requests are the exception to "ran latest": a client has
+// no answer until its request ends, so past the start of the walk only one
+// that had ended when the next began is taken as what was waited for.
 
 // pathNode is one segment of a critical path: an op (possibly a call folded
 // with its call_exec), or a wait on an unrecorded resource.
@@ -28,6 +32,9 @@ type pathNode struct {
 	own   int64
 	kids  []*pathNode // blockers, in time order
 	cycle bool
+	// estimated marks an op where the walk passed over a nested client's
+	// request that was still running.
+	estimated bool
 }
 
 func (p *pathNode) dur() int64 { return p.to - p.from }
@@ -53,6 +60,8 @@ type critWalker struct {
 	onPath map[*Op]bool
 	// chain is the op chainRoot made, nil when the roots are walked apart.
 	chain *Op
+	// estimated is set once any op walked is marked estimated.
+	estimated bool
 }
 
 // chainRoot makes one op over ops that share no parent, such as the requests
@@ -106,10 +115,23 @@ func (c *critWalker) walk(n node, via *Wait, from, to int64) *pathNode {
 	t := to
 	i := 0
 	for t > from {
-		// Nothing recorded ties a chain's op to the one before it, so only
-		// one that had ended can be what it waited for, not one still running.
-		for i < len(blockers) && (blockers[i].start >= t || n.op == c.chain && blockers[i].end > t) {
-			i++
+		for ; i < len(blockers); i++ {
+			b := blockers[i]
+			if b.start >= t {
+				continue
+			}
+			// Nothing recorded ties a chain's op, or a nested client's
+			// request, to the one before it, so only one that had ended can
+			// be what that waited for. The walk still begins with what was
+			// running at to: a wait or an outer op can cut the window short,
+			// and a client's last request can end just after its process.
+			request := b.child != nil && b.child.Reparented
+			if t == to || b.end <= t || !request && n.op != c.chain {
+				break
+			}
+			if request {
+				p.estimated, c.estimated = true, true
+			}
 		}
 		if i == len(blockers) || blockers[i].end <= from {
 			break
@@ -244,6 +266,9 @@ func critpath(o *out, g *Graph, opts Options) error {
 	default:
 		o.printf("critpath of %d ops matching %s (outermost matches only): %s summed", len(roots), opts.Filter, fmtDur(total))
 	}
+	if w.estimated {
+		o.printf("part of this path is estimated: nothing records which request a nested client waited for, so each of its requests is taken to have waited for the one that had last ended when it began. Ops where that passed over a running request are marked (estimated).")
+	}
 	o.printf("on-path time by class (sums to the roots' duration; concurrent work off the path gets nothing):")
 	o.printf("  %10s %6s %8s  %s", "on_path", "%", "segments", "kind class")
 	for i, a := range aggs {
@@ -317,6 +342,9 @@ func (cp *critPrinter) label(p *pathNode) string {
 	}
 	if p.cycle {
 		s += " (cycle: already on the path)"
+	}
+	if p.estimated {
+		s += " (estimated)"
 	}
 	if cp.holds != nil && cp.holds.isLockWait(p) {
 		s += cp.holds.describe(p)

@@ -388,6 +388,38 @@ func TestCritpathChainSplitsLockWaitsByHold(t *testing.T) {
 	)
 }
 
+// The holds view walks paths as critpath does. A nested client sends a and b
+// together, then c once b returns, while a is still running: the wait counted
+// is b's, not a's, and the view says the paths are estimated.
+func TestHoldsViewOverANestedClientsRequests(t *testing.T) {
+	b := newDump(t)
+	b.call(1, 0, "mod:Mod.fn", "c", 0, 110) // exec op 2
+	b.op(3, 2, "exec", "exec.run", "c", "ok", 5, 100)
+	b.op(7, 3, "exec_phase", "exec.processRun", "", "ok", 10, 100)
+	b.events = append(b.events, wcprof.DumpEvent{Type: "link", LinkKind: "nested_client", ParentID: 3, IdentID: b.id("nested"), StartNS: 15 * msNS, EndNS: 15 * msNS})
+	request := func(id uint64, class string, start, end int64) {
+		b.op(id, 0, "session_phase", "session.serveQuery", "nested", "ok", start, end)
+		b.op(id+1, id, "call", class, "nested", "ok", start, end)
+	}
+	request(8, "Query.a", 20, 90)
+	request(10, "Query.b", 20, 40)
+	request(12, "Query.c", 45, 101)
+	b.lockWaitBehind(9, "dagql.egraph", wcprof.HolderReaders, "other", 22, 42)  // a's
+	b.lockWaitBehind(11, "dagql.egraph", wcprof.HolderReaders, "other", 25, 35) // b's
+	b.hold(100, 0, "publication", "dagql.egraph", "dagql.(*Cache).AttachResult", 22, 42)
+
+	const warning = "part of these paths is estimated"
+	out := fields(report(t, b.graph(), Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}))
+	assertContains(t, out,
+		"critical paths of 1 ops matching all ops, 110.00ms summed; 1 segments waiting on dagql.egraph, 10.00ms (9.1% of the paths)",
+		"publication 10.00ms 100.0% |",
+		warning,
+	)
+	if out := report(t, holdsDump(t), Options{View: "holds", Op: 1, FromMS: -1, ToMS: -1}); strings.Contains(out, warning) {
+		t.Errorf("paths with no nested client's request warn of an estimate:\n%s", out)
+	}
+}
+
 // A dump from an engine that recorded no holds says so, in both views, rather
 // than reporting every wait as behind no hold.
 func TestHoldsViewWithoutHolds(t *testing.T) {

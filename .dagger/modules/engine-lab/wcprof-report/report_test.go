@@ -619,6 +619,58 @@ func TestCritpathNestedClient(t *testing.T) {
 	}
 }
 
+func TestCritpathNestedRequests(t *testing.T) {
+	// A nested client sends a and b together, then c once b returns, while a
+	// is still running. c ends just after the process exits.
+	b := newDump(t)
+	b.call(1, 0, "mod:Mod.fn", "c", 0, 110) // exec op 2
+	b.op(3, 2, "exec", "exec.run", "c", "ok", 5, 100)
+	b.op(7, 3, "exec_phase", "exec.processRun", "", "ok", 10, 100)
+	b.events = append(b.events, wcprof.DumpEvent{Type: "link", LinkKind: "nested_client", ParentID: 3, IdentID: b.id("nested"), StartNS: 15 * msNS, EndNS: 15 * msNS})
+	request := func(id uint64, class string, start, end int64) {
+		b.op(id, 0, "session_phase", "session.serveQuery", "nested", "ok", start, end)
+		b.op(id+1, id, "call", class, "nested", "ok", start, end)
+	}
+	request(8, "Query.a", 20, 90)
+	request(10, "Query.b", 20, 40)
+	request(12, "Query.c", 45, 101)
+
+	// c waited for b, not for a, which was still running. c is taken although
+	// it was running at the process's end, where the walk starts.
+	const warning = "part of this path is estimated"
+	out := report(t, b.graph(), Options{View: "critpath", Op: 1})
+	assertContains(t, out,
+		"     55.00ms  50.0%        1  call Query.c\n",
+		"     20.00ms  18.2%        1  call Query.b\n",
+		"     15.00ms  13.6%        1  exec_phase exec.processRun\n",
+		"7 exec_phase exec.processRun [ok] (estimated)\n",
+	)
+	if strings.Contains(out, "call Query.a") {
+		t.Errorf("took a request still running when the next began:\n%s", out)
+	}
+	if above, _, _ := strings.Cut(out, "on-path time by class"); !strings.Contains(above, warning) {
+		t.Errorf("no warning above the table:\n%s", out)
+	}
+
+	// A window cut inside c starts with what was running at its end.
+	out = report(t, b.graph(), Options{View: "window", Op: 7, FromMS: -1, ToMS: 60})
+	assertContains(t, out,
+		"part of the critical chain is estimated",
+		"     20.00ms  40.0%  call Query.b\n",
+		"     15.00ms  30.0%  call Query.c\n",
+	)
+
+	// A wait of the same op, still running when c began, is taken as before.
+	b.wait(7, 0, "lock", "lock:foo", 30, 60)
+	out = report(t, b.graph(), Options{View: "critpath", Op: 1})
+	assertContains(t, out, "     15.00ms  13.6%        1  wait lock lock:foo\n")
+
+	// One request has nothing to pass over, so nothing is estimated.
+	if out := report(t, nestedClientDump(t, 3), Options{View: "critpath", Op: 1}); strings.Contains(out, "estimated") {
+		t.Errorf("a path with no running request passed over warns:\n%s", out)
+	}
+}
+
 func TestNestedClientUnderWorkload(t *testing.T) {
 	b := newDump(t)
 	b.call(1, 0, "mod:Mod.fn", "c", 0, 100) // exec op 2
