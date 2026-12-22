@@ -65,7 +65,8 @@ dagger --env dev check tla-check:cache-lifecycle
 
 The module runs tlx 0.3.3 as
 `tlx check MODEL.tla -config X.cfg -workers N -deadlock -tlc -checkpoint 0 -maxmem 4000`.
-`-tlc` gives TLC's verdicts and state counts.
+`-tlc` gives TLC's verdicts and state counts. `-maxmem` is a soft limit, not a
+cap: with it set to 4000, `shared_claims` still went past 10 GiB.
 
 Configuration budget: target every configuration under ~20 minutes on a
 dev box. The scenario-scoping constants (`ReleaseSessions`,
@@ -409,11 +410,15 @@ import ahead runs at a time. Deadlock is not checked, because the runner
 passes `-deadlock`.
 
 Each configuration's header says what it checks. The runs below used the
-pinned TLC through `tla-check one`: the `snapshot_prefetch*` rows on 8 cores
-on 2026-12-20, after `PrefetchHoldStored` was added, and the others on a
-16-core machine on 2026-10-28. Every run ended with its expected outcome.
-A mutation's count is where TLC stopped at the violation; it varies a little
-from run to run.
+pinned TLC through `tla-check one`: the `snapshot_prefetch*` rows on 8
+cores on 2026-12-20, after `PrefetchHoldStored` was added, and the
+others on a 16-core machine on 2026-10-28. Every run ended with its
+expected outcome. A mutation's count is where TLC stopped at the
+violation; it varies a little from run to run. This section's state
+counts are from before `seen` was limited to probe runs
+(`RecordProbes`), so the clean configurations' counts are larger than
+the current ones in [The full suite on the current
+model](#the-full-suite-on-the-current-model).
 
 | Configuration | Expected outcome | Distinct states | Depth | Wall time |
 | --- | --- | ---: | ---: | ---: |
@@ -438,8 +443,10 @@ the distinct-state counts of the model before this change: `import`
 1,328,781, `export` 11,278,293, `download` 12,909,703 and `download_window`
 4,509,264. The existing mutations still violate their named properties.
 
-`snapshot_prefetch_apart` was not run through `tla-check one` again after
-`PrefetchHoldStored` was added, so its row gives no count, depth or time.
+TLC did not run `snapshot_prefetch_apart` again after `PrefetchHoldStored`
+was added, so its row gives no count, depth or time.
+[The full suite on the current model](#the-full-suite-on-the-current-model)
+has tlx's count.
 
 The reachability probes in the `apart`, `apart_export`, `prefetch` and
 `prefetch_apart` headers each reached their witness. The `prefetch` probe
@@ -630,88 +637,13 @@ on a local engine, against this specification:
 | `persist_decline_retire` | `PubReplaceInPlace` without its guard | violates `DeclinedNeverPersisted` | 952,685 | | 51 |
 | `persist_decline_flush` | `Flush` without saving the mark | violates `DeclinedNeverPersisted` | 32,721 | | 3 |
 
-> The counts in the tables above and below were measured before the model
-> followed the run (see [The run lifecycle](#the-run-lifecycle)). Every
-> configuration that has calls has more states now; the re-measured ones are
-> in that section, and the whole suite is in
-> [The full suite on the current model](#the-full-suite-on-the-current-model).
-
-**The full suite on this model.** Every configuration in the tla-check
-module's `expectedOutcome` map ran one at a time on the committed
-specification, with the pinned TLC 1.7.4 and 6 workers. Wall seconds
-exclude waits between runs. Every run ended with its expected outcome,
-except `resources_restart`, which stopped at its cap:
-
-| Configuration | Expected outcome | Distinct states | Wall seconds |
-| --- | --- | ---: | ---: |
-| `snapshot_import` | clean | 475,119 | 7.0 |
-| `snapshot_export` | clean | 5,185,181 | 39.5 |
-| `release_prune` | clean | 48,956,036 | 938.4 |
-| `liveness` | clean | 4,941 | 3.4 |
-| `lazy` | clean | 2,601,301 | 76.7 |
-| `lazy_liveness` | clean | 6,977 | 3.0 |
-| `lazy_stale_cancel` | clean | 28,017 | 2.4 |
-| `lazy_import` | clean | 168,076,353 | 4,191.3 |
-| `persist` | clean | 9,337,888 | 159.2 |
-| `persist_liveness` | clean | 2,313,667 | 516.8 |
-| `flush_roundtrip` | clean | 55,370 | 2.4 |
-| `orphan_edges` | clean | 538 | 1.3 |
-| `release_claim_race` | clean | 85,670 | 3.3 |
-| `drain_orphan` | clean | 25,503 | 2.2 |
-| `rollback` | clean | 43,532,245 | 744.2 |
-| `rollback_decode` | clean | 100,445,634 | 1,936.3 |
-| `lost_cancel` | clean | 45 | 1.4 |
-| `attach_error` | clean | 6,095 | 1.8 |
-| `attach_error_adoption` | clean | 17,010,279 | 333.5 |
-| `attach_error_restart` | clean | 27,978 | 2.2 |
-| `flush_closure` | clean | 148,890 | 4.4 |
-| `release_inflight` | clean | 85,670 | 10.9 |
-| `drain_nested_call` | clean | 25,503 | 4.2 |
-| `flush_inflight` | clean | 269,558 | 6.6 |
-| `flush_drained` | clean | 74,948 | 3.1 |
-| `lazy_release` | clean | 2,806 | 1.9 |
-| `release_wait` | clean | 538 | 1.6 |
-| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 192 | 1.1 |
-| `lazy_parts` | clean | 3,821,617 | 80.0 |
-| `lazy_parts_prereq` | clean | 8,251,257 | 258.9 |
-| `lazy_parts_liveness` | clean | 145,457 | 42.5 |
-| `lazy_parts_delegate` | clean | 18,537,076 | 571.7 |
-| `lazy_parts_release` | clean | 424,114 | 43.6 |
-| `container_part_restart` | clean | 34,893,206 | 1,255.2 |
-| `container_sweep_restart` | clean | 678,052 | 52.4 |
-| `container_joint_restore` | clean | 5,660,086 | 167.4 |
-| `decode_cancel` | clean | 2,087,399 | 39.5 |
-| `decode_cancel_liveness` | clean | 2,087,399 | 480.5 |
-| `resources` | clean | 27,608,598 | 520.6 |
-| `resources_latedep` | clean | 3,510,650 | 107.6 |
-| `resources_requirement_growth` | clean | 4,642,858 | 108.2 |
-| `resources_latedep_recheck` | clean | 44,941,765 | 1,190.4 |
-| `resources_latedep_cascade` | clean | 13,592,856 | 250.1 |
-| `attach_release_reader` | clean | 25,893,992 | 372.3 |
-| `recipe_adopt` | clean | 2,579,792 | 70.2 |
-| `recipe_adopt_filter` | clean | 159,209 | 6.7 |
-| `recipe_adopt_liveness` | clean | 30,205 | 7.5 |
-| `recipe_expiry` | clean | 8,131,336 | 164.4 |
-| `recipe_expiry_deps` | clean | 792,543 | 18.1 |
-| `recipe_expiry_restart` | clean | 119,236 | 5.1 |
-| `recipe_merge` | clean | 2,276,670 | 140.8 |
-| `resources_restart` | clean | stopped at 274,152,504 | 5,401.1 (cap) |
-
-- `resources_restart` stopped at its 5,400-second cap with no violation
-  found: 274,152,504 distinct states at depth 34, with 19,329,143 still
-  queued and the queue shrinking slowly. The count is above the ~110M
-  recorded for it before this change. The likely reason, not measured:
-  with session handles set, as in the `resources` configurations, the
-  session filter's unindexed registrations and the index state add states
-  that D1 does not otherwise remove.
-- `lazy_import` ran under a 10,800-second cap and finished in 4,191
-  seconds. An earlier run of it was lost to a tooling error at about 89
-  million states and is not counted.
-- `release_prune` took 938 seconds, within the 20-minute budget above; an
-  earlier run on a busier machine took 29 minutes.
-  Several import and restart configurations exceed that budget:
-  `lazy_import`, `rollback_decode`, `container_part_restart` and
-  `resources_restart`.
+> The counts in the older tables, in the sections before [The run
+> lifecycle](#the-run-lifecycle), are from earlier models. They predate the
+> run in the model, and some also predate limiting `seen` to probe runs
+> (`RecordProbes`) or modeling a lazy callback's exit only where a release
+> can see it (`exitingLazy`), so a count can be higher or lower today. The
+> current counts are in [The full suite on the current
+> model](#the-full-suite-on-the-current-model).
 
 Scope limits:
 
@@ -971,242 +903,182 @@ trace. `TypeOK` checks that `runReleases` implies a held hold.
 
 ### Why the state counts grew
 
-The model has more reachable states because the run is a thread of its own.
-A publication can now run with no waiter left, so the states of the
+The model has more reachable states because the run is a thread of its own. A
+publication can now run with no waiter left, so the states of the
 publication, of the run's end and of each waiter's departure combine. Before
 the merges of the run's end, `liveness` had 3,351 states with waiter
-cancellation switched off (a measurement, not a configuration) and 36,769 with
-it, so most of the growth was waiters leaving while the run goes on.
+cancellation switched off (a measurement, not a configuration) and 36,769
+with it, so most of the growth was waiters leaving while the run goes on.
 Restricting a leaving waiter to the start and the end of a publication, which
 its departure does not otherwise affect, changes no count: it only removes
-transitions. With the merges above, the configurations that make calls grow
-by about 2 to 5 times against the model before the run lifecycle; the
-lazy-evaluation ones barely grow.
-
-### Re-measured configurations
-
-TLC 1.7.4, `-workers auto` on four cores of one machine, `-Xmx8g`. The
-before column is the same configuration on the model before the run
-lifecycle. "TLC seconds" is TLC's own wall time.
-
-| Configuration | Outcome | States before | States now | TLC seconds |
-| --- | --- | ---: | ---: | ---: |
-| `lost_cancel` | clean | 45 | 73 | 0 |
-| `orphan_edges` | clean | 538 | 1,030 | 0 |
-| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 175 | 209 | 0 |
-| `attach_error` | clean | 6,095 | 20,701 | 1 |
-| `lazy_release` | clean | 2,806 | 3,688 | 1 |
-| `lazy_stale_cancel` | clean | 28,017 | 28,071 | 1 |
-| `attach_error_restart` | clean | 27,978 | 113,408 | 2 |
-| `drain_orphan` | clean | 25,503 | 85,735 | 2 |
-| `lazy_liveness` | clean | 6,977 | 7,031 | 2 |
-| `liveness` | clean | 4,941 | 16,113 | 3 |
-| `flush_drained` | clean | 74,948 | 234,360 | 4 |
-| `flush_roundtrip` | clean | 55,370 | 243,446 | 5 |
-| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 737,528 | 444,964 | 6 |
-| `drain_nested_call` | clean | 25,503 | 85,735 | 7 |
-| `release_claim_race` | clean | 85,670 | 389,818 | 8 |
-| `flush_closure` | clean | 148,890 | 745,918 | 14 |
-| `recipe_adopt_liveness` | clean | 30,205 | 118,617 | 18 |
-| `flush_inflight` | clean | 269,558 | 1,155,696 | 20 |
-| `lazy_parts_liveness` | clean | 145,457 | 145,511 | 22 |
-| `release_inflight` | clean | 85,670 | 389,818 | 31 |
-| `lazy_parts_release` | clean | 424,114 | 424,996 | 32 |
-| `liveness_release` | clean | new | 399,954 | 64 |
-
-`orphaned_lease` and `persist_decline_adopt` stop at their first violation,
-so their counts vary from run to run and are not comparable.
-
-The configurations that did not finish in 20 minutes on four cores, and the
-ones not run at all, are listed in
-[The full suite on the current model](#the-full-suite-on-the-current-model).
-The module returns TLC's output only when TLC exits, so a configuration
-stopped by its cap can leave no progress line and its size is then not known.
-The full suite is required before pushing changes under `dagql/tla` unless a
-selected set is approved.
+transitions. With the merges above, the configurations that make calls still
+have more states than on the model before the run lifecycle: typically about
+3 times as many, and up to 9 times (`attach_release_reader` went from 27 to
+246 million). Most lazy-evaluation ones barely grow, but `lazy`,
+`lazy_import` and `lazy_parts_delegate` have 2 to 3 times as many.
 
 ### The full suite on the current model
 
-All 132 configurations of the tla-check module's `expectedOutcome` map were
-planned for one run of the model at `CacheLifecycle.tla` SHA-256
-`23ba3d3c7ae0a46fb27e594fcf2115d69c48b31f618cdc574e6444657d99e17a` and
-`SnapshotChain.tla` SHA-256
-`1f17b12d04d22041a81415c4dffb61a7927b187c3130086fa02272a4ded306a3`. Five
-leases of four CPUs and 12 GiB each took configurations from one queue, each
-through `tla-check one` with TLC 1.7.4, `-workers auto` and `-Xmx8g`. Each
-configuration had a 20-minute cap, and the whole run stopped after one hour
-from the first lease's start. Each lease ran one configuration at a time,
-and at most three of the large ones ran at once across the leases. The
-leases' cores were shared with other work on their machines, not dedicated,
-so the times below are not isolated timings. The queue ran the cheapest
-configurations first, so the configurations the hour limit left out are
-mid-sized ones.
+The tla-check module's `expectedOutcome` map has 132 configurations. On tlx
+0.3.3, 131 of them gave their expected outcome. `shared_claims` had 10 GiB of
+memory and ran out of it after 575,781,884 distinct states. It had found no
+violation, but that is not a pass. The runs were on AMD Ryzen 9 9955HX
+machines. The configurations in `Quick` ran one at a time with one worker on
+2 shared CPUs, and each of the others had 4 shared CPUs. Shared cores make
+the times rough. A configuration that must fail stops at its first violation,
+so its count is where tlx stopped and can vary from run to run.
 
-112 of the 132 ran, 10 were skipped and 10 were not run. 101 of the 112 ended
-as `expectedOutcome` says: every configuration that expects a violation found
-exactly that violation, and every clean one was clean. The other 11 were
-stopped by the cap or the hour limit before they finished. No configuration
-gave an outcome different from its expected one.
+Like TLC, tlx recognizes a state by a 64-bit fingerprint, and it skips a new
+state whose fingerprint it has already seen. With n distinct states, the
+expected number of such skips is about n²/2^65. That gives
+`shared_claims_prune` a chance of about 15% that a state was skipped, and
+`resources_restart` about 6%. For every other configuration that passed, the
+chance is below 0.4%. tlx prints higher values (1.3 and 0.37 for these two)
+because its formula also counts repeated visits to the same state.
 
-**Finished configurations.** A configuration that expects a violation stops
-at its first one, so its count varies from run to run and is not comparable.
-
-| Configuration | Outcome | Distinct states | TLC seconds |
+| Configuration | Expected outcome | Distinct states | Wall seconds |
 | --- | --- | ---: | ---: |
-| `attach_error` | clean | 20,701 | 2 |
-| `attach_error_restart` | clean | 113,408 | 4 |
-| `container_sweep_restart` | clean | 970,880 | 88 |
-| `decode_cancel` | clean | 4,747,799 | 154 |
-| `drain_nested_call` | clean | 85,735 | 9 |
-| `drain_orphan` | clean | 85,735 | 3 |
-| `flush_closure` | clean | 745,918 | 20 |
-| `flush_drained` | clean | 234,360 | 6 |
-| `flush_inflight` | clean | 1,155,696 | 28 |
-| `flush_roundtrip` | clean | 243,446 | 7 |
-| `lazy` | clean | 8,082,755 | 251 |
-| `lazy_liveness` | clean | 7,031 | 2 |
-| `lazy_parts` | clean | 3,821,671 | 117 |
-| `lazy_parts_liveness` | clean | 145,511 | 27 |
-| `lazy_parts_prereq` | clean | 8,251,311 | 242 |
-| `lazy_parts_release` | clean | 424,996 | 42 |
-| `lazy_release` | clean | 3,688 | 1 |
-| `lazy_stale_cancel` | clean | 28,071 | 1 |
-| `liveness` | clean | 16,113 | 4 |
-| `liveness_release` | clean | 399,954 | 104 |
-| `lost_cancel` | clean | 73 | 0 |
-| `orphan_edges` | clean | 1,030 | 0 |
-| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 202 | 0 |
-| `part_sources_imported_predicate` | violates `ManagedOnlyWithSource` | 1,292 | 0 |
-| `part_sources_late_offer_over_native` | violates `OnePartWriter` | 39,444 | 1 |
-| `part_sources_merge` | clean | 88,544 | 8 |
-| `part_sources_not_sticky` | clean | 92,604 | 8 |
-| `part_sources_running_guard_off` | violates `NativeRunStaysNative` | 22,165 | 2 |
-| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 544,848 | 9 |
-| `persist_decline_flush` | violates `DeclinedNeverPersisted` | 77,946 | 3 |
-| `persist_decline_hitguard` | violates `DeclinedNeverPersisted` | 20,531 | 1 |
-| `persist_decline_restart` | clean | 623,839 | 20 |
-| `persist_decline_retire` | violates `DeclinedNeverPersisted` | 454,435 | 8 |
-| `probe_part_sources_armed_managed` | violates `ProbeArmedWithOfferManaged` | 6,095 | 0 |
-| `probe_part_sources_armed_native` | violates `ProbeArmedCloudNative` | 858 | 1 |
-| `probe_part_sources_late_offer` | violates `ProbeLateOfferInstalled` | 11,632 | 1 |
-| `probe_part_sources_shell` | violates `ProbeShellAcquired` | 652 | 1 |
-| `probe_shared_runs_attach_held` | violates `ProbeNoAttachHeld` | 5,204 | 1 |
-| `probe_shared_runs_bind_excluded` | violates `ProbeNoExcluded` | 947 | 0 |
-| `probe_shared_runs_borrow_excluded` | violates `ProbeNoExcluded` | 3,446 | 1 |
-| `probe_shared_runs_closing_own_run` | violates `ProbeNoOwnRunAfterClosingFail` | 1,907,573 | 53 |
-| `probe_shared_runs_closing_served` | violates `ProbeNoServedWhileClosing` | 562,337 | 14 |
-| `probe_shared_runs_hit` | violates `ProbeNoHitDecision` | 64,115 | 3 |
-| `probe_shared_runs_live_served` | violates `ProbeNoServed` | 6,825 | 1 |
-| `probe_shared_runs_not_found` | violates `ProbeNoNotFound` | 20,458 | 1 |
-| `probe_shared_runs_own_run` | violates `ProbeNoOwnRun` | 174,618 | 6 |
-| `probe_shared_runs_producer_left` | violates `ProbeNoFnCompleteAfterProducerLeft` | 810 | 0 |
-| `probe_shared_runs_publish_after_release` | violates `ProbeNoPublishAfterProducerRelease` | 31,912 | 1 |
-| `probe_shared_runs_served` | violates `ProbeNoServed` | 34,800 | 2 |
-| `probe_shared_runs_served_during_cleanup` | violates `ProbeNoServedDuringCleanup` | 939,297 | 20 |
-| `recipe_adopt` | clean | 16,859,544 | 493 |
-| `recipe_adopt_filter` | clean | 604,979 | 18 |
-| `recipe_adopt_liveness` | clean | 118,617 | 23 |
-| `recipe_expiry_deps` | clean | 1,616,365 | 51 |
-| `recipe_expiry_restart` | clean | 265,542 | 8 |
-| `recipe_merge_taught` | clean | 7,604,686 | 483 |
-| `release_claim_race` | clean | 389,818 | 11 |
-| `release_inflight` | clean | 389,818 | 45 |
-| `release_wait` | clean | 1,030 | 0 |
-| `shared_claims_prune_stale_edge` | violates `OwnershipExact` | 79,905 | 2 |
-| `shared_claims_stale_edge` | violates `OwnershipExact` | 24,123 | 1 |
-| `shared_runs` | clean | 121,801 | 5 |
-| `shared_runs_attach` | clean | 935,677 | 40 |
-| `shared_runs_attach_nohold` | violates `ReleaseRefusalNeverFailsSharedRun` | 5,586 | 1 |
-| `shared_runs_bind` | clean | 691,245 | 26 |
-| `shared_runs_bind_keeps` | violates `NoForeignWaiterOnBoundRun` | 926 | 0 |
-| `shared_runs_borrow` | clean | 902,464 | 46 |
-| `shared_runs_closing` | clean | 5,170,227 | 195 |
-| `shared_runs_closing_joins` | violates `NoJoinOnClosingRun` | 2,471 | 0 |
-| `shared_runs_closing_live` | clean | 631,595 | 195 |
-| `shared_runs_decide_ignores` | violates `ReturnedHitSatisfied` | 328,416 | 9 |
-| `shared_runs_decide_under_producer` | violates `ReturnedOwned` | 55,236 | 2 |
-| `shared_runs_expire` | clean | 406,211 | 17 |
-| `shared_runs_fail` | clean | 220,941 | 9 |
-| `shared_runs_join_unchecked` | violates `ForeignWaitersHoldRequired` | 2,215 | 0 |
-| `shared_runs_live` | clean | 29,001 | 7 |
-| `shared_runs_live_release` | clean | 519,794 | 119 |
-| `shared_runs_release` | clean | 4,192,562 | 140 |
-| `shared_runs_served_no_persist` | violates `ForeignPersistIntentDurable` | 57,279 | 3 |
-| `shared_runs_takes_failure` | violates `ForeignFailureIsOwn` | 2,973 | 0 |
-| `snapshot_apart` | clean | 987,911 | 17 |
-| `snapshot_apart_export` | clean | 1,245,593 | 21 |
-| `snapshot_apart_keeplater` | violates `CleanupComplete` | 1,202 | 0 |
-| `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 27,360 | 1 |
-| `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 133,497 | 3 |
-| `snapshot_apart_window` | clean | 111,745 | 3 |
-| `snapshot_download` | clean | 12,909,703 | 178 |
-| `snapshot_download_aheadreuse` | violates `ReuseBeforeBytes` | 135,194 | 3 |
-| `snapshot_download_droppin` | violates `JoinedBlobPresent` | 166 | 0 |
-| `snapshot_download_leaveearly` | violates `ApplyHasBytes` | 1,433 | 0 |
-| `snapshot_download_ownretry` | violates `NoOwnRetry` | 576 | 0 |
-| `snapshot_download_window` | clean | 4,509,264 | 68 |
-| `snapshot_download_window_keepahead` | violates `CleanupComplete` | 111 | 0 |
-| `snapshot_export` | clean | 11,278,293 | 166 |
-| `snapshot_import` | clean | 1,328,781 | 17 |
-| `snapshot_prefetch_await_ignoresindex` | violates a temporal property | 76,913 | 3 |
-| `snapshot_prefetch_await_nogiveup` | violates a temporal property | 68,849 | 3 |
-| `snapshot_prefetch_await_underlock` | violates `AwaitHoldsNoLock` | 3,957 | 0 |
-| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 797,894 | 10 |
-| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 572,954 | 8 |
-| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 1,310 | 0 |
+| `snapshot_import` | clean | 478,905 | 11.2 |
+| `snapshot_export` | clean | 2,168,363 | 10.7 |
+| `snapshot_download` | clean | 1,116,045 | 6.5 |
+| `snapshot_download_droppin` | violates `JoinedBlobPresent` | 116 | 0.5 |
+| `snapshot_download_leaveearly` | violates `ApplyHasBytes` | 941 | 0.5 |
+| `snapshot_download_ownretry` | violates `NoOwnRetry` | 469 | 0.4 |
+| `snapshot_download_aheadreuse` | violates `ReuseBeforeBytes` | 44,929 | 1.6 |
+| `snapshot_download_window` | clean | 857,223 | 5.8 |
+| `snapshot_download_window_keepahead` | violates `CleanupComplete` | 72 | 0.4 |
+| `snapshot_apart` | clean | 170,309 | 3.4 |
+| `snapshot_apart_window` | clean | 39,285 | 2.0 |
+| `snapshot_apart_export` | clean | 173,580 | 3.1 |
+| `snapshot_apart_keeplater` | violates `CleanupComplete` | 930 | 0.4 |
+| `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 26,998 | 0.9 |
+| `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 61,572 | 2.1 |
+| `snapshot_prefetch` | clean | 2,708,333 | 18.8 |
+| `snapshot_prefetch_apart` | clean | 8,204,663 | 44.2 |
+| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 703 | 0.6 |
+| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 181,473 | 3.5 |
+| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 230,179 | 4.3 |
+| `snapshot_prefetch_await_underlock` | violates `AwaitHoldsNoLock` | 2,239 | 0.3 |
+| `snapshot_prefetch_await_liveness` | clean | 986,375 | 15.4 |
+| `snapshot_prefetch_await_ignoresindex` | violates `AwaitEnds` | 305,391 | 4.8 |
+| `snapshot_prefetch_await_nogiveup` | violates `AwaitEnds` | 312,909 | 4.9 |
+| `release_prune` | clean | 285,687,208 | 2,061.0 |
+| `liveness` | clean | 16,113 | 3.3 |
+| `liveness_release` | clean | 399,954 | 17.3 |
+| `lazy` | clean | 4,243,535 | 24.2 |
+| `lazy_liveness` | clean | 3,731 | 2.2 |
+| `lazy_stale_cancel` | clean | 14,571 | 1.0 |
+| `lazy_import` | clean | 362,844,235 | 3,872.0 |
+| `persist` | clean | 26,084,908 | 161.0 |
+| `persist_liveness` | clean | 5,092,595 | 74.0 |
+| `flush_roundtrip` | clean | 243,446 | 5.4 |
+| `orphan_edges` | clean | 1,030 | 0.3 |
+| `release_claim_race` | clean | 389,818 | 6.6 |
+| `drain_orphan` | clean | 85,735 | 2.3 |
+| `rollback` | clean | 361,495,210 | 1,649.0 |
+| `rollback_decode` | clean | 325,999,354 | 1,670.0 |
+| `lost_cancel` | clean | 73 | 0.3 |
+| `attach_error` | clean | 20,701 | 1.1 |
+| `attach_error_adoption` | clean | 131,349,109 | 882.0 |
+| `attach_error_restart` | clean | 113,408 | 2.7 |
+| `flush_closure` | clean | 745,918 | 15.5 |
+| `release_inflight` | clean | 389,818 | 17.7 |
+| `drain_nested_call` | clean | 85,735 | 6.8 |
+| `flush_inflight` | clean | 1,155,696 | 19.5 |
+| `flush_drained` | clean | 234,360 | 4.6 |
+| `lazy_release` | clean | 3,688 | 1.6 |
+| `release_wait` | clean | 1,030 | 0.4 |
+| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 176 | 0.3 |
+| `lazy_parts` | clean | 1,932,451 | 17.0 |
+| `lazy_parts_prereq` | clean | 4,149,211 | 31.9 |
+| `lazy_parts_liveness` | clean | 75,071 | 8.3 |
+| `lazy_parts_delegate` | clean | 25,683,201 | 219.0 |
+| `lazy_parts_release` | clean | 424,996 | 15.6 |
+| `container_part_restart` | clean | 59,613,726 | 668.0 |
+| `container_sweep_restart` | clean | 970,880 | 22.5 |
+| `container_joint_restore` | clean | 24,969,748 | 275.0 |
+| `decode_cancel` | clean | 4,747,799 | 22.2 |
+| `decode_cancel_liveness` | clean | 4,747,799 | 66.0 |
+| `resources` | clean | 173,752,470 | 1,264.0 |
+| `resources_restart` | clean | 1,482,972,410 | 12,323.0 |
+| `resources_latedep` | clean | 19,489,572 | 94.0 |
+| `resources_requirement_growth` | clean | 33,468,731 | 263.0 |
+| `resources_latedep_recheck` | clean | 124,484,413 | 924.0 |
+| `resources_latedep_cascade` | clean | 40,409,892 | 225.0 |
+| `attach_release_reader` | clean | 245,800,150 | 462.0 |
+| `recipe_adopt` | clean | 16,859,544 | 91.0 |
+| `recipe_adopt_filter` | clean | 604,979 | 12.0 |
+| `recipe_adopt_liveness` | clean | 118,617 | 10.5 |
+| `recipe_expiry` | clean | 68,712,152 | 600.0 |
+| `recipe_expiry_deps` | clean | 1,616,365 | 12.6 |
+| `recipe_expiry_restart` | clean | 265,542 | 6.1 |
+| `recipe_merge` | clean | 5,346,190 | 116.0 |
+| `recipe_merge_taught` | clean | 7,604,686 | 110.0 |
+| `shared_claims` | clean | 575,781,884, then out of memory | 6,082.0 |
+| `shared_claims_prune` | clean | 2,468,023,767 | 29,129.0 |
+| `shared_claims_resources` | clean | 136,173,757 | 1,173.0 |
+| `shared_claims_stale_edge` | violates `OwnershipExact` | 23,207 | 1.5 |
+| `shared_claims_prune_stale_edge` | violates `OwnershipExact` | 133,411 | 3.4 |
+| `persist_decline_live` | clean | 39,604,104 | 226.0 |
+| `persist_decline_expiry` | clean | 75,940,960 | 513.0 |
+| `persist_decline_restart` | clean | 623,839 | 15.3 |
+| `persist_decline_hitguard` | violates `DeclinedNeverPersisted` | 20,670 | 1.3 |
+| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 527,864 | 3.8 |
+| `persist_decline_retire` | violates `DeclinedNeverPersisted` | 504,884 | 3.4 |
+| `persist_decline_flush` | violates `DeclinedNeverPersisted` | 82,870 | 2.8 |
+| `shared_runs` | clean | 121,801 | 4.8 |
+| `shared_runs_fail` | clean | 220,941 | 8.4 |
+| `shared_runs_bind` | clean | 691,245 | 19.2 |
+| `shared_runs_expire` | clean | 406,211 | 14.4 |
+| `shared_runs_hit` | clean | 8,700,912 | 87.0 |
+| `shared_runs_attach` | clean | 935,677 | 9.2 |
+| `shared_runs_borrow` | clean | 902,464 | 7.7 |
+| `shared_runs_release` | clean | 4,192,562 | 35.3 |
+| `shared_runs_live` | clean | 29,001 | 4.8 |
+| `shared_runs_live_release` | clean | 519,794 | 10.0 |
+| `shared_runs_closing` | clean | 5,170,227 | 42.0 |
+| `shared_runs_closing_live` | clean | 631,595 | 10.8 |
+| `shared_runs_closing_joins` | violates `NoJoinOnClosingRun` | 2,338 | 0.5 |
+| `probe_shared_runs_closing_served` | violates `ProbeNoServedWhileClosing` | 574,469 | 13.7 |
+| `probe_shared_runs_closing_own_run` | violates `ProbeNoOwnRunAfterClosingFail` | 2,522,325 | 13.6 |
+| `shared_runs_decide_under_producer` | violates `ReturnedOwned` | 53,560 | 1.5 |
+| `shared_runs_takes_failure` | violates `ForeignFailureIsOwn` | 3,501 | 0.6 |
+| `shared_runs_bind_keeps` | violates `NoForeignWaiterOnBoundRun` | 1,357 | 0.6 |
+| `shared_runs_decide_ignores` | violates `ReturnedHitSatisfied` | 330,935 | 4.5 |
+| `shared_runs_served_no_persist` | violates `ForeignPersistIntentDurable` | 56,423 | 2.8 |
+| `shared_runs_attach_nohold` | violates `ReleaseRefusalNeverFailsSharedRun` | 5,246 | 1.2 |
+| `shared_runs_join_unchecked` | violates `ForeignWaitersHoldRequired` | 5,800 | 1.4 |
+| `probe_shared_runs_served` | violates `ProbeNoServed` | 33,554 | 1.8 |
+| `probe_shared_runs_live_served` | violates `ProbeNoServed` | 9,146 | 1.2 |
+| `probe_shared_runs_hit` | violates `ProbeNoHitDecision` | 62,291 | 3.2 |
+| `probe_shared_runs_not_found` | violates `ProbeNoNotFound` | 20,107 | 1.7 |
+| `probe_shared_runs_attach_held` | violates `ProbeNoAttachHeld` | 5,246 | 1.4 |
+| `probe_shared_runs_bind_excluded` | violates `ProbeNoExcluded` | 1,357 | 0.4 |
+| `probe_shared_runs_borrow_excluded` | violates `ProbeNoExcluded` | 5,781 | 1.1 |
+| `probe_shared_runs_own_run` | violates `ProbeNoOwnRun` | 174,435 | 5.2 |
+| `probe_shared_runs_producer_left` | violates `ProbeNoFnCompleteAfterProducerLeft` | 1,214 | 0.5 |
+| `probe_shared_runs_publish_after_release` | violates `ProbeNoPublishAfterProducerRelease` | 25,381 | 1.5 |
+| `probe_shared_runs_served_during_cleanup` | violates `ProbeNoServedDuringCleanup` | 1,474,902 | 7.0 |
+| `part_sources_merge` | clean | 49,244 | 3.1 |
+| `part_sources_import` | clean | 23,387,334 | 423.0 |
+| `part_sources_late_offer_over_native` | violates `OnePartWriter` | 38,115 | 3.0 |
+| `part_sources_not_sticky` | clean | 52,104 | 3.3 |
+| `part_sources_imported_predicate` | violates `ManagedOnlyWithSource` | 1,085 | 0.4 |
+| `probe_part_sources_armed_native` | violates `ProbeArmedCloudNative` | 832 | 0.4 |
+| `probe_part_sources_late_offer` | violates `ProbeLateOfferInstalled` | 11,443 | 2.1 |
+| `probe_part_sources_shell` | violates `ProbeShellAcquired` | 528 | 0.5 |
+| `probe_part_sources_armed_managed` | violates `ProbeArmedWithOfferManaged` | 5,688 | 2.1 |
+| `part_sources_running_guard_off` | violates `NativeRunStaysNative` | 21,389 | 2.3 |
+| `part_sources_tryacquire_guard_only_off` | clean | 23,387,334 | 470.0 |
 
-**Stopped before they finished (11).** These ended with no violation found,
-and the module returns TLC's output only when TLC exits, so a configuration
-stopped by the cap has no progress line unless TLC had printed one before it
-was stopped. Their cap result is not a pass: the model is not checked for them
-on this build.
+`release_prune`, `lazy_import`, `rollback`, `rollback_decode`, `resources`,
+`resources_restart`, `shared_claims` and `shared_claims_prune` take more than
+the 20-minute budget above.
 
-| Configuration | Stopped by | Distinct states when stopped | Seconds | Count in an earlier run |
-| --- | --- | ---: | ---: | --- |
-| `persist_decline_expiry` | 20-minute cap | 33,379,979 | 1,201 | 11,434,888 in 549 s, before the run lifecycle |
-| `resources` | 20-minute cap | 43,023,347 | 1,201 | 27,608,598 in 521 s, before the run lifecycle |
-| `persist_liveness` | 20-minute cap | not known | 1,200 | 2,313,667 in 517 s, before the run lifecycle |
-| `part_sources_import` | 20-minute cap | 36,774,668 | 1,201 | 27,504,854 on 16 CPUs |
-| `part_sources_tryacquire_guard_only_off` | 20-minute cap | not known | 1,200 | 27,504,854 on 16 CPUs |
-| `shared_claims` | 20-minute cap | 46,271,908 | 1,201 | about 205 million, 90 minutes at ten workers (its `.cfg` header) |
-| `shared_claims_prune` | 20-minute cap | 45,378,324 | 1,200 | about 309 million (its `.cfg` header) |
-| `shared_claims_resources` | 20-minute cap | 35,627,873 | 1,201 | none recorded |
-| `container_joint_restore` | one-hour limit | 12,861,136 | 629 | 5,660,086 in 167 s, before the run lifecycle |
-| `resources_latedep` | one-hour limit | 17,671,459 | 605 | 3,510,650 in 108 s, before the run lifecycle |
-| `resources_requirement_growth` | one-hour limit | 8,931,149 | 365 | 4,642,858 in 108 s, before the run lifecycle |
-
-**Skipped (10).** We skipped ten configurations because earlier runs exceeded
-the 20-minute cap or model growth suggested they would exceed it this time:
-
-- `lazy_import` (4,191 s at 168,076,353 states) and `rollback_decode`
-  (1,936 s at 100,445,634). Both were measured on an earlier model, and the
-  model has grown since: `lazy` went from 2,601,301 states to 8,082,755.
-- `container_part_restart` (1,255 s at 34,893,206 states) and
-  `snapshot_prefetch_apart` (1,836 s at about 216 million states).
-- `resources_restart`: stopped at its own cap after 5,401 s at 274,152,504
-  states.
-- `attach_error_adoption` (17,010,279 states in 333 s) and
-  `persist_decline_live` (6,980,920 states in 228 s) finished before the run
-  lifecycle, but did not finish in 20 minutes on four cores on the model
-  before the run's end was merged. The model has grown since.
-- `release_prune` (938 s at 48,956,036 states), `rollback` (744 s at
-  43,532,245) and `resources_latedep_recheck` (1,190 s at 44,941,765): each
-  was measured before the run lifecycle, and the configurations that make
-  calls grew by 2 to 5 times with it.
-
-**Not run (10).** The hour limit ended the run before these started:
-`snapshot_prefetch`, `recipe_merge`, `persist`, `recipe_expiry`,
-`shared_runs_hit`, `snapshot_prefetch_await_liveness`,
-`decode_cancel_liveness`, `resources_latedep_cascade`, `lazy_parts_delegate`
-and `attach_release_reader`.
-
-`Quick` held 18 configurations at the end of the run lifecycle model.
-`release_inflight` (the same scenario as `release_claim_race`) left it,
-because it takes more than 30 seconds now; `orphaned_lease` joined it. The
-shared runs below add 13, so it holds 31 now. On four cores it takes about 4
-minutes (3 minutes 44 seconds measured), and with four TLC JVMs running at
-once it peaks at about 14 GiB of memory. On a smaller machine the kernel
-kills JVMs, which shows as `Killed` in the output of a configuration.
+`Quick` runs the 81 configurations of `CacheLifecycle` and `SnapshotChain`
+that take at most 20 seconds on one core, and the 7 of `ClientLifecycle`. On
+four dedicated CPUs with nothing cached, it took 2 minutes 16 seconds and
+about 2.5 GiB of memory.
 
 ## Shared runs
 
@@ -1215,11 +1087,7 @@ another session when the two are the same call or in one equivalence class
 (`cache_shared_runs.go`). The joining call is a **foreign waiter**. The model
 describes this under the constant `ModelSharedRuns`, which every
 configuration sets. It is `FALSE` in all the older ones, where the new record
-fields have one fixed inert value, so the older configurations keep the state
-counts of [Re-measured configurations](#re-measured-configurations) exactly.
-The 22 configurations of that table ran again on this model, and each clean
-one has the state count it had in that table. `orphaned_lease` and
-`persist_decline_adopt` stop at their first violation, so their counts vary.
+fields have one fixed inert value, so it adds no state to them.
 
 The constant `ModelClosing` adds the session's closing, with the same rule: it
 is `FALSE` in every configuration but the closing ones, and the new record
@@ -1387,43 +1255,43 @@ the liveness configurations. They use `CHOOSE`, so none of these declares a
 symmetry. The liveness configurations list no invariants and no symmetry,
 because TLC's symmetry is unsound with liveness.
 
-| Configuration | What it covers | Outcome | States | TLC seconds |
-| --- | --- | --- | ---: | ---: |
-| `shared_runs` | two sessions, two calls of one class; the run decides for the foreign waiter; persistence intent on; no release | clean | 121,801 | 4 |
-| `shared_runs_fail` | the run's fn and its publication's attachment may fail | clean | 220,941 | 7 |
-| `shared_runs_bind` | the run binds its result to its session (`BindToSession`, handle `h1`) | clean | 691,245 | 19 |
-| `shared_runs_expire` | the run's result may expire before the decision | clean | 406,211 | 13 |
-| `shared_runs_attach` | an earlier entry, and the producer's release in the attachment window (`SharedEarlierScenario`) | clean | 935,677 | 35 |
-| `shared_runs_borrow` | the run's resolver borrows a result that requires `h1` (`SharedEarlierScenario`) | clean | 902,464 | 34 |
-| `shared_runs_hit` | an earlier entry of the class that the decision may pick over the run's result (`SharedThreeScenario`) | clean | 8,700,912 | 387 |
-| `shared_runs_release` | the first session's release at any point, either session as the producer | clean | 4,192,562 | 110 |
-| `shared_runs_live` | fair scheduling, one call (`SharedTwoScenario`), `EventuallyTerminal` | clean | 29,001 | 5 |
-| `shared_runs_live_release` | as `shared_runs_live`, and the producer's session may be released | clean | 519,794 | 111 |
-| `shared_runs_closing` | as `shared_runs_release`, and the first session begins to close before its release: its run's fn may fail, and no call of the other session joins its runs afterwards | clean | 5,170,227 | 140 |
-| `shared_runs_closing_live` | as `shared_runs_live_release`, with the closing | clean | 631,595 | 143 |
+| Configuration | What it covers | Outcome | States |
+| --- | --- | --- | ---: |
+| `shared_runs` | two sessions, two calls of one class; the run decides for the foreign waiter; persistence intent on; no release | clean | 121,801 |
+| `shared_runs_fail` | the run's fn and its publication's attachment may fail | clean | 220,941 |
+| `shared_runs_bind` | the run binds its result to its session (`BindToSession`, handle `h1`) | clean | 691,245 |
+| `shared_runs_expire` | the run's result may expire before the decision | clean | 406,211 |
+| `shared_runs_attach` | an earlier entry, and the producer's release in the attachment window (`SharedEarlierScenario`) | clean | 935,677 |
+| `shared_runs_borrow` | the run's resolver borrows a result that requires `h1` (`SharedEarlierScenario`) | clean | 902,464 |
+| `shared_runs_hit` | an earlier entry of the class that the decision may pick over the run's result (`SharedThreeScenario`) | clean | 8,700,912 |
+| `shared_runs_release` | the first session's release at any point, either session as the producer | clean | 4,192,562 |
+| `shared_runs_live` | fair scheduling, one call (`SharedTwoScenario`), `EventuallyTerminal` | clean | 29,001 |
+| `shared_runs_live_release` | as `shared_runs_live`, and the producer's session may be released | clean | 519,794 |
+| `shared_runs_closing` | as `shared_runs_release`, and the first session begins to close before its release: its run's fn may fail, and no call of the other session joins its runs afterwards | clean | 5,170,227 |
+| `shared_runs_closing_live` | as `shared_runs_live_release`, with the closing | clean | 631,595 |
 
-Sizes are from TLC 1.7.4 with four workers on four cores of the same kind of
-machine as the table above, `-Xmx8g`. A scenario with two sessions that may
-both be released (`shared_runs_release`, `shared_runs_attach` with
-`ReleaseSessions = AllSessions`) was measured once and not kept: it reached
-30,825,204 states in 16 minutes 41 seconds and 16,753,298 states in 9 minutes
-50 seconds. `shared_runs_release` releases the first session only, and either
-session may be the producer, which covers both the producer's release and the
-foreign waiter's own.
+Sizes are tlx's distinct states, and [The full suite on the current
+model](#the-full-suite-on-the-current-model) has each configuration's time. A
+scenario with two sessions that may both be released (`shared_runs_release`,
+`shared_runs_attach` with `ReleaseSessions = AllSessions`) was measured once
+with TLC and not kept: it reached 30,825,204 and 16,753,298 states.
+`shared_runs_release` releases the first session only, and either session may
+be the producer, which covers both the producer's release and the foreign
+waiter's own.
 
 Mutations: each drops one rule and must violate the named property. They stop
 at the first violation, so their counts vary from run to run.
 
 | Configuration | Rule dropped | Violates | States |
 | --- | --- | --- | ---: |
-| `shared_runs_decide_under_producer` | the decision claims the entry for the producer's session | `ReturnedOwned` | 48,743 |
-| `shared_runs_takes_failure` | a foreign waiter returns the run's failure | `ForeignFailureIsOwn` | 2,804 |
-| `shared_runs_bind_keeps` | binding the run to its session does not exclude its foreign waiters | `NoForeignWaiterOnBoundRun` | 1,208 |
-| `shared_runs_decide_ignores` | the decision skips the session-resource filter | `ReturnedHitSatisfied` | 279,414 |
-| `shared_runs_served_no_persist` | a served foreign waiter does not apply its own persistence request | `ForeignPersistIntentDurable` | 53,462 |
-| `shared_runs_attach_nohold` | the producer's release fails the attachment while a foreign waiter waits | `ReleaseRefusalNeverFailsSharedRun` | 5,129 |
-| `shared_runs_join_unchecked` | a call joins a run without checking the handles its result requires | `ForeignWaitersHoldRequired` | 9,517 |
-| `shared_runs_closing_joins` | a call joins a run whose producer's session is closing | `NoJoinOnClosingRun` | 1,954 |
+| `shared_runs_decide_under_producer` | the decision claims the entry for the producer's session | `ReturnedOwned` | 53,560 |
+| `shared_runs_takes_failure` | a foreign waiter returns the run's failure | `ForeignFailureIsOwn` | 3,501 |
+| `shared_runs_bind_keeps` | binding the run to its session does not exclude its foreign waiters | `NoForeignWaiterOnBoundRun` | 1,357 |
+| `shared_runs_decide_ignores` | the decision skips the session-resource filter | `ReturnedHitSatisfied` | 330,935 |
+| `shared_runs_served_no_persist` | a served foreign waiter does not apply its own persistence request | `ForeignPersistIntentDurable` | 56,423 |
+| `shared_runs_attach_nohold` | the producer's release fails the attachment while a foreign waiter waits | `ReleaseRefusalNeverFailsSharedRun` | 5,246 |
+| `shared_runs_join_unchecked` | a call joins a run without checking the handles its result requires | `ForeignWaitersHoldRequired` | 5,800 |
+| `shared_runs_closing_joins` | a call joins a run whose producer's session is closing | `NoJoinOnClosingRun` | 2,338 |
 
 Probes: each probe configuration defines a witness for a path of a pass
 configuration and must violate it, so that the scenario of that configuration
@@ -1432,16 +1300,16 @@ at the first violation, so their counts vary too.
 
 | Probe configuration | Path reached | States |
 | --- | --- | ---: |
-| `probe_shared_runs_served` | the run serves a foreign waiter its result (`ProbeNoServed`) | 26,729 |
-| `probe_shared_runs_live_served` | the same, in the scenario of `shared_runs_live` (`ProbeNoServed`) | 6,271 |
-| `probe_shared_runs_not_found` | the decision finds nothing because the result expired (`ProbeNoNotFound`) | 15,118 |
-| `probe_shared_runs_bind_excluded` | binding excludes a foreign waiter (`ProbeNoExcluded`) | 680 |
-| `probe_shared_runs_borrow_excluded` | a borrowed result excludes a foreign waiter (`ProbeNoExcluded`) | 6,221 |
-| `probe_shared_runs_own_run` | a foreign waiter runs the call itself and completes (`ProbeNoOwnRun`) | 175,050 |
-| `probe_shared_runs_producer_left` | the fn returns after the producer's own call left, a foreign waiter still waiting (`ProbeNoFnCompleteAfterProducerLeft`) | 1,409 |
-| `probe_shared_runs_publish_after_release` | the run publishes while its producer's session is released, a foreign waiter still waiting (`ProbeNoPublishAfterProducerRelease`) | 19,048 |
-| `probe_shared_runs_served_during_cleanup` | a foreign waiter is served while the run still holds its operation on the released producer's session (`ProbeNoServedDuringCleanup`) | 744,414 |
-| `probe_shared_runs_hit` | the decision picks an earlier entry, not the run's result (`ProbeNoHitDecision`) | 58,575 |
-| `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,345 |
-| `probe_shared_runs_closing_served` | the run still serves a foreign waiter while its producer's session is closing (`ProbeNoServedWhileClosing`) | 585,403 |
-| `probe_shared_runs_closing_own_run` | the closing failed the run, and a foreign waiter ran the call itself and completed (`ProbeNoOwnRunAfterClosingFail`) | 1,744,773 |
+| `probe_shared_runs_served` | the run serves a foreign waiter its result (`ProbeNoServed`) | 33,554 |
+| `probe_shared_runs_live_served` | the same, in the scenario of `shared_runs_live` (`ProbeNoServed`) | 9,146 |
+| `probe_shared_runs_not_found` | the decision finds nothing because the result expired (`ProbeNoNotFound`) | 20,107 |
+| `probe_shared_runs_bind_excluded` | binding excludes a foreign waiter (`ProbeNoExcluded`) | 1,357 |
+| `probe_shared_runs_borrow_excluded` | a borrowed result excludes a foreign waiter (`ProbeNoExcluded`) | 5,781 |
+| `probe_shared_runs_own_run` | a foreign waiter runs the call itself and completes (`ProbeNoOwnRun`) | 174,435 |
+| `probe_shared_runs_producer_left` | the fn returns after the producer's own call left, a foreign waiter still waiting (`ProbeNoFnCompleteAfterProducerLeft`) | 1,214 |
+| `probe_shared_runs_publish_after_release` | the run publishes while its producer's session is released, a foreign waiter still waiting (`ProbeNoPublishAfterProducerRelease`) | 25,381 |
+| `probe_shared_runs_served_during_cleanup` | a foreign waiter is served while the run still holds its operation on the released producer's session (`ProbeNoServedDuringCleanup`) | 1,474,902 |
+| `probe_shared_runs_hit` | the decision picks an earlier entry, not the run's result (`ProbeNoHitDecision`) | 62,291 |
+| `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,246 |
+| `probe_shared_runs_closing_served` | the run still serves a foreign waiter while its producer's session is closing (`ProbeNoServedWhileClosing`) | 574,469 |
+| `probe_shared_runs_closing_own_run` | the closing failed the run, and a foreign waiter ran the call itself and completed (`ProbeNoOwnRunAfterClosingFail`) | 2,522,325 |
