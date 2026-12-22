@@ -93,6 +93,15 @@ func TestTermEntries(t *testing.T) {
 	require.Equal(t, []uint64{number}, c.TermEntries(ev.SelfDigest, []digest.Digest{digA}))
 	require.Nil(t, c.TermEntries(digest.FromString("another operation"), []digest.Digest{digB}))
 	require.Nil(t, c.TermEntries(ev.SelfDigest, []digest.Digest{digest.FromString("unknown input")}))
+
+	// TermOutput also names the class the term returns, by a digest a later
+	// term can take as an input.
+	entries, output := c.TermOutput(ev.SelfDigest, []digest.Digest{digB})
+	require.Equal(t, []uint64{number}, entries)
+	require.Equal(t, []uint64{number}, c.EquivalentEntries(output.String()))
+	entries, output = c.TermOutput(digest.FromString("another operation"), []digest.Digest{digB})
+	require.Nil(t, entries)
+	require.Empty(t, output)
 }
 
 // A stored part is available while the value it belongs to is: the entry's

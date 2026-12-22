@@ -16,6 +16,7 @@ import (
 type remoteReadOps interface {
 	EquivalentEntries(string) []uint64
 	TermEntries(digest.Digest, []digest.Digest) []uint64
+	TermOutput(digest.Digest, []digest.Digest) ([]uint64, digest.Digest)
 	EntriesHeld([]uint64, int) []EntryHeld
 	CacheHoldings(CacheID, []uint64) []RemoteHeldEntry
 	EntryInfo(uint64) (RemoteEntryInfo, bool)
@@ -41,6 +42,8 @@ func remoteReadsScript(ops remoteReadOps) []string {
 		field := fmt.Sprintf("writes-%d", i)
 		note("class "+field, ops.EquivalentEntries(testDigest(field).String()))
 		note("term "+field, ops.TermEntries(testDigest(field+"-self"), nil))
+		entries, output := ops.TermOutput(testDigest(field+"-self"), nil)
+		note("term output "+field, entries, output)
 	}
 	note("class content", ops.EquivalentEntries(testDigest("writes-content").String()))
 	note("class unknown", ops.EquivalentEntries(testDigest("reads-unknown").String()))
