@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +44,39 @@ const layerApplyWorkers = 8
 // layerApplyBufferedMax is the largest file a worker writes: its bytes are
 // read from the tar into memory first. The goroutine reading the tar writes
 // larger files itself.
-const layerApplyBufferedMax = 1 << 20
+const (
+	layerApplyBufferedShift = 20
+	layerApplyBufferedMax   = 1 << layerApplyBufferedShift
+)
+
+// layerFileBufs keeps the buffers that files are read into for the workers,
+// one pool for each power of two from 1<<layerFileBufMinShift bytes to
+// layerApplyBufferedMax, so that a small file takes a small buffer.
+var layerFileBufs [layerApplyBufferedShift - layerFileBufMinShift + 1]sync.Pool
+
+const layerFileBufMinShift = 12
+
+// getLayerFileBuf returns a buffer of size bytes, at most
+// layerApplyBufferedMax, which putLayerFileBuf takes back.
+func getLayerFileBuf(size int64) *[]byte {
+	class := layerFileBufClass(size)
+	if buf, ok := layerFileBufs[class].Get().(*[]byte); ok {
+		*buf = (*buf)[:size]
+		return buf
+	}
+	buf := make([]byte, size, 1<<(layerFileBufMinShift+class))
+	return &buf
+}
+
+func putLayerFileBuf(buf *[]byte) {
+	layerFileBufs[layerFileBufClass(int64(cap(*buf)))].Put(buf)
+}
+
+// layerFileBufClass is the index in layerFileBufs of the pool whose buffers
+// hold size bytes.
+func layerFileBufClass(size int64) int {
+	return max(bits.Len64(uint64(max(size, 1)-1)), layerFileBufMinShift) - layerFileBufMinShift
+}
 
 // NewLayerApplier returns the engine's applier for image layers. It extracts
 // a layer into a snapshot's directory as containerd's file system applier
@@ -869,8 +902,9 @@ func (x *layerExtraction) create(path string, hdr *tar.Header, reader io.Reader)
 	//nolint:staticcheck // TypeRegA is deprecated but we may still receive an external tar with TypeRegA
 	case tar.TypeReg, tar.TypeRegA:
 		if hdr.Size <= layerApplyBufferedMax {
-			data := make([]byte, hdr.Size)
-			if _, err := io.ReadFull(reader, data); err != nil {
+			data := getLayerFileBuf(hdr.Size)
+			if _, err := io.ReadFull(reader, *data); err != nil {
+				putLayerFileBuf(data)
 				return err
 			}
 			x.queued[path] = struct{}{}
@@ -931,7 +965,9 @@ var beforeLayerFileWrite = func(string) error { return nil }
 type layerFile struct {
 	path string
 	hdr  *tar.Header
-	data []byte
+	// data is the file's bytes, in a buffer of getLayerFileBuf's, which the
+	// layerFileWriters it is handed to gives back.
+	data *[]byte
 }
 
 // layerFileWriters writes regular files handed to it, on
@@ -965,6 +1001,7 @@ func startLayerFileWriters(ctx context.Context) *layerFileWriters {
 						w.fail(err)
 					}
 				}
+				putLayerFileBuf(f.data)
 				w.pending.Done()
 			}
 		})
@@ -972,8 +1009,10 @@ func startLayerFileWriters(ctx context.Context) *layerFileWriters {
 	return w
 }
 
+// write hands f to a worker, which writes it unless the writing has failed.
 func (w *layerFileWriters) write(f layerFile) error {
 	if err := w.failed(); err != nil {
+		putLayerFileBuf(f.data)
 		return err
 	}
 	w.pending.Add(1)
@@ -981,6 +1020,7 @@ func (w *layerFileWriters) write(f layerFile) error {
 	case w.files <- f:
 		return nil
 	case <-w.ctx.Done():
+		putLayerFileBuf(f.data)
 		w.pending.Done()
 		return w.ctx.Err()
 	}
@@ -1016,7 +1056,7 @@ func writeQueuedLayerFile(ctx context.Context, f layerFile) error {
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(f.data)
+	_, err = file.Write(*f.data)
 	if err1 := file.Close(); err == nil {
 		err = err1
 	}

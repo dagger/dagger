@@ -382,6 +382,7 @@ func (cm *snapshotManager) LeaseExistingSnapshot(ctx context.Context, snapshotID
 // PinSnapshot protects an existing snapshot and its ancestry independently of
 // any donor or ambient operation lease. It never downloads content.
 func (cm *snapshotManager) PinSnapshot(ctx context.Context, snapshotID string) (_ ImmutableRef, rerr error) {
+	ctx = cm.withLeaseNamespace(ctx)
 	pin, pinnedCtx, err := cm.newResourcePin(ctx)
 	if err != nil {
 		return nil, err

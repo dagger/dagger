@@ -128,6 +128,9 @@ func slowWorkers(t *testing.T) {
 	})
 }
 
+// SlowWorkers is slowWorkers for the package's external tests.
+var SlowWorkers = slowWorkers
+
 func setBeforeLayerFileWrite(t *testing.T, f func(string) error) {
 	beforeLayerFileWrite = f
 	t.Cleanup(func() { beforeLayerFileWrite = func(string) error { return nil } })

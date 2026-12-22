@@ -272,8 +272,9 @@ func (s *snapshotFiles) close() {
 	}
 }
 
-// fileHashBuffers keeps the buffers that files are read into to be hashed.
-var fileHashBuffers = sync.Pool{New: func() any {
+// fileCopyBuffers keeps the buffers that a file's bytes are copied through,
+// to be hashed or written.
+var fileCopyBuffers = sync.Pool{New: func() any {
 	b := make([]byte, 256<<10)
 	return &b
 }}
@@ -289,8 +290,8 @@ func hashFile(f *os.File, size int64) (contentSum, error) {
 		return sum, errors.Errorf("%s is not the regular file of %d bytes that the tar entry is", f.Name(), size)
 	}
 	h := sha256.New()
-	buf := fileHashBuffers.Get().(*[]byte)
-	defer fileHashBuffers.Put(buf)
+	buf := fileCopyBuffers.Get().(*[]byte)
+	defer fileCopyBuffers.Put(buf)
 	n, err := io.CopyBuffer(h, io.LimitReader(f, size), *buf)
 	if err != nil {
 		return sum, err
