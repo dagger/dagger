@@ -24,6 +24,7 @@ type Container = core.Container
 type ContainerAsServiceOpts = core.ContainerAsServiceOpts
 type ContainerOpts = core.ContainerOpts
 type ContainerWithExposedPortOpts = core.ContainerWithExposedPortOpts
+type ContainerWithFileOpts = core.ContainerWithFileOpts
 type ContainerWithMountedCacheOpts = core.ContainerWithMountedCacheOpts
 type Directory = core.Directory
 type DirectoryFilterOpts = core.DirectoryFilterOpts
