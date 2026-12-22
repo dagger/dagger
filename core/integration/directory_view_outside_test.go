@@ -512,6 +512,37 @@ func (DirectorySuite) TestHiddenReadsStayInTheView(ctx context.Context, t *testc
 		commit, err := host(dir).Directory("app").AsGit().Head().CommitSHA(ctx)
 		require.NoError(t, err)
 		require.Equal(t, head, commit)
+
+		// A repository that the subdirectory's own files send out of it is
+		// not followed: Git has the subdirectory and nothing around it. Each
+		// repository and file here was made by the test, beside the subdirectory.
+		gitOut := func(dir string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(out))
+		}
+		t.Run("gitfile", func(ctx context.Context, t *testctx.T) {
+			dir := t.TempDir()
+			writeTree(t, dir, map[string]string{"app/main.txt": nonce, "outside/outside.txt": nonce}, nil)
+			gitRepo(filepath.Join(dir, "outside"), "outside")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "app", ".git"), []byte("gitdir: ../outside/.git\n"), 0o644))
+			_, err := host(dir).Directory("app").AsGit().Head().CommitSHA(ctx)
+			require.Error(t, err, "Git must not follow a gitfile out of the subdirectory")
+		})
+		t.Run("alternates", func(ctx context.Context, t *testctx.T) {
+			// The subdirectory's repository has no object of its commit; the
+			// repository beside it has.
+			dir := t.TempDir()
+			writeTree(t, dir, map[string]string{"outside/outside.txt": nonce}, nil)
+			outsideHead := gitRepo(filepath.Join(dir, "outside"), "outside")
+			gitOut(dir, "init", "-q", "app")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "app", ".git", "objects", "info", "alternates"), []byte("../../../outside/.git/objects\n"), 0o644))
+			gitOut(filepath.Join(dir, "app"), "update-ref", "HEAD", outsideHead)
+			_, err := host(dir).Directory("app").AsGit().Head().Tree().File("outside.txt").Contents(ctx)
+			require.Error(t, err, "Git must not read the objects of a repository beside the subdirectory")
+		})
 	})
 
 	t.Run("unreadable ignore file", func(ctx context.Context, t *testctx.T) {
