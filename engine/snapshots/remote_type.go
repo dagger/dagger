@@ -71,6 +71,31 @@ type ExportStats struct {
 	// BlobBytes the size of the blobs computed from them.
 	RawBytes  int64
 	BlobBytes int64
+	// RecompressedContents counts the content blobs the diffed layers'
+	// splits compressed whose blob the store already held when they
+	// committed it: the compression made the stored blob again and the
+	// commit kept the stored one. RecompressedBlobBytes is those blobs' size
+	// and RecompressedRawBytes the size of the files they hold, which is what
+	// the compression read. A file that a layer holds twice counts once for
+	// its second copy.
+	RecompressedContents  int
+	RecompressedBlobBytes int64
+	RecompressedRawBytes  int64
+	// MemoHitContents counts the content blobs the diffed layers' splits
+	// took from the content memo without compressing the file: the engine
+	// held the blob already. MemoHitBlobBytes is those blobs' size and
+	// MemoHitRawBytes the size of the files, the compression avoided.
+	// MemoUnopened counts the streamed files that could not be hashed from
+	// their snapshot before they were compressed. MemoChecked counts those
+	// that were compressed after they were, and MemoMismatch those of them
+	// whose digest, taken as they were compressed, was not the one taken from
+	// the snapshot.
+	MemoHitContents  int
+	MemoHitBlobBytes int64
+	MemoHitRawBytes  int64
+	MemoUnopened     int
+	MemoChecked      int
+	MemoMismatch     int
 	// DiffTime is computing the diffed layers' blobs: reading the mounts,
 	// archiving, compressing and writing the content. Layers that build at
 	// once each add their own, so it can exceed the export's wall time.
@@ -112,6 +137,15 @@ func (s *ExportStats) Add(o ExportStats) {
 	s.FilesReused += o.FilesReused
 	s.RawBytes += o.RawBytes
 	s.BlobBytes += o.BlobBytes
+	s.RecompressedContents += o.RecompressedContents
+	s.RecompressedBlobBytes += o.RecompressedBlobBytes
+	s.RecompressedRawBytes += o.RecompressedRawBytes
+	s.MemoHitContents += o.MemoHitContents
+	s.MemoHitBlobBytes += o.MemoHitBlobBytes
+	s.MemoHitRawBytes += o.MemoHitRawBytes
+	s.MemoUnopened += o.MemoUnopened
+	s.MemoChecked += o.MemoChecked
+	s.MemoMismatch += o.MemoMismatch
 	s.DiffTime += o.DiffTime
 	s.CompressTime += o.CompressTime
 	s.LockWait += o.LockWait

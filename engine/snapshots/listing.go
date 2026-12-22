@@ -5,8 +5,10 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -64,6 +66,11 @@ const (
 	paxContentFormat = "DAGGER.content.format"
 	paxContentKeys   = "DAGGER.content.keys"
 	paxContentPrefix = "DAGGER.content."
+	// paxContentUncompressed is the digest of the file's bytes, which the
+	// blob compresses: an engine that holds the blob from this listing knows
+	// the blob for a file with that digest, and compresses no such file
+	// again (contentMemo).
+	paxContentUncompressed = "DAGGER.content.uncompressed"
 )
 
 // paxBasicKeys are the PAX records archive/tar writes from a header's own
@@ -101,13 +108,13 @@ func listingMediaType(t compression.Type) (listing, content string, ok bool) {
 // listing. What a differ writes through it is the layer's tar; what reaches
 // the differ's blob is the listing, compressed by compress, and the body of
 // each file of at least ListingInlineMax bytes goes into a content blob of
-// its own in cs, compressed by compress as well. The differ labels the
-// listing with the digest of the tar it wrote, which is the layer's diff ID
-// whether it travels as a tar or as a listing. contents returns the content
-// blobs of the last listing written, in the order it first names them, each
-// once, after its writer has closed.
-func listingCompressor(ctx context.Context, cs content.Store, compress compression.Compressor, contentType, ref string) (_ compression.Compressor, contents func() []ocispecs.Descriptor) {
-	var listed []ocispecs.Descriptor
+// its own in sink's store, compressed by compress as well, unless the sink's
+// memo holds the blob already. The differ labels the listing with the digest
+// of the tar it wrote, which is the layer's diff ID whether it travels as a
+// tar or as a listing. result returns what the split of the last listing
+// written made of the layer, after its writer has closed.
+func listingCompressor(ctx context.Context, compress compression.Compressor, sink listingSink) (_ compression.Compressor, result func() splitResult) {
+	var res splitResult
 	return func(dest io.Writer, mediaType string) (io.WriteCloser, error) {
 		listing, err := compress(dest, mediaType)
 		if err != nil {
@@ -117,7 +124,7 @@ func listingCompressor(ctx context.Context, cs content.Store, compress compressi
 		w := &listingWriter{buf: buf, done: make(chan struct{})}
 		go func() {
 			defer close(w.done)
-			split, err := splitLayerTar(ctx, cs, buf, listing, compress, contentType, ref)
+			split, err := splitLayerTar(ctx, buf, listing, sink.with(compress))
 			if err == nil {
 				// The tar reader stops at the archive's end; what the
 				// differ writes after it is read, so its writes end.
@@ -127,10 +134,71 @@ func listingCompressor(ctx context.Context, cs content.Store, compress compressi
 				err = cerr
 			}
 			buf.CloseWithError(err)
-			listed, w.err = split, err
+			res, w.err = split, err
 		}()
 		return w, nil
-	}, func() []ocispecs.Descriptor { return listed }
+	}, func() splitResult { return res }
+}
+
+// listingSink is where a layer's split puts the content blobs of its files,
+// and what it knows of them before it compresses a file.
+type listingSink struct {
+	cs          content.Store
+	compress    compression.Compressor
+	contentType string
+	// ref names the blobs' writers.
+	ref string
+	// memo, when set, holds the blobs the engine has already (contentMemo).
+	memo *contentMemo
+	// files, when set, opens the files of the layer's snapshot, to hash a
+	// file that the split streams before it compresses.
+	files *snapshotFiles
+}
+
+func (k listingSink) with(compress compression.Compressor) listingSink {
+	k.compress = compress
+	return k
+}
+
+// splitResult is what a layer's split made of the layer.
+type splitResult struct {
+	// contents are the content blobs the listing names, in the order it
+	// first names them, each once.
+	contents []ocispecs.Descriptor
+	// compressed holds those of contents that some file of the layer was
+	// compressed to.
+	compressed map[digest.Digest]bool
+	// recompressed is what the split compressed of the content blobs the
+	// store already held.
+	recompressed contentsRecompressed
+	// memoized is what the split found in the memo instead of compressing.
+	memoized contentsMemoized
+}
+
+// contentsRecompressed counts the content blobs a layer's split compressed
+// whose blob the store already held when the split committed it, so that the
+// commit kept the stored blob and the compression's work was not needed: how
+// many, their blobs' size and the size of the files they hold.
+type contentsRecompressed struct {
+	Contents  int
+	BlobBytes int64
+	RawBytes  int64
+}
+
+// contentsMemoized counts the files whose content blob the split took from
+// the memo, and did not compress: how many, their blobs' size and the size of
+// the files. A streamed file's digest is taken before it is compressed, from
+// its file in the snapshot: Unopened counts the streamed files that could not
+// be. Checked counts the streamed files that were compressed after they were
+// hashed from the snapshot, and Mismatch those of them whose digest, taken as
+// they were compressed, was not the one taken from the snapshot.
+type contentsMemoized struct {
+	Contents  int
+	BlobBytes int64
+	RawBytes  int64
+	Unopened  int
+	Checked   int
+	Mismatch  int
 }
 
 // listingWriter is a listing compressor's writer: the layer's tar goes
@@ -342,34 +410,150 @@ func splitBodyWeight(n int64) int64 {
 }
 
 // splitEntry is one entry of a layer's tar on its way into the listing: its
-// body when the listing keeps it, or its content blob, done once compressed.
+// body when the listing keeps it, or its content blob, done once known.
 type splitEntry struct {
 	hdr  *tar.Header
 	body []byte
 	held int64
-	// For a content blob: closed once desc or err is set.
-	done chan struct{}
-	desc ocispecs.Descriptor
-	err  error
+	// For a content blob: closed once desc or err is set. existed says
+	// whether the store already held the blob when the split compressed and
+	// committed it (writeCompressedBlob), and memoized that the split did not
+	// compress the file, because the memo held its blob.
+	done     chan struct{}
+	desc     ocispecs.Descriptor
+	existed  bool
+	memoized bool
+	err      error
+}
+
+// splitter writes the content blobs of one layer's files.
+type splitter struct {
+	listingSink
+	// unopened, checked and mismatch count what contentsMemoized does.
+	unopened, checked, mismatch atomic.Int64
+}
+
+// memoOn reports whether the split looks for a file's blob before it
+// compresses the file: for zstd, whose blob a file's bytes make the same on
+// every engine.
+func (s *splitter) memoOn() bool {
+	return s.memo != nil && s.contentType == MediaTypeContentZstd
+}
+
+// compressInto compresses what body writes into e's content blob. known, when
+// set, is the digest of the bytes body writes, so that they are not hashed
+// again.
+func (s *splitter) compressInto(ctx context.Context, e *splitEntry, body func(io.Writer) error, known digest.Digest) {
+	e.desc, e.existed, e.err = writeCompressedBlob(ctx, s.cs, s.ref+"-content-"+rand.Text(), s.contentType, s.compress, body, known)
+	if e.err != nil {
+		e.err = errors.Wrapf(e.err, "content of %s", e.hdr.Name)
+	}
+}
+
+// remember ends the compression of e's file that lead was held for, or that
+// went with no lead: e's blob, if it was made, is what the file's bytes
+// compress to.
+func (s *splitter) remember(lead *memoLead, e *splitEntry) {
+	var desc *ocispecs.Descriptor
+	if e.err == nil {
+		desc = &e.desc
+	}
+	switch {
+	case lead != nil:
+		lead.finish(desc)
+	case desc != nil:
+		s.memo.note(*desc)
+	}
+}
+
+// writeHeld sets the content blob of a file whose body the split holds, and
+// gives the body back. It runs on one of the layer's workers, which hash the
+// body and look for its blob before they compress it.
+func (s *splitter) writeHeld(ctx context.Context, e *splitEntry, body []byte) {
+	defer close(e.done)
+	write := func(w io.Writer) error { return writeSplitBody(w, body) }
+	if !s.memoOn() {
+		s.compressInto(ctx, e, write, "")
+		return
+	}
+	sum := contentSum(sha256.Sum256(body))
+	desc, hit, lead := s.memo.acquire(ctx, sum, s.contentType)
+	if hit {
+		splitBodies.Put(body)
+		e.desc, e.memoized = desc, true
+		return
+	}
+	s.compressInto(ctx, e, write, sum.digest())
+	s.remember(lead, e)
+}
+
+// writeStreamed sets the content blob of a file too large to hold, which the
+// tar reader tr holds the bytes of. Its digest is taken from its file in the
+// layer's snapshot, so that its blob is found before the file is compressed
+// from the tar. A blob the memo holds is found without reading the tar's
+// bytes of the file, which its reader skips. A file that can't be hashed that
+// way is compressed from the tar, as it is without a memo.
+func (s *splitter) writeStreamed(ctx context.Context, e *splitEntry, tr *tar.Reader) {
+	defer close(e.done)
+	stream := func(w io.Writer) error {
+		_, err := io.CopyN(w, tr, e.hdr.Size)
+		return err
+	}
+	if !s.memoOn() {
+		s.compressInto(ctx, e, stream, "")
+		return
+	}
+	if s.files == nil {
+		s.compressInto(ctx, e, stream, "")
+		s.remember(nil, e)
+		return
+	}
+	sum, err := s.hashSnapshotFile(ctx, e.hdr)
+	if err != nil {
+		s.unopened.Add(1)
+		slog.Debug("content memo: streamed file not hashed from its snapshot", "file", e.hdr.Name, "error", err)
+		s.compressInto(ctx, e, stream, "")
+		s.remember(nil, e)
+		return
+	}
+	desc, hit, lead := s.memo.acquire(ctx, sum, s.contentType)
+	if hit {
+		e.desc, e.memoized = desc, true
+		return
+	}
+	// The digest of the tar's bytes is taken as they are compressed, as
+	// without a memo: it is the one the blob is remembered under.
+	s.compressInto(ctx, e, stream, "")
+	if e.err == nil {
+		s.checked.Add(1)
+		if got, ok := uncompressedOf(e.desc); !ok || got != sum {
+			s.mismatch.Add(1)
+		}
+	}
+	s.remember(lead, e)
+}
+
+func (s *splitter) hashSnapshotFile(ctx context.Context, hdr *tar.Header) (contentSum, error) {
+	f, err := s.files.open(ctx, hdr.Name)
+	if err != nil {
+		return contentSum{}, err
+	}
+	defer f.Close()
+	return hashFile(f, hdr.Size)
 }
 
 // splitLayerTar reads a layer's tar from r and writes its listing to listing
-// and the content blobs of its larger files into cs, compressed by compress
-// as contentType, up to splitWorkers at once. The listing is written in the
-// tar's order, each content's entry once its blob is written. It returns the
-// content blobs in the order the listing first names them, each once.
-func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing io.Writer, compress compression.Compressor, contentType, ref string) ([]ocispecs.Descriptor, error) {
+// and the content blobs of its larger files into sink's store, compressed as
+// its contentType, up to splitWorkers at once, those the sink's memo doesn't
+// hold already. The listing is written in the tar's order, each content's
+// entry once its blob is known. It returns the content blobs in the order the
+// listing first names them, each once, and what the split made of them.
+func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink listingSink) (splitResult, error) {
+	s := &splitter{listingSink: sink}
 	eg, ctx := errgroup.WithContext(ctx)
 	held := semaphore.NewWeighted(splitHeld)
 	workers := make(chan struct{}, splitWorkers)
 	entries := make(chan *splitEntry, 256)
-	writeContent := func(e *splitEntry, body func(io.Writer) error) {
-		e.desc, e.err = writeCompressedBlob(ctx, cs, ref+"-content-"+rand.Text(), contentType, compress, body)
-		if e.err != nil {
-			e.err = errors.Wrapf(e.err, "content of %s", e.hdr.Name)
-		}
-		close(e.done)
-	}
 	eg.Go(func() error {
 		defer close(entries)
 		tr := tar.NewReader(r)
@@ -390,10 +574,7 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 				case <-ctx.Done():
 					return context.Cause(ctx)
 				}
-				writeContent(e, func(w io.Writer) error {
-					_, err := io.CopyN(w, tr, hdr.Size)
-					return err
-				})
+				s.writeStreamed(ctx, e, tr)
 				<-workers
 				if e.err != nil {
 					return e.err
@@ -420,9 +601,7 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 					e.body = nil
 					eg.Go(func() error {
 						defer func() { <-workers }()
-						writeContent(e, func(w io.Writer) error {
-							return writeSplitBody(w, body)
-						})
+						s.writeHeld(ctx, e, body)
 						held.Release(e.held)
 						return e.err
 					})
@@ -435,7 +614,7 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 			}
 		}
 	})
-	var contents []ocispecs.Descriptor
+	res := splitResult{compressed: map[digest.Digest]bool{}}
 	eg.Go(func() error {
 		seen := map[digest.Digest]bool{}
 		tw := tar.NewWriter(listing)
@@ -459,9 +638,22 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 			if e.err != nil {
 				return e.err
 			}
+			switch {
+			case e.memoized:
+				res.memoized.Contents++
+				res.memoized.BlobBytes += e.desc.Size
+				res.memoized.RawBytes += e.hdr.Size
+			case e.existed:
+				res.compressed[e.desc.Digest] = true
+				res.recompressed.Contents++
+				res.recompressed.BlobBytes += e.desc.Size
+				res.recompressed.RawBytes += e.hdr.Size
+			default:
+				res.compressed[e.desc.Digest] = true
+			}
 			if !seen[e.desc.Digest] {
 				seen[e.desc.Digest] = true
-				contents = append(contents, e.desc)
+				res.contents = append(res.contents, e.desc)
 			}
 			if err := tw.WriteHeader(contentHeader(e.hdr, e.desc)); err != nil {
 				return err
@@ -473,9 +665,12 @@ func splitLayerTar(ctx context.Context, cs content.Store, r io.Reader, listing i
 		return tw.Close()
 	})
 	if err := eg.Wait(); err != nil {
-		return nil, err
+		return splitResult{}, err
 	}
-	return contents, nil
+	res.memoized.Unopened = int(s.unopened.Load())
+	res.memoized.Checked = int(s.checked.Load())
+	res.memoized.Mismatch = int(s.mismatch.Load())
+	return res, nil
 }
 
 // contentHeader is the listing's entry for a file whose body is desc: the
@@ -489,6 +684,9 @@ func contentHeader(hdr *tar.Header, desc ocispecs.Descriptor) *tar.Header {
 	entry.PAXRecords[paxContentSize] = strconv.FormatInt(desc.Size, 10)
 	entry.PAXRecords[paxContentRaw] = strconv.FormatInt(hdr.Size, 10)
 	entry.PAXRecords[paxContentFormat] = strconv.Itoa(int(hdr.Format))
+	if uncompressed := desc.Annotations[labels.LabelUncompressed]; uncompressed != "" {
+		entry.PAXRecords[paxContentUncompressed] = uncompressed
+	}
 	var basic []string
 	for k := range hdr.PAXRecords {
 		if paxBasicKeys[k] {
@@ -504,7 +702,7 @@ func contentHeader(hdr *tar.Header, desc ocispecs.Descriptor) *tar.Header {
 }
 
 func clonePAX(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in)+3)
+	out := make(map[string]string, len(in)+5)
 	for k, v := range in {
 		out[k] = v
 	}
@@ -514,11 +712,14 @@ func clonePAX(in map[string]string) map[string]string {
 // writeCompressedBlob writes what write produces, compressed by compress,
 // into the content store as one blob of mediaType, and returns its
 // descriptor, with the uncompressed digest as its annotation, as a layer's
-// has. A blob the store already has is that blob.
-func writeCompressedBlob(ctx context.Context, cs content.Store, ref, mediaType string, compress compression.Compressor, write func(io.Writer) error) (_ ocispecs.Descriptor, rerr error) {
+// has. A blob the store already has is that blob, and existed says the store
+// had it: the compression made a blob the store held, and its commit kept the
+// stored one. known, when set, is the digest of the bytes write produces, taken
+// ahead by the caller, and they are not hashed again.
+func writeCompressedBlob(ctx context.Context, cs content.Store, ref, mediaType string, compress compression.Compressor, write func(io.Writer) error, known digest.Digest) (_ ocispecs.Descriptor, existed bool, rerr error) {
 	cw, err := content.OpenWriter(ctx, cs, content.WithRef(ref), content.WithDescriptor(ocispecs.Descriptor{MediaType: mediaType}))
 	if err != nil {
-		return ocispecs.Descriptor{}, errors.Wrap(err, "open content writer")
+		return ocispecs.Descriptor{}, false, errors.Wrap(err, "open content writer")
 	}
 	defer func() {
 		if cw != nil {
@@ -528,46 +729,58 @@ func writeCompressedBlob(ctx context.Context, cs content.Store, ref, mediaType s
 		}
 	}()
 	if err := cw.Truncate(0); err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	buf := bufio.NewWriterSize(cw, 128<<10)
 	// The contents' uncompressed digest, taken beside their compression
-	// (layerDigester).
-	raw := newLayerDigester()
-	defer raw.Close()
+	// (layerDigester), unless the caller took it.
+	var raw *layerDigester
 	var dest io.WriteCloser = nopWriteCloser{buf}
 	if compress != nil {
 		if dest, err = compress(buf, mediaType); err != nil {
-			return ocispecs.Descriptor{}, errors.Wrap(err, "compress")
+			return ocispecs.Descriptor{}, false, errors.Wrap(err, "compress")
 		}
 	}
-	if err := write(io.MultiWriter(dest, raw)); err != nil {
+	var out io.Writer = dest
+	if known == "" {
+		raw = newLayerDigester()
+		defer raw.Close()
+		out = io.MultiWriter(dest, raw)
+	}
+	if err := write(out); err != nil {
 		_ = dest.Close()
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	if err := dest.Close(); err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	if err := buf.Flush(); err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	dgst := cw.Digest()
-	lbls := map[string]string{labels.LabelUncompressed: raw.Digest().String()}
-	if err := cw.Commit(ctx, 0, dgst, content.WithLabels(lbls)); err != nil && !cerrdefs.IsAlreadyExists(err) {
-		return ocispecs.Descriptor{}, errors.Wrap(err, "commit")
+	uncompressed := known
+	if raw != nil {
+		uncompressed = raw.Digest()
+	}
+	lbls := map[string]string{labels.LabelUncompressed: uncompressed.String()}
+	if err := cw.Commit(ctx, 0, dgst, content.WithLabels(lbls)); err != nil {
+		if !cerrdefs.IsAlreadyExists(err) {
+			return ocispecs.Descriptor{}, false, errors.Wrap(err, "commit")
+		}
+		existed = true
 	}
 	_ = cw.Close()
 	cw = nil
 	info, err := cs.Info(ctx, dgst)
 	if err != nil {
-		return ocispecs.Descriptor{}, err
+		return ocispecs.Descriptor{}, false, err
 	}
 	return ocispecs.Descriptor{
 		MediaType:   mediaType,
 		Digest:      dgst,
 		Size:        info.Size,
-		Annotations: map[string]string{labels.LabelUncompressed: raw.Digest().String()},
-	}, nil
+		Annotations: map[string]string{labels.LabelUncompressed: uncompressed.String()},
+	}, existed, nil
 }
 
 type nopWriteCloser struct{ io.Writer }
@@ -619,7 +832,13 @@ func contentOf(hdr *tar.Header, contentType string) (ocispecs.Descriptor, bool, 
 	if err != nil {
 		return ocispecs.Descriptor{}, false, errors.Wrapf(err, "entry %s has an invalid content size", hdr.Name)
 	}
-	return ocispecs.Descriptor{MediaType: contentType, Digest: dgst, Size: size}, true, nil
+	desc := ocispecs.Descriptor{MediaType: contentType, Digest: dgst, Size: size}
+	// A listing written without the record, or with one that isn't a digest,
+	// names the blob alone: the engine has no digest to remember it under.
+	if u := digest.Digest(hdr.PAXRecords[paxContentUncompressed]); u.Validate() == nil {
+		desc.Annotations = map[string]string{labels.LabelUncompressed: u.String()}
+	}
+	return desc, true, nil
 }
 
 func openListing(ctx context.Context, cs content.Provider, listing ocispecs.Descriptor) (io.ReadCloser, error) {

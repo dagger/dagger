@@ -42,6 +42,10 @@ type Store struct {
 	ContentRead atomic.Int64
 	Diffs       atomic.Int64
 	BeforeWrite func([]byte) error
+	// BeforeWriter runs before each content writer the manager and its
+	// differ open, with the descriptor they open it for: the media type of a
+	// diff's blob, whichever differ computes it.
+	BeforeWriter func(ctx context.Context, desc ocispecs.Descriptor) error
 	// AfterCommit runs after each content write commits, on the writer's
 	// goroutine and with its context, before the commit returns.
 	AfterCommit func(ctx context.Context, dgst digest.Digest)
@@ -432,6 +436,17 @@ func (r observedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (s observedContent) Writer(ctx context.Context, opts ...content.WriterOpt) (content.Writer, error) {
+	if s.owner.BeforeWriter != nil {
+		var wo content.WriterOpts
+		for _, opt := range opts {
+			if err := opt(&wo); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.owner.BeforeWriter(ctx, wo.Desc); err != nil {
+			return nil, err
+		}
+	}
 	writer, err := s.Store.Writer(ctx, opts...)
 	if err != nil {
 		return nil, err

@@ -9,6 +9,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/leases"
 	cerrdefs "github.com/containerd/errdefs"
+	digest "github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 )
@@ -101,14 +102,23 @@ func (p *resourcePin) release(ctx context.Context) error {
 // pinContent checks presence after attachment. AddResource itself accepts
 // absent targets; containerd serializes its writes with the GC mark/sweep.
 func (cm *snapshotManager) pinContent(ctx context.Context, desc ocispecs.Descriptor) (bool, error) {
-	if err := cm.linkContentToContextLease(ctx, desc); err != nil {
-		return false, err
+	_, present, err := cm.pinContentSize(ctx, desc.Digest)
+	return present, err
+}
+
+// pinContentSize is pinContent of the blob dgst, with the blob's size.
+func (cm *snapshotManager) pinContentSize(ctx context.Context, dgst digest.Digest) (int64, bool, error) {
+	if err := cm.linkContentToContextLease(ctx, ocispecs.Descriptor{Digest: dgst}); err != nil {
+		return 0, false, err
 	}
-	_, err := cm.ContentStore.Info(ctx, desc.Digest)
+	info, err := cm.ContentStore.Info(ctx, dgst)
 	if cerrdefs.IsNotFound(err) {
-		return false, nil
+		return 0, false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return 0, false, err
+	}
+	return info.Size, true, nil
 }
 
 type lazyLeaseScopeKey struct{}

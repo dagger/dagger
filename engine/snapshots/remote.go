@@ -156,7 +156,10 @@ type layerBuild struct {
 	desc ocispecs.Descriptor
 	// contents are the listing's content blobs when desc is a listing.
 	contents []ocispecs.Descriptor
-	hasLayer bool
+	// compressed holds those of contents that the build compressed, as
+	// ExportLayer.Computed is for a content blob.
+	compressed map[digest.Digest]bool
+	hasLayer   bool
 	// computed is set when the build computed the layer's blob, as
 	// ExportLayer.Computed is: diffed it, or converted a stored blob.
 	computed    bool
@@ -262,7 +265,10 @@ func (cm *snapshotManager) assembleExportChain(export *chainExport, builds map[s
 	// A listing's content blobs go just before it, each once in the chain:
 	// a content a later listing names again is already in every prefix that
 	// listing ends.
-	carried := map[digest.Digest]struct{}{}
+	// carried holds where each content went in chain.Layers: a content that
+	// a later layer compressed again is computed, whichever layer named it
+	// first.
+	carried := map[digest.Digest]int{}
 	for i, snapshotID := range export.snapshotIDs {
 		if i == 0 && isScratchSnapshotID(snapshotID) {
 			chain.Prefixes[snapshotID] = 0
@@ -291,10 +297,12 @@ func (cm *snapshotManager) assembleExportChain(export *chainExport, builds map[s
 				return errors.Wrapf(cerrdefs.ErrNotFound, "exported content %s disappeared", desc.Digest)
 			}
 			for _, c := range build.contents {
-				if _, ok := carried[c.Digest]; ok {
+				compressed := build.owner == export && build.compressed[c.Digest]
+				if at, ok := carried[c.Digest]; ok {
+					chain.Layers[at].Computed = chain.Layers[at].Computed || compressed
 					continue
 				}
-				carried[c.Digest] = struct{}{}
+				carried[c.Digest] = len(chain.Layers)
 				present, err := cm.pinContent(export.ctx, c)
 				if err != nil {
 					return err
@@ -302,7 +310,7 @@ func (cm *snapshotManager) assembleExportChain(export *chainExport, builds map[s
 				if !present {
 					return errors.Wrapf(cerrdefs.ErrNotFound, "exported content %s disappeared", c.Digest)
 				}
-				chain.Layers = append(chain.Layers, ExportLayer{Descriptor: c, Computed: build.computed && build.owner == export})
+				chain.Layers = append(chain.Layers, ExportLayer{Descriptor: c, Computed: compressed})
 				chain.Stats.Contents++
 			}
 			if IsListing(desc) {
@@ -379,7 +387,7 @@ func (cm *snapshotManager) buildExportLayer(ctx context.Context, build *layerBui
 	if err != nil {
 		return err
 	}
-	build.desc, build.contents, build.hasLayer, build.computed = result.desc, result.contents, result.hasLayer, result.computed
+	build.desc, build.contents, build.compressed, build.hasLayer, build.computed = result.desc, result.contents, result.compressed, result.hasLayer, result.computed
 	return nil
 }
 

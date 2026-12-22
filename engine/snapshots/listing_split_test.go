@@ -108,7 +108,7 @@ func TestListingSplitRebuildsTheTar(t *testing.T) {
 			listingType, contentType, ok := listingMediaType(comp)
 			require.True(t, ok)
 			compress, _ := comp.Compress(ctx, compression.New(comp))
-			listingCompress, contents := listingCompressor(ctx, cs, compress, contentType, "split-test")
+			listingCompress, result := listingCompressor(ctx, compress, listingSink{cs: cs, contentType: contentType, ref: "split-test"})
 
 			var listingBlob bytes.Buffer
 			w, err := listingCompress(&listingBlob, listingType)
@@ -120,7 +120,7 @@ func TestListingSplitRebuildsTheTar(t *testing.T) {
 
 			// shared-a and shared-b are one content; at-max, the long name,
 			// xattr, nanos and large are one each; under is in the listing.
-			listed := contents()
+			listed := result().contents
 			require.Len(t, listed, 6)
 			for _, c := range listed {
 				require.Equal(t, contentType, c.MediaType)
@@ -155,14 +155,14 @@ func TestListingRebuildFailsWithoutItsContent(t *testing.T) {
 	cs, err := local.NewStore(t.TempDir())
 	require.NoError(t, err)
 	compress, _ := compression.Uncompressed.Compress(ctx, compression.New(compression.Uncompressed))
-	listingCompress, contents := listingCompressor(ctx, cs, compress, MediaTypeContent, "missing-test")
+	listingCompress, result := listingCompressor(ctx, compress, listingSink{cs: cs, contentType: MediaTypeContent, ref: "missing-test"})
 	var listingBlob bytes.Buffer
 	w, err := listingCompress(&listingBlob, MediaTypeListing)
 	require.NoError(t, err)
 	_, err = w.Write(layer)
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
-	require.NoError(t, cs.Delete(ctx, contents()[0].Digest))
+	require.NoError(t, cs.Delete(ctx, result().contents[0].Digest))
 
 	listing := ocispecs.Descriptor{MediaType: MediaTypeListing, Digest: digest.FromBytes(listingBlob.Bytes()), Size: int64(listingBlob.Len())}
 	require.NoError(t, content.WriteBlob(ctx, cs, "listing", bytes.NewReader(listingBlob.Bytes()), listing))
@@ -203,7 +203,7 @@ func TestListingSplitDoesNotHoldTheDiffer(t *testing.T) {
 	listingType, contentType, ok := listingMediaType(compression.Zstd)
 	require.True(t, ok)
 	compress, _ := compression.Zstd.Compress(ctx, compression.New(compression.Zstd))
-	listingCompress, contents := listingCompressor(ctx, cs, compress, contentType, "ahead-test")
+	listingCompress, result := listingCompressor(ctx, compress, listingSink{cs: cs, contentType: contentType, ref: "ahead-test"})
 	var listingBlob bytes.Buffer
 	w, err := listingCompress(&listingBlob, listingType)
 	require.NoError(t, err)
@@ -232,7 +232,7 @@ func TestListingSplitDoesNotHoldTheDiffer(t *testing.T) {
 	}
 	require.NoError(t, w.Close())
 
-	listed := contents()
+	listed := result().contents
 	require.Len(t, listed, 6)
 	listing := ocispecs.Descriptor{MediaType: listingType, Digest: digest.FromBytes(listingBlob.Bytes()), Size: int64(listingBlob.Len())}
 	require.NoError(t, content.WriteBlob(ctx, store, "listing", bytes.NewReader(listingBlob.Bytes()), listing))
@@ -390,7 +390,7 @@ func TestSplitReadsBodiesIntoBuffersItKeeps(t *testing.T) {
 				}
 			}
 			cs, listing := c.held(gate)
-			_, err := splitLayerTar(ctx, cs, bytes.NewReader(layer), listing, compress, contentType, "kept")
+			_, err := splitLayerTar(ctx, bytes.NewReader(layer), listing, listingSink{cs: cs, compress: compress, contentType: contentType, ref: "kept"})
 			require.NoError(t, err)
 			require.EqualValues(t, c.files, taken.Load())
 			return made.Load()
@@ -414,7 +414,7 @@ func TestListingSplitWithKeptBuffersRebuildsTheTar(t *testing.T) {
 	require.True(t, ok)
 	compress, _ := compression.Zstd.Compress(ctx, compression.New(compression.Zstd))
 	for round, layer := range [][]byte{splitTestTar(t), inlineFilesTar(t, 40, 100<<10), splitTestTar(t), mixedFilesTar(t)} {
-		listingCompress, _ := listingCompressor(ctx, cs, compress, contentType, fmt.Sprintf("kept-%d", round))
+		listingCompress, _ := listingCompressor(ctx, compress, listingSink{cs: cs, contentType: contentType, ref: fmt.Sprintf("kept-%d", round)})
 		var listingBlob bytes.Buffer
 		w, err := listingCompress(&listingBlob, listingType)
 		require.NoError(t, err)

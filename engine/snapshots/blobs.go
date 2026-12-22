@@ -35,7 +35,10 @@ type ensureExportBlobResult struct {
 	// them: a layer the remote cache carries goes as its contents, then its
 	// listing.
 	contents []ocispecs.Descriptor
-	hasLayer bool
+	// compressed holds those of contents that the export compressed, as
+	// ExportLayer.Computed is for a content blob.
+	compressed map[digest.Digest]bool
+	hasLayer   bool
 	// computed is set when the export computed the layer's blob.
 	computed bool
 }
@@ -247,11 +250,20 @@ func (cm *snapshotManager) ensureExportBlob(
 		mediaType := refCfg.Type.MediaType()
 		// An export of listings diffs the layer as any export does, through a
 		// compressor that writes the listing in place of the tar.
-		var listed func() []ocispecs.Descriptor
+		var split func() splitResult
 		if listings {
 			if listingType, contentType, ok := listingMediaType(refCfg.Type); ok {
 				mediaType = listingType
-				compressorFunc, listed = listingCompressor(ctx, cm.ContentStore, compressorFunc, contentType, ref.ID())
+				// A file the split streams is hashed from the layer's
+				// snapshot, mounted when the first is.
+				files := &snapshotFiles{mount: func(ctx context.Context) (string, func(), error) {
+					root, _, release, err := ref.MountShared(ctx)
+					return root, release, err
+				}}
+				defer files.close()
+				compressorFunc, split = listingCompressor(ctx, compressorFunc, listingSink{
+					cs: cm.ContentStore, contentType: contentType, ref: ref.ID(), memo: cm.contentMemo, files: files,
+				})
 			}
 		}
 
@@ -357,10 +369,11 @@ func (cm *snapshotManager) ensureExportBlob(
 		if desc.Annotations == nil {
 			desc.Annotations = map[string]string{}
 		}
-		var contents []ocispecs.Descriptor
-		if listed != nil {
-			contents = listed()
+		var splitRes splitResult
+		if split != nil {
+			splitRes = split()
 		}
+		contents := splitRes.contents
 		if finalize != nil {
 			annotations, err := finalize(diffCtx, cm.ContentStore)
 			if err != nil {
@@ -441,6 +454,15 @@ func (cm *snapshotManager) ensureExportBlob(
 		stats.LayersDiffed++
 		stats.RawBytes += usage.Size
 		stats.BlobBytes += desc.Size
+		stats.RecompressedContents += splitRes.recompressed.Contents
+		stats.RecompressedBlobBytes += splitRes.recompressed.BlobBytes
+		stats.RecompressedRawBytes += splitRes.recompressed.RawBytes
+		stats.MemoHitContents += splitRes.memoized.Contents
+		stats.MemoHitBlobBytes += splitRes.memoized.BlobBytes
+		stats.MemoHitRawBytes += splitRes.memoized.RawBytes
+		stats.MemoUnopened += splitRes.memoized.Unopened
+		stats.MemoChecked += splitRes.memoized.Checked
+		stats.MemoMismatch += splitRes.memoized.Mismatch
 		stats.DiffTime += diffTime
 		compressTime := time.Duration(compressSpent.Load())
 		stats.CompressTime += compressTime
@@ -450,10 +472,11 @@ func (cm *snapshotManager) ensureExportBlob(
 		slog.Debug("export layer built", "blob", desc.Digest, "bytes", desc.Size, "raw_bytes", usage.Size,
 			"diff_start", diffStart, "ready", time.Now(), "diff_time", diffTime, "compress_time", compressTime)
 		return ensureExportBlobResult{
-			desc:     desc,
-			contents: contents,
-			hasLayer: true,
-			computed: true,
+			desc:       desc,
+			contents:   contents,
+			compressed: splitRes.compressed,
+			hasLayer:   true,
+			computed:   true,
 		}, nil
 	}()
 	if err != nil {
@@ -482,6 +505,7 @@ func (cm *snapshotManager) pinListingContents(ctx context.Context, snapshotID st
 			return nil, false, err
 		}
 	}
+	cm.contentMemo.noteAll(contents)
 	return contents, true, nil
 }
 
