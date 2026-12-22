@@ -1,0 +1,6 @@
+kind: Security
+body: Update grpc-gateway to v2.30.0 in the SDK runtimes to address CVE-2026-37236.
+time: 2026-12-22T13:10:47.000Z
+custom:
+    Author: marcosnils
+    PR: "15661"
