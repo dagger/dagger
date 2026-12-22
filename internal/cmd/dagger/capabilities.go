@@ -301,6 +301,7 @@ func init() {
 	for _, cmd := range []*cobra.Command{cloudTracesViewCmd, cloudLogsCmd} {
 		setCommandCapabilities(cmd, mayRenderPipeline)
 	}
+	setCommandCapabilities(sessionsCmd, mayCallEngine, maySelectWorkspace, mayRenderPipeline)
 
 	for _, cmd := range []*cobra.Command{
 		initCmd,

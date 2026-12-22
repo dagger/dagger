@@ -43,6 +43,7 @@ func (c *Client) QuerySpans(ctx context.Context, q clientdb.SpanQuery, consume f
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", enginetel.LiveContentType)
+	c.markSessionTelemetry(req)
 	resp, err := c.liveTelemetryHTTP().Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("query spans: %w", err)

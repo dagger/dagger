@@ -17,6 +17,7 @@ import (
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/archive"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 )
@@ -109,6 +110,7 @@ func (c *Client) flushTelemetry(ctx context.Context) (enginetel.LiveFlushResult,
 	if err != nil {
 		return marks, err
 	}
+	c.markSessionTelemetry(req)
 	resp, err := c.liveTelemetryHTTP().Do(req)
 	if err != nil {
 		return marks, fmt.Errorf("flush telemetry: %w", err)
@@ -182,6 +184,17 @@ func (d *deliveredCursor) wait(ctx context.Context, cursor int64) error {
 	}
 }
 
+// markSessionTelemetry makes req read the session's telemetry instead of this
+// client's own when the client subscribes to it (Params.SessionTelemetry). The
+// engine then answers the log and span queries, the search and the flush from
+// the same store as the subscriptions, so the high-water marks of a flush are
+// cursors of the streams the client follows.
+func (c *Client) markSessionTelemetry(req *http.Request) {
+	if c.SessionTelemetry {
+		req.Header.Set(engine.SessionTelemetryHeader, "true")
+	}
+}
+
 func (c *Client) liveTelemetryHTTP() *httpClient {
 	if c.telemetryHTTP != nil {
 		return c.telemetryHTTP
@@ -190,13 +203,13 @@ func (c *Client) liveTelemetryHTTP() *httpClient {
 }
 
 // QueryLogs reads display text for the spans q names from this client's own
-// store, after cursor (a log row ID; 0 reads from the start). consume
-// receives each batch with the cursor to resume after it; a batch may be
-// empty, and may hold rows beyond the selection, which the caller routes
-// as the frontend does. A one-shot query returns at the store's end as of
-// the request; a follow returns when ctx ends (with ctx's error) or when the
-// session's telemetry drains (nil). The returned cursor is the last one
-// consumed, for resuming after an error.
+// store (the session's, with SessionTelemetry), after cursor (a log row ID; 0
+// reads from the start). consume receives each batch with the cursor to
+// resume after it; a batch may be empty, and may hold rows beyond the
+// selection, which the caller routes as the frontend does. A one-shot query
+// returns at the store's end as of the request; a follow returns when ctx ends
+// (with ctx's error) or when the session's telemetry drains (nil). The
+// returned cursor is the last one consumed, for resuming after an error.
 func (c *Client) QueryLogs(ctx context.Context, q archive.LogQuery, cursor int64, consume func(int64, *collogspb.ExportLogsServiceRequest) error) (int64, error) {
 	if !c.SupportsTelemetryFeature(enginetel.LiveFeatureLogQuery) {
 		return cursor, ErrLiveLogsUnsupported
@@ -217,6 +230,7 @@ func (c *Client) QueryLogs(ctx context.Context, q archive.LogQuery, cursor int64
 	if cursor > 0 {
 		req.Header.Set(enginetel.LiveCursorHeader, strconv.FormatInt(cursor, 10))
 	}
+	c.markSessionTelemetry(req)
 	resp, err := c.liveTelemetryHTTP().Do(req)
 	if err != nil {
 		return cursor, fmt.Errorf("query logs: %w", err)
@@ -275,6 +289,7 @@ func (c *Client) SearchLogs(ctx context.Context, search archive.LogSearch) (arch
 		return archive.LogSearchResult{}, err
 	}
 	req.Header.Set("Content-Type", archive.LogQueryContentType)
+	c.markSessionTelemetry(req)
 	resp, err := c.liveTelemetryHTTP().Do(req)
 	if err != nil {
 		return archive.LogSearchResult{}, fmt.Errorf("search logs: %w", err)
