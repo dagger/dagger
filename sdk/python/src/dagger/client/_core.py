@@ -247,7 +247,7 @@ class Context:
         return [element_type(ctx.select_id(gql_name, v.id)) for v in ids]
 
     async def execute_object(self, object_type: type[Obj_T]) -> Obj_T | None:
-        ctx = self.select("id", [])
+        ctx = object_type(self)._select("id", [])  # noqa: SLF001
         id_ = await ctx.execute(str | None)
         if id_ is None:
             return None
