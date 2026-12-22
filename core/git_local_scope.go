@@ -85,7 +85,8 @@ func scopedSession(ctx context.Context) (query *Query, owner *engine.ClientMetad
 //
 // The checkout may have moved since the scoped repository was read from it. A
 // history that no longer holds a commit the scoped repository holds is an
-// error, never a reason to answer from the scoped storage.
+// error, never a reason to answer from the scoped storage (see readCheckout for
+// the repository of a committed checkout, which no one commit identifies).
 func (repo *LocalGitRepository) scopedFullHistory(ctx context.Context) (*LocalGitRepository, error) {
 	query, owner, err := scopedSession(ctx)
 	if err != nil {
@@ -114,6 +115,13 @@ func (repo *LocalGitRepository) completeOf(owner scopedOwner, load func() (*Loca
 
 // readCheckout reads the complete repository of the current workspace of owner,
 // and checks that it still holds the commits the scoped repository holds.
+//
+// The repository of a committed checkout is not checked. It is shared by the
+// checkouts at any HEAD (see CommittedCheckout), and a read of it names the
+// commit it reads, so the commits its storage holds besides that one are those
+// of the checkout it was first read from: HEAD there, replaced since, says
+// nothing of a read of the base. A checkout that lacks the commit a read names
+// fails that read.
 func (repo *LocalGitRepository) readCheckout(ctx context.Context, query *Query, owner *engine.ClientMetadata) (*LocalGitRepository, error) {
 	ownerCtx := engine.ContextWithClientMetadata(ctx, owner)
 	// The schema of the owner holds its workspace, which the schema of a module
@@ -139,6 +147,9 @@ func (repo *LocalGitRepository) readCheckout(ctx context.Context, query *Query, 
 		return nil, fmt.Errorf("read the history of a scoped repository: the checkout's repository is not a complete local repository")
 	}
 
+	if repo.CommittedCheckout {
+		return complete, nil
+	}
 	commits, err := repo.ShallowBoundary(ctx)
 	if err != nil {
 		return nil, err

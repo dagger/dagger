@@ -1084,6 +1084,43 @@ for state in shallow deepened; do echo "== $state"; cat "/tmp/$state.json"; done
 		require.Equal(t, 2, commits("deepened"), "the read after it finds the commit before")
 	})
 
+	t.Run("a HEAD replaced between two reads of a session", func(ctx context.Context, t *testctx.T) {
+		// The workspace of a commit is the same whichever commit HEAD is at, so
+		// that it is shared when HEAD moves. One session reads the history of main
+		// through it, first without reading any history, and then after HEAD was
+		// replaced: the commit it was at is in no branch, so the checkout no longer
+		// has it. Nothing the second read asks for is gone, and it is answered.
+		clone := affectedWorkspace(t, c).
+			WithNewFile("README.md", "second").
+			WithExec([]string{"git", "commit", "-qam", "second"}).
+			WithExec([]string{"git", "checkout", "-q", "-b", "feature"}).
+			WithNewFile("src/a.txt", "changed").
+			WithExec([]string{"git", "commit", "-qam", "feature"}).
+			WithNewFile("/session.sh", `set -eu
+base=$(git rev-parse main)
+read_base() {
+  printf '{ currentWorkspace { git { __repository(commits: ["%s"]) { ref(name: "%s") { asWorkspace { git { head { %s } } } } } } } }' "$base" "$base" "$1" > /base.graphql
+  dagger query --no-load-module --doc /base.graphql
+}
+read_base 'commit' > /tmp/before.json 2> /tmp/before.err
+git commit -q --amend -m "feature, replaced"
+read_base 'log(limit: 2) { sha }' > /tmp/after.json 2> /tmp/after.err || echo "exit $?" >> /tmp/after.err
+`)
+		out, err := clone.
+			WithEnvVariable("XDG_STATE_HOME", "/tmp").
+			WithMountedTemp("/tmp").
+			WithExec([]string{"sh", "-c", `set -eu
+dagger run sh /session.sh
+for state in before after; do echo "== $state"; cat "/tmp/$state.json" "/tmp/$state.err"; done
+`}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("main, before and after HEAD was replaced, in one session\n%s", out)
+		_, after, ok := strings.Cut(out, "== after\n")
+		require.True(t, ok)
+		require.Equal(t, 2, strings.Count(after, `"sha"`), "the log of main, from the checkout that has it")
+	})
+
 	t.Run("no module reads history", func(ctx context.Context, t *testctx.T) {
 		local := logGit(ctx, workspace("headrepo")).With(daggerNonNestedExec("check", "-l", "--since=main"))
 		out, err := local.Stdout(ctx)

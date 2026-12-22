@@ -347,7 +347,7 @@ func TestReconstructGitTreesDir(t *testing.T) {
 			require.True(t, info.ModTime().Equal(gitCheckoutTime), "the configuration is timed as every reconstruction of it is")
 			return git(dir, "config", "--get", gitCheckoutHistoryKey), dir
 		}
-		none, dir := build(func(*engineutil.GitCheckoutPack) {})
+		none, _ := build(func(*engineutil.GitCheckoutPack) {})
 		require.Equal(t, checkoutHistoryDigest(nil, nil).String(), none)
 		// Neither the tag nor the side branch of the client is a ref of the
 		// repository, whatever the metadata says of them.
