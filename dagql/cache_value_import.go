@@ -178,17 +178,20 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[u
 		rows[id] = row
 	}
 	for i, transferred := range bundle.Calls {
-		if transferred.Call == "" {
-			return nil, fmt.Errorf("call %d: no call", i)
+		if transferred.Self == "" {
+			return nil, fmt.Errorf("call %d: no self digest", i)
+		}
+		// Each input is named by one of the bundle's lists.
+		for j, place := range transferred.Inputs {
+			if place <= 0 || place > len(bundle.InputDigests) {
+				return nil, fmt.Errorf("call %d: input %d's list %d is no list", i, j, place)
+			}
+		}
+		if transferred.Recipe == "" {
+			return nil, fmt.Errorf("call %d: no recipe", i)
 		}
 		if _, ok := rows.get(uint64(transferred.Value)); !ok {
 			return nil, fmt.Errorf("call %d: value %d is no row", i, transferred.Value)
-		}
-		// Each input's place is one of the bundle's lists, or 0.
-		for j, place := range transferred.Inputs {
-			if place < 0 || place > len(bundle.InputDigests) {
-				return nil, fmt.Errorf("call %d: input %d's list %d is no list", i, j, place)
-			}
 		}
 	}
 	for i, list := range bundle.InputDigests {

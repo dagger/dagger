@@ -39,7 +39,7 @@ func largeKeptCallEntry(tb testing.TB, c *Cache, n int, stored bool) (*sharedRes
 		} else {
 			c.ensureEqClassForDigestLocked(ctx, in.String())
 		}
-		return &keptCall{id: callIdentity{field: "f", recipe: digest.FromString(fmt.Sprint("call-", i, "-", stored)), self: self, inputs: []digest.Digest{in}, witnesses: []bool{false}}}
+		return &keptCall{id: callIdentity{field: "f", recipe: digest.FromString(fmt.Sprint("call-", i, "-", stored)), self: self, inputs: []digest.Digest{in}}}
 	}
 	entry.callsStateLocked().byRequest = make(map[digest.Digest]*keptCall, n)
 	for i := 0; i < n; i++ {
@@ -201,7 +201,6 @@ func callTermIndexSequence(t *testing.T, seed int64, saw func(string)) {
 			id := callIdentity{field: "f", recipe: digest.FromString(fmt.Sprint("call-", step)), self: selves[rng.Intn(len(selves))]}
 			for range 1 + rng.Intn(2) {
 				id.inputs = append(id.inputs, pool[rng.Intn(len(pool))])
-				id.witnesses = append(id.witnesses, false)
 			}
 			kind = "keep"
 			steps = append(steps, fmt.Sprint("keep ", id.recipe.Encoded()[:6], " ", id.inputs))

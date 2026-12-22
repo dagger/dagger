@@ -372,10 +372,7 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 // Requires egraphMu.
 func (w *storedSizeWalk) noteCall(kept *keptCall) {
 	w.cut.callBytes += storedCallSize(kept, len(kept.id.inputs)) + storedReadsSize(kept.reads)
-	for i, witnessed := range kept.id.witnesses {
-		if witnessed {
-			continue
-		}
+	for i := range kept.id.inputs {
 		w.c.storedBundleInputLocked(w.cut.build, kept.inputDigest(i))
 	}
 }
@@ -969,22 +966,18 @@ func (o *storedCutOutputs) add(parts []storedCutPart, keep bool) int64 {
 	return bytes
 }
 
-// storedCallEncoding is what a call a bundle sends (TransferredCall) adds
-// to its message beyond its call's encoding: its fields with its value at
-// storedWireReference's digits and its separator, the place of its first
-// input's list, with the field, and the place for each input after it, at
-// those digits.
-var storedCallEncoding = func() (enc struct{ base, first, input int64 }) {
+// storedCallEncoding is what the places of a call's inputs' lists add to a
+// bundle's message (TransferredCall.Inputs), at storedWireReference's digits:
+// the first with the field, and each input after it.
+var storedCallEncoding = func() (enc struct{ first, input int64 }) {
 	size := func(inputs int) int64 {
-		// The one byte of Call stands for the separator.
-		data, err := json.Marshal(TransferredCall{Call: "c", Value: storedWireReference, Inputs: slices.Repeat([]int{int(storedWireReference)}, inputs)})
+		data, err := json.Marshal(TransferredCall{Value: storedWireReference, Inputs: slices.Repeat([]int{int(storedWireReference)}, inputs)})
 		if err != nil {
 			panic(err)
 		}
 		return int64(len(data))
 	}
-	enc.base = size(0)
-	enc.first = size(1) - enc.base
+	enc.first = size(1) - size(0)
 	enc.input = size(2) - size(1)
 	return enc
 }()
@@ -1057,7 +1050,7 @@ func storedInputListSize(input capturedInput) int64 {
 // storedCallSize is what a bundle's call kept adds to its message, with
 // inputs inputs.
 func storedCallSize(kept *keptCall, inputs int) int64 {
-	size := storedCallEncoding.base + int64(len(kept.encoded))
+	size := kept.size
 	if inputs > 0 {
 		size += storedCallEncoding.first + int64(inputs-1)*storedCallEncoding.input
 	}

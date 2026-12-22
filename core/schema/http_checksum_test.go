@@ -307,17 +307,24 @@ func TestHTTPChecksumHitsOnAnotherEngine(t *testing.T) {
 		Field: "_httpState",
 		Args:  []dagql.NamedInput{{Name: "url", Value: dagql.String(origin.url)}},
 	}))
-	encode := func(frame *dagql.ResultCall) string {
+	// sent is a call that returned the entry of value, as the Cloud sends it: its
+	// identity, with its one input, its receiver, named by its digest in bundle.
+	sent := func(bundle *dagql.ValueBundle, frame *dagql.ResultCall, value dagql.TransferOrdinal) dagql.TransferredCall {
+		recipe, err := frame.RecipeDigest(a1)
+		require.NoError(t, err)
+		self, inputs, err := frame.SelfDigestAndInputRefs(a1)
+		require.NoError(t, err)
 		pb, err := frame.CallPB(a1)
 		require.NoError(t, err)
-		encoded, err := pb.Encode()
-		require.NoError(t, err)
-		return encoded
+		call := dagql.TransferredCall{Value: value, Recipe: recipe, Self: self, Field: pb.Field}
+		if len(inputs) > 0 {
+			require.Len(t, inputs, 1)
+			require.NotEmpty(t, pb.ReceiverDigest)
+			bundle.InputDigests = append(bundle.InputDigests, []string{pb.ReceiverDigest})
+			call.Inputs = []int{len(bundle.InputDigests)}
+		}
+		return call
 	}
-	// _resolve's one input is its receiver, the HTTP state, which a sent call
-	// names by its digest.
-	resolvePB, err := resolveCall.CallPB(a1)
-	require.NoError(t, err)
 
 	origin.down.Store(true)
 	requests := origin.requests.Load()
@@ -331,11 +338,8 @@ func TestHTTPChecksumHitsOnAnotherEngine(t *testing.T) {
 		b.cache.SetPartContentSource(fileContentsTestSource{provider})
 		bundle := exported.Bundle
 		file := bundle.Roots[0].Ordinal
-		bundle.InputDigests = append(bundle.InputDigests, []string{resolvePB.ReceiverDigest})
-		bundle.Calls = []dagql.TransferredCall{
-			{Call: encode(httpCall), Value: file},
-			{Call: encode(resolveCall), Value: file, Inputs: []int{len(bundle.InputDigests)}},
-		}
+		// _resolve's receiver is the HTTP state.
+		bundle.Calls = []dagql.TransferredCall{sent(&bundle, httpCall, file), sent(&bundle, resolveCall, file)}
 		record(b)
 		b1 := httpSession(t, b, "b1")
 		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, bundle)

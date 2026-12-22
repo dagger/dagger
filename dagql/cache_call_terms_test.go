@@ -49,7 +49,6 @@ func TestKeptCallTermsFollowTheirInputsClasses(t *testing.T) {
 		id := callIdentity{field: "f", recipe: digest.FromString(recipe), self: self}
 		for _, in := range inputs {
 			id.inputs = append(id.inputs, digest.FromString(in))
-			id.witnesses = append(id.witnesses, false)
 		}
 		c.keepCallLocked(entry, RemoteHolding{Recipe: digest.FromString("entry"), Request: id.recipe}, &keptCall{id: id}, nil)
 	}

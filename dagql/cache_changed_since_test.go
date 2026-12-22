@@ -59,7 +59,7 @@ func changedSinceTestRecords(t *testing.T, bundle ValueBundle) map[uint64]string
 		add(number, "output:", out)
 	}
 	for _, call := range bundle.Calls {
-		parts[numbers[call.Value]] = append(parts[numbers[call.Value]], "call:"+call.Call)
+		parts[numbers[call.Value]] = append(parts[numbers[call.Value]], "call:"+call.Recipe.String())
 	}
 	records := map[uint64]string{}
 	for number, p := range parts {

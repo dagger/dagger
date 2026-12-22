@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
 	"github.com/opencontainers/go-digest"
 )
@@ -19,30 +21,74 @@ import (
 // (indexWaitResultInEgraphLocked). A record carries only its entry's own call,
 // so another engine that gets the entry wouldn't know the call returned it.
 //
-// The Cloud keeps a call its engines' spans report returning one of its
-// entries, as the span encodes it, on that entry, one call of each term
-// (keepTermCallLocked), and StoredBundle sends the calls with the entry, each
-// naming its inputs by digests of their classes (TransferredCall.Inputs). The
-// receiving engine derives each call's identity itself and teaches it onto
-// the entry (teachCallIdentityLocked), as its own cache would have when the
-// call completed, which knows the call's inputs by their digests alone: a
+// The Cloud derives the identity of a call its engines' spans report returning
+// one of its entries, from the call as the span encodes it (decodeKeptCall),
+// and keeps the identity on that entry, one call of each term
+// (keepTermCallLocked). StoredBundle sends the calls with the entry, each
+// naming its inputs by digests of their classes (TransferredCall). The
+// receiving engine teaches each identity onto the entry
+// (teachCallIdentityLocked), as its own cache would have when the call
+// completed, which knows the call's inputs by their digests alone: a
 // call brings no record of an input. A call no other session can ever match
 // (ResultCall.onlyItsSessionMatches), such as one keyed to the client that
 // made it, isn't kept: no receiving engine could use it.
 
-// keptCall is a call the Cloud keeps on the entry it returned: its encoding
-// and the identity derived from it.
+// keptCall is a call the Cloud keeps on the entry it returned: its identity.
 type keptCall struct {
-	encoded string
-	id      callIdentity
+	id callIdentity
+	// saved is the identity as the Cloud's store holds it (savedCall), and
+	// size what the call adds to a bundle's message but for the places of its
+	// inputs' lists and its reads (storedCallSize). Both are made once, with
+	// no lock held.
+	saved string
+	size  int64
 	// reads are what the call read, as its engines reported (cache_kept_reads.go),
 	// which go with the call. Guarded by egraphMu.
 	reads []*keptRead
 }
 
+// savedCall is a kept call as the Cloud's store holds it, under its recipe
+// (result_calls).
+type savedCall struct {
+	Field  string             `json:"field,omitempty"`
+	Self   digest.Digest      `json:"self"`
+	Inputs []digest.Digest    `json:"inputs,omitempty"`
+	Extras []call.ExtraDigest `json:"extras,omitempty"`
+}
+
+// newIdentifiedCall is the call of identity id, as the Cloud keeps it.
+func newIdentifiedCall(id callIdentity) (*keptCall, error) {
+	saved, err := json.Marshal(savedCall{Field: id.field, Self: id.self, Inputs: id.inputs, Extras: id.extras})
+	if err != nil {
+		return nil, fmt.Errorf("call %s: %w", id.recipe, err)
+	}
+	sent, err := json.Marshal(id.transferred(storedWireReference))
+	if err != nil {
+		return nil, fmt.Errorf("call %s: %w", id.recipe, err)
+	}
+	// The one byte more is the separator before the next call.
+	return &keptCall{id: id, saved: string(saved), size: int64(len(sent)) + 1}, nil
+}
+
+// loadKeptCall is the call a store holds under recipe (savedCall).
+func loadKeptCall(saved string, recipe digest.Digest) (*keptCall, error) {
+	var stored savedCall
+	if err := json.Unmarshal([]byte(saved), &stored); err != nil {
+		return nil, fmt.Errorf("call %s: %w", recipe, err)
+	}
+	return newIdentifiedCall(callIdentity{field: stored.Field, recipe: recipe, self: stored.Self, inputs: stored.Inputs, extras: stored.Extras})
+}
+
+// transferred is the call of identity id as a bundle sends it with the row
+// numbered value, but for the places of its inputs' lists and its reads.
+func (id callIdentity) transferred(value TransferOrdinal) TransferredCall {
+	// A bundle's receiver owns what it is sent: the Cloud keeps id's list.
+	return TransferredCall{Value: value, Self: id.self, Recipe: id.recipe, Extras: slices.Clone(id.extras), Field: id.field}
+}
+
 // inputDigest is the digest a bundle names kept's input i by first
 // (TransferredCall.Inputs), over which the recipient derives the call's term:
-// the input's recipe, as the call's encoding names it.
+// the input's digest in the call's identity (callIdentityFromPB).
 func (kept *keptCall) inputDigest(i int) digest.Digest {
 	return kept.id.inputs[i]
 }
@@ -61,7 +107,7 @@ func newKeptCall(desc RemoteHolding) (*keptCall, error) {
 // decodeKeptCall derives an encoded call's identity, which must have the
 // request digest the call is known by. It returns nil for a call no other
 // session can ever match (ResultCall.onlyItsSessionMatches): the Cloud
-// keeps none, from a span or from a saved store.
+// keeps none.
 func decodeKeptCall(encoded string, request digest.Digest) (*keptCall, error) {
 	var pb callpbv1.Call
 	if err := pb.Decode(encoded); err != nil {
@@ -77,7 +123,7 @@ func decodeKeptCall(encoded string, request digest.Digest) (*keptCall, error) {
 	if id.onlyItsSession {
 		return nil, nil
 	}
-	return &keptCall{encoded: encoded, id: id}, nil
+	return newIdentifiedCall(id)
 }
 
 // entryCalls are, on the Cloud, the calls its engines reported returning an
@@ -294,14 +340,13 @@ func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild) {
 				continue
 			}
 			kept := group[0]
-			inputs := make([]int, len(kept.id.inputs))
-			for k := range inputs {
-				// A digest-witnessed string's digest goes by no list.
-				if !kept.id.witnesses[k] {
-					inputs[k] = c.storedBundleInputLocked(build, kept.inputDigest(k))
-				}
+			sent := kept.id.transferred(build.ordinals[res.id])
+			sent.Inputs = make([]int, len(kept.id.inputs))
+			for k := range sent.Inputs {
+				sent.Inputs[k] = c.storedBundleInputLocked(build, kept.inputDigest(k))
 			}
-			build.bundle.Calls = append(build.bundle.Calls, TransferredCall{Call: kept.encoded, Value: build.ordinals[res.id], Inputs: inputs, Reads: build.transferredKeptReads(kept.reads)})
+			sent.Reads = build.transferredKeptReads(kept.reads)
+			build.bundle.Calls = append(build.bundle.Calls, sent)
 		}
 	}
 }
