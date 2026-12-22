@@ -47,6 +47,11 @@ func (r *RemoteReads) TermEntries(self digest.Digest, inputs []digest.Digest) []
 	return r.c.termEntriesLocked(self, inputs)
 }
 
+// TermOutput is Cache.TermOutput, in the hold.
+func (r *RemoteReads) TermOutput(self digest.Digest, inputs []digest.Digest) ([]uint64, digest.Digest) {
+	return r.c.termOutputLocked(self, inputs)
+}
+
 // EntriesHeld is Cache.EntriesHeld, in the hold, which it never gives way.
 func (r *RemoteReads) EntriesHeld(numbers []uint64, limit int) []EntryHeld {
 	return r.c.entriesHeldLocked(numbers, limit, nil)

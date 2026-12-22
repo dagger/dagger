@@ -49,21 +49,55 @@ func (c *Cache) TermEntries(self digest.Digest, inputs []digest.Digest) []uint64
 	return c.termEntriesLocked(self, inputs)
 }
 
+// TermOutput is TermEntries, with a digest of the class the matching term
+// returns, by which a later term can name that output as one of its inputs:
+// the lowest digest of the class that has the lowest of the entries. It is ""
+// with no entry.
+func (c *Cache) TermOutput(self digest.Digest, inputs []digest.Digest) ([]uint64, digest.Digest) {
+	if self == "" {
+		return nil, ""
+	}
+	read := c.readGraphAs(workRemote)
+	defer read.Unlock()
+	return c.termOutputLocked(self, inputs)
+}
+
+// termOutputLocked is TermOutput. Requires egraphMu.
+func (c *Cache) termOutputLocked(self digest.Digest, inputs []digest.Digest) ([]uint64, digest.Digest) {
+	numbers, class := c.termMatchesLocked(self, inputs)
+	low := ""
+	for dig := range c.eqClassToDigests[class].All() {
+		if low == "" || dig < low {
+			low = dig
+		}
+	}
+	return numbers, digest.Digest(low)
+}
+
 // termEntriesLocked is TermEntries. Requires egraphMu.
 func (c *Cache) termEntriesLocked(self digest.Digest, inputs []digest.Digest) []uint64 {
+	numbers, _ := c.termMatchesLocked(self, inputs)
+	return numbers
+}
+
+// termMatchesLocked returns TermEntries' entries, and the class that has the
+// lowest of them, 0 with no entry. Requires egraphMu.
+func (c *Cache) termMatchesLocked(self digest.Digest, inputs []digest.Digest) ([]uint64, eqClassID) {
 	if self == "" {
-		return nil
+		return nil, 0
 	}
 	ids, missing := c.termInputClassesLocked(inputs)
 	if missing >= 0 {
-		return nil
+		return nil, 0
 	}
 	termSet := c.egraphTermsByTermDigest.Members(calcEgraphTermDigest(self, ids))
 	if termSet.Size() == 0 {
-		return nil
+		return nil, 0
 	}
 	seen := map[eqClassID]struct{}{}
 	var numbers []uint64
+	var lowest sharedResultID
+	var lowestClass eqClassID
 	for termID := range termSet.Items() {
 		term := c.egraphTerms[termID]
 		if term == nil {
@@ -77,11 +111,14 @@ func (c *Cache) termEntriesLocked(self digest.Digest, inputs []digest.Digest) []
 		for id := range c.outputEqClassResults.All(root) {
 			if c.resultsByID[id] != nil {
 				numbers = append(numbers, uint64(id))
+				if lowest == 0 || id < lowest {
+					lowest, lowestClass = id, root
+				}
 			}
 		}
 	}
 	slices.Sort(numbers)
-	return slices.Compact(numbers)
+	return slices.Compact(numbers), lowestClass
 }
 
 // PartAvailabilityState is what a blob-backed cache has of an entry's part.
