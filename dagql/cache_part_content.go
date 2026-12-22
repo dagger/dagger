@@ -856,8 +856,11 @@ type partInstallTiming struct {
 	rangeMode string
 	statuses  string
 	// prefetched counts the layers whose blob prefetching held or was
-	// fetching when the import started.
+	// fetching when the import started, and planned is whether the plan
+	// named the offer the install was admitted with, if that offer was
+	// still in place then.
 	prefetched int
+	planned    bool
 	snapshots.ImportTiming
 	imported time.Duration
 	// commit runs from the end of the import to the install, or to failure.
@@ -899,6 +902,7 @@ func (t partInstallTiming) fields() []any {
 		"ahead", t.Ahead,
 		"joined", t.Joined,
 		"prefetched", t.prefetched,
+		"planned", t.planned,
 		"packed", t.Packed,
 	}
 }
@@ -952,8 +956,6 @@ func (d *PartDemandState) causes() error {
 }
 func (c *Cache) installChainPart(ctx context.Context, receiver AnyResult, source *PartSourceLease, permit *PartPermit, demand *PartDemandState) (rerr error) {
 	defer func() { rerr = errors.Join(rerr, source.Release(ctx)); permit.Release() }()
-	c.partInstallStarted()
-	defer c.partInstallEnded()
 	start := time.Now()
 	if c.snapshotManager == nil {
 		return fmt.Errorf("chain acquisition: no snapshot manager")
@@ -1002,10 +1004,15 @@ func (c *Cache) installChainPart(ctx context.Context, receiver AnyResult, source
 		logOfferInstallFailed(ctx, receiver, source, failure, outcome, level, downloaded.read.Load(), now.Sub(start), timing, !committing.IsZero())
 		profEndInstall(ctx, profOp, commitOp, receiver, outcome, downloaded.read.Load(), now)
 	}()
-	timing.prefetched = c.partPrefetchHeld(ctx, copied[0].Chain.Layers)
+	timing.prefetched, timing.planned = c.partPrefetchHeld(ctx, copied[0].Chain.Layers, source.admitted)
 	importStart := time.Now()
 	imported, err := c.snapshotManager.ImportChain(ctx, &snapshots.ExportChain{Layers: copied[0].Chain.Layers, Provider: downloaded, Timing: &timing.ImportTiming})
 	timing.imported = time.Since(importStart)
+	// An image's layers are read from the engine's own image store: no
+	// download, so no demand.
+	if !imageOfferLayers(&copied[0]) {
+		c.partDemandBytes.Add(downloaded.read.Load())
+	}
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			return cause

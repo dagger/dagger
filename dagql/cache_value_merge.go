@@ -97,10 +97,11 @@ func (c *Cache) MergeServiceValues(ctx context.Context, input ValueBundle, sourc
 
 // RestoreValues merges a part of a file of the Cloud's records that an engine
 // restores, as MergeValues merges a bundle from the Cloud, with the same
-// reply, errors and locks. Only prefetching tells them apart: the offers a
-// restore attaches wait in the prefetcher's backlog, in the order the commit
-// attaches them, which for a file is the order its records were first used,
-// and never push out the offers of other merges (partOfferRestored).
+// reply, errors and locks. Only what it lands and holds tells them apart:
+// the closure of its expired roots too (valueMergePrep.restore), every entry
+// it lands on until the reply's Release, and the roots it leaves unretained.
+// Neither merge prefetches the offers it attaches: only the service's plan
+// for the file (Cache.PlanPartFetch) fetches a part ahead.
 //
 // It is CheckRestoreValues then RestoreCheckedValues, and its reply's Prepare
 // is both parts of the preparation.
@@ -211,8 +212,8 @@ type PreparedValueMerge struct {
 	// unretained are the bundle's roots, by ordinal, the commit gives no
 	// retention edge (Unretained).
 	unretained map[TransferOrdinal]bool
-	// restore is set for a restore's merge (RestoreValues): its commit
-	// queues the offers it attaches in the prefetcher's backlog, and hold
+	// restore is set for a restore's merge (RestoreValues): it lands the
+	// closure of its expired roots too (valueMergePrep.restore), and hold
 	// has it hold every entry it lands on until the reply's Release.
 	restore bool
 	hold    bool
@@ -463,7 +464,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			c.egraphMu.Unlock()
 			return MergeReply{}, err
 		}
-		commit.restore, commit.hold = restore, hold
+		commit.hold = hold
 		reply, parts, finish := c.commitValueMergeLocked(ctx, commit)
 		reply.Committed, reply.CommitHold, reply.Warm = true, time.Since(locked), warmed
 		reply.LockWait = locked.Sub(asked)
@@ -1947,27 +1948,13 @@ type valueMergeCommit struct {
 	// final offer is an admitted one (selectMergedOffersLocked).
 	finalOffers map[*sharedResult]map[string]layeredOffer
 	newOffers   map[*sharedResult]map[string]bool
-	// attached are the offers applyMergedOffersLocked attached, which the
-	// commit's finish queues for prefetch once egraphMu is released.
-	attached []mergeAttachedOffer
-	// restore is set for a restore's merge: its finish queues the attached
-	// offers in the prefetcher's backlog, not its lanes. hold has the commit
-	// hold every entry it lands on (RestoreValues).
-	restore bool
-	hold    bool
-	roots   []MergedRoot
-	now     int64
+	// hold has the commit hold every entry it lands on (RestoreValues).
+	hold  bool
+	roots []MergedRoot
+	now   int64
 	// targets are the rows' current entries as the commit's hold found
 	// them, nil for a decision made apart from a commit (earlyMergeRows).
 	targets mergeTargets
-}
-
-// mergeAttachedOffer is an offer a merge attached: the entry, its part key
-// and the offer.
-type mergeAttachedOffer struct {
-	res   *sharedResult
-	key   string
-	offer *partOffer
 }
 
 // planValueMergeLocked decides every record and runs every check that can
@@ -3292,19 +3279,8 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 	if commit.hold {
 		reply.Release = c.releaseHeld(held)
 	}
-	attached := commit.attached
 	finish := func(ctx context.Context) error {
 		cleanupCtx := context.WithoutCancel(ctx)
-		// Merged offers are prefetched as offered ones are, a restore's
-		// from the backlog. An offer the commit's failure path retired since
-		// is skipped when its job runs.
-		for _, a := range attached {
-			if commit.restore {
-				c.partOfferRestored(cleanupCtx, a.res, a.key, a.offer)
-			} else {
-				c.partOfferAccepted(cleanupCtx, a.res, a.key, a.offer)
-			}
-		}
 		err := errors.Join(errs, runOnReleaseFuncs(cleanupCtx, releases))
 		for _, r := range replaced {
 			err = errors.Join(err, c.finishMergedReplacement(cleanupCtx, r))
@@ -3763,8 +3739,8 @@ func mergedOfferLocked(prep *valueMergePrep, ordinal uint64, key string, offer P
 // while it attaches, every graph is part of the final one checkMergeGraphLocked
 // accepted, so no attachment's own check can refuse it. What the retired
 // offers' owners release is collected with the rest of the commit, at its
-// end, after the final offers hold their owners. The offers it attaches go
-// to commit.attached, for prefetch. Requires egraphMu for writing.
+// end, after the final offers hold their owners. Requires egraphMu for
+// writing.
 func (c *Cache) applyMergedOffersLocked(ctx context.Context, commit *valueMergeCommit) (collectionQueue, error) {
 	var (
 		entries []*sharedResult
@@ -3808,14 +3784,12 @@ func (c *Cache) applyMergedOffersLocked(ctx context.Context, commit *valueMergeC
 				continue
 			}
 			offer.held.Owner = owner.record
-			attached := &partOffer{layeredOffer: offer, owner: owner}
-			if err := c.attachPartOfferLocked(res, commit.from, offer.held.Address, attached); err != nil {
+			if err := c.attachPartOfferLocked(res, commit.from, offer.held.Address, &partOffer{layeredOffer: offer, owner: owner}); err != nil {
 				more, releaseErr := c.releaseOfferOwnerLocked(ctx, owner)
 				queue = append(queue, more...)
 				errs = errors.Join(errs, err, releaseErr)
 				continue
 			}
-			commit.attached = append(commit.attached, mergeAttachedOffer{res: res, key: key, offer: attached})
 		}
 	}
 	return queue, errs

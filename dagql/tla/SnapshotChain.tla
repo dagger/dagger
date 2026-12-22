@@ -709,9 +709,21 @@ PrefetchStart(l) ==
     /\ seen' = seen \cup {"prefetchStart"}
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, apartVars, aheadVars>>
 
-(* A job holds no blob for the layer: it found it stored (PrefetchContent *)
-(* fetched nothing), its address expired, the budget or disk had no room, *)
-(* the queue dropped it, or its offer went before it ran.                 *)
+(* A job finds the layer's blob stored (PrefetchContent fetched nothing)  *)
+(* and holds it at once: HoldContent links it into a TTL lease. Nothing   *)
+(* is downloaded, so a hold needs no download here.                       *)
+PrefetchHoldStored(l) ==
+    /\ ModelPrefetch
+    /\ pclose = "open"
+    /\ pf[l].phase = "none"
+    /\ l \in blobs
+    /\ pf' = [pf EXCEPT ![l].phase = "held"]
+    /\ seen' = seen \cup {"prefetchHoldStored"}
+    /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, dl, apartVars, aheadVars>>
+
+(* A job holds no blob for the layer: the blob left the store before      *)
+(* HoldContent could link it, its address expired, the disk had no room,  *)
+(* or its offer went before it ran.                                       *)
 PrefetchSkip(l) ==
     /\ ModelPrefetch
     /\ pf[l].phase = "none"
@@ -1080,7 +1092,7 @@ Next ==
               \/ SlotApplied(i, l) \/ SlotFail(i, l)
     \/ \E o \in Objects : DownloadDone(o) \/ DownloadFail(o)
     \/ \E l \in Layers : PrefetchStart(l) \/ PrefetchSettle(l) \/ PrefetchLink(l)
-         \/ PrefetchSkip(l) \/ PrefetchRetry(l) \/ PrefetchGiveUp(l) \/ PrefetchCancel(l) \/ PrefetchExpire(l)
+         \/ PrefetchHoldStored(l) \/ PrefetchSkip(l) \/ PrefetchRetry(l) \/ PrefetchGiveUp(l) \/ PrefetchCancel(l) \/ PrefetchExpire(l)
     \/ AheadStart \/ AheadEnd \/ AheadFailed \/ AheadDrop \/ AheadJanitor
     \/ PrefetchClose \/ PrefetchCloseDone
     \/ \E o \in Owners : Release(o)

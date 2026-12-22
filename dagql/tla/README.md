@@ -353,9 +353,11 @@ layer can therefore finish applying after an earlier one has failed.
 
 **Prefetch (`ModelPrefetch`).** The prefetcher (`dagql/cache_part_prefetch.go`)
 joins or starts a layer's download with no chain owner. It links the blob
-into a TTL lease of its own, then leaves the download. Once one blob of a
-chain is held, it imports the chain ahead of demand (`importAhead`). In the
-model, importer 2 runs that import and owner 2 keeps its ref. Importer 1 and
+into a TTL lease of its own, then leaves the download. A blob the content
+store has already is linked into a TTL lease at once, with no download
+(`HoldContent`, `PrefetchHoldStored`). Once one blob of a chain is held,
+it imports the chain ahead of demand (`importAhead`). In the model,
+importer 2 runs that import and owner 2 keeps its ref. Importer 1 and
 owner 1 are demand. Offers are not modelled. Any hold may be released at
 any time, which covers retirement, TTL and an install consuming the blob.
 Any import ahead may be dropped at any time, which covers retirement,
@@ -381,8 +383,8 @@ blob's hold lands, or when another import has indexed the layer. The wait
 gives up when no prefetch of the blob is coming, or when the import ahead
 has been dropped. After the wait, a blob that has since gone from the
 content store fails the layer. A job may also end without a hold
-(`PrefetchSkip`), for example when the blob was already stored or the
-queue dropped the job.
+(`PrefetchSkip`), for example when the disk had no room for it or the
+blob left the store before it was held.
 
 - `AwaitHoldsNoLock`: a layer waiting for its blob holds no lock on its own
   layer, so another import of that layer never waits behind the wait.
@@ -404,9 +406,11 @@ import ahead runs at a time. Deadlock is not checked, because the runner
 passes `-deadlock`.
 
 Each configuration's header says what it checks. The runs below used the
-pinned TLC on a 16-core machine through `tla-check one`, on 2026-10-28.
-Every run ended with its expected outcome. A mutation's count is where
-TLC stopped at the violation; it varies a little from run to run.
+pinned TLC through `tla-check one`: the `snapshot_prefetch*` rows on 8 cores
+on 2026-12-20, after `PrefetchHoldStored` was added, and the others on a
+16-core machine on 2026-10-28. Every run ended with its expected outcome.
+A mutation's count is where TLC stopped at the violation; it varies a little
+from run to run.
 
 | Configuration | Expected outcome | Distinct states | Depth | Wall time |
 | --- | --- | ---: | ---: | ---: |
@@ -416,26 +420,31 @@ TLC stopped at the violation; it varies a little from run to run.
 | `snapshot_apart_keeplater` | violates `CleanupComplete` | 875 | 8 | <1 s |
 | `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 26,186 | 13 | 1 s |
 | `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 127,137 | 17 | 2 s |
-| `snapshot_prefetch` | clean | 43,028,020 | 60 | 271 s |
-| `snapshot_prefetch_apart` | clean | 216,270,535 | 71 | 1,836 s |
-| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 2,334 | 9 | <1 s |
-| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 869,037 | 20 | 5 s |
-| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 1,181,324 | 21 | 6 s |
-| `snapshot_prefetch_await_underlock` | violates `AwaitHoldsNoLock` | 8,339 | 10 | <1 s |
-| `snapshot_prefetch_await_liveness` | clean, `AwaitEnds` holds | 6,829,329 | 59 | 409 s |
-| `snapshot_prefetch_await_ignoresindex` | violates `AwaitEnds` | 67,483 | — | 3 s |
-| `snapshot_prefetch_await_nogiveup` | violates `AwaitEnds` | 65,063 | — | 3 s |
+| `snapshot_prefetch` | clean | 58,315,706 | 60 | 420 s |
+| `snapshot_prefetch_apart` | clean | not counted | — | — |
+| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 2,465 | 8 | <1 s |
+| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 950,319 | 19 | 5 s |
+| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 1,269,072 | 20 | 7 s |
+| `snapshot_prefetch_await_underlock` | violates `AwaitHoldsNoLock` | 4,762 | 9 | <1 s |
+| `snapshot_prefetch_await_liveness` | clean, `AwaitEnds` holds | 10,128,137 | 59 | 300 s |
+| `snapshot_prefetch_await_ignoresindex` | violates `AwaitEnds` | 121,157 | — | 3 s |
+| `snapshot_prefetch_await_nogiveup` | violates `AwaitEnds` | 114,617 | — | 3 s |
 
 With both new constants off, the existing configurations keep exactly
 the distinct-state counts of the model before this change: `import`
 1,328,781, `export` 11,278,293, `download` 12,909,703 and `download_window`
 4,509,264. The existing mutations still violate their named properties.
 
+`snapshot_prefetch_apart` was not run through `tla-check one` again after
+`PrefetchHoldStored` was added, so its row gives no count, depth or time.
+
 The reachability probes in the `apart`, `apart_export`, `prefetch` and
-`prefetch_apart` headers each reached their witness. With three import starts, `apart`
-passed at 106,384,020 distinct states (depth 86, 14 minutes), on a revision
-of this change before the commit evidence moved to the lookup. That is
-too large to register, so `apart` allows two.
+`prefetch_apart` headers each reached their witness. The `prefetch` probe
+of `PrefetchHoldStored` reached it at depth 6, after 389 distinct states.
+With three import starts, `apart` passed at 106,384,020 distinct states
+(depth 86, 14 minutes), on a revision of this change before the commit
+evidence moved to the lookup. That is too large to register, so `apart`
+allows two.
 
 ## One current entry per recipe
 

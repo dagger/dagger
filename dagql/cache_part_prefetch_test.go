@@ -3,7 +3,6 @@ package dagql
 import (
 	"context"
 	"fmt"
-	stdslog "log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -12,15 +11,14 @@ import (
 	"time"
 
 	ctdsnapshots "github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
 // prefetchFixture is an exhaustion fixture whose cache prefetches every blob
-// of an accepted offer in the large lane, with no workers: a test runs each
-// job itself.
+// of a planned offer in the large lane, with no workers: a test runs each job
+// itself.
 type prefetchFixture struct {
 	*exhaustionFixture
 	chain    chainFixture
@@ -29,11 +27,21 @@ type prefetchFixture struct {
 	key      string
 }
 
+// newPrefetchFixture is a prefetch fixture whose offer is planned.
 func newPrefetchFixture(t *testing.T, fixed bool, cfg func(*partPrefetchConfig), extra ...chainFixture) *prefetchFixture {
+	t.Helper()
+	f := newUnplannedPrefetchFixture(t, fixed, cfg, extra...)
+	f.cache.partOfferPlanned(f.ctx, f.receiver.cacheSharedResult(), f.key, f.offer)
+	return f
+}
+
+// newUnplannedPrefetchFixture is a prefetch fixture whose offer no plan has
+// named: nothing is queued for it.
+func newUnplannedPrefetchFixture(t *testing.T, fixed bool, cfg func(*partPrefetchConfig), extra ...chainFixture) *prefetchFixture {
 	t.Helper()
 	chain := newChainFixture(t, "prefetch")
 	f := newExhaustionFixture(t, append([]chainFixture{chain}, extra...)...)
-	config := partPrefetchConfig{largeBlob: 1, budget: 1 << 30, ttl: time.Hour, queue: 8}
+	config := partPrefetchConfig{largeBlob: 1, ttl: time.Hour}
 	if cfg != nil {
 		cfg(&config)
 	}
@@ -45,8 +53,7 @@ func newPrefetchFixture(t *testing.T, fixed bool, cfg func(*partPrefetchConfig),
 	offer := f.receiver.cacheSharedResult().partOfferLocked(key)
 	f.cache.egraphMu.Unlock()
 	require.NotNil(t, offer)
-	f.cache.partOfferAccepted(f.ctx, f.receiver.cacheSharedResult(), key, offer)
-	p := f.cache.partPrefetcher.Load()
+	p := f.cache.partPrefetch(f.ctx)
 	require.NotNil(t, p)
 	t.Cleanup(f.cache.closePartPrefetch)
 	return &prefetchFixture{exhaustionFixture: f, chain: chain, prefetch: p, offer: offer, key: key}
@@ -67,14 +74,19 @@ func (f *prefetchFixture) runJob(t *testing.T) offerLine {
 	return lines[len(lines)-1]
 }
 
+// holds returns how many blobs are held, and their bytes.
 func (f *prefetchFixture) holds() (int, int64) {
 	f.prefetch.mu.Lock()
 	defer f.prefetch.mu.Unlock()
-	return len(f.prefetch.holds), f.prefetch.held
+	var held int64
+	for _, h := range f.prefetch.holds {
+		held += h.bytes
+	}
+	return len(f.prefetch.holds), held
 }
 
-// An accepted offer's blobs are prefetched, and the part's install then
-// reads none of them: its blobs are in the content store already.
+// A planned offer's blobs are prefetched, and the part's install then reads
+// none of them: its blobs are in the content store already.
 func TestPartPrefetchThenInstall(t *testing.T) {
 	f := newPrefetchFixture(t, true, nil)
 	line := f.runJob(t)
@@ -91,6 +103,7 @@ func TestPartPrefetchThenInstall(t *testing.T) {
 	require.Len(t, installs, 1)
 	require.Zero(t, installs[0].int(t, "bytes"), "the install downloads nothing")
 	require.EqualValues(t, 2, installs[0].int(t, "prefetched"))
+	require.Equal(t, true, installs[0].fields["planned"], "the plan named the offer")
 	require.Equal(t, 2, f.transport.total(), "the install made no request")
 }
 
@@ -132,8 +145,7 @@ func TestPartPrefetchOfferGone(t *testing.T) {
 	require.Zero(t, f.transport.total())
 }
 
-// A prefetched blob is released once the offer naming it is retired, and its
-// bytes go back to the budget.
+// A prefetched blob is released once the offer naming it is retired.
 func TestPartPrefetchReleasedWithOffer(t *testing.T) {
 	f := newPrefetchFixture(t, true, nil)
 	require.Equal(t, "done", f.runJob(t).fields["outcome"])
@@ -158,14 +170,20 @@ func TestPartPrefetchSkipsExpired(t *testing.T) {
 	require.Empty(t, taken())
 }
 
-// A job whose blobs would take the held bytes past the budget is skipped.
-func TestPartPrefetchBudget(t *testing.T) {
-	f := newPrefetchFixture(t, true, func(cfg *partPrefetchConfig) { cfg.budget = 1 })
-	require.Equal(t, "skipped_budget", f.runJob(t).fields["outcome"])
+// A job whose blobs the engine's disk has no room for is skipped, and
+// reserves nothing.
+func TestPartPrefetchSkippedWithoutRoom(t *testing.T) {
+	f := newPrefetchFixture(t, true, nil)
+	f.cache.partPrefetchRoom = func(int64) bool { return false }
+	require.Equal(t, "skipped_room", f.runJob(t).fields["outcome"])
 	require.Zero(t, f.transport.total())
 	holds, held := f.holds()
 	require.Zero(t, holds)
 	require.Zero(t, held)
+	f.prefetch.mu.Lock()
+	defer f.prefetch.mu.Unlock()
+	require.Zero(t, f.prefetch.pending)
+	require.Empty(t, f.prefetch.fetching)
 }
 
 // A failed prefetch leaves the offer usable: the install downloads the blob
@@ -194,7 +212,7 @@ func TestPartPrefetchCloseReleasesHolds(t *testing.T) {
 }
 
 // donorOffer attaches the fixture chain's offer to a second, equivalent row,
-// accepts it for prefetch, and returns it.
+// plans it, and returns it.
 func (f *prefetchFixture) donorOffer(t *testing.T) *partOffer {
 	t.Helper()
 	f.addDonor(t)
@@ -203,12 +221,12 @@ func (f *prefetchFixture) donorOffer(t *testing.T) *partOffer {
 	offer := f.donor.cacheSharedResult().partOfferLocked(f.key)
 	f.cache.egraphMu.Unlock()
 	require.NotNil(t, offer)
-	f.cache.partOfferAccepted(f.ctx, f.donor.cacheSharedResult(), f.key, offer)
+	f.cache.partOfferPlanned(f.ctx, f.donor.cacheSharedResult(), f.key, offer)
 	return offer
 }
 
 // replace replaces the receiver's offer with record, as an offer with new
-// addresses or a new chain does, accepts it for prefetch, and returns it.
+// addresses or a new chain does, plans it, and returns it.
 func (f *prefetchFixture) replace(t *testing.T, record PersistedPartOffer) *partOffer {
 	t.Helper()
 	row := f.receiver.cacheSharedResult()
@@ -226,7 +244,7 @@ func (f *prefetchFixture) replace(t *testing.T, record PersistedPartOffer) *part
 	f.cache.egraphMu.Unlock()
 	require.NoError(t, err)
 	require.NoError(t, runOnReleaseFuncs(f.ctx, callbacks))
-	f.cache.partOfferAccepted(f.ctx, row, f.key, next)
+	f.cache.partOfferPlanned(f.ctx, row, f.key, next)
 	return next
 }
 
@@ -301,40 +319,6 @@ func TestPartPrefetchDiskRoomCountsPending(t *testing.T) {
 	require.EqualValues(t, other, f.prefetch.pending, "the job's bytes are written; the other job's remain")
 }
 
-// blockingHandler blocks every log record until released.
-type blockingHandler struct {
-	release <-chan struct{}
-	entered chan<- struct{}
-}
-
-func (h blockingHandler) Enabled(context.Context, stdslog.Level) bool { return true }
-func (h blockingHandler) Handle(context.Context, stdslog.Record) error {
-	h.entered <- struct{}{}
-	<-h.release
-	return nil
-}
-func (h blockingHandler) WithAttrs([]stdslog.Attr) stdslog.Handler { return h }
-func (h blockingHandler) WithGroup(string) stdslog.Handler         { return h }
-
-// A full queue drops its oldest job and logs it without holding the
-// prefetcher's mutex, so a slow log writer can't stall a retirement, which
-// takes that mutex under egraphMu.
-func TestPartPrefetchQueueDropDoesNotBlockRetirement(t *testing.T) {
-	f := newPrefetchFixture(t, true, func(cfg *partPrefetchConfig) { cfg.queue = 1 })
-	release, entered := make(chan struct{}), make(chan struct{}, 1)
-	defer close(release)
-	f.prefetch.logger = slog.New(blockingHandler{release: release, entered: entered})
-	second := &partOffer{layeredOffer: f.offer.layeredOffer}
-	go f.cache.partOfferAccepted(f.ctx, f.receiver.cacheSharedResult(), f.key, second)
-	within(t, entered)
-	retired := make(chan struct{})
-	go func() {
-		f.cache.partOfferGone(f.offer)
-		close(retired)
-	}()
-	within(t, retired)
-}
-
 // A replacement with the same meaning and fresh addresses gives a queued job
 // the fresh addresses, so it prefetches rather than skipping as expired.
 func TestPartPrefetchReplacementRefreshesAddresses(t *testing.T) {
@@ -397,12 +381,14 @@ func TestPartPrefetchSharedDownload(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 	second := f.donorOffer(t)
 	f.prefetch.run(context.Background(), f.job(t, second))
+	require.Zero(t, f.cache.PartPrefetchCounts().Jobs["held"], "the second job's blobs are downloading, not held")
 	f.cache.egraphMu.Lock()
 	_, err := f.cache.retirePartOfferLocked(f.ctx, f.receiver.cacheSharedResult(), f.address)
 	f.cache.egraphMu.Unlock()
 	require.NoError(t, err)
 	close(hold)
 	within(t, done)
+	require.Zero(t, f.cache.PartPrefetchCounts().Jobs["held"])
 	held := f.holdOffers()
 	require.Len(t, held, len(f.chain.blobs))
 	for _, offers := range held {
@@ -410,8 +396,8 @@ func TestPartPrefetchSharedDownload(t *testing.T) {
 	}
 }
 
-// An install that pins prefetched blobs releases their holds, and their
-// bytes return to the budget, though another offer still names them.
+// An install that pins prefetched blobs releases their holds, though another
+// offer still names them.
 func TestPartPrefetchConsumedReleasesHolds(t *testing.T) {
 	f := newPrefetchFixture(t, true, nil)
 	require.Equal(t, "done", f.runJob(t).fields["outcome"])
@@ -470,7 +456,7 @@ func TestPartPrefetchSharedDownloadAllRetired(t *testing.T) {
 // A job whose offer is retired while it downloads a blob that another
 // offer, whose chain is a prefix of its own, also wants keeps that download
 // for the other offer, and stops there: the blobs only the retired offer
-// wanted are never requested, and their bytes return to the budget.
+// wanted are never requested, and their bytes are not held.
 func TestPartPrefetchRetiredJobSkipsUnwantedSuffix(t *testing.T) {
 	f := newPrefetchFixture(t, true, nil)
 	shared := "https://fixed.invalid/prefetch/0"
@@ -499,7 +485,7 @@ func TestPartPrefetchRetiredJobSkipsUnwantedSuffix(t *testing.T) {
 	second := f.donor.cacheSharedResult().partOfferLocked(f.key)
 	f.cache.egraphMu.Unlock()
 	require.NotNil(t, second)
-	f.cache.partOfferAccepted(f.ctx, f.donor.cacheSharedResult(), f.key, second)
+	f.cache.partOfferPlanned(f.ctx, f.donor.cacheSharedResult(), f.key, second)
 	f.prefetch.run(context.Background(), f.job(t, second))
 
 	f.cache.egraphMu.Lock()
@@ -514,9 +500,8 @@ func TestPartPrefetchRetiredJobSkipsUnwantedSuffix(t *testing.T) {
 	// past the retirement.
 	require.LessOrEqual(t, f.transport.count(suffix), 1, "a blob only the retired offer wanted is requested again")
 	require.Eventually(t, func() bool {
-		f.prefetch.mu.Lock()
-		defer f.prefetch.mu.Unlock()
-		return f.prefetch.held == f.chain.chain.Layers[0].Descriptor.Size
+		_, held := f.holds()
+		return held == f.chain.chain.Layers[0].Descriptor.Size
 	}, 10*time.Second, 10*time.Millisecond, "only the shared blob's bytes stay held")
 	require.Equal(t, map[digest.Digest][]*partOffer{f.chain.digest(0): {second}}, f.holdOffers())
 	f.prefetch.mu.Lock()
@@ -526,18 +511,28 @@ func TestPartPrefetchRetiredJobSkipsUnwantedSuffix(t *testing.T) {
 }
 
 // A hold an install consumed is gone at once: a job that runs after the
-// consumption, before the janitor, doesn't take it up again.
+// consumption, before the janitor, doesn't take it up again. It holds the
+// blobs, which the install left in the content store, afresh for its own
+// offer, and the janitor releases the consumed holds.
 func TestPartPrefetchConsumedHoldNotRetaken(t *testing.T) {
 	f := newPrefetchFixture(t, true, nil)
 	require.Equal(t, "done", f.runJob(t).fields["outcome"])
 	second := f.donorOffer(t)
 	require.NoError(t, f.run())
 	require.True(t, f.installed())
+	requests := f.transport.total()
 	f.prefetch.run(context.Background(), f.job(t, second))
+	require.Equal(t, requests, f.transport.total(), "the blobs were stored: none is requested again")
+	fresh := map[digest.Digest][]*partOffer{}
+	for i := range f.chain.chain.Layers {
+		fresh[f.chain.digest(i)] = []*partOffer{second}
+	}
+	require.Equal(t, fresh, f.holdOffers(), "each blob is held for the second offer alone")
 	require.Eventually(t, func() bool {
-		holds, held := f.holds()
-		return holds == 0 && held == 0
-	}, 10*time.Second, 10*time.Millisecond)
+		f.prefetch.mu.Lock()
+		defer f.prefetch.mu.Unlock()
+		return len(f.prefetch.dropped) == 0
+	}, 10*time.Second, 10*time.Millisecond, "the janitor releases the consumed holds")
 }
 
 // A replacement with the same meaning that lands as the worker starts its
@@ -760,11 +755,15 @@ func (f *prefetchFixture) aheadLines(t *testing.T, n int) []offerLine {
 }
 
 // An import ahead that a replacement of its offer took over, and that then
-// found no room, leaves nothing behind: the replacement's next job imports
-// ahead once there is room.
-func TestPartPrefetchAheadAfterSkippedReplacement(t *testing.T) {
-	f := newPrefetchFixture(t, true, nil)
+// found no room, leaves nothing imported ahead. The job that held the blobs
+// has ended, and the replacement inherits the plan, so no job is left to
+// try again: its blobs stay held, and its install imports them itself.
+func TestPartPrefetchAheadSkippedAfterReplacement(t *testing.T) {
+	f := newUnplannedPrefetchFixture(t, true, func(cfg *partPrefetchConfig) { cfg.workers = 1 })
 	entered, resume := make(chan struct{}), make(chan bool)
+	// A failure before the import ahead is answered would leave it waiting,
+	// and the cleanup waiting for it.
+	t.Cleanup(func() { close(resume) })
 	var calls atomic.Int64
 	f.cache.partPrefetchRoom = func(int64) bool {
 		if calls.Add(1) != 2 {
@@ -774,17 +773,44 @@ func TestPartPrefetchAheadAfterSkippedReplacement(t *testing.T) {
 		close(entered)
 		return <-resume
 	}
-	require.Equal(t, "done", f.runJob(t).fields["outcome"])
+	f.cache.partOfferPlanned(f.ctx, f.receiver.cacheSharedResult(), f.key, f.offer)
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the import ahead never checked for room")
 	}
+	// The import ahead starts with the first blob held; the job ends once
+	// the last is, and a blob it holds after the skip would start another
+	// import ahead.
+	require.Eventually(t, func() bool {
+		f.prefetch.mu.Lock()
+		defer f.prefetch.mu.Unlock()
+		return len(f.prefetch.jobs) == 0
+	}, 10*time.Second, 10*time.Millisecond, "the job never ended")
 	fresh := f.replace(t, exhaustionOffer(f.chain, "", true))
 	resume <- false
-	require.Equal(t, "skipped_budget", f.aheadLines(t, 1)[0].fields["outcome"])
-	f.prefetch.run(context.Background(), f.job(t, fresh))
-	require.Equal(t, "done", f.aheadLines(t, 2)[1].fields["outcome"], "the replacement imports ahead")
+	require.Equal(t, "skipped_room", f.aheadLines(t, 1)[0].fields["outcome"])
+	require.Eventually(t, func() bool {
+		f.prefetch.mu.Lock()
+		defer f.prefetch.mu.Unlock()
+		return len(f.prefetch.aheads) == 0 && len(f.prefetch.aheadLayers) == 0 && len(f.prefetch.jobs) == 0
+	}, 10*time.Second, 10*time.Millisecond, "no import ahead and no job is left")
+	require.Len(t, f.logs.lines(t, "remote cache part prefetched"), 1, "the replacement has no job of its own")
+	layers := len(f.chain.chain.Layers)
+	held := map[digest.Digest][]*partOffer{}
+	for i := range layers {
+		held[f.chain.digest(i)] = []*partOffer{fresh}
+	}
+	require.Equal(t, held, f.holdOffers(), "the blobs stay held, for the replacement")
+
+	requests := f.transport.total()
+	require.NoError(t, f.run())
+	require.True(t, f.installed())
+	installs := f.logs.lines(t, "remote cache part installed")
+	require.Len(t, installs, 1)
+	require.EqualValues(t, layers, installs[0].int(t, "prefetched"), "the install finds every blob held")
+	require.Equal(t, requests, f.transport.total(), "the install downloads nothing")
+	require.Len(t, f.logs.lines(t, "remote cache part applied ahead"), 1, "nothing was imported ahead again")
 }
 
 // An install that arrives while its chain imports ahead reuses what the
