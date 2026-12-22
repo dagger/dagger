@@ -203,24 +203,7 @@ func TestMergeCommitsWhileGitMirrorIsInUse(t *testing.T) {
 	}()
 
 	// The merge either returns, or is seen waiting on the mirror's lock.
-	var blocked string
-	require.Eventually(t, func() bool {
-		select {
-		case <-merged:
-			return true
-		default:
-		}
-		buf := make([]byte, 4<<20)
-		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-			if strings.Contains(stack, "[sync.Mutex.Lock") &&
-				strings.Contains(stack, "(*RemoteGitMirror).EncodePersistedObject(") &&
-				strings.Contains(stack, t.Name()) {
-				blocked = stack
-				return true
-			}
-		}
-		return false
-	}, 30*time.Second, time.Millisecond, "the merge neither returned nor reached the mirror's lock")
+	blocked := returnsOrBlocks(t, merged, "(*RemoteGitMirror).EncodePersistedObject(")
 	if blocked != "" {
 		release()
 		<-merged
@@ -230,4 +213,64 @@ func TestMergeCommitsWhileGitMirrorIsInUse(t *testing.T) {
 	require.NoError(t, mergeErr)
 	imported := reply.Imported()
 	require.Equal(t, ib.rowID, imported[len(imported)-1].ResultID, "the merge landed on the row in use")
+}
+
+// The row's release waits for a use of the mirror to end, so that no snapshot
+// in use is released.
+func TestGitMirrorReleaseWaitsForItsUse(t *testing.T) {
+	t.Parallel()
+	ib := newImportedBacking(t, "git mirror")
+	mirror := ib.load(t, ib.ctx, "first").(dagql.ObjectResult[*RemoteGitMirror])
+	query, err := CurrentQuery(ib.ctx)
+	require.NoError(t, err)
+	require.NoError(t, EnsureBackingSnapshot(ib.ctx, mirror))
+	_, release, err := mirror.Self().acquire(ib.ctx, query)
+	require.NoError(t, err)
+	release = sync.OnceFunc(release)
+
+	var releaseErr error
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		releaseErr = mirror.Self().OnRelease(ib.ctx)
+	}()
+	defer func() {
+		release()
+		<-released
+	}()
+
+	blocked := returnsOrBlocks(t, released, "(*RemoteGitMirror).OnRelease(")
+	require.NotEmpty(t, blocked, "the row's release returned while the mirror was in use")
+	require.NotEmpty(t, mirror.Self().CacheUsageIdentities(), "the mirror in use keeps its snapshot")
+
+	release()
+	<-released
+	require.NoError(t, releaseErr)
+	require.Empty(t, mirror.Self().CacheUsageIdentities(), "the release drops the snapshot once the use ends")
+}
+
+// returnsOrBlocks waits for the calling test's goroutine either to close done,
+// and returns "", or to be seen waiting on a mutex in fn, and returns its
+// stack. A mutex wait is not a durable synctest wait, so the stacks are read.
+func returnsOrBlocks(t *testing.T, done <-chan struct{}, fn string) string {
+	t.Helper()
+	var blocked string
+	require.Eventually(t, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+		}
+		buf := make([]byte, 4<<20)
+		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(stack, "[sync.Mutex.Lock") &&
+				strings.Contains(stack, fn) &&
+				strings.Contains(stack, t.Name()+".func") {
+				blocked = stack
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, time.Millisecond, "neither returned nor seen waiting in %s", fn)
+	return blocked
 }

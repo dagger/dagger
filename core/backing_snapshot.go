@@ -118,6 +118,8 @@ func (mirror *RemoteGitMirror) ensureBackingSnapshot(ctx context.Context) (bool,
 			return false, nil, err
 		}
 		discard = func(ctx context.Context) error {
+			mirror.useMu.Lock()
+			defer mirror.useMu.Unlock()
 			mirror.mu.Lock()
 			snapshot := mirror.snapshot
 			mirror.snapshot = nil
