@@ -77,7 +77,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	// The receiver is the same input at two commits when its content is,
 	// whichever commit its module is served from.
 	content := NewCollectedContent(new(dagql.HeldDigests))
-	content.moduleDigests[mod.Self()] = static
+	content.moduleDigests[mod.Self()] = scopedModule{digest: static}
 	content.held = &heldObjects{}
 	var receiver dagql.AnyResult
 	if req.Receiver != nil {
@@ -89,7 +89,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		if !ok {
 			return nil, nil
 		}
-		content.moduleDigests[obj.Module.Self()] = static
+		content.moduleDigests[obj.Module.Self()] = scopedModule{digest: static}
 		typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 		if err := typ.CollectContent(ctx, receiver, content); err != nil {
 			return nil, fmt.Errorf("collect content of the receiver: %w", err)

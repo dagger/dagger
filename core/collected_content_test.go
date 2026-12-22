@@ -91,6 +91,23 @@ func TestAnSDKValueIsCollectedAsItsResultIs(t *testing.T) {
 		require.NoError(t, tc.typ.CollectContent(ctx, converted, ofResult), tc.name)
 		require.Equal(t, ofResult.Digest(), direct.Digest(), tc.name)
 		digests[tc.name] = direct.Digest().String()
+
+		// What the walk describes of the value (DescribeModuleObject) is the same
+		// too, and describing it changes no digest.
+		describe := func(collect func(*CollectedContent) error) string {
+			content := NewCollectedContent(new(dagql.HeldDigests))
+			content.describer = &contentDescriber{}
+			content.describer.open = &content.describer.root
+			require.NoError(t, collect(content), tc.name)
+			require.Equal(t, direct.Digest(), content.Digest(), "%s: describing changes no digest", tc.name)
+			encoded, err := json.Marshal(content.describer.root.literal())
+			require.NoError(t, err, tc.name)
+			return string(encoded)
+		}
+		require.Equal(t,
+			describe(func(content *CollectedContent) error { return tc.typ.CollectContent(ctx, converted, content) }),
+			describe(func(content *CollectedContent) error { return content.collectSDKResult(r.ctx, tc.typ, tc.value) }),
+			tc.name)
 	}
 	require.Equal(t, digests["object by its result"], digests["object by its ID"])
 	require.NotEqual(t, digests["list"], digests["list with a null string"])
@@ -134,7 +151,7 @@ func TestAnObjectHeldTwiceIsCollectedAsTwoEqualOnesAre(t *testing.T) {
 	collect := func(fields map[string]any) (digest string, places []uint64, uncheckable bool) {
 		t.Helper()
 		content := NewCollectedContent(new(dagql.HeldDigests))
-		content.moduleDigests[mod.Self()] = static
+		content.moduleDigests[mod.Self()] = scopedModule{digest: static}
 		content.held = &heldObjects{}
 		typ := &ModuleObjectType{mod: mod, typeDef: mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()}
 		require.NoError(t, typ.CollectContent(r.ctx, r.object(mod, fields), content))
@@ -242,7 +259,7 @@ func TestAnObjectMetAsItsOwnAndAsAnotherModulesIsCollectedAsTwoEqualOnesAre(t *t
 			later := r.publish(r.object(dep, map[string]any{"nested": nested}))
 			receiver := r.object(mod, map[string]any{"first": pair[0], "later": later})
 			content := NewCollectedContent(new(dagql.HeldDigests))
-			content.moduleDigests[mod.Self()] = static
+			content.moduleDigests[mod.Self()] = scopedModule{digest: static}
 			content.held = &heldObjects{}
 			typ := &ModuleObjectType{mod: mod, typeDef: receiver.Self().TypeDef}
 			require.NoError(t, typ.CollectContent(r.ctx, receiver, content))

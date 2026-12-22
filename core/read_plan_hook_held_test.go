@@ -69,7 +69,7 @@ func TestAnObjectOfAnotherRevisionModuleIsCollectedAsAPlace(t *testing.T) {
 		content := NewCollectedContent(new(dagql.HeldDigests))
 		static, err := holder.Self().StaticImplementationDigest(ctx)
 		require.NoError(t, err)
-		content.moduleDigests[holder.Self()] = static
+		content.moduleDigests[holder.Self()] = scopedModule{digest: static}
 		if held {
 			content.held = &heldObjects{}
 		}

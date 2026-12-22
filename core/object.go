@@ -681,9 +681,11 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 	}
 	// An object is hashed by its own digest, which is kept for the next place
 	// that holds it: with each of a chain of objects held twice by the one
-	// before, a walk of every place doubles at every step.
+	// before, a walk of every place doubles at every step. A collection that
+	// describes what it hashes says each place, and one that leaves observed
+	// directories out counts each it meets, so both walk every one of them.
 	key := collectedObject{mod: t.mod.Self(), typeName: t.typeDef.Name}
-	if id, err := value.ID(); err == nil {
+	if id, err := value.ID(); err == nil && content.describer == nil && content.leaveOut == nil {
 		key.result = id.EngineResultID()
 		if content.collectAgain(key) {
 			return nil
@@ -737,9 +739,22 @@ func (t *ModuleObjectType) collectFields(ctx context.Context, obj *ModuleObject,
 		for _, key := range keys {
 			texts = append(texts, key.text)
 		}
+		// The description names the base's keys only where the base is
+		// another object: an object's own keys are one of its fields.
+		name, describe := "", content.describer != nil && base != obj
+		if describe {
+			members, err := obj.TypeDef.CollectionMembers()
+			if err != nil {
+				return err
+			}
+			name = "collection"
+			if members != nil && members.Keys != nil {
+				name += " " + members.Keys.OriginalName
+			}
+		}
 		// Compare base contents, not session-local handles. Never recurse through
 		// the original collection's reference to itself.
-		if err := content.CollectKeyed(collectionBaseField, func() error { return content.CollectJSONable(texts) }); err != nil {
+		if err := content.collectKeyed(collectionBaseField, name, describe, func() error { return content.CollectJSONable(texts) }); err != nil {
 			return err
 		}
 	}

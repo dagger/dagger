@@ -441,7 +441,7 @@ func compareArtifactRecipes(ctx context.Context, srv *dagql.Server, verdicts []*
 		return err
 	}
 	ctx, treeDigests := core.CountTreeDigests(ctx)
-	walker := newRecipeWalker(cache, srv)
+	walker := newRecipeWalker(ctx, cache, srv)
 	pairs := 0
 	for _, v := range verdicts {
 		if v.baseline == nil {
