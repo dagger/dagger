@@ -1057,7 +1057,7 @@ func (frame *ResultCall) recipeDigestWithVisiting(c *Cache, visiting map[sharedR
 		return "", nil
 	}
 	frame.recipeDigestOnce.Do(func() {
-		frame.recipeDigest, frame.recipeDigestErr = frame.digestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
+		frame.recipeDigest, frame.recipeDigestErr = frame.DigestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
 			return recipeDigestForResultCallRef(c, ref, visiting)
 		})
 		frame.recipeDigestDerived.Store(true)
@@ -1093,8 +1093,11 @@ func (frame *ResultCall) derivedRecipeDigest() (digest.Digest, bool, error) {
 	return frame.recipeDigest, true, frame.recipeDigestErr
 }
 
-// Share the byte encoding so content-free graphs have exactly recipe identity.
-func (frame *ResultCall) digestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
+// DigestWithInputs encodes the call as its recipe digest does, with refDigest
+// standing for each result the call references. Sharing the encoding gives a
+// digest over refDigest's own rules exactly recipe identity where they agree
+// with the recipe's.
+func (frame *ResultCall) DigestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return "", err

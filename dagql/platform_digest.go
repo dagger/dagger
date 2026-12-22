@@ -135,7 +135,7 @@ func (walk *platformDigestWalk) digest(frame *ResultCall, command bool) (digest.
 	}
 	// The receiver of a command, and of a call on the container it runs
 	// in, is that container; every other input is an input.
-	dig, err := shape.digestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
+	dig, err := shape.DigestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
 		input, err := walk.frame(ref)
 		if err != nil {
 			return "", err

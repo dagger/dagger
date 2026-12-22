@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -330,6 +331,77 @@ func (ArtifactsSuite) TestFilteredViewChecks(ctx context.Context, t *testctx.T) 
 		require.NotContains(t, out, "view lost")
 		require.Contains(t, out, "1 passed")
 	})
+}
+
+// A filtered check run is reused by the next session, although the workspace
+// argument of the module's collections differs in every session, and runs
+// again when what it checks changes. The two routes hold equal content.
+func (ArtifactsSuite) TestFilteredViewChecksAcrossSessions(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// Each case records its runs in a cache volume of this test's own.
+	mod := artifactViewWorkspace(t, c, strings.ReplaceAll(`type View {
+  unit(ws: Workspace!): Packages! { Packages(names: ["left", "right"], suites: ws.directory("suites")) }
+  integration(ws: Workspace!): Packages! { Packages(names: ["left", "right"], suites: ws.directory("suites")) }
+  runs: String! @cache(policy: FunctionCachePolicy.NEVER) {
+    container.from("alpine:3").withMountedCache("/runs", cacheVolume("NONCE")).
+      withEnvVariable("RUN", UUID.v7).
+      withExec(["sh", "-c", "sort /runs/log | uniq -c | awk '{print $2, $1}'"]).stdout
+  }
+}
+type Packages @collection {
+  pub names: [String!]! @keys
+  suites: Directory!
+  lookup(name: String!): Package! @get { Package(name: name, dir: suites.directory(name)) }
+}
+type Package {
+  pub name: String!
+  dir: Directory!
+  tests: Cases! { Cases(names: dir.entries, pkg: name, dir: dir) }
+}
+type Cases @collection {
+  pub names: [String!]! @keys
+  pkg: String!
+  dir: Directory!
+  lookup(name: String!): Case! @get { Case(name: name, label: pkg + "/" + name, file: dir.file(name)) }
+}
+type Case {
+  pub name: String!
+  label: String!
+  file: File!
+  verify: Void @check {
+    container.from("alpine:3").withMountedCache("/runs", cacheVolume("NONCE")).
+      withMountedFile("/case", file).
+      withEnvVariable("RUN", UUID.v7).
+      withExec(["sh", "-c", "echo " + label + " >> /runs/log; grep -qx pass /case"]).sync
+    null
+  }
+}
+`, "NONCE", "view-runs-"+rand.Text())).
+		WithNewFile("suites/left/a", "pass\n").
+		WithNewFile("suites/left/b", "pass\n").
+		WithNewFile("suites/right/a", "pass\n")
+	check := func(mod *core.Container, expect core.ReturnType) string {
+		return checkCachingRun(ctx, t, mod, expect, "check", "--generated=false",
+			"--view-package=unit.left", "--view-package=integration.left")
+	}
+
+	check(mod, core.ReturnTypeSuccess)
+	require.Equal(t, "left/a 1\nleft/b 1", checkCachingRuns(ctx, t, mod))
+	check(mod, core.ReturnTypeSuccess)
+	require.Equal(t, "left/a 1\nleft/b 1", checkCachingRuns(ctx, t, mod),
+		"an unchanged session must reuse the checks")
+
+	added := mod.
+		WithNewFile("suites/left/c", "pass\n").
+		WithNewFile("suites/right/b", "pass\n")
+	check(added, core.ReturnTypeSuccess)
+	runs := checkCachingRuns(ctx, t, added)
+	require.Contains(t, runs, "left/c 1", "a new case in a selected package must run")
+	require.NotContains(t, runs, "right/", "cases outside the filter must not run")
+
+	failing := added.WithNewFile("suites/left/a", "fail\n")
+	out := check(failing, core.ReturnTypeFailure)
+	require.Contains(t, out, "2 failed", "a changed case must run again, and it fails under both routes")
 }
 
 func (ArtifactsSuite) TestFilteredViewPrivateCollection(ctx context.Context, t *testctx.T) {

@@ -344,7 +344,7 @@ func checkMergedRecipes(c *Cache, landed []mergedRecipe) []string {
 		}
 		visiting[frame] = true
 		defer delete(visiting, frame)
-		recipe, err := frame.digestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
+		recipe, err := frame.DigestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
 			if err := ref.Validate(); err != nil {
 				return "", err
 			}

@@ -90,7 +90,7 @@ func (walk *contentPreferredDigestTraversal) digest(frame *ResultCall) (digest.D
 		walk.frames = make(map[*ResultCall]digest.Digest)
 	}
 	walk.frames[frame] = ""
-	dig, err := frame.digestWithInputs(walk.refDigest)
+	dig, err := frame.DigestWithInputs(walk.refDigest)
 	if err != nil {
 		return "", err
 	}
