@@ -1,6 +1,9 @@
 package dagui
 
 import (
+	"bytes"
+	"encoding/gob"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -305,4 +308,159 @@ func TestACopyIsNotRetainedForTheDigestOfItsCall(t *testing.T) {
 	if !folded.Fold().IsFolded(testID(4)) {
 		t.Error("a copy that arrives after the ask is retained for the digest of its call")
 	}
+}
+
+func TestSpanSnapshotReadsHowACopyEnded(t *testing.T) {
+	t.Run("a copy of a span that failed", func(t *testing.T) {
+		for _, message := range []string{"it failed", ""} {
+			var snap SpanSnapshot
+			snap.ProcessAttribute(telemetryattrs.TelemetryCopyAttr, true)
+			snap.ProcessAttribute(telemetryattrs.TelemetryCopyErrorAttr, message)
+			if !snap.CopyFailed || snap.CopyError != message {
+				t.Fatalf("a copy with the failure message %q reads failed %v with message %q", message, snap.CopyFailed, snap.CopyError)
+			}
+		}
+	})
+
+	// A snapshot is synced to the frontend with encoding/gob, which leaves a
+	// zero value out, and sent as JSON with omitempty, which does the same.
+	// The failure of a copy whose span failed with no message survives both.
+	t.Run("a failure with no message is a failure after a snapshot is sent and read", func(t *testing.T) {
+		encodings := map[string]struct {
+			send func(SpanSnapshot) ([]byte, error)
+			read func([]byte, *SpanSnapshot) error
+		}{
+			"gob": {
+				send: func(snap SpanSnapshot) ([]byte, error) {
+					var buf bytes.Buffer
+					err := gob.NewEncoder(&buf).Encode(snap)
+					return buf.Bytes(), err
+				},
+				read: func(sent []byte, snap *SpanSnapshot) error {
+					return gob.NewDecoder(bytes.NewReader(sent)).Decode(snap)
+				},
+			},
+			"json": {
+				send: func(snap SpanSnapshot) ([]byte, error) { return json.Marshal(snap) },
+				read: func(sent []byte, snap *SpanSnapshot) error { return json.Unmarshal(sent, snap) },
+			},
+		}
+		for name, enc := range encodings {
+			for _, message := range []string{"it failed", ""} {
+				var failed SpanSnapshot
+				failed.ID = testID(1)
+				failed.ProcessAttribute(telemetryattrs.TelemetryCopyAttr, true)
+				failed.ProcessAttribute(telemetryattrs.TelemetryCopyErrorAttr, message)
+				sent, err := enc.send(failed)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				var read SpanSnapshot
+				if err := enc.read(sent, &read); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if !(&Span{SpanSnapshot: read}).IsFailedCopy() || read.CopyError != message {
+					t.Errorf("%s: a copy that failed with message %q reads failed %v with message %q",
+						name, message, read.CopyFailed, read.CopyError)
+				}
+			}
+
+			var ended SpanSnapshot
+			ended.ID = testID(1)
+			ended.ProcessAttribute(telemetryattrs.TelemetryCopyAttr, true)
+			sent, err := enc.send(ended)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			var read SpanSnapshot
+			if err := enc.read(sent, &read); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if (&Span{SpanSnapshot: read}).IsFailedCopy() {
+				t.Errorf("%s: a copy that did not fail reads as failed", name)
+			}
+		}
+	})
+
+	t.Run("a copy that was cut", func(t *testing.T) {
+		var snap SpanSnapshot
+		snap.ProcessAttribute(telemetryattrs.TelemetryCopyAttr, true)
+		if snap.CopyCut || snap.CopyFailed {
+			t.Fatal("a copy that ended as its span did is neither")
+		}
+		snap.ProcessAttribute(telemetryattrs.TelemetryCopyCutAttr, true)
+		if !snap.CopyCut {
+			t.Fatal("the attribute should mark the copy")
+		}
+	})
+}
+
+// A copy that failed or was cut is shown as such (IsFailedCopy, IsCutCopy),
+// and nothing else changes: not the span itself, which reports no failure or
+// cancelation, and not the spans above it, whose state, roll-up counts and
+// reasons are as they are with copies that ended as their spans did. The run's
+// failure is not the failure of the call that waited on it.
+func TestHowACopyEndedChangesNoSpanAbove(t *testing.T) {
+	build := func(marked bool) *DB {
+		snaps := copyTraceSnapshots(true)
+		if marked {
+			for i := range snaps {
+				switch snaps[i].ID {
+				case testID(4):
+					snaps[i].CopyFailed, snaps[i].CopyError = true, "it failed"
+				case testID(5):
+					snaps[i].CopyCut = true
+				case testID(7):
+					snaps[i].CopyFailed = true
+					snaps[i].CopyCut = true
+				}
+			}
+		}
+		db := NewDB()
+		db.ImportSnapshots(snaps)
+		return db
+	}
+	plain, marked := build(false), build(true)
+
+	for id, want := range map[byte]struct{ failedCopy, cutCopy bool }{
+		1: {false, false}, // the query
+		2: {false, false}, // the call that waited
+		4: {true, false},
+		5: {false, true},
+		6: {false, false},
+		7: {true, true},
+	} {
+		span := marked.Spans.Map[testID(id)]
+		if span.IsFailedCopy() != want.failedCopy || span.IsCutCopy() != want.cutCopy {
+			t.Errorf("span %d: failed copy %v, cut copy %v; want %v, %v", id,
+				span.IsFailedCopy(), span.IsCutCopy(), want.failedCopy, want.cutCopy)
+		}
+		if plain.Spans.Map[testID(id)].IsFailedCopy() || plain.Spans.Map[testID(id)].IsCutCopy() {
+			t.Errorf("span %d is shown as ended otherwise than it did, with no mark", id)
+		}
+	}
+
+	for id := byte(1); id <= 7; id++ {
+		got, want := marked.Spans.Map[testID(id)], plain.Spans.Map[testID(id)]
+		if got.IsFailed() != want.IsFailed() || got.IsFailedOrCausedFailure() != want.IsFailedOrCausedFailure() ||
+			got.IsCanceled() != want.IsCanceled() || got.IsCached() != want.IsCached() ||
+			got.IsRunningOrEffectsRunning() != want.IsRunningOrEffectsRunning() {
+			t.Errorf("span %d changed with the marks on the copies below it", id)
+		}
+		gotSnap, wantSnap := got.Snapshot(), want.Snapshot()
+		if gotSnap.Failed_ != wantSnap.Failed_ || gotSnap.Canceled_ != wantSnap.Canceled_ {
+			t.Errorf("span %d: failed %v canceled %v, want %v %v", id, gotSnap.Failed_, gotSnap.Canceled_, wantSnap.Failed_, wantSnap.Canceled_)
+		}
+		gotRoll, wantRoll := got.RollUpState(), want.RollUpState()
+		if (gotRoll == nil) != (wantRoll == nil) || (gotRoll != nil && *gotRoll != *wantRoll) {
+			t.Errorf("span %d: roll-up %+v, want %+v", id, gotRoll, wantRoll)
+		}
+	}
+
+	t.Run("the marks mean nothing on a span that is no copy", func(t *testing.T) {
+		span := &Span{SpanSnapshot: SpanSnapshot{CopyFailed: true, CopyError: "it failed", CopyCut: true}}
+		if span.IsFailedCopy() || span.IsCutCopy() {
+			t.Fatal("a span that is no copy is shown as one that ended otherwise")
+		}
+	})
 }

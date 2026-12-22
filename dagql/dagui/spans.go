@@ -372,6 +372,24 @@ type SpanSnapshot struct {
 	// stands for no call of its own trace.
 	Copy bool `json:",omitempty"`
 
+	// CopyFailed marks a copy of a span that failed
+	// (telemetryattrs.TelemetryCopyErrorAttr). A copy holds no status of its
+	// own, so the failure of what it copies does not reach the spans above it.
+	// The failure is this mark, not CopyError: the message can be empty, and
+	// the encodings a snapshot is synced in (encoding/gob among them) leave a
+	// zero value out, so an empty message cannot say that the span failed. See
+	// IsFailedCopy.
+	CopyFailed bool `json:",omitempty"`
+
+	// CopyError is the status message of the span a copy of a failed span is
+	// of, and is empty when that span failed with no message.
+	CopyError string `json:",omitempty"`
+
+	// CopyCut marks a copy that ended where its copy stopped, not where the
+	// span it copies ended (telemetryattrs.TelemetryCopyCutAttr). See
+	// IsCutCopy.
+	CopyCut bool `json:",omitempty"`
+
 	// Check status (see CheckName)
 	CheckPassed bool `json:",omitempty"`
 
@@ -650,6 +668,14 @@ func (snapshot *SpanSnapshot) ProcessAttribute(name string, val any) { //nolint:
 
 	case telemetryattrs.TelemetryCopyAttr:
 		snapshot.Copy = val.(bool)
+
+	case telemetryattrs.TelemetryCopyErrorAttr:
+		// Present for any failure, whatever its message.
+		snapshot.CopyFailed = true
+		snapshot.CopyError = val.(string)
+
+	case telemetryattrs.TelemetryCopyCutAttr:
+		snapshot.CopyCut = val.(bool)
 
 	case telemetry.UIEncapsulatedAttr:
 		snapshot.Encapsulated = val.(bool)
@@ -1325,6 +1351,26 @@ func (span *Span) FailedReason() (bool, []string) {
 
 func (span *Span) IsCanceled() bool {
 	return span.Canceled || span.CanceledLinks.Len() > 0
+}
+
+// IsFailedCopy reports whether the span is a copy of a span that failed. A
+// copy never carries the failure itself (it is what a run did, shown beneath
+// the call that waited on it, and the run's failure is not that call's), so
+// IsFailed, IsFailedOrCausedFailure and the roll-up counts above it stay as
+// they are. A frontend that shows the copy as the run's work shows it as
+// failed too, so that it does not read as a success.
+func (span *Span) IsFailedCopy() bool {
+	return span.Copy && span.CopyFailed
+}
+
+// IsCutCopy reports whether the span is a copy that ended where its copy
+// stopped, not where the span it copies ended: the run went on, or the copy
+// reached its size limit. It never ended as the run's span did, so a frontend
+// that shows the copy shows it as stopped, as it shows a canceled span, and
+// not as having succeeded. IsCanceled and the roll-up counts above it stay as
+// they are.
+func (span *Span) IsCutCopy() bool {
+	return span.Copy && span.CopyCut
 }
 
 func (span *Span) CanceledReason() (bool, []string) {

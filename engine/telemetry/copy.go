@@ -193,8 +193,9 @@ func copySpan(span *tracepb.Span, t CopyTarget) *tracepb.Span {
 	)
 	// The run's failure is not passed to the calls that waited on it, and a
 	// copy with its status would pass it. The text stays for a reader of the
-	// copy.
-	if st := span.GetStatus(); st.GetCode() == tracepb.Status_STATUS_CODE_ERROR && st.GetMessage() != "" {
+	// copy. The attribute is the mark of the failure, so it is set for every
+	// failure, as a span can fail with no message (a workload transfer does).
+	if st := span.GetStatus(); st.GetCode() == tracepb.Status_STATUS_CODE_ERROR {
 		attrs = append(attrs, stringAttr(telemetryattrs.TelemetryCopyErrorAttr, st.GetMessage()))
 	}
 	return &tracepb.Span{

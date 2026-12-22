@@ -120,9 +120,10 @@ const (
 	// its copy reached its size limit. (bool)
 	TelemetryCopyCutAttr = "dagger.io/telemetry.copy.cut"
 
-	// TelemetryCopyErrorAttr holds the status message of a copied span whose
-	// original failed. A copy never carries the failure itself: the run's
-	// failure is not passed to the calls that waited on it. (string)
+	// TelemetryCopyErrorAttr marks a copied span whose original failed, and
+	// holds the original's status message, which can be empty: the mark is
+	// the attribute, not a message. A copy never carries the failure itself:
+	// the run's failure is not passed to the calls that waited on it. (string)
 	TelemetryCopyErrorAttr = "dagger.io/telemetry.copy.error"
 
 	// TelemetryClientIngestedAttr is a resource attribute the engine stamps on

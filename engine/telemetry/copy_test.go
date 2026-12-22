@@ -144,6 +144,7 @@ func TestCopySpansOfCopiesKeepWhyTheirOutputStopped(t *testing.T) {
 		copyOf(1, "cut", trueAttr(telemetryattrs.TelemetryCopyCutAttr)),
 		copyOf(2, "failed", stringAttr(telemetryattrs.TelemetryCopyErrorAttr, "it failed")),
 		copyOf(3, "plain"),
+		copyOf(4, "failed with no message", stringAttr(telemetryattrs.TelemetryCopyErrorAttr, "")),
 	)
 
 	out := CopySpans(in, cpTarget())
@@ -166,6 +167,9 @@ func TestCopySpansOfCopiesKeepWhyTheirOutputStopped(t *testing.T) {
 	require.Nil(t, cpAttr(byName["plain"], telemetryattrs.TelemetryCopyCutAttr))
 	require.Nil(t, cpAttr(byName["plain"], telemetryattrs.TelemetryCopyErrorAttr))
 	require.Nil(t, cpAttr(byName["cut"], telemetryattrs.TelemetryCopyErrorAttr))
+	// An empty message is still the mark of a failure.
+	require.NotNil(t, cpAttr(byName["failed with no message"], telemetryattrs.TelemetryCopyErrorAttr))
+	require.Empty(t, cpAttr(byName["failed with no message"], telemetryattrs.TelemetryCopyErrorAttr).GetStringValue())
 }
 
 // A copy's ID follows the call that holds it: the same span copied under two
@@ -239,6 +243,36 @@ func TestCopySpansPassNoFailureAndNoLinks(t *testing.T) {
 	require.Empty(t, span.Events)
 	require.Empty(t, span.Links)
 	require.Equal(t, "it failed", cpAttr(span, telemetryattrs.TelemetryCopyErrorAttr).GetStringValue())
+}
+
+// A span that failed is marked as failed whatever its status says of why: the
+// attribute is the mark, so a failure with no message is one too. A span that
+// did not fail is not marked.
+func TestCopySpansMarkEveryFailure(t *testing.T) {
+	withStatus := func(id byte, name string, code tracepb.Status_StatusCode, message string) *tracepb.Span {
+		span := cpSpan(cpSpanID(id), cpRunCall, name)
+		span.Status = &tracepb.Status{Code: code, Message: message}
+		return span
+	}
+	in := cpSpans(
+		withStatus(1, "failed", tracepb.Status_STATUS_CODE_ERROR, "it failed"),
+		withStatus(2, "failed with no message", tracepb.Status_STATUS_CODE_ERROR, ""),
+		withStatus(3, "ok", tracepb.Status_STATUS_CODE_OK, ""),
+		withStatus(4, "unset", tracepb.Status_STATUS_CODE_UNSET, ""),
+	)
+
+	out := CopySpans(in, cpTarget())
+
+	byName := map[string]*tracepb.Span{}
+	for _, s := range out[0].ScopeSpans[0].Spans {
+		byName[s.Name] = s
+		require.Nil(t, s.Status, "%s: the failure itself is not passed", s.Name)
+	}
+	require.Equal(t, "it failed", cpAttr(byName["failed"], telemetryattrs.TelemetryCopyErrorAttr).GetStringValue())
+	require.NotNil(t, cpAttr(byName["failed with no message"], telemetryattrs.TelemetryCopyErrorAttr))
+	require.Empty(t, cpAttr(byName["failed with no message"], telemetryattrs.TelemetryCopyErrorAttr).GetStringValue())
+	require.Nil(t, cpAttr(byName["ok"], telemetryattrs.TelemetryCopyErrorAttr))
+	require.Nil(t, cpAttr(byName["unset"], telemetryattrs.TelemetryCopyErrorAttr))
 }
 
 // Nothing of the run's session, client or host reaches the waiter's trace:

@@ -461,9 +461,13 @@ show to the waiter:
 - A copy keeps only what the UI draws from, by an allowlist of attributes
   (`copiedSpanAttrs`, `copiedLogAttrs`). It drops the cache's facts, wcprof,
   checks, tests, modules, the engine's identity, and the run's origin. A span's
-  status becomes unset, with the error text on `dagger.io/telemetry.copy.error`:
-  the run's failure is not the waiter's. Links and events are dropped, and the
-  resource is the waiter's own session's. Only text logs are copied.
+  status becomes unset, and one that failed gets `dagger.io/telemetry.copy.error`
+  with its status message, which can be empty: the attribute is the mark of the
+  failure, and the run's failure is not the waiter's. A frontend shows a failed
+  copy as failed and a cut copy (`dagger.io/telemetry.copy.cut`, below) as
+  stopped (`Span.IsFailedCopy`, `Span.IsCutCopy`), and nothing above the copy
+  changes. Links and events are dropped, and the resource is the waiter's own
+  session's. Only text logs are copied.
 - A copy hangs beneath the waiter's call, under new span IDs
   (`CopySpanID`), and carries `dagger.io/telemetry.copy`, which a reader treats
   as what the run did, not as work of the session that shows it: no row's time
