@@ -94,6 +94,11 @@ func (t *EngineTests) testContainer(
 		// TODO: mitigation for https://github.com/dagger/dagger/issues/8031
 		// during our test suite
 		WithEnvVariable("_DAGGER_ENGINE_SYSTEMENV_GODEBUG", "goindex=0").
+		// Test runs are not usage. Without this, the test engine, and the
+		// engines the tests start from its image, report the tests' module
+		// calls, and Dagger Cloud queues their refs, on the tests' private git
+		// servers, for crawling by the Daggerverse.
+		WithEnvVariable("DO_NOT_TRACK", "1").
 		WithServiceBinding("registry", registrySvc).
 		WithServiceBinding("privateregistry", privateRegistry())
 	devEngine := engine.Container()
@@ -152,6 +157,7 @@ func (t *EngineTests) testContainer(
 		// The tests' clients can't detect that they run inside Dagger by
 		// DAGGER_SESSION_PORT, which withoutOuterSession unsets; tell them.
 		WithEnvVariable("_DAGGER_TESTS_IN_DAGGER", "1").
+		WithEnvVariable("DO_NOT_TRACK", "1").
 		WithServiceBinding("daggerengine", devEngineSvc).
 		WithMountedCache(testEngineSocketDir, engineRunVol).
 		WithServiceBinding("registry", registrySvc)
