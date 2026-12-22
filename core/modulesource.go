@@ -1433,12 +1433,19 @@ func (src *ModuleSource) innerEnvFile(ctx context.Context) (*EnvFile, error) {
 	}
 
 	// Module code takes no .env from the files of a live workspace, over which it
-	// may have laid one, by an edit or a mount: it gets the host's.
+	// may have laid one, by an edit or a mount: it gets the one on the workspace
+	// owner's host. So does a host-less client, which has no host of its own.
 	fromTree := src.Workspace.Self() != nil
 	if fromTree && src.Workspace.Self().ClientLocalBase() {
 		fromTree, err = ExecutingClientHasHost(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if !fromTree {
+			ctx, err = WorkspaceClientContext(ctx, src.Workspace.Self())
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if fromTree {
