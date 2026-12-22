@@ -4235,7 +4235,9 @@ Restart ==
 (* completion retires the attempt and closes its done channel before that   *)
 (* second token exits, so exitingLazy represents the small but real tail.   *)
 (* It is a saturating 0/1 abstraction: several overlapping tails still     *)
-(* retain one release hold, and their final exit clears it.                 *)
+(* retain one release hold, and their final exit clears it. The tail       *)
+(* matters only to a release, so only a session that can be released has   *)
+(* one; any other returns the callback token at once.                      *)
 (*                                                                         *)
 (* evaluateOne consults the attempt before any object-side lazy state.     *)
 (* Callback bodies (Directory/File/Container)                              *)
@@ -4898,7 +4900,8 @@ EvalBodyFinish(r, g) ==
              /\ evals' = LatchEvalOutcomes(r, owner,
                   IF outcome = "bodyFail"
                   THEN "latchedFail" ELSE "latchedCancel")
-             /\ sessionRelease' = IF sessionRelease[s].exitingLazy = 0
+             /\ sessionRelease' =
+                  IF AllowRelease /\ s \in ReleaseSessions /\ sessionRelease[s].exitingLazy = 0
                   THEN [sessionRelease EXCEPT ![s].exitingLazy = 1]
                   ELSE FinishSessionOperation(sessionRelease, s)
     /\ UNCHANGED <<invocations, ongoingCalls, ongoingCallIndex,
@@ -4938,7 +4941,8 @@ EvalSyncFinish(r, g) ==
              CASE outcome = "syncOk" -> "latchedDone"
                [] outcome = "syncFail" -> "latchedFail"
                [] OTHER -> "latchedCancel")
-        /\ sessionRelease' = IF sessionRelease[s].exitingLazy = 0
+        /\ sessionRelease' =
+             IF AllowRelease /\ s \in ReleaseSessions /\ sessionRelease[s].exitingLazy = 0
              THEN [sessionRelease EXCEPT ![s].exitingLazy = 1]
              ELSE FinishSessionOperation(sessionRelease, s)
     /\ UNCHANGED <<invocations, ongoingCalls, ongoingCallIndex,
