@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 
 	"dagger.io/dagger/core"
+	toml "github.com/pelletier/go-toml"
 	"golang.org/x/mod/semver"
 
 	"dagger/engine-dev/internal/dagger"
@@ -150,6 +153,125 @@ func (m *MyGoLegacyMod) Echo(msg string) string {
 `},
 }
 
+// repositoryDir is the directory of the compared files that holds what the
+// repository's own scopes generate.
+const repositoryDir = "dagger-workspace"
+
+// repositoryScopes are the scopes of the repository's own dagger.toml, by SDK,
+// that the check regenerates beside the modules it makes. The repository's
+// settings for them are the ones the check uses, so a change to an engine that
+// would leave the repository's generated files stale fails here, in the pull
+// request that makes it. Each scope covers a use of an SDK that the modules the
+// check makes do not, and that the other scopes here do not either.
+var repositoryScopes = map[string][]string{
+	"dang": {
+		// A Dang module whose client is a module of another repository.
+		".dagger/modules/cni-plugins",
+	},
+	"go": {
+		// A Go module with engineVersion v0.20.6 and a client of a local and of a
+		// remote module. The engine's code generation writes its go.mod, go.sum
+		// and main.go, so a change to what that code pins reaches it, as a bump
+		// of otel-go did.
+		"dagql/idtui/viztest",
+		// A Go module with a Dang entrypoint and unified clients, whose clients
+		// are modules of other repositories.
+		".dagger/modules/cli-dev",
+		// The same settings with local clients, Dang and Go modules among them.
+		// It is the module that holds this check.
+		".dagger/modules/engine-dev",
+	},
+}
+
+// repositoryExclude filters the repository down to the files that those scopes
+// generate from: the engine's source that the Go modules among them import, the
+// viztest module that the engine's source leaves out, and the local modules
+// that engine-dev has clients of.
+var repositoryExclude = append(slices.Clone(engineSourceExclude),
+	"!dagql/idtui/viztest",
+	"!.dagger/modules/changie",
+	"!.dagger/modules/cli-dev",
+	"!.dagger/modules/cni-plugins",
+	"!.dagger/modules/engine-dev",
+	"!.dagger/modules/python-client-payload",
+	"!.dagger/modules/qemu",
+	"!.dagger/modules/sshfs",
+	"!.dagger/modules/tini",
+)
+
+// repositoryInputs are the files that the comparison of the repository's own
+// scopes starts from: the repository's files that repositoryExclude keeps, a
+// dagger.toml that holds only repositoryScopes with the entries the
+// repository's own has for them, and the repository's dagger.lock. The lock
+// pins what the dagger.toml leaves to resolve, such as the main branch of the
+// Dang SDK, so that both engines use the same SDKs.
+func repositoryInputs(ctx context.Context, ws *dagger.Workspace) (*dagger.Directory, error) {
+	data, err := ws.File("/dagger.toml").Contents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	config, err := repositoryConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	return ws.Directory("/", dagger.WorkspaceDirectoryOpts{Exclude: repositoryExclude}).
+		WithNewFile("dagger.toml", config).
+		WithFile("dagger.lock", ws.File("/dagger.lock")), nil
+}
+
+// repositoryConfig is the dagger.toml of repositoryScopes, picked from the
+// repository's own: its tables for the scopes, for the modules of their SDKs
+// and for those SDKs.
+func repositoryConfig(data string) (string, error) {
+	repo, err := toml.Load(data)
+	if err != nil {
+		return "", fmt.Errorf("parse dagger.toml: %w", err)
+	}
+	picked, err := toml.TreeFromMap(map[string]any{})
+	if err != nil {
+		return "", err
+	}
+	table := func(path ...string) (*toml.Tree, error) {
+		t, ok := repo.GetPath(path).(*toml.Tree)
+		if !ok {
+			return nil, fmt.Errorf("dagger.toml has no table [%s], which the check regenerates: update repositoryScopes", strings.Join(path, "."))
+		}
+		return t, nil
+	}
+	for _, sdk := range slices.Sorted(maps.Keys(repositoryScopes)) {
+		module, _ := repo.GetPath([]string{"sdks", sdk, "module"}).(string)
+		if module == "" {
+			return "", fmt.Errorf("dagger.toml has no module for the SDK %q, which the check regenerates: update repositoryScopes", sdk)
+		}
+		picked.SetPath([]string{"sdks", sdk, "module"}, module)
+		paths := [][]string{{"modules", module}}
+		for _, scope := range repositoryScopes[sdk] {
+			paths = append(paths, []string{"sdks", sdk, "scopes", scope})
+		}
+		for _, path := range paths {
+			t, err := table(path...)
+			if err != nil {
+				return "", err
+			}
+			picked.SetPath(path, t)
+		}
+	}
+	return picked.ToTomlString()
+}
+
+// repositoryOutputs are the files that regenerating the repository's own scopes
+// leaves, to compare: the scopes and the files of the workspace itself, not the
+// rest of the repository.
+func repositoryOutputs(repository *dagger.Directory) *dagger.Directory {
+	include := []string{"dagger.toml", "dagger.lock"}
+	for _, scopes := range repositoryScopes {
+		for _, scope := range scopes {
+			include = append(include, scope+"/**")
+		}
+	}
+	return repository.Filter(dagger.DirectoryFilterOpts{Include: include})
+}
+
 const allSdksUpgradeAccepted = ".dagger/accepted/all-sdks-upgrade"
 
 // What the newest release generates stays up to date after an upgrade to this
@@ -198,7 +320,7 @@ func (dev *EngineDev) AllSdksUpgrade(ctx context.Context, ws *dagger.Workspace) 
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("this source's engine and CLI regenerate the modules that %s generates differently, after the accepted patches:\n%s\nIf the difference is intended, write the patch and name it in the release-note entry of the change, under custom:, as Accepts: <patch file name>:\n  dagger api call engine-dev all-sdks-upgrade-changes as-patch export --path %s/%s-<topic>.patch", release, patch, allSdksUpgradeAccepted, release)
+	return fmt.Errorf("this source's engine and CLI regenerate the modules and the repository scopes that %s generates differently, after the accepted patches:\n%s\nIf the difference is intended, write the patch and name it in the release-note entry of the change, under custom:, as Accepts: <patch file name>:\n  dagger api call engine-dev all-sdks-upgrade-changes as-patch export --path %s/%s-<topic>.patch", release, patch, allSdksUpgradeAccepted, release)
 }
 
 // The changes that this source's engine and CLI make to what the newest
@@ -210,6 +332,9 @@ func (dev *EngineDev) AllSdksUpgrade(ctx context.Context, ws *dagger.Workspace) 
 // mount mounts the workspace in a container. The workspace also holds a Go
 // module on an old engineVersion, with no client. This source's CLI and engine
 // call greet and mount in each module of an SDK, then regenerate the workspace.
+// The release's CLI and engine also regenerate the repository's own files for
+// repositoryScopes, and this source's CLI and engine regenerate the result:
+// their files are in the changes under dagger-workspace/.
 func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Workspace) (*dagger.Changeset, error) {
 	release, err := dev.releaseBefore(ctx)
 	if err != nil {
@@ -231,10 +356,11 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 			InsecureRootCapabilities: true,
 		})
 	client := wolfi.New().Container(wolfi.WolfiContainerOpts{Packages: []string{"git"}})
-	old := client.
+	released := client.
 		WithServiceBinding("dagger-engine", engine).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", fmt.Sprintf("tcp://dagger-engine:%d", engineServicePort)).
-		WithFile(settings.DaggerCLIPath, image.File(settings.DaggerCLIPath)).
+		WithFile(settings.DaggerCLIPath, image.File(settings.DaggerCLIPath))
+	old := released.
 		WithWorkdir("/ws").
 		WithExec([]string{"git", "init"})
 	run := func(dir string, args ...string) {
@@ -284,6 +410,39 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 	if err != nil {
 		return nil, err
 	}
+
+	// The repository's own scopes are regenerated in parallel with the rest, so
+	// that the check takes about as long as its longest part: the release's
+	// engine generates them while it generates the workspace and this source's
+	// engine builds, and this source's engine regenerates them while it calls
+	// the modules and regenerates the workspace. A failure ends this work.
+	repository, err := repositoryInputs(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	generate := withoutOuterSession("dagger", "--progress=report", "generate", "-y", "dag://#WorkspaceSDK.generate")
+	repositoryGenerated := released.
+		WithDirectory("/repo", repository).
+		WithWorkdir("/repo").
+		WithExec([]string{"git", "init"}).
+		WithExec(generate).
+		Directory("/repo")
+	repositoryRegenerated := current.
+		WithDirectory("/repo", repositoryGenerated).
+		WithWorkdir("/repo").
+		WithExec(generate).
+		Directory("/repo")
+	repositoryCtx, cancel := context.WithCancel(ctx)
+	var repositoryWork sync.WaitGroup
+	defer repositoryWork.Wait()
+	defer cancel()
+	var repositoryErr error
+	repositoryWork.Go(func() {
+		if _, err := repositoryRegenerated.Sync(repositoryCtx); err != nil {
+			repositoryErr = fmt.Errorf("regenerating the repository's scopes, as %s generated them, with this source's engine and CLI: %w", release, err)
+		}
+	})
+
 	current = current.WithDirectory("/ws", generated).WithWorkdir("/ws")
 
 	failed := make([]error, len(smokes))
@@ -312,12 +471,16 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 	if err := errors.Join(failed...); err != nil {
 		return nil, err
 	}
+	repositoryWork.Wait()
+	if repositoryErr != nil {
+		return nil, repositoryErr
+	}
 
 	regenerated := current.
 		WithExec(withoutOuterSession("dagger", "--progress=report", "generate", "-y", "dag://#WorkspaceSDK.generate")).
 		Directory("/ws")
 	accepted := client.
-		WithDirectory("/ws", generated).
+		WithDirectory("/ws", generated.WithDirectory(repositoryDir, repositoryOutputs(repositoryGenerated))).
 		WithMountedDirectory("/accepted", acceptedDifferences(ws)).
 		WithWorkdir("/ws").
 		WithEnvVariable("RELEASE", release).
@@ -330,7 +493,7 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 done`}).
 		Directory("/ws")
 	// The CLIs may refresh the index of the workspace's Git repository.
-	return regenerated.WithoutDirectory(".git").Changes(accepted.WithoutDirectory(".git")), nil
+	return regenerated.WithoutDirectory(".git").WithDirectory(repositoryDir, repositoryOutputs(repositoryRegenerated)).Changes(accepted.WithoutDirectory(".git")), nil
 }
 
 func acceptedDifferences(ws *dagger.Workspace) *dagger.Directory {
