@@ -1092,8 +1092,21 @@ func (b *budgetProbe) Fetch(ctx context.Context, obj Object, off int64, p []byte
 // keep a reference to the pack they unpacked last until the pool drops them,
 // one pack for each decoder: that is the decoders' and is not what this test
 // is about, so it clears the scratch pool first.
+//
+// It does not run in parallel with the other tests. It makes one collection,
+// and while other fills ran, that collection now and then kept the buffer of a
+// pack, which the next collection freed. In runs of the test alone, no buffer
+// was held after the collection. A heap dump taken after such a collection
+// showed no reference left to the buffer, so what kept it was not seen. A
+// possible explanation, not confirmed: the collector scans conservatively a
+// goroutine that the runtime stopped in the middle of a function, and the
+// scheduler does not restore the general registers when it switches
+// goroutines, so a register can still hold a pointer to a pack from a worker
+// that ran before on the same thread. The test can't make a second collection
+// to be sure: a sync.Pool of buffers keeps them through one collection and
+// drops them in the next, so a second collection would let a pool that keeps
+// them pass.
 func TestFillLeavesNoPackBufferInThePool(t *testing.T) {
-	t.Parallel()
 	pool := testPool()
 	res, dir := packVolume(t, 4, true)
 	w := fillWatched(t, pool, res, dir)
