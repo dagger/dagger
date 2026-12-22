@@ -311,6 +311,7 @@ func (cm *snapshotManager) assembleExportChain(export *chainExport, builds map[s
 					return errors.Wrapf(cerrdefs.ErrNotFound, "exported content %s disappeared", c.Digest)
 				}
 				chain.Layers = append(chain.Layers, ExportLayer{Descriptor: c, Computed: compressed})
+				chain.layerSnapshots = append(chain.layerSnapshots, snapshotID)
 				chain.Stats.Contents++
 			}
 			if IsListing(desc) {
@@ -330,6 +331,7 @@ func (cm *snapshotManager) assembleExportChain(export *chainExport, builds map[s
 				CreatedAt:   &createdAt,
 				Computed:    build.computed && build.owner == export,
 			})
+			chain.layerSnapshots = append(chain.layerSnapshots, snapshotID)
 		}
 		chain.Prefixes[snapshotID] = len(chain.Layers)
 	}

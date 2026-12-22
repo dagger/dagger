@@ -178,6 +178,7 @@ type snapshotManager struct {
 	importLayerLocker   keyedLocker
 	exportLayerLocker   keyedLocker
 	exportFileLocker    keyedLocker
+	rewriteLocker       keyedLocker
 	ownerLeaseLocker    *locker.Locker
 	// layerImported is closed, and replaced, whenever a layer is added to
 	// the import indexes: chain imports waiting for a layer's blob look
