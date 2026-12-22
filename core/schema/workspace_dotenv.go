@@ -19,6 +19,7 @@ import (
 	"github.com/dagger/dagger/util/fsxutil"
 	"github.com/dagger/dagger/util/gitutil"
 	telemetry "github.com/dagger/otel-go"
+	"github.com/opencontainers/go-digest"
 )
 
 // A live run takes the caller's defaults from the .env file found up from where
@@ -56,7 +57,7 @@ func (s *workspaceSchema) withWorkspaceDotEnv(
 	}
 	env := &core.WorkspaceDotEnv{Workspace: wsDigest.String(), ClientID: client.ClientID}
 
-	checkout, err := asCheckoutWorkspace(ctx, ws.Self())
+	checkout, err := asCheckoutWorkspace(ctx, ws)
 	if err != nil {
 		return nil, fmt.Errorf("workspace .env: %w", err)
 	}
@@ -80,54 +81,66 @@ func (s *workspaceSchema) withWorkspaceDotEnv(
 		// Another workspace's lines don't apply to this one.
 		return core.ContextWithWorkspaceDotEnv(ctx, env), nil
 	}
-	if err := s.readCheckoutDotEnv(ctx, ws, checkout, env); err != nil {
+	if err := s.readCheckoutDotEnv(ctx, ws, wsDigest, checkout, env); err != nil {
 		return nil, fmt.Errorf("workspace .env: %w", err)
 	}
-	query, err := core.CurrentQuery(ctx)
-	if err != nil {
-		return nil, err
-	}
-	// Loads that resolve by name, such as a module installed from Git, are the
-	// same call for every workspace: the lines they read set them apart. Salted,
-	// as the scope is part of call IDs and the lines can hold secrets.
-	env.Scope = string(core.SecretHandleFromPlaintext(
-		query.SecretSalt(),
-		[]byte("workspaceDotEnv\x00"+strings.Join(env.Lines.Environ, "\x00")),
-	))
 	ctx = core.ContextWithWorkspaceDotEnv(ctx, env)
 	return dagql.WithNamedPerClientCacheScope(ctx, env.Scope), nil
 }
 
 // asCheckoutWorkspace reports how ws's files are the checkout of the client ctx
 // names, or nil where they aren't.
-func asCheckoutWorkspace(ctx context.Context, ws *core.Workspace) (_ *checkoutWorkspace, rerr error) {
-	ref, isRef := ws.SourceGitRef()
-	_, edited := ws.OverlayChanges()
-	liveCopy := !isRef && edited && ws.ClientLocalBase() && ws.HostPath() != ""
+func asCheckoutWorkspace(ctx context.Context, ws dagql.ObjectResult[*core.Workspace]) (*checkoutWorkspace, error) {
+	ref, isRef := ws.Self().SourceGitRef()
+	_, edited := ws.Self().OverlayChanges()
+	liveCopy := !isRef && edited && ws.Self().ClientLocalBase() && ws.Self().HostPath() != ""
 	if !isRef && !liveCopy {
 		return nil, nil
 	}
-	ctx, span := core.Tracer(ctx).Start(ctx, "matching the workspace to the checkout", telemetry.Internal())
-	defer telemetry.EndWithCause(span, &rerr)
 	client, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if liveCopy {
-		if ws.ClientID != client.ClientID {
+		if ws.Self().ClientID != client.ClientID {
 			return nil, nil
 		}
-		return &checkoutWorkspace{root: ws.HostPath()}, nil
+		return &checkoutWorkspace{root: ws.Self().HostPath()}, nil
 	}
-	query, err := core.CurrentQuery(ctx)
-	if err != nil {
-		return nil, err
-	}
-	root, err := checkoutOfRef(ctx, query, client.ClientID, ref)
+	root, err := matchCheckout(ctx, client.ClientID, ws, ref)
 	if err != nil || root == "" {
 		return nil, err
 	}
 	return &checkoutWorkspace{root: root, version: true}, nil
+}
+
+// matchCheckout is checkoutOfRef for ws, a workspace of ref, remembering the
+// checkout it finds (see core.CheckoutRegistry).
+func matchCheckout(
+	ctx context.Context,
+	clientID string,
+	ws dagql.ObjectResult[*core.Workspace],
+	ref dagql.Result[*core.GitRef],
+) (_ string, rerr error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return "", err
+	}
+	wsDigest, err := ws.RecipeDigest(ctx)
+	if err != nil {
+		return "", err
+	}
+	if root, ok := query.MatchedCheckout(clientID, wsDigest); ok {
+		return root, nil
+	}
+	ctx, span := core.Tracer(ctx).Start(ctx, "matching the workspace to the checkout", telemetry.Internal())
+	defer telemetry.EndWithCause(span, &rerr)
+	root, err := checkoutOfRef(ctx, query, clientID, ref)
+	if err != nil || root == "" {
+		return "", err
+	}
+	query.RememberMatchedCheckout(clientID, wsDigest, root)
+	return root, nil
 }
 
 // checkoutOfRef returns the root of clientID's checkout ref is a commit of, or
@@ -223,7 +236,7 @@ func checkoutAddressPath(ctx context.Context, ws dagql.ObjectResult[*core.Worksp
 	if ws.Self() == nil {
 		return "", nil
 	}
-	checkout, err := asCheckoutWorkspace(ctx, ws.Self())
+	checkout, err := asCheckoutWorkspace(ctx, ws)
 	if err != nil || checkout == nil {
 		return "", err
 	}
@@ -247,17 +260,16 @@ func checkoutAddressPath(ctx context.Context, ws dagql.ObjectResult[*core.Worksp
 	return "", nil
 }
 
-// readCheckoutDotEnv sets env's lines to the .env file a run started where the
-// client runs would find, were the checkout as ws has it: the nearest one up to
-// the checkout's root, else the one above it on the host.
+// readCheckoutDotEnv sets on env what env.ClientID's modules take from the .env
+// files of ws, worked out the first time and then remembered (see
+// core.CheckoutRegistry).
 func (s *workspaceSchema) readCheckoutDotEnv(
 	ctx context.Context,
 	ws dagql.ObjectResult[*core.Workspace],
+	wsDigest digest.Digest,
 	checkout *checkoutWorkspace,
 	env *core.WorkspaceDotEnv,
-) (rerr error) {
-	ctx, span := core.Tracer(ctx).Start(ctx, "reading the workspace's .env", telemetry.Internal())
-	defer telemetry.EndWithCause(span, &rerr)
+) error {
 	query, err := core.CurrentQuery(ctx)
 	if err != nil {
 		return err
@@ -266,10 +278,6 @@ func (s *workspaceSchema) readCheckoutDotEnv(
 	if err != nil {
 		return fmt.Errorf("engine client: %w", err)
 	}
-	cwd, err := bk.AbsPath(ctx, ".")
-	if err != nil {
-		return fmt.Errorf("client working directory: %w", err)
-	}
 	if checkout.version {
 		// A version's modules are loaded from its files, apart from the
 		// checkout, so they can't find their own .env where a local one does.
@@ -277,10 +285,45 @@ func (s *workspaceSchema) readCheckoutDotEnv(
 			return s.checkoutDotEnvAt(ctx, bk, ws.Self(), checkout, path.Join(moduleDir, ".env"))
 		}
 	}
+	read, ok := query.CheckoutDotEnv(env.ClientID, wsDigest)
+	if !ok {
+		read, err = s.findCheckoutDotEnv(ctx, bk, ws.Self(), checkout)
+		if err != nil {
+			return err
+		}
+		// Loads that resolve by name, such as a module installed from Git, are
+		// the same call for every workspace: the lines they read set them
+		// apart. Salted, as the scope is part of call IDs and the lines can
+		// hold secrets. The hash is slow on purpose.
+		read.Scope = string(core.SecretHandleFromPlaintext(
+			query.SecretSalt(),
+			[]byte("workspaceDotEnv\x00"+strings.Join(read.Lines.Environ, "\x00")),
+		))
+		query.RememberCheckoutDotEnv(env.ClientID, wsDigest, read)
+	}
+	env.Lines, env.Edited, env.Scope = read.Lines, read.Edited, read.Scope
+	return nil
+}
+
+// findCheckoutDotEnv reads the .env file a run started where the client runs
+// would find, were the checkout as ws has it: the nearest one up to the
+// checkout's root, else the one above it on the host.
+func (s *workspaceSchema) findCheckoutDotEnv(
+	ctx context.Context,
+	bk *engineutil.Client,
+	ws *core.Workspace,
+	checkout *checkoutWorkspace,
+) (read core.CheckoutDotEnv, rerr error) {
+	ctx, span := core.Tracer(ctx).Start(ctx, "reading the workspace's .env", telemetry.Internal())
+	defer telemetry.EndWithCause(span, &rerr)
+	cwd, err := bk.AbsPath(ctx, ".")
+	if err != nil {
+		return read, fmt.Errorf("client working directory: %w", err)
+	}
 	rel, err := filepath.Rel(checkout.root, cwd)
 	if err != nil || !filepath.IsLocal(rel) {
-		env.Lines, err = findUpHostDotEnv(ctx, bk, cwd)
-		return err
+		read.Lines, err = findUpHostDotEnv(ctx, bk, cwd)
+		return read, err
 	}
 	var candidates []string
 	for dir := filepath.ToSlash(rel); ; dir = path.Dir(dir) {
@@ -289,19 +332,19 @@ func (s *workspaceSchema) readCheckoutDotEnv(
 			break
 		}
 	}
-	env.Edited = !checkout.version && slices.ContainsFunc(candidates, ws.Self().OverlayPathTouched)
+	read.Edited = !checkout.version && slices.ContainsFunc(candidates, ws.OverlayPathTouched)
 	for _, p := range candidates {
-		lines, found, err := s.checkoutDotEnvAt(ctx, bk, ws.Self(), checkout, p)
+		lines, found, err := s.checkoutDotEnvAt(ctx, bk, ws, checkout, p)
 		if err != nil {
-			return fmt.Errorf("%s: %w", p, err)
+			return read, fmt.Errorf("%s: %w", p, err)
 		}
 		if found {
-			env.Lines = lines
-			return nil
+			read.Lines = lines
+			return read, nil
 		}
 	}
-	env.Lines, err = findUpHostDotEnv(ctx, bk, filepath.Dir(checkout.root))
-	return err
+	read.Lines, err = findUpHostDotEnv(ctx, bk, filepath.Dir(checkout.root))
+	return read, err
 }
 
 // checkoutDotEnvAt reads the .env file at p, relative to the workspace's root,
