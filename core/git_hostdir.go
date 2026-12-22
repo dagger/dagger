@@ -199,7 +199,7 @@ func withCanonicalGitDir(ctx context.Context, dag *dagql.Server, tree, gitDir da
 // the client checkout at hostPath, and returns that state's digest. A checkout
 // whose refs move while it is packed is read again.
 func SelectHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string) (dagql.ObjectResult[*Directory], string, error) {
-	return selectLiveHostGitDir(ctx, dag, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
+	return selectLiveHostGitDir(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
 		return selectHostGitDirAt(ctx, dag, hostPath, state)
 	})
 }
@@ -207,7 +207,7 @@ func SelectHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string) (
 // SelectHostGitTrees is SelectHostGitDir for the scoped .git directory of the
 // trees of HEAD and of commits (see MaterializeHostGitTrees).
 func SelectHostGitTrees(ctx context.Context, dag *dagql.Server, hostPath string, commits []string) (dagql.ObjectResult[*Directory], string, error) {
-	return selectLiveHostGitDir(ctx, dag, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
+	return selectLiveHostGitDir(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
 		return selectHostGitTreesAt(ctx, dag, hostPath, state, commits)
 	})
 }
@@ -215,7 +215,7 @@ func SelectHostGitTrees(ctx context.Context, dag *dagql.Server, hostPath string,
 // selectLiveHostGitDir reads the state of the client checkout at hostPath and
 // selects its directory at that state, again when the checkout moved while the
 // client packed it.
-func selectLiveHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string, selectAt func(state string) (dagql.ObjectResult[*Directory], error)) (dagql.ObjectResult[*Directory], string, error) {
+func selectLiveHostGitDir(ctx context.Context, hostPath string, selectAt func(state string) (dagql.ObjectResult[*Directory], error)) (dagql.ObjectResult[*Directory], string, error) {
 	var gitDir dagql.ObjectResult[*Directory]
 	query, err := CurrentQuery(ctx)
 	if err != nil {
