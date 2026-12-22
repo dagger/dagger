@@ -45,6 +45,10 @@ func historyRepo(t *testing.T, format string) string {
 	gitMirrorTestRun(t, dir, "init", "--initial-branch=main", "--object-format="+format)
 	gitMirrorTestRun(t, dir, "config", "user.name", "History Author")
 	gitMirrorTestRun(t, dir, "config", "user.email", "history@example.com")
+	// Every commit would start a detached `git maintenance run`. It can still
+	// create or remove objects/maintenance.lock after the commit returns,
+	// which changes the mtime of objects/ between two snapshots.
+	gitMirrorTestRun(t, dir, "config", "maintenance.auto", "false")
 	return dir
 }
 
