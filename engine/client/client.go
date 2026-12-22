@@ -112,6 +112,13 @@ type Params struct {
 
 	CloudURLCallback func(context.Context, string, string, bool)
 
+	// EngineWaitCallback, when set, is given a line that names the engine and
+	// the error of the connection while the client waits for an engine that
+	// does not answer: the first line after the wait has lasted
+	// engineWaitReportAfter, then one every engineWaitReportEvery. The caller
+	// decides where a line goes.
+	EngineWaitCallback func(line string)
+
 	EngineTrace   sdktrace.SpanExporter
 	EngineLogs    sdklog.Exporter
 	EngineMetrics []sdkmetric.Exporter
@@ -664,7 +671,11 @@ func (c *Client) startEngine(ctx context.Context, params Params) (rerr error) {
 	slog.Debug("connecting", "runner", c.RunnerHost)
 
 	bkCtx, span := Tracer(ctx).Start(ctx, "creating client")
-	bkClient, bkInfo, err := newBuildkitClient(bkCtx, remote, c.connector)
+	bkClient, bkInfo, err := newBuildkitClient(bkCtx, remote, c.connector, engineWaitReport{
+		after:  engineWaitReportAfter,
+		every:  engineWaitReportEvery,
+		report: c.EngineWaitCallback,
+	})
 	telemetry.EndWithCause(span, &err)
 	if err != nil {
 		return fmt.Errorf("new client: %w", err)

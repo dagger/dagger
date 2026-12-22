@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -195,8 +196,12 @@ func (c *Client) Wait(ctx context.Context) error {
 }
 
 // WaitInfo waits for the server to answer, like Wait, and returns its info.
-// The info is nil from a server too old to have the info API.
+// The info is nil from a server too old to have the info API. A wait that its
+// context ends returns the error of the context, with the error of the last
+// attempt that did not reach the server.
 func (c *Client) WaitInfo(ctx context.Context) (*Info, error) {
+	// unreachable is the error of the last attempt that did not reach the server.
+	var unreachable error
 	for {
 		res, err := c.ControlClient().Info(ctx, &controlapi.InfoRequest{})
 		if err == nil {
@@ -208,21 +213,38 @@ func (c *Client) WaitInfo(ctx context.Context) (*Info, error) {
 
 		switch code := grpcerrors.Code(err); code {
 		case codes.Unavailable:
+			unreachable = err
 		case codes.Unimplemented:
 			// only buildkit v0.11+ supports the info api, but an unimplemented
 			// response error is still a response so we can ignore it
 			return nil, nil
 		default:
+			// A call that the end of ctx interrupts fails with a status of its
+			// own, such as one that waits for a connection that is in progress,
+			// and that status does not match the error of ctx.
+			if ctx.Err() != nil {
+				return nil, endOfWait(ctx, unreachable)
+			}
 			return nil, err
 		}
 
 		select {
 		case <-ctx.Done():
-			return nil, context.Cause(ctx)
+			return nil, endOfWait(ctx, unreachable)
 		case <-time.After(time.Second):
 		}
 		c.conn.ResetConnectBackoff()
 	}
+}
+
+// endOfWait is the error of a wait that its context ended: the cause of the
+// context, with the error of the last attempt that did not reach the server.
+func endOfWait(ctx context.Context, unreachable error) error {
+	cause := context.Cause(ctx)
+	if unreachable == nil {
+		return cause
+	}
+	return fmt.Errorf("%w; the last attempt to reach the server failed: %w", cause, unreachable)
 }
 
 func (c *Client) Close() error {

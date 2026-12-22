@@ -18,8 +18,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/adrg/xdg"
+	"github.com/gofrs/flock"
 	"github.com/mitchellh/go-homedir"
 )
 
@@ -27,6 +29,10 @@ const (
 	daggerCLIBinPrefix = "dagger-"
 	defaultCLIHost     = "dl.dagger.io"
 	windowsPlatform    = "windows"
+
+	// How often a process that waits for another process's download of the
+	// same CLI looks again at the lock.
+	cliLockRetryDelay = 100 * time.Millisecond
 )
 
 var (
@@ -125,6 +131,21 @@ func (d CLIDownloader) Download(ctx context.Context) (string, error) {
 	binPath := filepath.Join(cacheDir, binName)
 
 	if _, err := os.Stat(binPath); os.IsNotExist(err) {
+		// Only one process downloads a CLI at a time, so many processes that
+		// need the same CLI at once download it once between them.
+		unlock, err := lockCLIDownload(ctx, cacheDir, binName, d.LogOutput)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+
+		// A process that held the lock before this one may have downloaded it.
+		if _, err := os.Stat(binPath); err == nil {
+			return binPath, nil
+		} else if !os.IsNotExist(err) {
+			return "", fmt.Errorf("failed to stat %q: %w", binPath, err)
+		}
+
 		tmpbin, err := os.CreateTemp(cacheDir, "temp-"+binName)
 		if err != nil {
 			return "", fmt.Errorf("failed to create temp file: %w", err)
@@ -181,6 +202,34 @@ func (d CLIDownloader) Download(ctx context.Context) (string, error) {
 	}
 
 	return binPath, nil
+}
+
+// lockCLIDownload takes the lock that the download of the CLI binary named
+// binName holds, and returns the function that releases it. It waits for
+// another process that holds the lock, until ctx ends. The lock is released
+// if the process ends, so a download that dies does not leave the others
+// waiting.
+func lockCLIDownload(ctx context.Context, cacheDir, binName string, logOutput io.Writer) (func(), error) {
+	// The name must not start with daggerCLIBinPrefix: cleanupOldCLIs removes
+	// those files, and a process that locks a new file of the same name would
+	// not wait for the one that holds the removed one.
+	lock := flock.New(filepath.Join(cacheDir, "lock-"+binName))
+	locked, err := lock.TryLock()
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock the CLI download: %w", err)
+	}
+	if !locked {
+		if logOutput != nil {
+			fmt.Fprintf(logOutput, "Waiting for another process to download CLI... ")
+		}
+		if _, err := lock.TryLockContext(ctx, cliLockRetryDelay); err != nil {
+			return nil, fmt.Errorf("failed to wait for another process to download the CLI: %w", err)
+		}
+		if logOutput != nil {
+			fmt.Fprintln(logOutput, "OK!")
+		}
+	}
+	return func() { _ = lock.Unlock() }, nil
 }
 
 func cleanupOldCLIs(cacheDir, currentBinName string, logOutput io.Writer) {

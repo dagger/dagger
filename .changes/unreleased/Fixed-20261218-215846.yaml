@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  `dagger session` stops waiting for its engine when its stdin closes
+  A program that runs `dagger session` ends it by closing its stdin, as an SDK does. A session that was still waiting for an engine that does not answer kept trying to connect for up to 10 minutes after that. It now stops at once and exits with status 2, as a command that was canceled does. A session that has connected is not affected: it still runs its cleanups before it exits.
+time: 2026-12-18T21:58:46.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15605"

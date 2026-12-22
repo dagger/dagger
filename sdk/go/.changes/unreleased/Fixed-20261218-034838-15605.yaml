@@ -1,0 +1,10 @@
+kind: Fixed
+body: |
+  Processes that need the same CLI release at once, such as several SDK clients
+  started together, download it once between them: the others wait for the first
+  download and use the file it renamed into place, instead of each one
+  downloading the whole release.
+time: 2026-12-18T03:48:38.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15605"
