@@ -1122,7 +1122,7 @@ type FieldSpec struct {
 
 	// NotReplayable identifies fields that require the originating client or
 	// explicit authorization. ClassifyRecipe reports this metadata and
-	// LoadReplayable enforces it; ordinary loading and caching are unchanged.
+	// LoadTypeReplayable enforces it; ordinary loading and caching are unchanged.
 	NotReplayable string
 
 	// NoTelemetry shows no span for a call of this field: the workspace main
@@ -1852,7 +1852,7 @@ func (field Field[T]) Doc(paras ...string) Field[T] {
 }
 
 // NotReplayable marks a field for structural recipe classification and rejection
-// by LoadReplayable. It does not affect ordinary recipe evaluation or caching.
+// by LoadTypeReplayable. It does not affect ordinary recipe evaluation or caching.
 func (field Field[T]) NotReplayable(reason string) Field[T] {
 	field.Spec.NotReplayable = reason
 	return field

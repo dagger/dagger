@@ -34,14 +34,14 @@ func TestGitPushReceiptReplay(t *testing.T) {
 		call.WithArgs(call.NewArgument("url", call.NewLiteralString("https://example.com/repo.git"), false)),
 	).Append((&core.GitRef{}).Type(), "head", call.WithView("v1.0.0")).
 		Append((&core.GitPushResult{}).Type(), "push", call.WithView("v1.0.0"))
-	t.Run("push recipe is not replayable", func(t *testing.T) {
+	t.Run("push recipe is not replayable, and is not a loadable return", func(t *testing.T) {
 		classification := srv.ClassifyRecipe(push)
 		require.NotNil(t, classification.NotReplayable)
 		require.Equal(t, "push", classification.NotReplayable.Field)
 		encoded, err := push.Encode()
 		require.NoError(t, err)
 		_, err = (&CoreModObject{name: "GitPushResult"}).ConvertFromSDKResult(ctx, encoded)
-		require.ErrorContains(t, err, "push is not replayable")
+		require.ErrorContains(t, err, "expected attached result ID")
 	})
 	var receipt dagql.ObjectResult[*core.GitPushResult]
 	require.NoError(t, srv.Select(ctx, srv.Root(), &receipt, dagql.Selector{Field: "__gitPushResult", Args: []dagql.NamedInput{
@@ -60,7 +60,8 @@ func TestGitPushReceiptReplay(t *testing.T) {
 	require.Equal(t, receipt.Self(), restored.Self())
 	encoded, err := id.Encode()
 	require.NoError(t, err)
-	returned, err := (&CoreModObject{name: "GitPushResult"}).ConvertFromSDKResult(otherCtx, encoded)
-	require.NoError(t, err)
-	require.Equal(t, "GitPushResult", returned.Type().Name())
+	// A module function's returned ID loads only as a handle, so the recipe
+	// of a receipt is not a loadable return.
+	_, err = (&CoreModObject{name: "GitPushResult"}).ConvertFromSDKResult(otherCtx, encoded)
+	require.ErrorContains(t, err, "expected attached result ID")
 }

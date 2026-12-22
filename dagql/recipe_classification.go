@@ -25,18 +25,9 @@ type NotReplayableCall struct {
 
 type replayableRecipeKey struct{}
 
-// LoadReplayable loads an ID without evaluating NotReplayable fields. Handles
-// remain loadable: they reference existing results rather than replaying calls.
-func (s *Server) LoadReplayable(ctx context.Context, id *call.ID) (AnyObjectResult, error) {
-	ctx, err := s.replayableContext(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return s.Load(ctx, id)
-}
-
-// LoadTypeReplayable is LoadReplayable for an ID of any type, as LoadType is
-// Load's: a list or a scalar too.
+// LoadTypeReplayable loads an ID of any type, as LoadType does, without
+// evaluating NotReplayable fields. Handles remain loadable: they reference
+// existing results rather than replaying calls.
 func (s *Server) LoadTypeReplayable(ctx context.Context, id *call.ID) (AnyResult, error) {
 	ctx, err := s.replayableContext(ctx, id)
 	if err != nil {

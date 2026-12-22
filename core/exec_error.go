@@ -281,6 +281,15 @@ func functionCallReturnedError(
 		return nil, fmt.Errorf("load returned function error: %w", err)
 	}
 
+	// The returned error loads only as a handle to an existing result, as
+	// LoadReturnedID requires of any ID a module function hands back.
+	id, err := errID.ID()
+	if err != nil {
+		return nil, fmt.Errorf("load returned function error: %w", err)
+	}
+	if err := requireResultHandle(id); err != nil {
+		return nil, fmt.Errorf("load returned function error: %w", err)
+	}
 	errInst, err := errID.Load(ctx, srv)
 	if err != nil {
 		return nil, fmt.Errorf("load returned function error: %w", err)
