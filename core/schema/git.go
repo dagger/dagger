@@ -3521,16 +3521,16 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 				return err
 			}
 
-			// consulting the remote is best-effort: the mounted local repo has
-			// none of the auth wiring a RemoteGitRepository carries, so a
-			// private origin, an SSH remote, or an offline machine would all
-			// fail here - answer from local tags instead
+			// consulting the remote is best-effort: the repository has none of
+			// the auth wiring a RemoteGitRepository carries, so a private
+			// origin, an SSH remote, or an offline machine would all fail
+			// here - answer from local tags instead
 			remoteName, err := defaultGitFetchRemote(ctx, git)
 			if err != nil {
 				return err
 			}
 			if remoteName != "" {
-				remote, err := git.LsRemote(ctx, remoteName)
+				remote, err := lsRemoteOfLocalRepo(ctx, git, remoteName)
 				switch {
 				case err == nil:
 					remoteTags = remotePeeledTagRefs(remote)
@@ -3647,6 +3647,25 @@ func defaultGitFetchRemote(ctx context.Context, git *gitutil.GitCLI) (string, er
 		return "", nil
 	}
 	return "origin", nil
+}
+
+// lsRemoteOfLocalRepo lists the refs of a remote that a local repository
+// names. The repository's own git runs in a view, with no network and no
+// program that the repository's files name. So a remote that is on a network
+// (an http, https or git URL) is listed through the engine's own remote git,
+// as the one of any remote repository is, and the view's git only reads its
+// URL. Any other remote is a place the view's git reaches or not by itself:
+// what lies inside the Directory, and nothing else.
+func lsRemoteOfLocalRepo(ctx context.Context, git *gitutil.GitCLI, remoteName string) (*gitutil.Remote, error) {
+	if out, err := git.Run(ctx, "remote", "get-url", remoteName); err == nil {
+		if url, err := gitutil.ParseURL(strings.TrimSpace(string(out))); err == nil {
+			switch url.Scheme {
+			case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.GitProtocol:
+				return (&core.RemoteGitRepository{URL: url}).Remote(ctx)
+			}
+		}
+	}
+	return git.LsRemote(ctx, remoteName)
 }
 
 func reconcileGitTagRefs(localTags, remoteTags map[string]string) []gitReleaseTag {

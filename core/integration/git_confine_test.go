@@ -100,3 +100,59 @@ func (GitSuite) TestGitCommandsOnADirectoryStayInIt(ctx context.Context, t *test
 		})
 	}
 }
+
+// A local repository's tags are reconciled with the ones of the remote it
+// names, which the engine lists itself: the repository's Git runs in a view
+// and has no network. The repository and the remote share their commit, so
+// only the remote has the newer tag. The remote is served by a service of the
+// session, which the engine's remote Git reaches by its hostname.
+func (GitSuite) TestGitCommitReleaseTagListsTheRemoteOfALocalRepository(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const hostname = "git-release-tag-local-remote"
+
+	serveGitDaemon(ctx, t, c, hostname, taggedRepoScript("v1.0.0", "v2.0.0"))
+
+	local := func(remote string) *core.Directory {
+		ctr := core.NewQuery(c).Container().
+			From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithEnvVariable("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z").
+			WithEnvVariable("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z").
+			WithWorkdir("/src").
+			WithExec([]string{"sh", "-c", "git init && " + taggedRepoScript("v1.0.0")})
+		if remote != "" {
+			ctr = ctr.WithExec([]string{"git", "remote", "add", "origin", remote})
+		}
+		return ctr.Directory(".")
+	}
+	releaseTag := func(ctx context.Context, t *testctx.T, dir *core.Directory) string {
+		ref, err := dir.AsGit().Head().TargetCommit().ReleaseTag(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, ref)
+		name, err := ref.Name(ctx)
+		require.NoError(t, err)
+		return name
+	}
+
+	t.Run("no remote", func(ctx context.Context, t *testctx.T) {
+		require.Equal(t, "refs/tags/v1.0.0", releaseTag(ctx, t, local("")))
+	})
+	t.Run("a remote served by a service of the session", func(ctx context.Context, t *testctx.T) {
+		require.Equal(t, "refs/tags/v2.0.0", releaseTag(ctx, t, local("git://"+hostname+"/repo.git")))
+	})
+	t.Run("a remote that is a path in the Directory", func(ctx context.Context, t *testctx.T) {
+		// The repository's Git lists what lies in its view by itself.
+		dir := core.NewQuery(c).Container().
+			From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithEnvVariable("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z").
+			WithEnvVariable("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z").
+			WithWorkdir("/src").
+			WithExec([]string{"sh", "-c", "git init && " + taggedRepoScript("v1.0.0") +
+				" && git clone --bare . sub.git && git -C sub.git tag v2.0.0 main && git remote add origin ./sub.git"}).
+			Directory(".")
+		require.Equal(t, "refs/tags/v2.0.0", releaseTag(ctx, t, dir))
+	})
+}
