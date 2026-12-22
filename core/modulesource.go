@@ -2034,37 +2034,7 @@ func (src *ModuleSource) LoadContextDir(
 	if err != nil {
 		return inst, err
 	}
-	instID, err := inst.ID()
-	if err != nil {
-		return inst, fmt.Errorf("context directory ID: %w", err)
-	}
-	instCall, err := inst.ResultCall()
-	if err != nil {
-		return inst, fmt.Errorf("context directory call: %w", err)
-	}
-	if instID != nil && instCall.ContentDigest() == "" {
-		snapshot, err := inst.Self().Snapshot.GetOrEval(ctx, inst.Result)
-		if err != nil {
-			return inst, fmt.Errorf("context directory snapshot: %w", err)
-		}
-		dirPath, err := inst.Self().Dir.GetOrEval(ctx, inst.Result)
-		if err != nil {
-			return inst, fmt.Errorf("context directory path: %w", err)
-		}
-		// The directory is a result the cache already holds, whose value
-		// can't take a files hash now: a copy of one rooted below / is keyed
-		// by its content digest, which says where it is rooted.
-		dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
-		if err != nil {
-			return inst, fmt.Errorf("failed to content-hash contextual directory: %w", err)
-		}
-		inst, err = inst.WithContentDigest(ctx, dgst)
-		if err != nil {
-			return inst, fmt.Errorf("failed to set contextual directory content digest: %w", err)
-		}
-	}
-
-	return inst, nil
+	return KeyDirectoryByContent(ctx, inst)
 }
 
 // contextIsWorkspace reports whether ws's root is src's context root, the only

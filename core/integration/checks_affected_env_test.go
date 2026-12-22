@@ -27,6 +27,13 @@ const envLibSource = `type Lib {
   pub verifyLib: Void @check { null }
 }`
 
+// envAppFileSource is envAppSource with a file for its data.
+const envAppFileSource = `type App {
+  pub data: File! @defaultPath(path: "/src/a.txt")
+  """Checks data."""
+  pub verifyApp: Void @check { data.contents; null }
+}`
+
 // envLibTokenSource is a module lib that can't be loaded without a default for
 // its token.
 const envLibTokenSource = `type Lib {
@@ -250,6 +257,58 @@ func (ChecksAffectedSuite) TestEnvDefaults(ctx context.Context, t *testctx.T) {
 		require.NotContains(t, out, "verifyApp")
 	})
 
+	t.Run("an edit under a path default from a module's own .env", func(ctx context.Context, t *testctx.T) {
+		ctr := commitAll(envWorkspace(t, c, "").WithNewFile("app/.env", "DATA=/work/data\n"), "base").
+			WithNewFile("data/a.txt", "changed")
+		require.Equal(t, "changed", liveCall(ctx, t, ctr, "app", "data", "file", "--path=a.txt", "contents"), "control: the live run reads data")
+		out, _ := affectedList(ctx, t, ctr, "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyLib")
+	})
+
+	t.Run("an edit under a path default from the caller's .env", func(ctx context.Context, t *testctx.T) {
+		ctr := commitAll(envWorkspace(t, c, "").WithNewFile(".env", "APP_DATA=/work/data\n"), "base").
+			WithNewFile("data/a.txt", "changed")
+		require.Equal(t, "changed", liveCall(ctx, t, ctr, "app", "data", "file", "--path=a.txt", "contents"), "control: the live run reads data")
+		out, _ := affectedList(ctx, t, ctr, "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyLib")
+	})
+
+	t.Run("an edit under a path default from a setting", func(ctx context.Context, t *testctx.T) {
+		ctr := commitAll(envWorkspace(t, c, "settings.data = \"/work/data\"\n"), "base").
+			WithNewFile("data/a.txt", "changed")
+		require.Equal(t, "changed", liveCall(ctx, t, ctr, "app", "data", "file", "--path=a.txt", "contents"), "control: the live run reads data")
+		out, _ := affectedList(ctx, t, ctr, "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyLib")
+	})
+
+	// Reading a directory runs nothing, unlike a line of a .env file, so module
+	// code reads a path default from where its caller does.
+	t.Run("module code reads a path default as its caller does", func(ctx context.Context, t *testctx.T) {
+		ctr := commitAll(withEnvProbe(envWorkspace(t, c, "settings.data = \"./data\"\n")), "base").
+			WithNewFile("data/a.txt", "changed")
+		// Module code asks first, so that no answer of the caller's is there for
+		// it to be given.
+		require.Equal(t, "d", liveScript(ctx, t, ctr, "probe | data --ws $(current-workspace | git | head | as-workspace)"),
+			"a version of the checkout")
+		require.Equal(t, "d", liveScript(ctx, t, ctr, "current-workspace | git | head | as-workspace | resolve dag://app/data | directory | file a.txt | contents"),
+			"control: the caller reads the version")
+		require.Equal(t, "edited", liveScript(ctx, t, ctr, "probe | data --ws $(current-workspace | with-new-file data/a.txt edited)"),
+			"an edited copy of the live workspace")
+	})
+
+	t.Run("an edit to a File path default from a setting", func(ctx context.Context, t *testctx.T) {
+		ctr := commitAll(envWorkspace(t, c, "settings.data = \"file://./data/a.txt\"\n").
+			WithNewFile("app/main.dang", envAppFileSource), "base").
+			WithNewFile("data/a.txt", "changed")
+		require.Equal(t, "changed", liveCall(ctx, t, ctr, "app", "data", "contents"), "control: the live run reads data")
+		out, _ := affectedList(ctx, t, ctr, "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyLib")
+	})
+
 	// Git leaves an ignored file out of every commit, so a version has none of
 	// its own: the one on the host applies to both sides.
 	t.Run("an ignored .env applies to both sides", func(ctx context.Context, t *testctx.T) {
@@ -323,5 +382,14 @@ func (ChecksAffectedSuite) TestEnvDefaults(ctx context.Context, t *testctx.T) {
 			`{currentWorkspace{git{head{asWorkspace{moduleSource(path:"/lib"){dependencies{userDefaults{get(name:"GREETING")}}}}}}}}`,
 			"query", "--no-load-module")
 		require.JSONEq(t, `{"currentWorkspace":{"git":{"head":{"asWorkspace":{"moduleSource":{"dependencies":[{"userDefaults":{"get":"committed"}}]}}}}}}`, out)
+	})
+
+	t.Run("an edit under a relative path default from a setting", func(ctx context.Context, t *testctx.T) {
+		ctr := commitAll(envWorkspace(t, c, "settings.data = \"./data\"\n"), "base").
+			WithNewFile("data/a.txt", "changed")
+		require.Equal(t, "changed", liveCall(ctx, t, ctr, "app", "data", "file", "--path=a.txt", "contents"), "control: the live run reads data")
+		out, _ := affectedList(ctx, t, ctr, "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyLib")
 	})
 }

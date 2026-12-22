@@ -63,7 +63,8 @@ func (s *workspaceSchema) withWorkspaceDotEnv(
 	if checkout != nil {
 		// A .env line runs on the caller's machine, so module code, which can
 		// write one, gets none from a workspace's files, and a client with no
-		// host has none of its own.
+		// host has none of its own. Reading a path runs nothing, so
+		// checkoutAddressPath doesn't ask who is executing.
 		hasHost, err := core.ExecutingClientHasHost(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("workspace .env: %w", err)
@@ -213,6 +214,37 @@ func repositoryHoldsRef(
 		return false, err
 	}
 	return foundDigest.String() == wantDigest, nil
+}
+
+// checkoutAddressPath returns where in ws, from its root, a local address names
+// a file of the caller's checkout that ws stands for, or "" where the address is
+// to be read from the host.
+func checkoutAddressPath(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], address string) (string, error) {
+	if ws.Self() == nil {
+		return "", nil
+	}
+	checkout, err := asCheckoutWorkspace(ctx, ws.Self())
+	if err != nil || checkout == nil {
+		return "", err
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return "", err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return "", fmt.Errorf("engine client: %w", err)
+	}
+	// A relative path is one from where the client runs, as for host.directory.
+	abs, err := bk.AbsPath(ctx, getLocalPath(address))
+	if err != nil {
+		return "", fmt.Errorf("resolve %q: %w", address, err)
+	}
+	// A path that can't be made relative to the checkout is outside it.
+	if rel, err := filepath.Rel(checkout.root, abs); err == nil && filepath.IsLocal(rel) {
+		return path.Join("/", filepath.ToSlash(rel)), nil
+	}
+	return "", nil
 }
 
 // readCheckoutDotEnv sets env's lines to the .env file a run started where the

@@ -1,0 +1,10 @@
+kind: Fixed
+body: |-
+  `dagger check --uncommitted`, `--since` and `--changed` now select the checks affected by an edit to a `.env` file, or to a file or directory that a setting in `dagger.toml` or a `.env` line names
+
+  Each side of a comparison now reads these from its own workspace. Before, both sides could read the same files from your disk and miss a change, and with `--uncommitted` and `--since` neither side applied a module's own `.env`. Those two flags still read a `.env` that Git ignores from your disk when the compared version does not have it.
+  Loading modules from a commit of your checkout, or from an edited copy of your workspace, reads these files from that workspace too. Its `.env` lines apply as your own do, including lines an agent wrote, except in loads that module code requests.
+time: 2026-12-22T02:05:52.000000000+00:00
+custom:
+    Author: sipsma
+    PR: ""

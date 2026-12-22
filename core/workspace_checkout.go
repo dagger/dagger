@@ -23,7 +23,8 @@ type CheckoutRepository struct {
 }
 
 // CheckoutRegistry holds the repositories made of the checkouts of a session's
-// clients. The Query of each of them shares it.
+// clients. The Query of each of them shares it, so that module code resolving a
+// path on its caller's behalf finds what the caller does.
 type CheckoutRegistry struct {
 	mu    sync.Mutex
 	repos []CheckoutRepository
