@@ -33,6 +33,10 @@ func (m *Producer) registry(hostname, greeting string) *Registry {
 // Starting module-side is what makes the service's custom hostname resolvable
 // only within this module's DNS domain, so the caller's later binding refers to
 // a running service it cannot reach through its own search domains.
+//
+// The service runs in the session that calls Serve, so the call is made in each
+// session and is never answered with the call of another.
+// +cache="session"
 func (m *Producer) Serve(ctx context.Context) (*Registry, error) {
 	reg := m.registry("started-registry-host", "hello from the started producer")
 	if _, err := reg.Svc.Start(ctx); err != nil {
