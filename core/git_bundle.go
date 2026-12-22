@@ -1092,7 +1092,7 @@ func finishGitBundleImport(ctx context.Context, importSpan trace.Span, root, bun
 	if _, err := runGitEnv(ctx, root, "pack-refs", "--all"); err != nil {
 		return fmt.Errorf("normalize git bundle refs: %w", err)
 	}
-	git := gitutil.NewGitCLI(gitutil.WithDir(root))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(root))
 	for _, remote := range remotes {
 		if err := writeGitCheckoutRemote(ctx, git, remote); err != nil {
 			return fmt.Errorf("preserve git bundle source remote: %w", err)

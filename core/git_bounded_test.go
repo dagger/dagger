@@ -106,7 +106,7 @@ func TestGitReadFile(t *testing.T) {
 	_, err = gitOpen(confined, filepath.Join(dir, "link-rel"))
 	require.Error(t, err)
 
-	own := gitutil.NewGitCLI()
+	own := gitutil.NewEngineGitCLI()
 	data, err = gitReadFile(own, filepath.Join(beside, "file"))
 	require.NoError(t, err)
 	require.Equal(t, "beside", string(data), "the engine's own repositories are not in a view")

@@ -759,7 +759,7 @@ func reconstructGitDirIncremental(ctx context.Context, root string, pack *engine
 	for _, ref := range pack.Refs {
 		updates.WriteString("update " + ref.Name + " " + ref.Sha + "\n")
 	}
-	git := gitutil.NewGitCLI(gitutil.WithDir(root))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(root))
 	if deletes.Len() > 0 {
 		if _, err := git.RunWithStdin(ctx, strings.NewReader(deletes.String()), "update-ref", "--stdin"); err != nil {
 			return fmt.Errorf("delete checkout refs: %w", err)
@@ -833,11 +833,11 @@ func finishCanonicalGitDir(ctx context.Context, root string, pack *engineutil.Gi
 		for _, remote := range pack.Remotes {
 			entry := GitRemote{Name: remote.Name, URL: remote.Url, PushURL: remote.PushUrl}
 			remotes = append(remotes, entry)
-			if err := writeGitCheckoutRemote(ctx, gitutil.NewGitCLI(gitutil.WithDir(root)), entry); err != nil {
+			if err := writeGitCheckoutRemote(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(root)), entry); err != nil {
 				return err
 			}
 		}
-		if err := writeGitRemoteSelection(ctx, gitutil.NewGitCLI(gitutil.WithDir(root)), remotes, pack.UpstreamRemote); err != nil {
+		if err := writeGitRemoteSelection(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(root)), remotes, pack.UpstreamRemote); err != nil {
 			return err
 		}
 	} else if originURL != "" {

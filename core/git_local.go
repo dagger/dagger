@@ -391,10 +391,7 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 		// The commands see the worktree and nothing else of the engine's
 		// filesystem: a program or a path that the repository's own files
 		// name is neither run nor reached.
-		git := gitutil.NewGitCLI(
-			gitutil.WithDir(src),
-			gitutil.WithConfinement(gitConfiner(ctx), gitutil.View{ReadWrite: []string{src}}),
-		)
+		git := newConfinedGitCLI(ctx, gitutil.View{ReadWrite: []string{src}}, gitutil.WithDir(src))
 		worktree, err := git.WorkTree(ctx)
 		if err != nil {
 			return err
@@ -535,10 +532,9 @@ func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTag
 		// The commands see the repository and nothing else of the engine's
 		// filesystem: a program or a path that the repository's own files
 		// name is neither run nor reached.
-		git := gitutil.NewGitCLI(
+		git := newConfinedGitCLI(ctx, gitutil.View{ReadOnly: []string{src}},
 			gitutil.WithDir(src),
 			gitutil.WithEnv("GIT_CEILING_DIRECTORIES="+filepath.Dir(src)),
-			gitutil.WithConfinement(gitConfiner(ctx), gitutil.View{ReadOnly: []string{src}}),
 		)
 		return fn(ctx, git)
 	}, mountRefAsReadOnly)

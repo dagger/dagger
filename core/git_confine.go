@@ -187,5 +187,5 @@ func gitReadingFrom(ctx context.Context, git, source *gitutil.GitCLI) *gitutil.G
 // directory, that a client provided: the repository's own files name what Git
 // reads and runs there.
 func newConfinedGitCLI(ctx context.Context, view gitutil.View, opts ...gitutil.Option) *gitutil.GitCLI {
-	return gitutil.NewGitCLI(append([]gitutil.Option{gitutil.WithConfinement(gitConfiner(ctx), view)}, opts...)...)
+	return gitutil.NewConfinedGitCLI(gitConfiner(ctx), view, opts...)
 }

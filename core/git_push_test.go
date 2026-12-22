@@ -16,7 +16,7 @@ import (
 )
 
 func TestGitPushUnterminatedDiagnostic(t *testing.T) {
-	git := gitutil.NewGitCLI(
+	git := gitutil.NewEngineGitCLI(
 		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 			require.NotContains(t, cmd.Args, "--progress")
 			_, err := io.WriteString(cmd.Stderr, "fatal: Authentication failed")
@@ -43,7 +43,7 @@ func newGitPushFixture(t *testing.T) gitPushFixture {
 
 func (f gitPushFixture) git(args ...string) string {
 	f.t.Helper()
-	git := gitutil.NewGitCLI(gitutil.WithDir(f.dir), gitutil.WithConfig(map[string]string{"user.name": "Test", "user.email": "test@example.com", "commit.gpgSign": "false"}))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(f.dir), gitutil.WithConfig(map[string]string{"user.name": "Test", "user.email": "test@example.com", "commit.gpgSign": "false"}))
 	out, err := git.Run(f.t.Context(), args...)
 	require.NoError(f.t, err)
 	return strings.TrimSpace(string(out))
@@ -61,7 +61,7 @@ func pushTestRemote(t *testing.T, f gitPushFixture) (string, *gitutil.GitCLI) {
 	t.Helper()
 	remote := t.TempDir()
 	f.git("init", "--bare", remote)
-	return remote, gitutil.NewGitCLI(append(gitPushCLIOptions(), gitutil.WithDir(f.dir))...)
+	return remote, gitutil.NewEngineGitCLI(append(gitPushCLIOptions(), gitutil.WithDir(f.dir))...)
 }
 
 func TestGitPushResultsAndLeases(t *testing.T) {
@@ -148,7 +148,7 @@ func TestGitPushAuthenticationDiagnostic(t *testing.T) {
 		"remote: Invalid username or token.\nfatal: Authentication failed for https://example.com/repo/",
 		"git@example.com: Permission denied (publickey).",
 	} {
-		git := gitutil.NewGitCLI(gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
+		git := gitutil.NewEngineGitCLI(gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 			fmt.Fprintln(cmd.Stdout, "sensitive-remote-output")
 			fmt.Fprintln(cmd.Stderr, stderr+" sensitive-helper-output")
 			return errors.New("exit status 128")

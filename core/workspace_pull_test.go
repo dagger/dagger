@@ -101,7 +101,7 @@ func TestWorkspaceExportBaseStorageReady(t *testing.T) {
 				writeGit("info/grafts", head+"\n")
 			}
 			before := gitBundleTestSnapshot(t, f.dir)
-			err := workspaceExportBaseStorageReady(t.Context(), gitutil.NewGitCLI(gitutil.WithDir(f.dir)), head)
+			err := workspaceExportBaseStorageReady(t.Context(), gitutil.NewEngineGitCLI(gitutil.WithDir(f.dir)), head)
 			if scenario == "complete" || scenario == "packed" {
 				require.NoError(t, err)
 			} else {

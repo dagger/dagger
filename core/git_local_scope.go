@@ -217,7 +217,7 @@ func checkoutHistoryDigest(shallow []string, tags []*gitsession.CheckoutRef) dig
 // writeGitCheckoutHistory records history in the git directory at root, in the
 // configuration entry of its repository.
 func writeGitCheckoutHistory(ctx context.Context, root string, history digest.Digest) error {
-	if _, err := gitutil.NewGitCLI(gitutil.WithDir(root)).Run(ctx, "config", gitCheckoutHistoryKey, history.String()); err != nil {
+	if _, err := gitutil.NewEngineGitCLI(gitutil.WithDir(root)).Run(ctx, "config", gitCheckoutHistoryKey, history.String()); err != nil {
 		return fmt.Errorf("record the history of the checkout: %w", err)
 	}
 	// As a repository's configuration is when its remotes are written: the time

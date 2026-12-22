@@ -105,7 +105,7 @@ func TestCreateLocalGitBundle(t *testing.T) {
 						gitBundleTestRun(t, source, "gc", "--quiet")
 					}
 					before := gitBundleTestSnapshot(t, source)
-					cli := gitutil.NewGitCLI(gitutil.WithDir(source), gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
+					cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source), gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 						require.NotContains(t, cmd.Args, "fetch", "local bundling must not fetch history")
 						return cmd.Run()
 					}))
@@ -176,7 +176,7 @@ func TestCreateRemoteGitBundlePreservesAnnotatedTag(t *testing.T) {
 	targets := []*gitBundleTarget{{
 		exact: &gitutil.Ref{Name: "refs/tags/v1", SHA: tag}, checkout: &gitutil.Ref{SHA: head},
 	}}
-	require.NoError(t, prepareGitBundleSource(ctx, gitutil.NewGitCLI(gitutil.WithDir(mirror)), &RemoteGitRepository{URL: url}, root, targets, ""))
+	require.NoError(t, prepareGitBundleSource(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(mirror)), &RemoteGitRepository{URL: url}, root, targets, ""))
 	// The peeled history is pack-copied from the mirror before the origin
 	// fetch, which negotiates against it and so transfers (unpacks loose)
 	// only the tag object. Its temporary ref is gone.
@@ -224,7 +224,7 @@ func TestCreateRemoteGitBundlePackMatchesFetch(t *testing.T) {
 	bundle := func(t *testing.T, pack bool) (*GitBundle, string) {
 		repo, git, mirror := gitMirrorTestRepo(t, source)
 		gitMirrorTestFetch(t, repo, git, next, 0)
-		mirrorGit := gitutil.NewGitCLI(gitutil.WithDir(mirror))
+		mirrorGit := gitutil.NewEngineGitCLI(gitutil.WithDir(mirror))
 		if !pack {
 			mirrorGit = mirrorGit.New(gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 				if slices.Contains(cmd.Args, "pack-objects") {
@@ -287,7 +287,7 @@ func TestGitBundleImportIndependentAfterPrerequisites(t *testing.T) {
 	root := t.TempDir()
 	gitBundleTestRun(t, root, "init", "--bare", "--quiet")
 	prerequisites := []*gitutil.Ref{{SHA: base}}
-	method, err := copyGitBundlePrerequisites(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), root, prerequisites)
+	method, err := copyGitBundlePrerequisites(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(source)), root, prerequisites)
 	require.NoError(t, err)
 	fetched := 0
 	if method == "fetch" {
@@ -313,7 +313,7 @@ func TestCreateLocalGitBundleQuotesAlternatePath(t *testing.T) {
 	head := gitBundleTestRun(t, source, "commit-tree", tree, "-m", "head")
 	targets := []*gitBundleTarget{{exact: &gitutil.Ref{Name: "refs/heads/main", SHA: head}}}
 	root := t.TempDir()
-	require.NoError(t, createGitBundleFromSource(context.Background(), gitutil.NewGitCLI(gitutil.WithDir(source)), &LocalGitRepository{}, root, targets, ""))
+	require.NoError(t, createGitBundleFromSource(context.Background(), gitutil.NewEngineGitCLI(gitutil.WithDir(source)), &LocalGitRepository{}, root, targets, ""))
 }
 
 func TestCreateLocalGitBundleRejectsMissingObjects(t *testing.T) {
@@ -328,7 +328,7 @@ func TestCreateLocalGitBundleRejectsMissingObjects(t *testing.T) {
 	require.NoError(t, os.Remove(filepath.Join(source, ".git", "objects", tree[:2], tree[2:])))
 	targets := []*gitBundleTarget{{exact: &gitutil.Ref{Name: "refs/heads/main", SHA: head}}}
 	root := t.TempDir()
-	err := createGitBundleFromSource(context.Background(), gitutil.NewGitCLI(gitutil.WithDir(source)), &LocalGitRepository{}, root, targets, "")
+	err := createGitBundleFromSource(context.Background(), gitutil.NewEngineGitCLI(gitutil.WithDir(source)), &LocalGitRepository{}, root, targets, "")
 	require.Error(t, err)
 	require.NoDirExists(t, filepath.Join(root, ".git-bundle-source"))
 }
@@ -341,7 +341,7 @@ func TestCreateLocalGitBundleRejectsUnreachableBase(t *testing.T) {
 	base := gitBundleTestRun(t, source, "commit-tree", tree, "-m", "unrelated")
 	targets := []*gitBundleTarget{{exact: &gitutil.Ref{Name: "refs/heads/main", SHA: head}}}
 	root := t.TempDir()
-	err := createGitBundleFromSource(context.Background(), gitutil.NewGitCLI(gitutil.WithDir(source)), &LocalGitRepository{}, root, targets, base)
+	err := createGitBundleFromSource(context.Background(), gitutil.NewEngineGitCLI(gitutil.WithDir(source)), &LocalGitRepository{}, root, targets, base)
 	require.ErrorContains(t, err, "is not reachable from the bundled refs")
 	require.NoDirExists(t, filepath.Join(root, ".git-bundle-source"))
 }

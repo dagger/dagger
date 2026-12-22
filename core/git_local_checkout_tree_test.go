@@ -40,7 +40,7 @@ func TestRetainedCheckoutTree(t *testing.T) {
 	require.NoError(t, os.Chmod(filepath.Join(source, "nested/b.txt"), 0755))
 	child := commit("child")
 	gitMirrorTestRun(t, source, "tag", "v1", parent)
-	cli := gitutil.NewGitCLI(gitutil.WithDir(source))
+	cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 
 	discarded := func(sha string) (string, snapshotRootInfo) {
 		dest := t.TempDir()
@@ -65,7 +65,7 @@ func TestRetainedCheckoutTree(t *testing.T) {
 				full := checkout(ref)
 				// A copy-on-write checkout inherits its repository's root.
 				require.NoError(t, os.Chmod(full, 0751))
-				head, err := retainedCheckoutHead(ctx, gitutil.NewGitCLI(), full)
+				head, err := retainedCheckoutHead(ctx, gitutil.NewEngineGitCLI(), full)
 				require.NoError(t, err)
 				require.Equal(t, parent, head)
 				require.NoError(t, finishRetainedCheckoutTree(full, root))
@@ -86,9 +86,9 @@ func TestRetainedCheckoutTree(t *testing.T) {
 	t.Run("refused", func(t *testing.T) {
 		full := freshRetainedCheckout(t, source, &gitutil.Ref{SHA: parent})
 		require.NoError(t, os.WriteFile(filepath.Join(full, ".gitmodules"), nil, 0644))
-		_, err := retainedCheckoutHead(ctx, gitutil.NewGitCLI(), full)
+		_, err := retainedCheckoutHead(ctx, gitutil.NewEngineGitCLI(), full)
 		require.ErrorIs(t, err, errNativeCommitUnsupported)
-		_, err = retainedCheckoutHead(ctx, gitutil.NewGitCLI(), t.TempDir())
+		_, err = retainedCheckoutHead(ctx, gitutil.NewEngineGitCLI(), t.TempDir())
 		require.ErrorIs(t, err, errNativeCommitUnsupported)
 	})
 }

@@ -483,7 +483,7 @@ func withNativeCommitIndex(ctx context.Context, gitDir, parentObjects string, re
 	if err != nil {
 		return err
 	}
-	metadataGit := gitutil.NewGitCLI(gitutil.WithGitDir(meta))
+	metadataGit := gitutil.NewEngineGitCLI(gitutil.WithGitDir(meta))
 	for _, remote := range remotes {
 		if err := writeGitCheckoutRemote(ctx, metadataGit, remote); err != nil {
 			return err

@@ -36,7 +36,7 @@ func (ref *historyTestRef) mount(ctx context.Context, depth int, tags bool, fn f
 }
 
 func historyRef(dir, sha string) *GitRef {
-	return &GitRef{Ref: &gitutil.Ref{SHA: sha}, Backend: &historyTestRef{git: gitutil.NewGitCLI(gitutil.WithDir(dir))}}
+	return &GitRef{Ref: &gitutil.Ref{SHA: sha}, Backend: &historyTestRef{git: gitutil.NewEngineGitCLI(gitutil.WithDir(dir))}}
 }
 
 func historyRepo(t *testing.T, format string) string {

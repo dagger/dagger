@@ -131,7 +131,7 @@ func revisionRepo(t *testing.T) (shortSHARepo, map[string]string) {
 func TestWalkRevision(t *testing.T) {
 	ctx := context.Background()
 	f, c := revisionRepo(t)
-	cli := NewGitCLI(WithDir(f.dir))
+	cli := NewEngineGitCLI(WithDir(f.dir))
 
 	walk := func(expr, baseSHA string) (string, error) {
 		rev, err := ParseRevision(expr)
@@ -215,7 +215,7 @@ func TestWalkRevisionShallowBoundary(t *testing.T) {
 	// git itself treats the shallow boundary (the merge) as a root commit
 	require.Equal(t, c["merge"], shallow.git("rev-list", "--max-parents=0", "HEAD"))
 
-	cli := NewGitCLI(WithDir(shallow.dir))
+	cli := NewEngineGitCLI(WithDir(shallow.dir))
 	rev, err := ParseRevision("HEAD~2")
 	require.NoError(t, err)
 	sha, err := cli.WalkRevision(ctx, rev, c["head"])

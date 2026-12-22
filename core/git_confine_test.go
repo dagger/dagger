@@ -11,7 +11,7 @@ import (
 )
 
 func confinedTestCLI(view gitutil.View, opts ...gitutil.Option) *gitutil.GitCLI {
-	return gitutil.NewGitCLI(append([]gitutil.Option{gitutil.WithConfinement(nil, view)}, opts...)...)
+	return gitutil.NewConfinedGitCLI(nil, view, opts...)
 }
 
 // A command that reads the repositories of several gits sees the paths of all
@@ -19,7 +19,7 @@ func confinedTestCLI(view gitutil.View, opts ...gitutil.Option) *gitutil.GitCLI 
 func TestGitViewPaths(t *testing.T) {
 	a := confinedTestCLI(gitutil.View{ReadOnly: []string{"/a"}})
 	b := confinedTestCLI(gitutil.View{ReadOnly: []string{"/b"}, ReadWrite: []string{"/b/out"}})
-	own := gitutil.NewGitCLI(gitutil.WithGitDir("/own/.git"))
+	own := gitutil.NewEngineGitCLI(gitutil.WithGitDir("/own/.git"))
 
 	require.Empty(t, gitViewPaths())
 	require.Equal(t, []string{"/a"}, gitViewPaths(a))
@@ -34,7 +34,7 @@ func TestGitViewPaths(t *testing.T) {
 func TestGitReadingFrom(t *testing.T) {
 	ctx := t.Context()
 	source := confinedTestCLI(gitutil.View{ReadOnly: []string{"/client/repo"}})
-	dest := gitutil.NewGitCLI(gitutil.WithDir("/tmp/dest"), gitutil.WithGitDir("/tmp/dest/.git"))
+	dest := gitutil.NewEngineGitCLI(gitutil.WithDir("/tmp/dest"), gitutil.WithGitDir("/tmp/dest/.git"))
 
 	reading := gitReadingFrom(ctx, dest, source)
 	view, confined := reading.View()
@@ -44,7 +44,7 @@ func TestGitReadingFrom(t *testing.T) {
 	_, destConfined := dest.View()
 	require.False(t, destConfined, "reading changed the git it was made from")
 
-	require.Same(t, dest, gitReadingFrom(ctx, dest, gitutil.NewGitCLI()), "the engine's own sources need no view")
+	require.Same(t, dest, gitReadingFrom(ctx, dest, gitutil.NewEngineGitCLI()), "the engine's own sources need no view")
 }
 
 // recordingConfiner runs the commands on the host's git, and keeps the views

@@ -41,7 +41,7 @@ func TestLocalPeeledTagRefs(t *testing.T) {
 
 	ctx := context.Background()
 	dir := t.TempDir()
-	git := gitutil.NewGitCLI(gitutil.WithDir(dir))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(dir))
 	runGit := func(args ...string) []byte {
 		t.Helper()
 		out, err := git.Run(ctx, args...)

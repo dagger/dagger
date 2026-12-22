@@ -2358,7 +2358,7 @@ func withGitObjectView(ctx context.Context, readable, objects []string, format s
 	opts := []gitutil.Option{gitutil.WithDir(tmp), gitutil.WithGitDir(tmp)}
 	var git *gitutil.GitCLI
 	if len(readable) == 0 {
-		git = gitutil.NewGitCLI(append(opts, gitutil.WithoutConfinement())...)
+		git = gitutil.NewEngineGitCLI(opts...)
 	} else {
 		git = newConfinedGitCLI(ctx, gitutil.View{ReadWrite: []string{tmp}, ReadOnly: readable}, opts...)
 	}
@@ -2398,7 +2398,7 @@ func refJoin(ctx context.Context, refs []*GitRef) (_ *gitutil.GitCLI, _ []string
 			cleanup()
 		}
 	}()
-	git := gitutil.NewGitCLI(
+	git := gitutil.NewEngineGitCLI(
 		gitutil.WithDir(tmpDir),
 		gitutil.WithGitDir(filepath.Join(tmpDir, ".git")),
 	)

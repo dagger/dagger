@@ -583,7 +583,7 @@ func TestGitLogBoundedHistory(t *testing.T) {
 	ctx := t.Context()
 	source := t.TempDir()
 	date := ""
-	sourceGit := gitutil.NewGitCLI(gitutil.WithDir(source), gitutil.WithConfig(map[string]string{
+	sourceGit := gitutil.NewEngineGitCLI(gitutil.WithDir(source), gitutil.WithConfig(map[string]string{
 		"user.name": "Test User", "user.email": "test@example.com",
 	}), gitutil.WithExec(func(ctx context.Context, cmd *exec.Cmd) error {
 		cmd.Env = append(cmd.Env, "GIT_AUTHOR_DATE="+date, "GIT_COMMITTER_DATE="+date)
@@ -717,7 +717,7 @@ func TestGitLogShallowBoundaryLinkedWorktree(t *testing.T) {
 	worktree := filepath.Join(t.TempDir(), "linked worktree")
 	_, err := git.Run(ctx, "worktree", "add", "--detach", worktree, tip)
 	require.NoError(t, err)
-	linkedGit := gitutil.NewGitCLI(gitutil.WithDir(worktree))
+	linkedGit := gitutil.NewEngineGitCLI(gitutil.WithDir(worktree))
 
 	// The boundary file lives in the common directory, not this worktree's
 	// git directory. Missing it would silently omit the base's ancestors.

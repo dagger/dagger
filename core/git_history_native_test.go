@@ -64,7 +64,7 @@ func TestNativeParentHistoryProvenance(t *testing.T) {
 func dirHistorySource(dir string, donor bool, anchor string) *donorHistorySource {
 	src := &donorHistorySource{donor: donor, anchor: anchor, gitDir: donorGitDir}
 	src.mount = func(ctx context.Context, fn func(context.Context, *gitutil.GitCLI) error) error {
-		return fn(ctx, gitutil.NewGitCLI(gitutil.WithDir(dir)))
+		return fn(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(dir)))
 	}
 	if !donor {
 		src.gitDir = func(ctx context.Context, root string) (string, error) {
@@ -185,7 +185,7 @@ func TestNativeParentHistoryHeaders(t *testing.T) {
 	unrelated := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 	gitMirrorTestRun(t, source, "replace", child, unrelated)
 	require.NoError(t, os.WriteFile(filepath.Join(source, ".git/info/grafts"), []byte(child+" "+unrelated+"\n"), 0644))
-	git := gitutil.NewGitCLI(gitutil.WithDir(source))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 	before := localTreeSnapshot(t, source)
 	ok, err := validateNativeParentHistory(t.Context(), git, parent, child)
 	require.NoError(t, err)

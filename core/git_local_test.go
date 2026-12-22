@@ -16,7 +16,7 @@ import (
 )
 
 func localTreeCheckoutCLI(dir string) *gitutil.GitCLI {
-	return gitutil.NewGitCLI(gitutil.WithDir(dir), gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
+	return gitutil.NewEngineGitCLI(gitutil.WithDir(dir), gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
 }
 
 func TestLocalGitTreeCheckout(t *testing.T) {
@@ -65,7 +65,7 @@ func TestLocalGitTreeCheckout(t *testing.T) {
 			require.NoError(t, doGitCheckout(ctx, localTreeCheckoutCLI(baseline), nil, tc.dir, ref, 1, true))
 			historyForbidFetch(t)
 			actual := t.TempDir()
-			require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(tc.dir)), localTreeCheckoutCLI(actual), nil, tc.dir, ref))
+			require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(tc.dir)), localTreeCheckoutCLI(actual), nil, tc.dir, ref))
 			require.Equal(t, localTreeSnapshot(t, baseline), localTreeSnapshot(t, actual))
 			objects := gitTreeObjects(t, tc.dir, tc.sha, "")
 			requireGitObjectTimes(t, baseline, objects)
@@ -119,7 +119,7 @@ func TestLocalGitTreeCheckoutConcurrent(t *testing.T) {
 	for range 4 {
 		dest := t.TempDir()
 		wg.Go(func() {
-			err := doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(dest), nil, source, &gitutil.Ref{SHA: sha})
+			err := doLocalGitTreeCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(dest), nil, source, &gitutil.Ref{SHA: sha})
 			assertLocalTreeCheckout(t, dest, err)
 		})
 	}
@@ -133,13 +133,13 @@ func TestLocalGitTreeCheckoutFailure(t *testing.T) {
 	before := historySnapshot(t, source)
 	historyForbidFetch(t)
 	t.Run("missing object", func(t *testing.T) {
-		err := doLocalGitTreeCheckout(context.Background(), gitutil.NewGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(t.TempDir()), nil, source, &gitutil.Ref{SHA: "1234567890123456789012345678901234567890"})
+		err := doLocalGitTreeCheckout(context.Background(), gitutil.NewEngineGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(t.TempDir()), nil, source, &gitutil.Ref{SHA: "1234567890123456789012345678901234567890"})
 		require.Error(t, err)
 	})
 	t.Run("cancelled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		err := doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(t.TempDir()), nil, source, &gitutil.Ref{SHA: sha})
+		err := doLocalGitTreeCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(t.TempDir()), nil, source, &gitutil.Ref{SHA: sha})
 		require.ErrorIs(t, err, context.Canceled)
 	})
 	require.Equal(t, before, historySnapshot(t, source))
@@ -174,7 +174,7 @@ func TestLocalGitTreeCheckoutSubmodules(t *testing.T) {
 		}
 		return cmd.Run()
 	}))
-	require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), checkout, nil, source, ref))
+	require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(source)), checkout, nil, source, ref))
 	require.Equal(t, localTreeSnapshot(t, baseline), localTreeSnapshot(t, actual))
 	require.Equal(t, before, historySnapshot(t, source))
 	data, err := os.ReadFile(filepath.Join(actual, "sub", "file"))

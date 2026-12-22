@@ -123,7 +123,7 @@ func TestGitCheckoutObjectsTimesOf(t *testing.T) {
 // own entry is not listed, as it is no object of the checkout.
 func gitTreeObjects(t *testing.T, dir, rev, prefix string) gitCheckoutObjects {
 	t.Helper()
-	out, err := gitutil.NewGitCLI(gitutil.WithDir(dir)).Run(context.Background(), "ls-tree", "-r", "-z", "--full-tree", rev)
+	out, err := gitutil.NewEngineGitCLI(gitutil.WithDir(dir)).Run(context.Background(), "ls-tree", "-r", "-z", "--full-tree", rev)
 	require.NoError(t, err)
 	objects := gitCheckoutObjects{}
 	for line := range bytes.SplitSeq(out, []byte{0}) {

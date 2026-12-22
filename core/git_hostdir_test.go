@@ -35,7 +35,7 @@ func TestReconstructGitRemoteMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			require.NoError(t, reconstructGitDir(t.Context(), dir, &tc.pack, "https://example.com/origin"))
-			git := gitutil.NewGitCLI(gitutil.WithDir(dir))
+			git := gitutil.NewEngineGitCLI(gitutil.WithDir(dir))
 			remotes, err := readGitConfigRemotes(t.Context(), git)
 			require.NoError(t, err)
 			if len(tc.want) == 0 {

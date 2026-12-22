@@ -76,7 +76,7 @@ func (ref *GitRef) Push(ctx context.Context, destination *RemoteGitRepository, o
 	if ref.Ref == nil || !gitPushSHA(ref.Ref.SHA) {
 		return nil, fmt.Errorf("push requires a resolved source commit")
 	}
-	local := gitutil.NewGitCLI(gitPushCLIOptions()...)
+	local := gitutil.NewEngineGitCLI(gitPushCLIOptions()...)
 	if _, err := local.Run(ctx, "check-ref-format", name); err != nil {
 		return nil, fmt.Errorf("invalid push destination ref %q: %w", name, err)
 	}

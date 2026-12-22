@@ -22,7 +22,7 @@ import (
 
 func gitMirrorTestRun(t testing.TB, dir string, args ...string) string {
 	t.Helper()
-	git := gitutil.NewGitCLI(gitutil.WithDir(dir))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(dir))
 	out, err := git.Run(context.Background(), args...)
 	require.NoError(t, err)
 	return strings.TrimSpace(string(out))
@@ -38,7 +38,7 @@ func gitMirrorTestSource(t *testing.T) (source, base, next string) {
 	commitTime := int64(1_000_000_000)
 	commit := func(message string) {
 		commitTime++
-		git := gitutil.NewGitCLI(gitutil.WithDir(source), gitutil.WithConfig(map[string]string{
+		git := gitutil.NewEngineGitCLI(gitutil.WithDir(source), gitutil.WithConfig(map[string]string{
 			"user.name": "Dagger", "user.email": "dagger@localhost",
 		}), gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 			date := fmt.Sprintf("%d +0000", commitTime)
@@ -78,7 +78,7 @@ func gitMirrorTestRepo(t *testing.T, source string) (*RemoteGitRepository, *gitu
 	gitMirrorTestRun(t, mirror, "remote", "add", "origin", "file://"+source)
 	// Local transport is limited to this fixture, not accepted by the public API.
 	url := &gitutil.GitURL{Scheme: "file", Path: source}
-	return &RemoteGitRepository{URL: url}, gitutil.NewGitCLI(gitutil.WithGitDir(mirror)), mirror
+	return &RemoteGitRepository{URL: url}, gitutil.NewEngineGitCLI(gitutil.WithGitDir(mirror)), mirror
 }
 
 func gitMirrorTestFetch(t *testing.T, repo *RemoteGitRepository, git *gitutil.GitCLI, sha string, depth int) {
@@ -210,7 +210,7 @@ func TestGitMirrorFetchPrivateRefs(t *testing.T) {
 	require.Equal(t, base, gitMirrorTestRun(t, mirror, "rev-parse", fetchedGitRef(base)))
 	require.Equal(t, next, gitMirrorTestRun(t, mirror, "rev-parse", fetchedGitRef(next)))
 	checkout := t.TempDir()
-	checkoutGit := gitutil.NewGitCLI(gitutil.WithWorkTree(checkout), gitutil.WithGitDir(filepath.Join(checkout, ".git")))
+	checkoutGit := gitutil.NewEngineGitCLI(gitutil.WithWorkTree(checkout), gitutil.WithGitDir(filepath.Join(checkout, ".git")))
 	require.NoError(t, doGitCheckout(context.Background(), checkoutGit, nil, "file://"+mirror, &gitutil.Ref{SHA: next}, 1, false))
 	require.Empty(t, gitMirrorTestRun(t, checkout, "for-each-ref", "--format=%(refname)"), "private mirror refs and unrequested tags must not leak into checkout")
 	require.Equal(t, "new", gitMirrorTestRun(t, checkout, "show", "HEAD:small"))
@@ -241,7 +241,7 @@ func TestGitCheckoutIndependentAfterFetch(t *testing.T) {
 			gitMirrorTestFetch(t, repo, git, next, 0)
 			ref := &gitutil.Ref{SHA: next, Name: tc.refName}
 			checkout := t.TempDir()
-			checkoutGit := gitutil.NewGitCLI(gitutil.WithWorkTree(checkout), gitutil.WithGitDir(filepath.Join(checkout, ".git")))
+			checkoutGit := gitutil.NewEngineGitCLI(gitutil.WithWorkTree(checkout), gitutil.WithGitDir(filepath.Join(checkout, ".git")))
 			tmpref, method, err := copyGitCheckout(ctx, checkoutGit, git, filepath.Join(checkout, ".git"), ref, tc.depth, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.method, method)
@@ -320,7 +320,7 @@ func TestGitCheckoutContentOnlyDepthWithSubmodule(t *testing.T) {
 	for _, depth := range []int{0, 1} {
 		t.Run(fmt.Sprint(depth), func(t *testing.T) {
 			root := t.TempDir()
-			git := gitutil.NewGitCLI(gitutil.WithDir(root), gitutil.WithWorkTree(root),
+			git := gitutil.NewEngineGitCLI(gitutil.WithDir(root), gitutil.WithWorkTree(root),
 				gitutil.WithGitDir(filepath.Join(root, ".git")),
 				// Only this private test fixture allows local submodule URLs.
 				gitutil.WithArgs("-c", "protocol.file.allow=always"))
@@ -567,7 +567,7 @@ func TestRemoteGitMaintenanceFinishesBeforeFetchReturns(t *testing.T) {
 	root := t.TempDir()
 	origin := filepath.Join(root, "origin")
 	mirror := filepath.Join(root, "mirror")
-	setupGit := gitutil.NewGitCLI(gitutil.WithConfig(map[string]string{
+	setupGit := gitutil.NewEngineGitCLI(gitutil.WithConfig(map[string]string{
 		"user.name": "Test", "user.email": "test@example.invalid",
 		"maintenance.auto": "false",
 	}))

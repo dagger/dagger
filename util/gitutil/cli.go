@@ -199,8 +199,25 @@ func WithEnv(env ...string) Option {
 	}
 }
 
-// New initializes a new git client
-func NewGitCLI(opts ...Option) *GitCLI {
+// NewConfinedGitCLI is a git client for a repository or a directory that a
+// client provided: its commands run through c, in a view of the paths of v and
+// nothing else of the engine's filesystem. The repository's own files name
+// what git reads and runs, so every command that reads a client's repository
+// is one of these. Without a Confiner the commands fail.
+func NewConfinedGitCLI(c Confiner, v View, opts ...Option) *GitCLI {
+	return newGitCLI(append([]Option{WithConfinement(c, v)}, opts...)...)
+}
+
+// NewEngineGitCLI is a git client for a repository that the engine owns: one
+// that it made itself, such as a mirror of a remote or a scratch repository
+// with a configuration of its own. Its commands run in the engine's own
+// filesystem, so it is never the client for a client's repository or directory
+// (see NewConfinedGitCLI).
+func NewEngineGitCLI(opts ...Option) *GitCLI {
+	return newGitCLI(opts...)
+}
+
+func newGitCLI(opts ...Option) *GitCLI {
 	c := &GitCLI{}
 	for _, opt := range opts {
 		opt(c)

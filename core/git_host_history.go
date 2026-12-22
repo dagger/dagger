@@ -334,7 +334,7 @@ func importHostCommitPack(ctx context.Context, dest, packPath, sha string, remot
 	}
 	for _, remote := range remotes {
 		// Use the same remote writer as remote promotion, never donor config.
-		if err := writeGitCheckoutRemote(ctx, gitutil.NewGitCLI(gitutil.WithGitDir(dest)), remote); err != nil {
+		if err := writeGitCheckoutRemote(ctx, gitutil.NewEngineGitCLI(gitutil.WithGitDir(dest)), remote); err != nil {
 			return err
 		}
 	}

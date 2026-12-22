@@ -25,7 +25,7 @@ func TestConfinedCLIFailsClosed(t *testing.T) {
 		"no clean mount namespace": NewLauncher(ctx, nil, t.TempDir(), t.TempDir()),
 	} {
 		t.Run(name, func(t *testing.T) {
-			git := NewGitCLI(WithDir(dir), WithConfinement(confiner, view))
+			git := NewEngineGitCLI(WithDir(dir), WithConfinement(confiner, view))
 			_, err := git.Run(ctx, "init", "-q")
 			require.Error(t, err)
 			require.NoDirExists(t, filepath.Join(dir, ".git"), "git ran outside a view")
@@ -36,10 +36,10 @@ func TestConfinedCLIFailsClosed(t *testing.T) {
 // A CLI derived from a confined one keeps its view, widened by the options of
 // the derivation, and reports the paths that it reads.
 func TestViewPaths(t *testing.T) {
-	plain := NewGitCLI(WithDir("/repo"))
+	plain := NewEngineGitCLI(WithDir("/repo"))
 	require.Empty(t, plain.ViewPaths(), "a CLI that is not confined has no view")
 
-	confined := NewGitCLI(WithDir("/repo"), WithGitDir("/repo/.git"), WithConfinement(nil, View{ReadOnly: []string{"/repo"}}))
+	confined := NewEngineGitCLI(WithDir("/repo"), WithGitDir("/repo/.git"), WithConfinement(nil, View{ReadOnly: []string{"/repo"}}))
 	require.Equal(t, []string{"/repo"}, confined.ViewPaths())
 	require.Equal(t, []string{"/repo", "/repo/.git"}, confined.Paths())
 

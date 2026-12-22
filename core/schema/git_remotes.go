@@ -115,7 +115,7 @@ func (s *gitSchema) withRemoteSelection(ctx context.Context, parent *core.GitRep
 		if remote.Name == "" {
 			return nil, fmt.Errorf("remote name must be nonempty")
 		}
-		if _, err := gitutil.NewGitCLI().Run(ctx, "check-ref-format", "refs/remotes/"+remote.Name+"/HEAD"); err != nil {
+		if _, err := gitutil.NewEngineGitCLI().Run(ctx, "check-ref-format", "refs/remotes/"+remote.Name+"/HEAD"); err != nil {
 			return nil, fmt.Errorf("invalid captured remote name %q: %w", remote.Name, err)
 		}
 		if remote.URL != "" {

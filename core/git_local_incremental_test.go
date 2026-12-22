@@ -59,7 +59,7 @@ func TestIncrementalGitCheckout(t *testing.T) {
 			gitMirrorTestRun(t, source, "commit", "-m", "base")
 			parent := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 			dest := t.TempDir()
-			cli := gitutil.NewGitCLI(gitutil.WithDir(source))
+			cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 			require.NoError(t, doLocalGitTreeCheckout(ctx, cli, localTreeCheckoutCLI(dest), nil, source, &gitutil.Ref{SHA: parent}))
 			requireGitObjectTimes(t, dest, gitTreeObjects(t, source, parent, ""))
 			unchanged, err := os.Stat(filepath.Join(dest, "keep/unchanged"))
@@ -162,7 +162,7 @@ func TestIncrementalGitCheckoutGates(t *testing.T) {
 	source := historyRepo(t, "sha1")
 	parent := historyCommit(t, source, "file", "base")
 	child := historyCommit(t, source, "file", "child")
-	cli := gitutil.NewGitCLI(gitutil.WithDir(source))
+	cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 	_, reason, err := planIncrementalGitCheckout(ctx, cli, child, parent, false)
 	require.NoError(t, err)
 	require.Equal(t, "not-ancestor", reason)
@@ -218,10 +218,10 @@ func TestIncrementalGitCheckoutGitlinks(t *testing.T) {
 	run("add", ".")
 	run("commit", "-m", "base")
 	parent := run("rev-parse", "HEAD")
-	cli := gitutil.NewGitCLI(gitutil.WithDir(source), allowFile)
+	cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source), allowFile)
 	full := func(sha string) string {
 		dest := t.TempDir()
-		checkout := gitutil.NewGitCLI(gitutil.WithDir(dest), gitutil.WithWorkTree(dest), gitutil.WithGitDir(filepath.Join(dest, ".git")), allowFile)
+		checkout := gitutil.NewEngineGitCLI(gitutil.WithDir(dest), gitutil.WithWorkTree(dest), gitutil.WithGitDir(filepath.Join(dest, ".git")), allowFile)
 		require.NoError(t, doLocalGitTreeCheckout(ctx, cli, checkout, nil, source, &gitutil.Ref{SHA: sha}))
 		return dest
 	}
@@ -304,7 +304,7 @@ func TestIncrementalGitCheckoutConvertedAttributes(t *testing.T) {
 			stage("dir/b.txt", "new\n")
 			gitMirrorTestRun(t, source, "commit", "-m", "child")
 			child := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
-			cli := gitutil.NewGitCLI(gitutil.WithDir(source))
+			cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 			dest := t.TempDir()
 			require.NoError(t, doLocalGitTreeCheckout(ctx, cli, localTreeCheckoutCLI(dest), nil, source, &gitutil.Ref{SHA: parent}))
 			plan, reason, err := planIncrementalGitCheckout(ctx, cli, parent, child, false)
@@ -324,7 +324,7 @@ func TestIncrementalGitCheckoutActualParent(t *testing.T) {
 	parent := historyCommit(t, source, "file", "base")
 	child := historyCommit(t, source, "file", "child")
 	other := historyCommit(t, source, "file", "other")
-	cli := gitutil.NewGitCLI(gitutil.WithDir(source))
+	cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 
 	// Revision traversal accepts this rewritten parent; checkout provenance
 	// must instead use the headers stored in the original commit object.
@@ -364,7 +364,7 @@ func TestIncrementalGitCheckoutAncestor(t *testing.T) {
 	}
 	full := func(sha string) string {
 		dest := t.TempDir()
-		require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(dest), nil, source, &gitutil.Ref{SHA: sha}))
+		require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(dest), nil, source, &gitutil.Ref{SHA: sha}))
 		return dest
 	}
 	write(".gitattributes", "*.txt text eol=crlf\n", 0644)
@@ -397,7 +397,7 @@ func TestIncrementalGitCheckoutAncestor(t *testing.T) {
 	require.NoError(t, os.RemoveAll(filepath.Join(source, "removed")))
 	tip := commit("tip")
 
-	cli := gitutil.NewGitCLI(gitutil.WithDir(source))
+	cli := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 	for _, from := range []string{base, first} {
 		dest := full(from)
 		plan, reason, err := planIncrementalGitCheckout(ctx, cli, from, tip, false)
