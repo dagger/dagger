@@ -148,6 +148,13 @@ func (LocalCacheSuite) TestLocalCacheGCKeepBytesConfig(ctx context.Context, t *t
 func (LocalCacheSuite) TestLocalCacheGC(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
+	// Each block is what one exec writes, and the limits of the cases are
+	// multiples of half a block. An engine that has run no block counts no bytes
+	// against them, so GC can get below each one.
+	const blockMiB = 256
+	half := fmt.Sprint(blockMiB / 2 << 20)
+	oneAndHalf := fmt.Sprint(blockMiB * 3 / 2 << 20)
+
 	for _, tc := range []struct {
 		name   string
 		blocks int
@@ -162,45 +169,45 @@ func (LocalCacheSuite) TestLocalCacheGC(ctx context.Context, t *testctx.T) {
 		target string
 	}{
 		{
-			// test creates 2gb, this is over maxUsedSpace, so gc kicks in
+			// test creates 1 block, this is over maxUsedSpace, so gc kicks in
 			name:         "keep",
 			blocks:       1,
-			maxUsedSpace: fmt.Sprint(1024 * 1024 * 1024), // 1GB
-			target:       fmt.Sprint(1024 * 1024 * 1024), // 1GB
+			maxUsedSpace: half,
+			target:       half,
 		},
 		{
-			// test creates 2gb, this means we have no free storage, so gc kicks in
+			// test creates 1 block, this means we have no free storage, so gc kicks in
 			// HACK: this uses 200%, i.e. *all the space*: this is because 100%
 			// does weird rounding things, so might not actually be *all the
 			// space*
 			name:          "free",
 			blocks:        1,
 			maxUsedSpace:  "200%",
-			reservedSpace: fmt.Sprint(1024 * 1024 * 1024), // 1GB
+			reservedSpace: half,
 			minFreeSpace:  "200%",
-			target:        fmt.Sprint(1024 * 1024 * 1024), // 1GB
+			target:        half,
 		},
 		{
-			// test creates 2x2gb, this means we have no free storage, so gc kicks in and clears 1x2gb
+			// test creates 2 blocks, this is over maxUsedSpace, so gc kicks in and clears 1 block
 			name:         "nosweep",
 			blocks:       2,
-			maxUsedSpace: "3GB",
-			target:       fmt.Sprint(3 * 1024 * 1024 * 1024), // 3GB
+			maxUsedSpace: oneAndHalf,
+			target:       oneAndHalf,
 		},
 		{
-			// test creates 2x2gb, this means we have no free storage, so gc kicks in and clears 2x2gb
+			// test creates 2 blocks, this is over maxUsedSpace, so gc kicks in and clears 2 blocks
 			name:         "sweep",
 			blocks:       2,
-			maxUsedSpace: "3GB",
-			sweep:        "3GB",
-			target:       fmt.Sprint(1024 * 1024 * 1024), // 1GB
+			maxUsedSpace: oneAndHalf,
+			sweep:        oneAndHalf,
+			target:       half,
 		},
 		{
 			name:         "sweep percent",
 			blocks:       2,
-			maxUsedSpace: "3GB",
+			maxUsedSpace: oneAndHalf,
 			sweep:        "80%",
-			target:       fmt.Sprint(1024 * 1024 * 1024), // 1GB
+			target:       half,
 		},
 	} {
 		f := func(ctx context.Context, t *testctx.T, engine *core.Container, automaticGCEnabled bool) {
@@ -267,7 +274,7 @@ func (LocalCacheSuite) TestLocalCacheGC(ctx context.Context, t *testctx.T) {
 			require.NoError(t, c3.Close())
 			previousUsedBytes = newUsedBytes
 
-			// consume 2GB blocks of space, greater than configured keepstorage of 1GB
+			// consume blocks of space, more than the configured limit
 			c4, err := dagger.Connect(
 				ctx,
 				dagger.WithRunnerHost(endpoint),
@@ -275,7 +282,7 @@ func (LocalCacheSuite) TestLocalCacheGC(ctx context.Context, t *testctx.T) {
 			)
 			require.NoError(t, err)
 			for i := range tc.blocks {
-				_, err = core.NewQuery(c4).Container().From(alpineImage).WithExec([]string{"dd", "if=/dev/zero", "of=/bigfile" + fmt.Sprint(i), "bs=1M", "count=2048"}).Sync(ctx)
+				_, err = core.NewQuery(c4).Container().From(alpineImage).WithExec([]string{"dd", "if=/dev/zero", "of=/bigfile" + fmt.Sprint(i), "bs=1M", "count=" + fmt.Sprint(blockMiB)}).Sync(ctx)
 				require.NoError(t, err)
 			}
 
