@@ -38,6 +38,7 @@ func (cm *snapshotManager) ImportChain(ctx context.Context, chain *ExportChain) 
 	if chain.packNeeds == nil {
 		chain.packNeeds = &chainPackNeeds{}
 	}
+	ctx = cm.withLeaseNamespace(ctx)
 	pin, ctx, err := cm.newResourcePin(ctx)
 	if err != nil {
 		return nil, err
