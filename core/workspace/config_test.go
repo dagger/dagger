@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1573,4 +1574,55 @@ input = "dev"
 		"consumer": {Settings: map[string]any{"input": "dev"}},
 	}}}
 	require.Equal(t, SettingSource{Path: dev, User: true, Value: "dev"}, find("dev", user))
+}
+
+func TestAppendSchemaOverlayEntry(t *testing.T) {
+	t.Parallel()
+
+	existing := []byte(`# Dagger workspace configuration
+[modules.go-toolchain]
+source = "./go"
+
+[modules.go-toolchain.settings]
+version = "1.26"`)
+
+	updated, err := AppendSchemaOverlayEntry(existing, "go-toolchain", SchemaOverlayEntry{
+		Object:       "Go",
+		Function:     "test",
+		Argument:     "race",
+		DefaultValue: true,
+	})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(updated), string(existing)+"\n"))
+
+	cfg, err := ParseConfig(updated)
+	require.NoError(t, err)
+	entry := cfg.Modules["go-toolchain"]
+	require.Equal(t, map[string]any{"version": "1.26"}, entry.Settings)
+	require.Equal(t, []SchemaOverlayEntry{{Object: "Go", Function: "test", Argument: "race", DefaultValue: true}}, entry.SchemaOverlay)
+}
+
+func TestAppendSchemaOverlayEntryRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		value any
+		want  any
+	}{
+		{map[string]any{"a": json.Number("1"), "b c": []any{"x"}}, map[string]any{"a": int64(1), "b c": []any{"x"}}},
+		{[]any{"1", "2"}, []any{"1", "2"}},
+		{"a\x1b\vb", "a\x1b\vb"},
+		{1e21, 1e21},
+		{float64(2), float64(2)},
+	} {
+		updated, err := AppendSchemaOverlayEntry(nil, "m", SchemaOverlayEntry{Object: "M", Function: "f", Argument: "a", DefaultValue: tc.value})
+		require.NoError(t, err, "%#v", tc.value)
+		cfg, err := ParseConfig(updated)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, cfg.Modules["m"].SchemaOverlay[0].DefaultValue)
+	}
+	for _, value := range []any{"a\xffb", nil} {
+		_, err := AppendSchemaOverlayEntry(nil, "m", SchemaOverlayEntry{Object: "M", Function: "f", Argument: "a", DefaultValue: value})
+		require.Error(t, err, "%#v", value)
+	}
 }

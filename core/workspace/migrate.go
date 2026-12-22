@@ -546,15 +546,18 @@ type migrationWarning struct {
 	original *modules.ModuleConfigArgument
 }
 
-func (w migrationWarning) originalJSON() string {
-	if w.original == nil {
-		return ""
+// MigrationReportEntry is the report section for a legacy setting of module
+// that migration could not carry over.
+func MigrationReportEntry(module, message string, original *modules.ModuleConfigArgument) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## `%s` needs a manual check\n\n", module)
+	fmt.Fprintf(&b, "Dagger could not migrate this setting automatically: %s\n", message)
+	if original != nil {
+		if origJSON, err := json.MarshalIndent(original, "", "  "); err == nil {
+			fmt.Fprintf(&b, "\nOriginal setting:\n\n```json\n%s\n```\n", origJSON)
+		}
 	}
-	origJSON, err := json.MarshalIndent(w.original, "", "  ")
-	if err != nil {
-		return ""
-	}
-	return string(origJSON)
+	return b.String()
 }
 
 func generateMigrationReportMarkdown(configPath string, warnings []migrationWarning) string {
@@ -565,12 +568,8 @@ func generateMigrationReportMarkdown(configPath string, warnings []migrationWarn
 	b.WriteString("ACTION: Review each item below. If your project still relies on it, add the setting back manually.\n\n")
 	fmt.Fprintf(&b, "Legacy config: `%s`\n", filepath.Base(configPath))
 
-	for i, warning := range warnings {
-		fmt.Fprintf(&b, "\n## %d. `%s` needs a manual check\n\n", i+1, warning.module)
-		fmt.Fprintf(&b, "Dagger could not migrate this setting automatically: %s\n", warning.message)
-		if origJSON := warning.originalJSON(); origJSON != "" {
-			fmt.Fprintf(&b, "\nOriginal setting:\n\n```json\n%s\n```\n", origJSON)
-		}
+	for _, warning := range warnings {
+		b.WriteString("\n" + MigrationReportEntry(warning.module, warning.message, warning.original))
 	}
 
 	return b.String()
@@ -586,41 +585,33 @@ func analyzeCustomizations(toolchains []*modules.ModuleConfigDependency) []migra
 			if cust == nil {
 				continue
 			}
-			if !isConstructorCustomization(cust) {
-				funcName := strings.Join(cust.Function, ".")
-				settingName := funcName
-				if cust.Argument != "" {
-					settingName += "." + cust.Argument
-				}
-				warnings = append(warnings, migrationWarning{
-					module: tc.Name,
-					message: fmt.Sprintf(
-						"function setting %q is not supported in workspace config",
-						settingName,
-					),
-					original: cust,
-				})
+			// A default migrates: to a module setting for a constructor
+			// argument, and to a schema-overlay entry for a function argument
+			// (see workspaceSchema.migrateFunctionCustomizations).
+			var parts []string
+			if len(cust.Ignore) > 0 {
+				parts = append(parts, "'ignore'")
+			}
+			if cust.DefaultPath != "" {
+				parts = append(parts, "'defaultPath'")
+			}
+			if cust.DefaultAddress != "" {
+				parts = append(parts, "'defaultAddress'")
+			}
+			if len(parts) == 0 {
 				continue
 			}
-			if len(cust.Ignore) > 0 || cust.DefaultPath != "" || cust.DefaultAddress != "" {
-				msg := fmt.Sprintf("constructor arg %q has", cust.Argument)
-				var parts []string
-				if len(cust.Ignore) > 0 {
-					parts = append(parts, "'ignore'")
-				}
-				if cust.DefaultPath != "" {
-					parts = append(parts, "'defaultPath'")
-				}
-				if cust.DefaultAddress != "" {
-					parts = append(parts, "'defaultAddress'")
-				}
-				msg += " " + strings.Join(parts, " and ") + ", which workspace settings do not support"
-				warnings = append(warnings, migrationWarning{
-					module:   tc.Name,
-					message:  msg,
-					original: cust,
-				})
+			subject := fmt.Sprintf("constructor arg %q", cust.Argument)
+			target := "workspace settings"
+			if !isConstructorCustomization(cust) {
+				subject = fmt.Sprintf("function setting %q", strings.Join(append(slices.Clone(cust.Function), cust.Argument), "."))
+				target = "schema-overlay entries"
 			}
+			warnings = append(warnings, migrationWarning{
+				module:   tc.Name,
+				message:  fmt.Sprintf("%s has %s, which %s do not support", subject, strings.Join(parts, " and "), target),
+				original: cust,
+			})
 		}
 	}
 	return warnings
