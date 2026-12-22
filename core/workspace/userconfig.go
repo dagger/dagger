@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	toml "github.com/pelletier/go-toml"
@@ -138,9 +139,10 @@ func mergeEnvOverlay(base, over EnvOverlay) EnvOverlay {
 	}
 	for name, overlay := range base.Modules {
 		merged.Modules[name] = EnvModuleOverlay{
-			Source:   overlay.Source,
-			Pin:      overlay.Pin,
-			Settings: cloneConfigMap(overlay.Settings),
+			Source:        overlay.Source,
+			Pin:           overlay.Pin,
+			Settings:      cloneConfigMap(overlay.Settings),
+			SchemaOverlay: slices.Clone(overlay.SchemaOverlay),
 		}
 	}
 	for name, overlay := range over.Modules {
@@ -159,6 +161,7 @@ func mergeEnvOverlay(base, over EnvOverlay) EnvOverlay {
 				entry.Settings[key] = value
 			}
 		}
+		entry.SchemaOverlay = mergeSchemaOverlay(entry.SchemaOverlay, overlay.SchemaOverlay)
 		merged.Modules[name] = entry
 	}
 	return merged

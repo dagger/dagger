@@ -215,6 +215,15 @@ func (s *workspaceSchema) workspaceOverlayAsModule(
 	if err != nil {
 		return mod, fmt.Errorf("module %q: %w", name, err)
 	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return mod, err
+	}
+	overlayArgs, err := ModuleDefaultsAsModuleArgs(ctx, query.SecretSalt(), src, workspace.ModuleDefaults{Name: name, SchemaOverlay: entry.SchemaOverlay})
+	if err != nil {
+		return mod, fmt.Errorf("module %q: %w", name, err)
+	}
+	asModuleArgs = append(asModuleArgs, overlayArgs...)
 	if entry.LegacyDefaultPath {
 		if !legacyContextSource.Valid {
 			*legacyContextSource, err = s.workspaceOverlayContextSource(ctx, srv, parent)
