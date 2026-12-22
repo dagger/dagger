@@ -88,13 +88,15 @@ func (res *sharedResult) noteImageCopyLocked(number uint64) {
 }
 
 // noteSenderCopyLocked records res's counterpart in the cache a merge is
-// from: the Cloud's, or the engine image's. Requires egraphMu.
-func (res *sharedResult) noteSenderCopyLocked(from CacheID, number uint64, stored bool, expiresAtUnix int64) {
+// from: the Cloud's, or the engine image's. It notes a row of the merge's
+// bundle, whose Cloud entry stores a record (never heldUnstored). Requires
+// egraphMu.
+func (res *sharedResult) noteSenderCopyLocked(from CacheID, number uint64, expiresAtUnix int64) {
 	if from == imageCacheID {
 		res.noteImageCopyLocked(number)
 		return
 	}
-	res.noteCloudCopyLocked(number, stored, expiresAtUnix)
+	res.noteCloudCopyLocked(number, true, expiresAtUnix)
 }
 
 // noteCloudCopyLocked records res's Cloud counterpart as the latest message
