@@ -10,33 +10,56 @@ import (
 	"github.com/dagger/dagger/dagql/recipediff"
 )
 
-// held makes a result hold what the cache says a module object holds.
-func held(s *recipediff.Stored) func(*recipediff.Result) {
-	return func(r *recipediff.Result) { r.Stored = func() *recipediff.Stored { return s } }
+// held makes a result an object of a module's type whose content digest is
+// made of fields, as Result.Described describes it.
+func held(fields *dagql.ResultCall) func(*recipediff.Result) {
+	return func(r *recipediff.Result) { r.Described = func() *dagql.ResultCall { return fields } }
 }
 
-func ids(kind recipediff.StoredKind, id uint64) recipediff.StoredValue {
-	return recipediff.StoredValue{Kind: kind, Result: id}
+// res is a field that holds a result, which the digest takes as a whole.
+func res(id uint64) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: ref(id)}
 }
 
-func text(s string) recipediff.StoredValue {
-	return recipediff.StoredValue{Kind: recipediff.StoredScalar, Scalar: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: s}}
+func text(s string) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: s}
 }
 
-func list(items ...recipediff.StoredValue) recipediff.StoredValue {
-	return recipediff.StoredValue{Kind: recipediff.StoredList, Items: items}
+func list(items ...*dagql.ResultCallLiteral) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindList, ListItems: items}
 }
 
-func entries(m map[string]recipediff.StoredValue) recipediff.StoredValue {
-	return recipediff.StoredValue{Kind: recipediff.StoredMap, Entries: m}
+// entries is a map: its keys can be data.
+func entries(pairs ...any) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindObject, ObjectFields: args(pairs...)}
 }
 
-func fields(pairs ...any) *recipediff.Stored {
-	s := &recipediff.Stored{}
+// kept is an object of a module's type that a field keeps, and that the digest
+// takes by its fields.
+func kept(typeName string, pairs ...any) *dagql.ResultCallLiteral {
+	return &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: &dagql.ResultCallRef{Call: described(typeName, pairs...)}}
+}
+
+func args(pairs ...any) []*dagql.ResultCallArg {
+	var out []*dagql.ResultCallArg
 	for i := 0; i < len(pairs); i += 2 {
-		s.Fields = append(s.Fields, recipediff.StoredField{Name: pairs[i].(string), Value: pairs[i+1].(recipediff.StoredValue)})
+		out = append(out, &dagql.ResultCallArg{Name: pairs[i].(string), Value: pairs[i+1].(*dagql.ResultCallLiteral)})
 	}
-	return s
+	return out
+}
+
+func described(typeName string, pairs ...any) *dagql.ResultCall {
+	return &dagql.ResultCall{
+		Kind:        dagql.ResultCallKindSynthetic,
+		SyntheticOp: "content",
+		Type:        &dagql.ResultCallType{NamedType: typeName},
+		Args:        args(pairs...),
+	}
+}
+
+// fields describes an object of the type MarkdownLint by its fields.
+func fields(pairs ...any) *dagql.ResultCall {
+	return described("MarkdownLint", pairs...)
 }
 
 // lintPair is a module's object, made by a constructor that is given a
@@ -49,12 +72,12 @@ type lintPair struct {
 	checkA, checkB uint64
 }
 
-func newLintPair(heldA, heldB *recipediff.Stored) *lintPair {
+func newLintPair(heldA, heldB *dagql.ResultCall) *lintPair {
 	c := newCache()
 	l := &lintPair{c: c}
 	l.wsA = c.add(field("Workspace", "asWorkspace", nil))
 	l.wsB = c.add(field("Workspace", "withChanges", ref(l.wsA)))
-	check := func(ws uint64, s *recipediff.Stored) uint64 {
+	check := func(ws uint64, s *dagql.ResultCall) uint64 {
 		o := c.add(field("MarkdownLint", "markdownLint", nil, obj("ws", ws)), content, module, held(s))
 		return c.add(field("Check", "lint", ref(o)))
 	}
@@ -70,8 +93,8 @@ func TestModuleObjectsAreComparedByWhatTheyHold(t *testing.T) {
 	dirB := c.add(field("Directory", "directory", nil, str("path", "b")), content)
 	wsA := c.add(field("Workspace", "asWorkspace", nil))
 	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
-	objA := c.add(field("MarkdownLint", "markdownLint", nil, obj("ws", wsA)), content, module, held(fields("inputs", ids(recipediff.StoredResult, dirA))))
-	objB := c.add(field("MarkdownLint", "markdownLint", nil, obj("ws", wsB)), content, module, held(fields("inputs", ids(recipediff.StoredResult, dirB))))
+	objA := c.add(field("MarkdownLint", "markdownLint", nil, obj("ws", wsA)), content, module, held(fields("inputs", res(dirA))))
+	objB := c.add(field("MarkdownLint", "markdownLint", nil, obj("ws", wsB)), content, module, held(fields("inputs", res(dirB))))
 	a := c.add(field("Check", "lint", ref(objA)))
 	b := c.add(field("Check", "lint", ref(objB)))
 
@@ -92,7 +115,7 @@ func TestModuleObjectsAreComparedByWhatTheyHold(t *testing.T) {
 func TestModuleObjectsThatHoldTheSameAreWalkedByTheirCalls(t *testing.T) {
 	c := newCache()
 	dir := c.add(field("Directory", "directory", nil, str("path", "a")), content)
-	same := fields("inputs", ids(recipediff.StoredResult, dir))
+	same := fields("inputs", res(dir))
 	l := newLintPair(same, same)
 	diff := compare(t, l.c, l.checkA, l.checkB)
 	require.Len(t, diff.Differences, 1)
@@ -149,10 +172,10 @@ func TestModuleObjectsHeldInFieldsAreComparedByWhatTheyHold(t *testing.T) {
 	wsA := c.add(field("Workspace", "asWorkspace", nil))
 	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
 	inner := func(ws, dir uint64) uint64 {
-		return c.add(field("Source", "source", nil, obj("ws", ws)), content, module, held(fields("files", ids(recipediff.StoredResult, dir))))
+		return c.add(field("Source", "source", nil, obj("ws", ws)), content, module, held(fields("files", res(dir))))
 	}
 	outer := func(ws, in uint64) uint64 {
-		return c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("source", ids(recipediff.StoredResult, in))))
+		return c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("source", res(in))))
 	}
 	a := c.add(field("Check", "run", ref(outer(wsA, inner(wsA, dirA)))))
 	b := c.add(field("Check", "run", ref(outer(wsB, inner(wsB, dirB)))))
@@ -172,12 +195,12 @@ func TestOwnObjectsKeptInFieldsAreComparedByTheirTypeAndFields(t *testing.T) {
 	dirB := c.add(field("Directory", "directory", nil, str("path", "b")), content)
 	wsA := c.add(field("Workspace", "asWorkspace", nil))
 	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
-	kept := func(typeName, name string) recipediff.StoredValue {
-		return recipediff.StoredValue{Kind: recipediff.StoredMap, Type: typeName, Entries: map[string]recipediff.StoredValue{"name": text(name)}}
+	thing := func(typeName, name string) *dagql.ResultCallLiteral {
+		return kept(typeName, "name", text(name))
 	}
-	check := func(a, b recipediff.StoredValue, dirs ...uint64) *recipediff.Diff {
-		mk := func(ws, dir uint64, v recipediff.StoredValue) uint64 {
-			o := c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("inputs", ids(recipediff.StoredResult, dir), "kept", v)))
+	check := func(a, b *dagql.ResultCallLiteral, dirs ...uint64) *recipediff.Diff {
+		mk := func(ws, dir uint64, v *dagql.ResultCallLiteral) uint64 {
+			o := c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("inputs", res(dir), "kept", v)))
 			return c.add(field("Check", "run", ref(o)))
 		}
 		return compare(t, c, mk(wsA, dirs[0], a), mk(wsB, dirs[1], b))
@@ -185,14 +208,14 @@ func TestOwnObjectsKeptInFieldsAreComparedByTheirTypeAndFields(t *testing.T) {
 
 	// The check differs by what it reads. The object it keeps is the same by its
 	// fields, so it is no reason of its own, whatever calls made the two.
-	diff := check(kept("Thing", "x"), kept("Thing", "x"), dirA, dirB)
+	diff := check(thing("Thing", "x"), thing("Thing", "x"), dirA, dirB)
 	require.Len(t, diff.Differences, 1)
 	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind)
 	require.Equal(t, "Directory!", diff.Differences[0].Type)
 
 	// Another field is a difference of the field that keeps the object, and the
 	// field of the object it keeps is not named.
-	diff = check(kept("Thing", "x"), kept("Thing", "y"), dirA, dirA)
+	diff = check(thing("Thing", "x"), thing("Thing", "y"), dirA, dirA)
 	require.Len(t, diff.Differences, 1)
 	d := diff.Differences[0]
 	require.Equal(t, recipediff.Value, d.Kind)
@@ -200,7 +223,7 @@ func TestOwnObjectsKeptInFieldsAreComparedByTheirTypeAndFields(t *testing.T) {
 	require.True(t, d.Field)
 
 	// Another type is one too, though the fields are the same.
-	diff = check(kept("Thing", "x"), kept("Other", "x"), dirA, dirA)
+	diff = check(thing("Thing", "x"), thing("Other", "x"), dirA, dirA)
 	require.Len(t, diff.Differences, 1)
 	d = diff.Differences[0]
 	require.Equal(t, recipediff.Value, d.Kind)
@@ -209,84 +232,78 @@ func TestOwnObjectsKeptInFieldsAreComparedByTheirTypeAndFields(t *testing.T) {
 	require.Equal(t, "object", d.KindB)
 
 	// Objects kept in a list are matched by type and fields too.
-	diff = check(list(kept("Thing", "x"), kept("Thing", "y")), list(kept("Thing", "y"), kept("Thing", "x")), dirA, dirA)
+	diff = check(list(thing("Thing", "x"), thing("Thing", "y")), list(thing("Thing", "y"), thing("Thing", "x")), dirA, dirA)
 	require.Len(t, diff.Differences, 1)
 	require.Equal(t, "list", diff.Differences[0].KindA, "the same objects in another order are a difference of the list")
-	diff = check(list(kept("Thing", "x"), kept("Other", "x")), list(kept("Thing", "x"), kept("Other", "x")), dirA, dirB)
+	diff = check(list(thing("Thing", "x"), thing("Other", "x")), list(thing("Thing", "x"), thing("Other", "x")), dirA, dirB)
 	require.Len(t, diff.Differences, 1)
 	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind, "the same objects in the same order are no difference")
 }
 
-// Two holders can be of two loads of one module and keep one object, which only
-// the side of the load that made it reads by its fields. The other has the
-// object itself.
-func TestKeptObjectReadByItsFieldsOnOneSideIsComparedAsTheObject(t *testing.T) {
+// The digest takes a kept object by its fields where it is its holder's
+// module's own, and as a whole result otherwise. Two holders that take one
+// field's object the two ways differ in that field, and the walk does not look
+// inside the pair.
+func TestObjectTakenByItsFieldsOnOneSideOnlyIsADifferenceOfItsField(t *testing.T) {
 	c := newCache()
 	dirA := c.add(field("Directory", "directory", nil, str("path", "a")), content)
 	dirB := c.add(field("Directory", "directory", nil, str("path", "b")), content)
-	// sdk makes an object of the module's own that holds dir, and gives the two
-	// forms a side can have it in.
-	sdk := func(dir uint64) (read, unread recipediff.StoredValue) {
-		source := ids(recipediff.StoredResult, dir)
-		id := c.add(field("SDK", "sdk", nil, obj("source", dir)), content, module, held(fields("source", source)))
-		read = recipediff.StoredValue{Kind: recipediff.StoredMap, Type: "SDK", Result: id, Entries: map[string]recipediff.StoredValue{"source": source}}
-		return read, ids(recipediff.StoredResult, id)
+	sdk := c.add(field("SDK", "sdk", nil, obj("source", dirA)), content, module, held(described("SDK", "source", res(dirA))))
+	check := func(inputs uint64, kept *dagql.ResultCallLiteral) uint64 {
+		o := c.add(field("Checks", "engine", nil), content, module, held(fields("inputs", res(inputs), "sdk", kept)))
+		return c.add(field("Check", "test", ref(o)))
 	}
-	// check compares the checks of two objects that read inputs and keep an SDK.
-	check := func(inputsA uint64, sdkA recipediff.StoredValue, inputsB uint64, sdkB recipediff.StoredValue) *recipediff.Diff {
-		mk := func(inputs uint64, kept recipediff.StoredValue) uint64 {
-			o := c.add(field("Checks", "engine", nil), content, module, held(fields("inputs", ids(recipediff.StoredResult, inputs), "sdk", kept)))
-			return c.add(field("Check", "test", ref(o)))
-		}
-		return compare(t, c, mk(inputsA, sdkA), mk(inputsB, sdkB))
-	}
-	readA, unreadA := sdk(dirA)
-	readB, unreadB := sdk(dirB)
+	byFields := kept("SDK", "source", res(dirA))
 
-	// One object is no difference, whichever side reads it, and in a list too.
-	for _, sides := range [][2]recipediff.StoredValue{
-		{readA, unreadA},
-		{unreadA, readA},
-		{list(readA), list(unreadA)},
-	} {
-		diff := check(dirA, sides[0], dirB, sides[1])
-		require.Len(t, diff.Differences, 1)
-		require.Equal(t, []string{"Checks.test", "Query.engine <receiver>", `Query.directory <field "inputs">`}, calls(diff.Differences[0]))
-	}
-
-	// Two objects are compared by what they hold, which names what changed
-	// inside, and not the field that keeps them.
-	diff := check(dirA, readA, dirA, unreadB)
+	diff := compare(t, c, check(dirA, byFields), check(dirA, res(sdk)))
 	require.Len(t, diff.Differences, 1)
+	d := diff.Differences[0]
+	require.Equal(t, recipediff.Value, d.Kind)
+	require.Equal(t, "sdk", d.Arg)
+	require.Equal(t, "object", d.KindA)
+	require.Equal(t, "object", d.KindB)
+	require.Zero(t, c.lookups[sdk], "the walk does not go into the object that one side takes as a whole")
+
+	// In a list too, beside a change the check reads.
+	diff = compare(t, c, check(dirA, list(byFields)), check(dirB, list(res(sdk))))
+	require.Len(t, diff.Differences, 2)
 	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind)
-	require.Equal(t, []string{"Checks.test", "Query.engine <receiver>", `Query.sdk <field "sdk">`, `Query.directory <field "source">`}, calls(diff.Differences[0]))
+	require.Equal(t, `Query.directory <field "inputs">`, calls(diff.Differences[0])[2])
+	require.Equal(t, recipediff.Value, diff.Differences[1].Kind)
+	require.Equal(t, "sdk", diff.Differences[1].Arg)
+}
 
-	// Items of a list are matched across the forms too, so only the one that is
-	// gone is reported.
-	diff = check(dirA, list(readA, readB), dirA, list(unreadB))
+// Equal elements are matched at their own places first, so that a list whose
+// every element is the same as the one at its place is no difference, even
+// where one element is also the same as another's.
+func TestEqualElementsAtTheirPlacesAreNotMoved(t *testing.T) {
+	c := newCache()
+	a1 := c.add(field("Directory", "directory", nil, str("path", "a1")), content)
+	a2 := c.add(field("Directory", "directory", nil, str("path", "a2")), content)
+	c.class[a1], c.class[a2] = 1, 1
+	wsA := c.add(field("Workspace", "asWorkspace", nil))
+	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
+	mk := func(ws uint64, v *dagql.ResultCallLiteral) uint64 {
+		o := c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("sources", v)))
+		return c.add(field("Check", "run", ref(o)))
+	}
+	// An exact match first would pair the first a1 with the second, and the
+	// second a1 with a2 before it: a move that is not there.
+	diff := compare(t, c, mk(wsA, list(res(a1), res(a1))), mk(wsB, list(res(a2), res(a1))))
 	require.Len(t, diff.Differences, 1)
-	require.Equal(t, recipediff.Value, diff.Differences[0].Kind)
-	require.Equal(t, "absent", diff.Differences[0].KindB)
-
-	// An object stored inline names no result: against one it stays a
-	// difference of its field.
-	inline := recipediff.StoredValue{Kind: recipediff.StoredMap, Type: "SDK", Entries: readA.Entries}
-	diff = check(dirA, inline, dirA, unreadA)
-	require.Len(t, diff.Differences, 1)
-	require.Equal(t, recipediff.Value, diff.Differences[0].Kind)
-	require.Equal(t, "sdk", diff.Differences[0].Arg)
+	require.Equal(t, "Workspace!", diff.Differences[0].Type, "the lists say nothing, so the walk goes to the calls")
 }
 
 func TestListsAreComparedByWhatIsNotInBoth(t *testing.T) {
 	c := newCache()
-	dir := func(p string) recipediff.StoredValue {
-		return ids(recipediff.StoredResult, c.add(field("Directory", "directory", nil, str("path", p)), content))
+	dir := func(p string) *dagql.ResultCallLiteral {
+		return res(c.add(field("Directory", "directory", nil, str("path", p)), content))
 	}
 	d1, d2, d3, d2b := dir("1"), dir("2"), dir("3"), dir("2b")
 	wsA := c.add(field("Workspace", "asWorkspace", nil))
 	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
-	check := func(a, b recipediff.StoredValue) *recipediff.Diff {
-		mk := func(ws uint64, v recipediff.StoredValue) uint64 {
+	check := func(a, b *dagql.ResultCallLiteral) *recipediff.Diff {
+		mk := func(ws uint64, v *dagql.ResultCallLiteral) uint64 {
 			o := c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("sources", v)))
 			return c.add(field("Check", "run", ref(o)))
 		}
@@ -339,9 +356,9 @@ func TestListElementsTheCacheHoldsInterchangeableAreTheSame(t *testing.T) {
 	wsA := c.add(field("Workspace", "asWorkspace", nil))
 	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
 	mk := func(ws uint64, items ...uint64) uint64 {
-		var vs []recipediff.StoredValue
+		var vs []*dagql.ResultCallLiteral
 		for _, id := range items {
-			vs = append(vs, ids(recipediff.StoredResult, id))
+			vs = append(vs, res(id))
 		}
 		o := c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("sources", list(vs...))))
 		return c.add(field("Check", "run", ref(o)))
@@ -361,13 +378,13 @@ func TestMapKeysAreMatchedAndNeverReported(t *testing.T) {
 	dirB := c.add(field("Directory", "directory", nil, str("path", "b")), content)
 	wsA := c.add(field("Workspace", "asWorkspace", nil))
 	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
-	mk := func(ws uint64, v recipediff.StoredValue) uint64 {
+	mk := func(ws uint64, v *dagql.ResultCallLiteral) uint64 {
 		o := c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("targets", v)))
 		return c.add(field("Check", "run", ref(o)))
 	}
 	// A result under a key.
-	diff := compare(t, c, mk(wsA, entries(map[string]recipediff.StoredValue{"customer-42": ids(recipediff.StoredResult, dirA)})),
-		mk(wsB, entries(map[string]recipediff.StoredValue{"customer-42": ids(recipediff.StoredResult, dirB)})))
+	diff := compare(t, c, mk(wsA, entries("customer-42", res(dirA))),
+		mk(wsB, entries("customer-42", res(dirB))))
 	require.Len(t, diff.Differences, 1)
 	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind)
 	last := calls(diff.Differences[0])
@@ -377,8 +394,8 @@ func TestMapKeysAreMatchedAndNeverReported(t *testing.T) {
 	require.NotContains(t, string(raw), "customer-42")
 
 	// A key on one side only is reported against the field.
-	diff = compare(t, c, mk(wsA, entries(map[string]recipediff.StoredValue{"customer-42": text("x")})),
-		mk(wsB, entries(map[string]recipediff.StoredValue{"customer-43": text("x")})))
+	diff = compare(t, c, mk(wsA, entries("customer-42", text("x"))),
+		mk(wsB, entries("customer-43", text("x"))))
 	require.NotEmpty(t, diff.Differences)
 	for _, d := range diff.Differences {
 		require.Equal(t, "targets", d.Arg)
@@ -388,7 +405,7 @@ func TestMapKeysAreMatchedAndNeverReported(t *testing.T) {
 	require.NotContains(t, string(raw), "customer-4")
 }
 
-func TestModulesOfStoredObjectsAreComparedAsTheCallsScopeThem(t *testing.T) {
+func TestModulesOfDescribedObjectsAreComparedAsTheCallsScopeThem(t *testing.T) {
 	c := newCache()
 	modA := c.add(field("Module", "module", nil, str("name", "lint")), content)
 	modB := c.add(field("Module", "module", nil, str("name", "lint2")), content)

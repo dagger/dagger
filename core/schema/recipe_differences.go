@@ -9,7 +9,6 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/recipediff"
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -32,10 +31,13 @@ type recipePair struct {
 // It reads the calls the cache holds for the results and evaluates nothing,
 // but for the observed directories two checks differ in, to tell whether a
 // record of a run holds for both and which paths differ. The two IDs of a pair
-// must be handles to
-// results the caller's session can load; they are loaded as any other ID is.
-// The handles it returns for the objects inside the recipes are not loaded or
-// claimed: loading one goes through the same checks when the caller does it.
+// must be handles to results the caller's session can load; they are loaded as
+// any other ID is. So are the objects of a module's type that the walk compares
+// by their fields, and the results those fields name, to describe them (see
+// core.DescribeModuleObject). The handles it returns for the objects inside the
+// recipes make no claim of their own: one that describing loaded is the
+// caller's already, and loading any other goes through the same checks when
+// the caller does it.
 func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args recipeDifferencesArgs) (core.JSON, error) {
 	if len(args.A) != len(args.B) {
 		return nil, fmt.Errorf("a has %d IDs and b has %d: they are compared in pairs", len(args.A), len(args.B))
@@ -59,9 +61,17 @@ func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args
 	if err != nil {
 		return nil, err
 	}
-	walker := recipediff.NewWalker(&recipeSource{cache: cache, srv: srv, moduleTypes: map[string]bool{}, stored: map[uint64]*recipediff.Stored{}})
-	out := make([]recipePair, len(args.A))
 	ctx, treeDigests := core.CountTreeDigests(ctx)
+	walker := recipediff.NewWalker(&recipeSource{
+		cache:       cache,
+		srv:         srv,
+		moduleTypes: map[string]bool{},
+		describe: func(id uint64, obj *core.ModuleObject) (*dagql.ResultCall, error) {
+			return core.DescribeModuleObject(ctx, id, obj)
+		},
+		described: map[uint64]*dagql.ResultCall{},
+	})
+	out := make([]recipePair, len(args.A))
 	for i := range args.A {
 		diff, err := s.compareRecipes(ctx, srv, walker, args.A[i], args.B[i])
 		if err != nil {
@@ -163,8 +173,11 @@ type recipeSource struct {
 	srv   *dagql.Server
 	// moduleTypes memoizes whether a type is one a module defines.
 	moduleTypes map[string]bool
-	// stored memoizes what a module object holds, by result.
-	stored map[uint64]*recipediff.Stored
+	// describe describes a module object (core.DescribeModuleObject).
+	describe func(id uint64, obj *core.ModuleObject) (*dagql.ResultCall, error)
+	// described memoizes what a module object's content digest is made of, by
+	// result: nil where it could not be described.
+	described map[uint64]*dagql.ResultCall
 }
 
 var _ recipediff.Source = (*recipeSource)(nil)
@@ -183,56 +196,27 @@ func (s *recipeSource) Result(id uint64) (recipediff.Result, bool) {
 		// reading what is still lazy runs the calls that make it.
 		Lazy: view.Pending && (typeName == "Directory" || typeName == "File"),
 	}
+	// An object the cache holds only stored, after a restart or from a merge,
+	// is not described: its module is not known without decoding it.
 	if obj, ok := dagql.UnwrapAs[*core.ModuleObject](view.Value); ok && res.Module && res.Content {
-		res.Stored = func() *recipediff.Stored { return s.storedOf(id, obj) }
+		res.Described = func() *dagql.ResultCall { return s.describedOf(id, obj) }
 	}
 	return res, true
 }
 
-// storedOf reads what the module object of a result holds, once for each result.
-func (s *recipeSource) storedOf(id uint64, obj *core.ModuleObject) *recipediff.Stored {
-	if stored, done := s.stored[id]; done {
-		return stored
+// describedOf describes the module object of a result, once for each result.
+func (s *recipeSource) describedOf(id uint64, obj *core.ModuleObject) *dagql.ResultCall {
+	if described, done := s.described[id]; done {
+		return described
 	}
-	stored := storedOf(obj, s.moduleObject)
-	s.stored[id] = stored
-	return stored
-}
-
-// moduleObject reads the module object that a handle in a field of holder names,
-// by its fields, as the content digest of holder takes it. It says no for a
-// handle of anything else, for an object that is not holder's module's own when
-// ownOnly says so, and for an object the cache does not hold as it was made. The
-// module is told by how it was loaded, which reads no source, so that no module
-// object is taken for its own where the content digest does not take it for one.
-//
-// A result that the cache holds only stored, after a restart or from a merge,
-// has no value to read here. A field of a decoded holder does not name one:
-// decoding a module object loads, and so decodes, every result its fields name.
-func (s *recipeSource) moduleObject(holder *core.ModuleObject, id *call.ID, ownOnly bool) (recipediff.StoredValue, bool) {
-	resultID := id.EngineResultID()
-	view, ok := s.cache.ResultView(resultID)
-	if !ok {
-		return recipediff.StoredValue{}, false
+	described, err := s.describe(id, obj)
+	if err != nil {
+		// The walk goes by the calls that made the object instead.
+		slog.Warn("a module object is compared by its calls, not its fields", "result", id, "error", err)
+		described = nil
 	}
-	obj, ok := dagql.UnwrapAs[*core.ModuleObject](view.Value)
-	if !ok || obj.TypeDef == nil || ownOnly && !core.IsModuleObjectOfAsLoaded(obj, holder.Module) {
-		return recipediff.StoredValue{}, false
-	}
-	stored := s.storedOf(resultID, obj)
-	if stored == nil {
-		return recipediff.StoredValue{}, false
-	}
-	object := recipediff.StoredValue{
-		Kind:    recipediff.StoredMap,
-		Result:  resultID,
-		Type:    obj.TypeDef.Name,
-		Entries: make(map[string]recipediff.StoredValue, len(stored.Fields)),
-	}
-	for _, field := range stored.Fields {
-		object.Entries[field.Name] = field.Value
-	}
-	return object, true
+	s.described[id] = described
+	return described
 }
 
 func (s *recipeSource) EquivalentResults(a, b uint64) bool {

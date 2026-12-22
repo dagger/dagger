@@ -163,23 +163,6 @@ func isModuleObjectOf(ctx context.Context, obj *ModuleObject, mod dagql.ObjectRe
 	return sameInstalledModule(ctx, obj.Module.Self(), mod.Self())
 }
 
-// IsModuleObjectOfAsLoaded reports whether obj is an object of mod's own as far
-// as the way the two modules were loaded says: they are one module result, or
-// they have one name and one module source result. It reads no source, so it
-// can say false for an object that isModuleObjectOf says is mod's own, which
-// takes a module that was loaded two ways to be one by what its source holds. It
-// never says true for one that isModuleObjectOf does not.
-func IsModuleObjectOfAsLoaded(obj *ModuleObject, mod dagql.ObjectResult[*Module]) bool {
-	if obj == nil || obj.TypeDef == nil || obj.Module.Self() == nil || mod.Self() == nil {
-		return false
-	}
-	if sameAttachedResult(obj.Module, mod) {
-		return true
-	}
-	same, _ := sameInstalledModuleAsLoaded(obj.Module.Self(), mod.Self())
-	return same
-}
-
 // sameInstalledModule reports whether left and right are one module: the same
 // name and the same source. A module loaded two ways, such as installed in a
 // workspace and loaded from its directory there, is two module results that

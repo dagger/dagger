@@ -686,9 +686,22 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 		for _, key := range keys {
 			texts = append(texts, key.text)
 		}
+		// The description names the base's keys only where the base is
+		// another object: an object's own keys are one of its fields.
+		name, describe := "", content.describer != nil && base != obj
+		if describe {
+			members, err := obj.TypeDef.CollectionMembers()
+			if err != nil {
+				return err
+			}
+			name = "collection"
+			if members != nil && members.Keys != nil {
+				name += " " + members.Keys.OriginalName
+			}
+		}
 		// Compare base contents, not session-local handles. Never recurse through
 		// the original collection's reference to itself.
-		if err := content.CollectKeyed(collectionBaseField, func() error { return content.CollectJSONable(texts) }); err != nil {
+		if err := content.collectKeyed(collectionBaseField, name, describe, func() error { return content.CollectJSONable(texts) }); err != nil {
 			return err
 		}
 	}

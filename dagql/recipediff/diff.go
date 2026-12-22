@@ -3,8 +3,9 @@
 //
 // A recipe is the DAG of calls that made a result. The walk reads the calls of
 // results the cache already holds, and what the cache knows about how they
-// relate. It never loads or evaluates a result, and it reports no value an
-// input was given, only its name and kind.
+// relate. It never evaluates a result, and it reports no value an input was
+// given, only its name and kind. It loads none either, but for what the
+// Source loads to describe an object of a module's type (Result.Described).
 package recipediff
 
 import (
@@ -33,12 +34,12 @@ type Result struct {
 	// Lazy reports that reading the result's content would run the calls that
 	// make it.
 	Lazy bool
-	// Stored reads what the result holds, for an object of a module's own type
-	// that the cache holds decoded: the walk compares such objects by it, as
-	// their content digest is made of it. It returns nil where the cache does
-	// not hold the value, or holds a shape of it that the walk does not read.
-	// It never loads, decodes or evaluates anything.
-	Stored func() *Stored
+	// Described describes what the content digest of an object of a module's
+	// own type is made of, as a call whose arguments are the object's fields
+	// (core.DescribeModuleObject): the walk compares such objects by it. It is
+	// nil for any other result, and returns nil where the object cannot be
+	// described. It evaluates nothing.
+	Described func() *dagql.ResultCall
 }
 
 // Source is the cache as the walk reads it.
@@ -355,8 +356,8 @@ func (w *Walker) compare(a, b node) (*outcome, error) {
 		// An object of a module's own type is identified by what it holds, so
 		// that is where two of them differ. Its call is walked only when what
 		// it holds says nothing: its inputs are the same, or are not read here.
-		if stored := w.compareStored(a, b); stored != nil {
-			out = stored
+		if described := w.compareDescribed(a, b); described != nil {
+			out = described
 			break
 		}
 		var err error
@@ -669,6 +670,9 @@ func (n *frameDiff) compareArgs(as, bs []*dagql.ResultCallArg, prefix, edge stri
 // the argument's name, with where in it the value is; edge says what the
 // argument is.
 func (n *frameDiff) compareLiterals(a, b *dagql.ResultCallLiteral, name, edge string) error {
+	if n.field {
+		return n.compareFieldValues(a, b, name)
+	}
 	if a != nil && b != nil && a.Kind == b.Kind {
 		switch a.Kind {
 		case dagql.ResultCallLiteralKindResultRef:
