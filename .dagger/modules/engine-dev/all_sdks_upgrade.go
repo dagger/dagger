@@ -120,6 +120,36 @@ func (m *MyGoMod) Mount(ws *core.Workspace) *core.Container {
 `},
 }
 
+// legacyGoModule is a Go module on an old engineVersion, v1.0.0-beta.21. `module
+// init` always makes a module for the engine's own version, so the check writes
+// this module's files itself and adds its scope to dagger.toml. The release's
+// engine generates it with the other modules and this source's regenerates it,
+// so the check covers what an engine writes for a module of an old
+// engineVersion, such as its go.mod.
+const legacyGoModule = "my-go-legacy-mod"
+
+var legacyGoModuleFiles = []struct{ file, content string }{
+	{"dagger-module.toml", `name = "my-go-legacy-mod"
+engineVersion = "v1.0.0-beta.21"
+
+[runtime]
+source = "go"
+`},
+	{"go.mod", `module dagger/my-go-legacy-mod
+
+go 1.23
+`},
+	{"main.go", `package main
+
+type MyGoLegacyMod struct{}
+
+// Echo returns the message unchanged
+func (m *MyGoLegacyMod) Echo(msg string) string {
+	return msg
+}
+`},
+}
+
 const allSdksUpgradeAccepted = ".dagger/accepted/all-sdks-upgrade"
 
 // What the newest release generates stays up to date after an upgrade to this
@@ -177,8 +207,9 @@ func (dev *EngineDev) AllSdksUpgrade(ctx context.Context, ws *dagger.Workspace) 
 // a workspace with the dagger.io/sdk modules of seven SDKs at their newest
 // versions, a Dang module greetings, and a module of each SDK with a client of
 // greetings, whose function greet calls greetings.hello and whose function
-// mount mounts the workspace in a container. This source's CLI and engine call
-// greet and mount in each module, then regenerate the workspace.
+// mount mounts the workspace in a container. The workspace also holds a Go
+// module on an old engineVersion, with no client. This source's CLI and engine
+// call greet and mount in each module of an SDK, then regenerate the workspace.
 func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Workspace) (*dagger.Changeset, error) {
 	release, err := dev.releaseBefore(ctx)
 	if err != nil {
@@ -236,6 +267,14 @@ func (dev *EngineDev) AllSdksUpgradeChanges(ctx context.Context, ws *dagger.Work
 		}
 		old = old.WithNewFile(file, code)
 	}
+	for _, f := range legacyGoModuleFiles {
+		old = old.WithNewFile("/ws/.dagger/modules/"+legacyGoModule+"/"+f.file, f.content)
+	}
+	config, err := old.File("/ws/dagger.toml").Contents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	old = old.WithNewFile("/ws/dagger.toml", strings.TrimRight(config, "\n")+"\n\n[sdks.go.scopes.\".dagger/modules/"+legacyGoModule+"\"]\nis-module = true\n")
 	// The entrypoints of greet and mount are the release's too, so the calls
 	// below run only what the release generated.
 	run("/ws", "--progress=report", "generate", "-y", "dag://#WorkspaceSDK.generate")
