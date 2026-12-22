@@ -25,15 +25,15 @@ func (s *engineSchema) Install(srv *dagql.Server) {
 			Doc("The list of connected client IDs"),
 	}.Install(srv)
 
-	srv.InstallObject(dagql.NewClass[*core.EngineSession](srv).View(AfterVersion("v1.0.0-0")))
-	srv.InstallObject(dagql.NewClass[*core.EngineSessionClient](srv).View(AfterVersion("v1.0.0-0")))
+	srv.InstallObject(dagql.NewClass[*core.EngineSession](srv).View(AfterVersion("v1.0.1")))
+	srv.InstallObject(dagql.NewClass[*core.EngineSessionClient](srv).View(AfterVersion("v1.0.1")))
 	dagql.Fields[*core.Engine]{
 		dagql.Func("sessions", s.sessions).
-			View(AfterVersion("v1.0.0-0")).
+			View(AfterVersion("v1.0.1")).
 			DoNotCache("Sessions start and end at any time").
 			Doc("Sessions on this engine (experimental)."),
 		dagql.Func("session", s.session).
-			View(AfterVersion("v1.0.0-0")).
+			View(AfterVersion("v1.0.1")).
 			DoNotCache("Sessions start and end at any time").
 			Doc("The session with the given ID on this engine (experimental).").
 			Args(
