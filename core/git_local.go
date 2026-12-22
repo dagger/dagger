@@ -408,7 +408,7 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 			return err
 		}
 
-		idx, err := os.Open(filepath.Join(gitDir, "index"))
+		idx, err := gitOpen(git, filepath.Join(gitDir, "index"))
 		if err != nil {
 			return err
 		}

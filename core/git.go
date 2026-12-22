@@ -2266,7 +2266,7 @@ func gitLogReachesShallowBoundary(ctx context.Context, git *gitutil.GitCLI, shas
 	if err != nil {
 		return false, err
 	}
-	shallow, err := os.ReadFile(strings.TrimSuffix(string(shallowPath), "\n"))
+	shallow, err := gitReadFile(git, strings.TrimSuffix(string(shallowPath), "\n"))
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}

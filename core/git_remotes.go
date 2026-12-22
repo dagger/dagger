@@ -357,7 +357,7 @@ func gitShallowBoundaries(ctx context.Context, git *gitutil.GitCLI) ([]string, e
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(strings.TrimSuffix(string(path), "\n"))
+	data, err := gitReadFile(git, strings.TrimSuffix(string(path), "\n"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

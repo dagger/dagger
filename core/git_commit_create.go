@@ -387,7 +387,7 @@ func nativeCommitGitDirWithShallow(ctx context.Context, root string, allowShallo
 		{"objects/info/alternates", "object-alternates"},
 		{"objects/info/http-alternates", "object-alternates"},
 	} {
-		data, err := os.ReadFile(filepath.Join(gitDir, entry.path))
+		data, err := readFileIn(gitDir, filepath.FromSlash(entry.path))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
@@ -395,18 +395,18 @@ func nativeCommitGitDirWithShallow(ctx context.Context, root string, allowShallo
 			return "", nativeCommitUnsupportedReason(entry.reason)
 		}
 	}
-	info, err = os.Lstat(filepath.Join(gitDir, "objects"))
+	info, err = lstatIn(gitDir, "objects")
 	if err != nil {
 		return "", err
 	}
 	if !info.IsDir() {
 		return "", nativeCommitUnsupportedReason("object-directory-layout")
 	}
-	promisors, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", "*.promisor"))
+	promisor, err := hasFileWithSuffixIn(gitDir, filepath.Join("objects", "pack"), ".promisor")
 	if err != nil {
 		return "", err
 	}
-	if len(promisors) != 0 {
+	if promisor {
 		return "", nativeCommitUnsupportedReason("partial-repository")
 	}
 	format, err := runWorkspaceCommitGit(ctx, root, []string{"GIT_NO_LAZY_FETCH=1"}, "rev-parse", "--show-object-format")

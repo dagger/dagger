@@ -239,7 +239,7 @@ func donorGitDir(ctx context.Context, root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	grafts, err := os.ReadFile(filepath.Join(dir, "info", "grafts"))
+	grafts, err := readFileIn(dir, filepath.Join("info", "grafts"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}

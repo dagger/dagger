@@ -64,7 +64,7 @@ func (repo *LocalGitRepository) nativeGitDir(ctx context.Context, root string) (
 }
 
 func ownedShallowBoundary(gitDir, anchor string) (bool, error) {
-	data, err := os.ReadFile(filepath.Join(gitDir, "shallow"))
+	data, err := readFileIn(gitDir, "shallow")
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -207,7 +207,7 @@ func HydrateGitRepository(ctx context.Context, source dagql.ObjectResult[*GitRef
 // Private alternate views must carry shallow boundaries explicitly. Git never
 // reads the alternate repository's shallow file on our behalf.
 func copyGitShallowBoundary(sourceGitDir, destGitDir string) error {
-	data, err := os.ReadFile(filepath.Join(sourceGitDir, "shallow"))
+	data, err := readFileIn(sourceGitDir, "shallow")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

@@ -436,7 +436,7 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 	// Grafts rewrite history for every walk, upload-pack's included: rare
 	// and deprecated, so fall back rather than model them. upload-pack
 	// ignores replace refs; the tag walk below does too.
-	if _, err := os.Lstat(filepath.Join(sourceGitDir, "info", "grafts")); err == nil {
+	if _, err := gitLstat(source, filepath.Join(sourceGitDir, "info", "grafts")); err == nil {
 		return nativeCommitUnsupportedReason("grafts")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
