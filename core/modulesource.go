@@ -830,6 +830,7 @@ func (sdk persistedModuleSourceLazyCodeGenerator) Codegen(
 	ctx context.Context,
 	deps *SchemaBuilder,
 	src dagql.ObjectResult[*ModuleSource],
+	sourceMapLinks bool,
 ) (*GeneratedCode, error) {
 	loaded, err := sdk.sdk.load(ctx)
 	if err != nil {
@@ -839,7 +840,7 @@ func (sdk persistedModuleSourceLazyCodeGenerator) Codegen(
 	if !ok {
 		return nil, fmt.Errorf("persisted module source sdk does not implement code generator")
 	}
-	return codegenSDK.Codegen(ctx, deps, src)
+	return codegenSDK.Codegen(ctx, deps, src, sourceMapLinks)
 }
 
 type persistedModuleSourceLazyClientGenerator struct {

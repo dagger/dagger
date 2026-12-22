@@ -12,12 +12,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/cmd/codegen/introspection"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
@@ -1556,4 +1559,171 @@ func (ModuleSuite) TestGitModuleCallsThatCatchErrorsReturnChangesetsOrPin(ctx co
 	rootB, spans := call("b", "root-note")
 	ranKept(t, spans["Probe.rootNote"])
 	require.True(t, strings.HasSuffix(rootB, ":b"), rootB)
+}
+
+// The schema files that a client and an SDK are given point the types of a
+// module loaded from Git to its files, at the commit it is loaded from, though
+// the module's types and the schema the module's own functions run against name
+// no commit, which is what lets a call be answered at another one. The files are
+// the one for a client, the one for a module, and the one for the code that is
+// generated for a module that depends on it. One session asks for the files of
+// the probe at two commits, so that a file made for one commit and served for
+// the other shows.
+func (ModuleSuite) TestGitModuleSchemaFilesLinkTheCommit(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c)
+	repo, sha, client := h.repo, h.sha, h.client
+
+	t.Run("schema files", func(ctx context.Context, t *testctx.T) {
+		// The urls of the @sourceMap directives in each file of the source at a
+		// commit: the client's schema holds the probe, whose own types link to its
+		// files, and the schema of the module's source holds its dependencies.
+		query := fmt.Sprintf(`{
+			a: moduleSource(refString: %q) { ...files }
+			b: moduleSource(refString: %q) { ...files }
+		}
+		fragment files on ModuleSource {
+			client: clientSchemaIntrospectionJson { contents }
+			source: introspectionSchemaJson { contents }
+			module: asModule { introspectionSchemaJson { contents } }
+		}`, repo+"/.dagger/modules/probe@"+sha["a"], repo+"/.dagger/modules/probe@"+sha["b"])
+		out, err := client.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"/bin/dagger", "query"}, core.ContainerWithExecOpts{
+				Stdin:                 query,
+				DisableDaggerInDagger: true,
+			}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		var response map[string]struct {
+			Client, Source struct{ Contents string }
+			Module         struct {
+				IntrospectionSchemaJSON struct{ Contents string } `json:"introspectionSchemaJson"`
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &response), out)
+		type schemaFiles struct{ Client, Source, Module sourceMapLinks }
+		files := map[string]schemaFiles{}
+		for tag, source := range response {
+			files[tag] = schemaFiles{
+				Client: sourceMapLinksOf(t, source.Client.Contents),
+				Source: sourceMapLinksOf(t, source.Source.Contents),
+				Module: sourceMapLinksOf(t, source.Module.IntrospectionSchemaJSON.Contents),
+			}
+		}
+
+		for tag, other := range map[string]string{"a": "b", "b": "a"} {
+			// Every link names the commit the source is loaded at, and the probe's
+			// and its dependency's files are the ones the commit has. Every
+			// source map that names a file has one, on types, fields and
+			// arguments.
+			for name, file := range map[string]sourceMapLinks{
+				"the client's schema":      files[tag].Client,
+				"the schema of the source": files[tag].Source,
+				"the schema of the module": files[tag].Module,
+			} {
+				require.NotEmpty(t, file.URLs, "%s at %s has no link", name, tag)
+				for _, url := range file.URLs {
+					require.Contains(t, url, sha[tag], "%s at %s", name, tag)
+					require.NotContains(t, url, sha[other], "%s at %s names the other commit", name, tag)
+				}
+				require.Zero(t, file.Unlinked, "%s at %s has source maps of files that have no link", name, tag)
+				require.Positive(t, file.OnArgs, "%s at %s has no link on an argument", name, tag)
+			}
+			require.True(t, slices.ContainsFunc(files[tag].Client.URLs, func(url string) bool { return strings.Contains(url, "/.dagger/modules/probe/") }),
+				"the client's schema at %s links to the probe's files: %v", tag, files[tag].Client.URLs)
+			require.True(t, slices.ContainsFunc(files[tag].Source.URLs, func(url string) bool { return strings.Contains(url, "/.dagger/modules/dep/") }),
+				"the schema of the source at %s links to its dependency's files: %v", tag, files[tag].Source.URLs)
+			require.Equal(t, files[tag].Source, files[tag].Module, "the module and its source are described alike at %s", tag)
+		}
+	})
+
+	t.Run("generated code", func(ctx context.Context, t *testctx.T) {
+		// The code that the engine generates for a module on the client's disk
+		// that depends on a module in Git points the dependency's types to its
+		// files at the commit it is pinned at.
+		generated := client.
+			WithWorkdir("/app").
+			WithNewFile("dagger.json", fmt.Sprintf(`{"name": "app", "engineVersion": "latest", "sdk": {"source": "go"}, "dependencies": [{"name": "dep", "source": %q}]}`,
+				repo+"/.dagger/modules/dep@"+sha["a"])).
+			WithNewFile("main.go", "package main\n\ntype App struct{}\n\nfunc (a *App) Hello() string { return \"hello\" }\n").
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"/bin/dagger", "query"}, core.ContainerWithExecOpts{
+				Stdin:                 `{ moduleSource(refString: "/app") { generatedContextDirectory { export(path: "/generated") } } }`,
+				DisableDaggerInDagger: true,
+			}).
+			Directory("/generated")
+		paths, err := generated.Glob(ctx, "**/*.go")
+		require.NoError(t, err)
+		require.NotEmpty(t, paths, "no Go file was generated")
+		var links []string
+		for _, path := range paths {
+			contents, err := generated.File(path).Contents(ctx)
+			require.NoError(t, err)
+			for line := range strings.SplitSeq(contents, "\n") {
+				if strings.Contains(line, "// dep (") {
+					links = append(links, strings.TrimSpace(line))
+				}
+			}
+		}
+		require.NotEmpty(t, links, "no generated code describes the dependency's types, in %v", paths)
+		for _, link := range links {
+			require.Contains(t, link, "/.dagger/modules/dep/", "the generated code has no link to the dependency's files")
+			require.Contains(t, link, sha["a"], "the link does not name the commit the dependency is pinned at")
+		}
+	})
+}
+
+// sourceMapLinks is what a schema file says of its @sourceMap directives: the
+// urls they hold, how many name a file and have none, and how many are on an
+// argument.
+type sourceMapLinks struct {
+	URLs     []string
+	Unlinked int
+	OnArgs   int
+}
+
+// sourceMapLinksOf reads the @sourceMap directives of the types, fields,
+// arguments, input fields and enum values of a schema JSON file.
+func sourceMapLinksOf(t *testctx.T, contents string) sourceMapLinks {
+	t.Helper()
+	var response introspection.Response
+	require.NoError(t, json.Unmarshal([]byte(contents), &response))
+	require.NotNil(t, response.Schema, "no schema in %.200s", contents)
+	var links sourceMapLinks
+	visit := func(directives introspection.Directives, onArg bool) {
+		sourceMap := directives.SourceMap()
+		if sourceMap == nil {
+			return
+		}
+		if sourceMap.URL == "" {
+			if sourceMap.Filename != "" {
+				links.Unlinked++
+			}
+			return
+		}
+		if onArg {
+			links.OnArgs++
+		}
+		links.URLs = append(links.URLs, sourceMap.URL)
+	}
+	for _, typ := range response.Schema.Types {
+		visit(typ.Directives, false)
+		for _, field := range typ.Fields {
+			visit(field.Directives, false)
+			for _, arg := range field.Args {
+				visit(arg.Directives, true)
+			}
+		}
+		for _, field := range typ.InputFields {
+			visit(field.Directives, false)
+		}
+		for _, value := range typ.EnumValues {
+			visit(value.Directives, false)
+		}
+	}
+	slices.Sort(links.URLs)
+	links.URLs = slices.Compact(links.URLs)
+	return links
 }

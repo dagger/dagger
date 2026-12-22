@@ -41,6 +41,7 @@ func (s *querySchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("hiddenTypes").Doc("Types to hide from the schema JSON file."),
 				dagql.Arg("hiddenFields").Doc("Fields to hide from the schema JSON file, formatted as Type.field."),
+				dagql.Arg("sourceMapGitBases").Doc("Modules loaded from git, whose @sourceMap directives get a link to their files in the schema JSON file, each as the module's name, the repository's URL and the commit, separated by tabs."),
 			),
 		dagql.NodeFunc("_remoteGitMirror", s.remoteGitMirror).
 			View(AfterVersion("v0.21.0")).
@@ -193,7 +194,7 @@ func (s *querySchema) clientFilesyncMirror(ctx context.Context, parent dagql.Obj
 	return dagql.NewResultForCurrentCall(ctx, mirror)
 }
 
-func getSchemaJSON(hiddenTypes, hiddenFields []string, view call.View, srv *dagql.Server) ([]byte, error) {
+func getSchemaJSON(hiddenTypes, hiddenFields []string, view call.View, srv *dagql.Server, sourceMapGitBases ...core.SourceMapGitBase) ([]byte, error) {
 	dagqlSchema := introspection.WrapSchema(srv.SchemaForView(view))
 
 	introspectionResponse := codegenintrospection.Response{
@@ -234,6 +235,12 @@ func getSchemaJSON(hiddenTypes, hiddenFields []string, view call.View, srv *dagq
 		introspectionResponse.Schema.ScrubField(rawType, fieldName)
 	}
 
+	// The response is this call's own, so the links stay out of the server's
+	// schema, which other calls and sessions share.
+	if err := addSourceMapLinks(introspectionResponse.Schema, sourceMapGitBases); err != nil {
+		return nil, err
+	}
+
 	moduleSchemaJSON, err := json.Marshal(introspectionResponse)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal introspection JSON: %w", err)
@@ -242,8 +249,9 @@ func getSchemaJSON(hiddenTypes, hiddenFields []string, view call.View, srv *dagq
 }
 
 type schemaJSONArgs struct {
-	HiddenTypes  []string `default:"[]"`
-	HiddenFields []string `default:"[]"`
+	HiddenTypes       []string `default:"[]"`
+	HiddenFields      []string `default:"[]"`
+	SourceMapGitBases []string `default:"[]"`
 }
 
 func (s *querySchema) schemaJSONFile(
@@ -259,7 +267,11 @@ func (s *querySchema) schemaJSONFile(
 		return inst, err
 	}
 
-	moduleSchemaJSON, err := getSchemaJSON(args.HiddenTypes, args.HiddenFields, dag.View, dag)
+	sourceMapGitBases, err := parseSourceMapGitBases(args.SourceMapGitBases)
+	if err != nil {
+		return inst, err
+	}
+	moduleSchemaJSON, err := getSchemaJSON(args.HiddenTypes, args.HiddenFields, dag.View, dag, sourceMapGitBases...)
 	if err != nil {
 		return inst, err
 	}
