@@ -15,7 +15,6 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/slog"
-	"github.com/dagger/dagger/internal/fsutil"
 	"github.com/dagger/dagger/util/fsxutil"
 	"github.com/dagger/dagger/util/gitutil"
 	telemetry "github.com/dagger/otel-go"
@@ -493,12 +492,18 @@ func checkoutIgnores(ctx context.Context, root, p string) (bool, error) {
 	}
 	var ignored bool
 	err = dir.Self().Mount(ctx, dir, func(mounted string) error {
-		fs, err := fsutil.NewFS(mounted)
-		if err != nil {
-			return err
-		}
-		ignored, err = fsxutil.NewGitIgnoreMatcher(fs).Matches(p, false)
+		ignored, err = ignoredByRules(mounted, p)
 		return err
 	})
 	return ignored, err
+}
+
+// ignoredByRules reports whether the .gitignore files in the directory at root
+// exclude the file at p, reading them within root.
+func ignoredByRules(root, p string) (bool, error) {
+	matcher, err := fsxutil.NewGitIgnoreMatcherInRoot(root)
+	if err != nil {
+		return false, err
+	}
+	return matcher.Matches(p, false)
 }
