@@ -1,0 +1,6 @@
+kind: Added
+body: 'Workspace migration now moves the argument defaults of the `.env` file next to `dagger.json` to `dagger.toml`: a constructor argument''s default to a module setting, a function argument''s to a `[[modules.<name>.schema-overlay]]` entry. It removes `.env` when every variable moves, and otherwise lists the variables that stay in `.dagger/migration-report.md`.'
+time: 2026-12-15T12:01:00Z
+custom:
+  Author: eunomie
+  PR: "15524"

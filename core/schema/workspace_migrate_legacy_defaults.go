@@ -88,6 +88,10 @@ func (s *workspaceSchema) migrateFunctionCustomizations(ctx context.Context, ws 
 			addGap(c, err)
 			continue
 		}
+		// A .env default, migrated first, overrides a customization's.
+		if slices.ContainsFunc(cfg.Modules[c.module].SchemaOverlay, entry.SameTarget) {
+			continue
+		}
 		// The legacy runtime applies customizations in order, so the last one
 		// for an argument wins.
 		if i := slices.IndexFunc(entries, func(e toolchainOverlayEntry) bool {
@@ -107,15 +111,30 @@ func (s *workspaceSchema) migrateFunctionCustomizations(ctx context.Context, ws 
 		data = updated
 	}
 
-	after, err := withWorkspaceMigrationFile(ctx, stage.staged, stage.configPath, data, "migrate function customizations")
-	if err != nil {
-		return err
-	}
 	step := &core.WorkspaceMigrationStep{
 		Code:        "legacy-function-customizations",
 		Description: "Moved function customizations to schema-overlay entries",
 	}
 	if gaps > 0 {
+		step.Warnings = []string{fmt.Sprintf("%d function customization(s) need review; see %s", gaps, workspaceMigrationReportPath)}
+	}
+	return stage.commitLegacyDefaults(ctx, data, report.String(), "migrate function customizations", step)
+}
+
+// commitLegacyDefaults stages config, the updated workspace config, with
+// report appended to the migration report and the files remove removed, as
+// step.
+func (stage *workspaceMigrationStage) commitLegacyDefaults(ctx context.Context, config []byte, report, spanName string, step *core.WorkspaceMigrationStep, remove ...string) error {
+	after, err := withWorkspaceMigrationFile(ctx, stage.staged, stage.configPath, config, spanName)
+	if err != nil {
+		return err
+	}
+	for _, file := range remove {
+		if after, err = removeWorkspaceMigrationFile(ctx, after, file, "remove "+file, "migration remove "+file); err != nil {
+			return err
+		}
+	}
+	if report != "" {
 		reportPath := filepath.Join(filepath.Dir(stage.configPath), workspaceMigrationReportPath)
 		var existing []byte
 		exists, err := workspaceMigrationPathExists(ctx, after, reportPath)
@@ -125,11 +144,10 @@ func (s *workspaceSchema) migrateFunctionCustomizations(ctx context.Context, ws 
 		if err != nil {
 			return err
 		}
-		updated := workspaceMigrationAppendReportEntry(existing, report.String())
+		updated := workspaceMigrationAppendReportEntry(existing, report)
 		if after, err = withWorkspaceMigrationFile(ctx, after, reportPath, updated, "migration report: "+workspaceMigrationDisplayPath(reportPath)); err != nil {
 			return err
 		}
-		step.Warnings = []string{fmt.Sprintf("%d function customization(s) need review; see %s", gaps, workspaceMigrationReportPath)}
 	}
 	if step.Changes, err = workspaceMigrationChanges(ctx, after, stage.staged); err != nil {
 		return err
