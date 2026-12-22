@@ -51,36 +51,39 @@
       "collapsible": true,
       "collapsed": true,
       "items": [
-        "migration/index",
         "migration/cli",
         "migration/workspaces",
         {
           "type": "category",
-          "label": "Modules",
+          "label": "Migrate your modules",
           "items": [
             "migration/modules/layout",
             "migration/modules/dependencies",
-            "migration/modules/versions"
+            "migration/modules/versions",
+            {
+              "type": "category",
+              "label": "SDKs",
+              "items": [
+                "migration/sdks/dang",
+                "migration/sdks/go",
+                "migration/sdks/python",
+                "migration/sdks/typescript",
+                "migration/sdks/java",
+                "migration/sdks/php",
+                "migration/sdks/elixir"
+              ]
+            },
+            "migration/core-api",
+            "migration/services",
+            "migration/ai-agents"
           ]
         },
-        {
-          "type": "category",
-          "label": "SDKs",
-          "items": [
-            "migration/sdks/dang",
-            "migration/sdks/go",
-            "migration/sdks/python",
-            "migration/sdks/typescript",
-            "migration/sdks/java",
-            "migration/sdks/php",
-            "migration/sdks/elixir"
-          ]
-        },
-        "migration/core-api",
-        "migration/services",
-        "migration/ai-agents",
         "migration/verify"
-      ]
+      ],
+      "link": {
+        "type": "doc",
+        "id": "migration/index"
+      }
     },
     {
       "type": "category",

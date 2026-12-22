@@ -7,20 +7,21 @@ description: "Move a Dagger 0.21 project to a 1.0 workspace and verify that its 
 
 # Migrate to Dagger 1.0
 
-Dagger 1.0 can load many 0.21 modules directly from `dagger.json`. Upgrade the CLI and engine when ready, then migrate the workspace separately. The workspace migration splits `dagger.json` into two files: `dagger.toml` for the workspace and `dagger-module.toml` for the module.
+Dagger 1.0 can load projects created by Dagger 0.x (with a few exceptions). However, we recommend migrating your project to fully take advantage of 1.0.
 
-## Upgrade a project
+## Upgrade CLI
 
-1. [Upgrade the CLI](./cli.mdx) on developer machines and CI runners. Update scripts that use renamed or removed commands
-2. [Migrate the workspace](./workspaces.mdx). Preview the conversion of `dagger.json`, then apply it and review the migration report
-3. For each local module, [check the layout](./modules/layout.mdx) and follow the SDK guide below **before running `dagger generate`**. A module whose source lives in `.dagger` may need its manifest and SDK scope there too
-4. [Verify the migration](./verify.mdx). Run a module function, commit the generated files and repeat the test from a clean checkout
+[Upgrade the CLI](./cli.mdx) on developer machines and CI runners. Update scripts that use renamed or removed commands.
 
-:::caution
-If a module fails to compile on the 1.0 engine, check for [removed API calls](./core-api.mdx) and [LLM environments](./ai-agents.mdx). Keeping the 0.21 API target doesn’t preserve every method.
-:::
+## Migrate the workspace
 
-## Choose an SDK guide
+[Preview the workspace migration](./workspaces.mdx), then apply it and review the migration report. Dagger splits `dagger.json` into `dagger.toml` for the workspace and `dagger-module.toml` for the module.
+
+Run `dagger module recommend` to see whether an official module can replace a custom one.
+
+## Migrate your modules
+
+For each local module, [check the layout](./modules/layout.mdx) and follow the SDK guide before running `dagger generate`. A module whose source lives in `.dagger` may need its manifest and SDK scope there too.
 
 | SDK | First decision |
 | --- | --- |
@@ -32,6 +33,12 @@ If a module fails to compile on the 1.0 engine, check for [removed API calls](./
 | [PHP](./sdks/php.mdx) | Place the manifest beside `composer.json` |
 | [Elixir](./sdks/elixir.mdx) | Check the SDK address before workspace migration |
 
+If a module fails to compile on the 1.0 engine, check for [removed API calls](./core-api.mdx). Keeping the 0.21 API target doesn’t preserve every method.
+
 If the module calls other modules, check the [generated clients](./modules/dependencies.mdx). Before changing the [API target](./modules/versions.mdx), review [service connections](./services.mdx) and [agent code](./ai-agents.mdx).
 
 For a standalone Go program without a module, skip the workspace steps and [update the Go client](./sdks/go.mdx#update-standalone-go-programs).
+
+## Verify
+
+[Verify the migration](./verify.mdx) by running a module function and checking its output. Commit the generated files and repeat the test from a clean checkout.
