@@ -47,7 +47,7 @@ func (r *EngineDev) WithGraphQLQuery(q *querybuilder.Selection) *EngineDev {
 // .dagger/accepted/all-sdks-upgrade accepts and an unreleased release-note
 // entry names. The release is the newest below internal/version/VERSION, as
 // for test-released-schema.
-func (r *EngineDev) AllSDKsUpgrade(ws *Workspace) *Check { // engine-dev (../../all_sdks_upgrade.go:131:1)
+func (r *EngineDev) AllSDKsUpgrade(ws *Workspace) *Check { // engine-dev (../../all_sdks_upgrade.go:283:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("allSdksUpgrade")
 	q = q.Arg("ws", ws)
@@ -61,9 +61,13 @@ func (r *EngineDev) AllSDKsUpgrade(ws *Workspace) *Check { // engine-dev (../../
 // a workspace with the dagger.io/sdk modules of seven SDKs at their newest
 // versions, a Dang module greetings, and a module of each SDK with a client of
 // greetings, whose function greet calls greetings.hello and whose function
-// mount mounts the workspace in a container. This source's CLI and engine call
-// greet and mount in each module, then regenerate the workspace.
-func (r *EngineDev) AllSDKsUpgradeChanges(ws *Workspace) *Changeset { // engine-dev (../../all_sdks_upgrade.go:182:1)
+// mount mounts the workspace in a container. The workspace also holds a Go
+// module on an old engineVersion, with no client. This source's CLI and engine
+// call greet and mount in each module of an SDK, then regenerate the workspace.
+// The release's CLI and engine also regenerate the repository's own files for
+// repositoryScopes, and this source's CLI and engine regenerate the result:
+// their files are in the changes under dagger-workspace/.
+func (r *EngineDev) AllSDKsUpgradeChanges(ws *Workspace) *Changeset { // engine-dev (../../all_sdks_upgrade.go:338:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("allSdksUpgradeChanges")
 	q = q.Arg("ws", ws)

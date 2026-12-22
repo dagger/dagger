@@ -41,8 +41,15 @@ in `.dagger/accepted/all-sdks-upgrade/` records such a difference accepted on
 purpose, under the same rules: the same name, the same `Accepts` in a release
 note, the same deletion. It lives outside every module's source, so adding one
 changes no module. It applies at the root of the workspace that the release
-generated, and the regenerated workspace must match the result exactly. Write
-it with:
+generated, and the regenerated workspace must match the result exactly.
+
+That workspace holds, beside the modules of the seven SDKs, a Go module on an
+old `engineVersion` (`.dagger/modules/my-go-legacy-mod/`), and under
+`dagger-workspace/` the files of four scopes of this repository's own
+`dagger.toml`, with its settings and its `dagger.lock`. The scopes are
+`repositoryScopes` in `.dagger/modules/engine-dev/all_sdks_upgrade.go`, which
+says what each covers. A difference in the files of either is accepted by a
+patch that names them under those paths. Write it with:
 
 ```console
 dagger api call engine-dev all-sdks-upgrade-changes as-patch export --path .dagger/accepted/all-sdks-upgrade/<newest release>-<topic>.patch
