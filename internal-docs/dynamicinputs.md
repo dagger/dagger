@@ -104,7 +104,7 @@ There is a dedicated test for this behavior: `TestImplicitInputRecomputedAfterCa
 
 Only the field's declared implicit inputs are recomputed. An implicit input the hook set itself with `CallRequest.SetImplicitInput` is kept as is. This is how a hook adds engine-computed identity that the resolver never receives and call displays omit, such as the digest of a module's declared clients (`TestImplicitInputSetByDynamicInputHook`).
 
-An implicit input can be left out of the names that observed records know a run by, and out of what `recipediff` counts as a difference of two recipes, by declaring it with `dagql.LeaveOutOfRecords` at package initialization. It is then in the cache's key, because the result depends on it, but not in a record, because a record says what a run read, and that does not depend on the input. Every module function call carries the kind of source its module reads its context from this way (`contextKind`, in `core/context_kind.go`).
+An implicit input can be left out of the names that observed records know a run by, by declaring it with `dagql.LeaveOutOfRecords` at package initialization. It is then in the cache's key, because the result depends on it, but not in a record, because a record says what a run read, and that does not depend on the input. `recipediff` still reports it as a difference of two recipes, like any other input: only the cache's answer that two results are interchangeable makes a pair the same. Every module function call carries the kind of source its module reads its context from this way (`contextKind`, in `core/context_kind.go`).
 
 ## What implicit inputs are for
 

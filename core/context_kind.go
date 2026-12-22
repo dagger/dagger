@@ -15,12 +15,12 @@ import (
 // repository, its checkout on the host and a clone of a remote are three such
 // kinds, and the files each holds are not the others'.
 //
-// The kind is in the cache's key, but in no record of what a run read, and it
-// is no difference when two recipes are compared (see dagql.LeaveOutOfRecords).
-// A record says what a run read of the observed directories it was given. That
-// does not depend on the kind of source the run was bound to, so a record made
-// by a run in one kind holds for a run in another where the directories hold
-// the same files.
+// The kind is in the cache's key, but in no record of what a run read (see
+// dagql.LeaveOutOfRecords). Comparing two recipes reports it as a difference,
+// like any other input. A record says what a run read of the observed
+// directories it was given. That does not depend on the kind of source the run
+// was bound to, so a record made by a run in one kind holds for a run in
+// another where the directories hold the same files.
 const contextKindInput = "contextKind"
 
 func init() {

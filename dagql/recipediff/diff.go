@@ -130,9 +130,8 @@ type Difference struct {
 
 // Diff is the comparison of two results.
 type Diff struct {
-	// Same reports that the two are one result, that the cache holds them to
-	// be interchangeable, or that their recipes differ only in implicit inputs
-	// that records leave out (dagql.LeaveOutOfRecords).
+	// Same reports that the two are one result, or that the cache holds them
+	// to be interchangeable.
 	Same        bool         `json:"same"`
 	Differences []Difference `json:"differences,omitempty"`
 	// Truncated reports that there were more than MaxDifferences.
@@ -330,11 +329,7 @@ type outcome struct {
 	// equivalent is set where the two are the same only because the cache
 	// holds them interchangeable.
 	equivalent bool
-	// leftOut is set where the two are the same only because their recipes
-	// differ in nothing but implicit inputs that records leave out, in a call
-	// or in one it refers to.
-	leftOut bool
-	diffs   differences
+	diffs      differences
 }
 
 // compare compares two calls, the roots included.
@@ -439,9 +434,6 @@ type frameDiff struct {
 	// equivalentInputs records that a call referred to is held equivalent
 	// without being the same.
 	equivalentInputs bool
-	// leftOut records that the calls, or a call referred to, differ in
-	// implicit inputs that records leave out.
-	leftOut bool
 	// implicit is set while the implicit inputs of the call are compared.
 	implicit bool
 	// field is set when what an object holds is compared, and not its call.
@@ -498,7 +490,7 @@ func (w *Walker) compareCalls(a, b node) (*outcome, error) {
 		return nil, err
 	}
 	n.implicit = true
-	err = n.compareImplicitInputs(fa.ImplicitInputs, fb.ImplicitInputs)
+	err = n.compareArgs(fa.ImplicitInputs, fb.ImplicitInputs, "", `implicit input `)
 	n.implicit = false
 	if err != nil {
 		return nil, err
@@ -521,10 +513,6 @@ func (w *Walker) compareCalls(a, b node) (*outcome, error) {
 	switch {
 	case len(n.found.list) > 0:
 		out.diffs = n.found
-	case n.leftOut:
-		// Nothing a run reads differs: what the calls differ in is in the
-		// cache's key for their results, and in no record of a run.
-		out.same, out.leftOut, out.equivalent = true, true, n.equivalentInputs
 	case n.equivalentInputs:
 		out.diffs.add(n.unexplained("the inputs are held equivalent, but the recipes differ"))
 	default:
@@ -592,7 +580,6 @@ func (n *frameDiff) compareRef(via string, ra, rb *dagql.ResultCallRef) error {
 	switch {
 	case out.same:
 		n.equivalentInputs = n.equivalentInputs || out.equivalent
-		n.leftOut = n.leftOut || out.leftOut
 	default:
 		name, err := n.w.name(a.frame)
 		if err != nil {
@@ -601,44 +588,6 @@ func (n *frameDiff) compareRef(via string, ra, rb *dagql.ResultCallRef) error {
 		n.found.addUnder(step{Step: Step{Call: name, Via: via, Module: moduleName(a.frame)}}, out.diffs)
 	}
 	return nil
-}
-
-// compareImplicitInputs compares the implicit inputs of the two calls, but for
-// those that records leave out (dagql.LeaveOutOfRecords). Those are not
-// differences: where the calls give one a different value, or give it on one
-// side only, that is noted for the outcome of the pair (see outcome.leftOut).
-func (n *frameDiff) compareImplicitInputs(as, bs []*dagql.ResultCallArg) error {
-	var kept, left [2][]*dagql.ResultCallArg
-	for i, inputs := range [2][]*dagql.ResultCallArg{as, bs} {
-		for _, input := range inputs {
-			if dagql.LeftOutOfRecords(input.Name) {
-				left[i] = append(left[i], input)
-			} else {
-				kept[i] = append(kept[i], input)
-			}
-		}
-	}
-	n.leftOut = n.leftOut || !equalInputs(left[0], left[1])
-	return n.compareArgs(kept[0], kept[1], "", `implicit input `)
-}
-
-// equalInputs reports whether two sets of inputs give the same names the same
-// scalar values.
-func equalInputs(as, bs []*dagql.ResultCallArg) bool {
-	if len(as) != len(bs) {
-		return false
-	}
-	byName := make(map[string]*dagql.ResultCallArg, len(bs))
-	for _, b := range bs {
-		byName[b.Name] = b
-	}
-	for _, a := range as {
-		b, ok := byName[a.Name]
-		if !ok || !equalScalars(a.Value, b.Value) {
-			return false
-		}
-	}
-	return true
 }
 
 func (n *frameDiff) compareArgs(as, bs []*dagql.ResultCallArg, prefix, edge string) error {

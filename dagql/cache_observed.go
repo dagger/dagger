@@ -400,11 +400,12 @@ var leftOutOfRecords sync.Map
 
 // LeaveOutOfRecords declares that the implicit input named name is in the cache
 // key of a call, which says what the call's result is, but not in the names
-// records know a run by (ObservedKey and CallDigestReplacing), nor in what the
-// recipe comparison counts as a difference of two recipes
-// (dagql/recipediff). A record says what a run read, and that does not depend
-// on an input declared this way: two runs that differ only in it read the same,
-// so the record of one holds for the other.
+// records know a run by (ObservedKey and CallDigestReplacing). A record says
+// what a run read, and that does not depend on an input declared this way: two
+// runs that differ only in it read the same, so the record of one holds for the
+// other. The recipe comparison (dagql/recipediff) still reports the input as a
+// difference, like any other input: only the cache says that two results are
+// interchangeable.
 //
 // Call it from package initialization only: a name declared later would leave
 // the records already made under names that count it, and the runs that look
