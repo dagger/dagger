@@ -463,7 +463,20 @@ type persistedEdge struct {
 // that holds no result of its own has no row. An older store holds a row for
 // each item, and at the second level of a list of lists those rows hold the
 // items of the wrong positions, so older stores are wiped on import.
-const cachePersistenceSchemaVersion = "29"
+//
+// 30: a result may carry an observed record (result_observed_records,
+// observed_lists), saved in tables of its own and tied to the result only by
+// its id. An engine that predates them replaces a result's value in place
+// under the same id (mergeReplace) and leaves the record behind, so the next
+// engine to read the store attaches it to the new value. The record lists only
+// what the old value read, so an edit to something only the new value read
+// could pass for no change, and the new value's outputs be reused where they
+// should be computed again. Stores of another version are wiped on import,
+// which closes that on an upgrade and on a downgrade. Version 30 also covers
+// the content checksum of a host-synced directory, which now equals the
+// engine's checksum of the same files: an old store's Directory.digest answers
+// would otherwise sit beside new ones.
+const cachePersistenceSchemaVersion = "30"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
