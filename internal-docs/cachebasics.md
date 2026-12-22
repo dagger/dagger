@@ -371,8 +371,9 @@ they had waited.
 When the producer's session begins closing (its scope authority raises
 `Closing`, as the main client's shutdown or the session's removal does), the run
 takes no more joins, and the work that needs the session's client stops: the
-runtime exec of a module function (`ContainerRuntime.Call`) runs under a context
-that `engine.StopWhenSessionCloses` cancels. Callers that joined before keep
+runtime of a module function, whichever it is (a container's exec or a Dang
+evaluation), runs under a context that `ModuleFunction.Call` derives with
+`engine.StopWhenSessionCloses`, which cancels it. Callers that joined before keep
 waiting. If the run then succeeds they get its result. If it fails, they make the
 call themselves, and the release counts as `producer_closed`.
 

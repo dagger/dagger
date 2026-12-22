@@ -1315,8 +1315,13 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		return nil, fmt.Errorf("failed to load runtime: %w", err)
 	}
 
-	// Delegate the actual function execution to the runtime
-	err = runtime.Call(ctx, &execMD, fnCall, fn.mod)
+	// Delegate the actual function execution to the runtime. The function's
+	// work goes through the client of the session that called it, so it can't
+	// finish once that session begins closing. Whatever the runtime is, it
+	// stops then, instead of running on while others wait for it.
+	callCtx, stopCall := engine.StopWhenSessionCloses(ctx)
+	err = runtime.Call(callCtx, &execMD, fnCall, fn.mod)
+	stopCall()
 	// What the function's work borrowed of the session's resources, which
 	// its key doesn't name, its result requires.
 	if borrowErr := dagql.RequireSessionResourcesOf(ctx, fnCall.borrowedResults()...); borrowErr != nil {

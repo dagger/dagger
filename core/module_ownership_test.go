@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,10 @@ type moduleOwnershipRuntime struct {
 
 	selfCalls bool
 	getResult JSON
+	// during, if set, runs at the start of every call, with the context the
+	// runtime was called with. It stands for a function that takes as long as
+	// its caller lets it.
+	during func(ctx context.Context) error
 
 	mu               sync.Mutex
 	constructorCalls int
@@ -43,6 +48,11 @@ func (*moduleOwnershipRuntime) AsContainer() (dagql.ObjectResult[*Container], bo
 }
 
 func (sdk *moduleOwnershipRuntime) Call(ctx context.Context, _ *engineutil.ExecutionMetadata, fnCall *FunctionCall, mod dagql.ObjectResult[*Module]) error {
+	if sdk.during != nil {
+		if err := sdk.during(ctx); err != nil {
+			return err
+		}
+	}
 	if _, err := ImplementationScopedModule(ctx, mod); err != nil {
 		return err
 	}
@@ -187,6 +197,30 @@ func (f *moduleOwnershipTest) session(id string) context.Context {
 	ctx := engine.ContextWithClientMetadata(f.t.Context(), &engine.ClientMetadata{ClientID: id, SessionID: id})
 	ctx = ContextWithQuery(dagql.ContextWithCache(ctx, f.cache), f.root)
 	f.t.Cleanup(func() { _ = f.cache.ReleaseSession(context.Background(), id) })
+	return ctx
+}
+
+// scopedSession is a session whose client holds a lifecycle lease under the
+// given authority, as the engine's own clients do, so the session's closing
+// can begin while its calls run.
+func (f *moduleOwnershipTest) scopedSession(id string, authority *engine.ClientScopeAuthority) context.Context {
+	f.t.Helper()
+	ctx := f.session(id)
+	// A call that starts a shared run clones the lease of its scope, as the
+	// session's own leases do, and the clone keeps the session's authority.
+	var newLease func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease
+	newLease = func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease {
+		return engine.NewClientLifecycleLeaseWithDelegation(kind, owner, func() {},
+			func(kind engine.ClientLeaseKind, owner string) (*engine.ClientLifecycleLease, error) {
+				return newLease(kind, owner), nil
+			}, nil, authority)
+	}
+	lease := newLease(engine.ClientLeaseRequest, id)
+	f.t.Cleanup(lease.Release)
+	scope, err := engine.NewClientScope(&engine.ClientMetadata{ClientID: id, SessionID: id}, lease)
+	require.NoError(f.t, err)
+	ctx, err = engine.ContextWithClientScope(ctx, scope)
+	require.NoError(f.t, err)
 	return ctx
 }
 
@@ -899,5 +933,51 @@ func TestModuleObjectInlineItemStoredHandleOfDeclinedBatch(t *testing.T) {
 		require.NoError(t, f.dag.Select(ctx, item, &selected, dagql.Selector{Field: "peer"}))
 		require.Equal(t, resultID(t, held), resultID(t, selected), "the %s session's getter returned a handle of another session", session)
 		require.Equal(t, session, selected.Self().Fields["message"])
+	}
+}
+
+// A module function's runtime is stopped when the session that called the
+// function begins closing, whatever the runtime is: a container's process, a
+// native evaluation, or a stand-in such as this one. Otherwise the function
+// runs on, through the client of a session that is going away, while every
+// call waiting for its result waits too.
+func TestModuleFunctionCallStopsWhenItsSessionBeginsClosing(t *testing.T) {
+	f := newModuleOwnershipTest(t)
+	authority := engine.NewClientScopeAuthority()
+	ctx := f.scopedSession("caller", authority)
+	mod := f.module(ctx, "example", moduleOwnershipModuleOpts{explicitConstructor: true})
+	f.install(ctx, f.dag, mod)
+
+	started := make(chan struct{})
+	causes := make(chan error, 1)
+	f.runtime.during = func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		causes <- context.Cause(ctx)
+		return context.Cause(ctx)
+	}
+	done := make(chan error, 1)
+	go func() {
+		var constructed dagql.ObjectResult[*ModuleObject]
+		done <- f.dag.Select(ctx, f.dag.Root(), &constructed, dagql.Selector{Field: "example"})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the runtime was not called")
+	}
+	authority.BeginClosing()
+	select {
+	case cause := <-causes:
+		require.ErrorIs(t, cause, engine.ErrSessionClosing, "the runtime's context was canceled for another reason")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the runtime kept running after its session began closing")
+	}
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call did not end after its runtime stopped")
 	}
 }
