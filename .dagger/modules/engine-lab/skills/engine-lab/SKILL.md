@@ -119,6 +119,30 @@ The loop:
      on-path wait on the lock `lock` (default `dagql.egraph`, the cache's
      graph lock) is attributed to the kind of work of the holds it waited
      behind, and the path line says which.
+
+     The roots are walked apart and summed. For one path across ops with no
+     common parent, such as one command's requests, set `chain` and filter to
+     them by class: `chain: true, class: "^session[.]serveQuery$"`. Without the
+     filter, the `session` op spans the requests and takes nearly the whole
+     path. Nothing records which op waited for which, so each is taken to have
+     waited for the one that had last ended when it began, even if the client
+     was waiting for another. So:
+     - When many ops run in parallel, the ops listed are often not the ones
+       waited for. Don't treat an op ID on the path as the cause.
+     - The split by class is the result to use, as an estimate.
+     - The total is the span from the first start to the last end, whichever
+       ops are picked, so it confirms nothing.
+     - `chain (no op on path)` is time no op on the path covers. Something may
+       still have been running in it.
+
+     What was measured: on two `dagger check -j 32` runs of cli/cli, with 2,042
+     checks that do similar work, the split by class and command label differed
+     from that of the path the CLI's scheduling implies by a net 1.3% and 3.4%
+     of the time (errors within a row cancel). Those figures compare only which
+     requests were picked, not how time divides inside a request. One case was
+     checked inside a request, in the longer run of 170.77s: a build step was
+     reported at 12.65s, and its true share, inferred from the code and the
+     recorded waits, was 3.7 to 3.9s. No run with unlike checks was measured.
    - `holds`: what the critical paths of the matching ops (the roots
      `critpath` walks) waited behind on the lock `lock`, from the holds the
      engine records (each hold for writing, with the op and kind of work

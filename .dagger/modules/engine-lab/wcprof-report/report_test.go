@@ -523,6 +523,34 @@ func TestCritpath(t *testing.T) {
 	}
 }
 
+func TestCritpathChain(t *testing.T) {
+	b := newDump(t)
+	// Three requests with no common parent. The second is still running when
+	// the last one begins, so the last one can't have waited for it.
+	b.op(1, 0, "call", "Query.a", "cli", "ok", 0, 30)
+	b.op(2, 0, "call", "Query.b", "cli", "ok", 10, 50)
+	b.op(3, 0, "call", "Query.c", "cli", "ok", 35, 100)
+	out := report(t, b.graph(), Options{View: "critpath", Chain: true})
+	assertContains(t, out,
+		"critpath of 3 ops matching all ops (outermost matches only) as one chain: 100.00ms",
+		"     65.00ms  65.0%        1  call Query.c\n",
+		"     30.00ms  30.0%        1  call Query.a\n",
+		"      5.00ms   5.0%        1  chain (no op on path)\n",
+	)
+	if strings.Contains(out, "call Query.b") {
+		t.Errorf("the chain took an op still running when the next began:\n%s", out)
+	}
+
+	// The warning about the estimate is above the table, and only --chain has it.
+	const warning = "this path is estimated from the order of the ops in time"
+	if above, _, _ := strings.Cut(out, "on-path time by class"); !strings.Contains(above, warning) {
+		t.Errorf("no warning above the chain's table:\n%s", out)
+	}
+	if summed := report(t, b.graph(), Options{View: "critpath"}); strings.Contains(summed, "estimated") {
+		t.Errorf("a critpath without --chain warns of an estimate:\n%s", summed)
+	}
+}
+
 // nestedClientDump builds a module function call whose exec hosts a nested
 // client, with the nested_client link recorded from hostOp: the exec (3), or
 // its setupNestedClient phase (4) as engines before the link moved recorded

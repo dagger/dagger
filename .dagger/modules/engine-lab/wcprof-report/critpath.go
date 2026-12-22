@@ -48,6 +48,22 @@ type blocker struct {
 
 type critWalker struct {
 	onPath map[*Op]bool
+	// chain is the op chainRoot made, nil when the roots are walked apart.
+	chain *Op
+}
+
+// chainRoot makes one op over ops that share no parent, such as the requests
+// of one command, from the first start to the last end, so that the walk can
+// cross them. Nothing records which of them waited for which, so the walk
+// estimates it from their order in time: the one that ended last, then the one
+// that had last ended when that one began, and so on. The chain's own time is
+// what none of those covers.
+func chainRoot(ops []*Op) *Op {
+	root := &Op{Kind: "chain", Class: "(no op on path)", Start: ops[0].Start, End: ops[0].End, Children: ops}
+	for _, op := range ops[1:] {
+		root.Start, root.End = min(root.Start, op.Start), max(root.End, op.End)
+	}
+	return root
 }
 
 // walk computes the critical path of n over [from, to).
@@ -87,7 +103,9 @@ func (c *critWalker) walk(n node, via *Wait, from, to int64) *pathNode {
 	t := to
 	i := 0
 	for t > from {
-		for i < len(blockers) && blockers[i].start >= t {
+		// Nothing recorded ties a chain's op to the one before it, so only
+		// one that had ended can be what it waited for, not one still running.
+		for i < len(blockers) && (blockers[i].start >= t || n.op == c.chain && blockers[i].end > t) {
 			i++
 		}
 		if i == len(blockers) || blockers[i].end <= from {
@@ -183,6 +201,11 @@ func critpath(o *out, g *Graph, opts Options) error {
 		return nil
 	}
 	w := &critWalker{onPath: map[*Op]bool{}}
+	matched := len(roots)
+	if opts.Chain && opts.Op == 0 {
+		w.chain = chainRoot(roots)
+		roots = []*Op{w.chain}
+	}
 	by := map[string]*critAgg{}
 	var split *holdSplitter
 	if opts.Holds {
@@ -208,9 +231,14 @@ func critpath(o *out, g *Graph, opts Options) error {
 	}
 	slices.SortFunc(aggs, func(a, b *critAgg) int { return cmp.Or(cmpInt64(b.own, a.own), cmp.Compare(a.key, b.key)) })
 
-	if opts.Op != 0 {
+	switch {
+	case opts.Op != 0:
 		o.printf("critpath of op %d: %s", roots[0].ID, fmtDur(total))
-	} else {
+	case w.chain != nil:
+		o.printf("critpath of %d ops matching %s (outermost matches only) as one chain: %s from the first start to the last end", matched, opts.Filter, fmtDur(total))
+		o.printf("this path is estimated from the order of the ops in time: each is taken to have waited for the one that had last ended when it began.")
+		o.printf("Use the split by class below, as an estimate. When many ops run in parallel, the ops listed on the path are often not the ones waited for.")
+	default:
 		o.printf("critpath of %d ops matching %s (outermost matches only): %s summed", len(roots), opts.Filter, fmtDur(total))
 	}
 	o.printf("on-path time by class (sums to the roots' duration; concurrent work off the path gets nothing):")
@@ -228,7 +256,11 @@ func critpath(o *out, g *Graph, opts Options) error {
 		depth = 6
 	}
 	o.printf("")
-	o.printf("path of the longest (offsets from its start; `dur` on the path, `own` not in any blocker):")
+	heading := "path of the longest"
+	if w.chain != nil {
+		heading = "the chain's path, its ops estimated"
+	}
+	o.printf("%s (offsets from its start; `dur` on the path, `own` not in any blocker):", heading)
 	cp := &critPrinter{o: o, origin: shown.from, min: shown.dur() / 100, holds: split}
 	cp.print(shown, "", depth)
 	if cp.hidden > 0 {
@@ -269,6 +301,9 @@ func (cp *critPrinter) label(p *pathNode) string {
 			s = fmt.Sprintf("⏳ %s → ", p.via.Reason)
 		}
 		op := p.n.op
+		if op.Kind == "chain" {
+			return "chain" // chainRoot's op, which has no ID in the dump
+		}
 		s += fmt.Sprintf("%d %s", op.ID, op.Key())
 		if op.Outcome != "" {
 			s += " [" + op.Outcome + "]"

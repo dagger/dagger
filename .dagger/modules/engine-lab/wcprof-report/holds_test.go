@@ -368,6 +368,26 @@ func TestCritpathSplitsLockWaitsByHold(t *testing.T) {
 	}
 }
 
+// With both -chain and -holds, a lock wait inside one of the chain's requests
+// is split by its holds, and the total is still the chain's span.
+func TestCritpathChainSplitsLockWaitsByHold(t *testing.T) {
+	b := newDump(t)
+	b.op(1, 0, "session_phase", "session.serveQuery", "main", "ok", 0, 30)
+	b.op(2, 0, "session_phase", "session.serveQuery", "main", "ok", 40, 100)
+	b.call(3, 2, "Query.slow", "main", 45, 95) // exec op 4
+	b.lockWaitBehind(4, "dagql.egraph", wcprof.HolderReaders, "other", 50, 70)
+	b.hold(100, 0, "publication", "dagql.egraph", "dagql.(*Cache).AttachResult", 45, 65)
+
+	out := fields(report(t, b.graph(), Options{View: "critpath", Chain: true, Holds: true}))
+	assertContains(t, out,
+		"critpath of 2 ops matching all ops (outermost matches only) as one chain: 100.00ms",
+		"15.00ms 15.0% 1 wait lock dagql.egraph held by publication\n",
+		"5.00ms 5.0% 1 wait lock dagql.egraph held by (no write hold)\n",
+		"10.00ms 10.0% 1 chain (no op on path)\n",
+		"⏳ lock → dagql.egraph [held by publication 15.00ms, (no write hold) 5.00ms]\n",
+	)
+}
+
 // A dump from an engine that recorded no holds says so, in both views, rather
 // than reporting every wait as behind no hold.
 func TestHoldsViewWithoutHolds(t *testing.T) {

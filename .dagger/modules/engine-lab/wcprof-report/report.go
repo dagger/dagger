@@ -17,6 +17,9 @@ type Options struct {
 	// Op is the root op for the tree and children views (0 = the slowest
 	// matching op).
 	Op uint64
+	// Chain walks the critpath view's matching ops as one path instead of
+	// summing theirs (see chainRoot).
+	Chain bool
 	// Depth is how many levels below the root the tree view expands.
 	Depth int
 	// Top bounds rows per ranking (classes, clients, shapes, shape entries).

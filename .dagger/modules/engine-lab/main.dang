@@ -780,9 +780,10 @@ type EngineLab {
     the roots' duration, unlike summed self time), then the longest root's
     path, `depth` levels deep. Runs of segments under 1% of the path are
     hidden when their total is too; otherwise their largest members print
-    and the rest fold into one line. With `holds`, each on-path wait on the
-    lock `lock` is attributed to the kind of work of the holds it waited
-    behind (see the `holds` view).
+    and the rest fold into one line. With `chain`, one path crosses roots that
+    have no common parent; it is estimated, as `chain` says. With `holds`, each
+    on-path wait on the lock `lock` is attributed to the kind of work of the
+    holds it waited behind (see the `holds` view).
   - `holds`: what the critical paths of the matching ops (as `critpath`
     walks them) waited behind on the lock `lock` (default dagql.egraph, the
     cache's graph lock), from the holds the engine records: each hold for
@@ -904,6 +905,20 @@ type EngineLab {
     """
     op: Int! = 0,
     """
+    critpath view only: walk one path across every outermost matching op, for
+    ops with no common parent, such as one command's requests. Filter to those
+    ops by class ("^session[.]serveQuery$"): unfiltered, the session op spans
+    them and takes nearly the whole path. Nothing records which op waited for
+    which, so each is taken to have waited for the one that had last ended
+    when it began, even if the client was waiting for another. When many ops
+    run in parallel, the ops listed are often not the ones waited for: don't
+    treat an op ID on the path as the cause, and use the split by class, as an
+    estimate. The total is the span from the first start to the last end,
+    whichever ops are picked, so it confirms nothing. Time with no op on the
+    path can still be time in which something ran.
+    """
+    chain: Boolean! = false,
+    """
     tree/critpath: levels to print below the root (1 = its direct children).
     """
     depth: Int! = 6,
@@ -1018,6 +1033,7 @@ type EngineLab {
       "-client", client,
       "-kind", kind,
       "-op", toString(op),
+      "-chain=" + toString(chain),
       "-depth", toString(depth),
       "-top", toString(top),
       "-sort", sortBy,
