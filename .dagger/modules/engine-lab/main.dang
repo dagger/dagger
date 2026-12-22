@@ -856,6 +856,9 @@ type EngineLab {
   `label` is a regexp over each exec's command (its argv joined by spaces);
   its first submatch labels the exec and each ancestor that has no other
   label below it, e.g. '\n# ([^\n]+)\n' labels a Go build's ops by package.
+  `critpath`, and `window`'s critical chain, also list a container phase that
+  records its command under that command's label, so the time in containers
+  splits by what ran in them.
 
   `class`, `excludeClass`, `client` and `kind` filter ops in every view (in
   tree and children, they pick the root). Self time is an op's duration

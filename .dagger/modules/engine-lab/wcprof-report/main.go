@@ -47,7 +47,7 @@ func main() {
 	against := flag.String("against", "", "compare view: the baseline dump to compare <dump> against")
 	flag.StringVar(&opts.Name, "name", "", "compare view: label for <dump>")
 	flag.StringVar(&opts.AgainstName, "against-name", "", "compare view: label for the -against dump")
-	label := flag.String("label", "", "regexp over each exec's command (argv joined by spaces) whose first submatch labels the op and the ancestors only it is under (e.g. '\\n# ([^\\n]+)\\n')")
+	label := flag.String("label", "", "regexp over each exec's command (argv joined by spaces) whose first submatch labels the op and the ancestors only it is under (e.g. '\\n# ([^\\n]+)\\n'); critpath, and window's critical chain, also split a container's phases by it")
 	flag.StringVar(&opts.By, "by", "class", "occupancy and compare views: group by class or label (needs -label)")
 	flag.IntVar(&opts.Levels, "levels", 3, "ancestors view: ancestor classes to key on")
 	flag.Float64Var(&opts.FromMS, "from", -1, "window view: start, ms from the dump's start (default: the op's start); holds view: with -to, only the time of the waits inside the window")

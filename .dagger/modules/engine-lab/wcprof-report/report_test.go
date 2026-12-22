@@ -551,6 +551,21 @@ func TestCritpathChain(t *testing.T) {
 	}
 }
 
+func TestCritpathCommand(t *testing.T) {
+	b := newDump(t)
+	// A command that runs another one under it, as a module's runtime does.
+	b.op(1, 0, "exec_phase", "exec.processRun", "c", "ok", 0, 100)
+	b.events[len(b.events)-1].MetaID = b.id(`["dispatch","engine-call"]`)
+	b.op(2, 1, "exec_phase", "exec.processRun", "c", "ok", 10, 70)
+	b.events[len(b.events)-1].MetaID = b.id(`["go","build"]`)
+	g := b.graph()
+	g.LabelBy(regexp.MustCompile(`dispatch|go build`))
+	assertContains(t, report(t, g, Options{View: "critpath", Op: 1}),
+		"     60.00ms  60.0%        1  exec_phase exec.processRun [go build]\n",
+		"     40.00ms  40.0%        1  exec_phase exec.processRun [dispatch]\n",
+	)
+}
+
 // nestedClientDump builds a module function call whose exec hosts a nested
 // client, with the nested_client link recorded from hostOp: the exec (3), or
 // its setupNestedClient phase (4) as engines before the link moved recorded

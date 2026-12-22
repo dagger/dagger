@@ -37,6 +37,9 @@ func (p *pathNode) key() string {
 	if p.n.op == nil {
 		return "wait " + p.via.Reason + " " + cmp.Or(p.via.Ident, "(unrecorded)")
 	}
+	if p.n.op.Command != "" {
+		return p.n.op.Key() + " [" + p.n.op.Command + "]"
+	}
 	return p.n.op.Key()
 }
 

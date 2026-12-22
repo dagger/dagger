@@ -51,6 +51,7 @@ func (g *Graph) LabelBy(re *regexp.Regexp) int {
 			continue
 		}
 		matched++
+		op.Command = label
 		for p := op; p != nil && !mixed[p]; p = p.Parent {
 			if p.Label == "" || p.Label == label {
 				p.Label = label
