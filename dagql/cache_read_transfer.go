@@ -60,6 +60,30 @@ type capturedClass struct {
 	labeled, others []string
 }
 
+// rankedExtraDigests returns a class's labeled digests in the order a list of
+// the class's digests takes them: manifest digests, content digests, then the
+// rest. With fewer than two there is no order to make, and it returns extras
+// itself, so the caller doesn't change what it returns.
+func rankedExtraDigests(extras []call.ExtraDigest) []call.ExtraDigest {
+	if len(extras) < 2 {
+		return extras
+	}
+	rank := func(extra call.ExtraDigest) int {
+		switch extra.Label {
+		case call.ExtraDigestLabelManifest:
+			return 0
+		case call.ExtraDigestLabelContent:
+			return 1
+		}
+		return 2
+	}
+	extras = slices.Clone(extras)
+	slices.SortFunc(extras, func(a, b call.ExtraDigest) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a.Label, b.Label), cmp.Compare(a.Digest, b.Digest))
+	})
+	return extras
+}
+
 // captureReadClassLocked copies what the digests of a class of a term are made
 // from. Requires egraphMu, for reading or writing.
 func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedClass {
@@ -77,20 +101,7 @@ func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedCl
 	if member != nil {
 		class.frame = member.entryFrameLocked()
 	}
-	extras := slices.Clone(c.eqClassExtraDigests[root])
-	rank := func(extra call.ExtraDigest) int {
-		switch extra.Label {
-		case call.ExtraDigestLabelManifest:
-			return 0
-		case call.ExtraDigestLabelContent:
-			return 1
-		}
-		return 2
-	}
-	slices.SortFunc(extras, func(a, b call.ExtraDigest) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a.Label, b.Label), cmp.Compare(a.Digest, b.Digest))
-	})
-	for _, extra := range extras {
+	for _, extra := range rankedExtraDigests(c.eqClassExtraDigests[root]) {
 		class.labeled = append(class.labeled, extra.Digest.String())
 	}
 	if member == nil {

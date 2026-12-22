@@ -5629,7 +5629,7 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, fmt.Errorf("attach dependency result: %w", err)
 	}
@@ -8763,7 +8763,8 @@ func (c *Cache) getOrInitCallInner(
 	// (callConcKeys).
 	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
 		req.ConcurrencyKey == sessionID && !req.ListItem && !req.ReadVerifyNoExec
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	var missInputs [][]digest.Digest
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, &missInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -8785,7 +8786,7 @@ func (c *Cache) getOrInitCallInner(
 		// still answer it (serveFromReads).
 		return nil, readVerifyMissFor(req)
 	}
-	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, profOp.ID()); ev != nil {
+	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, missInputs, profOp.ID()); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
 	// From its lookup to its check of ongoingCalls a call takes no lock that a
@@ -9308,7 +9309,7 @@ func (c *Cache) lookupCallRequest(
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, false, err
 	}
