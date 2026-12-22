@@ -2955,6 +2955,30 @@ type functionCallReturn struct {
 	HasError bool
 }
 
+// APIView returns what the API shows of the call: the fields of its type, and
+// the means to return its result (returnValue, returnError), which reach the
+// call itself through its return state. It holds nothing of the run that
+// serves the call, such as its wait node, what its work borrowed, or the
+// closures that decline reuse of its result.
+//
+// The API's result of Query.currentFunctionCall is the view. The cache keeps
+// that result for as long as the session lives, while the engine drops its own
+// reference to the call when the client's work ends (releaseHeavyState in
+// engine/server). A result that held the call itself would keep the run
+// alive after that, for the rest of the session.
+func (fnCall *FunctionCall) APIView() *FunctionCall {
+	if fnCall == nil {
+		return nil
+	}
+	return &FunctionCall{
+		Name:        fnCall.Name,
+		ParentName:  fnCall.ParentName,
+		Parent:      fnCall.Parent,
+		InputArgs:   fnCall.InputArgs,
+		returnState: fnCall.returnState,
+	}
+}
+
 func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	fnCall.returnState = &functionCallReturnState{}
 	fnCall.ownerSecretRead = &atomic.Bool{}

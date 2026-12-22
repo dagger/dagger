@@ -2247,7 +2247,13 @@ func (s *moduleSchema) currentModule(
 }
 
 func (s *moduleSchema) currentFunctionCall(ctx context.Context, self *core.Query, _ struct{}) (*core.FunctionCall, error) {
-	return self.CurrentFunctionCall(ctx)
+	fnCall, err := self.CurrentFunctionCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The result is cached for the session, so it is a view that holds nothing
+	// of the run that serves the call.
+	return fnCall.APIView(), nil
 }
 
 // nodeInterfaceType is a dagql.Typed marker naming the universal Node interface,
