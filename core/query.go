@@ -21,6 +21,7 @@ import (
 	"github.com/dagger/dagger/engine/clientdb"
 	"github.com/dagger/dagger/engine/engineutil"
 	serverresolver "github.com/dagger/dagger/engine/server/resolver"
+	"github.com/dagger/dagger/util/gitutil"
 	"google.golang.org/grpc"
 )
 
@@ -345,6 +346,10 @@ type Server interface {
 	// otherwise those unshared mnt namespaces may inherit mounts from engine operations
 	// and leak them.
 	CleanMountNS() *os.File
+
+	// GitConfiner runs Git commands on a client's directory in a view of the
+	// directory only.
+	GitConfiner() *gitutil.Confiner
 }
 
 type queryKey struct{}

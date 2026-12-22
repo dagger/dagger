@@ -191,21 +191,22 @@ func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*
 
 	return base.
 		WithExec([]string{"sh", "-c", "mkdir -p /etc && touch /etc/fuse.conf && (grep -qxF user_allow_other /etc/fuse.conf || printf '%s\\n' user_allow_other >> /etc/fuse.conf)"}).
+		WithExec([]string{"sh", "-c", gitViewScript, "git-view", settings.GitViewDir}).
 		WithDirectory("/", tools), nil
 }
 
 // withEngineBinaries is ctr with the engine's binaries built from the source:
-// dial-stdio, dnsname and dagger-init in one layer, then dagger-init-session
-// in its own, then the engine in its own. A commit of the source changes
-// them, and a layer is made again, and unpacked again on a host, whenever a
-// layer below it changes; so they go above every layer a commit leaves
-// alone, the image's entries among them, and up in the order of how often a
-// commit changes them. The first three build from a handful of the source's
-// packages (the engine package's constants, the DNS hosts file, the init
-// process), which few commits change. dagger-init-session is a client of the
-// engine: it builds from the engine's client package and, through it,
-// telemetry, the profiler, the snapshotter and dagql's call IDs, which most
-// commits change, as they change the engine.
+// dial-stdio, dnsname, dagger-init and the git view's sh in one layer, then
+// dagger-init-session in its own, then the engine in its own. A commit of the
+// source changes them, and a layer is made again, and unpacked again on a
+// host, whenever a layer below it changes; so they go above every layer a
+// commit leaves alone, the image's entries among them, and up in the order of
+// how often a commit changes them. The first four build from a handful of the
+// source's packages (the engine package's constants, the DNS hosts file, the
+// init process, the git view's sh), which few commits change.
+// dagger-init-session is a client of the engine: it builds from the engine's
+// client package and, through it, telemetry, the profiler, the snapshotter
+// and dagql's call IDs, which most commits change, as they change the engine.
 //
 // Like engineBase, it doesn't wait for the binaries to build. A nil checks
 // skips their checks, for binaries an earlier call checks.
@@ -214,6 +215,7 @@ func (build *Builder) withEngineBinaries(ctx context.Context, checks *errgroup.G
 		{path: "/usr/bin/dial-stdio", file: build.dialstdioBinary()},
 		{path: "/opt/cni/bin/dnsname", file: build.dnsnameBinary()},
 		{path: settings.DaggerInitPath, file: build.daggerInit()},
+		{path: settings.GitViewDir + "/usr/bin/sh", file: build.gitViewSh()},
 	}).WithSymlink("/usr/bin/dial-stdio", "/usr/bin/buildctl")
 	initSession := build.binDir(ctx, checks, []binAndPath{
 		{path: settings.DaggerInitSessionPath, file: build.binary("./cmd/init-session")},
@@ -229,6 +231,39 @@ func (build *Builder) withEngineBinaries(ctx context.Context, checks *errgroup.G
 		WithDirectory("/", initSession).
 		WithFile(settings.EngineServerPath, engine)
 }
+
+// gitViewScript assembles, in the directory it is given, the tree of tools that
+// the engine's Git commands on a client's directory run in: the git binary,
+// its commands, the templates that "git init" copies, and the libraries that it
+// loads, at the paths they have in the image. Every command of git-core that is
+// the git binary under another name is linked to it, and the script fails
+// unless git-upload-pack is one. The tree holds no shell: the build adds one
+// that starts only git-upload-pack (gitViewSh).
+const gitViewScript = `set -eu
+dir=$1
+rm -rf "$dir"
+mkdir -p "$dir/usr/bin" "$dir/usr/lib" "$dir/usr/libexec/git-core"
+ln -s usr/bin "$dir/bin"
+ln -s usr/lib "$dir/lib"
+ln -s usr/lib "$dir/lib64"
+cp /usr/bin/git "$dir/usr/bin/git"
+ln -s ../../bin/git "$dir/usr/libexec/git-core/git"
+for cmd in /usr/libexec/git-core/git-*; do
+	if [ "$cmd" -ef /usr/bin/git ]; then
+		ln -s ../../bin/git "$dir/usr/libexec/git-core/$(basename "$cmd")"
+	fi
+done
+[ -x "$dir/usr/libexec/git-core/git-upload-pack" ]
+if [ -d /usr/share/git-core/templates ]; then
+	mkdir -p "$dir/usr/share/git-core"
+	cp -r /usr/share/git-core/templates "$dir/usr/share/git-core/templates"
+fi
+for lib in $(ldd /usr/bin/git | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i}'); do
+	libdir=$(readlink -f "$(dirname "$lib")")
+	mkdir -p "$dir$libdir"
+	cp -L "$lib" "$dir$libdir/$(basename "$lib")"
+done
+`
 
 // binAndPath is a binary and where the engine's image installs it.
 type binAndPath struct {
@@ -271,6 +306,12 @@ func (build *Builder) engineBinary() *dagger.File {
 
 func (build *Builder) dnsnameBinary() *dagger.File {
 	return build.binary("./cmd/dnsname")
+}
+
+// gitViewSh is the sh of the tool tree that the engine's Git commands on a
+// client's directory run in: it starts git-upload-pack and nothing else.
+func (build *Builder) gitViewSh() *dagger.File {
+	return build.binary("./cmd/git-view-sh")
 }
 
 func (build *Builder) dialstdioBinary() *dagger.File {

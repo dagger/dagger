@@ -40,6 +40,13 @@ type GitCLI struct {
 	indexFile string
 
 	env []string
+
+	// confined, if set, runs the commands in a view of the paths of view only
+	// (see Confiner). A nil confiner then fails them: they are never run
+	// outside a view instead.
+	confined bool
+	confiner *Confiner
+	view     View
 }
 
 // Option provides a variadic option for configuring the git client.
@@ -233,13 +240,16 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 	if cli.git != "" {
 		gitBinary = cli.git
 	}
+	if cli.confined {
+		gitBinary = ViewGitPath
+	}
 	proxyEnvVars := [...]string{
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
 		"http_proxy", "https_proxy", "no_proxy", "all_proxy",
 	}
 
 	var cmd *exec.Cmd
-	if cli.exec == nil {
+	if cli.exec == nil && !cli.confined {
 		cmd = exec.CommandContext(ctx, gitBinary)
 	} else {
 		cmd = exec.Command(gitBinary)
@@ -250,6 +260,9 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 		cmd.Dir = cli.workTree
 	}
 
+	if cli.confined {
+		cmd.Args = append(cmd.Args, viewConfigArgs...)
+	}
 	// Block sneaky repositories from using repos from the filesystem as submodules.
 	cmd.Args = append(cmd.Args, "-c", "protocol.file.allow=user")
 	// entire:// remotes are reachable when named directly, never as submodules:
@@ -302,8 +315,12 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 		}()
 	}
 
+	path := os.Getenv("PATH")
+	if cli.confined {
+		path = viewPATH
+	}
 	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
+		"PATH=" + path,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_SSH_COMMAND=" + getGitSSHCommand(cli.sshKnownHosts),
 		//	"GIT_TRACE=1",
@@ -332,7 +349,9 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 	finishNetwork := enginetelemetry.PrepareCommandNetwork(ctx, cmd)
 	defer finishNetwork()
 	var err error
-	if cli.exec != nil {
+	if cli.confined {
+		err = cli.confiner.run(ctx, cli.view, cmd)
+	} else if cli.exec != nil {
 		// remote git commands spawn helper processes that inherit FDs and don't
 		// handle parent death signal so exec.CommandContext can't be used
 		err = cli.exec(ctx, cmd)

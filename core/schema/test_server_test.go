@@ -18,6 +18,7 @@ import (
 	serverresolver "github.com/dagger/dagger/engine/server/resolver"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
+	"github.com/dagger/dagger/util/gitutil"
 	"github.com/moby/locker"
 	"google.golang.org/grpc"
 )
@@ -262,6 +263,8 @@ var testServerMountNS = sync.OnceValue(func() *os.File {
 })
 
 func (s *currentTypeDefsTestServer) CleanMountNS() *os.File { return testServerMountNS() }
+
+func (s *currentTypeDefsTestServer) GitConfiner() *gitutil.Confiner { return nil }
 
 func (s *currentTypeDefsTestServer) CurrentWorkspaceLock(context.Context, bool) (*workspace.Lock, bool, error) {
 	return s.workspaceLock, s.workspaceLockOK, s.workspaceLockErr

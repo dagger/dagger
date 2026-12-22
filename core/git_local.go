@@ -385,7 +385,13 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 			return err
 		}
 
-		git := gitutil.NewGitCLI(gitutil.WithDir(src))
+		// The commands see the worktree and nothing else of the engine's
+		// filesystem: a program or a path that the repository's own files
+		// name is neither run nor reached.
+		git := gitutil.NewGitCLI(
+			gitutil.WithDir(src),
+			gitutil.WithConfinement(query.GitConfiner(), gitutil.View{ReadWrite: []string{src}}),
+		)
 		worktree, err := git.WorkTree(ctx)
 		if err != nil {
 			return err
@@ -407,13 +413,23 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 
 		// NOTE: apply the index to a temp file because "git restore --staged"
 		// re-writes the index which we don't want to show up as a changed file
-		// in the final result
-		tmp, err := os.CreateTemp("", "dagger-git-index-")
+		// in the final result. The file is in a directory of its own, which
+		// the commands see too.
+		scratch, err := os.MkdirTemp("", "dagger-git-index-")
 		if err != nil {
 			return err
 		}
+		defer os.RemoveAll(scratch)
+		tmp, err := os.CreateTemp(scratch, "index-")
+		if err != nil {
+			return err
+		}
+		view, _ := git.View()
 		return withTemporaryGitIndex(idx, tmp, func(indexPath string) error {
-			return cleanGitWorktree(ctx, git.New(gitutil.WithIndexFile(indexPath)))
+			return cleanGitWorktree(ctx, git.New(
+				gitutil.WithConfinement(query.GitConfiner(), view.WithReadWrite(scratch)),
+				gitutil.WithIndexFile(indexPath),
+			))
 		})
 	})
 	if err != nil {
@@ -513,7 +529,14 @@ func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTag
 
 		// The repository is the directory's own: Git doesn't search the
 		// directories above it, which aren't part of it.
-		git := gitutil.NewGitCLI(gitutil.WithDir(src), gitutil.WithEnv("GIT_CEILING_DIRECTORIES="+filepath.Dir(src)))
+		// The commands see the repository and nothing else of the engine's
+		// filesystem: a program or a path that the repository's own files
+		// name is neither run nor reached.
+		git := gitutil.NewGitCLI(
+			gitutil.WithDir(src),
+			gitutil.WithEnv("GIT_CEILING_DIRECTORIES="+filepath.Dir(src)),
+			gitutil.WithConfinement(query.GitConfiner(), gitutil.View{ReadOnly: []string{src}}),
+		)
 		return fn(ctx, git)
 	}, mountRefAsReadOnly)
 }
