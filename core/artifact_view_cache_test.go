@@ -29,7 +29,7 @@ func TestArtifactViewCacheSeparatesInstalledTypes(t *testing.T) {
 	for _, name := range []string{"GoPackages", "RenamedPackages", "GoPackages"} {
 		mod := newTypeDefAttachedResult(t, ctx, cache, srv, "view-module-"+name, &Module{NameField: name, OriginalName: "Go", Source: dagql.NonNull(source), Deps: NewSchemaBuilder(root, nil)})
 		obj := &ModuleObject{Module: mod, TypeDef: NewObjectTypeDef(name, "", nil)}
-		field, err := obj.artifactViewField(srv)
+		field, err := obj.artifactViewField()
 		require.NoError(t, err)
 		// The content-addressed receiver and view input are otherwise identical.
 		req := &dagql.CallRequest{ResultCall: moduleObjectTestSyntheticCall("same-view-content", dagql.String(""))}
@@ -63,7 +63,7 @@ func TestArtifactViewLazyReferenceDefersProducerAndRetainsSelection(t *testing.T
 		source := newTypeDefAttachedResult(t, ctx, cache, srv, "lazy-view-source", &ModuleSource{Kind: ModuleSourceKindLocal, Local: &LocalModuleSource{ContextDirectoryPath: "/test"}})
 		obj.Module = newTypeDefAttachedResult(t, ctx, cache, srv, "lazy-view-module", &Module{NameField: "test", Source: dagql.NonNull(source), Deps: NewSchemaBuilder(nil, nil)})
 		class := dagql.NewClass(srv, dagql.ClassOpts[*ModuleObject]{Typed: obj})
-		viewField, err := obj.artifactViewField(srv)
+		viewField, err := obj.artifactViewField()
 		require.NoError(t, err)
 		viewField.Spec.Module, viewField.Spec.ModuleProvider = nil, nil
 		class.Install(viewField)
@@ -79,7 +79,8 @@ func TestArtifactViewLazyReferenceDefersProducerAndRetainsSelection(t *testing.T
 		return ctx, srv, calls, obj
 	}
 	ctx, srv, calls, obj := setup()
-	view := &ArtifactView{state: artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: obj.TypeDef.Name, Keys: []string{"b"}, UniqueType: true}}}}
+	view, err := newArtifactView(artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: obj.TypeDef.Name, Keys: []string{"b"}, UniqueType: true}}})
+	require.NoError(t, err)
 	producer := call.New().Append(obj.Type(), "lazyCollection")
 	deferred, err := view.ApplyToID(ctx, srv, producer)
 	require.NoError(t, err)

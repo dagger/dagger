@@ -315,7 +315,7 @@ func TestModuleFunctionReceiverConvertedPerArtifactView(t *testing.T) {
 	source := newTypeDefAttachedResult(t, ctx, cache, srv, "view-receiver-source", &ModuleSource{Kind: ModuleSourceKindLocal, Local: &LocalModuleSource{ContextDirectoryPath: "/test"}})
 	obj.Module = newTypeDefAttachedResult(t, ctx, cache, srv, "view-receiver-module", &Module{NameField: "test", Source: dagql.NonNull(source), Deps: NewSchemaBuilder(nil, nil)})
 	class := dagql.NewClass(srv, dagql.ClassOpts[*ModuleObject]{Typed: obj})
-	viewField, err := obj.artifactViewField(srv)
+	viewField, err := obj.artifactViewField()
 	require.NoError(t, err)
 	viewField.Spec.Module, viewField.Spec.ModuleProvider = nil, nil
 	class.Install(viewField)
@@ -329,8 +329,8 @@ func TestModuleFunctionReceiverConvertedPerArtifactView(t *testing.T) {
 	opts := &CallOpts{ParentTyped: receiver}
 
 	for _, key := range []string{"b", "c", "b"} {
-		view := &ArtifactView{state: artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: obj.TypeDef.Name, Keys: []string{key}, UniqueType: true}}}}
-		require.NoError(t, view.setKey())
+		view, err := newArtifactView(artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: obj.TypeDef.Name, Keys: []string{key}, UniqueType: true}}})
+		require.NoError(t, err)
 		viewCtx := dagql.WithResultScope(ctx, view)
 		direct, err := moduleFunctionReceiverFields(viewCtx, opts)
 		require.NoError(t, err)

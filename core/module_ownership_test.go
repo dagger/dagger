@@ -382,7 +382,9 @@ func TestModuleObjectInlineListSameRecipe(t *testing.T) {
 		batch := published.(dagql.ObjectResult[*ModuleObject])
 		require.Equal(t, []any{map[string]any{"message": session}}, batch.Self().Fields["items"])
 
-		viewed, err := (&ArtifactView{}).Apply(ctx, f.dag, batch)
+		view, err := newArtifactView(artifactViewState{})
+		require.NoError(t, err)
+		viewed, err := view.Apply(ctx, f.dag, batch)
 		require.NoError(t, err)
 		fields, err := moduleFunctionReceiverFields(ctx, &CallOpts{ParentTyped: viewed})
 		require.NoError(t, err)

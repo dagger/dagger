@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"weak"
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/flattening"
@@ -275,82 +277,80 @@ func (v *ArtifactView) addPaths(ctx context.Context, origins *artifactViewOrigin
 	return nil
 }
 
+// ArtifactView is a filter on collections. It never changes, and everything
+// that carries one state shares one view.
 type ArtifactView struct {
-	state   artifactViewState
-	sources []dagql.AnyObjectResult
-	key     string
+	state artifactViewState
+	// encoded is state as JSON: the input that rebuilds the view, and its
+	// identity.
+	encoded string
 }
 
 type artifactViewInput struct {
-	Sources dagql.ArrayInput[dagql.AnyID]
-	State   JSON
+	State dagql.String
 }
 
 func (artifactViewInput) TypeName() string { return "ArtifactViewInput" }
 
+// artifactViews maps an encoded state to its view while anything holds it.
+var artifactViews sync.Map // string -> weak.Pointer[ArtifactView]
+
+// newArtifactView returns the view of state, which the caller must not change
+// afterwards.
+func newArtifactView(state artifactViewState) (*ArtifactView, error) {
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		return nil, err
+	}
+	return shareArtifactView(&ArtifactView{state: state, encoded: string(encoded)}), nil
+}
+
+// loadArtifactView returns the view of an encoded state, decoding it only when
+// no view of it is held.
+func loadArtifactView(encoded string) (*ArtifactView, error) {
+	if held, ok := artifactViews.Load(encoded); ok {
+		if view := held.(weak.Pointer[ArtifactView]).Value(); view != nil {
+			return view, nil
+		}
+	}
+	view := &ArtifactView{encoded: encoded}
+	if err := json.Unmarshal([]byte(encoded), &view.state); err != nil {
+		return nil, err
+	}
+	return shareArtifactView(view), nil
+}
+
+// shareArtifactView returns the view already held for view's state, or else
+// view, which is then held for that state.
+func shareArtifactView(view *ArtifactView) *ArtifactView {
+	pointer := weak.Make(view)
+	for {
+		held, found := artifactViews.LoadOrStore(view.encoded, pointer)
+		if !found {
+			runtime.AddCleanup(view, func(encoded string) {
+				artifactViews.CompareAndDelete(encoded, pointer)
+			}, view.encoded)
+			return view
+		}
+		if existing := held.(weak.Pointer[ArtifactView]).Value(); existing != nil {
+			return existing
+		}
+		artifactViews.CompareAndDelete(view.encoded, held)
+	}
+}
+
 func (v *ArtifactView) input() (dagql.InputObject[artifactViewInput], error) {
 	var zero dagql.InputObject[artifactViewInput]
-	sources := make([]any, 0, len(v.sources))
-	for _, source := range v.sources {
-		id, err := source.ID()
-		if err != nil {
-			return zero, err
-		}
-		sources = append(sources, id)
-	}
-	state, err := json.Marshal(v.state)
-	if err != nil {
-		return zero, err
-	}
-	input, err := zero.Decoder().DecodeInput(map[string]any{"sources": sources, "state": string(state)})
+	input, err := zero.Decoder().DecodeInput(map[string]any{"state": v.encoded})
 	if err != nil {
 		return zero, err
 	}
 	return input.(dagql.InputObject[artifactViewInput]), nil
 }
 
-func loadArtifactView(ctx context.Context, srv *dagql.Server, input artifactViewInput) (*ArtifactView, error) {
-	v := &ArtifactView{}
-	if err := json.Unmarshal(input.State, &v.state); err != nil {
-		return nil, err
-	}
-	for _, source := range input.Sources {
-		id, err := source.ID()
-		if err != nil {
-			return nil, err
-		}
-		result, err := srv.Load(dagql.WithResultScope(ctx, nil), id)
-		if err != nil {
-			return nil, err
-		}
-		v.sources = append(v.sources, result)
-	}
-	if err := v.setKey(); err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
-func (v *ArtifactView) setKey() error {
-	ids := make([]uint64, len(v.sources))
-	for i, source := range v.sources {
-		id, err := source.ID()
-		if err != nil {
-			return err
-		}
-		ids[i] = id.EngineResultID()
-	}
-	key, err := json.Marshal(struct {
-		State   artifactViewState
-		Sources []uint64
-	}{v.state, ids})
-	v.key = string(key)
-	return err
-}
-
 func (v *ArtifactView) Apply(ctx context.Context, srv *dagql.Server, result dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
 	obj, ok := dagql.UnwrapAs[*ModuleObject](result)
-	if !ok || obj.ArtifactView != nil && obj.ArtifactView.key == v.key {
+	if !ok || obj.ArtifactView != nil && obj.ArtifactView.encoded == v.encoded {
 		return result, nil
 	}
 	input, err := v.input()
@@ -398,21 +398,7 @@ func (v *ArtifactView) ApplyToID(ctx context.Context, srv *dagql.Server, id *cal
 	if _, ok := class.Typed().(*ModuleObject); !ok {
 		return id, nil
 	}
-	// Convert only already-attached view sources to recipes. This keeps saved
-	// lazy bindings independent of this engine's result handles.
-	sources := make([]any, len(v.sources))
-	for i, source := range v.sources {
-		recipe, err := source.RecipeID(ctx)
-		if err != nil {
-			return nil, err
-		}
-		sources[i] = recipe
-	}
-	state, err := json.Marshal(v.state)
-	if err != nil {
-		return nil, err
-	}
-	input, err := (dagql.InputObject[artifactViewInput]{}).Decoder().DecodeInput(map[string]any{"sources": sources, "state": string(state)})
+	input, err := v.input()
 	if err != nil {
 		return nil, err
 	}
@@ -435,12 +421,11 @@ func (obj *ModuleObject) ResultScope() dagql.ResultScope {
 	return obj.ArtifactView
 }
 
-func (obj *ModuleObject) artifactViewField(srv *dagql.Server) (dagql.Field[*ModuleObject], error) {
+func (obj *ModuleObject) artifactViewField() (dagql.Field[*ModuleObject], error) {
 	module, provider, err := NewUserMod(obj.Module).FieldModule()
 	if err != nil {
 		return dagql.Field[*ModuleObject]{}, err
 	}
-	installed := newInstalledServer(srv)
 	return dagql.Field[*ModuleObject]{
 		Spec: &dagql.FieldSpec{
 			Name: artifactViewField, Type: obj, Module: module, ModuleProvider: provider,
@@ -452,11 +437,7 @@ func (obj *ModuleObject) artifactViewField(srv *dagql.Server) (dagql.Field[*Modu
 			Args: dagql.NewInputSpecs(dagql.InputSpec{Name: "view", Type: dagql.InputObject[artifactViewInput]{}}),
 		},
 		Func: func(ctx context.Context, self dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
-			srv, err := installed.forObject(ctx, self)
-			if err != nil {
-				return nil, err
-			}
-			view, err := loadArtifactView(ctx, srv, args["view"].(dagql.InputObject[artifactViewInput]).Value)
+			view, err := loadArtifactView(args["view"].(dagql.InputObject[artifactViewInput]).Value.State.String())
 			if err != nil {
 				return nil, err
 			}
@@ -730,27 +711,15 @@ func (d *artifactViewDiscovery) buildView(ctx context.Context, roots []*Artifact
 	if err := view.addPaths(ctx, &d.origins, roots); err != nil {
 		return nil, err
 	}
-	// Sort references by recipe digest so discovery order and local handles
-	// do not change the view's cache identity.
-	type sourceKey struct {
-		result dagql.AnyObjectResult
-		recipe string
-	}
-	var order []sourceKey
 	for _, source := range d.sources {
 		if len(source.required) == 0 {
 			continue
 		}
-		order = append(order, sourceKey{source.result, source.recipe.String()})
 		origin, err := d.origins.of(ctx, source.result)
 		if err != nil {
 			return nil, err
 		}
 		view.state.Selections[origin] = artifactViewSelectionKeys(source.required)
-	}
-	slices.SortFunc(order, func(a, b sourceKey) int { return strings.Compare(a.recipe, b.recipe) })
-	for _, source := range order {
-		view.sources = append(view.sources, source.result)
 	}
 	for _, source := range d.sources {
 		keys := artifactViewSelectionKeys(source.selected)
@@ -758,10 +727,7 @@ func (d *artifactViewDiscovery) buildView(ctx context.Context, roots []*Artifact
 			view.state.Selections[origin] = keys
 		}
 	}
-	if err := view.setKey(); err != nil {
-		return nil, err
-	}
-	return view, nil
+	return newArtifactView(view.state)
 }
 
 func artifactViewAddSelection(rules map[string][]string, dimension string, selected []string) {
@@ -841,60 +807,19 @@ func (a *Artifacts) viewDiscovery() (*artifactViewDiscovery, error) {
 }
 
 type persistedArtifactView struct {
-	State   artifactViewState
-	Sources []uint64
+	State artifactViewState
 }
 
-func (v *ArtifactView) encode(enc *dagql.PersistEncodeContext) (*persistedArtifactView, error) {
+func (v *ArtifactView) encode() *persistedArtifactView {
 	if v == nil {
-		return nil, nil
+		return nil
 	}
-	p := &persistedArtifactView{State: v.state}
-	for _, source := range v.sources {
-		id, err := encodePersistedObjectRef(enc, source, "artifact view collection")
-		if err != nil {
-			return nil, err
-		}
-		p.Sources = append(p.Sources, id)
-	}
-	return p, nil
+	return &persistedArtifactView{State: v.state}
 }
 
-func (p *persistedArtifactView) decode(ctx context.Context, dec *dagql.PersistDecodeContext) (*ArtifactView, error) {
+func (p *persistedArtifactView) decode() (*ArtifactView, error) {
 	if p == nil {
 		return nil, nil
 	}
-	v := &ArtifactView{state: p.State}
-	for _, id := range p.Sources {
-		source, err := loadPersistedResultByResultID(ctx, dec, id, "artifact view collection")
-		if err != nil {
-			return nil, err
-		}
-		v.sources = append(v.sources, source.(dagql.AnyObjectResult))
-	}
-	if err := v.setKey(); err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
-func (v *ArtifactView) attach(attach func(dagql.AnyResult) (dagql.AnyResult, error)) (*ArtifactView, []dagql.AnyResult, error) {
-	if v == nil {
-		return nil, nil, nil
-	}
-	copy := *v
-	copy.sources = slices.Clone(v.sources)
-	var owned []dagql.AnyResult
-	for i, source := range copy.sources {
-		result, err := attach(source)
-		if err != nil {
-			return nil, nil, err
-		}
-		copy.sources[i] = result.(dagql.AnyObjectResult)
-		owned = append(owned, result)
-	}
-	if err := copy.setKey(); err != nil {
-		return nil, nil, err
-	}
-	return &copy, owned, nil
+	return newArtifactView(p.State)
 }

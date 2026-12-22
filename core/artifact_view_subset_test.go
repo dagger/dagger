@@ -103,9 +103,9 @@ func TestArtifactViewKeepsDistinctCollectionStates(t *testing.T) {
 				view, err := discovery.buildView(ctx, nil)
 				require.NoError(t, err)
 				if reverse {
-					require.Equal(t, forwardKey, view.key, "discovery order must not change the view key")
+					require.Equal(t, forwardKey, view.encoded, "discovery order must not change the view state")
 				} else {
-					forwardKey = view.key
+					forwardKey = view.encoded
 				}
 				// The base must retain enough keys to construct both values.
 				baseKeys, bound, err := view.collectionSelection(ctx, base)

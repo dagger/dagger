@@ -846,13 +846,7 @@ func (obj *ModuleObject) AttachDependencyResults(
 	if obj == nil {
 		return nil, nil
 	}
-	view, owned, err := obj.ArtifactView.attach(attach)
-	if err != nil {
-		return nil, err
-	}
-	obj.ArtifactView = view
-	base, err := obj.attachCollectionBase(self, attach)
-	owned = append(owned, base...)
+	owned, err := obj.attachCollectionBase(self, attach)
 	if err != nil {
 		return nil, err
 	}
@@ -889,21 +883,16 @@ func (obj *ModuleObject) AttachDependencyResults(
 var _ dagql.HasHeldResults = (*ModuleObject)(nil)
 
 // HeldResults reports the results AttachDependencyResults attached and the
-// object's owner owns, without attaching anything: the sources of its view, its
-// collection base when that is another result, its module, and the results its
-// fields hold at any depth of lists and inline objects. The fields are already
-// in their attached form, as attaching left them. A row that borrows the object
-// from the list that holds it depends on all of them.
+// object's owner owns, without attaching anything: its collection base when
+// that is another result, its module, and the results its fields hold at any
+// depth of lists and inline objects. The fields are already in their attached
+// form, as attaching left them. A row that borrows the object from the list
+// that holds it depends on all of them.
 func (obj *ModuleObject) HeldResults() []dagql.AnyResult {
 	if obj == nil {
 		return nil
 	}
 	var held []dagql.AnyResult
-	if obj.ArtifactView != nil {
-		for _, source := range obj.ArtifactView.sources {
-			held = append(held, source)
-		}
-	}
 	if obj.CollectionBase != nil && obj.CollectionBase.Unwrap() != obj {
 		held = append(held, obj.CollectionBase)
 	}
@@ -1224,11 +1213,7 @@ func (obj *ModuleObject) EncodePersistedObject(ctx context.Context, enc *dagql.P
 	payload := persistedModuleObjectPayload{
 		Fields: make(map[string]persistedModuleObjectValue, len(obj.Fields)),
 	}
-	var err error
-	payload.ArtifactView, err = obj.ArtifactView.encode(enc)
-	if err != nil {
-		return dagql.PersistedObjectEncoding{}, err
-	}
+	payload.ArtifactView = obj.ArtifactView.encode()
 	// A base that points to self is restored before the cache publishes it. Encoding
 	// it as a child reference would require recursively decoding the same value.
 	if obj.CollectionBase != nil && obj.CollectionBase.Unwrap() != obj {
@@ -1280,7 +1265,7 @@ func (obj *ModuleObject) DecodePersistedObject(ctx context.Context, dec *dagql.P
 		Fields:  fields,
 	}
 	var err error
-	decoded.ArtifactView, err = payload.ArtifactView.decode(ctx, dec)
+	decoded.ArtifactView, err = payload.ArtifactView.decode()
 	if err != nil {
 		return nil, err
 	}
@@ -1618,7 +1603,7 @@ func (obj *ModuleObject) Install(ctx context.Context, dag *dagql.Server, opts ..
 		return fmt.Errorf("install state setter: %w", err)
 	}
 	fields = append(fields, setter)
-	viewField, err := obj.artifactViewField(dag)
+	viewField, err := obj.artifactViewField()
 	if err != nil {
 		return err
 	}

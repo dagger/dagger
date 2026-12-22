@@ -1155,11 +1155,8 @@ func encodeArtifacts(enc *dagql.PersistEncodeContext, entries, roots []*Artifact
 		for _, a := range group {
 			p := persistedArtifact{ModuleName: a.ModuleName, LoadFailure: a.LoadFailure, Path: a.Path, DimensionKeys: a.DimensionKeys, TypeName: a.TypeName, Directives: a.Directives}
 			p.DimensionNames = a.DimensionNames
+			p.View = a.View.encode()
 			var err error
-			p.View, err = a.View.encode(enc)
-			if err != nil {
-				return dagql.PersistedObjectEncoding{}, err
-			}
 			p.Node, err = tree.Add(a.Node)
 			if err != nil {
 				return dagql.PersistedObjectEncoding{}, err
@@ -1202,7 +1199,7 @@ func decodeArtifacts(ctx context.Context, dec *dagql.PersistDecodeContext, raw j
 	for i, group := range [][]persistedArtifact{payload.Entries, payload.CollectionRoots} {
 		for _, p := range group {
 			a := &Artifact{ModuleName: p.ModuleName, LoadFailure: p.LoadFailure, Path: p.Path, DimensionKeys: p.DimensionKeys, TypeName: p.TypeName, Directives: p.Directives, Node: nodes[p.Node]}
-			a.View, err = p.View.decode(ctx, dec)
+			a.View, err = p.View.decode()
 			if err != nil {
 				return nil, err
 			}
@@ -1301,12 +1298,7 @@ func (a *Artifact) AttachDependencyResults(_ context.Context, _ dagql.AnyResult,
 		}
 		owned = append(owned, value)
 	}
-	view, deps, err := a.View.attach(attach)
-	if err != nil {
-		return nil, err
-	}
-	a.View = view
-	return append(owned, deps...), nil
+	return owned, nil
 }
 func (a *Artifacts) AttachDependencyResults(ctx context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
 	var owned []dagql.AnyResult

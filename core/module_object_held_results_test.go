@@ -100,37 +100,23 @@ func TestModuleObjectHeldResultsAreWhatItsHookReturns(t *testing.T) {
 	}
 }
 
-// A view's sources and a collection's base are held too, and so are the
-// results in a collection's stored list.
-func TestModuleObjectHeldResultsOfAViewAndACollection(t *testing.T) {
+// A collection's base is held too, and so are the results in its stored list.
+func TestModuleObjectHeldResultsOfACollection(t *testing.T) {
 	t.Parallel()
 	fx := newHeldItemFixture(t)
-	t.Run("a view", func(t *testing.T) {
-		source, ok := fx.handle().(dagql.AnyObjectResult)
-		require.True(t, ok)
-		obj := &ModuleObject{
-			Module:       fx.mod,
-			TypeDef:      fx.itemDef,
-			Fields:       map[string]any{"peer": fx.handleID(fx.handle())},
-			ArtifactView: &ArtifactView{sources: []dagql.AnyObjectResult{source}},
-		}
-		requireFixtureHeldResults(t, fx, obj, 3)
-	})
-	t.Run("a collection with another collection as its base, and a stored list", func(t *testing.T) {
-		original, _ := collectionTestObject(t, TypeDefKindString, []any{"a", "b", "c"})
-		key, err := collectionKeyFromInput(dagql.String("b"))
-		require.NoError(t, err)
-		subset, err := original.collectionSubset(t.Context(), []collectionKey{key})
-		require.NoError(t, err)
-		require.NotNil(t, subset.CollectionBase)
-		require.True(t, subset.CollectionBase.Unwrap() != dagql.Typed(subset), "the subset has another collection as its base")
-		subset.Fields["entries"] = []any{
-			map[string]any{"message": "one", "peer": fx.handle()},
-			map[string]any{"message": "two", "peers": []any{fx.handle()}},
-		}
-		// The collection and its base are not results of the fixture's server.
-		self, err := dagql.NewResultForCall(subset, moduleObjectTestSyntheticCall("subset", subset))
-		require.NoError(t, err)
-		requireHeldResultsAreWhatTheHookReturned(t, subset, self, func(res dagql.AnyResult) (dagql.AnyResult, error) { return res, nil }, 3)
-	})
+	original, _ := collectionTestObject(t, TypeDefKindString, []any{"a", "b", "c"})
+	key, err := collectionKeyFromInput(dagql.String("b"))
+	require.NoError(t, err)
+	subset, err := original.collectionSubset(t.Context(), []collectionKey{key})
+	require.NoError(t, err)
+	require.NotNil(t, subset.CollectionBase)
+	require.True(t, subset.CollectionBase.Unwrap() != dagql.Typed(subset), "the subset has another collection as its base")
+	subset.Fields["entries"] = []any{
+		map[string]any{"message": "one", "peer": fx.handle()},
+		map[string]any{"message": "two", "peers": []any{fx.handle()}},
+	}
+	// The collection and its base are not results of the fixture's server.
+	self, err := dagql.NewResultForCall(subset, moduleObjectTestSyntheticCall("subset", subset))
+	require.NoError(t, err)
+	requireHeldResultsAreWhatTheHookReturned(t, subset, self, func(res dagql.AnyResult) (dagql.AnyResult, error) { return res, nil }, 3)
 }
