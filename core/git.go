@@ -1314,13 +1314,18 @@ func (commit *GitCommit) Metadata(ctx context.Context) (*GitCommitMetadata, erro
 	}
 
 	var out []byte
-	err := commit.Backend.mount(ctx, 1, false, func(ctx context.Context, git *gitutil.GitCLI) error {
-		var err error
-		out, err = git.Run(ctx, "cat-file", "commit", commit.Ref.SHA)
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("read git commit metadata for %s: %w", commit.Ref.SHA, err)
+	if ref, ok := commit.Backend.(*RemoteGitRef); ok {
+		out = ref.repo.mirroredCommit(ctx, commit.Ref.SHA)
+	}
+	if out == nil {
+		err := commit.Backend.mount(ctx, 1, false, func(ctx context.Context, git *gitutil.GitCLI) error {
+			var err error
+			out, err = git.Run(ctx, "cat-file", "commit", commit.Ref.SHA)
+			return err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("read git commit metadata for %s: %w", commit.Ref.SHA, err)
+		}
 	}
 
 	meta, err := parseGitCommitMetadata(commit.Ref.SHA, string(out))
