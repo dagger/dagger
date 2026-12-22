@@ -535,7 +535,15 @@ type WithDirectoryArgs struct {
 	core.CopyFilter
 }
 
-func (s *directorySchema) withDirectory(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args WithDirectoryArgs) (res dagql.ObjectResult[*core.Directory], _ error) {
+// directoryWithDirectoryArgs adds to withDirectory's arguments the path within
+// the source to copy, for the engine's own reads of a path within a directory
+// whose rules, such as its .gitignore files, apply from its root.
+type directoryWithDirectoryArgs struct {
+	WithDirectoryArgs
+	SourcePath string `internal:"true" default:""`
+}
+
+func (s *directorySchema) withDirectory(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args directoryWithDirectoryArgs) (res dagql.ObjectResult[*core.Directory], _ error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return res, err
@@ -559,6 +567,7 @@ func (s *directorySchema) withDirectory(ctx context.Context, parent dagql.Object
 			Parent:      parent,
 			DestDir:     args.Path,
 			Source:      srcDir,
+			SourcePath:  args.SourcePath,
 			Filter:      args.CopyFilter,
 			Owner:       args.Owner,
 			Permissions: perms,
@@ -574,7 +583,7 @@ func (s *directorySchema) withDirectory(ctx context.Context, parent dagql.Object
 	if err != nil {
 		return res, err
 	}
-	return withDirectoryContentDigest(ctx, res, parent, srcDir, args, perms)
+	return withDirectoryContentDigest(ctx, res, parent, srcDir, args.WithDirectoryArgs, args.SourcePath, perms)
 }
 
 // withDirectoryContentDigest keys a copy of one content-keyed directory into
@@ -592,6 +601,7 @@ func withDirectoryContentDigest(
 	parent dagql.ObjectResult[*core.Directory],
 	src dagql.ObjectResult[*core.Directory],
 	args WithDirectoryArgs,
+	sourcePath string,
 	perms *int,
 ) (dagql.ObjectResult[*core.Directory], error) {
 	parentCall, err := parent.ResultCall()
@@ -623,6 +633,9 @@ func withDirectoryContentDigest(
 	in = append(in, strconv.Itoa(len(args.Exclude)))
 	in = append(in, args.Exclude...)
 	in = append(in, string(srcDgst))
+	if sourcePath != "" {
+		in = append(in, "sourcePath", sourcePath)
+	}
 	return res.WithContentDigest(ctx, hashutil.HashStrings(in...))
 }
 
@@ -632,9 +645,10 @@ func withDirectoryContentDigest(
 // copied to the same place from two roots are one result. A directory rooted
 // at / is keyed by its files alone, and one with no files hash by what its
 // content digest says, so for those it is src's content digest. A copy that
-// applies .gitignore rules also reads rules above src's root, so it is keyed
-// by src's content digest, which says where src is rooted. It is "" when src
-// has no content digest.
+// applies .gitignore rules reads them only from src's root down, so the files
+// are all it needs. It is still keyed by src's content digest, which also says
+// where src is rooted: a stricter key than the copy needs, kept as it was. It
+// is "" when src has no content digest.
 func copySourceDigest(src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
 	srcCall, err := src.ResultCall()
 	if err != nil {
