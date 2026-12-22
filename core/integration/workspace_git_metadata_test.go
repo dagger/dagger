@@ -163,9 +163,11 @@ git rev-parse HEAD~1 > /parent
 	}
 	require.Len(t, fetches, 2, "one fetch to load the workspace, and one for its commit's tree")
 	require.False(t, slices.ContainsFunc(fetches, underMetadata), "reading metadata fetched the commit again")
+	// A directory read that fetched every file would leave this read nothing to
+	// fetch.
 	require.True(t, slices.ContainsFunc(fetches, func(callers string) bool {
-		return strings.Contains(callers, ".tree")
-	}), "no fetch for the tree")
+		return strings.Contains(callers, "GitCommit.tree")
+	}), "no fetch for the commit's tree")
 	require.NotEmpty(t, listings, "the trace shows no listing of the repository, even for loading it")
 	require.False(t, slices.ContainsFunc(listings, underMetadata), "reading metadata listed the repository again")
 }
