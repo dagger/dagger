@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -527,6 +526,7 @@ func CreateGitBundleFile(ctx context.Context, repo *GitRepository, refs []string
 	}
 	_, local := repo.Backend.(*LocalGitRepository)
 	err = repo.Backend.mount(ctx, 0, false, backends, func(ctx context.Context, source *gitutil.GitCLI) error {
+		ctx = gitBundleSourceView(ctx, source, local)
 		return MountRef(ctx, bkref, func(root string, _ *mount.Mount) error {
 			if err := prepareGitBundleSource(ctx, source, repo.Backend, root, targets, baseSHA); err != nil {
 				return err
@@ -572,10 +572,23 @@ func CreateGitBundleFile(ctx context.Context, repo *GitRepository, refs []string
 // survives: the private repository (including its temporary alternates) is removed
 // before the output snapshot is committed.
 func createGitBundleFromSource(ctx context.Context, source *gitutil.GitCLI, backend GitRepositoryBackend, root string, targets []*gitBundleTarget, baseSHA string) error {
+	_, local := backend.(*LocalGitRepository)
+	ctx = gitBundleSourceView(ctx, source, local)
 	if err := prepareGitBundleSource(ctx, source, backend, root, targets, baseSHA); err != nil {
 		return err
 	}
 	return finishGitBundleFile(ctx, root, targets, baseSHA)
+}
+
+// gitBundleSourceView is ctx for the git commands that pack a bundle from the
+// scratch repository of a bundle. A local source's scratch repository borrows
+// its objects, so its commands see the paths that source sees. A remote's
+// owns copies of everything.
+func gitBundleSourceView(ctx context.Context, source *gitutil.GitCLI, local bool) context.Context {
+	if !local {
+		return ctx
+	}
+	return withGitView(ctx, gitutil.View{ReadOnly: source.ViewPaths()})
 }
 
 // gitBundleScratch is the private repository a bundle is packed from.
@@ -748,6 +761,8 @@ func copyGitBundleMirrorRefs(ctx context.Context, dest, source *gitutil.GitCLI, 
 // root/repository.bundle, removes the scratch repository, and validates the
 // result. It reads only the scratch repository and whatever it borrows.
 func finishGitBundleFile(ctx context.Context, root string, targets []*gitBundleTarget, baseSHA string) error {
+	// The bundle is written in root, beside the scratch repository.
+	ctx = withGitView(ctx, gitutil.View{ReadWrite: []string{root}})
 	scratch := gitBundleScratch(root)
 	defer os.RemoveAll(scratch)
 	bundleArgs := []string{"bundle", "create", "--version=3", filepath.Join(root, "repository.bundle")}
@@ -1022,7 +1037,11 @@ func copyGitBundlePrerequisites(ctx context.Context, source *gitutil.GitCLI, roo
 	if len(prerequisites) == 0 {
 		return "none", nil
 	}
-	err := packGitBundlePrerequisites(ctx, source, root, prerequisites)
+	ctx, err := gitReadable(ctx, source)
+	if err != nil {
+		return "", err
+	}
+	err = packGitBundlePrerequisites(ctx, source, root, prerequisites)
 	if err == nil {
 		return "pack", nil
 	}
@@ -1148,11 +1167,13 @@ func recordGitBundleMarker(ctx context.Context, span trace.Span, phase string, s
 }
 
 func verifyGitBundleInRepo(ctx context.Context, repoDir, bundlePath string) error {
+	ctx = withGitView(ctx, gitutil.View{ReadOnly: []string{bundlePath}})
 	_, err := runGitEnv(ctx, repoDir, "bundle", "verify", bundlePath)
 	return err
 }
 
 func fetchGitBundleRefspecs(ctx context.Context, repoDir, bundlePath string, refspecs []string) error {
+	ctx = withGitView(ctx, gitutil.View{ReadOnly: []string{bundlePath}})
 	args := []string{"fetch", "--quiet", "--no-tags", "--update-head-ok", bundlePath}
 	args = append(args, refspecs...)
 	_, err := runGitEnv(ctx, repoDir, args...)
@@ -1218,24 +1239,11 @@ func runGitEnv(ctx context.Context, dir string, args ...string) (_ string, rerr 
 		}
 		telemetry.EndWithCause(span, &spanErr)
 	}()
-	gitArgs := make([]string, 0, len(gitEphemeralConfig)+len(args))
-	gitArgs = append(gitArgs, gitEphemeralConfig...)
-	gitArgs = append(gitArgs, args...)
-
-	cmd := exec.CommandContext(ctx, "git", gitArgs...)
-	cmd.Dir = dir
-	cmd.Env = []string{
-		"GIT_CONFIG_NOSYSTEM=1",
-		"HOME=/dev/null",
-		"GIT_AUTHOR_NAME=Dagger",
-		"GIT_AUTHOR_EMAIL=dagger@localhost",
-		"GIT_COMMITTER_NAME=Dagger",
-		"GIT_COMMITTER_EMAIL=dagger@localhost",
-	}
+	cmd := gitCmd(ctx, dir, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	finish := enginetel.PrepareCommandNetwork(ctx, cmd)
+	finish := enginetel.PrepareCommandNetwork(ctx, cmd.Cmd)
 	defer finish()
 	if err := cmd.Run(); err != nil {
 		return stdout.String(), fmt.Errorf("git %v: %w: %s", args, err, strings.TrimSpace(stderr.String()+stdout.String()))

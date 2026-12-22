@@ -164,6 +164,8 @@ func copyRemoteCommitBase(ctx context.Context, source, dest, sha string, depth i
 	if err != nil {
 		return err
 	}
+	// The pack borrows the mirror's objects: the commands see them, besides dest.
+	ctx = withGitView(ctx, gitutil.View{ReadOnly: []string{gitDir}})
 	if _, err := runWorkspaceCommitGit(ctx, dest, nil, "init", "--bare", "--template=", "--object-format=sha1", "--ref-format=files"); err != nil {
 		return err
 	}

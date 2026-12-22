@@ -393,7 +393,7 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 		// name is neither run nor reached.
 		git := gitutil.NewGitCLI(
 			gitutil.WithDir(src),
-			gitutil.WithConfinement(query.GitConfiner(), gitutil.View{ReadWrite: []string{src}}),
+			gitutil.WithConfinement(gitConfiner(ctx), gitutil.View{ReadWrite: []string{src}}),
 		)
 		worktree, err := git.WorkTree(ctx)
 		if err != nil {
@@ -430,7 +430,7 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 		view, _ := git.View()
 		return withTemporaryGitIndex(idx, tmp, func(indexPath string) error {
 			return cleanGitWorktree(ctx, git.New(
-				gitutil.WithConfinement(query.GitConfiner(), view.WithReadWrite(scratch)),
+				gitutil.WithConfinement(gitConfiner(ctx), view.WithReadWrite(scratch)),
 				gitutil.WithIndexFile(indexPath),
 			))
 		})
@@ -538,7 +538,7 @@ func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTag
 		git := gitutil.NewGitCLI(
 			gitutil.WithDir(src),
 			gitutil.WithEnv("GIT_CEILING_DIRECTORIES="+filepath.Dir(src)),
-			gitutil.WithConfinement(query.GitConfiner(), gitutil.View{ReadOnly: []string{src}}),
+			gitutil.WithConfinement(gitConfiner(ctx), gitutil.View{ReadOnly: []string{src}}),
 		)
 		return fn(ctx, git)
 	}, mountRefAsReadOnly)

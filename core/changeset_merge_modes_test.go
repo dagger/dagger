@@ -35,7 +35,7 @@ func TestGitMergeFileModes(t *testing.T) {
 			ws := &gitMergeWorkspace{root: work, dir: "/", workDir: work}
 			var err error
 			if merge == "octopus" {
-				err = ws.mergeMultipleChangesets(t.Context(), ours, []*changesetContent{theirs, third})
+				err = ws.mergeMultipleChangesets(t.Context(), ours, []*changesetContent{theirs, third}, false)
 			} else {
 				var scope *gitMergeScope
 				if merge == "scoped" {

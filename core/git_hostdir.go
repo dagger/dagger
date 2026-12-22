@@ -532,7 +532,8 @@ func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[
 		}
 
 		if pack.PatchPath != "" {
-			if _, err := runGitEnv(ctx, checkoutDir, "apply", "--binary", "--whitespace=nowarn", pack.PatchPath); err != nil {
+			applyCtx := withGitView(ctx, gitutil.View{ReadOnly: []string{pack.PatchPath}})
+			if _, err := runGitEnv(applyCtx, checkoutDir, "apply", "--binary", "--whitespace=nowarn", pack.PatchPath); err != nil {
 				return fmt.Errorf("apply uncommitted patch: %w", err)
 			}
 		}
@@ -732,7 +733,8 @@ func reconstructGitDirIncremental(ctx context.Context, root string, pack *engine
 	if pack.BundlePath != "" {
 		// Unbundling checks that the bundle's prerequisites are present and
 		// indexes its objects, without touching any ref.
-		if _, err := runGitEnv(ctx, root, "bundle", "unbundle", pack.BundlePath); err != nil {
+		bundleCtx := withGitView(ctx, gitutil.View{ReadOnly: []string{pack.BundlePath}})
+		if _, err := runGitEnv(bundleCtx, root, "bundle", "unbundle", pack.BundlePath); err != nil {
 			return fmt.Errorf("unbundle checkout pack: %w", err)
 		}
 	}

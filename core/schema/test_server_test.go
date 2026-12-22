@@ -19,6 +19,7 @@ import (
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/gitutil/gitutiltest"
 	"github.com/moby/locker"
 	"google.golang.org/grpc"
 )
@@ -264,7 +265,9 @@ var testServerMountNS = sync.OnceValue(func() *os.File {
 
 func (s *currentTypeDefsTestServer) CleanMountNS() *os.File { return testServerMountNS() }
 
-func (s *currentTypeDefsTestServer) GitConfiner() gitutil.Confiner { return nil }
+// GitConfiner has no engine to make views, so the commands run on the host's
+// git, in the directories they name.
+func (s *currentTypeDefsTestServer) GitConfiner() gitutil.Confiner { return gitutiltest.HostConfiner{} }
 
 func (s *currentTypeDefsTestServer) CurrentWorkspaceLock(context.Context, bool) (*workspace.Lock, bool, error) {
 	return s.workspaceLock, s.workspaceLockOK, s.workspaceLockErr

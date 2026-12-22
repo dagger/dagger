@@ -1659,6 +1659,7 @@ func (ch *Changeset) MergeWithChangesets(
 	if err != nil && onConflictStrategy == FailEarlyOnConflicts {
 		return nil, err
 	}
+	pairwiseConflicts := err != nil
 
 	before, err := enginetel.TaskRet(ctx, "merging before directories", func(ctx context.Context) (dagql.ObjectResult[*Directory], error) {
 		return MergeBeforeDirectories(ctx, ch, others...)
@@ -1694,7 +1695,7 @@ func (ch *Changeset) MergeWithChangesets(
 	}
 
 	afterDir, err := enginetel.TaskRet(ctx, "octopus merge", func(ctx context.Context) (*Directory, error) {
-		return gitOctopusMergeChangesets(ctx, before, ourContent, otherContents)
+		return gitOctopusMergeChangesets(ctx, before, ourContent, otherContents, pairwiseConflicts)
 	})
 	if err != nil {
 		return nil, err
@@ -2443,13 +2444,22 @@ func gitOctopusMergeChangesets(
 	base dagql.ObjectResult[*Directory],
 	ourContent *changesetContent,
 	otherContents []*changesetContent,
+	pairwiseConflicts bool,
 ) (*Directory, error) {
 	return withGitMergeWorkspace(ctx, base, "Changeset.withChangesets git octopus merge", func(ws *gitMergeWorkspace) error {
-		return ws.mergeMultipleChangesets(ctx, ourContent, otherContents)
+		return ws.mergeMultipleChangesets(ctx, ourContent, otherContents, pairwiseConflicts)
 	})
 }
 
-func (ws *gitMergeWorkspace) mergeMultipleChangesets(ctx context.Context, ourContent *changesetContent, otherContents []*changesetContent) error {
+// mergeMultipleChangesets merges the changesets in the worktree, which holds
+// the base. Every changeset is one commit on the base commit, so the merge
+// folds the others into ours one at a time, each against that base.
+//
+// pairwiseConflicts says that the paths of two changesets conflict, as when
+// one removes a file that another modifies. Git can still merge them, such as
+// when it follows a rename, and the path that a changeset declares is then
+// gone from the result: that is not a failure of the merge.
+func (ws *gitMergeWorkspace) mergeMultipleChangesets(ctx context.Context, ourContent *changesetContent, otherContents []*changesetContent, pairwiseConflicts bool) error {
 	metadata, err := ws.listMetadata()
 	if err != nil {
 		return err
@@ -2482,11 +2492,27 @@ func (ws *gitMergeWorkspace) mergeMultipleChangesets(ctx context.Context, ourCon
 		return err
 	}
 
-	mergeArgs := []string{"merge", "--no-edit", "--no-commit"}
-	mergeArgs = append(mergeArgs, branchNames...)
-
-	if err := enginetel.Task(ctx, "git merge", func(ctx context.Context) error {
-		return runGit(ctx, ws.workDir, mergeArgs...)
+	// Git's own merge of several branches runs scripts, which have no shell
+	// to run in a view. merge-tree merges two trees in Git, without touching
+	// the worktree, and writes the result as a tree: so each branch merges
+	// into the tree of the ones before it, and the worktree and the index
+	// take the final tree once.
+	base, err := runGitOutput(ctx, ws.workDir, "rev-parse", "ours~1")
+	if err != nil {
+		return err
+	}
+	base = strings.TrimSpace(base)
+	merged := "ours"
+	for _, name := range branchNames {
+		if err := enginetel.Task(ctx, "git merge-tree "+name, func(ctx context.Context) (err error) {
+			merged, err = gitMergeTree(ctx, ws.workDir, base, merged, name)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	if err := enginetel.Task(ctx, "git read-tree", func(ctx context.Context) error {
+		return runGit(ctx, ws.workDir, "read-tree", "-u", "-m", "HEAD", merged)
 	}); err != nil {
 		return err
 	}
@@ -2499,10 +2525,12 @@ func (ws *gitMergeWorkspace) mergeMultipleChangesets(ctx context.Context, ourCon
 		return err
 	}
 
-	// An octopus merge refuses to run with conflicts, so on success every
-	// declared path must have survived.
-	if err := ws.verifyMergedPaths(contents...); err != nil {
-		return err
+	// The merge refuses to run with conflicts, so on success every declared
+	// path must have survived, unless the changesets' paths conflict.
+	if !pairwiseConflicts {
+		if err := ws.verifyMergedPaths(contents...); err != nil {
+			return err
+		}
 	}
 
 	if err := os.RemoveAll(filepath.Join(ws.workDir, ".git")); err != nil {
@@ -2531,21 +2559,19 @@ var gitEphemeralConfig = []string{
 	"-c", "core.trustctime=false",
 }
 
-func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	gitArgs := make([]string, 0, len(gitEphemeralConfig)+len(args))
-	gitArgs = append(gitArgs, gitEphemeralConfig...)
-	gitArgs = append(gitArgs, args...)
-
-	cmd := exec.CommandContext(ctx, "git", gitArgs...)
-	cmd.Dir = dir
-	cmd.Env = []string{
+// gitCmd is a git command that runs in dir, and sees dir and what ctx declares
+// (see withGitView), and nothing else of the engine's filesystem: the
+// directory is a client's, and so are the repository and the files in it.
+func gitCmd(ctx context.Context, dir string, args ...string) *gitCommand {
+	cmd := newGitCommand(ctx, dir, slices.Concat(gitEphemeralConfig, args)...)
+	cmd.Env = append(cmd.Env,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"HOME=/dev/null",
 		"GIT_AUTHOR_NAME=Dagger",
 		"GIT_AUTHOR_EMAIL=dagger@localhost",
 		"GIT_COMMITTER_NAME=Dagger",
 		"GIT_COMMITTER_EMAIL=dagger@localhost",
-	}
+	)
 	return cmd
 }
 
@@ -2562,7 +2588,7 @@ func runGit(ctx context.Context, dir string, args ...string) (rerr error) {
 	ctx, op := beginGitProfileOp(ctx, args)
 	defer func() { op.EndErr(rerr) }()
 	cmd := gitCmd(ctx, dir, slices.Concat(gitThrowawayConfig, args)...)
-	finish := enginetel.PrepareCommandNetwork(ctx, cmd)
+	finish := enginetel.PrepareCommandNetwork(ctx, cmd.Cmd)
 	defer finish()
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git %v: %w: %s", args, err, output)
@@ -2590,7 +2616,7 @@ func runGitOutput(ctx context.Context, dir string, args ...string) (_ string, re
 	ctx, op := beginGitProfileOp(ctx, args)
 	defer func() { op.EndErr(rerr) }()
 	cmd := gitCmd(ctx, dir, slices.Concat(gitThrowawayConfig, args)...)
-	finish := enginetel.PrepareCommandNetwork(ctx, cmd)
+	finish := enginetel.PrepareCommandNetwork(ctx, cmd.Cmd)
 	defer finish()
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -2606,7 +2632,7 @@ func runGitCombined(ctx context.Context, dir string, args ...string) (_ string, 
 	ctx, op := beginGitProfileOp(ctx, args)
 	defer func() { op.EndErr(rerr) }()
 	cmd := gitCmd(ctx, dir, slices.Concat(gitThrowawayConfig, args)...)
-	finish := enginetel.PrepareCommandNetwork(ctx, cmd)
+	finish := enginetel.PrepareCommandNetwork(ctx, cmd.Cmd)
 	defer finish()
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -2615,13 +2641,37 @@ func runGitCombined(ctx context.Context, dir string, args ...string) (_ string, 
 	return string(output), nil
 }
 
+// gitMergeTree merges the trees of the commits or trees ours and theirs, which
+// both descend from base, and returns the tree that results. A conflict is an
+// error. The tree is the first line of the output, so the errors that Git
+// prints are kept apart from it.
+func gitMergeTree(ctx context.Context, dir, base, ours, theirs string) (_ string, rerr error) {
+	args := []string{"merge-tree", "--write-tree", "--merge-base=" + base, ours, theirs}
+	ctx, op := beginGitProfileOp(ctx, args)
+	defer func() { op.EndErr(rerr) }()
+	cmd := gitCmd(ctx, dir, slices.Concat(gitThrowawayConfig, args)...)
+	finish := enginetel.PrepareCommandNetwork(ctx, cmd.Cmd)
+	defer finish()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		// On a conflict, which exits with 1, the output tells what conflicts.
+		return "", fmt.Errorf("git %v: %w: %s%s", args, err, stdout.String(), stderr.String())
+	}
+	tree, _, _ := strings.Cut(stdout.String(), "\n")
+	if tree == "" {
+		return "", fmt.Errorf("git %v: no tree in the output: %s", args, stderr.String())
+	}
+	return tree, nil
+}
+
 // runGitInput runs git with stdin.
 func runGitInput(ctx context.Context, dir string, stdin []byte, args ...string) (rerr error) {
 	ctx, op := beginGitProfileOp(ctx, args)
 	defer func() { op.EndErr(rerr) }()
 	cmd := gitCmd(ctx, dir, slices.Concat(gitThrowawayConfig, args)...)
 	cmd.Stdin = bytes.NewReader(stdin)
-	finish := enginetel.PrepareCommandNetwork(ctx, cmd)
+	finish := enginetel.PrepareCommandNetwork(ctx, cmd.Cmd)
 	defer finish()
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git %v: %w: %s", args, err, output)

@@ -221,6 +221,9 @@ func nativeWorkspaceMerge(ctx context.Context, parentObjects, parent, base strin
 		return err
 	}
 	defer os.RemoveAll(scratch)
+	// The commands write the scratch directory and the base, and read the
+	// parent's objects, and nothing else of the engine's filesystem.
+	ctx = withGitView(ctx, gitutil.View{ReadWrite: []string{scratch, base}, ReadOnly: []string{parentObjects}})
 	meta := filepath.Join(scratch, "repo")
 	if _, err := runWorkspaceCommitGit(ctx, scratch, nil, "init", "--bare", "--template=", "--object-format=sha1", "--ref-format=files", meta); err != nil {
 		return err

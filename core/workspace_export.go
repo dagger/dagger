@@ -211,6 +211,10 @@ func WorkspaceSaveDirectory(ctx context.Context, repo dagql.ObjectResult[*Direct
 					if err != nil {
 						return err
 					}
+					ctx, err = gitReadable(ctx, remote)
+					if err != nil {
+						return err
+					}
 					// Negotiate from HEAD: the checkout has no refs (see
 					// WorkspacePullCommits), so fetch would otherwise receive
 					// the whole history.

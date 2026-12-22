@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -126,6 +127,10 @@ func WorkspacePullCommits(ctx context.Context, base dagql.ObjectResult[*Director
 		start := wcprof.NowNS()
 		err := source.Repo.Self().Backend.mount(ctx, 0, false, []GitRefBackend{source.Backend}, func(ctx context.Context, git *gitutil.GitCLI) error {
 			url, err := git.URL(ctx)
+			if err != nil {
+				return err
+			}
+			ctx, err = gitReadable(ctx, git)
 			if err != nil {
 				return err
 			}
@@ -640,23 +645,29 @@ func (out *workspacePullOutput) Write(p []byte) (int, error) {
 func workspacePullPatchID(ctx context.Context, dir, sha string) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	show := gitCmd(ctx, dir, "--no-replace-objects", "show", "--format=", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", sha, "--")
-	pipe, err := show.StdoutPipe()
+	// The commands run in a view each, so the pipe between them is made here:
+	// patch-id reads until show ends and its write end is closed.
+	pipeRead, pipeWrite, err := os.Pipe()
 	if err != nil {
 		return "", err
 	}
+	defer pipeRead.Close()
 	var stderr workspacePullOutput
-	show.Stderr = &stderr
+	show := gitCmd(ctx, dir, "--no-replace-objects", "show", "--format=", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", sha, "--")
+	show.Stdout, show.Stderr = pipeWrite, &stderr
+	shown := make(chan error, 1)
+	go func() {
+		err := show.Run()
+		pipeWrite.Close()
+		shown <- err
+	}()
 	patch := gitCmd(ctx, dir, "patch-id", "--stable")
-	patch.Stdin = pipe
-	if err := show.Start(); err != nil {
-		return "", err
-	}
+	patch.Stdin = pipeRead
 	out, patchErr := patch.Output()
 	if patchErr != nil {
 		cancel()
 	}
-	showErr := show.Wait()
+	showErr := <-shown
 	if patchErr != nil {
 		return "", fmt.Errorf("patch-id for %s: %w", sha, patchErr)
 	}

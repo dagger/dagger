@@ -26,6 +26,17 @@ var viewConfigArgs = []string{
 	"-c", "core.hooksPath=/dev/null",
 }
 
+// ViewCommand is a git command for a Confiner to run in a view, in dir: its
+// program is the git of the view, its PATH the view's, and its configuration
+// keeps git from trying what the view can't do. The caller adds the rest of
+// its environment.
+func ViewCommand(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command(ViewGitPath, append(slices.Clone(viewConfigArgs), args...)...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + viewPATH}
+	return cmd
+}
+
 // View is the filesystem that a confined Git command sees. It is only the
 // paths below, each at the same absolute path as in the engine, plus a private
 // /tmp, /dev/null and the tools Git runs: nothing else of the engine's

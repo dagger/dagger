@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
+	"os/exec"
 	"testing"
 
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/gitutil/gitutiltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,4 +45,35 @@ func TestGitReadingFrom(t *testing.T) {
 	require.False(t, destConfined, "reading changed the git it was made from")
 
 	require.Same(t, dest, gitReadingFrom(ctx, dest, gitutil.NewGitCLI()), "the engine's own sources need no view")
+}
+
+// recordingConfiner runs the commands on the host's git, and keeps the views
+// they were given.
+type recordingConfiner struct {
+	gitutiltest.HostConfiner
+	views []gitutil.View
+}
+
+func (r *recordingConfiner) Run(ctx context.Context, v gitutil.View, cmd *exec.Cmd) error {
+	r.views = append(r.views, v)
+	return r.HostConfiner.Run(ctx, v, cmd)
+}
+
+// The view that reads the objects of several sources sees the paths of their
+// gits and nothing else. The objects paths are only named by its alternates
+// file, as they are a source's own git that printed them: none of them is a
+// path of the view.
+func TestWithGitObjectViewSeesOnlyThePathsOfItsSources(t *testing.T) {
+	recorder := &recordingConfiner{}
+	defer func(confiner gitutil.Confiner) { testGitConfiner = confiner }(testGitConfiner)
+	testGitConfiner = recorder
+
+	readable := []string{"/a", "/b"}
+	err := withGitObjectView(t.Context(), readable, []string{"/tmp", "/c/objects"}, "sha1", func(*gitutil.GitCLI) error { return nil })
+	require.NoError(t, err)
+	require.NotEmpty(t, recorder.views, "no command ran in the view")
+	for _, view := range recorder.views {
+		require.Equal(t, readable, view.ReadOnly)
+		require.Len(t, view.ReadWrite, 1, "the view's own directory")
+	}
 }
