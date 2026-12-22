@@ -798,7 +798,10 @@ git rev-parse HEAD:data/secret.txt > /oid
 
 // sparseTreeBuilds counts the sparse trees a session's trace shows built from
 // the Git repository at url: each is a hold of the repository's mirror lock
-// that lists a commit's tree.
+// that lists a commit's tree. A copy doesn't count: a session that waits on the
+// run of another session that builds the tree has a copy of that run's spans in
+// its trace (dagui.Span.Copy), which shows the build and isn't this session's
+// own.
 //
 // A trace holds what has reached the sink, and no span says that all of a
 // call's spans have. The engine exports a call's own span at once, and the
@@ -812,7 +815,7 @@ git rev-parse HEAD:data/secret.txt > /oid
 // which makes the wait time out.
 func sparseTreeBuilds(db *dagui.DB, url string) (builds int) {
 	for _, span := range db.Spans.Order {
-		if span.Name != "holding git mirror lock: "+url {
+		if span.Copy || span.Name != "holding git mirror lock: "+url {
 			continue
 		}
 		for _, child := range span.ChildSpans.Spans() {
