@@ -142,7 +142,7 @@ func BenchmarkRemoteMissLogTrim(b *testing.B) {
 	next := 0
 	miss := func() RemoteMiss {
 		next++
-		m := RemoteMiss{Recipe: digest.FromString(fmt.Sprint("recipe-", next)), Self: digest.FromString(fmt.Sprint("self-", next%64)), Inputs: []digest.Digest{digest.FromString(fmt.Sprint("input-", next))}, At: time.Now()}
+		m := RemoteMiss{Recipe: digest.FromString(fmt.Sprint("recipe-", next)), Self: digest.FromString(fmt.Sprint("self-", next%64)), Inputs: [][]digest.Digest{{digest.FromString(fmt.Sprint("input-", next))}}, At: time.Now()}
 		if next%4 == 0 {
 			m.Extra = []digest.Digest{digest.FromString(fmt.Sprint("content-", next))}
 		}

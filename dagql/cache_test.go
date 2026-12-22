@@ -8906,6 +8906,11 @@ func TestCacheHitRechecksSessionResourcesAfterLateExplicitDependency(t *testing.
 
 	const slot = "lategrowhit"
 	f := newCacheTestLateGrowthFixture(t, slot)
+	// A connection serves lookups: a hit that turns into a miss is asked of
+	// the service, as a miss the lookup found is.
+	bridge, _, err := f.cache.AttachRemoteCacheBridge()
+	assert.NilError(t, err)
+	bridge.StartRemoteLookups()
 
 	type callOutcome struct {
 		res AnyResult
@@ -8913,7 +8918,7 @@ func TestCacheHitRechecksSessionResourcesAfterLateExplicitDependency(t *testing.
 	}
 	var bInitCalls atomic.Int32
 	bDone := make(chan callOutcome, 1)
-	bReq := &CallRequest{ResultCall: f.frame.clone(), CacheEvidence: NewCacheDecision()}
+	bReq := &CallRequest{ResultCall: f.frame.clone(), CacheEvidence: NewCacheDecision(), CacheReported: true}
 	go func() {
 		res, err := f.cache.GetOrInitCall(f.bCtx, slot+"-b", f.srv, bReq, func(ctx context.Context) (AnyResult, error) {
 			bInitCalls.Add(1)
@@ -8939,6 +8944,9 @@ func TestCacheHitRechecksSessionResourcesAfterLateExplicitDependency(t *testing.
 	assert.Equal(t, CacheOutcomeExecuted, bReq.CacheEvidence.Outcome)
 	assert.Assert(t, bReq.CacheEvidence.MissRequirementsGrew)
 	assert.Assert(t, !bReq.CacheEvidence.MissProducerReleased)
+	missed := queuedMisses(t, bridge)
+	assert.Equal(t, 1, len(missed))
+	assert.Equal(t, cacheTestCallDigest(f.frame), missed[0].Recipe)
 
 	f.assertParentRequiresHandle(t)
 	f.releaseSessions(t, slot)
