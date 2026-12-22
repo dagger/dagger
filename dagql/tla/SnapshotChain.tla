@@ -21,7 +21,7 @@
 (* Selection evidence is captured at lookup, not at later I/O entry:    *)
 (* an export may publish while an importer already holds a valid miss.   *)
 (* Choice fields, owner expected bytes, seen and bad are evidence only. No action  *)
-(* guard reads them. Bounds                                             *)
+(* guard reads them. seen stays empty unless RecordProbes is TRUE. Bounds *)
 (* limit external requests and physical creations, never property state. *)
 (*                                                                     *)
 (* Go mapping: ImportChain/ImportImage own one private resourcePin.       *)
@@ -105,7 +105,8 @@ CONSTANTS NumLayers, MaxStarts, MaxSnapshots, LocalBuild, SourceCanFail,
           MutAheadKeptOnFailure, MutApartKeptOnFailure, MutApartNoChainLock,
           MutApartSkipsReuse, MutPrefetchLeaveEarly, MutAheadKeptWhenGone,
           MutCloseSkipsDropped, MutAwaitUnderLock, MutAwaitIgnoresIndex,
-          MutAwaitNoGiveUp
+          MutAwaitNoGiveUp,
+          RecordProbes
 Importers == {1, 2}
 Owners == {1, 2}
 Layers == 1..NumLayers
@@ -148,6 +149,10 @@ apartVars == <<ap, clocks>>
 aheadVars == <<ahead, pclose>>
 vars == <<snapshots, blobs, index, workers, locks, owners, producer,
           starts, seen, bad, downloadVars, apartVars, aheadVars>>
+
+(* The next value of seen after the events in names. Only reachability    *)
+(* probes read seen, and recording splits states, so it is off otherwise. *)
+Note(names) == IF RecordProbes THEN seen \cup names ELSE seen
 
 IDs == 1..Len(snapshots)
 RECURSIVE Ancestry(_)
@@ -300,19 +305,19 @@ Validate(i) ==
     /\ workers[i].phase = "validate"
     /\ IF Survives(workers[i].handle)
        THEN /\ workers' = [workers EXCEPT ![i].phase = "advance"]
-            /\ seen' = seen \cup {"snapshotReuse"} \cup
+            /\ seen' = Note({"snapshotReuse"} \cup
                  (IF \E o \in Owners : workers[i].handle \in owners[o].pins.snaps
                   THEN {"sharedOwner"} ELSE {}) \cup
                  (IF ModelPrefetch /\ Demand(i) /\
                      workers[i].handle \in owners[AheadImporter].pins.snaps
                   THEN {"aheadReuse"} ELSE {}) \cup
-                 (IF ap[i][workers[i].layer] = "applied" THEN {"apartReuse"} ELSE {})
+                 (IF ap[i][workers[i].layer] = "applied" THEN {"apartReuse"} ELSE {}))
             /\ UNCHANGED index
        ELSE /\ workers' = [workers EXCEPT ![i].phase = Miss(i), ![i].handle = 0,
                   ![i].pins = [Pin(EmptyPins, workers[i].prefix) EXCEPT !.bytes = @ \cup
                       {b \in workers[i].pins.bytes : ModelApart /\ b >= workers[i].layer}]]
             /\ index' = [index EXCEPT ![Key(i)] = 0]
-            /\ seen' = seen \cup {"lostCandidate"}
+            /\ seen' = Note({"lostCandidate"})
     /\ UNCHANGED <<snapshots, blobs, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 BlobLookup(i) ==
@@ -333,7 +338,7 @@ CheckBlob(i) ==
     /\ workers[i].phase = "checkBlob"
     /\ workers' = [workers EXCEPT ![i].blobChoice = workers[i].layer \in blobs,
          ![i].phase = IF workers[i].layer \in blobs THEN "ready" ELSE "fetch"]
-    /\ seen' = IF workers[i].layer \in blobs THEN seen \cup {"blobReuse"} ELSE seen
+    /\ seen' = Note(IF workers[i].layer \in blobs THEN {"blobReuse"} ELSE {})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 FetchBad(i) == bad \cup
@@ -346,7 +351,7 @@ Fetch(i) ==
     /\ ~AwaitChain(i)
     /\ workers[i].phase = "fetch"
     /\ workers' = [workers EXCEPT ![i].phase = "reading", ![i].write = TRUE]
-    /\ seen' = seen \cup {"fetch"}
+    /\ seen' = Note({"fetch"})
     /\ bad' = FetchBad(i)
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, downloadVars, apartVars, aheadVars>>
 
@@ -358,7 +363,7 @@ FetchHeld(i) ==
     /\ workers[i].phase = "fetch"
     /\ workers[i].layer \in workers[i].aheads
     /\ workers' = [workers EXCEPT ![i].phase = "waitDl"]
-    /\ seen' = seen \cup {"fetch", "aheadUsed"}
+    /\ seen' = Note({"fetch", "aheadUsed"})
     /\ bad' = FetchBad(i)
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, downloadVars, apartVars, aheadVars>>
 
@@ -370,10 +375,10 @@ FetchJoin(i) ==
     /\ LET o == Src(workers[i].layer) IN
        /\ dl' = [dl EXCEPT ![o] = Join(o, i)]
        /\ workers' = [workers EXCEPT ![i].phase = "waitDl"]
-       /\ seen' = seen \cup {"fetch"} \cup
+       /\ seen' = Note({"fetch"} \cup
             (IF dl[o].phase = "none" THEN {} ELSE {"join"}) \cup
             (IF Prefetcher \in dl[o].holders \/ dl[o].owner = Prefetcher
-             THEN {"prefetchJoin"} ELSE {})
+             THEN {"prefetchJoin"} ELSE {}))
     /\ bad' = FetchBad(i)
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, pf, apartVars, aheadVars>>
 
@@ -391,9 +396,9 @@ FetchAhead(i, l) ==
     /\ l \notin blobs
     /\ dl' = [dl EXCEPT ![Src(l)] = Join(Src(l), i)]
     /\ workers' = [workers EXCEPT ![i].aheads = @ \cup {l}]
-    /\ seen' = seen \cup {"fetchAhead"}
+    /\ seen' = Note({"fetchAhead"}
          \cup (IF workers[i].aheads # {} THEN {"aheadSet"} ELSE {})
-         \cup (IF workers[i].first > 1 THEN {"aheadPastPrefix"} ELSE {})
+         \cup (IF workers[i].first > 1 THEN {"aheadPastPrefix"} ELSE {}))
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, pf, apartVars, aheadVars>>
 
 (* runFetch ends: the content lands, held by the download's lease.       *)
@@ -401,7 +406,7 @@ DownloadDone(o) ==
     /\ dl[o].phase = "running"
     /\ dl' = [dl EXCEPT ![o].phase = "done"]
     /\ blobs' = blobs \cup DoneBlobs(o)
-    /\ seen' = seen \cup {"downloadDone"}
+    /\ seen' = Note({"downloadDone"})
     /\ UNCHANGED <<snapshots, index, workers, locks, owners, producer, starts, bad, pf, apartVars, aheadVars>>
 
 DownloadFail(o) ==
@@ -409,7 +414,7 @@ DownloadFail(o) ==
     /\ dl[o].phase = "running"
     /\ dl' = [dl EXCEPT ![o].phase = "failed"]
     /\ blobs' = blobs \cup FailBlobs(o)
-    /\ seen' = seen \cup {"downloadFail"}
+    /\ seen' = Note({"downloadFail"})
     /\ UNCHANGED <<snapshots, index, workers, locks, owners, producer, starts, bad, pf, apartVars, aheadVars>>
 
 (* The phase after an importer links a done download's blob. *)
@@ -431,7 +436,7 @@ LeaveDownload(i) ==
                         ELSE [dl EXCEPT ![o] = Leave(dl[o], i)]
                /\ workers' = [workers EXCEPT ![i].phase = AfterLeave(i),
                                              ![i].pins.bytes = @ \cup {workers[i].layer}]
-    /\ seen' = seen \cup {"downloadUsed"}
+    /\ seen' = Note({"downloadUsed"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, pf, apartVars, aheadVars>>
 
 (* Reached only with MutLeaveBeforeLink: the link after the hold went.   *)
@@ -457,7 +462,7 @@ RetryDownload(i) ==
        /\ MutRetryOwn \/ AttemptOwner(i, o) # i
        /\ dl' = [dl EXCEPT ![o] = Retry(o, i)]
        /\ bad' = bad \cup (IF AttemptOwner(i, o) = i THEN {"ownRetry"} ELSE {})
-       /\ seen' = seen \cup RetrySeen(o, i)
+       /\ seen' = Note(RetrySeen(o, i))
     /\ workers' = [workers EXCEPT ![i].aheads = @ \ {workers[i].layer}]
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, pf, apartVars, aheadVars>>
 
@@ -469,7 +474,7 @@ OwnFailure(i) ==
        /\ AttemptPhase(i, o) = "failed"
        /\ AttemptOwner(i, o) = i
     /\ workers' = [workers EXCEPT ![i].phase = "cleanup"]
-    /\ seen' = seen \cup {"ownFailure"}
+    /\ seen' = Note({"ownFailure"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 
@@ -496,30 +501,30 @@ AwaitBlob(i) ==
     /\ workers[i].phase = "awaitBlob"
     /\ AwaitReady(workers[i].layer)
     /\ workers' = [workers EXCEPT ![i].phase = "lock"]
-    /\ seen' = seen \cup (IF pf[workers[i].layer].phase # "held" THEN {"awaitIndexed"} ELSE {"awaitHeld"})
+    /\ seen' = Note(IF pf[workers[i].layer].phase # "held" THEN {"awaitIndexed"} ELSE {"awaitHeld"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 AwaitGiveUp(i) ==
     /\ workers[i].phase = "awaitBlob"
     /\ AwaitHopeless(workers[i].layer)
     /\ workers' = [workers EXCEPT ![i].phase = "cleanup"]
-    /\ seen' = seen \cup {"awaitGiveUp"}
+    /\ seen' = Note({"awaitGiveUp"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 SlotAwait(i, l) ==
     /\ ap[i][l] = "awaitBlob"
     /\ AwaitReady(l)
     /\ ap' = [ap EXCEPT ![i][l] = IF MutAwaitUnderLock THEN "fetch" ELSE "lock"]
-    /\ seen' = seen \cup (IF pf[l].phase # "held" THEN {"awaitIndexed"} ELSE {"awaitHeld"})
+    /\ seen' = Note((IF pf[l].phase # "held" THEN {"awaitIndexed"} ELSE {"awaitHeld"})
          \cup (IF pf[l].phase # "held" /\ \E m \in Layers : m > l /\ clocks[m] = i
-               THEN {"awaitIndexedHoldingLater"} ELSE {})
+               THEN {"awaitIndexedHoldingLater"} ELSE {}))
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, downloadVars, clocks, aheadVars>>
 
 SlotAwaitGiveUp(i, l) ==
     /\ ap[i][l] = "awaitBlob"
     /\ AwaitHopeless(l)
     /\ ap' = [ap EXCEPT ![i][l] = "failed"]
-    /\ seen' = seen \cup {"awaitGiveUp"}
+    /\ seen' = Note({"awaitGiveUp"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, downloadVars, clocks, aheadVars>>
 
 (* An Await chain needs bytes it lacks: with no provider the layer fails  *)
@@ -528,7 +533,7 @@ NoProvider(i) ==
     /\ AwaitChain(i)
     /\ workers[i].phase = "fetch"
     /\ workers' = [workers EXCEPT ![i].phase = "cleanup"]
-    /\ seen' = seen \cup {"awaitedBlobGone"}
+    /\ seen' = Note({"awaitedBlobGone"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 (* Applying apart (ModelApart; import.go importChainApart).              *)
@@ -546,7 +551,7 @@ ApartStart(i) ==
                THEN IF AwaitChain(i) /\ ~MutAwaitUnderLock THEN "awaitBlob" ELSE "lock"
                ELSE @[l]]]
     /\ workers' = [workers EXCEPT ![i].phase = "await"]
-    /\ seen' = seen \cup {"apart"}
+    /\ seen' = Note({"apart"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad,
                    downloadVars, clocks, aheadVars>>
 
@@ -570,7 +575,7 @@ SlotLock(i, l) ==
     /\ IF WalkIndex(0, 1, l) > l
        THEN /\ ap' = [ap EXCEPT ![i][l] = "skipped"]
             /\ SlotEnd(i, l)
-            /\ seen' = seen \cup {"apartSkip"}
+            /\ seen' = Note({"apartSkip"})
        ELSE /\ ap' = [ap EXCEPT ![i][l] =
                     IF AwaitChain(i) /\ MutAwaitUnderLock THEN "awaitBlob" ELSE "fetch"]
             /\ UNCHANGED <<workers, dl, seen>>
@@ -589,13 +594,13 @@ SlotFetch(i, l) ==
        ELSE IF AwaitChain(i)
        THEN /\ ap' = [ap EXCEPT ![i][l] = "failed"]
             /\ SlotEnd(i, l)
-            /\ seen' = seen \cup {"awaitedBlobGone"}
+            /\ seen' = Note({"awaitedBlobGone"})
        ELSE /\ ap' = [ap EXCEPT ![i][l] = "waitDl"]
             /\ dl' = IF l \in workers[i].aheads THEN dl
                      ELSE [dl EXCEPT ![Src(l)] = Join(Src(l), i)]
-            /\ seen' = seen \cup {"fetch"} \cup
+            /\ seen' = Note({"fetch"} \cup
                  (IF l \notin workers[i].aheads /\ dl[Src(l)].phase # "none"
-                  THEN {"apartJoin"} ELSE {})
+                  THEN {"apartJoin"} ELSE {}))
             /\ UNCHANGED workers
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, pf,
                    clocks, aheadVars>>
@@ -610,7 +615,7 @@ SlotWait(i, l) ==
     /\ dl' = IF l \in workers[i].aheads THEN dl
              ELSE [dl EXCEPT ![Src(l)] = Leave(dl[Src(l)], i)]
     /\ ap' = [ap EXCEPT ![i][l] = "ready"]
-    /\ seen' = seen \cup {"downloadUsed"}
+    /\ seen' = Note({"downloadUsed"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, pf,
                    clocks, aheadVars>>
 
@@ -622,7 +627,7 @@ SlotRetry(i, l) ==
     /\ MutRetryOwn \/ AttemptOwner(i, Src(l)) # i
     /\ dl' = [dl EXCEPT ![Src(l)] = Retry(Src(l), i)]
     /\ bad' = bad \cup (IF AttemptOwner(i, Src(l)) = i THEN {"ownRetry"} ELSE {})
-    /\ seen' = seen \cup RetrySeen(Src(l), i)
+    /\ seen' = Note(RetrySeen(Src(l), i))
     /\ workers' = [workers EXCEPT ![i].aheads = @ \ {l}]
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, pf, apartVars,
                    aheadVars>>
@@ -633,7 +638,7 @@ SlotOwnFailure(i, l) ==
     /\ AttemptOwner(i, Src(l)) = i
     /\ ap' = [ap EXCEPT ![i][l] = "failed"]
     /\ SlotEnd(i, l)
-    /\ seen' = seen \cup {"ownFailure"}
+    /\ seen' = Note({"ownFailure"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, pf, clocks,
                    aheadVars>>
 
@@ -641,7 +646,7 @@ SlotOwnFailure(i, l) ==
 SlotApply(i, l) ==
     /\ ap[i][l] = "ready"
     /\ ap' = [ap EXCEPT ![i][l] = "applying"]
-    /\ seen' = seen \cup {"apply"}
+    /\ seen' = Note({"apply"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad,
                    downloadVars, clocks, aheadVars>>
 
@@ -650,8 +655,8 @@ SlotApplied(i, l) ==
     /\ ap[i][l] = "applying"
     /\ ap' = [ap EXCEPT ![i][l] = "applied"]
     /\ SlotEnd(i, l)
-    /\ seen' = seen \cup (IF \E m \in Layers : m < l /\ ap[i][m] \in SlotRunning
-                          THEN {"apartOutOfOrder"} ELSE {})
+    /\ seen' = Note(IF \E m \in Layers : m < l /\ ap[i][m] \in SlotRunning
+                     THEN {"apartOutOfOrder"} ELSE {})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, pf, clocks,
                    aheadVars>>
 
@@ -690,7 +695,7 @@ CommitApart(i) ==
     /\ ap' = [ap EXCEPT ![i][workers[i].layer] = "committed"]
     /\ bad' = bad \cup
          (IF Survives(workers[i].snapshotChoice) THEN {"commitAfterSnapshotChoice"} ELSE {})
-    /\ seen' = seen \cup {"apartCommit"}
+    /\ seen' = Note({"apartCommit"})
     /\ UNCHANGED <<blobs, locks, owners, producer, starts, downloadVars, clocks, aheadVars>>
 
 (* Prefetch (ModelPrefetch; dagql/cache_part_prefetch.go). Offers are   *)
@@ -706,7 +711,7 @@ PrefetchStart(l) ==
     /\ l \notin blobs
     /\ dl' = [dl EXCEPT ![Src(l)] = Join(Src(l), Prefetcher)]
     /\ pf' = [pf EXCEPT ![l].phase = "fetching"]
-    /\ seen' = seen \cup {"prefetchStart"}
+    /\ seen' = Note({"prefetchStart"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, apartVars, aheadVars>>
 
 (* A job finds the layer's blob stored (PrefetchContent fetched nothing)  *)
@@ -718,7 +723,7 @@ PrefetchHoldStored(l) ==
     /\ pf[l].phase = "none"
     /\ l \in blobs
     /\ pf' = [pf EXCEPT ![l].phase = "held"]
-    /\ seen' = seen \cup {"prefetchHoldStored"}
+    /\ seen' = Note({"prefetchHoldStored"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, dl, apartVars, aheadVars>>
 
 (* A job holds no blob for the layer: the blob left the store before      *)
@@ -738,7 +743,7 @@ PrefetchSettle(l) ==
     /\ AttemptPhase(Prefetcher, Src(l)) = "done"
     /\ pf' = [pf EXCEPT ![l].phase = IF MutPrefetchLeaveEarly THEN "linking" ELSE "held"]
     /\ dl' = [dl EXCEPT ![Src(l)] = Leave(dl[Src(l)], Prefetcher)]
-    /\ seen' = seen \cup {"prefetchHeld"}
+    /\ seen' = Note({"prefetchHeld"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, apartVars, aheadVars>>
 
 (* Reached only with MutPrefetchLeaveEarly: the link after the leave.     *)
@@ -754,8 +759,8 @@ PrefetchRetry(l) ==
     /\ AttemptPhase(Prefetcher, Src(l)) = "failed"
     /\ AttemptOwner(Prefetcher, Src(l)) # Prefetcher
     /\ dl' = [dl EXCEPT ![Src(l)] = Retry(Src(l), Prefetcher)]
-    /\ seen' = seen \cup {"prefetchRetry"} \cup
-         (IF "retryJoin" \in RetrySeen(Src(l), Prefetcher) THEN {"prefetchRetryJoin"} ELSE {})
+    /\ seen' = Note({"prefetchRetry"} \cup
+         (IF "retryJoin" \in RetrySeen(Src(l), Prefetcher) THEN {"prefetchRetryJoin"} ELSE {}))
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, pf, apartVars, aheadVars>>
 
 PrefetchGiveUp(l) ==
@@ -772,7 +777,7 @@ PrefetchCancel(l) ==
     /\ pf[l].phase = "fetching"
     /\ pf' = [pf EXCEPT ![l].phase = "gone"]
     /\ dl' = [dl EXCEPT ![Src(l)] = Drop(Src(l), Prefetcher)]
-    /\ seen' = seen \cup {"prefetchCancel"}
+    /\ seen' = Note({"prefetchCancel"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, apartVars, aheadVars>>
 
 (* The hold's lease is released: its offers retired (goneLocked, then     *)
@@ -781,7 +786,7 @@ PrefetchCancel(l) ==
 PrefetchExpire(l) ==
     /\ pf[l].phase = "held"
     /\ pf' = [pf EXCEPT ![l].phase = "gone"]
-    /\ seen' = seen \cup {"prefetchExpire"}
+    /\ seen' = Note({"prefetchExpire"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad, dl, apartVars, aheadVars>>
 
 (* checkAheadLocked: once a blob of an offer's chain is held, its chain   *)
@@ -804,7 +809,7 @@ AheadStart ==
     /\ starts' = starts + 1
     /\ dl' = [o \in Objects |-> Disown(dl[o], AheadImporter)]
     /\ ahead' = "live"
-    /\ seen' = seen \cup {"aheadStart"}
+    /\ seen' = Note({"aheadStart"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, bad, pf, apartVars, pclose>>
 
 (* importAhead's import returned its ref: kept (a.ref) while the ahead is *)
@@ -821,7 +826,7 @@ AheadEnd ==
                             expected |-> Recorded(w.prefix) \cap blobs]]
                     ELSE owners
        /\ ahead' = IF ~keep /\ ahead = "live" THEN "none" ELSE ahead
-       /\ seen' = seen \cup {IF keep THEN "aheadKept" ELSE "aheadReleased"}
+       /\ seen' = Note({IF keep THEN "aheadKept" ELSE "aheadReleased"})
     /\ workers' = [workers EXCEPT ![AheadImporter] = [@ EXCEPT !.phase = "done",
                      !.pins = EmptyPins, !.prefix = 0, !.handle = 0]]
     /\ UNCHANGED <<snapshots, blobs, index, locks, producer, starts, bad, downloadVars,
@@ -843,7 +848,7 @@ AheadFailed ==
 AheadDrop ==
     /\ ahead = "live"
     /\ ahead' = "dropped"
-    /\ seen' = seen \cup {"aheadDrop"}
+    /\ seen' = Note({"aheadDrop"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad,
                    downloadVars, apartVars, pclose>>
 
@@ -862,7 +867,7 @@ PrefetchClose ==
     /\ ModelPrefetch
     /\ pclose = "open"
     /\ pclose' = "closing"
-    /\ seen' = seen \cup {"prefetchClose"}
+    /\ seen' = Note({"prefetchClose"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, producer, starts, bad,
                    downloadVars, apartVars, ahead>>
 
@@ -897,10 +902,10 @@ Apply(i) ==
     /\ workers' = [workers EXCEPT ![i].phase = "applying", ![i].mount = TRUE]
     /\ bad' = bad \cup
          (IF Survives(workers[i].snapshotChoice) THEN {"applyAfterSnapshotChoice"} ELSE {})
-    /\ seen' = seen \cup {"apply"} \cup
+    /\ seen' = Note({"apply"} \cup
          (IF \E s \in IDs : ~snapshots[s].present /\
               <<snapshots[s].parent, snapshots[s].layer>> = Key(i)
-          THEN {"reapply"} ELSE {})
+          THEN {"reapply"} ELSE {}))
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, downloadVars, apartVars, aheadVars>>
 
 (* Snapshot commit attaches its resource in the metadata transaction.    *)
@@ -933,8 +938,8 @@ Advance(i) ==
        /\ dl' = IF held THEN [dl EXCEPT ![Src(workers[i].layer)] =
                                   Drop(Src(workers[i].layer), i)]
                 ELSE dl
-       /\ seen' = IF held /\ workers[i].snapshotChoice # 0
-                  THEN seen \cup {"aheadUnused"} ELSE seen
+       /\ seen' = Note(IF held /\ workers[i].snapshotChoice # 0
+                       THEN {"aheadUnused"} ELSE {})
        /\ ap' = [ap EXCEPT ![i][l] = "none"]
        /\ clocks' = [clocks EXCEPT ![l] = IF @ = i THEN 0 ELSE @]
     /\ locks' = [locks EXCEPT ![Key(i)] = 0]
@@ -954,7 +959,7 @@ Adopt(i, o) ==
           expected |-> Recorded(workers[i].prefix) \cap blobs]]
     /\ workers' = [workers EXCEPT ![i].phase = "done", ![i].pins = EmptyPins,
                                   ![i].prefix = 0, ![i].handle = 0]
-    /\ seen' = seen \cup {"adopt"}
+    /\ seen' = Note({"adopt"})
     /\ UNCHANGED <<snapshots, blobs, index, locks, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 (* A demand owner releases its ref. *)
@@ -970,7 +975,7 @@ Fail(i) ==
     /\ SourceCanFail \/ (AwaitChain(i) /\ (ahead # "live" \/ pclose # "open"))
     /\ workers[i].phase \notin {"idle", "done", "failed", "cleanup"}
     /\ workers' = [workers EXCEPT ![i].phase = "cleanup"]
-    /\ seen' = IF workers[i].prefix # 0 THEN seen \cup {"prefixFailure"} ELSE seen
+    /\ seen' = Note(IF workers[i].prefix # 0 THEN {"prefixFailure"} ELSE {})
     /\ UNCHANGED <<snapshots, blobs, index, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 (* Cleanup lets go of every download the importer holds (dropFetch, and   *)
@@ -993,8 +998,8 @@ Cleanup(i) ==
                      IF \E l \in workers[i].aheads : l # workers[i].layer /\ Src(l) = o
                      THEN dl[o] ELSE Drop(o, i)]
              ELSE LeaveAll(i)
-    /\ seen' = IF \E l \in Layers : l > workers[i].layer /\ ap[i][l] = "applied"
-               THEN seen \cup {"apartReleaseApplied"} ELSE seen
+    /\ seen' = Note(IF \E l \in Layers : l > workers[i].layer /\ ap[i][l] = "applied"
+                    THEN {"apartReleaseApplied"} ELSE {})
     /\ UNCHANGED <<snapshots, blobs, index, owners, producer, starts, bad, pf, aheadVars>>
 
 (* GC may remove an unowned suffix or whole chain. Index rows remain hints. *)
@@ -1004,7 +1009,7 @@ Prune(s) ==
        /\ removed \cap PinnedSnapshots = {}
        /\ snapshots' = [a \in IDs |->
             IF a \in removed THEN [snapshots[a] EXCEPT !.present = FALSE] ELSE snapshots[a]]
-    /\ seen' = seen \cup {"prune"}
+    /\ seen' = Note({"prune"})
     /\ UNCHANGED <<blobs, index, workers, locks, owners, producer, starts, bad, downloadVars, apartVars, aheadVars>>
 
 PruneBlob(b) ==
@@ -1035,7 +1040,7 @@ ExportBlob ==
        ELSE /\ producer' = [producer EXCEPT !.phase = "register",
                                               !.pins.bytes = @ \cup {producer.layer}]
             /\ blobs' = blobs \cup {producer.layer}
-    /\ seen' = seen \cup {IF producer.layer \in blobs THEN "exportExisting" ELSE "exportGenerated"}
+    /\ seen' = Note({IF producer.layer \in blobs THEN "exportExisting" ELSE "exportGenerated"})
     /\ UNCHANGED <<snapshots, index, workers, locks, owners, starts, bad, downloadVars, apartVars, aheadVars>>
 
 ExportPinBlob ==
@@ -1070,7 +1075,7 @@ ExportRegister ==
 Consume ==
     /\ producer.phase = "provider"
     /\ producer' = [producer EXCEPT !.phase = "release"]
-    /\ seen' = seen \cup {"consume"}
+    /\ seen' = Note({"consume"})
     /\ UNCHANGED <<snapshots, blobs, index, workers, locks, owners, starts, bad, downloadVars, apartVars, aheadVars>>
 
 ExportRelease ==

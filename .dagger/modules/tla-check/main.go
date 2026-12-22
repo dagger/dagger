@@ -559,7 +559,13 @@ func (m *TlaCheck) One(
 				kept = append(kept, line)
 			}
 		}
-		ctr = ctr.WithNewFile("/spec/"+cfgPath, strings.Join(kept, "\n"))
+		cfg = strings.Join(kept, "\n")
+		if define != "" {
+			// A probe may read SnapshotChain's seen, which is recorded only
+			// on request.
+			cfg = strings.Replace(cfg, "RecordProbes = FALSE", "RecordProbes = TRUE", 1)
+		}
+		ctr = ctr.WithNewFile("/spec/"+cfgPath, cfg)
 	}
 
 	return runTLX(ctx, ctr, model, cfgPath, "auto")
