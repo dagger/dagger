@@ -74,7 +74,9 @@ type CacheDecision struct {
 	// function that missed by its own key, how many plans of what the function
 	// read at other commits were made again before the function ran or a
 	// record answered the call (HitRoute CacheHitRouteReadRecord), and how
-	// many steps those made: what a check that fails costs.
+	// many steps those made: what a check that fails costs. They, and the
+	// facts below up to ReadUnrecordedCall, are the work of the caller that did
+	// it, and a caller that joined the call reports none of them.
 	ReadPlansChecked int
 	ReadStepsChecked int
 	// ReadStepsByManifest is how many of those steps were answered by their
@@ -104,7 +106,9 @@ type CacheDecision struct {
 	// was answered by, encoded as dagger.io/cache.call.reads carries it
 	// (encodeCallReads), for the remote cache to send with the call. When the
 	// record is larger than the attribute may be it is left out, and
-	// CallReadsOmittedBytes says what it compressed to.
+	// CallReadsOmittedBytes says what it compressed to. A caller that joined
+	// the call reports it as the caller that ran it does: of identical calls
+	// in a session only one has a span, and it may be the one that joined.
 	CallReads             string
 	CallReadsOmittedBytes int
 
