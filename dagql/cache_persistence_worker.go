@@ -35,6 +35,9 @@ func (c *Cache) Checkpoint(ctx context.Context) error {
 	if !c.blobBacked {
 		return errors.New("checkpoint: the cache has no blob store")
 	}
+	if c.follower {
+		return errors.New("checkpoint: the cache is a copy of a store another process writes")
+	}
 	op, err := c.beginCacheOperation()
 	if err != nil {
 		return err
@@ -48,8 +51,16 @@ func (c *Cache) Checkpoint(ctx context.Context) error {
 	if err := c.persistCurrentState(ctx); err != nil {
 		return err
 	}
+	// A follower's read transaction keeps the log from being truncated, and a
+	// TRUNCATE checkpoint then waits for it: with a follower attached the
+	// checkpoint only copies what it can, and the log grows until the
+	// follower's transaction ends (AttachFollower).
+	mode := "TRUNCATE"
+	if c.followers.Load() > 0 {
+		mode = "PASSIVE"
+	}
 	var busy, logFrames, copied int
-	if err := c.sqlDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &copied); err != nil {
+	if err := c.sqlDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &logFrames, &copied); err != nil {
 		return fmt.Errorf("checkpoint: saved, but truncating the write-ahead log failed: %w", err)
 	}
 	if busy != 0 {
@@ -482,8 +493,14 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			return fmt.Errorf("insert imported_layer_diff_index (%s,%s,%s): %w", row.ParentSnapshotID, row.DiffID, row.SnapshotID, err)
 		}
 	}
+	if err := c.writeSaveLog(ctx, q, snapshot, db == c.sqlDB); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit persistence mirror tx: %w", err)
+	}
+	if snapshot.clearedSaveLog {
+		c.saveLogReset = false
 	}
 	snapshot.written = 0
 	for i := range snapshot.results {

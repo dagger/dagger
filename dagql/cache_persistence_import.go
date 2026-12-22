@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/persistdb"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -19,9 +18,17 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) importPersistedState(ctx context.Context) error {
-	if c.pdb == nil {
+	return c.importPersistedStateFrom(ctx, c.pdb)
+}
+
+// importPersistedStateFrom restores the cache from the store q reads: the
+// cache's own database, or, for a follower, one read transaction of it, so
+// that every table is read as of one save.
+//
+//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
+func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queries) error {
+	if q == nil {
 		return nil
 	}
 	importRunID := c.nextImportRunID()
@@ -51,21 +58,21 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	if c.blobBacked {
 		layers = c.storedLayers
 	}
-	listImportedResultRows(lists, listCtx, &resultRows, layers, c.persistSeed, c.pdb.EachMirrorResult)
-	listMirrorRows(lists, listCtx, "eq_classes", &eqClassRows, c.pdb.ListMirrorEqClasses)
-	listMirrorRows(lists, listCtx, "eq_class_digests", &eqClassDigestRows, c.pdb.ListMirrorEqClassDigests)
-	listMirrorRows(lists, listCtx, "terms", &termRows, c.pdb.ListMirrorTerms)
-	listMirrorRows(lists, listCtx, "term_inputs", &termInputRows, c.pdb.ListMirrorTermInputs)
-	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, c.pdb.ListMirrorResultOutputEqClasses)
-	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, c.pdb.ListMirrorPersistedEdges)
-	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, c.pdb.ListMirrorResultCalls)
-	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, c.pdb.ListMirrorResultTaught)
-	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, c.pdb.ListMirrorResultDeps)
-	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, c.pdb.ListMirrorResultSnapshotLinks)
-	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, c.pdb.ListMirrorSnapshotContentLinks)
-	listMirrorRows(lists, listCtx, "snapshot_content_hashes", &snapshotContentHashRows, c.pdb.ListMirrorSnapshotContentHashes)
-	listMirrorRows(lists, listCtx, "imported_layer_blob_index", &importedLayerBlobRows, c.pdb.ListMirrorImportedLayerBlobIndex)
-	listMirrorRows(lists, listCtx, "imported_layer_diff_index", &importedLayerDiffRows, c.pdb.ListMirrorImportedLayerDiffIndex)
+	listImportedResultRows(lists, listCtx, &resultRows, layers, c.persistSeed, q.EachMirrorResult)
+	listMirrorRows(lists, listCtx, "eq_classes", &eqClassRows, q.ListMirrorEqClasses)
+	listMirrorRows(lists, listCtx, "eq_class_digests", &eqClassDigestRows, q.ListMirrorEqClassDigests)
+	listMirrorRows(lists, listCtx, "terms", &termRows, q.ListMirrorTerms)
+	listMirrorRows(lists, listCtx, "term_inputs", &termInputRows, q.ListMirrorTermInputs)
+	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, q.ListMirrorResultOutputEqClasses)
+	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, q.ListMirrorPersistedEdges)
+	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, q.ListMirrorResultCalls)
+	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, q.ListMirrorResultTaught)
+	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, q.ListMirrorResultDeps)
+	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, q.ListMirrorResultSnapshotLinks)
+	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, q.ListMirrorSnapshotContentLinks)
+	listMirrorRows(lists, listCtx, "snapshot_content_hashes", &snapshotContentHashRows, q.ListMirrorSnapshotContentHashes)
+	listMirrorRows(lists, listCtx, "imported_layer_blob_index", &importedLayerBlobRows, q.ListMirrorImportedLayerBlobIndex)
+	listMirrorRows(lists, listCtx, "imported_layer_diff_index", &importedLayerDiffRows, q.ListMirrorImportedLayerDiffIndex)
 	if err := lists.Wait(); err != nil {
 		return err
 	}
@@ -85,7 +92,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	var writes uint64
 	trusted := false
 	if c.blobBacked {
-		val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyBundleWrites)
+		val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyBundleWrites)
 		if err != nil {
 			return fmt.Errorf("read the write count: %w", err)
 		}
@@ -106,62 +113,11 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 		c.initEgraphLocked()
 		var highestStamp uint64
 
-		var maxEqClassID eqClassID
-		for _, row := range eqClassRows {
-			eqID := eqClassID(row.ID)
-			if eqID == 0 {
-				return fmt.Errorf("import eq_class: zero ID")
-			}
-			if eqID > maxEqClassID {
-				maxEqClassID = eqID
-			}
-		}
-		c.egraphParents = make([]eqClassID, maxEqClassID+1)
-		c.egraphRanks = make([]uint8, maxEqClassID+1)
-		// The imported terms and entries count their uses as they come.
-		c.egraphUses = make([]uint32, maxEqClassID+1)
 		c.liveEqClasses = 0
-		for _, row := range eqClassRows {
-			eqID := eqClassID(row.ID)
-			c.egraphParents[eqID] = eqID
-			if c.eqClassToDigests[eqID] == nil {
-				c.eqClassToDigests[eqID] = newIDSet[string]()
-			}
+		if err := c.installEqClassesLocked(eqClassRows, eqClassDigestRows); err != nil {
+			return err
 		}
-		// Classes keep the numbers they were saved under; the numbers no saved
-		// class holds are free for new classes, lowest first.
-		c.freeEqClassIDs = nil
-		for id := maxEqClassID; id >= 1; id-- {
-			if c.egraphParents[id] == 0 {
-				c.freeEqClassIDs = append(c.freeEqClassIDs, id)
-			}
-		}
-
-		for _, row := range eqClassDigestRows {
-			eqID := eqClassID(row.EqClassID)
-			if eqID == 0 {
-				return fmt.Errorf("import eq_class_digest %q: zero eq_class_id", row.Digest)
-			}
-			if c.egraphParents[eqID] == 0 {
-				return fmt.Errorf("import eq_class_digest %q: missing eq_class %d", row.Digest, eqID)
-			}
-			if row.Digest == "" {
-				return fmt.Errorf("import eq_class_digest: empty digest for eq_class %d", eqID)
-			}
-			c.egraphDigestToClass[row.Digest] = eqID
-			digests := c.eqClassToDigests[eqID]
-			if digests == nil {
-				digests = newIDSet[string]()
-				c.eqClassToDigests[eqID] = digests
-			}
-			digests.Insert(row.Digest)
-			if row.Label != "" {
-				c.eqClassExtraDigests[eqID] = withExtraDigests(c.eqClassExtraDigests[eqID], call.ExtraDigest{
-					Digest: digest.Digest(row.Digest),
-					Label:  row.Label,
-				})
-			}
-		}
+		c.rebuildFreeEqClassesLocked()
 
 		var maxResultID sharedResultID
 		for i := range resultRows {
@@ -177,101 +133,13 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 				indexed[resultID] = struct{}{}
 			}
 
-			env := row.env
-			if env == nil {
-				return fmt.Errorf("import result %d: empty self payload", resultID)
+			decode, err := c.installResultLocked(ctx, importRunID, row)
+			if err != nil {
+				return err
 			}
-			if row.envErr != nil {
-				return fmt.Errorf("import result %d self payload: %w", resultID, row.envErr)
-			}
-			if env.Kind == "" {
-				return fmt.Errorf("import result %d: empty self payload kind", resultID)
-			}
-			if env.Version != persistedResultEnvelopeVersion {
-				return fmt.Errorf("import result %d: unsupported self payload version %d", resultID, env.Version)
-			}
-
-			frame := row.frame
-			if frame == nil {
-				return fmt.Errorf("import result %d: empty call_frame_json", resultID)
-			}
-			if row.frameErr != nil {
-				return fmt.Errorf("import result %d call_frame_json: %w", resultID, row.frameErr)
-			}
-
-			// The decline mark goes back onto the entry, not into the
-			// envelope a record of it is captured from. The session binding
-			// goes onto the entry and stays in the envelope, which a record
-			// sent from the restored entry carries.
-			persistDeclined := env.PersistDeclined
-			env.PersistDeclined = false
-			// The Cloud's stored record's run goes onto the entry like the
-			// decline mark. An engine's saves name none.
-			run, runRan := env.Run, runRanBy(env.RunRan)
-			env.Run, env.RunRan = nil, 0
-			res := &sharedResult{
-				id:                    resultID,
-				imported:              env.Imported,
-				persistDeclined:       persistDeclined,
-				boundSession:          env.BoundSession,
-				run:                   run,
-				runRan:                runRan,
-				isObject:              env.Kind == persistedResultKindObject,
-				sessionResourceHandle: env.SessionResourceHandle,
-				expiresAtUnix:         row.ExpiresAtUnix,
-				replacements:          uint64(row.Replacements),
-				createdAtUnixNano:     row.CreatedAtUnixNano,
-				lastUsedAtUnixNano:    row.LastUsedAtUnixNano,
-				description:           internString(row.Description),
-				recordType:            internString(row.RecordType),
-				persistedEnvelope:     env,
-				changedAt:             uint64(row.ChangeStamp),
-			}
-			res.payloadBytes.Store(persistedEnvelopePayloadBytes(env))
-			res.storeResultCall(frame)
-			c.traceResultCallFrameUpdated(ctx, res, "import_persisted_result", nil, frame)
-			if row.CloudHoldingNumber != 0 {
-				// The Cloud holding comes back before the saved offers attach
-				// to it.
-				res.noteCloudCopyLocked(uint64(row.CloudHoldingNumber), row.CloudHoldingStored, row.CloudHoldingExpiresAtUnix)
-			}
-
-			if c.blobBacked {
-				// A blob-backed cache never decodes a value: it keeps every
-				// record as it was saved, which placement copies into
-				// bundles, and takes back its stored parts.
-				if err := c.restoreStoredPartsLocked(res, row); err != nil {
-					return fmt.Errorf("import result %d stored parts: %w", resultID, err)
-				}
-				if body := row.body; body != nil {
-					// As merge measured it: the call and the envelope
-					// encoded.
-					c.setStoredRecordBytesLocked(res, int64(row.callFrameBytes)+int64(body.envelopeBytes))
-					c.setStoredBodyLocked(res, env, body)
-					res.partFacts = row.parts
-				}
-			} else if env.Kind == persistedResultKindNull {
-				// An attached absent value keeps its row identity, recorded
-				// call, requirements and list position: its self is the
-				// invalid nullable wrapper of the declared type, never a
-				// missing value.
-				absent, err := persistedAbsentValue(frame)
-				if err != nil {
-					return fmt.Errorf("import result %d null self payload: %w", resultID, err)
-				}
-				res.self = absent
-				res.hasValue = true
-				c.tracePersistedPayloadImportedEager(ctx, importRunID, resultID, "", "nil")
-			} else {
+			if decode {
 				eagerDecodeResultIDs = append(eagerDecodeResultIDs, resultID)
 			}
-			c.putResultLocked(res)
-			// What the database holds of the record is the record as it is
-			// installed now: anything the restore changes of it from here
-			// on moves the count, and the next save compares the record with
-			// the saved bytes (keptFromImportedRows).
-			row.recordWrites = res.payloadMu.writes.Load()
-			c.traceImportResultLoaded(ctx, importRunID, resultID, frame)
 			if stamp := uint64(row.ChangeStamp); stamp > highestStamp {
 				highestStamp = stamp
 			}
@@ -287,267 +155,53 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 		}
 
 		for _, row := range resultCallRows {
-			res := c.resultsByID[sharedResultID(row.ResultID)]
-			if res == nil {
-				return fmt.Errorf("import result_call %d: missing result", row.ResultID)
+			if err := c.installResultCallLocked(row); err != nil {
+				return err
 			}
-			kept, err := decodeKeptCall(row.Call, digest.Digest(row.RequestDigest))
-			if err != nil {
-				return fmt.Errorf("import result_call %d: %w", row.ResultID, err)
-			}
-			if kept == nil {
-				// A call the Cloud doesn't keep, saved before it stopped
-				// keeping them: a save writes the calls kept in memory.
-				continue
-			}
-			calls := res.callsStateLocked()
-			if calls.byRequest == nil {
-				calls.byRequest = make(map[digest.Digest]*keptCall)
-			}
-			calls.byRequest[kept.id.recipe] = kept
-			c.indexKeptCallLocked(res, kept)
 		}
 
 		// An entry's taught content digests come back in order, with how many
 		// its saved frame had taken; the body worker gives it the rest once
 		// it starts (queueRestoredTaughtContent).
 		for _, row := range resultTaughtRows {
-			res := c.resultsByID[sharedResultID(row.ResultID)]
-			if res == nil {
-				return fmt.Errorf("import result_taught %d: missing result", row.ResultID)
-			}
-			t := res.taughtStateLocked()
-			if row.Position != int64(len(t.digests)) {
-				return fmt.Errorf("import result_taught %d: position %d after %d", row.ResultID, row.Position, len(t.digests))
-			}
-			t.digests = append(t.digests, digest.Digest(row.Digest))
-			if row.Given && t.given == len(t.digests)-1 {
-				t.given++
-			}
-			if t.given < len(t.digests) && (len(c.restoredTaught) == 0 || c.restoredTaught[len(c.restoredTaught)-1] != res) {
-				c.restoredTaught = append(c.restoredTaught, res)
+			if err := c.installResultTaughtLocked(row); err != nil {
+				return err
 			}
 		}
 
 		for _, row := range persistedEdgeRows {
-			resultID := sharedResultID(row.ResultID)
-			if resultID == 0 {
-				return fmt.Errorf("import persisted_edge: zero result ID")
+			if err := c.installPersistedEdgeLocked(ctx, row); err != nil {
+				return err
 			}
-			res := c.resultsByID[resultID]
-			if res == nil {
-				return fmt.Errorf("import persisted_edge %d: missing result", resultID)
-			}
-			if c.persistedEdgesByResult == nil {
-				c.persistedEdgesByResult = make(map[sharedResultID]persistedEdge)
-			}
-			edge := persistedEdge{
-				resultID:          resultID,
-				createdAtUnixNano: row.CreatedAtUnixNano,
-				expiresAtUnix:     row.ExpiresAtUnix,
-				unpruneable:       row.Unpruneable,
-			}
-			if edge.unpruneable {
-				edge.expiresAtUnix = 0
-				res.expiresAtUnix = 0
-			}
-			c.persistedEdgesByResult[resultID] = edge
-			c.incrementIncomingOwnershipLocked(ctx, res)
 		}
 
-		type importTermInput struct {
-			position       int
-			inputEqClassID eqClassID
-			provenanceKind egraphInputProvenanceKind
-		}
-		inputsByTermID := make(map[egraphTermID][]importTermInput, len(termRows))
-		for _, row := range termInputRows {
-			termID := egraphTermID(row.TermID)
-			if termID == 0 {
-				return fmt.Errorf("import term_input: zero term_id")
-			}
-			provenance, ok := parseEgraphInputProvenanceKind(row.ProvenanceKind)
-			if !ok {
-				return fmt.Errorf("import term_input %d/%d: unsupported provenance %q", row.TermID, row.Position, row.ProvenanceKind)
-			}
-			inputsByTermID[termID] = append(inputsByTermID[termID], importTermInput{
-				position:       int(row.Position),
-				inputEqClassID: eqClassID(row.InputEqClassID),
-				provenanceKind: provenance,
-			})
-		}
-
-		var maxTermID egraphTermID
-		for _, row := range termRows {
-			termID := egraphTermID(row.ID)
-			if termID == 0 {
-				return fmt.Errorf("import term: zero ID")
-			}
-			if termID > maxTermID {
-				maxTermID = termID
-			}
-
-			inputs := inputsByTermID[termID]
-			slices.SortFunc(inputs, func(a, b importTermInput) int {
-				switch {
-				case a.position < b.position:
-					return -1
-				case a.position > b.position:
-					return 1
-				default:
-					return 0
-				}
-			})
-			inputEqIDs := make([]eqClassID, 0, len(inputs))
-			inputProvenance := make([]egraphInputProvenanceKind, 0, len(inputs))
-			for idx, input := range inputs {
-				if input.position != idx {
-					return fmt.Errorf("import term %d inputs: missing position %d", termID, idx)
-				}
-				inputEqIDs = append(inputEqIDs, c.findEqClassLocked(input.inputEqClassID))
-				inputProvenance = append(inputProvenance, input.provenanceKind)
-			}
-
-			selfDigest := normalizeImportedDigest(row.SelfDigest)
-			outputEqID := c.findEqClassLocked(eqClassID(row.OutputEqClassID))
-			termDigest := calcEgraphTermDigest(selfDigest, inputEqIDs)
-			if row.TermDigest != "" && row.TermDigest != termDigest {
-				return fmt.Errorf("import term %d digest mismatch: stored=%s rebuilt=%s", termID, row.TermDigest, termDigest)
-			}
-
-			term := newEgraphTerm(termID, selfDigest, inputEqIDs, outputEqID)
-			c.egraphTerms[termID] = term
-			c.useTermLocked(term)
-			c.termInputProvenance[termID] = inputProvenance
-			c.egraphTermsByTermDigest.Insert(term.termDigest, termID)
-			for _, inputEqID := range inputEqIDs {
-				if inputEqID == 0 {
-					continue
-				}
-				c.inputEqClassToTerms.Insert(inputEqID, termID)
-			}
-			c.outputEqClassToTerms.Insert(outputEqID, termID)
-			c.traceTermCreated(ctx, "import", importRunID, term)
+		maxTermID, err := c.installTermsLocked(ctx, importRunID, termRows, termInputRows)
+		if err != nil {
+			return err
 		}
 
 		for _, row := range resultOutputEqClassRows {
-			resultID := sharedResultID(row.ResultID)
-			res := c.resultsByID[resultID]
-			if res == nil {
-				return fmt.Errorf("import result_output_eq_class: missing result %d", row.ResultID)
+			if err := c.installResultOutputEqClassLocked(row); err != nil {
+				return err
 			}
-			outputEqID := c.findEqClassLocked(eqClassID(row.EqClassID))
-			if outputEqID == 0 {
-				return fmt.Errorf("import result_output_eq_class: missing eq_class %d", row.EqClassID)
-			}
-			c.addResultOutputEqClassLocked(resultID, outputEqID)
 		}
 
 		for _, row := range resultDepRows {
-			parentID := sharedResultID(row.ParentResultID)
-			parent := c.resultsByID[parentID]
-			if parent == nil {
-				return fmt.Errorf("import result_dep: missing parent result %d", row.ParentResultID)
+			if err := c.installResultDepLocked(ctx, importRunID, row); err != nil {
+				return err
 			}
-			depID := sharedResultID(row.DepResultID)
-			if c.resultsByID[depID] == nil {
-				return fmt.Errorf("import result_dep: missing dep result %d", row.DepResultID)
-			}
-			dep := c.resultsByID[depID]
-			parent.deps.add(depID)
-			c.rememberDependencyEdgeLocked(parent, dep)
-			c.incrementIncomingOwnershipLocked(ctx, dep)
-			c.traceImportResultDepLoaded(ctx, importRunID, parentID, depID)
-			c.traceExplicitDepAdded(ctx, parentID, depID, "import")
 		}
 
 		for _, row := range resultSnapshotRows {
-			resultID := sharedResultID(row.ResultID)
-			res := c.resultsByID[resultID]
-			if res == nil {
-				return fmt.Errorf("import result_snapshot_link: missing result %d", row.ResultID)
-			}
-			var outputPath PersistedRefPath
-			if err := json.Unmarshal([]byte(row.OutputPath), &outputPath); err != nil {
-				return fmt.Errorf("snapshot output path: %w", err)
-			}
-			pathKey, err := canonicalPath(outputPath)
-			if err != nil {
+			if err := c.installResultSnapshotLinkLocked(ctx, importRunID, row); err != nil {
 				return err
 			}
-			res.payloadMu.Lock()
-			snapshots := res.snapshotState()
-			snapshots.ownerLinks = append(snapshots.ownerLinks, PersistedSnapshotRefLink{
-				OutputPath: outputPath,
-				RefKey:     row.RefKey,
-				Role:       row.Role,
-			})
-			res.payloadMu.Unlock()
-			c.traceImportResultSnapshotLinkLoaded(ctx, importRunID, resultID, row.RefKey, row.Role, pathKey)
 		}
 
-		if err := c.validateStoredOwnershipLocked(); err != nil {
-			return err
-		}
-		if err := c.restoreOfferOwnersLocked(ctx); err != nil {
-			return err
-		}
 		var finalErr error
-		finalOffers, finalErr = c.restoredFinalOffersLocked()
+		finalOffers, finalErr = c.finishRestoredResultsLocked(ctx, nil)
 		if finalErr != nil {
 			return finalErr
-		}
-		for _, res := range c.resultsByID {
-			if res.hasValue {
-				res.persistedEnvelope = nil
-			} else if env := res.persistedEnvelope; env != nil && len(env.PendingOffers) > 0 {
-				// The offers are the entry's now, which saves and captures
-				// read (attachedOffersLocked): the envelope it keeps holds
-				// none, as a merged record's doesn't
-				// (installMergedRecordLocked).
-				kept := *env
-				kept.PendingOffers = nil
-				res.persistedEnvelope = &kept
-			}
-			res.onRelease = joinOnRelease(c.resultSnapshotLeaseCleanup(res), res.onRelease)
-		}
-
-		// recomputeRequiredSessionResourcesLocked reads each dep's STORED
-		// set, so a result must be recomputed after all of its deps or a
-		// parent visited first inherits nothing from them.
-		const (
-			requiredRecomputePending = iota + 1
-			requiredRecomputeDone
-		)
-		recomputeState := make(map[sharedResultID]int, len(c.resultsByID))
-		var recomputeDepsFirst func(res *sharedResult) error
-		recomputeDepsFirst = func(res *sharedResult) error {
-			switch recomputeState[res.id] {
-			case requiredRecomputeDone:
-				return nil
-			case requiredRecomputePending:
-				return fmt.Errorf("recompute imported required session resources: dependency cycle through result %d", res.id)
-			}
-			recomputeState[res.id] = requiredRecomputePending
-			for _, depID := range res.deps {
-				dep := c.resultsByID[depID]
-				if dep == nil {
-					return fmt.Errorf("recompute imported required session resources: missing dep result %d of result %d", depID, res.id)
-				}
-				if err := recomputeDepsFirst(dep); err != nil {
-					return err
-				}
-			}
-			if _, err := c.recomputeRequiredSessionResourcesLocked(res); err != nil {
-				return fmt.Errorf("recompute imported required session resources for result %d: %w", res.id, err)
-			}
-			recomputeState[res.id] = requiredRecomputeDone
-			return nil
-		}
-		for _, res := range c.resultsByID {
-			if err := recomputeDepsFirst(res); err != nil {
-				return err
-			}
 		}
 
 		c.restoreDigestPostingsLocked()
@@ -743,6 +397,87 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	}
 	c.persistKept = kept
 	return nil
+}
+
+// finishRestoredResultsLocked takes the steps of a restore that look at each
+// entry once the entries, their dependencies and their offers are installed,
+// for every entry (only is nil) or for the entries only names: it checks the
+// references of their records, attaches their saved offers, reads the
+// offers a completed output has made obsolete, which the caller settles
+// (settleRestoredOffers), gives each its release and recomputes the session
+// resources each requires. Requires egraphMu for writing.
+func (c *Cache) finishRestoredResultsLocked(ctx context.Context, only map[sharedResultID]struct{}) ([]restoredFinalOffer, error) {
+	if err := c.validateStoredOwnershipLocked(only); err != nil {
+		return nil, err
+	}
+	if err := c.restoreOfferOwnersLocked(ctx, only); err != nil {
+		return nil, err
+	}
+	finalOffers, err := c.restoredFinalOffersLocked(only)
+	if err != nil {
+		return nil, err
+	}
+	for res := range c.restoredResultsLocked(only) {
+		if res.hasValue {
+			res.persistedEnvelope = nil
+		} else if env := res.persistedEnvelope; env != nil && len(env.PendingOffers) > 0 {
+			// The offers are the entry's now, which saves and captures
+			// read (attachedOffersLocked): the envelope it keeps holds
+			// none, as a merged record's doesn't
+			// (installMergedRecordLocked).
+			kept := *env
+			kept.PendingOffers = nil
+			res.persistedEnvelope = &kept
+		}
+		res.onRelease = joinOnRelease(c.resultSnapshotLeaseCleanup(res), res.onRelease)
+	}
+
+	// recomputeRequiredSessionResourcesLocked reads each dep's STORED
+	// set, so a result must be recomputed after all of its deps or a
+	// parent visited first inherits nothing from them. The deps that only
+	// leaves out kept the set they were restored with.
+	const (
+		requiredRecomputePending = iota + 1
+		requiredRecomputeDone
+	)
+	visits := len(c.resultsByID)
+	if only != nil {
+		visits = len(only)
+	}
+	recomputeState := make(map[sharedResultID]int, visits)
+	var recomputeDepsFirst func(res *sharedResult) error
+	recomputeDepsFirst = func(res *sharedResult) error {
+		switch recomputeState[res.id] {
+		case requiredRecomputeDone:
+			return nil
+		case requiredRecomputePending:
+			return fmt.Errorf("recompute imported required session resources: dependency cycle through result %d", res.id)
+		}
+		recomputeState[res.id] = requiredRecomputePending
+		for _, depID := range res.deps {
+			dep := c.resultsByID[depID]
+			if dep == nil {
+				return fmt.Errorf("recompute imported required session resources: missing dep result %d of result %d", depID, res.id)
+			}
+			if _, named := only[depID]; only != nil && !named {
+				continue
+			}
+			if err := recomputeDepsFirst(dep); err != nil {
+				return err
+			}
+		}
+		if _, err := c.recomputeRequiredSessionResourcesLocked(res); err != nil {
+			return fmt.Errorf("recompute imported required session resources for result %d: %w", res.id, err)
+		}
+		recomputeState[res.id] = requiredRecomputeDone
+		return nil
+	}
+	for res := range c.restoredResultsLocked(only) {
+		if err := recomputeDepsFirst(res); err != nil {
+			return nil, err
+		}
+	}
+	return finalOffers, nil
 }
 
 // listMirrorRows lists one table of the persistence store into dst.

@@ -15,9 +15,9 @@ type restoredFinalOffer struct {
 // outputs may have an obsolete offer, whose hold ends only after link restore.
 // Rows map their outputs on all cores: mapping decodes one row's payload and
 // reads only that row.
-func (c *Cache) restoredFinalOffersLocked() ([]restoredFinalOffer, error) {
+func (c *Cache) restoredFinalOffersLocked(only map[sharedResultID]struct{}) ([]restoredFinalOffer, error) {
 	rows := make([]*sharedResult, 0, len(c.resultsByID))
-	for _, row := range c.resultsByID {
+	for row := range c.restoredResultsLocked(only) {
 		// A record a blob-backed cache holds compressed has no offers: the
 		// Cloud drops every offer a merge carries.
 		if row.persistedEnvelope != nil && row.stored == nil {
