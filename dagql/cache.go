@@ -5601,7 +5601,7 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, fmt.Errorf("attach dependency result: %w", err)
 	}
@@ -8727,7 +8727,8 @@ func (c *Cache) getOrInitCallInner(
 	if shareable {
 		probeOut = &probe
 	}
-	hitRes, hit, err := c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, probeOut)
+	var missInputs [][]digest.Digest
+	hitRes, hit, err := c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, probeOut, &missInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -8749,7 +8750,7 @@ func (c *Cache) getOrInitCallInner(
 		// still answer it (serveFromReads).
 		return nil, readVerifyMissFor(req)
 	}
-	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, profOp.ID()); ev != nil {
+	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, missInputs, profOp.ID()); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
 	if c.testAfterLookupMiss != nil {
@@ -9275,7 +9276,7 @@ func (c *Cache) lookupCallRequest(
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, false, err
 	}

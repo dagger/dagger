@@ -119,7 +119,7 @@ func TestMessagesRoundTrip(t *testing.T) {
 		{TypeRenewed, Renewed{Addresses: map[digest.Digest]dagql.BlobAddress{layer.Descriptor.Digest: {URL: "https://blobs/get2", ExpiresAtUnix: 1790007200}}}, func() any { return &Renewed{} }},
 		{TypeRenewed, Renewed{Unavailable: true}, func() any { return &Renewed{} }},
 		{TypeLookup, Lookup{
-			Misses: []LookupMiss{{Recipe: digest.FromString("recipe"), Extra: []digest.Digest{digest.FromString("extra")}, Field: "withExec"}, {Recipe: digest.FromString("other")}},
+			Misses: []LookupMiss{{Recipe: digest.FromString("recipe"), Extra: []digest.Digest{digest.FromString("extra")}, Field: "withExec", Self: digest.FromString("self"), Inputs: [][]digest.Digest{{digest.FromString("input"), digest.FromString("content")}}}, {Recipe: digest.FromString("other")}},
 		}, func() any { return &Lookup{} }},
 		{TypeLookedUp, LookedUp{Misses: []LookedUpMiss{
 			{Status: LookupUnknown},
@@ -290,9 +290,9 @@ func TestOfferOutcomeOf(t *testing.T) {
 // always carries its lookup, 0 for a merge of the service's own placement,
 // and a merge's reply always carries its stale rows.
 func TestLookupShape(t *testing.T) {
-	raw, err := json.Marshal(Lookup{Misses: []LookupMiss{{Recipe: "xxh3:1", Extra: []digest.Digest{"xxh3:2"}, Field: "withExec"}}})
+	raw, err := json.Marshal(Lookup{Misses: []LookupMiss{{Recipe: "xxh3:1", Extra: []digest.Digest{"xxh3:2"}, Field: "withExec", Self: "xxh3:3", Inputs: [][]digest.Digest{{"xxh3:4", "xxh3:5"}}}}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"misses": [{"recipe": "xxh3:1", "extra": ["xxh3:2"], "field": "withExec"}]}`, string(raw))
+	require.JSONEq(t, `{"misses": [{"recipe": "xxh3:1", "extra": ["xxh3:2"], "field": "withExec", "self": "xxh3:3", "inputs": [["xxh3:4", "xxh3:5"]]}]}`, string(raw))
 
 	raw, err = json.Marshal(LookedUp{Misses: []LookedUpMiss{{Status: LookupDeferred}, {Status: LookupUnknown}}})
 	require.NoError(t, err)
