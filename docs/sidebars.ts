@@ -92,8 +92,47 @@ module.exports = {
         "config/user",
         "config/secrets",
         "config/module-wiring",
-        "config/migrate-dagger-json",
       ],
+    },
+    {
+      type: "category",
+      label: "Migrate to 1.0",
+      collapsible: true,
+      collapsed: true,
+      items: [
+        "migration/cli",
+        "migration/workspaces",
+        {
+          type: "category",
+          label: "Migrate your modules",
+          items: [
+            "migration/modules/layout",
+            "migration/modules/dependencies",
+            "migration/modules/versions",
+            {
+              type: "category",
+              label: "SDKs",
+              items: [
+                "migration/sdks/dang",
+                "migration/sdks/go",
+                "migration/sdks/python",
+                "migration/sdks/typescript",
+                "migration/sdks/java",
+                "migration/sdks/php",
+                "migration/sdks/elixir",
+              ],
+            },
+            "migration/core-api",
+            "migration/services",
+            "migration/ai-agents",
+          ],
+        },
+        "migration/verify",
+      ],
+      link: {
+        type: "doc",
+        id: "migration/index",
+      },
     },
 
     // ========================================

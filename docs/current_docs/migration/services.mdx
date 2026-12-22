@@ -1,0 +1,41 @@
+---
+title: "Migrate Service Connections"
+sidebar_label: "Services"
+description: "Replace Service.endpoint with a binding, socket or host tunnel according to where the client runs."
+---
+
+# Migrate Service Connections
+
+On the 1.0 API, replace `Service.endpoint` according to where the client runs. Selecting an endpoint returns a `ServiceEndpoint`, not a URL.
+
+| Client | How to connect |
+| --- | --- |
+| Another container | Bind the service and use the alias and container port |
+| Module code with socket support | Select an endpoint and dial its socket |
+| A program on the host | Open a host tunnel and use its local address |
+
+## Connect from another container
+
+Instead of asking the service for an HTTP URL, bind it under a known name. This Go example keeps the existing runtime's global client:
+
+```go
+svc := dag.Container().From("nginx:alpine").
+    WithExposedPort(80).AsService()
+
+return dag.Container().From("alpine").
+    WithServiceBinding("web", svc).
+    WithExec([]string{"wget", "-qO-", "http://web:80"}).
+    Stdout(ctx)
+```
+
+The alias `web` is available inside the bound container. It isn't a hostname for a browser on the host.
+
+## Connect from module code
+
+Select by name with `endpointByName("http")`, by TCP port with `endpointByPort(8080)`, or by Unix path with `endpointByPath("/run/web.sock")`. Use the endpoint's `socket` with the SDK's socket client. See the [service examples](../reference/api/service.mdx).
+
+## Connect from the host
+
+For clients with host access, `Host.tunnel` returns a `HostTunnel` rather than a `Service`. Remove the old `native` and `ports` tunnel options. Use `Service.endpoints` to find the name to pass to [`HostTunnel.address`](../reference/api/host-tunnel.mdx).
+
+For a default TCP endpoint on port 8080, `address("tcp-8080")` starts the tunnel and returns an address such as `127.0.0.1:49152`. Add `http://` if the client expects a URL. Don't assume the host port matches the container port. Stop the tunnel when the client is done.

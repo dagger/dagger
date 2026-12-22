@@ -1,0 +1,40 @@
+---
+title: "Migrate Module Dependencies"
+sidebar_label: "Dependencies and clients"
+description: "Check dependency addresses, SDK scopes and generated clients after workspace migration."
+---
+
+# Migrate Module Dependencies
+
+A module installed in `dagger.toml` is available to the workspace. A client registered on an SDK scope lets code in that scope call another module. Check both when migrating a toolchain that the project's source also calls.
+
+## Check migrated clients
+
+For a Go module at the workspace root calling a local module in `lib`, look for these scopes in `dagger.toml`:
+
+```toml
+[sdks.go.scopes."."]
+is-module = true
+clients = ["./lib"]
+
+[sdks.go.scopes.lib]
+is-module = true
+name = "hello"
+```
+
+In `dagger.toml`, local client paths are relative to the workspace configuration. Keep `clients = ["./lib"]` when [moving the consuming scope](./layout.mdx) from `.` to `.dagger` if `lib` stays in place. Keep remote version selectors and review the resolved Git pins in `dagger.lock`.
+
+The CLI accepts paths from the current directory. For example, from `.dagger`, list clients and add the dependency only if it is missing:
+
+```shell
+dagger module client list --sdk=go
+dagger module client add ../lib --sdk=go -y
+```
+
+In a workspace with multiple SDKs, use the name of the consuming SDK.
+
+## Update calls when changing bindings
+
+An existing Go runtime can keep `dag.Hello().ContainerEcho(value)`. With separate clients, import the generated `hello` package and call `hello.New().ContainerEcho(value)`. Change references to dependency object types and option structs too.
+
+See the client examples for [Go](../../reference/sdks/go.mdx#module-dependencies), [Python](../../reference/sdks/python.mdx) and [TypeScript](../../reference/sdks/typescript.mdx). Run a function that calls the dependency as part of [verification](../verify.mdx).

@@ -1,0 +1,165 @@
+---
+title: "Migrate a Workspace"
+sidebar_label: "Migrate the workspace"
+description: "Convert dagger.json to a workspace and module manifests, including toolchains and blueprints."
+---
+
+# Migrate a Workspace
+
+In Dagger 0.x, `dagger.json` served two roles:
+
+1. A manifest for a *module*: a package of code that the Dagger engine can load and execute
+2. A configuration file for a *workspace*: the software repository that uses Dagger
+
+In Dagger 1.0, these two roles are filled by two different files:
+
+| Role | 0.x file | 1.0 file |
+| -- | -- | -- |
+| Manifest for a module | `dagger.json` | `dagger-module.toml` |
+| Configuration for a workspace | `dagger.json` | `dagger.toml` |
+
+Migrating gives the project the 1.0 workspace features, such as module settings and environments, and modules load faster.
+
+## Migrate the configuration
+
+Commit or stash unrelated changes so the migration is easy to review with `git diff`. From the directory containing the project's `dagger.json`, preview the migration:
+
+```shell
+dagger workspace migrate --no-apply
+```
+
+The preview lists the files the migration changes. For a module whose source is in `.dagger`:
+
+```text
+.dagger/.gitignore -3
+dagger-module.toml +6
+dagger.json        -8
+dagger.toml        +12
+
+4 files changed, +18 -11 lines
+Generated changes were not applied (--no-apply).
+```
+
+If the preview fails with `no module configuration found at elixir`, [correct the SDK address](./sdks/elixir.mdx#before-workspace-migration) and retry.
+
+Apply the migration:
+
+```shell
+dagger workspace migrate -y
+```
+
+`dagger.json` becomes `dagger-module.toml` in the same directory, with the same `source` and dependency paths:
+
+```toml
+name = "ci"
+engineVersion = "v0.21.10"
+source = ".dagger"
+
+[runtime]
+  source = "go"
+```
+
+In this Go runtime manifest, `engineVersion = "v0.21.10"` keeps the module targeting the 0.21.10 API even when the running engine is 1.0. It doesn’t install or start a 0.21.10 engine. If the SDK generates an entrypoint instead, [check where the SDK sets the API target](./modules/versions.mdx).
+
+In `dagger.toml`, `main = true` makes `ci` the default module for commands such as `dagger api call` and `dagger api functions`. For example, if `ci` exposes `build`, run `dagger api call build` without specifying `-m`. Use `-m` to select a different module. A workspace can have one main module or none.
+
+The workspace also installs the Go SDK and registers the module directory as a [generation scope](../reference/config-files/dagger-toml.mdx#sdksname).
+
+```toml
+[modules.ci]
+source = "."
+main = true
+
+[modules.dagger-go-sdk]
+source = "github.com/dagger/go-sdk"
+
+[sdks.go]
+module = "dagger-go-sdk"
+
+[sdks.go.scopes."."]
+is-module = true
+```
+
+The migration also removes the generated files from the module's `.gitignore`, because 1.0 modules commit their generated code.
+
+### Modules with source at the repository root
+
+When the module's source is at the repository root, the repository is the module. Migration converts `dagger.json` in place, but it does not install the module in `dagger.toml`. It writes a report to `.dagger/migration-report.md`:
+
+```text
+## Root module requires explicit loading
+
+The root module is still valid, but it must be loaded explicitly.
+
+- **This works**: `dagger -m . call --help`
+- **This no longer works**: `dagger call --help`
+```
+
+Add `-m .` to the commands that call the module's functions.
+
+### Toolchains and blueprints
+
+Each toolchain is installed in `dagger.toml` as a module. A local toolchain is converted in place, like any other module. A remote toolchain keeps its pinned version. Customizations are converted to module settings, when possible. A `blueprint` at the repository root is installed as the workspace main. Dagger cannot migrate a `blueprint` in a subdirectory.
+
+For a module in `.dagger` with a local toolchain in `toolchains/lint` and a remote one, the resulting `dagger.toml` is:
+
+```toml
+[modules.app]
+source = "."
+main = true
+
+[modules.dagger-go-sdk]
+source = "github.com/dagger/go-sdk"
+
+[modules.lint]
+legacy-default-path = true
+source = "toolchains/lint"
+
+[modules.markdown-lint]
+legacy-default-path = true
+source = "github.com/dagger/dagger/modules/markdownlint@02b2558d9997a77bf5d357032c45cdf5bf7d5ce1"
+
+[sdks.go]
+module = "dagger-go-sdk"
+
+[sdks.go.scopes."."]
+clients = ["./toolchains/lint", "github.com/dagger/dagger/modules/markdownlint@02b2558d9997a77bf5d357032c45cdf5bf7d5ce1"]
+is-module = true
+
+[sdks.go.scopes."toolchains/lint"]
+is-module = true
+```
+
+`legacy-default-path` resolves the toolchain's `+defaultPath` arguments against the workspace, as 0.x did for toolchains.
+
+### Migrate one module
+
+To migrate a single module from `dagger.json` to `dagger-module.toml`, without migrating the workspace around it, run the following command. Without a `dagger.toml`, this only converts the manifest. Run it inside an existing workspace to register the SDK scope and clients:
+
+```shell
+dagger module migrate ./path/to/module -y
+```
+
+### Coding agents
+
+When Dagger detects that a coding agent is running `dagger workspace migrate` or `dagger module migrate`, it requires an explicit choice up front. Pass `-y` to apply the migration, or `--no-apply` to show the changes without writing them. Optional module candidates are skipped in both cases. Use `dagger module migrate PATH` to migrate one explicitly.
+
+## Review the result
+
+Read `.dagger/migration-report.md` if present. Check module names, dependency paths and settings against the original configuration. If migration rejects custom SDK configuration, record those settings and look up their equivalents in the [SDK reference](../reference/sdks/index.mdx) before removing them from `dagger.json`.
+
+## Find official modules for the project
+
+Before porting a custom module, check whether an [official module](../reference/modules/index.mdx) already handles the same work. Dagger 1.0 workspaces can run checks and generators from several modules together, so a project can keep its custom build steps and use an official module for testing or linting.
+
+From the workspace root, ask Dagger to recommend modules for the tools it detects in the project:
+
+```shell
+dagger module recommend
+```
+
+Select which modules to install. In non-interactive mode, the command prints install commands instead. It skips modules already installed.
+
+For example, if a custom module runs `go test ./...`, try the [Go module](../reference/modules/go.mdx). It groups selected tests into one `go test` invocation per package and shows each test as a separate span in the Dagger terminal UI and Dagger Cloud. To save time during development, run just the package or test under investigation.
+
+Compare the new checks with the ones they replace before removing custom code. For any local modules the project keeps, [check the module layout](./modules/layout.mdx) before generating code. An SDK can replace the runtime and change the API target during generation.

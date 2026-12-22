@@ -1,0 +1,104 @@
+---
+title: "Update Core API Calls"
+sidebar_label: "Core API"
+description: "Identify removed APIs and update Git, execution, workspace and introspection calls for Dagger 1.0."
+---
+
+# Update Core API Calls
+
+This guide covers breaking changes between the published 0.21.12 and 1.0.0 GraphQL schemas. It also calls out behavior changes that can affect code that still compiles. Names use GraphQL spelling. Check the generated SDK for the names in each language.
+
+Check the [module's API target](./modules/versions.mdx) before changing calls. A module that still targets 0.21 can have different signatures from a module targeting 1.0 on the same engine.
+
+## Failures before configuration migration
+
+On the 1.0 engine, a Go module targeting 0.21.10 can fail to compile even while it still uses `dagger.json`. Look for these calls first:
+
+| Missing call | What to change |
+| --- | --- |
+| `GitRepository.latestVersion` | Target an API with `GitRepository.latest` and review release selection below |
+| `CurrentModule.generators` | Review how the module discovers and runs generators |
+| `Query.env`, `LLM.withEnv`, `LLM.history` | [Migrate the agent's tools, state and messages](./ai-agents.mdx) |
+
+Some replacement fields require a newer target. Regenerate after changing the target and review the remaining calls below.
+
+## Git references and locking
+
+- `GitRepository.commit(id)` returns a `GitCommit` on the 1.0 API. Use `sha` for its commit SHA. Use `GitRepository.ref(name)` for a `GitRef`
+- On `GitRef`, prefer `commitSha` and `name` over the deprecated `commit` and `ref`
+- `GitRepository.latest` selects a stable release tag and falls back to HEAD if there is no release. Check this fallback before using the result as a published version
+
+Remote lookups such as `head`, `branch`, `tag`, `ref` and `latest` can use lockfile pins. For release discovery that must see the current remote, pass `noLock: true` to the lookup. For reproducible builds, keep the pin and update it deliberately. See [GitRepository](../reference/api/git-repository.mdx).
+
+## Containers and services
+
+- **Redirected output**: When `withExec` redirects output to a file, the output isn't shown in the logs. `Container.stdout` and `Container.stderr` still return it
+- **Dagger in Dagger**: Container commands and services can call the engine by default. `experimentalPrivilegedNesting` is ignored. Set `disableDaggerInDagger: true` to turn nesting off
+- **Terminals**: On `Container.terminal` and `Directory.terminal`, the schema drops the explicit `false` defaults for `experimentalPrivilegedNesting` and `insecureRootCapabilities`. Use `disableDaggerInDagger` to prevent engine access. Keep root capabilities disabled unless the command requires them
+- **GPUs**: Replace `Container.experimentalWithAllGPUs` with `Container.withGpu`. If the code used `experimentalWithGPU(devices: ...)`, review device access first. `withGpu` exposes all available GPUs and has no device selector
+- **Networking**: [Replace `Service.endpoint`](./services.mdx) according to where the client runs. `Host.tunnel` returns a `HostTunnel` instead of a `Service` and doesn't accept `native` or `ports`
+
+## LLMs and environments
+
+The `Env` and `Binding` types and the `Query.env` and `Query.currentEnv` constructors are gone. Replace `LLM.env`, `withEnv` and `bindResult` by deciding which tools, workspace and result the agent needs. [Migrate the agent](./ai-agents.mdx) for changes to tool filtering, prompts, history, attempts and `Query.llm(maxAPICalls: ...)`.
+
+In raw GraphQL, `LLM.step` returns an `LLM!` instead of an `ID!`. Select `step { id }` if the caller needs the ID.
+
+## Nullable results and IDs
+
+Check filesystem `stat` calls and nullable module and type metadata. A client may need to evaluate the lookup before selecting another field. In Go, [handle the error and a possible nil result](./sdks/go.mdx#handle-nullable-results). Check ID types and loaders too: [Go uses generic loaders](./sdks/go.mdx#load-objects-by-id).
+
+## Checks, generators and services
+
+A module that only declares checks, generators or services can keep those declarations. Update code that discovers or runs them through the API. The `CheckGroup`, `GeneratorGroup`, `Up` and `UpGroup` types are gone.
+
+| Removed fields | For scripts |
+| --- | --- |
+| `Module.check`, `Module.checks`, `Workspace.checks` | Run `dagger check` |
+| `Module.generator`, `Module.generators`, `CurrentModule.generators`, `Workspace.generators` | Run `dagger generate` |
+| `Module.services`, `Workspace.services` | Run `dagger start` |
+
+For code that holds a [`Check`](../reference/api/check.mdx) or [`Generator`](../reference/api/generator.mdx), update the result handling:
+
+| 0.21 | 1.0 |
+| --- | --- |
+| `Check.run`, `Generator.run` | Call `sync` on the object to run it and retain the result |
+| `Check.passed` | Use `Check.pass` to run the check and read the verdict. Inspect `Check.error` on failure |
+| `Generator.changes` | Use `Generator.changeset` |
+| `Generator.isEmpty` | Use `Generator.changeset.isEmpty` for a Boolean, or `Generator.stale` for a check that passes when there are no changes |
+
+Don't poll `completed` or read `name`, `description`, `path` or `originalModule` from either object. Keep identifiers needed for reporting at the call site. `Check.checkType` and `Check.resultEmoji` are also gone.
+
+## Workspace inspection and updates
+
+Choose the [workspace operation](../reference/api/workspace.mdx) by intent:
+
+| Removed field | What to use |
+| --- | --- |
+| `Workspace.path` | `cwd` for the current location within the workspace. The root is `/` |
+| `Workspace.configPath`, `hasConfig`, `initialized` | Inspect `configFile` for the selected config path relative to `cwd`. Check the specific configuration the operation requires |
+| `Workspace.clientId` | Remove the lookup. The workspace doesn't expose a client ID |
+| `Workspace.update` | Use `withUpdatedLock` to refresh pins or `withUpdatedModules` to change module sources or versions. Both return a workspace. Select `changes` for a changeset |
+
+## GraphQL spelling
+
+Update raw queries and code that builds field names dynamically. Generated identifiers follow language conventions. See [Go naming changes](./sdks/go.mdx#check-generated-names).
+
+| Type | 0.21 field | 1.0 field |
+| --- | --- | --- |
+| `Cloud` | `traceURL` | `traceUrl` |
+| `File` | `asJSON` | `asJson` |
+| `GeneratedCode` | `withVCSGeneratedPaths`, `withVCSIgnoredPaths` | `withVcsGeneratedPaths`, `withVcsIgnoredPaths` |
+| `LLM` | `withMCPServer` | `withMcpServer` |
+| `Module`, `ModuleSource` | `introspectionSchemaJSON` | `introspectionSchemaJson` |
+| `ModuleSource` | `htmlRepoURL`, `htmlURL`, `withSDK` | `htmlRepoUrl`, `htmlUrl`, `withSdk` |
+
+Update enum literals in queries and strings passed in GraphQL variables:
+
+| Enum | 0.21 values | 1.0 values |
+| --- | --- | --- |
+| `FunctionCachePolicy` | `Default`, `PerSession`, `Never` | `DEFAULT`, `PER_SESSION`, `NEVER` |
+| `ImageLayerCompression` | `Gzip`, `Zstd`, `EStarGZ`, `Uncompressed` | `GZIP`, `ZSTD`, `ESTARGZ`, `UNCOMPRESSED` |
+| `ImageMediaTypes` | `OCIMediaTypes`, `DockerMediaTypes` | `OCI`, `DOCKER` |
+
+The default `mediaTypes` value on `Container.asTarball`, `export`, `exportImage` and `publish` is still OCI. Only the spelling changed.

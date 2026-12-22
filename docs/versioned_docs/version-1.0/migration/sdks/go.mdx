@@ -1,0 +1,84 @@
+---
+title: "Migrate Go Modules and Clients"
+sidebar_label: "Go"
+description: "Keep a legacy Go runtime, update calls for a 1.0 API target or migrate a standalone Go program."
+---
+
+# Migrate Go Modules and Clients
+
+## Keep the existing runtime
+
+After [workspace migration](../workspaces.mdx), a module with `[runtime]` and `source = "go"` in that table can keep `package main`, the global `dag` client and imports from the module's `internal/dagger` package. A top-level `source = ".dagger"` can stay in the manifest.
+
+Run `dagger generate -y`. Review `go.mod` and `go.sum` as well as the generated code. Go SDK v1.16.0 raised the Go directive to 1.27 in a migrated 0.21.10 starter. Check the version installed in CI if it runs Go tools outside Dagger.
+
+If compilation fails with an unchanged API target, check [removed methods](../core-api.mdx) before changing imports. A local dependency can still be available as `dag.Hello()`.
+
+## Target the 1.0 API
+
+For the legacy runtime, set `engineVersion = "v1.0.0"` in the manifest and regenerate. The following changes apply to the generated Go API even when the module keeps its old imports.
+
+### Handle nullable results
+
+Instead of chaining `dir.Stat("go.mod").Size(ctx)`, pass a context to `Stat` and handle both an error and an absent result. This example uses the standard `fmt` package:
+
+```go
+stat, err := dir.Stat(ctx, "go.mod")
+if err != nil {
+    return 0, err
+}
+if stat == nil {
+    return 0, fmt.Errorf("go.mod not found")
+}
+return stat.Size(ctx)
+```
+
+Check `Container.Stat`, `File.Stat`, `Container.DockerHealthcheck`, `Module.Source`, `Module.Runtime`, `Module.SDK`, `ModuleSource.SDK`, `TypeDef.AsObject` and other nullable object lookups for the same pattern.
+
+### Load objects by ID
+
+Replace object-specific loaders such as `dag.LoadDirectoryFromID(id)`. With the generated local client, use `dagger.ID` and load the expected type:
+
+```go
+dir, err := dagger.Load[*dagger.Directory](ctx, dag, id)
+if err != nil {
+    return "", err
+}
+return dir.File("test").Contents(ctx)
+```
+
+Use `dagger.Ref[*dagger.Directory](dag, id)` for a lazy reference. With the shared core package, use `core.Load` or `core.Ref` with a `*core.Query` instead. For dynamic lookup, `Node(ctx, id)` returns a node and an error and can return a nil node.
+
+### Check generated names
+
+Most Go names keep their initialisms, including `CommitSHA`, `WithGPU` and `AsJSON`. Update these names where there are no aliases:
+
+| 0.21 | 1.0 |
+| --- | --- |
+| `Sha`, `ShortSha`, `ParentShas` | `SHA`, `ShortSHA`, `ParentSHAs` |
+| `Sdks`, `SshfsVolume` | `SDKs`, `SSHFSVolume` |
+| `VcsGeneratedPaths`, `VcsIgnoredPaths` | `VCSGeneratedPaths`, `VCSIgnoredPaths` |
+| `ImageMediaTypesOcimediaTypes`, `ImageMediaTypesDockerMediaTypes` | `ImageMediaTypesOci`, `ImageMediaTypesDocker` |
+| `ImageLayerCompressionEstarGz` | `ImageLayerCompressionEstargz` |
+| Dependency names such as `Github` | `GitHub` |
+
+## Adopt the shared core package
+
+This is optional for a working legacy module. Compare the [Go SDK layout and settings](../../reference/sdks/go.mdx#legacy-modules) before switching entrypoints. With native bindings, import `dagger.io/dagger/core`, change `*dagger.Container` to `*core.Container` and use `core.NewContainer()` instead of `dag.Container()`. Import [dependency clients](../modules/dependencies.mdx) separately.
+
+## Update standalone Go programs
+
+Standalone Go programs that use `dagger.io/dagger` change when they upgrade to the 1.0 SDK.
+
+The core types move to the `dagger.io/dagger/core` package, and constructors get a `New` prefix: `dag.Container()` becomes `core.NewContainer()`. The `dag` package still works, but it is deprecated.
+
+```go
+defer core.Close()
+
+out, err := core.NewContainer().
+    From("alpine").
+    WithExec([]string{"echo", "hello"}).
+    Stdout(ctx)
+```
+
+Programs that connect with `dagger.Connect` no longer call the API on the returned client. Pass it to `core.NewQuery` and call the API on the result: `client.Container()` becomes `core.NewQuery(client).Container()`.

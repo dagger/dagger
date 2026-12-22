@@ -1,0 +1,31 @@
+---
+title: "Migrate AI Agents"
+sidebar_label: "AI agents"
+description: "Replace LLM environments and bindings and update agent execution and conversation handling."
+---
+
+# Migrate AI Agents
+
+A module that uses `dag.env`, `currentEnv`, `LLM.withEnv` or `bindResult` needs changes to its agent code. Keeping the 0.21 API target may still leave these methods unavailable. [Select a target](./modules/versions.mdx) that exposes the replacement operations.
+
+## Separate tools, working files and results
+
+For each value passed through an `Env`, identify what the model did with it:
+
+- **Call functions**: Pass the object exposing those functions to `LLM.withTools`. Use `except` to exclude methods by name. Review the exposed functions if the old code used `withBlockedFunction` or `withStaticTools`
+- **Read or change files**: Attach a workspace with `LLM.withWorkspace` and retrieve the resulting workspace from the LLM. Check the resulting changes before exporting them
+- **Return a result**: Use `lastReply` for text. For a module that returned a typed `Binding`, define how to obtain and validate the expected object or file. A text reply alone doesn't preserve that contract
+
+## Update execution and history
+
+| 0.21 code | 1.0 approach |
+| --- | --- |
+| `LLM.attempt(number)` | Use `fork(label)` with a distinct string label for each independent attempt |
+| `LLM.withoutDefaultSystemPrompt` | Remove the call. The default prompt was empty |
+| `LLM.history` or `historyJSON` | Use `messages` for structured messages or `transcript` for readable text |
+| `LLM.hasPrompt` | Check `hasPending` when deciding whether work remains |
+| `maxAPICalls` on construction | Set `maxSteps` on `loop`. A step limit counts steps, not provider requests |
+| GraphQL `LLM.step` returning `ID!` | Select fields on the returned `LLM!`, for example `step { id }` |
+| Go `llm.Step(ctx)` returning a result and error | Chain `llm.Step()` and evaluate with `Sync(ctx)` when the step must finish before continuing |
+
+Test with a task that calls a tool and produces a known result. Check the result and the workspace changes, not just the final message. See the [LLM API](../reference/api/llm.mdx) for available operations.
