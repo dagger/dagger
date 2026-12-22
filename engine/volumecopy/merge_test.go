@@ -230,13 +230,18 @@ func TestFillMergeLeavesOutACopyThatCannotBeRead(t *testing.T) {
 }
 
 // inBubble runs f in a synctest bubble, for a test of a fill. The package's
-// shared zstd decoder and encoder make their channels when they are first used,
-// and a bubble that makes them owns them: a test outside of it that uses them
-// next, as the tests that run at the same time do, crashes the test binary. So
-// they are made here, outside of the bubble.
+// shared zstd decoder of manifests makes its channels when manifestDecoder
+// first makes it, and a bubble that makes it owns them: a test outside of it
+// that uses the decoder next, as the tests that run at the same time do,
+// crashes the test binary. So it is made here, outside of the bubble.
+//
+// A fill makes no encoder in the bubble: it parses manifests and compresses
+// none, since only a save does (Manifest.Marshal), and an encoder makes its
+// channels at its first EncodeAll. A bubble that saved could leave an encoder
+// of its own in manifestEncoders, for a test outside of it to take. So f must
+// not save.
 func inBubble(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
-	manifestEncoder()
 	manifestDecoder()
 	synctest.Test(t, f)
 }
