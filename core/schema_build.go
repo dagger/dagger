@@ -139,29 +139,42 @@ func installModules(
 	return nil
 }
 
-func schemaJSONFileSelector(view call.View, hiddenTypes, hiddenFields []string) dagql.Selector {
+func schemaJSONFileSelector(view call.View, hiddenTypes, hiddenFields []string, sourceMapGitBases ...SourceMapGitBase) dagql.Selector {
+	args := []dagql.NamedInput{
+		{
+			Name:  "hiddenTypes",
+			Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(hiddenTypes...)),
+		},
+		{
+			Name:  "hiddenFields",
+			Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(hiddenFields...)),
+		},
+	}
+	// Left out when there are none, so that a call that asks for no links is
+	// the call it was before the argument existed.
+	if len(sourceMapGitBases) > 0 {
+		bases := make([]string, len(sourceMapGitBases))
+		for i, base := range sourceMapGitBases {
+			bases[i] = base.String()
+		}
+		args = append(args, dagql.NamedInput{
+			Name:  "sourceMapGitBases",
+			Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(bases...)),
+		})
+	}
 	return dagql.Selector{
 		Field: "__schemaJSONFile",
 		// Programmatic selectors do not inherit the server view, but this file's
 		// contents include __schemaVersion and must match the module's view.
 		View: view,
-		Args: []dagql.NamedInput{
-			{
-				Name:  "hiddenTypes",
-				Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(hiddenTypes...)),
-			},
-			{
-				Name:  "hiddenFields",
-				Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(hiddenFields...)),
-			},
-		},
+		Args: args,
 	}
 }
 
-func schemaJSONFileFromServer(ctx context.Context, dag *dagql.Server, hiddenTypes, hiddenFields []string) (dagql.Result[*File], error) {
+func schemaJSONFileFromServer(ctx context.Context, dag *dagql.Server, hiddenTypes, hiddenFields []string, sourceMapGitBases ...SourceMapGitBase) (dagql.Result[*File], error) {
 	var schemaJSONFile dagql.Result[*File]
 	if err := dag.Select(ctx, dag.Root(), &schemaJSONFile,
-		schemaJSONFileSelector(dag.View, hiddenTypes, hiddenFields),
+		schemaJSONFileSelector(dag.View, hiddenTypes, hiddenFields, sourceMapGitBases...),
 	); err != nil {
 		return schemaJSONFile, fmt.Errorf("failed to select introspection JSON file: %w", err)
 	}

@@ -18,6 +18,7 @@ func (sdk *codeGeneratorModule) Codegen(
 	ctx context.Context,
 	deps *core.SchemaBuilder,
 	source dagql.ObjectResult[*core.ModuleSource],
+	sourceMapLinks bool,
 ) (_ *core.GeneratedCode, rerr error) {
 	// Encapsulated: the SDK's work is its own, and only a step of it that
 	// failed shows (see dagui's spanWalker.passesOnFailure).
@@ -35,7 +36,11 @@ func (sdk *codeGeneratorModule) Codegen(
 		return nil, fmt.Errorf("failed to scope module source for sdk module %s codegen: %w", sdk.mod.mod.Self().Name(), err)
 	}
 
-	schemaJSONFile, err := deps.SchemaIntrospectionJSONFileForModule(ctx)
+	schemaJSONFileFor := deps.SchemaIntrospectionJSONFileForModule
+	if sourceMapLinks {
+		schemaJSONFileFor = deps.SchemaIntrospectionJSONFileForCodegen
+	}
+	schemaJSONFile, err := schemaJSONFileFor(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get schema introspection json during %s module sdk codegen: %w", sdk.mod.mod.Self().Name(), err)
 	}

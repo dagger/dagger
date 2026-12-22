@@ -3369,10 +3369,16 @@ func ignoresGeneratedPath(ignore string, generated []string) bool {
 // is used directly instead of re-resolving the module's declared dependencies;
 // re-resolution requires network access and, for private git dependencies,
 // credentials that module runtime code does not necessarily hold.
+//
+// sourceMapLinks says whether the code points the types of the modules loaded
+// from git to their files at their commits (see core.CodeGenerator). Code
+// that a running module reads of itself has none: it is the same at every
+// commit.
 func (s *moduleSourceSchema) runSDKCodegen(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (*core.GeneratedCode, error) {
 	deps := preloadedDeps
 	if deps == nil {
@@ -3390,7 +3396,7 @@ func (s *moduleSourceSchema) runSDKCodegen(
 		return nil, ErrSDKCodegenNotImplemented{SDK: srcInst.Self().SDK.Source}
 	}
 
-	generatedCode, err := generatedCodeImpl.Codegen(ctx, deps, srcInst)
+	generatedCode, err := generatedCodeImpl.Codegen(ctx, deps, srcInst, sourceMapLinks)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate code: %w", err)
 	}
@@ -3401,6 +3407,7 @@ func (s *moduleSourceSchema) runCodegen(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (res dagql.ObjectResult[*core.Directory], _ error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3408,7 +3415,7 @@ func (s *moduleSourceSchema) runCodegen(
 	}
 
 	// run codegen to get the generated context directory
-	generatedCode, err := s.runSDKCodegen(ctx, srcInst, preloadedDeps)
+	generatedCode, err := s.runSDKCodegen(ctx, srcInst, preloadedDeps, sourceMapLinks)
 	if err != nil {
 		return res, err
 	}
@@ -3640,10 +3647,15 @@ func (s *moduleSourceSchema) generatedModuleSource(
 // runGeneratedContext runs codegen, client generation, and module config writing for the given
 // module source, returning the original context directory and the fully-generated context
 // directory. Callers can use these two directories to produce either a diff or a Changeset.
+//
+// sourceMapLinks says whether the generated code points the types of the
+// modules loaded from git to their files at their commits (see
+// runSDKCodegen).
 func (s *moduleSourceSchema) runGeneratedContext(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (originalCtxDir dagql.ObjectResult[*core.Directory], genDirInst dagql.ObjectResult[*core.Directory], _ error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3660,7 +3672,7 @@ func (s *moduleSourceSchema) runGeneratedContext(
 	// run codegen too if we have a name and SDK
 	genDirInst = originalCtxDir
 	if modCfg.Name != "" && modCfg.SDK != nil && modCfg.SDK.Source != "" {
-		updatedGenDirInst, err := s.runCodegen(ctx, srcInst, preloadedDeps)
+		updatedGenDirInst, err := s.runCodegen(ctx, srcInst, preloadedDeps, sourceMapLinks)
 		var missingImplErr ErrSDKCodegenNotImplemented
 		if err != nil && !errors.As(err, &missingImplErr) {
 			return originalCtxDir, genDirInst, fmt.Errorf("failed to run codegen: %w", err)
@@ -3730,24 +3742,26 @@ func (s *moduleSourceSchema) moduleSourceGeneratedContextDirectory(
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	args struct{},
 ) (res dagql.ObjectResult[*core.Directory], _ error) {
-	return s.generatedContextDiff(ctx, srcInst, nil)
+	return s.generatedContextDiff(ctx, srcInst, nil, true)
 }
 
 // generatedContextDiff runs the generated context for srcInst and returns the
 // diff of the generated files relative to the original context directory. When
 // preloadedDeps is non-nil it is used instead of re-resolving the module's
-// declared dependencies (see runSDKCodegen).
+// declared dependencies (see runSDKCodegen). sourceMapLinks says whether the
+// generated code has the links of the modules loaded from git.
 func (s *moduleSourceSchema) generatedContextDiff(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (res dagql.ObjectResult[*core.Directory], _ error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return res, fmt.Errorf("failed to get dag server: %w", err)
 	}
 
-	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, preloadedDeps)
+	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, preloadedDeps, sourceMapLinks)
 	if err != nil {
 		return res, err
 	}
@@ -3834,7 +3848,7 @@ func (s *moduleSourceSchema) moduleSourceGeneratedContextChangeset(
 		return res, fmt.Errorf("failed to get dag server: %w", err)
 	}
 
-	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, nil)
+	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, nil, true)
 	if err != nil {
 		return res, err
 	}
@@ -4581,7 +4595,7 @@ func (s *moduleSourceSchema) moduleSourceIntrospectionSchemaJSON(
 	if err != nil {
 		return inst, err
 	}
-	file, err := deps.SchemaIntrospectionJSONFileForModule(ctx)
+	file, err := deps.SchemaIntrospectionJSONFileForCodegen(ctx)
 	if err != nil {
 		return inst, err
 	}
