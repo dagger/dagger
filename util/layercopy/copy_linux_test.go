@@ -4,6 +4,7 @@ package layercopy
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1180,8 +1181,8 @@ func filteredCopy(t *testing.T, srcRoot string, filter Filter, noPrune bool) (co
 	require.NoError(t, err)
 	if noPrune {
 		m.onlyPrefixIncludes = false
-		// As if a "!" exclude pattern could match anywhere.
-		m.reincludes = []reinclude{{}}
+		// As if a last "!" exclude pattern could match anywhere.
+		m.reincludes = []reinclude{{index: math.MaxInt}}
 		m.excludedTrees = nil
 	}
 	require.NoError(t, copier.copy(context.Background(), src, m, "/", "/out", CopyOptions{
@@ -1417,7 +1418,9 @@ func TestCopyDirectoryExcludePruningKeepsCopiedPaths(t *testing.T) {
 		{name: "one star negation with a byte order mark", filter: exclude("a", "!\ufeffa/*.txt")},
 		{name: "one star negation with a repetition", filter: exclude("a", "!a{1}/*.txt")},
 		{name: "junk in a negated dir", filter: exclude("*", "!a", "**/c"), prunes: true},
-		{name: "negation before a later exclude", filter: exclude("**", "!**/*.txt", "a/b")},
+		{name: "negation before a later exclude", filter: exclude("**", "!**/*.txt", "a/b"), prunes: true},
+		{name: "wildcard negation before the exclude", filter: exclude("!**/*.txt", "a"), prunes: true},
+		{name: "wildcard negation before a trailing double star", filter: exclude("!**/*.txt", "a/**"), prunes: true},
 
 		{name: "include and exclude", filter: Filter{Include: []string{"a"}, Exclude: []string{"a/b"}}, prunes: true},
 		{name: "include in an excluded dir", filter: Filter{Include: []string{"a/b/keep.txt"}, Exclude: []string{"a/b"}}, prunes: true},
