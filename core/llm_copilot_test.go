@@ -275,7 +275,11 @@ func TestCopilotContextWindow(t *testing.T) {
 }
 
 func TestCopilotRequests(t *testing.T) {
-	for model, path := range map[string]string{"gpt-4.1": "/api/chat/completions", "gpt-5.3-codex": "/api/responses"} {
+	for model, path := range map[string]string{
+		"gpt-4.1":       "/api/chat/completions",
+		"gpt-5.3-codex": "/api/responses",
+		"eagle-bald":    "/api/responses", // Only the catalog identifies this as a Responses model.
+	} {
 		t.Run(model, func(t *testing.T) {
 			type request struct {
 				path   string

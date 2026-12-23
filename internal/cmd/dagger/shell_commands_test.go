@@ -373,6 +373,13 @@ func TestAvailableModelOptions(t *testing.T) {
 			name:      "environment only codex",
 			env:       map[string]string{"OPENAI_CODEX_AUTH_TOKEN": "test-token"},
 			providers: []string{"openai-codex"},
+			absent:    []modelSelection{{"openai-codex", "gpt-5"}},
+		},
+		{
+			name:      "anthropic catalog",
+			env:       map[string]string{"ANTHROPIC_API_KEY": "test-key"},
+			providers: []string{"anthropic"},
+			models:    []modelSelection{{"anthropic", "claude-sonnet-5-6"}, {"anthropic", "claude-opus-5-6"}},
 		},
 		{
 			name: "same ID different providers",
