@@ -550,7 +550,7 @@ var coreDirectives = []DirectiveSpec{
 	},
 	{
 		Name:        "ignorePatterns",
-		Description: FormatDescription("Leave out directory contents that match these glob patterns. A pattern that starts with `!` brings files back. The last pattern that matches a file or one of its parent directories decides."),
+		Description: FormatDescription(`Filter directory contents using .gitignore-style glob patterns.`),
 		Args: NewInputSpecs(
 			InputSpec{
 				Name: "patterns",
