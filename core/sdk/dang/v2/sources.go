@@ -10,7 +10,6 @@ import (
 	"github.com/Khan/genqlient/graphql"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/vito/dang/v2/pkg/dang"
-	"github.com/vito/dang/v2/pkg/introspection"
 
 	"github.com/dagger/dagger/core"
 	dangshared "github.com/dagger/dagger/core/sdk/dang/shared"
@@ -30,7 +29,7 @@ const EntrypointSourcesMember = "sources"
 // type does not count. A file that does not parse declares nothing, so its
 // error surfaces when the entrypoint runs. dangVersion is the Dang version the
 // files are written in (ModuleSource.DangVersion). The files are read within
-// dir (see copyEntrypointDir).
+// dir (see readConfinedDangFiles).
 func DeclaresEntrypointSources(ctx context.Context, dir string, dangVersion string) (bool, error) {
 	ctx, err := contextWithEntrypointVersion(ctx, dangVersion)
 	if err != nil {
@@ -58,14 +57,9 @@ func DeclaresEntrypointSources(ctx context.Context, dir string, dangVersion stri
 var sourcesDeclarations, _ = lru.New[string, bool](maxStagedDangSources)
 
 // declaresEntrypointMember reports whether a type that implements
-// ModuleEntrypoint in the top-level Dang files of dir, a copy from
-// copyEntrypointDir, declares the public member name, as
-// DeclaresEntrypointSources does for sources. Every module source load and
-// every entrypoint run asks, so it parses the files where the entrypoint runs
-// from, through the engine's Dang syntax cache: they parse as the run parses
-// them, and an entrypoint is parsed once for all of them. ctx carries the
-// entrypoint's Dang version (contextWithEntrypointVersion), so the files
-// parse at the version the run parses them at.
+// ModuleEntrypoint in the engine's copy of the entrypoint declares the
+// public member name. Parse through the engine's Dang syntax cache at the
+// same version as the run (contextWithEntrypointVersion).
 func declaresEntrypointMember(ctx context.Context, dir, name string) (bool, error) {
 	files, err := entrypointFiles(dir)
 	if err != nil {
@@ -168,46 +162,26 @@ func EntrypointSources(
 	nestedClientMetadata.ClientVersion = engine.ModuleAPIViewVersion(src.EngineVersion)
 	module := dangModule{name: src.ModuleName, originalName: src.ModuleOriginalName, namer: src.Namer()}
 
+	callSources := func(ctx context.Context, env dang.ValueScope) error {
+		entrypointName, err := findModuleEntrypoint(env)
+		if err != nil {
+			return err
+		}
+		value, err := callDangFunction(ctx, env, &core.FunctionCall{
+			Name:       EntrypointSourcesMember,
+			ParentName: entrypointName,
+			Parent:     core.JSON("{}"),
+			InputArgs:  []*core.FunctionCallArgValue{workspaceArg},
+		}, module, nil)
+		if err != nil {
+			return err
+		}
+		sources, err = loadEntrypointDirectory(ctx, dag, value)
+		return err
+	}
 	_, err = dangshared.WithNestedClientServer(ctx, query, nestedClientMetadata, true, nil, dagql.ObjectResult[*core.Module]{}, func(ctx context.Context, client graphql.Client) ([]byte, error) {
 		return nil, entryDir.Self().Mount(ctx, entryDir, func(dir string) error {
-			ctx, err := contextWithEntrypointVersion(ctx, src.DangVersion)
-			if err != nil {
-				return err
-			}
-			staged, schema, err := stageSourcesEntrypoint(ctx, dir, src, schemaFile)
-			if err != nil {
-				return err
-			}
-			defer staged.release()
-			ctx = withDangCallClient(ctx, client)
-			ctx = dang.ContextWithImportConfigs(ctx, dang.ImportConfig{
-				Name: "Dagger", Client: dangCallClient{}, Schema: schema, AutoImport: true,
-			})
-			// Reuse the program, not the Directory. A live workspace can
-			// change outside the module, and sources decides what to read.
-			moduleKey := preparedDangKey("sources", module.name, module.originalName)
-			env, _, err := runPreparedDangDir(withDangSyntaxCache(ctx), staged, src.EngineVersion, schemaFile, moduleKey)
-			if err != nil {
-				if isDangSourceError(err) {
-					return &dangSourceError{err: err}
-				}
-				return fmt.Errorf("run module entrypoint: %w", err)
-			}
-			entrypointName, err := findModuleEntrypoint(env)
-			if err != nil {
-				return err
-			}
-			value, err := callDangFunction(ctx, env, &core.FunctionCall{
-				Name:       EntrypointSourcesMember,
-				ParentName: entrypointName,
-				Parent:     core.JSON("{}"),
-				InputArgs:  []*core.FunctionCallArgValue{workspaceArg},
-			}, module, nil)
-			if err != nil {
-				return err
-			}
-			sources, err = loadEntrypointDirectory(ctx, dag, value)
-			return err
+			return withSourcesEntrypoint(ctx, dir, src, schemaFile, client, callSources)
 		})
 	})
 	if err != nil {
@@ -216,34 +190,61 @@ func EntrypointSources(
 	return sources, nil
 }
 
-// Stage the contract alongside the confined entrypoint files, but don't
-// include it in the module's own declarations. The staged path identifies
-// the program across repeated mounts of the same entrypoint.
-func stageSourcesEntrypoint(ctx context.Context, dir string, src *core.ModuleSource, schemaFile dagql.Result[*core.File]) (stagedDangSource, *introspection.Schema, error) {
+// withSourcesEntrypoint reuses the program, not the Directory. A live
+// workspace can change outside the module, and sources decides what to read.
+func withSourcesEntrypoint(
+	ctx context.Context,
+	dir string,
+	src *core.ModuleSource,
+	schemaFile dagql.Result[*core.File],
+	client graphql.Client,
+	withEnv func(context.Context, dang.ValueScope) error,
+) error {
+	ctx, err := contextWithEntrypointVersion(ctx, src.DangVersion)
+	if err != nil {
+		return err
+	}
 	schema, err := loadDangSchema(ctx, schemaFile)
 	if err != nil {
-		return stagedDangSource{}, nil, err
+		return err
 	}
+
+	// Stage the contract alongside the confined entrypoint files, but don't
+	// include it in the module's own declarations.
 	files, err := readConfinedDangFiles(dir, ".")
 	if err != nil {
-		return stagedDangSource{}, nil, fmt.Errorf("read module entrypoint source: %w", err)
+		return fmt.Errorf("read module entrypoint source: %w", err)
 	}
 	for _, file := range files {
 		if file.name == entrypointInterfaceFile {
-			return stagedDangSource{}, nil, fmt.Errorf("install module entrypoint interface: %s: %w", file.name, os.ErrExist)
+			return fmt.Errorf("install module entrypoint interface: %s: %w", file.name, os.ErrExist)
 		}
 	}
 	contract := dangSourceFile{name: entrypointInterfaceFile, content: []byte(sourcesEntrypointInterface)}
-	staged, err := stageDangFiles(ctx, append(files, contract), ".", src.ModuleOriginalName)
+	staged, err := stageDangFiles(ctx, append(files, contract), ".", "entrypoint")
 	if err != nil {
-		return stagedDangSource{}, nil, err
+		return err
 	}
+	defer staged.release()
 	schema = withModuleSelfTypes(schema, src, func(moduleName string) []string {
 		return declaredTypeNamesOf(moduleName, staged.version, files, true, func(file dangSourceFile) (*dang.FileBlock, error) {
 			return parseDangSource(ctx, filepath.Join(staged.dir, file.name))
 		})
 	})
-	return staged, schema, nil
+
+	ctx = withDangCallClient(ctx, client)
+	ctx = dang.ContextWithImportConfigs(ctx, dang.ImportConfig{
+		Name: "Dagger", Client: dangCallClient{}, Schema: schema, AutoImport: true,
+	})
+	moduleKey := preparedDangKey("sources", src.ModuleName, src.ModuleOriginalName)
+	env, _, err := runPreparedDangDir(withDangSyntaxCache(ctx), staged, src.EngineVersion, schemaFile, moduleKey)
+	if err != nil {
+		if isDangSourceError(err) {
+			return &dangSourceError{err: err}
+		}
+		return fmt.Errorf("run module entrypoint: %w", err)
+	}
+	return withEnv(ctx, env)
 }
 
 func loadEntrypointDirectory(ctx context.Context, dag *dagql.Server, value dang.Value) (dagql.ObjectResult[*core.Directory], error) {

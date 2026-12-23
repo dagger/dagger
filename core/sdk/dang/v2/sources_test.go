@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/Khan/genqlient/graphql"
+	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/dagql"
 	"github.com/stretchr/testify/require"
 	"github.com/vito/dang/v2/pkg/dang"
 	"github.com/vito/dang/v2/pkg/introspection"
@@ -93,6 +95,52 @@ func runEntrypointDir(ctx context.Context, sourceDir string, dangVersion string,
 	}
 	defer os.RemoveAll(dir)
 	return runCopiedEntrypoint(ctx, dir, sources)
+}
+
+func TestEntrypointSourcesReusesProgramAcrossMounts(t *testing.T) {
+	ctx := schemaCacheContext(t)
+	cache, err := dagql.EngineCache(ctx)
+	require.NoError(t, err)
+	dag, err := dagql.NewServer(ctx, &core.Query{})
+	require.NoError(t, err)
+	dag.InstallObject(dagql.NewClass[*core.File](dag))
+	// Give the schema an engine ID and seed its decoded value, so the test
+	// exercises the session cache without needing a filesystem snapshot.
+	file, err := dagql.NewObjectResultForCall(&core.File{}, dag, &dagql.ResultCall{
+		Kind: dagql.ResultCallKindSynthetic, SyntheticOp: "sourcesSchema",
+		Type: dagql.NewResultCallType((&core.File{}).Type()),
+	})
+	require.NoError(t, err)
+	attached, err := cache.AttachResult(ctx, "schema-test", dag, file)
+	require.NoError(t, err)
+	schema := attached.(dagql.ObjectResult[*core.File]).Result
+	id, err := schema.ID()
+	require.NoError(t, err)
+	key, err := id.Encode()
+	require.NoError(t, err)
+	_, err = cachedDangSchema(ctx, key, func(context.Context) (*introspection.Schema, error) {
+		return contractTestSchema(), nil
+	})
+	require.NoError(t, err)
+
+	src := &core.ModuleSource{ModuleName: "probe", ModuleOriginalName: "probe"}
+	run := func(source string) dang.ValueScope {
+		dir := writeDangFiles(t, map[string]string{"main.dang": source})
+		var got dang.ValueScope
+		err := withSourcesEntrypoint(ctx, dir, src, schema, failingClient{}, func(ctx context.Context, env dang.ValueScope) error {
+			got = env
+			_, err := findModuleEntrypoint(env)
+			return err
+		})
+		require.NoError(t, err)
+		return got
+	}
+	source := entrypointSource(sourcesMember, goSDKMethods)
+	first := run(source)
+	require.Same(t, first, run(source), "declarations alone should evaluate once")
+	require.NotSame(t, first, run(strings.Replace(source, `"."`, `"/other"`, 1)))
+	initializer := source + "let message = \"per-call\"\n"
+	require.NotSame(t, run(initializer), run(initializer), "initializers still run for each load")
 }
 
 func TestEntrypointSourcesReusesDeclarationAcrossMounts(t *testing.T) {
