@@ -290,14 +290,14 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 		require.Equal(t, "[modules.mod]\nsource = \"mod\"\n", string(data))
 		// And a read of the workspace's files, whose route needs the list:
 		// one a tree of its own would serve, and one this tree would.
-		got, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "", core.CopyFilter{Include: []string{"outside/y.txt"}}, false)
+		got, _, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "", core.CopyFilter{Include: []string{"outside/y.txt"}}, false, false)
 		require.NoError(t, err)
 		gotID, ok := dagql.CacheResultNumber(got)
 		require.True(t, ok)
 		fullID, ok := dagql.CacheResultNumber(full)
 		require.True(t, ok)
 		require.Equal(t, fullID, gotID, "the read comes from the full tree")
-		got, err = gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false)
+		got, _, err = gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false, false)
 		require.NoError(t, err)
 		gotID, ok = dagql.CacheResultNumber(got)
 		require.True(t, ok)

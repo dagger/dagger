@@ -90,7 +90,11 @@ func moveDirectoryOutput(dst, src *Directory) error {
 		return err
 	}
 	dst.SetPath(path)
-	dst.Services = slices.Clone(src.Services)
+	// Writing nothing over nothing would still race: a selection from a
+	// published destination copies Services without waiting for evaluation.
+	if dst.Services != nil || src.Services != nil {
+		dst.Services = slices.Clone(src.Services)
+	}
 	dst.SetSnapshot(snapshot)
 	src.Snapshot = new(LazyAccessor[bkcache.ImmutableRef, *Directory])
 	return nil

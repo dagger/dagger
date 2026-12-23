@@ -16,6 +16,7 @@ import (
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // sparseWorkspaceRepo serves one Git repository from two servers, both able to
@@ -796,6 +797,245 @@ git rev-parse HEAD:data/secret.txt > /oid
 	require.NotContains(t, got, secret)
 }
 
+// TestGitWorkspaceSparsePartReads asserts that a filtered read of a Git
+// workspace that needs a tree of its own fetches no file until one is used, that
+// taking a directory of it needs only the files of that directory, that asking
+// whether a path is in it needs none where the list of its files settles that,
+// and that a directory, a file or a path of it is answered as on the same read
+// of a full checkout. Taking a file of it needs all its files.
+func (WorkspaceSuite) TestGitWorkspaceSparsePartReads(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	complete, partial := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
+
+	// The read of everything selects the file the partial server has lost, so
+	// nothing that takes all its files succeeds there.
+	everything := core.WorkspaceDirectoryOpts{Include: []string{"outside/**", "unplanned/**", "linkdir"}}
+	full := func(opts core.WorkspaceDirectoryOpts) *core.Directory {
+		return core.NewQuery(c).Git(complete).Ref("base").AsWorkspace().Directory("/", opts)
+	}
+	query := func(ctx context.Context, t *testctx.T, ref string, opts core.WorkspaceDirectoryOpts, selection string) (gjson.Result, error) {
+		t.Helper()
+		out, err := workspaceQuery(ctx, t, c, ref+"@base",
+			fmt.Sprintf(`{currentWorkspace{directory(%s){%s}}}`, workspaceDirectoryArgs(t, "/", opts), selection))
+		return gjson.Get(out, "currentWorkspace.directory"), err
+	}
+	sameDirectory := func(ctx context.Context, t *testctx.T, ref string, opts core.WorkspaceDirectoryOpts, p string) {
+		t.Helper()
+		want, err := full(opts).Directory(p).Digest(ctx)
+		require.NoError(t, err)
+		got, err := query(ctx, t, ref, opts, fmt.Sprintf(`directory(path: %q){digest}`, p))
+		require.NoError(t, err)
+		require.Equal(t, want, got.Get("directory.digest").String())
+	}
+	sameFile := func(ctx context.Context, t *testctx.T, ref string, opts core.WorkspaceDirectoryOpts, p string) {
+		t.Helper()
+		want, err := full(opts).File(p).Contents(ctx)
+		require.NoError(t, err)
+		got, err := query(ctx, t, ref, opts, fmt.Sprintf(`file(path: %q){contents}`, p))
+		require.NoError(t, err)
+		require.Equal(t, want, got.Get("file.contents").String())
+	}
+	sameExists := func(ctx context.Context, t *testctx.T, ref, p string) {
+		t.Helper()
+		want, wantErr := full(everything).Exists(ctx, p)
+		got, err := query(ctx, t, ref, everything, fmt.Sprintf(`exists(path: %q)`, p))
+		if wantErr != nil {
+			require.Error(t, err, "exists %q", p)
+			return
+		}
+		require.NoError(t, err)
+		require.Equal(t, want, got.Get("exists").Bool(), "exists %q", p)
+	}
+
+	t.Run("only the files of a directory that is taken", func(ctx context.Context, t *testctx.T) {
+		// A file of its own .gitattributes changes, a directory with a
+		// .gitignore below the root's, and one with a link leading out of it.
+		for _, p := range []string{"outside/nested", "/unplanned/", "unplanned/sub", "outside/../unplanned"} {
+			t.Run(p, func(ctx context.Context, t *testctx.T) {
+				sameDirectory(ctx, t, partial, everything, p)
+			})
+		}
+		// A file is taken from the whole read, so these need all of it.
+		for _, p := range []string{"outside/nested/notes.crlf", "unplanned/inner.txt"} {
+			t.Run(p, func(ctx context.Context, t *testctx.T) {
+				sameFile(ctx, t, complete, everything, p)
+			})
+		}
+		for _, p := range []string{"outside/lost.txt", "unplanned", "unplanned/sub/deep.txt", "unplanned/sub/", "outside/../unplanned", "outside/none", ".gitattributes", ""} {
+			t.Run("exists "+p, func(ctx context.Context, t *testctx.T) {
+				sameExists(ctx, t, partial, p)
+			})
+		}
+		t.Run("a path the read doesn't have", func(ctx context.Context, t *testctx.T) {
+			_, err := query(ctx, t, partial, everything, `directory(path: "no/such"){digest}`)
+			requireErrOut(t, err, "no such file or directory")
+			_, err = query(ctx, t, complete, everything, `file(path: "no/such"){contents}`)
+			requireErrOut(t, err, "no such file or directory")
+		})
+		t.Run("all of them", func(ctx context.Context, t *testctx.T) {
+			// The read is made, and only taking all of it, or a file of it,
+			// needs the lost file.
+			_, err := query(ctx, t, partial, everything, `id`)
+			require.NoError(t, err)
+			for _, selection := range []string{`digest`, `file(path: "unplanned/inner.txt"){contents}`} {
+				_, err = query(ctx, t, partial, everything, selection)
+				require.Error(t, err, selection)
+			}
+		})
+	})
+
+	t.Run("what the list of files can't settle", func(ctx context.Context, t *testctx.T) {
+		// Through a link, to a link, or back up with "..": each takes the read's
+		// files, from the complete server.
+		for _, p := range []string{".", ":", "linkdir/nested"} {
+			t.Run(p, func(ctx context.Context, t *testctx.T) {
+				sameDirectory(ctx, t, complete, everything, p)
+			})
+		}
+		t.Run("a link", func(ctx context.Context, t *testctx.T) {
+			sameFile(ctx, t, complete, everything, "unplanned/escape")
+		})
+		for _, p := range []string{"unplanned/escape", "linkdir/nested", "outside/also.txt/child"} {
+			t.Run("exists "+p, func(ctx context.Context, t *testctx.T) {
+				sameExists(ctx, t, complete, p)
+			})
+		}
+	})
+
+	t.Run("a read that is already here", func(ctx context.Context, t *testctx.T) {
+		// A repository of its own: a checkout another test has made would
+		// not show here.
+		own, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
+		sink := newAgentTraceSink(t)
+		client := connect(ctx, t, append(sink.clientOpts(), dagger.WithWorkspace(own+"@base"))...)
+		read := func(include ...string) *core.Directory {
+			return core.NewQuery(client).CurrentWorkspace().Directory("/", core.WorkspaceDirectoryOpts{Include: include})
+		}
+		// checkouts returns how many files each sparse checkout by ID in the
+		// trace holds, once one holds files.
+		checkouts := func(files int) (got []int) {
+			require.EventuallyWithT(t, func(ct *assert.CollectT) {
+				got = nil
+				sink.read(func(db *dagui.DB) {
+					for _, fetch := range gitFetchesByID(db, own) {
+						got = append(got, fetch.selected)
+					}
+				})
+				assert.Contains(ct, got, files)
+			}, time.Minute, 100*time.Millisecond)
+			return got
+		}
+		// The same files as here, by a call of its own that nothing has read,
+		// so a part of it is checked out on its own.
+		elsewhere := read("linkdir", "unplanned/**", "outside/**")
+
+		here := read(everything.Include...)
+		_, err := here.Glob(ctx, "**")
+		require.NoError(t, err)
+		// outside/nested's four files and the root's .gitattributes.
+		_, err = elsewhere.Directory("outside/nested").Digest(ctx)
+		require.NoError(t, err)
+		before := checkouts(5)
+
+		contents, err := here.File("outside/also.txt").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "also\n", contents)
+		_, err = here.Directory("unplanned").Digest(ctx)
+		require.NoError(t, err)
+		// outside's seven files and .gitattributes. Its span arrives after
+		// those of any checkout the parts of here had made.
+		_, err = elsewhere.Directory("outside").Digest(ctx)
+		require.NoError(t, err)
+		require.Equal(t, append(before, 8), checkouts(8))
+	})
+
+	t.Run("files that can't be fetched", func(ctx context.Context, t *testctx.T) {
+		// Asking only for an id asks whether the call itself succeeds.
+		t.Run("a read made at once", func(ctx context.Context, t *testctx.T) {
+			opts := core.WorkspaceDirectoryOpts{Include: []string{"outside/lost.txt"}, Gitignore: true}
+			_, err := query(ctx, t, partial, opts, `id`)
+			require.Error(t, err)
+		})
+		t.Run("a part of a read", func(ctx context.Context, t *testctx.T) {
+			for _, selection := range []string{`directory(path: "outside"){id}`, `file(path: "outside/lost.txt"){id}`} {
+				_, err := query(ctx, t, partial, everything, selection)
+				require.Error(t, err, selection)
+			}
+		})
+		t.Run("a copy of a read", func(ctx context.Context, t *testctx.T) {
+			// Git.asWorkspace would check out the whole tree, so this is the
+			// client's own workspace.
+			client := connect(ctx, t, dagger.WithWorkspace(partial+"@base"))
+			read := core.NewQuery(client).CurrentWorkspace().Directory("/", everything)
+			_, err := read.ID(ctx)
+			require.NoError(t, err)
+			_, err = core.NewQuery(client).Directory().WithDirectory("/x", read).ID(ctx)
+			require.Error(t, err)
+		})
+	})
+
+	t.Run("a path that is all the read selects", func(ctx context.Context, t *testctx.T) {
+		sameDirectory(ctx, t, complete, core.WorkspaceDirectoryOpts{Include: []string{"unplanned/**"}}, "unplanned")
+		sameFile(ctx, t, complete, core.WorkspaceDirectoryOpts{Include: []string{"outside/also.txt"}}, "outside/also.txt")
+	})
+}
+
+// TestGitWorkspaceSparsePartReadsAcrossCommits asserts that work on a directory
+// or a file of a read that a commit didn't change is reused at that commit,
+// though the read as a whole changed, whether or not something had read the
+// whole read before the part was taken, at either commit.
+func (WorkspaceSuite) TestGitWorkspaceSparsePartReadsAcrossCommits(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	for _, order := range []struct {
+		name string
+		// Whether the whole read is used before its parts, at each commit.
+		wholeFirstAtBase, wholeFirstAtMoved bool
+	}{
+		{"the parts first", false, false},
+		{"the whole read first", true, true},
+		{"the whole read first, then the parts first", true, false},
+		{"the parts first, then the whole read first", false, true},
+	} {
+		t.Run(order.name, func(ctx context.Context, t *testctx.T) {
+			complete, _ := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
+			// Each exec prints bytes of its own, so two print the same only if
+			// the second is the first, reused.
+			build := func(tag string, wholeFirst bool) (whole, dir, file string) {
+				sha, err := core.NewQuery(c).Git(complete).Ref(tag).CommitSHA(ctx)
+				require.NoError(t, err)
+				client := connect(ctx, t, dagger.WithWorkspace(complete+"@"+sha))
+				read := core.NewQuery(client).CurrentWorkspace().Directory("/", core.WorkspaceDirectoryOpts{Include: []string{"outside/**", "unplanned/**"}})
+				run := func(ctr *core.Container) string {
+					out, err := ctr.
+						WithExec([]string{"sh", "-c", "head -c 16 /dev/urandom | base64; find /src -type f | sort | xargs cat"}).
+						Stdout(ctx)
+					require.NoError(t, err)
+					return out
+				}
+				base := core.NewQuery(client).Container().From(alpineImage)
+				if wholeFirst {
+					whole = run(base.WithMountedDirectory("/src", read))
+				}
+				dir = run(base.WithMountedDirectory("/src", read.Directory("unplanned")))
+				file = run(base.WithMountedFile("/src", read.File("unplanned/sub/deep.txt")))
+				if !wholeFirst {
+					whole = run(base.WithMountedDirectory("/src", read))
+				}
+				return whole, dir, file
+			}
+			// moved changes outside/also.txt, and nothing in unplanned.
+			wholeAtBase, dirAtBase, fileAtBase := build("base", order.wholeFirstAtBase)
+			wholeAtMoved, dirAtMoved, fileAtMoved := build("moved", order.wholeFirstAtMoved)
+			require.NotEqual(t, wholeAtBase, wholeAtMoved)
+			require.Contains(t, dirAtBase, "inner")
+			require.Contains(t, fileAtBase, "deep")
+			require.Equal(t, dirAtBase, dirAtMoved)
+			require.Equal(t, fileAtBase, fileAtMoved)
+		})
+	}
+}
+
 // wideReadRepoScript makes, from the nonce it is given, a repository of 324
 // files that a read excluding **/*.log selects all of and three more that it
 // leaves out, at several depths, tagged base, and a commit tagged moved that
@@ -842,14 +1082,10 @@ git -C /served/repo.git config uploadpack.allowAnySHA1InWant true
 git -C /served/repo.git update-server-info
 `
 
-// TestGitWorkspaceSparseReadFetchesWholeDirectories asserts that a wide read of
-// a Git workspace asks for each directory it selects whole by its tree's ID and
-// for the other files by their IDs, that the same read of a commit that changed
-// one file asks for that file alone, and that both give what a full checkout
-// gives.
-func (WorkspaceSuite) TestGitWorkspaceSparseReadFetchesWholeDirectories(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
-
+// serveWideReadRepo serves a repository of its own, made by wideReadRepoScript,
+// and returns its ref without a version.
+func serveWideReadRepo(ctx context.Context, t *testctx.T, c *dagger.Client) string {
+	t.Helper()
 	srv := core.NewQuery(c).Container().
 		From(alpineImage).
 		WithExec([]string{"apk", "add", "git"}).
@@ -866,7 +1102,77 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadFetchesWholeDirectories(ctx cont
 	require.NoError(t, err)
 	fields := strings.Fields(out)
 	require.NotEmpty(t, fields, "unexpected getent output: %q", out)
-	repo := "http://" + fields[0] + "/repo.git"
+	return "http://" + fields[0] + "/repo.git"
+}
+
+// TestGitWorkspaceSparsePartReadsFetchTheRest asserts that directories of a
+// read taken one after another ask the remote twice, for the first one's files
+// and then, when one lacks files, for the rest of the read, and that each gives
+// what a full checkout gives.
+func (WorkspaceSuite) TestGitWorkspaceSparsePartReadsFetchTheRest(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	repo := serveWideReadRepo(ctx, t, c)
+	sha, err := core.NewQuery(c).Git(repo).Tag("base").CommitSHA(ctx)
+	require.NoError(t, err)
+	sink := newAgentTraceSink(t)
+	client := connect(ctx, t, append(sink.clientOpts(), dagger.WithWorkspace(repo+"@"+sha))...)
+	opts := core.WorkspaceDirectoryOpts{Exclude: []string{"**/*.log"}}
+	read := core.NewQuery(client).CurrentWorkspace().Directory("/", opts)
+
+	// Each of these holds more files than anything the workspace load fetches,
+	// and a number of its own. app/src holds nothing app doesn't.
+	parts := []string{"app", "app/src", "lib/a", "lib/b", "svc"}
+	const fewestFiles = 50
+	digests := make([]string, len(parts))
+	for i, p := range parts {
+		digests[i], err = read.Directory(p).Digest(ctx)
+		require.NoError(t, err, p)
+	}
+
+	// A span for each part's checkout, which fetches what that part lacks.
+	var fetches []gitFetchByID
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		fetches = nil
+		sink.read(func(db *dagui.DB) {
+			for _, fetch := range gitFetchesByID(db, repo) {
+				if fetch.selected >= fewestFiles {
+					fetches = append(fetches, fetch)
+				}
+			}
+		})
+		assert.Len(ct, fetches, len(parts))
+	}, time.Minute, 100*time.Millisecond)
+	// The objects asked for, by how many files the part that asked holds: app's
+	// 122 files by its tree, and no others. app/src, which lacks none, asks for
+	// nothing. lib/a's 80 files bring the rest: the trees of lib/a, lib/b and
+	// svc/api/model, and lib/notes.txt and the 60 files of svc/api/handlers by
+	// ID. lib/b and svc then lack none.
+	asked := map[int][]int{}
+	for _, fetch := range fetches {
+		if len(fetch.requests) > 0 {
+			asked[fetch.selected] = append(asked[fetch.selected], fetch.requests...)
+		}
+	}
+	require.Equal(t, map[int][]int{122: {1}, 80: {3 + 61}}, asked)
+
+	// The workspace of a ref reads the full checkout.
+	full := core.NewQuery(c).Git(repo).Ref(sha).AsWorkspace().Directory("/", opts)
+	for i, p := range parts {
+		want, err := full.Directory(p).Digest(ctx)
+		require.NoError(t, err, p)
+		require.Equal(t, want, digests[i], p)
+	}
+}
+
+// TestGitWorkspaceSparseReadFetchesWholeDirectories asserts that a wide read of
+// a Git workspace asks for each directory it selects whole by its tree's ID and
+// for the other files by their IDs, that the same read of a commit that changed
+// one file asks for that file alone, and that both give what a full checkout
+// gives.
+func (WorkspaceSuite) TestGitWorkspaceSparseReadFetchesWholeDirectories(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	repo := serveWideReadRepo(ctx, t, c)
 
 	opts := core.WorkspaceDirectoryOpts{Exclude: []string{"**/*.log"}}
 	for _, read := range []struct {
