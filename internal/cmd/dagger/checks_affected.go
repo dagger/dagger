@@ -375,7 +375,7 @@ func affectedVerdicts(ctx context.Context, dag *dagger.Client, cmd *cobra.Comman
 	// Both sides read the flags that were set, and pflag sorts them on the first
 	// read, which writes.
 	cmd.Flags().Visit(func(*pflag.Flag) {})
-	// The two sides share one limit on the checks being built.
+	// The two sides share one limit on the requests that build one check each.
 	limit := semaphore.NewWeighted(planConcurrency)
 	// Nothing is compared unless both sides are planned, so when one cannot be,
 	// the other is not built any further.
@@ -576,6 +576,21 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *semaphore.Weighted, askReads bool) (_ checkPlan, rerr error) {
 	ctx, span := Tracer().Start(ctx, buildSpan, telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
+	// The engine builds a selection's checks in one request, which is faster
+	// than a request for each. Checks picked by a collection key are built with
+	// a request each, of what toBuild says, several at once.
+	if side.unpicked == nil && len(side.items) > 0 {
+		plan, err := buildSelection(ctx, dag, side, askReads)
+		if err == nil {
+			return plan, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// One check's error fails that request whole. Building each check by
+		// itself keeps the error with its check.
+		slog.Debug("could not build the checks of a side at once", "error", err)
+	}
 	plan := make(checkPlan, len(side.items))
 	var mu sync.Mutex
 	var group errgroup.Group
@@ -601,6 +616,39 @@ func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *
 	// A check whose build was cut short has nothing said of it.
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	return plan, nil
+}
+
+// buildSelection is buildSide in one request: the engine builds the checks of
+// the side's selection concurrently and gives them in the order of its items.
+func buildSelection(ctx context.Context, dag *dagger.Client, side sideChecks, askReads bool) (checkPlan, error) {
+	id, err := side.selection.ID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := `query($id: ID!) { node(id: $id) { ... on Artifacts { asChecks { id } } } }`
+	if askReads {
+		query = `query($id: ID!) { node(id: $id) { ... on Artifacts { asChecks { id reads: __reads { id } } } } }`
+	}
+	var response struct {
+		Node struct{ AsChecks []builtCheck }
+	}
+	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	if err != nil {
+		return nil, err
+	}
+	built := response.Node.AsChecks
+	if len(built) != len(side.items) {
+		return nil, fmt.Errorf("asChecks gave %d checks for %d items", len(built), len(side.items))
+	}
+	plan := make(checkPlan, len(side.items))
+	for i, item := range side.items {
+		if item.LoadError != "" {
+			plan[item.key()] = unloadedValue(item)
+		} else {
+			plan[item.key()] = built[i].value(item.ID)
+		}
 	}
 	return plan, nil
 }
@@ -776,24 +824,41 @@ func checkAddress(ctx context.Context, dag *dagger.Client, item, key string) str
 // once.
 const planConcurrency = 16
 
+// builtCheck is the object the engine built for a check, with what the check
+// reads when that was asked.
+type builtCheck struct {
+	ID    string
+	Reads *struct{ ID string }
+}
+
+// value is the object as the value of the check of an item.
+func (b builtCheck) value(item string) checkValue {
+	value := checkValue{Item: item, ID: b.ID}
+	if b.Reads != nil {
+		value.Reads = b.Reads.ID
+	}
+	return value
+}
+
+// unloadedValue is the value of a check whose module did not load: it has that
+// error in place of an object.
+func unloadedValue(item keyedCheck) checkValue {
+	return checkValue{Item: item.ID, Error: item.LoadError, Unloaded: item.ModuleName}
+}
+
 // checkValueOf builds one check's object, and with askReads asks what the check
 // reads. A check that cannot be built has an error of its own, so it does not
 // fail the others.
 func checkValueOf(ctx context.Context, dag *dagger.Client, item keyedCheck, askReads bool) checkValue {
 	if item.LoadError != "" {
-		return checkValue{Item: item.ID, Error: item.LoadError, Unloaded: item.ModuleName}
+		return unloadedValue(item)
 	}
 	query := `query($id: ID!) { node(id: $id) { ... on Artifact { value { id } } } }`
 	if askReads {
 		query = `query($id: ID!) { node(id: $id) { ... on Artifact { value { id ... on Check { reads: __reads { id } } } } } }`
 	}
 	var response struct {
-		Node struct {
-			Value *struct {
-				ID    string
-				Reads *struct{ ID string }
-			}
-		}
+		Node struct{ Value *builtCheck }
 	}
 	err := dag.Do(ctx, &dagger.Request{
 		Query:     query,
@@ -804,13 +869,11 @@ func checkValueOf(ctx context.Context, dag *dagger.Client, item keyedCheck, askR
 	case built != nil && built.ID != "":
 		// An error beside the check's object is of what it reads, which is then
 		// not known.
-		value := checkValue{Item: item.ID, ID: built.ID}
 		if err != nil {
 			slog.Debug("could not read what a check reads", "error", err)
-		} else if built.Reads != nil {
-			value.Reads = built.Reads.ID
+			built.Reads = nil
 		}
-		return value
+		return built.value(item.ID)
 	case err != nil:
 		return checkValue{Item: item.ID, Error: err.Error()}
 	}

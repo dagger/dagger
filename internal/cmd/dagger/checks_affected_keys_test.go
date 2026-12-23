@@ -1,6 +1,7 @@
 package daggercmd
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 // pageDimensions are the definitions of a selection with a collection of owners
@@ -75,13 +77,15 @@ func TestAddressCoordinates(t *testing.T) {
 	require.ErrorContains(t, err, `unknown dimension "missing"`)
 }
 
-// engineConn answers the queries that list the checks of a selection, recording
-// which were asked.
+// engineConn answers the queries that list and build the checks of a selection,
+// recording which were asked.
 type engineConn struct {
 	mu      sync.Mutex
 	queries []string
 	// selection answers a query of the selection's items.
 	selection string
+	// asChecks answers an asChecks query.
+	asChecks func() string
 }
 
 func (c *engineConn) asked(part string) int {
@@ -103,15 +107,103 @@ func (c *engineConn) client(t *testing.T) *dagger.Client {
 		c.mu.Lock()
 		c.queries = append(c.queries, query.Query)
 		c.mu.Unlock()
-		body := c.selection
-		if strings.Contains(query.Query, "on Artifacts{id}") {
+		id, _ := query.Variables["id"].(string)
+		var body string
+		switch {
+		case strings.Contains(query.Query, "on Artifacts{id}"):
 			body = `{"data":{"node":{"id":"fixture-selection"}}}`
+		case strings.Contains(query.Query, "asChecks"):
+			body = c.asChecks()
+		case strings.Contains(query.Query, "value { id"):
+			body = `{"data":{"node":{"value":{"id":"value-` + id + `","reads":{"id":"reads-` + id + `"}}}}}`
+		default:
+			body = c.selection
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	}}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dag.Close()) })
 	return dag
+}
+
+func TestBuildSideBuildsASelectionAtOnce(t *testing.T) {
+	items := []keyedCheck{
+		{ID: "a", ModuleName: "m", Path: []string{"a"}},
+		{ID: "b", ModuleName: "m", Path: []string{"b"}},
+		{ID: "broken", ModuleName: "broken", Path: []string{"broken", "load"}, LoadError: "no such type"},
+	}
+	// The engine gives a failed check for a module that did not load, which is
+	// not the check's object.
+	asChecks := func() string {
+		return `{"data":{"node":{"asChecks":[
+			{"id":"check-a","reads":{"id":"reads-a"}},
+			{"id":"check-b","reads":null},
+			{"id":"failed-check","reads":null}
+		]}}}`
+	}
+	unloaded := checkValue{Item: "broken", Error: "no such type", Unloaded: "broken"}
+
+	build := func(ctx context.Context, t *testing.T, conn *engineConn, unpicked map[string]string) (checkPlan, error) {
+		t.Helper()
+		dag := conn.client(t)
+		side := sideChecks{selection: core.Ref[*core.Artifacts](core.NewQuery(dag), core.ID("fixture-selection")), items: items, unpicked: unpicked}
+		return buildSide(ctx, dag, side, semaphore.NewWeighted(planConcurrency), true)
+	}
+
+	t.Run("in one request", func(t *testing.T) {
+		conn := &engineConn{asChecks: asChecks}
+		plan, err := build(t.Context(), t, conn, nil)
+		require.NoError(t, err)
+		require.Equal(t, checkPlan{
+			items[0].key(): {Item: "a", ID: "check-a", Reads: "reads-a"},
+			items[1].key(): {Item: "b", ID: "check-b"},
+			items[2].key(): unloaded,
+		}, plan)
+		require.Equal(t, 1, conn.asked("asChecks"))
+		require.Zero(t, conn.asked("value { id"))
+	})
+
+	oneByOne := checkPlan{
+		items[0].key(): {Item: "a", ID: "value-a", Reads: "reads-a"},
+		items[1].key(): {Item: "b", ID: "value-b", Reads: "reads-b"},
+		items[2].key(): unloaded,
+	}
+	for name, answer := range map[string]string{
+		"each by itself when the request fails":     `{"errors":[{"message":"boom"}],"data":null}`,
+		"each by itself when one is missing":        `{"data":{"node":{"asChecks":[{"id":"check-a"}]}}}`,
+		"each by itself when there are more checks": `{"data":{"node":{"asChecks":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := &engineConn{asChecks: func() string { return answer }}
+			plan, err := build(t.Context(), t, conn, nil)
+			require.NoError(t, err)
+			require.Equal(t, oneByOne, plan)
+			require.Equal(t, 2, conn.asked("value { id"))
+		})
+	}
+
+	t.Run("picked checks each by itself, as the side lists them without the pick", func(t *testing.T) {
+		// Building the selection at once would build each in the view of the
+		// pick, which any edit changes.
+		conn := &engineConn{asChecks: asChecks}
+		plan, err := build(t.Context(), t, conn, map[string]string{items[0].key(): "unpicked-a"})
+		require.NoError(t, err)
+		require.Zero(t, conn.asked("asChecks"))
+		require.Equal(t, checkValue{Item: "a", ID: "value-unpicked-a", Reads: "reads-unpicked-a"}, plan[items[0].key()])
+		require.Equal(t, checkValue{Item: "b", ID: "value-b", Reads: "reads-b"}, plan[items[1].key()])
+	})
+
+	t.Run("nothing more once canceled", func(t *testing.T) {
+		// A base that fails cancels the build of the changed side.
+		ctx, cancel := context.WithCancel(t.Context())
+		conn := &engineConn{asChecks: func() string {
+			cancel()
+			return `{"errors":[{"message":"boom"}],"data":null}`
+		}}
+		_, err := build(ctx, t, conn, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, conn.asked("value { id"))
+	})
 }
 
 func TestAffectedKeysAreReadFromAddresses(t *testing.T) {
