@@ -94,6 +94,8 @@ type Config struct {
 	CheckGenerated *bool                  `json:"check-generated,omitempty" toml:"check-generated,omitempty"`
 	Env            map[string]EnvOverlay  `json:"env,omitempty" toml:"env"`
 	Ports          map[string]PortMapping `json:"ports,omitempty" toml:"ports,omitempty"`
+	// Forwards maps each service name to its LISTENER:ENDPOINT rules for dagger start.
+	Forwards map[string][]string `json:"forwards,omitempty" toml:"forwards,omitempty"`
 }
 
 // PortMapping declares a host port that forwards to a workspace service.
@@ -577,9 +579,20 @@ func SerializeConfig(cfg *Config) []byte {
 	if wrote && len(cfg.Ports) > 0 {
 		b.WriteString("\n")
 	}
-	writePortEntries(&b, cfg.Ports)
+	if writePortEntries(&b, cfg.Ports) {
+		wrote = true
+	}
+	writeConfigTable(&b, "forwards", cfg.forwardTable(), wrote)
 
 	return []byte(b.String())
+}
+
+func (cfg *Config) forwardTable() map[string]any {
+	forwards := make(map[string]any, len(cfg.Forwards))
+	for name, rules := range cfg.Forwards {
+		forwards[name] = rules
+	}
+	return forwards
 }
 
 func cloneConfig(cfg *Config) *Config {
@@ -618,6 +631,12 @@ func cloneConfig(cfg *Config) *Config {
 				}
 			}
 			cloned.Env[envName] = clonedEnv
+		}
+	}
+	if cfg.Forwards != nil {
+		cloned.Forwards = make(map[string][]string, len(cfg.Forwards))
+		for name, rules := range cfg.Forwards {
+			cloned.Forwards[name] = append([]string{}, rules...)
 		}
 	}
 	if len(cfg.Ports) > 0 {
@@ -1577,6 +1596,22 @@ func setConfigValue(cfg *Config, parts []string, value any) error { //nolint:goc
 		}
 		env.Modules[moduleName] = module
 		cfg.Env[envName] = env
+		return nil
+	case "forwards":
+		if len(parts) != 2 || parts[1] == "" {
+			return fmt.Errorf("invalid key %q; expected forwards.<service>", strings.Join(parts, "."))
+		}
+		if cfg.Forwards == nil {
+			cfg.Forwards = map[string][]string{}
+		}
+		switch v := value.(type) {
+		case []string:
+			cfg.Forwards[parts[1]] = v
+		case string:
+			cfg.Forwards[parts[1]] = []string{v}
+		default:
+			return fmt.Errorf("forwards.%s must be a list of strings", parts[1])
+		}
 		return nil
 	case "ports":
 		if len(parts) != 3 {

@@ -209,6 +209,9 @@ func configDocumentMap(cfg *Config) map[string]any {
 		}
 		values["env"] = envs
 	}
+	if len(cfg.Forwards) > 0 {
+		values["forwards"] = cfg.forwardTable()
+	}
 	if len(cfg.Ports) > 0 {
 		ports := make(map[string]any, len(cfg.Ports))
 		for host, pm := range cfg.Ports {

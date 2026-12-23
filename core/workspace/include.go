@@ -110,6 +110,13 @@ func MergeIncludedConfig(included, current *Config, currentKeys map[string]bool)
 	mergeIncludedModules(merged, current, currentKeys)
 	mergeIncludedEnvs(merged, current)
 	mergeIncludedPorts(merged, current)
+	// Replace all listeners for one service together.
+	for name, rules := range current.Forwards {
+		if merged.Forwards == nil {
+			merged.Forwards = map[string][]string{}
+		}
+		merged.Forwards[name] = slices.Clone(rules)
+	}
 
 	return merged, nil
 }

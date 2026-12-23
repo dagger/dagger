@@ -1574,3 +1574,29 @@ input = "dev"
 	}}}
 	require.Equal(t, SettingSource{Path: dev, User: true, Value: "dev"}, find("dev", user))
 }
+
+func TestServiceForwards(t *testing.T) {
+	t.Parallel()
+	input := []byte(`[forwards]
+"shop:web" = ["3000:http", "/tmp/shop.sock:http"]
+"shop:api" = ["0:8080"]
+`)
+	cfg, err := ParseConfigAt(t.Context(), input, ".")
+	require.NoError(t, err)
+	require.Equal(t, []string{"3000:http", "/tmp/shop.sock:http"}, cfg.Forwards["shop:web"])
+	roundtrip, err := ParseConfig(SerializeConfig(cfg))
+	require.NoError(t, err)
+	require.Equal(t, cfg.Forwards, roundtrip.Forwards)
+
+	overlay := &Config{Forwards: map[string][]string{"shop:web": {"4000:http"}}}
+	merged, err := MergeIncludedConfig(cfg, overlay, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"4000:http"}, merged.Forwards["shop:web"])
+	require.Equal(t, []string{"0:8080"}, merged.Forwards["shop:api"])
+	updated, err := UpdateConfigBytes(input, merged)
+	require.NoError(t, err)
+	require.Contains(t, string(updated), `"shop:web" = ["4000:http"]`)
+	updated, err = WriteConfigValues(updated, `forwards."shop:web"`, []string{"0:http"})
+	require.NoError(t, err)
+	require.Contains(t, string(updated), `"shop:web" = ["0:http"]`)
+}
