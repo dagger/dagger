@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -170,6 +171,24 @@ func testTraceLoader(t *testing.T) (*traceLoader, *dagui.DB, *[]dagui.SpanID) {
 // the partial flag and the newest update time, which bound later backfills --
 // and zooms to the first parentless span once; later roots (a second
 // parentless span in the capture) and later batches leave it alone.
+// The logs and dots frontends discard metrics, so a whole-trace fetch into them
+// leaves that stream unread. Plain keeps it.
+func TestTraceLoaderSkipsMetricsForFrontendsThatDiscardThem(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fe   idtui.Frontend
+		want bool
+	}{
+		"logs":  {idtui.NewLogs(io.Discard), false},
+		"dots":  {idtui.NewDots(io.Discard), false},
+		"plain": {idtui.NewPlain(io.Discard), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sink := newTraceLoaderFor(t.Context(), nil, "", tc.fe).sink()
+			require.Equal(t, tc.want, cloud.WantsMetrics(sink))
+		})
+	}
+}
+
 func TestTraceLoaderIngestTracksViewAttrsAndPrimary(t *testing.T) {
 	loader, db, primaries := testTraceLoader(t)
 	ctx := context.Background()
