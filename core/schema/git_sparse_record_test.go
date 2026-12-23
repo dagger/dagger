@@ -20,6 +20,7 @@ import (
 // engine's git commands make mount namespaces, so it runs privileged, in
 // test-split's testEbpf.
 func TestGitFilesLoaderAsksNothingForAnotherEnginesRead(t *testing.T) {
+	t.Parallel()
 	if err := gitMountNamespaces(); err != nil {
 		t.Skipf("an engine's git commands make mount namespaces, which takes CAP_SYS_ADMIN; testEbpf runs this privileged: %v", err)
 	}
