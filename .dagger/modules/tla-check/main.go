@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,22 +15,21 @@ import (
 )
 
 const (
-	// Pinned TLC release. Same jar and same invocation as documented in
-	// dagql/tla/README.md, so local and CI runs are identical.
-	tla2toolsURL    = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
-	tla2toolsSHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
-	javaBaseImage   = "eclipse-temurin:21-jre"
+	// Pinned tlx release. dagql/tla/README.md documents the same binary and
+	// command, so local and module runs give the same results.
+	tlxVersion = "0.3.3"
+	baseImage  = "debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979"
 )
 
-// temporalOutcome is the expected outcome of a configuration that must
-// violate a temporal property. TLC does not name the violated property, so
-// a liveness mutation can only be gated on the class of failure.
-const temporalOutcome = "temporal"
+// tlxReleases names tlx's release archive for each engine architecture.
+var tlxReleases = map[string]struct{ target, sha256 string }{
+	"amd64": {"x86_64-unknown-linux-gnu", "7fefbd27f02f45eb0508eb647a7bad41bd5771b633c289b1286c5f8c21cd164a"},
+	"arm64": {"aarch64-unknown-linux-gnu", "5978c40729e151b88e8caa03f36270f75e523dd2ebc67a6c37863be9d3451f3b"},
+}
 
-// expectedOutcome maps every configuration to what TLC must report:
-// "" means the run must complete with no error found; temporalOutcome means
-// a temporal property must be violated; any other value names the one
-// invariant or action property that must be violated.
+// expectedOutcome maps every configuration to what tlx must report: ""
+// means the run must complete with no error found; any other value names the
+// one invariant, action property or temporal property that must be violated.
 var expectedOutcome = map[string]string{
 	"snapshot_import": "",
 	"snapshot_export": "",
@@ -60,8 +62,8 @@ var expectedOutcome = map[string]string{
 	// The import ahead's wait for each blob (ExportChain.Await).
 	"snapshot_prefetch_await_underlock":    "AwaitHoldsNoLock",
 	"snapshot_prefetch_await_liveness":     "",
-	"snapshot_prefetch_await_ignoresindex": temporalOutcome,
-	"snapshot_prefetch_await_nogiveup":     temporalOutcome,
+	"snapshot_prefetch_await_ignoresindex": "AwaitEnds",
+	"snapshot_prefetch_await_nogiveup":     "AwaitEnds",
 	// green: regression checks over the modeled cache behavior. (The
 	// former core configuration is folded into resources: same bounds,
 	// every core invariant, and strictly more behavior.)
@@ -270,12 +272,12 @@ var clientExpectedOutcome = map[string]string{
 	"children":              "",
 	"grandchild":            "",
 	"teardown":              "",
-	"blocking_registration": temporalOutcome,
+	"blocking_registration": "TeardownEventuallyCompletes",
 }
 
 // TLA+ model checking for the dagql cache spec (dagql/tla).
 //
-// Runs every TLC configuration of CacheLifecycle.tla. Green configurations
+// Runs every configuration of CacheLifecycle.tla with tlx. Green configurations
 // are regression checks: any violation fails the check. A configuration may
 // name an expected invariant only when it deliberately mutates behavior to
 // prove that the check detects the bug, or tracks an accepted model finding.
@@ -294,25 +296,56 @@ func New(ws *dagger.Workspace) *TlaCheck {
 	}
 }
 
-// base returns a container with Java, the checksum-verified TLC jar, and
-// the spec directory mounted.
-func (m *TlaCheck) base(source *dagger.Directory) *dagger.Container {
-	jar := core.HTTP(tla2toolsURL)
+// tlxContainer returns a container with the checksum-verified tlx binary.
+func tlxContainer() *dagger.Container {
+	release := tlxReleases[runtime.GOARCH]
+	archive := core.HTTP(
+		fmt.Sprintf("https://github.com/tlaplus-x/tlx/releases/download/v%s/tlx-%s-v%s.tar.gz",
+			tlxVersion, release.target, tlxVersion),
+		core.HTTPOpts{Checksum: "sha256:" + release.sha256})
 	return core.NewContainer().
-		From(javaBaseImage).
-		WithFile("/tla2tools.jar", jar).
-		WithExec([]string{"sh", "-c",
-			fmt.Sprintf("echo '%s  /tla2tools.jar' | sha256sum -c -", tla2toolsSHA256)}).
-		WithDirectory("/spec", source).
-		WithWorkdir("/spec")
+		From(baseImage).
+		WithMountedFile("/tlx.tar.gz", archive).
+		WithExec([]string{"tar", "-xzf", "/tlx.tar.gz", "-C", "/usr/local/bin",
+			"--strip-components=1", "--wildcards", "*/tlx"})
 }
 
-// quickConfigs is the curated cheap subset for Quick: every configuration
-// that finishes in about half a minute or less on four cores (roughly one
-// million distinct states or fewer). It catches a spec that stops parsing and
-// registration drift without paying for the big state spaces. Keep it in sync
-// when configurations are added or their costs change materially.
+// tlxScript exits 0 when tlx reports a pass (status 0) or a violation (10 to
+// 14). Any other status fails the exec, so Dagger doesn't cache it: a run
+// that is killed for memory (137) is never cached as a pass.
+//
+// -tlc gives TLC's verdicts and state counts. -maxmem is a soft limit, fixed
+// because an exec can't see the memory limit around it. No checkpoints:
+// nothing would resume from one.
+const tlxScript = `exec 2>&1
+tlx check "$1" -config "$2" -workers "$3" -deadlock -tlc -checkpoint 0 -maxmem 4000
+status=$?
+case $status in 0|1[0-4]) ;; *) exit "$status" ;; esac`
+
+// runTLX checks the model and configuration files in /spec and returns tlx's
+// output.
+func runTLX(ctx context.Context, ctr *dagger.Container, model, cfg, workers string) (string, error) {
+	out, err := ctr.
+		WithWorkdir("/spec").
+		WithExec([]string{"sh", "-c", tlxScript, "sh", model, cfg, workers}).
+		Stdout(ctx)
+	var execErr *dagger.ExecError
+	if errors.As(err, &execErr) {
+		return "", fmt.Errorf("%w\n%s", err, execErr.Stdout)
+	}
+	return out, err
+}
+
+// quickConfigs lists the CacheLifecycle and SnapshotChain configurations that
+// take at most 20 seconds on one core. Quick runs them along with all of
+// ClientLifecycle's, and every run gives each of them one worker. Two
+// configurations that must fail take longer, so only the full run checks them:
+// probe_shared_runs_closing_own_run and
+// probe_shared_runs_served_during_cleanup. Keep the list in sync when
+// configurations are added or their costs change materially.
 var quickConfigs = []string{
+	"attach_error",
+	"attach_error_restart",
 	"drain_nested_call",
 	"drain_orphan",
 	"flush_closure",
@@ -321,57 +354,106 @@ var quickConfigs = []string{
 	"flush_roundtrip",
 	"lazy_liveness",
 	"lazy_parts_liveness",
-	"lazy_parts_release",
 	"lazy_release",
 	"lazy_stale_cancel",
 	"liveness",
+	"liveness_release",
 	"lost_cancel",
 	"orphan_edges",
 	"orphaned_lease",
-	"shared_runs",
-	"shared_runs_fail",
-	"shared_runs_expire",
-	"shared_runs_live",
-	"shared_runs_decide_under_producer",
-	"shared_runs_takes_failure",
-	"shared_runs_bind_keeps",
-	"shared_runs_decide_ignores",
-	"shared_runs_served_no_persist",
-	"probe_shared_runs_served",
-	"probe_shared_runs_producer_left",
-	"shared_runs_closing_joins",
+	"part_sources_imported_predicate",
+	"part_sources_late_offer_over_native",
+	"part_sources_merge",
+	"part_sources_not_sticky",
+	"part_sources_running_guard_off",
+	"persist_decline_adopt",
+	"persist_decline_flush",
+	"persist_decline_hitguard",
+	"persist_decline_restart",
+	"persist_decline_retire",
+	"probe_part_sources_armed_managed",
+	"probe_part_sources_armed_native",
+	"probe_part_sources_late_offer",
+	"probe_part_sources_shell",
+	"probe_shared_runs_attach_held",
+	"probe_shared_runs_bind_excluded",
+	"probe_shared_runs_borrow_excluded",
 	"probe_shared_runs_closing_served",
-	"attach_error",
-	"attach_error_restart",
+	"probe_shared_runs_hit",
+	"probe_shared_runs_live_served",
+	"probe_shared_runs_not_found",
+	"probe_shared_runs_own_run",
+	"probe_shared_runs_producer_left",
+	"probe_shared_runs_publish_after_release",
+	"probe_shared_runs_served",
+	"recipe_adopt_filter",
+	"recipe_adopt_liveness",
+	"recipe_expiry_restart",
 	"release_claim_race",
+	"release_wait",
+	"shared_claims_prune_stale_edge",
+	"shared_claims_stale_edge",
+	"shared_runs",
+	"shared_runs_attach_nohold",
+	"shared_runs_bind",
+	"shared_runs_bind_keeps",
+	"shared_runs_closing_joins",
+	"shared_runs_decide_ignores",
+	"shared_runs_decide_under_producer",
+	"shared_runs_expire",
+	"shared_runs_fail",
+	"shared_runs_join_unchecked",
+	"shared_runs_live",
+	"shared_runs_served_no_persist",
+	"shared_runs_takes_failure",
+	"snapshot_apart",
+	"snapshot_apart_export",
+	"snapshot_apart_keeplater",
+	"snapshot_apart_nolock",
+	"snapshot_apart_skipreuse",
+	"snapshot_apart_window",
+	"snapshot_download_aheadreuse",
+	"snapshot_download_droppin",
+	"snapshot_download_leaveearly",
+	"snapshot_download_ownretry",
+	"snapshot_download_window_keepahead",
+	"snapshot_import",
+	"snapshot_prefetch_await_ignoresindex",
+	"snapshot_prefetch_await_liveness",
+	"snapshot_prefetch_await_nogiveup",
+	"snapshot_prefetch_await_underlock",
+	"snapshot_prefetch_closedropped",
+	"snapshot_prefetch_keptgone",
+	"snapshot_prefetch_leaveearly",
 }
 
-// CacheLifecycle model-checks every configuration of the dagql cache spec
-// and verifies each outcome against its expectation.
+// CacheLifecycle model-checks every configuration of the dagql cache and
+// snapshot chain specs and verifies each outcome against its expectation.
 //
-// WARNING: the full run is expensive - well over an hour wall with four
-// TLC JVMs, and the largest configurations reach more than 110 million
-// distinct states each. Run it sparingly: it is required before pushing changes
-// under dagql/tla (it no longer runs in CI), but for iteration prefer
-// Quick (seconds), Some (chosen configurations with their expectations
-// enforced), or One (a single configuration, raw output, optional probe
-// injection).
+// The full run takes hours, and it doesn't run in CI. Run it once when a model
+// change is finished. While iterating, use Quick, Some (chosen configurations
+// with their expectations enforced), or One (a single configuration, raw
+// output, optional probe injection).
 // +check
 func (m *TlaCheck) CacheLifecycle(ctx context.Context) error {
-	names := make([]string, 0, len(expectedOutcome))
+	configs := make([]modelConfig, 0, len(expectedOutcome))
 	for name := range expectedOutcome {
-		names = append(names, name)
+		configs = append(configs, m.cacheConfig(name))
 	}
-	return m.runConfigs(ctx, names)
+	return runConfigs(ctx, "cache", configs)
 }
 
-// Quick model-checks only the cheap configurations (quickConfigs), with
-// their expectations enforced. It finishes in about a minute and is the
-// right default while iterating; it does not replace the full
-// CacheLifecycle run before a push.
+// Quick model-checks the configurations that finish in seconds, from all three
+// specs, with their expectations enforced. It finishes in about two minutes and is
+// the right default while iterating; it does not replace the full
+// CacheLifecycle run.
 // +check
 func (m *TlaCheck) Quick(ctx context.Context) error {
-	return m.runConfigs(ctx, quickConfigs)
+	configs := m.clientConfigs()
+	for _, name := range quickConfigs {
+		configs = append(configs, m.cacheConfig(name))
+	}
+	return runConfigs(ctx, "quick", configs)
 }
 
 // Some model-checks the named configurations (without the CacheLifecycle_
@@ -386,55 +468,22 @@ func (m *TlaCheck) Some(
 	if len(configs) == 0 {
 		return fmt.Errorf("some: no configurations named")
 	}
-	var unknown []string
+	var (
+		named   []modelConfig
+		unknown []string
+	)
 	for _, name := range configs {
 		if _, ok := expectedOutcome[name]; !ok {
 			unknown = append(unknown, name)
+			continue
 		}
+		named = append(named, m.cacheConfig(name))
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
 		return fmt.Errorf("some: unknown configurations %s (see expectedOutcome in this module)", strings.Join(unknown, ", "))
 	}
-	return m.runConfigs(ctx, configs)
-}
-
-func (m *TlaCheck) runConfigs(ctx context.Context, names []string) error {
-	base := m.base(m.Source)
-	sorted := append([]string(nil), names...)
-	sort.Strings(sorted)
-
-	var (
-		mu       sync.Mutex
-		failures []runFailure
-		wg       sync.WaitGroup
-		// Each configuration is a TLC JVM of several GiB; unbounded fan-out
-		// over 30 configurations exhausted a 64 GiB host.
-		sem = make(chan struct{}, 4)
-	)
-	for _, name := range sorted {
-		wg.Add(1)
-		go func(name string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			// Snapshot configurations live in SnapshotChain.tla; every other
-			// name is a CacheLifecycle configuration (see modelFiles).
-			model, cfgPath := modelFiles(name)
-			specName := strings.TrimSuffix(model, ".tla")
-			configPrefix := specName + "_"
-			cfgName := strings.TrimSuffix(strings.TrimPrefix(cfgPath, configPrefix), ".cfg")
-			if failure := runOne(ctx, base, specName, configPrefix, cfgName, expectedOutcome[name]); failure != nil {
-				failure.name = name
-				mu.Lock()
-				failures = append(failures, *failure)
-				mu.Unlock()
-			}
-		}(name)
-	}
-	wg.Wait()
-
-	return reportFailures("cache", failures, len(sorted))
+	return runConfigs(ctx, "cache", named)
 }
 
 // ClientLifecycle model-checks client runtime reclamation, typed leases,
@@ -442,46 +491,11 @@ func (m *TlaCheck) runConfigs(ctx context.Context, names []string) error {
 // telemetry barrier.
 // +check
 func (m *TlaCheck) ClientLifecycle(ctx context.Context) error {
-	base := m.base(m.ClientSource)
-
-	var (
-		mu       sync.Mutex
-		failures []runFailure
-		wg       sync.WaitGroup
-		// The same JVM fan-out bound as CacheLifecycle.
-		sem = make(chan struct{}, 4)
-	)
-	run := func(group, specName, configPrefix, name, expect string) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if failure := runOne(ctx, base, specName, configPrefix, name, expect); failure != nil {
-				failure.name = group + "/" + failure.name
-				mu.Lock()
-				failures = append(failures, *failure)
-				mu.Unlock()
-			}
-		}()
-	}
-
-	clientNames := make([]string, 0, len(clientExpectedOutcome))
-	for name := range clientExpectedOutcome {
-		clientNames = append(clientNames, name)
-	}
-	sort.Strings(clientNames)
-	for _, name := range clientNames {
-		run("lifecycle", "ClientLifecycle", "ClientLifecycle_", name, clientExpectedOutcome[name])
-	}
-
-	wg.Wait()
-
-	return reportFailures("client lifecycle", failures, len(clientNames))
+	return runConfigs(ctx, "client lifecycle", m.clientConfigs())
 }
 
-// One runs a single TLC configuration and returns the raw TLC output,
-// using the same pinned jar and invocation as the CacheLifecycle check.
+// One runs a single tlx configuration and returns the raw tlx output,
+// using the same pinned binary and command as the CacheLifecycle check.
 // Unlike the check, it applies no expectation: violations come back in
 // the output for the caller to read.
 //
@@ -506,10 +520,12 @@ func (m *TlaCheck) One(
 	if define != "" && invariant == "" {
 		return "", fmt.Errorf("define requires invariant: name which invariant to check")
 	}
-	ctr := m.base(m.Source)
+	model, cfgPath := modelFiles(config)
+	ctr := tlxContainer().
+		WithFile("/spec/"+model, m.Source.File(model)).
+		WithFile("/spec/"+cfgPath, m.Source.File(cfgPath))
 
 	if define != "" {
-		model, _ := modelFiles(config)
 		spec, err := m.Source.File(model).Contents(ctx)
 		if err != nil {
 			return "", fmt.Errorf("read spec: %w", err)
@@ -524,7 +540,6 @@ func (m *TlaCheck) One(
 		ctr = ctr.WithNewFile("/spec/"+model, spec)
 	}
 
-	model, cfgPath := modelFiles(config)
 	if invariant != "" {
 		cfg, err := m.Source.File(cfgPath).Contents(ctx)
 		if err != nil {
@@ -544,15 +559,97 @@ func (m *TlaCheck) One(
 				kept = append(kept, line)
 			}
 		}
-		ctr = ctr.WithNewFile("/spec/"+cfgPath, strings.Join(kept, "\n"))
+		cfg = strings.Join(kept, "\n")
+		if define != "" {
+			// A probe may read SnapshotChain's seen, which is recorded only
+			// on request.
+			cfg = strings.Replace(cfg, "RecordProbes = FALSE", "RecordProbes = TRUE", 1)
+		}
+		ctr = ctr.WithNewFile("/spec/"+cfgPath, cfg)
 	}
 
-	// -Xmx8g: the JVM's default heap is a quarter of host memory, so four
-	// concurrent configurations could still overcommit a 64 GiB host.
-	cmd := fmt.Sprintf(
-		"java -Xmx8g -XX:+UseParallelGC -cp /tla2tools.jar tlc2.TLC -workers auto -deadlock -config %s %s 2>&1; true",
-		cfgPath, model)
-	return ctr.WithExec([]string{"sh", "-c", cmd}).Stdout(ctx)
+	return runTLX(ctx, ctr, model, cfgPath, "auto")
+}
+
+// modelConfig is one configuration to check.
+type modelConfig struct {
+	// name is what failures report.
+	name string
+	// source holds the model and the .cfg file.
+	source     *dagger.Directory
+	model, cfg string
+	// expect is the property that must be violated, or "" for a pass.
+	expect string
+	// small configurations run side by side, with one worker each.
+	small bool
+}
+
+// cacheConfig is a configuration from expectedOutcome.
+func (m *TlaCheck) cacheConfig(name string) modelConfig {
+	model, cfg := modelFiles(name)
+	return modelConfig{
+		name:   name,
+		source: m.Source,
+		model:  model,
+		cfg:    cfg,
+		expect: expectedOutcome[name],
+		small:  slices.Contains(quickConfigs, name),
+	}
+}
+
+// clientConfigs is every ClientLifecycle configuration; all of them are small.
+func (m *TlaCheck) clientConfigs() []modelConfig {
+	configs := make([]modelConfig, 0, len(clientExpectedOutcome))
+	for name, expect := range clientExpectedOutcome {
+		configs = append(configs, modelConfig{
+			name:   "lifecycle/" + name,
+			source: m.ClientSource,
+			model:  "ClientLifecycle.tla",
+			cfg:    "ClientLifecycle_" + name + ".cfg",
+			expect: expect,
+			small:  true,
+		})
+	}
+	return configs
+}
+
+// runConfigs checks every configuration against its expected outcome. The
+// small ones run first, one per core with one worker each. Each of the others
+// then runs alone with every core.
+func runConfigs(ctx context.Context, what string, configs []modelConfig) error {
+	sort.Slice(configs, func(i, j int) bool { return configs[i].name < configs[j].name })
+	base := tlxContainer()
+
+	var (
+		mu       sync.Mutex
+		failures []runFailure
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, runtime.NumCPU())
+	)
+	run := func(c modelConfig, workers string) {
+		if failure := runOne(ctx, base, c, workers); failure != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			failures = append(failures, *failure)
+		}
+	}
+	for _, c := range configs {
+		if c.small {
+			wg.Go(func() {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				run(c, "1")
+			})
+		}
+	}
+	wg.Wait()
+	for _, c := range configs {
+		if !c.small {
+			run(c, "auto")
+		}
+	}
+
+	return reportFailures(what, failures, len(configs))
 }
 
 type runFailure struct {
@@ -590,83 +687,70 @@ func reportFailures(model string, failures []runFailure, total int) error {
 	return fmt.Errorf("TLA+ %s model check failed: %d of %d configurations failed", model, len(failures), total)
 }
 
-// runOne executes one TLC configuration and returns nil on the expected
-// outcome, or detailed diagnostics for reportFailures to print. TLC exits
-// nonzero on violations, so the exec swallows the exit code and the output is
-// parsed instead.
-func runOne(
-	ctx context.Context,
-	base *dagger.Container,
-	specName,
-	configPrefix,
-	name,
-	expect string,
-) *runFailure {
-	// -Xmx8g: the JVM's default heap is a quarter of host memory, so four
-	// concurrent configurations could still overcommit a 64 GiB host.
-	cmd := fmt.Sprintf(
-		"java -Xmx8g -XX:+UseParallelGC -cp /tla2tools.jar tlc2.TLC -workers auto -deadlock -config %s%s.cfg %s.tla 2>&1; true",
-		configPrefix, name, specName)
-	out, err := base.WithExec([]string{"sh", "-c", cmd}).Stdout(ctx)
+// runOne checks one configuration and returns nil on the expected outcome, or
+// detailed diagnostics for reportFailures to print.
+func runOne(ctx context.Context, base *dagger.Container, c modelConfig, workers string) *runFailure {
+	// The container holds only this model and its .cfg, so Dagger keeps the
+	// result until one of the two changes.
+	ctr := base.
+		WithFile("/spec/"+c.model, c.source.File(c.model)).
+		WithFile("/spec/"+c.cfg, c.source.File(c.cfg))
+	out, err := runTLX(ctx, ctr, c.model, c.cfg, workers)
 	if err != nil {
-		return &runFailure{name: name, summary: "could not run TLC", detail: err.Error()}
+		return &runFailure{name: c.name, summary: "could not run tlx", detail: err.Error()}
 	}
 
 	clean := strings.Contains(out, "No error has been found")
 	violated := ""
 	for _, line := range strings.Split(out, "\n") {
-		if rest, ok := strings.CutPrefix(line, "Error: Invariant "); ok {
-			// The invariant name is the first word; the rest is either
-			// " is violated." or " is violated by the initial state:".
+		// tlx names every temporal property that one behavior violates, as
+		// in "Error: Temporal properties P and Q were violated."
+		if names, ok := strings.CutPrefix(line, "Error: Temporal properties "); ok {
+			violated = strings.TrimSpace(strings.TrimSuffix(names, "were violated."))
+			break
+		}
+		// Otherwise the name is the first word; the rest is " is violated."
+		// or similar.
+		rest, ok := strings.CutPrefix(line, "Error: Invariant ")
+		if !ok {
+			rest, ok = strings.CutPrefix(line, "Error: Action property ")
+		}
+		if !ok {
+			rest, ok = strings.CutPrefix(line, "Error: Temporal property ")
+		}
+		if ok {
 			violated = strings.Fields(rest)[0]
 			break
 		}
-		if rest, ok := strings.CutPrefix(line, "Error: Action property "); ok {
-			// An action property ([][A]_vars) is named like an invariant:
-			// " is violated."
-			violated = strings.Fields(rest)[0]
-			break
-		}
-		if strings.HasPrefix(line, "Error: Temporal properties were violated") {
-			violated = temporalOutcome
-			break
-		}
-	}
-
-	describe := func(outcome string) string {
-		if outcome == temporalOutcome {
-			return "a temporal property"
-		}
-		return outcome
 	}
 
 	switch {
-	case expect == "" && clean:
+	case c.expect == "" && clean:
 		return nil
-	case expect == "" && violated != "":
+	case c.expect == "" && violated != "":
 		return &runFailure{
-			name:    name,
-			summary: fmt.Sprintf("expected a clean pass, but %s was violated — a regression in the modeled behavior or the spec", describe(violated)),
+			name:    c.name,
+			summary: fmt.Sprintf("expected a clean pass, but %s was violated — a regression in the modeled behavior or the spec", violated),
 			detail:  out,
 		}
-	case expect != "" && violated == expect:
+	case c.expect != "" && violated == c.expect:
 		return nil
-	case expect != "" && clean:
+	case c.expect != "" && clean:
 		return &runFailure{
-			name:    name,
-			summary: fmt.Sprintf("expected %s to be violated, but the run came up clean — the model or config no longer reproduces it", describe(expect)),
+			name:    c.name,
+			summary: fmt.Sprintf("expected %s to be violated, but the run came up clean — the model or config no longer reproduces it", c.expect),
 			detail:  out,
 		}
-	case expect != "" && violated != "":
+	case c.expect != "" && violated != "":
 		return &runFailure{
-			name:    name,
-			summary: fmt.Sprintf("expected %s to be violated, but %s was violated instead — the configuration drifted", describe(expect), describe(violated)),
+			name:    c.name,
+			summary: fmt.Sprintf("expected %s to be violated, but %s was violated instead — the configuration drifted", c.expect, violated),
 			detail:  out,
 		}
 	default:
 		return &runFailure{
-			name:    name,
-			summary: "unrecognized TLC outcome (no clean pass, invariant violation, or temporal violation)",
+			name:    c.name,
+			summary: "unrecognized tlx outcome (no clean pass and no violated property)",
 			detail:  out,
 		}
 	}

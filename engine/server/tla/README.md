@@ -26,10 +26,10 @@ successful WaitSessionRelease means deferred cache cleanup and release hooks
 have completed.
 
 Each action comment names its intended Go serialization point. Every important
-configuration should have a corresponding Go race test; TLC validates the
+configuration should have a corresponding Go race test; tlx validates the
 algorithm's interleavings but does not automatically prove that the Go
 implementation refines these models.
 
 Run all client lifecycle configurations with:
 
-    dagger check --cloud tla-check:client-lifecycle
+    dagger --env dev check tla-check:client-lifecycle

@@ -169,11 +169,11 @@ source = "github.com/dagger/go-sdk@91f1b1a12bff720789ab2d7ed7183df61d2376f6"
 [modules.go-sdk.settings]
 lock = true
 
-# Dev-only: the TLA+ cache-model checks are expensive (the full run takes
-# well over an hour) and deliberately do not run in CI; use
-# `dagger --env dev check tla-check:quick` while iterating and the full
-# `dagger --env dev check tla-check:cache-lifecycle` before pushing
-# changes under dagql/tla.
+# Dev-only: the TLA+ model checks are expensive (the full run takes hours)
+# and deliberately do not run in CI; use
+# `dagger --env dev check tla-check:quick` while iterating, and run
+# `dagger --env dev check tla-check:cache-lifecycle` once when a change under
+# dagql/tla is finished.
 [env.dev.modules.tla-check]
 source = ".dagger/modules/tla-check"
 

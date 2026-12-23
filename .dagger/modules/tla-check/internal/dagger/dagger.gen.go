@@ -17,6 +17,7 @@ import (
 
 type Container = core.Container
 type Directory = core.Directory
+type HTTPOpts = core.HTTPOpts
 type ID = core.ID
 type Node = core.Node
 type Workspace = core.Workspace
