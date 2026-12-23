@@ -33,6 +33,9 @@ type matcher struct {
 	// reincludes describes where each "!" exclude pattern can match. See
 	// excludesAllBeneath.
 	reincludes []reinclude
+	// excludedTrees holds the X of each "X/**" exclude pattern with a literal
+	// X, when no exclude pattern is a "!" one. See excludesAllBeneath.
+	excludedTrees map[string]struct{}
 }
 
 type matchState struct {
@@ -108,6 +111,17 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 				m.reincludes = append(m.reincludes, newReinclude(p.String()))
 			}
 		}
+		// What a "!" pattern brings back beneath X can depend on whether it
+		// matched X, or a directory above it, so these are kept only without one.
+		if !pm.Exclusions() {
+			m.excludedTrees = map[string]struct{}{}
+			for _, p := range pm.Patterns() {
+				dir, ok := strings.CutSuffix(filepath.ToSlash(p.String()), "/**")
+				if _, literal := literalHead(dir); ok && literal {
+					m.excludedTrees[dir] = struct{}{}
+				}
+			}
+		}
 	}
 	if filter.Gitignore {
 		m.gitignoreRoot = filepath.Join(root, boundary)
@@ -165,12 +179,20 @@ func includeHeads(patterns []*patternmatcher.Pattern) []string {
 // excludesAllBeneath reports whether the exclude patterns reject every path
 // beneath the directory rel, which matched as state.
 //
-// The matcher carries each pattern a directory matched down to everything
-// beneath it, so an excluded directory's descendants stay excluded unless a "!"
-// pattern newly matches one of them. A "!" pattern counts wherever it stands in
-// the list: the matcher skips, and doesn't carry down, an exclude pattern that
-// follows one already matched, so an earlier "!" pattern can still win below.
+// "X/**" doesn't match X, but rejects every path beneath a literal X, so X
+// needn't be read even when it is copied itself. A wildcard X doesn't allow
+// that: the pattern is then a regexp, whose "." matches no newline in a name.
+//
+// Otherwise, the matcher carries each pattern a directory matched down to
+// everything beneath it, so an excluded directory's descendants stay excluded
+// unless a "!" pattern newly matches one of them. A "!" pattern counts wherever
+// it stands in the list: the matcher skips, and doesn't carry down, an exclude
+// pattern that follows one already matched, so an earlier "!" pattern can still
+// win below.
 func (m *matcher) excludesAllBeneath(rel string, state matchState) bool {
+	if _, ok := m.excludedTrees[rel]; ok {
+		return true
+	}
 	if !state.excluded {
 		return false
 	}
