@@ -38,6 +38,19 @@ func TestFilterFSPrunesExcludedDirectoriesByPatternPrecedence(t *testing.T) {
 			wantPruned: []string{"app/node_modules"},
 		},
 		{
+			// "!**/*.png" could match beneath node_modules, so it is walked.
+			name:       "later exclude takes back re-included files in a walked directory",
+			patterns:   []string{"**", "!**/*.webp", "**/node_modules", "!**/*.png"},
+			wantFiles:  []string{"app/image.webp"},
+			wantWalked: []string{"app/node_modules"},
+		},
+		{
+			name:       "re-including a directory brings back what an exclude took from it",
+			patterns:   []string{"app/node_modules/**", "!app/node_modules"},
+			wantFiles:  []string{"app/image.webp", "app/node_modules/cache.js", "app/node_modules/deep/cache.keep", "app/node_modules/deep/image.webp", "logs/app.log", "logs/keep.txt"},
+			wantWalked: []string{"app/node_modules"},
+		},
+		{
 			name:       "later re-include may match excluded subtree",
 			patterns:   []string{"**/node_modules", "!**/node_modules/**/*.keep"},
 			wantFiles:  []string{"app/image.webp", "app/node_modules/deep/cache.keep", "logs/app.log", "logs/keep.txt"},

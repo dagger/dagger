@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"dagger.io/dagger"
@@ -262,6 +264,67 @@ func (HostSuite) TestDirectoryExcludeInclude(ctx context.Context, t *testctx.T) 
 		require.NoError(t, err)
 		require.Equal(t, []string{}, entries)
 	})
+}
+
+// In a list that mixes "!" patterns with others, the last pattern that matches
+// a path, or a directory above it, decides whether the path is selected. That
+// holds both reading a host directory and filtering one in the engine.
+func (HostSuite) TestDirectoryLastPatternWins(ctx context.Context, t *testctx.T) {
+	dir := t.TempDir()
+	all := []string{"a/f", "app/node_modules/deep/image.webp", "app/node_modules/image.webp", "app/x.webp", "x/b/f"}
+	for _, name := range all {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600))
+	}
+
+	c := connect(ctx, t)
+	files := func(t *testctx.T, d *core.Directory) []string {
+		entries, err := d.Glob(ctx, "**/*")
+		require.NoError(t, err)
+		return slices.DeleteFunc(entries, func(e string) bool { return strings.HasSuffix(e, "/") })
+	}
+	// Read unfiltered first, so each filtered read below finds every file in
+	// the engine's mirror of the directory.
+	unfiltered := core.NewQuery(c).Host().Directory(dir)
+	require.ElementsMatch(t, all, files(t, unfiltered))
+
+	for _, tc := range []struct {
+		name             string
+		include, exclude []string
+		want             []string
+	}{
+		{
+			name:    "a later exclude takes back re-included files",
+			exclude: []string{"**", "!**/*.webp", "**/node_modules"},
+			want:    []string{"app/x.webp"},
+		},
+		{
+			name:    "a later exclude takes them back with a re-include after it",
+			exclude: []string{"**", "!**/*.webp", "**/node_modules", "!**/*.png"},
+			want:    []string{"app/x.webp"},
+		},
+		{
+			name:    "re-including a directory brings back what an exclude took from it",
+			exclude: []string{"a/**", "!a"},
+			want:    all,
+		},
+		{
+			name:    "a later negation takes back included files",
+			include: []string{"a/**", "!a"},
+		},
+		{
+			name:    "a later include brings back negated files",
+			include: []string{"**", "!**/*.webp", "**/node_modules"},
+			want:    []string{"a/f", "app/node_modules/deep/image.webp", "app/node_modules/image.webp", "x/b/f"},
+		},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			read := core.NewQuery(c).Host().Directory(dir, core.HostDirectoryOpts{Include: tc.include, Exclude: tc.exclude})
+			assert.ElementsMatch(t, tc.want, files(t, read), "Host.directory")
+			filtered := unfiltered.Filter(core.DirectoryFilterOpts{Include: tc.include, Exclude: tc.exclude})
+			assert.ElementsMatch(t, tc.want, files(t, filtered), "Directory.filter")
+		})
+	}
 }
 
 // A host directory read with more include patterns than an HTTP/2 server

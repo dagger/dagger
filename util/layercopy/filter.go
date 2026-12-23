@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/dagger/dagger/util/fsxutil"
-	"github.com/moby/patternmatcher"
+	"github.com/dagger/dagger/util/patternmatcher"
 )
 
 type matcher struct {
@@ -137,21 +137,24 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 // newReinclude describes where the "!" pattern can match.
 func newReinclude(pattern string) reinclude {
 	head, literal := literalHead(pattern)
-	// A pattern that isn't literal can become a regexp that matches paths not
-	// starting with head: moby leaves "{" and "|" unescaped, drops a leading
-	// byte order mark, and U+FFFD matches any byte that isn't UTF-8.
-	if !literal && strings.ContainsAny(pattern, "{|\ufeff\ufffd") {
-		head = ""
-	}
 	return reinclude{head: head, literal: literal}
 }
 
 // literalHead returns the components of pattern before the first one with a
-// pattern character, and whether those are all of it.
+// pattern character, and whether those are all of it. A head that isn't all of
+// its pattern is where the paths the pattern matches start, and is "" when they
+// can start anywhere.
 func literalHead(pattern string) (head string, whole bool) {
 	parts := strings.Split(filepath.ToSlash(pattern), "/")
 	for i, part := range parts {
 		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, patternChars) {
+			// Such a pattern can become a regexp that matches paths not
+			// starting with the text before: "{" and "|" are left unescaped, a
+			// leading byte order mark is dropped, and U+FFFD matches any byte
+			// that isn't UTF-8.
+			if strings.ContainsAny(pattern, "{|\ufeff\ufffd") {
+				return "", false
+			}
 			return strings.Join(parts[:i], "/"), false
 		}
 	}
@@ -183,12 +186,9 @@ func includeHeads(patterns []*patternmatcher.Pattern) []string {
 // needn't be read even when it is copied itself. A wildcard X doesn't allow
 // that: the pattern is then a regexp, whose "." matches no newline in a name.
 //
-// Otherwise, the matcher carries each pattern a directory matched down to
-// everything beneath it, so an excluded directory's descendants stay excluded
-// unless a "!" pattern newly matches one of them. A "!" pattern counts wherever
-// it stands in the list: the matcher skips, and doesn't carry down, an exclude
-// pattern that follows one already matched, so an earlier "!" pattern can still
-// win below.
+// Otherwise, an excluded directory's descendants stay excluded unless a "!"
+// pattern matches one of them. Every "!" pattern counts here, though only one
+// after the last pattern that matched rel can win.
 func (m *matcher) excludesAllBeneath(rel string, state matchState) bool {
 	if _, ok := m.excludedTrees[rel]; ok {
 		return true

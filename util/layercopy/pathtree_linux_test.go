@@ -83,6 +83,8 @@ func TestPathTreeSelectsWhatCopySelects(t *testing.T) {
 		{"/", Filter{Include: []string{"links/dirlink"}}},
 		{"/", Filter{Include: []string{"links/dirlink/file.txt"}}},
 		{"/", Filter{Include: []string{"nothing"}}},
+		// The regexp drops the byte order mark, and so matches under a/.
+		{"/", Filter{Include: []string{"\ufeffa/*.tx?"}}},
 		{"/a", Filter{Include: []string{"keep.txt"}}},
 		{"/a", Filter{Include: []string{"b/**"}}},
 		{"/a/b", Filter{Exclude: []string{"c"}}},
