@@ -392,4 +392,98 @@ func (ChecksAffectedSuite) TestEnvDefaults(ctx context.Context, t *testctx.T) {
 		require.Contains(t, out, "verifyApp")
 		require.NotContains(t, out, "verifyLib")
 	})
+
+	t.Run("an edit to a committed .env, by Git URL", func(ctx context.Context, t *testctx.T) {
+		// Sides given by a URL are read without any .env, the caller's or the
+		// repository's, so an edit to one selects nothing.
+		ctr := commitAll(envWorkspace(t, c, "").WithNewFile(".env", "LIB_GREETING=hi\n"), "base")
+		ctr = commitAll(ctr.WithExec([]string{"git", "checkout", "-b", "feature"}).WithNewFile(".env", "LIB_GREETING=hey\n"), "edit")
+		bind, url := envGitService(ctx, t, c, ctr.Directory("/work"))
+		caller := bind(core.NewQuery(c).Container().From(alpineImage).
+			WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+			WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+			With(nonNestedDevEngine(c)).
+			WithWorkdir("/caller"))
+		run := caller.With(daggerNonNestedExec("-W", url+"#feature", "check", "-l", "--since=main"))
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		info, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger -W <git url> check -l --since=main\n%s\n%s", info, out)
+		require.NotContains(t, out, "verify")
+		require.Contains(t, info, "0 of 2 checks are affected by 1 changed file")
+	})
+}
+
+// --env applies its config to both sides of a change, as it does to the
+// workspace whose checks run.
+func (ChecksAffectedSuite) TestConfigEnv(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	config := func(extra string) string {
+		return `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+` + extra
+	}
+	ciEnv := func(greeting string) string {
+		return "\n[env.ci.modules.app]\nsettings.greeting = \"" + greeting + "\"\n"
+	}
+	plain := affectedWorkspace(t, c)
+	base := commitAll(plain.WithNewFile("dagger.toml", config(ciEnv("hello ci"))), "add env")
+	edited := config(ciEnv("goodbye ci"))
+	feature := commitAll(base.WithExec([]string{"git", "checkout", "-b", "feature"}).WithNewFile("dagger.toml", edited), "edit env")
+
+	onlyApp := func(t *testctx.T, out string) {
+		t.Helper()
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+	}
+
+	t.Run("an env setting, with --since", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, feature, "--since=main", "--env=ci")
+		onlyApp(t, out)
+	})
+
+	t.Run("an env setting, with --uncommitted", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, base.WithNewFile("dagger.toml", edited), "--uncommitted", "--env=ci")
+		onlyApp(t, out)
+	})
+
+	t.Run("an env setting, by Git URL", func(ctx context.Context, t *testctx.T) {
+		bind, url := envGitService(ctx, t, c, feature.Directory("/work"))
+		caller := bind(core.NewQuery(c).Container().From(alpineImage).
+			WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+			WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+			With(nonNestedDevEngine(c)).
+			WithWorkdir("/caller"))
+		out, err := caller.With(daggerNonNestedExec("-W", url+"#feature", "check", "-l", "--since=main", "--env=ci")).Stdout(ctx)
+		require.NoError(t, err)
+		onlyApp(t, out)
+	})
+
+	t.Run("an env the change adds", func(ctx context.Context, t *testctx.T) {
+		// There is no base to compare with under this env, so every check is
+		// selected.
+		out, info := affectedList(ctx, t, plain.WithNewFile("dagger.toml", config(ciEnv("hello ci"))), "--uncommitted", "--env=ci")
+		require.Contains(t, out, "verifyApp")
+		require.Contains(t, out, "verifyDocs")
+		require.Contains(t, info, "2 of 2 checks are affected")
+	})
+
+	t.Run("an env only the user's config has", func(ctx context.Context, t *testctx.T) {
+		ctr := base.
+			WithExec([]string{"git", "remote", "add", "origin", "git@github.com:acme/affected.git"}).
+			WithNewFile("/root/user-config.toml", `
+[workspaces."github.com/acme/affected".env.mine.modules.app.settings]
+greeting = "mine"
+`).
+			WithEnvVariable("DAGGER_CONFIG", "/root/user-config.toml").
+			WithNewFile("docs/readme.md", "changed")
+		out, _ := affectedList(ctx, t, ctr, "--uncommitted", "--env=mine")
+		require.Contains(t, out, "verifyDocs")
+		require.NotContains(t, out, "verifyApp")
+	})
 }
