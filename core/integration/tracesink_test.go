@@ -445,3 +445,34 @@ func (sink *agentTraceSink) awaitAgentRecord(ctx context.Context, t testing.TB, 
 		}
 	}
 }
+
+// rewriteLayerCounts sums the counts of the received "rewrite layers" spans:
+// the layers an image export rewrote to its sourceDateEpoch, and those it
+// reused from an earlier export.
+func (sink *agentTraceSink) rewriteLayerCounts() (rewritten, reused int64) {
+	traces, _ := sink.capture()
+	// A live export sends a span when it starts and again when it ends, and
+	// only an ended one has its counts.
+	seen := map[string]bool{}
+	for _, req := range traces {
+		for _, resource := range req.ResourceSpans {
+			for _, scope := range resource.ScopeSpans {
+				for _, span := range scope.Spans {
+					if span.Name != "rewrite layers" || span.EndTimeUnixNano < span.StartTimeUnixNano || seen[string(span.SpanId)] {
+						continue
+					}
+					seen[string(span.SpanId)] = true
+					for _, attr := range span.Attributes {
+						switch attr.Key {
+						case "rewriteLayers.rewritten":
+							rewritten += attr.Value.GetIntValue()
+						case "rewriteLayers.reused":
+							reused += attr.Value.GetIntValue()
+						}
+					}
+				}
+			}
+		}
+	}
+	return rewritten, reused
+}

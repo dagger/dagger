@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  Publishing or exporting an image with `sourceDateEpoch` is faster: the layers of all platforms are rewritten at once, and a later export reuses the layers an earlier one rewrote with the same epoch and compression.
+time: 2026-12-22T12:00:00-08:00
+custom:
+  Author: sipsma
+  PR: "15669"

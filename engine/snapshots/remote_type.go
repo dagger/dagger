@@ -44,6 +44,9 @@ type ExportChain struct {
 	// Stats are what exporting the chain took.
 	Stats ExportStats
 	pin   *resourcePin
+	// layerSnapshots is the snapshot each of Layers was exported from, set
+	// with pin.
+	layerSnapshots []string
 	// packNeeds is the blobs of each pack that its import needs, set when
 	// ImportChain starts.
 	packNeeds *chainPackNeeds
