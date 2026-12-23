@@ -519,7 +519,7 @@ Use `@DefaultPath` on a `Directory`, `File`, `GitRepository` or `GitRef` paramet
 
 ### Ignore patterns {#ignore-patterns}
 
-Use `@Ignore` on a `Directory` parameter. Patterns follow Git ignore syntax. A leading `!` brings matching paths back into the selection. This example reads Java files under the module's `src/`, including generated Java files.
+Use `@Ignore` on a `Directory` parameter. The last pattern that matches a file, or one of its parent directories, decides whether the file is left out. A leading `!` brings matching paths back into the selection. The [`Directory` filters](../api/directory.mdx#pre-call-filtering) section has the other pattern rules. This example reads Java files under the module's `src/`, including generated Java files.
 
 ```java
   /**
