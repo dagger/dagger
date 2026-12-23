@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	enginetel "github.com/dagger/dagger/engine/telemetry"
@@ -26,7 +27,13 @@ const (
 type memoryCurrentSampler struct {
 	memoryCurrentFilePath string
 	memoryStatFilePath    string
+	cgroupPath            string
 	commonAttrs           attribute.Set
+
+	// exitEvents is the memory.events that the executor read when the
+	// container ended. Once set, the samples record it, instead of reading the
+	// file again.
+	exitEvents atomic.Pointer[MemoryEvents]
 
 	memoryCurrent metric.Int64Gauge
 }
@@ -44,6 +51,7 @@ func newMemoryCurrentSampler(cgroupPath string, meter metric.Meter, commonAttrs 
 	return &memoryCurrentSampler{
 		memoryCurrentFilePath: filepath.Join(cgroupPath, memoryCurrentFile),
 		memoryStatFilePath:    filepath.Join(cgroupPath, memoryStatFile),
+		cgroupPath:            cgroupPath,
 		commonAttrs:           commonAttrs,
 		memoryCurrent:         memoryCurrent,
 	}, nil
@@ -58,7 +66,7 @@ func (s *memoryCurrentSampler) sample(ctx context.Context) error {
 	}()
 	// The memory.stat readings get the time of memory.current, so the working
 	// set can be computed for each reading.
-	statErr := s.sampleWorkloadMemoryStat(ctx)
+	statErr := errors.Join(s.sampleWorkloadMemoryStat(ctx), s.sampleWorkloadMemoryEvents(ctx))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return statErr
@@ -107,6 +115,33 @@ func (s *memoryCurrentSampler) sampleWorkloadMemoryStat(ctx context.Context) err
 	}
 	if hasAnon && hasInactiveFile {
 		enginetel.RecordWorkloadMemoryStat(ctx, anon, inactiveFile)
+	}
+	return nil
+}
+
+// sampleWorkloadMemoryEvents reads memory.events only for the workload export,
+// and records its counts once either is above 0: a cgroup without a kill adds
+// no reading. The counts are cumulative, so the reading of the next sample, or
+// of the last one, shows a kill that happened between samples. Once the
+// executor has read the counts at the end of the container, the samples record
+// that reading, which is also the one the exec's span and error use.
+func (s *memoryCurrentSampler) sampleWorkloadMemoryEvents(ctx context.Context) error {
+	if !enginetel.HasWorkloadReadings(ctx) {
+		return nil
+	}
+	events := s.exitEvents.Load()
+	if events == nil {
+		read, err := ReadMemoryEvents(s.cgroupPath)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil
+		case err != nil:
+			return err
+		}
+		events = &read
+	}
+	if events.OOM > 0 || events.OOMKill > 0 {
+		enginetel.RecordWorkloadMemoryEvents(ctx, events.OOM, events.OOMKill)
 	}
 	return nil
 }

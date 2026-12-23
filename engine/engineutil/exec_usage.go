@@ -79,6 +79,37 @@ func recordExecUsage(ctx context.Context, state *execState, scope string) {
 	state.profUsage[scope] = u
 }
 
+// readExecMemoryEvents reads the memory.events of the exec's resource cgroup,
+// once its container ended. The cgroup's counts include its container's
+// cgroup, which the runtime has already removed. It returns nil when the
+// cgroup isn't a filesystem path or can't be read: an exec without a reading
+// has no counts, not zero kills.
+func readExecMemoryEvents(ctx context.Context, state *execState) *resources.MemoryEvents {
+	dir := execUsageCgroup(state.resourceCgroupPath, wcprof.UsageScopeExecCgroup)
+	if dir == "" {
+		return nil
+	}
+	events, err := resources.ReadMemoryEvents(dir)
+	if err != nil {
+		bklog.G(ctx).WithError(err).Debug("failed to read execution memory events")
+		return nil
+	}
+	return &events
+}
+
+// setExecMemoryEventsAttrs puts the exec's OOM counts on its exec.run span,
+// also when the exec succeeded, because a process that the kernel killed can
+// be one that the exec didn't wait for. Without a reading it sets nothing.
+func setExecMemoryEventsAttrs(span trace.Span, state *execState) {
+	if state.memoryEvents == nil {
+		return
+	}
+	span.SetAttributes(
+		attribute.Int64(telemetryattrs.ExecutionMemoryOOMKillAttr, state.memoryEvents.OOMKill),
+		attribute.Int64(telemetryattrs.ExecutionMemoryOOMAttr, state.memoryEvents.OOM),
+	)
+}
+
 // setExecUsageAttrs puts the exec's usage readings on its exec.run span.
 func setExecUsageAttrs(span trace.Span, state *execState) {
 	state.profUsageMu.Lock()
