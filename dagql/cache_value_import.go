@@ -184,15 +184,16 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[u
 		if _, ok := rows.get(uint64(transferred.Value)); !ok {
 			return nil, fmt.Errorf("call %d: value %d is no row", i, transferred.Value)
 		}
-		// Each input's row is one the bundle carries, or a held row for the
-		// recipient's own entry.
-		for j, input := range transferred.Inputs {
-			if input == 0 {
-				continue
+		// Each input's place is one of the bundle's lists, or 0.
+		for j, place := range transferred.Inputs {
+			if place < 0 || place > len(bundle.InputDigests) {
+				return nil, fmt.Errorf("call %d: input %d's list %d is no list", i, j, place)
 			}
-			if _, ok := rows.get(uint64(input)); !ok {
-				return nil, fmt.Errorf("call %d: input %d's row %d is no row", i, j, input)
-			}
+		}
+	}
+	for i, list := range bundle.InputDigests {
+		if err := checkTransferredClass(list); err != nil {
+			return nil, fmt.Errorf("input list %d: %w", i+1, err)
 		}
 	}
 	named := map[uint64]bool{}
@@ -418,25 +419,14 @@ func bundleClosure(bundle ValueBundle, rows bundleRows, edges func(id uint64, ro
 			return nil, err
 		}
 	}
-	// A row outside the roots' closure is one a call alone names, as the row
-	// placing an input (TransferredCall.Inputs), or as its value, an entry
-	// below what a split's parts landed (HeldBy.Through): a held row,
-	// standing for the recipient's own entry, which no root needs. It is no
-	// row of the merge.
+	// A row outside the roots' closure is one a call alone names as its value,
+	// an entry below what a split's parts landed (HeldBy.Through): a held
+	// row, standing for the recipient's own entry, which no root needs. It is
+	// no row of the merge.
 	for i, transferred := range bundle.Calls {
 		if id := uint64(transferred.Value); seen[id] == 0 {
 			if row, ok := rows.get(id); !ok || row.Held == "" {
 				return nil, fmt.Errorf("call %d: its value's row %d is outside the roots' closure and not held", i, id)
-			}
-			seen[id] = 2
-		}
-		for j, input := range transferred.Inputs {
-			id := uint64(input)
-			if id == 0 || seen[id] != 0 {
-				continue
-			}
-			if rows[id].Held == "" {
-				return nil, fmt.Errorf("call %d: input %d's row %d is outside the roots' closure and not held", i, j, id)
 			}
 			seen[id] = 2
 		}

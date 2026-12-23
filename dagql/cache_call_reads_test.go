@@ -121,7 +121,7 @@ func TestARecordTooLargeToReportIsLeftOutAndSaysHowLarge(t *testing.T) {
 		object(req)
 		_, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) {
 			frame := req.ResultCall.clone()
-			for k := range maxReadClassDigests {
+			for k := range maxClassDigests {
 				label := fmt.Sprint("label-", k)
 				switch k {
 				case 0:
@@ -258,51 +258,20 @@ func TestTheCloudKeepsTheRecordASpanReportsWithItsCall(t *testing.T) {
 
 // A record is the record of a term, and the cache matches a call by its term:
 // a call of a kept term that the entry keeps no more of, because the call it
-// has stays, gives the call that stays its record, and one that replaces the
-// call it has brings it along with what the call it replaces had.
+// has stays, gives the call that stays its record.
 func TestASpansRecordGoesToTheCallThatStaysOfItsTerm(t *testing.T) {
 	t.Parallel()
-	t.Run("the call kept stays", func(t *testing.T) {
-		t.Parallel()
-		test := newReceiverCallTest(t)
-		requestA, err := test.frame.deriveRecipeDigest(test.producer)
-		require.NoError(t, err)
-		payload, want := callReadsTestRecord(t, "of b")
-		test.reads = payload
-		test.attachCallOnB(t, false, 0)
-		require.Equal(t, []digest.Digest{requestA}, keptCallRequests(test.cloud, test.number), "B's call is not kept")
-		built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
-		require.NoError(t, err)
-		require.Len(t, built.Bundle.Calls, 1)
-		require.Equal(t, storedReadsTestJSON(t, []TransferredRead{want}), storedReadsTestJSON(t, built.Bundle.Calls[0].Reads), "A's call has what B's reported")
-	})
-
-	t.Run("a call replaces the call kept", func(t *testing.T) {
-		t.Parallel()
-		test := newReceiverCallTest(t)
-		cloud := test.cloud
-		cloud.egraphMu.Lock()
-		cloud.unindexRecipesLocked(cloud.resultsByID[sharedResultID(test.receiverNumber)])
-		cloud.removeResultOutputEqClassesLocked(sharedResultID(test.receiverNumber))
-		cloud.egraphMu.Unlock()
-		entry := storedBundleTestEntry(cloud, test.number)
-		_, ofA := callReadsTestRecord(t, "of a")
-		storedReadsTestKeep(t, cloud, entry, storedReadsTestOnlyCall(t, cloud, test.number), ofA)
-		payload, ofB := callReadsTestRecord(t, "of b")
-		test.reads = payload
-
-		requestB, _ := test.attachCallOnB(t, true, 0)
-		require.Equal(t, []digest.Digest{requestB}, keptCallRequests(cloud, test.number), "B's call replaces A's")
-		got := storedReadsTestOnlyCall(t, cloud, test.number)
-		cloud.egraphMu.RLock()
-		kept := got.reads
-		cloud.egraphMu.RUnlock()
-		build := &storedBundleBuild{}
-		sent := build.transferredKeptReads(kept)
-		want := []TransferredRead{ofA, ofB}
-		sortTransferredReads(want)
-		require.Equal(t, storedReadsTestJSON(t, want), storedReadsTestJSON(t, sent), "the call has both")
-	})
+	test := newReceiverCallTest(t)
+	requestA, err := test.frame.deriveRecipeDigest(test.producer)
+	require.NoError(t, err)
+	payload, want := callReadsTestRecord(t, "of b")
+	test.reads = payload
+	test.attachCallOnB(t, false, 0)
+	require.Equal(t, []digest.Digest{requestA}, keptCallRequests(test.cloud, test.number), "B's call is not kept")
+	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
+	require.NoError(t, err)
+	require.Len(t, built.Bundle.Calls, 1)
+	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{want}), storedReadsTestJSON(t, built.Bundle.Calls[0].Reads), "A's call has what B's reported")
 }
 
 // A record that can't be kept is left out with a log, and the holding and the

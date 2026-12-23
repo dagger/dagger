@@ -330,43 +330,26 @@ func TestChangedSinceALaterBundle(t *testing.T) {
 	require.False(t, changedSinceTestOne(t, cloud, r, second.Position))
 }
 
-// A record the build carries without a kept call it would send once the
-// call's input has a stored record is partial: no write to the record's own
-// entry tells when that input is stored, so a reader that keeps the bundle
-// can't take the record as current. A record carried whole isn't partial.
-func TestStoredBundlePartialRecords(t *testing.T) {
+// A kept call goes with its record whether or not the Cloud stores a record
+// of the call's input, so pruning the input's record leaves the build of the
+// record whole: no reader has to take it as partial.
+func TestStoredBundleSendsACallWhoseInputWasPruned(t *testing.T) {
 	t.Parallel()
+	test := newReceiverCallTest(t)
+	cloud := test.cloud
+	before := changedSinceTestBuild(t, cloud, test.number)
+	require.Len(t, before.Bundle.Calls, 1)
+	require.Empty(t, before.Partial)
 
-	t.Run("a kept call whose input has no stored record", func(t *testing.T) {
-		t.Parallel()
-		test := newReceiverCallTest(t)
-		cloud := test.cloud
-		whole := changedSinceTestBuild(t, cloud, test.number)
-		require.Len(t, whole.Bundle.Calls, 1)
-		require.Empty(t, whole.Partial)
-
-		// The receiver's value goes, as a prune takes it, and with it the
-		// only stored entry of its class.
-		cloud.egraphMu.Lock()
-		receiver := cloud.resultsByID[sharedResultID(test.receiverNumber)]
-		_, err := cloud.dropValueLocked(test.ctx, receiver)
-		cloud.egraphMu.Unlock()
-		require.NoError(t, err)
-		partial := changedSinceTestBuild(t, cloud, test.number)
-		require.Empty(t, partial.Bundle.Calls)
-		require.Equal(t, 1, partial.UnsendableCalls)
-		require.Equal(t, []uint64{test.number}, partial.Partial)
-	})
-
-	t.Run("a whole record", func(t *testing.T) {
-		t.Parallel()
-		ctx, cloud := storedPartTestCache(t, WithBlobStore())
-		test := newCallRecordTest(t, ctx, cloud)
-		test.attach(t, ctx, test.span(t, true, 0))
-		built := changedSinceTestBuild(t, cloud, test.number)
-		require.Len(t, built.Bundle.Calls, 1)
-		require.Empty(t, built.Partial)
-	})
+	// The receiver's value goes, as a prune takes it, and with it the only
+	// stored entry of its class.
+	cloud.egraphMu.Lock()
+	_, err := cloud.dropValueLocked(test.ctx, cloud.resultsByID[sharedResultID(test.receiverNumber)])
+	cloud.egraphMu.Unlock()
+	require.NoError(t, err)
+	after := changedSinceTestBuild(t, cloud, test.number)
+	require.Len(t, after.Bundle.Calls, 1)
+	require.Empty(t, after.Partial)
 }
 
 // BenchmarkChangedSince reads, for a file of a large whole set, 75,188

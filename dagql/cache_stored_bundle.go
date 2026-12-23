@@ -49,28 +49,25 @@ type StoredBundleResult struct {
 	// Partial are, sorted, the numbers of the entries whose record the
 	// bundle carries without something a later build could carry once what
 	// it waits on is stored or joined, which no write to the entry itself
-	// marks: a kept call left out for an input with no stored entry of its
-	// class (placeableCallLocked), or a
-	// part of its class left out for a service the closure has no row of.
-	// A reader that keeps the bundle can't tell from ChangedSince alone
-	// whether these changed.
+	// marks: a part of its class left out for a service the closure has no
+	// row of. A reader that keeps the bundle can't tell from ChangedSince
+	// alone whether these changed.
 	Partial []uint64
-	// CallInputs are the numbers of the entries the bundle carries as
-	// roots only because a call it sends has them as inputs, and
-	// UnsendableCalls counts the terms of its entries' kept calls it sends
-	// no call for: none it may send (HeldBy.Calls) had inputs it could
-	// place.
-	CallInputs      []uint64
-	UnsendableCalls int
+	// CutInputDigests counts the digests the lists of the calls' inputs
+	// (Bundle.InputDigests) leave out, of classes that have more than a list
+	// carries.
+	CutInputDigests int
 	// RootOwners has, for each of Bundle.Roots, the index among the roots it
-	// was asked for of the one it travels with: itself, or, for an entry a
-	// call's input needs, the first root whose call needs it. StoredSizes
-	// prices each root with what travels with it.
+	// was asked for of the one it travels with: the first whose closure has
+	// it. StoredSizes prices each root with what travels with it.
 	RootOwners []int
 	// stored has, by ordinal, the declared parts of each value the bundle
 	// carries compressed, as held, which its check reads in place of the
 	// value's envelope (checkValueBundle).
 	stored map[uint64][]declaredPart
+	// inputs are what Bundle.InputDigests is made from once egraphMu is let
+	// go, in its order.
+	inputs []capturedInput
 }
 
 // HeldBy names the entries of a blob-backed cache whose values a recipient
@@ -113,15 +110,11 @@ type HeldBy struct {
 	// recipient will run, and so the terms a bundle for it may send: a term
 	// one of whose kept calls Calls names is one its cache would hold had
 	// it run the check itself, and no other term of another check's run on
-	// an entry both carry. The bundle sends such a term as whichever of its
-	// calls the recipient can place, the check's own or another run's: the
-	// calls of one term are one call to the cache, and a check's own call
-	// names its inputs by its own recipes, keyed to its client, which the
-	// Cloud may store no record of when another client's equivalent input
-	// is the one it stores. A term none of whose calls it names, and that
-	// Terms doesn't name, is left out before its call is chosen: it isn't
-	// counted unsendable, marks nothing partial, and adds none of its
-	// inputs. Without it, every term may go.
+	// an entry both carry. The bundle sends such a term as the one call the
+	// entry keeps of it, the check's own or another run's: the calls of one
+	// term are one call to the cache. A term none of whose calls it names, and
+	// that Terms doesn't name, is left out: its inputs add no list
+	// (ValueBundle.InputDigests). Without it, every term may go.
 	// It is called under the cache's lock, as Also is.
 	Calls func(request digest.Digest) bool
 	// Terms, with Calls, names more terms a bundle for the recipient may
@@ -131,24 +124,16 @@ type HeldBy struct {
 	// matches a kept call's over the classes their inputs have when they are
 	// compared.
 	Terms []RemoteTerm
-	// Parts, if set, names the roots a bundle carries as parts of another
-	// root's merge, as a split sends them ahead of it: a walk of such a root
-	// places a call kept on what it reaches only on inputs the bundle's
-	// ordinary closures carry or the recipient holds, and adds no input of
-	// its own. A call it can't place so waits for that root's own merge,
-	// which walks through the parts (Through) and sends it. It is called
-	// under the cache's lock, as Also is.
-	Parts func(root uint64) bool
 	// Through, if set, names entries the recipient holds that a walk goes
 	// through rather than stopping at, as the merge of a split root walks
 	// the parts that went ahead of it: the walk reaches the dependencies the
 	// recipient holds, going on below those Through names and stopping at
 	// the others, as at a held row, so that the calls kept on all it reaches
-	// go, placed on what the bundle carries or the recipient holds. Such an entry goes as a held row only when a record
-	// the bundle carries depends on it, or a call names it, as its value or
-	// an input: then the call alone names it, outside the roots' closure.
-	// One the recipient doesn't hold goes as any entry does. It is called
-	// under the cache's lock, as Also is.
+	// go. Such an entry goes as a held row only when a record the bundle
+	// carries depends on it, or a call names it as its value: then the call
+	// alone names it, outside the roots' closure. One the recipient doesn't
+	// hold goes as any entry does. It is called under the cache's lock, as
+	// Also is.
 	Through func(number uint64) bool
 
 	// named indexes Terms by self digest, built once for every walk of
@@ -252,12 +237,6 @@ func (c *Cache) sendableCallsLocked(h *HeldBy, terms *namedTerms, group []*keptC
 		return group
 	}
 	return nil
-}
-
-// partLocked reports whether root goes as a part of another root's merge
-// (Parts). Requires egraphMu.
-func (h *HeldBy) partLocked(root sharedResultID) bool {
-	return h != nil && h.Parts != nil && h.Parts(uint64(root))
 }
 
 // throughLocked reports whether a walk goes through res, if the recipient
@@ -414,6 +393,11 @@ func (c *Cache) storedBundle(kind wcprof.LockHolder, roots []uint64, nowUnix int
 	if err != nil || len(out.Bundle.Values) == 0 {
 		return out, gaveWay, err
 	}
+	for _, input := range out.inputs {
+		digests, left := input.digests(c)
+		out.Bundle.InputDigests = append(out.Bundle.InputDigests, digests)
+		out.CutInputDigests += left
+	}
 	for i := range out.Bundle.Values {
 		value := &out.Bundle.Values[i]
 		frame, ok := frames[value.Ordinal]
@@ -442,10 +426,9 @@ type storedBundleOptions struct {
 // roots. The bundle is the one StoredBundle builds when asked for those
 // entries as roots after the others, in the bundle's order: the same
 // records, outputs and calls, each of those entries a root with the expiry
-// a root travels with, and a call's input among them no longer a root for
-// the call alone (StoredBundleResult.CallInputs). So a caller that needs as
-// roots whichever of some entries a bundle carries builds it once, not once
-// to find them and again with them. alsoRoot is called under egraphMu, from
+// a root travels with. So a caller that needs as roots whichever of some
+// entries a bundle carries builds it once, not once to find them and again
+// with them. alsoRoot is called under egraphMu, from
 // builds that may run at once, so it reads only what doesn't change under
 // it.
 func StoredBundleAlsoRoots(alsoRoot func(number uint64) bool) StoredBundleOption {
@@ -511,7 +494,6 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 	if opts.alsoRoots != nil {
 		rootEntries = build.alsoRoots(rootEntries, opts.alsoRoots)
 	}
-	rootEntries = append(rootEntries, build.callRoots...)
 	var frames map[TransferOrdinal]entryFrame
 	waiting := false
 	// A row for each entry, and at least an output for each stored part of
@@ -571,9 +553,9 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 		build.bundle.Roots = append(build.bundle.Roots, TransferredRoot{Ordinal: build.ordinals[res.id], ExpiresAtUnix: expiry})
 	}
 	out.Bundle, out.Donors, out.stored = build.bundle, build.donors, build.stored
+	out.inputs = build.inputs
 	out.Position = position
-	// Those the build carries: a call's input it was asked of may have
-	// placed none.
+	// Those the build carries.
 	for id := range build.changed {
 		if build.ordinals[id] != 0 && !build.held[id] {
 			out.Changed = append(out.Changed, uint64(id))
@@ -584,7 +566,6 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 		out.Partial = append(out.Partial, uint64(id))
 	}
 	slices.Sort(out.Partial)
-	out.CallInputs, out.UnsendableCalls = build.callInputs, build.unsendableCalls
 	for _, res := range rootEntries {
 		out.RootOwners = append(out.RootOwners, build.owners[res.id])
 	}
@@ -624,16 +605,12 @@ func (c *Cache) storedBundleCopiesChangedLocked(build *storedBundleBuild) bool {
 
 // storedBundleWalkLocked walks the closures of a stored bundle's roots into
 // a new build under read (storedBundleLocked), root by root, as StoredSizes
-// prices them: each root's closure, then the calls kept on what it added,
-// with their inputs' closures. The entries of notWhole aren't held. Requires
-// egraphMu.
+// prices them, then adds the calls kept on the entries. A call's lists name
+// the recipes of what the bundle carries, so every entry is in it first. The
+// entries of notWhole aren't held. Requires egraphMu.
 func (c *Cache) storedBundleWalkLocked(rootEntries []*sharedResult, nowUnix int64, held *HeldBy, notWhole map[sharedResultID]bool, read *readPieces) (*storedBundleBuild, error) {
-	seenRoot := make(map[sharedResultID]bool, len(rootEntries))
-	for _, res := range rootEntries {
-		seenRoot[res.id] = true
-	}
 	build := &storedBundleBuild{now: nowUnix, read: read, ordinals: map[sharedResultID]TransferOrdinal{}, heldBy: held, terms: newNamedTerms(held, read), notWhole: notWhole, held: map[sharedResultID]bool{},
-		owners: map[sharedResultID]int{}, ordinary: map[sharedResultID]bool{}, rootSeen: seenRoot, passedSeen: map[sharedResultID]bool{}}
+		owners: map[sharedResultID]int{}, passedSeen: map[sharedResultID]bool{}}
 	build.bundle.Version = ValueBundleVersion
 	if c.identity.ID != "" {
 		build.bundle.SenderCache = c.identity.String()
@@ -641,18 +618,11 @@ func (c *Cache) storedBundleWalkLocked(rootEntries []*sharedResult, nowUnix int6
 	visiting := map[sharedResultID]bool{}
 	for i, res := range rootEntries {
 		build.current = i
-		build.part = held.partLocked(res.id)
-		start, passedStart := len(build.order), len(build.passed)
 		if err := c.storedBundleVisitLocked(build, res, visiting); err != nil {
 			return nil, err
 		}
-		for _, entry := range build.order[start:] {
-			build.ordinary[entry.id] = true
-		}
-		if err := c.storedBundleCallsLocked(build, start, passedStart); err != nil {
-			return nil, fmt.Errorf("stored bundle: %w", err)
-		}
 	}
+	c.storedBundleCallsLocked(build)
 	return build, nil
 }
 
@@ -790,18 +760,17 @@ type storedBundleBuild struct {
 	// a write changed them since the position Also gives
 	// (heldOrChangedLocked).
 	changed map[sharedResultID]bool
-	// rootSeen are the roots' entries, and callRoots the entries added as
-	// roots for the inputs of calls the bundle sends, callInputs their
-	// numbers, and unsendableCalls the terms it sends no call for
-	// (storedBundleCallsLocked).
-	rootSeen        map[sharedResultID]bool
-	callRoots       []*sharedResult
-	callInputs      []uint64
-	unsendableCalls int
+	// inputs are the lists of digests the build's calls name their inputs
+	// by, each once, and inputPlaces the place of each, counted from 1
+	// (storedBundleInputLocked).
+	inputs      []capturedInput
+	inputPlaces map[inputListKey]int
+	// classes are what the build found of each class it listed an input of
+	// (recipientRecipesLocked).
+	classes map[eqClassID]listedClass
 	// partial are the entries whose record the build carries without
-	// something a later build could carry: a kept call it sends none of
-	// (storedBundleCallsLocked), or a part of its class it couldn't place
-	// (storedBundleOutputsLocked).
+	// something a later build could carry: a part of its class it couldn't
+	// place (storedBundleOutputsLocked).
 	partial map[sharedResultID]bool
 	// classDonors are, by class root, the lowest-numbered unexpired entry of
 	// the class storing each part key (classDonorsLocked), each class read
@@ -809,20 +778,15 @@ type storedBundleBuild struct {
 	classDonors map[eqClassID]map[string]*sharedResult
 	donorYields int
 	// owners has, for each entry the build added, the index of the root it
-	// was asked for that added it, or whose call's input it is (current, as
-	// it's added); ordinary are those the roots' closures added, not their
-	// calls' inputs.
-	owners   map[sharedResultID]int
-	current  int
-	ordinary map[sharedResultID]bool
+	// was asked for that added it (current, as it's added).
+	owners  map[sharedResultID]int
+	current int
 	// passed are the entries the recipient holds that the build went
 	// through (HeldBy.Through), and those it reached below them, in the
 	// order it reached them, each in passedSeen: one a record or a call
-	// names goes as a held row (nameLocked). part marks the root the build walks as a part of
-	// another root's merge (HeldBy.Parts).
+	// names goes as a held row (nameLocked).
 	passed     []*sharedResult
 	passedSeen map[sharedResultID]bool
-	part       bool
 	// copied has, by place in order, the transfer revision of each entry
 	// the build copied in full as it copied it
 	// (storedBundleCopiesChangedLocked).
@@ -887,36 +851,20 @@ func (build *storedBundleBuild) listLayer(layer *storedLayer) int {
 
 // alsoRoots returns the roots asked for, rootEntries, with the entries the
 // build carries in full that alsoRoot names added after them, in the build's
-// order (StoredBundleAlsoRoots), and takes those out of the build's call
-// roots: a walk with them as roots would have seen each as a root before
-// its call's input, and added no call root for it. Nothing else of the
-// build differs from that walk's: its order, its ordinals and each entry's
+// order (StoredBundleAlsoRoots). Nothing else of the build differs from that
+// of a walk with them as roots too: its order, its ordinals and each entry's
 // owner are the same. Requires egraphMu.
 func (build *storedBundleBuild) alsoRoots(rootEntries []*sharedResult, alsoRoot func(uint64) bool) []*sharedResult {
 	asked := make(map[sharedResultID]bool, len(rootEntries))
 	for _, res := range rootEntries {
 		asked[res.id] = true
 	}
-	added := map[sharedResultID]bool{}
 	for _, res := range build.order {
 		if build.held[res.id] || asked[res.id] || !alsoRoot(uint64(res.id)) {
 			continue
 		}
-		added[res.id] = true
 		rootEntries = append(rootEntries, res)
 	}
-	if len(added) == 0 {
-		return rootEntries
-	}
-	var callRoots []*sharedResult
-	var callInputs []uint64
-	for i, res := range build.callRoots {
-		if !added[res.id] {
-			callRoots = append(callRoots, res)
-			callInputs = append(callInputs, build.callInputs[i])
-		}
-	}
-	build.callRoots, build.callInputs = callRoots, callInputs
 	return rootEntries
 }
 
@@ -965,9 +913,9 @@ func (build *storedBundleBuild) storedBundlePassLocked(c *Cache, res *sharedResu
 
 // nameLocked gives res, an entry the build reached through what it goes
 // through (storedBundlePassLocked) with no row, a held row the first time a
-// record that depends on it, or a call, as its value or an input, names it. A row only a call names is reached by no
-// root's closure, so the recipient reads it for the call alone, as it does
-// a held input's (TransferredCall). Requires egraphMu.
+// record that depends on it, or a call, as its value, names it. A row only a
+// call names is reached by no root's closure, so the recipient reads it for
+// the call alone (TransferredCall). Requires egraphMu.
 func (build *storedBundleBuild) nameLocked(res *sharedResult) {
 	if !build.passedSeen[res.id] || build.ordinals[res.id] != 0 {
 		return

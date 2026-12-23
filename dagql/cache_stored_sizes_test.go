@@ -1,13 +1,11 @@
 package dagql
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -99,285 +97,6 @@ func TestStoredSizesPriceHeldEntriesAsHeldRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, full[0].Records, got[0].Records)
 	require.Less(t, got[0].Bytes, full[0].Bytes, "a held row costs less than P's record")
-}
-
-// A root whose kept call needs an input the bundle adds is priced with that
-// input, as StoredBundle carries it; a recipient that holds the input is sent
-// a held row of it the call alone names, no root, which names it to the
-// recipient's own entry with no copy of its record, and the root is priced
-// with that row.
-func TestStoredSizesPriceCallInputs(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	for name, held := range map[string]*HeldBy{
-		"added": nil,
-		"held":  {Cache: "cache-b"},
-	} {
-		if held != nil {
-			heldTestHold(t, test.ctx, test.cloud, "cache-b", 7, test.receiverNumber, 0)
-		}
-		built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-		require.NoError(t, err)
-		if held == nil {
-			require.Equal(t, []uint64{test.receiverNumber}, built.CallInputs, name)
-			require.Equal(t, []int{0, 0}, built.RootOwners, "the input travels with the root whose call needs it")
-		} else {
-			require.Empty(t, built.CallInputs, name)
-			require.NotEmpty(t, built.Bundle.Values[built.Bundle.Calls[0].Inputs[0]-1].Held, "the input goes as a held row")
-		}
-		var want StoredSize
-		for _, value := range built.Bundle.Values {
-			data, err := json.Marshal(value)
-			require.NoError(t, err)
-			want.Records++
-			want.Bytes += int64(len(data))
-		}
-		got, err := test.cloud.StoredSizes(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-		require.NoError(t, err)
-		storedSizesTestClose(t, []StoredSize{want}, got)
-	}
-}
-
-// Pricing chooses the calls a bundle chooses, in the order the bundle adds
-// them. The Cloud stores inner, with two calls of one term kept on it, on
-// cache-a's receiver A and cache-b's equivalent receiver B: B's call was kept
-// while the Cloud knew no class of B, as its own term, and B's export then
-// joined A's class, which makes the two calls one term; C, stored after
-// inner, with a call kept on it that needs one of the receivers; and R, over
-// inner and C. R's bundle takes inner's calls first, finds neither receiver
-// carried, and adds the receiver of the call that sorts first; then C's call
-// adds its own receiver, unless that was it. Whichever sorts first, one of
-// the two cases has the bundle carry both receivers. R's price is the whole
-// bundle.
-func TestStoredSizesChooseCallsInTheBundlesOrder(t *testing.T) {
-	t.Parallel()
-	for _, client := range []string{"a", "b"} {
-		t.Run("C on "+client, func(t *testing.T) {
-			t.Parallel()
-			test := newReceiverCallTest(t)
-			cloud := test.cloud
-			bctx, b, bsrv := transferTestCache(t)
-			call := func(frame *ResultCall, value func() (AnyResult, error)) AnyResult {
-				t.Helper()
-				res, err := b.GetOrInitCall(bctx, "test-session", bsrv, &CallRequest{ResultCall: frame, IsPersistable: true},
-					func(context.Context) (AnyResult, error) { return value() })
-				require.NoError(t, err)
-				return res
-			}
-			returns := func(res AnyResult) func() (AnyResult, error) {
-				return func() (AnyResult, error) { return res, nil }
-			}
-			receiver := func(client string) AnyResult {
-				return call(receiverTestFrame(client), func() (AnyResult, error) {
-					return NewResultForCall(&transferTestValue{Text: "receiver"}, receiverTestFrame(client))
-				})
-			}
-			inner := persistedListTestResult(t, bctx, b, bsrv, "inner", &transferTestValue{Text: "inner"})
-			receiverB := receiver("b")
-			call(receiverTestCall("b"), returns(inner))
-			receiver(client)
-			c := persistedListTestResult(t, bctx, b, bsrv, "c", &transferTestValue{Text: "c"})
-			callC := callRecordTestFrame("outerC")
-			callC.Receiver = &ResultCallRef{Call: receiverTestFrame(client)}
-			call(callC, returns(c))
-			r := persistedListTestResult(t, bctx, b, bsrv, "r", &transferTestValue{Text: "r"})
-			for _, dep := range []AnyResult{inner, c} {
-				require.NoError(t, b.AddExplicitDependency(bctx, r, dep, "test"))
-			}
-			_, err := cloud.MergeValues(test.ctx, "cache-b", exportTestBundle(t, bctx, b, r))
-			require.NoError(t, err)
-			for _, kept := range []*callRecordTest{
-				{ctx: bctx, producer: b, frame: receiverTestCall("b"), inner: inner, cloud: cloud},
-				{ctx: bctx, producer: b, frame: callC, inner: c, cloud: cloud},
-			} {
-				_, err := cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: uint64(kept.inner.cacheSharedResult().id)}, kept.span(t, true, 0))
-				require.NoError(t, err)
-			}
-			_, err = cloud.MergeValues(test.ctx, "cache-b", exportTestBundle(t, bctx, b, receiverB))
-			require.NoError(t, err)
-			numbers := map[string]uint64{}
-			cloud.egraphMu.RLock()
-			for id, res := range cloud.resultsByID {
-				if frame, _ := res.entryFrameLocked().decode(); frame != nil && (frame.Field == "r" || frame.Field == "c") {
-					numbers[frame.Field] = uint64(id)
-				}
-			}
-			cloud.egraphMu.RUnlock()
-			require.Less(t, test.number, numbers["c"], "inner's calls come first in R's bundle")
-			require.Len(t, storedBundleTestEntry(cloud, test.number).keptCallsLocked(), 2)
-
-			built, err := cloud.StoredBundle(test.ctx, []uint64{numbers["r"]}, time.Now().Unix(), nil)
-			require.NoError(t, err)
-			require.Len(t, built.Bundle.Calls, 2, "one call on inner, one on C")
-			require.NotEmpty(t, built.CallInputs)
-			var want StoredSize
-			for _, value := range built.Bundle.Values {
-				data, err := json.Marshal(value)
-				require.NoError(t, err)
-				want.Records++
-				want.Bytes += int64(len(data))
-			}
-			got, err := cloud.StoredSizes(test.ctx, []uint64{numbers["r"]}, time.Now().Unix(), nil)
-			require.NoError(t, err)
-			storedSizesTestClose(t, []StoredSize{want}, got)
-		})
-	}
-}
-
-// Prices are never less than what a bundle of the first roots carries, where
-// what the whole bundle carries changes which call it chooses. The Cloud
-// stores P, with calls of one term kept on it on equivalent receivers X and
-// Y, X's sorting first; and Q, over Y, with calls of another term kept on it
-// on Z and X, Z's sorting first, Z large. X, Y and Z are each another
-// engine's, so each is its own entry. B's call on P and the call on Z were
-// kept while the Cloud knew no class of B or Z, each its own term, and their
-// receivers' exports then joined the class of the others', which makes each
-// pair one term. Priced alone, P adds X. A bundle of P
-// and Q places P's call on Y, which Q carries, adds no X, and so adds Z for
-// Q's call.
-func TestStoredSizesNeverPriceLessThanTheBundle(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	cloud := test.cloud
-	type engine struct {
-		ctx context.Context
-		c   *Cache
-		srv *Server
-	}
-	a := engine{test.ctx, test.producer, test.srv}
-	b, c := engine{}, engine{}
-	b.ctx, b.c, b.srv = transferTestCache(t)
-	c.ctx, c.c, c.srv = transferTestCache(t)
-	call := func(e engine, frame *ResultCall, value func() (AnyResult, error)) AnyResult {
-		t.Helper()
-		res, err := e.c.GetOrInitCall(e.ctx, "test-session", e.srv, &CallRequest{ResultCall: frame, IsPersistable: true},
-			func(context.Context) (AnyResult, error) { return value() })
-		require.NoError(t, err)
-		return res
-	}
-	returns := func(res AnyResult) func() (AnyResult, error) {
-		return func() (AnyResult, error) { return res, nil }
-	}
-	receiver := func(e engine, client, text string) AnyResult {
-		return call(e, receiverTestFrame(client), func() (AnyResult, error) {
-			return NewResultForCall(&transferTestValue{Text: text}, receiverTestFrame(client))
-		})
-	}
-	merge := func(e engine, cache CacheID, roots ...AnyResult) {
-		t.Helper()
-		_, err := cloud.MergeValues(a.ctx, cache, exportTestBundle(t, e.ctx, e.c, roots...))
-		require.NoError(t, err)
-	}
-	keep := func(e engine, cache CacheID, frame *ResultCall, inner AnyResult) {
-		t.Helper()
-		kept := &callRecordTest{ctx: e.ctx, producer: e.c, frame: frame, inner: inner, cloud: cloud}
-		_, err := cloud.AttachRemoteHolding(a.ctx, HolderKey{Cache: cache, Number: uint64(inner.cacheSharedResult().id)}, kept.span(t, true, 0))
-		require.NoError(t, err)
-	}
-	callOn := func(field, client string) *ResultCall {
-		frame := callRecordTestFrame(field)
-		frame.Receiver = &ResultCallRef{Call: receiverTestFrame(client)}
-		return frame
-	}
-
-	// P is inner, with cache-a's call on its receiver A and cache-b's on
-	// its receiver B.
-	inner := persistedListTestResult(t, b.ctx, b.c, b.srv, "inner", &transferTestValue{Text: "inner"})
-	receivers := map[string]AnyResult{"a": test.receiver, "b": receiver(b, "b", "receiver")}
-	call(b, receiverTestCall("b"), returns(inner))
-	keep(b, "cache-b", receiverTestCall("b"), inner)
-	merge(b, "cache-b", receivers["b"])
-	alone, err := cloud.StoredBundle(a.ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, alone.CallInputs, 1)
-	x, y := "a", "b"
-	if alone.CallInputs[0] != test.receiverNumber {
-		x, y = y, x
-	}
-	engines := map[string]engine{"a": a, "b": b}
-	ye := engines[y]
-
-	// Z, cache-c's receiver, whose call g sorts before g on X.
-	recipe := func(frame *ResultCall) digest.Digest {
-		t.Helper()
-		dig, err := frame.deriveRecipeDigest(ye.c)
-		require.NoError(t, err)
-		return dig
-	}
-	z := ""
-	for i := 0; z == ""; i++ {
-		if client := fmt.Sprint("z", i); recipe(callOn("g", client)) < recipe(callOn("g", x)) {
-			z = client
-		}
-	}
-	zReceiver := receiver(c, z, strings.Repeat("z", 64<<10))
-
-	// Q, over Y, on Y's engine, with its calls g on Z and on X.
-	q := persistedListTestResult(t, ye.ctx, ye.c, ye.srv, "q", &transferTestValue{Text: "q"})
-	require.NoError(t, ye.c.AddExplicitDependency(ye.ctx, q, receivers[y], "test"))
-	call(ye, callOn("g", z), returns(q))
-	call(ye, callOn("g", x), returns(q))
-	merge(ye, CacheID("cache-"+y), q)
-	keep(ye, "cache-q1", callOn("g", z), q)
-	keep(ye, "cache-q2", callOn("g", x), q)
-	merge(c, "cache-c", zReceiver)
-	var qNumber uint64
-	cloud.egraphMu.RLock()
-	for id, res := range cloud.resultsByID {
-		if frame, _ := res.entryFrameLocked().decode(); frame != nil && frame.Field == "q" {
-			qNumber = uint64(id)
-		}
-	}
-	cloud.egraphMu.RUnlock()
-	require.Len(t, storedBundleTestEntry(cloud, qNumber).keptCallsLocked(), 2)
-
-	built, err := cloud.StoredBundle(a.ctx, []uint64{test.number, qNumber}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	var want StoredSize
-	for _, value := range built.Bundle.Values {
-		data, err := json.Marshal(value)
-		require.NoError(t, err)
-		want.Records++
-		want.Bytes += int64(len(data))
-	}
-	require.Greater(t, want.Bytes, int64(64<<10), "the bundle carries Z")
-	require.Len(t, built.CallInputs, 2, "X for P's call, Z for Q's")
-	require.Equal(t, []int{0, 1, 0, 1}, built.RootOwners, "X travels with P, Z with Q")
-	got, err := cloud.StoredSizes(a.ctx, []uint64{test.number, qNumber}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	var priced StoredSize
-	for _, size := range got {
-		priced.Records += size.Records
-		priced.Bytes += size.Bytes
-	}
-	require.GreaterOrEqual(t, priced.Records, want.Records)
-	require.GreaterOrEqual(t, priced.Bytes+int64(8*want.Records), want.Bytes, "a size differs from the bundle's encoding by the digits of references")
-}
-
-// A root that a call of an earlier root needs travels with that root, as
-// its price says: the Cloud stores inner, with a call kept on it on the
-// receiver A, and A; a bundle of inner and A chooses inner's call before
-// A's closure is carried, adds A for it, and counts A with inner. Each
-// root's price is what travels with it.
-func TestStoredBundleCarriesALaterRootWithTheCallThatNeedsIt(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	roots := []uint64{test.number, test.receiverNumber}
-	built, err := test.cloud.StoredBundle(test.ctx, roots, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	require.Empty(t, built.CallInputs, "A is a root it was asked for")
-	require.Equal(t, []int{0, 0}, built.RootOwners, "A travels with inner, whose call needs it")
-	want := make([]StoredSize, len(roots))
-	for _, value := range built.Bundle.Values {
-		data, err := json.Marshal(value)
-		require.NoError(t, err)
-		want[0].Records++
-		want[0].Bytes += int64(len(data))
-	}
-	got, err := test.cloud.StoredSizes(test.ctx, roots, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	storedSizesTestClose(t, want, got)
 }
 
 // A stored part that names another entry adds a dependency to its entry
@@ -668,6 +387,49 @@ func TestStoredSizesPriceOutputsAsTheWireCarriesThem(t *testing.T) {
 	require.LessOrEqual(t, priced, carried+2*storedOutputReferenceSlack, "more only by renewal keys and the digits of references")
 }
 
+// A cut counts the calls a root's bundle sends and the lists of digests they
+// name their inputs by, and little more: the root's own merge after a split
+// is never over the message limit for them. It holds for many calls that share
+// one list, which gives no room for what one call's price leaves out.
+func TestStoredLowerPartPricesACallWithItsInputsList(t *testing.T) {
+	t.Parallel()
+	test := newReceiverCallTest(t)
+	// More calls that returned inner's entry, over the same receiver.
+	const more = 200
+	inner, err := test.inner.cacheSharedResult().loadResultCall().deriveRecipeDigest(test.producer)
+	require.NoError(t, err)
+	for i := range more {
+		frame := callRecordTestFrame("outer")
+		frame.Receiver = &ResultCallRef{Call: receiverTestFrame("a")}
+		frame.Args = []*ResultCallArg{{Name: "n", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindInt, IntValue: int64(i)}}}
+		request, err := frame.deriveRecipeDigest(test.producer)
+		require.NoError(t, err)
+		self, _, err := frame.selfDigestAndInputRefs(test.producer)
+		require.NoError(t, err)
+		pb, err := frame.callPB(test.producer)
+		require.NoError(t, err)
+		encoded, err := pb.Encode()
+		require.NoError(t, err)
+		_, err = test.cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-a", Number: uint64(1000 + i)},
+			RemoteHolding{Recipe: inner, Request: request, Field: "outer", Call: encoded, Term: &RemoteTerm{Self: self}})
+		require.NoError(t, err)
+	}
+	now := time.Now().Unix()
+	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, now, nil)
+	require.NoError(t, err)
+	require.Len(t, built.Bundle.Calls, more+1)
+	calls, err := json.Marshal(built.Bundle.Calls)
+	require.NoError(t, err)
+	lists, err := json.Marshal(built.Bundle.InputDigests)
+	require.NoError(t, err)
+	carried := int64(len(calls) + len(lists))
+
+	lower, err := test.cloud.StoredLowerPart(test.ctx, test.number, now, nil, 0)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, lower.CallBytes, carried, "never less than the wire carries")
+	require.LessOrEqual(t, lower.CallBytes, carried+100+12*int64(len(built.Bundle.Calls)), "more only by the fields' names and the digits of references")
+}
+
 // A root's price counts each packed layer's pack once, with the layer, as the
 // wire lists them (ShareChainLayers): parts that store shared layers in a
 // pack add only their references to them, however many parts name them.
@@ -859,17 +621,18 @@ func TestStoredLowerPartLeavesTheRootsMergeWithinTheLimit(t *testing.T) {
 	require.NotZero(t, split, "some limits split the root")
 }
 
-// A root's lower part counts the records a bundle of the root carries, its
-// kept calls' inputs included, as the split of a merge refused as over the
-// message limit counts them from the bundle: a merge split before it was
-// built and refused after is then judged against the same count. Here inner
-// has a call kept on the receiver A, which its bundle carries.
+// A root's lower part counts the records a bundle of the root carries, as
+// the split of a merge refused as over the message limit counts them from the
+// bundle: a merge split before it was built and refused after is then judged
+// against the same count. Here inner has a call kept on the receiver A, which
+// its bundle doesn't carry.
 func TestStoredLowerPartCountsWhatABundleOfTheRootCarries(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
 	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1, "the bundle carries inner's call, and A for it")
+	require.Len(t, built.Bundle.Calls, 1, "the bundle carries inner's call")
+	require.Len(t, built.Bundle.Values, 1, "and no record of its input")
 	lower, err := test.cloud.StoredLowerPart(test.ctx, test.number, time.Now().Unix(), nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, len(built.Bundle.Values), lower.Carried)
@@ -1044,8 +807,8 @@ func TestStoredSizesGiveUpTheLockBetweenEntries(t *testing.T) {
 // outputs and its size, is a step too. A chain several pieces deep would
 // otherwise read every entry of it on the way back up in one hold, with a
 // writer waiting for all of it. Here a chain of twelve entries, with pieces
-// of four steps, lets the lock go for each four of the walk's steps down,
-// back up, and over the kept calls.
+// of four steps, lets the lock go for each four of the walk's steps down and
+// back up.
 func TestStoredSizesLetTheLockGoUpADeepChain(t *testing.T) {
 	t.Parallel()
 	actx, a, asrv := transferTestCache(t)
@@ -1074,5 +837,5 @@ func TestStoredSizesLetTheLockGoUpADeepChain(t *testing.T) {
 	got, err := cloud.StoredSizes(ctx, []uint64{top}, time.Now().Unix(), nil)
 	require.NoError(t, err)
 	require.Equal(t, depth, got[0].Records)
-	require.GreaterOrEqual(t, yields, 3*depth/4, "a piece for each four steps down, back up, and over the kept calls")
+	require.GreaterOrEqual(t, yields, 2*depth/4, "a piece for each four steps down and back up")
 }

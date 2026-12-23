@@ -253,7 +253,7 @@ func (c *Cache) remoteMissBridge(req *CallRequest) *RemoteCacheBridge {
 
 // missInputDigestsLocked names each input of a missed call's term by digests of
 // its class, as a lookup sends it: the input's own first, then the labeled
-// digests of the class, such as a content digest, at most maxReadClassDigests. A
+// digests of the class, such as a content digest, at most maxClassDigests. A
 // call made over a value whose recipe no other engine has, such as a directory
 // of a changed tree, is still found by the content the value shares with
 // theirs. Requires egraphMu.
@@ -267,7 +267,7 @@ func (c *Cache) missInputDigestsLocked(inputs []digest.Digest) [][]digest.Digest
 	for i, input := range inputs {
 		if class, ok := c.egraphDigestToClass[input.String()]; ok {
 			extras[i] = c.eqClassExtraDigests[c.eqClassRootLocked(class)]
-			size += min(len(extras[i]), maxReadClassDigests-1)
+			size += min(len(extras[i]), maxClassDigests-1)
 		}
 	}
 	all := make([]digest.Digest, 0, size)
@@ -275,7 +275,7 @@ func (c *Cache) missInputDigestsLocked(inputs []digest.Digest) [][]digest.Digest
 		first := len(all)
 		all = append(all, input)
 		for _, extra := range rankedExtraDigests(extras[i]) {
-			if len(all)-first == maxReadClassDigests {
+			if len(all)-first == maxClassDigests {
 				break
 			}
 			if extra.Digest != "" && !slices.Contains(all[first:], extra.Digest) {

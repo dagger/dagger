@@ -31,8 +31,8 @@ func checkTestBundle(t *testing.T) (ValueBundle, map[uint64][]declaredPart) {
 }
 
 // A stored bundle's check finds each fault it is given, one at a time, and
-// passes the bundle without it: its rows by ordinal, its calls' and its
-// outputs' services' rows, a compressed record's declared parts, where the
+// passes the bundle without it: its rows by ordinal, its calls' values and
+// input lists, its outputs' services' rows, a compressed record's declared parts, where the
 // last part declared at an address is the one an output is checked
 // against, and its closure.
 func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
@@ -50,9 +50,15 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 		{"a call on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			b.Calls = []TransferredCall{{Call: "call", Value: 5}}
 		}, "call 0: value 5 is no row"},
-		{"a call's input on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Call: "call", Value: 1, Inputs: []TransferOrdinal{5}}}
-		}, "call 0: input 0's row 5 is no row"},
+		{"a call's input in no list", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.Calls = []TransferredCall{{Call: "call", Value: 1, Inputs: []int{5}}}
+		}, "call 0: input 0's list 5 is no list"},
+		{"a list with no digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.InputDigests = [][]string{{}}
+		}, "input list 1: a class has 0 digests"},
+		{"a list with what is no digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.InputDigests = [][]string{{"nothing"}}
+		}, `input list 1: a class has "nothing", which is not a digest`},
 		{"a held row that carries reads", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			b.Values[0].Reads = []TransferredRead{{Base: "base"}}
 		}, "row 2: held row carries reads"},

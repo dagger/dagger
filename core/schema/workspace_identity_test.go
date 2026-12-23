@@ -10,6 +10,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call/callpbv1"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -130,6 +131,8 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, call, "A's read span carries its call")
+	var pb callpbv1.Call
+	require.NoError(t, pb.Decode(call))
 	readNumber, ok := dagql.CacheResultNumber(readA)
 	require.True(t, ok)
 
@@ -142,8 +145,8 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	}
 	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		bundle := exported.Bundle
-		// The read's call, placed by the row of its receiver, as the Cloud
-		// sends it with the receiver it stores.
+		// The read's call, as the Cloud sends one with the receiver it stores:
+		// the receiver named by its digest.
 		movedNumber, ok := dagql.CacheResultNumber(moved)
 		require.True(t, ok)
 		var readRow, movedRow dagql.TransferOrdinal
@@ -157,7 +160,8 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		}
 		require.NotZero(t, readRow, "the read's entry is in the bundle")
 		require.NotZero(t, movedRow, "its receiver is in the bundle")
-		bundle.Calls = append(bundle.Calls, dagql.TransferredCall{Call: call, Value: readRow, Inputs: []dagql.TransferOrdinal{movedRow}})
+		bundle.InputDigests = append(bundle.InputDigests, []string{pb.ReceiverDigest})
+		bundle.Calls = append(bundle.Calls, dagql.TransferredCall{Call: call, Value: readRow, Inputs: []int{len(bundle.InputDigests)}})
 		require.Len(t, exported.Chains.Entries, 1, "the read's content is offered")
 		b.cache.SetPartContentSource(fileContentsTestSource{&testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}})
 		b1 := b.session(t, "b1")

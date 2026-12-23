@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -42,12 +43,10 @@ var heldRowSizeDigest = digest.Digest("xxh3:0000000000000000")
 // without building it, judging held's holdings at nowUnix, the reader's
 // clock: for each root, in order, what its closure adds beyond the
 // closures of the roots before it, an entry held holds counted as its held
-// row. A root's closure includes the entries StoredBundle adds for the inputs
-// of its entries' kept calls, priced so that the sizes of the first roots
-// are never less than what a bundle of them carries (walkStoredRoot). A root
-// the cache has no value for, or one an earlier root's closure already
-// holds, adds nothing; so does an entry of a closure with no stored record,
-// and nothing below it is walked.
+// row. A root the cache has no value for, or one an earlier root's closure
+// already holds, adds nothing; so does an entry of a closure with no stored
+// record, and nothing below it is walked. The calls a bundle carries aren't
+// counted.
 //
 // Each entry's value is encoded once, with its references at entry numbers,
 // and its size memoized with its normalized record (normalizeStoredTransfer)
@@ -106,13 +105,13 @@ func (c *Cache) storedSizes(ctx context.Context, roots []uint64, nowUnix int64, 
 		return nil, fmt.Errorf("stored sizes: the cache has no blob store")
 	}
 	sizes := make([]StoredSize, len(roots))
-	seen, ordinary, named := map[sharedResultID]bool{}, map[sharedResultID]bool{}, map[sharedResultID]bool{}
+	seen, named := map[sharedResultID]bool{}, map[sharedResultID]bool{}
 	outputs := &storedOutputsSeen{layers: map[*storedLayer]bool{}, blobs: map[digest.Digest]digest.Digest{}}
 	for i, number := range roots {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
-		size, closure, own, misses := c.walkStoredRoot(c.graphReader(ctx, workExport), sharedResultID(number), nowUnix, held, seen, ordinary, named, outputs)
+		size, closure, misses := c.walkStoredRoot(c.graphReader(ctx, workExport), sharedResultID(number), nowUnix, held, seen, named, outputs)
 		if len(misses) > 0 && !measure {
 			sizes[i] = StoredSize{Unmeasured: true}
 			continue
@@ -129,9 +128,6 @@ func (c *Cache) storedSizes(ctx context.Context, roots []uint64, nowUnix int64, 
 		c.publishStoredSizes(c.graphReader(ctx, workExport), measured)
 		for _, id := range closure {
 			seen[id] = true
-		}
-		for _, id := range closure[:own] {
-			ordinary[id] = true
 		}
 		sizes[i] = size
 		if done != nil && done(sizes[:i+1]) {
@@ -178,57 +174,46 @@ func (c *Cache) storedSizesRLock(kind wcprof.LockHolder) func() {
 // walkStoredRoot walks what root's closure adds beyond seen, under
 // egraphMu.RLock, let go between entries (readInPieces): the entries it adds,
 // the size of those already measured or held, counting every value, and the
-// values not yet measured; and how many of the entries, first, are its
-// ordinary closure. It walks as StoredBundle
-// builds (storedBundleVisitLocked, storedBundleCallsLocked): the closure,
-// dependencies first, then, entry by entry in that order, the calls kept on
-// each that the recipient's check made (HeldBy.Calls), adding the closure of
-// each input a chosen call needs. A root that goes as a part of another
-// root's merge (HeldBy.Parts) adds no input: it places a call only on what
-// the bundle carries or the recipient holds. An entry the recipient holds
-// that the walk goes through (HeldBy.Through) is counted as a held row once
-// a call names it, the first time in the bundle (named).
-//
-// The price is never less than what a bundle of the roots up to this one
-// adds for it. Which of a term's calls a bundle chooses depends on what the
-// whole bundle carries, which a later root's closure can change: so a call
-// counts as placed only when the ordinary closures of the roots so far
-// (ordinary), or the recipient (held), have its inputs, never for an input
-// another call adds. Otherwise its first stored alternative's inputs are
-// priced, which is the call a bundle that can't place it chooses too.
-func (c *Cache) walkStoredRoot(kind wcprof.LockHolder, root sharedResultID, nowUnix int64, held *HeldBy, seen, ordinary, named map[sharedResultID]bool, outputs *storedOutputsSeen) (StoredSize, []sharedResultID, int, []storedSizeMiss) {
+// values not yet measured. It walks as StoredBundle builds
+// (storedBundleVisitLocked), dependencies first. An entry the recipient holds
+// that the walk goes through (HeldBy.Through) is counted as a held row once a
+// record or a call names it, the first time in the bundle (named).
+func (c *Cache) walkStoredRoot(kind wcprof.LockHolder, root sharedResultID, nowUnix int64, held *HeldBy, seen, named map[sharedResultID]bool, outputs *storedOutputsSeen) (StoredSize, []sharedResultID, []storedSizeMiss) {
 	hold := c.readInPieces(kind)
 	hold.report = c.testStoredSizesHold
 	defer hold.done()
 	res := c.resultsByID[root]
 	if res == nil || res.noValueLocked() {
-		return StoredSize{}, nil, 0, nil
+		return StoredSize{}, nil, nil
 	}
-	walk, own := c.storedRootWalkLocked(res, nowUnix, held, seen, ordinary, named, outputs, hold, nil, nil)
-	return walk.size, walk.closure, own, walk.misses
+	walk := c.storedRootWalkLocked(res, nowUnix, held, seen, named, outputs, hold, nil, nil)
+	return walk.size, walk.closure, walk.misses
 }
 
-// storedRootWalkLocked is walkStoredRoot's walk of res, and how many of the
-// entries it reached, first, are res's ordinary closure, letting egraphMu go
+// storedRootWalkLocked is walkStoredRoot's walk of res, letting egraphMu go
 // between entries by hold, or never with a nil hold. named are the entries
 // the bundle's walks reached through what they go through, and whether a
-// record or a call has named each (storedSizeWalk.name). With list, it sizes nothing and lists instead
-// (StoredClosure), which walks through no held entry; with cut, it keeps
-// what StoredLowerPart cuts by. Requires egraphMu.
-func (c *Cache) storedRootWalkLocked(res *sharedResult, nowUnix int64, held *HeldBy, seen, ordinary, named map[sharedResultID]bool, outputs *storedOutputsSeen, hold *readPieces, list *storedClosureList, cut *storedCut) (*storedSizeWalk, int) {
+// record or a call has named each (storedSizeWalk.name). With listed, it
+// sizes nothing and lists instead (StoredClosure), which walks through no
+// held entry; with cut, it keeps what StoredLowerPart cuts by. The calls a
+// bundle sends on what the walk reached matter only to these two: a call
+// names its value's held row, and a cut counts it. Requires egraphMu.
+func (c *Cache) storedRootWalkLocked(res *sharedResult, nowUnix int64, held *HeldBy, seen, named map[sharedResultID]bool, outputs *storedOutputsSeen, hold *readPieces, listed map[sharedResultID]bool, cut *storedCut) *storedSizeWalk {
 	walk := &storedSizeWalk{c: c, held: held, now: nowUnix, seen: seen, visited: map[sharedResultID]bool{}, passing: map[sharedResultID]bool{}, named: named,
-		outputs: outputs, hold: hold, list: list, cut: cut}
+		outputs: outputs, hold: hold, listed: listed, cut: cut}
 	walk.visit(res)
-	own := len(walk.closure)
-	mine := make(map[sharedResultID]bool, own)
-	for _, id := range walk.closure {
-		mine[id] = true
+	if cut == nil && len(walk.passed) == 0 {
+		return walk
 	}
 	terms := newNamedTerms(held, hold)
-	part := held.partLocked(res.id)
+	if cut != nil {
+		cut.build = &storedBundleBuild{now: nowUnix, heldBy: held, terms: terms, ordinals: map[sharedResultID]TransferOrdinal{}}
+		for i, entry := range walk.order {
+			cut.build.ordinals[entry.id] = TransferOrdinal(i + 1)
+		}
+	}
 	// The calls kept on the entries the walk adds, then on those it went
-	// through, as storedBundleCallsLocked takes them: both grow as calls'
-	// inputs are reached.
+	// through, as storedBundleCallsLocked takes them.
 	for i, j := 0, 0; i < len(walk.order) || j < len(walk.passed); {
 		var entry *sharedResult
 		if i < len(walk.order) {
@@ -254,37 +239,27 @@ func (c *Cache) storedRootWalkLocked(res *sharedResult, nowUnix int64, held *Hel
 			if group = c.sendableCallsLocked(held, terms, group); len(group) == 0 {
 				continue
 			}
-			// The entries placing the chosen call's inputs, as
-			// storedBundleCallsLocked adds them: one the recipient holds as
-			// a held row, one the Cloud stores in full as a call root.
-			has := func(input *sharedResult) bool {
-				return ordinary[input.id] || mine[input.id] || held.heldLocked(input, nowUnix)
-			}
-			chosen, places := c.placeableCallLocked(group, nowUnix, has)
-			if part && slices.ContainsFunc(places, func(place *sharedResult) bool { return place != nil && !has(place) }) {
-				// A part adds no input: the call goes with its root's own
-				// merge (HeldBy.Parts).
-				continue
-			}
-			if chosen != nil {
-				walk.name(entry)
-				walk.noteCall(chosen, entry, places)
-			}
-			for _, place := range places {
-				if place == nil {
-					continue
-				}
-				if !ordinary[place.id] && !mine[place.id] {
-					walk.visit(place)
-					if list != nil && !held.heldLocked(place, nowUnix) {
-						list.callInput(place)
-					}
-				}
-				walk.name(place)
-			}
+			walk.name(entry)
+			walk.noteCall(group[0], entry)
 		}
 	}
-	return walk, own
+	if cut != nil {
+		cut.callBytes += storedInputListsSize(cut.build.inputs)
+	}
+	return walk
+}
+
+// storedInputListsSize is what the lists a bundle's calls name their inputs
+// by add to its message.
+func storedInputListsSize(inputs []capturedInput) int64 {
+	var size int64
+	if len(inputs) > 0 {
+		size += storedInputListsField
+	}
+	for _, input := range inputs {
+		size += storedInputListSize(input)
+	}
+	return size
 }
 
 // storedSizeWalk is walkStoredRoot's walk: the entries it reached
@@ -311,31 +286,11 @@ type storedSizeWalk struct {
 	named   map[sharedResultID]bool
 	// hold lets egraphMu go between entries, or never if nil.
 	hold *readPieces
-	// list, if set, is what a StoredClosure walk lists: the walk then
-	// sizes nothing.
-	list *storedClosureList
+	// listed, if set, makes a StoredClosure walk, which sizes nothing and
+	// notes in it the entries it carries as held rows.
+	listed map[sharedResultID]bool
 	// cut, if set, keeps what StoredLowerPart cuts a bundle by.
 	cut *storedCut
-}
-
-// storedClosureList is what a StoredClosure walk lists beside its order:
-// the entries it carries as held rows; and the inputs of the calls it sends
-// that are no root it was asked for (asked), each once, in the order the
-// walk added them, as a bundle's call roots are (storedBundleCallsLocked).
-type storedClosureList struct {
-	asked      map[sharedResultID]bool
-	held       map[sharedResultID]bool
-	inputs     map[sharedResultID]bool
-	callInputs []uint64
-}
-
-// callInput lists a call's input the walk added.
-func (l *storedClosureList) callInput(input *sharedResult) {
-	if l.asked[input.id] || l.inputs[input.id] {
-		return
-	}
-	l.inputs[input.id] = true
-	l.callInputs = append(l.callInputs, uint64(input.id))
 }
 
 // storedOutputsSeen are the layers a bundle's outputs list so far, which a
@@ -402,7 +357,7 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 	w.visited[res.id] = true
 	w.closure = append(w.closure, res.id)
 	if w.held.heldLocked(res, w.now) {
-		if w.list == nil && w.held.throughLocked(res) {
+		if w.listed == nil && w.held.throughLocked(res) {
 			// A held row, as any entry the recipient holds is, that the
 			// walk goes through for the calls kept below it (pass).
 			w.named[res.id] = true
@@ -412,8 +367,8 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 			w.pass(res)
 			return
 		}
-		if w.list != nil {
-			w.list.held[res.id] = true
+		if w.listed != nil {
+			w.listed[res.id] = true
 			w.order = append(w.order, res)
 			return
 		}
@@ -441,7 +396,7 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 			return
 		}
 	}
-	if w.list != nil {
+	if w.listed != nil {
 		w.order = append(w.order, res)
 		return
 	}
@@ -498,10 +453,10 @@ func (w *storedSizeWalk) pass(res *sharedResult) {
 
 // name counts the held row of res, an entry the walk reached through what
 // it goes through (pass) with no row, the first time the bundle names it: a
-// record that depends on it, or a call, as its value or an input, which
-// alone names it then (storedBundleBuild.nameLocked). Requires egraphMu.
+// record that depends on it, or a call, as its value, which alone names it
+// then (storedBundleBuild.nameLocked). Requires egraphMu.
 func (w *storedSizeWalk) name(res *sharedResult) {
-	if w.list != nil {
+	if w.listed != nil {
 		return
 	}
 	if rowed, ok := w.named[res.id]; !ok || rowed {
@@ -517,18 +472,21 @@ func (w *storedSizeWalk) name(res *sharedResult) {
 	w.size.Bytes += heldRowSizeLocked(res)
 }
 
-// noteCall notes a call the walk chose, kept on entry, with the entries
-// that place its inputs, for StoredLowerPart (storedCut). Requires egraphMu.
-func (w *storedSizeWalk) noteCall(chosen *keptCall, entry *sharedResult, places []*sharedResult) {
+// noteCall notes a call a bundle sends, kept on entry, for StoredLowerPart
+// (storedCut): its size, the lists its inputs are named by
+// (ValueBundle.InputDigests) and its value. Requires
+// egraphMu.
+func (w *storedSizeWalk) noteCall(kept *keptCall, entry *sharedResult) {
 	if w.cut == nil {
 		return
 	}
-	w.cut.callBytes += storedCallSize(chosen, len(places)) + storedReadsSize(chosen.reads)
+	w.cut.callBytes += storedCallSize(kept, len(kept.id.inputs)) + storedReadsSize(kept.reads)
 	w.cut.named[entry.id] = true
-	for _, place := range places {
-		if place != nil {
-			w.cut.named[place.id] = true
+	for i, witnessed := range kept.id.witnesses {
+		if witnessed {
+			continue
 		}
+		w.c.storedBundleInputLocked(w.cut.build, kept.inputDigest(i))
 	}
 }
 
@@ -784,15 +742,11 @@ type StoredClosureEntry struct {
 type StoredClosureResult struct {
 	// Entries are what the bundle carries, in its order.
 	Entries []StoredClosureEntry
-	// CallInputs are the bundle's (StoredBundleResult.CallInputs).
-	CallInputs []uint64
 }
 
 // StoredClosure lists what StoredBundle(roots, nowUnix, held) carries,
 // without building it: each entry, in the bundle's order, dependencies
-// first, and whether it goes as a held row; and the entries the bundle
-// carries as roots only because a call it sends takes them as inputs. It
-// walks as StoredSizes does (walkStoredRoot), root by root, and reads no
+// first, and whether it goes as a held row. It walks as StoredSizes does (walkStoredRoot), root by root, and reads no
 // value: it copies, normalizes, encodes and sizes nothing. So it is a read
 // in pieces too, letting egraphMu go every readPieceSteps steps, and with no
 // write during it, it lists what one hold would. A write between two of its
@@ -810,49 +764,40 @@ func (c *Cache) StoredClosure(ctx context.Context, roots []uint64, nowUnix int64
 	if held != nil && held.Through != nil {
 		return out, fmt.Errorf("stored closure: a walk through held entries isn't listed")
 	}
-	list := &storedClosureList{asked: make(map[sharedResultID]bool, len(roots)), held: map[sharedResultID]bool{}, inputs: map[sharedResultID]bool{}}
-	for _, number := range roots {
-		list.asked[sharedResultID(number)] = true
-	}
-	seen, ordinary := map[sharedResultID]bool{}, map[sharedResultID]bool{}
+	listed, seen := map[sharedResultID]bool{}, map[sharedResultID]bool{}
 	for _, number := range roots {
 		if err := context.Cause(ctx); err != nil {
 			return StoredClosureResult{}, err
 		}
-		order, closure, own := c.listStoredRoot(c.graphReader(ctx, workExport), sharedResultID(number), nowUnix, held, seen, ordinary, list)
+		order, closure := c.listStoredRoot(c.graphReader(ctx, workExport), sharedResultID(number), nowUnix, held, seen, listed)
 		for _, res := range order {
-			out.Entries = append(out.Entries, StoredClosureEntry{Number: uint64(res.id), Held: list.held[res.id]})
+			out.Entries = append(out.Entries, StoredClosureEntry{Number: uint64(res.id), Held: listed[res.id]})
 		}
 		for _, id := range closure {
 			seen[id] = true
 		}
-		for _, id := range closure[:own] {
-			ordinary[id] = true
-		}
 	}
-	out.CallInputs = list.callInputs
 	return out, nil
 }
 
 // listStoredRoot is StoredClosure's walk of one root, beyond seen, in
-// pieces: the entries it adds in the bundle's order, those it reached, and
-// how many of those, first, are the root's ordinary closure.
-func (c *Cache) listStoredRoot(kind wcprof.LockHolder, root sharedResultID, nowUnix int64, held *HeldBy, seen, ordinary map[sharedResultID]bool, list *storedClosureList) ([]*sharedResult, []sharedResultID, int) {
+// pieces: the entries it adds in the bundle's order, and those it reached.
+func (c *Cache) listStoredRoot(kind wcprof.LockHolder, root sharedResultID, nowUnix int64, held *HeldBy, seen, listed map[sharedResultID]bool) ([]*sharedResult, []sharedResultID) {
 	hold := c.readInPieces(kind)
 	defer hold.done()
 	res := c.resultsByID[root]
 	if res == nil || res.noValueLocked() {
-		return nil, nil, 0
+		return nil, nil
 	}
-	walk, own := c.storedRootWalkLocked(res, nowUnix, held, seen, ordinary, nil, nil, hold, list, nil)
-	return walk.order, walk.closure, own
+	walk := c.storedRootWalkLocked(res, nowUnix, held, seen, nil, nil, hold, listed, nil)
+	return walk.order, walk.closure
 }
 
 // StoredLowerPart is what a split sends ahead of a merge of a root whose
 // message would be over the limit (Cache.StoredLowerPart).
 type StoredLowerPart struct {
 	// Lower are the part's entries that no other of them depends on, which
-	// go to the recipient as roots of their own (HeldBy.Parts).
+	// go to the recipient as roots of their own.
 	Lower []uint64
 	// Part is every entry of the part, sorted: the root's own merge, once
 	// the recipient holds them, walks through them (HeldBy.Through).
@@ -869,20 +814,17 @@ type StoredLowerPart struct {
 // StoredLowerPart returns what goes ahead of a merge of root whose message
 // would be over limit, so that root's own merge, once the recipient holds
 // that part, carries the rest within limit. Of the entries a bundle of root
-// carries (StoredBundle, its kept calls' inputs included), but the entries
-// held holds, the part is those below root, not root nor an entry that
-// depends on it, as a call's input can, in the bundle's order, dependencies
-// first, but for the last ones, whose records fit within limit beside what
-// root's own merge carries anyway: root's record and those above it, held
-// rows for what held holds, the bundle's calls and the held rows they name,
-// a held row for each entry of the part that a record it carries depends
-// on, and the outputs of what it carries, each layer and address once.
-// The part goes as its entries no other of them depends on, each a root of
-// its own that places calls only on what its own merge carries or the
-// recipient holds (HeldBy.Parts); root's own merge walks through the part
-// (HeldBy.Through), and so sends every call kept on its entries. A root
-// whose rest fits within limit with nothing ahead of it has no part, nor
-// has one the cache has no value for.
+// carries (StoredBundle), but the entries held holds, the part is those below
+// root, in the bundle's order, dependencies first, but for the last ones,
+// whose records fit within limit beside what root's own merge carries anyway:
+// root's record, held rows for what held holds, the bundle's calls with the
+// lists their inputs are named by and the held rows they name, a held row for
+// each entry of the part that a record it carries depends on, and the outputs
+// of what it carries, each layer and address once. The part goes as its
+// entries no other of them depends on, each a root of its own; root's own
+// merge walks through the part (HeldBy.Through), and so sends every call kept
+// on its entries. A root whose rest fits within limit with nothing ahead of it
+// has no part, nor has one the cache has no value for.
 func (c *Cache) StoredLowerPart(ctx context.Context, root uint64, nowUnix int64, held *HeldBy, limit int64) (StoredLowerPart, error) {
 	var out StoredLowerPart
 	if !c.blobBacked {
@@ -935,10 +877,9 @@ func (c *Cache) StoredLowerPart(ctx context.Context, root uint64, nowUnix int64,
 
 // storedCutWalk walks root's bundle for StoredLowerPart in one hold of
 // egraphMu, as StoredSizes walks it, and keeps what its cut reads: the
-// records the bundle carries, in its order, and of those the ones above the
-// part, root and those that depend on it, and the ones below it, each with
-// its dependencies and the size of its held row; and the held rows of what
-// held holds.
+// records the bundle carries, in its order, and of those root's, above the
+// part, and the ones below it, each with its dependencies and the size of its
+// held row; and the held rows of what held holds.
 func (c *Cache) storedCutWalk(kind wcprof.LockHolder, root uint64, nowUnix int64, held *HeldBy) *storedCut {
 	cut := &storedCut{sizes: map[sharedResultID]int64{}, outputs: map[sharedResultID][]storedCutPart{}, named: map[sharedResultID]bool{},
 		children: map[sharedResultID][]sharedResultID{}, rows: map[sharedResultID]int64{}}
@@ -947,22 +888,17 @@ func (c *Cache) storedCutWalk(kind wcprof.LockHolder, root uint64, nowUnix int64
 	if res == nil || res.noValueLocked() {
 		return cut
 	}
-	walk, _ := c.storedRootWalkLocked(res, nowUnix, held, map[sharedResultID]bool{}, map[sharedResultID]bool{}, map[sharedResultID]bool{},
+	walk := c.storedRootWalkLocked(res, nowUnix, held, map[sharedResultID]bool{}, map[sharedResultID]bool{},
 		&storedOutputsSeen{layers: map[*storedLayer]bool{}, blobs: map[digest.Digest]digest.Digest{}}, nil, nil, cut)
 	cut.misses = walk.misses
-	isAbove := map[sharedResultID]bool{res.id: true}
 	for _, entry := range walk.order {
 		if held.heldLocked(entry, nowUnix) {
 			cut.fixed += heldRowSizeLocked(entry)
 			continue
 		}
 		cut.order = append(cut.order, entry.id)
-		deps := storedClosureChildrenLocked(entry)
-		cut.children[entry.id] = deps
-		if !isAbove[entry.id] && slices.ContainsFunc(deps, func(id sharedResultID) bool { return isAbove[id] }) {
-			isAbove[entry.id] = true
-		}
-		if isAbove[entry.id] {
+		cut.children[entry.id] = storedClosureChildrenLocked(entry)
+		if entry.id == res.id {
 			cut.above = append(cut.above, entry.id)
 			continue
 		}
@@ -1048,16 +984,17 @@ func (cut *storedCut) settle(ahead int, room int64) int {
 
 // storedCut is what StoredLowerPart cuts a bundle by. Its walk keeps the
 // size of each record it carries, 0 for one not measured yet until it is
-// (misses), and its stored parts; the encoded size of the calls it chose;
-// and the entries those calls name. storedCutWalk adds the records in the
-// bundle's order, those above the part and those below it, each record's
-// dependencies, the held row of each below, and the held rows of what the
-// recipient holds (fixed).
+// (misses), and its stored parts; the encoded size of the calls it sends,
+// and of the lists their inputs are named by (build); and the
+// entries those calls name. storedCutWalk adds the records in the bundle's order, the one
+// above the part and those below it, each record's dependencies, the held row
+// of each below, and the held rows of what the recipient holds (fixed).
 type storedCut struct {
 	sizes     map[sharedResultID]int64
 	outputs   map[sharedResultID][]storedCutPart
 	callBytes int64
 	named     map[sharedResultID]bool
+	build     *storedBundleBuild
 	misses    []storedSizeMiss
 
 	order, above, below []sharedResultID
@@ -1162,11 +1099,13 @@ func (o *storedCutOutputs) add(parts []storedCutPart, keep bool) int64 {
 
 // storedCallEncoding is what a call a bundle sends (TransferredCall) adds
 // to its message beyond its call's encoding: its fields with its value at
-// storedWireReference's digits, its first input, with the list's field,
-// and each input after it, at those digits.
+// storedWireReference's digits and its separator, the place of its first
+// input's list, with the field, and the place for each input after it, at
+// those digits.
 var storedCallEncoding = func() (enc struct{ base, first, input int64 }) {
 	size := func(inputs int) int64 {
-		data, err := json.Marshal(TransferredCall{Value: storedWireReference, Inputs: slices.Repeat([]TransferOrdinal{storedWireReference}, inputs)})
+		// The one byte of Call stands for the separator.
+		data, err := json.Marshal(TransferredCall{Call: "c", Value: storedWireReference, Inputs: slices.Repeat([]int{int(storedWireReference)}, inputs)})
 		if err != nil {
 			panic(err)
 		}
@@ -1216,6 +1155,31 @@ func storedReadsSize(reads []*keptRead) int64 {
 		return 0
 	}
 	return size + storedReadsEncoding.field + int64(count-1)*storedReadsEncoding.separator
+}
+
+// storedInputListsField is what the lists of the calls' inputs add to a
+// bundle's message beside the lists themselves: their field.
+const storedInputListsField = int64(len(`"inputDigests":[],`))
+
+// storedInputListSize is what the list made from input adds to a bundle's
+// message (ValueBundle.InputDigests), and no less: the longest digests a list
+// of it can have, each quoted and separated, with the list's brackets and
+// separator. A member's recipe is priced at a recipe's length, as deriving it
+// reads the cache.
+func storedInputListSize(input capturedInput) int64 {
+	var rest []int
+	if input.class.frame.ok() {
+		rest = append(rest, len(heldRowSizeDigest))
+	}
+	for _, dig := range slices.Concat(input.class.has, input.class.labeled, input.class.others) {
+		rest = append(rest, len(dig))
+	}
+	slices.SortFunc(rest, func(a, b int) int { return cmp.Compare(b, a) })
+	size := int64(len(`[],`) + len(input.first) + len(`"",`))
+	for _, length := range rest[:min(len(rest), maxClassDigests-1)] {
+		size += int64(length + len(`"",`))
+	}
+	return size
 }
 
 // storedCallSize is what a bundle's call kept adds to its message, with
