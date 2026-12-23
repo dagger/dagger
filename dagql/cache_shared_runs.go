@@ -615,6 +615,12 @@ func (c *Cache) releaseWaitersLackingBorrowed(oc *ongoingCall) {
 // An operation whose session was released meanwhile ends after the waiters are
 // woken (finishForeignOperations), because ending it starts the cleanup of the
 // session, which can take long.
+//
+// The run makes each claim in its own context, but the claim is the waiter's:
+// what it takes is handed to the collector of the waiter's call, if the call has
+// one (ObservedCollector), and not to the one of the work that started the run.
+// A waiter's work is handed what its call is answered with, which a call that
+// isn't a run that records its reads is by its claim alone.
 func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waiters []*foreignWaiter) {
 	for _, fw := range waiters {
 		if !c.foreignWaiterStillWaiting(fw) {
@@ -628,7 +634,7 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
-		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil)
+		hit, found, err := c.selectAndClaim(withObservedCollectorOf(ctx, fw.ctx), fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil)
 		switch {
 		case err != nil:
 			fw.decision = foreignDecision{err: err}
