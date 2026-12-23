@@ -55,10 +55,10 @@ func keepOn(c *Cache, entry *sharedResult, kept *keptCall) {
 	c.keepCallLocked(entry, RemoteHolding{Recipe: digest.FromString("entry"), Request: kept.id.recipe}, kept, nil)
 }
 
-// Keeping a call on an entry that keeps 10,000 calls takes the new call's
-// term key, not every kept call's: under the Cloud cache's write hold, a
-// scan of every kept call on each insert cost about 5.7 ms on such an
-// entry. The first call kept after the entry's calls change otherwise, as
+// Keeping a call on an entry that keeps thousands takes the new call's term
+// key, not every kept call's: under the Cloud cache's write hold, a scan of
+// every kept call on each insert cost about 5.7 ms on an entry of 10,000. The
+// first call kept after the entry's calls change otherwise, as
 // here where they are set directly, may key them all once.
 func TestKeepingACallOnALargeEntryKeysItsOwnTerm(t *testing.T) {
 	t.Parallel()
@@ -68,7 +68,8 @@ func TestKeepingACallOnALargeEntryKeysItsOwnTerm(t *testing.T) {
 			_, c := storedPartTestCache(t, WithBlobStore())
 			c.egraphMu.Lock()
 			defer c.egraphMu.Unlock()
-			const n = 10000
+			// Two below the limit, so that the two terms kept here drop none.
+			const n = maxKeptCallsPerEntry - 2
 			entry, mk := largeKeptCallEntry(t, c, n, stored)
 			keyed := 0
 			c.testCallTermKeyed = func() { keyed++ }
@@ -98,7 +99,8 @@ func BenchmarkKeepCallOnALargeEntry(b *testing.B) {
 	verify := verifyKeptCallTerms
 	verifyKeptCallTerms = false
 	defer func() { verifyKeptCallTerms = verify }()
-	for _, n := range []int{1000, 10000} {
+	// The larger entry stays below the limit through each insert.
+	for _, n := range []int{1000, maxKeptCallsPerEntry - 2} {
 		for _, stored := range []bool{false, true} {
 			for _, old := range []bool{false, true} {
 				b.Run(fmt.Sprintf("%d kept, inputs stored %v, old term %v", n, stored, old), func(b *testing.B) {

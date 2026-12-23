@@ -490,7 +490,13 @@ type persistedEdge struct {
 // answer a call of it at another commit, are back after a restart. A store of
 // an older version has none, and is wiped on import as any store of another
 // version is.
-const cachePersistenceSchemaVersion = "30"
+//
+// 31: on the Cloud, a saved call says when a span last reported it
+// (result_calls.reported), and the records of the calls that returned an entry
+// are the entry's, with what each reads for and when it was last reported
+// (result_reads.inputs, reported). An older store has neither column, and is
+// wiped on import.
+const cachePersistenceSchemaVersion = "31"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of

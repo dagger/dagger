@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -779,9 +780,11 @@ type valueMergePrep struct {
 	// calls are the bundle's calls, each with its identity, for the rows of
 	// the entries they returned.
 	calls []mergedCall
-	// reads are, on an engine, the records of the calls that made each row's
-	// entry, made again, by ordinal (prepareMergedReads).
-	reads map[uint64][]*decodedRead
+	// reads are the records of the calls that made each row's entry, made
+	// again, by ordinal, and returned, on an engine, those of the calls that
+	// returned it (prepareMergedReads).
+	reads    map[uint64][]*decodedRead
+	returned map[uint64][]*decodedRead
 }
 
 // mergedCall is a bundle's call to teach onto the entry of a row: its
@@ -791,9 +794,6 @@ type mergedCall struct {
 	value  uint64
 	id     callIdentity
 	inputs []int
-	// reads are what the call read, made again: the records of the call that
-	// can be made (prepareMergedReads).
-	reads []*decodedRead
 }
 
 // mergeStaleError is planValueMergeLocked's answer when a held row doesn't
@@ -928,7 +928,7 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 	if prep.calls, err = c.prepareMergedCalls(prep.bundle.Calls, prep.bundle.InputDigests); err != nil {
 		return nil, err
 	}
-	prep.reads = c.prepareMergedReads(prep.bundle, prep.calls)
+	prep.reads, prep.returned = c.prepareMergedReads(prep.bundle)
 	return prep, nil
 }
 
@@ -1689,7 +1689,8 @@ func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 		value.Record.Call = value.Record.Call.clone()
 		value.Record.SnapshotLinks = cloneSnapshotRefLinks(value.Record.SnapshotLinks)
 		value.DependencyIDs = slices.Clone(value.DependencyIDs)
-		value.Reads = slices.Clone(value.Reads)
+		value.Reads = cloneTransferredReads(value.Reads)
+		value.ReturnedReads = cloneTransferredReads(value.ReturnedReads)
 		out.Values[i] = value
 	}
 	if in.Outputs != nil {
@@ -1703,6 +1704,18 @@ func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 		}
 	}
 	return out, nil
+}
+
+// cloneTransferredReads copies reads with every list and byte they hold: a
+// prepared merge keeps them.
+func cloneTransferredReads(reads []TransferredRead) []TransferredRead {
+	out := slices.Clone(reads)
+	for i := range out {
+		read := &out[i]
+		read.Steps, read.Return = bytes.Clone(read.Steps), bytes.Clone(read.Return)
+		read.NonRev, read.Answers = cloneDigestLists(read.NonRev), cloneDigestLists(read.Answers)
+	}
+	return out
 }
 
 func cloneDigestLists(lists [][]string) [][]string {
@@ -3322,8 +3335,12 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		cloudState = c.remoteCacheLocked(commit.from)
 	}
 	for _, row := range commit.rows {
+		// What the calls that returned the entry read is indexed for every
+		// row, held and unchanged ones too, as the calls are taught for every
+		// row: these records change while the entry's record doesn't.
+		c.takeReturnedReadsLocked(ctx, row.res, commit.prep.returned[row.ordinal], row.value.ExpiresAtUnix, commit.now)
 		if commit.prep.held[row.ordinal] {
-			// A held row teaches its entry nothing: it is the entry's own
+			// A held row teaches its entry nothing else: it is the entry's own
 			// value. On the Cloud, it teaches the sender's holding of it
 			// when the Cloud has none yet (mergeHeldSenderHoldingLocked).
 			if !c.blobBacked {
@@ -3394,11 +3411,7 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		if expires := value.ExpiresAtUnix; expires != 0 && expires <= commit.now {
 			continue
 		}
-		// As a local cache does when a call returns an existing entry, the
-		// entry takes the earliest expiry of its calls, though the entry
-		// was here before.
-		c.setExpiryLocked(res, mergeSharedResultExpiryUnix(res.expiresAtUnix, value.ExpiresAtUnix))
-		c.markEntryClassLocked(res.id, StampMergeExpiry)
+		c.takeMergedExpiryLocked(res, value.ExpiresAtUnix)
 		// The digests of each input are one class, as they are on the
 		// Cloud, before the call's term is derived over its inputs'
 		// classes: an entry here under any of them is the input.
@@ -3409,12 +3422,33 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			}
 		}
 		c.teachCallIdentityLocked(ctx, res, merged.id)
-		if !c.blobBacked {
-			for _, read := range merged.reads {
-				c.indexMergedReadLocked(ctx, res, read, false)
-			}
-		}
 	}
+}
+
+// takeReturnedReadsLocked indexes on res reads, what the calls that returned it
+// read, brought by a row that expires at expiresAtUnix. As for a call, a row
+// past its expiry at now brings none. A record is a call's, and can come
+// without its call, so it brings res the row's expiry as a call does
+// (takeMergedExpiryLocked). Requires egraphMu for writing.
+func (c *Cache) takeReturnedReadsLocked(ctx context.Context, res *sharedResult, reads []*decodedRead, expiresAtUnix, now int64) {
+	if len(reads) == 0 || expiresAtUnix != 0 && expiresAtUnix <= now {
+		return
+	}
+	if expiresAtUnix != 0 {
+		c.takeMergedExpiryLocked(res, expiresAtUnix)
+	}
+	for _, read := range reads {
+		c.indexMergedReadLocked(ctx, res, read, false)
+	}
+}
+
+// takeMergedExpiryLocked gives res the expiry of a row that brings a call
+// that returned its entry, or the record of one: as a local cache does when a
+// call returns an existing entry, the entry takes the earliest expiry of its
+// calls, though the entry was here before. Requires egraphMu for writing.
+func (c *Cache) takeMergedExpiryLocked(res *sharedResult, expiresAtUnix int64) {
+	c.setExpiryLocked(res, mergeSharedResultExpiryUnix(res.expiresAtUnix, expiresAtUnix))
+	c.markEntryClassLocked(res.id, StampMergeExpiry)
 }
 
 // mergedCallValueLocked returns the entry merged's value lands on, the one the
