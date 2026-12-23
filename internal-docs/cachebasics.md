@@ -347,13 +347,19 @@ call may join unless something keeps it with its session:
 - the call is not cached (`DoNotCache`), which runs inline and joins no run, or
   it reads an item of a list (`ListItem`).
 
-A run that takes joins is indexed by its recipe digest and by its e-graph term
-digest. A call joins it only if the cache finds nothing against it among what is
-known before the run ends: the call's session holds every session resource that
-the run's input results (as they are now) and the results its resolver borrowed
-through require, and, for a join by term, the run's term is still the call's
-own. That does not say that the run's result will be usable, which only the
-result tells.
+A run that takes joins is indexed by its recipe digest and by its self digest,
+which is its call's field and arguments without the results it takes as inputs:
+the runs of one self digest are the same call on all the receivers and inputs it
+is made on. A call joins a run only
+if the cache finds nothing against it among what is known before the run ends:
+the call's session holds every session resource that the run's input results (as
+they are now) and the results its resolver borrowed through require, and, for a
+run found by its self digest, the run's e-graph term is the call's own. Both
+terms are formed when the call looks, from the equivalence classes that the
+inputs are in then. A run keeps no term from the time it started, because
+joining classes moves an input to another class, and a freed class's number can
+be reused. That does not say that the run's result will be usable, which only
+the result tells.
 
 The run belongs to the session that started it (its producer session), so it
 goes on, publishes and is released on that session's behalf even when other

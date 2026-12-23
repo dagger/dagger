@@ -19,8 +19,8 @@ func (f *cacheTestShare) scopedCtx(session string) (context.Context, *engine.Cli
 // A run whose producer's session is closing takes no more joins: the work that
 // needs the session stops, so a call that joined it would wait for a run that
 // is likely to fail. A call of another session that arrives then runs its call,
-// and that run takes the closing run's place in the indexes, so that the calls
-// that come after join it: the closing run takes no slot from a live one.
+// and that run takes the closing run's recipe digest, so that the calls that
+// come after join it: the closing run keeps it from no live one.
 func TestCacheCrossSessionRunOfAClosingProducerTakesNoJoins(t *testing.T) {
 	t.Parallel()
 
@@ -42,14 +42,14 @@ func TestCacheCrossSessionRunOfAClosingProducerTakesNoJoins(t *testing.T) {
 	second.awaitStarted(t)
 	assert.Equal(t, uint64(0), f.cache.SharedCallStats().Joins, "B did not join the closing run")
 	assert.Equal(t, 1, f.cache.SharedCallStats().Running, "B's run is the one that takes joins")
-	// The slots themselves: a call joins by either key, and a call that has only
-	// one of them to go by would find the closing run's slot otherwise.
+	// The recipe digest itself: a call joins by it, and would find the closing
+	// run under it otherwise.
 	runB := f.run("b")
 	f.cache.callsMu.Lock()
-	recipeHolder, termHolder := f.cache.sharedRunsByRecipe[runB.sharedRecipe], f.cache.sharedRunsByTerm[runB.sharedTerm]
+	recipeHolder, indexed := f.cache.sharedRunsByRecipe[runB.sharedRecipe], f.cache.sharedRunIndexedLocked(runB)
 	f.cache.callsMu.Unlock()
-	assert.Assert(t, recipeHolder == runB, "B's run took the recipe slot of the closing run")
-	assert.Assert(t, runB.sharedTerm != "" && termHolder == runB, "B's run took the term slot of the closing run")
+	assert.Assert(t, recipeHolder == runB, "B's run took the recipe digest of the closing run")
+	assert.Assert(t, indexed, "B's run takes joins")
 
 	// C arrives while both runs go on: it joins B's run, not A's.
 	cDone := f.call(f.ctx("c"), "c", f.request("c"), f.mustNotRun)
@@ -66,14 +66,14 @@ func TestCacheCrossSessionRunOfAClosingProducerTakesNoJoins(t *testing.T) {
 	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Joins)
 	producer.release()
 	assert.NilError(t, f.receive(aDone, "A's call").err)
-	recipes, terms := f.sharedRuns()
-	assert.Equal(t, 0, recipes+terms, "both indexes drain")
+	recipes, selves := f.sharedRuns()
+	assert.Equal(t, 0, recipes+selves, "both indexes drain")
 	f.releaseSessions("a", "b", "c")
 }
 
-// The run that takes a closing run's place also takes its term slot, so that a
-// call whose recipe is another but whose term is the same joins the live run.
-func TestCacheCrossSessionRunTakesTheTermSlotOfAClosingRun(t *testing.T) {
+// A call whose recipe is another's but whose term is the same joins the live run
+// of that term and not a closing run of the same self digest and term.
+func TestCacheCrossSessionCallJoinsTheLiveRunByTermNotAClosingOne(t *testing.T) {
 	t.Parallel()
 
 	f := newCacheTestShare(t, "xclosingterm")
@@ -101,8 +101,8 @@ func TestCacheCrossSessionRunTakesTheTermSlotOfAClosingRun(t *testing.T) {
 	assert.Equal(t, 2, cacheTestShareInt(t, c.res))
 	producer.release()
 	assert.NilError(t, f.receive(aDone, "A's call").err)
-	recipes, terms := f.sharedRuns()
-	assert.Equal(t, 0, recipes+terms, "both indexes drain")
+	recipes, selves := f.sharedRuns()
+	assert.Equal(t, 0, recipes+selves, "both indexes drain")
 	f.releaseSessions("a", "b", "c")
 }
 
