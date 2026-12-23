@@ -49,12 +49,13 @@ func newLazyOperationFixture(t *testing.T) *lazyOperationFixture {
 		&DirectoryGitCommitTreeLazy{LazyState: NewLazyState(), Commit: commit, DiscardGitDir: false, Depth: 7, IncludeTags: true},
 		&DirectoryScratchLazy{LazyState: NewLazyState()},
 		&DirectoryExtractLazy{LazyState: NewLazyState(), Source: fileRes, StripComponents: 2},
+		&DirectoryGitSparseFilesLazy{LazyState: NewLazyState(), Repo: repo, Files: []string{"100644 " + refValue.SHA + " a/main.txt"}, Dirs: []string{"b"}},
 	}}
 }
 
-func attachLazyOperationDirectory(t *testing.T, f *lazyOperationFixture, dir *Directory, recipe Lazy[*Directory]) dagql.AnyResult {
+func lazyOperationCall(t *testing.T, f *lazyOperationFixture, recipe Lazy[*Directory]) *dagql.ResultCall {
 	t.Helper()
-	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType(dir.Type())}
+	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType((&Directory{}).Type())}
 	var receiver dagql.AnyResult
 	switch recipe := recipe.(type) {
 	case *DirectoryScratchLazy:
@@ -75,12 +76,31 @@ func attachLazyOperationDirectory(t *testing.T, f *lazyOperationFixture, dir *Di
 	case *DirectoryExtractLazy:
 		frame.Field = "extract"
 		receiver = recipe.Source
+	case *DirectoryGitSparseFilesLazy:
+		frame.Field = gitSparseFilesField
+		receiver = recipe.Repo
+		for _, arg := range []struct {
+			name   string
+			values []string
+		}{{"files", recipe.Files}, {"dirs", recipe.Dirs}} {
+			list := &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindList}
+			for _, value := range arg.values {
+				list.ListItems = append(list.ListItems, &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: value})
+			}
+			frame.Args = append(frame.Args, &dagql.ResultCallArg{Name: arg.name, Value: list})
+		}
 	default:
 		t.Fatalf("unexpected operation %T", recipe)
 	}
 	if receiver != nil {
 		frame.Receiver = &dagql.ResultCallRef{ResultID: persistedRowID(t, f.cache, receiver)}
 	}
+	return frame
+}
+
+func attachLazyOperationDirectory(t *testing.T, f *lazyOperationFixture, dir *Directory, recipe Lazy[*Directory]) dagql.AnyResult {
+	t.Helper()
+	frame := lazyOperationCall(t, f, recipe)
 	result, err := f.cache.GetOrInitCall(f.ctx, f.env.session, f.srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) { return dagql.NewObjectResultForCall(dir, f.srv, frame) })
 	require.NoError(t, err)
 	return result
@@ -92,11 +112,22 @@ func TestLazyOperationCodecs(t *testing.T) {
 	dec := dagql.NewPersistDecodeContext(f.srv, 0, nil)
 	for _, recipe := range f.recipes {
 		t.Run(fmt.Sprintf("%T", recipe), func(t *testing.T) {
+			// This operation reads its arguments from its record's call.
+			dec := dec
+			sparse, readsCall := recipe.(*DirectoryGitSparseFilesLazy)
+			if readsCall {
+				dec = dagql.NewPersistDecodeContext(f.srv, 0, lazyOperationCall(t, f, recipe))
+			}
 			kind, raw, err := encodePersistedDirectoryLazy(f.ctx, enc, recipe)
 			require.NoError(t, err)
 			decoded, err := decodePersistedDirectoryLazy(f.ctx, dec, kind, raw)
 			require.NoError(t, err)
 			require.NotSame(t, recipe, decoded)
+			if readsCall {
+				require.Equal(t, sparse.Files, decoded.(*DirectoryGitSparseFilesLazy).Files)
+				require.Equal(t, sparse.Dirs, decoded.(*DirectoryGitSparseFilesLazy).Dirs)
+				require.NotContains(t, string(raw), "a/main.txt")
+			}
 			if tree, ok := recipe.(*DirectoryGitTreeLazy); ok {
 				// The kind, not a payload field, marks a full checkout, so an
 				// engine without that kind rejects it instead of dropping .git.
@@ -154,7 +185,14 @@ func TestLazyOperationCodecs(t *testing.T) {
 				} else {
 					dir.Lazy = formRecipe
 				}
-				res := f.env.attach(t, f.ctx, f.cache, f.srv, fmt.Sprintf("%s-%v", kind, ready), dir)
+				var res dagql.AnyResult
+				if readsCall {
+					// A directory of its own for each form, so each is its own row.
+					own := &DirectoryGitSparseFilesLazy{LazyState: NewLazyState(), Repo: sparse.Repo, Files: sparse.Files, Dirs: append([]string{fmt.Sprint(ready)}, sparse.Dirs...)}
+					res = attachLazyOperationDirectory(t, f, dir, own)
+				} else {
+					res = f.env.attach(t, f.ctx, f.cache, f.srv, fmt.Sprintf("%s-%v", kind, ready), dir)
+				}
 				rowID := persistedRowID(t, f.cache, res)
 				call, err := res.ResultCall()
 				require.NoError(t, err)

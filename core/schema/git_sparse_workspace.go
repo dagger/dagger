@@ -276,25 +276,20 @@ type sparseFilesArgs struct {
 
 // sparseFiles is identified by the repository and the files' object IDs, not
 // by a commit, so a read of files no commit changed is the same call on every
-// commit.
+// commit. It fetches nothing: the files are written when first read
+// (core.DirectoryGitSparseFilesLazy).
 func (s *gitSchema) sparseFiles(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], args sparseFilesArgs) (inst dagql.ObjectResult[*core.Directory], _ error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
 	}
-	backend, ok := parent.Self().Backend.(*core.RemoteGitRepository)
-	if !ok {
+	if _, ok := parent.Self().Backend.(*core.RemoteGitRepository); !ok {
 		return inst, fmt.Errorf("sparse files: %T is not a remote repository", parent.Self().Backend)
 	}
-	// Readers of one repository recipe share its credentials, so they may
-	// share fetches.
-	poolKey, err := parent.RecipeDigest(ctx)
+	query, err := core.CurrentQuery(ctx)
 	if err != nil {
 		return inst, err
 	}
-	dir, err := backend.SparseFiles(ctx, srv, poolKey.String(), args.Files, args.Dirs)
-	if err != nil {
-		return inst, err
-	}
+	dir := core.NewGitSparseFilesDirectory(query.Platform(), parent, args.Files, args.Dirs)
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
 }

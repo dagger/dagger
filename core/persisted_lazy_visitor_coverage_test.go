@@ -24,6 +24,7 @@ var persistedLazyPayloadTypes = map[string]map[string]any{
 		persistedDirectoryLazyKindGitFullCheckout:               persistedDirectoryGitTreeLazy{},
 		persistedDirectoryLazyKindGitBundleImport:               persistedDirectoryGitBundleImportLazy{},
 		persistedDirectoryLazyKindGitCleaned:                    persistedDirectoryGitCleanedLazy{},
+		persistedDirectoryLazyKindGitSparseFiles:                persistedDirectoryGitSparseFilesLazy{},
 		persistedDirectoryLazyKindContainerRootFS:               persistedContainerRootFSLazy{},
 		persistedDirectoryLazyKindContainerDirectory:            persistedContainerDirectoryLazy{},
 		persistedDirectoryLazyKindWithDirectory:                 persistedDirectoryWithDirectoryLazy{},
