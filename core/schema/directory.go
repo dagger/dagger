@@ -419,9 +419,10 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			// withChangeset and withChangesets features are using two different enums with some common values
 			// withChangesets will only be visible on engines >= v0.15.0
 			View(AfterVersion("v0.15.0")).
-			Doc(`Add changes from multiple changesets using git octopus merge strategy`,
+			Doc(`Add changes from multiple changesets, merging each one in turn`,
 				`This is more efficient than chaining multiple withChangeset calls when merging many changesets.`,
-				`Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).`).
+				`The merge follows renames: a file that one changeset renames and another edits is merged at its new path.`,
+				`Only FAIL and FAIL_EARLY conflict strategies are supported.`).
 			Args(
 				dagql.Arg("changes").Doc(`List of changesets to merge into the actual changeset`),
 				dagql.Arg("onConflict").Doc(`What to do on a merge conflict`),
@@ -1739,8 +1740,9 @@ func (s *directorySchema) exportLegacy(ctx context.Context, parent dagql.ObjectR
 	return true, nil
 }
 
-// ChangesetsMergeConflict is the enum for octopus merge conflict strategies (WithChangesets).
-// Only FAIL_EARLY and FAIL are supported (no -X ours/theirs with octopus merge).
+// ChangesetsMergeConflict is the enum for the conflict strategies of merging
+// several changesets (WithChangesets). Only FAIL_EARLY and FAIL are supported
+// (no -X ours/theirs).
 type ChangesetsMergeConflict string
 
 var ChangesetsMergeConflictEnum = dagql.NewEnum[ChangesetsMergeConflict]()
@@ -1749,7 +1751,7 @@ var (
 	FailEarlyOnMergeConflicts = ChangesetsMergeConflictEnum.Register("FAIL_EARLY",
 		`Fail before attempting merge if file-level conflicts are detected between any changesets`)
 	FailOnMergeConflicts = ChangesetsMergeConflictEnum.Register("FAIL",
-		`Attempt the octopus merge and fail if git merge fails due to conflicts`)
+		`Attempt the merge and fail if git merge fails due to conflicts`)
 )
 
 func (proto ChangesetsMergeConflict) Type() *ast.Type {
@@ -1760,7 +1762,7 @@ func (proto ChangesetsMergeConflict) Type() *ast.Type {
 }
 
 func (proto ChangesetsMergeConflict) TypeDescription() string {
-	return "Strategy to use when merging multiple changesets with git octopus merge."
+	return "Strategy to use when merging multiple changesets."
 }
 
 func (proto ChangesetsMergeConflict) Decoder() dagql.InputDecoder {
@@ -1927,7 +1929,7 @@ func (s *directorySchema) changesetMergeWithChangesets(ctx context.Context, pare
 		}
 		changes[i] = change
 	}
-	// The octopus merge supports only FAIL_EARLY and FAIL.
+	// Merging several changesets supports only FAIL_EARLY and FAIL.
 	onConflict := core.FailOnMergeConflict
 	if mergeConflictsStrategyToCore(args.OnConflict) == core.FailEarlyOnConflicts {
 		onConflict = core.FailEarlyOnMergeConflict

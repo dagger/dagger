@@ -211,16 +211,14 @@ enum ChangesetMergeConflict {
   PREFER_THEIRS
 }
 
-"""
-Strategy to use when merging multiple changesets with git octopus merge.
-"""
+"""Strategy to use when merging multiple changesets."""
 enum ChangesetsMergeConflict {
   """
   Fail before attempting merge if file-level conflicts are detected between any changesets
   """
   FAIL_EARLY
 
-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
+  """Attempt the merge and fail if git merge fails due to conflicts"""
   FAIL
 }
 

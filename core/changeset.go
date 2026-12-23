@@ -1465,7 +1465,7 @@ const (
 )
 
 // WithChangesetsMergeConflict specifies how to handle conflicts when merging multiple changesets
-// using git's octopus merge strategy. Only FAIL_EARLY and FAIL are supported (no -X ours/theirs).
+// with git, merging each one in turn. Only FAIL_EARLY and FAIL are supported (no -X ours/theirs).
 type WithChangesetsMergeConflict int
 
 const (
@@ -1641,9 +1641,9 @@ func FilterNonemptyChangesets(ctx context.Context, others []dagql.ObjectResult[*
 	return filtered, nil
 }
 
-// MergeWithChangesets produces the merged directory using git's octopus merge
-// strategy. Its caller has already filtered empty changesets before recording
-// the Directory-producing call.
+// MergeWithChangesets produces the merged directory by merging each changeset
+// in turn with git. Its caller has already filtered empty changesets before
+// recording the Directory-producing call.
 func (ch *Changeset) MergeWithChangesets(
 	ctx context.Context,
 	others []*Changeset,
@@ -1694,7 +1694,7 @@ func (ch *Changeset) MergeWithChangesets(
 		return nil, err
 	}
 
-	afterDir, err := enginetel.TaskRet(ctx, "octopus merge", func(ctx context.Context) (*Directory, error) {
+	afterDir, err := enginetel.TaskRet(ctx, "merge changesets", func(ctx context.Context) (*Directory, error) {
 		return gitOctopusMergeChangesets(ctx, before, ourContent, otherContents, pairwiseConflicts)
 	})
 	if err != nil {
@@ -2446,7 +2446,7 @@ func gitOctopusMergeChangesets(
 	otherContents []*changesetContent,
 	pairwiseConflicts bool,
 ) (*Directory, error) {
-	return withGitMergeWorkspace(ctx, base, "Changeset.withChangesets git octopus merge", func(ws *gitMergeWorkspace) error {
+	return withGitMergeWorkspace(ctx, base, "Changeset.withChangesets git merge", func(ws *gitMergeWorkspace) error {
 		return ws.mergeMultipleChangesets(ctx, ourContent, otherContents, pairwiseConflicts)
 	})
 }
@@ -2534,7 +2534,7 @@ func (ws *gitMergeWorkspace) mergeMultipleChangesets(ctx context.Context, ourCon
 	}
 
 	if err := os.RemoveAll(filepath.Join(ws.workDir, ".git")); err != nil {
-		return fmt.Errorf("remove temporary octopus merge git repository: %w", err)
+		return fmt.Errorf("remove temporary merge git repository: %w", err)
 	}
 	return nil
 }
@@ -3180,7 +3180,7 @@ const persistedDirectoryLazyKindMergeChangesets = "changeset.merge"
 
 // DirectoryMergeChangesetsLazy produces the directory obtained by merging
 // Changes into Parent: Changeset.__mergeWithChangeset for one change,
-// __mergeWithChangesets (an octopus merge) for several, and, with Workspace
+// __mergeWithChangesets (each merged in turn) for several, and, with Workspace
 // set, __mergeForWorkspaceCommit, which tries the native merge first.
 type DirectoryMergeChangesetsLazy struct {
 	LazyState

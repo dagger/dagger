@@ -9,13 +9,13 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * Strategy to use when merging multiple changesets with git octopus merge.
+ * Strategy to use when merging multiple changesets.
  */
 enum ChangesetsMergeConflict: string
 {
     /** Fail before attempting merge if file-level conflicts are detected between any changesets */
     case FAIL_EARLY = 'FAIL_EARLY';
 
-    /** Attempt the octopus merge and fail if git merge fails due to conflicts */
+    /** Attempt the merge and fail if git merge fails due to conflicts */
     case FAIL = 'FAIL';
 }

@@ -630,12 +630,12 @@ export function ChangesetMergeConflictNameToValue(name: string): ChangesetMergeC
   }
 }
 /**
- * Strategy to use when merging multiple changesets with git octopus merge.
+ * Strategy to use when merging multiple changesets.
  */
 export enum ChangesetsMergeConflict {
 
   /**
-   * Attempt the octopus merge and fail if git merge fails due to conflicts
+   * Attempt the merge and fail if git merge fails due to conflicts
    */
   Fail = "FAIL",
 
@@ -7071,11 +7071,13 @@ export class Changeset extends BaseClient {
   }
 
   /**
-   * Add changes from multiple changesets using git octopus merge strategy
+   * Add changes from multiple changesets, merging each one in turn
    * 
    * This is more efficient than chaining multiple withChangeset calls when merging many changesets.
    * 
-   * Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
+   * The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
+   * 
+   * Only FAIL and FAIL_EARLY conflict strategies are supported.
    * @param changes List of changesets to merge into the actual changeset
    * @param opts.onConflict What to do on a merge conflict
    */
