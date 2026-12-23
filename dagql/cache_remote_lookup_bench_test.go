@@ -2,7 +2,10 @@ package dagql
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -172,4 +175,136 @@ func BenchmarkRemoteMissLogTrim(b *testing.B) {
 		b.StartTimer()
 		bridge.noteRemoteMiss(m)
 	}
+}
+
+// BenchmarkRemoteMiss times what a miss of a call made over many results
+// pays for its remote lookup: the cache's lookup, which names the call's
+// inputs for the service under the graph lock it holds, and the queuing of
+// the miss, on a connection whose queue, log and indexes have their room. A
+// link of a large binary takes about 1,200. Each input's class has no labeled
+// digest, one, as a file's has its content digest, or as many as a miss names
+// an input by. It reports the graph lock's hold, the heap a logged miss keeps,
+// and the JSON a lookup sends for its inputs.
+func BenchmarkRemoteMiss(b *testing.B) {
+	for _, n := range []int{10, 200, 1200} {
+		for _, labels := range []int{0, 1, 7} {
+			b.Run(fmt.Sprintf("%d inputs, %d labeled", n, labels), func(b *testing.B) {
+				ctx := cacheTestContext(b.Context())
+				c, err := NewCache(ctx, "", nil, nil)
+				require.NoError(b, err)
+				ctx = ContextWithCache(ctx, c)
+				bridge, _, err := c.AttachRemoteCacheBridge()
+				require.NoError(b, err)
+				items := make([]*ResultCallLiteral, n)
+				for i := range items {
+					frame := cacheTestIntCall(fmt.Sprint("input-", i))
+					for e := range labels {
+						label := call.ExtraDigestLabelContent
+						if e > 0 {
+							label = fmt.Sprint("label-", e)
+						}
+						frame.ExtraDigests = append(frame.ExtraDigests, call.ExtraDigest{Label: label, Digest: digest.FromString(fmt.Sprint("extra-", i, "-", e))})
+					}
+					res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) {
+						return cacheTestIntResult(frame, i), nil
+					})
+					require.NoError(b, err)
+					items[i] = &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(res.cacheSharedResult().id)}}
+				}
+				req := &CallRequest{CacheReported: true, ResultCall: &ResultCall{
+					Kind: ResultCallKindField, Type: NewResultCallType(Int(0).Type()), Field: "link",
+					Args: []*ResultCallArg{{Name: "objects", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindList, ListItems: items}}},
+				}}
+				recipe, err := req.deriveRecipeDigest(c)
+				require.NoError(b, err)
+				self, refs, err := req.selfDigestAndInputRefs(c)
+				require.NoError(b, err)
+				inputs := make([]digest.Digest, len(refs))
+				for i, ref := range refs {
+					inputs[i], err = ref.inputDigest(c)
+					require.NoError(b, err)
+				}
+				require.Len(b, inputs, n)
+				lookups := &bridge.lookups
+				miss := func(missed digest.Digest, inputs []digest.Digest) {
+					if did := benchRemoteMiss(b, c, ctx, req, missed, self, inputs, refs); did != RemoteLookupQueued {
+						b.Fatal(did)
+					}
+				}
+
+				// The heap a logged miss keeps, each miss over inputs of its
+				// own, as each call derives them, once the queue is taken.
+				const kept = 200
+				bridge.StartRemoteLookups()
+				heap := func() int64 {
+					runtime.GC()
+					runtime.GC()
+					var stats runtime.MemStats
+					runtime.ReadMemStats(&stats)
+					return int64(stats.HeapAlloc)
+				}
+				before := heap()
+				for i := range kept {
+					miss(recipe+digest.Digest(fmt.Sprint("-kept-", i)), slices.Clone(inputs))
+				}
+				lookups.mu.Lock()
+				first := lookups.queue[0]
+				lookups.queue = nil
+				lookups.mu.Unlock()
+				perMiss := float64(heap()-before) / kept
+				wire, err := json.Marshal(first.Inputs)
+				require.NoError(b, err)
+
+				// Misses of distinct calls, in batches: between batches the
+				// connection forgets them and keeps its room.
+				missed := make([]digest.Digest, 256)
+				for i := range missed {
+					missed[i] = recipe + digest.Digest(fmt.Sprint("-", i))
+				}
+				forget := func() {
+					lookups.mu.Lock()
+					defer lookups.mu.Unlock()
+					clear(lookups.asked)
+					lookups.queue = lookups.queue[:0]
+					lookups.missed = lookups.missed[:0]
+					clear(lookups.missedByDigest)
+					clear(lookups.missedBySelf)
+				}
+				bridge.StartRemoteLookups()
+				for _, m := range missed {
+					miss(m, inputs)
+				}
+				forget()
+
+				var held atomic.Int64
+				stopObserving := c.ObserveGraphReadHolds(func(_ wcprof.LockHolder, _, hold time.Duration) { held.Add(int64(hold)) })
+				defer stopObserving()
+				next := 0
+				for b.Loop() {
+					if next == len(missed) {
+						b.StopTimer()
+						forget()
+						next = 0
+						b.StartTimer()
+					}
+					miss(missed[next], inputs)
+					next++
+				}
+				b.ReportMetric(float64(held.Load())/float64(b.N), "lock-ns/op")
+				b.ReportMetric(perMiss, "kept-B/miss")
+				b.ReportMetric(float64(len(wire)), "wire-B/miss")
+			})
+		}
+	}
+}
+
+// benchRemoteMiss looks a call up that misses and queues its miss, as
+// getOrInitCall does, and returns what the miss did.
+func benchRemoteMiss(tb testing.TB, c *Cache, ctx context.Context, req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, refs []ResultCallStructuralInputRef) string {
+	var named [][]digest.Digest
+	_, hit, err := c.lookupCacheForRequest(ctx, "test-session", noopTypeResolver{}, req, recipe, self, inputs, refs, &named)
+	if err != nil || hit {
+		tb.Fatalf("lookup: hit %v, err %v, want a miss", hit, err)
+	}
+	return c.noteRemoteMiss(req, recipe, self, inputs, named, 0)
 }
