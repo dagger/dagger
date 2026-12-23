@@ -117,11 +117,15 @@ func (kept *keptCall) inputDigest(i int) digest.Digest {
 }
 
 // newKeptCall derives the call a span reports returning an entry of another
-// recipe, or returns nil when it reports none or one the Cloud doesn't keep
-// (decodeKeptCall). An error is the call's alone: the span's holding
-// attaches without it.
+// recipe, or one that made an entry of its own and may be kept when it runs
+// again (newRerunCall), or returns nil when it reports none or one the Cloud
+// doesn't keep (decodeKeptCall). An error is the call's alone: the span's
+// holding attaches without it.
 func newKeptCall(desc RemoteHolding) (*keptCall, error) {
-	if desc.Call == "" || desc.Request == "" || desc.Request == desc.Recipe {
+	if desc.Request != "" && desc.Request == desc.Recipe {
+		return newRerunCall(desc)
+	}
+	if desc.Call == "" || desc.Request == "" {
 		return nil, nil
 	}
 	return decodeKeptCall(desc.Call, desc.Request)
