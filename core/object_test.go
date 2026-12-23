@@ -411,7 +411,7 @@ func newNestedListOwner(t *testing.T) (context.Context, *ModuleObjectType, dagql
 	}
 	obj := &ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{"items": want}}
 	class := dagql.NewClass(f.dag, dagql.ClassOpts[*ModuleObject]{Typed: obj})
-	viewField, err := obj.artifactViewField(f.dag)
+	viewField, err := obj.artifactViewField()
 	assert.NilError(t, err)
 	viewField.Spec.Module, viewField.Spec.ModuleProvider = nil, nil
 	class.Install(viewField)
@@ -442,8 +442,8 @@ func TestModuleObjectInlineNestedListPositions(t *testing.T) {
 func TestModuleObjectInlineNestedListPositionsUnderAView(t *testing.T) {
 	t.Parallel()
 	ctx, typ, attached, want := newNestedListOwner(t)
-	view := &ArtifactView{state: artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: typ.typeDef.Name, Keys: []string{"x"}, UniqueType: true}}}}
-	assert.NilError(t, view.setKey())
+	view, err := newArtifactView(artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: typ.typeDef.Name, Keys: []string{"x"}, UniqueType: true}}})
+	assert.NilError(t, err)
 	input, err := typ.ConvertToSDKInput(dagql.WithResultScope(ctx, view), attached)
 	assert.NilError(t, err)
 	assert.DeepEqual(t, input, map[string]any{"items": want})

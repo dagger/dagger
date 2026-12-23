@@ -1489,7 +1489,7 @@ func moduleFunctionReceiverJSON(ctx context.Context, opts *CallOpts) ([]byte, er
 	switch scope := dagql.CurrentResultScope(ctx).(type) {
 	case nil:
 	case *ArtifactView:
-		scopeKey = scope.key
+		scopeKey = scope.encoded
 	default:
 		return convert(ctx)
 	}

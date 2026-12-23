@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+  Repeated filtered `dagger check` runs reuse earlier results, so they are faster and the engine's memory grows far less
+  With a filter such as `--golang-package`, each session on a local checkout evaluated every selected check again, and the engine kept another copy of the filtered objects.
+  Filters that select different entries on two collections with equal content no longer fail with "does not contain key ... in the current subset".
+time: 2026-12-22T18:09:45-08:00
+custom:
+  Author: sipsma
+  PR: "15673"

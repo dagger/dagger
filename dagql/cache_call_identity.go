@@ -45,7 +45,7 @@ func callIdentityFromPB(pb *callpbv1.Call) (callIdentity, error) {
 	refDigest := func(ref *ResultCallRef) (digest.Digest, error) {
 		return dec.digestOf(ref)
 	}
-	recipe, err := frame.digestWithInputs(refDigest)
+	recipe, err := frame.DigestWithInputs(refDigest)
 	if err != nil {
 		return callIdentity{}, fmt.Errorf("call identity %q: recipe: %w", pb.Field, err)
 	}

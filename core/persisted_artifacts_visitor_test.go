@@ -15,7 +15,6 @@ func TestPersistedArtifactsVisitorWalksEveryReference(t *testing.T) {
 		return persistedArtifact{
 			Workspace:        base + 1,
 			ContextWorkspace: base + 2,
-			View:             &persistedArtifactView{Sources: []uint64{base + 4, base + 5}},
 		}
 	}
 	raw, err := json.Marshal(persistedArtifacts{
@@ -41,8 +40,6 @@ func TestPersistedArtifactsVisitorWalksEveryReference(t *testing.T) {
 		at := dagql.PersistedRefPath{}.Field("objectJSON").Field(field).Index(0)
 		want[at.Field("Workspace").String()] = base + 1
 		want[at.Field("ContextWorkspace").String()] = base + 2
-		want[at.Field("View").Field("Sources").Index(0).String()] = base + 4
-		want[at.Field("View").Field("Sources").Index(1).String()] = base + 5
 	}
 	require.Equal(t, want, refs)
 

@@ -569,7 +569,7 @@ func (r *artifactReceivers) key(a *Artifact, node *ModTreeNode) (artifactReceive
 	path, ok := r.path(node)
 	key := artifactReceiverKey{path: path, workspace: a.Workspace.Self(), contextWorkspace: a.ContextWorkspace.Self()}
 	if a.View != nil {
-		key.view = a.View.key
+		key.view = a.View.encoded
 	}
 	return key, ok
 }
