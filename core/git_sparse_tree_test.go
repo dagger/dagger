@@ -15,16 +15,19 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/dagger/dagger/util/gitutil"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // sparseManifestTestServer is the query's route to the dagql server, which is
@@ -328,7 +331,8 @@ func TestGitSparseReadFiles(t *testing.T) {
 // it isn't failed by their objects: a pooled fetch that fails is retried with
 // the reader's own objects, and with none when the mirror holds them all. It
 // checks too what the request counts: the reader's objects, those of them the
-// mirror lacked, and others' objects that were fetched.
+// mirror lacked, and others' objects that were fetched; and that it says what
+// the first request brought only when that one succeeded.
 func TestFetchPooled(t *testing.T) {
 	const gone = "gone"
 	for _, tc := range []struct {
@@ -339,13 +343,14 @@ func TestFetchPooled(t *testing.T) {
 		wantErr bool
 		fetched [][]string
 		counts  gitBlobFetch
+		brought []string
 	}{
-		{"own present, a pooled object gone", []string{"a"}, []string{"a"}, []string{gone}, false, [][]string{{gone}}, gitBlobFetch{selected: 1, requests: []int{1}}},
-		{"own missing, a pooled object gone", nil, []string{"a"}, []string{gone}, false, [][]string{{"a", gone}, {"a"}}, gitBlobFetch{selected: 1, missing: 1, requests: []int{2, 1}}},
-		{"own gone", nil, []string{gone}, nil, true, [][]string{{gone}, {gone}}, gitBlobFetch{selected: 1, missing: 1, requests: []int{1, 1}}},
-		{"all fetched in one request", nil, []string{"a"}, []string{"b"}, false, [][]string{{"a", "b"}}, gitBlobFetch{selected: 1, missing: 1, pooled: 1, requests: []int{2}}},
-		{"some held, an object at two paths", []string{"a"}, []string{"a", "b", "b"}, []string{"a", "b", "c"}, false, [][]string{{"b", "c"}}, gitBlobFetch{selected: 2, missing: 1, pooled: 1, requests: []int{2}}},
-		{"nothing missing", []string{"a", "b"}, []string{"a"}, []string{"b"}, false, nil, gitBlobFetch{selected: 1}},
+		{"own present, a pooled object gone", []string{"a"}, []string{"a"}, []string{gone}, false, [][]string{{gone}}, gitBlobFetch{selected: 1, requests: []int{1}}, nil},
+		{"own missing, a pooled object gone", nil, []string{"a"}, []string{gone}, false, [][]string{{"a", gone}, {"a"}}, gitBlobFetch{selected: 1, missing: 1, requests: []int{2, 1}}, nil},
+		{"own gone", nil, []string{gone}, nil, true, [][]string{{gone}, {gone}}, gitBlobFetch{selected: 1, missing: 1, requests: []int{1, 1}}, nil},
+		{"all fetched in one request", nil, []string{"a"}, []string{"b"}, false, [][]string{{"a", "b"}}, gitBlobFetch{selected: 1, missing: 1, pooled: 1, requests: []int{2}}, []string{"a", "b"}},
+		{"some held, an object at two paths", []string{"a"}, []string{"a", "b", "b"}, []string{"a", "b", "c"}, false, [][]string{{"b", "c"}}, gitBlobFetch{selected: 2, missing: 1, pooled: 1, requests: []int{2}}, []string{"b", "c"}},
+		{"nothing missing", []string{"a", "b"}, []string{"a"}, []string{"b"}, false, nil, gitBlobFetch{selected: 1}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			have := map[string]bool{}
@@ -381,9 +386,49 @@ func TestFetchPooled(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, tc.fetched, fetched)
+			var brought []string
+			if counts.first != nil {
+				brought, counts.first = counts.first.blobs, nil
+			}
+			require.Equal(t, tc.brought, brought)
 			require.Equal(t, tc.counts, counts)
 		})
 	}
+}
+
+// TestGitSparsePartsFetched checks which part of a read reports an earlier
+// request: one that asks for nothing, and has a file that the request brought
+// along with the files of the part that made it.
+func TestGitSparsePartsFetched(t *testing.T) {
+	t.Parallel()
+	start, end := time.Unix(100, 1), time.Unix(101, 2)
+	// asked is a part's fetch that asked the remote for blobs.
+	asked := func(blobs ...string) gitBlobFetch {
+		return gitBlobFetch{selected: 1, missing: 1, first: &gitBlobRequest{start: start, end: end, blobs: blobs}}
+	}
+	held := gitBlobFetch{selected: 1}
+
+	var parts gitSparseParts
+	require.Nil(t, parts.fetched([]string{"a"}, nil, asked("a")))
+	require.True(t, parts.asked.Load())
+	require.Nil(t, parts.fetched([]string{"a"}, nil, held), "no request has asked for the rest")
+
+	// b's request asks for the rest of the read, whose "a" the mirror holds,
+	// and for another reader's "z".
+	require.Nil(t, parts.fetched([]string{"b"}, []string{"a", "b", "c", "d"}, asked("b", "c", "d", "z")), "its own span has the request")
+	// A part with a file of the same content as one of b's has only "b".
+	for _, own := range []string{"b", "c", "d"} {
+		earlier := parts.fetched([]string{own}, nil, held)
+		require.NotNil(t, earlier, own)
+		require.Equal(t, attribute.StringSlice(telemetryattrs.CacheSharedIntervalAttr, []string{"100000000001", "101000000002"}), earlier.attribute())
+	}
+	require.Nil(t, parts.fetched([]string{"a"}, nil, held), "the request didn't bring it")
+	require.Nil(t, parts.fetched([]string{"z"}, nil, held), "it isn't the read's")
+
+	var failed gitSparseParts
+	require.Nil(t, failed.fetched([]string{"b"}, []string{"b", "c"}, gitBlobFetch{selected: 1, missing: 1, requests: []int{2, 1}}))
+	require.True(t, failed.asked.Load())
+	require.Nil(t, failed.fetched([]string{"c"}, nil, held), "the request with the rest failed")
 }
 
 // gitReadTestFiles is a read of n files of one directory, and their objects.
@@ -433,6 +478,11 @@ func TestFetchPooledAsksForAWaitingReadersTree(t *testing.T) {
 	require.Len(t, fetched, 2)
 	require.Contains(t, wideTrees, fetched[0])
 	require.Equal(t, smallOids[0], fetched[1])
+	// The request brought the small read's file and the wide one's.
+	require.NotNil(t, counts.first)
+	require.Contains(t, counts.first.blobs, smallOids[0])
+	require.Len(t, counts.first.blobs, 151)
+	counts.first = nil
 	require.Equal(t, gitBlobFetch{selected: 1, missing: 1, pooled: 150, requests: []int{2}, trees: 1}, counts)
 }
 
@@ -589,6 +639,10 @@ func TestFetchGitTreeKeepsItsFiles(t *testing.T) {
 	trace := filepath.Join(t.TempDir(), "trace")
 
 	counts := fetchGitTestRead(t, mirror, trace, files, oids)
+	// The tree brought the files.
+	require.NotNil(t, counts.first)
+	require.ElementsMatch(t, oids, counts.first.blobs)
+	counts.first = nil
 	require.Equal(t, gitBlobFetch{selected: 120, missing: 120, requests: []int{1}, trees: 1}, counts)
 
 	traced, err := os.ReadFile(trace)
