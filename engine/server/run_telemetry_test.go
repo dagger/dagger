@@ -188,6 +188,26 @@ func (e *runCopyEnv) waiterRows() ([]clientdb.Span, []clientdb.Log, error) {
 	return spans, logs, err
 }
 
+// never fails the test if the condition is true at any of its polls, which
+// begin at once and then follow each other tick apart until d has passed. It
+// polls on the test's own goroutine, so that no poll is still reading the
+// waiter's store when it returns. require.Never cannot promise that: it returns
+// at its deadline while the poll it started last goes on, and a poll that runs
+// late can open the store again as the cleanup of t.TempDir removes the store's
+// files, which makes that cleanup fail.
+func (e *runCopyEnv) never(d, tick time.Duration, condition func() bool, msg string) {
+	e.t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		require.False(e.t, condition(), msg)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		time.Sleep(min(tick, remaining))
+	}
+}
+
 // awaitCopied waits until the waiter's store holds a span of each name.
 func (e *runCopyEnv) awaitCopied(names ...string) {
 	e.t.Helper()
@@ -365,18 +385,16 @@ func TestRunCopyCutDropsWhatTheRunEmitsAfter(t *testing.T) {
 	// The copy polls the run's store every NearlyImmediate: it reads what the
 	// run emitted after the cut, and posts none of it, before its waiter stops
 	// it.
-	require.Never(t, func() bool {
+	e.never(500*time.Millisecond, 10*time.Millisecond, func() bool {
 		spans, logs, err := e.waiterRows()
-		if err != nil {
-			return false
-		}
+		require.NoError(t, err)
 		for _, s := range spans {
 			if s.Name == "after" {
 				return true
 			}
 		}
 		return len(logs) > 0
-	}, 500*time.Millisecond, 10*time.Millisecond, "the copy posted what the run emitted after it was cut")
+	}, "the copy posted what the run emitted after it was cut")
 	cp.Stop(t.Context(), false)
 
 	newest := e.newest()
@@ -399,20 +417,10 @@ func TestRunCopyOfAWaiterThatLeavesStopsWhereItIs(t *testing.T) {
 	cp.Stop(t.Context(), false)
 	e.emit(rcSpan{id: trace.SpanID{0xe2}, parent: rcRunCall, name: "after"})
 
-	// The condition runs in a goroutine of its own, which can still be reading the
-	// store when the test ends: it must not fail the test, as newest does.
-	require.Never(t, func() bool {
-		spans, _, err := e.waiterRows()
-		if err != nil {
-			return false
-		}
-		for _, s := range spans {
-			if s.Name == "after" {
-				return true
-			}
-		}
-		return false
-	}, 200*time.Millisecond, 10*time.Millisecond, "a copy that was stopped went on")
+	e.never(200*time.Millisecond, 10*time.Millisecond, func() bool {
+		_, ok := e.newest()["after"]
+		return ok
+	}, "a copy that was stopped went on")
 	require.True(t, rcAttrs(t, e.newest()["before"])[telemetryattrs.TelemetryCopyCutAttr].GetBoolValue())
 }
 
