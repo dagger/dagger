@@ -246,14 +246,18 @@ func (WorkspaceSuite) TestGitWorkspaceSparseReadsAreTheSameOnTwoEngines(ctx cont
 func (WorkspaceSuite) TestGitWorkspaceUnreadReadStaysWithItsRepository(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	complete, partial := sparseWorkspaceRepo(ctx, t, c, "type Probe { pub name: String! { \"probe\" } }\n")
-	lost := core.NewQuery(c).Git(partial).Ref("base").AsWorkspace()
-	held := core.NewQuery(c).Git(complete).Ref("moved").AsWorkspace()
 
-	// Each workspace comes to hold the lists that name its reads by their files.
-	for _, ws := range []*core.Workspace{lost, held} {
+	// Git.asWorkspace holds no sparse tree, so these are clients' own
+	// workspaces. Each comes to hold the lists that name its reads by their
+	// files.
+	open := func(ref string) *core.Workspace {
+		client := connect(ctx, t, dagger.WithWorkspace(ref))
+		ws := core.NewQuery(client).CurrentWorkspace()
 		_, err := ws.Directory("/", core.WorkspaceDirectoryOpts{Include: []string{".dagger/modules/probe/**"}}).Digest(ctx)
 		require.NoError(t, err)
+		return ws
 	}
+	lost, held := open(partial+"@base"), open(complete+"@moved")
 
 	// The same files in both, which the commit between them didn't move.
 	opts := core.WorkspaceDirectoryOpts{Include: []string{"outside/lost.txt", "unplanned/**"}}
