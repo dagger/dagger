@@ -604,7 +604,7 @@ func (repo *RemoteGitRepository) setupWithSSHAuthSock(ctx context.Context, sshAu
 		return runWithStandardUmaskAndNetOverride(ctx, cmd, "", resolvPath, query.CleanMountNS())
 	}))
 
-	return gitutil.NewGitCLI(opts...), cleanups.Run, nil
+	return gitutil.NewEngineGitCLI(opts...), cleanups.Run, nil
 }
 
 // GitRemoteEntireDir holds git-remote-entire's state under the engine root.
@@ -1202,7 +1202,7 @@ func (repo *RemoteGitRepository) initRemote(ctx context.Context, fn func(ctx con
 		retErr = errors.Join(retErr, lm.Unmount())
 	}()
 
-	git := gitutil.NewGitCLI(gitutil.WithGitDir(dir))
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(dir))
 	initializeRepo := false
 	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); errors.Is(err, os.ErrNotExist) {
 		initializeRepo = true

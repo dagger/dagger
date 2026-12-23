@@ -11,6 +11,7 @@ const (
 	DaggerInitPath                 = "/usr/local/bin/dagger-init"
 	DaggerInitSessionPath          = "/usr/local/bin/dagger-init-session"
 	DaggerCLIPath                  = "/usr/local/bin/dagger"
+	GitViewDir                     = "/usr/local/lib/dagger/git-view"
 	EngineDefaultStateDir          = "/var/lib/dagger"
 	EngineContainerImageEntriesDir = "/usr/local/share/dagger/entries"
 	DefaultEngineSockAddr          = "unix:///run/dagger/engine.sock"

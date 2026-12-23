@@ -104,9 +104,3 @@ func TestWithLinksConfined(t *testing.T) {
 		return nil
 	}))
 }
-
-func TestWithoutGitEnv(t *testing.T) {
-	t.Parallel()
-	require.Equal(t, []string{"PATH=/bin", "HOME=/root"},
-		withoutGitEnv([]string{"PATH=/bin", "GIT_DIR=../x", "HOME=/root", "GIT_CONFIG_COUNT=1"}))
-}

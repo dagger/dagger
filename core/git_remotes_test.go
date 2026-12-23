@@ -72,7 +72,7 @@ func TestGitConfiguredRemoteURLs(t *testing.T) {
 			for _, entry := range tc.config {
 				gitMirrorTestRun(t, dir, "config", "--add", entry[0], entry[1])
 			}
-			remotes, err := readGitConfigRemotes(t.Context(), gitutil.NewGitCLI(gitutil.WithDir(dir)))
+			remotes, err := readGitConfigRemotes(t.Context(), gitutil.NewEngineGitCLI(gitutil.WithDir(dir)))
 			require.NoError(t, err)
 			require.Equal(t, []GitRemote{tc.want}, remotes)
 		})
@@ -102,7 +102,7 @@ func TestGitRemoteSelectionAfterCheckoutEdits(t *testing.T) {
 			historyCommit(t, dir, "base", "base")
 			gitMirrorTestRun(t, dir, "remote", "add", "trunk", "https://example.test/trunk")
 			gitMirrorTestRun(t, dir, "remote", "add", "fork", "https://example.test/fork")
-			git := gitutil.NewGitCLI(gitutil.WithDir(dir))
+			git := gitutil.NewEngineGitCLI(gitutil.WithDir(dir))
 			remotes, err := readGitConfigRemotes(t.Context(), git)
 			require.NoError(t, err)
 			require.NoError(t, writeGitRemoteSelection(t.Context(), git, remotes, "trunk"))
@@ -161,7 +161,7 @@ func TestGitContainsCachedRefs(t *testing.T) {
 	srv := newCoreDagqlServerForTest(t, &Query{})
 	srv.InstallObject(dagql.NewClass[*GitRepository](srv))
 	repo := volumeTestCachedObjectResult(t, ctx, cache, srv, "contains", "repository", &GitRepository{
-		Backend: &containsTestRepository{git: gitutil.NewGitCLI(gitutil.WithDir(dir))},
+		Backend: &containsTestRepository{git: gitutil.NewEngineGitCLI(gitutil.WithDir(dir))},
 	})
 	ref := func(sha string) *GitRef {
 		return &GitRef{Repo: repo, Ref: &gitutil.Ref{SHA: sha}}
@@ -202,12 +202,12 @@ func TestGitContainsHistory(t *testing.T) {
 		{"unrelated", tip, unrelated, false}, {"older", tip, base, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := gitContains(ctx, gitutil.NewGitCLI(gitutil.WithDir(dir)), tc.commit, tc.ancestor)
+			got, err := gitContains(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(dir)), tc.commit, tc.ancestor)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
 	}
-	_, err := gitContains(ctx, gitutil.NewGitCLI(gitutil.WithDir(dir)), tip, strings.Repeat("f", 40))
+	_, err := gitContains(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(dir)), tip, strings.Repeat("f", 40))
 	require.Error(t, err, "an invalid commit must not look like a negative ancestry result")
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -223,7 +223,7 @@ func TestGitContainsShallowHistory(t *testing.T) {
 	// Retain the objects but introduce a shallow boundary, so Git's negative
 	// answer would hide an ancestor unless the caller notices the boundary.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "shallow"), []byte(base+"\n"), 0600))
-	git := gitutil.NewGitCLI(gitutil.WithDir(dir))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(dir))
 	got, err := gitContains(t.Context(), git, tip, base)
 	require.NoError(t, err)
 	require.True(t, got)
@@ -258,7 +258,7 @@ func TestGitContainsIgnoresUnreachableShallowBoundary(t *testing.T) {
 	// root's entire history is known. Another branch's missing history
 	// cannot make the newer tip an ancestor of root.
 	historyForbidFetch(t)
-	got, err := gitContains(t.Context(), gitutil.NewGitCLI(gitutil.WithDir(dir)), root, tip)
+	got, err := gitContains(t.Context(), gitutil.NewEngineGitCLI(gitutil.WithDir(dir)), root, tip)
 	require.NoError(t, err)
 	require.False(t, got)
 }
@@ -281,7 +281,7 @@ func TestGitContainsShallowBoundaryWalks(t *testing.T) {
 			boundaries = append(boundaries, boundary)
 			require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "shallow"), []byte(strings.Join(boundaries, "\n")+"\n"), 0600))
 			walks := 0
-			git := gitutil.NewGitCLI(gitutil.WithDir(dir), gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
+			git := gitutil.NewEngineGitCLI(gitutil.WithDir(dir), gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 				for _, arg := range cmd.Args {
 					if arg == "merge-base" || arg == "rev-list" {
 						walks++

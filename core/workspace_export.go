@@ -73,7 +73,7 @@ func workspaceExportBaseStorageReady(ctx context.Context, git *gitutil.GitCLI, s
 	// Do not borrow partial/shallow histories, alternates, replacements, or
 	// grafts. These can make the same SHA appear to have a different closure.
 	for _, name := range []string{"commondir", "shallow", "objects/info/alternates", "objects/info/http-alternates", "info/grafts"} {
-		if _, err := os.Lstat(filepath.Join(gitDir, name)); !os.IsNotExist(err) {
+		if err := gitLstatErr(git, filepath.Join(gitDir, name)); !os.IsNotExist(err) {
 			return fmt.Errorf("unsupported export base storage: %s", name)
 		}
 	}
@@ -87,8 +87,7 @@ func workspaceExportBaseStorageReady(ctx context.Context, git *gitutil.GitCLI, s
 			return fmt.Errorf("unsupported export base configuration")
 		}
 	}
-	promisors, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", "*.promisor"))
-	if err != nil || len(promisors) != 0 {
+	if promisor, err := gitHasPromisor(git, gitDir); err != nil || promisor {
 		return fmt.Errorf("partial export base storage")
 	}
 	replacements, err := git.Run(ctx, "for-each-ref", "--format=%(objectname)", "refs/replace/")
@@ -208,6 +207,10 @@ func WorkspaceSaveDirectory(ctx context.Context, repo dagql.ObjectResult[*Direct
 				fetchCtx, fetchSpan := Tracer(ctx).Start(ctx, "fetch "+name+" head", telemetry.Internal())
 				err := ref.Repo.Self().Backend.mount(fetchCtx, 0, false, []GitRefBackend{ref.Backend}, func(ctx context.Context, remote *gitutil.GitCLI) error {
 					url, err := remote.URL(ctx)
+					if err != nil {
+						return err
+					}
+					ctx, err = gitReadable(ctx, remote)
 					if err != nil {
 						return err
 					}

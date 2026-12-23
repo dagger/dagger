@@ -145,11 +145,10 @@ class ChangesetMergeConflict(Enum):
 
 
 class ChangesetsMergeConflict(Enum):
-    """Strategy to use when merging multiple changesets with git octopus
-    merge."""
+    """Strategy to use when merging multiple changesets."""
 
     FAIL = "FAIL"
-    """Attempt the octopus merge and fail if git merge fails due to conflicts"""
+    """Attempt the merge and fail if git merge fails due to conflicts"""
 
     FAIL_EARLY = "FAIL_EARLY"
     """Fail before attempting merge if file-level conflicts are detected between any changesets"""
@@ -3110,13 +3109,15 @@ class Changeset(Type):
         *,
         on_conflict: ChangesetsMergeConflict | None = ChangesetsMergeConflict.FAIL,
     ) -> Self:
-        """Add changes from multiple changesets using git octopus merge strategy
+        """Add changes from multiple changesets, merging each one in turn
 
         This is more efficient than chaining multiple withChangeset calls when
         merging many changesets.
 
-        Only FAIL and FAIL_EARLY conflict strategies are supported (octopus
-        merge cannot use -X ours/theirs).
+        The merge follows renames: a file that one changeset renames and
+        another edits is merged at its new path.
+
+        Only FAIL and FAIL_EARLY conflict strategies are supported.
 
         Parameters
         ----------

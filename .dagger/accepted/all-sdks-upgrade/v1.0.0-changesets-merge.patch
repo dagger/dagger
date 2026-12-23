@@ -1,0 +1,135 @@
+diff --git a/.dagger/modules/my-go-legacy-mod/internal/dagger/core/core.gen.go b/.dagger/modules/my-go-legacy-mod/internal/dagger/core/core.gen.go
+index c4b831e..882baa6 100644
+--- a/.dagger/modules/my-go-legacy-mod/internal/dagger/core/core.gen.go
++++ b/.dagger/modules/my-go-legacy-mod/internal/dagger/core/core.gen.go
+@@ -2980,11 +2980,13 @@ type ChangesetWithChangesetsOpts struct {
+ 	OnConflict ChangesetsMergeConflict
+ }
+ 
+-// Add changes from multiple changesets using git octopus merge strategy
++// Add changes from multiple changesets, merging each one in turn
+ //
+ // This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ //
+-// Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++// The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++//
++// Only FAIL and FAIL_EARLY conflict strategies are supported.
+ func (r *Changeset) WithChangesets(changes []*Changeset, opts ...ChangesetWithChangesetsOpts) *Changeset {
+ 	q := r.query.Select("withChangesets")
+ 	for i := len(opts) - 1; i >= 0; i-- {
+@@ -24754,7 +24756,7 @@ const (
+ 	ChangesetMergeConflictPreferTheirs ChangesetMergeConflict = "PREFER_THEIRS"
+ )
+ 
+-// Strategy to use when merging multiple changesets with git octopus merge.
++// Strategy to use when merging multiple changesets.
+ type ChangesetsMergeConflict string
+ 
+ func (ChangesetsMergeConflict) IsEnum() {}
+@@ -24807,7 +24809,7 @@ const (
+ 	// Fail before attempting merge if file-level conflicts are detected between any changesets
+ 	ChangesetsMergeConflictFailEarly ChangesetsMergeConflict = "FAIL_EARLY"
+ 
+-	// Attempt the octopus merge and fail if git merge fails due to conflicts
++	// Attempt the merge and fail if git merge fails due to conflicts
+ 	ChangesetsMergeConflictFail ChangesetsMergeConflict = "FAIL"
+ )
+ 
+diff --git a/.dagger/modules/my-go-legacy-mod/internal/dagger/dagger.gen.go b/.dagger/modules/my-go-legacy-mod/internal/dagger/dagger.gen.go
+index 50e49c9..fa82e83 100644
+--- a/.dagger/modules/my-go-legacy-mod/internal/dagger/dagger.gen.go
++++ b/.dagger/modules/my-go-legacy-mod/internal/dagger/dagger.gen.go
+@@ -1071,11 +1071,11 @@ const (
+ 	ChangesetMergeConflictPreferTheirs ChangesetMergeConflict = core.ChangesetMergeConflictPreferTheirs
+ )
+ 
+-// Strategy to use when merging multiple changesets with git octopus merge.
++// Strategy to use when merging multiple changesets.
+ type ChangesetsMergeConflict = core.ChangesetsMergeConflict
+ 
+ const (
+-	// Attempt the octopus merge and fail if git merge fails due to conflicts
++	// Attempt the merge and fail if git merge fails due to conflicts
+ 	ChangesetsMergeConflictFail ChangesetsMergeConflict = core.ChangesetsMergeConflictFail
+ 
+ 	// Fail before attempting merge if file-level conflicts are detected between any changesets
+diff --git a/.dagger/modules/my-python-mod/clients/greetings/src/dagger_clients/greetings/_target.py b/.dagger/modules/my-python-mod/clients/greetings/src/dagger_clients/greetings/_target.py
+index c025bdb..0c5fe28 100644
+--- a/.dagger/modules/my-python-mod/clients/greetings/src/dagger_clients/greetings/_target.py
++++ b/.dagger/modules/my-python-mod/clients/greetings/src/dagger_clients/greetings/_target.py
+@@ -3,4 +3,4 @@
+ NAME = "greetings"
+ REF = "/modules/greetings"
+ PIN = None
+-CORE_DIGEST = "sha256:9a422e8622837e363fd1eda5fd9ba92c46312e3a39479c3891099d0f42ce580e"
++CORE_DIGEST = "sha256:f4decf279bd36a91a74f9aa855033598ec98b16eb794c29f3886750c2c3711c7"
+diff --git a/.dagger/modules/my-ruby-mod/clients/greetings/lib/dagger/clients/greetings/target.rb b/.dagger/modules/my-ruby-mod/clients/greetings/lib/dagger/clients/greetings/target.rb
+index a3ea3c1..c2d7ffe 100644
+--- a/.dagger/modules/my-ruby-mod/clients/greetings/lib/dagger/clients/greetings/target.rb
++++ b/.dagger/modules/my-ruby-mod/clients/greetings/lib/dagger/clients/greetings/target.rb
+@@ -6,7 +6,7 @@ module Dagger
+       NAME = "greetings".freeze
+       REF = "/modules/greetings".freeze
+       PIN = nil
+-      CORE_DIGEST = "sha256:30dbaff7226dcf765a04514b7f2ba352aa17eed5541338ac2fe574bc64883f3b".freeze
++      CORE_DIGEST = "sha256:38338a41ea81e94b54b4177a11b10c8af1e4f015416fd0de60b0be6f5031801e".freeze
+     end
+   end
+ end
+diff --git a/dagger-workspace/dagql/idtui/viztest/internal/dagger/core/core.gen.go b/dagger-workspace/dagql/idtui/viztest/internal/dagger/core/core.gen.go
+index e0d2f02..29d9328 100644
+--- a/dagger-workspace/dagql/idtui/viztest/internal/dagger/core/core.gen.go
++++ b/dagger-workspace/dagql/idtui/viztest/internal/dagger/core/core.gen.go
+@@ -912,11 +912,13 @@ type ChangesetWithChangesetsOpts struct {
+ 	OnConflict ChangesetsMergeConflict
+ }
+ 
+-// Add changes from multiple changesets using git octopus merge strategy
++// Add changes from multiple changesets, merging each one in turn
+ //
+ // This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ //
+-// Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++// The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++//
++// Only FAIL and FAIL_EARLY conflict strategies are supported.
+ func (r *Changeset) WithChangesets(changes []*Changeset, opts ...ChangesetWithChangesetsOpts) *Changeset {
+ 	q := r.query.Select("withChangesets")
+ 	for i := len(opts) - 1; i >= 0; i-- {
+@@ -13274,7 +13276,7 @@ const (
+ 	ChangesetMergeConflictPreferTheirs ChangesetMergeConflict = "PREFER_THEIRS"
+ )
+ 
+-// Strategy to use when merging multiple changesets with git octopus merge.
++// Strategy to use when merging multiple changesets.
+ type ChangesetsMergeConflict string
+ 
+ func (ChangesetsMergeConflict) IsEnum() {}
+@@ -13327,7 +13329,7 @@ const (
+ 	// Fail before attempting merge if file-level conflicts are detected between any changesets
+ 	ChangesetsMergeConflictFailEarly ChangesetsMergeConflict = "FAIL_EARLY"
+ 
+-	// Attempt the octopus merge and fail if git merge fails due to conflicts
++	// Attempt the merge and fail if git merge fails due to conflicts
+ 	ChangesetsMergeConflictFail ChangesetsMergeConflict = "FAIL"
+ )
+ 
+diff --git a/dagger-workspace/dagql/idtui/viztest/internal/dagger/dagger.gen.go b/dagger-workspace/dagql/idtui/viztest/internal/dagger/dagger.gen.go
+index 6bb74fd..142a6dc 100644
+--- a/dagger-workspace/dagql/idtui/viztest/internal/dagger/dagger.gen.go
++++ b/dagger-workspace/dagql/idtui/viztest/internal/dagger/dagger.gen.go
+@@ -723,11 +723,11 @@ const (
+ 	ChangesetMergeConflictPreferTheirs ChangesetMergeConflict = core.ChangesetMergeConflictPreferTheirs
+ )
+ 
+-// Strategy to use when merging multiple changesets with git octopus merge.
++// Strategy to use when merging multiple changesets.
+ type ChangesetsMergeConflict = core.ChangesetsMergeConflict
+ 
+ const (
+-	// Attempt the octopus merge and fail if git merge fails due to conflicts
++	// Attempt the merge and fail if git merge fails due to conflicts
+ 	ChangesetsMergeConflictFail ChangesetsMergeConflict = core.ChangesetsMergeConflictFail
+ 
+ 	// Fail before attempting merge if file-level conflicts are detected between any changesets

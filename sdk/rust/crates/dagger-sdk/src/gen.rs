@@ -2473,9 +2473,10 @@ impl Changeset {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Add changes from multiple changesets using git octopus merge strategy
+    /// Add changes from multiple changesets, merging each one in turn
     /// This is more efficient than chaining multiple withChangeset calls when merging many changesets.
-    /// Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
+    /// The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
+    /// Only FAIL and FAIL_EARLY conflict strategies are supported.
     ///
     /// # Arguments
     ///
@@ -2490,9 +2491,10 @@ impl Changeset {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Add changes from multiple changesets using git octopus merge strategy
+    /// Add changes from multiple changesets, merging each one in turn
     /// This is more efficient than chaining multiple withChangeset calls when merging many changesets.
-    /// Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
+    /// The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
+    /// Only FAIL and FAIL_EARLY conflict strategies are supported.
     ///
     /// # Arguments
     ///

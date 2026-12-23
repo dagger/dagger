@@ -21,6 +21,7 @@ type buildSettings struct {
 	DaggerInitPath                 string `toml:"daggerInitPath" engine:"true"`
 	DaggerInitSessionPath          string `toml:"daggerInitSessionPath" engine:"true"`
 	DaggerCLIPath                  string `toml:"daggerCLIPath" engine:"true"`
+	GitViewDir                     string `toml:"gitViewDir" engine:"true"`
 	EngineDefaultStateDir          string `toml:"engineDefaultStateDir" engine:"true"`
 	EngineContainerImageEntriesDir string `toml:"engineContainerImageEntriesDir" engine:"true"`
 	DefaultEngineSockAddr          string `toml:"defaultEngineSockAddr" engine:"true"`

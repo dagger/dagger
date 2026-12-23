@@ -47,7 +47,7 @@ func TestCredentialProviderRedirect(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer cleanup()
-	cli := NewGitCLI(opt, WithEnv("DAGGER_TEST_CREDENTIAL_HELPER=1"), WithConfig(map[string]string{
+	cli := NewEngineGitCLI(opt, WithEnv("DAGGER_TEST_CREDENTIAL_HELPER=1"), WithConfig(map[string]string{
 		"credential.helper": `!"$DAGGER_GIT_HELPER" -test.run=^TestCredentialProviderRedirect$ --`,
 	}))
 	data, err := cli.Run(t.Context(), "ls-remote", srv.URL+"/old.git")

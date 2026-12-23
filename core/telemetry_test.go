@@ -18,6 +18,8 @@ import (
 	serverresolver "github.com/dagger/dagger/engine/server/resolver"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
+	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/gitutil/gitutiltest"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/moby/locker"
 	"github.com/stretchr/testify/require"
@@ -279,6 +281,8 @@ func (ms *mockServer) CloudEngineClient(context.Context, string, string, []strin
 }
 
 func (ms *mockServer) CleanMountNS() *os.File { return nil }
+
+func (ms *mockServer) GitConfiner() gitutil.Confiner { return gitutiltest.HostConfiner{} }
 
 func TestParseCallerCalleeRefs(t *testing.T) {
 	call := &dagql.ResultCall{

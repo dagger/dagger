@@ -65,6 +65,7 @@ import (
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/util/cleanups"
+	"github.com/dagger/dagger/util/gitutil"
 )
 
 type daggerSession struct {
@@ -5246,6 +5247,12 @@ func (srv *Server) cloudEngineClient(
 // and leak them.
 func (srv *Server) CleanMountNS() *os.File {
 	return srv.cleanMntNS
+}
+
+// GitConfiner runs Git commands on a client's directory in a view of the
+// directory only.
+func (srv *Server) GitConfiner() gitutil.Confiner {
+	return srv.gitLauncher
 }
 
 func (srv *Server) EngineVolumeState() core.EngineVolumeState {

@@ -74,6 +74,7 @@ import (
 	"github.com/dagger/dagger/engine/slog"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/wcprof"
+	"github.com/dagger/dagger/util/gitutil"
 )
 
 type Server struct {
@@ -189,6 +190,7 @@ type Server struct {
 	defaultPlatform         ocispecs.Platform
 	registryHosts           docker.RegistryHosts
 	cleanMntNS              *os.File
+	gitLauncher             *gitutil.Launcher
 	recursiveReadOnlyMounts bool
 	execOOMScoreAdj         int
 
@@ -554,6 +556,8 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	if err := eg.Wait(); err != nil {
 		return nil, fmt.Errorf("failed to create clean mount namespace: %w", err)
 	}
+	// A failure to prepare the confinement of Git commands only fails them.
+	srv.gitLauncher = gitutil.NewLauncher(ctx, srv.cleanMntNS, distconsts.GitViewDir, filepath.Join(srv.executorRootDir, "git-view"))
 
 	var parallelismSem *semaphore.Weighted
 	if ociCfg.MaxParallelism > 0 {

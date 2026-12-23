@@ -117,7 +117,7 @@ func newGitPackCopy(ctx context.Context, dest, source *gitutil.GitCLI) (*gitPack
 		if err != nil {
 			return nil, err
 		}
-		if _, err := os.Lstat(strings.TrimSuffix(string(out), "\n")); err == nil {
+		if err := gitLstatErr(check.git, strings.TrimSuffix(string(out), "\n")); err == nil {
 			return nil, fmt.Errorf("%s has %s", check.role, check.path)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err

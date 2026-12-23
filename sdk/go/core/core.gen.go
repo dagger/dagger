@@ -2888,11 +2888,13 @@ type ChangesetWithChangesetsOpts struct {
 	OnConflict ChangesetsMergeConflict
 }
 
-// Add changes from multiple changesets using git octopus merge strategy
+// Add changes from multiple changesets, merging each one in turn
 //
 // This is more efficient than chaining multiple withChangeset calls when merging many changesets.
 //
-// Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
+// The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
+//
+// Only FAIL and FAIL_EARLY conflict strategies are supported.
 func (r *Changeset) WithChangesets(changes []*Changeset, opts ...ChangesetWithChangesetsOpts) *Changeset {
 	q := r.query.Select("withChangesets")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -26895,7 +26897,7 @@ const (
 	ChangesetMergeConflictPreferTheirs ChangesetMergeConflict = "PREFER_THEIRS"
 )
 
-// Strategy to use when merging multiple changesets with git octopus merge.
+// Strategy to use when merging multiple changesets.
 type ChangesetsMergeConflict string
 
 func (ChangesetsMergeConflict) IsEnum() {}
@@ -26948,7 +26950,7 @@ const (
 	// Fail before attempting merge if file-level conflicts are detected between any changesets
 	ChangesetsMergeConflictFailEarly ChangesetsMergeConflict = "FAIL_EARLY"
 
-	// Attempt the octopus merge and fail if git merge fails due to conflicts
+	// Attempt the merge and fail if git merge fails due to conflicts
 	ChangesetsMergeConflictFail ChangesetsMergeConflict = "FAIL"
 )
 

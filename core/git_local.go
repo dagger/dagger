@@ -204,7 +204,10 @@ func (repo *LocalGitRepository) Remote(ctx context.Context) (*gitutil.Remote, er
 		if err != nil {
 			return err
 		}
-		remote, err = gitutil.NewGitCLI().LsRemote(ctx, gitURL)
+		// The listing is of the repository at gitURL, whatever the
+		// configuration of the repository that is mounted says about its URLs:
+		// it runs outside any repository, in the view of the mount.
+		remote, err = git.New(gitutil.WithDir(""), gitutil.WithGitDir(""), gitutil.WithWorkTree("")).LsRemote(ctx, gitURL)
 		return err
 	})
 	if err != nil {
@@ -385,7 +388,10 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 			return err
 		}
 
-		git := gitutil.NewGitCLI(gitutil.WithDir(src))
+		// The commands see the worktree and nothing else of the engine's
+		// filesystem: a program or a path that the repository's own files
+		// name is neither run nor reached.
+		git := newConfinedGitCLI(ctx, gitutil.View{ReadWrite: []string{src}}, gitutil.WithDir(src))
 		worktree, err := git.WorkTree(ctx)
 		if err != nil {
 			return err
@@ -399,7 +405,7 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 			return err
 		}
 
-		idx, err := os.Open(filepath.Join(gitDir, "index"))
+		idx, err := gitOpen(git, filepath.Join(gitDir, "index"))
 		if err != nil {
 			return err
 		}
@@ -407,13 +413,23 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 
 		// NOTE: apply the index to a temp file because "git restore --staged"
 		// re-writes the index which we don't want to show up as a changed file
-		// in the final result
-		tmp, err := os.CreateTemp("", "dagger-git-index-")
+		// in the final result. The file is in a directory of its own, which
+		// the commands see too.
+		scratch, err := os.MkdirTemp("", "dagger-git-index-")
 		if err != nil {
 			return err
 		}
+		defer os.RemoveAll(scratch)
+		tmp, err := os.CreateTemp(scratch, "index-")
+		if err != nil {
+			return err
+		}
+		view, _ := git.View()
 		return withTemporaryGitIndex(idx, tmp, func(indexPath string) error {
-			return cleanGitWorktree(ctx, git.New(gitutil.WithIndexFile(indexPath)))
+			return cleanGitWorktree(ctx, git.New(
+				gitutil.WithConfinement(gitConfiner(ctx), view.WithReadWrite(scratch)),
+				gitutil.WithIndexFile(indexPath),
+			))
 		})
 	})
 	if err != nil {
@@ -513,7 +529,13 @@ func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTag
 
 		// The repository is the directory's own: Git doesn't search the
 		// directories above it, which aren't part of it.
-		git := gitutil.NewGitCLI(gitutil.WithDir(src), gitutil.WithEnv("GIT_CEILING_DIRECTORIES="+filepath.Dir(src)))
+		// The commands see the repository and nothing else of the engine's
+		// filesystem: a program or a path that the repository's own files
+		// name is neither run nor reached.
+		git := newConfinedGitCLI(ctx, gitutil.View{ReadOnly: []string{src}},
+			gitutil.WithDir(src),
+			gitutil.WithEnv("GIT_CEILING_DIRECTORIES="+filepath.Dir(src)),
+		)
 		return fn(ctx, git)
 	}, mountRefAsReadOnly)
 }
@@ -672,10 +694,13 @@ func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitD
 			if err := os.MkdirAll(checkoutDir, 0711); err != nil {
 				return err
 			}
+			// The checkout is written, and the repository stays readable
+			// beside it: the checkout fetches from it, or borrows its objects.
 			checkoutGit := git.New(
 				gitutil.WithDir(checkoutDir),
 				gitutil.WithWorkTree(checkoutDir),
 				gitutil.WithGitDir(checkoutDirGit),
+				gitutil.WithViewReadWrite(checkoutDir),
 			)
 			if discardGitDir {
 				return doLocalGitTreeCheckout(ctx, git, checkoutGit, checkoutRemotes, gitURL, ref.Ref)

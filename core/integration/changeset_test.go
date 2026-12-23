@@ -2040,6 +2040,37 @@ func (ChangesetSuite) TestWithChangesets(ctx context.Context, t *testctx.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("a rename in one changeset and an edit of the renamed file in another", func(ctx context.Context, t *testctx.T) {
+		// Git follows the rename and applies the edit to the new name, as the
+		// merge of two changesets does.
+		const before = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n"
+		const edited = "one\ntwo\nthree\nfour\nfive\nsix\nseven\nEIGHT\n"
+		start := core.NewQuery(c).Directory().
+			WithNewFile("old.txt", before).
+			WithNewFile("other.txt", "other\n")
+		rename := start.WithoutFile("old.txt").WithNewFile("new.txt", before).Changes(start)
+		edit := start.WithNewFile("old.txt", edited).Changes(start)
+		unrelated := start.WithNewFile("third.txt", "third\n").Changes(start)
+
+		requireRenamed := func(ctx context.Context, t *testctx.T, merged *core.Changeset, entries []string) {
+			after := merged.After()
+			names, err := after.Entries(ctx)
+			require.NoError(t, err)
+			require.ElementsMatch(t, entries, names)
+			content, err := after.File("new.txt").Contents(ctx)
+			require.NoError(t, err)
+			require.Equal(t, edited, content)
+		}
+
+		twoWay, err := rename.WithChangeset(edit).Sync(ctx)
+		require.NoError(t, err)
+		requireRenamed(ctx, t, twoWay, []string{"new.txt", "other.txt"})
+
+		several, err := rename.WithChangesets([]*core.Changeset{edit, unrelated}).Sync(ctx)
+		require.NoError(t, err)
+		requireRenamed(ctx, t, several, []string{"new.txt", "other.txt", "third.txt"})
+	})
+
 	t.Run("comparison with sequential merge", func(ctx context.Context, t *testctx.T) {
 		// Create the same changesets and verify that WithChangesets produces
 		// equivalent results to sequential WithChangeset calls

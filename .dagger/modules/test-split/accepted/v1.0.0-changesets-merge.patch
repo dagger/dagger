@@ -1,0 +1,3748 @@
+--- a/v0.9.9.graphqls
++++ b/v0.9.9.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.9.10.graphqls
++++ b/v0.9.10.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.9.11.graphqls
++++ b/v0.9.11.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.10.0.graphqls
++++ b/v0.10.0.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.10.1.graphqls
++++ b/v0.10.1.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.10.2.graphqls
++++ b/v0.10.2.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.10.3.graphqls
++++ b/v0.10.3.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.0.graphqls
++++ b/v0.11.0.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.1.graphqls
++++ b/v0.11.1.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.2.graphqls
++++ b/v0.11.2.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.3.graphqls
++++ b/v0.11.3.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.4.graphqls
++++ b/v0.11.4.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.5.graphqls
++++ b/v0.11.5.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.6.graphqls
++++ b/v0.11.6.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.7.graphqls
++++ b/v0.11.7.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.8.graphqls
++++ b/v0.11.8.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.11.9.graphqls
++++ b/v0.11.9.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.0.graphqls
++++ b/v0.12.0.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.1.graphqls
++++ b/v0.12.1.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.2.graphqls
++++ b/v0.12.2.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.3.graphqls
++++ b/v0.12.3.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.4.graphqls
++++ b/v0.12.4.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.5.graphqls
++++ b/v0.12.5.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.6.graphqls
++++ b/v0.12.6.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.12.7.graphqls
++++ b/v0.12.7.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.0.graphqls
++++ b/v0.13.0.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.1.graphqls
++++ b/v0.13.1.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.2.graphqls
++++ b/v0.13.2.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.3.graphqls
++++ b/v0.13.3.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.4.graphqls
++++ b/v0.13.4.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.5.graphqls
++++ b/v0.13.5.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.6.graphqls
++++ b/v0.13.6.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.13.7.graphqls
++++ b/v0.13.7.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.14.0.graphqls
++++ b/v0.14.0.graphqls
+@@ -211,16 +211,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.15.0.graphqls
++++ b/v0.15.0.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.15.1.graphqls
++++ b/v0.15.1.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.15.2.graphqls
++++ b/v0.15.2.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.15.3.graphqls
++++ b/v0.15.3.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.15.4.graphqls
++++ b/v0.15.4.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.16.0.graphqls
++++ b/v0.16.0.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.16.1.graphqls
++++ b/v0.16.1.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.16.2.graphqls
++++ b/v0.16.2.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.16.3.graphqls
++++ b/v0.16.3.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.17.0.graphqls
++++ b/v0.17.0.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.17.1.graphqls
++++ b/v0.17.1.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.17.2.graphqls
++++ b/v0.17.2.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.0.graphqls
++++ b/v0.18.0.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.1.graphqls
++++ b/v0.18.1.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.2.graphqls
++++ b/v0.18.2.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.3.graphqls
++++ b/v0.18.3.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.4.graphqls
++++ b/v0.18.4.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.5.graphqls
++++ b/v0.18.5.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.6.graphqls
++++ b/v0.18.6.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.7.graphqls
++++ b/v0.18.7.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.8.graphqls
++++ b/v0.18.8.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.9.graphqls
++++ b/v0.18.9.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.10.graphqls
++++ b/v0.18.10.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.11.graphqls
++++ b/v0.18.11.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.12.graphqls
++++ b/v0.18.12.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.13.graphqls
++++ b/v0.18.13.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.14.graphqls
++++ b/v0.18.14.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.15.graphqls
++++ b/v0.18.15.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.16.graphqls
++++ b/v0.18.16.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.17.graphqls
++++ b/v0.18.17.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.18.graphqls
++++ b/v0.18.18.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.18.19.graphqls
++++ b/v0.18.19.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.0.graphqls
++++ b/v0.19.0.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.1.graphqls
++++ b/v0.19.1.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.2.graphqls
++++ b/v0.19.2.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.3.graphqls
++++ b/v0.19.3.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.4.graphqls
++++ b/v0.19.4.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.5.graphqls
++++ b/v0.19.5.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.6.graphqls
++++ b/v0.19.6.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.7.graphqls
++++ b/v0.19.7.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.8.graphqls
++++ b/v0.19.8.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.9.graphqls
++++ b/v0.19.9.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.10.graphqls
++++ b/v0.19.10.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.19.11.graphqls
++++ b/v0.19.11.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.0.graphqls
++++ b/v0.20.0.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.1.graphqls
++++ b/v0.20.1.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.2.graphqls
++++ b/v0.20.2.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.3.graphqls
++++ b/v0.20.3.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.4.graphqls
++++ b/v0.20.4.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.5.graphqls
++++ b/v0.20.5.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.6.graphqls
++++ b/v0.20.6.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.7.graphqls
++++ b/v0.20.7.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.20.8.graphqls
++++ b/v0.20.8.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.0.graphqls
++++ b/v0.21.0.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.1.graphqls
++++ b/v0.21.1.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.2.graphqls
++++ b/v0.21.2.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.3.graphqls
++++ b/v0.21.3.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.4.graphqls
++++ b/v0.21.4.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.5.graphqls
++++ b/v0.21.5.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.6.graphqls
++++ b/v0.21.6.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.7.graphqls
++++ b/v0.21.7.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.8.graphqls
++++ b/v0.21.8.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.9.graphqls
++++ b/v0.21.9.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.10.graphqls
++++ b/v0.21.10.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.11.graphqls
++++ b/v0.21.11.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.21.12.graphqls
++++ b/v0.21.12.graphqls
+@@ -189,11 +189,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -232,16 +234,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v0.22.0.graphqls
++++ b/v0.22.0.graphqls
+@@ -183,11 +183,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -223,16 +225,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.21.graphqls
++++ b/v1.0.0-beta.21.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.22.graphqls
++++ b/v1.0.0-beta.22.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.23.graphqls
++++ b/v1.0.0-beta.23.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.24.graphqls
++++ b/v1.0.0-beta.24.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.25.graphqls
++++ b/v1.0.0-beta.25.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.26.graphqls
++++ b/v1.0.0-beta.26.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.27.graphqls
++++ b/v1.0.0-beta.27.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.28.graphqls
++++ b/v1.0.0-beta.28.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.29.graphqls
++++ b/v1.0.0-beta.29.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.30.graphqls
++++ b/v1.0.0-beta.30.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.31.graphqls
++++ b/v1.0.0-beta.31.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.32.graphqls
++++ b/v1.0.0-beta.32.graphqls
+@@ -940,11 +940,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -980,16 +982,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.33.graphqls
++++ b/v1.0.0-beta.33.graphqls
+@@ -986,11 +986,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -1026,16 +1028,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0-beta.34.graphqls
++++ b/v1.0.0-beta.34.graphqls
+@@ -1003,11 +1003,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -1043,16 +1045,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 
+--- a/v1.0.0.graphqls
++++ b/v1.0.0.graphqls
+@@ -1003,11 +1003,13 @@
+   ): Changeset!
+ 
+   """
+-  Add changes from multiple changesets using git octopus merge strategy
++  Add changes from multiple changesets, merging each one in turn
+ 
+   This is more efficient than chaining multiple withChangeset calls when merging many changesets.
+ 
+-  Only FAIL and FAIL_EARLY conflict strategies are supported (octopus merge cannot use -X ours/theirs).
++  The merge follows renames: a file that one changeset renames and another edits is merged at its new path.
++
++  Only FAIL and FAIL_EARLY conflict strategies are supported.
+   """
+   withChangesets(
+     """List of changesets to merge into the actual changeset"""
+@@ -1043,16 +1045,14 @@
+   PREFER_THEIRS
+ }
+ 
+-"""
+-Strategy to use when merging multiple changesets with git octopus merge.
+-"""
++"""Strategy to use when merging multiple changesets."""
+ enum ChangesetsMergeConflict {
+   """
+   Fail before attempting merge if file-level conflicts are detected between any changesets
+   """
+   FAIL_EARLY
+ 
+-  """Attempt the octopus merge and fail if git merge fails due to conflicts"""
++  """Attempt the merge and fail if git merge fails due to conflicts"""
+   FAIL
+ }
+ 

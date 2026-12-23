@@ -48,7 +48,7 @@ func gitPackTestCheckoutFrom(t *testing.T, mirror string, mirrorGit *gitutil.Git
 	ctx := t.Context()
 	dir := t.TempDir()
 	gitDir := filepath.Join(dir, ".git")
-	git := gitutil.NewGitCLI(append([]gitutil.Option{gitutil.WithWorkTree(dir), gitutil.WithGitDir(gitDir)}, opts...)...)
+	git := gitutil.NewEngineGitCLI(append([]gitutil.Option{gitutil.WithWorkTree(dir), gitutil.WithGitDir(gitDir)}, opts...)...)
 	var tmpref, method string
 	var err error
 	if pack {
@@ -60,7 +60,7 @@ func gitPackTestCheckoutFrom(t *testing.T, mirror string, mirrorGit *gitutil.Git
 	require.NoError(t, err)
 	remotes := []GitRemote{{Name: "origin", URL: "https://example.com/repo", Implicit: true}}
 	require.NoError(t, finishGitCheckout(ctx, git, remotes, "https://example.com/repo", ref, false, tmpref, gitCheckoutFresh))
-	return gitPackTestCheckout{dir: dir, git: gitutil.NewGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(gitDir)), method: method}
+	return gitPackTestCheckout{dir: dir, git: gitutil.NewEngineGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(gitDir)), method: method}
 }
 
 // state is everything about a checkout a caller can observe: refs (followed
@@ -196,7 +196,7 @@ func TestPackGitClosureRefusesShallowDestination(t *testing.T) {
 	dest := t.TempDir()
 	gitBundleTestRun(t, dest, "init", "--bare", "--quiet")
 	require.NoError(t, os.WriteFile(filepath.Join(dest, "shallow"), []byte(base+"\n"), 0o644))
-	err := packGitClosure(t.Context(), gitutil.NewGitCLI(gitutil.WithGitDir(dest)), gitutil.NewGitCLI(gitutil.WithDir(source)), []string{base})
+	err := packGitClosure(t.Context(), gitutil.NewEngineGitCLI(gitutil.WithGitDir(dest)), gitutil.NewEngineGitCLI(gitutil.WithDir(source)), []string{base})
 	require.ErrorContains(t, err, "destination has shallow")
 }
 
@@ -211,7 +211,7 @@ func TestJoinGitObjectsCopiesSharedHistoryOnce(t *testing.T) {
 	gitMirrorTestFetch(t, fork, forkGit, next, 0)
 
 	dir := t.TempDir()
-	git := gitutil.NewGitCLI(gitutil.WithDir(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
 	_, err := git.Run(ctx, "init", "--quiet")
 	require.NoError(t, err)
 	var joined []string

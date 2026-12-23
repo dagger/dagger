@@ -58,7 +58,7 @@ func testCopyGitBundlePrerequisites(t *testing.T, format string, bitmap bool) {
 
 	root := t.TempDir()
 	gitBundleTestRun(t, root, "init", "--bare", "--quiet", "--object-format="+format)
-	method, err := copyGitBundlePrerequisites(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), root, prerequisites)
+	method, err := copyGitBundlePrerequisites(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(source)), root, prerequisites)
 	require.NoError(t, err)
 	require.Equal(t, "pack", method)
 	objects := func(dir string) []string {
@@ -100,9 +100,9 @@ func TestCopyGitBundlePrerequisitesFallback(t *testing.T) {
 	head := gitBundleTestRun(t, shallow, "rev-parse", "HEAD")
 	root := t.TempDir()
 	gitBundleTestRun(t, root, "init", "--bare", "--quiet")
-	require.Error(t, packGitBundlePrerequisites(ctx, gitutil.NewGitCLI(gitutil.WithDir(shallow)), root, []*gitutil.Ref{{SHA: head}}))
+	require.Error(t, packGitBundlePrerequisites(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(shallow)), root, []*gitutil.Ref{{SHA: head}}))
 	// Whatever fetching a shallow source yields, the fallback is what runs.
-	method, err := copyGitBundlePrerequisites(ctx, gitutil.NewGitCLI(gitutil.WithDir(shallow)), root, []*gitutil.Ref{{SHA: head}})
+	method, err := copyGitBundlePrerequisites(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(shallow)), root, []*gitutil.Ref{{SHA: head}})
 	if err == nil {
 		require.Equal(t, "fetch", method)
 	}

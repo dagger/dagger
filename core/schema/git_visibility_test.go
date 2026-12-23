@@ -59,7 +59,7 @@ func TestPublicRemoteAdvertisement(t *testing.T) {
 	remoteURL, err := gitutil.ParseURL(server.URL + "/repo")
 	require.NoError(t, err)
 	ctx := t.Context()
-	want, err := gitutil.NewGitCLI().LsRemote(ctx, remoteURL.Remote())
+	want, err := gitutil.NewEngineGitCLI().LsRemote(ctx, remoteURL.Remote())
 	require.NoError(t, err)
 	require.Len(t, want.Refs, 8) // HEAD, two branches, three tags, two peeled annotated tags
 	require.Equal(t, "refs/heads/main", want.Symrefs["HEAD"])

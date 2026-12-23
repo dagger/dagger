@@ -387,7 +387,7 @@ func nativeCommitGitDirWithShallow(ctx context.Context, root string, allowShallo
 		{"objects/info/alternates", "object-alternates"},
 		{"objects/info/http-alternates", "object-alternates"},
 	} {
-		data, err := os.ReadFile(filepath.Join(gitDir, entry.path))
+		data, err := readFileIn(gitDir, filepath.FromSlash(entry.path))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
@@ -395,18 +395,18 @@ func nativeCommitGitDirWithShallow(ctx context.Context, root string, allowShallo
 			return "", nativeCommitUnsupportedReason(entry.reason)
 		}
 	}
-	info, err = os.Lstat(filepath.Join(gitDir, "objects"))
+	info, err = lstatIn(gitDir, "objects")
 	if err != nil {
 		return "", err
 	}
 	if !info.IsDir() {
 		return "", nativeCommitUnsupportedReason("object-directory-layout")
 	}
-	promisors, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", "*.promisor"))
+	promisor, err := hasPromisorIn(gitDir, filepath.Join("objects", "pack"))
 	if err != nil {
 		return "", err
 	}
-	if len(promisors) != 0 {
+	if promisor {
 		return "", nativeCommitUnsupportedReason("partial-repository")
 	}
 	format, err := runWorkspaceCommitGit(ctx, root, []string{"GIT_NO_LAZY_FETCH=1"}, "rev-parse", "--show-object-format")
@@ -465,6 +465,9 @@ func withNativeCommitIndex(ctx context.Context, gitDir, parentObjects string, re
 		return err
 	}
 	defer os.RemoveAll(scratch)
+	// The commands write the scratch directory and read the parent's objects,
+	// and see nothing else of the engine's filesystem.
+	ctx = withGitView(ctx, gitutil.View{ReadWrite: []string{scratch}, ReadOnly: []string{parentObjects}})
 	work := filepath.Join(scratch, "work")
 	if err := os.Mkdir(work, 0700); err != nil {
 		return err
@@ -476,11 +479,11 @@ func withNativeCommitIndex(ctx context.Context, gitDir, parentObjects string, re
 	if err := copyGitShallowBoundary(filepath.Dir(parentObjects), meta); err != nil {
 		return err
 	}
-	remotes, upstream, err := readGitRemoteSelectionForRef(ctx, gitutil.NewGitCLI(gitutil.WithGitDir(gitDir)), branchName)
+	remotes, upstream, err := readGitRemoteSelectionForRef(ctx, newConfinedGitCLI(ctx, gitutil.View{ReadOnly: []string{gitDir}}, gitutil.WithGitDir(gitDir)), branchName)
 	if err != nil {
 		return err
 	}
-	metadataGit := gitutil.NewGitCLI(gitutil.WithGitDir(meta))
+	metadataGit := gitutil.NewEngineGitCLI(gitutil.WithGitDir(meta))
 	for _, remote := range remotes {
 		if err := writeGitCheckoutRemote(ctx, metadataGit, remote); err != nil {
 			return err
@@ -542,7 +545,7 @@ func withNativeCommitIndex(ctx context.Context, gitDir, parentObjects string, re
 	}
 	// Publication installs the final HEAD and configuration. Capture their
 	// baseline now so the new commit keeps its parent's remote selection.
-	return writeGitRemoteSelection(ctx, gitutil.NewGitCLI(gitutil.WithGitDir(gitDir)), remotes, upstream)
+	return writeGitRemoteSelection(ctx, newConfinedGitCLI(ctx, gitutil.View{ReadWrite: []string{gitDir}}, gitutil.WithGitDir(gitDir)), remotes, upstream)
 }
 
 func normalizeNativeCommitOpts(opts *GitCommitOpts) error {

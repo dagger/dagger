@@ -88,7 +88,7 @@ func TestResolveShortSHA(t *testing.T) {
 	require.True(t, IsCommitSHA(first))
 	require.True(t, IsCommitSHA(second))
 
-	cli := NewGitCLI(WithDir(f.dir))
+	cli := NewEngineGitCLI(WithDir(f.dir))
 
 	t.Run("unique prefix resolves to the full SHA", func(t *testing.T) {
 		sha, err := cli.ResolveShortSHA(ctx, first[:7])

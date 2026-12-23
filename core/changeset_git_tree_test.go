@@ -80,7 +80,7 @@ func TestGitTreeChangesetPathsMatchWalk(t *testing.T) {
 				if tree == empty {
 					return dir
 				}
-				git := gitutil.NewGitCLI(gitutil.WithDir(repo), gitutil.WithWorkTree(dir), gitutil.WithIndexFile(filepath.Join(t.TempDir(), "index")))
+				git := gitutil.NewEngineGitCLI(gitutil.WithDir(repo), gitutil.WithWorkTree(dir), gitutil.WithIndexFile(filepath.Join(t.TempDir(), "index")))
 				_, err := git.Run(ctx, "checkout", tree, "--", ".")
 				require.NoError(t, err)
 				return dir
@@ -96,7 +96,7 @@ func TestGitTreeChangesetPathsMatchWalk(t *testing.T) {
 				{"same tree", treeOf(first), treeOf(reverted)},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					out, err := gitutil.NewGitCLI(gitutil.WithDir(repo)).Run(ctx, gitTreeDiffArgs(tc.before, tc.after)...)
+					out, err := gitutil.NewEngineGitCLI(gitutil.WithDir(repo)).Run(ctx, gitTreeDiffArgs(tc.before, tc.after)...)
 					require.NoError(t, err)
 					got, err := parseGitTreeChangesetPaths(out)
 					require.NoError(t, err)
@@ -113,7 +113,7 @@ func TestGitTreeChangesetPathsMatchWalk(t *testing.T) {
 				})
 			}
 
-			out, err := gitutil.NewGitCLI(gitutil.WithDir(repo)).Run(ctx, gitTreeDiffArgs(treeOf(first), treeOf(second))...)
+			out, err := gitutil.NewEngineGitCLI(gitutil.WithDir(repo)).Run(ctx, gitTreeDiffArgs(treeOf(first), treeOf(second))...)
 			require.NoError(t, err)
 			got, err := parseGitTreeChangesetPaths(out)
 			require.NoError(t, err)

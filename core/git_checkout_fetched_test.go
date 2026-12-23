@@ -57,7 +57,7 @@ func TestGitCheckoutFromFetchedPack(t *testing.T) {
 
 	checkout := func(fetched *gitMirrorFetch) (string, string, string) {
 		dir := t.TempDir()
-		checkoutGit := gitutil.NewGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
+		checkoutGit := gitutil.NewEngineGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
 		tmpref, method, err := copyGitCheckout(ctx, checkoutGit, git, filepath.Join(dir, ".git"), &gitutil.Ref{SHA: base}, 1, fetched)
 		require.NoError(t, err)
 		return dir, tmpref, method
@@ -77,8 +77,8 @@ func TestGitCheckoutFromFetchedPack(t *testing.T) {
 	require.NoError(t, os.RemoveAll(mirror))
 	remotes := []GitRemote{{Name: "origin", URL: "https://example.com/repo", Implicit: true}}
 	ref := &gitutil.Ref{SHA: base}
-	require.NoError(t, finishGitCheckout(ctx, gitutil.NewGitCLI(gitutil.WithWorkTree(copied), gitutil.WithGitDir(filepath.Join(copied, ".git"))), remotes, "https://example.com/repo", ref, false, copiedRef, gitCheckoutFresh))
-	require.NoError(t, finishGitCheckout(ctx, gitutil.NewGitCLI(gitutil.WithWorkTree(fetchedDir), gitutil.WithGitDir(filepath.Join(fetchedDir, ".git"))), remotes, "https://example.com/repo", ref, false, fetchedRef, gitCheckoutFresh))
+	require.NoError(t, finishGitCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithWorkTree(copied), gitutil.WithGitDir(filepath.Join(copied, ".git"))), remotes, "https://example.com/repo", ref, false, copiedRef, gitCheckoutFresh))
+	require.NoError(t, finishGitCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithWorkTree(fetchedDir), gitutil.WithGitDir(filepath.Join(fetchedDir, ".git"))), remotes, "https://example.com/repo", ref, false, fetchedRef, gitCheckoutFresh))
 	gitMirrorTestRun(t, copied, "fsck", "--full")
 	require.Equal(t, base, gitMirrorTestRun(t, copied, "rev-parse", "HEAD"))
 	require.Equal(t, "1", gitMirrorTestRun(t, copied, "rev-list", "--count", "HEAD"))
@@ -135,7 +135,7 @@ func TestGitCheckoutFetchedPackOnlyForItsFetch(t *testing.T) {
 				gitMirrorTestFetch(t, repo, git, sha, depth)
 			}
 			dir := t.TempDir()
-			checkoutGit := gitutil.NewGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
+			checkoutGit := gitutil.NewEngineGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
 			_, method, err := copyGitCheckout(ctx, checkoutGit, git, filepath.Join(dir, ".git"), &gitutil.Ref{SHA: sha}, depth, fetched)
 			require.NoError(t, err)
 			require.Equal(t, "fetch", method)
@@ -192,7 +192,7 @@ func TestGitCheckoutFetchedPackNotAfterNamedRetry(t *testing.T) {
 	require.NotNil(t, pack)
 	checkout := func(fetched *gitMirrorFetch) (string, string) {
 		dir := t.TempDir()
-		checkoutGit := gitutil.NewGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
+		checkoutGit := gitutil.NewEngineGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(filepath.Join(dir, ".git")))
 		_, method, err := copyGitCheckout(ctx, checkoutGit, git, filepath.Join(dir, ".git"), &gitutil.Ref{SHA: pinned}, 2, fetched)
 		require.NoError(t, err)
 		return dir, method

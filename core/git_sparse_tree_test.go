@@ -428,7 +428,7 @@ func TestGitTreeFilesAsksOnlyAboutTheObjectsItFetches(t *testing.T) {
 		stdin string
 	}
 	var runs []run
-	git := gitutil.NewGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
 		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 			r := run{args: slices.Clone(cmd.Args)}
 			if cmd.Stdin != nil {
@@ -556,7 +556,7 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	gitMirrorTestRun(t, source, "commit", "-m", "base")
 	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 
-	git := gitutil.NewGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
 	files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
 	require.NoError(t, err)
 	root := t.TempDir()
@@ -577,7 +577,7 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	requireGitObjectTimes(t, tree, written)
 
 	full := t.TempDir()
-	require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(full), nil, source, &gitutil.Ref{SHA: sha}))
+	require.NoError(t, doLocalGitTreeCheckout(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(source)), localTreeCheckoutCLI(full), nil, source, &gitutil.Ref{SHA: sha}))
 	for p := range written {
 		sparse, err := os.Lstat(filepath.Join(tree, p))
 		require.NoError(t, err)

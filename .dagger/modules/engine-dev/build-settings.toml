@@ -21,6 +21,11 @@ daggerInitPath = "/usr/local/bin/dagger-init"
 # into their containers.
 daggerInitSessionPath = "/usr/local/bin/dagger-init-session"
 daggerCLIPath = "/usr/local/bin/dagger"
+# The tools that the engine's Git commands on a client's directory run, each
+# at its own path below this one: the git binary and its libraries, and an sh
+# that only starts git-upload-pack. A command sees them, and the paths of its
+# directory, and nothing else of the engine's filesystem.
+gitViewDir = "/usr/local/lib/dagger/git-view"
 # Where the engine keeps its state.
 engineDefaultStateDir = "/var/lib/dagger"
 # Holds the entries the engine image ships, which the engine merges into its

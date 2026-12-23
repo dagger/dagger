@@ -36,7 +36,7 @@ func TestRunWithStdin(t *testing.T) {
 	}
 
 	var execs int
-	cli := NewGitCLI(WithDir(t.TempDir()), WithExec(func(_ context.Context, cmd *exec.Cmd) error {
+	cli := NewEngineGitCLI(WithDir(t.TempDir()), WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 		execs++
 		return cmd.Run()
 	}))
@@ -56,7 +56,7 @@ func TestRunWithStdin(t *testing.T) {
 
 	// Without an exec hook, and with streams.
 	var stdout strings.Builder
-	streams := NewGitCLI(WithStreams(func(context.Context) (io.WriteCloser, io.WriteCloser, func()) {
+	streams := NewEngineGitCLI(WithStreams(func(context.Context) (io.WriteCloser, io.WriteCloser, func()) {
 		return nopWriteCloser{&stdout}, nopWriteCloser{io.Discard}, func() {}
 	}))
 	out, err = streams.RunWithStdin(ctx, strings.NewReader("hello\n"), "hash-object", "--stdin")
@@ -97,7 +97,7 @@ func TestRunKeepsPlumbingOutOfSpanLogs(t *testing.T) {
 	rec := &logRecorder{}
 	ctx := telemetry.WithLoggerProvider(t.Context(), sdklog.NewLoggerProvider(sdklog.WithProcessor(rec)))
 	dir := t.TempDir()
-	cli := NewGitCLI(WithDir(dir))
+	cli := NewEngineGitCLI(WithDir(dir))
 
 	_, err := cli.Run(ctx, "init")
 	require.NoError(t, err)

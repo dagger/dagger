@@ -125,7 +125,7 @@ func GitRemoteCommitBase(ctx context.Context, parent dagql.ObjectResult[*GitRef]
 	// Both approved host donation and remote fetch produce owned storage.
 	// Preserve the captured selection regardless of which supplies history.
 	if err := MountRef(ctx, child, func(dest string, _ *mount.Mount) error {
-		return writeGitRemoteSelection(ctx, gitutil.NewGitCLI(gitutil.WithGitDir(dest)), remotes, upstream)
+		return writeGitRemoteSelection(ctx, gitutil.NewEngineGitCLI(gitutil.WithGitDir(dest)), remotes, upstream)
 	}); err != nil {
 		return nil, err
 	}
@@ -164,6 +164,8 @@ func copyRemoteCommitBase(ctx context.Context, source, dest, sha string, depth i
 	if err != nil {
 		return err
 	}
+	// The pack borrows the mirror's objects: the commands see them, besides dest.
+	ctx = withGitView(ctx, gitutil.View{ReadOnly: []string{gitDir}})
 	if _, err := runWorkspaceCommitGit(ctx, dest, nil, "init", "--bare", "--template=", "--object-format=sha1", "--ref-format=files"); err != nil {
 		return err
 	}
@@ -188,7 +190,7 @@ func finishRemoteCommitBase(ctx context.Context, dest, sha string, remotes []Git
 	if err := os.WriteFile(filepath.Join(dest, "HEAD"), []byte(sha+"\n"), 0644); err != nil {
 		return err
 	}
-	git := gitutil.NewGitCLI(gitutil.WithGitDir(dest))
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(dest))
 	for _, remote := range remotes {
 		if err := writeGitCheckoutRemote(ctx, git, remote); err != nil {
 			return err

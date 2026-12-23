@@ -104,7 +104,7 @@ func TestPlanGitWorkspaceFilesFetchesEveryDangConfigWithTheConfigFiles(t *testin
 	// off: a read of a blob the plan did not fetch fails.
 	var requests [][]string
 	var commands []string
-	git := gitutil.NewGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
 		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 			args := strings.Join(cmd.Args[1:], " ")
 			commands = append(commands, args)

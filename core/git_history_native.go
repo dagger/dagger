@@ -50,7 +50,7 @@ func mountOwnedShallowHistory(ctx context.Context, refs []*GitRef, fn func(*gitu
 				}
 				return err
 			}
-			handled, err = joinOwnedShallowHistory(ctx, dir, anchor, child.Ref.SHA, other.Ref.SHA, []string{refs[0].Ref.SHA, refs[1].Ref.SHA}, fn)
+			handled, err = joinOwnedShallowHistory(ctx, dir, source.ViewPaths(), anchor, child.Ref.SHA, other.Ref.SHA, []string{refs[0].Ref.SHA, refs[1].Ref.SHA}, fn)
 			return err
 		})
 		if err != nil || handled {
@@ -64,7 +64,7 @@ func mountOwnedShallowHistory(ctx context.Context, refs []*GitRef, fn func(*gitu
 // store, carrying its exact boundary, once both commits are proven to be in
 // that store at or above the anchor. The checks run in the view itself: it has
 // no refs, replacement refs or info/grafts, so they see raw parents only.
-func joinOwnedShallowHistory(ctx context.Context, gitDir, anchor, child, other string, shas []string, fn func(*gitutil.GitCLI, []string) error) (bool, error) {
+func joinOwnedShallowHistory(ctx context.Context, gitDir string, readable []string, anchor, child, other string, shas []string, fn func(*gitutil.GitCLI, []string) error) (bool, error) {
 	for _, sha := range []string{anchor, child, other} {
 		if len(sha) != 40 || !IsFullGitSHA(sha) {
 			return false, nil
@@ -76,7 +76,7 @@ func joinOwnedShallowHistory(ctx context.Context, gitDir, anchor, child, other s
 		return false, err
 	}
 	handled := false
-	err = withGitObjectView(ctx, []string{filepath.Join(gitDir, "objects")}, "sha1", func(view *gitutil.GitCLI) error {
+	err = withGitObjectView(ctx, readable, []string{filepath.Join(gitDir, "objects")}, "sha1", func(view *gitutil.GitCLI) error {
 		if err := copyGitShallowBoundary(gitDir, view.Dir()); err != nil {
 			return err
 		}
@@ -239,7 +239,7 @@ func donorGitDir(ctx context.Context, root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	grafts, err := os.ReadFile(filepath.Join(dir, "info", "grafts"))
+	grafts, err := readFileIn(dir, filepath.Join("info", "grafts"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
@@ -268,6 +268,7 @@ func joinDonorHistory(ctx context.Context, sources []*donorHistorySource, needed
 		return false, nil
 	}
 	var objects []string
+	var mounted []*gitutil.GitCLI
 	var donors []*gitutil.GitCLI
 	anchors := make([]string, len(sources))
 	handled := false
@@ -287,7 +288,7 @@ func joinDonorHistory(ctx context.Context, sources []*donorHistorySource, needed
 				}
 			}
 			handled = true
-			return withGitObjectView(ctx, objects, "sha1", func(view *gitutil.GitCLI) error {
+			return withGitObjectView(ctx, gitViewPaths(mounted...), objects, "sha1", func(view *gitutil.GitCLI) error {
 				return fn(view, shas)
 			})
 		}
@@ -301,7 +302,7 @@ func joinDonorHistory(ctx context.Context, sources []*donorHistorySource, needed
 				return err
 			}
 			if src.donor {
-				donors = append(donors, gitutil.NewGitCLI(gitutil.WithDir(git.Dir()), gitutil.WithGitDir(dir)))
+				donors = append(donors, git.New(gitutil.WithDir(git.Dir()), gitutil.WithGitDir(dir)))
 			} else {
 				// A boundary other than the recorded anchor is not ours to drop:
 				// that history is uncovered, so leave the read to the existing
@@ -315,6 +316,7 @@ func joinDonorHistory(ctx context.Context, sources []*donorHistorySource, needed
 				}
 			}
 			objects = append(objects, filepath.Join(dir, "objects"))
+			mounted = append(mounted, git)
 			return mountNext(ctx, i+1)
 		})
 	}

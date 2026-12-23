@@ -532,7 +532,8 @@ func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[
 		}
 
 		if pack.PatchPath != "" {
-			if _, err := runGitEnv(ctx, checkoutDir, "apply", "--binary", "--whitespace=nowarn", pack.PatchPath); err != nil {
+			applyCtx := withGitView(ctx, gitutil.View{ReadOnly: []string{pack.PatchPath}})
+			if _, err := runGitEnv(applyCtx, checkoutDir, "apply", "--binary", "--whitespace=nowarn", pack.PatchPath); err != nil {
 				return fmt.Errorf("apply uncommitted patch: %w", err)
 			}
 		}
@@ -732,7 +733,8 @@ func reconstructGitDirIncremental(ctx context.Context, root string, pack *engine
 	if pack.BundlePath != "" {
 		// Unbundling checks that the bundle's prerequisites are present and
 		// indexes its objects, without touching any ref.
-		if _, err := runGitEnv(ctx, root, "bundle", "unbundle", pack.BundlePath); err != nil {
+		bundleCtx := withGitView(ctx, gitutil.View{ReadOnly: []string{pack.BundlePath}})
+		if _, err := runGitEnv(bundleCtx, root, "bundle", "unbundle", pack.BundlePath); err != nil {
 			return fmt.Errorf("unbundle checkout pack: %w", err)
 		}
 	}
@@ -757,7 +759,7 @@ func reconstructGitDirIncremental(ctx context.Context, root string, pack *engine
 	for _, ref := range pack.Refs {
 		updates.WriteString("update " + ref.Name + " " + ref.Sha + "\n")
 	}
-	git := gitutil.NewGitCLI(gitutil.WithDir(root))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(root))
 	if deletes.Len() > 0 {
 		if _, err := git.RunWithStdin(ctx, strings.NewReader(deletes.String()), "update-ref", "--stdin"); err != nil {
 			return fmt.Errorf("delete checkout refs: %w", err)
@@ -831,11 +833,11 @@ func finishCanonicalGitDir(ctx context.Context, root string, pack *engineutil.Gi
 		for _, remote := range pack.Remotes {
 			entry := GitRemote{Name: remote.Name, URL: remote.Url, PushURL: remote.PushUrl}
 			remotes = append(remotes, entry)
-			if err := writeGitCheckoutRemote(ctx, gitutil.NewGitCLI(gitutil.WithDir(root)), entry); err != nil {
+			if err := writeGitCheckoutRemote(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(root)), entry); err != nil {
 				return err
 			}
 		}
-		if err := writeGitRemoteSelection(ctx, gitutil.NewGitCLI(gitutil.WithDir(root)), remotes, pack.UpstreamRemote); err != nil {
+		if err := writeGitRemoteSelection(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(root)), remotes, pack.UpstreamRemote); err != nil {
 			return err
 		}
 	} else if originURL != "" {

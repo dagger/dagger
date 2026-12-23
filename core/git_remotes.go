@@ -337,7 +337,7 @@ func containsWithFullHistory(ctx context.Context, refs []*GitRef) (bool, error) 
 			for _, sha := range shas {
 				args = append(args, "--negotiation-tip="+sha)
 			}
-			_, err = git.Run(ctx, append(args, url, ref.Ref.SHA)...)
+			_, err = gitReadingFrom(ctx, git, source).Run(ctx, append(args, url, ref.Ref.SHA)...)
 			return err
 		})
 		if err != nil {
@@ -357,7 +357,7 @@ func gitShallowBoundaries(ctx context.Context, git *gitutil.GitCLI) ([]string, e
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(strings.TrimSuffix(string(path), "\n"))
+	data, err := gitReadFile(git, strings.TrimSuffix(string(path), "\n"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

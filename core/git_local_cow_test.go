@@ -65,7 +65,7 @@ func freshRetainedCheckout(t *testing.T, src string, ref *gitutil.Ref) string {
 	t.Helper()
 	ctx := t.Context()
 	dest := t.TempDir()
-	source := gitutil.NewGitCLI(gitutil.WithDir(src))
+	source := gitutil.NewEngineGitCLI(gitutil.WithDir(src))
 	url, err := source.URL(ctx)
 	require.NoError(t, err)
 	remotes, upstream, err := localCheckoutRemotes(ctx, source, ref.Name, nil, nil)
@@ -104,13 +104,13 @@ func cowCopy(t testing.TB, src string) string {
 
 // cowWipeCheckout is the wipe path: root is a copy of the repository at src.
 func cowWipeCheckout(ctx context.Context, root, src string, ref *gitutil.Ref) error {
-	return cowGitCheckout(ctx, root, gitutil.NewGitCLI(gitutil.WithDir(src)), nil, nil, ref, nil)
+	return cowGitCheckout(ctx, root, gitutil.NewEngineGitCLI(gitutil.WithDir(src)), nil, nil, ref, nil)
 }
 
 // cowDeltaCheckout is the delta path: root is a copy of base's full checkout,
 // source the repository holding ref.
 func cowDeltaCheckout(ctx context.Context, root, source, base string, ref *gitutil.Ref) error {
-	git := gitutil.NewGitCLI(gitutil.WithDir(source))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 	plan, reason, err := planIncrementalGitCheckout(ctx, git, base, ref.SHA, false)
 	if err != nil {
 		return err
@@ -190,8 +190,8 @@ func TestCowGitCheckout(t *testing.T) {
 					{"config", "--local", "--list"},
 					{"status", "--porcelain", "--ignored"},
 				} {
-					want, _ := gitutil.NewGitCLI(gitutil.WithDir(baseline)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
-					got, _ := gitutil.NewGitCLI(gitutil.WithDir(root)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
+					want, _ := gitutil.NewEngineGitCLI(gitutil.WithDir(baseline)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
+					got, _ := gitutil.NewEngineGitCLI(gitutil.WithDir(root)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
 					require.Equal(t, string(want), string(got), "git %v", args)
 				}
 				gitMirrorTestRun(t, root, "fsck", "--strict", "--no-dangling")
@@ -242,8 +242,8 @@ func TestFreshGitCheckoutMatchesCheckoutAndReset(t *testing.T) {
 				{"ls-files", "--stage"},
 				{"status", "--porcelain", "--ignored"},
 			} {
-				wantOut, _ := gitutil.NewGitCLI(gitutil.WithDir(want)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
-				gotOut, _ := gitutil.NewGitCLI(gitutil.WithDir(got)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
+				wantOut, _ := gitutil.NewEngineGitCLI(gitutil.WithDir(want)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
+				gotOut, _ := gitutil.NewEngineGitCLI(gitutil.WithDir(got)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
 				require.Equal(t, string(wantOut), string(gotOut), "git %v", args)
 			}
 		})
@@ -299,8 +299,8 @@ func TestCowGitCheckoutDelta(t *testing.T) {
 				{"config", "--local", "--list"},
 				{"status", "--porcelain", "--ignored"},
 			} {
-				wantOut, _ := gitutil.NewGitCLI(gitutil.WithDir(want)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
-				got, _ := gitutil.NewGitCLI(gitutil.WithDir(root)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
+				wantOut, _ := gitutil.NewEngineGitCLI(gitutil.WithDir(want)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
+				got, _ := gitutil.NewEngineGitCLI(gitutil.WithDir(root)).New(gitutil.WithIgnoreError()).Run(ctx, args...)
 				require.Equal(t, string(wantOut), string(got), "git %v", args)
 			}
 			gitMirrorTestRun(t, root, "fsck", "--strict", "--no-dangling")
@@ -388,7 +388,7 @@ func TestCleanGitWorktree(t *testing.T) {
 		require.NoError(t, err)
 		tmp := filepath.Join(t.TempDir(), "index")
 		require.NoError(t, os.WriteFile(tmp, index, 0600))
-		require.NoError(t, run(gitutil.NewGitCLI(gitutil.WithDir(dir), gitutil.WithIndexFile(tmp))))
+		require.NoError(t, run(gitutil.NewEngineGitCLI(gitutil.WithDir(dir), gitutil.WithIndexFile(tmp))))
 	}
 	contents := func(dir string) map[string]string {
 		out := map[string]string{}
@@ -456,7 +456,7 @@ func BenchmarkCowGitCheckout(b *testing.B) {
 		}
 		stream.WriteString("\n")
 	}
-	git := gitutil.NewGitCLI(gitutil.WithDir(source))
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(source))
 	_, err := git.RunWithStdin(b.Context(), strings.NewReader(stream.String()), "fast-import", "--quiet")
 	require.NoError(b, err)
 	gitMirrorTestRun(b, source, "repack", "-a", "-d", "--quiet")
