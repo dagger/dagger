@@ -9679,22 +9679,7 @@ func (c *Cache) wait(
 		ev.KeptOverRemote = oc.keptOverRemote
 		ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
 		ev.KeptOverRemoteMergedRoute = oc.keptOverRemoteRoute
-		// What the shared call came to is every waiter's that has a span,
-		// since the waiter that ran it may have none: the record it made or
-		// was answered by, and whether a record answered it. Of identical
-		// calls in a session only one has a span, and it may be the one that
-		// joined.
-		if oc.readReport != nil {
-			ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*oc.readReport)
-		}
-		if oc.readHit {
-			// The call was answered by a record of another commit's, and
-			// nothing ran for it: a hit, found by what it read, on an entry
-			// that came from where its target did.
-			ev.Outcome = CacheOutcomeHit
-			ev.HitRoute = CacheHitRouteReadRecord
-			ev.setHitOrigin(oc.readServed.origin)
-		}
+		c.noteReadOutcome(ev, oc)
 		if !joined {
 			// What the work cost is the caller's that did it, and a span of
 			// each waiter would count it again.
