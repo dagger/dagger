@@ -1,0 +1,11 @@
+kind: Dependencies
+body: >-
+  Bump Catwalk to v3.14.4 to add Claude Sonnet and Opus 5.6, Gemini Helium,
+  and GPT-6.3 Astra on GitHub Copilot. Copilot's `eagle-bald` uses the Responses
+  API again. Models removed from the catalog, including `gpt-5` and `o3` on
+  OpenAI and Codex and `gemini-3-pro-preview` on Google, remain selectable if
+  configured explicitly but no longer have context window or cost estimates.
+time: 2026-12-23T14:05:00Z
+custom:
+  Author: vito
+  PR: "15679"

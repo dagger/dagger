@@ -62,6 +62,7 @@ func TestCatalogReasoningMode(t *testing.T) {
 		{Anthropic, "claude-sonnet-4-6", LLMReasoningEffort},
 		{OpenAI, "gpt-5.4-mini", LLMReasoningEffort},
 		{Google, "gemini-3-flash-preview", LLMReasoningEffort},
+		{Google, "gemini-helium", LLMReasoningEffort},
 		// Reasons, but no effort levels: takes a thinking budget.
 		{Anthropic, "claude-haiku-4-5-20251001", LLMReasoningBudget},
 		{Anthropic, "claude-haiku-4-5", LLMReasoningBudget},

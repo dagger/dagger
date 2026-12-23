@@ -247,7 +247,7 @@ func TestLLMMetadataTracksLiveInference(t *testing.T) {
 			var llm dagql.ObjectResult[*core.LLM]
 			require.NoError(t, dag.Select(ctx, dag.Root(), &llm,
 				dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.NewString("claude-sonnet-4-5"))}}},
-				dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("gpt-5")}}},
+				dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("gpt-6.3-astra")}}},
 			))
 			assertMetadata := func(provider, effort, smallModel string) {
 				t.Helper()
@@ -261,6 +261,7 @@ func TestLLMMetadataTracksLiveInference(t *testing.T) {
 				}
 				var window dagql.Nullable[dagql.Int]
 				require.NoError(t, dag.Select(ctx, llm, &window, dagql.Selector{Field: "contextWindow"}))
+				require.True(t, window.Valid)
 				require.Equal(t, ep.ContextWindow, int64(window.Value))
 				var small dagql.ObjectResult[*core.LLM]
 				require.NoError(t, dag.Select(ctx, llm, &small, dagql.Selector{Field: "withSmallModel"}))
