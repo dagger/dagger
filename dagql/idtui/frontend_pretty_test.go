@@ -133,7 +133,8 @@ func TestTelemetryDataRecordsExcludedFromFrontendLogs(t *testing.T) {
 	t.Run("streaming", func(t *testing.T) {
 		var output strings.Builder
 		fe := NewLogs(&output).(*frontendLogs)
-		fe.db.ImportSnapshots([]dagui.SpanSnapshot{{ID: dagui.SpanID{SpanID: knownSpanID}, Name: "known"}})
+		// a test span, whose logs the test summary keeps
+		fe.db.ImportSnapshots([]dagui.SpanSnapshot{{ID: dagui.SpanID{SpanID: knownSpanID}, Name: "known", TestCaseName: "known"}})
 		records := append(append([]sdklog.Record{}, knownRecords...), unknownRecords...)
 
 		require.NoError(t, fe.LogExporter().Export(context.Background(), records))

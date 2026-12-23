@@ -372,6 +372,9 @@ func (fe plainSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Re
 		if logs := fe.db.DrainResolvedLogs(spanID); len(logs) > 0 {
 			fe.appendLogs(spanID, logs)
 		}
+		if !testSummaryMayShow(fe.db, spanID) {
+			delete(fe.testLogs, spanID)
+		}
 	}
 	return nil
 }
@@ -425,7 +428,9 @@ func (fe plainLogExporter) Export(ctx context.Context, logs []sdklog.Record) err
 }
 
 func (fe *frontendPlain) appendLogs(spanID dagui.SpanID, records []sdklog.Record) {
-	appendTestSummaryLogRecords(fe.testLogs, fe.profile, spanID, records)
+	if testSummaryMayShow(fe.db, spanID) {
+		appendTestSummaryLogRecords(fe.testLogs, fe.profile, spanID, records)
+	}
 
 	spanDt, ok := fe.data[spanID]
 	if !ok {
