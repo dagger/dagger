@@ -54,10 +54,8 @@ The snapshot is stored as an immutable ref plus a persisted snapshot ID for relo
 
 The public `Query.http` API has two paths:
 
-1. If auth or service-host context is involved, it bypasses `HTTPState` and does a direct fetch with `FetchHTTPFile`.
+1. With an `authHeader` or an `experimentalServiceHost` argument, it bypasses `HTTPState` and does a direct fetch with `FetchHTTPFile`.
 2. Otherwise it routes through the internal persistent `_httpState` object and then `_resolve`.
-
-So the mutable-backed state object is specifically the normal unauthenticated/no-service-host path.
 
 ### How calls are keyed
 
