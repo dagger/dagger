@@ -15,6 +15,7 @@ import (
 	"dagger.io/dagger"
 	sdkcore "dagger.io/dagger/core"
 
+	telemetry "github.com/dagger/otel-go"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 
@@ -200,7 +201,10 @@ func sharedCheckTrees(spans []sharedCheckSpan) []sharedCheckTree {
 			trees[root.SpanID] = tr
 		}
 		tr.spans[id] = s
-		if s.Name == "HelloWithChecks.slowCheck" {
+		// The tree holds two spans of the check's name: its own span, which
+		// carries the check's name as an attribute, and the engine's call of the
+		// check beneath Artifact.value.
+		if s.Attrs[telemetry.CheckNameAttr] != "" {
 			tr.check = s
 		}
 	}
@@ -452,4 +456,61 @@ func (ClientSuite) TestSharedCheckBodyOutputReachesTheSessionThatJoinsIt(ctx con
 	requireOnlyTheProducerEndsTheOutput(t, recs, producer, waiter)
 	requireCopyHangsOnTheCheck(t, waiter)
 	requireWaiterJoined(t, waiter)
+}
+
+// sharedCheckFixture is the spans and output records that Cloud holds of two
+// clients' runs of the check, as a run of the check leaves them: the first
+// client ran the function, and the second copied its run. Each client's tree
+// holds two spans named after the check: the check's own span, which carries
+// the check's name as an attribute and holds the function's output, and the
+// engine's call of the check beneath Artifact.value, which holds nothing.
+func sharedCheckFixture(marker string) ([]sharedCheckSpan, []sharedCheckRecord) {
+	var spans []sharedCheckSpan
+	var recs []sharedCheckRecord
+	span := func(id, parent, name string, attrs map[string]string) {
+		spans = append(spans, sharedCheckSpan{SpanID: id, ParentID: parent, Name: name, Attrs: attrs})
+	}
+	checkName := map[string]string{telemetry.CheckNameAttr: "dag://#HelloWithChecks.slowCheck"}
+	for _, client := range []string{"first", "second"} {
+		waiter := client == "second"
+		span(client+"-root", "unseen", "dagger --progress=plain check slow-check", nil)
+		span(client+"-checks", client+"-root", "checks", nil)
+		span(client+"-query", client+"-checks", "POST /query", nil)
+		span(client+"-check", client+"-query", "HelloWithChecks.slowCheck", checkName)
+		span(client+"-artifact-query", client+"-checks", "POST /query", nil)
+		span(client+"-artifact", client+"-artifact-query", "Artifact.value", nil)
+		span(client+"-call", client+"-artifact", "HelloWithChecks.slowCheck", nil)
+		if waiter {
+			copied := map[string]string{telemetryattrs.TelemetryCopyOfAttr: "first-exec"}
+			span(client+"-exec", client+"-check", "Container.withExec", copied)
+			span(client+"-run", client+"-check", core.CheckRunSpanName, nil)
+			span(client+"-function", client+"-run", "HelloWithChecks.__check_slowCheck",
+				map[string]string{telemetryattrs.CacheOutcomeAttr: telemetryattrs.CacheOutcomeJoined})
+			span(client+"-waiting", client+"-function", "waiting on another session", nil)
+		} else {
+			span(client+"-exec", client+"-check", "Container.withExec", nil)
+			span(client+"-run", client+"-check", core.CheckRunSpanName, nil)
+			recs = append(recs, sharedCheckRecord{EOF: true, SpanID: client + "-check"})
+		}
+		for _, line := range []string{"start", "end"} {
+			recs = append(recs, sharedCheckRecord{Body: marker + "-" + line + "\n", SpanID: client + "-exec"})
+		}
+	}
+	return spans, recs
+}
+
+// Each client's check span is the one that carries the check's name, not the
+// engine's call of the check, whose span has the same name. sharedCheckTrees
+// visits the spans in the order of a map, which differs from one call to the
+// next, so a tree that can keep the wrong span does so in some of these calls.
+func (ClientSuite) TestSharedCheckTreesKeepTheCheckSpanOfEachClient(ctx context.Context, t *testctx.T) {
+	marker := rand.Text()
+	spans, recs := sharedCheckFixture(marker)
+	for range 50 {
+		trees := sharedCheckTrees(spans)
+		producer, waiter := producerAndWaiter(t, trees)
+		require.Equal(t, "first-check", producer.check.SpanID)
+		require.Equal(t, "second-check", waiter.check.SpanID)
+		require.Empty(t, sharedCheckMissing(marker, trees, recs))
+	}
 }
