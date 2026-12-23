@@ -96,6 +96,10 @@ type TraceImporter struct {
 	// and the imported one has to get out of the way.
 	KeepRoots bool
 
+	// Observe, if set before the import begins, is given each batch of spans
+	// ahead of the span sink, in the order the sink receives them.
+	Observe func([]*tracepb.ResourceSpans)
+
 	// exportMu serializes the importer's exports to its span sink. An
 	// exporter is never called concurrently (OpenTelemetry's exporter
 	// contract, which a dagui.DB relies on), but callers import from several
@@ -159,7 +163,15 @@ func (imp *TraceImporter) ImportSpans(ctx context.Context, req *coltracepb.Expor
 
 	imp.exportMu.Lock()
 	defer imp.exportMu.Unlock()
-	return imp.sinks.Spans.ExportSpans(ctx, telemetry.SpansFromPB(req.GetResourceSpans()))
+	return imp.exportLocked(ctx, req.GetResourceSpans())
+}
+
+// exportLocked hands a batch of spans to the sink. The caller holds exportMu.
+func (imp *TraceImporter) exportLocked(ctx context.Context, batch []*tracepb.ResourceSpans) error {
+	if imp.Observe != nil {
+		imp.Observe(batch)
+	}
+	return imp.sinks.Spans.ExportSpans(ctx, telemetry.SpansFromPB(batch))
 }
 
 func (imp *TraceImporter) noteLocked(resource *tracepb.ResourceSpans, scope *tracepb.ScopeSpans, span *tracepb.Span) {
@@ -309,7 +321,7 @@ func (imp *TraceImporter) seal(ctx context.Context, fixed uint64) error {
 		return nil
 	}
 	imp.exportMu.Lock()
-	err := imp.sinks.Spans.ExportSpans(ctx, telemetry.SpansFromPB(groups))
+	err := imp.exportLocked(ctx, groups)
 	imp.exportMu.Unlock()
 	if err != nil {
 		// Keep the unfinished set for a retry; enqueue failure is not sealing.

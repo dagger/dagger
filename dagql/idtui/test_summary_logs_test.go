@@ -51,9 +51,9 @@ func testSummaryRecord(id dagui.SpanID) sdklog.Record {
 	return frontendTestLogRecord(id.SpanID, attribute.StringValue("output\n"))
 }
 
-// The plain, logs and dots frontends keep a second copy of a span's logs for
-// the test summary. Kept for every span, it grows with the trace.
-func TestFrontendsKeepOnlyTheLogsTheTestSummaryMayShow(t *testing.T) {
+// The plain frontend keeps a second copy of a span's logs for the test
+// summary. Kept for every span, it grows with the trace.
+func TestPlainKeepsOnlyTheLogsTheTestSummaryMayShow(t *testing.T) {
 	var (
 		root    = prettyTestSpanID(1)
 		step    = prettyTestSpanID(2)
@@ -69,60 +69,84 @@ func TestFrontendsKeepOnlyTheLogsTheTestSummaryMayShow(t *testing.T) {
 		testSummarySpan(early, root, true),
 	}.Snapshots()
 
-	for name, newFrontend := range map[string]func() (Frontend, map[dagui.SpanID]*Vterm){
-		"logs": func() (Frontend, map[dagui.SpanID]*Vterm) {
-			fe := NewLogs(io.Discard).(*frontendLogs)
-			return fe, fe.logs.testLogs
-		},
-		"plain": func() (Frontend, map[dagui.SpanID]*Vterm) {
-			fe := NewPlain(io.Discard).(*frontendPlain)
-			t.Cleanup(fe.ticker.Stop)
-			return fe, fe.testLogs
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			fe, kept := newFrontend()
-			// one span's logs arrive before it does, the rest after
-			require.NoError(t, fe.LogExporter().Export(ctx, []sdklog.Record{testSummaryRecord(early)}))
-			require.NoError(t, fe.SpanExporter().ExportSpans(ctx, spans))
-			require.NoError(t, fe.LogExporter().Export(ctx, []sdklog.Record{
-				testSummaryRecord(step), testSummaryRecord(test), testSummaryRecord(running),
-			}))
-			require.ElementsMatch(t, []dagui.SpanID{test, running}, slices.Collect(maps.Keys(kept)))
-		})
-	}
+	ctx := context.Background()
+	fe := NewPlain(io.Discard).(*frontendPlain)
+	t.Cleanup(fe.ticker.Stop)
+	// one span's logs arrive before it does, the rest after
+	require.NoError(t, fe.LogExporter().Export(ctx, []sdklog.Record{testSummaryRecord(early)}))
+	require.NoError(t, fe.SpanExporter().ExportSpans(ctx, spans))
+	require.NoError(t, fe.LogExporter().Export(ctx, []sdklog.Record{
+		testSummaryRecord(step), testSummaryRecord(test), testSummaryRecord(running),
+	}))
+	require.ElementsMatch(t, []dagui.SpanID{test, running}, slices.Collect(maps.Keys(fe.testLogs)))
 }
 
 // A span left running when the root ends is given the root's end, and its own
 // final snapshot, which may yet name it a test, can arrive after its logs.
-func TestTestSummaryKeepsLogsOfASpanLeftRunning(t *testing.T) {
+func TestPlainTestSummaryKeepsLogsOfASpanLeftRunning(t *testing.T) {
 	root, child := prettyTestSpanID(1), prettyTestSpanID(2)
-	for name, newFrontend := range map[string]func() (Frontend, map[dagui.SpanID]*Vterm){
-		"logs": func() (Frontend, map[dagui.SpanID]*Vterm) {
-			fe := NewLogs(io.Discard).(*frontendLogs)
-			return fe, fe.logs.testLogs
-		},
-		"plain": func() (Frontend, map[dagui.SpanID]*Vterm) {
-			fe := NewPlain(io.Discard).(*frontendPlain)
-			t.Cleanup(fe.ticker.Stop)
-			return fe, fe.testLogs
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			fe, kept := newFrontend()
-			export := func(stubs ...tracetest.SpanStub) {
-				t.Helper()
-				require.NoError(t, fe.SpanExporter().ExportSpans(ctx, tracetest.SpanStubs(stubs).Snapshots()))
-			}
-			export(testSummarySpan(root, dagui.SpanID{}, true))
-			export(testSummarySpan(child, root, false))
-			require.NoError(t, fe.LogExporter().Export(ctx, []sdklog.Record{testSummaryRecord(child)}))
-			export(testSummarySpan(child, root, true, semconv.TestCaseName("TestIt")))
-			require.Contains(t, kept, child)
-		})
+	ctx := context.Background()
+	fe := NewPlain(io.Discard).(*frontendPlain)
+	t.Cleanup(fe.ticker.Stop)
+	export := func(stubs ...tracetest.SpanStub) {
+		t.Helper()
+		require.NoError(t, fe.SpanExporter().ExportSpans(ctx, tracetest.SpanStubs(stubs).Snapshots()))
 	}
+	export(testSummarySpan(root, dagui.SpanID{}, true))
+	export(testSummarySpan(child, root, false))
+	require.NoError(t, fe.LogExporter().Export(ctx, []sdklog.Record{testSummaryRecord(child)}))
+	export(testSummarySpan(child, root, true, semconv.TestCaseName("TestIt")))
+	require.Contains(t, fe.testLogs, child)
+}
+
+// The logs frontend's test summary shows the logs of tests, which a span can
+// turn out to be after its logs were read: a span left running when the root
+// ends names itself one in its own final snapshot. It builds buffers for the
+// tests once it has read the whole trace.
+func TestLogsTestSummaryShowsLogsKeptWhileReading(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	var (
+		root = prettyTestSpanID(1)
+		step = prettyTestSpanID(2)
+		test = prettyTestSpanID(3)
+		left = prettyTestSpanID(4)
+	)
+	failedTest := func(id dagui.SpanID, name string) tracetest.SpanStub {
+		stub := testSummarySpan(id, root, true, semconv.TestCaseName(name), semconv.TestCaseResultStatusFail)
+		stub.Status = sdktrace.Status{Code: codes.Error}
+		return stub
+	}
+
+	var out bytes.Buffer
+	fe := NewLogs(&out).(*frontendLogs)
+	var streamed, builtWhileReading int
+	require.NoError(t, fe.Run(context.Background(), dagui.FrontendOpts{}, func(ctx context.Context) (cleanups.CleanupF, error) {
+		export := func(stubs ...tracetest.SpanStub) {
+			t.Helper()
+			require.NoError(t, fe.SpanExporter().ExportSpans(ctx, tracetest.SpanStubs(stubs).Snapshots()))
+		}
+		fe.SetPrimary(root)
+		export(testSummarySpan(root, dagui.SpanID{}, true))
+		export(testSummarySpan(left, root, false))
+		export(testSummarySpan(step, root, true), failedTest(test, "TestIt"))
+		for id, content := range map[dagui.SpanID]string{
+			step: "what the step printed\n",
+			test: "why the test failed\n",
+			left: "what the test left running printed\n",
+		} {
+			require.NoError(t, fe.LogExporter().Export(ctx, []sdklog.Record{
+				frontendTestLogRecord(id.SpanID, attribute.StringValue(content)),
+			}))
+		}
+		export(failedTest(left, "TestLeftRunning"))
+		streamed, builtWhileReading = out.Len(), len(fe.logs.testLogs)
+		return nil, nil
+	}))
+	summary := out.String()[streamed:]
+	assert.Contains(t, summary, "why the test failed")
+	assert.Contains(t, summary, "what the test left running printed")
+	assert.Zero(t, builtWhileReading, "buffers built while reading")
+	assert.ElementsMatch(t, []dagui.SpanID{test, left}, slices.Collect(maps.Keys(fe.logs.testLogs)))
 }
 
 // Dots' final report may show any span's logs, and which it shows depends on

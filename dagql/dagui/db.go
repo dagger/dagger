@@ -734,6 +734,9 @@ func (db *DB) update(span *Span) {
 	db.noteTestSpanUpdated(span)
 	db.noteRunning(span)
 	db.noteRowWaitsChange(span)
+	if db.fold != nil && db.fold.opts.Updated != nil {
+		db.fold.opts.Updated(span)
+	}
 	if span.Final {
 		// don't bump versions for final spans; leave the remote as the
 		// source of truth, lest we stray forward and miss an actual version bump
@@ -1223,7 +1226,7 @@ func (db DBMetricExporter) hasMetricsTarget(point metricdata.DataPoint[int64]) b
 // to the span it created.
 func (db *DB) SetPrimarySpan(span SpanID) {
 	db.PrimarySpan = span
-	if db.fold != nil && span.IsValid() {
+	if db.fold != nil && !db.fold.idle() && span.IsValid() {
 		// its children are the top-level rows, as a root's are, though it
 		// may have a parent: the exec a nested CLI runs in
 		db.fold.Expand(span)
@@ -1291,6 +1294,38 @@ func spanMayRollUp(span, root *Span, visit func(*Span)) bool {
 		}
 	}
 	return root == nil
+}
+
+// registerWaitTarget registers the operation span waited on, so that a view
+// holding only part of the trace knows to fetch it (see TimeBreakdownSpans),
+// and that until it does, the span's time breakdown knows the wait is
+// unresolved rather than on something outside the trace.
+func (db *DB) registerWaitTarget(span *Span, wait SpanLink) {
+	target := wait.SpanContext
+	if target.TraceID == span.TraceID && target.SpanID != span.ID &&
+		!db.fold.ignoresWaits() &&
+		// nor one on a span a folding DB holds as a stub for it
+		!db.fold.holdsWaitTarget(span.ID, target.SpanID, wait.WaitReason) {
+		db.initSpan(target.SpanID)
+	}
+}
+
+// RegisterWaitTargets registers the targets of the waits of every span the DB
+// holds, which ingesting them skipped while a fold dropped waits
+// (FoldOptions.NoWaits). A frontend does it once nothing folds any more.
+func (db *DB) RegisterWaitTargets() {
+	// Registering one adds a span, which sorts ahead of those received: order
+	// them once, after. Until then they are appended, past what this ranges
+	// over.
+	settle := db.deferSpanOrder()
+	defer settle()
+	for _, span := range db.Spans.Order {
+		for _, link := range span.Links {
+			if link.Purpose == telemetryattrs.LinkPurposeWait {
+				db.registerWaitTarget(span, link)
+			}
+		}
+	}
 }
 
 func (db *DB) initSpan(spanID SpanID) *Span {
@@ -1659,16 +1694,7 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 				addToSpanSet(&span.installSites, linked)
 			}
 		case telemetryattrs.LinkPurposeWait:
-			if linkedCtx.TraceID == span.TraceID && linkedCtx.SpanID != span.ID &&
-				// nor one on a span a folding DB holds as a stub for it
-				!db.fold.holdsWaitTarget(span.ID, linkedCtx.SpanID, linked.WaitReason) {
-				// Register the operation the span waited on, so that a view
-				// holding only part of the trace knows to fetch it (see
-				// TimeBreakdownSpans), and that until it does, the span's
-				// time breakdown knows the wait is unresolved rather than on
-				// something outside the trace.
-				db.initSpan(linkedCtx.SpanID)
-			}
+			db.registerWaitTarget(span, linked)
 		case telemetry.LinkPurposeErrorOrigin:
 			if linkedCtx.SpanID == span.ID {
 				// defense in depth; it's technically possible to link to yourself, and

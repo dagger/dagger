@@ -25,6 +25,7 @@ import (
 	"github.com/dagger/dagger/util/cleanups"
 	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
+	"go.opentelemetry.io/otel/trace"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -316,6 +317,7 @@ func traceRunSource(ctx context.Context, tf idtui.TraceFrontend, traceID string,
 	// outlive; it is not a pre-report drain.
 	var streamFg fetchGroup
 	loader := newTraceLoader(ctx, source, traceID)
+	loader.foldReplay(Frontend)
 	cleanup := func() error {
 		cancel()
 		_ = loader.wait()
@@ -744,6 +746,20 @@ type traceLoader struct {
 	// they keep working while the TUI is interactive (-E).
 	sem chan struct{}
 	fg  fetchGroup
+}
+
+// foldReplay has a frontend that prints the trace as it reads it, and so gets
+// the whole of it, fold what it is about to be given.
+func (l *traceLoader) foldReplay(fe idtui.Frontend) {
+	replay, ok := fe.(idtui.ReplayFrontend)
+	if !ok {
+		return
+	}
+	id, err := trace.TraceIDFromHex(l.traceID)
+	if err != nil {
+		return // the fetch reports it
+	}
+	l.importer.Observe = replay.FoldReplay(dagui.TraceID{TraceID: id})
 }
 
 func newTraceLoader(ctx context.Context, client tracesource.Source, traceID string) *traceLoader {

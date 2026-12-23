@@ -141,6 +141,27 @@ type FoldOptions struct {
 	// since Fold.RetainAsked last ran (see fold_args.go): the frontend is to
 	// run it once its frame is drawn. Nil leaves it to the frontend.
 	Asked func()
+	// RetainFailed retains every span that ends in an error, whatever the
+	// policy says of it: also one that was canceled, or whose error a
+	// boundary above it contains. It also retains a span that arrives canceled,
+	// or running after its root ended: what the DB takes from that, a canceled
+	// mark on its causes and its time up to the root's end, outlives a later
+	// snapshot that withdraws it.
+	RetainFailed bool
+	// NoWaits drops the spans' wait links, for a frontend that shows no time
+	// breakdown: nothing is retained for them.
+	NoWaits bool
+	// Updated is called with each span the DB holds as it changes: for a
+	// frontend that keeps the spans it shows expanded.
+	Updated func(*Span)
+	// CacheCalls lets a span keep what rendering makes of its receivers, for
+	// good, as in a DB that folds nothing, while nothing asked about waits to
+	// be read back: for a frontend that then renders again.
+	CacheCalls bool
+	// Idle reports that nothing is to fold yet. Until it returns false the DB
+	// retains every span, wait links included, and reads them as one that
+	// folds nothing does. Nil folds from the start.
+	Idle func() bool
 }
 
 // WithFold builds a DB that folds the spans opts.Retain doesn't retain (see
@@ -152,6 +173,17 @@ func WithFold(opts FoldOptions) DBOption {
 			opts.Retain = RetainRendered
 		}
 		db.fold = &Fold{db: db, opts: opts, ingesting: noSpan, root: noSpan}
+	}
+}
+
+// StartFold turns fold-on-ingest on (see WithFold) for a DB already built,
+// for a frontend that learns only once it runs that the trace it is about to
+// receive can be read back. What the DB holds by then stays as it is, so
+// opts.Foldable must rule out the traces of those spans.
+func (db *DB) StartFold(opts FoldOptions) {
+	WithFold(opts)(db)
+	if db.RootSpan != nil {
+		db.fold.root = db.fold.intern(db.RootSpan.ID)
 	}
 }
 
@@ -771,6 +803,9 @@ func (f *Fold) ingest(info foldInfo, fill bool) bool { //nolint:gocyclo // one p
 		return false
 	}
 	first := st&foldReceived == 0
+	if f.ignoresWaits() {
+		info.waits, info.foreignWaits = nil, false
+	}
 	f.state[i] |= foldReceived | info.flags
 	if info.copied {
 		if f.copies == nil {
@@ -829,7 +864,8 @@ func (f *Fold) ingest(info foldInfo, fill bool) bool { //nolint:gocyclo // one p
 	if !retained {
 		f.setCategory(i, info.cat)
 		// a root is the primary row, until another is set
-		if !info.parent.IsValid() || f.shouldRetain(i) || f.isWanted(info) || f.linkedByOutput(info) || (f.opts.Foldable != nil && !f.opts.Foldable(info.trace)) {
+		lasting := info.failed || info.cat == stateCanceled
+		if f.idle() || !info.parent.IsValid() || f.shouldRetain(i) || f.isWanted(info) || f.linkedByOutput(info) || (f.opts.RetainFailed && lasting) || (f.opts.Foldable != nil && !f.opts.Foldable(info.trace)) {
 			f.promote(i, i)
 			retained = true
 		}
@@ -889,6 +925,9 @@ func (f *Fold) shouldRetain(i uint32) bool {
 // as work; and the execs beneath plumbing, among which the process is found
 // (functionProcess).
 func (f *Fold) neededForWaits(i uint32) bool {
+	if f.opts.NoWaits {
+		return false
+	}
 	st := f.state[i]
 	if st&(foldWaitLinks|foldFunctionPlumbing) != 0 {
 		return true
@@ -986,7 +1025,9 @@ func (f *Fold) link(i, p uint32) {
 		if a, ok := f.nearestRetained(p); ok {
 			sub := f.owned(i)
 			f.addOwn(a, sub.foldCounts, 1)
-			f.aggOf(a).running += sub.running
+			if sub.running != 0 {
+				f.aggOf(a).running += sub.running
+			}
 		}
 	}
 }
@@ -1244,18 +1285,26 @@ func (f *Fold) promote(i, have uint32) {
 		if f.parent[j] != 0 {
 			if r, ok := f.nearestRetained(f.parent[j] - 1); ok {
 				f.addOwn(r, sub.foldCounts, -1)
-				f.aggOf(r).running -= sub.running
+				if sub.running != 0 {
+					f.aggOf(r).running -= sub.running
+				}
 			}
 		}
 		f.state[j] |= foldRetained
 		span := f.spanOf(j)
 		f.addOwn(j, sub.foldCounts, 1)
-		agg := f.aggOf(j)
-		agg.running += sub.running
+		var children int32
 		for c := f.firstChild[j]; c != 0; c = f.nextSib[c-1] {
 			if f.state[c-1]&(foldRetained|foldReceived) == foldReceived {
-				agg.children++
+				children++
 			}
+		}
+		// an aggregate only where something is folded: a DB that hasn't
+		// begun folding (FoldOptions.Idle) retains every span through here
+		if sub.running != 0 || children != 0 {
+			agg := f.aggOf(j)
+			agg.running += sub.running
+			agg.children += children
 		}
 		if f.state[j]&foldHasLogs != 0 {
 			span.HasLogs = true
@@ -1392,6 +1441,46 @@ func (f *Fold) Retain(ids ...SpanID) {
 		f.promote(f.intern(id), noSpan)
 	}
 	f.finishBatch()
+}
+
+// RetainCreators retains the spans that produced output, reading the folded
+// ones back, and those still to come. What the DB links by output -- a span
+// resuming it, a log record naming it -- then goes to the creator it would in
+// a DB that folds nothing, the one that started last.
+func (f *Fold) RetainCreators(output string) {
+	f.ask(output, digestOutput)
+	f.RetainAsked()
+}
+
+// MissingParent returns the parent of folded span id, if that parent hasn't
+// been received. The DB reads such a parent as a span of its own, so the
+// span may show however its own ancestors turn out.
+func (f *Fold) MissingParent(id SpanID) (SpanID, bool) {
+	i, ok := f.lookup(id)
+	if !ok || f.state[i]&(foldReceived|foldRetained) != foldReceived {
+		return SpanID{}, false
+	}
+	p := f.parent[i]
+	if p == 0 || f.state[p-1]&foldReceived != 0 {
+		return SpanID{}, false
+	}
+	return f.spans[p-1], true
+}
+
+// idle reports whether nothing folds yet (FoldOptions.Idle).
+func (f *Fold) idle() bool {
+	return f.opts.Idle != nil && f.opts.Idle()
+}
+
+// cachesCalls reports whether a span may keep what it just made of another
+// call: always in a DB that folds nothing (a nil f).
+func (f *Fold) cachesCalls() bool {
+	return f == nil || f.idle() || f.opts.CacheCalls && !f.Asked()
+}
+
+// ignoresWaits reports whether the DB drops wait links (FoldOptions.NoWaits).
+func (f *Fold) ignoresWaits() bool {
+	return f != nil && f.opts.NoWaits && !f.idle()
 }
 
 // IsFolded reports whether span id was received and folded.
