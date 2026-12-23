@@ -513,7 +513,7 @@ func TestCacheCrossSessionRunTakesOverTheTermSlotOfAStaleRun(t *testing.T) {
 	c.egraphRanks[aClass]++
 	c.egraphMu.Unlock()
 	bIdentity := requestIdentityOf(t, c, bReq)
-	assert.Equal(t, aRun.sharedTerm, c.probeSharedRun(f.ctx("b"), bReq, bIdentity).term, "B's term is the one A was indexed under")
+	assert.Equal(t, aRun.sharedTerm, c.probeSharedRun(f.ctx("b"), bIdentity).term, "B's term is the one A was indexed under")
 	_, ok, err := c.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bIdentity.recipe, bReq.ExtraDigests)
 	assert.NilError(t, err)
 	assert.Assert(t, !ok, "B's own digests find no entry, A's included")
@@ -570,7 +570,7 @@ func TestCacheCrossSessionRunKeepsItsTermSlotWhenACallCannotUseIt(t *testing.T) 
 	// B lacks the handle, so it runs its call, and the run of A keeps its slot
 	// while B's run is going.
 	bReq := f.requestOn("b", bIn)
-	assert.Equal(t, aRun.sharedTerm, f.cache.probeSharedRun(f.ctx("b"), bReq, requestIdentityOf(t, f.cache, bReq)).term,
+	assert.Equal(t, aRun.sharedTerm, f.cache.probeSharedRun(f.ctx("b"), requestIdentityOf(t, f.cache, bReq)).term,
 		"B's term is A's, so A is a candidate of B's call")
 	second := newCacheTestGate(t)
 	bDone := f.call(f.ctx("b"), "b", bReq, f.gated(second, bReq, 2, nil))

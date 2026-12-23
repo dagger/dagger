@@ -136,11 +136,10 @@ type sharedRunProbe struct {
 	// has no equivalence class yet, so that no term can be formed. A missing term
 	// is never a key.
 	term string
-	// inputIDs are the cached results the call's frame refers to, including
-	// those its inline recipes refer to. What they require of a session is read
-	// when a call joins the run, not when the run starts, since an equivalent
-	// input can carry other requirements and they can grow while the run goes.
-	inputIDs []sharedResultID
+	// read is whether the lookup of the call read term, in the same hold of the
+	// graph lock as its miss, so that the call takes the lock no second time
+	// before it looks for a run (probeSharedRun).
+	read bool
 }
 
 // sharedCandidate is a shared run that a call may join.
@@ -154,20 +153,25 @@ type sharedCandidate struct {
 	borrowed int
 }
 
+// probeTermLocked is the digest of the term of a call with the self digest self
+// and the input digests inputs, or "" when one of its inputs has no equivalence
+// class yet. The term is computed from the request even when the lookup stopped
+// early at a candidate under the recipe digest, so that the run a call then
+// starts can be found by it. egraphMu must be held.
+func (c *Cache) probeTermLocked(self digest.Digest, inputs []digest.Digest) string {
+	if classes, missing := c.termInputClassesLocked(inputs); missing < 0 {
+		return calcEgraphTermDigest(self, classes)
+	}
+	return ""
+}
+
 // probeSharedRun reads what the graph says of a call that may start or join a
-// shared run.
-func (c *Cache) probeSharedRun(ctx context.Context, req *CallRequest, id requestIdentity) sharedRunProbe {
+// shared run. A call whose lookup missed under the write lock reads it here,
+// since the lookup did not.
+func (c *Cache) probeSharedRun(ctx context.Context, id requestIdentity) sharedRunProbe {
 	read := c.lookupReadLockGraph(ctx)
 	defer read.Unlock()
-	var probe sharedRunProbe
-	// The term is computed from the request even when the lookup stopped early
-	// at a candidate under the recipe digest, so that the run this call then
-	// starts can be found by it.
-	if classes, missing := c.termInputClassesLocked(id.inputs); missing < 0 {
-		probe.term = calcEgraphTermDigest(id.self, classes)
-	}
-	probe.inputIDs = frameResultIDs(req.ResultCall)
-	return probe
+	return sharedRunProbe{term: c.probeTermLocked(id.self, id.inputs)}
 }
 
 // unionRequiredResources adds what res requires to the set into, which it may
@@ -282,7 +286,6 @@ func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe 
 	oc.sharedTerm = probe.term
 	oc.termSelf = id.self
 	oc.termInputs = id.inputs
-	oc.inputIDs = probe.inputIDs
 	if c.sharedRunsByRecipe == nil {
 		c.sharedRunsByRecipe = make(map[digest.Digest]*ongoingCall)
 	}
@@ -534,13 +537,24 @@ func (c *Cache) bindRunToProducer(oc *ongoingCall) {
 	}
 }
 
+// resultInputIDs are the cached results the run's call refers to in its frame,
+// including those its inline recipes refer to. What they require of a session is
+// read when a call joins the run, not when the run starts, since an equivalent
+// input can carry other requirements and they can grow while the run goes. The
+// frame is read on first use, not when the run starts: a run no other session
+// asks to join never needs it.
+func (oc *ongoingCall) resultInputIDs() []sharedResultID {
+	oc.inputIDsOnce.Do(func() { oc.inputIDs = frameResultIDs(oc.producerReq.ResultCall) })
+	return oc.inputIDs
+}
+
 // requiredByRunLocked is the session resource handles that the run's result
 // requires so far: what its input results require now, and what the results its
 // resolver borrowed session resources through require. The caller holds the
 // graph lock.
 func (c *Cache) requiredByRunLocked(oc *ongoingCall, borrowed []*sharedResult) *set.TreeSet[SessionResourceHandle] {
 	var required *set.TreeSet[SessionResourceHandle]
-	for _, inputID := range oc.inputIDs {
+	for _, inputID := range oc.resultInputIDs() {
 		required = unionRequiredResources(required, c.resultsByID[inputID])
 	}
 	for _, res := range borrowed {
@@ -614,7 +628,7 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
-		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs)
+		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil)
 		switch {
 		case err != nil:
 			fw.decision = foreignDecision{err: err}

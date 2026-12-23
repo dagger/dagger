@@ -3858,6 +3858,10 @@ type Cache struct {
 	// structural ref's target can be collected out from under the
 	// publication.
 	testBeforePublicationIndex func(*ongoingCall)
+	// testAfterLookupMiss runs in a call whose lookup missed, before it looks
+	// for a run to join: the window in which the run of an identical call can
+	// end (getOrInitCallInner).
+	testAfterLookupMiss func(*CallRequest)
 	// publication hook: a publication found its recipe's current entry still
 	// attaching and is about to wait for that attachment
 	// (initCompletedResult).
@@ -5088,14 +5092,17 @@ type ongoingCall struct {
 	// touches them, and it ends them once the waiters are woken.
 	foreignOperations []cacheOperation
 	// sharedRecipe, sharedTerm, termSelf and termInputs are what a run that takes
-	// callers of other sessions is found by, and inputIDs the cached results its
-	// call's frame refers to, whose session resource requirements a call joining
-	// the run reads (indexSharedRunLocked). They are set before the run is
-	// indexed and never change.
+	// callers of other sessions is found by (indexSharedRunLocked). They are set
+	// before the run is indexed and never change. inputIDs are the cached results
+	// its call's frame refers to, whose session resource requirements a call
+	// joining the run reads: read from the frame when first needed
+	// (resultInputIDs), which only a call of another session that may join the
+	// run needs.
 	sharedRecipe digest.Digest
 	sharedTerm   string
 	termSelf     digest.Digest
 	termInputs   []digest.Digest
+	inputIDsOnce sync.Once
 	inputIDs     []sharedResultID
 	// joinClosed is set under callsMu when the run stops taking joins: it
 	// failed, or published, or every waiter left.
@@ -8538,7 +8545,22 @@ func (c *Cache) getOrInitCallInner(
 	}
 	identity := requestIdentity{recipe: callDigest, self: requestSelf, inputs: requestInputs, inputRefs: requestInputRefs}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	// A call joins a run of another session only if it takes callers of other
+	// sessions itself: its request allows it, and its concurrency key is its
+	// session, so nothing narrower than the session decides who may share it.
+	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
+		req.ConcurrencyKey == sessionID && !req.ListItem
+	// A call that may share a run reads what it needs of the graph in the hold
+	// of the lock that its lookup takes. Between that lookup and its check of
+	// ongoingCalls it takes no lock that a run's indexing holds: the run that
+	// the call's twin started could otherwise end while the call waits for it,
+	// and the call would find no run to join.
+	var probe sharedRunProbe
+	var probeOut *sharedRunProbe
+	if shareable {
+		probeOut = &probe
+	}
+	hitRes, hit, err := c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, probeOut)
 	if err != nil {
 		return nil, err
 	}
@@ -8556,15 +8578,12 @@ func (c *Cache) getOrInitCallInner(
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
-
-	// A call joins a run of another session only if it takes callers of other
-	// sessions itself: its request allows it, and its concurrency key is its
-	// session, so nothing narrower than the session decides who may share it.
-	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
-		req.ConcurrencyKey == sessionID && !req.ListItem
-	var probe sharedRunProbe
-	if shareable {
-		probe = c.probeSharedRun(ctx, req, identity)
+	if c.testAfterLookupMiss != nil {
+		c.testAfterLookupMiss(req)
+	}
+	if shareable && !probe.read {
+		// The lookup missed under the write lock, so it read nothing.
+		probe = c.probeSharedRun(ctx, identity)
 	}
 
 	var (
