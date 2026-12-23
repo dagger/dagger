@@ -382,10 +382,15 @@ func (build *storedBundleBuild) transferredKeptReads(reads []*keptRead) []Transf
 }
 
 // transferredReturnedReads is what a bundle carries of the records the Cloud
-// keeps of the calls that returned res (TransferredValue.ReturnedReads).
-// Requires egraphMu.
+// keeps of the calls that returned res (TransferredValue.ReturnedReads): where
+// the walk hashed them, what it chose for the row then (rowReads). Requires
+// egraphMu.
 func (build *storedBundleBuild) transferredReturnedReads(res *sharedResult) []TransferredRead {
-	return build.transferredKeptReads(res.returnedReadsLocked())
+	chosen, ok := build.rowReads[res.id]
+	if !ok {
+		chosen.reads = res.returnedReadsLocked()
+	}
+	return build.transferredKeptReads(chosen.reads)
 }
 
 // returnedReadsLocked are the records kept of the calls that returned res.
