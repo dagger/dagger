@@ -14,8 +14,8 @@ import (
 )
 
 // keptReadsTestState is each record the Cloud keeps, as a bundle sends it, by
-// the entry it is kept on, and by the entry and the request of the call it is
-// kept for, each list sorted.
+// the entry it is kept on for the calls that made it, and by the entry for the
+// calls that returned it, each list sorted.
 func keptReadsTestState(t *testing.T, c *Cache) map[string][]string {
 	t.Helper()
 	c.egraphMu.RLock()
@@ -36,8 +36,8 @@ func keptReadsTestState(t *testing.T, c *Cache) map[string][]string {
 		add(fmt.Sprint(id), reads)
 	}
 	for id, res := range c.resultsByID {
-		for request, call := range res.keptCallsLocked() {
-			add(fmt.Sprintf("%d/%s", id, request), call.reads)
+		if returned := res.returnedReadsLocked(); len(returned) > 0 {
+			add(fmt.Sprintf("%d/returned", id), returned)
 		}
 	}
 	return out
@@ -61,9 +61,7 @@ func keptReadsTestBytes(c *Cache) int64 {
 		add(reads)
 	}
 	for _, res := range c.resultsByID {
-		for _, call := range res.keptCallsLocked() {
-			add(call.reads)
-		}
+		add(res.returnedReadsLocked())
 	}
 	return bytes
 }
@@ -160,10 +158,10 @@ func TestTheCloudKeepsTheReadRecordsOfTheEntriesItMerges(t *testing.T) {
 	require.Equal(t, keptReadsTestBytes(cloud), estimate)
 }
 
-// A record the Cloud keeps once is kept once: a record of the call it has
-// changes nothing, so its entry is not stamped, and a record past the most a
-// call may have is left out.
-func TestTheCloudKeepsEachReadRecordOnceAndNoMoreThanACallMayHave(t *testing.T) {
+// A record the Cloud keeps once is kept once: a record it has changes nothing,
+// so its entry is not stamped, and a record past the most the calls that made
+// an entry may have is left out.
+func TestTheCloudKeepsEachReadRecordOnceAndNoMoreThanAnEntrysCallsMayHave(t *testing.T) {
 	t.Parallel()
 	h := newReadTransferTest(t)
 	h.index(true, "one")
@@ -176,24 +174,24 @@ func TestTheCloudKeepsEachReadRecordOnceAndNoMoreThanACallMayHave(t *testing.T) 
 	cloud.egraphMu.Lock()
 	defer cloud.egraphMu.Unlock()
 	base := bundle.Values[0].Reads[0]
-	for i := range maxKeptReadsPerCall - 1 {
+	for i := range maxKeptReadsPerEntry - 1 {
 		read := base
 		read.Answers = [][]string{{readTransferAnswer(fmt.Sprint("another ", i))}}
 		before := entry.changedAt
-		require.True(t, cloud.keepReadLocked(entry, nil, keptReadsTestPrepared(t, cloud, read)), "a record the call hasn't")
+		require.True(t, cloud.keepReadLocked(entry, keptReadsTestPrepared(t, cloud, read)), "a record the entry hasn't")
 		require.Greater(t, entry.changedAt, before, "a record stamps the entry")
 		require.Equal(t, StampKeptReads, entry.stampCause)
 	}
-	require.Len(t, cloud.keptReads[entry.id], maxKeptReadsPerCall)
+	require.Len(t, cloud.keptReads[entry.id], maxKeptReadsPerEntry)
 
 	before := entry.changedAt
-	require.False(t, cloud.keepReadLocked(entry, nil, keptReadsTestPrepared(t, cloud, base)), "a record the call has")
+	require.False(t, cloud.keepReadLocked(entry, keptReadsTestPrepared(t, cloud, base)), "a record the entry has")
 	past := base
 	past.Answers = [][]string{{readTransferAnswer("past the most")}}
-	require.False(t, cloud.keepReadLocked(entry, nil, keptReadsTestPrepared(t, cloud, past)), "a record past the most")
+	require.False(t, cloud.keepReadLocked(entry, keptReadsTestPrepared(t, cloud, past)), "a record past the most")
 	require.Equal(t, before, entry.changedAt, "neither stamps the entry")
-	require.Len(t, cloud.keptReads[entry.id], maxKeptReadsPerCall)
-	require.Equal(t, maxKeptReadsPerCall, cloud.keptReadPlans[h.plan.Digest].refs)
+	require.Len(t, cloud.keptReads[entry.id], maxKeptReadsPerEntry)
+	require.Equal(t, maxKeptReadsPerEntry, cloud.keptReadPlans[h.plan.Digest].refs)
 }
 
 // A merge leaves out a record that can't be made again, with the entry and the
@@ -220,48 +218,78 @@ func TestTheCloudLeavesOutAReadRecordItCannotMakeAgain(t *testing.T) {
 	require.Equal(t, map[digest.Digest]int{h.plan.Digest: 1}, keptReadsTestPlanRefs(cloud))
 }
 
-// A record kept for a call that is dropped goes with it, and the call that
-// stays of its term takes the records of the call that goes, once.
-func TestAKeptCallsRecordsGoWithItOrToTheCallOfItsTerm(t *testing.T) {
+// The records of the calls that returned an entry are the entry's: they stay
+// when a call that reported one is dropped. Of one function for one set of the
+// inputs it doesn't read the entry keeps as many as an engine keeps plans, and
+// of all of them as many as it keeps calls. One past either takes the place of
+// the one reported longest ago.
+func TestAnEntryKeepsTheReturnedReadsReportedLast(t *testing.T) {
 	t.Parallel()
-	h := newReadTransferTest(t)
-	h.index(true, "one")
-	h.index(true, "two")
-	h.index(true, "three")
-	reads := exportTestBundle(t, h.ctx, h.a, h.value).Values[0].Reads
-	require.Len(t, reads, 3)
-	ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
-	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
+	ctx, cloud, _, number := storedReadsTestCloud(t)
+	now := time.Now()
+	cloud.clock = func() time.Time { return now }
 	test := newCallRecordTest(t, ctx, cloud)
 	test.attach(t, ctx, test.span(t, true, 0))
-	entry := storedBundleTestEntry(cloud, test.number)
+	entry := storedBundleTestEntry(cloud, number)
+	called := storedBundleTestEntry(cloud, test.number)
+	base := storedReadsTestRead(t, "base", 0)
+	read := func(answer string) TransferredRead {
+		out := base
+		out.Answers = [][]string{{readTransferAnswer(answer)}}
+		return out
+	}
+	keep := func(entry *sharedResult, read TransferredRead) bool {
+		prepared := keptReadsTestPrepared(t, cloud, read)
+		cloud.egraphMu.Lock()
+		defer cloud.egraphMu.Unlock()
+		now = now.Add(time.Second)
+		return cloud.keepReturnedReadLocked(entry, prepared)
+	}
+	has := func(entry *sharedResult, read TransferredRead) bool {
+		key := keptReadsTestPrepared(t, cloud, read).key
+		cloud.egraphMu.RLock()
+		defer cloud.egraphMu.RUnlock()
+		return slices.ContainsFunc(entry.returnedReadsLocked(), func(r *keptRead) bool { return r.key == key })
+	}
+
+	// One function, one set of inputs.
+	for i := range maxReadPlansPerInputs {
+		require.True(t, keep(entry, read(fmt.Sprint(i))))
+	}
+	require.False(t, keep(entry, read("0")), "a record the entry has is only reported again")
+	require.True(t, keep(entry, read("one more")))
+	require.True(t, has(entry, read("0")), "reported again, so not the oldest")
+	require.False(t, has(entry, read("1")), "the one reported longest ago gave way")
+	cloud.egraphMu.RLock()
+	require.Len(t, entry.returnedReadsLocked(), maxReadPlansPerInputs)
+	cloud.egraphMu.RUnlock()
+
+	// Another function's records, and as many as the entry may keep in all:
+	// the call that is kept on the entry stays, and the records have no tie to
+	// it.
+	of := func(i int) TransferredRead {
+		out := base
+		out.Base = digest.FromString(fmt.Sprint("function ", i))
+		return out
+	}
+	for i := range maxKeptReturnedReadsPerEntry {
+		require.True(t, keep(called, of(i)))
+	}
+	require.True(t, keep(called, of(maxKeptReturnedReadsPerEntry)))
+	cloud.egraphMu.RLock()
+	require.Len(t, called.returnedReadsLocked(), maxKeptReturnedReadsPerEntry)
+	cloud.egraphMu.RUnlock()
+	require.False(t, has(called, of(0)))
+	require.True(t, has(called, of(1)))
 
 	cloud.egraphMu.Lock()
-	defer cloud.egraphMu.Unlock()
-	require.Len(t, entry.keptCallsLocked(), 1)
-	var call *keptCall
-	for _, kept := range entry.keptCallsLocked() {
-		call = kept
+	for _, call := range called.keptCallsLocked() {
+		cloud.dropKeptCallLocked(called, call)
 	}
-	for _, read := range reads[:2] {
-		require.True(t, cloud.keepReadLocked(entry, call, keptReadsTestPrepared(t, cloud, read)))
-	}
-	other := &keptCall{}
-	for _, read := range reads[1:] {
-		require.True(t, cloud.keepReadLocked(entry, other, keptReadsTestPrepared(t, cloud, read)))
-	}
-	require.Equal(t, 4, cloud.keptReadPlans[h.plan.Digest].refs)
-
-	// reads[1] is the call's and the other's: it is kept once, and the other's
-	// second is taken.
-	cloud.moveKeptReadsLocked(other, call)
-	require.Empty(t, other.reads)
-	require.Len(t, call.reads, 3)
-	require.Equal(t, 3, cloud.keptReadPlans[h.plan.Digest].refs, "the record the call had is released")
-
-	cloud.dropKeptCallLocked(entry, call)
-	require.Empty(t, call.reads)
-	require.Empty(t, cloud.keptReadPlans, "no record reads by the plan now")
+	require.Empty(t, called.keptCallsLocked())
+	require.Len(t, called.returnedReadsLocked(), maxKeptReturnedReadsPerEntry, "the records stay")
+	cloud.egraphMu.Unlock()
+	require.Equal(t, keptReadsTestBytes(cloud), keptReadsTestEstimate(cloud), "what gave way is not counted")
 }
 
 // An entry the Cloud collects takes its records and the plans only they read by
@@ -329,8 +357,8 @@ func TestACloudEntryReplacedInPlaceKeepsNoReadRecordsOfTheValueItReplaced(t *tes
 	require.Equal(t, keptReadsTestBytes(cloud), keptReadsTestEstimate(cloud))
 }
 
-// The Cloud's read records come back from a save: those of an entry's calls and
-// of a call that returned it, each plan once, as they were, and a save that
+// The Cloud's read records come back from a save: those of the calls that made
+// an entry and of those that returned one, each plan once, as they were, and a save that
 // writes only what changed leaves the database as a whole save would (the
 // package's full-save check). A record added after the open is saved by the
 // next save beside those that were restored.
@@ -354,26 +382,21 @@ func TestTheCloudKeepsItsReadRecordsAcrossARestart(t *testing.T) {
 	called := storedBundleTestEntry(cloud, test.number)
 	foreign := bundle.Values[0].Reads[0]
 	foreign.Answers = [][]string{{readTransferAnswer("the call's")}}
-	var request digest.Digest
 	cloud.egraphMu.Lock()
-	for dig, call := range called.keptCallsLocked() {
-		request = dig
-		require.True(t, cloud.keepReadLocked(called, call, keptReadsTestPrepared(t, cloud, foreign)))
-	}
+	require.True(t, cloud.keepReturnedReadLocked(called, keptReadsTestPrepared(t, cloud, foreign)))
 	cloud.egraphMu.Unlock()
-	require.NotEmpty(t, request)
 
 	before := keptReadsTestState(t, cloud)
 	require.Len(t, before, 2)
 	require.Len(t, before[fmt.Sprint(number)], 2)
-	require.Len(t, before[fmt.Sprintf("%d/%s", test.number, request)], 1)
+	require.Len(t, before[fmt.Sprintf("%d/returned", test.number)], 1)
 	plans := keptReadsTestPlanRefs(cloud)
 	bytes := keptReadsTestBytes(cloud)
 	require.NoError(t, cloud.Close(ctx))
 
 	ctx, cloud = storedPersistenceTestCloud(t, path)
 	require.Equal(t, CachePersistenceResetNone, cloud.PersistenceResetReason())
-	require.Equal(t, before, keptReadsTestState(t, cloud), "the records come back as they were, on the entries and the call")
+	require.Equal(t, before, keptReadsTestState(t, cloud), "the records come back as they were, on their entries")
 	require.Equal(t, plans, keptReadsTestPlanRefs(cloud), "each plan once, with a record for each that reads by it")
 	require.Equal(t, bytes, keptReadsTestBytes(cloud))
 	reads, planRows := keptReadsTestRows(t, ctx, cloud)
@@ -389,7 +412,7 @@ func TestTheCloudKeepsItsReadRecordsAcrossARestart(t *testing.T) {
 	more := bundle.Values[0].Reads[0]
 	more.Answers = [][]string{{readTransferAnswer("one more")}}
 	cloud.egraphMu.Lock()
-	require.True(t, cloud.keepReadLocked(storedBundleTestEntryLocked(cloud, number), nil, keptReadsTestPrepared(t, cloud, more)))
+	require.True(t, cloud.keepReadLocked(storedBundleTestEntryLocked(cloud, number), keptReadsTestPrepared(t, cloud, more)))
 	cloud.egraphMu.Unlock()
 	after := keptReadsTestState(t, cloud)
 	require.Len(t, after[fmt.Sprint(number)], 3)
@@ -414,56 +437,57 @@ func keptReadsTestRead(t *testing.T, name string) TransferredRead {
 }
 
 // Two calls kept as two terms that become one when their inputs' classes join
-// leave one call, the one of the first request digest, which has the records of
-// both.
-func TestTheCallThatStaysOfAJoinedTermHasTheRecordsOfTheOneThatGoes(t *testing.T) {
+// leave one call, the one reported last.
+func TestTheCallReportedLastStaysOfAJoinedTerm(t *testing.T) {
 	t.Parallel()
-	test := newReceiverCallTest(t)
-	cloud := test.cloud
-	requestA, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	inner, err := test.inner.cacheSharedResult().loadResultCall().deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	encode := func(frame *ResultCall) (digest.Digest, digest.Digest, string) {
-		t.Helper()
-		request, err := frame.deriveRecipeDigest(test.producer)
-		require.NoError(t, err)
-		self, _, err := frame.selfDigestAndInputRefs(test.producer)
-		require.NoError(t, err)
-		pb, err := frame.callPB(test.producer)
-		require.NoError(t, err)
-		encoded, err := pb.Encode()
-		require.NoError(t, err)
-		return request, self, encoded
+	for name, aLast := range map[string]bool{"the first kept": true, "the second kept": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			test := newReceiverCallTest(t)
+			cloud := test.cloud
+			requestA, err := test.frame.deriveRecipeDigest(test.producer)
+			require.NoError(t, err)
+			inner, err := test.inner.cacheSharedResult().loadResultCall().deriveRecipeDigest(test.producer)
+			require.NoError(t, err)
+			encode := func(frame *ResultCall) (digest.Digest, digest.Digest, string) {
+				t.Helper()
+				request, err := frame.deriveRecipeDigest(test.producer)
+				require.NoError(t, err)
+				self, _, err := frame.selfDigestAndInputRefs(test.producer)
+				require.NoError(t, err)
+				pb, err := frame.callPB(test.producer)
+				require.NoError(t, err)
+				encoded, err := pb.Encode()
+				require.NoError(t, err)
+				return request, self, encoded
+			}
+			requestB, selfB, encodedB := encode(receiverTestCall("b"))
+			_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: 2},
+				RemoteHolding{Recipe: inner, Request: requestB, Field: "outer", Call: encodedB, Term: &RemoteTerm{Self: selfB}})
+			require.NoError(t, err)
+			entry := storedBundleTestEntry(cloud, test.number)
+			last := requestB
+			if aLast {
+				last = requestA
+			}
+			cloud.egraphMu.Lock()
+			entry.keptCallsLocked()[last].reported += int64(time.Hour)
+			cloud.egraphMu.Unlock()
+
+			receiverB, err := receiverTestFrame("b").deriveRecipeDigest(test.producer)
+			require.NoError(t, err)
+			_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: 1},
+				RemoteHolding{Recipe: receiverB, Field: "receiver", ContentDigest: digest.FromString("receiver content")})
+			require.NoError(t, err)
+			other := callRecordTestFrame("other")
+			other.Receiver = &ResultCallRef{Call: receiverTestFrame("a")}
+			requestOther, selfOther, encodedOther := encode(other)
+			_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-a", Number: 99},
+				RemoteHolding{Recipe: inner, Request: requestOther, Field: "other", Call: encodedOther, Term: &RemoteTerm{Self: selfOther}})
+			require.NoError(t, err)
+			require.ElementsMatch(t, []digest.Digest{last, requestOther}, keptCallRequests(cloud, test.number), "one call of the joined term")
+		})
 	}
-	requestB, selfB, encodedB := encode(receiverTestCall("b"))
-	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: 2},
-		RemoteHolding{Recipe: inner, Request: requestB, Field: "outer", Call: encodedB, Term: &RemoteTerm{Self: selfB}})
-	require.NoError(t, err)
-	entry := storedBundleTestEntry(cloud, test.number)
-	cloud.egraphMu.Lock()
-	require.True(t, cloud.keepReadLocked(entry, entry.keptCallsLocked()[requestA], keptReadsTestPrepared(t, cloud, keptReadsTestRead(t, "of A's call"))))
-	require.True(t, cloud.keepReadLocked(entry, entry.keptCallsLocked()[requestB], keptReadsTestPrepared(t, cloud, keptReadsTestRead(t, "of B's call"))))
-	cloud.egraphMu.Unlock()
-
-	receiverB, err := receiverTestFrame("b").deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-b", Number: 1},
-		RemoteHolding{Recipe: receiverB, Field: "receiver", ContentDigest: digest.FromString("receiver content")})
-	require.NoError(t, err)
-	other := callRecordTestFrame("other")
-	other.Receiver = &ResultCallRef{Call: receiverTestFrame("a")}
-	requestOther, selfOther, encodedOther := encode(other)
-	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-a", Number: 99},
-		RemoteHolding{Recipe: inner, Request: requestOther, Field: "other", Call: encodedOther, Term: &RemoteTerm{Self: selfOther}})
-	require.NoError(t, err)
-	stays := min(requestA, requestB)
-	require.ElementsMatch(t, []digest.Digest{stays, requestOther}, keptCallRequests(cloud, test.number), "one call of the joined term")
-
-	cloud.egraphMu.RLock()
-	defer cloud.egraphMu.RUnlock()
-	require.Len(t, entry.keptCallsLocked()[stays].reads, 2, "the call that stays has the records of both")
-	require.Empty(t, entry.keptCallsLocked()[requestOther].reads)
 }
 
 // A row that has expired when a bundle is merged brings no records to the

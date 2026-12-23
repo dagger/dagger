@@ -357,7 +357,7 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 	// The records the Cloud keeps of what the entry's calls read go beside its
 	// record, and the record's measured size has none: a record kept changes
 	// neither of what the measure depends on.
-	w.size.Bytes += storedReadsSize(w.c.keptReads[res.id])
+	w.size.Bytes += storedReadsSize(w.c.keptReads[res.id]) + storedReturnedReadsSize(res)
 	if bytes, ok := storedValueMeasuredLocked(res); ok {
 		w.size.Bytes += bytes
 	} else {
@@ -371,7 +371,7 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 // size and the lists its inputs are named by (ValueBundle.InputDigests).
 // Requires egraphMu.
 func (w *storedSizeWalk) noteCall(kept *keptCall) {
-	w.cut.callBytes += storedCallSize(kept, len(kept.id.inputs)) + storedReadsSize(kept.reads)
+	w.cut.callBytes += storedCallSize(kept, len(kept.id.inputs))
 	for i := range kept.id.inputs {
 		w.c.storedBundleInputLocked(w.cut.build, kept.inputDigest(i))
 	}
@@ -538,7 +538,7 @@ func heldRowSizeLocked(res *sharedResult) int64 {
 	if len(res.recipeKeys) > 0 {
 		recipe = res.recipeKeys[0]
 	}
-	return heldRowSize(uint64(res.id), res.replacements, res.expiresAtUnix, recipe)
+	return heldRowSize(uint64(res.id), res.replacements, res.expiresAtUnix, recipe) + storedReturnedReadsSize(res)
 }
 
 // senderStampEncoding is what a nonzero change stamp adds to a value's
@@ -983,31 +983,45 @@ var storedCallEncoding = func() (enc struct{ first, input int64 }) {
 }()
 
 // storedReadsEncoding is what a list of reads adds to the message of the value
-// or the call that carries it (TransferredValue.Reads, TransferredCall.Reads)
-// beside the reads: its field, and the separator before each read after the
-// first.
-var storedReadsEncoding = func() (enc struct{ field, separator int64 }) {
+// that carries it beside the reads: its field (TransferredValue.Reads, or
+// ReturnedReads), and the separator before each read after the first.
+var storedReadsEncoding = func() (enc struct{ field, returnedField, separator int64 }) {
 	read := TransferredRead{Base: "a", Plan: "b", Steps: json.RawMessage("1")}
 	one, err := json.Marshal(read)
 	if err != nil {
 		panic(err)
 	}
-	size := func(reads int) int64 {
-		data, err := json.Marshal(TransferredCall{Value: storedWireReference, Reads: slices.Repeat([]TransferredRead{read}, reads)})
+	size := func(v TransferredValue) int64 {
+		data, err := json.Marshal(v)
 		if err != nil {
 			panic(err)
 		}
 		return int64(len(data))
 	}
-	enc.field = size(1) - size(0) - int64(len(one))
-	enc.separator = size(2) - size(1) - int64(len(one))
+	bare, once := size(TransferredValue{}), size(TransferredValue{Reads: []TransferredRead{read}})
+	enc.field = once - bare - int64(len(one))
+	enc.returnedField = size(TransferredValue{ReturnedReads: []TransferredRead{read}}) - bare - int64(len(one))
+	enc.separator = size(TransferredValue{Reads: []TransferredRead{read, read}}) - once - int64(len(one))
 	return enc
 }()
 
-// storedReadsSize is what the records the Cloud keeps for an entry or a call
-// add to a bundle's message: each record's JSON, and the list they are in. A
-// record that can't be read adds nothing, since a bundle leaves it out.
+// storedReadsSize is what the records the Cloud keeps of the calls that made
+// an entry add to a bundle's message: each record's JSON, and the list they
+// are in. A record that can't be read adds nothing, since a bundle leaves it
+// out.
 func storedReadsSize(reads []*keptRead) int64 {
+	return storedReadListSize(storedReadsEncoding.field, reads)
+}
+
+// storedReturnedReadsSize is storedReadsSize of the records of the calls that
+// returned res. Requires egraphMu.
+func storedReturnedReadsSize(res *sharedResult) int64 {
+	return storedReadListSize(storedReadsEncoding.returnedField, res.returnedReadsLocked())
+}
+
+// storedReadListSize is what a list of records in the field of length field
+// adds to a bundle's message.
+func storedReadListSize(field int64, reads []*keptRead) int64 {
 	var size int64
 	count := 0
 	for _, r := range reads {
@@ -1019,7 +1033,7 @@ func storedReadsSize(reads []*keptRead) int64 {
 	if count == 0 {
 		return 0
 	}
-	return size + storedReadsEncoding.field + int64(count-1)*storedReadsEncoding.separator
+	return size + field + int64(count-1)*storedReadsEncoding.separator
 }
 
 // storedInputListsField is what the lists of the calls' inputs add to a

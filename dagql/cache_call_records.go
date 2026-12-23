@@ -9,9 +9,11 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
+	persistdb "github.com/dagger/dagger/dagql/persistdb"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -33,6 +35,14 @@ import (
 // (ResultCall.onlyItsSessionMatches), such as one keyed to the client that
 // made it, isn't kept: no receiving engine could use it.
 
+// An entry keeps at most maxKeptCallsPerEntry calls. A call past it takes the
+// place of the one a span reported longest ago: a call with a commit or a
+// branch in its arguments is new on every push, and no engine asks for the old
+// ones again, while a call an engine still makes, or hits, is reported again.
+// The records of what the calls read are not a call's but the entry's
+// (entryCalls.reads), so they outlast a call that is dropped.
+const maxKeptCallsPerEntry = 4000
+
 // keptCall is a call the Cloud keeps on the entry it returned: its identity.
 type keptCall struct {
 	id callIdentity
@@ -42,9 +52,22 @@ type keptCall struct {
 	// no lock held.
 	saved string
 	size  int64
-	// reads are what the call read, as its engines reported (cache_kept_reads.go),
-	// which go with the call. Guarded by egraphMu.
-	reads []*keptRead
+	// reported is when a span last reported the call, in Unix nanoseconds.
+	// Guarded by egraphMu. Persisted.
+	reported int64
+}
+
+// keptCallRow is what of a saved call fingerprints it: a report of it changes
+// the fingerprint once an hour (reportedLocked).
+type keptCallRow struct {
+	ResultID      int64
+	RequestDigest string
+	Call          string
+	Hour          int64
+}
+
+func keptCallRowOf(row persistdb.MirrorResultCall) keptCallRow {
+	return keptCallRow{ResultID: row.ResultID, RequestDigest: row.RequestDigest, Call: row.Call, Hour: reportedHour(row.Reported)}
 }
 
 // savedCall is a kept call as the Cloud's store holds it, under its recipe
@@ -133,6 +156,10 @@ type entryCalls struct {
 	// byRequest are the calls, by request digest, which StoredBundle sends
 	// with the entry. They own nothing and go with the entry. Persisted.
 	byRequest map[digest.Digest]*keptCall
+	// reads are what the calls that returned the entry read
+	// (cache_kept_reads.go), which StoredBundle sends on the entry's row.
+	// Persisted.
+	reads []returnedRead
 	// terms is byRequest grouped by the term each derives, as
 	// keptCallTermsLocked groups them, or nil until it does: kept until the
 	// calls change or an input's class does (forgetCallTermsLocked). A
@@ -167,10 +194,12 @@ func (res *sharedResult) keptCallsLocked() map[digest.Digest]*keptCall {
 
 // keepCallLocked keeps kept, a call that returned entry, on entry, unless
 // the entry keeps a call of its term (keepTermCallLocked), and read, the
-// record of what the call read when its span reports one, on the call the entry
-// keeps of that term, and gives the entry the expiry the span reports: as a local cache does when a call
-// completes returning an existing entry, the entry's expiry is the earliest
-// of its calls'. A request digest names a
+// record of what the call read when its span reports one, on the entry
+// (keepReturnedReadLocked), and gives the entry the expiry the span reports: as
+// a local cache does when a call completes returning an existing entry, the
+// entry's expiry is the earliest of its calls'. A span that carries no call, as
+// a hidden call's doesn't, still reports the call the entry keeps of it
+// (reportKeptCallLocked), and its record. A request digest names a
 // computation, not a completion, so a call already kept can still report a
 // new one. A completion expires after it, so a span whose expiry has passed
 // reports a call that has expired, which no engine may hit: it is read again,
@@ -190,10 +219,14 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 		c.markEntryClassLocked(entry.id, StampCallExpiry)
 		changed = true
 	}
-	if kept != nil {
-		// The call of kept's term the entry keeps after this, which is the one
-		// that stays whether kept or another: the cache matches a call by its
-		// term, so what kept read is what that call read.
+	if kept == nil {
+		if c.reportKeptCallLocked(entry, desc) {
+			changed = true
+		}
+	} else {
+		// The call of kept's term the entry keeps after this, which is the
+		// one that stays whether kept or another: the cache matches a call by
+		// its term.
 		call := entry.keptCallsLocked()[kept.id.recipe]
 		if call == nil {
 			var termChanged bool
@@ -201,14 +234,53 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 				changed = true
 			}
 		}
-		if read != nil && c.keepReadLocked(entry, call, read) {
-			changed = true
-		}
+		c.reportedLocked(entry, &call.reported)
+	}
+	if read != nil && c.keepReturnedReadLocked(entry, read) {
+		changed = true
 	}
 	return changed && !entry.noValueLocked() && entry.persistedEnvelope != nil
 }
 
-// keepTermCallLocked keeps kept on entry as the one call of its term, and
+// reportKeptCallLocked notes that a span which carries no call reported one
+// entry keeps: under its request digest or, when the report is of a call under
+// a recipe of its own, under its term. It reports whether finding it changed
+// the entry's calls (callTermIndexLocked). Requires egraphMu for writing.
+func (c *Cache) reportKeptCallLocked(entry *sharedResult, desc RemoteHolding) bool {
+	if len(entry.keptCallsLocked()) == 0 {
+		return false
+	}
+	call, changed := entry.keptCallsLocked()[desc.Request], false
+	if call == nil && desc.Term != nil {
+		var terms map[string]*keptCall
+		terms, changed = c.callTermIndexLocked(entry)
+		call = terms[c.termKeyLocked(desc.Term.Self, desc.Term.Inputs)]
+	}
+	if call != nil {
+		c.reportedLocked(entry, &call.reported)
+	}
+	return changed
+}
+
+// reportedLocked notes that a span reports now what entry keeps and dates by
+// reported, a call or a record, by which an entry at its limit drops what was
+// reported longest ago. A save writes the time once an hour at most, so that
+// the reports of what engines keep hitting don't each write the entry.
+// Requires egraphMu for writing.
+func (c *Cache) reportedLocked(entry *sharedResult, reported *int64) {
+	now := c.clockNow().UnixNano()
+	if reportedHour(now) != reportedHour(*reported) {
+		c.noteSavedEntryLocked(entry.id)
+	}
+	*reported = max(*reported, now)
+}
+
+// reportedHour is the hour of a time reportedLocked keeps, the part of it that
+// makes a save write it again.
+func reportedHour(unixNano int64) int64 { return unixNano / int64(time.Hour) }
+
+// keepTermCallLocked keeps kept on entry as the one call of its term, in the
+// place of the call reported longest ago if the entry is at its limit, and
 // reports whether it did. The calls of one term are one call to the cache,
 // which matches a call by its term, and a bundle sends one call of a term: a
 // local cache adds no second term of a term it has
@@ -225,38 +297,58 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 // Requires egraphMu for writing.
 func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) (*keptCall, bool) {
 	c.noteSavedEntryLocked(entry.id)
-	joined := false
 	calls := entry.callsStateLocked()
-	if calls.termIndex == nil {
-		terms, joinedCalls := c.joinedTermCallsLocked(entry)
-		for _, call := range joinedCalls {
-			// The call of a term is one call to the cache: the call that stays
-			// of the term is given what the dropped one read.
-			if stays := terms[c.keptCallTermKeyLocked(call)]; stays != nil {
-				c.moveKeptReadsLocked(call, stays)
-			}
-			c.dropKeptCallLocked(entry, call)
-		}
-		if len(joinedCalls) > 0 {
-			c.stampEntryLocked(entry, StampKeptCallsJoined)
-			joined = true
-		}
-		calls.termIndex = terms
-	}
+	terms, joined := c.callTermIndexLocked(entry)
 	key := c.keptCallTermKeyLocked(kept)
-	if other := calls.termIndex[key]; other != nil {
+	if other := terms[key]; other != nil {
 		c.verifyCallTermIndexLocked(entry)
 		return other, joined
+	}
+	if len(calls.byRequest) >= maxKeptCallsPerEntry {
+		c.dropKeptCallLocked(entry, oldestCall(calls.byRequest))
 	}
 	if calls.byRequest == nil {
 		calls.byRequest = make(map[digest.Digest]*keptCall)
 	}
 	calls.byRequest[kept.id.recipe] = kept
-	calls.termIndex[key] = kept
+	terms[key] = kept
 	c.stampEntryLocked(entry, StampKeptCallNewTerm)
 	c.indexKeptCallLocked(entry, kept)
 	c.verifyCallTermIndexLocked(entry)
 	return kept, true
+}
+
+// callTermIndexLocked returns the call entry keeps of each term its calls
+// derive (entryCalls.termIndex), building it if a change to an input's class
+// dropped it: the calls kept as two terms that are one term now are left as
+// the one reported last. It reports whether it dropped any. Requires egraphMu
+// for writing.
+func (c *Cache) callTermIndexLocked(entry *sharedResult) (map[string]*keptCall, bool) {
+	calls := entry.callsStateLocked()
+	if calls.termIndex != nil {
+		return calls.termIndex, false
+	}
+	terms, joined := c.joinedTermCallsLocked(entry)
+	for _, call := range joined {
+		c.dropKeptCallLocked(entry, call)
+	}
+	if len(joined) > 0 {
+		c.stampEntryLocked(entry, StampKeptCallsJoined)
+	}
+	calls.termIndex = terms
+	return terms, len(joined) > 0
+}
+
+// oldestCall is the call of calls reported longest ago, and of those reported
+// at once the lowest by request digest.
+func oldestCall(calls map[digest.Digest]*keptCall) *keptCall {
+	var oldest *keptCall
+	for _, call := range calls {
+		if oldest == nil || cmp.Or(cmp.Compare(call.reported, oldest.reported), cmp.Compare(call.id.recipe, oldest.id.recipe)) < 0 {
+			oldest = call
+		}
+	}
+	return oldest
 }
 
 // verifyCallTermIndexLocked, with verifyKeptCallTerms, checks entry's index
@@ -279,12 +371,15 @@ func (c *Cache) verifyCallTermIndexLocked(entry *sharedResult) {
 // joinedTermCallsLocked returns the call entry keeps of each term its calls
 // derive now, by term key, and the calls beyond those: calls kept as two terms
 // whose inputs' classes have since been joined. Of the calls of one term it
-// keeps the first, by request digest. Requires egraphMu.
+// keeps the one reported last, and of those reported at once the first by
+// request digest. Requires egraphMu.
 func (c *Cache) joinedTermCallsLocked(entry *sharedResult) (map[string]*keptCall, []*keptCall) {
 	byRequest := entry.keptCallsLocked()
 	terms := make(map[string]*keptCall, len(byRequest))
 	var joined []*keptCall
-	for _, recipe := range slices.Sorted(maps.Keys(byRequest)) {
+	for _, recipe := range slices.SortedFunc(maps.Keys(byRequest), func(a, b digest.Digest) int {
+		return cmp.Or(cmp.Compare(byRequest[b].reported, byRequest[a].reported), cmp.Compare(a, b))
+	}) {
 		call := byRequest[recipe]
 		key := c.keptCallTermKeyLocked(call)
 		if _, ok := terms[key]; ok {
@@ -301,8 +396,6 @@ func (c *Cache) joinedTermCallsLocked(entry *sharedResult) (map[string]*keptCall
 // writing.
 func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 	c.noteSavedEntryLocked(entry.id)
-	c.releaseKeptReadsLocked(kept.reads)
-	kept.reads = nil
 	calls := entry.callsStateLocked()
 	delete(calls.byRequest, kept.id.recipe)
 	if calls.termIndex != nil {
@@ -344,7 +437,6 @@ func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start int) {
 			for k := range sent.Inputs {
 				sent.Inputs[k] = c.storedBundleInputLocked(build, kept.inputDigest(k))
 			}
-			sent.Reads = build.transferredKeptReads(kept.reads)
 			build.bundle.Calls = append(build.bundle.Calls, sent)
 		}
 	}
@@ -470,21 +562,26 @@ func recipesNewestFirst(held, carried []*sharedResult) (recipes []string) {
 }
 
 // keptCallTermKeyLocked is the term a kept call derives on the Cloud, as
-// keptCallTermsLocked groups calls by: its self digest over its inputs'
-// classes, an input the Cloud has no class for standing for itself. Each
-// call kept takes one, so it is built in one allocation. Requires egraphMu.
+// keptCallTermsLocked groups calls by (termKeyLocked). Requires egraphMu.
 func (c *Cache) keptCallTermKeyLocked(kept *keptCall) string {
 	if c.testCallTermKeyed != nil {
 		c.testCallTermKeyed()
 	}
+	return c.termKeyLocked(kept.id.self, kept.id.inputs)
+}
+
+// termKeyLocked is the key of the term of self digest self over inputs'
+// classes. An input the Cloud has no class for stands for itself. Each call
+// kept takes one, so it is built in one allocation. Requires egraphMu.
+func (c *Cache) termKeyLocked(self digest.Digest, inputs []digest.Digest) string {
 	var key strings.Builder
-	size := len(kept.id.self)
-	for _, input := range kept.id.inputs {
+	size := len(self)
+	for _, input := range inputs {
 		size += 1 + len(input)
 	}
 	key.Grow(size)
-	key.WriteString(kept.id.self.String())
-	for _, input := range kept.id.inputs {
+	key.WriteString(self.String())
+	for _, input := range inputs {
 		key.WriteByte('|')
 		if root := c.eqClassRootLocked(c.egraphDigestToClass[input.String()]); root != 0 {
 			var number [20]byte

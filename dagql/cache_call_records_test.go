@@ -284,8 +284,11 @@ func TestCallRecordKeyedToItsClientIsNotKept(t *testing.T) {
 	ctx, cloud := storedPartTestCache(t, WithBlobStore())
 	test := newCallRecordTestOf(t, ctx, cloud, perClientTestFrame("a"))
 	expires := time.Now().Add(time.Hour).Unix()
-	test.attach(t, ctx, test.span(t, true, expires))
+	desc := test.span(t, true, expires)
+	desc.Reads, _ = callReadsTestRecord(t, "answer")
+	test.attach(t, ctx, desc)
 	require.Zero(t, keptCallCount(cloud, test.number))
+	require.Empty(t, keptReadsTestState(t, cloud), "nor what it read")
 	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
 	require.Empty(t, built.Bundle.Calls)
@@ -1527,4 +1530,79 @@ func TestCallRecordExpiredCallIsNotTaughtOnAValueTheEngineKept(t *testing.T) {
 		})
 	require.NoError(t, err)
 	require.True(t, ran, "a call whose TTL passed must not be taught onto the original never-expiring copy")
+}
+
+// An entry keeps no more calls than its limit, and drops the one reported
+// longest ago. Every report of a call that returned the entry counts: a span
+// that carries the call, a span that carries none (a hit), and a hit of the
+// same term under a recipe of its own.
+func TestAnEntryDropsTheCallReportedLongestAgo(t *testing.T) {
+	t.Parallel()
+	for name, refresh := range map[string]func(t *testing.T, a *callRecordTest) RemoteHolding{
+		"not reported again": nil,
+		"a span with the call": func(t *testing.T, a *callRecordTest) RemoteHolding {
+			return a.span(t, true, 0)
+		},
+		"a span without the call": func(t *testing.T, a *callRecordTest) RemoteHolding {
+			return a.span(t, false, 0)
+		},
+		"a span of the term under another recipe": func(t *testing.T, a *callRecordTest) RemoteHolding {
+			desc := a.span(t, false, 0)
+			desc.Request = digest.FromString("another recipe")
+			return desc
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cloud := storedPartTestCache(t, WithBlobStore())
+			now := time.Now()
+			cloud.clock = func() time.Time { return now }
+			a := newCallRecordTestOf(t, ctx, cloud, callRecordTestFrame("outer-a"))
+			b := newCallRecordTestOf(t, ctx, cloud, callRecordTestFrame("outer-b"))
+			require.Equal(t, a.number, b.number, "both calls return the one Cloud entry")
+			a.attach(t, ctx, a.span(t, true, 0))
+			now = now.Add(time.Second)
+			_, err := cloud.AttachRemoteHolding(ctx, HolderKey{Cache: "cache-b", Number: uint64(b.inner.cacheSharedResult().id)}, b.span(t, true, 0))
+			require.NoError(t, err)
+			requestA, err := a.frame.deriveRecipeDigest(a.producer)
+			require.NoError(t, err)
+			requestB, err := b.frame.deriveRecipeDigest(b.producer)
+			require.NoError(t, err)
+
+			entry := storedBundleTestEntry(cloud, a.number)
+			filler := func(i int) callIdentity {
+				return callIdentity{field: "f", recipe: digest.FromString(fmt.Sprint("filler ", i)), self: digest.FromString(fmt.Sprint("self ", i))}
+			}
+			// Fill the entry to its limit directly: keeping thousands of calls
+			// one by one would check the grouping of them all after each
+			// (verifyKeptCallTerms).
+			cloud.egraphMu.Lock()
+			calls := entry.callsStateLocked()
+			for i := range maxKeptCallsPerEntry - 2 {
+				now = now.Add(time.Second)
+				calls.byRequest[filler(i).recipe] = &keptCall{id: filler(i), reported: now.UnixNano()}
+			}
+			calls.termIndex = nil
+			cloud.egraphMu.Unlock()
+			require.Len(t, keptCallRequests(cloud, a.number), maxKeptCallsPerEntry)
+
+			if refresh != nil {
+				now = now.Add(time.Second)
+				a.attach(t, ctx, refresh(t, a))
+			}
+			one := filler(maxKeptCallsPerEntry)
+			cloud.egraphMu.Lock()
+			now = now.Add(time.Second)
+			cloud.keepCallLocked(entry, RemoteHolding{Recipe: digest.FromString("entry"), Request: one.recipe}, &keptCall{id: one}, nil)
+			cloud.egraphMu.Unlock()
+			kept := keptCallRequests(cloud, a.number)
+			require.Len(t, kept, maxKeptCallsPerEntry)
+			dropped, stays := requestA, requestB
+			if refresh != nil {
+				dropped, stays = requestB, requestA
+			}
+			require.NotContains(t, kept, dropped)
+			require.Contains(t, kept, stays)
+		})
+	}
 }

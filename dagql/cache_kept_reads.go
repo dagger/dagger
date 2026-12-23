@@ -10,6 +10,7 @@ import (
 
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/util/hashutil"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -17,9 +18,10 @@ import (
 //
 // The Cloud runs no module function and answers no call, so it keeps no index
 // of what calls read. It keeps each record as an engine sent it, compressed, on
-// the entry the calls that made it returned (Cache.keptReads), or on the call
-// that returned it (keptCall.reads), and StoredBundle sends it with them to an
-// engine, which indexes it as the engine that made it would have.
+// the entry: apart, those of the calls that made it (Cache.keptReads) and those
+// of the calls that returned it (entryCalls.reads). StoredBundle sends both on
+// the entry's row to an engine, which indexes them as the engine that made them
+// would have.
 //
 // A record names the plan it read by, which is the same plan for every call of
 // a function that reads the same way, at every commit it is called at. The
@@ -29,15 +31,28 @@ import (
 // hundred copies.
 //
 // A record is kept under its key, a digest of what it holds, so that two
-// engines that sent the same record keep it once. The records of one call are
-// no more than an engine keeps plans of a function for one set of inputs
-// (maxKeptReadsPerCall): a call reads one way, and the second is the call run
-// again, reading otherwise.
+// engines that sent the same record keep it once. The records of the calls that
+// made an entry are no more than an engine keeps plans of a function for one
+// set of inputs (maxKeptReadsPerEntry): a call reads one way, and the second is
+// the call run again, reading otherwise.
+//
+// The records of the calls that returned an entry are the entry's and not each
+// call's: a call is dropped when it joins another of its term, or when it is
+// the one reported longest ago of too many, and what it read still answers. An
+// entry keeps of them, of one function for one set of the inputs it doesn't
+// read (keptReadInputs), as many as an engine keeps plans, and in all
+// maxKeptReturnedReadsPerEntry. One past either takes the place of the one
+// reported longest ago.
 
-// maxKeptReadsPerCall is the most records the Cloud keeps for the calls that
-// made an entry, or for one call that returned it. A record past it is left
-// out.
-const maxKeptReadsPerCall = maxReadPlansPerInputs
+// maxKeptReadsPerEntry is the most records the Cloud keeps for the calls that
+// made an entry. A record past it is left out.
+const maxKeptReadsPerEntry = maxReadPlansPerInputs
+
+// maxKeptReturnedReadsPerEntry is the most records the Cloud keeps on an entry
+// for the calls that returned it. It is far below maxKeptCallsPerEntry because
+// a record takes a few kilobytes where a call takes some 150 bytes, and every
+// record of an entry travels with it.
+const maxKeptReturnedReadsPerEntry = 256
 
 // keptReadOverhead is the bytes a keptRead takes beyond its record: the
 // struct, its key and its place in the slice that holds it. It is counted so
@@ -85,6 +100,33 @@ type preparedKeptRead struct {
 	plan   digest.Digest
 	steps  []byte
 	record []byte
+	// inputs is what the record reads for (keptReadInputs).
+	inputs digest.Digest
+}
+
+// returnedRead is a record of what a call that returned an entry read, as the
+// entry keeps it (entryCalls.reads). Guarded by egraphMu.
+type returnedRead struct {
+	read *keptRead
+	// inputs is what the record reads for (keptReadInputs).
+	inputs digest.Digest
+	// reported is when a span last reported the record, in Unix nanoseconds.
+	reported int64
+}
+
+// keptReadInputs names what a record reads for, by which an entry limits the
+// records it keeps: its function and the inputs the function doesn't read, each
+// by the first of the digests the record names it by.
+func keptReadInputs(read TransferredRead) digest.Digest {
+	parts := []string{read.Base.String()}
+	for _, input := range read.NonRev {
+		first := ""
+		if len(input) > 0 {
+			first = input[0]
+		}
+		parts = append(parts, first)
+	}
+	return hashutil.HashStrings(parts...)
 }
 
 // compressKeptRead compresses what the Cloud keeps of the read index: the
@@ -143,32 +185,78 @@ func prepareKeptRead(read TransferredRead, packed map[digest.Digest][]byte) (*pr
 	if err != nil {
 		return nil, err
 	}
-	return &preparedKeptRead{key: digest.FromBytes(raw), plan: read.Plan, steps: steps, record: record}, nil
+	return &preparedKeptRead{key: digest.FromBytes(raw), plan: read.Plan, steps: steps, record: record, inputs: keptReadInputs(read)}, nil
 }
 
-// keptReadsOfLocked returns the records kept for the calls that made entry, or
-// for call, a call that returned it. Requires egraphMu.
-func (c *Cache) keptReadsOfLocked(entry *sharedResult, call *keptCall) []*keptRead {
-	if call != nil {
-		return call.reads
-	}
-	return c.keptReads[entry.id]
-}
-
-// keepReadLocked keeps p on entry for the calls that made it, or for call, a
-// call that returned it, and reports whether it changed what the entry keeps:
-// a record the call has, and one past the most it may have, change nothing. A
-// record that changes it stamps the entry, since a stored bundle of the entry
-// carries its records. Requires egraphMu for writing.
-func (c *Cache) keepReadLocked(entry *sharedResult, call *keptCall, p *preparedKeptRead) bool {
-	reads := c.keptReadsOfLocked(entry, call)
+// keepReadLocked keeps p on entry for the calls that made it, and reports
+// whether it changed what the entry keeps: a record it has, and one past the
+// most it may have, change nothing. A record that changes it stamps the entry,
+// since a stored bundle of the entry carries its records. Requires egraphMu for
+// writing.
+func (c *Cache) keepReadLocked(entry *sharedResult, p *preparedKeptRead) bool {
+	reads := c.keptReads[entry.id]
 	if slices.ContainsFunc(reads, func(r *keptRead) bool { return r.key == p.key }) {
 		return false
 	}
-	if len(reads) >= maxKeptReadsPerCall {
-		slog.Debug("the Cloud keeps no more records of a call", "entry", entry.id, "plan", p.plan)
+	if len(reads) >= maxKeptReadsPerEntry {
+		slog.Debug("the Cloud keeps no more records of an entry's calls", "entry", entry.id, "plan", p.plan)
 		return false
 	}
+	if c.keptReads == nil {
+		c.keptReads = make(map[sharedResultID][]*keptRead)
+	}
+	c.keptReads[entry.id] = append(reads, c.newKeptReadLocked(p))
+	c.noteSavedEntryLocked(entry.id)
+	c.stampEntryLocked(entry, StampKeptReads)
+	return true
+}
+
+// keepReturnedReadLocked keeps p on entry for a call that returned it, in the
+// place of the record reported longest ago where the entry is at a limit, and
+// reports whether it changed what the entry keeps: a record it has is only
+// reported again. A change stamps the entry. Requires egraphMu for writing.
+func (c *Cache) keepReturnedReadLocked(entry *sharedResult, p *preparedKeptRead) bool {
+	calls := entry.callsStateLocked()
+	same, oldestSame, oldest := 0, -1, -1
+	for i := range calls.reads {
+		r := &calls.reads[i]
+		if r.read.key == p.key {
+			c.reportedLocked(entry, &r.reported)
+			return false
+		}
+		if oldest < 0 || r.reported < calls.reads[oldest].reported {
+			oldest = i
+		}
+		if r.inputs != p.inputs {
+			continue
+		}
+		same++
+		if oldestSame < 0 || r.reported < calls.reads[oldestSame].reported {
+			oldestSame = i
+		}
+	}
+	drop := -1
+	switch {
+	case same >= maxReadPlansPerInputs:
+		drop = oldestSame
+	case len(calls.reads) >= maxKeptReturnedReadsPerEntry:
+		drop = oldest
+	}
+	if drop >= 0 {
+		c.releaseKeptReadsLocked([]*keptRead{calls.reads[drop].read})
+		calls.reads = slices.Delete(calls.reads, drop, drop+1)
+	}
+	added := returnedRead{read: c.newKeptReadLocked(p), inputs: p.inputs}
+	c.reportedLocked(entry, &added.reported)
+	calls.reads = append(calls.reads, added)
+	c.noteSavedEntryLocked(entry.id)
+	c.stampEntryLocked(entry, StampKeptReads)
+	return true
+}
+
+// newKeptReadLocked is p as the Cloud keeps it, reading by the one copy of its
+// plan. Requires egraphMu for writing.
+func (c *Cache) newKeptReadLocked(p *preparedKeptRead) *keptRead {
 	plan := c.keptReadPlans[p.plan]
 	if plan == nil {
 		plan = &internedReadPlan{digest: p.plan, steps: p.steps, bytes: int64(len(p.steps)) + keptReadOverhead}
@@ -181,17 +269,7 @@ func (c *Cache) keepReadLocked(entry *sharedResult, call *keptCall, p *preparedK
 	plan.refs++
 	read := &keptRead{key: p.key, plan: plan, record: p.record, bytes: int64(len(p.record)) + keptReadOverhead}
 	c.keptReadBytes += read.bytes
-	if call != nil {
-		call.reads = append(call.reads, read)
-	} else {
-		if c.keptReads == nil {
-			c.keptReads = make(map[sharedResultID][]*keptRead)
-		}
-		c.keptReads[entry.id] = append(reads, read)
-	}
-	c.noteSavedEntryLocked(entry.id)
-	c.stampEntryLocked(entry, StampKeptReads)
-	return true
+	return read
 }
 
 // keepMergedReadsLocked keeps the records a merge brought for the calls that
@@ -199,12 +277,12 @@ func (c *Cache) keepReadLocked(entry *sharedResult, call *keptCall, p *preparedK
 func (c *Cache) keepMergedReadsLocked(entry *sharedResult, reads []*decodedRead) {
 	for _, read := range reads {
 		if read.kept != nil {
-			c.keepReadLocked(entry, nil, read.kept)
+			c.keepReadLocked(entry, read.kept)
 		}
 	}
 }
 
-// releaseKeptReadsLocked forgets reads, which no entry or call keeps now, and
+// releaseKeptReadsLocked forgets reads, which no entry keeps now, and
 // the plans no record reads by any more. Requires egraphMu for writing.
 func (c *Cache) releaseKeptReadsLocked(reads []*keptRead) {
 	for _, r := range reads {
@@ -214,21 +292,6 @@ func (c *Cache) releaseKeptReadsLocked(reads []*keptRead) {
 			c.keptReadBytes -= r.plan.bytes
 		}
 	}
-}
-
-// moveKeptReadsLocked gives the records of from, a call that is dropped, to
-// to, the call of the same term that stays: the cache matches a call by its
-// term, so the two are one call. A record to has, and one past the most it may
-// have, are forgotten. Requires egraphMu for writing.
-func (c *Cache) moveKeptReadsLocked(from, to *keptCall) {
-	for _, r := range from.reads {
-		if len(to.reads) >= maxKeptReadsPerCall || slices.ContainsFunc(to.reads, func(o *keptRead) bool { return o.key == r.key }) {
-			c.releaseKeptReadsLocked([]*keptRead{r})
-			continue
-		}
-		to.reads = append(to.reads, r)
-	}
-	from.reads = nil
 }
 
 // dropKeptReadsLocked forgets every record kept on entry, for the calls that
@@ -241,12 +304,12 @@ func (c *Cache) dropKeptReadsLocked(entry *sharedResult) bool {
 		delete(c.keptReads, entry.id)
 		dropped = true
 	}
-	for _, call := range entry.keptCallsLocked() {
-		if len(call.reads) > 0 {
-			c.releaseKeptReadsLocked(call.reads)
-			call.reads = nil
-			dropped = true
+	if entry.calls != nil && len(entry.calls.reads) > 0 {
+		for _, r := range entry.calls.reads {
+			c.releaseKeptReadsLocked([]*keptRead{r.read})
 		}
+		entry.calls.reads = nil
+		dropped = true
 	}
 	return dropped
 }
@@ -258,9 +321,8 @@ func (c *Cache) dropKeptReadsLocked(entry *sharedResult) bool {
 //
 // A record that a call reported while the entry's value was expired, before the
 // new value arrived, goes with the old value: nothing tells it from a record of
-// the old value, and the cache has no order of such events. The call stays,
-// without the record, and reports it at its next run (a limit, and one that
-// repairs itself).
+// the old value, and the cache has no order of such events. The call stays, and
+// reports the record at its next run (a limit, and one that repairs itself).
 func (c *Cache) replaceKeptReadsLocked(entry *sharedResult) {
 	if c.dropKeptReadsLocked(entry) {
 		c.noteSavedEntryLocked(entry.id)
@@ -319,6 +381,26 @@ func (build *storedBundleBuild) transferredKeptReads(reads []*keptRead) []Transf
 	return out
 }
 
+// transferredReturnedReads is what a bundle carries of the records the Cloud
+// keeps of the calls that returned res (TransferredValue.ReturnedReads).
+// Requires egraphMu.
+func (build *storedBundleBuild) transferredReturnedReads(res *sharedResult) []TransferredRead {
+	return build.transferredKeptReads(res.returnedReadsLocked())
+}
+
+// returnedReadsLocked are the records kept of the calls that returned res.
+// Requires egraphMu.
+func (res *sharedResult) returnedReadsLocked() []*keptRead {
+	if res.calls == nil || len(res.calls.reads) == 0 {
+		return nil
+	}
+	reads := make([]*keptRead, len(res.calls.reads))
+	for i, r := range res.calls.reads {
+		reads[i] = r.read
+	}
+	return reads
+}
+
 // keptReadStepsField is what a record adds to a bundle beside what it keeps
 // (keptReadRecord) and the plan's steps: the field they are in, and its comma.
 const keptReadStepsField = int64(len(`"steps":,`))
@@ -346,13 +428,20 @@ func keptReadForRow(key digest.Digest, plan *internedReadPlan, record []byte) *k
 	return &keptRead{key: key, plan: plan, record: record, bytes: int64(len(record)) + keptReadOverhead}
 }
 
-// keptReadRow is the columns of a saved record that fingerprint it: its key is
-// a digest of what it holds, so the record needs no more.
+// keptReadRow is what of a saved record fingerprints it: its key is a digest of
+// what it holds, so the record needs no more, and a report of it changes the
+// fingerprint once an hour.
 type keptReadRow struct {
-	ResultID    int64
-	CallRequest string
-	ReadKey     string
-	PlanDigest  string
+	ResultID   int64
+	Inputs     string
+	ReadKey    string
+	PlanDigest string
+	// Hour is the hour a returned read was last reported (reportedHour).
+	Hour int64
+}
+
+func keptReadRowOf(row persistdb.MirrorResultRead) keptReadRow {
+	return keptReadRow{ResultID: row.ResultID, Inputs: row.Inputs, ReadKey: row.ReadKey, PlanDigest: row.PlanDigest, Hour: reportedHour(row.Reported)}
 }
 
 // captureKeptReadPlansLocked notes the plans the Cloud's records read by,
@@ -366,11 +455,10 @@ func (c *Cache) captureKeptReadPlansLocked(rd *persistRead) {
 }
 
 // restoreKeptReadsLocked keeps the records the database held, on the entries
-// and calls that hold them, and interns the plans they read by from the plan
-// rows that were made again (plans). A row whose entry or call is gone, or
-// whose plan could not be made, is left out with a log, and the restore goes
-// on: the records are a cache of what functions read. Requires egraphMu for
-// writing.
+// that hold them, and interns the plans they read by from the plan rows that
+// were made again (plans). A row whose entry is gone, or whose plan could not be
+// made, is left out with a log, and the restore goes on: the records are a cache
+// of what functions read. Requires egraphMu for writing.
 func (c *Cache) restoreKeptReadsLocked(rows []persistdb.MirrorResultRead, planRows []persistdb.MirrorReadPlan, plans map[string]*ReadPlan) (restored, dropped int) {
 	if len(rows) == 0 {
 		return 0, 0
@@ -381,15 +469,9 @@ func (c *Cache) restoreKeptReadsLocked(rows []persistdb.MirrorResultRead, planRo
 	}
 	for _, row := range rows {
 		res := c.resultsByID[sharedResultID(row.ResultID)]
-		var call *keptCall
-		if res != nil && row.CallRequest != "" {
-			if call = res.keptCallsLocked()[digest.Digest(row.CallRequest)]; call == nil {
-				res = nil
-			}
-		}
 		if res == nil || plans[row.PlanDigest] == nil {
 			if dropped == 0 {
-				slog.Warn("dagql persistence: a read record of the Cloud is left out: its entry, its call or its plan is gone", "result", row.ResultID, "call", row.CallRequest, "plan", row.PlanDigest)
+				slog.Warn("dagql persistence: a read record of the Cloud is left out: its entry or its plan is gone", "result", row.ResultID, "plan", row.PlanDigest)
 			}
 			dropped++
 			continue
@@ -411,8 +493,9 @@ func (c *Cache) restoreKeptReadsLocked(rows []persistdb.MirrorResultRead, planRo
 		plan.refs++
 		read := keptReadForRow(digest.Digest(row.ReadKey), plan, row.Reads)
 		c.keptReadBytes += read.bytes
-		if call != nil {
-			call.reads = append(call.reads, read)
+		if row.Inputs != "" {
+			calls := res.callsStateLocked()
+			calls.reads = append(calls.reads, returnedRead{read: read, inputs: digest.Digest(row.Inputs), reported: row.Reported})
 		} else {
 			if c.keptReads == nil {
 				c.keptReads = make(map[sharedResultID][]*keptRead)

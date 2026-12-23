@@ -503,7 +503,7 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 		waiting = waiting || res.waitsForTaughtContentLocked()
 		if build.held[res.id] {
 			ordinal := build.ordinals[res.id]
-			build.bundle.Values = append(build.bundle.Values, TransferredValue{Ordinal: ordinal, SenderNumber: uint64(res.id), SenderReplacements: res.replacements, Record: PersistedRecord{ResultID: uint64(res.id)}, ExpiresAtUnix: res.expiresAtUnix})
+			build.bundle.Values = append(build.bundle.Values, TransferredValue{Ordinal: ordinal, SenderNumber: uint64(res.id), SenderReplacements: res.replacements, Record: PersistedRecord{ResultID: uint64(res.id)}, ExpiresAtUnix: res.expiresAtUnix, ReturnedReads: build.transferredReturnedReads(res)})
 			if frames == nil {
 				frames = map[TransferOrdinal]entryFrame{}
 			}
@@ -937,14 +937,17 @@ func storedClosureChildrenLocked(res *sharedResult) []sharedResultID {
 }
 
 // storedBundleValueLocked copies res's stored record into the build,
-// normalized for transfer, as stored, with the records the Cloud keeps of what
-// the calls that made it read (Cache.keptReads), beside it. A row the bundle
-// carries as a held row has none (storedBundleLocked). Requires egraphMu.
+// normalized for transfer, as stored, with the records the Cloud keeps beside
+// it of what the calls that made it read (Cache.keptReads) and of what those
+// that returned it read (entryCalls.reads). A row the bundle carries as a held
+// row has only the second (storedBundleLocked). Requires egraphMu.
 func (c *Cache) storedBundleValueLocked(build *storedBundleBuild, res *sharedResult) error {
 	if err := c.storedBundleRecordLocked(build, res); err != nil {
 		return err
 	}
-	build.bundle.Values[len(build.bundle.Values)-1].Reads = build.transferredKeptReads(c.keptReads[res.id])
+	value := &build.bundle.Values[len(build.bundle.Values)-1]
+	value.Reads = build.transferredKeptReads(c.keptReads[res.id])
+	value.ReturnedReads = build.transferredReturnedReads(res)
 	return nil
 }
 

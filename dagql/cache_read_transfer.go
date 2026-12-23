@@ -338,66 +338,53 @@ func checkTransferredClass(class []string) error {
 	return nil
 }
 
-// prepareMergedReads makes the records of a bundle's values and of its
-// calls (calls, merged already, in the bundle's order) again, and gives each
-// call its records. A record that can't be made, or has an entry no
-// merge will land, is left out with a log: what a function read is a
-// cache of what it does, and one record is no reason to refuse a bundle.
-// An engine takes the records of the calls too. The Cloud takes only those of
-// the entries, and keeps them as they were sent (decodedRead.kept).
-func (c *Cache) prepareMergedReads(bundle ValueBundle, calls []mergedCall) map[uint64][]*decodedRead {
+// prepareMergedReads makes the records of a bundle's values again, by
+// ordinal: those of the calls that made each row's entry (reads) and those of
+// the calls that returned it (returned). A record that can't be made, or has
+// an entry no merge will land, is left out with a log: what a function read is
+// a cache of what it does, and one record is no reason to refuse a bundle. The
+// Cloud takes only those of the calls that made an entry, and keeps them as
+// they were sent (decodedRead.kept): it learns the others from spans.
+func (c *Cache) prepareMergedReads(bundle ValueBundle) (reads, returned map[uint64][]*decodedRead) {
 	var (
 		plans   = map[digest.Digest]*ReadPlan{}
 		packed  map[digest.Digest][]byte
-		reads   map[uint64][]*decodedRead
 		refused int
 		cause   error
 	)
 	if c.blobBacked {
 		packed = map[digest.Digest][]byte{}
 	}
-	refuse := func(err error) {
-		if refused == 0 {
-			cause = err
-		}
-		refused++
-	}
-	for i := range bundle.Values {
-		value := &bundle.Values[i]
-		for _, read := range value.Reads {
+	prepare := func(into *map[uint64][]*decodedRead, ordinal TransferOrdinal, list []TransferredRead) {
+		for _, read := range list {
 			decoded, err := c.decodeTransferredRead(read, plans)
 			if err == nil && c.blobBacked {
 				decoded.kept, err = prepareKeptRead(decoded.sent(), packed)
 			}
 			if err != nil {
-				refuse(err)
+				if refused == 0 {
+					cause = err
+				}
+				refused++
 				continue
 			}
-			if reads == nil {
-				reads = map[uint64][]*decodedRead{}
+			if *into == nil {
+				*into = map[uint64][]*decodedRead{}
 			}
-			reads[uint64(value.Ordinal)] = append(reads[uint64(value.Ordinal)], decoded)
+			(*into)[uint64(ordinal)] = append((*into)[uint64(ordinal)], decoded)
 		}
 	}
-	for i, call := range bundle.Calls {
-		// The Cloud keeps what a call that returned an entry read from the
-		// spans of its engines (keptCall.reads), not from a bundle.
-		if c.blobBacked || i >= len(calls) {
-			continue
-		}
-		for _, read := range call.Reads {
-			decoded, err := c.decodeTransferredRead(read, plans)
-			if err != nil {
-				refuse(err)
-				continue
-			}
-			calls[i].reads = append(calls[i].reads, decoded)
+	for i := range bundle.Values {
+		value := &bundle.Values[i]
+		prepare(&reads, value.Ordinal, value.Reads)
+		if !c.blobBacked {
+			prepare(&returned, value.Ordinal, value.ReturnedReads)
 		}
 	}
 	if refused > 0 {
 		slog.Warn("a merge leaves out read records that can't be made again", "count", refused, "first", cause)
 	}
-	return reads
+	return reads, returned
 }
 
 // classForDigestsLocked is the class a transferred class stands for: the

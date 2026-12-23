@@ -857,8 +857,10 @@ type PreparedRemoteHolding struct {
 func PrepareRemoteHolding(key HolderKey, desc RemoteHolding) PreparedRemoteHolding {
 	parts, kept, err := prepareRemoteHolding(key, desc)
 	prepared := PreparedRemoteHolding{parts: parts, kept: kept, err: err}
-	if err == nil && kept != nil {
-		// A record is kept with the call it was reported with.
+	// The record is the entry's, so a span that carries no encoding of its
+	// call, a hidden call's or a large one's, still reports it. A call that is
+	// encoded and not kept, as one only its session matches, brings none.
+	if err == nil && (kept != nil || desc.Call == "") {
 		prepared.read = prepareCallReads(key, desc.Reads)
 	}
 	return prepared

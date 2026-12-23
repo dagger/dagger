@@ -190,6 +190,7 @@ func (c *Cache) installResultCallLocked(row persistdb.MirrorResultCall) error {
 	if err != nil {
 		return fmt.Errorf("import result_call %d: %w", row.ResultID, err)
 	}
+	kept.reported = row.Reported
 	calls := res.callsStateLocked()
 	if calls.byRequest == nil {
 		calls.byRequest = make(map[digest.Digest]*keptCall)

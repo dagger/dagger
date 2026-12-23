@@ -118,6 +118,13 @@ type TransferredValue struct {
 	// are beside the record, not in it, because they name classes and a
 	// record's references are only its dependencies. A held row carries none.
 	Reads []TransferredRead `json:"reads,omitempty"`
+	// ReturnedReads are, on a value a blob-backed cache sends, what calls that
+	// returned this entry without making it read (CacheDecision.CallReads). A
+	// recipient indexes them as those calls' own (ReadRecord.OwnCall unset),
+	// so it doesn't send them on as the entry's. A held row carries them too,
+	// since they change while the entry's record doesn't. An engine sends none,
+	// and a blob-backed recipient takes none, learning them from spans.
+	ReturnedReads []TransferredRead `json:"returnedReads,omitempty"`
 
 	// storedEnvelope is, in a bundle a blob-backed cache built, the record's
 	// envelope as the cache holds it, compressed (storedBody), in place of
@@ -176,6 +183,7 @@ func (v TransferredValue) storedJSON() (storedValueJSON, error) {
 		Held:               v.Held,
 		Parts:              v.Parts,
 		Reads:              v.Reads,
+		ReturnedReads:      v.ReturnedReads,
 	}, nil
 }
 
@@ -233,8 +241,9 @@ type storedValueJSON struct {
 	ExpiresAtUnix      int64            `json:"expiresAtUnix,omitempty"`
 	Held               digest.Digest    `json:"held,omitempty"`
 
-	Parts *TransferredRecordParts `json:"parts,omitempty"`
-	Reads []TransferredRead       `json:"reads,omitempty"`
+	Parts         *TransferredRecordParts `json:"parts,omitempty"`
+	Reads         []TransferredRead       `json:"reads,omitempty"`
+	ReturnedReads []TransferredRead       `json:"returnedReads,omitempty"`
 }
 
 // storedRecordJSON is a PersistedRecord with its envelope and call as
@@ -360,13 +369,6 @@ type TransferredCall struct {
 	Extras []call.ExtraDigest `json:"extras,omitempty"`
 	// Field is read by the recipient's cache trace alone.
 	Field string `json:"field,omitempty"`
-	// Reads are what the call read, if its function's call is one a cache
-	// records the reads of: a call that returned an existing entry is
-	// answered at another commit by that entry, as the call's own entry is by
-	// its own reads. A function that reads in more than one way has a record
-	// for each. A merge indexes them with the call, so a call that expired or
-	// that the merge doesn't place brings none.
-	Reads []TransferredRead `json:"reads,omitempty"`
 }
 
 // TransferredRead is one call's reads (ReadRecord), as a bundle carries them
@@ -422,13 +424,15 @@ type ImportedValue struct {
 // item. A bundle of version 14 or older may carry the items of the wrong
 // positions at the second level of a list of lists, so it is not merged.
 // 16: an entry carries the reads of the calls that made it, and a call those
-// it read (TransferredValue.Reads, TransferredCall.Reads).
+// it read.
 // 17: a call names an input that no entry of the sender places by row 0, as
 // it names a digest-witnessed string, and a merge teaches the call by that
 // input's digest alone. A merge of version 16 refuses such a row.
 // 18: a call names each of its inputs by digests of the input's class, listed
 // in the bundle (ValueBundle.InputDigests), carries no row for it, and travels
-// as its identity rather than as its encoding.
+// as its identity rather than as its encoding. The reads of the calls that
+// returned an entry are on the entry's value (TransferredValue.ReturnedReads),
+// no longer on each call.
 const ValueBundleVersion = 18
 
 // PersistedTransferCodec operates only on encoded copies, without resolving

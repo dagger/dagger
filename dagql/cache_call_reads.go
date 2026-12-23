@@ -16,11 +16,11 @@ import (
 // The entry of a call that made it carries the records of the calls that made
 // it, and goes with them to the remote cache (TransferredValue.Reads). A call
 // that returned an entry another call made has a record of its own, which
-// the entry doesn't carry, since another call's entry would give a check that
-// never made the call the record. The remote cache learns the call from the
-// call's span (RemoteHolding.Call), and learns the record the same way: the
+// the engine doesn't send with the entry. The remote cache learns the call from
+// the call's span (RemoteHolding.Call), and learns the record the same way: the
 // span reports it as dagger.io/cache.call.reads, and the remote cache keeps it
-// with the call it keeps, to send it with the call (TransferredCall.Reads).
+// on the entry the call returned, apart from the entry's own, and sends it with
+// the entry (TransferredValue.ReturnedReads).
 // A call whose record is its entry's own (it made the entry, or its record is
 // the one the call that did has, as a call answered by that record has)
 // reports none: the entry carries it. So does a call whose request is its
@@ -48,8 +48,8 @@ type callReadReport struct {
 // that it means the same to any cache), compressed and base64 encoded. A call
 // whose request is the recipe of the entry it returned reports none: the call
 // that made an entry beside another entry of its recipe is that entry's, and
-// the Cloud keeps no call whose request is its entry's recipe (newKeptCall),
-// which the record would go with. A record that can't be written is left out
+// the Cloud keeps nothing of a call whose request is its entry's recipe
+// (keepCallLocked). A record that can't be written is left out
 // with a log, and one that is larger than maxCallReadsBytes compressed is left
 // out and returns what it was. It reads the cache, so the caller holds no
 // lock.
