@@ -673,9 +673,13 @@ e-graph and uses its classes, and its terms are **not** `egraphTerm`s.
 
 `dagql/cache_read_collector.go` makes the records. A field that runs a module
 function declares a `ReadPlanHook` (`ReadMetadata.PlanHook`). When a call of
-it runs, `getOrInitCallInner` asks the hook about the call (`Prepare`: the
-base, the inputs that carry the commit, the other inputs) and puts a
-`ReadCollector` in the context of the function. The collector sees each call
+it runs, `runCall` asks the hook about the call at the start of the run
+(`Prepare`: the base, the inputs that carry the commit, the other inputs) and
+puts a `ReadCollector` in the context of the function. A call that joins a run
+never starts one and asks nothing. No hook is asked between a call's lookup
+and its check of the calls that are running, because what a hook loads of the
+graph takes the graph lock, and a call that waited for it there could find that
+the run it would have joined had ended. The collector sees each call
 the function makes directly, as it exits `GetOrInitCall`, whether the call was
 answered by the cache, joined a call that was running, or ran. It does not see
 the calls a cached call's own resolver makes: that call's result stands for
@@ -876,11 +880,12 @@ engine's record needs the lists and not the files to name a read.
 ### Answering A Call From Another Commit's Record
 
 `dagql/cache_read_serve.go` is the only reader of the records
-(`serveFromReads`). A call of a module function that misses by its own key,
-and has a collector (its hook prepared it), joins the singleflight as any
-call does. The call that runs, before its callback does, looks at the plans
-the base keeps for the call's non-revision inputs (`readPlansLocked`, at most
-eight) and makes each one again at the commit of this call: the steps run on
+(`serveFromReads`). A call of a module function that misses by its own key
+joins the singleflight as any call does. The call that runs asks its hook at
+the start of its run (`beginReadRecord`). When the hook has prepared it (it has
+a collector), the call looks, before its callback does, at the plans the base
+keeps for the call's non-revision inputs (`readPlansLocked`, at most eight)
+and makes each one again at the commit of this call: the steps run on
 `ReadPlanCall.Server`, in the plan's order, as the function made them. After
 every step that returns an answer, the
 index is asked whether any term has the call's other inputs and the answers so

@@ -8755,24 +8755,6 @@ func (c *Cache) getOrInitCallInner(
 		// The lookup missed under the write lock, so it read nothing.
 		probe = c.probeSharedRun(ctx, identity)
 	}
-	// A call of a module function that runs records what the function reads.
-	// Its hook is asked here, outside the lock of the calls, and the answer is
-	// wasted when the call joins one that is running instead.
-	// A call keyed to its session is made again in every session: no record
-	// of it answers a call at another commit, and its own resolver's marks
-	// are what its result carries.
-	var (
-		readCollector *ReadCollector
-		unrecorded    readUnrecorded
-	)
-	if req.ReadMetadata.PlanHook != nil {
-		if req.ResultCall.SessionBound() {
-			unrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
-		} else {
-			readCollector, unrecorded = c.beginReadRecord(ctx, req, callDigest)
-		}
-	}
-
 	var (
 		confirmed   *sharedCandidate
 		stale       []*ongoingCall
@@ -8910,9 +8892,6 @@ func (c *Cache) getOrInitCallInner(
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
 	sharedWorkCtx, resolverMarks := cachedReadContext(sharedWorkCtx, req)
-	if readCollector != nil {
-		sharedWorkCtx = ContextWithReadCollector(sharedWorkCtx, readCollector)
-	}
 	// The run publishes its result with a copy of the producer's request, so
 	// what the producer's caller does with its own request after it leaves
 	// cannot reach the publication. The copy shares the request's frame, which
@@ -8937,8 +8916,6 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
-		readCollector:           readCollector,
-		readUnrecorded:          unrecorded,
 		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		producerSession:         sessionID,
@@ -9001,6 +8978,21 @@ func (c *Cache) runCall(
 	// However the run ends, it lets go of its session and wakes its waiters.
 	defer c.endRun(oc)
 
+	// A call of a module function that runs records what the function reads.
+	// Its hook is asked here, in the run, and not before the call has found
+	// whether there is a run to join: a call that joins one asks nothing, and
+	// what the hook loads of the graph is never between a call's lookup and
+	// its check of ongoingCalls. A call keyed to its session is made again in
+	// every session: no record of it answers a call at another commit, and its
+	// own resolver's marks are what its result carries.
+	if req := oc.producerReq; req.ReadMetadata.PlanHook != nil {
+		if req.ResultCall.SessionBound() {
+			oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
+		} else {
+			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, digest.Digest(callKey))
+		}
+	}
+
 	// A call of a module function may be answered by what a call at another
 	// commit read, before it runs.
 	val, served := AnyResult(nil), false
@@ -9014,7 +9006,13 @@ func (c *Cache) runCall(
 		// asked to be answered from the cache alone, and it is not
 		err = ErrReadVerifyMiss
 	default:
-		val, err = fn(oc.sharedWorkCtx)
+		// The collector is the function's alone: the run's shared context,
+		// which a caller that waits for the run reads, never carries it.
+		fnCtx := oc.sharedWorkCtx
+		if oc.readCollector != nil {
+			fnCtx = ContextWithReadCollector(fnCtx, oc.readCollector)
+		}
+		val, err = fn(fnCtx)
 	}
 	oc.err = err
 	oc.val = val

@@ -162,6 +162,21 @@ func (c *Cache) readPrefixHeld(ctx context.Context, base digest.Digest, plan *Re
 	return len(c.readTermsForDigestsLocked(base, plan.Digest, nonRev, answers)) > 0
 }
 
+// stripReadPlanScopes returns ctx, the shared work of a call, as the plan of
+// the call is asked for and made again under it. The steps of a plan are no
+// reads of a function that runs, so none is collected. Nor are they the
+// call's own work: what a step declines to persist, binds to its session, or
+// requires of the session is a fact of that step, and the call has declared,
+// bound and required nothing, so a plan is made without the call's scopes.
+// What stays is what names the work as the call's, such as its place in the
+// wait graph.
+func stripReadPlanScopes(ctx context.Context) context.Context {
+	ctx = withReadState(ctx, readState{})
+	ctx = context.WithValue(ctx, persistDeclineKey{}, (*persistDecline)(nil))
+	ctx = context.WithValue(ctx, expiryLimitKey{}, (*expiryLimit)(nil))
+	return context.WithValue(ctx, borrowedResultsKey{}, (*borrowedResults)(nil))
+}
+
 // serveFromReads answers the call of oc from the record of a call at another
 // commit, if a plan the base has makes the same reads there and gets the
 // answers of a term whose target the call can be given. It runs in the call's
@@ -173,16 +188,10 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 	if rc == nil || rc.call == nil || rc.call.Server == nil {
 		return nil, false
 	}
-	// The steps are no reads of a function that runs, so none is collected.
-	// Nor are they the call's own work: what a step declines to persist,
-	// binds to its session, or requires of the session is a fact of that
-	// step, and the call has declared, bound and required nothing, so the
-	// replay runs without the call's scopes. What the call's own work
-	// declares is that of the target that answers it (claimReadTerm).
-	ctx := withReadState(oc.sharedWorkCtx, readState{})
-	ctx = context.WithValue(ctx, persistDeclineKey{}, (*persistDecline)(nil))
-	ctx = context.WithValue(ctx, expiryLimitKey{}, (*expiryLimit)(nil))
-	ctx = context.WithValue(ctx, borrowedResultsKey{}, (*borrowedResults)(nil))
+	// What a step declares is what the replay runs without (stripReadPlanScopes).
+	// What the call's own work declares is that of the target that answers it
+	// (claimReadTerm).
+	ctx := stripReadPlanScopes(oc.sharedWorkCtx)
 	hold := c.lookupReadLockGraph(ctx)
 	slots := c.readPlansForDigestsLocked(rc.base, rc.nonRev)
 	hold.Unlock()
