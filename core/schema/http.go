@@ -19,18 +19,21 @@ var _ SchemaResolvers = &httpSchema{}
 type httpSchema struct{}
 
 // httpSessionScopeInput keys an http call, and the resolution of its HTTP
-// state, to the session, unless the call names the bytes it returns: it has a
-// checksum, no authHeader to authorize and no service to reach. Those bytes are
-// the same for every session and engine, so any of them answers such a call
-// without asking the origin.
+// state, to the session, unless the call names the bytes it returns and has
+// nothing to authorize or reach: it has a checksum, no authHeader, no
+// credentials in its URL and no service host. Those bytes are the same for every
+// session and engine, so any of them answers such a call without asking the
+// origin.
 var httpSessionScopeInput = dagql.ImplicitInput{
 	Name: "httpSessionScope",
 	Resolver: func(ctx context.Context, args map[string]dagql.Input) (dagql.Input, error) {
+		rawURL, hasURL := args["url"].(dagql.String)
 		checksum, hasChecksum := httpOptionalArg(args, "checksum")
 		_, hasAuthHeader := httpOptionalArg(args, "authHeader")
 		_, hasServiceHost := httpOptionalArg(args, "experimentalServiceHost")
+		public := hasURL && !core.HTTPURLHasCredentials(string(rawURL)) && !hasAuthHeader && !hasServiceHost
 		// An empty checksum is no checksum (see core.HTTPState.Resolve).
-		if hasChecksum && checksum != dagql.String("") && !hasAuthHeader && !hasServiceHost {
+		if public && hasChecksum && checksum != dagql.String("") {
 			return dagql.NewString(""), nil
 		}
 		return dagql.PerSessionInput.Resolver(ctx, args)
@@ -84,10 +87,9 @@ func (s *httpSchema) Install(srv *dagql.Server) {
 
 	srv.InstallObject(dagql.NewClass[*core.HTTPState](srv).View(AfterVersion("v0.21.0")))
 	dagql.Fields[*core.HTTPState]{
-		dagql.NodeFunc("_resolve", s.httpStateResolve).
+		dagql.NodeFuncWithDynamicInputs("_resolve", s.httpStateResolve, s.httpStateResolveDynamicInputs).
 			View(AfterVersion("v0.21.0")).
 			IsPersistable().
-			WithInput(httpSessionScopeInput).
 			Doc(`(Internal-only) Resolve the HTTP state, once per session unless a checksum names the body, and return the resulting file.`).
 			Args(
 				dagql.Arg("checksum").Doc(`Expected digest of the downloaded content.`),
@@ -187,6 +189,25 @@ func (s *httpSchema) http(ctx context.Context, parent dagql.ObjectResult[*core.Q
 
 func (s *httpSchema) httpState(ctx context.Context, parent dagql.ObjectResult[*core.Query], args httpStateArgs) (*core.HTTPState, error) {
 	return &core.HTTPState{URL: args.URL}, nil
+}
+
+// httpStateResolveDynamicInputs keys HTTPState._resolve as
+// httpSessionScopeInput keys the http call that makes it. The URL it asks about
+// is the receiver's.
+func (s *httpSchema) httpStateResolveDynamicInputs(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.HTTPState],
+	args httpStateResolveArgs,
+	req *dagql.CallRequest,
+) error {
+	scope, err := httpSessionScopeInput.Resolver(ctx, map[string]dagql.Input{
+		"url":      dagql.NewString(parent.Self().URL),
+		"checksum": args.Checksum,
+	})
+	if err != nil {
+		return err
+	}
+	return req.SetImplicitInput(ctx, httpSessionScopeInput.Name, scope)
 }
 
 func (s *httpSchema) httpStateResolve(ctx context.Context, parent dagql.ObjectResult[*core.HTTPState], args httpStateResolveArgs) (inst dagql.ObjectResult[*core.File], err error) {
