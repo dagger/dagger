@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
 const plainMaxLiteralLen = 256 // same value as cloud currently
@@ -41,6 +42,9 @@ type frontendPlain struct {
 	db       *dagui.DB
 	data     map[dagui.SpanID]*spanData
 	testLogs map[dagui.SpanID]*Vterm
+
+	// replay folds the spans of a trace being read back, nil otherwise
+	replay *replayFold
 
 	// silent is set for a frontend built by NewSilent, which prints nothing
 	// but the primary span's output: it keeps nothing per span to print.
@@ -302,8 +306,29 @@ func (fe *frontendPlain) SetPrimary(spanID dagui.SpanID) {
 	fe.mu.Unlock()
 }
 
+// FoldReplay folds the spans the view doesn't show while a trace is read back.
+// A view showing internal and encapsulated spans (-vv) shows the trace nearly
+// whole: folding would hold no less, and reading each span back costs far more
+// than keeping it.
+func (fe *frontendPlain) FoldReplay(trace dagui.TraceID) func([]*tracepb.ResourceSpans) {
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+	if fe.Silent || fe.DotOutputFilePath != "" || fe.Verbosity >= dagui.ShowInternalVerbosity {
+		// silent renders no view, and the graph draws every span
+		return nil
+	}
+	fe.replay = newViewFold(fe.db, trace)
+	return func(batch []*tracepb.ResourceSpans) {
+		fe.mu.Lock()
+		defer fe.mu.Unlock()
+		fe.replay.observe(batch)
+	}
+}
+
 func (fe *frontendPlain) RevealAllSpans() {
 	fe.mu.Lock()
+	// a view of every span shows what the fold would hide
+	fe.replay.unfold()
 	fe.FrontendOpts.ZoomedSpan = dagui.SpanID{}
 	fe.changed = true
 	fe.mu.Unlock()
@@ -354,10 +379,23 @@ func (fe plainSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Re
 		}
 	}
 
+	fe.replay.exported(spans)
+	fe.replay.startFoldingOnRoot()
+
 	for _, span := range spans {
 		spanID := dagui.SpanID{SpanID: span.SpanContext().SpanID()}
 
 		spanDt, ok := fe.data[spanID]
+		if fe.db.Fold().IsFolded(spanID) {
+			if !fe.testSummaryMayShow(spanID) {
+				delete(fe.testLogs, spanID)
+			}
+			// nothing is known of a folded span until it's read back to be
+			// rendered (see renderRow)
+			if !ok {
+				continue
+			}
+		}
 		if !ok {
 			spanDt = &spanData{}
 			fe.data[spanID] = spanDt
@@ -372,11 +410,20 @@ func (fe plainSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Re
 		if logs := fe.db.DrainResolvedLogs(spanID); len(logs) > 0 {
 			fe.appendLogs(spanID, logs)
 		}
-		if !testSummaryMayShow(fe.db, spanID) {
+		if !fe.testSummaryMayShow(spanID) {
 			delete(fe.testLogs, spanID)
 		}
 	}
 	return nil
+}
+
+// testSummaryMayShow is the shared testSummaryMayShow, knowing that a folded
+// span is no test.
+func (fe *frontendPlain) testSummaryMayShow(spanID dagui.SpanID) bool {
+	if fold := fe.db.Fold(); fold.IsFolded(spanID) {
+		return fold.FoldedRunning(spanID)
+	}
+	return testSummaryMayShow(fe.db, spanID)
 }
 
 func (fe *frontendPlain) LogExporter() sdklog.Exporter {
@@ -400,6 +447,7 @@ func (fe plainLogExporter) Export(ctx context.Context, logs []sdklog.Record) err
 		return fe.db.LogExporter().Export(ctx, logs)
 	}
 
+	fe.replay.beforeLogs(logs)
 	logs = fe.db.IngestLogs(logs)
 	for _, record := range logs {
 		// Check if this log is marked as verbose
@@ -428,7 +476,7 @@ func (fe plainLogExporter) Export(ctx context.Context, logs []sdklog.Record) err
 }
 
 func (fe *frontendPlain) appendLogs(spanID dagui.SpanID, records []sdklog.Record) {
-	if testSummaryMayShow(fe.db, spanID) {
+	if fe.testSummaryMayShow(spanID) {
 		appendTestSummaryLogRecords(fe.testLogs, fe.profile, spanID, records)
 	}
 
@@ -562,6 +610,9 @@ func (fe *frontendPlain) renderFinalTests() bool {
 
 func (fe *frontendPlain) renderProgress() {
 	rowsView := fe.db.RowsView(fe.FrontendOpts)
+	for fe.replay.expandShown(rowsView) {
+		rowsView = fe.db.RowsView(fe.FrontendOpts)
+	}
 
 	// quickly sanity check the context - if a span from it has gone missing
 	// from the db, or has been marked as passthrough, it will no longer appear
@@ -593,6 +644,10 @@ func (fe *frontendPlain) renderProgress() {
 func (fe *frontendPlain) renderRow(tree *dagui.TraceTree) {
 	span := tree.Span
 	spanDt := fe.data[span.ID]
+	if fe.replay != nil && span.Received && (spanDt == nil || !spanDt.ready) {
+		// a span read back reached the DB without being exported here
+		spanDt = fe.readBack(span)
+	}
 	if spanDt == nil {
 		slog.Warn("spanDt is nil", "id", span.ID.String())
 		return
@@ -656,18 +711,51 @@ func (fe *frontendPlain) renderRow(tree *dagui.TraceTree) {
 	}
 }
 
+// readBack is what ExportSpans does of a span, for one the DB read back.
+func (fe *frontendPlain) readBack(span *dagui.Span) *spanData {
+	spanDt, ok := fe.data[span.ID]
+	if !ok {
+		spanDt = &spanData{}
+		fe.data[span.ID] = spanDt
+	}
+	spanDt.parentID = span.ParentID
+	spanDt.ready = true
+	if logs := fe.db.DrainResolvedLogs(span.ID); len(logs) > 0 {
+		fe.appendLogs(span.ID, logs)
+	}
+	return spanDt
+}
+
 func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 	spanDt := fe.data[span.ID]
 	if spanDt.idx == 0 {
 		fe.idx++
 		spanDt.idx = fe.idx
 	}
+	if fe.replay == nil {
+		fe.writeStep(fe.output, span, spanDt, depth, done)
+		return
+	}
+	if done {
+		fe.replay.breakdown(span)
+	}
+	for {
+		var step strings.Builder
+		fe.writeStep(NewOutput(&step, termenv.WithProfile(fe.output.Profile)), span, spanDt, depth, done)
+		// again if it named calls of spans that were folded
+		if !fe.replay.readAsked() {
+			fmt.Fprint(fe.output, step.String())
+			return
+		}
+	}
+}
 
+func (fe *frontendPlain) writeStep(out *termenv.Output, span *dagui.Span, spanDt *spanData, depth int, done bool) {
 	r := newRenderer(fe.db, plainMaxLiteralLen, fe.FrontendOpts, true)
 
 	prefix := fe.stepPrefix(span, spanDt)
-	fmt.Fprint(fe.output, prefix)
-	r.indent(fe.output, depth)
+	fmt.Fprint(out, prefix)
+	r.indent(out, depth)
 	if spanCall := span.Call(); spanCall != nil {
 		call := &callpbv1.Call{
 			Field:          spanCall.Field,
@@ -679,17 +767,17 @@ func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 			call.Args = nil
 			call.Type = nil
 		}
-		r.renderCall(fe.output, nil, call, prefix, false, depth-1, span.Internal, nil, false)
+		r.renderCall(out, nil, call, prefix, false, depth-1, span.Internal, nil, false)
 	} else {
-		r.renderSpan(fe.output, nil, span.Name)
+		r.renderSpan(out, nil, span.Name)
 	}
 	if done {
 		if span.IsFailedOrCausedFailure() {
-			fmt.Fprint(fe.output, fe.output.String(" ERROR").Foreground(termenv.ANSIRed))
+			fmt.Fprint(out, out.String(" ERROR").Foreground(termenv.ANSIRed))
 		} else if span.IsCached() {
-			fmt.Fprint(fe.output, fe.output.String(" CACHED").Foreground(termenv.ANSIBlue))
+			fmt.Fprint(out, out.String(" CACHED").Foreground(termenv.ANSIBlue))
 		} else {
-			fmt.Fprint(fe.output, fe.output.String(" DONE").Foreground(termenv.ANSIGreen))
+			fmt.Fprint(out, out.String(" DONE").Foreground(termenv.ANSIGreen))
 		}
 		hb := span.TimeBreakdown(time.Now())
 		var durText string
@@ -703,21 +791,21 @@ func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 		} else {
 			durText = dagui.FormatDuration(span.ActiveDuration(time.Now()))
 		}
-		fmt.Fprint(fe.output, fe.output.String(fmt.Sprintf(" [%s]", durText)).Foreground(termenv.ANSIBrightBlack))
-		r.renderMetrics(fe.output, span)
+		fmt.Fprint(out, out.String(fmt.Sprintf(" [%s]", durText)).Foreground(termenv.ANSIBrightBlack))
+		r.renderMetrics(out, span)
 
 		if span.IsFailed() && span.Status.Description != "" {
-			fmt.Fprintln(fe.output)
-			fmt.Fprint(fe.output, prefix)
-			r.indent(fe.output, depth)
+			fmt.Fprintln(out)
+			fmt.Fprint(out, prefix)
+			r.indent(out, depth)
 			// print error description above it
-			fmt.Fprintf(fe.output,
-				fe.output.String("! %s").Foreground(termenv.ANSIYellow).String(),
+			fmt.Fprintf(out,
+				out.String("! %s").Foreground(termenv.ANSIYellow).String(),
 				span.Status.Description,
 			)
 		}
 	}
-	fmt.Fprintln(fe.output)
+	fmt.Fprintln(out)
 }
 
 func (fe *frontendPlain) renderLogs(row *dagui.TraceTree, depth int) {

@@ -27,6 +27,7 @@ type ReplayFrontend interface {
 var (
 	_ ReplayFrontend = (*frontendLogs)(nil)
 	_ ReplayFrontend = (*frontendDots)(nil)
+	_ ReplayFrontend = (*frontendPlain)(nil)
 )
 
 // replayFold keeps the memory of a frontend that prints a trace as it reads it
@@ -39,6 +40,9 @@ var (
 // which that holds are retained, and a folded span is one that can't print: a
 // parent of it is hidden or encapsulates it. A change that shows such a parent
 // reads its children back.
+//
+// The plain frontend prints every span of its view instead, placed as the view
+// places them (newViewFold): what it shows is expanded as it's rendered.
 //
 // A nil *replayFold folds nothing, and every method accepts one.
 type replayFold struct {
@@ -96,6 +100,61 @@ func newReplayFold(db *dagui.DB, opts *dagui.FrontendOpts, trace dagui.TraceID, 
 		Updated:    r.look,
 	})
 	return r
+}
+
+// newViewFold folds db's spans of trace for a frontend that renders every span
+// of a view and reads back what a view and a row need as it renders them
+// (expandShown, breakdown). It folds from startFoldingOnRoot on.
+func newViewFold(db *dagui.DB, trace dagui.TraceID) *replayFold {
+	r := &replayFold{db: db, trace: trace}
+	db.StartFold(dagui.FoldOptions{
+		// As newReplayFold, and where else a view places a span than beneath
+		// its parent: by what caused it, or revealed.
+		Retain: func(span dagui.FoldSpan) bool {
+			return span.SurfacedKind() || span.Progress() || span.CauseLinks() || span.Reveal()
+		},
+		RetainFailed: true,
+		NoWaits:      true,
+		CacheCalls:   true,
+		Idle:         func() bool { return !r.folding },
+		Foldable:     func(id dagui.TraceID) bool { return id == trace },
+		// at once, so that the DB has a span when it links one to it
+		Load: r.read,
+	})
+	return r
+}
+
+// startFoldingOnRoot starts folding once the trace's primary span has arrived:
+// until a view can be zoomed on it, it lists spans wherever they are.
+func (r *replayFold) startFoldingOnRoot() {
+	if r == nil || r.folding {
+		return
+	}
+	root := r.db.Spans.Map[r.db.PrimarySpan]
+	r.folding = root != nil && root.Received && root.TraceID == r.trace
+}
+
+// expandShown reads back what a view may show beneath what it shows, and what
+// building it looked up, reporting whether it read anything: the view is then
+// to be built again.
+func (r *replayFold) expandShown(view *dagui.RowsView) bool {
+	if r == nil {
+		return false
+	}
+	read := r.db.Fold().ExpandShown(view)
+	r.settle()
+	return r.readAsked() || read
+}
+
+// breakdown reads back what span's time breakdown draws on.
+func (r *replayFold) breakdown(span *dagui.Span) {
+	if r == nil {
+		return
+	}
+	for more := true; more; {
+		more = r.db.Fold().RetainBreakdown(span)
+		r.settle()
+	}
 }
 
 // startFoldingOnSuccess starts folding once the trace's primary span has
@@ -264,13 +323,18 @@ func (r *replayFold) settle() {
 		}
 		ids := r.load
 		r.load = nil
-		spans, err := r.store.read(ids)
-		if err == nil {
-			err = r.db.ExportSpans(dagui.FoldFill(context.Background()), spans)
-		}
-		if err != nil {
-			slog.Warn("failed to read spans back", "error", err)
-		}
+		r.read(ids)
+	}
+}
+
+// read reads folded spans back into the DB.
+func (r *replayFold) read(ids []dagui.SpanID) {
+	spans, err := r.store.read(ids)
+	if err == nil {
+		err = r.db.ExportSpans(dagui.FoldFill(context.Background()), spans)
+	}
+	if err != nil {
+		slog.Warn("failed to read spans back", "error", err)
 	}
 }
 

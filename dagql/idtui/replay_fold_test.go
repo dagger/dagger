@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	telemetry "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
@@ -72,6 +74,108 @@ func TestReplayFoldIsSkippedWhereNearlyEverySpanShows(t *testing.T) {
 			return nil, nil
 		}))
 		require.True(t, skipped, name)
+	}
+}
+
+// replayRunningFor matches the duration of a span still running, counted from
+// replayBase to the clock, which a second render may round differently.
+var replayRunningFor = regexp.MustCompile(`\d+d\d+h\d+m\d+s`)
+
+// The plain frontend does the same, the time breakdown of each finished row
+// included, though it reads back what a breakdown draws on only as the row
+// ends. It renders after every frame, so what it prints doesn't depend on the
+// clock.
+func TestReplayFoldPlainPrintsWhatAFullDBPrints(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	held, heldFolding, waited, waitedSession, copies := 0, 0, 0, 0, 0
+	for seed := range 100 {
+		frames := randomReplayTrace(t, uint64(seed))
+		if seed%2 == 1 {
+			frames = randomWaitingReplayTrace(t, uint64(seed))
+		}
+		// from ShowInternalVerbosity plain folds nothing
+		opts := dagui.FrontendOpts{Verbosity: seed / 2 % dagui.ShowInternalVerbosity}
+		want, full := replayPrint(t, NewPlain, opts, frames, false)
+		got, folded := replayPrint(t, NewPlain, opts, frames, true)
+		require.Equal(t,
+			replayRunningFor.ReplaceAllString(want, "running"),
+			replayRunningFor.ReplaceAllString(got, "running"),
+			"seed %d", seed)
+		held += full
+		heldFolding += folded
+		waited += strings.Count(want, "waited on")
+		waitedSession += strings.Count(want, "waited on another session")
+		copies += strings.Count(want, "run span")
+	}
+	t.Logf("folding held %d spans of %d; %d rows waited, %d on another session", heldFolding, held, waited, waitedSession)
+	// identical output means nothing unless spans folded, rows waited, on
+	// other sessions too, and copies printed
+	require.Less(t, heldFolding, held)
+	require.NotZero(t, waited)
+	require.NotZero(t, waitedSession)
+	require.NotZero(t, copies)
+}
+
+// Plain names what a view moves up, and what a row waited on, from spans
+// beneath ones it shows nothing of.
+func TestReplayFoldPlainReadsBeneathWhatItDoesNotShow(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	span := func(id, parent int, name string, attrs ...*commonpb.KeyValue) *tracepb.Span {
+		s := &tracepb.Span{
+			TraceId:           replayTraceID,
+			SpanId:            replaySpanID(id),
+			Name:              name,
+			StartTimeUnixNano: replayBase,
+			EndTimeUnixNano:   replayBase + 10_000_000_000,
+			Status:            &tracepb.Status{Code: tracepb.Status_STATUS_CODE_OK},
+			Attributes:        attrs,
+		}
+		if parent != 0 {
+			s.ParentSpanId = replaySpanID(parent)
+		}
+		return s
+	}
+
+	// A view zoomed on a passthrough root lists the spans revealed to it, and
+	// one of those may itself be passthrough: what it holds takes its place,
+	// though nothing above it in the view shows.
+	revealed := []replayFrame{
+		replaySpans(span(1, 0, "shell", replayFlag(telemetry.UIPassthroughAttr))),
+		replaySpans(
+			span(2, 1, "outer"),
+			span(3, 2, "revealed", replayFlag(telemetry.UIRevealAttr), replayFlag(telemetry.UIPassthroughAttr)),
+			span(4, 3, "moved up")),
+	}
+
+	// A row that waited on an internal operation names the call the view
+	// shows for it, by the command its process ran, two levels down.
+	waiter := span(6, 1, "waiter")
+	waiter.Links = []*tracepb.Span_Link{replayWait(3, "singleflight", replayBase, replayBase+10_000_000_000)}
+	argv := []replayFrame{
+		replaySpans(span(1, 0, "run")),
+		replaySpans(
+			span(2, 1, "Container.withExec", replayFlag(telemetry.UIEncapsulatedAttr)),
+			span(3, 2, "load", replayFlag(telemetry.UIInternalAttr)),
+			span(4, 2, "exec.run", replayFlag(telemetry.UIPassthroughAttr)),
+			span(5, 4, "exec.processRun", replayFlag(telemetry.UIPassthroughAttr),
+				replayStr(telemetryattrs.WcprofExecArgvAttr, `["go","build"]`)),
+			waiter),
+	}
+
+	for _, tc := range []struct {
+		name   string
+		frames []replayFrame
+		shows  string
+	}{
+		{"revealed", revealed, "moved up"},
+		{"argv", argv, "waited on go build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, _ := replayPrint(t, NewPlain, dagui.FrontendOpts{}, tc.frames, false)
+			require.Contains(t, want, tc.shows)
+			got, _ := replayPrint(t, NewPlain, dagui.FrontendOpts{}, tc.frames, true)
+			require.Equal(t, want, got)
+		})
 	}
 }
 
@@ -286,16 +390,35 @@ func replayPrint(t *testing.T, newFrontend func(io.Writer) Frontend, opts dagui.
 	t.Helper()
 	var out bytes.Buffer
 	fe := newFrontend(&out)
+	// ends plain's render loop, which would otherwise keep every run's spans
+	// until the test ends
+	runCtx, stop := context.WithCancel(t.Context())
+	defer stop()
 	var db *dagui.DB
+	// render is the frame a frontend that draws on a timer is given after
+	// each one it reads
+	render := func() {}
 	switch fe := fe.(type) {
 	case *frontendLogs:
 		db = fe.db
 	case *frontendDots:
 		db = fe.db
+	case *frontendPlain:
+		db = fe.db
+		fe.ticker.Stop()
+		// no span holds the output by the clock
+		fe.contextHold, fe.contextHoldMax = 0, time.Hour
+		render = fe.render
+		// its render loop draws once more as it ends
+		defer func() {
+			fe.mu.Lock()
+			fe.changed = false
+			fe.mu.Unlock()
+		}()
 	}
 	root := dagui.SpanID{}
 	copy(root.SpanID[:], replaySpanID(1))
-	runErr := fe.Run(t.Context(), opts, func(ctx context.Context) (cleanups.CleanupF, error) {
+	runErr := fe.Run(runCtx, opts, func(ctx context.Context) (cleanups.CleanupF, error) {
 		importer := enginetel.NewTraceImporter(enginetel.TraceImportSinks{
 			Spans: fe.SpanExporter(),
 			Logs:  fe.LogExporter(),
@@ -319,6 +442,7 @@ func replayPrint(t *testing.T, newFrontend func(io.Writer) Frontend, opts dagui.
 				if err := importer.ImportLogs(ctx, req); err != nil {
 					return nil, err
 				}
+				render()
 				continue
 			}
 			req := proto.Clone(frame.spans).(*coltracepb.ExportTraceServiceRequest)
@@ -331,6 +455,7 @@ func replayPrint(t *testing.T, newFrontend func(io.Writer) Frontend, opts dagui.
 			if err := importer.ImportSpans(ctx, req); err != nil {
 				return nil, err
 			}
+			render()
 		}
 		return nil, importer.Seal(ctx)
 	})
@@ -346,6 +471,18 @@ func replayPrint(t *testing.T, newFrontend func(io.Writer) Frontend, opts dagui.
 func randomReplayTrace(t *testing.T, seed uint64) []replayFrame {
 	t.Helper()
 	g := &replayGen{t: t, rng: rand.New(rand.NewPCG(seed, 1))}
+	return g.trace()
+}
+
+// randomWaitingReplayTrace is randomReplayTrace with long spans that wait on
+// each other, and on deferred work that resolves to what caused it.
+func randomWaitingReplayTrace(t *testing.T, seed uint64) []replayFrame {
+	t.Helper()
+	g := &replayGen{t: t, rng: rand.New(rand.NewPCG(seed, 1)), waits: true}
+	return g.trace()
+}
+
+func (g *replayGen) trace() []replayFrame {
 	g.n = 10 + g.rng.IntN(40)
 	g.jitter = []int{1, 4, 12}[g.rng.IntN(3)]
 	for i := 1; i <= g.n; i++ {
@@ -395,6 +532,8 @@ type replayGen struct {
 	// n is how many spans there are, and jitter how far out of order they
 	// arrive.
 	n, jitter int
+	// waits makes spans long, and many of them wait.
+	waits bool
 	// digests are those of the calls made so far.
 	digests []string
 	events  []replayEvent
@@ -416,6 +555,10 @@ func (g *replayGen) start(i int) (*tracepb.Span, int) {
 		Status:            &tracepb.Status{},
 	}
 	if i == 1 {
+		// a shell's root shows what is revealed to it in place of what it holds
+		if g.chance(20) {
+			span.Attributes = append(span.Attributes, replayFlag(telemetry.UIPassthroughAttr))
+		}
 		// the root arrives first, last, or in between
 		return span, []int{0, 0, g.n * 4, g.rng.IntN(g.n * 3)}[g.rng.IntN(4)]
 	}
@@ -432,6 +575,12 @@ func (g *replayGen) start(i int) (*tracepb.Span, int) {
 		at = g.n*3 + g.rng.IntN(20)
 	}
 	g.attributes(span, i)
+	if g.waits && i > 2 && g.chance(20) {
+		// deferred work, run for what caused it
+		span.Name = fmt.Sprintf("resume span %d", i)
+		span.Links = append(span.Links, replayLink(2+g.rng.IntN(i-2),
+			replayStr(telemetry.LinkPurposeAttr, telemetry.LinkPurposeCause)))
+	}
 	return span, at
 }
 
@@ -464,6 +613,11 @@ func (g *replayGen) attributes(span *tracepb.Span, i int) {
 	if g.chance(3) {
 		span.Attributes = append(span.Attributes, replayStr(telemetry.LLMRoleAttr, "assistant"))
 	}
+	// what a wait on the span, or on one above it, is named by
+	if g.chance(8) {
+		span.Attributes = append(span.Attributes,
+			replayStr(telemetryattrs.WcprofExecArgvAttr, fmt.Sprintf(`["run","%d"]`, i)))
+	}
 	// nothing is caused by the run itself
 	if i > 2 && g.chance(7) {
 		span.Links = append(span.Links, replayLink(2+g.rng.IntN(i-2),
@@ -494,6 +648,17 @@ func (g *replayGen) call(span *tracepb.Span, i int) {
 func (g *replayGen) end(span *tracepb.Span, i int) *tracepb.Span {
 	final := proto.Clone(span).(*tracepb.Span)
 	final.EndTimeUnixNano = final.StartTimeUnixNano + uint64(1+g.rng.IntN(3000))*1_000_000
+	if g.waits {
+		final.EndTimeUnixNano = final.StartTimeUnixNano + uint64(1+g.rng.IntN(20_000))*1_000_000
+		for i > 1 && g.chance(35) {
+			// on any span, one still to come included
+			if target := 2 + g.rng.IntN(g.n-1); target != i {
+				final.Links = append(final.Links, replayWait(target,
+					[]string{"call_exec", "lock", "lazy", "singleflight"}[g.rng.IntN(4)],
+					final.StartTimeUnixNano, final.EndTimeUnixNano))
+			}
+		}
+	}
 	if i > 2 && g.chance(8) {
 		// it was blocked on an earlier span
 		final.Links = append(final.Links, replayWait(2+g.rng.IntN(i-2),
