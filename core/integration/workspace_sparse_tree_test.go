@@ -1447,8 +1447,7 @@ func (WorkspaceSuite) TestGitWorkspaceSparsePartReadsFetchTheRest(ctx context.Co
 		require.NoError(t, err, p)
 	}
 
-	// A span for each part's checkout, and one for each of the two holds of the
-	// mirror that fetch for a part.
+	// A span for each part's checkout, which fetches what that part lacks.
 	var fetches []gitFetchByID
 	require.EventuallyWithT(t, func(ct *assert.CollectT) {
 		fetches = nil
@@ -1459,7 +1458,7 @@ func (WorkspaceSuite) TestGitWorkspaceSparsePartReadsFetchTheRest(ctx context.Co
 				}
 			}
 		})
-		assert.Len(ct, fetches, len(parts)+2)
+		assert.Len(ct, fetches, len(parts))
 	}, time.Minute, 100*time.Millisecond)
 	// The objects asked for, by how many files the part that asked holds: app's
 	// 122 files by its tree, and no others. app/src, which lacks none, asks for

@@ -67,7 +67,7 @@ type Directory struct {
 	Services ServiceBindings
 
 	// sparsePartAsked is set once a part of this read's own tree has had to be
-	// fetched (FetchGitSparsePart). It's on the directory and not on its
+	// fetched (WithGitSparsePartRead). It's on the directory and not on its
 	// recipe, which one held as another engine's record doesn't have.
 	sparsePartAsked atomic.Bool
 

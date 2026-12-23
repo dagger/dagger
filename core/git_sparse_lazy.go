@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 
@@ -23,48 +24,35 @@ type DirectoryGitSparseFilesLazy struct {
 	Dirs  []string
 }
 
-// FetchGitSparsePart fetches, before part is written, what of it the Git mirror
-// lacks. part is a GitRepository.__sparseFiles tree of some of files, which
-// whole, a read's own tree, holds, and narrowed is the read of part that is
-// about to be made. Once this has had to fetch for a part of whole, the next
-// part it has to fetch for brings the rest of files with it, so that taking
-// parts of a read one after another doesn't ask the remote for each one's
-// files. Parts taken together ask for their own together, and none of the rest.
-// It does nothing unless making narrowed would write part from Git here.
-func FetchGitSparsePart(
-	ctx context.Context,
-	dag *dagql.Server,
-	whole *Directory,
-	files []string,
-	part, narrowed dagql.ObjectResult[*Directory],
-) error {
-	cache, err := dagql.EngineCache(ctx)
-	if err != nil {
-		return err
-	}
-	// Files that are here, or that can be downloaded, aren't written from Git.
-	// Another engine having written them isn't enough: without an address to
-	// download them from, they are written again here.
-	for _, dir := range []dagql.ObjectResult[*Directory]{narrowed, part} {
-		if _, here := dir.Self().Snapshot.Peek(); here || cache.HasPartOffer(dir, "snapshot") {
-			return nil
-		}
-	}
-	part.Self().outputMu.RLock()
-	lazy, ok := part.Self().Lazy.(*DirectoryGitSparseFilesLazy)
-	part.Self().outputMu.RUnlock()
+// gitSparsePartRead is the read an evaluation of one of its parts belongs to
+// (WithGitSparsePartRead).
+type gitSparsePartRead struct {
+	// part is the operation that writes the part's files.
+	part *DirectoryGitSparseFilesLazy
+	// files are the read's.
+	files []string
+	// asked is the read's mark: a part of it had to ask the remote for files.
+	asked *atomic.Bool
+}
+
+type gitSparsePartReadKey struct{}
+
+// WithGitSparsePartRead returns a context in which evaluating part, a
+// GitRepository.__sparseFiles tree of some of files, which whole, a read's own
+// tree, holds, is taking that part of the read. Once a part of whole has had to
+// ask the remote for files, the next part that has to asks for the rest of
+// files in the same request, so that taking parts of a read one after another
+// doesn't ask for each one's files. Parts evaluated together ask for their own,
+// and none of the rest. The request is made by the part's own evaluation, so
+// its time is the part's.
+func WithGitSparsePartRead(ctx context.Context, whole *Directory, files []string, part *Directory) context.Context {
+	part.outputMu.RLock()
+	lazy, ok := part.Lazy.(*DirectoryGitSparseFilesLazy)
+	part.outputMu.RUnlock()
 	if !ok {
-		return nil
+		return ctx
 	}
-	repo, ok := lazy.Repo.Self().Backend.(*RemoteGitRepository)
-	if !ok {
-		return nil
-	}
-	poolKey, err := lazy.Repo.RecipeDigest(ctx)
-	if err != nil {
-		return err
-	}
-	return repo.fetchSparsePart(ctx, dag, poolKey.String(), lazy.Files, files, &whole.sparsePartAsked)
+	return context.WithValue(ctx, gitSparsePartReadKey{}, &gitSparsePartRead{part: lazy, files: files, asked: &whole.sparsePartAsked})
 }
 
 // NewGitSparseFilesDirectory is the directory GitRepository.__sparseFiles
@@ -111,7 +99,13 @@ func (lazy *DirectoryGitSparseFilesLazy) Evaluate(ctx context.Context, dir *Dire
 		if err != nil {
 			return nil, err
 		}
-		src, err := backend.SparseFiles(ctx, srv, poolKey.String(), lazy.Files, lazy.Dirs)
+		// Only this operation's own files are a part of the read, not those
+		// of another one evaluated on the way.
+		read, _ := ctx.Value(gitSparsePartReadKey{}).(*gitSparsePartRead)
+		if read != nil && read.part != lazy {
+			read = nil
+		}
+		src, err := backend.SparseFiles(ctx, srv, poolKey.String(), lazy.Files, lazy.Dirs, read)
 		if err != nil {
 			return nil, err
 		}

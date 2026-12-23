@@ -63,7 +63,7 @@ func keyByFiles(ctx context.Context, dir dagql.ObjectResult[*core.Directory]) (d
 // narrowedSparseRead makes the read of only what of read holds p, keyed by its
 // files, if there is one smaller than read (core.GitSparseRead.Narrow). Parts
 // of read taken one after another don't each ask the remote for their own
-// files (core.FetchGitSparsePart).
+// files (core.WithGitSparsePartRead).
 func narrowedSparseRead(
 	ctx context.Context,
 	read *core.GitSparseRead,
@@ -122,36 +122,23 @@ func narrowedSparseRead(
 		return narrowed, false, err
 	}
 	// With no digest yet, the part is about to be read.
+	readCtx := ctx
 	if narrowedCall.ContentDigest() == "" && read.Tree.ResultID != 0 {
 		whole, err := cache.LoadResultByResultID(ctx, md.SessionID, srv, read.Tree.ResultID)
-		if err == nil {
-			err = fetchSparsePart(ctx, srv, whole, read.Files, part, narrowed)
-		}
 		if err != nil {
-			// Reading the part fetches its files itself, and reports what fails.
-			slog.Warn("sparse read: fetching a part ahead of reading it failed", "error", err)
+			// The part's files are then fetched as any read's are.
+			slog.Warn("sparse read: loading the read's tree failed", "error", err)
+		} else if dir, ok := whole.(dagql.ObjectResult[*core.Directory]); ok {
+			readCtx = core.WithGitSparsePartRead(ctx, dir.Self(), read.Files, part.Self())
+		} else {
+			slog.Warn("sparse read: the read's tree is not a directory", "type", fmt.Sprintf("%T", whole))
 		}
 	}
-	narrowed, err = keyByFiles(ctx, narrowed)
+	narrowed, err = keyByFiles(readCtx, narrowed)
 	if err != nil {
 		return narrowed, false, err
 	}
 	return narrowed, true, nil
-}
-
-// fetchSparsePart is core.FetchGitSparsePart of whole, a read's own tree.
-func fetchSparsePart(
-	ctx context.Context,
-	srv *dagql.Server,
-	whole dagql.AnyResult,
-	files []string,
-	part, narrowed dagql.ObjectResult[*core.Directory],
-) error {
-	dir, ok := whole.(dagql.ObjectResult[*core.Directory])
-	if !ok {
-		return fmt.Errorf("the read's tree is a %T", whole)
-	}
-	return core.FetchGitSparsePart(ctx, srv, dir.Self(), files, part, narrowed)
 }
 
 // selectDirectory is Directory.directory. Of a read of a tree of its own whose
