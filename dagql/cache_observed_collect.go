@@ -347,6 +347,14 @@ func WithObservedCollector(ctx context.Context, collector *ObservedCollector) co
 	return context.WithValue(ctx, observedCollectorKey{}, collector)
 }
 
+// withObservedCollectorOf returns ctx with what its work is handed collected
+// into the collector of from, and into none if from has none. It is not
+// WithObservedCollector, which leaves a ctx that already has a collector with
+// it when given none.
+func withObservedCollectorOf(ctx, from context.Context) context.Context {
+	return context.WithValue(ctx, observedCollectorKey{}, observedCollectorFrom(from))
+}
+
 func observedCollectorFrom(ctx context.Context) *ObservedCollector {
 	collector, _ := ctx.Value(observedCollectorKey{}).(*ObservedCollector)
 	return collector
