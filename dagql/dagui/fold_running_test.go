@@ -2,6 +2,7 @@ package dagui
 
 import (
 	"testing"
+	"time"
 
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
@@ -192,5 +193,48 @@ func TestFoldRunningBeneathEndedRows(t *testing.T) {
 	}
 	if !want.BySpan[testID(2)].IsRunningOrChildRunning || want.BySpan[testID(4)].IsRunningOrChildRunning {
 		t.Fatal("the full DB should show only visible running work running")
+	}
+}
+
+// A span still running when the root ends is canceled at the root's end, and
+// the DB keeps its activity up to then even once its own, earlier end
+// arrives. A folded one read back after that keeps it too.
+func TestFoldRunningAtRootEnd(t *testing.T) {
+	ended := tracetest.SpanStubFromReadOnlySpan(lateTestSpan(3, 2, false))
+	ended.EndTime = time.Unix(1, 0)
+	full := NewDB()
+	folded, store := newFoldedDB(nil)
+	export := func(batch ...sdktrace.ReadOnlySpan) {
+		t.Helper()
+		if err := full.ExportSpans(t.Context(), batch); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ExportSpans(t.Context(), batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	export(lateTestSpan(1, 0, true), lateTestSpan(2, 1, false), lateTestSpan(3, 2, true))
+	export(lateTestSpan(1, 0, false))
+	if !folded.Fold().IsFolded(testID(3)) {
+		t.Fatal("span 3 should be folded")
+	}
+	if !full.Spans.Map[testID(3)].LeftRunning || !folded.Fold().FoldedRunning(testID(3)) {
+		t.Error("span 3 should be left running")
+	}
+	export(ended.Snapshot())
+	if full.Spans.Map[testID(3)].LeftRunning || folded.Fold().FoldedRunning(testID(3)) {
+		t.Error("span 3 ended")
+	}
+	folded.Fold().Expand(testID(2))
+	want, got := full.Spans.Map[testID(3)], folded.Spans.Map[testID(3)]
+	if want == nil || got == nil || !got.Received {
+		t.Fatal("span 3 should be loaded")
+	}
+	now := time.Unix(200, 0)
+	if w, g := want.ActiveDuration(now), got.ActiveDuration(now); g != w {
+		t.Errorf("span 3 active for %v, want %v", g, w)
+	}
+	if got.EndTime != want.EndTime || got.ActiveDuration(now) <= got.EndTime.Sub(got.StartTime) {
+		t.Errorf("span 3 ends at %v active for %v: want its own end and the time up to the root's", got.EndTime, got.ActiveDuration(now))
 	}
 }

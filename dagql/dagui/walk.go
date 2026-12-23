@@ -72,6 +72,9 @@ type spanWalker struct {
 	// shallow stops a lazy walk from building beneath the trees it builds,
 	// for building one list on demand.
 	shallow bool
+	// passed lists the spans the walk built no tree of, placing what they
+	// hold in their stead.
+	passed []*Span
 	// running is, for each span the walk may place, the spans placed beneath
 	// it on the way to a running span (see runningEdges); built on first use.
 	running map[*Span][]runningEdge
@@ -705,6 +708,7 @@ func (w *spanWalker) emit(list *treeList, span *Span) {
 	case modeDrop:
 		return
 	case modeThrough:
+		w.passed = append(w.passed, span)
 		w.fill(list, span)
 		return
 	}

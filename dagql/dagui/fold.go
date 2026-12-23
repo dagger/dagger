@@ -240,6 +240,10 @@ type Fold struct {
 	root      uint32
 	rootEnded bool
 	rootEnd   int64
+	// leftRunning holds the folded spans still running then. The DB keeps
+	// such a span's activity up to the root's end, even once its own,
+	// earlier end arrives, so it's given that when it's read back.
+	leftRunning map[uint32]struct{}
 
 	// Loads counts the spans asked of FoldOptions.Load.
 	Loads int
@@ -461,6 +465,11 @@ func (f *Fold) MatchNames(match func(name string) bool, limit int) (ids []SpanID
 func (f *Fold) noteName(id SpanID, name string) bool {
 	i := f.intern(id)
 	if f.state[i]&foldRetained != 0 {
+		return false
+	}
+	if f.idle() {
+		// the DB creates it, as one that folds nothing does
+		f.promote(i, i)
 		return false
 	}
 	f.setName(i, name)
@@ -731,19 +740,33 @@ func (f *Fold) exportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) e
 	settle := f.db.deferSpanOrder()
 	defer settle()
 	fill := isFoldFill(ctx)
+	// Until something folds, the DB ingests each span as the fold does, so
+	// that it creates them in the order a DB that folds nothing does: that
+	// is how it lists those it can't sort by start time, such as parents
+	// still to come.
+	idle := f.idle()
 	var keep []sdktrace.ReadOnlySpan
+	var recorded []*Span
 	for _, s := range spans {
 		d := decodeSpan(s)
 		info := otelFoldInfo(d)
-		if f.ingest(info, fill) {
-			keep = append(keep, d)
-		} else {
+		switch {
+		case !f.ingest(info, fill):
 			f.keepCall(info)
+		case idle:
+			recorded = append(recorded, f.db.recordOTelSpan(d))
+		default:
+			keep = append(keep, d)
 		}
 	}
 	if len(keep) > 0 {
+		// Ask for what these link to first. A Load that answers at once
+		// gives the DB the targets before it makes the links, which it
+		// orders by what it knows of them then.
+		f.finishBatch()
 		f.db.exportSpans(keep)
 	}
+	propagateStatus(recorded)
 	f.finishBatch()
 	return nil
 }
@@ -1292,6 +1315,13 @@ func (f *Fold) promote(i, have uint32) {
 		}
 		f.state[j] |= foldRetained
 		span := f.spanOf(j)
+		if _, ok := f.leftRunning[j]; ok {
+			span.Activity.Add(&Span{SpanSnapshot: SpanSnapshot{
+				ID:        f.spans[j],
+				StartTime: time.Unix(0, f.start[j]),
+				EndTime:   time.Unix(0, f.rootEnd),
+			}})
+		}
 		f.addOwn(j, sub.foldCounts, 1)
 		var children int32
 		for c := f.firstChild[j]; c != 0; c = f.nextSib[c-1] {
@@ -1361,6 +1391,10 @@ func (f *Fold) endRoot(end int64) {
 		if st&foldRetained == 0 && st.cat() == stateRunning {
 			f.end[i] = end
 			f.setCategory(uint32(i), stateCanceled)
+			if f.leftRunning == nil {
+				f.leftRunning = map[uint32]struct{}{}
+			}
+			f.leftRunning[uint32(i)] = struct{}{}
 		}
 	}
 }
@@ -1512,6 +1546,11 @@ func (f *Fold) noteProgress(id SpanID, p foldProgressItem) bool {
 		return true
 	}
 	f.state[i] |= foldProgress
+	if f.idle() {
+		// the DB creates it, as one that folds nothing does
+		f.promote(i, i)
+		return true
+	}
 	if f.state[i]&foldReceived == 0 {
 		if f.pendingProgress == nil {
 			f.pendingProgress = map[uint32][]foldProgressItem{}
