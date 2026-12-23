@@ -2088,7 +2088,10 @@ func gitFileObjects(files []string) []string {
 func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Server, poolKey string, files, dirs []string, read *gitSparsePartRead) (_ *Directory, rerr error) {
 	// Read before the wait for the mirror, so parts taken together each find
 	// it unset, whichever of them fetches first.
-	withRest := read != nil && read.asked.Load()
+	withRest := read != nil && read.parts.asked.Load()
+	// The span of the evaluation that reads the files. The mirror's hold has a
+	// span of its own.
+	evalSpan := trace.SpanFromContext(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -2139,6 +2142,8 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 			pooled, allTrees := pool.drain()
 			// Another reader may have drained this one's.
 			maps.Copy(allTrees, trees)
+			// The files of the read that the request asks for beside its own.
+			var rest []string
 			if withRest {
 				// A part that lacks nothing brings none of the rest.
 				lacking, err := gitMissingObjects(ctx, git, oids)
@@ -2146,7 +2151,8 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 					return err
 				}
 				if len(lacking) > 0 {
-					pooled = append(pooled, gitFileObjects(read.files)...)
+					rest = gitFileObjects(read.files)
+					pooled = append(pooled, rest...)
 					maps.Copy(allTrees, gitReadTrees(read.files))
 				}
 			}
@@ -2154,8 +2160,10 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 			if err != nil {
 				return err
 			}
-			if read != nil && counts.missing > 0 {
-				read.asked.Store(true)
+			if read != nil {
+				if earlier := read.parts.fetched(oids, rest, counts); earlier != nil {
+					evalSpan.SetAttributes(earlier.attribute())
+				}
 			}
 			return writeSparseFiles(ctx, git, root, files, dirs)
 		})
@@ -2197,6 +2205,15 @@ type gitBlobFetch struct {
 	requests []int
 	// trees are how many of the first request's objects were trees.
 	trees int
+	// first is the first request, when it succeeded.
+	first *gitBlobRequest
+}
+
+// gitBlobRequest is a request to the remote that brought file contents.
+type gitBlobRequest struct {
+	start, end time.Time
+	// blobs are the objects of the files the mirror lacked and it brought.
+	blobs []string
 }
 
 // writeSparseFiles writes files, each "mode oid path", and the directories
@@ -2309,9 +2326,11 @@ func fetchPooled(
 	request := slices.Concat(picked, rest)
 	counts.requests = []int{len(request)}
 	counts.trees = len(picked)
+	start := time.Now()
 	err = fetch(request, len(picked) > 0)
 	if err == nil {
 		counts.pooled = others
+		counts.first = &gitBlobRequest{start: start, end: time.Now(), blobs: lacking}
 		return counts, nil
 	}
 	slog.WarnContext(ctx, "fetching file contents failed; fetching this read's own by their IDs",

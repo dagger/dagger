@@ -4,9 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"sync/atomic"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 
 	"github.com/dagger/dagger/dagql"
 )
@@ -31,8 +37,67 @@ type gitSparsePartRead struct {
 	part *DirectoryGitSparseFilesLazy
 	// files are the read's.
 	files []string
-	// asked is the read's mark: a part of it had to ask the remote for files.
-	asked *atomic.Bool
+	// parts is what the read's tree keeps of the fetches of its parts.
+	parts *gitSparseParts
+}
+
+// gitSparseParts is what a read's own tree keeps of the fetches of its parts
+// (WithGitSparsePartRead), in memory only.
+type gitSparseParts struct {
+	// asked is set once a part has had to ask the remote for files.
+	asked atomic.Bool
+	// rest is the last request for a part's files that also brought files of
+	// the rest of the read.
+	rest atomic.Pointer[gitSparseRest]
+}
+
+// gitSparseRest is a request that asked for the files of a read beside those of
+// the part that made it.
+type gitSparseRest struct {
+	start, end time.Time
+	// brought are the object IDs of the read's files that it brought.
+	brought map[string]bool
+}
+
+// fetched records what fetching the files of one part, own, asked the remote
+// for. read are the files of its read, when the request asked for them too. It
+// returns an earlier request for the rest of the read that brought some of own,
+// and nil when none did or this part had to ask for files itself.
+func (parts *gitSparseParts) fetched(own, read []string, counts gitBlobFetch) *gitSparseRest {
+	if counts.missing == 0 {
+		earlier := parts.rest.Load()
+		if earlier != nil && slices.ContainsFunc(own, func(oid string) bool { return earlier.brought[oid] }) {
+			return earlier
+		}
+		return nil
+	}
+	parts.asked.Store(true)
+	if counts.first == nil || len(read) == 0 {
+		return nil
+	}
+	ofRead := make(map[string]bool, len(read))
+	for _, oid := range read {
+		ofRead[oid] = true
+	}
+	// own's are among them: another part can have a file with the same
+	// content as one of own, and it is written from what this one brought.
+	brought := make(map[string]bool, len(counts.first.blobs))
+	for _, oid := range counts.first.blobs {
+		if ofRead[oid] {
+			brought[oid] = true
+		}
+	}
+	parts.rest.Store(&gitSparseRest{start: counts.first.start, end: counts.first.end, brought: brought})
+	return nil
+}
+
+// attribute is what a span reports of the request whose files its evaluation
+// used (CacheSharedIntervalAttr).
+func (rest *gitSparseRest) attribute() attribute.KeyValue {
+	return attribute.StringSlice(telemetryattrs.CacheSharedIntervalAttr, []string{
+		strconv.FormatInt(rest.start.UnixNano(), 10),
+		strconv.FormatInt(rest.end.UnixNano(), 10),
+	})
 }
 
 type gitSparsePartReadKey struct{}
@@ -43,8 +108,9 @@ type gitSparsePartReadKey struct{}
 // ask the remote for files, the next part that has to asks for the rest of
 // files in the same request, so that taking parts of a read one after another
 // doesn't ask for each one's files. Parts evaluated together ask for their own,
-// and none of the rest. The request is made by the part's own evaluation, so
-// its time is the part's.
+// and none of the rest. The request is made by one part's own evaluation, so
+// its time is that part's, and a later part whose files it brought reports when
+// it was made (CacheSharedIntervalAttr).
 func WithGitSparsePartRead(ctx context.Context, whole *Directory, files []string, part *Directory) context.Context {
 	part.outputMu.RLock()
 	lazy, ok := part.Lazy.(*DirectoryGitSparseFilesLazy)
@@ -52,7 +118,7 @@ func WithGitSparsePartRead(ctx context.Context, whole *Directory, files []string
 	if !ok {
 		return ctx
 	}
-	return context.WithValue(ctx, gitSparsePartReadKey{}, &gitSparsePartRead{part: lazy, files: files, asked: &whole.sparsePartAsked})
+	return context.WithValue(ctx, gitSparsePartReadKey{}, &gitSparsePartRead{part: lazy, files: files, parts: &whole.sparseParts})
 }
 
 // NewGitSparseFilesDirectory is the directory GitRepository.__sparseFiles
