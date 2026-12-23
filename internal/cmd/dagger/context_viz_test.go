@@ -295,6 +295,42 @@ func TestBuildContextVizSnapshotAfterCompaction(t *testing.T) {
 	require.Len(t, snap.Calls, 2, "retain actual call statistics separately")
 }
 
+func TestContextVizThinkingDisabledAfterHandoff(t *testing.T) {
+	// Input shrinks even when a long new response masks the drop in total.
+	for _, output := range []int64{10, 8100} {
+		conv := &vizConversation{Retained: 1, ContextTokens: 2030 + int(output), Messages: []vizMessage{
+			{Role: "SUMMARY", Content: []vizBlock{{Kind: "TEXT", Text: "note"}}},
+			{Role: "ASSISTANT", Content: []vizBlock{{Kind: "THINKING", Text: "plan"}}, TokenUsage: vizUsage{InputTokens: 2000, OutputTokens: 8000}},
+			{Role: "USER", Content: []vizBlock{{Kind: "TEXT", Text: "next"}}},
+			{Role: "ASSISTANT", Content: []vizBlock{{Kind: "TEXT", Text: "done"}}, TokenUsage: vizUsage{InputTokens: 2030, OutputTokens: output}},
+		}}
+		snap := buildContextVizSnapshot(conv)
+		assert.EqualValues(t, conv.ContextTokens, snap.ClassifiedTokens)
+		assert.EqualValues(t, 2030, snap.Items[0].Tokens+snap.Items[1].Tokens+snap.Items[2].Tokens)
+		assert.Equal(t, output, snap.Items[3].Tokens)
+		assert.False(t, snap.Items[3].Est)
+		assert.EqualValues(t, 8000, snap.Calls[0].Output, "keep historical usage in the call chart")
+	}
+}
+
+func TestContextVizPendingScreenshotAfterHandoff(t *testing.T) {
+	// The private estimate includes the nested 1000x750 PNG and the
+	// projected tool result text, without shipping media to the CLI.
+	var result vizBlock
+	require.NoError(t, json.Unmarshal([]byte(`{"kind":"TOOL_RESULT","text":"shot","callId":"1","estimatedTokens":738}`), &result))
+	conv := &vizConversation{Retained: 1, ContextTokens: 2838, Messages: []vizMessage{
+		{Role: "SUMMARY", Content: []vizBlock{{Kind: "TEXT", Text: "note"}}},
+		{Role: "ASSISTANT", Content: []vizBlock{{Kind: "TOOL_CALL", CallID: "1", ToolName: "capture"}}, TokenUsage: vizUsage{InputTokens: 2070, OutputTokens: 30}},
+		{Role: "USER", Content: []vizBlock{result}},
+	}}
+	snap := buildContextVizSnapshot(conv)
+	assert.EqualValues(t, 738, vizFindCategory(t, snap, vizCatToolResult).Tokens)
+	assert.Zero(t, vizFindCategory(t, snap, vizCatOverhead).Tokens)
+	assert.True(t, snap.Items[2].Est)
+	assert.Equal(t, "capture", snap.Items[2].ToolName)
+	assert.Contains(t, contextVizQuery, "estimatedTokens: __estimatedTokens")
+}
+
 func TestContextVizPendingAfterHandoff(t *testing.T) {
 	conv := &vizConversation{Retained: 1, ContextTokens: 3100, Messages: []vizMessage{
 		{Role: "SUMMARY", Content: []vizBlock{{Kind: "TEXT", Text: "note"}}},

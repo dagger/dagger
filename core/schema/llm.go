@@ -440,7 +440,13 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc(`Who put this message on the record, when it arrived through an agent mailbox.`,
 				`Null for the user's own prompts and for everything the model or tools produced.`),
 	}.Install(srv)
-	dagql.Fields[*core.LLMContentBlock]{}.Install(srv)
+	dagql.Fields[*core.LLMContentBlock]{
+		// Give the context visualizer a weight including nested media without
+		// transferring the bytes or duplicating the image estimator in the CLI.
+		dagql.Func("__estimatedTokens", func(_ context.Context, block *core.LLMContentBlock, _ struct{}) (int64, error) {
+			return block.EstimatedTokens(), nil
+		}).View(AfterVersion(core.LLMCompactionVersion)),
+	}.Install(srv)
 	dagql.Fields[*core.LLMSkill]{}.Install(srv)
 	dagql.Fields[*core.LLMMessageOrigin]{}.Install(srv)
 	core.LLMMessageRoles.Install(srv, AfterVersion("v1.0.0-0"))

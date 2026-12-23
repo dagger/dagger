@@ -982,6 +982,11 @@ func (m *LLMMessage) TextContent() string {
 	return sb.String()
 }
 
+// EstimatedTokens sizes this block in isolation, including nested tool media.
+func (b *LLMContentBlock) EstimatedTokens() int64 {
+	return (&LLMMessage{Content: []*LLMContentBlock{b}}).estimateTokens()
+}
+
 // estimateTokens sizes unmeasured messages and both sides of a handoff
 // comparison. Text uses the chars/4 fallback; images also occupy visual tokens.
 func (m *LLMMessage) estimateTokens() int64 {

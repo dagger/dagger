@@ -238,6 +238,17 @@ func TestAutoCompactionRetiresScreenshots(t *testing.T) {
 			require.NoError(t, dag.Select(ctx, dag.Root(), &result, append(chain, dagql.Selector{Field: "step"},
 				dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("next")}}},
 				dagql.Selector{Field: "step"})...))
+			// The CLI gets the same weight for a top-level image or one
+			// nested in a result, without querying the media bytes.
+			index, want := 3, 737 // 732 visual tokens + projected image label
+			if source == "tool result" {
+				index, want = 4, 739 // plus result text and call ID
+			}
+			var weight int
+			require.NoError(t, dag.Select(ctx, result, &weight,
+				dagql.Selector{Field: "messages", Nth: index, Args: []dagql.NamedInput{{Name: "includeCompacted", Value: dagql.Boolean(true)}}},
+				dagql.Selector{Field: "content", Nth: 1}, dagql.Selector{Field: "__estimatedTokens"}))
+			require.Equal(t, want, weight)
 			wire := requests()
 			require.Len(t, wire, 3)
 			require.Contains(t, wire[0], `"type":"image"`)
