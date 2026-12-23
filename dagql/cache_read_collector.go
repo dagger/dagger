@@ -2102,6 +2102,26 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	}
 }
 
+// noteReadOutcome says on ev what a shared call came to of the reads of its
+// function. It is every waiter's that has a span, whichever session it is of,
+// since the waiter that ran the call may have none: the record the call made or
+// was answered by, and whether a record answered it. Of identical calls in a
+// session only one has a span, and it may be the one that joined. It reads what
+// the run set before it woke its waiters.
+func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
+	if oc.readReport != nil {
+		ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*oc.readReport)
+	}
+	if oc.readHit {
+		// The call was answered by a record of another commit's, and nothing
+		// ran for it: a hit, found by what it read, on an entry that came from
+		// where its target did.
+		ev.Outcome = CacheOutcomeHit
+		ev.HitRoute = CacheHitRouteReadRecord
+		ev.setHitOrigin(oc.readServed.origin)
+	}
+}
+
 // finishReadRecord indexes the record of the function that returned target:
 // as the term of the target, what the function read and the answers it got. It
 // says why there is none when there is none, and returns the record to report

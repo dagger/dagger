@@ -41,6 +41,10 @@ type serveWorld struct {
 
 	// evidence is the carrier the next call of fnEvidence reports into.
 	evidence *CacheDecision
+	// sessionEvidence is the carrier that a call of fnForeign made in a session
+	// reports into, by the session's ID, instead of evidence: calls of several
+	// sessions run together report apart.
+	sessionEvidence sync.Map
 
 	// stamp is whether the field child notes, as its call is built (its
 	// dynamic inputs), that it reads the commit from outside the call's
@@ -92,6 +96,9 @@ type serveWorld struct {
 	// gate's calls are in (readGate), so that calls a function makes together
 	// overlap whichever way the scheduler goes.
 	gates sync.Map
+	// holdHook, when set, is called with the name of each field that holds, as
+	// the call of the field runs, and may park it.
+	holdHook func(field string)
 
 	// readHook, when set, is given each read that runs and the value it read,
 	// and returns the value it returns.
@@ -153,11 +160,26 @@ func (w *serveWorld) gate(field string, n int) *readGate {
 	return g
 }
 
-// hold is called by a field as it runs, to wait at its gate if it has one.
+// hold is called by a field as it runs, to wait at its gate if it has one, and
+// to let holdHook, if the test set one, park the call.
 func (w *serveWorld) hold(field string) {
+	if hook := w.holdHook; hook != nil {
+		hook(field)
+	}
 	if g, ok := w.gates.Load(field); ok {
 		g.(*readGate).pass()
 	}
+}
+
+// evidenceOf is the carrier a call of fnForeign made under ctx reports into:
+// the one its session has, or else the world's.
+func (w *serveWorld) evidenceOf(ctx context.Context) *CacheDecision {
+	if md, err := engine.ClientMetadataFromContext(ctx); err == nil {
+		if ev, ok := w.sessionEvidence.Load(md.SessionID); ok {
+			return ev.(*CacheDecision)
+		}
+	}
+	return w.evidence
 }
 
 // togetherPair is how many calls the functions that make two of a step at once
@@ -892,9 +914,9 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 				return ObjectResult[*cacheTestObject]{}, err
 			}
 			return res.(ObjectResult[*cacheTestObject]), nil
-		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
-			req.CacheEvidence = w.evidence
-			req.CacheReported = w.evidence != nil
+		}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidenceOf(ctx)
+			req.CacheReported = req.CacheEvidence != nil
 			return nil
 		})),
 		// a directory of the commit: a value whose class is its content
