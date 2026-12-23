@@ -38,10 +38,14 @@ func TestAgentCrossSessionViews(t *testing.T) {
 }
 
 func TestCompactionViews(t *testing.T) {
-	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34"} {
+	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34", "v1.0.0", "v1.0.1"} {
 		_, srv := newNestingTestServer(t, view)
 		schema := srv.SchemaForView(view)
-		available := view == "v1.0.0-beta.34"
+		available := view == "v1.0.1"
+		if !available {
+			require.Equal(t, "The full message history, as structured messages.", schema.Types["LLM"].Fields.ForName("messages").Description)
+			require.Equal(t, "Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.", schema.Types["LLMMessage"].Fields.ForName("tokenUsage").Description)
+		}
 		for _, name := range []string{"Agent", "LLM"} {
 			fields := schema.Types[name].Fields
 			require.Equal(t, available, fields.ForName("compact") != nil)

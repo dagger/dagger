@@ -141,7 +141,11 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			return llm.RetainedMessageCount(), nil
 		}).View(AfterVersion(core.LLMCompactionVersion)),
 		dagql.Func("messages", s.messages).
-			View(AfterVersion("v1.0.0-0")).
+			View(core.WithinView(AfterVersion("v1.0.0-0"), BeforeVersion(core.LLMCompactionVersion))).
+			Doc("The full message history, as structured messages.").
+			Args(includeCompactedArg()),
+		dagql.Func("messages", s.messages).
+			View(AfterVersion(core.LLMCompactionVersion)).
 			Doc("The active conversation as structured messages, in request order.").
 			Args(includeCompactedArg()),
 		dagql.NodeFunc("compact", func(ctx context.Context, parent dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.ObjectResult[*core.LLM], error) {
@@ -416,7 +420,14 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.LLMContentBlock](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.LLMSkill](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.LLMMessageOrigin](srv).View(AfterVersion("v1.0.0-0")))
+	messageUsage := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (*core.LLMTokenUsage, error) {
+		return msg.TokenUsage, nil
+	}
 	dagql.Fields[*core.LLMMessage]{
+		dagql.Func("tokenUsage", messageUsage).View(BeforeVersion(core.LLMCompactionVersion)).
+			Doc("Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."),
+		dagql.Func("tokenUsage", messageUsage).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."),
 		dagql.Func("compacted", func(_ context.Context, msg *core.LLMMessage, _ struct{}) (bool, error) {
 			return msg.Compacted, nil
 		}).View(AfterVersion(core.LLMCompactionVersion)).

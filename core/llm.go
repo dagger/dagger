@@ -929,7 +929,7 @@ type LLMMessage struct {
 	// One-based position at the last compaction. New messages have no position yet.
 	position int
 
-	TokenUsage *LLMTokenUsage `field:"true" json:"token_usage,omitempty" doc:"Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."`
+	TokenUsage *LLMTokenUsage `json:"token_usage,omitempty"`
 
 	// Origin records who put this message on the record, when it arrived
 	// through an agent mailbox (hack/designs/agent-messaging.md §4.1). Nil for

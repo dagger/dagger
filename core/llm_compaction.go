@@ -12,7 +12,7 @@ import (
 	telemetry "github.com/dagger/otel-go"
 )
 
-const LLMCompactionVersion = "v1.0.0-beta.34"
+const LLMCompactionVersion = "v1.0.1"
 
 // LegacyMessages keeps old SDK enum decoders working after an automatic
 // compaction. Give them the model-facing, labeled note, not a bare prompt.
