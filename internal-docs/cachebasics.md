@@ -344,6 +344,10 @@ call may join unless something keeps it with its session:
 - a hook extends the concurrency key beyond the session ID, as a module function
   called on an agent's behalf does (`agentConcurrencyKey`), so the call joins
   only calls with that key;
+- the call is asked for from the cache alone (`ReadVerifyNoExec`), which a
+  record may answer at once and which otherwise ends in a miss without running
+  anything, so it neither waits for a run of another session nor takes the
+  waiters of other sessions into its own, who would wait for a miss;
 - the call is not cached (`DoNotCache`), which runs inline and joins no run, or
   it reads an item of a list (`ListItem`).
 
