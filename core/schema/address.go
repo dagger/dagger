@@ -494,6 +494,14 @@ func (s *addressSchema) file(
 		}
 		return inst, nil
 	} else {
+		ws := r.Self().BoundWorkspace
+		inCheckout, err := checkoutAddressPath(ctx, ws, getLocalPath(addr))
+		if err != nil {
+			return inst, err
+		}
+		if inCheckout != "" {
+			return workspaceAddressFile(ctx, ws, inCheckout)
+		}
 		// Local file
 		q = []dagql.Selector{
 			{
@@ -524,6 +532,45 @@ type loadDirectoryArgs struct {
 	core.CopyFilter
 	HostDirCacheConfig
 	AddressLookupArgs
+}
+
+// workspaceAddressDirectory reads the directory a local address names from the
+// workspace standing for the checkout, as a +defaultPath is read.
+func workspaceAddressDirectory(
+	ctx context.Context,
+	ws dagql.ObjectResult[*core.Workspace],
+	path string,
+	filter core.CopyFilter,
+) (inst dagql.ObjectResult[*core.Directory], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	// The same arguments as the host's, whose path is the workspace's here.
+	host := queryLocalDirectory(path, filter)[1]
+	if err := srv.Select(ctx, ws, &inst, dagql.Selector{Field: "directory", Args: host.Args}); err != nil {
+		return inst, fmt.Errorf("read %q from the workspace: %w", path, err)
+	}
+	return core.KeyDirectoryByContent(ctx, inst)
+}
+
+// workspaceAddressFile is workspaceAddressDirectory for a file.
+func workspaceAddressFile(
+	ctx context.Context,
+	ws dagql.ObjectResult[*core.Workspace],
+	path string,
+) (inst dagql.ObjectResult[*core.File], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if err := srv.Select(ctx, ws, &inst, dagql.Selector{
+		Field: "file",
+		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(path)}},
+	}); err != nil {
+		return inst, fmt.Errorf("read %q from the workspace: %w", path, err)
+	}
+	return core.KeyFileByContent(ctx, inst)
 }
 
 func queryLocalDirectory(path string, filter core.CopyFilter) []dagql.Selector {
@@ -590,6 +637,14 @@ func (s *addressSchema) directory(
 		}
 		return inst, nil
 	} else {
+		ws := r.Self().BoundWorkspace
+		inCheckout, err := checkoutAddressPath(ctx, ws, addr)
+		if err != nil {
+			return inst, err
+		}
+		if inCheckout != "" {
+			return workspaceAddressDirectory(ctx, ws, inCheckout, args.CopyFilter)
+		}
 		q = queryLocalDirectory(addr, args.CopyFilter)
 	}
 	srv, err := core.CurrentDagqlServer(ctx)

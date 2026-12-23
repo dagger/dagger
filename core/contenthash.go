@@ -95,6 +95,42 @@ func FileContentDigest(ctx context.Context, file *File) (digest.Digest, error) {
 	return hashutil.HashStrings(filePath, string(dgst)), nil
 }
 
+// KeyDirectoryByContent identifies dir by the files it holds, so that it is the
+// same argument from everywhere that holds them.
+func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Directory]) (dagql.ObjectResult[*Directory], error) {
+	id, err := dir.ID()
+	if err != nil {
+		return dir, fmt.Errorf("directory ID: %w", err)
+	}
+	call, err := dir.ResultCall()
+	if err != nil {
+		return dir, fmt.Errorf("directory call: %w", err)
+	}
+	if id == nil || call.ContentDigest() != "" {
+		return dir, nil
+	}
+	snapshot, err := dir.Self().Snapshot.GetOrEval(ctx, dir.Result)
+	if err != nil {
+		return dir, fmt.Errorf("directory snapshot: %w", err)
+	}
+	dirPath, err := dir.Self().Dir.GetOrEval(ctx, dir.Result)
+	if err != nil {
+		return dir, fmt.Errorf("directory path: %w", err)
+	}
+	// The directory is a result the cache already holds, whose value can't take
+	// a files hash now: a copy of one rooted below / is keyed by its content
+	// digest, which says where it is rooted.
+	dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
+	if err != nil {
+		return dir, fmt.Errorf("failed to content-hash directory: %w", err)
+	}
+	dir, err = dir.WithContentDigest(ctx, dgst)
+	if err != nil {
+		return dir, fmt.Errorf("failed to set directory content digest: %w", err)
+	}
+	return dir, nil
+}
+
 // KeyFileByContent keys file on its content, evaluating it, unless it already
 // has a content key.
 func KeyFileByContent(ctx context.Context, file dagql.ObjectResult[*File]) (dagql.ObjectResult[*File], error) {

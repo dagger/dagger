@@ -4475,7 +4475,44 @@ func (s *workspaceSchema) workspaceGitRepository(
 	if err != nil {
 		return inst, err
 	}
-	return dagql.NewObjectResultForCurrentCall(ctx, srv, repo)
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, repo)
+	if err != nil {
+		return inst, err
+	}
+	recordCheckoutRepository(ctx, ws, inst)
+	return inst, nil
+}
+
+// recordCheckoutRepository remembers a repository made of the calling client's
+// own checkout, so that a workspace of one of its commits can be told apart
+// (see withWorkspaceDotEnv). One that can't be remembered only loses that, so it
+// doesn't fail the repository.
+func recordCheckoutRepository(
+	ctx context.Context,
+	ws *core.Workspace,
+	repo dagql.ObjectResult[*core.GitRepository],
+) {
+	if ws.HostPath() == "" || !ws.ClientLocalBase() {
+		return
+	}
+	err := func() error {
+		client, err := engine.ClientMetadataFromContext(ctx)
+		if err != nil || client.ClientID != ws.ClientID {
+			return err
+		}
+		query, err := core.CurrentQuery(ctx)
+		if err != nil {
+			return err
+		}
+		return query.RecordCheckoutRepository(core.CheckoutRepository{
+			ClientID: client.ClientID,
+			Path:     ws.HostPath(),
+			Repo:     repo,
+		})
+	}()
+	if err != nil {
+		slog.Warn("recording a checkout's repository failed; its commits will read the host's .env", "error", err)
+	}
 }
 
 // overlayEditsGitDir reports whether a workspace's own edits touch .git. When

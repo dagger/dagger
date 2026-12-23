@@ -1421,35 +1421,35 @@ func (src *ModuleSource) NestedLegacyWorkspaceLoadError() error {
 }
 
 func (src *ModuleSource) innerEnvFile(ctx context.Context) (*EnvFile, error) {
-	// We only allow loading an env file from local modules, for safety
+	// A module of a version of the caller's checkout has its own .env like a
+	// local one, though it is loaded from the version's files.
+	versionFile, ok, err := src.checkoutVersionEnvFile(ctx)
+	if err != nil || ok {
+		return versionFile, err
+	}
+	// Else we only allow loading an env file from local modules, for safety
 	if src.Kind != ModuleSourceKindLocal {
 		return nil, nil
 	}
 
-	dag, err := CurrentDagqlServer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if src.Workspace.Self() != nil {
-		envFilePath := path.Join("/", src.SourceRootSubpath, ".env")
-		var envFile *EnvFile
-		if err := dag.Select(ctx, src.Workspace, &envFile,
-			dagql.Selector{
-				Field: "file",
-				Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String(envFilePath)}},
-			},
-			dagql.Selector{
-				Field: "asEnvFile",
-				Args: []dagql.NamedInput{
-					{Name: "expand", Value: dagql.Opt(dagql.NewBoolean(true))},
-				},
-			},
-		); status.Code(err) == codes.NotFound || errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		} else if err != nil {
-			return nil, fmt.Errorf("failed to load inner env file in %s: %w", envFilePath, err)
+	// Module code takes no .env from the files of a live workspace, over which it
+	// may have laid one, by an edit or a mount: it gets the one on the workspace
+	// owner's host. So does a host-less client, which has no host of its own.
+	fromTree := src.Workspace.Self() != nil
+	if fromTree && src.Workspace.Self().ClientLocalBase() {
+		fromTree, err = ExecutingClientHasHost(ctx)
+		if err != nil {
+			return nil, err
 		}
-		return envFile, nil
+		if !fromTree {
+			ctx, err = WorkspaceClientContext(ctx, src.Workspace.Self())
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if fromTree {
+		return src.workspaceEnvFile(ctx)
 	}
 
 	localPath, err := src.LocalContextDirectoryPath()
@@ -1492,6 +1492,63 @@ func (src *ModuleSource) innerEnvFile(ctx context.Context) (*EnvFile, error) {
 	envFile, err := ReadCallerEnvFile(ctx, bk, envFilePath, int64(stat.Size))
 	if err != nil {
 		return nil, fmt.Errorf("failed to load inner env file in %s: %w", moduleDirPath, err)
+	}
+	return envFile, nil
+}
+
+// checkoutVersionEnvFile reads the module's own .env where the source was
+// loaded from a version of the caller's checkout (see WorkspaceDotEnv). ok is
+// false for every other source.
+func (src *ModuleSource) checkoutVersionEnvFile(ctx context.Context) (_ *EnvFile, ok bool, _ error) {
+	env := WorkspaceDotEnvFromContext(ctx)
+	// A version's modules load as directory sources of its workspace. A Git
+	// dependency among them has no .env of its own to read, as ever.
+	if env == nil || env.ModuleFile == nil || src.Kind != ModuleSourceKindDir || src.Workspace.Self() == nil {
+		return nil, false, nil
+	}
+	client, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	wsDigest, err := src.Workspace.RecipeDigest(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if client.ClientID != env.ClientID || wsDigest.String() != env.Workspace {
+		return nil, false, nil
+	}
+	envFile, _, err := env.ModuleFile(ctx, src.SourceRootSubpath)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to load inner env file in %s: %w", src.SourceRootSubpath, err)
+	}
+	return envFile, true, nil
+}
+
+// workspaceEnvFile reads the module's own .env from its workspace. The file's
+// contents are parsed here, so that no line of it enters the cache.
+func (src *ModuleSource) workspaceEnvFile(ctx context.Context) (*EnvFile, error) {
+	dag, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	envFilePath := path.Join("/", src.SourceRootSubpath, ".env")
+	var file dagql.ObjectResult[*File]
+	var contents []byte
+	err = dag.Select(ctx, src.Workspace, &file, dagql.Selector{
+		Field: "file",
+		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String(envFilePath)}},
+	})
+	if err == nil {
+		contents, err = file.Self().Contents(ctx, file, nil, nil)
+	}
+	if status.Code(err) == codes.NotFound || errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to load inner env file in %s: %w", envFilePath, err)
+	}
+	envFile, err := NewEnvFile(true).WithContents(string(contents))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse inner env file in %s: %w", envFilePath, err)
 	}
 	return envFile, nil
 }
@@ -1622,6 +1679,18 @@ func (src *ModuleSource) outerEnvFile(ctx context.Context) (*EnvFile, string, er
 func (src *ModuleSource) LoadUserDefaults(ctx context.Context) (rerr error) {
 	ctx, span := Tracer(ctx).Start(ctx, "loading user defaults", telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
+	// The caller's .env as the workspace being loaded has it. Only for the
+	// client that asked, so read before the context changes clients.
+	var workspaceEnvFile *EnvFile
+	if env := WorkspaceDotEnvFromContext(ctx); env != nil && env.Lines != nil {
+		client, err := engine.ClientMetadataFromContext(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to get client metadata: %w", err)
+		}
+		if client.ClientID == env.ClientID {
+			workspaceEnvFile = env.Lines
+		}
+	}
 	// For local module sources, ensure we have the right client context for filesystem access.
 	// Modules run as their own clients, but need access to the original caller's filesystem.
 	// NonModuleParentClientMetadata is idempotent, so this is safe to call multiple times.
@@ -1640,9 +1709,12 @@ func (src *ModuleSource) LoadUserDefaults(ctx context.Context) (rerr error) {
 	if err != nil {
 		return err
 	}
-	outerEnvFile, _, err := src.outerEnvFile(ctx)
-	if err != nil {
-		return err
+	outerEnvFile := workspaceEnvFile
+	if outerEnvFile == nil {
+		outerEnvFile, _, err = src.outerEnvFile(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	outerForName, err := outerEnvFile.Namespace(ctx, src.ModuleName)
 	if err != nil {
@@ -1969,37 +2041,7 @@ func (src *ModuleSource) LoadContextDir(
 	if err != nil {
 		return inst, err
 	}
-	instID, err := inst.ID()
-	if err != nil {
-		return inst, fmt.Errorf("context directory ID: %w", err)
-	}
-	instCall, err := inst.ResultCall()
-	if err != nil {
-		return inst, fmt.Errorf("context directory call: %w", err)
-	}
-	if instID != nil && instCall.ContentDigest() == "" {
-		snapshot, err := inst.Self().Snapshot.GetOrEval(ctx, inst.Result)
-		if err != nil {
-			return inst, fmt.Errorf("context directory snapshot: %w", err)
-		}
-		dirPath, err := inst.Self().Dir.GetOrEval(ctx, inst.Result)
-		if err != nil {
-			return inst, fmt.Errorf("context directory path: %w", err)
-		}
-		// The directory is a result the cache already holds, whose value
-		// can't take a files hash now: a copy of one rooted below / is keyed
-		// by its content digest, which says where it is rooted.
-		dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
-		if err != nil {
-			return inst, fmt.Errorf("failed to content-hash contextual directory: %w", err)
-		}
-		inst, err = inst.WithContentDigest(ctx, dgst)
-		if err != nil {
-			return inst, fmt.Errorf("failed to set contextual directory content digest: %w", err)
-		}
-	}
-
-	return inst, nil
+	return KeyDirectoryByContent(ctx, inst)
 }
 
 // contextIsWorkspace reports whether ws's root is src's context root, the only

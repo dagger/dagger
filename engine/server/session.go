@@ -92,6 +92,10 @@ type daggerSession struct {
 	// is cleared once the session's client scopes have drained.
 	schemaBuilderMemo atomic.Pointer[core.SchemaBuilderMemo]
 
+	// checkoutRepos records the repositories made of the clients' own
+	// checkouts, which the Query of every client shares.
+	checkoutRepos core.CheckoutRegistry
+
 	// wcprofEnabled means this session opted into wall-clock profiling
 	// (ClientMetadata.Profile); work for all its clients (including nested
 	// module/SDK clients) is recorded even when engine-global recording is
@@ -1838,6 +1842,7 @@ func (srv *Server) initializeClientRuntime(
 
 	// setup the graphql server + module/function state for the client
 	client.dagqlRoot = core.NewRoot(srv)
+	client.dagqlRoot.UseCheckoutRegistry(&client.daggerSession.checkoutRepos)
 	ctx = dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
 		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
 			return ctx, func(context.Context) error { return nil }, nil
