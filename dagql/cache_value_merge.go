@@ -3434,12 +3434,16 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		cloudState = c.remoteCacheLocked(commit.from)
 	}
 	// A held row that merge only keeps teaches its entry nothing but the
-	// sender's holding.
-	for id, res := range commit.heldAt {
-		if res != nil {
-			value := commit.prep.index[uint64(id)]
-			res.noteSenderCopyLocked(commit.from, value.SenderNumber, value.ExpiresAtUnix)
-			c.noteSavedEntryLocked(res.id)
+	// sender's holding. Held rows of one recipe land on one entry, whose one
+	// holding takes the number of the row noted last, so the rows go in the
+	// order of the bundle's closure, as the rows that merge decides do below.
+	if commit.kept > 0 {
+		for _, id := range commit.prep.order {
+			if res := commit.keptHeldEntry(id); res != nil {
+				value := commit.prep.index[id]
+				res.noteSenderCopyLocked(commit.from, value.SenderNumber, value.ExpiresAtUnix)
+				c.noteSavedEntryLocked(res.id)
+			}
 		}
 	}
 	for _, row := range commit.rows {
