@@ -231,6 +231,52 @@ func TestAHeldRowCarriesTheReturnedReadsItRecords(t *testing.T) {
 	require.Equal(t, []string{lateAnswers}, send(), "the one kept meanwhile")
 }
 
+// A row carries no returned read of a value its entry no longer has: where the
+// value is replaced between the walk that chose the reads and the copy, the
+// build is done again. So it is of a held row and of one sent in full.
+func TestARowCarriesNoReturnedReadOfAReplacedValue(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		recipient CacheID
+		held      bool
+	}{
+		"a held row":    {recipient: "cache-a", held: true},
+		"a row in full": {recipient: "cache-z"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			test := newReceiverCallTest(t)
+			cloudCtx, cloud := test.ctx, test.cloud
+			desc := test.span(t, false, 0)
+			desc.Reads, _ = callReadsTestRecord(t, "answer")
+			test.attach(t, cloudCtx, desc)
+			replacement := exportTestBundle(t, test.ctx, test.producer, test.inner)
+			entry := storedBundleTestEntry(cloud, test.number)
+			cloud.readPieceSize = 1
+			yields := 0
+			cloud.testReadPieceYielded = func() {
+				// The first two steps walk the entry and hash its calls and
+				// reads, and the third begins the copy.
+				if yields++; yields != 3 {
+					return
+				}
+				mergeTestExpire(cloud, entry)
+				reply, err := cloud.MergeValues(cloudCtx, "cache-b", replacement)
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), reply.Values[0].Replacements)
+			}
+			built, err := cloud.StoredBundle(cloudCtx, []uint64{test.number}, time.Now().Unix(),
+				&HeldBy{Cache: tc.recipient, CallsSent: func(uint64) (SentCalls, bool) { return SentCalls{}, false }})
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, yields, 3, "the write came during the build")
+			require.Equal(t, tc.held, slices.Contains(built.Held, test.number))
+			require.Len(t, built.Bundle.Values, 1)
+			require.Equal(t, uint64(1), built.Bundle.Values[0].SenderReplacements, "the new value's row")
+			require.Empty(t, built.Bundle.Values[0].ReturnedReads, "the old value's read went with it")
+		})
+	}
+}
+
 // A held row carries only the calls the recipient lacks: a call kept since it
 // was sent the entry's goes alone, and of its calls, one over an input whose
 // class has changed. Under another holding it lacks them all.

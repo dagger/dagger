@@ -319,10 +319,11 @@ func (h *HeldBy) holdsLocked(res *sharedResult, nowUnix int64) bool {
 // build reads, as it stands when the build reads it. A build that a write
 // between two pieces left with what it can't carry is built again in one
 // hold: one whose walk broke, one that finds an entry it walked no longer
-// the cache's or without its stored record, one whose bundle no longer
-// checks out by its shape, as when a replacement dropped a dependency the
-// walk had followed, and one that copied a record a write has changed since,
-// replaced or dropped and filled again. Position
+// the cache's or without its stored record, one that finds a value replaced
+// since it chose the row's returned reads, one whose bundle no longer checks
+// out by its shape, as when a replacement dropped a dependency the walk had
+// followed, and one that copied a record a write has changed since, replaced or
+// dropped and filled again. Position
 // is taken as the build begins, so a write during it reads as one since
 // (ChangedSince). With no write during it, the bundle is the one a single
 // hold builds.
@@ -466,7 +467,8 @@ const storedBundlePieceHold = 2 * time.Millisecond
 
 // errStoredBundleMoved ends a build that gave way and then found an entry
 // it walked that is no longer the cache's, or no longer has a stored record
-// (storedBundleStandsLocked), or a record it copied changed since
+// (storedBundleStandsLocked), or whose value was replaced since it chose the
+// row's returned reads (chosenReads), or a record it copied changed since
 // (storedBundleCopiesChangedLocked).
 var errStoredBundleMoved = errors.New("stored bundle: an entry the build walked changed while it gave way")
 
@@ -531,7 +533,7 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 	for i, res := range build.order {
 		build.step()
 		waiting = waiting || res.waitsForTaughtContentLocked()
-		if err := build.seeToExpiringRow(res); err != nil {
+		if err := build.seeToChosenRow(res); err != nil {
 			return StoredBundleResult{}, nil, err
 		}
 		if build.held[res.id] {
@@ -589,13 +591,22 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 	return out, frames, nil
 }
 
-// seeToExpiringRow sees to the calls and returned reads of res if it expires.
+// seeToChosenRow sees to what the walk chose of res's calls and returned reads
+// as the build comes to copy its row.
+//
+// A replacement drops the returned reads of the value it replaces
+// (replaceKeptReadsLocked), so those chosen before one aren't of the new value,
+// and the build is done again.
+//
 // An engine takes nothing from a row past its expiry and reports it landed all
 // the same, so no hash is kept of what a row that expires carries: it is sent
 // its calls every time. One that got its expiry since the build left some out
 // is built again, as the engine takes an expiry only with a call or a returned
 // read.
-func (build *storedBundleBuild) seeToExpiringRow(res *sharedResult) error {
+func (build *storedBundleBuild) seeToChosenRow(res *sharedResult) error {
+	if chosen, ok := build.rowReads[res.id]; ok && chosen.replacements != res.replacements {
+		return errStoredBundleMoved
+	}
 	if res.expiresAtUnix == 0 {
 		return nil
 	}
@@ -816,12 +827,11 @@ type storedBundleBuild struct {
 	// callsSent tells what of a held row's calls and returned reads the
 	// recipient was sent, and leftOut are the entries the build left some of
 	// them out of. rowReads has, by each entry the walk hashed calls or
-	// returned reads of, the returned reads its row carries: the row is
-	// copied later, when others may be kept, and carries those that were
-	// hashed. callHashes and callsLeftOut are StoredBundleResult's.
+	// returned reads of, the returned reads its row carries (chosenReads).
+	// callHashes and callsLeftOut are StoredBundleResult's.
 	callsSent    *callsSent
 	leftOut      map[sharedResultID]bool
-	rowReads     map[sharedResultID][]*keptRead
+	rowReads     map[sharedResultID]chosenReads
 	callHashes   map[uint64]SentCalls
 	callsLeftOut int
 	// partial are the entries whose record the build carries without

@@ -105,6 +105,15 @@ func (s *callsSent) hadCallsLocked(terms *namedTerms, res *sharedResult) bool {
 	return !slices.ContainsFunc(hashes, func(hash uint64) bool { return !sent.has(hash) })
 }
 
+// chosenReads are the returned reads an entry's row carries, chosen as the walk
+// hashed them: the row is copied later, when others may be kept, and carries
+// those that were hashed. They are of the value the entry had then, which had
+// been replaced replacements times.
+type chosenReads struct {
+	reads        []*keptRead
+	replacements uint64
+}
+
 // leaveOutSentLocked returns those of calls, the calls res's row would carry,
 // that the build sends: all of them, but for a held row those the recipient
 // wasn't sent. It notes what the recipient has of res's calls and returned
@@ -148,9 +157,9 @@ func (build *storedBundleBuild) leaveOutSentLocked(res *sharedResult, calls []*k
 		}
 	}
 	if build.rowReads == nil {
-		build.rowReads = map[sharedResultID][]*keptRead{}
+		build.rowReads = map[sharedResultID]chosenReads{}
 	}
-	build.rowReads[res.id] = reads
+	build.rowReads[res.id] = chosenReads{reads: reads, replacements: res.replacements}
 	slices.Sort(hashes)
 	record.Hashes = hashes
 	if build.callHashes == nil {
