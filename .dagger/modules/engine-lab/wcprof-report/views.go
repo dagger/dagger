@@ -51,6 +51,7 @@ func (g *Graph) LabelBy(re *regexp.Regexp) int {
 			continue
 		}
 		matched++
+		op.Command = label
 		for p := op; p != nil && !mixed[p]; p = p.Parent {
 			if p.Label == "" || p.Label == label {
 				p.Label = label
@@ -249,8 +250,8 @@ func occupancy(o *out, g *Graph, opts Options) {
 // class, because "what took the time in this window" has more than one
 // honest answer when work overlaps:
 //
-//   - on the critical chain: what the op's end actually waited on at each
-//     instant, from the critpath walker; sums to the window's length;
+//   - on the critical chain: what held up the op's end at each instant, as
+//     the critpath walker estimates it; sums to the window's length;
 //   - occupied wall time: for each class, the union of its ops' intervals in
 //     the window, so concurrent ops of one class count once;
 //   - self time: each op's own time (its interval less its children and
@@ -290,6 +291,9 @@ func window(o *out, g *Graph, opts Options) error {
 	}
 	slices.SortFunc(critList, func(a, b *critAgg) int { return cmp.Or(cmpInt64(b.own, a.own), cmp.Compare(a.key, b.key)) })
 	o.printf("")
+	if w.estimated {
+		o.printf("part of the critical chain is estimated: nothing records which request a nested client waited for, so each of its requests is taken to have waited for the one that had last ended when it began.")
+	}
 	o.printf("on the critical chain (sums to the window):")
 	for i, a := range critList {
 		if i == opts.Top {

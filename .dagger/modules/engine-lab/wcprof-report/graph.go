@@ -31,6 +31,9 @@ type Op struct {
 	Argv []string
 	// Label is the op's label (see LabelBy), "" when it has none.
 	Label string
+	// Command is the label LabelBy found in the op's own command. It stays
+	// where Label is cleared for an op with other commands under it.
+	Command string
 
 	Parent   *Op
 	Children []*Op // sorted by Start

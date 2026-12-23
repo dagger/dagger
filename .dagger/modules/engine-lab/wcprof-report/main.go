@@ -33,6 +33,11 @@ func main() {
 	flag.StringVar(&opts.Filter.Client, "client", "", "substring of the client ID, or several separated by commas")
 	flag.StringVar(&opts.Filter.Kind, "kind", "", "exact op kind (call, call_exec, lazy, exec, ...)")
 	flag.Uint64Var(&opts.Op, "op", 0, "tree/children/critpath/window views: root op ID (default: slowest matching op; critpath: every outermost matching op; window: required)")
+	flag.BoolVar(&opts.Chain, "chain", false, "critpath view only: walk one path across every outermost matching op, for ops with no common parent such as a command's requests.\n"+
+		"Filter to those ops with -class (e.g. '^session[.]serveQuery$'): unfiltered, the session op spans them and takes nearly the whole path.\n"+
+		"Nothing records which op waited for which, so each is taken to have waited for the one that had last ended when it began, even if the client was waiting for another.\n"+
+		"When many ops run in parallel, the ops listed are often not the ones waited for: don't treat an op ID on the path as the cause, and use the split by class, as an estimate.\n"+
+		"The total is the span from the first start to the last end, whichever ops are picked, so it confirms nothing. Time with no op on the path can still be time in which something ran.")
 	flag.IntVar(&opts.Depth, "depth", 6, "tree/critpath views: levels to print below the root")
 	flag.IntVar(&opts.Top, "top", 30, "rows per ranking")
 	flag.StringVar(&opts.Sort, "sort", "", "classes view: self (default), count or dur; children view: start (default), dur or self")
@@ -42,7 +47,7 @@ func main() {
 	against := flag.String("against", "", "compare view: the baseline dump to compare <dump> against")
 	flag.StringVar(&opts.Name, "name", "", "compare view: label for <dump>")
 	flag.StringVar(&opts.AgainstName, "against-name", "", "compare view: label for the -against dump")
-	label := flag.String("label", "", "regexp over each exec's command (argv joined by spaces) whose first submatch labels the op and the ancestors only it is under (e.g. '\\n# ([^\\n]+)\\n')")
+	label := flag.String("label", "", "regexp over each exec's command (argv joined by spaces) whose first submatch labels the op and the ancestors only it is under (e.g. '\\n# ([^\\n]+)\\n'); critpath, and window's critical chain, also split a container's phases by it")
 	flag.StringVar(&opts.By, "by", "class", "occupancy and compare views: group by class or label (needs -label)")
 	flag.IntVar(&opts.Levels, "levels", 3, "ancestors view: ancestor classes to key on")
 	flag.Float64Var(&opts.FromMS, "from", -1, "window view: start, ms from the dump's start (default: the op's start); holds view: with -to, only the time of the waits inside the window")

@@ -104,21 +104,62 @@ The loop:
      start offset, duration, self, outcome, class — for "where did this
      op's time go?". `sortBy` start (default), dur or self. Walk down by
      re-rooting with `op`.
-   - `critpath`: the chain of work an op's end actually waited on — the
-     view for "what would make this faster?". Walking back from the end,
+   - `critpath`: an estimate of the chain of work that held up an op's end —
+     the view for "what would make this faster?". Walking back from the end,
      each step takes the child or wait that ran latest and recurses into it,
      following waits into shared work (singleflight joins, lazy results,
      execs) rather than the waiter's own subtree, and following a module
      function's exec into the API requests its nested client made during
      the process run. Per class it reports
-     on-path own time, which sums to the roots' duration: concurrent work
-     that never held anything up gets nothing, unlike summed self time.
-     Roots are `op`, or every outermost op matching the filters (e.g.
-     `class: "^Workspace[.]withCommit$", kind: "call"` for all of them);
-     the longest root's path prints `depth` levels deep. With `holds`, an
-     on-path wait on the lock `lock` (default `dagql.egraph`, the cache's
-     graph lock) is attributed to the kind of work of the holds it waited
-     behind, and the path line says which.
+     on-path own time, which sums to the roots' duration: work off the path
+     gets nothing, unlike summed self time. Roots are `op`, or every
+     outermost op matching the filters (e.g. `class:
+     "^Workspace[.]withCommit$", kind: "call"` for all of them); the longest
+     root's path prints `depth` levels deep. With `holds`, an on-path wait on
+     the lock `lock` (default `dagql.egraph`, the cache's graph lock) is
+     attributed to the kind of work of the holds it waited behind, and the
+     path line says which.
+
+     The walk assumes a nested client (a module function, or an exec that calls
+     the engine) waits for a request's complete response before it goes on. So
+     between its requests a step takes only one that had ended when the next
+     began, not the one that ran latest, and the view marks `(estimated)` each
+     op where that passed over a running request. Two limits remain:
+     - A client whose requests signal each other through a side channel, such
+       as a file in a shared cache volume or a service, can wait for part of a
+       request that is still running. The path leaves that request out.
+     - With many requests at once, the wrong one of several that ended close
+       together can be picked.
+
+     The requests of a CLI that a client serves to its own child processes, as
+     with `dagger api with-session`, are not shown inside an op. No link is
+     recorded for them, so they are outermost ops.
+
+     The roots are walked apart and summed. For one path across ops with no
+     common parent, such as one command's requests, set `chain` and filter to
+     them by class: `chain: true, class: "^session[.]serveQuery$"`. Without the
+     filter, the `session` op spans the requests and takes nearly the whole
+     path. Nothing records which op waited for which, so each is taken to have
+     waited for the one that had last ended when it began, even if the client
+     was waiting for another. So:
+     - When many ops run in parallel, the ops listed are often not the ones
+       waited for. Don't treat an op ID on the path as the cause.
+     - The split by class is the result to use, as an estimate.
+     - The total is the span from the first start to the last end, whichever
+       ops are picked, so it confirms nothing.
+     - `chain (no op on path)` is time no op on the path covers. Something may
+       still have been running in it.
+
+     What was measured: on two `dagger check -j 32` runs of cli/cli, with 2,042
+     checks that do similar work, the split by class and command label differed
+     from that of the path the CLI's scheduling implies by a net 1.3% and 3.5%
+     of the time (errors within a row cancel). Those figures compare only which
+     requests were picked, not how time divides inside a request. One case was
+     checked inside a request, in the longer run of 170.77s, against a build
+     step's share of 3.7 to 3.9s, inferred from the code and the recorded
+     waits. A walk that took whatever ran latest between a nested client's
+     requests gave the step 12.65s; the current walk gives it 3.71s. No run
+     with unlike checks was measured.
    - `holds`: what the critical paths of the matching ops (the roots
      `critpath` walks) waited behind on the lock `lock`, from the holds the
      engine records (each hold for writing, with the op and kind of work

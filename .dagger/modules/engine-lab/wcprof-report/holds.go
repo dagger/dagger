@@ -526,6 +526,9 @@ func holdsView(o *out, g *Graph, opts Options) error {
 	}
 	o.printf("critical paths of %d ops matching %s, %s summed; %d segments waiting on %s, %s (%.1f%% of the paths)",
 		len(roots), opts.Filter, fmtDur(total), len(segs), lock, fmtDur(segTotal), pct(segTotal, total))
+	if w.estimated {
+		o.printf("part of these paths is estimated: nothing records which request a nested client waited for, so each of its requests is taken to have waited for the one that had last ended when it began.")
+	}
 	if windowed {
 		split.window(from, to)
 		var inside int
