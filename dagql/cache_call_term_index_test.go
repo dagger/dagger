@@ -89,11 +89,9 @@ func TestKeepingACallOnALargeEntryKeysItsOwnTerm(t *testing.T) {
 
 // BenchmarkKeepCallOnALargeEntry keeps one more call on an entry keeping n
 // calls of distinct terms: of a new term or one it keeps, over inputs the
-// Cloud stores or not, and one that replaces its term's call, which names
-// an input the Cloud doesn't store, with one naming an input of the same
-// class that it does. Each insert finds the entry keeping n+1 calls: the
-// calls, and their inputs' classes, are made before the timer runs, and
-// what an insert added is dropped with the timer stopped.
+// Cloud stores or not. Each insert finds the entry keeping n+1 calls: the
+// calls, and their inputs' classes, are made before the timer runs, and what
+// an insert added is dropped with the timer stopped.
 func BenchmarkKeepCallOnALargeEntry(b *testing.B) {
 	// The benchmark times the keeping, not the tests' check of each index
 	// against a scan. Tests are over when benchmarks start.
@@ -128,94 +126,6 @@ func BenchmarkKeepCallOnALargeEntry(b *testing.B) {
 				})
 			}
 		}
-		b.Run(fmt.Sprintf("%d kept, replaces a call the Cloud can't place", n), func(b *testing.B) {
-			ctx, c := storedPartTestCache(b, WithBlobStore())
-			c.egraphMu.Lock()
-			defer c.egraphMu.Unlock()
-			entry, mk := largeKeptCallEntry(b, c, n, false)
-			keepOn(c, entry, mk(n))
-			b.ResetTimer()
-			b.StopTimer()
-			for i := 0; i < b.N; i++ {
-				// A call of a new term over an input the Cloud doesn't
-				// store, whose class has an input that it does.
-				j := n + 1 + i
-				stored := digest.FromString(fmt.Sprint("input-", j, " stored"))
-				res := &sharedResult{id: c.takeResultIDs(1), persistedEnvelope: &PersistedResultEnvelope{}}
-				c.putResultLocked(res)
-				c.indexRecipeLocked(stored, res)
-				in := digest.FromString(fmt.Sprint("input-", j)).String()
-				c.mergeEqClassesLocked(ctx, c.ensureEqClassForDigestLocked(ctx, in), c.ensureEqClassForDigestLocked(ctx, stored.String()))
-				first := mk(j)
-				keepOn(c, entry, first)
-				kept := mk(j)
-				kept.id.recipe = digest.FromString(fmt.Sprint("stored-", j))
-				kept.id.inputs = []digest.Digest{stored}
-				b.StartTimer()
-				keepOn(c, entry, kept)
-				b.StopTimer()
-				forgetKept(c, entry, first, kept)
-			}
-		})
-		for _, m := range []int{100, 1000} {
-			for _, own := range []bool{true, false} {
-				b.Run(fmt.Sprintf("%d kept, old term over an unstored receiver of a class of %d stored entries, kept call placed by its own %v", n, m, own), func(b *testing.B) {
-					benchmarkKeepOverALargeClass(b, n, m, own)
-				})
-			}
-		}
-	}
-}
-
-// benchmarkKeepOverALargeClass keeps, on an entry keeping n calls, a call of
-// a term the entry keeps a call of, whose input the Cloud stores no entry of
-// and knows only by its class, which has m stored entries: a client-specific
-// receiver equal in content to receivers other sessions made. The term's
-// kept call is placed by its own stored input (own), or by its class too.
-func benchmarkKeepOverALargeClass(b *testing.B, n, m int, own bool) {
-	ctx, c := storedPartTestCache(b, WithBlobStore())
-	c.egraphMu.Lock()
-	defer c.egraphMu.Unlock()
-	entry, mk := largeKeptCallEntry(b, c, n, true)
-	class := digest.FromString("stored input").String()
-	for i := 0; i < m; i++ {
-		d := digest.FromString(fmt.Sprint("member-", i))
-		res := &sharedResult{id: c.takeResultIDs(1), persistedEnvelope: &PersistedResultEnvelope{}}
-		c.putResultLocked(res)
-		c.indexRecipeLocked(d, res)
-		member := c.ensureEqClassForDigestLocked(ctx, d.String())
-		c.addResultOutputEqClassLocked(res.id, member)
-		c.mergeEqClassesLocked(ctx, member, c.ensureEqClassForDigestLocked(ctx, class))
-	}
-	// The term's kept call, of a term none of the n calls is: over the stored
-	// input itself, or over an input of the class the Cloud stores no entry
-	// of.
-	term := digest.FromString("the term")
-	first := mk(0)
-	first.id.self, first.id.recipe = term, digest.FromString("first")
-	if !own {
-		in := digest.FromString("unstored first")
-		c.mergeEqClassesLocked(ctx, c.ensureEqClassForDigestLocked(ctx, in.String()), c.ensureEqClassForDigestLocked(ctx, class))
-		first.id.inputs = []digest.Digest{in}
-	}
-	keepOn(c, entry, first)
-	calls := make([]*keptCall, b.N)
-	for i := range calls {
-		in := digest.FromString(fmt.Sprint("unstored-", i))
-		c.mergeEqClassesLocked(ctx, c.ensureEqClassForDigestLocked(ctx, in.String()), c.ensureEqClassForDigestLocked(ctx, class))
-		calls[i] = mk(0)
-		calls[i].id.self, calls[i].id.recipe = term, digest.FromString(fmt.Sprint("again-", i))
-		calls[i].id.inputs = []digest.Digest{in}
-	}
-	// A class gaining a digest drops the entry's index; one keep builds it.
-	keepOn(c, entry, mk(n+1))
-	b.ResetTimer()
-	for _, kept := range calls {
-		keepOn(c, entry, kept)
-	}
-	b.StopTimer()
-	if entry.keptCallsLocked()[first.id.recipe] != first {
-		b.Fatal("the term's kept call was replaced")
 	}
 }
 
@@ -230,12 +140,11 @@ func forgetKept(c *Cache, entry *sharedResult, calls ...*keptCall) {
 
 // An entry's term index keeps what a scan of its calls would on every keep:
 // on random sequences of keeps, new classes for inputs, unions of their
-// classes, inputs the Cloud comes to store, which make a call replace its
-// term's call the Cloud can't place, drops and the freeing of classes that
-// ended, the entry keeps the calls it keeps when each keep scans its calls,
-// as before the index, and the index agrees with a scan after every step.
-// The sequences drop the index by each of a new class, a union and a class
-// freed, and keep calls that join terms and that replace a call.
+// classes, inputs the Cloud comes to store, drops and the freeing of classes
+// that ended, the entry keeps the calls it keeps when each keep scans its
+// calls, as before the index, and the index agrees with a scan after every
+// step. The sequences drop the index by each of a new class, a union and a
+// class freed, and keep calls that join terms.
 func TestACallTermIndexKeepsWhatAScanKeeps(t *testing.T) {
 	t.Parallel()
 	var seen sync.Map
@@ -251,7 +160,7 @@ func TestACallTermIndexKeepsWhatAScanKeeps(t *testing.T) {
 			})
 		}
 	})
-	for _, what := range []string{"index dropped by class", "index dropped by union", "index dropped by free", "keep joined", "keep replaced", "drop"} {
+	for _, what := range []string{"index dropped by class", "index dropped by union", "index dropped by free", "keep joined", "drop"} {
 		n, ok := seen.Load(what)
 		require.True(t, ok && n.(*atomic.Int64).Load() > 0, "no sequence had a %s", what)
 	}
@@ -373,8 +282,6 @@ func callTermIndexSequence(t *testing.T, seed int64, saw func(string)) {
 			saw("index dropped by " + kind)
 		case kind == "keep" && len(joined) > 0 && len(after) <= len(before):
 			saw("keep joined")
-		case kind == "keep" && len(joined) == 0 && len(after) == len(before) && !slices.Equal(before, slices.Sorted(maps.Keys(after))):
-			saw("keep replaced")
 		case kind == "drop" && result != nil:
 			saw("drop")
 		}

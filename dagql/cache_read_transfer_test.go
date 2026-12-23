@@ -189,7 +189,7 @@ func TestAMergeLeavesOutReadsItCannotMake(t *testing.T) {
 		"a class with no digest":   func(r *TransferredRead) { r.Answers = [][]string{{}} },
 		"a digest that is none":    func(r *TransferredRead) { r.Answers = [][]string{{"not a digest"}} },
 		"too many digests": func(r *TransferredRead) {
-			digests := make([]string, maxReadClassDigests+1)
+			digests := make([]string, maxClassDigests+1)
 			for i := range digests {
 				digests[i] = digest.FromString(string(rune('a' + i))).String()
 			}
@@ -466,13 +466,25 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	member = h.a.captureReadClassLocked(inputClass, now)
 	h.a.egraphMu.Unlock()
 
-	require.Equal(t, []string{readTransferAnswer("scalar")}, scalar.digests(h.a))
-	digests := noMember.digests(h.a)
-	require.Len(t, digests, maxReadClassDigests)
+	digestsOf := func(class capturedClass, first string) ([]string, int) { return class.digests(h.a, first) }
+	digests, left := digestsOf(scalar, "")
+	require.Equal(t, []string{readTransferAnswer("scalar")}, digests)
+	require.Zero(t, left)
+	// The class has twenty digests and two labeled ones.
+	digests, left = digestsOf(noMember, "")
+	require.Len(t, digests, maxClassDigests)
 	require.Equal(t, []string{manifest.Digest.String(), content.Digest.String()}, digests[:2], "the manifest digest first, then the content digest")
+	require.Equal(t, 22-maxClassDigests, left)
+	named := readTransferAnswer("the input's own")
+	digests, left = digestsOf(noMember, named)
+	require.Len(t, digests, maxClassDigests)
+	require.Equal(t, []string{named, manifest.Digest.String()}, digests[:2], "the digest a call names its input by goes first")
+	require.Equal(t, 23-maxClassDigests, left)
 
-	require.Equal(t, []string{recipe.String(), manifest.Digest.String(), content.Digest.String()}, member.digests(h.a),
+	digests, left = digestsOf(member, "")
+	require.Equal(t, []string{recipe.String(), manifest.Digest.String(), content.Digest.String()}, digests,
 		"the recipe digest, which names the entry as an answer, then the manifest digest and the content digest")
+	require.Zero(t, left)
 }
 
 // The class of an answer that is an entry of a call with a manifest digest and

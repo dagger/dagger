@@ -32,11 +32,11 @@ import (
 // record whose entries have gone is found as one whose entries are there
 // (restoreReadIndexLocked keeps the classes that no entry holds).
 
-// maxReadClassDigests is the most digests a transferred class may have: a
-// sender names a class by the digests of one of its members and the labeled
-// digests of the class, and a recipient that is sent more than a few has been
-// sent something that is not a class of an answer.
-const maxReadClassDigests = 8
+// maxClassDigests is the most digests a transferred class may have: a sender
+// names a class of a read record, or of a call's input, by the digests of one
+// of its members and the labeled digests of the class, and a recipient that is
+// sent more than a few has been sent something that is not a class.
+const maxClassDigests = 8
 
 // capturedRead is one term of an entry, as an export copies it under the graph
 // lock: what is left to do to it, deriving the digests of its classes and
@@ -58,6 +58,11 @@ type capturedClass struct {
 	// others, for a class no member holds, the digests it has, in order,
 	// as many as a transferred class may have.
 	labeled, others []string
+	// has are recipes of the class's entries that the recipient of a
+	// bundle holds or gets with it.
+	has []string
+	// cut counts the digests others leaves out.
+	cut int
 }
 
 // rankedExtraDigests returns a class's labeled digests in the order a list of
@@ -106,34 +111,49 @@ func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedCl
 	}
 	if member == nil {
 		class.others = slices.Sorted(c.eqClassToDigests[root].All())
-		class.others = class.others[:min(len(class.others), maxReadClassDigests)]
+		if len(class.others) > maxClassDigests {
+			class.cut = len(class.others) - maxClassDigests
+			class.others = class.others[:maxClassDigests]
+		}
 	}
 	return class
 }
 
-// digests are the digests a class of a term travels by, in this order: the
-// recipe digest of its member; the labeled digests of the class, which name a
-// workspace read by its files before its content is known, and by its content
-// once it is; and, for a class no member holds, such as a scalar's or a
-// lock's, the digests it has. Every one is a digest the class has, which the
-// receiver puts in a class of its own (readClassForDigestsLocked), and the
-// digest of an answer is among them (readAnswer). There are no more than
-// maxReadClassDigests, and a manifest digest is never the one left out. It
-// reads the cache, so the caller holds no lock.
-func (class capturedClass) digests(c *Cache) []string {
-	var digests []string
+// digests are the digests a class travels by, in this order: first, if set,
+// the digest a call's input is named by; the recipe digest of its member; the
+// labeled digests of the class, which name a workspace read by its files
+// before its content is known, and by its content once it is; and, for a class
+// no member holds, such as a scalar's or a lock's, the digests it has. Every
+// one is a digest the class has, which the receiver puts in a class of its own
+// (classForDigestsLocked), and the digest of a read's answer is among them
+// (readAnswer). There are no more than maxClassDigests, and neither first nor
+// a manifest digest is ever one left out; left counts those that are. It reads
+// the cache, so the caller holds no lock.
+func (class capturedClass) digests(c *Cache, first string) (digests []string, left int) {
 	add := func(dig digest.Digest, err error) {
 		if err == nil && dig != "" && !slices.Contains(digests, dig.String()) {
 			digests = append(digests, dig.String())
 		}
 	}
+	add(digest.Digest(first), nil)
 	if class.frame.ok() {
 		add(class.frame.recipeDigest(c))
 	}
-	for _, dig := range slices.Concat(class.labeled, class.others) {
+	// One of what the recipient has goes before the labels, so that it is
+	// never left out, and the rest after them.
+	one, rest := class.has, []string(nil)
+	if len(one) > 1 {
+		one, rest = one[:1], one[1:]
+	}
+	for _, dig := range slices.Concat(one, class.labeled, rest, class.others) {
 		add(digest.Digest(dig), nil)
 	}
-	return digests[:min(len(digests), maxReadClassDigests)]
+	left = class.cut
+	if len(digests) > maxClassDigests {
+		left += len(digests) - maxClassDigests
+		digests = digests[:maxClassDigests]
+	}
+	return digests, left
 }
 
 // captureReadTermLocked copies a term. Requires egraphMu, for reading or
@@ -206,7 +226,7 @@ func (c *Cache) transferredReads(reads []capturedRead, steps map[*ReadPlan]json.
 		digests := func(classes []capturedClass) [][]string {
 			out := make([][]string, len(classes))
 			for i, class := range classes {
-				out[i] = class.digests(c)
+				out[i], _ = class.digests(c, "")
 			}
 			return out
 		}
@@ -295,15 +315,24 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 // class, as many as a class travels by.
 func checkReadClasses(read TransferredRead) error {
 	for _, class := range slices.Concat(read.NonRev, read.Answers) {
-		if len(class) == 0 || len(class) > maxReadClassDigests {
-			return fmt.Errorf("a class has %d digests", len(class))
+		if err := checkTransferredClass(class); err != nil {
+			return err
 		}
-		for _, dig := range class {
-			// An algorithm:encoded form, which go-digest doesn't validate
-			// of the xxh3 digests a recipe has.
-			if algorithm, encoded, ok := strings.Cut(dig, ":"); !ok || algorithm == "" || encoded == "" {
-				return fmt.Errorf("a class has %q, which is not a digest", dig)
-			}
+	}
+	return nil
+}
+
+// checkTransferredClass checks that class, the digests a bundle names a class
+// by, has as many digests as a class travels by.
+func checkTransferredClass(class []string) error {
+	if len(class) == 0 || len(class) > maxClassDigests {
+		return fmt.Errorf("a class has %d digests", len(class))
+	}
+	for _, dig := range class {
+		// An algorithm:encoded form, which go-digest doesn't validate of the
+		// xxh3 digests a recipe has.
+		if algorithm, encoded, ok := strings.Cut(dig, ":"); !ok || algorithm == "" || encoded == "" {
+			return fmt.Errorf("a class has %q, which is not a digest", dig)
 		}
 	}
 	return nil
@@ -371,10 +400,10 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle, calls []mergedCall) map[u
 	return reads
 }
 
-// readClassForDigestsLocked is the class a transferred class stands for: the
+// classForDigestsLocked is the class a transferred class stands for: the
 // class of each digest, which the sender holds as one. Requires egraphMu for
 // writing.
-func (c *Cache) readClassForDigestsLocked(ctx context.Context, digests []string) eqClassID {
+func (c *Cache) classForDigestsLocked(ctx context.Context, digests []string) eqClassID {
 	ids := make([]eqClassID, len(digests))
 	for i, dig := range digests {
 		ids[i] = c.ensureEqClassForDigestLocked(ctx, dig)
@@ -393,7 +422,7 @@ func (c *Cache) indexMergedReadLocked(ctx context.Context, target *sharedResult,
 	classes := func(list [][]string) []eqClassID {
 		ids := make([]eqClassID, len(list))
 		for i, digests := range list {
-			ids[i] = c.readClassForDigestsLocked(ctx, digests)
+			ids[i] = c.classForDigestsLocked(ctx, digests)
 		}
 		return ids
 	}

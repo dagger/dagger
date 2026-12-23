@@ -413,41 +413,9 @@ func keptReadsTestRead(t *testing.T, name string) TransferredRead {
 	return exportTestBundle(t, h.ctx, h.a, h.value).Values[0].Reads[0]
 }
 
-// A call the entry keeps no more, because another call of its term takes its
-// place, hands on the records it has: the cache matches a call by its term, so
-// the call that stays is the call the records are of.
-func TestAKeptCallsRecordsMoveToTheCallThatTakesItsPlace(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	cloud := test.cloud
-	// A's call can't be placed, so B's takes its place
-	// (TestAnUnplaceableKeptCallGivesWayToAPlaceableOneOfItsTerm).
-	cloud.egraphMu.Lock()
-	cloud.unindexRecipesLocked(cloud.resultsByID[sharedResultID(test.receiverNumber)])
-	cloud.removeResultOutputEqClassesLocked(sharedResultID(test.receiverNumber))
-	entry := cloud.resultsByID[sharedResultID(test.number)]
-	require.Len(t, entry.keptCallsLocked(), 1)
-	var callA *keptCall
-	for _, call := range entry.keptCallsLocked() {
-		callA = call
-	}
-	require.True(t, cloud.keepReadLocked(entry, callA, keptReadsTestPrepared(t, cloud, keptReadsTestRead(t, "of A's call"))))
-	cloud.egraphMu.Unlock()
-
-	requestB, _ := test.attachCallOnB(t, true, 0)
-	require.Equal(t, []digest.Digest{requestB}, keptCallRequests(cloud, test.number), "B's call replaces A's")
-	cloud.egraphMu.RLock()
-	defer cloud.egraphMu.RUnlock()
-	require.Empty(t, callA.reads)
-	require.Len(t, entry.keptCallsLocked()[requestB].reads, 1, "the record is of the call that stays")
-	for _, refs := range keptReadsTestPlanRefsLocked(cloud) {
-		require.Equal(t, 1, refs)
-	}
-	require.NotZero(t, cloud.keptReadBytes)
-}
-
 // Two calls kept as two terms that become one when their inputs' classes join
-// leave one call, which has the records of both.
+// leave one call, the one of the first request digest, which has the records of
+// both.
 func TestTheCallThatStaysOfAJoinedTermHasTheRecordsOfTheOneThatGoes(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
@@ -474,6 +442,7 @@ func TestTheCallThatStaysOfAJoinedTermHasTheRecordsOfTheOneThatGoes(t *testing.T
 	require.NoError(t, err)
 	entry := storedBundleTestEntry(cloud, test.number)
 	cloud.egraphMu.Lock()
+	require.True(t, cloud.keepReadLocked(entry, entry.keptCallsLocked()[requestA], keptReadsTestPrepared(t, cloud, keptReadsTestRead(t, "of A's call"))))
 	require.True(t, cloud.keepReadLocked(entry, entry.keptCallsLocked()[requestB], keptReadsTestPrepared(t, cloud, keptReadsTestRead(t, "of B's call"))))
 	cloud.egraphMu.Unlock()
 
@@ -488,11 +457,12 @@ func TestTheCallThatStaysOfAJoinedTermHasTheRecordsOfTheOneThatGoes(t *testing.T
 	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-a", Number: 99},
 		RemoteHolding{Recipe: inner, Request: requestOther, Field: "other", Call: encodedOther, Term: &RemoteTerm{Self: selfOther}})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []digest.Digest{requestA, requestOther}, keptCallRequests(cloud, test.number), "one call of the joined term, A's")
+	stays := min(requestA, requestB)
+	require.ElementsMatch(t, []digest.Digest{stays, requestOther}, keptCallRequests(cloud, test.number), "one call of the joined term")
 
 	cloud.egraphMu.RLock()
 	defer cloud.egraphMu.RUnlock()
-	require.Len(t, entry.keptCallsLocked()[requestA].reads, 1, "A's call has the record of B's")
+	require.Len(t, entry.keptCallsLocked()[stays].reads, 2, "the call that stays has the records of both")
 	require.Empty(t, entry.keptCallsLocked()[requestOther].reads)
 }
 
@@ -528,14 +498,4 @@ func TestTheCloudKeepsNoReadRecordsOfARowThatHasExpired(t *testing.T) {
 			}
 		})
 	}
-}
-
-// keptReadsTestPlanRefsLocked is keptReadsTestPlanRefs for a caller that holds
-// the graph lock.
-func keptReadsTestPlanRefsLocked(c *Cache) map[digest.Digest]int {
-	out := map[digest.Digest]int{}
-	for dig, plan := range c.keptReadPlans {
-		out[dig] = plan.refs
-	}
-	return out
 }

@@ -314,6 +314,10 @@ func TestHTTPChecksumHitsOnAnotherEngine(t *testing.T) {
 		require.NoError(t, err)
 		return encoded
 	}
+	// _resolve's one input is its receiver, the HTTP state, which a sent call
+	// names by its digest.
+	resolvePB, err := resolveCall.CallPB(a1)
+	require.NoError(t, err)
 
 	origin.down.Store(true)
 	requests := origin.requests.Load()
@@ -326,11 +330,11 @@ func TestHTTPChecksumHitsOnAnotherEngine(t *testing.T) {
 		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 		b.cache.SetPartContentSource(fileContentsTestSource{provider})
 		bundle := exported.Bundle
-		file, state := bundle.Roots[0].Ordinal, bundle.Roots[1].Ordinal
+		file := bundle.Roots[0].Ordinal
+		bundle.InputDigests = append(bundle.InputDigests, []string{resolvePB.ReceiverDigest})
 		bundle.Calls = []dagql.TransferredCall{
 			{Call: encode(httpCall), Value: file},
-			// _resolve's one input is its receiver, the HTTP state.
-			{Call: encode(resolveCall), Value: file, Inputs: []dagql.TransferOrdinal{state}},
+			{Call: encode(resolveCall), Value: file, Inputs: []int{len(bundle.InputDigests)}},
 		}
 		record(b)
 		b1 := httpSession(t, b, "b1")
