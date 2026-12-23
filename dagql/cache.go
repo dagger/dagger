@@ -8711,8 +8711,12 @@ func (c *Cache) getOrInitCallInner(
 	// A call joins a run of another session only if it takes callers of other
 	// sessions itself: its request allows it, and its concurrency key is its
 	// session, so nothing narrower than the session decides who may share it.
+	// A call that is asked to be answered from the cache alone is neither: it
+	// ends in a miss where a call that runs does not, so it waits on no run of
+	// another session, and none waits on its run, as within a session
+	// (callConcKeys).
 	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
-		req.ConcurrencyKey == sessionID && !req.ListItem
+		req.ConcurrencyKey == sessionID && !req.ListItem && !req.ReadVerifyNoExec
 	// A call that may share a run reads what it needs of the graph in the hold
 	// of the lock that its lookup takes. Between that lookup and its check of
 	// ongoingCalls it takes no lock that a run's indexing holds: the run that

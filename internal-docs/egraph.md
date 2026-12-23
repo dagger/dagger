@@ -914,7 +914,9 @@ The graph lock is taken for that brief look, and never while a step runs.
   if it were called by a function, and it never runs its callback. Such a call
   has a singleflight key of its own (`concurrencyKey + "\x00read-verify"`),
   because it may fail where the call that runs it must not, and the two must
-  not share their work.
+  not share their work. Across sessions it is not shareable (`shareable` in
+  `getOrInitCallInner`): it joins no run of another session, and no other
+  session joins its run.
 - The step that reads the workspace lock has no call to make: the plan asks the
   hook which lock the commit gives, and the answer is compared as any other. A
   step that reads the lock when it is made again is no read the plan did not
