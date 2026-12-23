@@ -423,7 +423,10 @@ the wait ends, so while the wait goes on, a view of the trace reads this span
 instead (`dagql/dagui`: the row shows "waiting on another session"). The span
 is internal and names nothing of the producer or its session. A call that joined
 a run is not a hit: its span is not `cached`, and its profile outcome is
-`joined`.
+`joined`. The exception is a run that the read record of a call at another
+commit answered (`egraph.md`, "Answering A Call From Another Commit's
+Record"): the call that ran it is a hit then, and so is every call that joined
+it, of its session or of another.
 
 ### What a waiter's trace holds of the run
 

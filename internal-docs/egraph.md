@@ -970,6 +970,11 @@ The graph lock is taken for that brief look, and never while a step runs.
   costs. A call whose record the bound on the base's plans for its inputs kept
   only by evicting plans reports how many (`ReadPlansEvicted`), so that a
   function whose plans are many shows it where it happens.
+- A call that waited for the run of a call that a record answered, of its
+  session or of another, is a hit as well, with the same route and origin. A
+  call that waited for a run that executed stays joined and reports the record
+  that run made (`CallReads`). What the work cost (the plans and steps made
+  again) is reported by the call that did it only (`noteReadOutcome`).
 
 Everything that goes wrong (a hook that cannot prepare, a step that fails, a
 target that cannot be loaded) fails nothing: the call runs.
