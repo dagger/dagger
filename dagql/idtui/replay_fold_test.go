@@ -408,7 +408,7 @@ func replayPrint(t *testing.T, newFrontend func(io.Writer) Frontend, opts dagui.
 		fe.ticker.Stop()
 		// no span holds the output by the clock
 		fe.contextHold, fe.contextHoldMax = 0, time.Hour
-		render = fe.render
+		render = func() { fe.render() }
 		// its render loop draws once more as it ends
 		defer func() {
 			fe.mu.Lock()
