@@ -21,6 +21,7 @@ import (
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/ripgrep"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
 	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -1934,15 +1935,47 @@ func workspaceFileReadCacheKey(
 	return nil
 }
 
+// repositoryReadDigest adds a Git workspace's repository to files, the name of
+// the files a read selects, so that only a read of that repository finds the
+// result. Every commit of the repository makes the same name.
+func repositoryReadDigest(ctx context.Context, ws *core.Workspace, files digest.Digest) (digest.Digest, bool) {
+	ref, ok := ws.SourceGitRef()
+	if !ok || ref.Self() == nil {
+		return "", false
+	}
+	repository, err := repositoryWithoutHeadDigest(ctx, ref.Self().Repo)
+	if err != nil {
+		slog.Warn("identifying the workspace's repository failed; the read isn't found by its files", "error", err)
+		return "", false
+	}
+	return hashutil.HashStrings(files.String(), repository.String()), true
+}
+
+// repositoryWithoutHeadDigest identifies the repository a read's objects are
+// fetched from (gitRepositoryWithoutHead).
+func repositoryWithoutHeadDigest(ctx context.Context, repo dagql.ObjectResult[*core.GitRepository]) (digest.Digest, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	headless, err := gitRepositoryWithoutHead(ctx, srv, repo)
+	if err != nil {
+		return "", err
+	}
+	return headless.ContentPreferredDigest(ctx)
+}
+
 // workspaceDirectoryReadCacheKey keys a read of a directory like
 // workspaceFilesReadCacheKey, and also names a read of a Git workspace by the
 // files it selects (core.GitSparseTree.CopyDigest and ViewDigest). A read that
 // filters is a copy of those files, which another commit that holds the same
-// ones makes the same. An unfiltered read of a subdirectory is confined to its
-// own root and named by its files unless a symlink or submodule is at, above
-// or under it; a submodule's files are not in the lists, and directories with
-// symlinks are still left to the full read. The root without a filter is the
-// tree itself, and has no digest.
+// ones makes the same. Without a gitignore filter it can be left unread
+// (gitSparseReadRoot), to be fetched from its repository when it is used, so it
+// is named by that repository too (repositoryReadDigest). An unfiltered read of
+// a subdirectory is confined to its own root and named by its files unless a
+// symlink or submodule is at, above or under it; a submodule's files are not in
+// the lists, and directories with symlinks are still left to the full read. The
+// root without a filter is the tree itself, and has no digest.
 func workspaceDirectoryReadCacheKey(
 	ctx context.Context,
 	parent dagql.ObjectResult[*core.Workspace],
@@ -1969,6 +2002,9 @@ func workspaceDirectoryReadCacheKey(
 	switch {
 	case !args.CopyFilter.IsEmpty() || args.Gitignore:
 		dgst, found = sparse.CopyDigest(ctx, resolvedPath, args.CopyFilter, args.Gitignore)
+		if found && !args.Gitignore {
+			dgst, found = repositoryReadDigest(ctx, ws, dgst)
+		}
 	case resolvedPath != "." && resolvedPath != "":
 		dgst, found = sparse.ViewDigest(ctx, resolvedPath)
 	}
