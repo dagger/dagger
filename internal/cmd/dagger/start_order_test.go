@@ -106,11 +106,13 @@ func TestMatchLiveCarriesTheChangedSidesRank(t *testing.T) {
 
 func TestReadCheckKeysReadsStartRanks(t *testing.T) {
 	// The changed side's one list gives the ranks a --since run starts by.
-	conn := &startOrderConn{selection: `{"data":{"selection":{"items":[
-		{"id":"a","uri":"dag://#Case.check&case=a","moduleName":"m","path":["cases","check"],"coordinates":[{"dimension":"Cases","key":"a"}]},
-		{"id":"b","uri":"dag://#Case.check&case=b","moduleName":"m","path":["cases","check"],"coordinates":[{"dimension":"Cases","key":"b"}]},
-		{"id":"c","uri":"dag://#M.lint","moduleName":"m","path":["lint"],"coordinates":[]}
-	]}}}`}
+	conn := &startOrderConn{selection: `{"data":{"selection":{
+		"dimensionDefinitions":[{"kind":"COLLECTION","identifier":"Cases","collectionType":"Cases","name":"case","qualifiedName":"Cases","itemType":"Case"}],
+		"items":[
+			{"id":"a","uri":"dag://#Case.check&case=a","moduleName":"m","path":["cases","check"]},
+			{"id":"b","uri":"dag://#Case.check&case=b","moduleName":"m","path":["cases","check"]},
+			{"id":"c","uri":"dag://#M.lint","moduleName":"m","path":["lint"]}
+		]}}}`}
 	dag, err := dagger.Connect(t.Context(), dagger.WithConn(conn))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dag.Close()) })

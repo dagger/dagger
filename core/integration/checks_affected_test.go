@@ -1484,6 +1484,113 @@ func (ChecksAffectedSuite) TestPickedByKey(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// nestedPagesModule has pages in a collection of their own and under each owner,
+// so that a check of a page may have no owner. One page's key holds what an
+// address escapes. The pages under an owner are those of the owner's directory,
+// and the others are those above it.
+const nestedPagesModule = `type Site {
+  owners: Owners! { Owners(names: ["north", "south"]) }
+  pages(ws: Workspace!): Pages! {
+    Pages(names: ["p", "x=y&z #?"], dir: "pages/", inputs: ws.directory("/", include: ["pages/*.md"]))
+  }
+}
+type Owners @collection {
+  pub names: [String!]! @keys
+  owner(name: String!): Owner! @get { Owner(name: name) }
+}
+type Owner {
+  pub name: String!
+  pages(ws: Workspace!): Pages! {
+    Pages(names: ["p"], dir: "pages/" + name + "/", inputs: ws.directory("/", include: ["pages/" + name + "/*.md"]))
+  }
+}
+type Pages @collection {
+  pub names: [String!]! @keys
+  pub dir: String!
+  pub inputs: Directory!
+  page(name: String!): Page! @get { Page(name: name, dir: dir, inputs: inputs) }
+}
+type Page {
+  pub name: String!
+  pub dir: String!
+  pub inputs: Directory!
+  """Reads a page."""
+  pub verify: Void @check { inputs.file(dir + name + ".md").contents; null }
+}
+`
+
+// The dimension keys of the checks that are listed and run for a change are
+// read from their addresses: of nested collections, of a check with no key in
+// one of them, and of a key that an address escapes.
+func (ChecksAffectedSuite) TestKeysOfNestedCollections(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.site]
+source = "./site-module"
+`).
+		WithNewFile("site-module/dagger-module.toml", "name = \"site\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("site-module/main.dang", nestedPagesModule).
+		WithNewFile("pages/p.md", "p").
+		WithNewFile("pages/x=y&z #?.md", "odd").
+		WithNewFile("pages/north/p.md", "north").
+		WithNewFile("pages/south/p.md", "south").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "pages"})
+
+	// A listing has a column for each dimension whose keys tell its rows apart.
+	// A row with no key in one starts with that column's padding.
+	t.Run("every check", func(ctx context.Context, t *testctx.T) {
+		// An edit of the module's code affects all of its checks, which then run
+		// from a list of the whole live workspace.
+		edited := base.WithNewFile("site-module/main.dang", nestedPagesModule+"# edited\n")
+		out, info := affectedList(ctx, t, edited, "--uncommitted")
+		require.Contains(t, info, "4 of 4 checks are affected by 1 changed file")
+		for _, row := range []string{
+			`(?m)^north +p +Reads a page\.`,
+			`(?m)^south +p +Reads a page\.`,
+			`(?m)^ +p +Reads a page\.`,
+			`(?m)^ +x=y&z #\? +Reads a page\.`,
+		} {
+			require.Regexp(t, row, out)
+		}
+
+		run, err := edited.
+			With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check --uncommitted\n%s", run)
+		require.Regexp(t, `owner=north.*OK`, run)
+		require.Regexp(t, `owner=south.*OK`, run)
+		require.Regexp(t, `page="x=y&z #\?".*OK`, run)
+	})
+
+	t.Run("some of them", func(ctx context.Context, t *testctx.T) {
+		// The affected ones are looked up by their keys in the live workspace.
+		edited := base.
+			WithNewFile("pages/north/p.md", "edited").
+			WithNewFile("pages/x=y&z #?.md", "edited")
+		out, info := affectedList(ctx, t, edited, "--uncommitted")
+		require.Contains(t, info, "3 of 4 checks are affected by 2 changed files")
+		for _, row := range []string{
+			`(?m)^north +p +Reads a page\.`,
+			`(?m)^ +p +Reads a page\.`,
+			`(?m)^ +x=y&z #\? +Reads a page\.`,
+		} {
+			require.Regexp(t, row, out)
+		}
+		require.NotContains(t, out, "south")
+
+		run, err := edited.
+			With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check --uncommitted\n%s", run)
+		require.Regexp(t, `owner=north.*OK`, run)
+		require.Regexp(t, `page="x=y&z #\?".*OK`, run)
+		require.NotContains(t, run, "owner=south")
+	})
+}
+
 // olderCollectionWorkspace contains checks on a collection and its items.
 func olderCollectionWorkspace(t testing.TB, c *dagger.Client) *core.Container {
 	t.Helper()

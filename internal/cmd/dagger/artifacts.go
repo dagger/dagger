@@ -378,6 +378,40 @@ func artifactDimensions(ctx context.Context, dag *dagger.Client, artifacts *core
 	return definitions, nil
 }
 
+// addressDimensionFields are the fields of a selection that name the
+// dimensions in its items' addresses: see addressCoordinates.
+const addressDimensionFields = "dimensionDefinitions { kind identifier name qualifiedName collectionType itemType }"
+
+// addressCoordinates reads an artifact's dimension keys from its address. A
+// matrix address has the keys Artifact.dimensionKeys gives, in the same order,
+// each under a name of its dimension. defs are the dimensionDefinitions of a
+// selection that has the artifact. An address without a matrix has no dimension
+// keys: its query is the artifact's type and path.
+func addressCoordinates(defs artifact.Dimensions, addr *dagaddress.Address) ([]coordinate, error) {
+	coordinates := []coordinate{}
+	if addr.Matrix == "" {
+		return coordinates, nil
+	}
+	for _, pair := range addr.Query {
+		if pair.Absent {
+			continue
+		}
+		id := artifact.ModuleDimension
+		if pair.Dimension != artifact.ModuleDimension {
+			var err error
+			if id, err = defs.Resolve(pair.Dimension); err != nil {
+				return nil, err
+			}
+			// Resolve gives back a name that it does not know.
+			if !slices.ContainsFunc(defs, func(d *artifact.Dimension) bool { return d.Identifier == id }) {
+				return nil, fmt.Errorf("%s: unknown dimension %q", addr, pair.Dimension)
+			}
+		}
+		coordinates = append(coordinates, coordinate{Dimension: id, Key: pair.Key})
+	}
+	return coordinates, nil
+}
+
 func validateArtifactDimensionFlags(cmd *cobra.Command, defs artifact.Dimensions) error {
 	var err error
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
@@ -518,17 +552,25 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		return nil, err
 	}
 	var response struct {
-		Node struct{ Items []listedArtifact }
+		Node struct {
+			DimensionDefinitions artifact.Dimensions
+			Items                []listedArtifact
+		}
+	}
+	dimensionFields := ""
+	if opts.checkIdentity {
+		dimensionFields = addressDimensionFields
 	}
 	read := func(fields string) error {
 		query := `query($id: ID!, $absolute: Boolean!) { node(id: $id) { ... on Artifacts {
+			` + dimensionFields + `
 			items { uri(absolute: $absolute) typeName ` + fields + ` }
 		} } }`
 		return dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id, "absolute": opts.absolute}}, &dagger.Response{Data: &response})
 	}
 	fields := ""
 	if opts.checkIdentity {
-		fields = "moduleName path loadError description coordinates: dimensionKeys { dimension key }"
+		fields = "moduleName path loadError description"
 	} else if opts.descriptions {
 		fields = "description"
 	}
@@ -550,6 +592,11 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 			item.CLIPath = item.URI
 		} else {
 			item.Matrix = addr
+		}
+		if opts.checkIdentity {
+			if item.Coordinates, err = addressCoordinates(response.Node.DimensionDefinitions, addr); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return response.Node.Items, nil

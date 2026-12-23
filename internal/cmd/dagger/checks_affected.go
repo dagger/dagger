@@ -239,10 +239,11 @@ func listLiveChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace,
 	if err != nil {
 		return nil, nil, err
 	}
-	items, err := readEvaluationItems(ctx, dag, checks, true)
+	items, err := readKeyedItems(ctx, dag, checks, "typeName directives workspace { id }")
 	if err != nil {
 		return nil, nil, err
 	}
+	rankArtifactItems(items)
 	return checks, items, nil
 }
 
@@ -658,7 +659,7 @@ func readGroupLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, 
 		}
 		selection = selection.FilterURI(address.String())
 	}
-	items, err := readArtifactItems(ctx, dag, selection, "typeName directives workspace { id } "+artifactOrderFields)
+	items, err := readKeyedItems(ctx, dag, selection, "typeName directives workspace { id }")
 	if err != nil {
 		return nil, err
 	}
@@ -728,7 +729,7 @@ func matchLive(live []liveCheck, selected []verdict) ([]artifactExecutionItem, e
 
 // readCheckKeys lists the checks of a selection by what makes their keys.
 func readCheckKeys(ctx context.Context, dag *dagger.Client, checks *core.Artifacts) ([]keyedCheck, error) {
-	rows, err := readArtifactItems(ctx, dag, checks, "uri "+artifactOrderFields)
+	rows, err := readKeyedItems(ctx, dag, checks, "")
 	if err != nil {
 		return nil, err
 	}
