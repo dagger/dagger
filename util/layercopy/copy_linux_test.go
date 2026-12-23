@@ -1181,6 +1181,7 @@ func filteredCopy(t *testing.T, srcRoot string, filter Filter, noPrune bool) (co
 		m.onlyPrefixIncludes = false
 		// As if a "!" exclude pattern could match anywhere.
 		m.reincludes = []reinclude{{}}
+		m.excludedTrees = nil
 	}
 	require.NoError(t, copier.copy(context.Background(), src, m, "/", "/out", CopyOptions{
 		Filter:          filter,
@@ -1297,10 +1298,27 @@ func TestCopyDirectoryExcludeSkipsRejectedDirs(t *testing.T) {
 	require.Equal(t, []string{"a/", "a/b/", "a/b/c/", "a/b/c/deep.txt"}, copied)
 	require.ElementsMatch(t, []string{"", "a", "a/b", "a/b/c"}, read)
 
-	// "a/**" rejects what a holds, not a itself.
+	// "a/**" rejects what a holds, not a itself, which is copied unread.
 	copied, read = filteredCopy(t, srcRoot, Filter{Exclude: []string{"a/**"}}, false)
 	require.Equal(t, []string{"a/", "ab/", "ab/z.txt", "other/", "other/b/", "other/b/keep.txt", "top.txt"}, copied)
-	require.ElementsMatch(t, []string{"", "a", "ab", "other", "other/b"}, read)
+	require.ElementsMatch(t, []string{"", "ab", "other", "other/b"}, read)
+}
+
+func TestCopyDirectoryExcludeKeepsNewlineNames(t *testing.T) {
+	t.Parallel()
+
+	srcRoot := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(srcRoot, "x", "foo"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(srcRoot, "x", "foo", "n\nl"), nil, 0o644))
+
+	// A wildcard makes the pattern a regexp, whose "." matches no newline, so
+	// "*/foo/**" does not reject this file, and "x/foo/**" does.
+	copied, _ := filteredCopy(t, srcRoot, Filter{Exclude: []string{"*/foo/**"}}, false)
+	require.Equal(t, []string{"x/", "x/foo/", "x/foo/n\nl"}, copied)
+
+	copied, read := filteredCopy(t, srcRoot, Filter{Exclude: []string{"x/foo/**"}}, false)
+	require.Equal(t, []string{"x/", "x/foo/"}, copied)
+	require.ElementsMatch(t, []string{"", "x"}, read)
 }
 
 func TestCopyDirectoryExcludeKeepsNonUTF8Names(t *testing.T) {
@@ -1331,6 +1349,8 @@ func TestCopyDirectoryExcludePruningKeepsCopiedPaths(t *testing.T) {
 		{name: "dir", filter: exclude("a/b"), prunes: true},
 		{name: "name prefix of sibling", filter: exclude("a"), prunes: true},
 		{name: "trailing double star", filter: exclude("a/b/**"), prunes: true},
+		{name: "trailing double star at the top", filter: exclude("a/**"), prunes: true},
+		{name: "several trailing double stars", filter: exclude("a/b/**", "other/**", "top.txt/**"), prunes: true},
 		{name: "trailing star", filter: exclude("a/*"), prunes: true},
 		{name: "star at root", filter: exclude("*"), prunes: true},
 		{name: "double star at root", filter: exclude("**"), prunes: true},
