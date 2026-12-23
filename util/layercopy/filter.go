@@ -33,9 +33,9 @@ type matcher struct {
 	// reincludes describes where each "!" exclude pattern can match. See
 	// excludesAllBeneath.
 	reincludes []reinclude
-	// excludedTrees holds the X of each "X/**" exclude pattern with a literal
-	// X, when no exclude pattern is a "!" one. See excludesAllBeneath.
-	excludedTrees map[string]struct{}
+	// excludedTrees maps the X of each "X/**" exclude pattern with a literal X
+	// to the pattern's index. See excludesAllBeneath.
+	excludedTrees map[string]int
 }
 
 type matchState struct {
@@ -44,14 +44,13 @@ type matchState struct {
 
 	// includeMatched is whether the include patterns alone matched the path.
 	includeMatched bool
-	// excluded is whether the exclude patterns rejected the path.
-	excluded bool
 }
 
-// reinclude is where one "!" exclude pattern can match: the path head alone if
-// the pattern is literal, and otherwise only paths on the branch of head, its
-// literal leading directories ("" when it can match anywhere).
+// reinclude is where the "!" exclude pattern at index can match: the path head
+// alone if the pattern is literal, and otherwise only paths on the branch of
+// head, its literal leading directories ("" when it can match anywhere).
 type reinclude struct {
+	index   int
 	head    string
 	literal bool
 }
@@ -106,20 +105,15 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 			return nil, err
 		}
 		m.exclude = pm
-		for _, p := range pm.Patterns() {
+		m.excludedTrees = map[string]int{}
+		for i, p := range pm.Patterns() {
 			if p.Exclusion() {
-				m.reincludes = append(m.reincludes, newReinclude(p.String()))
+				m.reincludes = append(m.reincludes, newReinclude(i, p.String()))
+				continue
 			}
-		}
-		// What a "!" pattern brings back beneath X can depend on whether it
-		// matched X, or a directory above it, so these are kept only without one.
-		if !pm.Exclusions() {
-			m.excludedTrees = map[string]struct{}{}
-			for _, p := range pm.Patterns() {
-				dir, ok := strings.CutSuffix(filepath.ToSlash(p.String()), "/**")
-				if _, literal := literalHead(dir); ok && literal {
-					m.excludedTrees[dir] = struct{}{}
-				}
+			dir, ok := strings.CutSuffix(filepath.ToSlash(p.String()), "/**")
+			if _, literal := literalHead(dir); ok && literal {
+				m.excludedTrees[dir] = i
 			}
 		}
 	}
@@ -134,10 +128,10 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 	return m, nil
 }
 
-// newReinclude describes where the "!" pattern can match.
-func newReinclude(pattern string) reinclude {
+// newReinclude describes where the "!" pattern at index can match.
+func newReinclude(index int, pattern string) reinclude {
 	head, literal := literalHead(pattern)
-	return reinclude{head: head, literal: literal}
+	return reinclude{index: index, head: head, literal: literal}
 }
 
 // literalHead returns the components of pattern before the first one with a
@@ -182,21 +176,26 @@ func includeHeads(patterns []*patternmatcher.Pattern) []string {
 // excludesAllBeneath reports whether the exclude patterns reject every path
 // beneath the directory rel, which matched as state.
 //
-// "X/**" doesn't match X, but rejects every path beneath a literal X, so X
-// needn't be read even when it is copied itself. A wildcard X doesn't allow
-// that: the pattern is then a regexp, whose "." matches no newline in a name.
+// The last pattern that matches a path or a directory above it decides. The
+// last one to match rel matches everything beneath it too, so only a later "!"
+// pattern that matches there can bring a path back.
 //
-// Otherwise, an excluded directory's descendants stay excluded unless a "!"
-// pattern matches one of them. Every "!" pattern counts here, though only one
-// after the last pattern that matched rel can win.
+// "X/**" doesn't match X, but matches every path beneath a literal X, so it
+// counts for X too, and X needn't be read even when it is copied itself. A
+// wildcard X doesn't allow that: the pattern is then a regexp, whose "."
+// matches no newline in a name.
 func (m *matcher) excludesAllBeneath(rel string, state matchState) bool {
-	if _, ok := m.excludedTrees[rel]; ok {
-		return true
+	last := state.exclude.LastMatch()
+	if i, ok := m.excludedTrees[rel]; ok {
+		last = max(last, i)
 	}
-	if !state.excluded {
+	if last < 0 || m.exclude.Patterns()[last].Exclusion() {
 		return false
 	}
 	for _, r := range m.reincludes {
+		if r.index < last {
+			continue
+		}
 		if strings.HasPrefix(r.head, rel+"/") {
 			return false
 		}
@@ -295,7 +294,6 @@ func (m *matcher) includePath(rel string, abs string, isDir bool, parent matchSt
 	if m.exclude != nil {
 		excluded, excludeInfo, err := m.exclude.MatchesUsingParentResults(rel, parent.exclude)
 		state.exclude = excludeInfo
-		state.excluded = excluded
 		if err != nil {
 			return false, state, err
 		}
