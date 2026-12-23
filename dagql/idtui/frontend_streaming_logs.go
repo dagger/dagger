@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/dagql/dagui"
 	"github.com/dagger/dagger/dagql/idtui/multiprefixw"
+	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/muesli/termenv"
 	"go.opentelemetry.io/otel/attribute"
@@ -27,7 +28,30 @@ type streamingLogExporter struct {
 	// parents are shown, such as internal spans: they print if the span
 	// becomes shown, as when it fails, and are dropped when it ends otherwise.
 	heldLogs map[dagui.SpanID][]sdklog.Record
+	// testLogs holds the logs the test summary shows, by span.
 	testLogs map[dagui.SpanID]*Vterm
+	// reportLogs, if set, keeps the logs compressed while the trace is read,
+	// and testLogs is built from them when there is a report to render.
+	reportLogs *reportLogs
+}
+
+// loadReportLogs builds testLogs from the kept logs, for the spans a report is
+// about to show logs of.
+// The caller must hold the mutex.
+func (s *streamingLogExporter) loadReportLogs(shows func(dagui.SpanID) bool) {
+	kept := s.reportLogs
+	if kept == nil {
+		return
+	}
+	// logs that arrive from here on go to testLogs as they come
+	s.reportLogs = nil
+	if err := kept.each(func(write testLogWrite) {
+		if shows(dagui.SpanID{SpanID: write.Span}) {
+			write.apply(s.testLogs, s.profile)
+		}
+	}); err != nil {
+		slog.Warn("failed to load logs for the final report", "error", err)
+	}
 }
 
 // Export processes log records: ingests them in the DB, groups renderable text
@@ -67,7 +91,11 @@ func (s *streamingLogExporter) Export(ctx context.Context, records []sdklog.Reco
 // flushLogsForSpan writes logs for a specific span with proper prefix.
 // The caller must hold the mutex.
 func (s *streamingLogExporter) flushLogsForSpan(spanID dagui.SpanID, records []sdklog.Record) {
-	appendTestSummaryLogRecords(s.testLogs, s.profile, spanID, records)
+	if s.reportLogs != nil {
+		s.reportLogs.add(spanID, records)
+	} else if testSummaryMayShow(s.db, spanID) {
+		appendTestSummaryLogRecords(s.testLogs, s.profile, spanID, records)
+	}
 
 	// Get span info from DB
 	dbSpan := s.db.Spans.Map[spanID]
@@ -159,6 +187,9 @@ func (s *streamingLogExporter) flushResolvedLogsForSpan(spanID dagui.SpanID) {
 	if records, exists := s.pendingLogs[spanID]; exists {
 		s.flushLogsForSpan(spanID, records)
 		delete(s.pendingLogs, spanID)
+	}
+	if !testSummaryMayShow(s.db, spanID) {
+		delete(s.testLogs, spanID)
 	}
 }
 

@@ -73,6 +73,7 @@ func NewDots(output io.Writer) Frontend {
 		pendingLogs: make(map[dagui.SpanID][]sdklog.Record),
 		heldLogs:    make(map[dagui.SpanID][]sdklog.Record),
 		testLogs:    make(map[dagui.SpanID]*Vterm),
+		reportLogs:  &reportLogs{},
 	}
 	fe.reporter.logs.Logs = fe.logs.testLogs
 	return fe
@@ -108,14 +109,19 @@ func (fe *frontendDots) Run(ctx context.Context, opts dagui.FrontendOpts, f func
 		fmt.Fprintln(fe.out)
 		fmt.Fprintln(fe.out)
 		if reportErr != nil {
+			// The report of a failed run may show any span's logs.
+			fe.logs.loadReportLogs(func(dagui.SpanID) bool { return true })
 			fe.reporter.err = reportErr
 			if renderErr := fe.renderFinalReport(); renderErr != nil {
 				runErr = renderErr
 			} else {
 				runErr = reportErr
 			}
-		} else if fe.renderFinalTests() {
-			fmt.Fprintln(fe.out)
+		} else {
+			fe.logs.loadReportLogs(func(id dagui.SpanID) bool { return testSummaryMayShow(fe.db, id) })
+			if fe.renderFinalTests() {
+				fmt.Fprintln(fe.out)
+			}
 		}
 	}
 	if opts.Silent || reportErr == nil {
