@@ -357,7 +357,8 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	srv.shutdownCtx, srv.shutdownCancel = context.WithCancelCause(context.Background())
 
 	var err error
-	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig, configureEngineMemory()); err != nil {
+	engineMem := configureEngineMemory()
+	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig, engineMem.bytes); err != nil {
 		return nil, err
 	}
 
@@ -638,6 +639,10 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	if err := srv.startRemoteCacheIntegration(opts.RemoteCacheIntegration); err != nil {
 		return nil, err
 	}
+
+	// Last, since nothing after it can fail: it changes the process's GOGC
+	// until the server shuts down.
+	watchMemoryShortage(srv.shutdownCtx, engineMem, &srv.memoryReturner)
 
 	return srv, nil
 }

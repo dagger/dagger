@@ -45,10 +45,10 @@ func TestEngineMemoryAt(t *testing.T) {
 			"sys/fs/cgroup/engine/memory.max": "max\n",
 			"sys/fs/cgroup/memory.max":        "8589934592\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 8*gib, got)
-		require.Equal(t, "cgroup v2 memory.max of /", source)
+		require.Equal(t, 8*gib, info.bytes)
+		require.Equal(t, "cgroup v2 memory.max of /", info.source)
 	})
 
 	t.Run("the lowest limit on the way up wins", func(t *testing.T) {
@@ -60,10 +60,25 @@ func TestEngineMemoryAt(t *testing.T) {
 			"sys/fs/cgroup/a/memory.max":        "4294967296\n",
 			"sys/fs/cgroup/memory.max":          "8589934592\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 4*gib, got)
-		require.Equal(t, "cgroup v2 memory.max of /a", source)
+		require.Equal(t, 4*gib, info.bytes)
+		require.Equal(t, "cgroup v2 memory.max of /a", info.source)
+	})
+
+	t.Run("of equal limits the outer cgroup's is the engine's", func(t *testing.T) {
+		t.Parallel()
+		proc, cg := memoryTree(t, map[string]string{
+			"proc/meminfo":                    meminfo(totalKiB),
+			"proc/self/cgroup":                "0::/engine\n",
+			"sys/fs/cgroup/engine/memory.max": "4294967296\n",
+			"sys/fs/cgroup/memory.max":        "4294967296\n",
+		})
+		info, err := engineMemoryAt(proc, cg)
+		require.NoError(t, err)
+		require.Equal(t, "cgroup v2 memory.max of /", info.source)
+		require.Equal(t, memoryCgroupV2, info.kind)
+		require.Equal(t, filepath.Clean(cg), info.cgroupDir)
 	})
 
 	t.Run("a leaf with no limit file lets an ancestor's limit stand", func(t *testing.T) {
@@ -76,10 +91,10 @@ func TestEngineMemoryAt(t *testing.T) {
 			"sys/fs/cgroup/parent/memory.max": "4294967296\n",
 			"sys/fs/cgroup/memory.max":        "max\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 4*gib, got)
-		require.Equal(t, "cgroup v2 memory.max of /parent", source)
+		require.Equal(t, 4*gib, info.bytes)
+		require.Equal(t, "cgroup v2 memory.max of /parent", info.source)
 	})
 
 	t.Run("a path outside the cgroup namespace is not read as one inside it", func(t *testing.T) {
@@ -91,10 +106,10 @@ func TestEngineMemoryAt(t *testing.T) {
 			"sys/fs/cgroup/sibling/memory.max": "1073741824\n",
 			"sys/fs/cgroup/memory.max":         "2147483648\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 16*gib, got)
-		require.Equal(t, "MemTotal", source)
+		require.Equal(t, 16*gib, info.bytes)
+		require.Equal(t, "MemTotal", info.source)
 	})
 
 	t.Run("max at every level is MemTotal", func(t *testing.T) {
@@ -105,10 +120,10 @@ func TestEngineMemoryAt(t *testing.T) {
 			"sys/fs/cgroup/engine/memory.max": "max\n",
 			"sys/fs/cgroup/memory.max":        "max\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 16*gib, got)
-		require.Equal(t, "MemTotal", source)
+		require.Equal(t, 16*gib, info.bytes)
+		require.Equal(t, "MemTotal", info.source)
 	})
 
 	t.Run("a limit above MemTotal is MemTotal", func(t *testing.T) {
@@ -118,10 +133,10 @@ func TestEngineMemoryAt(t *testing.T) {
 			"proc/self/cgroup":         "0::/\n",
 			"sys/fs/cgroup/memory.max": "68719476736\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 16*gib, got)
-		require.Equal(t, "MemTotal", source)
+		require.Equal(t, 16*gib, info.bytes)
+		require.Equal(t, "MemTotal", info.source)
 	})
 
 	t.Run("cgroup v1", func(t *testing.T) {
@@ -133,10 +148,10 @@ func TestEngineMemoryAt(t *testing.T) {
 			"sys/fs/cgroup/memory/docker/memory.limit_in_bytes":     "9223372036854771712\n",
 			"sys/fs/cgroup/memory/memory.limit_in_bytes":            "9223372036854771712\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 2*gib, got)
-		require.Equal(t, "cgroup v1 memory.limit_in_bytes of /docker/abc", source)
+		require.Equal(t, 2*gib, info.bytes)
+		require.Equal(t, "cgroup v1 memory.limit_in_bytes of /docker/abc", info.source)
 	})
 
 	t.Run("cgroup v1 without a limit is MemTotal", func(t *testing.T) {
@@ -146,10 +161,10 @@ func TestEngineMemoryAt(t *testing.T) {
 			"proc/self/cgroup": "4:memory:/\n",
 			"sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712\n",
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 16*gib, got)
-		require.Equal(t, "MemTotal", source)
+		require.Equal(t, 16*gib, info.bytes)
+		require.Equal(t, "MemTotal", info.source)
 	})
 
 	t.Run("an unreadable cgroup leaves MemTotal", func(t *testing.T) {
@@ -157,10 +172,10 @@ func TestEngineMemoryAt(t *testing.T) {
 		proc, cg := memoryTree(t, map[string]string{
 			"proc/meminfo": meminfo(totalKiB),
 		})
-		got, source, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 16*gib, got)
-		require.Equal(t, "MemTotal", source)
+		require.Equal(t, 16*gib, info.bytes)
+		require.Equal(t, "MemTotal", info.source)
 	})
 
 	t.Run("an unreadable MemTotal leaves the cgroup's limit", func(t *testing.T) {
@@ -169,15 +184,15 @@ func TestEngineMemoryAt(t *testing.T) {
 			"proc/self/cgroup":         "0::/\n",
 			"sys/fs/cgroup/memory.max": "4294967296\n",
 		})
-		got, _, err := engineMemoryAt(proc, cg)
+		info, err := engineMemoryAt(proc, cg)
 		require.NoError(t, err)
-		require.Equal(t, 4*gib, got)
+		require.Equal(t, 4*gib, info.bytes)
 	})
 
 	t.Run("nothing readable is an error", func(t *testing.T) {
 		t.Parallel()
 		proc, cg := memoryTree(t, map[string]string{"proc/unrelated": ""})
-		_, _, err := engineMemoryAt(proc, cg)
+		_, err := engineMemoryAt(proc, cg)
 		require.ErrorContains(t, err, "MemTotal")
 	})
 
@@ -186,7 +201,7 @@ func TestEngineMemoryAt(t *testing.T) {
 		proc, cg := memoryTree(t, map[string]string{
 			"proc/meminfo": "MemTotal: lots kB\n",
 		})
-		_, _, err := engineMemoryAt(proc, cg)
+		_, err := engineMemoryAt(proc, cg)
 		require.ErrorContains(t, err, "invalid value")
 	})
 }

@@ -34,36 +34,57 @@ const (
 	defaultCgroupRoot = "/sys/fs/cgroup"
 )
 
+// engineMemoryInfo is the memory available to the engine's container, and
+// where it came from.
+type engineMemoryInfo struct {
+	bytes  int64
+	source string
+	// kind says what limits the engine: the host's MemTotal, a cgroup v2
+	// memory.max, or a cgroup v1 limit.
+	kind memoryKind
+	// cgroupDir is the cgroup v2 directory whose memory.max is bytes. It is
+	// empty unless kind is memoryCgroupV2.
+	cgroupDir string
+}
+
+type memoryKind int
+
+const (
+	memoryHost memoryKind = iota
+	memoryCgroupV2
+	memoryCgroupV1
+)
+
 // engineMemory returns the memory available to the engine's container: the
 // lowest cgroup memory limit from the engine's own cgroup up to the root of
 // its cgroup namespace, capped at the host's MemTotal. With no cgroup limit,
 // it returns MemTotal. An engine nested in another one sees none of the outer
 // container's limit, so it gets MemTotal.
-func engineMemory() (bytes int64, source string, err error) {
+func engineMemory() (engineMemoryInfo, error) {
 	return engineMemoryAt(defaultProcRoot, defaultCgroupRoot)
 }
 
 // engineMemoryAt is engineMemory with the roots of /proc and of the cgroup
 // mount given.
-func engineMemoryAt(procRoot, cgroupRoot string) (bytes int64, source string, err error) {
+func engineMemoryAt(procRoot, cgroupRoot string) (engineMemoryInfo, error) {
 	var errs error
 	total, totalErr := readMemTotal(filepath.Join(procRoot, "meminfo"))
 	if totalErr != nil {
 		errs = errors.Join(errs, totalErr)
 	}
 
-	limit, limitSource, limitErr := readCgroupMemoryLimit(procRoot, cgroupRoot)
+	limit, limitErr := readCgroupMemoryLimit(procRoot, cgroupRoot)
 	if limitErr != nil {
 		errs = errors.Join(errs, limitErr)
 	}
 
 	switch {
-	case limit > 0 && (totalErr != nil || limit < total):
-		return limit, limitSource, nil //nolint:nilerr // a cgroup limit stands for the engine's memory when MemTotal can't be read
+	case limit.bytes > 0 && (totalErr != nil || limit.bytes < total):
+		return limit, nil //nolint:nilerr // a cgroup limit stands for the engine's memory when MemTotal can't be read
 	case totalErr == nil:
-		return total, "MemTotal", nil
+		return engineMemoryInfo{bytes: total, source: "MemTotal", kind: memoryHost}, nil
 	}
-	return 0, "", fmt.Errorf("read engine memory: %w", errs)
+	return engineMemoryInfo{}, fmt.Errorf("read engine memory: %w", errs)
 }
 
 // readMemTotal reads the host's MemTotal from a meminfo file, in bytes.
@@ -97,13 +118,13 @@ func readMemTotal(path string) (int64, error) {
 
 // readCgroupMemoryLimit returns the lowest memory limit set on the engine's
 // cgroup or one of its ancestors up to the root of the cgroup namespace, and
-// where it was set. It returns 0 when no level has a limit, and an error when
-// no level has a file to read. A cgroup v2 hierarchy is read first, and a v1
-// memory hierarchy when there is none.
-func readCgroupMemoryLimit(procRoot, cgroupRoot string) (int64, string, error) {
+// where it was set. It returns 0 bytes when no level has a limit, and an error
+// when no level has a file to read. A cgroup v2 hierarchy is read first, and a
+// v1 memory hierarchy when there is none.
+func readCgroupMemoryLimit(procRoot, cgroupRoot string) (engineMemoryInfo, error) {
 	data, err := os.ReadFile(filepath.Join(procRoot, "self", "cgroup"))
 	if err != nil {
-		return 0, "", fmt.Errorf("read cgroup of the engine process: %w", err)
+		return engineMemoryInfo{}, fmt.Errorf("read cgroup of the engine process: %w", err)
 	}
 	var v2Path, v1Path string
 	for line := range strings.SplitSeq(string(data), "\n") {
@@ -121,61 +142,62 @@ func readCgroupMemoryLimit(procRoot, cgroupRoot string) (int64, string, error) {
 
 	var errs error
 	if v2Path != "" {
-		limit, source, err := lowestLimit(cgroupRoot, v2Path, "memory.max", "cgroup v2")
+		limit, source, dir, err := lowestLimit(cgroupRoot, v2Path, "memory.max", "cgroup v2")
 		if err == nil {
-			return limit, source, nil
+			return engineMemoryInfo{bytes: limit, source: source, kind: memoryCgroupV2, cgroupDir: dir}, nil
 		}
 		errs = errors.Join(errs, err)
 	}
 	if v1Path != "" {
-		limit, source, err := lowestLimit(filepath.Join(cgroupRoot, "memory"), v1Path, "memory.limit_in_bytes", "cgroup v1")
+		limit, source, _, err := lowestLimit(filepath.Join(cgroupRoot, "memory"), v1Path, "memory.limit_in_bytes", "cgroup v1")
 		if err == nil {
-			return limit, source, nil
+			return engineMemoryInfo{bytes: limit, source: source, kind: memoryCgroupV1}, nil
 		}
 		errs = errors.Join(errs, err)
 	}
 	if errs == nil {
 		errs = errors.New("no cgroup memory hierarchy found")
 	}
-	return 0, "", errs
+	return engineMemoryInfo{}, errs
 }
 
 // lowestLimit reads the file named file in the cgroup directory root+path and
 // in each ancestor up to root, and returns the lowest number any of them
-// holds, with where it is. A file that says "max" has no limit. A level with
-// no such file, as one whose memory controller its parent has not enabled
-// has, is passed over, since a limit above it still holds for the engine. It
-// fails when no level has the file, and when the path leaves the cgroup
-// namespace, which a process outside the namespace's root has.
-func lowestLimit(root, path, file, kind string) (int64, string, error) {
+// holds, with where it is and the directory that holds it. When two levels hold
+// the same number, it is the outer one's: that cgroup enforces the limit on
+// everything below it, the engine's siblings included. A file that says "max"
+// has no limit. A level with no such file, as one whose memory controller its
+// parent has not enabled has, is passed over, since a limit above it still
+// holds for the engine. It fails when no level has the file, and when the path
+// leaves the cgroup namespace, which a process outside the namespace's root
+// has.
+func lowestLimit(root, path, file, kind string) (limit int64, source, limitDir string, _ error) {
 	if slices.Contains(strings.Split(path, "/"), "..") {
-		return 0, "", fmt.Errorf("%s memory limit: cgroup %q is outside the engine's cgroup namespace", kind, path)
+		return 0, "", "", fmt.Errorf("%s memory limit: cgroup %q is outside the engine's cgroup namespace", kind, path)
 	}
 	root = filepath.Clean(root)
 	dir := filepath.Join(root, filepath.Clean("/"+path))
 	var (
-		lowest       int64
-		lowestSource string
-		readable     bool
-		firstErr     error
+		readable bool
+		firstErr error
 	)
 	for {
-		limit, err := readLimitFile(filepath.Join(dir, file))
+		n, err := readLimitFile(filepath.Join(dir, file))
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 		} else {
 			readable = true
-			if limit > 0 && (lowest == 0 || limit < lowest) {
-				lowest = limit
+			if n > 0 && (limit == 0 || n <= limit) {
+				limit, limitDir = n, dir
 				rel, relErr := filepath.Rel(root, dir)
 				if relErr != nil || rel == "." {
 					rel = "/"
 				} else {
 					rel = "/" + rel
 				}
-				lowestSource = fmt.Sprintf("%s %s of %s", kind, file, rel)
+				source = fmt.Sprintf("%s %s of %s", kind, file, rel)
 			}
 		}
 		if dir == root || dir == filepath.Dir(dir) {
@@ -184,9 +206,9 @@ func lowestLimit(root, path, file, kind string) (int64, string, error) {
 		dir = filepath.Dir(dir)
 	}
 	if !readable {
-		return 0, "", fmt.Errorf("%s memory limit: %w", kind, firstErr)
+		return 0, "", "", fmt.Errorf("%s memory limit: %w", kind, firstErr)
 	}
-	return lowest, lowestSource, nil
+	return limit, source, limitDir, nil
 }
 
 // readLimitFile reads a cgroup limit file: 0 for "max", the number otherwise.
@@ -208,18 +230,18 @@ func readLimitFile(path string) (int64, error) {
 
 // configureEngineMemory reads the engine's memory M, logs it with where it
 // came from, and sets the Go runtime's soft memory limit from it unless an
-// operator has set one. It returns M, or 0 when it can't be read, in which
-// case the engine keeps its fixed cache limits and sets no Go limit. Nothing
-// here stops the engine from starting.
-func configureEngineMemory() int64 {
-	memory, source, err := engineMemory()
+// operator has set one. It returns M, with 0 bytes when it can't be read, in
+// which case the engine keeps its fixed cache limits and sets no Go limit.
+// Nothing here stops the engine from starting.
+func configureEngineMemory() engineMemoryInfo {
+	memory, err := engineMemory()
 	if err != nil {
 		slog.Warn("cannot read the engine's memory: keeping the fixed dagql cache limits and setting no Go memory limit", "error", err)
-		return 0
+		return engineMemoryInfo{}
 	}
-	slog.Info("engine memory", "bytes", memory, "source", source)
+	slog.Info("engine memory", "bytes", memory.bytes, "source", memory.source)
 
-	limit, reason := goMemoryLimitFor(memory, os.Getenv("GOMEMLIMIT"), debug.SetMemoryLimit(-1))
+	limit, reason := goMemoryLimitFor(memory.bytes, os.Getenv("GOMEMLIMIT"), debug.SetMemoryLimit(-1))
 	if limit == 0 {
 		slog.Info("keeping the Go memory limit", "reason", reason)
 		return memory
