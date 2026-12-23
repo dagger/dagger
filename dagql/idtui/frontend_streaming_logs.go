@@ -28,24 +28,19 @@ type streamingLogExporter struct {
 	// parents are shown, such as internal spans: they print if the span
 	// becomes shown, as when it fails, and are dropped when it ends otherwise.
 	heldLogs map[dagui.SpanID][]sdklog.Record
-	// testLogs holds the logs the test summary shows, by span.
-	testLogs map[dagui.SpanID]*Vterm
-	// reportLogs, if set, keeps the logs compressed while the trace is read,
-	// and testLogs is built from them when there is a report to render.
-	reportLogs *reportLogs
+	// testLogs holds the logs the reports show, by span. It is built from
+	// reportLogs when there is a report to render.
+	testLogs   map[dagui.SpanID]*Vterm
+	reportLogs reportLogs
+	// replay folds the DB while a whole trace is read back, nil otherwise.
+	replay *replayFold
 }
 
 // loadReportLogs builds testLogs from the kept logs, for the spans a report is
-// about to show logs of.
+// about to show logs of. Logs that arrive after it are in no report.
 // The caller must hold the mutex.
 func (s *streamingLogExporter) loadReportLogs(shows func(dagui.SpanID) bool) {
-	kept := s.reportLogs
-	if kept == nil {
-		return
-	}
-	// logs that arrive from here on go to testLogs as they come
-	s.reportLogs = nil
-	if err := kept.each(func(write testLogWrite) {
+	if err := s.reportLogs.each(func(write testLogWrite) {
 		if shows(dagui.SpanID{SpanID: write.Span}) {
 			write.apply(s.testLogs, s.profile)
 		}
@@ -58,7 +53,9 @@ func (s *streamingLogExporter) loadReportLogs(shows func(dagui.SpanID) bool) {
 // by span, and either flushes immediately (if the span exists) or buffers for
 // later. The caller must hold the mutex.
 func (s *streamingLogExporter) Export(ctx context.Context, records []sdklog.Record) error {
+	s.replay.beforeLogs(records)
 	records = s.db.IngestLogs(records)
+	s.replay.settle() // progress can show a span
 	if len(records) == 0 {
 		return nil
 	}
@@ -76,10 +73,14 @@ func (s *streamingLogExporter) Export(ctx context.Context, records []sdklog.Reco
 	for spanID, records := range spanGroups {
 		// Check if span exists in DB
 		dbSpan := s.db.Spans.Map[spanID]
-		if dbSpan != nil && dbSpan.Received && dbSpan.Name != "" {
+		switch {
+		case dbSpan != nil && dbSpan.Received && dbSpan.Name != "":
 			// Span exists, flush immediately
 			s.flushLogsForSpan(spanID, records)
-		} else {
+		case s.db.Fold().IsFolded(spanID):
+			// It can't print, but a report may still show these.
+			s.reportLogs.add(spanID, records)
+		default:
 			// Span doesn't exist yet, store for later
 			s.pendingLogs[spanID] = append(s.pendingLogs[spanID], records...)
 		}
@@ -91,11 +92,7 @@ func (s *streamingLogExporter) Export(ctx context.Context, records []sdklog.Reco
 // flushLogsForSpan writes logs for a specific span with proper prefix.
 // The caller must hold the mutex.
 func (s *streamingLogExporter) flushLogsForSpan(spanID dagui.SpanID, records []sdklog.Record) {
-	if s.reportLogs != nil {
-		s.reportLogs.add(spanID, records)
-	} else if testSummaryMayShow(s.db, spanID) {
-		appendTestSummaryLogRecords(s.testLogs, s.profile, spanID, records)
-	}
+	s.reportLogs.add(spanID, records)
 
 	// Get span info from DB
 	dbSpan := s.db.Spans.Map[spanID]
@@ -107,8 +104,8 @@ func (s *streamingLogExporter) flushLogsForSpan(spanID dagui.SpanID, records []s
 		// don't print primary span logs; they'll be printed at the end
 		return
 	}
-	if !streamsSpan(s.db, s.opts, dbSpan) {
-		if dbSpan.IsRunning() && parentsStream(s.db, s.opts, dbSpan) {
+	if !s.streams(dbSpan) {
+		if dbSpan.IsRunning() && s.replay.resolved(func() bool { return parentsStream(s.db, s.opts, dbSpan) }) {
 			s.heldLogs[spanID] = append(s.heldLogs[spanID], records...)
 		}
 		return
@@ -119,8 +116,15 @@ func (s *streamingLogExporter) flushLogsForSpan(spanID dagui.SpanID, records []s
 // printLogs writes a span's logs under its prefix.
 // The caller must hold the mutex.
 func (s *streamingLogExporter) printLogs(dbSpan *dagui.Span, records []sdklog.Record) {
-	r := newRenderer(s.db, 0, *s.opts, true)
-	prefix := streamingLogsPrefix(r, s.profile, dbSpan)
+	render := func() string {
+		r := newRenderer(s.db, 0, *s.opts, true)
+		return streamingLogsPrefix(r, s.profile, dbSpan)
+	}
+	prefix := render()
+	for s.replay.readAsked() {
+		// the prefix names calls of spans that were folded
+		prefix = render()
+	}
 
 	// Write all logs for this span, filtering out verbose logs
 	for _, record := range records {
@@ -156,6 +160,11 @@ func (s *streamingLogExporter) printLogs(dbSpan *dagui.Span, records []sdklog.Re
 	}
 }
 
+// streams is streamsSpan, with the folded spans it looks up read back.
+func (s *streamingLogExporter) streams(span *dagui.Span) bool {
+	return s.replay.resolved(func() bool { return streamsSpan(s.db, s.opts, span) })
+}
+
 // streamsSpan reports whether the logs and dots frontends print a span: only
 // when the span and all of its parents would show in the trace, as in the
 // other frontends, and no parent encapsulates it. An internal span, for
@@ -188,9 +197,14 @@ func (s *streamingLogExporter) flushResolvedLogsForSpan(spanID dagui.SpanID) {
 		s.flushLogsForSpan(spanID, records)
 		delete(s.pendingLogs, spanID)
 	}
-	if !testSummaryMayShow(s.db, spanID) {
-		delete(s.testLogs, spanID)
-	}
+}
+
+// spanFolded takes the logs that were waiting for a span that arrived and
+// folded.
+// The caller must hold the mutex.
+func (s *streamingLogExporter) spanFolded(spanID dagui.SpanID) {
+	s.reportLogs.add(spanID, s.pendingLogs[spanID])
+	delete(s.pendingLogs, spanID)
 }
 
 // releaseHeldLogs prints a span's held logs once it is shown, and drops them
@@ -203,7 +217,7 @@ func (s *streamingLogExporter) releaseHeldLogs(spanID dagui.SpanID) {
 	}
 	span := s.db.Spans.Map[spanID]
 	switch {
-	case span != nil && streamsSpan(s.db, s.opts, span):
+	case span != nil && s.streams(span):
 		delete(s.heldLogs, spanID)
 		s.printLogs(span, held)
 	case span == nil || !span.IsRunning():

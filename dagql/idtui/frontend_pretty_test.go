@@ -133,12 +133,12 @@ func TestTelemetryDataRecordsExcludedFromFrontendLogs(t *testing.T) {
 	t.Run("streaming", func(t *testing.T) {
 		var output strings.Builder
 		fe := NewLogs(&output).(*frontendLogs)
-		// a test span, whose logs the test summary keeps
-		fe.db.ImportSnapshots([]dagui.SpanSnapshot{{ID: dagui.SpanID{SpanID: knownSpanID}, Name: "known", TestCaseName: "known"}})
+		fe.db.ImportSnapshots([]dagui.SpanSnapshot{{ID: dagui.SpanID{SpanID: knownSpanID}, Name: "known"}})
 		records := append(append([]sdklog.Record{}, knownRecords...), unknownRecords...)
 
 		require.NoError(t, fe.LogExporter().Export(context.Background(), records))
 		require.NotContains(t, output.String(), "reserved malformed payload")
+		fe.logs.loadReportLogs(func(dagui.SpanID) bool { return true })
 		knownLogs := fe.logs.testLogs[dagui.SpanID{SpanID: knownSpanID}]
 		require.NotNil(t, knownLogs)
 		require.Equal(t, "before\nafter\n", knownLogs.rawBuf.String())

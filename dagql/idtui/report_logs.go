@@ -21,10 +21,15 @@ type reportLogs struct {
 	compressed bytes.Buffer
 	zw         *zstd.Encoder
 	enc        *gob.Encoder
+	// read is set once each has read the logs back.
+	read bool
 }
 
 // add keeps what records would write to a span's buffer.
 func (r *reportLogs) add(spanID dagui.SpanID, records []sdklog.Record) {
+	if r.read {
+		return
+	}
 	for _, record := range records {
 		write, ok := newTestLogWrite(spanID, record)
 		if !ok {
@@ -50,12 +55,15 @@ func (r *reportLogs) encode(write testLogWrite) error {
 	return r.enc.Encode(write)
 }
 
-// each calls fn with the kept writes, in the order they were added. Nothing
-// can be added after it.
+// each calls fn with the kept writes, in the order they were added. It reads
+// them once: nothing is kept after it.
 func (r *reportLogs) each(fn func(testLogWrite)) error {
-	if r.zw == nil {
+	if r.zw == nil || r.read {
 		return nil
 	}
+	r.read = true
+	// the encoder and what it wrote are done with once read
+	defer func() { *r = reportLogs{read: true} }()
 	if err := r.zw.Close(); err != nil {
 		return err
 	}
