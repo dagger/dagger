@@ -34,9 +34,9 @@ type StoredCallsResult struct {
 // StoredCalls doesn't answer for it: a caller that needs that answer builds
 // the bundle.
 //
-// It refuses a recipient with Through or Whole, whose bundles decide which
-// entries go as held rows from what the rest of the bundle carries. Only a
-// blob-backed cache answers. It reads under one hold of egraphMu for
+// It refuses a recipient with Whole, whose bundle decides which entries go as
+// held rows from what the rest of the bundle carries. Only a blob-backed
+// cache answers. It reads under one hold of egraphMu for
 // reading, which it lets go between two roots when another acquisition
 // waits (giveWayLocked), so a writer waits for one root's answer, not the
 // read.
@@ -45,8 +45,8 @@ func (c *Cache) StoredCalls(ctx context.Context, roots []uint64, nowUnix int64, 
 	if !c.blobBacked {
 		return out, fmt.Errorf("stored calls: the cache has no blob store")
 	}
-	if held != nil && (held.Through != nil || held.Whole) {
-		return out, fmt.Errorf("stored calls: a recipient with entries gone through or whole holds is answered by a bundle's build alone")
+	if held != nil && held.Whole {
+		return out, fmt.Errorf("stored calls: a recipient held whole is answered by a bundle's build alone")
 	}
 	if err := context.Cause(ctx); err != nil {
 		return out, err

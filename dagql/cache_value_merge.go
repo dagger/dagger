@@ -766,10 +766,6 @@ type valueMergePrep struct {
 	// (embedMergedParts), before the commit's lock, under which the commit
 	// attaches the offers it admits with them (mergedOfferLocked).
 	chains map[uint64]map[string][]*storedLayer
-	// callOnly are the held rows outside the roots' closure, which a call
-	// alone names as its value (TransferredCall.Value): no
-	// row of the merge, never stale, each read when its call is taught.
-	callOnly map[uint64]bool
 	// staleWhy says why each of stale is stale (markStale).
 	staleWhy map[TransferOrdinal]string
 	// heldParts are, on the Cloud, the outputs an engine's bundle puts on
@@ -934,20 +930,6 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 		return nil, err
 	}
 	prep.reads = c.prepareMergedReads(prep.bundle, prep.calls)
-	// The rows outside the order, the roots' closure, are the held rows a
-	// call alone names (checkValueBundle).
-	if len(order) < len(prep.bundle.Values) {
-		inOrder := make(map[uint64]bool, len(order))
-		for _, id := range order {
-			inOrder[id] = true
-		}
-		prep.callOnly = map[uint64]bool{}
-		for _, row := range prep.bundle.Values {
-			if id := uint64(row.Ordinal); !inOrder[id] {
-				prep.callOnly[id] = true
-			}
-		}
-	}
 	return prep, nil
 }
 
@@ -1422,7 +1404,7 @@ func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[u
 	read := c.readLockGraphGathered(ctx, workMerge)
 	now := c.clockNow().Unix()
 	for _, row := range prep.bundle.Values {
-		if row.Held == "" || prep.callOnly[uint64(row.Ordinal)] {
+		if row.Held == "" {
 			continue
 		}
 		id := uint64(row.Ordinal)
@@ -1471,16 +1453,11 @@ func (prep *valueMergePrep) staleReasons() []string {
 	return why
 }
 
-// heldRowStaleLocked reports whether a held row with the expiry doesn't hold
-// on cur, its recipe's current entry: merge would keep cur's value for a
-// record of the recipe with that expiry (decideMergeRowLocked) only when cur
-// has a value, and the value hasn't expired or the row has. Requires egraphMu.
-func (c *Cache) heldRowStaleLocked(cur *sharedResult, expiresAtUnix, now int64) bool {
-	return c.heldRowStaleWhyLocked(cur, expiresAtUnix, now) != ""
-}
-
-// heldRowStaleWhyLocked says why a held row on cur doesn't hold, as
-// heldRowStaleLocked judges it, and "" when it holds.
+// heldRowStaleWhyLocked says why a held row with the expiry doesn't hold on
+// cur, its recipe's current entry, and "" when it holds: merge would keep
+// cur's value for a record of the recipe with that expiry
+// (decideMergeRowLocked) only when cur has a value, and the value hasn't
+// expired or the row has. Requires egraphMu.
 func (c *Cache) heldRowStaleWhyLocked(cur *sharedResult, expiresAtUnix, now int64) string {
 	switch {
 	case cur == nil:
@@ -2153,7 +2130,7 @@ func (prep *valueMergePrep) liveClosure(now int64) (map[uint64]bool, []MergedRoo
 }
 
 // staleHeldRowsLocked returns, sorted, the held rows that don't hold as the
-// cache stands (heldRowStaleLocked), with expiries judged at now. On the
+// cache stands (heldRowStaleWhyLocked), with expiries judged at now. On the
 // Cloud, an engine's held row holds whether or not the Cloud holds that
 // engine's holding of the row yet: the commit teaches a missing one
 // (applyMergedIdentitiesLocked). Requires egraphMu.
@@ -3461,26 +3438,14 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 	}
 }
 
-// mergedCallValueLocked returns the entry merged's value lands on, and the
-// value: a row of the roots' closure's, the entry the commit gives it; a held
-// row the call alone names (valueMergePrep.callOnly), as the Cloud sends one
-// for an entry below a split's parts (HeldBy.Through), the recipient's
-// current entry of the row's recipe, if it still holds it. It reports false
-// when the value landed nowhere: the call alone goes untaught. Requires
-// egraphMu.
+// mergedCallValueLocked returns the entry merged's value lands on, the one the
+// commit gives its row, and the value. It reports false when the value landed
+// nowhere: the call goes untaught. Requires egraphMu.
 func (c *Cache) mergedCallValueLocked(commit *valueMergeCommit, merged mergedCall) (*sharedResult, *TransferredValue, bool) {
 	if row := commit.byOrdinal[merged.value]; row != nil {
 		return row.res, row.value, row.res != nil
 	}
-	value := commit.prep.index[merged.value]
-	if !commit.prep.callOnly[merged.value] || value == nil || value.Held == "" {
-		return nil, nil, false
-	}
-	res := c.currentEntryForRecipeLocked(value.Held)
-	if c.heldRowStaleLocked(res, value.ExpiresAtUnix, commit.now) || c.resultExpiredAtLocked(res, commit.now) {
-		return nil, nil, false
-	}
-	return res, value, true
+	return nil, nil, false
 }
 
 // unchangedCloudRowLocked reports whether row, a record of the Cloud's an
