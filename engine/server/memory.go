@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -296,9 +297,29 @@ func (r *memoryReturner) freeNow(reason string) {
 	if free == nil {
 		free = debug.FreeOSMemory
 	}
+	held := goMemoryHeld()
 	started := time.Now()
 	free()
-	slog.Info("returned freed memory to the operating system", "reason", reason, "duration", time.Since(started))
+	duration := time.Since(started)
+	slog.Info("returned freed memory to the operating system", "reason", reason, "duration", duration,
+		"heldBefore", held, "heldAfter", goMemoryHeld())
+}
+
+// goMemoryHeld is what the Go runtime has mapped and not returned to the
+// operating system.
+func goMemoryHeld() int64 {
+	samples := [...]metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples[:])
+	var v [len(samples)]int64
+	for i, s := range samples {
+		if s.Value.Kind() == metrics.KindUint64 {
+			v[i] = int64(s.Value.Uint64())
+		}
+	}
+	return v[0] - v[1]
 }
 
 // copyMetadataDatabases copies each metadata database that has let go of as many
