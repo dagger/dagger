@@ -73,7 +73,7 @@ func workspaceExportBaseStorageReady(ctx context.Context, git *gitutil.GitCLI, s
 	// Do not borrow partial/shallow histories, alternates, replacements, or
 	// grafts. These can make the same SHA appear to have a different closure.
 	for _, name := range []string{"commondir", "shallow", "objects/info/alternates", "objects/info/http-alternates", "info/grafts"} {
-		if _, err := gitLstat(git, filepath.Join(gitDir, name)); !os.IsNotExist(err) {
+		if err := gitLstatErr(git, filepath.Join(gitDir, name)); !os.IsNotExist(err) {
 			return fmt.Errorf("unsupported export base storage: %s", name)
 		}
 	}

@@ -63,23 +63,23 @@ func TestLstatIn(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestHasFileWithSuffixIn(t *testing.T) {
+func TestHasPromisorIn(t *testing.T) {
 	dir, _ := boundedFixture(t)
 
-	has, err := hasFileWithSuffixIn(dir, "pack", ".promisor")
+	has, err := hasPromisorIn(dir, "pack")
 	require.NoError(t, err)
 	require.False(t, has)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "pack", "a.promisor"), nil, 0600))
-	has, err = hasFileWithSuffixIn(dir, "pack", ".promisor")
+	has, err = hasPromisorIn(dir, "pack")
 	require.NoError(t, err)
 	require.True(t, has)
 
-	has, err = hasFileWithSuffixIn(dir, "missing", ".promisor")
+	has, err = hasPromisorIn(dir, "missing")
 	require.NoError(t, err)
 	require.False(t, has, "a directory that does not exist holds none")
 
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(dir), "beside", "b.promisor"), nil, 0600))
-	_, err = hasFileWithSuffixIn(dir, "link-dir", ".promisor")
+	_, err = hasPromisorIn(dir, "link-dir")
 	require.Error(t, err, "a directory that is a link out of the directory is not listed")
 }
 
@@ -97,7 +97,7 @@ func TestGitReadFile(t *testing.T) {
 	require.Error(t, err, "a link out of the view is not followed")
 	_, err = gitReadFile(confined, filepath.Join(beside, "file"))
 	require.Error(t, err, "a path out of the view is not read")
-	_, err = gitLstat(confined, filepath.Join(dir, "link-dir", "file"))
+	err = gitLstatErr(confined, filepath.Join(dir, "link-dir", "file"))
 	require.Error(t, err)
 
 	file, err := gitOpen(confined, filepath.Join(dir, "file"))

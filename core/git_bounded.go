@@ -36,9 +36,10 @@ func lstatIn(dir, rel string) (fs.FileInfo, error) {
 	return root.Lstat(rel)
 }
 
-// hasFileWithSuffixIn reports whether the directory rel of dir holds a file
-// whose name ends with suffix. A directory that does not exist holds none.
-func hasFileWithSuffixIn(dir, rel, suffix string) (bool, error) {
+// hasPromisorIn reports whether the directory rel of dir holds a promisor
+// file, one whose name ends with ".promisor". A directory that does not exist
+// holds none.
+func hasPromisorIn(dir, rel string) (bool, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return false, err
@@ -52,7 +53,7 @@ func hasFileWithSuffixIn(dir, rel, suffix string) (bool, error) {
 		return false, err
 	}
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), suffix) {
+		if strings.HasSuffix(entry.Name(), ".promisor") {
 			return true, nil
 		}
 	}
@@ -101,16 +102,19 @@ func gitReadFile(git *gitutil.GitCLI, path string) ([]byte, error) {
 	return readFileIn(dir, rel)
 }
 
-// gitLstat is Lstat of the file at path, which git printed.
-func gitLstat(git *gitutil.GitCLI, path string) (fs.FileInfo, error) {
+// gitLstatErr is the error of Lstat of the file at path, which git printed: nil
+// when the file exists, and one that is os.ErrNotExist when it does not.
+func gitLstatErr(git *gitutil.GitCLI, path string) error {
 	dir, rel, ok, err := gitPathIn(git, path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !ok {
-		return os.Lstat(path)
+		_, err = os.Lstat(path)
+		return err
 	}
-	return lstatIn(dir, rel)
+	_, err = lstatIn(dir, rel)
+	return err
 }
 
 // gitOpen opens the file at path, which git printed.
@@ -141,5 +145,5 @@ func gitHasPromisor(git *gitutil.GitCLI, gitDir string) (bool, error) {
 	if !ok {
 		dir, rel = pack, "."
 	}
-	return hasFileWithSuffixIn(dir, rel, ".promisor")
+	return hasPromisorIn(dir, rel)
 }

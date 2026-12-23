@@ -402,7 +402,7 @@ func nativeCommitGitDirWithShallow(ctx context.Context, root string, allowShallo
 	if !info.IsDir() {
 		return "", nativeCommitUnsupportedReason("object-directory-layout")
 	}
-	promisor, err := hasFileWithSuffixIn(gitDir, filepath.Join("objects", "pack"), ".promisor")
+	promisor, err := hasPromisorIn(gitDir, filepath.Join("objects", "pack"))
 	if err != nil {
 		return "", err
 	}
