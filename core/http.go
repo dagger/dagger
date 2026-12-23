@@ -244,17 +244,6 @@ func (state *HTTPState) Resolve(
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
-	// Encapsulated like the resolver's "pulling" span: hidden unless it
-	// fails, surfacing as a labeled progress row only when bytes actually
-	// move (a 304 revalidation emits no progress).
-	span, ctx := tracing.StartSpan(ctx, "fetching "+state.URL, telemetry.Encapsulated(), telemetry.Encapsulate())
-	ctx, input := enginetelemetry.StartWorkloadInput(ctx, enginetelemetry.WorkloadTransferHTTP)
-	var identity string
-	defer func() {
-		input.End(identity, rerr)
-		tracing.FinishWithError(span, rerr)
-	}()
-
 	expectedChecksum, err := parseOptionalChecksum(checksum)
 	if err != nil {
 		return nil, fmt.Errorf("invalid checksum %q: %w", checksum.Value, err)
@@ -267,6 +256,23 @@ func (state *HTTPState) Resolve(
 		}
 		state.snapshot = snapshot
 	}
+
+	// The stored body is the one the checksum names: there is nothing to ask
+	// the origin, and nothing is fetched.
+	if expectedChecksum != "" && state.snapshot != nil && state.ContentDigest == expectedChecksum {
+		return state.fileResult(ctx, query, name, permissions)
+	}
+
+	// Encapsulated like the resolver's "pulling" span: hidden unless it
+	// fails, surfacing as a labeled progress row only when bytes actually
+	// move (a 304 revalidation emits no progress).
+	span, ctx := tracing.StartSpan(ctx, "fetching "+state.URL, telemetry.Encapsulated(), telemetry.Encapsulate())
+	ctx, input := enginetelemetry.StartWorkloadInput(ctx, enginetelemetry.WorkloadTransferHTTP)
+	var identity string
+	defer func() {
+		input.End(identity, rerr)
+		tracing.FinishWithError(span, rerr)
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, state.URL, nil)
 	if err != nil {

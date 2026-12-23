@@ -59,9 +59,21 @@ The public `Query.http` API has two paths:
 
 So the mutable-backed state object is specifically the normal unauthenticated/no-service-host path.
 
+### How calls are keyed
+
+`Query.http` and `HTTPState._resolve` are keyed to the session, so an origin is
+asked again in each new session. The exception is a call that names its bytes: a
+non-empty `checksum` with no auth header and no service host. It has no session
+in its key, so later sessions, and engines that get it from the remote cache,
+match it without running it.
+
 ### Update logic
 
-`HTTPState.Resolve` does conditional requests:
+When the stored body already has the digest the caller's `checksum` names,
+`HTTPState.Resolve` returns it without a request. This covers a caller whose key
+differs from the one that fetched the body, such as one with another `name`.
+
+Otherwise it does conditional requests:
 
 - sends `If-None-Match` when it has an ETag
 - otherwise sends `If-Modified-Since` when it has a Last-Modified value
