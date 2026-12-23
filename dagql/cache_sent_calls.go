@@ -8,21 +8,28 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
-// A merge carries an entry the engine holds as a held row, with the calls kept
-// on it, the lists their inputs are named by and the records of what the calls
-// that returned it read. The identity a call teaches, and the records, stay
-// with the engine's entry, so a held row carries them only while the engine
-// has something new to learn from them: their hash, taken as a bundle is built,
-// is compared with that of what the recipient was sent (HeldBy.CallsSent).
+// A merge carries an entry the engine holds as a held row, with calls kept on
+// it, the lists their inputs are named by and records of what the calls that
+// returned it read. The identity a call teaches, and a record, stay with the
+// engine's entry, so a held row carries only the calls and records the engine
+// has something new to learn from: the hash of each, taken as a bundle is
+// built, is looked for among those of what the recipient was sent
+// (HeldBy.CallsSent).
 
 // SentCalls is what a recipient was sent of one entry's calls and returned
 // reads.
 type SentCalls struct {
-	// Hash is StoredBundleResult.CallHashes of the build that sent them.
-	Hash uint64
-	// Holder is the number the recipient's holding of the entry has, as the
-	// merge that sent them named it.
+	// Hashes are, sorted, the hashes of each of them
+	// (StoredBundleResult.CallHashes).
+	Hashes []uint64
+	// Holder is the number of the recipient's holding of the entry that has
+	// them.
 	Holder uint64
+}
+
+func (s SentCalls) has(hash uint64) bool {
+	_, found := slices.BinarySearch(s.Hashes, hash)
+	return found
 }
 
 // callsSent decides, for one walk of a recipient's bundle, which entries'
@@ -65,10 +72,10 @@ var callHashSeed = maphash.MakeSeed()
 // returned reads (CallsSent), if it may still have them: its holding they were
 // sent under hasn't expired, and res doesn't expire. An entry that expires is
 // sent them with every merge: a value the engine replaces in place loses its
-// expiry, and only the merge of a call gives it back. A build leaves them out
-// if they also hash as they did, and a price counts them out whatever they
-// hash as: it takes no hash, so it misses those a held row sends again. Requires
-// egraphMu.
+// expiry, and only the merge of a call gives it back. A build leaves out those
+// of them that still hash as something sent, and a price counts them all out
+// whatever they hash as: it takes no hash, so it misses those a held row
+// sends. Requires egraphMu.
 func (h *HeldBy) sentLocked(res *sharedResult, nowUnix int64) (SentCalls, bool) {
 	if h == nil || h.CallsSent == nil || res.expiresAtUnix != 0 {
 		return SentCalls{}, false
@@ -84,25 +91,80 @@ func (h *HeldBy) sentLocked(res *sharedResult, nowUnix int64) (SentCalls, bool) 
 	return sent, true
 }
 
-// hasLocked reports whether the recipient has what res's held row would bring:
-// it was sent res's calls and returned reads, and they hash as they did.
-// Requires egraphMu.
-func (s *callsSent) hasLocked(terms *namedTerms, res *sharedResult) bool {
+// hadCallsLocked reports whether the recipient was sent every call res's held
+// row would carry, as each hashes now. Requires egraphMu.
+func (s *callsSent) hadCallsLocked(terms *namedTerms, res *sharedResult) bool {
 	if s == nil {
 		return false
 	}
 	sent, ok := s.h.sentLocked(res, s.now)
-	return ok && sent.Hash == s.hashLocked(res, s.c.sendableKeptLocked(s.h, terms, res))
+	if !ok {
+		return false
+	}
+	hashes := s.hashesLocked(s.c.sendableKeptLocked(s.h, terms, res), nil)
+	return !slices.ContainsFunc(hashes, func(hash uint64) bool { return !sent.has(hash) })
 }
 
-// hashLocked is the hash of what the recipient learns of res's calls in kept
-// and of its returned reads: each call, what it can know each input's class by,
-// and each record's key, in any order. Requires egraphMu.
-func (s *callsSent) hashLocked(res *sharedResult, kept []*keptCall) uint64 {
-	var parts []uint64
+// leaveOutSentLocked returns those of calls, the calls res's row would carry,
+// that the build sends: all of them, but for a held row those the recipient
+// wasn't sent. It notes what the recipient has of res's calls and returned
+// reads once it takes the bundle (callHashes), and what a held row leaves out
+// (leftOut). Requires egraphMu.
+func (build *storedBundleBuild) leaveOutSentLocked(res *sharedResult, calls []*keptCall) []*keptCall {
+	reads := res.returnedReadsLocked()
+	if len(calls) == 0 && len(reads) == 0 {
+		return calls
+	}
+	hashes := build.callsSent.hashesLocked(calls, reads)
+	var record SentCalls
+	if build.held[res.id] {
+		if sent, ok := build.heldBy.sentLocked(res, build.now); ok {
+			var newCalls []*keptCall
+			for i, call := range calls {
+				if !sent.has(hashes[i]) {
+					newCalls = append(newCalls, call)
+				}
+			}
+			var newReads []*keptRead
+			for i, read := range reads {
+				if !sent.has(hashes[len(calls)+i]) {
+					newReads = append(newReads, read)
+				}
+			}
+			if len(newCalls) < len(calls) || len(newReads) < len(reads) {
+				if build.leftOut == nil {
+					build.leftOut = map[sharedResultID][]*keptRead{}
+				}
+				build.leftOut[res.id] = newReads
+				build.callsLeftOut += len(calls) - len(newCalls)
+				if len(newCalls) == 0 && len(newReads) == 0 {
+					return nil
+				}
+				// The reply must name the entry these were sent to, or the
+				// engine replaced it and what it has is unknown.
+				record.Holder = sent.Holder
+				calls = newCalls
+			}
+		}
+	}
+	slices.Sort(hashes)
+	record.Hashes = hashes
+	if build.callHashes == nil {
+		build.callHashes = map[uint64]SentCalls{}
+	}
+	build.callHashes[uint64(res.id)] = record
+	return calls
+}
+
+// hashesLocked hashes what the recipient learns of each call of calls and of
+// each returned read of reads: of a call, the call and what it can know each
+// input's class by, and of a record, its key. It returns one hash of each, the
+// calls' first. Requires egraphMu.
+func (s *callsSent) hashesLocked(calls []*keptCall, reads []*keptRead) []uint64 {
+	hashes := make([]uint64, 0, len(calls)+len(reads))
 	var h maphash.Hash
 	h.SetSeed(callHashSeed)
-	for _, call := range kept {
+	for _, call := range calls {
 		h.Reset()
 		// The recipe stands for the field, the self digest and the inputs' own
 		// digests.
@@ -115,21 +177,16 @@ func (s *callsSent) hashLocked(res *sharedResult, kept []*keptCall) uint64 {
 		for i := range call.id.inputs {
 			writeNumber(&h, s.classLocked(call.inputDigest(i)).hash)
 		}
-		parts = append(parts, h.Sum64())
+		hashes = append(hashes, h.Sum64())
 	}
-	for _, read := range res.returnedReadsLocked() {
+	for _, read := range reads {
 		h.Reset()
 		// A record is fixed once it is kept, so its key stands for it.
 		writeHashed(&h, "read")
 		writeHashed(&h, read.key.String())
-		parts = append(parts, h.Sum64())
+		hashes = append(hashes, h.Sum64())
 	}
-	slices.Sort(parts)
-	h.Reset()
-	for _, part := range parts {
-		writeNumber(&h, part)
-	}
-	return h.Sum64()
+	return hashes
 }
 
 // classLocked is the hash of what a list of the class of input tells the

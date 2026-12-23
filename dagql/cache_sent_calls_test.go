@@ -33,42 +33,46 @@ func sentCallsTestReceiver(t *testing.T, cloudCtx context.Context, test *receive
 }
 
 // A held row carries no call, list or returned read once the recipient was sent
-// them and until it has something new to learn from them. Another engine's
-// result of an input's class is nothing new. A price counts none of them once
-// they were sent under a holding the recipient still has.
+// it and until it has something new to learn from it, and then only that one.
+// Another engine's result of an input's class is nothing new. A price counts
+// none of them once they were sent under a holding the recipient still has.
 func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 	t.Parallel()
 	type change func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, sent *SentCalls)
 	for name, tc := range map[string]struct {
 		change change
-		again  bool
+		// calls and reads are how many of each the held row's bundle carries,
+		// and leftOut how many calls it leaves out.
+		calls, reads, leftOut int
 		// unrecorded is set where the calls go with no hash of them kept.
 		unrecorded bool
 		// priced is set where the price counts them: the record of what was
 		// sent no longer stands.
 		priced bool
 	}{
-		"nothing changed": {},
+		"nothing changed": {leftOut: 1},
 		"a result of the input's class the recipient doesn't hold": {
+			leftOut: 1,
 			change: func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, _ *SentCalls) {
 				sentCallsTestReceiver(t, cloudCtx, test, "b", false)
 			},
 		},
 		"a result of the input's class the recipient holds": {
-			again: true,
+			calls: 1,
 			change: func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, _ *SentCalls) {
 				sentCallsTestReceiver(t, cloudCtx, test, "b", true)
 			},
 		},
 		"the input's class has another content digest": {
-			again: true,
+			calls: 1,
 			change: func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, _ *SentCalls) {
 				entry := storedBundleTestEntry(test.cloud, test.receiverNumber)
 				require.NoError(t, test.cloud.TeachContentDigest(cloudCtx, Result[Typed]{shared: entry}, digest.FromString("learned")))
 			},
 		},
 		"another call kept": {
-			again: true,
+			calls:   1,
+			leftOut: 1,
 			change: func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, _ *SentCalls) {
 				other := *test.callRecordTest
 				other.frame = callRecordTestFrame("other")
@@ -76,7 +80,8 @@ func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 			},
 		},
 		"a record kept": {
-			again: true,
+			reads:   1,
+			leftOut: 1,
 			change: func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, _ *SentCalls) {
 				desc := test.span(t, false, 0)
 				desc.Reads, _ = callReadsTestRecord(t, "answer")
@@ -84,14 +89,14 @@ func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 			},
 		},
 		"the recipient's holding is another": {
-			again:  true,
+			calls:  1,
 			priced: true,
 			change: func(_ *testing.T, _ context.Context, _ *receiverCallTest, sent *SentCalls) {
 				sent.Holder++
 			},
 		},
 		"the holding they were sent under has expired": {
-			again:  true,
+			calls:  1,
 			priced: true,
 			change: func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, _ *SentCalls) {
 				expired := test.span(t, false, time.Now().Add(-time.Hour).Unix())
@@ -103,7 +108,7 @@ func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 			},
 		},
 		"an entry that expires": {
-			again:      true,
+			calls:      1,
 			unrecorded: true,
 			priced:     true,
 			change: func(t *testing.T, cloudCtx context.Context, test *receiverCallTest, _ *SentCalls) {
@@ -129,7 +134,7 @@ func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 			require.Equal(t, roots, first.Held)
 			require.Len(t, first.Bundle.Calls, 1, "never sent")
 			require.Contains(t, first.CallHashes, test.number)
-			sent = &SentCalls{Hash: first.CallHashes[test.number], Holder: uint64(test.inner.cacheSharedResult().id)}
+			sent = &SentCalls{Hashes: first.CallHashes[test.number].Hashes, Holder: uint64(test.inner.cacheSharedResult().id)}
 			if tc.change != nil {
 				tc.change(t, cloudCtx, test, sent)
 			}
@@ -145,20 +150,86 @@ func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 			require.Equal(t, tc.priced, sizes[0].CallBytes != 0, "priced")
 			calls, err := cloud.StoredCalls(cloudCtx, roots, time.Now().Unix(), held)
 			require.NoError(t, err)
-			if tc.again {
-				_, recorded := built.CallHashes[test.number]
-				require.Equal(t, !tc.unrecorded, recorded)
-				require.NotEmpty(t, built.Bundle.Calls)
+			require.Len(t, built.Bundle.Calls, tc.calls)
+			require.Len(t, built.Bundle.Values[0].ReturnedReads, tc.reads)
+			require.Equal(t, tc.leftOut, built.CallsLeftOut)
+			_, recorded := built.CallHashes[test.number]
+			require.Equal(t, tc.calls+tc.reads > 0 && !tc.unrecorded, recorded)
+			if tc.calls > 0 {
 				require.Equal(t, roots, calls.Sent)
 				return
 			}
-			require.Empty(t, built.Bundle.Calls)
 			require.Empty(t, built.Bundle.InputDigests)
-			require.Empty(t, built.Bundle.Values[0].ReturnedReads)
-			require.NotContains(t, built.CallHashes, test.number)
 			require.Empty(t, calls.Sent)
 		})
 	}
+}
+
+// A held row carries only the calls the recipient lacks: a call kept since it
+// was sent the entry's goes alone, and of its calls, one over an input whose
+// class has changed. Under another holding it lacks them all.
+func TestAHeldRowSendsOnlyTheCallsTheRecipientLacks(t *testing.T) {
+	t.Parallel()
+	test := newReceiverCallTest(t)
+	cloudCtx, cloud := test.ctx, test.cloud
+	holder := uint64(test.inner.cacheSharedResult().id)
+	// keep has cache-a's span report one more call that returned inner, of
+	// field, over no input, and returns its recipe.
+	keep := func(field string) string {
+		t.Helper()
+		other := *test.callRecordTest
+		other.frame = callRecordTestFrame(field)
+		other.attach(t, cloudCtx, other.span(t, true, 0))
+		recipe, err := other.frame.deriveRecipeDigest(test.producer)
+		require.NoError(t, err)
+		return recipe.String()
+	}
+	outer, err := test.frame.deriveRecipeDigest(test.producer)
+	require.NoError(t, err)
+	other := keep("other")
+
+	var sent *SentCalls
+	held := &HeldBy{Cache: "cache-a", CallsSent: func(number uint64) (SentCalls, bool) {
+		if sent == nil || number != test.number {
+			return SentCalls{}, false
+		}
+		return *sent, true
+	}}
+	// send builds cache-a the bundle of inner's held row, takes it that the
+	// merge landed, and returns the recipes of the calls it carried.
+	send := func(leftOut int) []string {
+		t.Helper()
+		built, err := cloud.StoredBundle(cloudCtx, []uint64{test.number}, time.Now().Unix(), held)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{test.number}, built.Held)
+		require.Equal(t, leftOut, built.CallsLeftOut)
+		var recipes []string
+		for _, c := range built.Bundle.Calls {
+			recipes = append(recipes, c.Recipe.String())
+		}
+		if record, ok := built.CallHashes[test.number]; ok {
+			if leftOut == 0 {
+				require.Zero(t, record.Holder, "none was left out as sent")
+			} else {
+				require.Equal(t, holder, record.Holder, "what was left out was sent under it")
+			}
+			sent = &SentCalls{Hashes: record.Hashes, Holder: holder}
+		}
+		return recipes
+	}
+
+	require.ElementsMatch(t, []string{outer.String(), other}, send(0), "never sent")
+	require.Empty(t, send(2))
+
+	third := keep("third")
+	require.Equal(t, []string{third}, send(2), "the call kept since")
+
+	entry := storedBundleTestEntry(cloud, test.receiverNumber)
+	require.NoError(t, cloud.TeachContentDigest(cloudCtx, Result[Typed]{shared: entry}, digest.FromString("learned")))
+	require.Equal(t, []string{outer.String()}, send(2), "the call over the input")
+
+	sent.Holder++
+	require.ElementsMatch(t, []string{outer.String(), other, third}, send(0), "sent under another holding")
 }
 
 // A list takes only maxClassDigests of a class's digests, so of a class with
@@ -189,7 +260,7 @@ func TestAHeldRowSendsItsCallsAgainWhenAListTakesOtherRecipes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, first.Bundle.Calls, 1)
 	require.False(t, listed(first.Bundle), "the list has no room for the oldest")
-	sent = &SentCalls{Hash: first.CallHashes[test.number], Holder: uint64(test.inner.cacheSharedResult().id)}
+	sent = &SentCalls{Hashes: first.CallHashes[test.number].Hashes, Holder: uint64(test.inner.cacheSharedResult().id)}
 
 	// cache-a drops all but the oldest, and a bundle carries it the others.
 	held.Not = map[uint64]bool{}
@@ -259,7 +330,7 @@ func TestACallLeftOutKeepsItsInputsClass(t *testing.T) {
 	_, err = cloud.AttachRemoteHolding(cloudCtx, HolderKey{Cache: "cache-x", Number: 1000},
 		RemoteHolding{Recipe: recipe, Request: recipe, Field: "outer-inner"})
 	require.NoError(t, err)
-	sent[outer] = SentCalls{Hash: first.CallHashes[outer], Holder: 1000}
+	sent[outer] = SentCalls{Hashes: first.CallHashes[outer].Hashes, Holder: 1000}
 
 	built, err := cloud.StoredBundle(cloudCtx, []uint64{other, outer}, time.Now().Unix(), held)
 	require.NoError(t, err)
