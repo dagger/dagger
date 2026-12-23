@@ -43,6 +43,8 @@ func TestEquivalentEntries(t *testing.T) {
 	_, cloud, first, second := storedQueriesTestClass(t)
 	require.Equal(t, []uint64{first, second}, cloud.EquivalentEntries(testDigest("same-content").String()))
 	require.Nil(t, cloud.EquivalentEntries(testDigest("no-such-digest").String()))
+	require.True(t, cloud.HasEquivalentEntries(testDigest("same-content").String()))
+	require.False(t, cloud.HasEquivalentEntries(testDigest("no-such-digest").String()))
 }
 
 // TermEntries finds an entry by its term where its recipe is unknown: the
