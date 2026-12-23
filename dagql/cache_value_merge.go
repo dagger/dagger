@@ -790,8 +790,8 @@ type valueMergePrep struct {
 }
 
 // mergedCall is a bundle's call to teach onto the entry of a row: its
-// identity, and by input the row placing it, 0 for a witness
-// (TransferredCall.Inputs).
+// identity, and by input the row placing it, 0 for a witness or an input no
+// entry places (TransferredCall.Inputs).
 type mergedCall struct {
 	value  uint64
 	id     callIdentity
@@ -1078,19 +1078,18 @@ func (c *Cache) prepareMergedCalls(calls []TransferredCall) ([]mergedCall, error
 		if err != nil {
 			return nil, fmt.Errorf("merge values: call %d: %w", i, err)
 		}
-		// Every input but a witness names the row that places it: the
-		// call is taught onto its entry over its inputs' classes, and an
-		// input the bundle places nowhere would leave its term unknown.
+		// Every input names the row that places it, or none (0) where no
+		// entry does: a witness's digest and the digest of an input the
+		// sender places by no entry are known by themselves alone, as the
+		// class of a term's input on a restarted engine is. The call is
+		// taught onto its entry over its inputs' classes.
 		if len(transferred.Inputs) != len(id.inputs) {
 			return nil, fmt.Errorf("merge values: call %d: %d input rows for %d inputs", i, len(transferred.Inputs), len(id.inputs))
 		}
 		inputs := make([]uint64, len(id.inputs))
 		for j, row := range transferred.Inputs {
-			switch {
-			case id.witnesses[j] && row != 0:
+			if id.witnesses[j] && row != 0 {
 				return nil, fmt.Errorf("merge values: call %d: input %d is a witness, placed by row %d", i, j, row)
-			case !id.witnesses[j] && row == 0:
-				return nil, fmt.Errorf("merge values: call %d: input %d is placed by no row", i, j)
 			}
 			inputs[j] = uint64(row)
 		}
@@ -3570,10 +3569,11 @@ func (c *Cache) mergedCallValueLocked(commit *valueMergeCommit, merged mergedCal
 }
 
 // mergedCallPlacesLocked returns, by input of merged, the entry its row
-// lands on, nil for a witness: a held row's, the recipient's current entry
-// of the row's recipe, if it still holds it; a carried row's, the entry the
-// commit gives it. It reports false when an input's row landed nowhere: the
-// call alone goes untaught. Requires egraphMu.
+// lands on, nil for a witness or an input no entry places (row 0): a held
+// row's, the recipient's current entry of the row's recipe, if it still holds
+// it; a carried row's, the entry the commit gives it. It reports false when
+// an input's row landed nowhere: the call alone goes untaught. Requires
+// egraphMu.
 func (c *Cache) mergedCallPlacesLocked(commit *valueMergeCommit, merged mergedCall) ([]*sharedResult, bool) {
 	places := make([]*sharedResult, len(merged.inputs))
 	for i, ordinal := range merged.inputs {

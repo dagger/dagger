@@ -330,10 +330,11 @@ func TestChangedSinceALaterBundle(t *testing.T) {
 	require.False(t, changedSinceTestOne(t, cloud, r, second.Position))
 }
 
-// A record the build carries without a kept call it would send once the
-// call's input has a stored record is partial: no write to the record's own
-// entry tells when that input is stored, so a reader that keeps the bundle
-// can't take the record as current. A record carried whole isn't partial.
+// A record the build carries with a kept call whose input has no stored
+// record, which it would send placed once the input has one, is partial: no
+// write to the record's own entry tells when that input is stored, so a
+// reader that keeps the bundle can't take the record as current. A record
+// carried whole isn't partial.
 func TestStoredBundlePartialRecords(t *testing.T) {
 	t.Parallel()
 
@@ -353,8 +354,8 @@ func TestStoredBundlePartialRecords(t *testing.T) {
 		cloud.egraphMu.Unlock()
 		require.NoError(t, err)
 		partial := changedSinceTestBuild(t, cloud, test.number)
-		require.Empty(t, partial.Bundle.Calls)
-		require.Equal(t, 1, partial.UnsendableCalls)
+		require.Len(t, partial.Bundle.Calls, 1, "the call goes with its receiver unplaced")
+		require.Equal(t, 1, partial.UnplacedCalls)
 		require.Equal(t, []uint64{test.number}, partial.Partial)
 	})
 

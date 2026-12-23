@@ -49,19 +49,19 @@ type StoredBundleResult struct {
 	// Partial are, sorted, the numbers of the entries whose record the
 	// bundle carries without something a later build could carry once what
 	// it waits on is stored or joined, which no write to the entry itself
-	// marks: a kept call left out for an input with no stored entry of its
-	// class (placeableCallLocked), or a
+	// marks: a kept call sent with an input no entry places, since no entry
+	// of its class is stored yet (placeableCallLocked), or a
 	// part of its class left out for a service the closure has no row of.
 	// A reader that keeps the bundle can't tell from ChangedSince alone
 	// whether these changed.
 	Partial []uint64
 	// CallInputs are the numbers of the entries the bundle carries as
 	// roots only because a call it sends has them as inputs, and
-	// UnsendableCalls counts the terms of its entries' kept calls it sends
-	// no call for: none it may send (HeldBy.Calls) had inputs it could
-	// place.
-	CallInputs      []uint64
-	UnsendableCalls int
+	// UnplacedCalls counts the terms of its entries' kept calls it sends
+	// with an input no entry places, which goes as 0 and which the recipient
+	// knows by its digest alone (TransferredCall.Inputs).
+	CallInputs    []uint64
+	UnplacedCalls int
 	// RootOwners has, for each of Bundle.Roots, the index among the roots it
 	// was asked for of the one it travels with: itself, or, for an entry a
 	// call's input needs, the first root whose call needs it. StoredSizes
@@ -120,7 +120,7 @@ type HeldBy struct {
 	// Cloud may store no record of when another client's equivalent input
 	// is the one it stores. A term none of whose calls it names, and that
 	// Terms doesn't name, is left out before its call is chosen: it isn't
-	// counted unsendable, marks nothing partial, and adds none of its
+	// counted unplaced, marks nothing partial, and adds none of its
 	// inputs. Without it, every term may go.
 	// It is called under the cache's lock, as Also is.
 	Calls func(request digest.Digest) bool
@@ -584,7 +584,7 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 		out.Partial = append(out.Partial, uint64(id))
 	}
 	slices.Sort(out.Partial)
-	out.CallInputs, out.UnsendableCalls = build.callInputs, build.unsendableCalls
+	out.CallInputs, out.UnplacedCalls = build.callInputs, build.unplacedCalls
 	for _, res := range rootEntries {
 		out.RootOwners = append(out.RootOwners, build.owners[res.id])
 	}
@@ -792,15 +792,15 @@ type storedBundleBuild struct {
 	changed map[sharedResultID]bool
 	// rootSeen are the roots' entries, and callRoots the entries added as
 	// roots for the inputs of calls the bundle sends, callInputs their
-	// numbers, and unsendableCalls the terms it sends no call for
-	// (storedBundleCallsLocked).
-	rootSeen        map[sharedResultID]bool
-	callRoots       []*sharedResult
-	callInputs      []uint64
-	unsendableCalls int
+	// numbers, and unplacedCalls the terms it sends with an input no entry
+	// places (storedBundleCallsLocked).
+	rootSeen      map[sharedResultID]bool
+	callRoots     []*sharedResult
+	callInputs    []uint64
+	unplacedCalls int
 	// partial are the entries whose record the build carries without
-	// something a later build could carry: a kept call it sends none of
-	// (storedBundleCallsLocked), or a part of its class it couldn't place
+	// something a later build could carry: a kept call it sends with an input
+	// no entry places (storedBundleCallsLocked), or a part of its class it couldn't place
 	// (storedBundleOutputsLocked).
 	partial map[sharedResultID]bool
 	// classDonors are, by class root, the lowest-numbered unexpired entry of

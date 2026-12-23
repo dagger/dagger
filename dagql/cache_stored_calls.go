@@ -13,7 +13,7 @@ type StoredCallsResult struct {
 	Sent []uint64
 	// Partial are the held roots a stored bundle counts partial
 	// (StoredBundleResult.Partial) because a term kept on them that the
-	// recipient may be sent has no call it can place.
+	// recipient may be sent goes with an input no entry places.
 	Partial []uint64
 	// NotHeld are the roots the recipient doesn't hold: StoredCalls doesn't
 	// answer for them.
@@ -23,18 +23,18 @@ type StoredCallsResult struct {
 // StoredCalls answers what StoredBundle(roots, nowUnix, held) decides of the
 // calls kept on each root the recipient holds, without building the
 // bundle: whether it sends one (Sent), and whether it counts the root
-// partial for a term it may send none of whose calls can be placed
-// (Partial). A caller may rely on that: for a held root, each answer is
+// partial for a term it may send whose best call has an input no entry
+// places (Partial). A caller may rely on that: for a held root, each answer is
 // StoredBundle's at the moment StoredCalls reads the root. It doesn't say
 // which call of a term a bundle sends, nor with which inputs: those depend
 // on what the rest of the bundle carries.
 //
 // A bundle carries a held root as a held row, and decides the calls kept on
 // it as it decides any entry's (storedBundleCallsLocked): a term the
-// recipient's check made (HeldBy.Calls, Terms) is sent if one of its calls
-// can be placed, and makes the root partial if none can. Whether a call can
-// be placed depends only on whether each of its inputs has an entry that
-// places it, its own or one of its class, held or stored
+// recipient's check made (HeldBy.Calls, Terms) is sent, and makes the root
+// partial if its best call has an input no entry places. Whether an input
+// has an entry that places it, its own or one of its class, held or stored,
+// depends only on the Cloud and the recipient's holdings
 // (inputPlaceLocked). What else the bundle carries changes which entry
 // places an input, never whether one does, so StoredCalls decides each root
 // alone, with what the recipient holds.
@@ -119,10 +119,9 @@ func (c *Cache) storedCallsLocked(held *HeldBy, terms *namedTerms, res *sharedRe
 		if group = c.sendableCallsLocked(held, terms, group); len(group) == 0 {
 			continue
 		}
-		if chosen, _ := c.placeableCallLocked(group, nowUnix, has); chosen == nil {
+		sent = true
+		if _, _, rank := c.placeableCallLocked(group, nowUnix, has); rank == placementUnplaced {
 			partial = true
-		} else {
-			sent = true
 		}
 	}
 	return sent, partial

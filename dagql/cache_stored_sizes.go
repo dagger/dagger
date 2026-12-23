@@ -260,16 +260,14 @@ func (c *Cache) storedRootWalkLocked(res *sharedResult, nowUnix int64, held *Hel
 			has := func(input *sharedResult) bool {
 				return ordinary[input.id] || mine[input.id] || held.heldLocked(input, nowUnix)
 			}
-			chosen, places := c.placeableCallLocked(group, nowUnix, has)
+			chosen, places, _ := c.placeableCallLocked(group, nowUnix, has)
 			if part && slices.ContainsFunc(places, func(place *sharedResult) bool { return place != nil && !has(place) }) {
 				// A part adds no input: the call goes with its root's own
 				// merge (HeldBy.Parts).
 				continue
 			}
-			if chosen != nil {
-				walk.name(entry)
-				walk.noteCall(chosen, entry, places)
-			}
+			walk.name(entry)
+			walk.noteCall(chosen, entry, places)
 			for _, place := range places {
 				if place == nil {
 					continue

@@ -154,7 +154,7 @@ func TestStoredBundleAlsoRootsIsTheBundleBuiltAgain(t *testing.T) {
 		require.Equal(t, want.RootOwners, got.RootOwners, name)
 		require.Equal(t, want.Held, got.Held, name)
 		require.Equal(t, want.Partial, got.Partial, name)
-		require.Equal(t, want.UnsendableCalls, got.UnsendableCalls, name)
+		require.Equal(t, want.UnplacedCalls, got.UnplacedCalls, name)
 	}
 
 	again, err := cloud.StoredBundle(ctx, []uint64{r, p}, now, nil)

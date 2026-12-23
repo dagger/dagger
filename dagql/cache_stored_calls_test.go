@@ -46,7 +46,7 @@ func heldRoots(calls func(digest.Digest) bool, roots ...uint64) *HeldBy {
 
 // StoredCalls answers, for a root the recipient holds, what a bundle of it
 // decides of the calls kept on it: Sent when the recipient's check made a
-// call it can place, Partial when it made one no entry can place, neither
+// call, Partial when the call goes with an input no entry places, neither
 // when its check made none, by its calls or by the terms it names.
 func TestStoredCallsAnswersWhatABundleDecidesOfAHeldRoot(t *testing.T) {
 	t.Parallel()
@@ -60,7 +60,7 @@ func TestStoredCallsAnswersWhatABundleDecidesOfAHeldRoot(t *testing.T) {
 		{name: "a call its check made", calls: func(digest.Digest) bool { return true }, sent: true},
 		{name: "a call another check made", calls: func(digest.Digest) bool { return false }},
 		{name: "a term its check made", calls: func(digest.Digest) bool { return false }, terms: true, sent: true},
-		{name: "a call its check made that nothing can place", calls: func(digest.Digest) bool { return true }, dropReceiver: true, partial: true},
+		{name: "a call its check made that nothing can place", calls: func(digest.Digest) bool { return true }, dropReceiver: true, sent: true, partial: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

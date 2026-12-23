@@ -390,7 +390,7 @@ func (w *aloneWalk) choose(next aloneSpread, terms *namedTerms, reached []aloneS
 		for left := next.roots; left != 0; {
 			root := bits.TrailingZeros64(left)
 			var asked []aloneAsked
-			_, places := w.c.placeableCallLocked(group, w.now, func(input *sharedResult) bool {
+			_, places, _ := w.c.placeableCallLocked(group, w.now, func(input *sharedResult) bool {
 				has := w.mineOf(input.id)>>root&1 == 1 || w.held.heldLocked(input, w.now)
 				asked = append(asked, aloneAsked{res: input, has: has})
 				return has

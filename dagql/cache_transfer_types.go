@@ -343,10 +343,15 @@ type BundleLayer struct {
 // input's class, the one under the input's own recipe or another the Cloud
 // holds in that class from an engine's word, which the bundle carries or the
 // recipient holds; 0 for a digest-witnessed string's digest, which the
-// recipient's own call reproduces. A merge puts each input in its row's
-// class, derives the call's identity from the encoding and teaches it onto
-// the entry it returned, as the entry's cache did when the call completed.
-// It owns nothing.
+// recipient's own call reproduces, and for an input of which the sender has
+// no entry to place it, whose digest the recipient's own call for that input
+// reproduces in the same way. A merge puts each input that has a row in its
+// row's class, derives the call's identity from the encoding and teaches it
+// onto the entry it returned, as the entry's cache did when the call
+// completed: the term goes over each input's class, and the class of an
+// input with no row holds its digest alone until the recipient makes an entry
+// of that digest, as the class of a persisted term's input does on a restarted
+// engine. It owns nothing.
 type TransferredCall struct {
 	Call   string            `json:"call"`
 	Value  TransferOrdinal   `json:"value"`
@@ -414,7 +419,11 @@ type ImportedValue struct {
 // positions at the second level of a list of lists, so it is not merged.
 // 16: an entry carries the reads of the calls that made it, and a call those
 // it read (TransferredValue.Reads, TransferredCall.Reads).
-const ValueBundleVersion = 16
+// 17: a call names an input that no entry of the sender places by row 0, as
+// it names a digest-witnessed string, and a merge teaches the call by that
+// input's digest alone (TransferredCall.Inputs). A merge of version 16
+// refuses such a row.
+const ValueBundleVersion = 17
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.
