@@ -2,9 +2,11 @@ package schema
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -32,6 +34,8 @@ const httpChecksumBody = "pinned body"
 type httpChecksumOrigin struct {
 	url      string
 	requests atomic.Int64
+	// notModified counts the conditional requests answered with a 304.
+	notModified atomic.Int64
 	// down fails every request.
 	down atomic.Bool
 	// authorization, when set, is the Authorization header a request needs.
@@ -53,6 +57,7 @@ func newHTTPChecksumOrigin(t *testing.T) *httpChecksumOrigin {
 		}
 		w.Header().Set("ETag", "v1")
 		if r.Header.Get("If-None-Match") == "v1" {
+			origin.notModified.Add(1)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -228,6 +233,33 @@ func TestHTTPChecksumWithAuthHeader(t *testing.T) {
 	origin.authorization.Store("rotated")
 	_, err = authorized(httpSession(t, e, "after-public"))
 	require.ErrorContains(t, err, "401 Unauthorized")
+}
+
+// Credentials in the URL are sent as basic auth, so like an authHeader they are
+// the origin's to accept every time. The stored body is still revalidated.
+func TestHTTPChecksumWithURLCredentials(t *testing.T) {
+	t.Parallel()
+	e := newTransferTestEngine(t, transferTestSalt(t))
+	origin := newHTTPChecksumOrigin(t)
+	origin.authorization.Store("Basic " + base64.StdEncoding.EncodeToString([]byte("user:password")))
+	withCredentials, err := url.Parse(origin.url)
+	require.NoError(t, err)
+	withCredentials.User = url.UserPassword("user", "password")
+	checksum := httpChecksumArg(digest.FromString(httpChecksumBody).String())
+
+	for i, session := range []string{"first", "second"} {
+		ctx := httpSession(t, e, session)
+		file, err := httpSelect(e, ctx, withCredentials.String(), checksum)
+		require.NoError(t, err, session)
+		httpRead(t, ctx, file)
+		require.EqualValues(t, i+1, origin.requests.Load(), "session %s asks", session)
+	}
+	require.EqualValues(t, 1, origin.notModified.Load(), "the second session revalidates the stored body")
+
+	origin.authorization.Store("Basic revoked")
+	_, err = httpSelect(e, httpSession(t, e, "revoked"), withCredentials.String(), checksum)
+	require.ErrorContains(t, err, "401 Unauthorized")
+	require.EqualValues(t, 3, origin.requests.Load())
 }
 
 // Another engine answers a checksummed call from what the first engine's calls
