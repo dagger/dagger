@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  `dagger check --since` plans faster when the workspace is given by a Git URL.
+  It can compare the two commits in Git instead of checking both out, it reuses the checkout of an unchanged base across pushes, and it loads the workspace's modules concurrently.
+time: 2026-12-23T22:15:00Z
+custom:
+  Author: sipsma
+  PR: "15688"
