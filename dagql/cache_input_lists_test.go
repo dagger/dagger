@@ -120,6 +120,38 @@ func TestInputListsNameTheResultTheRecipientHolds(t *testing.T) {
 	require.False(t, ran)
 }
 
+// A bundle's lists name an input by the recipes of the class's entries it
+// carries, a later root's as well as an earlier one's: an engine that gets its
+// mid from the bundle hits the call kept over another client's mid, in either
+// order of the roots.
+func TestInputListsNameTheResultALaterRootCarries(t *testing.T) {
+	t.Parallel()
+	cloudCtx, cloud := storedPartTestCache(t, WithBlobStore())
+	ctxA, a, srvA := transferTestCache(t)
+	midA := inputTestChain(t, ctxA, a, srvA, "a")
+	outer := inputTestStored(t, cloudCtx, cloud, ctxA, a, srvA, "outer", midA, midA)
+	ctxB, b, srvB := transferTestCache(t)
+	midB := inputTestChain(t, ctxB, b, srvB, "b")
+	var stored uint64
+	for _, number := range storedPersistenceTestMerge(t, cloudCtx, cloud, exportTestBundle(t, ctxB, b, midB)) {
+		if storedTestFrame(t, cloud, storedBundleTestEntry(cloud, number)).Field == "mid" {
+			stored = number
+		}
+	}
+	require.NotZero(t, stored)
+
+	for _, roots := range [][]uint64{{stored, outer}, {outer, stored}} {
+		built, err := cloud.StoredBundle(cloudCtx, roots, time.Now().Unix(), nil)
+		require.NoError(t, err)
+		ctx, fresh, srv := transferTestCache(t)
+		_, err = fresh.MergeValues(ctx, CloudCacheID, built.Bundle)
+		require.NoError(t, err)
+		mid := inputTestChain(t, ctx, fresh, srv, "b")
+		_, ran := inputTestRun(t, ctx, fresh, srv, inputTestOn("outer", mid), "ran again")
+		require.False(t, ran, "roots %v, mid %d", roots, stored)
+	}
+}
+
 // A class's lowest-numbered entry may be one a span alone made known, with no
 // call of its own, and a class with no content has no other digest every list
 // of it takes: the lists of two calls that name the class differently still

@@ -645,8 +645,9 @@ func (c *Cache) storedBundleCopiesChangedLocked(build *storedBundleBuild) bool {
 
 // storedBundleWalkLocked walks the closures of a stored bundle's roots into
 // a new build under read (storedBundleLocked), root by root, as StoredSizes
-// prices them: each root's closure, then the calls kept on what it added.
-// The entries of notWhole aren't held. Requires egraphMu.
+// prices them, then adds the calls kept on the entries. A call's lists name
+// the recipes of what the bundle carries, so every entry is in it first. The
+// entries of notWhole aren't held. Requires egraphMu.
 func (c *Cache) storedBundleWalkLocked(rootEntries []*sharedResult, nowUnix int64, held *HeldBy, notWhole map[sharedResultID]bool, read *readPieces) (*storedBundleBuild, error) {
 	build := &storedBundleBuild{now: nowUnix, read: read, ordinals: map[sharedResultID]TransferOrdinal{}, heldBy: held, terms: newNamedTerms(held, read), notWhole: notWhole, held: map[sharedResultID]bool{},
 		owners: map[sharedResultID]int{}}
@@ -662,12 +663,11 @@ func (c *Cache) storedBundleWalkLocked(rootEntries []*sharedResult, nowUnix int6
 	visiting := map[sharedResultID]bool{}
 	for i, res := range rootEntries {
 		build.current = i
-		start := len(build.order)
 		if err := c.storedBundleVisitLocked(build, res, visiting); err != nil {
 			return nil, err
 		}
-		c.storedBundleCallsLocked(build, start)
 	}
+	c.storedBundleCallsLocked(build)
 	return build, nil
 }
 

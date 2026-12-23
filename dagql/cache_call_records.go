@@ -437,15 +437,15 @@ func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 	calls.terms.Store(nil)
 }
 
-// storedBundleCallsLocked adds to the build, for each of its entries from
-// start, those a root's closure added, the call kept on it for each term its
-// calls derive on the Cloud, naming each input by digests of its class
-// (storedBundleInputLocked): an input needs no row. Only the terms the
-// recipient's check made are candidates (HeldBy.Calls): a term with none of
-// the check's calls sends nothing. Nor does a held row whose calls and
-// returned reads the recipient was sent (callsSent). Requires egraphMu.
-func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start int) {
-	for _, res := range build.order[start:] {
+// storedBundleCallsLocked adds to the build, for each of its entries, the
+// call kept on it for each term its calls derive on the Cloud, naming each
+// input by digests of its class (storedBundleInputLocked): an input needs no
+// row. Only the terms the recipient's check made are candidates
+// (HeldBy.Calls): a term with none of the check's calls sends nothing. Nor
+// does a held row whose calls and returned reads the recipient was sent
+// (callsSent). Requires egraphMu.
+func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild) {
+	for _, res := range build.order {
 		reads := len(res.returnedReadsLocked()) > 0
 		if len(res.keptCallsLocked()) == 0 && !reads {
 			continue
