@@ -282,25 +282,9 @@ func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 // calls derive on the Cloud, naming each input by digests of its class
 // (storedBundleInputLocked): an input needs no row. Only the terms the
 // recipient's check made are candidates (HeldBy.Calls): a term with none of
-// the check's calls sends nothing. The entries the recipient holds that the
-// build went through (HeldBy.Through), from passedStart, are taken after the
-// others, and one a call names as its value goes as a held row the call alone
-// names (nameLocked). Requires egraphMu.
-func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start, passedStart int) {
-	// A held row named for one call is in the order too, and is taken where
-	// it was gone through.
-	for i, j := start, passedStart; i < len(build.order) || j < len(build.passed); {
-		var res *sharedResult
-		if i < len(build.order) {
-			res = build.order[i]
-			i++
-			if build.passedSeen[res.id] {
-				continue
-			}
-		} else {
-			res = build.passed[j]
-			j++
-		}
+// the check's calls sends nothing. Requires egraphMu.
+func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start int) {
+	for _, res := range build.order[start:] {
 		if len(res.keptCallsLocked()) == 0 {
 			continue
 		}
@@ -310,7 +294,6 @@ func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start, passedS
 				continue
 			}
 			kept := group[0]
-			build.nameLocked(res)
 			inputs := make([]int, len(kept.id.inputs))
 			for k := range inputs {
 				// A digest-witnessed string's digest goes by no list.

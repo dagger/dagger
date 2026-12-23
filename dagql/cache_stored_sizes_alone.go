@@ -32,14 +32,10 @@ const StoredSizesAloneMax = 64
 //
 // A walk in pieces that a write lands in reads each entry as the write left
 // it if it reaches it after, as StoredSizes does: with no write during it,
-// it answers what StoredSizes answers root by root. A walk through held
-// entries (HeldBy.Through) isn't priced alone.
+// it answers what StoredSizes answers root by root.
 func (c *Cache) StoredSizesAlone(ctx context.Context, roots []uint64, nowUnix int64, held *HeldBy) ([]StoredSize, error) {
 	if !c.blobBacked {
 		return nil, fmt.Errorf("stored sizes alone: the cache has no blob store")
-	}
-	if held != nil && held.Through != nil {
-		return nil, fmt.Errorf("stored sizes alone: a walk through held entries isn't priced alone")
 	}
 	if len(roots) > StoredSizesAloneMax {
 		return nil, fmt.Errorf("stored sizes alone: %d roots, more than %d", len(roots), StoredSizesAloneMax)
