@@ -317,8 +317,24 @@ func TestHTTPChecksumHitsOnAnotherEngine(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, cached["http"])
 		require.True(t, cached["_resolve"], "the other engine matches the _resolve call")
+		require.True(t, cached["_httpState"], "the other engine has the first one's HTTP state")
 		httpRead(t, b1, named)
+		require.Equal(t, requests, origin.requests.Load(), "the other engine never asked the origin")
+
+		// The imported state arrived with no body of its own. One that it then
+		// fetches is stored like any other.
+		origin.down.Store(false)
+		_, err = httpSelect(b, httpSession(t, b, "b2"), origin.url)
+		require.NoError(t, err)
+		require.Equal(t, requests+1, origin.requests.Load())
+		origin.down.Store(true)
+
+		b3 := httpSession(t, b, "b3")
+		stored, err := httpSelect(b, b3, origin.url, checksum, httpNameArg("other"))
+		require.NoError(t, err)
+		name, _ := httpRead(t, b3, stored)
+		require.Equal(t, "other", name)
+		require.Equal(t, requests+1, origin.requests.Load(), "the fetched body is read without the origin")
 		return nil
 	}))
-	require.Equal(t, requests, origin.requests.Load(), "the other engine never asked the origin")
 }

@@ -347,6 +347,9 @@ func (state *HTTPState) Resolve(
 		state.snapshot = newCanonical
 		state.snapshotID = newCanonical.SnapshotID()
 		state.ContentDigest = newDigest
+		// A state imported from another engine has a body of its own from here
+		// on, which pinHTTPBody hands to the files made from it.
+		state.foreignUninitialized = false
 	} else {
 		_ = newCanonical.Release(context.WithoutCancel(ctx))
 	}
