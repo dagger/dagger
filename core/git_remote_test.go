@@ -380,6 +380,22 @@ func TestRemoteMetadataCacheKeyIsolation(t *testing.T) {
 	require.Equal(t, gitPayload, res.Value())
 }
 
+// Known hosts are the caller's string, so no value of theirs may read as the
+// credential that follows them.
+func TestRemoteGitAccessKeyKeepsFieldsApart(t *testing.T) {
+	key := func(knownHosts, username string) []string {
+		repo := &RemoteGitRepository{
+			URL:           &gitutil.GitURL{Scheme: "https", Host: "example.com", Path: "/repo"},
+			SSHKnownHosts: knownHosts,
+			AuthUsername:  username,
+		}
+		key, err := repo.accessKey(t.Context())
+		require.NoError(t, err)
+		return key
+	}
+	require.NotEqual(t, key("hosts\x00username:alice", ""), key("hosts", "alice"))
+}
+
 func TestPrimePublicRemoteScope(t *testing.T) {
 	secret, err := dagql.NewResultForCall(&Secret{Handle: "private-token"}, &dagql.ResultCall{})
 	require.NoError(t, err)

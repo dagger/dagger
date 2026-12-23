@@ -77,15 +77,15 @@ func gitTreeChangesetPaths(ctx context.Context, after, before *GitRef) (_ *Chang
 
 	sameRepository := true
 	if before != nil {
-		afterRepo, err := after.Repo.RecipeDigest(ctx)
+		afterRepo, err := gitRepositoryKey(ctx, after.Repo)
 		if err != nil {
 			return nil, false, err
 		}
-		beforeRepo, err := before.Repo.RecipeDigest(ctx)
+		beforeRepo, err := gitRepositoryKey(ctx, before.Repo)
 		if err != nil {
 			return nil, false, err
 		}
-		sameRepository = afterRepo == beforeRepo
+		sameRepository = slices.Equal(afterRepo, beforeRepo)
 	}
 	paths, sameTree, err := gitTreeChanges(ctx, after, before, sameRepository)
 	if err != nil {
