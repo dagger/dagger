@@ -260,9 +260,10 @@ func LoadGitSparseFiles(
 
 // loadGitSparseFilesWritten is LoadGitSparseFiles with the files written before
 // it returns, so that fetching and writing them is the load's time and failing to
-// is the load's failure. A read another engine made has nothing left to write:
-// what first uses its files downloads or fetches them, and nothing does if only
-// the record's answers about them are used.
+// is the load's failure. A read whose files another engine's record offers is
+// left to be downloaded by its first use. One another engine wrote and offers no
+// files of is left too: its first use fetches them, and none does if the
+// record's answers are enough.
 func loadGitSparseFilesWritten(
 	ctx context.Context,
 	dag *dagql.Server,
@@ -277,7 +278,10 @@ func loadGitSparseFilesWritten(
 	if err != nil {
 		return root, err
 	}
-	return root, cache.Sync(dagql.ContextWithServer(ctx, dag), root)
+	if !cache.HasPartOffer(root, "snapshot") {
+		err = cache.Sync(dagql.ContextWithServer(ctx, dag), root)
+	}
+	return root, err
 }
 
 // GitFilesLoaderOf loads the files a workspace's plan reads from repo, its
