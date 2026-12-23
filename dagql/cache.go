@@ -3898,6 +3898,9 @@ type Cache struct {
 	testAfterLazyEvalFinish         func(*lazyEvalAttempt)
 	testAfterLazyEvalJoin           func(*lazyEvalAttempt)
 	testAfterCallbackWaiterCheck    func()
+	// testBeforePublicationLock runs in a run, at the end of its publication,
+	// before the publication takes callsMu for the last time.
+	testBeforePublicationLock func()
 	// testBeforeForeignDecision runs in a run, in the operation it began on the
 	// session of a foreign waiter, before it decides for the waiter, and
 	// testAfterForeignDecisions after it decided for
@@ -9015,7 +9018,6 @@ func (c *Cache) runCall(
 	}
 	oc.err = err
 	oc.val = val
-	execOp.EndWithResult(profErrOutcome(err), profResultID(val))
 	EndProfSpan(execSpan, &err)
 
 	if err != nil {
@@ -9050,6 +9052,9 @@ func (c *Cache) runCall(
 		oc.publishing = true
 	}
 	c.callsMu.Unlock()
+	// The execution's op ends once the callback has taken and let go of
+	// callsMu, so that a wait for it is within the op it names.
+	execOp.EndWithResult(profErrOutcome(err), profResultID(val))
 	if publish {
 		c.publishRun(oc)
 		return
@@ -9177,16 +9182,14 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 		// result is owned by the cache.
 		c.releaseUnownedValue(pubCtx, oc, oc.val)
 	}
-	if pubOp != nil {
-		var resID uint64
-		if oc.res != nil {
-			resID = uint64(oc.res.id)
-		}
-		pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
-	}
 	EndProfSpan(pubSpan, &oc.initCompletedResultErr)
 	oc.pubSpan = nil
 
+	// The publication's op ends once it has taken and let go of callsMu, so
+	// that a wait for it is within the op it names.
+	if c.testBeforePublicationLock != nil {
+		c.testBeforePublicationLock()
+	}
 	wcprof.Lock(pubCtx, &c.callsMu, callsMuIdent)
 	oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
 		oc.res != nil &&
@@ -9208,6 +9211,13 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 		foreign = oc.foreignWaitersLocked()
 	}
 	c.callsMu.Unlock()
+	if pubOp != nil {
+		var resID uint64
+		if oc.res != nil {
+			resID = uint64(oc.res.id)
+		}
+		pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
+	}
 	// The cache's decision for each foreign waiter is made before any waiter is
 	// woken, while the handoff hold pins the result.
 	c.decideForeignWaiters(context.WithoutCancel(oc.sharedWorkCtx), oc, foreign)
@@ -9698,7 +9708,7 @@ func (c *Cache) wait(
 	if c.testBeforeWaiterLeave != nil {
 		c.testBeforeWaiterLeave()
 	}
-	c.callsMu.Lock()
+	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 	oc.waiters--
 	lastWaiter := oc.waiters == 0
 	c.callsMu.Unlock()
