@@ -126,7 +126,7 @@ func (r *EngineDev) Container(opts ...EngineDevContainerOpts) *Container { // en
 
 // Generate the Go constants that give the engine's code the settings it
 // reads from build-settings.toml
-func (r *EngineDev) EngineConstants() *Changeset { // engine-dev (../../settings.go:125:1)
+func (r *EngineDev) EngineConstants() *Changeset { // engine-dev (../../settings.go:126:1)
 	q := r.query.Select("engineConstants")
 
 	return new(Changeset).WithGraphQLQuery(q)

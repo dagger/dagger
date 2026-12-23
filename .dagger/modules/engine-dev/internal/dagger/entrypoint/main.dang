@@ -60,7 +60,7 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("EngineConstants", typeDef.withObject("Changeset"))
             .withDescription("Generate the Go constants that give the engine's code the settings it\nreads from build-settings.toml")
-            .withSourceMap(sourceMap("settings.go", 125, 1))
+            .withSourceMap(sourceMap("settings.go", 126, 1))
             .withGenerator
         )
         .withFunction(
