@@ -1,0 +1,6 @@
+kind: Changed
+body: Filtered reads of a Git workspace (`-W <git URL>`) can now wait to download files until something uses them, and can fetch one subdirectory without the rest of the selection
+time: 2026-12-23T19:03:22Z
+custom:
+    Author: sipsma
+    PR: "15683"
