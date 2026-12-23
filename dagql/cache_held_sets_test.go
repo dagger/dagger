@@ -135,6 +135,36 @@ func TestHeldSetsAreReplacedNotChanged(t *testing.T) {
 	require.Equal(t, []string{"s0", "s1", "s3"}, info().Sessions)
 }
 
+// A session's removal from a holding's sessions takes it alone, whether the
+// holding has none, one or several, and says whether the holding had it.
+func TestWithoutSession(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		has     []string
+		session string
+		want    []string
+		had     bool
+	}{
+		{session: "s1"},
+		{has: []string{"s1"}, session: "s1", had: true},
+		{has: []string{"s1"}, session: "s2", want: []string{"s1"}},
+		{has: []string{"s1", "s2", "s3"}, session: "s2", want: []string{"s1", "s3"}, had: true},
+		{has: []string{"s1", "s3"}, session: "s2", want: []string{"s1", "s3"}},
+	} {
+		var sessions []unique.Handle[string]
+		for _, session := range tc.has {
+			sessions = withSession(sessions, session)
+		}
+		left, had := withoutSession(sessions, tc.session)
+		var names []string
+		for _, h := range left {
+			names = append(names, handleString(h))
+		}
+		require.Equal(t, tc.want, names, "%v without %s", tc.has, tc.session)
+		require.Equal(t, tc.had, had, "%v had %s", tc.has, tc.session)
+	}
+}
+
 // HoldingFacts answers, for every holding, what RemoteHoldingInfo and its
 // entry's facts answer for the same fields.
 func TestHoldingFactsAnswersAsRemoteHoldingInfo(t *testing.T) {
