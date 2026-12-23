@@ -183,7 +183,18 @@ const (
 // difference (pprof -base <shape>-before.pb.gz) turns the second into what the
 // wave allocated by function (alloc_space), and the third into what it left
 // live (inuse_space). Run it with -benchtime=1x and -memprofilerate=4096 for
-// that.
+// that. The runtime keeps the samples of the block and mutex profiles for the
+// whole process, so the files of a shape that follows another in one process
+// hold the earlier shape's waits too: run one shape in each process
+// (-bench 'MergeValuesHeldRows/spread') to profile its waits.
+//
+// The metrics a held row reports (alloc-B/held-row and the others) divide the
+// whole wave by its held rows. What a held row adds is the difference from
+// none's wave, which is a calculation of the reader's.
+//
+// The timer runs around the waves only: the senders' entries and the bundles
+// are built with it stopped, so that ns/op and the allocations the benchmark
+// reports through it are the waves'.
 func BenchmarkMergeValuesHeldRows(b *testing.B) {
 	for _, shape := range []string{"none", "repeat", "spread"} {
 		b.Run(shape, func(b *testing.B) { benchMergeHeldWave(b, shape) })
@@ -222,6 +233,9 @@ func requireHeldRowsReported(b *testing.B, reply MergeReply, held int) {
 
 func benchMergeHeldWave(b *testing.B, shape string) {
 	benchWithoutJudges(b)
+	// The fixture below is not what the benchmark times; each wave starts
+	// the timer itself.
+	b.StopTimer()
 	newCache := func(name string) (context.Context, *Cache, *Server) {
 		ctx := cacheTestContext(context.Background())
 		c, err := NewCache(ctx, filepath.Join(b.TempDir(), name+".db"), nil, nil)
