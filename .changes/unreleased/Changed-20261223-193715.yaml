@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  `http()` calls with a `checksum` now reuse the downloaded file in later sessions without contacting the origin, unless they have an `authHeader`, an `experimentalServiceHost` or credentials in the URL.
+time: 2026-12-23T19:37:15Z
+custom:
+  Author: sipsma
+  PR: 15685
