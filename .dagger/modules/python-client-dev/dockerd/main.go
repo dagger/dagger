@@ -5,7 +5,6 @@
 package main
 
 import (
-	"context"
 	"dagger.io/dagger/core"
 	"fmt"
 	"main/internal/dagger"
@@ -16,24 +15,14 @@ type Dockerd struct{}
 
 // Attach a dockerd service to a container
 func (t *Dockerd) Attach(
-	ctx context.Context,
 	container *dagger.Container,
 	// +optional
 	// +default="24.0"
 	dockerVersion string,
-) (*dagger.Container, error) {
-	dockerd := t.Service(dockerVersion)
-
-	dockerHost, err := dockerd.Endpoint(ctx, dagger.ServiceEndpointOpts{
-		Scheme: "tcp",
-	})
-	if err != nil {
-		return nil, err
-	}
-
+) *dagger.Container {
 	return container.
-		WithServiceBinding("docker", dockerd).
-		WithEnvVariable("DOCKER_HOST", dockerHost), nil
+		WithServiceBinding("docker", t.Service(dockerVersion)).
+		WithEnvVariable("DOCKER_HOST", "tcp://docker:2375")
 }
 
 // Get a Service container running dockerd

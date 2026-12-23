@@ -184,11 +184,11 @@ git -C /srv/dest.git config http.receivepack true
 			rerr = fmt.Errorf("stop Go SDK destination: %w", err)
 		}
 	}()
-	endpoint, err := destSvc.Endpoint(ctx, dagger.ServiceEndpointOpts{Scheme: "http"})
+	hostname, err := destSvc.Hostname(ctx)
 	if err != nil {
 		return err
 	}
-	destRemote := endpoint + "/dest.git"
+	destRemote := "http://" + hostname + ":80/dest.git"
 	destGit := func(script string) (string, error) {
 		out, err := goSDKGitContainer().
 			WithMountedDirectory("/candidate", candidateHistory).
@@ -292,12 +292,9 @@ echo "$main $replaced"
 	if err != nil {
 		return err
 	}
-	hostname, err := destSvc.Hostname(ctx)
-	if err != nil {
-		return err
-	}
 	// The Go SDK publish functions are cached: an identical call would
-	// return without pushing, so address the same destination differently.
+	// return without pushing, so address the same destination differently,
+	// without the port.
 	rerunRemote := "http://" + hostname + "/dest.git"
 	for _, ref := range []string{"main", releaseTag} {
 		if err := goSDK.Release(ctx, ref, goclientdev.GoClientDevReleaseOpts{
