@@ -117,7 +117,9 @@ type ContainerExecState struct {
 	// its calls are internal in telemetry.
 	EngineWork bool
 
-	// ExecMD changes during execution and retries. Persist the supplied input.
+	// ExecMD changes during execution and retries, to what the inputs of the
+	// latest run fix. A run's own metadata is never stored in it (see
+	// runMetadata). Persist the supplied input.
 	originalExecMD *engineutil.ExecutionMetadata
 
 	// callerRecipe is the cached call the exec was made under
@@ -322,6 +324,70 @@ func copyExecInputMetadata(input *engineutil.ExecutionMetadata) *engineutil.Exec
 		copy.HostAliases[host] = slices.Clone(aliases)
 	}
 	return &copy
+}
+
+// runMetadata returns the metadata of one run of the exec: a copy of stored,
+// the metadata the exec's inputs fix, with what only this run knows.
+//
+// What a run knows is in-process (json:"-", so it never perturbs a cache key
+// or what is persisted) and names the run itself: the work that runs it (its
+// wait node), the span it reports to, the digest its call has when it ends.
+// The stored metadata lives as long as the exec's lazy state, which a
+// container keeps for as long as the container lives. It must not keep a run
+// that is over, so a run's own never goes in it. A run that follows another,
+// such as a retry, starts from the stored metadata as the inputs left it.
+func (state *ContainerExecState) runMetadata(
+	ctx context.Context,
+	query *Query,
+	stored *engineutil.ExecutionMetadata,
+	env []string,
+	args []string,
+	inputMounts ContainerMounts,
+) *engineutil.ExecutionMetadata {
+	execMD := copyExecInputMetadata(stored)
+	if execMD == nil {
+		return nil
+	}
+	// args is the fully-resolved command, so the profile sources of the run see
+	// one identical value. ProfArgs is json:"-", so this cannot perturb a
+	// cache key.
+	execMD.ProfArgs = slices.Clone(args)
+	// Same in-process pattern, for the executor's "starting container" log
+	// line.
+	execMD.CacheMounts = cacheMountCount(inputMounts)
+	// Same in-process pattern: the executor needs the user-facing span for the
+	// container's traceparent injection, and only core still knows it here —
+	// the executor runs on a detached execution context that does not carry
+	// this ctx's mark (see ExecutionMetadata.UserFacingSpanCtx).
+	execMD.UserFacingSpanCtx = dagql.UserFacingSpanContext(ctx)
+	// Same in-process pattern: the calls a process in the exec makes through
+	// its nested client name the exec's call as their caller.
+	execMD.CallerRecipe = state.callerRecipe
+	execMD.ReadScope = state.readScope
+	// Unlike the two above, which name the call that set the exec up, this is
+	// the work that runs it: a lazy evaluation, or a function runtime's run,
+	// and ctx is the context of that work.
+	execMD.WaitNode = dagql.CurrentWaitNode(ctx)
+	// Same in-process pattern; a module runtime's parent metadata already
+	// names the function call instead.
+	SetExecutionIdentity(ctx, execMD)
+	// A function runtime's exec carries its own call and keeps its span; a
+	// module entrypoint's module process reports to the call that set a
+	// process span. The entrypoint's other execs, such as the ones building
+	// the module, keep their own span and logs.
+	if state.FunctionCall == nil {
+		if fnCall, err := query.CurrentFunctionCall(ctx); err == nil &&
+			IsModuleProcessExec(fnCall, env) {
+			if fnCall.ProcessSpanContext().IsValid() {
+				execMD.UserFacingSpanCtx = fnCall.ProcessSpanContext()
+			}
+			// A marked module process can report its function's error in a
+			// file (see engineutil.FunctionErrorPathEnv); one that can't be
+			// told apart from the other execs gets none, or every exec would.
+			execMD.FunctionErrorFile = fnCall.MarksModuleProcess()
+		}
+	}
+	return execMD
 }
 
 func (lazy *ContainerVolatileExecCacheHitLazy) Evaluate(ctx context.Context, container *Container) error {
@@ -1578,6 +1644,8 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if err != nil {
 			return err
 		}
+		// What the exec's inputs fix, as of this run. It is stored apart from
+		// the run's own metadata, which runMetadata makes below.
 		state.ExecMD = execMD
 
 		cache := query.SnapshotManager()
@@ -2368,52 +2436,21 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if err != nil {
 			return err
 		}
-		// Capture the resolved user command for wall-clock profiling here, BEFORE
-		// any engine shim wraps it: the QEMU emulator prepended just below for
-		// emulated execs, and the executor's /.init prepended later. A capture below
-		// either shim would headline the shim instead of the user's real program
-		// (e.g. "go build"), exactly backwards on the slowest, highest-value
-		// (emulated) execs. This is unconditional and must stay OUTSIDE the
-		// `if emu != nil` block so the common non-emulated withExec is captured too.
-		// metaSpec.Args is the fully-resolved command (entrypoint + args); execMD is
-		// the same in-process pointer the executor reads, so both profile sources see
-		// one identical value. ProfArgs is json:"-", so this cannot perturb a cache key.
-		if execMD != nil {
-			execMD.ProfArgs = slices.Clone(metaSpec.Args)
-			// Same in-process pattern, for the executor's "starting
-			// container" log line.
-			execMD.CacheMounts = cacheMountCount(inputMounts)
-			// Same in-process pattern: the executor needs the user-facing span
-			// for the container's traceparent injection, and only core still
-			// knows it here — the executor runs on a detached execution
-			// context that does not carry this ctx's mark (see
-			// ExecutionMetadata.UserFacingSpanCtx).
-			execMD.UserFacingSpanCtx = dagql.UserFacingSpanContext(ctx)
-			// Same in-process pattern: the calls a process in the exec makes
-			// through its nested client name the exec's call as their caller.
-			execMD.CallerRecipe = state.callerRecipe
-			execMD.ReadScope = state.readScope
-			// Same in-process pattern; a module runtime's parent metadata
-			// already names the function call instead.
-			SetExecutionIdentity(ctx, execMD)
-			// A function runtime's exec carries its own call and keeps its
-			// span; a module entrypoint's module process reports to the call
-			// that set a process span. The entrypoint's other execs, such as
-			// the ones building the module, keep their own span and logs.
-			if state.FunctionCall == nil {
-				if fnCall, err := query.CurrentFunctionCall(ctx); err == nil &&
-					IsModuleProcessExec(fnCall, container.Config.Env) {
-					if fnCall.ProcessSpanContext().IsValid() {
-						execMD.UserFacingSpanCtx = fnCall.ProcessSpanContext()
-					}
-					// A marked module process can report its function's
-					// error in a file (see engineutil.FunctionErrorPathEnv);
-					// one that can't be told apart from the other execs
-					// gets none, or every exec would.
-					execMD.FunctionErrorFile = fnCall.MarksModuleProcess()
-				}
-			}
-		}
+		// The run's own metadata: the stored one, which the exec's inputs fix,
+		// with what only this run knows (see runMetadata). The deferred error
+		// handling above reads it through the same variable, so it sees this
+		// run's.
+		//
+		// Capture the resolved user command for wall-clock profiling here,
+		// BEFORE any engine shim wraps it: the QEMU emulator prepended just
+		// below for emulated execs, and the executor's /.init prepended later.
+		// A capture below either shim would headline the shim instead of the
+		// user's real program (e.g. "go build"), exactly backwards on the
+		// slowest, highest-value (emulated) execs. This is unconditional and
+		// must stay OUTSIDE the `if emu != nil` block so the common
+		// non-emulated withExec is captured too. metaSpec.Args is the
+		// fully-resolved command (entrypoint + args).
+		execMD = state.runMetadata(ctx, query, state.ExecMD, container.Config.Env, metaSpec.Args, inputMounts)
 		if emu != nil {
 			metaSpec.Args = append([]string{engineutil.DaggerQemuEmulatorMountPoint}, metaSpec.Args...)
 			execMounts = append(execMounts, executor.Mount{

@@ -750,6 +750,12 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		slog.Warn("failed to get client metadata from context for call", "err", err)
 	} else {
 		req.ConcurrencyKey = clientMD.SessionID
+		// A call keyed to its session may join a run of another session, and
+		// other sessions' calls may join its run. A hook narrows or extends
+		// the key, or clears the field, for a call that must stay with the
+		// session (the cache joins across sessions only while the key is the
+		// session ID).
+		req.CrossSessionJoin = true
 	}
 	// The hook can replace arguments in place, so record the scoped
 	// selector arguments before it runs.

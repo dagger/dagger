@@ -24,21 +24,52 @@ const (
 	ClientLeaseChild          ClientLeaseKind = "child"
 )
 
+// ErrSessionClosing is why work stops when the session it runs for begins
+// closing.
+var ErrSessionClosing = errors.New("session is closing")
+
 // ClientScopeAuthority is an opaque session identity used for strict
-// capability delegation. It also records the session's removal, so work
-// running under one of its scopes can tell that the session has gone away.
-type ClientScopeAuthority struct{ closed atomic.Bool }
+// capability delegation. It also records when the session begins closing and
+// when it is removed, so work running under one of its scopes can tell that the
+// session is going away or has gone.
+type ClientScopeAuthority struct {
+	closed      atomic.Bool
+	closing     chan struct{}
+	closingOnce sync.Once
+}
 
 // NewClientScopeAuthority creates an unforgeable-by-identity session token used
 // to reject scopes retained from an older session record with reused string IDs.
-func NewClientScopeAuthority() *ClientScopeAuthority { return &ClientScopeAuthority{} }
+func NewClientScopeAuthority() *ClientScopeAuthority {
+	return &ClientScopeAuthority{closing: make(chan struct{})}
+}
+
+// BeginClosing records that the owning session has begun to close: its main
+// client is shutting down, or the session is being removed. Work that depends
+// on the session's client, such as a module function's process, stops here. It
+// is safe to call more than once.
+func (authority *ClientScopeAuthority) BeginClosing() {
+	if authority != nil && authority.closing != nil {
+		authority.closingOnce.Do(func() { close(authority.closing) })
+	}
+}
+
+// Closing returns a channel that is closed once the owning session begins
+// closing, and nil, which is never ready, for an authority that has none.
+func (authority *ClientScopeAuthority) Closing() <-chan struct{} {
+	if authority == nil {
+		return nil
+	}
+	return authority.closing
+}
 
 // Close records that the owning session has been removed. The session calls it
 // before tearing anything down, so any failure teardown causes is observed
-// after Closed reports true.
+// after Closed reports true. A removed session is closing too.
 func (authority *ClientScopeAuthority) Close() {
 	if authority != nil {
 		authority.closed.Store(true)
+		authority.BeginClosing()
 	}
 }
 
@@ -131,6 +162,30 @@ func (lease *ClientLifecycleLease) Held() bool {
 // authority never report closed.
 func (lease *ClientLifecycleLease) SessionClosed() bool {
 	return lease != nil && lease.authority.Closed()
+}
+
+// SessionClosing reports whether the session that issued the lease has begun
+// to close, or has been removed.
+func (lease *ClientLifecycleLease) SessionClosing() bool {
+	if lease == nil {
+		return false
+	}
+	select {
+	case <-lease.authority.Closing():
+		return true
+	default:
+		return false
+	}
+}
+
+// Closing returns a channel that is closed once the session that issued the
+// lease begins closing. It is nil, and never ready, for a lease issued without
+// a session authority.
+func (lease *ClientLifecycleLease) Closing() <-chan struct{} {
+	if lease == nil {
+		return nil
+	}
+	return lease.authority.Closing()
 }
 
 // Release relinquishes the lease exactly once and is safe to call
@@ -359,6 +414,39 @@ func NestedClientParentID(ctx context.Context, sessionID string) (string, error)
 		)
 	}
 	return parentScope.ClientID(), nil
+}
+
+// StopWhenSessionCloses returns a context that is canceled, with the cause
+// ErrSessionClosing, once the session that ctx runs for begins closing. The
+// returned function ends the watch and cancels the context, and the caller
+// calls it when the work ends. A context without a client scope, or whose scope
+// has no session authority, is never canceled by a session's closing.
+func StopWhenSessionCloses(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := func() { cancel(context.Canceled) }
+	scope, ok := ClientScopeFromContext(ctx)
+	if !ok {
+		return ctx, stop
+	}
+	closing := scope.Lease().Closing()
+	if closing == nil {
+		return ctx, stop
+	}
+	select {
+	case <-closing:
+		// The session began closing before the work began: it never starts.
+		cancel(ErrSessionClosing)
+		return ctx, stop
+	default:
+	}
+	go func() {
+		select {
+		case <-closing:
+			cancel(ErrSessionClosing)
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, stop
 }
 
 func ClientScopeFromContext(ctx context.Context) (ClientScope, bool) {

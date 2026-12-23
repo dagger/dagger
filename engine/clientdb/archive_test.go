@@ -149,6 +149,48 @@ func TestArchiveCallPayload(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// CallRows names the rows CallPayload reads for a digest, within the cut, and
+// they change only when the store gains a row that carries the frame: a newer
+// snapshot of the span, or the payload log.
+func TestCallRowsFollowTheRowsThatCarryAFrame(t *testing.T) {
+	const traceID = "01000000000000000000000000000000"
+	db, err := openStore(t.Context(), t.TempDir(), "client", telemetryTailBudget)
+	require.NoError(t, err)
+	defer db.Close()
+	spanRow := func(spanID string) Span {
+		return Span{TraceID: traceID, SpanID: spanID, Attributes: stringAttrsList(t,
+			telemetry.DagDigestAttr, "xxh3:call", telemetry.DagCallAttr, "frame")}
+	}
+	rows := func(cut HighWater) [2]int64 {
+		spanID, logID := db.CallRows("xxh3:call", cut)
+		return [2]int64{spanID, logID}
+	}
+	all := HighWater{Spans: 100, Logs: 100}
+
+	require.Equal(t, [2]int64{}, rows(all), "a store that holds no frame of the call")
+	_, err = db.AppendSpans([]Span{{TraceID: traceID, SpanID: "0000000000000009"}})
+	require.NoError(t, err)
+	require.Equal(t, [2]int64{}, rows(all), "a span of another call is no carrier")
+
+	_, err = db.AppendSpans([]Span{spanRow("0000000000000001")})
+	require.NoError(t, err)
+	first := rows(all)
+	require.NotZero(t, first[0])
+	require.Zero(t, first[1])
+	_, err = db.AppendSpans([]Span{spanRow("0000000000000001")})
+	require.NoError(t, err)
+	second := rows(all)
+	require.Greater(t, second[0], first[0], "a newer snapshot of the span is the carrier")
+	require.Equal(t, [2]int64{}, rows(HighWater{Spans: second[0] - 1}), "the index holds the newest snapshot only, which a cut before it does not hold")
+	require.Equal(t, second, rows(HighWater{Spans: second[0]}), "the newest snapshot, when the cut holds it")
+
+	_, err = db.AppendLogs([]Log{callPayloadLog(t, &callpbv1.Call{Digest: "xxh3:call", Field: "first"})})
+	require.NoError(t, err)
+	third := rows(all)
+	require.Equal(t, second[0], third[0])
+	require.NotZero(t, third[1], "the payload log is a carrier")
+}
+
 // A spanned call's frame rides its span alone. CallPayload serves it as the
 // payload record the producer would have logged, within the span cut.
 func TestArchiveCallPayloadFromSpan(t *testing.T) {

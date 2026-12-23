@@ -1268,7 +1268,11 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	}
 	fnCall.cacheTTLSeconds = fn.explicitCacheTTLSeconds()
 	if declaresGitClients(curCall) {
-		fnCall.trackBorrowing()
+		fnCall.trackBorrowing(func(res dagql.AnyResult) {
+			// Only an early notice: a result the cache doesn't hold is reported when
+			// the call ends, by the call below that requires what the call borrowed.
+			_ = dagql.RequireSessionResourcesOf(ctx, res)
+		})
 	}
 	// Carry the receiver object (with its dagql ID) engine-side so the module can
 	// reach it via Query.currentNode. It rides the fnCall by reference into the
@@ -1293,6 +1297,10 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// call, which the recipe alone doesn't say: a session-bound call's own
 	// reads count, under the call above it.
 	fnCall.readScope = dagql.CurrentReadScope(ctx)
+	// The waits of those calls are the waits of this one's run, in the cache's
+	// wait graph: that is how a cycle between sessions through the module's
+	// requests is found.
+	fnCall.waitNode = dagql.CurrentWaitNode(ctx)
 	// A call made as the engine's own work, such as an SDK building a
 	// module's runtime, carries that to everything its module does to answer
 	// it: its calls are internal in telemetry, as the engine's own selects
@@ -1307,8 +1315,13 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		return nil, fmt.Errorf("failed to load runtime: %w", err)
 	}
 
-	// Delegate the actual function execution to the runtime
-	err = runtime.Call(ctx, &execMD, fnCall, fn.mod)
+	// Delegate the actual function execution to the runtime. The function's
+	// work goes through the client of the session that called it, so it can't
+	// finish once that session begins closing. Whatever the runtime is, it
+	// stops then, instead of running on while others wait for it.
+	callCtx, stopCall := engine.StopWhenSessionCloses(ctx)
+	err = runtime.Call(callCtx, &execMD, fnCall, fn.mod)
+	stopCall()
 	// What the function's work borrowed of the session's resources, which
 	// its key doesn't name, its result requires.
 	if borrowErr := dagql.RequireSessionResourcesOf(ctx, fnCall.borrowedResults()...); borrowErr != nil {

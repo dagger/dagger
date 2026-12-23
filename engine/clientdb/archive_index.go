@@ -245,6 +245,22 @@ func (s *DB) CallPayload(ctx context.Context, traceID, digest string, cut HighWa
 	return Log{}, errs
 }
 
+// CallRows returns the rows that carry a call's frame within the cut: the
+// newest span row whose attributes carry it, and the row of its payload log,
+// each 0 when the store holds none within the cut. CallPayload reads these rows
+// and no others, so what it returns for a digest, or the error it returns,
+// cannot change until they do.
+func (s *DB) CallRows(digest string, cut HighWater) (spanRow, logRow int64) {
+	spanRow, logRow = s.callIdx.rows(digest)
+	if spanRow > cut.Spans {
+		spanRow = 0
+	}
+	if logRow > cut.Logs {
+		logRow = 0
+	}
+	return spanRow, logRow
+}
+
 // CallClosure returns the call-payload rows (as CallPayload returns them) of
 // the recipe closures of roots, within the cut and traceID, each once. Unlike
 // a bootstrap's verified closure it is best-effort: a frame the store does not

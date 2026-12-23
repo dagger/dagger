@@ -67,6 +67,7 @@ var expectedOutcome = map[string]string{
 	// every core invariant, and strictly more behavior.)
 	"release_prune":         "",
 	"liveness":              "",
+	"liveness_release":      "",
 	"lazy":                  "",
 	"lazy_liveness":         "",
 	"lazy_stale_cancel":     "",
@@ -203,6 +204,46 @@ var expectedOutcome = map[string]string{
 	"persist_decline_retire":   "DeclinedNeverPersisted",
 	"persist_decline_flush":    "DeclinedNeverPersisted",
 
+	// green: shared runs (ModelSharedRuns). A call that misses can join a run
+	// of another session: a foreign waiter, which the run decides for with
+	// the ordinary selection and claim of a hit, never given the run's
+	// failure, excluded when the run's result is not for its session, and
+	// refused when its own session is released. Each mutation drops one
+	// rule; each probe must reach its witness. See the config headers.
+	"shared_runs":                             "",
+	"shared_runs_fail":                        "",
+	"shared_runs_bind":                        "",
+	"shared_runs_expire":                      "",
+	"shared_runs_hit":                         "",
+	"shared_runs_attach":                      "",
+	"shared_runs_borrow":                      "",
+	"shared_runs_release":                     "",
+	"shared_runs_live":                        "",
+	"shared_runs_live_release":                "",
+	"shared_runs_closing":                     "",
+	"shared_runs_closing_live":                "",
+	"shared_runs_closing_joins":               "NoJoinOnClosingRun",
+	"probe_shared_runs_closing_served":        "ProbeNoServedWhileClosing",
+	"probe_shared_runs_closing_own_run":       "ProbeNoOwnRunAfterClosingFail",
+	"shared_runs_decide_under_producer":       "ReturnedOwned",
+	"shared_runs_takes_failure":               "ForeignFailureIsOwn",
+	"shared_runs_bind_keeps":                  "NoForeignWaiterOnBoundRun",
+	"shared_runs_decide_ignores":              "ReturnedHitSatisfied",
+	"shared_runs_served_no_persist":           "ForeignPersistIntentDurable",
+	"shared_runs_attach_nohold":               "ReleaseRefusalNeverFailsSharedRun",
+	"shared_runs_join_unchecked":              "ForeignWaitersHoldRequired",
+	"probe_shared_runs_served":                "ProbeNoServed",
+	"probe_shared_runs_live_served":           "ProbeNoServed",
+	"probe_shared_runs_hit":                   "ProbeNoHitDecision",
+	"probe_shared_runs_not_found":             "ProbeNoNotFound",
+	"probe_shared_runs_attach_held":           "ProbeNoAttachHeld",
+	"probe_shared_runs_bind_excluded":         "ProbeNoExcluded",
+	"probe_shared_runs_borrow_excluded":       "ProbeNoExcluded",
+	"probe_shared_runs_own_run":               "ProbeNoOwnRun",
+	"probe_shared_runs_producer_left":         "ProbeNoFnCompleteAfterProducerLeft",
+	"probe_shared_runs_publish_after_release": "ProbeNoPublishAfterProducerRelease",
+	"probe_shared_runs_served_during_cleanup": "ProbeNoServedDuringCleanup",
+
 	// green: part sources. A merged row with no download address
 	// decodes armed and evaluates natively, as a restored row does; a row
 	// with an offer, or a shell, goes managed at a demand unless a native
@@ -267,10 +308,10 @@ func (m *TlaCheck) base(source *dagger.Directory) *dagger.Container {
 }
 
 // quickConfigs is the curated cheap subset for Quick: every configuration
-// that finishes in seconds (roughly 100k distinct states or fewer). It
-// catches a spec that stops parsing and registration drift without paying
-// for the big state spaces. Keep it in sync when configurations are added
-// or their costs change materially.
+// that finishes in about half a minute or less on four cores (roughly one
+// million distinct states or fewer). It catches a spec that stops parsing and
+// registration drift without paying for the big state spaces. Keep it in sync
+// when configurations are added or their costs change materially.
 var quickConfigs = []string{
 	"drain_nested_call",
 	"drain_orphan",
@@ -286,9 +327,22 @@ var quickConfigs = []string{
 	"liveness",
 	"lost_cancel",
 	"orphan_edges",
+	"orphaned_lease",
+	"shared_runs",
+	"shared_runs_fail",
+	"shared_runs_expire",
+	"shared_runs_live",
+	"shared_runs_decide_under_producer",
+	"shared_runs_takes_failure",
+	"shared_runs_bind_keeps",
+	"shared_runs_decide_ignores",
+	"shared_runs_served_no_persist",
+	"probe_shared_runs_served",
+	"probe_shared_runs_producer_left",
+	"shared_runs_closing_joins",
+	"probe_shared_runs_closing_served",
 	"attach_error",
 	"attach_error_restart",
-	"release_inflight",
 	"release_claim_race",
 }
 

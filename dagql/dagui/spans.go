@@ -361,6 +361,35 @@ type SpanSnapshot struct {
 	// without being its body (telemetryattrs.UIFunctionPlumbingAttr).
 	FunctionPlumbing bool `json:",omitempty"`
 
+	// WaitsOnSession marks the span a call keeps while it waits on a run of
+	// another session, a child of the call's span (telemetryattrs.WaitSessionAttr).
+	WaitsOnSession bool `json:",omitempty"`
+
+	// Copy marks a span that is a copy of what a run of another session
+	// emitted, shown beneath the call that waits on that run
+	// (telemetryattrs.TelemetryCopyAttr). It is what the run did, not work of
+	// the session that shows it: no row's time breakdown counts it, and it
+	// stands for no call of its own trace.
+	Copy bool `json:",omitempty"`
+
+	// CopyFailed marks a copy of a span that failed
+	// (telemetryattrs.TelemetryCopyErrorAttr). A copy holds no status of its
+	// own, so the failure of what it copies does not reach the spans above it.
+	// The failure is this mark, not CopyError: the message can be empty, and
+	// the encodings a snapshot is synced in (encoding/gob among them) leave a
+	// zero value out, so an empty message cannot say that the span failed. See
+	// IsFailedCopy.
+	CopyFailed bool `json:",omitempty"`
+
+	// CopyError is the status message of the span a copy of a failed span is
+	// of, and is empty when that span failed with no message.
+	CopyError string `json:",omitempty"`
+
+	// CopyCut marks a copy that ended where its copy stopped, not where the
+	// span it copies ended (telemetryattrs.TelemetryCopyCutAttr). See
+	// IsCutCopy.
+	CopyCut bool `json:",omitempty"`
+
 	// Check status (see CheckName)
 	CheckPassed bool `json:",omitempty"`
 
@@ -633,6 +662,20 @@ func (snapshot *SpanSnapshot) ProcessAttribute(name string, val any) { //nolint:
 
 	case telemetryattrs.UIFunctionPlumbingAttr:
 		snapshot.FunctionPlumbing = val.(bool)
+
+	case telemetryattrs.WaitSessionAttr:
+		snapshot.WaitsOnSession = val.(bool)
+
+	case telemetryattrs.TelemetryCopyAttr:
+		snapshot.Copy = val.(bool)
+
+	case telemetryattrs.TelemetryCopyErrorAttr:
+		// Present for any failure, whatever its message.
+		snapshot.CopyFailed = true
+		snapshot.CopyError = val.(string)
+
+	case telemetryattrs.TelemetryCopyCutAttr:
+		snapshot.CopyCut = val.(bool)
 
 	case telemetry.UIEncapsulatedAttr:
 		snapshot.Encapsulated = val.(bool)
@@ -1310,6 +1353,26 @@ func (span *Span) IsCanceled() bool {
 	return span.Canceled || span.CanceledLinks.Len() > 0
 }
 
+// IsFailedCopy reports whether the span is a copy of a span that failed. A
+// copy never carries the failure itself (it is what a run did, shown beneath
+// the call that waited on it, and the run's failure is not that call's), so
+// IsFailed, IsFailedOrCausedFailure and the roll-up counts above it stay as
+// they are. A frontend that shows the copy as the run's work shows it as
+// failed too, so that it does not read as a success.
+func (span *Span) IsFailedCopy() bool {
+	return span.Copy && span.CopyFailed
+}
+
+// IsCutCopy reports whether the span is a copy that ended where its copy
+// stopped, not where the span it copies ended: the run went on, or the copy
+// reached its size limit. It never ended as the run's span did, so a frontend
+// that shows the copy shows it as stopped, as it shows a canceled span, and
+// not as having succeeded. IsCanceled and the roll-up counts above it stay as
+// they are.
+func (span *Span) IsCutCopy() bool {
+	return span.Copy && span.CopyCut
+}
+
 func (span *Span) CanceledReason() (bool, []string) {
 	if span.Final {
 		return span.Canceled_, span.Reasons().CanceledReason_
@@ -1659,9 +1722,17 @@ func (span *Span) laterContinuations(evaluated bool, f func(*Span) bool, seen ma
 }
 
 // isLazyEvaluation reports whether the span evaluates a lazy result for the
-// call that returned it: a resume, or the opening of a stored part.
+// call that returned it: a resume, or the opening of a stored part. A copy of
+// one, which the copy of a run holds without the link to the call, is none.
 func (span *Span) isLazyEvaluation() bool {
-	return isLazyEvaluationName(span.Name)
+	return !span.Copy && isLazyEvaluationName(span.Name)
+}
+
+// sessionWait reports whether the span is the wait of its parent call on a run
+// of another session. A copy of one, which the copy of a run holds, is the
+// run's wait, not the call's own.
+func (span *Span) sessionWait() bool {
+	return span.WaitsOnSession && !span.Copy
 }
 
 func isLazyEvaluationName(name string) bool {

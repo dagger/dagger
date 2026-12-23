@@ -877,6 +877,9 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 		dagql.WithEngineInstanceID(srv.engineInstanceID),
 		dagql.WithPartPrefetchRoom(srv.partPrefetchRoom),
 		dagql.WithExternalBytes(snapshotMemoryBytes(srv.workerCache)),
+		// A call that waits on the run of another session shows the run's own
+		// spans and logs beneath it.
+		dagql.WithRunTelemetry(runTelemetry{srv: srv}),
 	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
@@ -1468,6 +1471,13 @@ func (srv *Server) DagqlCacheEntryStats() dagql.CacheEntryStats {
 		return dagql.CacheEntryStats{}
 	}
 	return srv.engineCache.EntryStats()
+}
+
+func (srv *Server) DagqlSharedCallStats() dagql.SharedCallStats {
+	if srv.engineCache == nil {
+		return dagql.SharedCallStats{}
+	}
+	return srv.engineCache.SharedCallStats()
 }
 
 func (srv *Server) DagqlDebugSnapshot() *dagql.EGraphDebugSnapshot {

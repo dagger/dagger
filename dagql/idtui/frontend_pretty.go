@@ -10432,6 +10432,12 @@ func (fe *frontendPretty) statusIcon(ctx tuist.Context, host statusIconHost, spa
 		return host.RenderChildInline(ctx, host.spinnerForStatus(span.ID)), true
 	} else if span.IsCached() {
 		return IconCached, false
+	} else if span.IsFailedCopy() {
+		// A copy has no status of its own, so it shows what the run's span
+		// ended with.
+		return IconFailure, true
+	} else if span.IsCutCopy() {
+		return IconSkipped, false
 	} else if span.IsCanceled() {
 		return IconSkipped, false
 	} else if span.IsFailedOrCausedFailure() {

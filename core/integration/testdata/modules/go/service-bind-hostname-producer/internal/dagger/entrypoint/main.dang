@@ -28,13 +28,14 @@ type Entrypoint implements ModuleEntrypoint {
       typeDef.withObject("Producer", sourceMap: sourceMap("main.go", 9, 6))
         .withFunction(
           function("Serve", typeDef.withObject("Registry"))
-            .withDescription("Serve returns a registry whose service this module has already started.\nStarting module-side is what makes the service's custom hostname resolvable\nonly within this module's DNS domain, so the caller's later binding refers to\na running service it cannot reach through its own search domains.")
-            .withSourceMap(sourceMap("main.go", 36, 1))
+            .withDescription("Serve returns a registry whose service this module has already started.\nStarting module-side is what makes the service's custom hostname resolvable\nonly within this module's DNS domain, so the caller's later binding refers to\na running service it cannot reach through its own search domains.\n\nThe service runs in the session that calls Serve, so the call is made in each\nsession and is never answered with the call of another.")
+            .withCachePolicy(FunctionCachePolicy.PER_SESSION)
+            .withSourceMap(sourceMap("main.go", 40, 1))
         )
         .withFunction(
           function("ServeLazy", typeDef.withObject("Registry"))
             .withDescription("ServeLazy returns a registry without starting anything, so the caller's\nbinding is what starts the service. That ordering worked before the fix, and\nis covered here to keep it working.")
-            .withSourceMap(sourceMap("main.go", 47, 1))
+            .withSourceMap(sourceMap("main.go", 51, 1))
         )
         .withConstructor(function("", typeDef.withObject("Producer"))),
       typeDef.withObject("Registry", description: "Registry models the shape a real module uses to hand a service to its\ncaller: a module object carrying the *dagger.Service on a declared field,\nalongside the hostname that service advertises itself under.", sourceMap: sourceMap("main.go", 14, 6))

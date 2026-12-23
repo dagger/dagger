@@ -13,7 +13,8 @@ import (
 // Two sessions that execute the same list call concurrently can each get the
 // list in a different order (JSONValue.fields walks a Go map). Reading the
 // items element by element must still return each session's own list, not a
-// mix of both.
+// mix of both. The field takes no join of another session, because a session
+// that joined the run of the other would not execute the call itself.
 func TestNthValueConcurrentListExecutionsDoNotMixItems(t *testing.T) {
 	t.Parallel()
 	baseCtx := cacheTestContext(t.Context())
@@ -26,7 +27,7 @@ func TestNthValueConcurrentListExecutionsDoNotMixItems(t *testing.T) {
 	var calls atomic.Int32
 	secondStarted := make(chan struct{})
 	Fields[*cacheTestObject]{
-		Func("keys", func(_ context.Context, _ *cacheTestObject, _ struct{}) (Array[String], error) {
+		FuncWithDynamicInputs("keys", func(_ context.Context, _ *cacheTestObject, _ struct{}) (Array[String], error) {
 			n := calls.Add(1)
 			if n == 1 {
 				// keep the first execution in flight until the second one starts,
@@ -36,6 +37,9 @@ func TestNthValueConcurrentListExecutionsDoNotMixItems(t *testing.T) {
 				close(secondStarted)
 			}
 			return NewStringArray(orders[n-1]...), nil
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ struct{}, req *CallRequest) error {
+			req.CrossSessionJoin = false
+			return nil
 		}),
 	}.Install(srv)
 

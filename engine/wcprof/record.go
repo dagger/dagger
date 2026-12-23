@@ -543,6 +543,18 @@ func (w *Wait) End() {
 	w.endAtNS(w.r.Now())
 }
 
+// EndAt records the wait interval as ending at end, for a wait that went on
+// as another, which the caller records from end (RecordWaitOn). An end before
+// the wait began records nothing.
+func (w *Wait) EndAt(end time.Time) {
+	if w == nil {
+		return
+	}
+	if endNS := w.r.at(end); endNS > w.startNS {
+		w.endAtNS(endNS)
+	}
+}
+
 // endRead records the wait of a reader that took the lock at w.readEndNS,
 // once the lock is free: interning the writer's kind and appending the wait
 // are work the reader's hold would otherwise include.
@@ -667,6 +679,25 @@ func (r *Recorder) recordSpan(opID uint64, traceID [16]byte, spanID [8]byte) {
 		ParentID: binary.BigEndian.Uint64(spanID[:]),
 		StartNS:  now,
 		EndNS:    now,
+	})
+}
+
+// RecordWaitOn records that the current op (from ctx) was blocked on the op
+// targetOpID, for the reason, from start to end. A zero start, or an end that
+// is not after it, records nothing.
+func RecordWaitOn(ctx context.Context, targetOpID uint64, reason WaitReason, start, end time.Time) {
+	r := recorderFor(ctx)
+	if r == nil || start.IsZero() || !end.After(start) {
+		return
+	}
+	waiterID := CurrentOpID(ctx)
+	r.append(r.shardFor(waiterID), Event{
+		Type:     EventTypeWait,
+		Reason:   reason,
+		ParentID: waiterID,
+		TargetID: targetOpID,
+		StartNS:  r.at(start),
+		EndNS:    r.at(end),
 	})
 }
 

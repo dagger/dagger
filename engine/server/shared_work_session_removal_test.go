@@ -215,21 +215,26 @@ func sharedWorkTeardownSession(t *testing.T, id string) (sess *daggerSession, re
 	return sess, request
 }
 
-// awaitScopeDrainWait waits until session teardown is parked waiting for the
-// session's client scopes to drain: every earlier teardown step, including the
-// cache's release of the session, has run.
-func awaitScopeDrainWait(t *testing.T, sess *daggerSession) {
+// awaitCacheSessionRelease waits until session teardown has released the
+// session in the cache, so that every earlier teardown step has run. Teardown
+// is then parked waiting for the shared work: the cache finishes releasing a
+// session only after the operations the session still has, which include the
+// shared work's own, and the session's client scopes drain only after that
+// work ends.
+func awaitCacheSessionRelease(t *testing.T, cache *dagql.Cache, sess *daggerSession) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		sess.scopeMu.Lock()
-		parked := sess.scopeWaitCh != nil
-		sess.scopeMu.Unlock()
-		if parked {
+		// A session the cache has not released yet is the only reason to fail
+		// at once; a wait that runs out is a release that is still cleaning up.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		err := cache.WaitSessionRelease(ctx, sess.sessionID)
+		cancel()
+		if !errors.Is(err, dagql.ErrCacheSessionNotReleased) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("session teardown never waited for its client scopes to drain")
+			t.Fatal("session teardown never released its session in the cache")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -239,8 +244,8 @@ func awaitScopeDrainWait(t *testing.T, sess *daggerSession) {
 // through the rest of session teardown: the shared work makes its nested call
 // only once removeDaggerSession has stopped the producer's services, closed
 // its resolver and released its cache session, and is waiting for the shared
-// work's scope to drain. The surviving waiter must still get the call's value,
-// and the producer's teardown must finish once the work is done.
+// work to end. The surviving waiter must still get the call's value, and the
+// producer's teardown must finish once the work is done.
 func TestSharedCallSurvivesItsProducersFullSessionTeardown(t *testing.T) {
 	t.Parallel()
 	srv := newTeardownTestServer(t)
@@ -331,7 +336,7 @@ func TestSharedCallSurvivesItsProducersFullSessionTeardown(t *testing.T) {
 	awaitCallWaiters(t, cache, sharedKey, 2)
 
 	// 2. The producer's session is removed. Its request goes away, and teardown
-	// runs until it waits for the shared work's scope to drain.
+	// runs until it waits for the shared work to end.
 	removed := make(chan error, 1)
 	calls.Add(1)
 	go func() {
@@ -341,7 +346,7 @@ func TestSharedCallSurvivesItsProducersFullSessionTeardown(t *testing.T) {
 	cancelProducer()
 	require.ErrorIs(t, receiveWithin(t, producerDone, "the producer's request to end"), context.Canceled)
 	producerScope.Lease().Release()
-	awaitScopeDrainWait(t, producer)
+	awaitCacheSessionRelease(t, cache, producer)
 
 	// 3. The shared work, still running under the producer's scope, makes its
 	// nested call.

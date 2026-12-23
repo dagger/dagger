@@ -1602,10 +1602,12 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 	db.update(span)
 	db.pruneToolArgs(span)
 
-	// keep track of the time boundary
-	if db.Epoch.IsZero() ||
+	// keep track of the time boundary: a copy of what a run of another
+	// session did keeps the time it did it, which may be before this trace
+	// began, and does not move where the trace begins
+	if !span.Copy && (db.Epoch.IsZero() ||
 		(!span.StartTime.IsZero() &&
-			span.StartTime.Before(db.Epoch)) {
+			span.StartTime.Before(db.Epoch))) {
 		db.Epoch = span.StartTime
 	}
 	if span.EndTime.After(db.End) {
@@ -1708,8 +1710,9 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 		span.recreditAncestors()
 	}
 
-	// keep track of intervals seen for a digest, one span per start time
-	if span.CallDigest != "" {
+	// keep track of intervals seen for a digest, one span per start time; a
+	// copy of another session's call is none of this trace's
+	if span.CallDigest != "" && !span.Copy {
 		spans := db.Intervals[span.CallDigest]
 		i := slices.IndexFunc(spans, func(other *Span) bool {
 			// ==, not Equal: the key equality a map[time.Time] used

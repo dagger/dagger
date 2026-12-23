@@ -156,6 +156,12 @@ type ExecutionMetadata struct {
 	// the process's requests count as reads made under that call.
 	ReadScope dagql.ReadScope `json:"-"`
 
+	// WaitNode is the run, or the lazy evaluation, whose work runs the exec
+	// (dagql.CurrentWaitNode), captured in core as the exec runs and handed over
+	// like CallerRecipe: the waits of the process's requests are the waits of
+	// that work, in the cache's wait graph.
+	WaitNode dagql.WaitNode `json:"-"`
+
 	// ServiceAliases groups binding aliases by the address the running
 	// service registered. These names contain session and module domains
 	// and must never enter an exec cache key.
@@ -1216,3 +1222,18 @@ type nopCloser struct {
 }
 
 func (nopCloser) Close() error { return nil }
+
+// ContextForRequests returns ctx carrying what the requests of a process in the
+// exec are made under: the exec's call as their caller, what their part reads
+// count as, and the work that runs the exec. Metadata that has none of them
+// leaves ctx as it is.
+func (md *ExecutionMetadata) ContextForRequests(ctx context.Context) context.Context {
+	if md == nil {
+		return ctx
+	}
+	if md.CallerRecipe != "" {
+		ctx = dagql.ContextWithCallerRecipe(ctx, md.CallerRecipe)
+	}
+	ctx = dagql.ContextWithReadScope(ctx, md.ReadScope)
+	return dagql.ContextWithWaitNode(ctx, md.WaitNode)
+}

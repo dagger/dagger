@@ -13,10 +13,9 @@ at the top of each config says what the scenario is and whether the run
 is expected to pass or to violate one named invariant. Expected
 violations are reserved for deliberate mutations that prove a gate can
 fail, and for deliberately accepted model findings.
-`CacheLifecycle_orphaned_lease.cfg` restores the release rule under
-which a completed call's operation and client leases were orphaned when
-its last waiter left through cancellation, and must violate
-`SharedLeaseReleasedWhenRetired`. None
+`CacheLifecycle_orphaned_lease.cfg` restores the rule under which a run
+that publishes nothing never released its operation and client leases,
+and must violate `SharedLeaseReleasedWhenRetired`. None
 is tracked today: every configuration is a green regression check, and
 the `expectedOutcome` map is the authoritative list. (The most
 recently closed findings: `attach_release_reader` — a session's release
@@ -47,7 +46,7 @@ Run the checks (the module is dev-env scoped and deliberately does NOT
 run in CI):
 
 ```sh
-# fast subset (~1 minute): the right default while iterating
+# fast subset (about 4 minutes on four cores): the right default while iterating
 dagger --env dev check tla-check:quick
 
 # chosen configurations, expectations enforced
@@ -59,8 +58,9 @@ dagger --env dev call tla-check one --config=resources
 # the full suite: REQUIRED before pushing changes under dagql/tla,
 # expensive otherwise - well over an hour wall with four TLC JVMs; the
 # largest configurations each exceed 40 million distinct states
-# (resources_requirement_growth ~114M, resources_restart ~110M,
-# lazy_import ~62M, resources_latedep_cascade ~57M, persist ~47M)
+# (lazy_import ~168M, resources_restart stopped at ~274M at its cap,
+# rollback_decode ~100M, release_prune ~49M, resources_latedep_recheck ~45M,
+# rollback ~44M; counts from the full suite before the run lifecycle model)
 dagger --env dev check tla-check:cache-lifecycle
 ```
 
@@ -627,6 +627,12 @@ on a local engine, against this specification:
 | `persist_decline_retire` | `PubReplaceInPlace` without its guard | violates `DeclinedNeverPersisted` | 952,685 | | 51 |
 | `persist_decline_flush` | `Flush` without saving the mark | violates `DeclinedNeverPersisted` | 32,721 | | 3 |
 
+> The counts in the tables above and below were measured before the model
+> followed the run (see [The run lifecycle](#the-run-lifecycle)). Every
+> configuration that has calls has more states now; the re-measured ones are
+> in that section, and the whole suite is in
+> [The full suite on the current model](#the-full-suite-on-the-current-model).
+
 **The full suite on this model.** Every configuration in the tla-check
 module's `expectedOutcome` map ran one at a time on the committed
 specification, with the pinned TLC 1.7.4 and 6 workers. Wall seconds
@@ -881,3 +887,558 @@ never armed. A scratch invariant (`tla-check one`), violated when an
 imported row is armed and managed with no offer and no shell, shows the
 armed case too: it is violated under that mutation (depth 6) and holds in
 `part_sources_import` and `part_sources_merge`.
+
+## The run lifecycle
+
+A call that misses the cache starts a **run**: a goroutine (`runCall`) that
+executes the call's function, publishes its result if a waiter is left to
+receive it (`publishRun`), releases what it holds, and wakes its waiters
+(`endRun`). Every caller, the one that started the run included, is a waiter.
+Before this change the model let one waiter publish, as the code did when the
+publication ran in the waiter's `sync.Once`; the model now follows the run.
+
+What the model describes now, and what changed in it:
+
+- A run holds an operation on its producer's session from its start to its
+  end (`CreateOc`, `RunEnd`, `RunFinishOp`), so that session's cleanup waits
+  for the run. A released session starts no run (`CreateOcRefused`). Refusing
+  is a forward step of the calling invocation, so it sits in `WaiterProgress`
+  with the other steps that fairness requires. `liveness_release` checks it:
+  without that one line in `WaiterProgress`, TLC reports an
+  `EventuallyTerminal` violation in which two invocations stay in `join` for
+  ever, because their session is released and `CreateOcRefused` is their only
+  enabled step.
+- A waiter that leaves does not stop a publication. The run reads the waiter
+  count when it leaves the index (`PubUnregister`), and if no waiter is left,
+  it releases the hold on the published result itself (`RunReleaseHold`).
+  Otherwise the last waiter to leave does.
+- A waiter can leave at any point, because Go's `select` picks among its ready
+  arms: while the fn runs, while the run publishes, and after the run closed
+  `waitCh`. `WaiterCancel` is that one action; it replaces `WaiterCancel` and
+  `WaiterCancelLate`, which were guarded to the windows the old publisher
+  allowed.
+- A run whose fn fails leaves the index at once (`FnComplete`), so a call that
+  arrives later runs itself. The run releases its leases on every path that
+  publishes nothing (`FnComplete`'s error arms, `FnWindDown`).
+- A canceled executor always ends (`FnWindDown` no longer depends on
+  `ModelNestedCalls`), because the run it belongs to holds an operation on its
+  session.
+- `endRun` has two orders. If the producer's session was released, `waitCh`
+  closes first and the operation ends after, because ending it can start the
+  session's cleanup (`RunEnd`, then `RunFinishOp`). Otherwise the operation
+  ends and `waitCh` closes in one step (`RunEnd`). The read of the session and
+  the first step are one action; the session's cleanup is a separate set of
+  actions in either order.
+- The mutation constant `DelegatedReleaseOnly` became `AbandonKeepsLeases`:
+  a run that publishes nothing never releases its leases.
+
+Four steps are merged, each because the gap between them shows nothing the
+model does not already reach:
+
+- `FnComplete` also makes `runCall`'s decision to publish. A fn that is
+  running has a waiter (the last waiter to leave cancels it), so a success is
+  always published. A waiter that leaves in the gap leaves the fn running or
+  the publication under way just as well.
+- `PubUnregister` also sets `published`. There is no foreign waiter yet for
+  the run to decide for between the two.
+- When the producer's session is live, `RunEnd` ends the run's operation and
+  closes `waitCh` in one step. In the gap, a waiter that is left holds an
+  operation of its own, so a release that marks the session there only defers
+  its cleanup, exactly as it does right after `waitCh` closes. With no waiter
+  left, nobody observes `waitCh`. A waiter's cancellation needs no closed
+  `waitCh`. When the session was released, the two steps stay apart
+  (`RunEnd`, `RunFinishOp`), because the cleanup that ending the operation
+  starts is the part a woken waiter can overlap.
+- `FnWindDown` also releases the leases and ends the run (`RunEnd`'s step),
+  because a canceled run has nothing in the gap to show. Between the release
+  of the leases and `endRun`, `runCall` takes no lock, touches no result and
+  wakes no waiter, and a canceled run has no waiter left and is out of the
+  index. The window in which the executor can still issue nested calls is the
+  one `FnWindDown` closes, and `SpawnNested` still admits a call while the
+  executor is `canceled`. A run that keeps its leases (`orphaned_lease`) is
+  still caught, because `SharedLeaseReleasedWhenRetired` is checked in the
+  step that ends the run.
+
+One state difference is removed rather than a step. `PubUnregister` sets
+`runReleases` only when the handoff hold is still held, and `RunReleaseHold`
+clears it. A hold that is already released leaves the run nothing to release,
+so whether the last waiter left just before or just after `PubUnregister` made
+no observable difference, yet it kept the two runs apart for the rest of the
+trace. `TypeOK` checks that `runReleases` implies a held hold.
+
+### Why the state counts grew
+
+The model has more reachable states because the run is a thread of its own.
+A publication can now run with no waiter left, so the states of the
+publication, of the run's end and of each waiter's departure combine. Before
+the merges of the run's end, `liveness` had 3,351 states with waiter
+cancellation switched off (a measurement, not a configuration) and 36,769 with
+it, so most of the growth was waiters leaving while the run goes on.
+Restricting a leaving waiter to the start and the end of a publication, which
+its departure does not otherwise affect, changes no count: it only removes
+transitions. With the merges above, the configurations that make calls grow
+by about 2 to 5 times against the model before the run lifecycle; the
+lazy-evaluation ones barely grow.
+
+### Re-measured configurations
+
+TLC 1.7.4, `-workers auto` on four cores of one machine, `-Xmx8g`. The
+before column is the same configuration on the model before the run
+lifecycle. "TLC seconds" is TLC's own wall time.
+
+| Configuration | Outcome | States before | States now | TLC seconds |
+| --- | --- | ---: | ---: | ---: |
+| `lost_cancel` | clean | 45 | 73 | 0 |
+| `orphan_edges` | clean | 538 | 1,030 | 0 |
+| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 175 | 209 | 0 |
+| `attach_error` | clean | 6,095 | 20,701 | 1 |
+| `lazy_release` | clean | 2,806 | 3,688 | 1 |
+| `lazy_stale_cancel` | clean | 28,017 | 28,071 | 1 |
+| `attach_error_restart` | clean | 27,978 | 113,408 | 2 |
+| `drain_orphan` | clean | 25,503 | 85,735 | 2 |
+| `lazy_liveness` | clean | 6,977 | 7,031 | 2 |
+| `liveness` | clean | 4,941 | 16,113 | 3 |
+| `flush_drained` | clean | 74,948 | 234,360 | 4 |
+| `flush_roundtrip` | clean | 55,370 | 243,446 | 5 |
+| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 737,528 | 444,964 | 6 |
+| `drain_nested_call` | clean | 25,503 | 85,735 | 7 |
+| `release_claim_race` | clean | 85,670 | 389,818 | 8 |
+| `flush_closure` | clean | 148,890 | 745,918 | 14 |
+| `recipe_adopt_liveness` | clean | 30,205 | 118,617 | 18 |
+| `flush_inflight` | clean | 269,558 | 1,155,696 | 20 |
+| `lazy_parts_liveness` | clean | 145,457 | 145,511 | 22 |
+| `release_inflight` | clean | 85,670 | 389,818 | 31 |
+| `lazy_parts_release` | clean | 424,114 | 424,996 | 32 |
+| `liveness_release` | clean | new | 399,954 | 64 |
+
+`orphaned_lease` and `persist_decline_adopt` stop at their first violation,
+so their counts vary from run to run and are not comparable.
+
+The configurations that did not finish in 20 minutes on four cores, and the
+ones not run at all, are listed in
+[The full suite on the current model](#the-full-suite-on-the-current-model).
+The module returns TLC's output only when TLC exits, so a configuration
+stopped by its cap can leave no progress line and its size is then not known.
+The full suite is required before pushing changes under `dagql/tla` unless a
+selected set is approved.
+
+### The full suite on the current model
+
+All 132 configurations of the tla-check module's `expectedOutcome` map were
+planned for one run of the model at `CacheLifecycle.tla` SHA-256
+`23ba3d3c7ae0a46fb27e594fcf2115d69c48b31f618cdc574e6444657d99e17a` and
+`SnapshotChain.tla` SHA-256
+`1f17b12d04d22041a81415c4dffb61a7927b187c3130086fa02272a4ded306a3`. Five
+leases of four CPUs and 12 GiB each took configurations from one queue, each
+through `tla-check one` with TLC 1.7.4, `-workers auto` and `-Xmx8g`. Each
+configuration had a 20-minute cap, and the whole run stopped after one hour
+from the first lease's start. Each lease ran one configuration at a time,
+and at most three of the large ones ran at once across the leases. The
+leases' cores were shared with other work on their machines, not dedicated,
+so the times below are not isolated timings. The queue ran the cheapest
+configurations first, so the configurations the hour limit left out are
+mid-sized ones.
+
+112 of the 132 ran, 10 were skipped and 10 were not run. 101 of the 112 ended
+as `expectedOutcome` says: every configuration that expects a violation found
+exactly that violation, and every clean one was clean. The other 11 were
+stopped by the cap or the hour limit before they finished. No configuration
+gave an outcome different from its expected one.
+
+**Finished configurations.** A configuration that expects a violation stops
+at its first one, so its count varies from run to run and is not comparable.
+
+| Configuration | Outcome | Distinct states | TLC seconds |
+| --- | --- | ---: | ---: |
+| `attach_error` | clean | 20,701 | 2 |
+| `attach_error_restart` | clean | 113,408 | 4 |
+| `container_sweep_restart` | clean | 970,880 | 88 |
+| `decode_cancel` | clean | 4,747,799 | 154 |
+| `drain_nested_call` | clean | 85,735 | 9 |
+| `drain_orphan` | clean | 85,735 | 3 |
+| `flush_closure` | clean | 745,918 | 20 |
+| `flush_drained` | clean | 234,360 | 6 |
+| `flush_inflight` | clean | 1,155,696 | 28 |
+| `flush_roundtrip` | clean | 243,446 | 7 |
+| `lazy` | clean | 8,082,755 | 251 |
+| `lazy_liveness` | clean | 7,031 | 2 |
+| `lazy_parts` | clean | 3,821,671 | 117 |
+| `lazy_parts_liveness` | clean | 145,511 | 27 |
+| `lazy_parts_prereq` | clean | 8,251,311 | 242 |
+| `lazy_parts_release` | clean | 424,996 | 42 |
+| `lazy_release` | clean | 3,688 | 1 |
+| `lazy_stale_cancel` | clean | 28,071 | 1 |
+| `liveness` | clean | 16,113 | 4 |
+| `liveness_release` | clean | 399,954 | 104 |
+| `lost_cancel` | clean | 73 | 0 |
+| `orphan_edges` | clean | 1,030 | 0 |
+| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 202 | 0 |
+| `part_sources_imported_predicate` | violates `ManagedOnlyWithSource` | 1,292 | 0 |
+| `part_sources_late_offer_over_native` | violates `OnePartWriter` | 39,444 | 1 |
+| `part_sources_merge` | clean | 88,544 | 8 |
+| `part_sources_not_sticky` | clean | 92,604 | 8 |
+| `part_sources_running_guard_off` | violates `NativeRunStaysNative` | 22,165 | 2 |
+| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 544,848 | 9 |
+| `persist_decline_flush` | violates `DeclinedNeverPersisted` | 77,946 | 3 |
+| `persist_decline_hitguard` | violates `DeclinedNeverPersisted` | 20,531 | 1 |
+| `persist_decline_restart` | clean | 623,839 | 20 |
+| `persist_decline_retire` | violates `DeclinedNeverPersisted` | 454,435 | 8 |
+| `probe_part_sources_armed_managed` | violates `ProbeArmedWithOfferManaged` | 6,095 | 0 |
+| `probe_part_sources_armed_native` | violates `ProbeArmedCloudNative` | 858 | 1 |
+| `probe_part_sources_late_offer` | violates `ProbeLateOfferInstalled` | 11,632 | 1 |
+| `probe_part_sources_shell` | violates `ProbeShellAcquired` | 652 | 1 |
+| `probe_shared_runs_attach_held` | violates `ProbeNoAttachHeld` | 5,204 | 1 |
+| `probe_shared_runs_bind_excluded` | violates `ProbeNoExcluded` | 947 | 0 |
+| `probe_shared_runs_borrow_excluded` | violates `ProbeNoExcluded` | 3,446 | 1 |
+| `probe_shared_runs_closing_own_run` | violates `ProbeNoOwnRunAfterClosingFail` | 1,907,573 | 53 |
+| `probe_shared_runs_closing_served` | violates `ProbeNoServedWhileClosing` | 562,337 | 14 |
+| `probe_shared_runs_hit` | violates `ProbeNoHitDecision` | 64,115 | 3 |
+| `probe_shared_runs_live_served` | violates `ProbeNoServed` | 6,825 | 1 |
+| `probe_shared_runs_not_found` | violates `ProbeNoNotFound` | 20,458 | 1 |
+| `probe_shared_runs_own_run` | violates `ProbeNoOwnRun` | 174,618 | 6 |
+| `probe_shared_runs_producer_left` | violates `ProbeNoFnCompleteAfterProducerLeft` | 810 | 0 |
+| `probe_shared_runs_publish_after_release` | violates `ProbeNoPublishAfterProducerRelease` | 31,912 | 1 |
+| `probe_shared_runs_served` | violates `ProbeNoServed` | 34,800 | 2 |
+| `probe_shared_runs_served_during_cleanup` | violates `ProbeNoServedDuringCleanup` | 939,297 | 20 |
+| `recipe_adopt` | clean | 16,859,544 | 493 |
+| `recipe_adopt_filter` | clean | 604,979 | 18 |
+| `recipe_adopt_liveness` | clean | 118,617 | 23 |
+| `recipe_expiry_deps` | clean | 1,616,365 | 51 |
+| `recipe_expiry_restart` | clean | 265,542 | 8 |
+| `recipe_merge_taught` | clean | 7,604,686 | 483 |
+| `release_claim_race` | clean | 389,818 | 11 |
+| `release_inflight` | clean | 389,818 | 45 |
+| `release_wait` | clean | 1,030 | 0 |
+| `shared_claims_prune_stale_edge` | violates `OwnershipExact` | 79,905 | 2 |
+| `shared_claims_stale_edge` | violates `OwnershipExact` | 24,123 | 1 |
+| `shared_runs` | clean | 121,801 | 5 |
+| `shared_runs_attach` | clean | 935,677 | 40 |
+| `shared_runs_attach_nohold` | violates `ReleaseRefusalNeverFailsSharedRun` | 5,586 | 1 |
+| `shared_runs_bind` | clean | 691,245 | 26 |
+| `shared_runs_bind_keeps` | violates `NoForeignWaiterOnBoundRun` | 926 | 0 |
+| `shared_runs_borrow` | clean | 902,464 | 46 |
+| `shared_runs_closing` | clean | 5,170,227 | 195 |
+| `shared_runs_closing_joins` | violates `NoJoinOnClosingRun` | 2,471 | 0 |
+| `shared_runs_closing_live` | clean | 631,595 | 195 |
+| `shared_runs_decide_ignores` | violates `ReturnedHitSatisfied` | 328,416 | 9 |
+| `shared_runs_decide_under_producer` | violates `ReturnedOwned` | 55,236 | 2 |
+| `shared_runs_expire` | clean | 406,211 | 17 |
+| `shared_runs_fail` | clean | 220,941 | 9 |
+| `shared_runs_join_unchecked` | violates `ForeignWaitersHoldRequired` | 2,215 | 0 |
+| `shared_runs_live` | clean | 29,001 | 7 |
+| `shared_runs_live_release` | clean | 519,794 | 119 |
+| `shared_runs_release` | clean | 4,192,562 | 140 |
+| `shared_runs_served_no_persist` | violates `ForeignPersistIntentDurable` | 57,279 | 3 |
+| `shared_runs_takes_failure` | violates `ForeignFailureIsOwn` | 2,973 | 0 |
+| `snapshot_apart` | clean | 987,911 | 17 |
+| `snapshot_apart_export` | clean | 1,245,593 | 21 |
+| `snapshot_apart_keeplater` | violates `CleanupComplete` | 1,202 | 0 |
+| `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 27,360 | 1 |
+| `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 133,497 | 3 |
+| `snapshot_apart_window` | clean | 111,745 | 3 |
+| `snapshot_download` | clean | 12,909,703 | 178 |
+| `snapshot_download_aheadreuse` | violates `ReuseBeforeBytes` | 135,194 | 3 |
+| `snapshot_download_droppin` | violates `JoinedBlobPresent` | 166 | 0 |
+| `snapshot_download_leaveearly` | violates `ApplyHasBytes` | 1,433 | 0 |
+| `snapshot_download_ownretry` | violates `NoOwnRetry` | 576 | 0 |
+| `snapshot_download_window` | clean | 4,509,264 | 68 |
+| `snapshot_download_window_keepahead` | violates `CleanupComplete` | 111 | 0 |
+| `snapshot_export` | clean | 11,278,293 | 166 |
+| `snapshot_import` | clean | 1,328,781 | 17 |
+| `snapshot_prefetch_await_ignoresindex` | violates a temporal property | 76,913 | 3 |
+| `snapshot_prefetch_await_nogiveup` | violates a temporal property | 68,849 | 3 |
+| `snapshot_prefetch_await_underlock` | violates `AwaitHoldsNoLock` | 3,957 | 0 |
+| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 797,894 | 10 |
+| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 572,954 | 8 |
+| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 1,310 | 0 |
+
+**Stopped before they finished (11).** These ended with no violation found,
+and the module returns TLC's output only when TLC exits, so a configuration
+stopped by the cap has no progress line unless TLC had printed one before it
+was stopped. Their cap result is not a pass: the model is not checked for them
+on this build.
+
+| Configuration | Stopped by | Distinct states when stopped | Seconds | Count in an earlier run |
+| --- | --- | ---: | ---: | --- |
+| `persist_decline_expiry` | 20-minute cap | 33,379,979 | 1,201 | 11,434,888 in 549 s, before the run lifecycle |
+| `resources` | 20-minute cap | 43,023,347 | 1,201 | 27,608,598 in 521 s, before the run lifecycle |
+| `persist_liveness` | 20-minute cap | not known | 1,200 | 2,313,667 in 517 s, before the run lifecycle |
+| `part_sources_import` | 20-minute cap | 36,774,668 | 1,201 | 27,504,854 on 16 CPUs |
+| `part_sources_tryacquire_guard_only_off` | 20-minute cap | not known | 1,200 | 27,504,854 on 16 CPUs |
+| `shared_claims` | 20-minute cap | 46,271,908 | 1,201 | about 205 million, 90 minutes at ten workers (its `.cfg` header) |
+| `shared_claims_prune` | 20-minute cap | 45,378,324 | 1,200 | about 309 million (its `.cfg` header) |
+| `shared_claims_resources` | 20-minute cap | 35,627,873 | 1,201 | none recorded |
+| `container_joint_restore` | one-hour limit | 12,861,136 | 629 | 5,660,086 in 167 s, before the run lifecycle |
+| `resources_latedep` | one-hour limit | 17,671,459 | 605 | 3,510,650 in 108 s, before the run lifecycle |
+| `resources_requirement_growth` | one-hour limit | 8,931,149 | 365 | 4,642,858 in 108 s, before the run lifecycle |
+
+**Skipped (10).** We skipped ten configurations because earlier runs exceeded
+the 20-minute cap or model growth suggested they would exceed it this time:
+
+- `lazy_import` (4,191 s at 168,076,353 states) and `rollback_decode`
+  (1,936 s at 100,445,634). Both were measured on an earlier model, and the
+  model has grown since: `lazy` went from 2,601,301 states to 8,082,755.
+- `container_part_restart` (1,255 s at 34,893,206 states) and
+  `snapshot_prefetch_apart` (1,836 s at about 216 million states).
+- `resources_restart`: stopped at its own cap after 5,401 s at 274,152,504
+  states.
+- `attach_error_adoption` (17,010,279 states in 333 s) and
+  `persist_decline_live` (6,980,920 states in 228 s) finished before the run
+  lifecycle, but did not finish in 20 minutes on four cores on the model
+  before the run's end was merged. The model has grown since.
+- `release_prune` (938 s at 48,956,036 states), `rollback` (744 s at
+  43,532,245) and `resources_latedep_recheck` (1,190 s at 44,941,765): each
+  was measured before the run lifecycle, and the configurations that make
+  calls grew by 2 to 5 times with it.
+
+**Not run (10).** The hour limit ended the run before these started:
+`snapshot_prefetch`, `recipe_merge`, `persist`, `recipe_expiry`,
+`shared_runs_hit`, `snapshot_prefetch_await_liveness`,
+`decode_cancel_liveness`, `resources_latedep_cascade`, `lazy_parts_delegate`
+and `attach_release_reader`.
+
+`Quick` held 18 configurations at the end of the run lifecycle model.
+`release_inflight` (the same scenario as `release_claim_race`) left it,
+because it takes more than 30 seconds now; `orphaned_lease` joined it. The
+shared runs below add 13, so it holds 31 now. On four cores it takes about 4
+minutes (3 minutes 44 seconds measured), and with four TLC JVMs running at
+once it peaks at about 14 GiB of memory. On a smaller machine the kernel
+kills JVMs, which shows as `Killed` in the output of a configuration.
+
+## Shared runs
+
+A call that misses and finds no run of its own session can join a run of
+another session when the two are the same call or in one equivalence class
+(`cache_shared_runs.go`). The joining call is a **foreign waiter**. The model
+describes this under the constant `ModelSharedRuns`, which every
+configuration sets. It is `FALSE` in all the older ones, where the new record
+fields have one fixed inert value, so the older configurations keep the state
+counts of [Re-measured configurations](#re-measured-configurations) exactly.
+The 22 configurations of that table ran again on this model, and each clean
+one has the state count it had in that table. `orphaned_lease` and
+`persist_decline_adopt` stop at their first violation, so their counts vary.
+
+The constant `ModelClosing` adds the session's closing, with the same rule: it
+is `FALSE` in every configuration but the closing ones, and the new record
+field of a session, `closing`, then stays `FALSE`.
+
+### What a foreign waiter changes
+
+A foreign waiter differs from a waiter of the run's own session in these
+ways, each with an action in the model:
+
+- It joins a run that is in the index, takes joins, and whose result the
+  waiter's session can use (`JoinForeign`). The join may be missed: a
+  candidate that fails its check, or a probe that finds none, leaves
+  `CreateOc` enabled.
+- When the publication ends and before any waiter wakes, the run decides for
+  it with the ordinary selection and claim of a hit, under the waiter's own
+  session and inside an operation of that session (`RunDecideBegin`,
+  `RunDecideClaim`, `RunDecideEnd`, then `RunPublished`). The decision finds
+  the run's own result, another entry, nothing (the entry expired), or a
+  refusal, because the waiter's session was released.
+- The run's failure is never its own. A waiter whose run failed, or whose
+  decision found nothing, runs the call itself (`FwWake`, `FwOwnRun`).
+- The run can exclude it while it goes on, because the run's result is not
+  for its session: the run binds its result to its session (`RunBinds`), or
+  its resolver borrows a result whose handles the waiter's session lacks
+  (`RunBorrow`). The waiter then leaves and runs the call itself
+  (`FwExcludedLeave`).
+- It leaves with a release refusal when its own session is released, whatever
+  the run decided for it (`FwSessionReleased`).
+- It never makes the run persistable (see below).
+
+When the producer's session is released during the publication's attachment
+and a foreign waiter waits, the refused claim is held by a temporary hold of
+the run instead of failing the publication (`PubAttachClaimHeld`), and the
+run drops it when the publication ends (`RunReleaseAttachHold`).
+
+### What the model leaves out
+
+- Cycles between runs (`checkJoinCycleLocked`) and `DeclineReuse`. The model
+  does not check them. The Go tests cover them.
+- The call's input results. They are abstracted into the results the run's
+  resolver borrowed (`RunRequired`).
+- Late dependencies. Every shared-run configuration sets `ModelLateDeps =
+  FALSE`, so no result's required set grows while a foreign waiter waits. The
+  code compares a waiter's handles with the run's requirements only at the join
+  (`confirmSharedCandidates`) and when the resolver borrows through another
+  result (`releaseWaitersLackingBorrowed`), so a waiter whose session lacks a
+  handle that a late dependency added keeps waiting until the decision. That
+  is still correct: the decision's selection and `finishHit`'s recheck of the
+  requirement generation are the ones of an ordinary hit, and send that waiter
+  to run the call itself. The `resources_latedep*` configurations check those
+  two with `ReturnedHitSatisfied`. `ForeignWaitersHoldRequired` below is
+  therefore a property of the configurations without late dependencies, not a
+  guarantee of the code at every instant.
+- The order in which a woken foreign waiter drops the handoff hold. `FwWake`
+  drops it before the read barrier, the recheck and the persisted-edge upsert,
+  while `finishForeignWait` runs `finishHit` first and `leaveForeign` after it,
+  so the code keeps the hold through the barrier. The model's order covers the
+  code's. For safety, the hold is one ownership unit, so dropping it earlier
+  only allows more collections of the waiter's result during the barrier, not
+  fewer. For liveness, nothing waits for the hold's release: `handoffHoldActive`
+  is read only by the waiters that leave and by the run itself, so a hold kept
+  through a blocked barrier stalls nothing else.
+- A publication that fails because its producer's session closed
+  (`publishRun`'s `producerClosed`). A call of another session that hit the
+  entry while its publication was open then fails with the read barrier's
+  error, because only a refusal by the producer's release is classified
+  (`errAttachRefusedByProducerRelease`). The first closing configuration let
+  the publication fail at the closing, and TLC reported that failure of a
+  reader from a live session as `NoSpuriousErrors`. The path is not the
+  sharing's: it exists without foreign waiters, and a foreign waiter reaches
+  the barrier only after the run's decision. The model injects no such
+  failure, and `shared_runs_fail` covers what a foreign waiter does when a
+  publication fails, with `AttachCanFail`.
+
+### The producer's closing
+
+Engine session removal begins the session's closing (`beginClosing`) before it
+releases the session's cache references. With `ModelClosing`, the model has the
+same two steps: `BeginClosing` sets the session's `closing`, and a release can
+be marked only after it (`ReleaseSessionMark`). The closing changes three
+things:
+
+- **Joins stop.** A call of another session joins no run whose producer's
+  session is closing (`JoinForeign`, from `sharedCandidatesLocked`). A call that
+  joined earlier keeps waiting. The code lets a live run take the closing run's
+  slot in the indexes (`indexSharedRunLocked`). The model has no slot, since any
+  run in the index may be joined, so a live run is joinable at once.
+- **The fn may fail.** The module runtime of the session stops at once, so the
+  fn of one of its runs may return an error from then on (`FnComplete`). The
+  work that can finish goes on, and its foreign waiters are served as before.
+  A failed run leaves the index and its foreign waiters run the call
+  themselves, as for any failure (`FwWake`).
+- **Only the closing's failure is accepted.** `NoSpuriousErrors` accepts one
+  failure without an injected one: a call that waits, from the producer's own
+  session, on a run whose fn failed because that session began to close. Every
+  other failure is still reported, a refusal that ends as a failure in a
+  closing session included, and a foreign waiter whose own session is live
+  never fails.
+
+`NoJoinOnClosingRun` judges the first rule through the ghost field
+`fwJoinedClosing`, set when an invocation joins a run whose producer's session is
+closing. `shared_runs_closing_joins` removes the rule (`joinsAfterClosing`) and
+must violate it.
+
+### Persistence intent
+
+A foreign waiter never marks the run persistable, because it might be
+cancelled or released and the producer's result would then be persisted for
+nobody (`joinRunLocked`). The decision's claim is `selectAndClaim` with the
+waiter's own request, so it applies the waiter's own persistence request the way
+any cache hit does. In the model the served waiter returns through the read
+barrier and `PersistHit`, and `ForeignPersistIntentDurable` requires the edge
+to exist when a persistable foreign waiter that was served returns. The
+producer's own waiters keep `PersistableIntentDurable`. `shared_runs`, with two
+recipes of one class, persistable requests and no session releasing, judges
+both; `shared_runs_served_no_persist` drops the waiter's own application and
+must violate `ForeignPersistIntentDurable`.
+
+### Why `RunEnd` stays one step with foreign waiters
+
+The merged `RunEnd` of [The run lifecycle](#the-run-lifecycle) rests on this: a
+waiter left in the gap holds an operation of its own in the producer's
+session. A foreign waiter's operation is in its own session instead. When
+only foreign waiters are left, ending the run's operation can bring the
+producer's operation count to zero, and a release that marks the producer's
+session in the gap starts its cleanup before `waitCh` closes. The merge still
+loses nothing, because no waiter action has a `~waitClosed` guard: every step
+a foreign waiter can take in the gap (its cancellation, its exclusion, its
+session's release), it can take after `waitCh` closes, and the cleanup steps
+are separate actions that interleave with a woken waiter in either case.
+`RunEnd` is the only action guarded by `~waitClosed`.
+
+### Properties
+
+- `ForeignFailureIsOwn`: no foreign waiter is ever given the run's failure.
+- `NoForeignWaiterOnBoundRun`: a run that bound its result to its session takes
+  no foreign waiter, and none stays on it.
+- `ForeignWaitersHoldRequired`: a foreign waiter that the run has not begun to
+  decide for holds every handle the run's result requires so far. It holds in
+  the configurations without late dependencies (see above).
+- `ForeignPersistIntentDurable`: see above.
+- `NoJoinOnClosingRun`: no call joined a run whose producer's session was
+  closing.
+- `ReleaseRefusalNeverFailsSharedRun` (an action property): the producer's
+  release does not fail a publication that a foreign waiter waits for.
+- The older invariants `ReturnedOwned`, `ReturnedHitSatisfied`,
+  `NoSpuriousErrors`, `CancelOnlyOwn` and `RefusedOnlyAfterRelease` cover what
+  a foreign waiter is served. A result bound to a session requires the
+  session's bound handle, which is a requirement like any session resource's,
+  so the decision's session-resource filter keeps a bound result from other
+  sessions whether or not the exclusion came.
+- `NoOrphanEdgesAtQuiescence` also requires that a run that ended holds no
+  temporary attachment hold, so a leaked hold never passes quiescence even if
+  `PubUnregister`'s guard were broken. `Restart` clears the hold, the binding
+  and the borrowed results of every run along with its other run state.
+
+### Configurations
+
+The three-call configurations name a scenario as a `CONSTRAINT`, as the
+declined-persistence ones do: `SharedThreeScenario` fixes the sessions and the
+recipes of three calls, and `SharedEarlierScenario` also has the first call
+finish before the second starts. `SharedTwoScenario` is the two-call form for
+the liveness configurations. They use `CHOOSE`, so none of these declares a
+symmetry. The liveness configurations list no invariants and no symmetry,
+because TLC's symmetry is unsound with liveness.
+
+| Configuration | What it covers | Outcome | States | TLC seconds |
+| --- | --- | --- | ---: | ---: |
+| `shared_runs` | two sessions, two calls of one class; the run decides for the foreign waiter; persistence intent on; no release | clean | 121,801 | 4 |
+| `shared_runs_fail` | the run's fn and its publication's attachment may fail | clean | 220,941 | 7 |
+| `shared_runs_bind` | the run binds its result to its session (`BindToSession`, handle `h1`) | clean | 691,245 | 19 |
+| `shared_runs_expire` | the run's result may expire before the decision | clean | 406,211 | 13 |
+| `shared_runs_attach` | an earlier entry, and the producer's release in the attachment window (`SharedEarlierScenario`) | clean | 935,677 | 35 |
+| `shared_runs_borrow` | the run's resolver borrows a result that requires `h1` (`SharedEarlierScenario`) | clean | 902,464 | 34 |
+| `shared_runs_hit` | an earlier entry of the class that the decision may pick over the run's result (`SharedThreeScenario`) | clean | 8,700,912 | 387 |
+| `shared_runs_release` | the first session's release at any point, either session as the producer | clean | 4,192,562 | 110 |
+| `shared_runs_live` | fair scheduling, one call (`SharedTwoScenario`), `EventuallyTerminal` | clean | 29,001 | 5 |
+| `shared_runs_live_release` | as `shared_runs_live`, and the producer's session may be released | clean | 519,794 | 111 |
+| `shared_runs_closing` | as `shared_runs_release`, and the first session begins to close before its release: its run's fn may fail, and no call of the other session joins its runs afterwards | clean | 5,170,227 | 140 |
+| `shared_runs_closing_live` | as `shared_runs_live_release`, with the closing | clean | 631,595 | 143 |
+
+Sizes are from TLC 1.7.4 with four workers on four cores of the same kind of
+machine as the table above, `-Xmx8g`. A scenario with two sessions that may
+both be released (`shared_runs_release`, `shared_runs_attach` with
+`ReleaseSessions = AllSessions`) was measured once and not kept: it reached
+30,825,204 states in 16 minutes 41 seconds and 16,753,298 states in 9 minutes
+50 seconds. `shared_runs_release` releases the first session only, and either
+session may be the producer, which covers both the producer's release and the
+foreign waiter's own.
+
+Mutations: each drops one rule and must violate the named property. They stop
+at the first violation, so their counts vary from run to run.
+
+| Configuration | Rule dropped | Violates | States |
+| --- | --- | --- | ---: |
+| `shared_runs_decide_under_producer` | the decision claims the entry for the producer's session | `ReturnedOwned` | 48,743 |
+| `shared_runs_takes_failure` | a foreign waiter returns the run's failure | `ForeignFailureIsOwn` | 2,804 |
+| `shared_runs_bind_keeps` | binding the run to its session does not exclude its foreign waiters | `NoForeignWaiterOnBoundRun` | 1,208 |
+| `shared_runs_decide_ignores` | the decision skips the session-resource filter | `ReturnedHitSatisfied` | 279,414 |
+| `shared_runs_served_no_persist` | a served foreign waiter does not apply its own persistence request | `ForeignPersistIntentDurable` | 53,462 |
+| `shared_runs_attach_nohold` | the producer's release fails the attachment while a foreign waiter waits | `ReleaseRefusalNeverFailsSharedRun` | 5,129 |
+| `shared_runs_join_unchecked` | a call joins a run without checking the handles its result requires | `ForeignWaitersHoldRequired` | 9,517 |
+| `shared_runs_closing_joins` | a call joins a run whose producer's session is closing | `NoJoinOnClosingRun` | 1,954 |
+
+Probes: each probe configuration defines a witness for a path of a pass
+configuration and must violate it, so that the scenario of that configuration
+reaches the path. A pass that never reaches its path proves nothing. They stop
+at the first violation, so their counts vary too.
+
+| Probe configuration | Path reached | States |
+| --- | --- | ---: |
+| `probe_shared_runs_served` | the run serves a foreign waiter its result (`ProbeNoServed`) | 26,729 |
+| `probe_shared_runs_live_served` | the same, in the scenario of `shared_runs_live` (`ProbeNoServed`) | 6,271 |
+| `probe_shared_runs_not_found` | the decision finds nothing because the result expired (`ProbeNoNotFound`) | 15,118 |
+| `probe_shared_runs_bind_excluded` | binding excludes a foreign waiter (`ProbeNoExcluded`) | 680 |
+| `probe_shared_runs_borrow_excluded` | a borrowed result excludes a foreign waiter (`ProbeNoExcluded`) | 6,221 |
+| `probe_shared_runs_own_run` | a foreign waiter runs the call itself and completes (`ProbeNoOwnRun`) | 175,050 |
+| `probe_shared_runs_producer_left` | the fn returns after the producer's own call left, a foreign waiter still waiting (`ProbeNoFnCompleteAfterProducerLeft`) | 1,409 |
+| `probe_shared_runs_publish_after_release` | the run publishes while its producer's session is released, a foreign waiter still waiting (`ProbeNoPublishAfterProducerRelease`) | 19,048 |
+| `probe_shared_runs_served_during_cleanup` | a foreign waiter is served while the run still holds its operation on the released producer's session (`ProbeNoServedDuringCleanup`) | 744,414 |
+| `probe_shared_runs_hit` | the decision picks an earlier entry, not the run's result (`ProbeNoHitDecision`) | 58,575 |
+| `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,345 |
+| `probe_shared_runs_closing_served` | the run still serves a foreign waiter while its producer's session is closing (`ProbeNoServedWhileClosing`) | 585,403 |
+| `probe_shared_runs_closing_own_run` | the closing failed the run, and a foreign waiter ran the call itself and completed (`ProbeNoOwnRunAfterClosingFail`) | 1,744,773 |

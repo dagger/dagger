@@ -55,6 +55,9 @@ type TimeSegment struct {
 	// unplaced marks a stretch whose blocker is a span of the trace not
 	// loaded, rather than outside the trace.
 	unplaced bool
+	// session marks a stretch that waits on a run of another session
+	// (Span.WaitsOnSession).
+	session bool
 }
 
 func (seg TimeSegment) Duration() time.Duration {
@@ -107,6 +110,9 @@ type waitWindow struct {
 	// stub, not received yet: as a target the DB holds only a reference
 	// to, unloaded.
 	inside, unloaded bool
+	// session marks a wait on a run of another session (Span.WaitsOnSession),
+	// which no span of the trace stands for: it has no target.
+	session bool
 }
 
 // targetUnloaded reports whether the window's target is a span of the trace
@@ -128,7 +134,15 @@ type resolvedWait struct {
 	// inside marks the resolution of a contained wait (waitWindow.inside):
 	// blockers inside the row
 	inside bool
+	// session marks the resolution of a wait on another session
+	// (waitWindow.session)
+	session bool
 }
+
+// sessionWaitLabel names what a call waits on while it waits on a run of
+// another session. The trace has no span for the run, so the label is all
+// there is.
+const sessionWaitLabel = "another session"
 
 // breakdownClock is the time a TimeBreakdown is computed at. It records
 // whether the computation used it: an interval still open, a wait reaching
@@ -332,6 +346,11 @@ func (span *Span) paintedIntervals(clk *breakdownClock) []Interval {
 			// time is the evaluated call's
 			continue
 		}
+		if child.Copy {
+			// what the run this row waited on did, at the time it did it,
+			// which may be before the row began: not work of this row
+			continue
+		}
 		if ival := clk.observed(child); ival.End.After(ival.Start) {
 			painted = append(painted, ival)
 		}
@@ -420,6 +439,7 @@ func (span *Span) waitingSegments(resolved []resolvedWait, below *rowWaitsState)
 			Waiting:  true,
 			Indirect: w.indirect,
 			unplaced: w.unplaced,
+			session:  w.session,
 		}
 		for _, blocker := range w.blockers {
 			blocker = shownBlocker(blocker, span)
@@ -438,6 +458,8 @@ func (span *Span) waitingSegments(resolved []resolvedWait, below *rowWaitsState)
 			blocker := shownBlocker(w.blocker, span)
 			seg.Target = blocker.ID
 			seg.Label = below.label(blocker)
+		} else if w.session {
+			seg.Label = sessionWaitLabel
 		} else {
 			seg.Label = "an operation outside this trace"
 		}
@@ -479,6 +501,18 @@ func overlaySegments(base, extra []TimeSegment) []TimeSegment {
 func resolveWaitChain(win waitWindow, viaLabel string, blockers []*Span, depth int, visited map[*Span]bool, clk *breakdownClock, below *rowWaitsState) []resolvedWait {
 	if win.inside {
 		return []resolvedWait{{start: win.start, end: win.end, inside: true}}
+	}
+	if win.session {
+		// the end of the chain: what the run of another session does is not in
+		// the trace
+		return []resolvedWait{{
+			start:    win.start,
+			end:      win.end,
+			blockers: append([]*Span(nil), blockers...),
+			indirect: depth > 0,
+			via:      viaLabel,
+			session:  true,
+		}}
 	}
 	blocker := resolveBlocker(win.target)
 	unplaced := false
@@ -578,7 +612,7 @@ func coalesceResolvedWaits(wins []resolvedWait) []resolvedWait {
 	out := wins[:1]
 	for _, w := range wins[1:] {
 		last := &out[len(out)-1]
-		if w.blocker == last.blocker && w.unplaced == last.unplaced &&
+		if w.blocker == last.blocker && w.unplaced == last.unplaced && w.session == last.session &&
 			sameResolvedBlockers(w.blockers, last.blockers) &&
 			!w.start.After(last.end) {
 			if w.end.After(last.end) {
@@ -700,6 +734,17 @@ func (span *Span) collectWaitWindows(dst *[]waitWindow, row *Span, clk *breakdow
 }
 
 func (span *Span) collectOwnWaits(dst *[]waitWindow, row *Span, clk *breakdownClock) {
+	// A wait on a run of another session is a child span, which runs as long
+	// as the wait does: the call's wait edge to the run is emitted only when
+	// the wait ends.
+	for _, child := range span.ChildSpans.Spans() {
+		if !child.sessionWait() {
+			continue
+		}
+		if ival := clk.observed(child); ival.End.After(ival.Start) {
+			*dst = append(*dst, waitWindow{start: ival.Start, end: ival.End, session: true})
+		}
+	}
 	for i := range span.Links {
 		link := &span.Links[i]
 		if !link.IsWait() {
@@ -918,6 +963,7 @@ func (span *Span) TimeBreakdownSpans(visit func(*Span)) {
 			return
 		}
 		walkedAt[s] = depth
+		s.visitSessionWaits(visitOnce)
 		for i := range s.Links {
 			if s.Links[i].IsWait() {
 				emit(s.db.Spans.Map[s.Links[i].SpanContext.SpanID], depth)
@@ -954,6 +1000,16 @@ func (span *Span) TimeBreakdownSpans(visit func(*Span)) {
 	span.rowWaitBlockers(visitOnce)
 }
 
+// visitSessionWaits visits the spans of span's waits on other sessions, which
+// the breakdown of its row draws on (collectOwnWaits).
+func (span *Span) visitSessionWaits(visit func(*Span)) {
+	for _, child := range span.ChildSpans.Spans() {
+		if child.sessionWait() {
+			visit(child)
+		}
+	}
+}
+
 // resolveBlocker maps internal plumbing spans (lazy "resume" markers)
 // to the user-meaningful op whose deferred work they represent: the call the
 // resume evaluates, falling back to its parent. The sites the result was
@@ -971,8 +1027,11 @@ func resolveBlockerPath(target *Span, visit func(*Span)) *Span {
 		// A resume resolves through its causes. So does any lazy evaluation
 		// it reaches: a later evaluation of a lazy result may link an earlier
 		// one rather than the call that returned the result.
-		if !strings.HasPrefix(target.Name, "resume ") &&
-			(depth == 0 || !target.isLazyEvaluation()) {
+		//
+		// A copy of another session's span is none: it keeps no links to
+		// resolve through, so it stands for itself, whatever it is named.
+		if target.Copy || (!strings.HasPrefix(target.Name, "resume ") &&
+			(depth == 0 || !target.isLazyEvaluation())) {
 			return target
 		}
 		var next *Span
@@ -1225,6 +1284,38 @@ func overlayWaitWindows(base, extra []waitWindow) []waitWindow {
 	return out
 }
 
+// prefersSpanOverSession narrows the contributors of a stretch that includes a
+// wait on another session. The wait edge the call emits when its wait ends
+// names a span of the run, which no trace of this session holds: the stretch
+// is then a wait on another session, not on an operation outside the trace.
+// Where a contributor names a span the trace holds, that says more, and it
+// stays. The contributors of any other stretch are all kept.
+func prefersSpanOverSession(contributors []waitWindow) []waitWindow {
+	if !slices.ContainsFunc(contributors, func(c waitWindow) bool { return c.session }) {
+		return contributors
+	}
+	rank := func(c waitWindow) int {
+		switch {
+		case c.target != nil || c.inside:
+			return 2
+		case c.session:
+			return 1
+		}
+		return 0
+	}
+	top := 0
+	for _, c := range contributors {
+		top = max(top, rank(c))
+	}
+	var kept []waitWindow
+	for _, c := range contributors {
+		if rank(c) == top {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
 // mergeWaitWindows merges overlapping wait windows into disjoint stretches,
 // each keeping the contributor covering most of it.
 func mergeWaitWindows(wins []waitWindow) []waitWindow {
@@ -1236,9 +1327,10 @@ func mergeWaitWindows(wins []waitWindow) []waitWindow {
 	cur := wins[0]
 	contributors := []waitWindow{wins[0]}
 	flush := func() {
-		best := contributors[0]
+		pool := prefersSpanOverSession(contributors)
+		best := pool[0]
 		var bestDur time.Duration
-		for _, c := range contributors {
+		for _, c := range pool {
 			start, end := c.start, c.end
 			if start.Before(cur.start) {
 				start = cur.start
@@ -1254,6 +1346,7 @@ func mergeWaitWindows(wins []waitWindow) []waitWindow {
 		cur.reason = best.reason
 		cur.inside = best.inside
 		cur.unloaded = best.unloaded
+		cur.session = best.session
 		merged = append(merged, cur)
 	}
 	for _, w := range wins[1:] {

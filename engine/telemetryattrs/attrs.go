@@ -103,6 +103,29 @@ const (
 	// session. The engine's store-to-Cloud forwarder leaves it out. (bool)
 	TelemetryCloudPublishedAttr = "dagger.io/telemetry.cloud_published"
 
+	// TelemetryCopyAttr (bool true) marks a span or log record that a session
+	// holds as a copy of what another session's run emitted, which the call
+	// waiting on that run shows (engine/telemetry's CopySpans and CopyLogs). A
+	// copy is for display only: it is never the evidence of a call, a cache
+	// decision, a check or a profile, so every reader that takes such evidence
+	// from spans skips it. (bool)
+	TelemetryCopyAttr = "dagger.io/telemetry.copy"
+
+	// TelemetryCopyOfAttr is the ID of the span that a copied span is a copy
+	// of, as it is in the trace of the run that emitted it. (string)
+	TelemetryCopyOfAttr = "dagger.io/telemetry.copy.of"
+
+	// TelemetryCopyCutAttr (bool true) marks a copied span that was ended where
+	// its copy stopped, not where the span it copies ended: the run went on, or
+	// its copy reached its size limit. (bool)
+	TelemetryCopyCutAttr = "dagger.io/telemetry.copy.cut"
+
+	// TelemetryCopyErrorAttr marks a copied span whose original failed, and
+	// holds the original's status message, which can be empty: the mark is
+	// the attribute, not a message. A copy never carries the failure itself:
+	// the run's failure is not passed to the calls that waited on it. (string)
+	TelemetryCopyErrorAttr = "dagger.io/telemetry.copy.error"
+
 	// TelemetryClientIngestedAttr is a resource attribute the engine stamps on
 	// the telemetry a client posts about itself over its session connection
 	// (engine.ClientTelemetryIngestHeader): the ID of that client. The
@@ -624,6 +647,14 @@ const (
 	// (defined in github.com/dagger/otel-go, which this repo cannot edit). It
 	// marks a span link as a runtime wait edge for the wcprof analyzer.
 	LinkPurposeWait = "wait"
+
+	// WaitSessionAttr (bool true) marks the span of a call that waits on the
+	// run of another session, started when the call joins that run and ended
+	// when the wait ends, as a child of the call's span. It is what a live view
+	// reads of a joined call that is still waiting, since the wait edge
+	// (LinkPurposeWait) is emitted only when a wait ends: the call shows as
+	// waiting on another session while the span runs.
+	WaitSessionAttr = "dagger.io/wait.session"
 
 	// Completeness checksum (leaf-drop detection). The reference-based
 	// validation signals (OrphanedParents/UnresolvedWaitTargets) catch loss that breaks an

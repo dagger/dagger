@@ -3133,11 +3133,13 @@ func TestDefaultConcurrencyKeyUsesSessionID(t *testing.T) {
 	cache := newCache(t)
 
 	var seenConcurrencyKey string
+	var seenCrossSessionJoin bool
 	dagql.Fields[Query]{
 		dagql.NodeFuncWithDynamicInputs("defaultConcurrencyKey", func(context.Context, dagql.ObjectResult[Query], struct{}) (int, error) {
 			return 1, nil
 		}, func(_ context.Context, _ dagql.ObjectResult[Query], _ struct{}, req *dagql.CallRequest) error {
 			seenConcurrencyKey = req.ConcurrencyKey
+			seenCrossSessionJoin = req.CrossSessionJoin
 			return nil
 		}),
 	}.Install(srv)
@@ -3155,6 +3157,8 @@ func TestDefaultConcurrencyKeyUsesSessionID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, res, 1)
 	assert.Equal(t, seenConcurrencyKey, "dagql-test-session")
+	// A call keyed to its session may join a run of another session.
+	assert.Assert(t, seenCrossSessionJoin)
 }
 
 func TestImplicitInputCachePerSession(t *testing.T) {

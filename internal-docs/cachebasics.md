@@ -330,6 +330,204 @@ That lets equivalent in-flight calls from different clients in the same session
 be deduped together. Calls from different sessions have different default
 concurrency keys.
 
+### Joining a run of another session
+
+A call whose request sets `CrossSessionJoin`, and whose concurrency key is its
+own session, may also join a run that another session started, so two sessions
+that ask for the same work at the same time run it once. `preselect` sets the
+field, next to the concurrency key, for every call of a field, so a cacheable
+call may join unless something keeps it with its session:
+
+- a field's cache hook clears the field (`Check.__run` does, because whether a
+  check passes is learned only when it ends, and a failed check returns a
+  result bound to its session);
+- a hook extends the concurrency key beyond the session ID, as a module function
+  called on an agent's behalf does (`agentConcurrencyKey`), so the call joins
+  only calls with that key;
+- the call is not cached (`DoNotCache`), which runs inline and joins no run, or
+  it reads an item of a list (`ListItem`).
+
+A run that takes joins is indexed by its recipe digest and by its e-graph term
+digest. A call joins it only if the cache finds nothing against it among what is
+known before the run ends: the call's session holds every session resource that
+the run's input results (as they are now) and the results its resolver borrowed
+through require, and, for a join by term, the run's term is still the call's
+own. That does not say that the run's result will be usable, which only the
+result tells.
+
+The run belongs to the session that started it (its producer session), so it
+goes on, publishes and is released on that session's behalf even when other
+sessions have joined it. A caller of another session that joined it (a foreign
+waiter) gets, when the run publishes, the cache's ordinary decision for a hit,
+made with the waiter's own session and request, before any waiter wakes. A
+foreign waiter never gets the run's failure. When the run fails, or its
+publication fails, or the cache has nothing the waiter's session may use, the
+waiter makes the call itself, in a run of its own session, which no other
+session joins. A waiter that already holds a successful result keeps it,
+whatever happens to the producer's session afterwards. `SharedCallStats` counts
+the joins, and the calls that had to run themselves by reason, with how long
+they had waited.
+
+When the producer's session begins closing (its scope authority raises
+`Closing`, as the main client's shutdown or the session's removal does), the run
+takes no more joins, and the work that needs the session's client stops: the
+runtime of a module function, whichever it is (a container's exec or a Dang
+evaluation), runs under a context that `ModuleFunction.Call` derives with
+`engine.StopWhenSessionCloses`, which cancels it. Callers that joined before keep
+waiting. If the run then succeeds they get its result. If it fails, they make the
+call themselves, and the release counts as `producer_closed`.
+
+A run can also learn, while it goes on, that its result is not for a foreign
+waiter's session. It then releases that waiter at once, in the same way: the
+waiter makes the call itself, and the release counts under the reason below.
+
+- `session_bound`: the call is bound to its producer's session. The resolver says
+  so (`BindToSession`), or reads a call keyed to the session, as module loading
+  and a collection listing do (`CallScopes`). The run releases every foreign
+  waiter and leaves the shared indexes, so no other session joins it. Callers of
+  its own session still do.
+- `borrowed`: the resolver borrowed session resources (`RequireSessionResourcesOf`,
+  which a module function calls as its work records what it borrowed, not only
+  at its end) that the waiter's session lacks. A waiter whose session holds
+  them keeps waiting.
+- `reuse_declined`: the resolver declined reuse of its result (`DeclineReuse`).
+  Callers of the producer's session are released too, as they always were.
+
+The run excludes a waiter only until it begins to decide for it at its end: a
+waiter excluded before that gets no decision. The decision, once begun, is the
+waiter's outcome.
+
+### What a wait on a run shows in the trace
+
+A caller that waits on a run records the wait as a wait link on its own span
+(`EmitOTelWait`), and in the profile as a wait, when profiling is on. The run's
+publication has its own op and span, and goes on after the execution ended, so a
+wait of a caller that joined the run, which goes on through the publication, is
+recorded as two (`endCallWait`): one on the execution, which ends where the
+publication began, and one on the publication, from there, or from where the
+caller joined if that was later. A caller of the run's own session that joined
+splits as one of another session does. A wait that ends before the publication
+begins, or on a run whose publication has no op or span to wait on, is the one
+wait it always was, and so is the wait of the run's own caller: it waits on its
+own execution, inside its own row.
+
+A caller of another session also starts a span, `waiting on another session`
+(`dagger.io/wait.session`), when it joins, as a child of its own span. It ends
+it when the wait ends, however it ends: the run's end, the caller leaving, its
+session's release, or the run releasing it. The wait link is emitted only when
+the wait ends, so while the wait goes on, a view of the trace reads this span
+instead (`dagql/dagui`: the row shows "waiting on another session"). The span
+is internal and names nothing of the producer or its session. A call that joined
+a run is not a hit: its span is not `cached`, and its profile outcome is
+`joined`.
+
+### What a waiter's trace holds of the run
+
+While a caller of another session waits, its trace also shows what the run did:
+a copy of the spans and logs the run emits beneath its call, hung beneath the
+waiter's own call span, at the times they happened (a caller that joined late
+shows spans that began before its call). A session with no such waiter does
+nothing of this.
+
+The cache knows nothing of where telemetry is kept. A run's leader tells the hook
+(`RunTelemetry`, `dagql/cache_run_telemetry.go`) when the run begins, with the
+span of its own call. Each foreign waiter follows the run with the span of its
+own call, and stops the copy when its wait ends. `engine/server/run_telemetry.go`
+implements it: one goroutine per waiter reads the run's client store for what is
+beneath the run's call (`clientdb.SubtreeTail`), rewrites it for the waiter
+(`engine/telemetry/copy.go`), and posts it through the waiter's session as the
+waiter's own client would, so routing, the delivery of call frames and the
+publication to Cloud work as they do for anything the waiter emitted.
+
+A check function's output is the exception to "beneath the run's call": it hangs
+beneath the check's own span, which is not beneath the call that runs the function
+(`FieldSpec.CallerAttributedTelemetry`). When the engine made the call on its own
+behalf, as `Check.runFunction` does, that span is the check's alone, and the cache
+tells the hook of it (`RunSpans.Attribution`). When the leader's call and the
+waiter's both have one, the copy follows the leader's span as well
+(`clientdb.TailAlso`): the spans beneath it and its logs, except its direct
+children that report the leader's own calls of `Check.__run`
+(`core.CheckRunSpanName`), which the waiter's session makes for itself. What
+hangs directly on the leader's span hangs directly on the waiter's, as real
+children, and the end of the leader's output streams is not copied, since the
+waiter's span has streams of its own. A call made for a module function, which a
+Dang handle's direct selection of `__check_<fn>` is, is attributed to that
+function's span, which holds the function's other calls too, so it has no such
+span and its output is not copied.
+
+A copy is not the run's telemetry, and it says nothing the run's own would not
+show to the waiter:
+
+- A copy keeps only what the UI draws from, by an allowlist of attributes
+  (`copiedSpanAttrs`, `copiedLogAttrs`). It drops the cache's facts, wcprof,
+  checks, tests, modules, the engine's identity, and the run's origin. A span's
+  status becomes unset, and one that failed gets `dagger.io/telemetry.copy.error`
+  with its status message, which can be empty: the attribute is the mark of the
+  failure, and the run's failure is not the waiter's. A frontend shows a failed
+  copy as failed and a cut copy (`dagger.io/telemetry.copy.cut`, below) as
+  stopped (`Span.IsFailedCopy`, `Span.IsCutCopy`), and nothing above the copy
+  changes. Links and events are dropped, and the resource is the waiter's own
+  session's. Only text logs are copied.
+- A copy hangs beneath the waiter's call, under new span IDs
+  (`CopySpanID`), and carries `dagger.io/telemetry.copy`, which a reader treats
+  as what the run did, not as work of the session that shows it: no row's time
+  breakdown counts it (`dagql/dagui`), the remote cache reads none (`cacheSpanRow`),
+  and it is no call of the trace's own in the digest indexes, nor where the trace
+  begins (`DB.Epoch`): a copy keeps the time it happened, which may be before.
+- The frame of each copied call, and of the calls it references, is posted to
+  the waiter's store as a payload log, because the waiter's session never saw
+  them. A copied span names its call by `dagger.io/dag.digest`, with the frame
+  inline or, for a frame too large for a span, in the payload logs, so the copy
+  asks for every digest a copied span names but those of the profile's
+  operations. A frame can reach the run's store after the span that names it,
+  or after a frame that references it, so the copy asks again for the frames it
+  lacks whenever the store has changed.
+- The run cuts a waiter's copy where it excludes the waiter (`session_bound`,
+  `borrowed`, `cycle`, `reuse_declined`), before it goes on, and the waiter's
+  copy ends there, marked `dagger.io/telemetry.copy.cut`. A waiter that the run
+  has already left when it would follow gets no copy: `followRun` checks and
+  follows in one hold of `callsMu`, which the run also holds where it cuts. A
+  waiter that leaves before the run ends keeps what it has copied. So does one
+  that wakes without the run's own result (the run failed, or the result is not
+  usable by its session): it runs its call itself. Only a waiter that takes the
+  run's own result has the copy brought to the run's end first, which is one
+  flush of the run's session for all such waiters of the run.
+- A copy holds at most `runCopyMaxSpans` spans and `runCopyMaxLogBytes` bytes of
+  log rows. Past either, it posts a span saying so, and ends what it holds open.
+
+### Cycles between sessions
+
+Sharing can make work wait on itself through the runs of different sessions:
+A's `x` calls `y`, B's `y` calls `z`, and A's `z` calls `x`, and each call joins
+a run that already exists. No session alone recurses, so the call's own context
+does not show it. The cache keeps a wait graph for this
+(`dagql/cache_wait_graph.go`). Its nodes are the runs of calls and the attempts
+of lazy evaluations, and an edge says that the work of one node waits on another
+for as long as the wait lasts. The node a context runs the work of is
+`CurrentWaitNode(ctx)`. A module function's runtime and a process in an exec
+make their calls through a nested client, and those are new requests that carry
+nothing of the context they were started from, so the engine hands the node
+over, as it does the caller's recipe (`ContextWithWaitNode`, taken from
+`FunctionCall.ContextForRequests` and `ExecutionMetadata.ContextForRequests`).
+A node whose work is over records no wait, since what it left running, such as a
+service, makes its requests under it after its end, and the search follows no
+wait it recorded before: a run that is publishing waits on nothing, whatever a
+request its callback left behind still waits on.
+
+Every join looks for the cycle it would close, under `callsMu`:
+
+- A call of another session whose join would close a cycle is refused. It runs
+  its call itself, in a run of its own session, and waits on nothing. The cache
+  counts it in `SharedCallStats().CycleRefusals` and logs it.
+- Another join that closes a cycle that no join across sessions can end fails
+  with `ErrCacheRecursiveCall`, as a call that waits on itself always did, before
+  any waiter is released for a cycle that would stay.
+- Any other join goes on, and breaks every cycle it closed at the newest join
+  across sessions on it. The cache releases every foreign waiter on that edge, and
+  each makes its call itself, counted under the reason `cycle`.
+- A wait on a lazy evaluation is never refused. It breaks what it can at joins
+  across sessions, and a cycle with none keeps the handling it always had.
+
 ## The short mental model
 
 If you just need the shortest usable mental model, it is:

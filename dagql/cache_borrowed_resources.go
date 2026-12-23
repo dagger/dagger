@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -16,6 +17,10 @@ type borrowedResultsKey struct{}
 type borrowedResults struct {
 	mu      sync.Mutex
 	results []*sharedResult
+	// onBorrow runs, outside mu, each time results are added: the run whose
+	// resolver borrows learns what its result now requires while it goes on. Set
+	// before the resolver runs.
+	onBorrow func()
 }
 
 func (b *borrowedResults) load() []*sharedResult {
@@ -45,6 +50,11 @@ func (b *borrowedResults) load() []*sharedResult {
 // Results that require none add nothing. Like DeclinePersistence, it must
 // be called with the resolver's own context, and does nothing outside a
 // resolver the cache runs. Each result must be attached to the cache.
+//
+// A resolver can call it as it learns what it borrowed, not only at its end: the
+// callers of other sessions that joined the call, and whose sessions lack
+// what the result then requires, are released at once. A result that was
+// recorded already adds nothing.
 func RequireSessionResourcesOf(ctx context.Context, results ...AnyResult) error {
 	b, _ := ctx.Value(borrowedResultsKey{}).(*borrowedResults)
 	if b == nil {
@@ -62,8 +72,17 @@ func RequireSessionResourcesOf(ctx context.Context, results ...AnyResult) error 
 		shareds = append(shareds, shared)
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.results = append(b.results, shareds...)
+	added := false
+	for _, shared := range shareds {
+		if !slices.Contains(b.results, shared) {
+			b.results = append(b.results, shared)
+			added = true
+		}
+	}
+	b.mu.Unlock()
+	if added && b.onBorrow != nil {
+		b.onBorrow()
+	}
 	return nil
 }
 

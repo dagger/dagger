@@ -2621,6 +2621,12 @@ type FunctionCall struct {
 	// count as reads made under it.
 	readScope dagql.ReadScope
 
+	// waitNode is the run whose work is this function call
+	// (dagql.CurrentWaitNode), carried engine-side only like callerRecipe, for
+	// the same reason: the cache's wait graph puts the waits of the module's
+	// requests under it, to find a cycle between sessions.
+	waitNode dagql.WaitNode
+
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
 	// only like processSpan: the calls its module makes are the engine's own
@@ -2824,6 +2830,28 @@ func (fnCall *FunctionCall) ReadScope() dagql.ReadScope {
 	return fnCall.readScope
 }
 
+// WaitNode returns the run whose work this function call is, which the requests
+// its module makes carry (dagql.ContextWithWaitNode).
+func (fnCall *FunctionCall) WaitNode() dagql.WaitNode {
+	if fnCall == nil {
+		return dagql.WaitNode{}
+	}
+	return fnCall.waitNode
+}
+
+// ContextForRequests returns ctx carrying what the requests this function
+// call's module makes are made under: the function call as their caller, what
+// their part reads count as, and the run whose work the function call is. A
+// function call that has none of them, such as the nil one of an ordinary exec's
+// client, leaves ctx as it is, so what the exec's own requests carry stays.
+func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Context {
+	if caller := fnCall.CallerRecipe(); caller != "" {
+		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
+	}
+	ctx = dagql.ContextWithReadScope(ctx, fnCall.ReadScope())
+	return dagql.ContextWithWaitNode(ctx, fnCall.WaitNode())
+}
+
 // MarkOwnerSecretRead records that the call read a secret through its
 // owner's host with the owner's approval, for one agent (see
 // Server.AuthorizeSecret). The call's result is derived from that secret,
@@ -2927,6 +2955,30 @@ type functionCallReturn struct {
 	HasError bool
 }
 
+// APIView returns what the API shows of the call: the fields of its type, and
+// the means to return its result (returnValue, returnError), which reach the
+// call itself through its return state. It holds nothing of the run that
+// serves the call, such as its wait node, what its work borrowed, or the
+// closures that decline reuse of its result.
+//
+// The API's result of Query.currentFunctionCall is the view. The cache keeps
+// that result for as long as the session lives, while the engine drops its own
+// reference to the call when the client's work ends (releaseHeavyState in
+// engine/server). A result that held the call itself would keep the run
+// alive after that, for the rest of the session.
+func (fnCall *FunctionCall) APIView() *FunctionCall {
+	if fnCall == nil {
+		return nil
+	}
+	return &FunctionCall{
+		Name:        fnCall.Name,
+		ParentName:  fnCall.ParentName,
+		Parent:      fnCall.Parent,
+		InputArgs:   fnCall.InputArgs,
+		returnState: fnCall.returnState,
+	}
+}
+
 func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	fnCall.returnState = &functionCallReturnState{}
 	fnCall.ownerSecretRead = &atomic.Bool{}
@@ -2939,14 +2991,20 @@ func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 type functionCallBorrowed struct {
 	mu      sync.Mutex
 	results []dagql.AnyResult
+	// notify is told of each result as it is recorded, outside mu: the cache
+	// learns what the call's result requires while the call runs, not only when
+	// it ends.
+	notify func(dagql.AnyResult)
 }
 
 // trackBorrowing has the call record what its work borrows, so its result
 // can require it. A call of a module that declares git clients does: its
 // code may be lent the session's git credentials, which its key doesn't
-// name.
-func (fnCall *FunctionCall) trackBorrowing() {
-	fnCall.borrowed = &functionCallBorrowed{}
+// name. Each result is also told to notify as it is recorded, so that the
+// callers of other sessions that joined the call and lack what the result
+// requires are released at once (dagql.RequireSessionResourcesOf).
+func (fnCall *FunctionCall) trackBorrowing(notify func(dagql.AnyResult)) {
+	fnCall.borrowed = &functionCallBorrowed{notify: notify}
 }
 
 // TracksBorrowing reports whether the call records what its work borrows
@@ -2981,8 +3039,11 @@ func (fnCall *FunctionCall) NoteWorkResult(res dagql.AnyResult) {
 
 func (b *functionCallBorrowed) add(res dagql.AnyResult) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.results = append(b.results, res)
+	b.mu.Unlock()
+	if b.notify != nil {
+		b.notify(res)
+	}
 }
 
 func (fnCall *FunctionCall) borrowedResults() []dagql.AnyResult {

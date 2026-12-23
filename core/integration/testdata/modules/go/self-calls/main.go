@@ -83,3 +83,31 @@ func (m *Test) BoxTag(box *Box) string {
 func (m *Test) RelabeledTag(ctx context.Context) (string, error) {
 	return dag.Test().BoxTag(ctx, dag.Test().MakeBox("relabeled"))
 }
+
+// Loop calls itself with the same argument. The inner call is the outer call,
+// so it joins the outer call's run, which waits for it: the call fails instead
+// of waiting for ever.
+func (m *Test) Loop(ctx context.Context, tag string) (string, error) {
+	return dag.Test().Loop(ctx, tag)
+}
+
+// execLoopScript is what ExecLoop's exec runs: it has the session serve this
+// module, whose source its client sees at ".", and calls ExecLoop again with the
+// same argument.
+const execLoopScript = `apk add -q curl
+q() { curl -s -u "$DAGGER_SESSION_TOKEN:" -H 'Content-Type: application/json' -d "$1" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"; echo; }
+q '{"query":"{serveModule(address: \".\")}"}'
+q "{\"query\":\"{test{execLoop(tag: \\\"$TAG\\\")}}\"}"
+`
+
+// ExecLoop waits for an exec whose process calls ExecLoop again with the same
+// argument. The process's call joins this call's run, which waits for the exec:
+// the process's call fails instead of waiting for ever, and the exec prints the
+// reply that says why.
+func (m *Test) ExecLoop(ctx context.Context, tag string) (string, error) {
+	return dag.Container().
+		From("alpine:latest").
+		WithEnvVariable("TAG", tag).
+		WithExec([]string{"sh", "-c", execLoopScript}, dagger.ContainerWithExecOpts{ExperimentalPrivilegedNesting: true}).
+		Stdout(ctx)
+}

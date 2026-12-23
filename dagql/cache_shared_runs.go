@@ -1,0 +1,847 @@
+package dagql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	set "github.com/hashicorp/go-set/v3"
+	"github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/engine/slog"
+)
+
+// This file is how a call joins a run of another session.
+//
+// A call that misses the cache and finds no run of its own session to join can
+// wait on a running call of another session that is the same call: the one with
+// its recipe digest, or the one whose term is its term. The join is the cache's
+// own decision, made early. A foreign waiter checks what a cache hit would
+// check, as far as it can be known before the run ends, and the run makes the
+// rest of the decision for it, with the ordinary selection and claim of a hit,
+// when its result is published.
+//
+// A run takes callers of other sessions only if it is a shared run: the caller
+// that started it set CallRequest.CrossSessionJoin, and its concurrency key is
+// its session, so nothing narrower than the session decides who may share it.
+// Other runs keep joining only the calls that have their exact concurrency key.
+
+// errRunOwnCall tells a caller that waited on another session's run that the
+// run has no result for it. The caller runs the call itself, in a run of its
+// own session (getOrInitCallTakingOver).
+var errRunOwnCall = errors.New("the run it joined has no result for it")
+
+// maxSharedJoinChecks bounds how often one call looks for a shared run to
+// join. A look releases callsMu to check the run under the graph lock, and the
+// runs can change meanwhile.
+const maxSharedJoinChecks = 3
+
+// The reasons a foreign waiter is released to run its call itself, as the
+// engine counts them.
+const (
+	sharedReleaseRunFailed         = "run_failed"
+	sharedReleaseProducerClosed    = "producer_closed"
+	sharedReleasePublicationFailed = "publication_failed"
+	sharedReleaseNotUsable         = "not_usable"
+	sharedReleaseRecheckFailed     = "recheck_failed"
+	// The reasons a foreign waiter is released while the run goes on: the run's
+	// result became its producer's session's own, the run borrowed session
+	// resources the waiter's session lacks, or the run's resolver declined reuse
+	// of its result.
+	sharedReleaseSessionBound  = "session_bound"
+	sharedReleaseBorrowed      = "borrowed"
+	sharedReleaseReuseDeclined = "reuse_declined"
+)
+
+// requestIdentity is what a call's cache lookup derived from its request.
+type requestIdentity struct {
+	recipe    digest.Digest
+	self      digest.Digest
+	inputs    []digest.Digest
+	inputRefs []ResultCallStructuralInputRef
+}
+
+// foreignWaiter is a caller of another session that waits on a run.
+type foreignWaiter struct {
+	sessionID string
+	// ctx is the context of the waiter's call, which the run reads only to see
+	// that the waiter is still there before it decides for it.
+	ctx context.Context
+	// req is the waiter's request as the run reads it to decide for the waiter: a
+	// copy, with a copy of the cache evidence carrier, so that the run never
+	// touches what the waiter's own caller owns.
+	req      *CallRequest
+	identity requestIdentity
+	joinedAt time.Time
+	// waited is how long the waiter waited on the run: from joinedAt to the end of
+	// its wait, which is before it stops its copy of the run's telemetry. The
+	// waiter's own goroutine sets it, once, before it reads it.
+	waited time.Duration
+
+	// left is set under callsMu when the waiter stops waiting.
+	left bool
+
+	// releasedByDecline is set under callsMu when the run's resolver declines reuse
+	// of its result (DeclineReuse), in the hold that wakes the waiter through
+	// reuseDeclinedCh. From then the waiter waits on nothing that the run does, so
+	// it counts for nothing in the wait graph (activeForeign), and no exclusion
+	// claims it and closes excluded (excludeForeignLocked): the waiter then has one
+	// reason to stop, and runs its call itself as every caller the decline released
+	// does.
+	releasedByDecline bool
+
+	// excluded is closed, and excludedBy says why, when the run learns while it
+	// goes on that its result is not for the waiter's session: the waiter stops
+	// waiting and runs its call itself. Both are set under callsMu, by
+	// excludeForeignLocked, and not once the run has begun to decide for the waiter
+	// (deciding): the decision, which is the cache's own, is then the waiter's
+	// outcome.
+	excluded   chan struct{}
+	excludedBy string
+	deciding   bool
+
+	// joinSeq orders the joins of the cache, so that the newest of several waits
+	// can be told (checkJoinCycleLocked). Set under callsMu.
+	joinSeq uint64
+
+	// decision is made by the run before it wakes its waiters, and read by the
+	// waiter once it is woken.
+	decision foreignDecision
+
+	// runCopy is the waiter's copy of the run's telemetry, which the run cuts
+	// when it excludes the waiter. Set under callsMu, once the waiter follows
+	// the run.
+	runCopy RunTelemetryCopy
+}
+
+// foreignDecision is what a run decided for a foreign waiter when it published.
+type foreignDecision struct {
+	// hit is the entry the waiter may use, claimed for its session, if found. It
+	// is not found when the cache holds nothing the waiter may use.
+	hit   claimedHit
+	found bool
+	// joined is whether hit is the run's own result. Otherwise another entry won
+	// the selection, and the waiter has an ordinary hit.
+	joined bool
+	// err is why the waiter's own claim failed, which is the waiter's to return.
+	err error
+}
+
+// sharedRunProbe is what a call that may start or join a shared run learns
+// from the graph.
+type sharedRunProbe struct {
+	// term is the digest of the call's term, or "" when one of the call's inputs
+	// has no equivalence class yet, so that no term can be formed. A missing term
+	// is never a key.
+	term string
+	// read is whether the lookup of the call read term, in the same hold of the
+	// graph lock as its miss, so that the call takes the lock no second time
+	// before it looks for a run (probeSharedRun).
+	read bool
+}
+
+// sharedCandidate is a shared run that a call may join.
+type sharedCandidate struct {
+	oc *ongoingCall
+	// byTerm is whether the run was found by its term and not its recipe digest.
+	byTerm bool
+	// borrowed is how many results the run's resolver had borrowed session
+	// resources through when the candidate was checked. A join made after more
+	// are borrowed is checked again.
+	borrowed int
+}
+
+// probeTermLocked is the digest of the term of a call with the self digest self
+// and the input digests inputs, or "" when one of its inputs has no equivalence
+// class yet. The term is computed from the request even when the lookup stopped
+// early at a candidate under the recipe digest, so that the run a call then
+// starts can be found by it. egraphMu must be held.
+func (c *Cache) probeTermLocked(self digest.Digest, inputs []digest.Digest) string {
+	if classes, missing := c.termInputClassesLocked(inputs); missing < 0 {
+		return calcEgraphTermDigest(self, classes)
+	}
+	return ""
+}
+
+// probeSharedRun reads what the graph says of a call that may start or join a
+// shared run. A call whose lookup missed under the write lock reads it here,
+// since the lookup did not.
+func (c *Cache) probeSharedRun(ctx context.Context, id requestIdentity) sharedRunProbe {
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	return sharedRunProbe{term: c.probeTermLocked(id.self, id.inputs)}
+}
+
+// unionRequiredResources adds what res requires to the set into, which it may
+// return as it is or as a new set.
+func unionRequiredResources(into *set.TreeSet[SessionResourceHandle], res *sharedResult) *set.TreeSet[SessionResourceHandle] {
+	if res == nil || res.requiredSessionResources == nil || res.requiredSessionResources.Empty() {
+		return into
+	}
+	if into == nil {
+		return res.requiredSessionResources.Copy()
+	}
+	return into.Union(res.requiredSessionResources).(*set.TreeSet[SessionResourceHandle])
+}
+
+// frameResultIDs returns the ids of the cached results that a call's frame
+// refers to: its receiver, its module, and the results in its arguments and
+// implicit inputs, following the recipes that those carry inline.
+func frameResultIDs(frame *ResultCall) []sharedResultID {
+	var (
+		ids        []sharedResultID
+		seenIDs    = map[sharedResultID]struct{}{}
+		seenFrames = map[*ResultCall]struct{}{}
+		walkFrame  func(*ResultCall)
+		walkRef    func(*ResultCallRef)
+		walkLit    func(*ResultCallLiteral)
+	)
+	walkRef = func(ref *ResultCallRef) {
+		switch {
+		case ref == nil:
+		case ref.Call != nil:
+			walkFrame(ref.Call)
+		case ref.ResultID != 0:
+			id := sharedResultID(ref.ResultID)
+			if _, seen := seenIDs[id]; !seen {
+				seenIDs[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	walkLit = func(lit *ResultCallLiteral) {
+		if lit == nil {
+			return
+		}
+		switch lit.Kind {
+		case ResultCallLiteralKindResultRef:
+			walkRef(lit.ResultRef)
+		case ResultCallLiteralKindList:
+			for _, item := range lit.ListItems {
+				walkLit(item)
+			}
+		case ResultCallLiteralKindObject:
+			for _, field := range lit.ObjectFields {
+				if field != nil {
+					walkLit(field.Value)
+				}
+			}
+		}
+	}
+	walkFrame = func(f *ResultCall) {
+		if f == nil {
+			return
+		}
+		if _, seen := seenFrames[f]; seen {
+			return
+		}
+		seenFrames[f] = struct{}{}
+		walkRef(f.Receiver)
+		if f.Module != nil {
+			walkRef(f.Module.ResultRef)
+		}
+		for _, arg := range f.Args {
+			if arg != nil {
+				walkLit(arg.Value)
+			}
+		}
+		for _, input := range f.ImplicitInputs {
+			if input != nil {
+				walkLit(input.Value)
+			}
+		}
+	}
+	walkFrame(frame)
+	return ids
+}
+
+// sessionHoldsAll reports whether the session holds every session resource
+// handle in required.
+func (c *Cache) sessionHoldsAll(sessionID string, required *set.TreeSet[SessionResourceHandle]) bool {
+	if required == nil || required.Empty() {
+		return true
+	}
+	// The set is immutable once published (BindSessionResource replaces it), so
+	// it can be read after sessionMu is dropped.
+	c.sessionMu.Lock()
+	available := c.sessionHandlesBySession[sessionID]
+	c.sessionMu.Unlock()
+	if available == nil {
+		return false
+	}
+	return available.Subset(required)
+}
+
+// indexSharedRunLocked makes oc, the run of a call that takes callers of other
+// sessions, findable by its recipe digest and by its term. The first run to
+// take a key keeps it while it takes joins, and a run that finds its key taken
+// stays the session's own. A run takes over a slot from a run that no longer
+// takes joins: for a term slot, a run the call's join checks found stale
+// (stale), if the slot still holds it, and for either slot, a run whose
+// producer's session is closing. callsMu must be held.
+func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe sharedRunProbe, stale []*ongoingCall) {
+	oc.sharedRecipe = id.recipe
+	oc.sharedTerm = probe.term
+	oc.termSelf = id.self
+	oc.termInputs = id.inputs
+	if c.sharedRunsByRecipe == nil {
+		c.sharedRunsByRecipe = make(map[digest.Digest]*ongoingCall)
+	}
+	if c.sharedRunsByTerm == nil {
+		c.sharedRunsByTerm = make(map[string]*ongoingCall)
+	}
+	if holder, taken := c.sharedRunsByRecipe[id.recipe]; !taken || holder.clientScopeLease.SessionClosing() {
+		c.sharedRunsByRecipe[id.recipe] = oc
+	}
+	if probe.term != "" {
+		if holder, taken := c.sharedRunsByTerm[probe.term]; !taken || slices.Contains(stale, holder) || holder.clientScopeLease.SessionClosing() {
+			c.sharedRunsByTerm[probe.term] = oc
+		}
+	}
+}
+
+// unindexSharedRunLocked takes oc out of the indexes of shared runs. callsMu
+// must be held.
+func (c *Cache) unindexSharedRunLocked(oc *ongoingCall) {
+	if oc.sharedRecipe != "" && c.sharedRunsByRecipe[oc.sharedRecipe] == oc {
+		delete(c.sharedRunsByRecipe, oc.sharedRecipe)
+	}
+	if oc.sharedTerm != "" && c.sharedRunsByTerm[oc.sharedTerm] == oc {
+		delete(c.sharedRunsByTerm, oc.sharedTerm)
+	}
+}
+
+// sharedRunIndexedLocked reports whether oc is findable in either index of
+// shared runs, and takes joins: a run whose producer's session is closing stays
+// in the indexes until a live run takes its slot or it ends, but takes none.
+// callsMu must be held.
+func (c *Cache) sharedRunIndexedLocked(oc *ongoingCall) bool {
+	return oc.sharedRecipe != "" && !oc.clientScopeLease.SessionClosing() &&
+		(c.sharedRunsByRecipe[oc.sharedRecipe] == oc || oc.sharedTerm != "" && c.sharedRunsByTerm[oc.sharedTerm] == oc)
+}
+
+// sharedCandidatesLocked returns the shared runs of other sessions that a call
+// of the session may join, the one with its recipe digest first. A run whose
+// producer's session is closing takes no more joins: the work that needs that
+// session stops, so a call that joined it would wait for a run that is likely
+// to end in a failure. Callers that joined before keep waiting. callsMu must be
+// held.
+func (c *Cache) sharedCandidatesLocked(sessionID string, recipe digest.Digest, term string) []sharedCandidate {
+	usable := func(oc *ongoingCall) bool {
+		return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
+	}
+	var cands []sharedCandidate
+	byRecipe := c.sharedRunsByRecipe[recipe]
+	if usable(byRecipe) {
+		cands = append(cands, sharedCandidate{oc: byRecipe})
+	}
+	// Term joins are only across sessions: within one session, a term join could
+	// make a call wait on itself where today it can't.
+	if term != "" {
+		if byTerm := c.sharedRunsByTerm[term]; usable(byTerm) && byTerm != byRecipe {
+			cands = append(cands, sharedCandidate{oc: byTerm, byTerm: true})
+		}
+	}
+	return cands
+}
+
+// sharedCandidateUsableLocked reports whether a candidate that was checked is
+// still one the call may join. callsMu must be held.
+func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandidate, recipe digest.Digest, term string) bool {
+	oc := cand.oc
+	if oc.joinClosed || oc.producerSession == sessionID {
+		return false
+	}
+	if cand.byTerm {
+		if c.sharedRunsByTerm[term] != oc {
+			return false
+		}
+	} else if c.sharedRunsByRecipe[recipe] != oc {
+		return false
+	}
+	return len(oc.borrowed.load()) == cand.borrowed
+}
+
+// confirmSharedCandidates checks, with the graph read lock held for all of it,
+// each run the call may join, and returns the first it may. It checks what a
+// cache hit would check, as far as it can be known before the run ends:
+//
+//   - the session holds every session resource handle that the run's input
+//     results require now, and that the results the run's resolver borrowed
+//     session resources through require;
+//   - a run found by its term is the call's own: the cache reuses the number of
+//     a freed equivalence class for a new one, so the term a run was indexed by
+//     can later stand for other inputs, and both calls' terms are formed again
+//     now. The call's own lookup would also have stopped earlier, at an entry
+//     under its recipe digest or one of its extra digests, so a call that has
+//     one does not join by term.
+//
+// It also returns the runs found by their term whose own term no longer owns
+// the key they are indexed under (termStaleLocked), whatever else the call
+// would have found wrong with them: a run the call may not join for any other
+// reason is not stale.
+func (c *Cache) confirmSharedCandidates(ctx context.Context, sessionID string, req *CallRequest, id requestIdentity, cands []sharedCandidate) (join *sharedCandidate, stale []*ongoingCall) {
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	nowUnix := c.clockNow().Unix()
+	for i := range cands {
+		cand := &cands[i]
+		oc := cand.oc
+		if cand.byTerm && c.termStaleLocked(oc) {
+			stale = append(stale, oc)
+			continue
+		}
+		borrowed := oc.borrowed.load()
+		cand.borrowed = len(borrowed)
+		if !c.sessionHoldsAll(sessionID, c.requiredByRunLocked(oc, borrowed)) {
+			continue
+		}
+		if cand.byTerm && !c.termJoinHoldsLocked(req, id, oc, nowUnix) {
+			continue
+		}
+		return cand, stale
+	}
+	return nil, stale
+}
+
+// termStaleLocked reports whether the run's own term no longer owns the key it
+// is indexed under: one of its inputs has no class now, or its inputs are in
+// other classes than when it started. The caller holds the graph lock.
+func (c *Cache) termStaleLocked(oc *ongoingCall) bool {
+	classes, missing := c.termInputClassesLocked(oc.termInputs)
+	return missing >= 0 || calcEgraphTermDigest(oc.termSelf, classes) != oc.sharedTerm
+}
+
+// termJoinHoldsLocked reports whether the call's term is the run's, as both are
+// now. The caller holds the graph lock.
+func (c *Cache) termJoinHoldsLocked(req *CallRequest, id requestIdentity, oc *ongoingCall, nowUnix int64) bool {
+	if match := c.lookupMatchForDigestsLocked(id.recipe, req.ResultCall.ExtraDigests, nowUnix); match.candidates != nil && !match.candidates.Empty() {
+		return false
+	}
+	classes, missing := c.termInputClassesLocked(id.inputs)
+	if missing >= 0 {
+		return false
+	}
+	runClasses, runMissing := c.termInputClassesLocked(oc.termInputs)
+	if runMissing >= 0 {
+		return false
+	}
+	return calcEgraphTermDigest(id.self, classes) == calcEgraphTermDigest(oc.termSelf, runClasses)
+}
+
+// joinRunLocked admits a call as a waiter of oc. A caller of another session
+// than the run's is a foreign waiter, which the run decides for when it
+// publishes, and which is returned. callsMu must be held.
+func (c *Cache) joinRunLocked(ctx context.Context, oc *ongoingCall, sessionID string, req *CallRequest, id requestIdentity) (*foreignWaiter, error) {
+	// Calls can reach each other, each through the other's work: joining oc,
+	// whose work waits on this call's, would leave both waiting forever. The
+	// wait graph tells, and a cycle is broken, or refused, or fails the call
+	// (checkJoinCycleLocked).
+	if err := c.checkJoinCycleLocked(ctx, oc, sessionID != oc.producerSession); err != nil {
+		return nil, err
+	}
+	oc.waiters++
+	if sessionID == oc.producerSession {
+		addWaitLocked(ctx, oc, true, nil)
+		if req.IsPersistable {
+			oc.isPersistable.Store(true)
+		}
+		return nil, nil
+	}
+	// A foreign waiter never marks the run persistable: it might be cancelled or
+	// released, and the producer's result would then be persisted for nobody. Its
+	// own claim applies its own persistence request, as a cache hit does.
+	scratch := *req
+	if ev := req.CacheEvidence; ev != nil {
+		own := *ev
+		scratch.CacheEvidence = &own
+	}
+	c.waitSeq++
+	fw := &foreignWaiter{
+		sessionID: sessionID,
+		excluded:  make(chan struct{}),
+		ctx:       ctx,
+		req:       &scratch,
+		identity:  id,
+		joinedAt:  time.Now(),
+		joinSeq:   c.waitSeq,
+	}
+	addWaitLocked(ctx, oc, true, fw)
+	oc.foreign = append(oc.foreign, fw)
+	oc.foreignActive.Add(1)
+	c.sharedJoins.Add(1)
+	return fw, nil
+}
+
+// leaveRunLocked ends a waiter's wait on oc. callsMu must be held.
+func (c *Cache) leaveRunLocked(oc *ongoingCall, fw *foreignWaiter) {
+	oc.waiters--
+	if fw != nil && !fw.left {
+		fw.left = true
+		oc.foreignActive.Add(-1)
+	}
+}
+
+// foreignWaitersLocked returns the foreign waiters of oc that are still
+// waiting. callsMu must be held.
+func (oc *ongoingCall) foreignWaitersLocked() []*foreignWaiter {
+	var waiting []*foreignWaiter
+	for _, fw := range oc.foreign {
+		if !fw.left {
+			waiting = append(waiting, fw)
+		}
+	}
+	return waiting
+}
+
+// excludeForeignLocked releases a foreign waiter from the run it waits on, for
+// the reason: the run has learned that its result is not for the waiter's
+// session, or that the waiter closes a cycle between runs, so the waiter need
+// not wait for the end to run its call itself. A waiter that left, that was
+// excluded already, that the run released by declining reuse, or that the run
+// has begun to decide for stays as it is. callsMu must be held.
+func excludeForeignLocked(fw *foreignWaiter, reason string) {
+	if fw.deciding || !activeForeign(fw) {
+		return
+	}
+	fw.excludedBy = reason
+	// The run goes on to use what the waiter's session lacks, or to wait on what
+	// the waiter's own call reaches, and the waiter wakes after that: its copy
+	// of the run's telemetry ends here, so nothing the run does after this point
+	// reaches the waiter's trace.
+	cutCopyLocked(fw)
+	close(fw.excluded)
+}
+
+// excludedReason is why the run excluded the foreign waiter, or "" if it did
+// not.
+func (c *Cache) excludedReason(fw *foreignWaiter) string {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	return fw.excludedBy
+}
+
+// bindRunToProducer is what a run does when its call is known to be bound to
+// the producer's session: no other session is served its result, so no call of
+// another session joins it from now on, and the callers of other sessions that
+// joined are released at once, to run their calls themselves. Callers of the
+// producer's own session keep joining it.
+func (c *Cache) bindRunToProducer(oc *ongoingCall) {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	c.unindexSharedRunLocked(oc)
+	for _, fw := range oc.foreignWaitersLocked() {
+		excludeForeignLocked(fw, sharedReleaseSessionBound)
+	}
+}
+
+// resultInputIDs are the cached results the run's call refers to in its frame,
+// including those its inline recipes refer to. What they require of a session is
+// read when a call joins the run, not when the run starts, since an equivalent
+// input can carry other requirements and they can grow while the run goes. The
+// frame is read on first use, not when the run starts: a run no other session
+// asks to join never needs it.
+func (oc *ongoingCall) resultInputIDs() []sharedResultID {
+	oc.inputIDsOnce.Do(func() { oc.inputIDs = frameResultIDs(oc.producerReq.ResultCall) })
+	return oc.inputIDs
+}
+
+// requiredByRunLocked is the session resource handles that the run's result
+// requires so far: what its input results require now, and what the results its
+// resolver borrowed session resources through require. The caller holds the
+// graph lock.
+func (c *Cache) requiredByRunLocked(oc *ongoingCall, borrowed []*sharedResult) *set.TreeSet[SessionResourceHandle] {
+	var required *set.TreeSet[SessionResourceHandle]
+	for _, inputID := range oc.resultInputIDs() {
+		required = unionRequiredResources(required, c.resultsByID[inputID])
+	}
+	for _, res := range borrowed {
+		required = unionRequiredResources(required, res)
+	}
+	return required
+}
+
+// releaseWaitersLackingBorrowed is what a run does when its resolver borrowed
+// session resources through more results: the callers of other sessions that
+// joined and whose sessions lack a handle that the run's result now requires
+// are released at once, to run their calls themselves. The others keep
+// waiting. A call that joins later is checked against the same requirements
+// (confirmSharedCandidates).
+func (c *Cache) releaseWaitersLackingBorrowed(oc *ongoingCall) {
+	c.callsMu.Lock()
+	waiters := oc.foreignWaitersLocked()
+	c.callsMu.Unlock()
+	if len(waiters) == 0 {
+		return
+	}
+	read := c.lookupReadLockGraph(oc.sharedWorkCtx)
+	required := c.requiredByRunLocked(oc, oc.borrowed.load())
+	read.Unlock()
+	var lacking []*foreignWaiter
+	for _, fw := range waiters {
+		if !c.sessionHoldsAll(fw.sessionID, required) {
+			lacking = append(lacking, fw)
+		}
+	}
+	if len(lacking) == 0 {
+		return
+	}
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	for _, fw := range lacking {
+		excludeForeignLocked(fw, sharedReleaseBorrowed)
+	}
+}
+
+// decideForeignWaiters makes the cache's ordinary decision for each foreign
+// waiter of a run whose result is published, before the waiters are woken: the
+// same candidate gathering, selection and claim as a hit, with the waiter's own
+// session, request and persistence request. The handoff hold pins the run's
+// result meanwhile. A waiter woken after it can't turn into a miss, and an
+// entry another waiter's decision or the cache's own preference chooses over the
+// run's is an ordinary hit.
+//
+// A waiter that left before its turn, whose caller was cancelled, or whose
+// session was released gets no decision, so a departure never shortens an
+// entry's expiry or teaches it a recipe afterwards. The decision of a waiter
+// that is still there runs inside an operation of its session, so releasing the
+// session waits for it, as it does for any call of the session.
+//
+// The operation ends with the decision, before any waiter is woken, so that a
+// waiter that returns and releases its session finds nothing of the run on it
+// and its release cleans the session up itself, as it does for the producer's.
+// An operation whose session was released meanwhile ends after the waiters are
+// woken (finishForeignOperations), because ending it starts the cleanup of the
+// session, which can take long.
+func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waiters []*foreignWaiter) {
+	for _, fw := range waiters {
+		if !c.foreignWaiterStillWaiting(fw) {
+			continue
+		}
+		op, err := c.beginSessionOperation(fw.sessionID)
+		if err != nil {
+			fw.decision = foreignDecision{err: err}
+			continue
+		}
+		if c.testBeforeForeignDecision != nil {
+			c.testBeforeForeignDecision(fw.sessionID)
+		}
+		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil)
+		switch {
+		case err != nil:
+			fw.decision = foreignDecision{err: err}
+		case !found:
+			// The cache holds nothing the waiter's session may use.
+		default:
+			joined := hit.shared == oc.res
+			if joined {
+				// The run's own result is not a hit: the waiter waited for it.
+				hit.res = Result[Typed]{shared: hit.shared}
+			}
+			fw.decision = foreignDecision{hit: hit, found: true, joined: joined}
+		}
+		if op.sessionReleased() {
+			oc.foreignOperations = append(oc.foreignOperations, op)
+		} else {
+			op.finish(false)
+		}
+	}
+}
+
+// foreignWaiterStillWaiting reports whether a foreign waiter is still waiting:
+// it has not left, the run has neither excluded it nor released it by declining
+// reuse, its caller is not cancelled, and its session is not released. A waiter
+// that is still waiting is then one the run decides for.
+func (c *Cache) foreignWaiterStillWaiting(fw *foreignWaiter) bool {
+	c.callsMu.Lock()
+	waiting := activeForeign(fw)
+	if waiting {
+		// From here the run's decision is the waiter's outcome: an exclusion that
+		// comes after it changes nothing (excludeForeignLocked).
+		fw.deciding = true
+	}
+	c.callsMu.Unlock()
+	return waiting && fw.ctx.Err() == nil && !c.sessionIsReleased(fw.sessionID)
+}
+
+// sessionIsReleased reports whether the session's release has begun.
+func (c *Cache) sessionIsReleased(sessionID string) bool {
+	state := c.sessionLifecycle(sessionID)
+	return state != nil && state.lifecycle.Load()&cacheSessionReleasedBit != 0
+}
+
+// finishForeignOperations ends the operations that the run began on the sessions
+// of its foreign waiters and that outlasted the decisions.
+func (oc *ongoingCall) finishForeignOperations() {
+	for _, op := range oc.foreignOperations {
+		op.finish(false)
+	}
+	oc.foreignOperations = nil
+}
+
+// finishForeignWait ends the wait of a foreign waiter once its run is over. The
+// run's failure is never passed on to it, since nothing in a failure says
+// whether the waiter's own session would have failed too: it runs its call
+// itself. So does a waiter that the cache has nothing for, or whose hit fails
+// its recheck. An error of its own claim or load is returned. Nothing the run
+// owns, such as the release of its value, is the waiter's error.
+func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolver TypeResolver, oc *ongoingCall, req *CallRequest, fw *foreignWaiter) (AnyResult, error) {
+	var reason string
+	switch excluded := c.excludedReason(fw); {
+	case excluded != "":
+		// The run excluded the waiter while it went on, and decided nothing for
+		// it. Its wait ended with the run's only because both were ready.
+		reason = excluded
+	case oc.err != nil:
+		reason = sharedReleaseRunFailed
+		if oc.producerClosed {
+			reason = sharedReleaseProducerClosed
+		}
+	case oc.initCompletedResultErr != nil:
+		reason = sharedReleasePublicationFailed
+		if oc.producerClosed {
+			reason = sharedReleaseProducerClosed
+		}
+	case oc.res == nil:
+		reason = sharedReleaseRunFailed
+	case fw.decision.err != nil:
+		// The waiter's own claim failed: that is the waiter's error, whatever the
+		// run did.
+		c.leaveForeign(oc, fw, nil)
+		return nil, fw.decision.err
+	case !fw.decision.found:
+		reason = sharedReleaseNotUsable
+	}
+	if reason != "" {
+		// The failed run's last waiter ends what is left of it, as it does within
+		// a session.
+		c.leaveForeign(oc, fw, oc.err)
+		c.noteSharedRelease(ctx, oc, sessionID, reason, fw.waited)
+		return nil, errRunOwnCall
+	}
+
+	hit := fw.decision.hit
+	if ev := req.CacheEvidence; ev != nil && fw.req.CacheEvidence != nil {
+		// The facts of the decision the run made for this waiter.
+		*ev = *fw.req.CacheEvidence
+		if fw.decision.joined {
+			ev.Outcome = CacheOutcomeJoined
+			ev.Adopted = oc.adopted
+			ev.AdoptedRemote = oc.adoptedRemote
+			ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
+			ev.KeptOverRemote = oc.keptOverRemote
+			ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
+		} else {
+			ev.Outcome = CacheOutcomeHit
+		}
+	}
+	res, ok, err := c.finishHit(ctx, sessionID, resolver, req, hit)
+	c.leaveForeign(oc, fw, nil)
+	switch {
+	case err != nil:
+		// The waiter's own load failed: that is the waiter's error, and it never
+		// starts another run.
+		return nil, err
+	case !ok:
+		// The hit can't be served: the call runs instead, as for any hit.
+		c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseRecheckFailed, fw.waited)
+		return nil, errRunOwnCall
+	}
+	c.captureSessionLazySpanContext(ctx, sessionID, res)
+	c.captureSessionResultInstallSpan(ctx, sessionID, res)
+	return res, nil
+}
+
+// leaveForeign ends a foreign waiter's wait on a run that is over. If it is the
+// last waiter and the run failed, it cancels what is left of the run, and if the
+// run holds a result, it releases the hold on it. Releasing the hold can
+// collect the producer's value and run its release hook, and what that hook
+// returns is the producer's, not the waiter's: it is recorded against the
+// producer's session.
+func (c *Cache) leaveForeign(oc *ongoingCall, fw *foreignWaiter, failure error) {
+	c.callsMu.Lock()
+	c.leaveRunLocked(oc, fw)
+	lastWaiter := oc.waiters == 0
+	if lastWaiter && failure != nil {
+		c.retireOngoingCallLocked(oc)
+		oc.cancel(failure)
+	}
+	c.callsMu.Unlock()
+	if lastWaiter && oc.handoffHoldActive {
+		c.releaseHandoffForForeignWaiter(oc)
+	}
+}
+
+// releaseHandoffForForeignWaiter releases the hold on the run's published
+// result for a foreign waiter that was the last to leave. The release runs in
+// the run's own context, since the hooks it runs are the producer's.
+func (c *Cache) releaseHandoffForForeignWaiter(oc *ongoingCall) {
+	if err := c.releaseOngoingCallHandoff(context.WithoutCancel(oc.sharedWorkCtx), oc); err != nil {
+		c.recordReleaseCleanupError(oc.producerSession, false, fmt.Errorf("release the published result's hold: %w", err))
+	}
+}
+
+// SharedCallStats are the engine's counts of how calls shared runs across
+// sessions.
+type SharedCallStats struct {
+	// Joins is how many calls waited on a run of another session.
+	Joins uint64
+	// Releases is how many of those had to run their call themselves, by reason,
+	// and ReleaseWait is how long they had waited in all.
+	Releases    map[string]uint64
+	ReleaseWait time.Duration
+	// Running is how many shared runs are taking joins now.
+	Running int
+	// CycleRefusals is how many calls of other sessions were refused a join
+	// because it would have closed a cycle between runs, and ran their calls
+	// themselves without waiting.
+	CycleRefusals uint64
+}
+
+// SharedCallStats returns the counts of shared calls so far.
+func (c *Cache) SharedCallStats() SharedCallStats {
+	stats := SharedCallStats{Joins: c.sharedJoins.Load(), CycleRefusals: c.sharedCycleRefusals.Load()}
+	c.sharedReleaseMu.Lock()
+	stats.Releases = make(map[string]uint64, len(c.sharedReleases))
+	for reason, n := range c.sharedReleases {
+		stats.Releases[reason] = n
+	}
+	stats.ReleaseWait = c.sharedReleaseWait
+	c.sharedReleaseMu.Unlock()
+	c.callsMu.Lock()
+	running := make(map[*ongoingCall]struct{}, len(c.sharedRunsByRecipe)+len(c.sharedRunsByTerm))
+	for _, oc := range c.sharedRunsByRecipe {
+		if !oc.clientScopeLease.SessionClosing() {
+			running[oc] = struct{}{}
+		}
+	}
+	for _, oc := range c.sharedRunsByTerm {
+		if !oc.clientScopeLease.SessionClosing() {
+			running[oc] = struct{}{}
+		}
+	}
+	stats.Running = len(running)
+	c.callsMu.Unlock()
+	return stats
+}
+
+// noteSharedRelease counts a foreign waiter that was released to run its call
+// itself, and logs it once, with how long it had waited.
+func (c *Cache) noteSharedRelease(ctx context.Context, oc *ongoingCall, sessionID, reason string, waited time.Duration) {
+	c.sharedReleaseMu.Lock()
+	if c.sharedReleases == nil {
+		c.sharedReleases = make(map[string]uint64)
+	}
+	c.sharedReleases[reason]++
+	c.sharedReleaseWait += waited
+	c.sharedReleaseMu.Unlock()
+	slog.InfoContext(ctx, "a call that joined another session's run runs the call itself",
+		"reason", reason,
+		"waited", waited,
+		"key", oc.callConcurrencyKeys.callKey,
+		"producerSession", oc.producerSession,
+		"session", sessionID,
+	)
+}

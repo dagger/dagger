@@ -18,6 +18,27 @@ type persistDecline struct {
 	// the callers that joined the call, which can't be answered with a result
 	// of its own. Set before the resolver runs.
 	raise func()
+	// bindRun runs once, when the call is first known to be bound to its
+	// session, whether the resolver bound it (BindToSession) or a call it made
+	// shows that it will (CallScopes): no other session can be served the
+	// result, so the callers of other sessions that joined the call are
+	// released. Set before the resolver runs.
+	bindRun     func()
+	bindRunOnce atomic.Bool
+}
+
+// announceBound runs bindRun, if it has not run.
+func (d *persistDecline) announceBound() {
+	if d != nil && d.bindRun != nil && d.bindRunOnce.CompareAndSwap(false, true) {
+		d.bindRun()
+	}
+}
+
+// announceBoundRun tells the call whose resolver runs under ctx that its result
+// will be bound to its session (persistDecline.announceBound).
+func announceBoundRun(ctx context.Context) {
+	d, _ := ctx.Value(persistDeclineKey{}).(*persistDecline)
+	d.announceBound()
 }
 
 func (d *persistDecline) isDeclined() bool { return d != nil && d.declined.Load() }
@@ -56,6 +77,7 @@ func BindToSession(ctx context.Context) {
 	if d, _ := ctx.Value(persistDeclineKey{}).(*persistDecline); d != nil {
 		d.declined.Store(true)
 		d.bound.Store(true)
+		d.announceBound()
 	}
 }
 

@@ -1,0 +1,1600 @@
+package dagql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+	"gotest.tools/v3/assert"
+)
+
+// cacheTestShare drives calls of several sessions that may share one run. Each
+// call is keyed to its session and allows cross-session joins, as a call of
+// the engine will, so the cache decides who joins whom.
+type cacheTestShare struct {
+	t     *testing.T
+	cache *Cache
+	frame *ResultCall
+
+	// callbacks counts the callbacks that ran, and valueReleases the values
+	// that the cache released.
+	callbacks     atomic.Int32
+	valueReleases atomic.Int32
+
+	// sessions are the sessions that the test made calls from.
+	sessions sync.Map
+}
+
+func newCacheTestShare(t *testing.T, name string, opts ...CacheOption) *cacheTestShare {
+	t.Helper()
+	cache, err := NewCache(t.Context(), "", nil, nil, opts...)
+	assert.NilError(t, err)
+	f := &cacheTestShare{t: t, cache: cache, frame: cacheTestIntCall(name)}
+	// However the test ends, no run it started is left behind: a callback that
+	// ran after the test completed would fail it from another goroutine, which
+	// kills the package's whole test binary instead of failing the test.
+	t.Cleanup(f.settle)
+	return f
+}
+
+func (f *cacheTestShare) ctx(session string) context.Context {
+	f.sessions.Store(session, struct{}{})
+	return ContextWithCache(cacheTestSessionContext(f.t.Context(), session), f.cache)
+}
+
+// settle releases the sessions the test made calls from and waits for each
+// release, which waits for the runs the session started.
+func (f *cacheTestShare) settle() {
+	f.sessions.Range(func(key, _ any) bool {
+		session := key.(string)
+		ctx := ContextWithCache(cacheTestSessionContext(context.Background(), session), f.cache)
+		assert.Check(f.t, f.cache.ReleaseSession(ctx, session))
+		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		assert.Check(f.t, f.cache.WaitSessionRelease(waitCtx, session), "the release of session %q did not finish", session)
+		return true
+	})
+}
+
+// request is the request of the shared call from the session.
+func (f *cacheTestShare) request(session string) *CallRequest {
+	return &CallRequest{ResultCall: f.frame.clone(), ConcurrencyKey: session, CrossSessionJoin: true}
+}
+
+// call makes the shared call from the session and reports its end.
+func (f *cacheTestShare) call(ctx context.Context, session string, req *CallRequest, fn func(context.Context) (AnyResult, error)) <-chan cacheTestCallOutcome {
+	return f.callResolving(ctx, session, noopTypeResolver{}, req, fn)
+}
+
+// callResolving is call with the session's own type resolver.
+func (f *cacheTestShare) callResolving(ctx context.Context, session string, resolver TypeResolver, req *CallRequest, fn func(context.Context) (AnyResult, error)) <-chan cacheTestCallOutcome {
+	out := make(chan cacheTestCallOutcome, 1)
+	go func() {
+		res, err := f.cache.GetOrInitCall(ctx, session, resolver, req, fn)
+		out <- cacheTestCallOutcome{res: res, err: err}
+	}()
+	return out
+}
+
+func (f *cacheTestShare) receive(out <-chan cacheTestCallOutcome, what string) cacheTestCallOutcome {
+	f.t.Helper()
+	select {
+	case got := <-out:
+		return got
+	case <-time.After(10 * time.Second):
+		f.t.Fatalf("timed out waiting for %s", what)
+		return cacheTestCallOutcome{}
+	}
+}
+
+// value returns the value of a call: the result of the request's own call,
+// which counts its own release.
+func (f *cacheTestShare) value(req *CallRequest, v int) AnyResult {
+	return cacheTestIntResultWithOnRelease(req.ResultCall, v, func(context.Context) error {
+		f.valueReleases.Add(1)
+		return nil
+	})
+}
+
+// immediate is a callback that answers the request with v at once.
+func (f *cacheTestShare) immediate(req *CallRequest, v int) func(context.Context) (AnyResult, error) {
+	return func(context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		return f.value(req, v), nil
+	}
+}
+
+// cacheTestGate is a callback that parks until the test lets it return.
+type cacheTestGate struct {
+	started chan struct{}
+	proceed chan struct{}
+	once    sync.Once
+	let     sync.Once
+}
+
+func newCacheTestGate(t *testing.T) *cacheTestGate {
+	g := &cacheTestGate{started: make(chan struct{}), proceed: make(chan struct{})}
+	t.Cleanup(g.release)
+	return g
+}
+
+func (g *cacheTestGate) release() { g.let.Do(func() { close(g.proceed) }) }
+
+func (g *cacheTestGate) awaitStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for a callback to start")
+	}
+}
+
+// checkStarted is awaitStarted for a hook, which runs off the test's goroutine
+// and so fails the test without stopping it.
+func (g *cacheTestGate) checkStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.started:
+	case <-time.After(10 * time.Second):
+		t.Error("timed out waiting for a callback to start")
+	}
+}
+
+// gated is a callback that parks at the gate and then answers the request with
+// v, or fails with err.
+func (f *cacheTestShare) gated(g *cacheTestGate, req *CallRequest, v int, err error) func(context.Context) (AnyResult, error) {
+	return func(context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		g.once.Do(func() { close(g.started) })
+		<-g.proceed
+		if err != nil {
+			return nil, err
+		}
+		return f.value(req, v), nil
+	}
+}
+
+// cacheTestWaitSessionRelease waits for the session's release to finish, and
+// fails the test when it does not within a bound, instead of leaving the test to
+// the package's timeout when an operation of the session never ends.
+func cacheTestWaitSessionRelease(t *testing.T, cache *Cache, session string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	assert.NilError(t, cache.WaitSessionRelease(ctx, session), "the release of session %q did not finish", session)
+}
+
+// cacheTestShareInt returns the number a call of the fixture answered with.
+func cacheTestShareInt(t *testing.T, res AnyResult) int {
+	t.Helper()
+	v, ok := UnwrapAs[cacheTestOnReleaseInt](res)
+	assert.Assert(t, ok, "expected a result of the fixture's value, got %T", res)
+	return int(v.Int)
+}
+
+func (f *cacheTestShare) mustNotRun(context.Context) (AnyResult, error) {
+	f.t.Error("the callback of a call that joins a run must not run")
+	return nil, errors.New("the callback ran")
+}
+
+// run is the run that the session started under its own concurrency key, if it
+// is still going.
+func (f *cacheTestShare) run(session string) *ongoingCall {
+	f.cache.callsMu.Lock()
+	defer f.cache.callsMu.Unlock()
+	for keys, oc := range f.cache.ongoingCalls {
+		if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+			return oc
+		}
+	}
+	return nil
+}
+
+// waitersOf is how many callers wait on the run that the session started, or -1
+// if none is going. The run and the count are read under one hold of callsMu.
+func (f *cacheTestShare) waitersOf(session string) int {
+	f.cache.callsMu.Lock()
+	defer f.cache.callsMu.Unlock()
+	for keys, oc := range f.cache.ongoingCalls {
+		if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+			return oc.waiters
+		}
+	}
+	return -1
+}
+
+// awaitForeign waits until n callers of other sessions wait on the run that the
+// session started.
+func (f *cacheTestShare) awaitForeign(session string, n int) {
+	f.t.Helper()
+	require.Eventually(f.t, func() bool {
+		oc := f.run(session)
+		return oc != nil && int(oc.foreignActive.Load()) >= n
+	}, 5*time.Second, time.Millisecond, "%d foreign waiters did not join %s's run", n, session)
+}
+
+func (f *cacheTestShare) sharedRuns() (recipes, terms int) {
+	f.cache.callsMu.Lock()
+	defer f.cache.callsMu.Unlock()
+	return len(f.cache.sharedRunsByRecipe), len(f.cache.sharedRunsByTerm)
+}
+
+func (f *cacheTestShare) entries() int {
+	f.cache.egraphMu.RLock()
+	defer f.cache.egraphMu.RUnlock()
+	return len(f.cache.resultsByID)
+}
+
+func (f *cacheTestShare) releaseSessions(sessions ...string) {
+	f.t.Helper()
+	for _, session := range sessions {
+		assert.NilError(f.t, f.cache.ReleaseSession(f.ctx(session), session))
+	}
+	require.Eventually(f.t, func() bool { return f.entries() == 0 }, 5*time.Second, time.Millisecond, "entries remain after every session is released")
+}
+
+// A call that misses the cache while another session runs the same call waits
+// for that run and is served its result. The call runs once, and the result is
+// the joiner's as much as the producer's.
+func TestCacheCrossSessionCallJoinsARunOfAnotherSession(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xjoin")
+	gate := newCacheTestGate(t)
+	aReq, bReq := f.request("a"), f.request("b")
+
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.mustNotRun)
+	f.awaitForeign("a", 1)
+	recipes, _ := f.sharedRuns()
+	assert.Equal(t, 1, recipes, "the run takes joins while it runs")
+	gate.release()
+
+	a, b := f.receive(aDone, "the producer's call"), f.receive(bDone, "the joiner's call")
+	assert.NilError(t, a.err)
+	assert.NilError(t, b.err)
+	assert.Equal(t, 7, cacheTestShareInt(t, a.res))
+	assert.Equal(t, 7, cacheTestShareInt(t, b.res))
+	assert.Equal(t, int32(1), f.callbacks.Load(), "the call ran once")
+	assert.Assert(t, !b.res.HitCache(), "the joiner waited for the run: its result is not a hit")
+	assert.Equal(t, a.res.cacheSharedResult(), b.res.cacheSharedResult(), "both sessions hold the one result")
+
+	recipes, terms := f.sharedRuns()
+	assert.Equal(t, 0, recipes+terms, "a run that ended takes no joins")
+	stats := f.cache.SharedCallStats()
+	assert.Equal(t, uint64(1), stats.Joins)
+	assert.Equal(t, 0, len(stats.Releases))
+
+	// The joiner's session holds the result without the producer's.
+	assert.NilError(t, f.cache.ReleaseSession(f.ctx("a"), "a"))
+	cacheTestWaitSessionRelease(t, f.cache, "a")
+	again, err := f.cache.GetOrInitCall(f.ctx("b"), "b", noopTypeResolver{}, f.request("b"), f.mustNotRun)
+	assert.NilError(t, err)
+	assert.Equal(t, 7, cacheTestShareInt(t, again))
+	f.releaseSessions("b")
+	assert.Equal(t, int32(1), f.valueReleases.Load(), "the result is released once")
+}
+
+// A call joins a run only if both calls allow it and are keyed to their own
+// session: no other key says that the sessions may share the call.
+func TestCacheCrossSessionCallsThatDoNotAllowItStayIsolated(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		producer func(*CallRequest)
+		joiner   func(*CallRequest)
+	}{
+		{
+			name:     "the producer does not allow it",
+			producer: func(req *CallRequest) { req.CrossSessionJoin = false },
+			joiner:   func(*CallRequest) {},
+		},
+		{
+			name:     "the joiner does not allow it",
+			producer: func(*CallRequest) {},
+			joiner:   func(req *CallRequest) { req.CrossSessionJoin = false },
+		},
+		{
+			name:     "the producer's key is not its session",
+			producer: func(req *CallRequest) { req.ConcurrencyKey = "custom-key" },
+			joiner:   func(*CallRequest) {},
+		},
+		{
+			name:     "the joiner's key is not its session",
+			producer: func(*CallRequest) {},
+			joiner:   func(req *CallRequest) { req.ConcurrencyKey = "custom-key" },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestShare(t, "xisolated")
+			gate := newCacheTestGate(t)
+			aReq, bReq := f.request("a"), f.request("b")
+			tc.producer(aReq)
+			tc.joiner(bReq)
+
+			aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 1, nil))
+			gate.awaitStarted(t)
+			// The call of the other session runs at once, without waiting for the
+			// producer's, which is still parked.
+			bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+			b := f.receive(bDone, "the call of the other session, which must not wait for the parked run")
+			assert.NilError(t, b.err)
+			assert.Equal(t, 2, cacheTestShareInt(t, b.res))
+			gate.release()
+			assert.NilError(t, f.receive(aDone, "the producer's call").err)
+			assert.Equal(t, int32(2), f.callbacks.Load(), "each session ran the call")
+			assert.Equal(t, uint64(0), f.cache.SharedCallStats().Joins)
+			f.releaseSessions("a", "b")
+		})
+	}
+}
+
+// receiverOf publishes, in the session, a result with the content digest, which
+// the calls on it take as an input. Results with the same content digest are in
+// one equivalence class, whatever their recipes.
+func (f *cacheTestShare) receiverOf(session, content string, extras ...call.ExtraDigest) AnyResult {
+	f.t.Helper()
+	return f.receiverNamed(session, session, content, extras...)
+}
+
+// receiverNamed is receiverOf for a result that has a name of its own, so that a
+// session can publish several.
+func (f *cacheTestShare) receiverNamed(session, name, content string, extras ...call.ExtraDigest) AnyResult {
+	f.t.Helper()
+	extras = append(extras, call.ExtraDigest{Label: call.ExtraDigestLabelContent, Digest: digest.FromString(content)})
+	res, err := f.cache.GetOrInitCall(f.ctx(session), session, noopTypeResolver{},
+		&CallRequest{ResultCall: cacheTestIntCall(f.frame.Field + "-receiver-request-" + name)},
+		ValueFunc(cacheTestIntResult(cacheTestIntCall(f.frame.Field+"-receiver-response-"+name, extras...), 1)))
+	assert.NilError(f.t, err)
+	return res
+}
+
+// cacheTestAwaitClosed waits, within a bound, for a channel to close.
+func cacheTestAwaitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// holds reports whether the session holds a claim on the result.
+func (f *cacheTestShare) holds(session string, res AnyResult) bool {
+	f.cache.egraphMu.RLock()
+	defer f.cache.egraphMu.RUnlock()
+	f.cache.sessionMu.Lock()
+	defer f.cache.sessionMu.Unlock()
+	_, held := f.cache.sessionResultIDsBySession[session][res.cacheSharedResult().id]
+	return held
+}
+
+// requestOn is the request of the shared call from the session, on the receiver.
+func (f *cacheTestShare) requestOn(session string, receiver AnyResult, extras ...call.ExtraDigest) *CallRequest {
+	frame := cacheTestIntCall(f.frame.Field, extras...)
+	frame.Receiver = &ResultCallRef{ResultID: uint64(receiver.cacheSharedResult().id)}
+	return &CallRequest{ResultCall: frame, ConcurrencyKey: session, CrossSessionJoin: true}
+}
+
+// A call whose recipe differs from a run's but whose term is the same joins
+// the run: a cache hit finds such a call by its term too.
+func TestCacheCrossSessionCallJoinsARunByItsTerm(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xterm")
+	aReq := f.requestOn("a", f.receiverOf("a", "xterm-content"))
+	bReq := f.requestOn("b", f.receiverOf("b", "xterm-content"))
+	aRecipe, err := aReq.deriveRecipeDigest(f.cache)
+	assert.NilError(t, err)
+	bRecipe, err := bReq.deriveRecipeDigest(f.cache)
+	assert.NilError(t, err)
+	assert.Assert(t, aRecipe != bRecipe, "the two calls have different recipes")
+	// B's own digests find no entry, so only its term can lead it to the run: a
+	// lookup of B's call would find A's result by term once A has published.
+	_, found, err := f.cache.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bRecipe, bReq.ExtraDigests)
+	assert.NilError(t, err)
+	assert.Assert(t, !found, "B's own digests find no entry")
+
+	gate := newCacheTestGate(t)
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	_, terms := f.sharedRuns()
+	assert.Equal(t, 1, terms, "the run is findable by its term")
+	bDone := f.call(f.ctx("b"), "b", bReq, f.mustNotRun)
+	require.Eventually(t, func() bool {
+		f.cache.callsMu.Lock()
+		defer f.cache.callsMu.Unlock()
+		for _, oc := range f.cache.sharedRunsByTerm {
+			return oc.foreignActive.Load() == 1
+		}
+		return false
+	}, 5*time.Second, time.Millisecond, "the second call joined the run by its term")
+	gate.release()
+
+	a, b := f.receive(aDone, "the producer's call"), f.receive(bDone, "the joiner's call")
+	assert.NilError(t, a.err)
+	assert.NilError(t, b.err)
+	assert.Equal(t, int32(1), f.callbacks.Load(), "the call ran once")
+	assert.Equal(t, 7, cacheTestShareInt(t, b.res))
+	assert.Equal(t, a.res.cacheSharedResult(), b.res.cacheSharedResult())
+	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Joins)
+	// B's recipe now finds the result it joined: publication taught it, as a
+	// cache hit by term does.
+	resolved, found, err := f.cache.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bRecipe, bReq.ExtraDigests)
+	assert.NilError(t, err)
+	assert.Assert(t, found, "B's own digests find the result after the join")
+	assert.Equal(t, b.res.cacheSharedResult().id, resolved.cacheSharedResult().id)
+	f.releaseSessions("a", "b")
+}
+
+// classOf is the equivalence class of the call's first input, as the call's term
+// takes it.
+func (f *cacheTestShare) classOf(req *CallRequest) eqClassID {
+	f.t.Helper()
+	id := requestIdentityOf(f.t, f.cache, req)
+	assert.Assert(f.t, len(id.inputs) > 0)
+	f.cache.egraphMu.Lock()
+	defer f.cache.egraphMu.Unlock()
+	return f.cache.findEqClassLocked(f.cache.egraphDigestToClass[id.inputs[0].String()])
+}
+
+// A run found by a term that no longer stands for its inputs is not joined, and
+// a run that takes its term slot replaces it. The cache reuses the number of a
+// freed equivalence class for a new one, so the term a run was indexed by can
+// later stand for other inputs: here the class of run A's input is joined into
+// another and freed, and the input of B takes its number, so B's term is the one
+// A was indexed under, though A's own term is another now. B does not join A,
+// takes A's slot with its own run, and C, whose recipe is a third and whose term
+// is B's, joins B.
+func TestCacheCrossSessionRunTakesOverTheTermSlotOfAStaleRun(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xslot")
+	c := f.cache
+	// A union keeps the class of higher rank, and the first of two of one rank,
+	// so that the class the test joins away is the one it names second.
+	c.testRepairWholeClass = true
+
+	heavy := f.receiverOf("z", "xslot-heavy")
+	heavyClass := f.classOf(f.requestOn("z", heavy))
+
+	aReq := f.requestOn("a", f.receiverOf("a", "xslot-content-a"))
+	aClass := f.classOf(aReq)
+	assert.Assert(t, aClass != heavyClass)
+	producer, second := newCacheTestGate(t), newCacheTestGate(t)
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(producer, aReq, 1, nil))
+	producer.awaitStarted(t)
+	aRun := f.run("a")
+	assert.Assert(t, aRun != nil && aRun.sharedTerm != "")
+
+	// Join A's class into the other, and free it.
+	c.egraphMu.Lock()
+	assert.Equal(t, c.egraphRanks[heavyClass], c.egraphRanks[aClass], "the two classes are of one rank")
+	root := c.mergeEqClassesLocked(f.ctx("a"), heavyClass, aClass)
+	c.freeEndedEqClassesLocked()
+	c.egraphMu.Unlock()
+	assert.Equal(t, heavyClass, root, "the first class named survives")
+	c.egraphMu.RLock()
+	assert.Assert(t, c.termStaleLocked(aRun), "A's own term is no longer the one it is indexed under")
+	c.egraphMu.RUnlock()
+
+	// B's input takes the freed number.
+	var bReq *CallRequest
+	var bContent string
+	for i := 0; bReq == nil; i++ {
+		assert.Assert(t, i < 8, "no input of B took the number of the freed class")
+		c.egraphMu.Lock()
+		c.freeEndedEqClassesLocked()
+		at := slices.Index(c.freeEqClassIDs, aClass)
+		assert.Assert(t, at >= 0, "the freed number is free")
+		c.freeEqClassIDs = append(slices.Delete(c.freeEqClassIDs, at, at+1), aClass)
+		c.egraphMu.Unlock()
+		content := fmt.Sprintf("xslot-content-b-%d", i)
+		req := f.requestOn("b", f.receiverNamed("b", fmt.Sprintf("b-%d", i), content))
+		if f.classOf(req) == aClass {
+			bReq, bContent = req, content
+		}
+	}
+	// The class of B's input outranks any class joined into it, so that C's input,
+	// which joins it by content below, does not give it another number.
+	c.egraphMu.Lock()
+	c.egraphRanks[aClass]++
+	c.egraphMu.Unlock()
+	bIdentity := requestIdentityOf(t, c, bReq)
+	assert.Equal(t, aRun.sharedTerm, c.probeSharedRun(f.ctx("b"), bIdentity).term, "B's term is the one A was indexed under")
+	_, ok, err := c.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bIdentity.recipe, bReq.ExtraDigests)
+	assert.NilError(t, err)
+	assert.Assert(t, !ok, "B's own digests find no entry, A's included")
+
+	bDone := f.call(f.ctx("b"), "b", bReq, f.gated(second, bReq, 2, nil))
+	second.awaitStarted(t)
+	assert.Equal(t, uint64(0), c.SharedCallStats().Joins, "B did not join the stale run")
+	_, terms := f.sharedRuns()
+	assert.Equal(t, 1, terms, "one run holds the term slot")
+
+	// C joins B, not A.
+	cReq := f.requestOn("c", f.receiverNamed("c", "c", bContent))
+	assert.Equal(t, aClass, f.classOf(cReq))
+	cDone := f.call(f.ctx("c"), "c", cReq, f.mustNotRun)
+	f.awaitForeign("b", 1)
+
+	producer.release()
+	second.release()
+	assert.NilError(t, f.receive(aDone, "A's call").err)
+	b, cRes := f.receive(bDone, "B's call"), f.receive(cDone, "C's call")
+	assert.NilError(t, b.err)
+	assert.NilError(t, cRes.err)
+	assert.Equal(t, 2, cacheTestShareInt(t, cRes.res), "C has the result of B's run")
+	assert.Equal(t, int32(2), f.callbacks.Load(), "A's run and B's run")
+	assert.Equal(t, uint64(1), c.SharedCallStats().Joins)
+	recipes, terms := f.sharedRuns()
+	assert.Equal(t, 0, recipes+terms, "both indexes drain")
+	f.releaseSessions("a", "b", "c", "z")
+}
+
+// A run that a call may not join for another reason than its term having gone
+// stale does not lose its slot to a new run: it stays while it takes joins.
+func TestCacheCrossSessionRunKeepsItsTermSlotWhenACallCannotUseIt(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xkeep")
+	srv := cacheTestServer(t)
+	handle := cacheTestVolatileSessionResourceHandle("XJOIN_KEEP")
+	aCtx := f.ctx("a")
+	assert.NilError(t, f.cache.BindSessionResource(aCtx, "a", "a-client", handle, "a"))
+	leaf, err := cacheTestSessionResourceLeaf(aCtx, handle)
+	assert.NilError(t, err)
+	dep, err := f.cache.AttachResult(aCtx, "a", srv, leaf)
+	assert.NilError(t, err)
+	aIn, bIn := f.receiverOf("a", "xkeep-content"), f.receiverOf("b", "xkeep-content")
+	assert.NilError(t, f.cache.AddExplicitDependency(aCtx, aIn, dep, "the input needs the handle"))
+	aReq := f.requestOn("a", aIn)
+	gate := newCacheTestGate(t)
+	aDone := f.call(aCtx, "a", aReq, f.gated(gate, aReq, 1, nil))
+	gate.awaitStarted(t)
+	aRun := f.run("a")
+	assert.Assert(t, aRun != nil && aRun.sharedTerm != "")
+
+	// B lacks the handle, so it runs its call, and the run of A keeps its slot
+	// while B's run is going.
+	bReq := f.requestOn("b", bIn)
+	assert.Equal(t, aRun.sharedTerm, f.cache.probeSharedRun(f.ctx("b"), requestIdentityOf(t, f.cache, bReq)).term,
+		"B's term is A's, so A is a candidate of B's call")
+	second := newCacheTestGate(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.gated(second, bReq, 2, nil))
+	second.awaitStarted(t)
+	f.cache.callsMu.Lock()
+	kept := f.cache.sharedRunsByTerm[aRun.sharedTerm] == aRun
+	f.cache.callsMu.Unlock()
+	assert.Assert(t, kept, "a refusal for a handle is not a stale term")
+	second.release()
+	gate.release()
+	assert.NilError(t, f.receive(bDone, "B's call").err)
+	assert.NilError(t, f.receive(aDone, "A's call").err)
+	f.releaseSessions("a", "b")
+}
+
+// requestIdentityOf derives what a lookup derives from the request.
+func requestIdentityOf(t *testing.T, c *Cache, req *CallRequest) requestIdentity {
+	t.Helper()
+	recipe, err := req.deriveRecipeDigest(c)
+	assert.NilError(t, err)
+	self, refs, err := req.selfDigestAndInputRefs(c)
+	assert.NilError(t, err)
+	inputs := make([]digest.Digest, 0, len(refs))
+	for _, ref := range refs {
+		dig, err := ref.inputDigest(c)
+		assert.NilError(t, err)
+		inputs = append(inputs, dig)
+	}
+	return requestIdentity{recipe: recipe, self: self, inputs: inputs, inputRefs: refs}
+}
+
+// A call whose session lacks a session resource that a run's input needs does
+// not join the run: it could not use the run's result, so it runs its call at
+// once. A call of a session that holds the resource joins.
+func TestCacheCrossSessionCallDoesNotJoinARunWhoseInputItCannotUse(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xhandle")
+	srv := cacheTestServer(t)
+	handle := cacheTestVolatileSessionResourceHandle("XJOIN_INPUT")
+	aCtx, cCtx := f.ctx("a"), f.ctx("c")
+	assert.NilError(t, f.cache.BindSessionResource(aCtx, "a", "a-client", handle, "a"))
+	assert.NilError(t, f.cache.BindSessionResource(cCtx, "c", "c-client", handle, "c"))
+	leaf, err := cacheTestSessionResourceLeaf(aCtx, handle)
+	assert.NilError(t, err)
+	input, err := f.cache.AttachResult(aCtx, "a", srv, leaf)
+	assert.NilError(t, err)
+	// Session c holds the handle too, so it can use the input.
+	_, err = f.cache.AttachResult(cCtx, "c", srv, input)
+	assert.NilError(t, err)
+
+	aReq, bReq, cReq := f.requestOn("a", input), f.requestOn("b", input), f.requestOn("c", input)
+	gate := newCacheTestGate(t)
+	aDone := f.call(aCtx, "a", aReq, f.gated(gate, aReq, 1, nil))
+	gate.awaitStarted(t)
+
+	// Session c joins the run.
+	cDone := f.call(cCtx, "c", cReq, f.mustNotRun)
+	f.awaitForeign("a", 1)
+
+	// Session b holds no such handle: it runs its call at once.
+	bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+	b := f.receive(bDone, "the call of the session without the handle, which must not wait for the parked run")
+	assert.NilError(t, b.err)
+	assert.Equal(t, 2, cacheTestShareInt(t, b.res))
+	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Joins, "only session c joined")
+
+	gate.release()
+	a, c := f.receive(aDone, "the producer's call"), f.receive(cDone, "the call of the session with the handle")
+	assert.NilError(t, a.err)
+	assert.NilError(t, c.err)
+	assert.Equal(t, a.res.cacheSharedResult(), c.res.cacheSharedResult())
+	assert.Equal(t, int32(2), f.callbacks.Load())
+	f.releaseSessions("a", "b", "c")
+}
+
+// A term join is declined when the joiner's own lookup would stop earlier, at
+// an entry under one of its extra digests that it cannot use: a cache hit would
+// not reach the run's entry either. The entry is live by the cache's clock, which
+// is behind wall time, and expired by wall time, so the check reads the cache's.
+func TestCacheCrossSessionCallDoesNotJoinByTermWhenItsDigestsHaveAnEntry(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xdigest", WithClock(func() time.Time { return time.Now().Add(-10 * time.Hour) }))
+	srv := cacheTestServer(t)
+	handle := cacheTestVolatileSessionResourceHandle("XJOIN_DIGEST")
+	extra := call.ExtraDigest{Label: "xdigest-test", Digest: digest.FromString("xdigest-extra")}
+
+	// Session c holds an entry under the extra digest that requires a handle
+	// session b lacks.
+	cCtx := f.ctx("c")
+	assert.NilError(t, f.cache.BindSessionResource(cCtx, "c", "c-client", handle, "c"))
+	_, err := f.cache.GetOrInitCall(cCtx, "c", srv, &CallRequest{ResultCall: cacheTestIntCall("xdigest-c-request"), TTL: 3600},
+		func(ctx context.Context) (AnyResult, error) {
+			leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
+			if err != nil {
+				return nil, err
+			}
+			attached, err := f.cache.AttachResult(ctx, "c", srv, leaf)
+			if err != nil {
+				return nil, err
+			}
+			if err := RequireSessionResourcesOf(ctx, attached); err != nil {
+				return nil, err
+			}
+			return cacheTestIntResult(cacheTestIntCall("xdigest-c-response", extra), 3), nil
+		})
+	assert.NilError(t, err)
+
+	aReq := f.requestOn("a", f.receiverOf("a", "xdigest-content"))
+	bReq := f.requestOn("b", f.receiverOf("b", "xdigest-content"), extra)
+	gate := newCacheTestGate(t)
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 1, nil))
+	gate.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+	b := f.receive(bDone, "the call that must not join the run by its term")
+	assert.NilError(t, b.err)
+	assert.Equal(t, 2, cacheTestShareInt(t, b.res))
+	assert.Equal(t, uint64(0), f.cache.SharedCallStats().Joins)
+	gate.release()
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	f.releaseSessions("a", "b", "c")
+}
+
+// A run's resolver can borrow session resources that the producer's session
+// holds, which its result then requires. A call of a session without them does
+// not join a run that borrowed them already, and is released, as the run
+// borrows them, from a run that borrowed them after it joined: the run's result
+// is not for it, so it runs its call itself.
+func TestCacheCrossSessionCallRunsItsOwnWhenTheRunResultNeedsAHandleItLacks(t *testing.T) {
+	t.Parallel()
+
+	for _, borrowFirst := range []bool{false, true} {
+		name := "learned after the join"
+		if borrowFirst {
+			name = "learned before the join"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestShare(t, "xborrow")
+			srv := cacheTestServer(t)
+			handle := cacheTestVolatileSessionResourceHandle("XJOIN_BORROW")
+			aCtx := f.ctx("a")
+			assert.NilError(t, f.cache.BindSessionResource(aCtx, "a", "a-client", handle, "a"))
+			aReq, bReq := f.request("a"), f.request("b")
+			gate := newCacheTestGate(t)
+			borrowNow, borrowed := make(chan struct{}), make(chan struct{})
+			produce := func(ctx context.Context) (AnyResult, error) {
+				f.callbacks.Add(1)
+				gate.once.Do(func() { close(gate.started) })
+				<-borrowNow
+				leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
+				if err != nil {
+					return nil, err
+				}
+				attached, err := f.cache.AttachResult(ctx, "a", srv, leaf)
+				if err != nil {
+					return nil, err
+				}
+				if err := RequireSessionResourcesOf(ctx, attached); err != nil {
+					return nil, err
+				}
+				close(borrowed)
+				<-gate.proceed
+				return f.value(aReq, 1), nil
+			}
+			aDone := f.call(aCtx, "a", aReq, produce)
+			gate.awaitStarted(t)
+
+			if borrowFirst {
+				close(borrowNow)
+				cacheTestAwaitClosed(t, borrowed, "the producer's resolver to borrow the handle")
+				// The producer's resolver already borrowed the handle, which session
+				// b lacks: its call runs at once.
+				bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+				b := f.receive(bDone, "the call that must not join the run")
+				assert.NilError(t, b.err)
+				assert.Equal(t, 2, cacheTestShareInt(t, b.res))
+				gate.release()
+				assert.NilError(t, f.receive(aDone, "the producer's call").err)
+				assert.Equal(t, uint64(0), f.cache.SharedCallStats().Joins)
+			} else {
+				bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+				f.awaitForeign("a", 1)
+				close(borrowNow)
+				cacheTestAwaitClosed(t, borrowed, "the producer's resolver to borrow the handle")
+				// The waiter is released as the resolver borrows, while the run goes on
+				// (TestCacheCrossSessionRunThatBorrowsReleasesOnlyTheWaitersThatLackWhatItBorrowed).
+				b := f.receive(bDone, "the released call")
+				assert.NilError(t, b.err)
+				assert.Equal(t, 2, cacheTestShareInt(t, b.res), "the released call ran itself")
+				gate.release()
+				assert.NilError(t, f.receive(aDone, "the producer's call").err)
+				stats := f.cache.SharedCallStats()
+				assert.Equal(t, uint64(1), stats.Joins)
+				assert.Equal(t, uint64(1), stats.Releases[sharedReleaseBorrowed])
+			}
+			assert.Equal(t, int32(2), f.callbacks.Load())
+			f.releaseSessions("a", "b")
+		})
+	}
+}
+
+// The run's failure is never passed on to a foreign waiter: it runs the call
+// itself and returns its own outcome.
+func TestCacheCrossSessionRunFailureDoesNotReachAForeignWaiter(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xfail")
+	gate := newCacheTestGate(t)
+	failure := errors.New("the producer's run failed")
+	aReq, bReq := f.request("a"), f.request("b")
+	// The waiter's cache evidence is reset when it runs its call itself: nothing
+	// the first attempt recorded is a fact about the second.
+	bReq.CacheEvidence = NewCacheDecision()
+	var tainted atomic.Bool
+	f.cache.testAfterCallbackWaiterCheck = func() {
+		// Only the failed run's end marks the waiter's carrier: the waiter's own
+		// run reaches this hook too.
+		if tainted.CompareAndSwap(false, true) {
+			bReq.CacheEvidence.HitRoute = CacheHitRouteRecipe
+		}
+	}
+
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 0, failure))
+	gate.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+	f.awaitForeign("a", 1)
+	gate.release()
+
+	a := f.receive(aDone, "the producer's call")
+	assert.ErrorIs(t, a.err, failure)
+	b := f.receive(bDone, "the foreign waiter's call")
+	assert.NilError(t, b.err, "the run's failure is not the waiter's outcome")
+	assert.Equal(t, 2, cacheTestShareInt(t, b.res))
+	assert.Equal(t, CacheOutcomeExecuted, bReq.CacheEvidence.Outcome)
+	assert.Equal(t, CacheHitRoute(""), bReq.CacheEvidence.HitRoute, "the first attempt's facts did not carry over")
+	assert.Equal(t, int32(2), f.callbacks.Load(), "the producer's, and the waiter's own")
+
+	stats := f.cache.SharedCallStats()
+	assert.Equal(t, uint64(1), stats.Releases[sharedReleaseRunFailed])
+	assert.Assert(t, stats.ReleaseWait > 0)
+	f.releaseSessions("a", "b")
+}
+
+// A call of a third session that arrives after a run's callback failed, while
+// the failed run's waiters have not yet left, does not join the failed run: it
+// makes the call itself, and the foreign waiter then has what it made.
+func TestCacheCrossSessionCallAfterAFailedRunDoesNotJoinIt(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xthird")
+	gate := newCacheTestGate(t)
+	failure := errors.New("the producer's run failed")
+	aReq, bReq, cReq := f.request("a"), f.request("b"), f.request("c")
+
+	var hookRan atomic.Bool
+	var recipesAtFailure atomic.Int32
+	f.cache.testAfterCallbackWaiterCheck = func() {
+		// Every run reaches this hook; the third session's own reaches it too.
+		if !hookRan.CompareAndSwap(false, true) {
+			return
+		}
+		// The callback has failed, and its waiters have not yet left.
+		recipes, _ := f.sharedRuns()
+		recipesAtFailure.Store(int32(recipes))
+		select {
+		case got := <-f.call(f.ctx("c"), "c", cReq, f.immediate(cReq, 3)):
+			assert.Check(t, got.err)
+		case <-time.After(10 * time.Second):
+			t.Error("the third session's call waited on the failed run")
+		}
+	}
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 0, failure))
+	gate.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+	f.awaitForeign("a", 1)
+	gate.release()
+
+	assert.ErrorIs(t, f.receive(aDone, "the producer's call").err, failure)
+	b := f.receive(bDone, "the foreign waiter's call")
+	assert.NilError(t, b.err)
+	assert.Equal(t, int32(0), recipesAtFailure.Load(), "a failed run takes no more joins")
+	assert.Equal(t, 3, cacheTestShareInt(t, b.res), "the foreign waiter decides again, and the third session's result is a hit")
+	assert.Assert(t, b.res.HitCache())
+	assert.Equal(t, int32(2), f.callbacks.Load(), "the producer's, and the third session's")
+	f.releaseSessions("a", "b", "c")
+}
+
+// A foreign waiter that runs its call itself runs it in a run of its own
+// session, which a later caller of that session joins, and which no other
+// session does: it is already a second attempt.
+func TestCacheCrossSessionOwnRunIsJoinedByItsSessionOnly(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xown")
+	producer, own := newCacheTestGate(t), newCacheTestGate(t)
+	failure := errors.New("the producer's run failed")
+	aReq, bReq, b2Req, cReq := f.request("a"), f.request("b"), f.request("b"), f.request("c")
+
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(producer, aReq, 0, failure))
+	producer.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.gated(own, bReq, 2, nil))
+	f.awaitForeign("a", 1)
+	producer.release()
+	assert.ErrorIs(t, f.receive(aDone, "the producer's call").err, failure)
+	own.awaitStarted(t)
+
+	// The waiter's own run is not in the indexes that other sessions search.
+	recipes, terms := f.sharedRuns()
+	assert.Equal(t, 0, recipes+terms)
+
+	// Another call of the waiter's session joins its own run.
+	b2Done := f.call(f.ctx("b"), "b", b2Req, f.mustNotRun)
+	require.Eventually(t, func() bool {
+		f.cache.callsMu.Lock()
+		defer f.cache.callsMu.Unlock()
+		for keys, oc := range f.cache.ongoingCalls {
+			if keys.session == "b" {
+				return oc.waiters == 2
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond, "the waiter's session joined its own run")
+
+	// A call of a third session starts a run of its own.
+	cDone := f.call(f.ctx("c"), "c", cReq, f.immediate(cReq, 3))
+	c := f.receive(cDone, "the third session's call, which must not join the waiter's own run")
+	assert.NilError(t, c.err)
+	assert.Equal(t, 3, cacheTestShareInt(t, c.res))
+
+	own.release()
+	b, b2 := f.receive(bDone, "the waiter's call"), f.receive(b2Done, "the waiter's later call")
+	assert.NilError(t, b.err)
+	assert.NilError(t, b2.err)
+	assert.Equal(t, b.res.cacheSharedResult(), b2.res.cacheSharedResult(), "both calls of the session have the one result")
+	assert.Equal(t, int32(3), f.callbacks.Load(), "the failed run, the waiter's own, and the third session's")
+	f.releaseSessions("a", "b", "c")
+}
+
+// A foreign waiter that leaves, whether because its caller is cancelled or its
+// session is released, ends with its own error and takes nothing from the run:
+// the run goes on for the others.
+func TestCacheCrossSessionForeignWaiterThatLeavesEndsWithItsOwnError(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xleave")
+	gate := newCacheTestGate(t)
+	bCtx, cancelB := context.WithCancelCause(f.ctx("b"))
+	defer cancelB(nil)
+	aReq := f.request("a")
+
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	bDone := f.call(bCtx, "b", f.request("b"), f.mustNotRun)
+	cDone := f.call(f.ctx("c"), "c", f.request("c"), f.mustNotRun)
+	f.awaitForeign("a", 2)
+
+	// Session b's caller is cancelled, and session c is released.
+	cancelB(errors.New("the caller left"))
+	assert.ErrorContains(t, f.receive(bDone, "the cancelled call").err, "the caller left")
+	assert.NilError(t, f.cache.ReleaseSession(f.ctx("c"), "c"))
+	c := f.receive(cDone, "the call of the released session")
+	assert.Assert(t, errors.Is(c.err, ErrCacheSessionReleased), "got %v", c.err)
+	require.Eventually(t, func() bool {
+		oc := f.run("a")
+		return oc != nil && oc.foreignActive.Load() == 0
+	}, 5*time.Second, time.Millisecond, "the foreign waiters that left no longer count")
+
+	gate.release()
+	a := f.receive(aDone, "the producer's call")
+	assert.NilError(t, a.err)
+	assert.Equal(t, 7, cacheTestShareInt(t, a.res))
+	assert.Equal(t, int32(1), f.callbacks.Load())
+	assert.Equal(t, 0, len(f.cache.SharedCallStats().Releases), "a waiter that left is not a release")
+	f.releaseSessions("a", "b")
+}
+
+// A foreign waiter's request for persistence is its own: it does not make the
+// run's result persistable for nobody if the waiter then leaves.
+func TestCacheCrossSessionForeignWaiterDoesNotMakeTheRunPersistable(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xpersist")
+	gate := newCacheTestGate(t)
+	var persistable atomic.Bool
+	persistable.Store(true)
+	f.cache.testAfterCallbackWaiterCheck = func() {
+		if oc := f.run("a"); oc != nil {
+			persistable.Store(oc.isPersistable.Load())
+		}
+	}
+	aReq := f.request("a")
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	bReq := f.request("b")
+	bReq.IsPersistable = true
+	bDone := f.call(f.ctx("b"), "b", bReq, f.mustNotRun)
+	f.awaitForeign("a", 1)
+	gate.release()
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	assert.NilError(t, f.receive(bDone, "the joiner's call").err)
+	assert.Assert(t, !persistable.Load(), "the foreign waiter's persistence request marked the run persistable")
+
+	// The waiter's own claim applied its own request instead: its persisted edge
+	// keeps the result after both sessions are gone, as a cache hit's would.
+	for _, session := range []string{"a", "b"} {
+		assert.NilError(t, f.cache.ReleaseSession(f.ctx(session), session))
+		cacheTestWaitSessionRelease(t, f.cache, session)
+	}
+	assert.Equal(t, 1, f.entries(), "the waiter's persisted edge keeps the result")
+}
+
+// activeOperations is how many operations of the session are running.
+func (f *cacheTestShare) activeOperations(session string) uint64 {
+	return f.cache.sessionLifecycle(session).lifecycle.Load() &^ cacheSessionReleasedBit
+}
+
+// The run decides for a foreign waiter inside an operation of the waiter's
+// session, so that releasing the session waits for the decision: a waiter that
+// leaves while its decision runs does not see its session's release finish
+// first, and the decision never changes the graph for a session that is gone.
+func TestCacheCrossSessionDecisionRunsInAnOperationOfTheWaitersSession(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xbarrier")
+	gate := newCacheTestGate(t)
+	bCtx, cancelB := context.WithCancelCause(f.ctx("b"))
+	defer cancelB(nil)
+	atDecision, goOn := make(chan struct{}), make(chan struct{})
+	var goOnce sync.Once
+	letGo := func() { goOnce.Do(func() { close(goOn) }) }
+	// However the test ends, the decision is let go, so that it never fails the
+	// test after it has completed.
+	t.Cleanup(letGo)
+	f.cache.testBeforeForeignDecision = func(session string) {
+		if session != "b" {
+			return
+		}
+		close(atDecision)
+		<-goOn
+	}
+	aReq := f.request("a")
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	bDone := f.call(bCtx, "b", f.request("b"), f.mustNotRun)
+	f.awaitForeign("a", 1)
+	gate.release()
+	cacheTestAwaitClosed(t, atDecision, "the run to decide for the waiter")
+
+	// The waiter's caller leaves and its session is released while the decision
+	// is under way.
+	cancelB(errors.New("the caller left"))
+	assert.ErrorContains(t, f.receive(bDone, "the call that left").err, "the caller left")
+	assert.NilError(t, f.cache.ReleaseSession(f.ctx("b"), "b"))
+	assert.Equal(t, uint64(1), f.activeOperations("b"), "the decision's operation is the one left")
+	waited := make(chan error, 1)
+	go func() { waited <- f.cache.WaitSessionRelease(t.Context(), "b") }()
+	select {
+	case err := <-waited:
+		t.Fatalf("the session's release finished while the decision ran: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	letGo()
+	select {
+	case err := <-waited:
+		assert.NilError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session's release did not finish after the decision")
+	}
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	f.releaseSessions("a")
+}
+
+// The operation that the run begins for a foreign waiter whose session is live
+// ends with the decision, before the waiter wakes. A waiter that returns and
+// releases its session at once then finds nothing of the run on it, and its own
+// release cleans the session up, as it does when only its own calls ran.
+func TestCacheCrossSessionDecisionOperationEndsBeforeALiveWaiterWakes(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xlive")
+	gate := newCacheTestGate(t)
+	var active atomic.Uint64
+	f.cache.testAfterForeignDecisions = func(*ongoingCall) { active.Store(f.activeOperations("b")) }
+	aReq := f.request("a")
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", f.request("b"), f.mustNotRun)
+	f.awaitForeign("a", 1)
+	gate.release()
+
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	assert.NilError(t, f.receive(bDone, "the waiter's call").err)
+	assert.Equal(t, uint64(1), active.Load(), "when the run is about to wake the waiter, only the waiter's own call holds its session")
+	f.releaseSessions("a", "b")
+}
+
+// The run decides for a foreign waiter before it wakes the waiter, so the time
+// the waiter takes to wake can't turn its join into a miss: the result's expiry
+// passes between the decision and the wake, and the waiter still has it.
+func TestCacheCrossSessionDecisionHoldsWhileTheForeignWaiterWakes(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xexpiry")
+	gate := newCacheTestGate(t)
+	f.cache.testAfterForeignDecisions = func(oc *ongoingCall) {
+		f.cache.egraphMu.Lock()
+		oc.res.expiresAtUnix = time.Now().Add(-time.Hour).Unix()
+		f.cache.egraphMu.Unlock()
+	}
+	aReq, bReq := f.request("a"), f.request("b")
+	aReq.TTL, bReq.TTL = 60, 60
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.mustNotRun)
+	f.awaitForeign("a", 1)
+	gate.release()
+
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	b := f.receive(bDone, "the joiner's call")
+	assert.NilError(t, b.err)
+	assert.Equal(t, 7, cacheTestShareInt(t, b.res))
+	assert.Equal(t, int32(1), f.callbacks.Load(), "the waiter did not run the call again")
+
+	// The premise: the result has expired for a lookup made now, so a call of a
+	// third session does not hit it and makes the call itself.
+	cReq := f.request("c")
+	cReq.TTL = 60
+	c := f.receive(f.call(f.ctx("c"), "c", cReq, f.immediate(cReq, 9)), "a call of a third session")
+	assert.NilError(t, c.err)
+	assert.Equal(t, 9, cacheTestShareInt(t, c.res), "the expired result served a later lookup")
+	f.releaseSessions("a", "b", "c")
+}
+
+// A run's input can come to need a session resource while the run goes, through
+// a dependency added to it. A call of a session without the resource that
+// arrives after that does not join: it would only learn at publication that it
+// cannot use the result.
+func TestCacheCrossSessionCallDoesNotJoinARunWhoseInputCameToNeedAHandle(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xgrew")
+	srv := cacheTestServer(t)
+	handle := cacheTestVolatileSessionResourceHandle("XJOIN_GREW")
+	aCtx, cCtx := f.ctx("a"), f.ctx("c")
+	assert.NilError(t, f.cache.BindSessionResource(aCtx, "a", "a-client", handle, "a"))
+	assert.NilError(t, f.cache.BindSessionResource(cCtx, "c", "c-client", handle, "c"))
+	input := f.receiverOf("a", "xgrew-content")
+	_, err := f.cache.AttachResult(cCtx, "c", srv, input)
+	assert.NilError(t, err)
+
+	aReq, bReq, cReq := f.requestOn("a", input), f.requestOn("b", input), f.requestOn("c", input)
+	gate := newCacheTestGate(t)
+	aDone := f.call(aCtx, "a", aReq, f.gated(gate, aReq, 1, nil))
+	gate.awaitStarted(t)
+
+	// The input gains a dependency that needs the handle, after A started.
+	leaf, err := cacheTestSessionResourceLeaf(aCtx, handle)
+	assert.NilError(t, err)
+	dep, err := f.cache.AttachResult(aCtx, "a", srv, leaf)
+	assert.NilError(t, err)
+	assert.NilError(t, f.cache.AddExplicitDependency(aCtx, input, dep, "the input comes to need the handle"))
+
+	// Session c holds it too, so it joins.
+	cDone := f.call(cCtx, "c", cReq, f.mustNotRun)
+	f.awaitForeign("a", 1)
+
+	// Session b lacks the handle: it runs at once, and does not wait for A.
+	b := f.receive(f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2)), "B's call, which must not wait for the parked run")
+	assert.NilError(t, b.err)
+	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Joins, "only session c joined")
+
+	gate.release()
+	assert.NilError(t, f.receive(aDone, "A's call").err)
+	assert.NilError(t, f.receive(cDone, "C's call").err)
+	f.releaseSessions("a", "b", "c")
+}
+
+// A run can publish an entry that another session's call of the recipe made
+// first, which its publication adopts in place of its own value. If that entry
+// needs a resource that a waiter's session lacks, the waiter has nothing: it
+// runs its call itself.
+func TestCacheCrossSessionCallRunsItsOwnWhenTheRunAdoptsAnEntryItCannotUse(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xadopt")
+	srv := cacheTestServer(t)
+	handle := cacheTestVolatileSessionResourceHandle("XJOIN_ADOPT")
+	for _, session := range []string{"a", "x"} {
+		assert.NilError(t, f.cache.BindSessionResource(f.ctx(session), session, session+"-client", handle, session))
+	}
+	producer := newCacheTestGate(t)
+	aReq, bReq := f.request("a"), f.request("b")
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(producer, aReq, 1, nil))
+	producer.awaitStarted(t)
+	bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+	f.awaitForeign("a", 1)
+
+	// Session x makes the same call without sharing it, and its entry needs the
+	// handle that session b lacks.
+	xReq := &CallRequest{ResultCall: f.frame.clone(), ConcurrencyKey: "x"}
+	x := f.receive(f.call(f.ctx("x"), "x", xReq, func(ctx context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
+		if err != nil {
+			return nil, err
+		}
+		attached, err := f.cache.AttachResult(ctx, "x", srv, leaf)
+		if err != nil {
+			return nil, err
+		}
+		if err := RequireSessionResourcesOf(ctx, attached); err != nil {
+			return nil, err
+		}
+		return f.value(xReq, 9), nil
+	}), "the call of the session that makes its own")
+	assert.NilError(t, x.err)
+
+	// A's publication adopts x's entry, which B cannot use.
+	producer.release()
+	a := f.receive(aDone, "A's call")
+	assert.NilError(t, a.err)
+	assert.Equal(t, 9, cacheTestShareInt(t, a.res), "A has the entry that was there first")
+	b := f.receive(bDone, "B's call")
+	assert.NilError(t, b.err)
+	assert.Equal(t, 2, cacheTestShareInt(t, b.res), "B ran its call itself")
+	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Releases[sharedReleaseNotUsable])
+	f.releaseSessions("a", "b", "x")
+}
+
+// What releasing the producer's value returns is the producer's. A foreign
+// waiter that can't use the run's result is the last to leave it, drops the
+// hold that keeps the value, and gets the value's release error for it, but the
+// waiter's outcome is its own: the result of its own call when it ran one, and
+// its own error when it left as the run completed.
+func TestCacheCrossSessionForeignWaiterIsNotGivenTheProducersReleaseError(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		leaves bool
+	}{
+		{name: "the waiter runs its own call"},
+		{name: "the waiter leaves as the run completes", leaves: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestShare(t, "xrelerr")
+			handle := cacheTestVolatileSessionResourceHandle("XJOIN_RELERR")
+			aCtx, cancelA := context.WithCancelCause(f.ctx("a"))
+			defer cancelA(nil)
+			bCtx, cancelB := context.WithCancelCause(f.ctx("b"))
+			defer cancelB(nil)
+			if tc.leaves {
+				f.cache.testAfterWaitSelect = func(completed bool) {
+					if completed {
+						cancelB(errors.New("the waiter left"))
+					}
+				}
+			}
+			assert.NilError(t, f.cache.BindSessionResource(f.ctx("a"), "a", "a-client", handle, "a"))
+			releaseErr := errors.New("the producer's value failed to release")
+			var released atomic.Int32
+			aReq, bReq := f.request("a"), f.request("b")
+			gate := newCacheTestGate(t)
+			produce := func(ctx context.Context) (AnyResult, error) {
+				f.callbacks.Add(1)
+				gate.once.Do(func() { close(gate.started) })
+				<-gate.proceed
+				// The value requires the handle, which the run learns only as it
+				// publishes the value: nothing tells a waiter that lacks it before the
+				// run's end (a run that borrows it releases the waiter as it does).
+				return cacheTestDetachedResult(aReq.ResultCall, cacheTestAttachingInt{
+					Int: NewInt(1),
+					attach: func(ctx context.Context, attach func(AnyResult) (AnyResult, error)) ([]AnyResult, error) {
+						leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
+						if err != nil {
+							return nil, err
+						}
+						attached, err := attach(leaf)
+						if err != nil {
+							return nil, err
+						}
+						return []AnyResult{attached}, nil
+					},
+					onRelease: func(context.Context) error {
+						released.Add(1)
+						return releaseErr
+					},
+				}), nil
+			}
+			aDone := f.call(aCtx, "a", aReq, produce)
+			gate.awaitStarted(t)
+			bFn := f.immediate(bReq, 2)
+			if tc.leaves {
+				bFn = f.mustNotRun
+			}
+			bDone := f.call(bCtx, "b", bReq, bFn)
+			f.awaitForeign("a", 1)
+
+			// The producer's caller leaves, so no session claims the run's result.
+			cancelA(errors.New("the producer's caller left"))
+			assert.ErrorContains(t, f.receive(aDone, "the producer's call").err, "the producer's caller left")
+			gate.release()
+
+			b := f.receive(bDone, "the foreign waiter's call")
+			if tc.leaves {
+				assert.ErrorContains(t, b.err, "the waiter left")
+				assert.Assert(t, !errors.Is(b.err, releaseErr), "the producer's release error is not the waiter's: %v", b.err)
+				assert.Equal(t, 0, len(f.cache.SharedCallStats().Releases), "a waiter that left is not a release")
+			} else {
+				assert.NilError(t, b.err, "the producer's release error is not the waiter's")
+				assert.Equal(t, 2, cacheTestShareInt(t, b.res))
+				assert.Equal(t, uint64(1), f.cache.SharedCallStats().Releases[sharedReleaseNotUsable])
+			}
+			require.Eventually(t, func() bool { return released.Load() == 1 }, 5*time.Second, time.Millisecond, "the producer's value is released")
+			f.cache.releaseCleanupErrMu.Lock()
+			recorded := f.cache.releaseCleanupErr
+			f.cache.releaseCleanupErrMu.Unlock()
+			assert.Assert(t, errors.Is(recorded, releaseErr), "the error is recorded with the cache's release errors: %v", recorded)
+			assert.Equal(t, int32(1), released.Load(), "the value is released once")
+		})
+	}
+}
+
+// A waiter that left before its turn in the run's decisions gets no decision:
+// its session takes no claim on the result, and its request changes nothing of
+// it.
+func TestCacheCrossSessionWaiterThatLeftBeforeItsTurnGetsNoDecision(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xturn")
+	gate := newCacheTestGate(t)
+	bCtx, cancelB := context.WithCancelCause(f.ctx("b"))
+	defer cancelB(nil)
+	atC, bGone := make(chan struct{}), make(chan struct{})
+	var goneOnce sync.Once
+	// However the test ends, C's decision goes on, so that it never fails the test
+	// after it has completed.
+	t.Cleanup(func() { goneOnce.Do(func() { close(bGone) }) })
+	f.cache.testBeforeForeignDecision = func(session string) {
+		// The decisions go in the order of the joins: C's is first, and takes as
+		// long as B needs to leave.
+		if session == "c" {
+			close(atC)
+			<-bGone
+		}
+	}
+	aReq, bReq, cReq := f.request("a"), f.request("b"), f.request("c")
+	bReq.TTL = 3600
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	cDone := f.call(f.ctx("c"), "c", cReq, f.mustNotRun)
+	f.awaitForeign("a", 1)
+	bDone := f.call(bCtx, "b", bReq, f.mustNotRun)
+	f.awaitForeign("a", 2)
+	gate.release()
+
+	// B leaves once the run is deciding for C, so the run's snapshot of its
+	// waiters has B in it.
+	cacheTestAwaitClosed(t, atC, "the run to decide for the first waiter")
+	cancelB(errors.New("the caller left"))
+	assert.ErrorContains(t, f.receive(bDone, "the call that left").err, "the caller left")
+	goneOnce.Do(func() { close(bGone) })
+	a, c := f.receive(aDone, "the producer's call"), f.receive(cDone, "the call that stayed")
+	assert.NilError(t, a.err)
+	assert.NilError(t, c.err)
+	assert.Equal(t, 7, cacheTestShareInt(t, c.res))
+	assert.Assert(t, f.holds("c", c.res))
+	assert.Assert(t, !f.holds("b", c.res), "the session of the waiter that left holds nothing")
+	f.cache.egraphMu.RLock()
+	expires := c.res.cacheSharedResult().expiresAtUnix
+	f.cache.egraphMu.RUnlock()
+	assert.Equal(t, int64(0), expires, "the waiter that left did not shorten the expiry")
+	f.releaseSessions("a", "b", "c")
+}
+
+// When a waiter's caller is cancelled or its session released at the moment the
+// run completes, the waiter leaves, whichever the select picks: it never
+// returns a result to a caller that is gone.
+func TestCacheCrossSessionWaiterThatLeavesAsTheRunCompletesLeaves(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		leave func(f *cacheTestShare, cancel context.CancelCauseFunc)
+		check func(t *testing.T, err error)
+	}{
+		{
+			name:  "caller cancelled",
+			leave: func(_ *cacheTestShare, cancel context.CancelCauseFunc) { cancel(errors.New("the caller left")) },
+			check: func(t *testing.T, err error) { assert.ErrorContains(t, err, "the caller left") },
+		},
+		{
+			name: "session released",
+			leave: func(f *cacheTestShare, _ context.CancelCauseFunc) {
+				assert.Check(f.t, f.cache.ReleaseSession(f.ctx("b"), "b"))
+			},
+			check: func(t *testing.T, err error) {
+				assert.Assert(t, errors.Is(err, ErrCacheSessionReleased), "got %v", err)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestShare(t, "xwake")
+			gate := newCacheTestGate(t)
+			bCtx, cancelB := context.WithCancelCause(f.ctx("b"))
+			defer cancelB(nil)
+			f.cache.testAfterWaitSelect = func(completed bool) {
+				if completed {
+					tc.leave(f, cancelB)
+				}
+			}
+			aReq := f.request("a")
+			aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+			gate.awaitStarted(t)
+			// B asks for persistence: a hit that B finished after it left would
+			// install an edge that keeps the result when both sessions are gone.
+			bReq := f.request("b")
+			bReq.IsPersistable = true
+			bDone := f.call(bCtx, "b", bReq, f.mustNotRun)
+			f.awaitForeign("a", 1)
+			gate.release()
+
+			assert.NilError(t, f.receive(aDone, "the producer's call").err)
+			b := f.receive(bDone, "the waiter that left")
+			assert.Assert(t, b.res == nil, "a caller that is gone got a result")
+			tc.check(t, b.err)
+			assert.Equal(t, int32(1), f.callbacks.Load())
+			f.releaseSessions("a", "b")
+		})
+	}
+}
+
+// cacheTestLoadFailResolver is a session's type resolver whose object types
+// fail to make an object of the session's own: what a cache hit does when it
+// loads a result for the session.
+type cacheTestLoadFailResolver struct {
+	TypeResolver
+	err error
+}
+
+func (r cacheTestLoadFailResolver) ObjectType(name string) (ObjectType, bool) {
+	class, ok := r.TypeResolver.ObjectType(name)
+	if !ok {
+		return nil, false
+	}
+	return cacheTestLoadFailClass{ObjectType: class, err: r.err}, true
+}
+
+type cacheTestLoadFailClass struct {
+	ObjectType
+	err error
+}
+
+func (c cacheTestLoadFailClass) New(AnyResult) (AnyObjectResult, error) { return nil, c.err }
+
+// A foreign waiter whose own load of the run's result fails ends with that
+// error. The failure is the waiter's own, so it is not a release and the waiter
+// does not run its call again: the run's result loads under the waiter's
+// resolver, whose error is the waiter's.
+func TestCacheCrossSessionForeignWaiterEndsWithItsOwnLoadError(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xload")
+	f.frame = &ResultCall{
+		Kind:  ResultCallKindField,
+		Field: "xload-object",
+		Type:  NewResultCallType((&cacheTestObject{}).Type()),
+	}
+	srv := cacheTestObjectResolverServer(t, 1)
+	loadErr := errors.New("the waiter's session can't make the object")
+	gate := newCacheTestGate(t)
+	aReq := f.request("a")
+	aDone := f.call(f.ctx("a"), "a", aReq, func(context.Context) (AnyResult, error) {
+		f.callbacks.Add(1)
+		gate.once.Do(func() { close(gate.started) })
+		<-gate.proceed
+		return cacheTestObjectResult(t, srv, aReq.ResultCall, 1, nil), nil
+	})
+	gate.awaitStarted(t)
+	bDone := f.callResolving(f.ctx("b"), "b", cacheTestLoadFailResolver{TypeResolver: srv, err: loadErr}, f.request("b"), f.mustNotRun)
+	f.awaitForeign("a", 1)
+	gate.release()
+
+	assert.NilError(t, f.receive(aDone, "the producer's call").err)
+	b := f.receive(bDone, "the foreign waiter's call")
+	assert.Assert(t, errors.Is(b.err, loadErr), "got %v", b.err)
+	assert.Equal(t, int32(1), f.callbacks.Load(), "the waiter did not run its call")
+	assert.Equal(t, 0, len(f.cache.SharedCallStats().Releases), "a load error is not a release")
+	f.releaseSessions("a", "b")
+}
+
+// A waiter whose caller is cancelled or whose session is released between its
+// run's failure and its retry makes no call and joins no run: nothing is left to
+// run it for, so it ends with its own error at once, even if a run of its own
+// session is going that it could have joined.
+func TestCacheCrossSessionWaiterThatIsGoneBeforeItsRetryRunsNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// parked starts a run of the waiter's session, which the waiter's retry
+		// could join if it did not check.
+		parked bool
+		leave  func(f *cacheTestShare, cancel context.CancelCauseFunc)
+		check  func(t *testing.T, err error)
+	}{
+		{
+			name:   "session released",
+			parked: true,
+			leave: func(f *cacheTestShare, _ context.CancelCauseFunc) {
+				assert.Check(f.t, f.cache.ReleaseSession(f.ctx("b"), "b"))
+			},
+			check: func(t *testing.T, err error) {
+				assert.Assert(t, errors.Is(err, ErrCacheSessionReleased), "got %v", err)
+			},
+		},
+		{
+			name:  "caller cancelled",
+			leave: func(_ *cacheTestShare, cancel context.CancelCauseFunc) { cancel(errors.New("the caller left")) },
+			check: func(t *testing.T, err error) { assert.ErrorContains(t, err, "the caller left") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestShare(t, "xretry")
+			producer, second := newCacheTestGate(t), newCacheTestGate(t)
+			failure := errors.New("the producer's run failed")
+			bCtx, cancelB := context.WithCancelCause(f.ctx("b"))
+			defer cancelB(nil)
+			var started, gone atomic.Bool
+			var b2Done <-chan cacheTestCallOutcome
+			if tc.parked {
+				f.cache.testAfterCallbackWaiterCheck = func() {
+					// The session's second call starts a run while the failed run's
+					// waiter is not woken yet.
+					if !started.CompareAndSwap(false, true) {
+						return
+					}
+					b2Req := f.request("b")
+					b2Done = f.call(f.ctx("b"), "b", b2Req, f.gated(second, b2Req, 5, nil))
+					second.checkStarted(t)
+				}
+			}
+			f.cache.testBeforeOwnRunRetry = func(string) {
+				if gone.CompareAndSwap(false, true) {
+					tc.leave(f, cancelB)
+				}
+			}
+			aReq := f.request("a")
+			aDone := f.call(f.ctx("a"), "a", aReq, f.gated(producer, aReq, 0, failure))
+			producer.awaitStarted(t)
+			b1Done := f.call(bCtx, "b", f.request("b"), f.mustNotRun)
+			f.awaitForeign("a", 1)
+			producer.release()
+
+			assert.ErrorIs(t, f.receive(aDone, "the producer's call").err, failure)
+			b1 := f.receive(b1Done, "the waiter that is gone, which must not wait for its session's parked run")
+			assert.Assert(t, b1.res == nil, "a caller that is gone got a result")
+			tc.check(t, b1.err)
+			want := int32(1)
+			if tc.parked {
+				want = 2
+			}
+			assert.Equal(t, want, f.callbacks.Load(), "the failed run, and the session's second call if there is one")
+			if tc.parked {
+				second.release()
+				f.receive(b2Done, "the session's second call")
+			}
+			f.releaseSessions("a", "b")
+			// A run that the waiter started would hold an operation of its session,
+			// so no callback of one outlives the test.
+			cacheTestWaitSessionRelease(t, f.cache, "b")
+		})
+	}
+}
+
+// Two calls of one session that wait on a failed run of another session share
+// one run of their own: the call released first finds, on its retry, the run
+// that the session's other call started meanwhile, and joins it.
+func TestCacheCrossSessionOwnRetryJoinsARunOfItsSessionThatStartedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xsame")
+	producer, second := newCacheTestGate(t), newCacheTestGate(t)
+	failure := errors.New("the producer's run failed")
+	var started atomic.Bool
+	var b2Done <-chan cacheTestCallOutcome
+	f.cache.testAfterCallbackWaiterCheck = func() {
+		// The failed run's callback has returned and its waiters are not woken
+		// yet: the session's second call arrives and starts a run.
+		if !started.CompareAndSwap(false, true) {
+			return
+		}
+		b2Req := f.request("b")
+		b2Done = f.call(f.ctx("b"), "b", b2Req, f.gated(second, b2Req, 5, nil))
+		second.checkStarted(t)
+	}
+	aReq := f.request("a")
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(producer, aReq, 0, failure))
+	producer.awaitStarted(t)
+	b1Done := f.call(f.ctx("b"), "b", f.request("b"), f.mustNotRun)
+	f.awaitForeign("a", 1)
+	producer.release()
+	assert.ErrorIs(t, f.receive(aDone, "the producer's call").err, failure)
+
+	// The waiter that was released joins the run the session's second call made.
+	require.Eventually(t, func() bool {
+		return f.waitersOf("b") == 2
+	}, 5*time.Second, time.Millisecond, "the released call joined the session's run")
+	second.release()
+	b1, b2 := f.receive(b1Done, "the released call"), f.receive(b2Done, "the session's second call")
+	assert.NilError(t, b1.err)
+	assert.NilError(t, b2.err)
+	assert.Equal(t, 5, cacheTestShareInt(t, b1.res))
+	assert.Equal(t, b1.res.cacheSharedResult(), b2.res.cacheSharedResult())
+	assert.Equal(t, int32(2), f.callbacks.Load(), "the failed run, and one run of the session")
+	f.releaseSessions("a", "b")
+}

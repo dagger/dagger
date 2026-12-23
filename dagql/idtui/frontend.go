@@ -1016,6 +1016,10 @@ func statusColor(span *dagui.Span) termenv.Color {
 		return termenv.ANSIYellow
 	case span.IsCached():
 		return termenv.ANSIBlue
+	case span.IsFailedCopy():
+		return termenv.ANSIRed
+	case span.IsCutCopy():
+		return termenv.ANSIBrightBlack
 	case span.IsCanceled():
 		return termenv.ANSIBrightBlack
 	case span.IsFailedOrCausedFailure():

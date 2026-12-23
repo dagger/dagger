@@ -220,6 +220,10 @@ type Fold struct {
 	// noops lists the targets of each span's waits on its own execution
 	// (see noopWait).
 	noops map[uint32][]uint32
+	// copies holds the spans that are copies of what a run of another
+	// session emitted (foldInfo.copied), which foldedWork leaves out. A trace
+	// with no such wait holds none, so a stub has no flag for it.
+	copies map[uint32]struct{}
 	// pending lists, for each span not received yet, the waits on it,
 	// sorted once it arrives (see resolvePending); waitGen counts each
 	// carrier's snapshots with waits, which replace its earlier waits.
@@ -454,8 +458,12 @@ type foldInfo struct {
 	linked, causes []SpanID
 	waits          []foldWait
 	// foreignWaits marks a wait on a span of another trace, which the DB
-	// reads as one on an operation outside the trace.
+	// reads as one on an operation outside the trace, and the span of a wait
+	// on a run of another session (telemetryattrs.WaitSessionAttr).
 	foreignWaits bool
+	// copy marks a copy of what a run of another session emitted
+	// (telemetryattrs.TelemetryCopyAttr): no work of the row it hangs beneath.
+	copied bool
 	// origins holds the error origins its status names.
 	failed bool
 }
@@ -488,7 +496,7 @@ func otelFoldInfo(s sdktrace.ReadOnlySpan) foldInfo {
 		end:    s.EndTime(),
 		name:   s.Name(),
 	}
-	var pending, cached, canceled bool
+	var pending, cached, canceled, waitSession bool
 	for _, attr := range s.Attributes() {
 		key := string(attr.Key)
 		switch key {
@@ -510,10 +518,18 @@ func otelFoldInfo(s sdktrace.ReadOnlySpan) foldInfo {
 			info.output = attr.Value.AsString()
 		case telemetryattrs.UIResumeOutputAttr:
 			info.resume = attr.Value.AsString()
+		case telemetryattrs.WaitSessionAttr:
+			// a wait on a run of another session, which no span of the trace
+			// stands for
+			waitSession = attr.Value.AsBool()
+		case telemetryattrs.TelemetryCopyAttr:
+			info.copied = attr.Value.AsBool()
 		default:
 			info.flags |= foldAttrFlag(key, attr.Value.AsBool(), attr.Value.AsString())
 		}
 	}
+	// a copy of such a wait is the run's, not the trace's own
+	info.foreignWaits = waitSession && !info.copied
 	info.failed = s.Status().Code == codes.Error
 	info.cat = foldCategory(s.EndTime().Before(s.StartTime()), pending, cached, canceled, info.failed)
 	for _, link := range s.Links() {
@@ -554,6 +570,8 @@ func snapshotFoldInfo(s *SpanSnapshot) foldInfo {
 	set(s.Agent, foldAgent)
 	set(s.Reveal, foldReveal)
 	set(s.FunctionPlumbing, foldFunctionPlumbing)
+	info.foreignWaits = s.WaitsOnSession && !s.Copy
+	info.copied = s.Copy
 	if kind, _ := s.ExtraAttributes.String(telemetryattrs.WcprofOpKindAttr); kind == "exec" {
 		info.flags |= foldExecOp
 	}
@@ -754,6 +772,12 @@ func (f *Fold) ingest(info foldInfo, fill bool) bool { //nolint:gocyclo // one p
 	}
 	first := st&foldReceived == 0
 	f.state[i] |= foldReceived | info.flags
+	if info.copied {
+		if f.copies == nil {
+			f.copies = map[uint32]struct{}{}
+		}
+		f.copies[i] = struct{}{}
+	}
 	if first || !info.end.Before(info.start) {
 		// a running span's name may have changed since it started (see
 		// ingestSpanName): its repeated start snapshots don't say
@@ -905,14 +929,25 @@ func (f *Fold) foldedWork(span *Span, clk *breakdownClock, grandchildren bool, d
 		if f.state[c-1]&(foldRetained|foldReceived) != foldReceived {
 			continue
 		}
+		if _, copied := f.copies[c-1]; copied {
+			// what a run of another session did, which no work of the row's
+			// (see Span.paintedIntervals)
+			continue
+		}
 		dst = append(dst, f.observed(c-1, clk))
 		if !grandchildren {
 			continue
 		}
 		for g := f.firstChild[c-1]; g != 0; g = f.nextSib[g-1] {
-			if f.state[g-1]&foldReceived != 0 {
-				dst = append(dst, f.observed(g-1, clk))
+			if f.state[g-1]&foldReceived == 0 {
+				continue
 			}
+			if _, copied := f.copies[g-1]; copied {
+				// a copy can reach the fold before the wait that makes its
+				// parent a retained row
+				continue
+			}
+			dst = append(dst, f.observed(g-1, clk))
 		}
 	}
 	return dst

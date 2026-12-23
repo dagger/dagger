@@ -1337,13 +1337,17 @@ func sessionAnalyticsLabels(clientMetadata *engine.ClientMetadata, engineName st
 		)
 }
 
-var errSessionClosing = errors.New("session is closing")
+var errSessionClosing = engine.ErrSessionClosing
 
+// beginClosing starts the session's closing: what runs for the session through
+// its closing context stops, and so does work that detached from the session
+// but depends on its client, through the scope authority.
 func (sess *daggerSession) beginClosing() {
 	sess.closeClosingOnce.Do(func() {
 		if sess.cancelClosing != nil {
 			sess.cancelClosing(errSessionClosing)
 		}
+		sess.scopeAuthority.BeginClosing()
 	})
 }
 
@@ -1639,6 +1643,9 @@ func (srv *Server) getOrCreateSessionLocked(sessionID, clientID string) (*dagger
 		clientRecords:      map[string]*clientRecord{},
 		clientRuntimes:     map[string]*clientRuntime{},
 		interrupt:          newSessionInterrupt(),
+		// The authority exists from the start, so that beginClosing reaches it
+		// without a lock, whatever lease was issued before.
+		scopeAuthority: engine.NewClientScopeAuthority(),
 	}
 	sess.schemaBuilderMemo.Store(core.NewSchemaBuilderMemo())
 	sess.lifecycleMu.Lock()
@@ -3221,11 +3228,7 @@ func (srv *Server) clientRequestContext(ctx context.Context, client *clientRunti
 		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
 	}
 	// A module client's calls are made under the function call it answers.
-	if caller := client.fnCall.CallerRecipe(); caller != "" {
-		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
-	}
-	// Its part reads count as reads made under that call.
-	ctx = dagql.ContextWithReadScope(ctx, client.fnCall.ReadScope())
+	ctx = client.fnCall.ContextForRequests(ctx)
 
 	// A module client's typedef constructors name the module's declarations
 	// by the module's rules, even when the client declared a core view of

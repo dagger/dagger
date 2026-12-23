@@ -83,6 +83,9 @@ func setupMetricsServer(ctx context.Context, srv *server.Server, addr string) er
 	if err := prometheus.Register(newExternalMemoryCollector(srv.ExternalMemory)); err != nil {
 		return err
 	}
+	if err := prometheus.Register(newSharedCallCollector(srv.DagqlSharedCallStats)); err != nil {
+		return err
+	}
 	if err := prometheus.Register(localCacheTotalDiskSizeGauge); err != nil {
 		return err
 	}
@@ -256,6 +259,49 @@ func (c *dagqlCacheMetadataCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.graphMapEntriesDesc, prometheus.GaugeValue, float64(estimate.GraphMapEntries[i]), name)
 		ch <- prometheus.MustNewConstMetric(c.graphMapRemovedDesc, prometheus.GaugeValue, float64(estimate.GraphMapRemoved[i]), name)
 	}
+}
+
+// sharedCallCollector reports how calls shared runs across sessions: the calls
+// that waited on a run of another session, those of them that had to run the
+// call themselves afterwards by reason, and how long those had waited.
+type sharedCallCollector struct {
+	read                                                                     func() dagql.SharedCallStats
+	joinsDesc, releasesDesc, releaseWaitDesc, runningDesc, cycleRefusalsDesc *prometheus.Desc
+}
+
+func newSharedCallCollector(read func() dagql.SharedCallStats) *sharedCallCollector {
+	return &sharedCallCollector{
+		read: read,
+		joinsDesc: prometheus.NewDesc("dagger_shared_call_joins_total",
+			"Calls that waited on a run of another session", nil, nil),
+		releasesDesc: prometheus.NewDesc("dagger_shared_call_releases_total",
+			"Calls that waited on a run of another session and then had to run the call themselves, by reason", []string{"reason"}, nil),
+		releaseWaitDesc: prometheus.NewDesc("dagger_shared_call_release_wait_seconds_total",
+			"Seconds that the calls counted as released had waited on the runs they were released from", nil, nil),
+		runningDesc: prometheus.NewDesc("dagger_shared_call_running",
+			"Runs that take calls of other sessions now", nil, nil),
+		cycleRefusalsDesc: prometheus.NewDesc("dagger_shared_call_cycle_refusals_total",
+			"Calls that were refused a run of another session because waiting on it would have closed a cycle, and ran the call themselves without waiting", nil, nil),
+	}
+}
+
+func (c *sharedCallCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.joinsDesc
+	ch <- c.releasesDesc
+	ch <- c.releaseWaitDesc
+	ch <- c.runningDesc
+	ch <- c.cycleRefusalsDesc
+}
+
+func (c *sharedCallCollector) Collect(ch chan<- prometheus.Metric) {
+	stats := c.read()
+	ch <- prometheus.MustNewConstMetric(c.joinsDesc, prometheus.CounterValue, float64(stats.Joins))
+	for reason, n := range stats.Releases {
+		ch <- prometheus.MustNewConstMetric(c.releasesDesc, prometheus.CounterValue, float64(n), reason)
+	}
+	ch <- prometheus.MustNewConstMetric(c.releaseWaitDesc, prometheus.CounterValue, stats.ReleaseWait.Seconds())
+	ch <- prometheus.MustNewConstMetric(c.runningDesc, prometheus.GaugeValue, float64(stats.Running))
+	ch <- prometheus.MustNewConstMetric(c.cycleRefusalsDesc, prometheus.CounterValue, float64(stats.CycleRefusals))
 }
 
 // externalMemoryCollector reports the two sources of the external bytes of the

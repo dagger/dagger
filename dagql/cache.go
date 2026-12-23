@@ -656,6 +656,12 @@ func (op *cacheOperation) finish(valueBearingSuccess bool) bool {
 	return lateRefusal
 }
 
+// sessionReleased reports whether the operation's session has been released.
+// An operation that is not bound to a session reports false.
+func (op *cacheOperation) sessionReleased() bool {
+	return op != nil && op.session != nil && op.session.lifecycle.Load()&cacheSessionReleasedBit != 0
+}
+
 func (c *Cache) endCacheOperation() {
 	if c.activeGlobalOperations.Add(-1) != 0 {
 		return
@@ -1215,6 +1221,120 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 	return false, len(c.sessionResultIDsBySession[sessionID]), nil
 }
 
+// attachHold keeps the results a publication attaches alive while the
+// publication's producer session is released. The run's publication claims
+// everything it attaches for the producer's session, and a session that is
+// released accepts no new claim. When a caller of another session has joined
+// the run, that caller still needs the publication to finish, so a claim the
+// released session refuses is taken as one ownership unit of this hold
+// instead (acquireAttachmentClaimLocked). The publication ends by releasing
+// the hold, and by then the published result owns what it attached. A run
+// that no other session joined fails its attachment on the refusal, as it
+// would without the hold.
+type attachHold struct {
+	mu        sync.Mutex
+	sessionID string
+	// isOpen is true from the start of the run's publication until its hold is
+	// released.
+	isOpen bool
+	pinned map[sharedResultID]*sharedResult
+}
+
+// open starts the hold for the claims of sessionID.
+func (h *attachHold) open(sessionID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sessionID = sessionID
+	h.isOpen = true
+}
+
+// pin records that the hold owns one unit of res, and reports whether the hold
+// is open for sessionID at all and whether this is its first unit of res. A
+// result is pinned once however many claims reach it, so that releasing the
+// hold drops exactly the units it took.
+func (h *attachHold) pin(sessionID string, res *sharedResult) (open, first bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.isOpen || h.sessionID != sessionID {
+		return false, false
+	}
+	if _, found := h.pinned[res.id]; found {
+		return true, false
+	}
+	if h.pinned == nil {
+		h.pinned = make(map[sharedResultID]*sharedResult)
+	}
+	h.pinned[res.id] = res
+	return true, true
+}
+
+// close ends the hold and returns what it pinned.
+func (h *attachHold) close() []*sharedResult {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.isOpen = false
+	pinned := make([]*sharedResult, 0, len(h.pinned))
+	for _, res := range h.pinned {
+		pinned = append(pinned, res)
+	}
+	h.pinned = nil
+	return pinned
+}
+
+// acquireAttachmentClaimLocked is the claim of a result attached under a
+// run's publication for the publishing session, in the critical section that
+// acquireSessionResultLocked has. It takes the session's claim, and when the
+// session is released, one ownership unit of the run's attach hold instead if
+// the context belongs to a run whose publication is for that session and a
+// caller of another session is still waiting on the run. Any other refusal is
+// the claim's own.
+// The caller holds egraphMu, for reading or writing.
+func (c *Cache) acquireAttachmentClaimLocked(ctx context.Context, sessionID string, shared *sharedResult) (int, error) {
+	_, trackedCount, err := c.acquireSessionResultLocked(ctx, sessionID, shared)
+	if err == nil || !errors.Is(err, ErrCacheSessionReleased) {
+		return trackedCount, err
+	}
+	oc, _ := ctx.Value(publishingRunContextKey{}).(*ongoingCall)
+	if oc == nil || oc.foreignActive.Load() == 0 {
+		return 0, err
+	}
+	// The released session's claim returns before it checks that the result is
+	// registered, so the hold checks it.
+	if _, found := c.resultsByID[shared.id]; !found {
+		return 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
+	}
+	open, first := oc.attachHold.pin(sessionID, shared)
+	if !open {
+		return 0, err
+	}
+	if first {
+		c.incrementIncomingOwnershipLocked(ctx, shared)
+	}
+	return 0, nil
+}
+
+// releaseAttachHold ends the run's attach hold and drops the ownership units
+// it took, collecting whatever that leaves unowned.
+func (c *Cache) releaseAttachHold(ctx context.Context, oc *ongoingCall) error {
+	pinned := oc.attachHold.close()
+	if len(pinned) == 0 {
+		return nil
+	}
+	c.lockGraphFor(ctx, workPublication)
+	var (
+		queue []*sharedResult
+		errs  error
+	)
+	for _, res := range pinned {
+		var err error
+		queue, err = c.decrementIncomingOwnershipLocked(ctx, res, queue)
+		errs = errors.Join(errs, err)
+	}
+	releases, collectErr := c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
+	c.egraphMu.Unlock()
+	return errors.Join(errs, collectErr, runOnReleaseFuncs(context.WithoutCancel(ctx), releases))
+}
+
 func (c *Cache) trackSessionResult(ctx context.Context, sessionID string, res AnyResult, hitCache bool) error {
 	if c == nil || sessionID == "" || res == nil {
 		return nil
@@ -1225,7 +1345,7 @@ func (c *Cache) trackSessionResult(ctx context.Context, sessionID string, res An
 	}
 
 	read := c.readGraph(ctx, workDependency)
-	_, trackedCount, err := c.acquireSessionResultLocked(ctx, sessionID, shared)
+	trackedCount, err := c.acquireAttachmentClaimLocked(ctx, sessionID, shared)
 	read.Unlock()
 	if err != nil {
 		return err
@@ -3354,6 +3474,10 @@ type Cache struct {
 	operationWaitMu        sync.Mutex
 	operationWaitCh        chan struct{}
 
+	// runTelemetry copies what a run emits to the calls of other sessions that
+	// wait on it (RunTelemetry). Nil when nothing does.
+	runTelemetry RunTelemetry
+
 	// owedPartReport receives the complete parts entries' spans left out; see
 	// WithOwedPartReport. Set at construction.
 	owedPartReport func([]OwedPart)
@@ -3422,6 +3546,27 @@ type Cache struct {
 	// calls that are in progress, keyed by a combination of the call key and the concurrency key
 	// two calls with the same call+concurrency key will be "single-flighted" (only one will actually run)
 	ongoingCalls map[callConcurrencyKeys]*ongoingCall
+
+	// sharedRunsByRecipe and sharedRunsByTerm index the runs that take callers
+	// of other sessions (indexSharedRunLocked), by the recipe digest and by the
+	// term digest of their call, under callsMu. A run is in them while it takes
+	// joins, and leaves them when it ends or fails (retireOngoingCallLocked).
+	sharedRunsByRecipe map[digest.Digest]*ongoingCall
+	sharedRunsByTerm   map[string]*ongoingCall
+
+	// sharedJoins, sharedReleases and sharedReleaseWait count the calls that
+	// joined another session's run, those of them that had to run their call
+	// themselves by reason, and how long those had waited (SharedCallStats).
+	sharedJoins       atomic.Uint64
+	sharedReleaseMu   sync.Mutex
+	sharedReleases    map[string]uint64
+	sharedReleaseWait time.Duration
+
+	// sharedCycleRefusals counts the calls of other sessions that were refused a
+	// join because it would have closed a cycle between runs
+	// (checkJoinCycleLocked), and waitSeq orders the joins under callsMu.
+	sharedCycleRefusals atomic.Uint64
+	waitSeq             uint64
 
 	//
 	// indexes for eq classes, which are disjoint sets of digests considered equivalent and interchangeable
@@ -3668,9 +3813,19 @@ type Cache struct {
 	testAfterLazyEvalFinish         func(*lazyEvalAttempt)
 	testAfterLazyEvalJoin           func(*lazyEvalAttempt)
 	testAfterCallbackWaiterCheck    func()
-	testAfterSessionOperationEnter  func(string)
-	testBeforeSessionOperationExit  func(string)
-	testAfterCacheClosing           func()
+	// testBeforeForeignDecision runs in a run, in the operation it began on the
+	// session of a foreign waiter, before it decides for the waiter, and
+	// testAfterForeignDecisions after it decided for
+	// all of them and before it wakes any waiter. testAfterWaitSelect runs in a
+	// foreign waiter once it is woken, and testBeforeOwnRunRetry in a caller
+	// released from a run, before it runs its call itself.
+	testBeforeForeignDecision      func(string)
+	testAfterForeignDecisions      func(*ongoingCall)
+	testAfterWaitSelect            func(bool)
+	testBeforeOwnRunRetry          func(string)
+	testAfterSessionOperationEnter func(string)
+	testBeforeSessionOperationExit func(string)
+	testAfterCacheClosing          func()
 	// testAfterFollowerSnapshot runs once a follower's read transaction has its
 	// snapshot, before it reads the store's tables.
 	testAfterFollowerSnapshot func()
@@ -3703,6 +3858,10 @@ type Cache struct {
 	// structural ref's target can be collected out from under the
 	// publication.
 	testBeforePublicationIndex func(*ongoingCall)
+	// testAfterLookupMiss runs in a call whose lookup missed, before it looks
+	// for a run to join: the window in which the run of an identical call can
+	// end (getOrInitCallInner).
+	testAfterLookupMiss func(*CallRequest)
 	// publication hook: a publication found its recipe's current entry still
 	// attaching and is about to wait for that attachment
 	// (initCompletedResult).
@@ -3735,6 +3894,10 @@ type Cache struct {
 type callConcurrencyKeys struct {
 	callKey        string
 	concurrencyKey string
+	// session names the session of a run that only that session's callers join:
+	// the run a foreign waiter makes when it runs its call itself. It is empty
+	// for every other run.
+	session string
 }
 
 type OnReleaseFunc = func(context.Context) error
@@ -3789,7 +3952,20 @@ type lazyEvalAttempt struct {
 	// record this attempt.
 	profOpID uint64
 	spanCtx  trace.SpanContext
+
+	// waits are the waits the attempt's callback has on other runs and on lazy
+	// evaluations (the wait graph), and ended is set when the callback has
+	// returned. Both are guarded by callsMu, not the lazy state's mu.
+	waits waitSet
+	ended bool
 }
+
+func (a *lazyEvalAttempt) waitSet() *waitSet { return &a.waits }
+
+func (a *lazyEvalAttempt) waitEnded() bool { return a.ended }
+
+// Nobody joins an attempt: a wait on it is the waiter's own.
+func (a *lazyEvalAttempt) waitReuseDeclined() bool { return false }
 
 type sessionResourceBindings struct {
 	latestClientID string
@@ -4819,6 +4995,10 @@ type pendingRetention struct {
 
 type ongoingCall struct {
 	callConcurrencyKeys callConcurrencyKeys
+	// runTelemetry is the telemetry of the run, which a caller of another
+	// session that joins it follows (RunTelemetry). Set before the run is
+	// published, by its leader, and nil if the run has none to copy.
+	runTelemetry RunTelemetrySource
 	// isPersistable is monotonic persistence intent aggregated from every
 	// request admitted to this call. The call-state path uses callsMu, while
 	// debug snapshots can read independently, so all accesses remain atomic.
@@ -4841,14 +5021,15 @@ type ongoingCall struct {
 	expiryLimit *expiryLimit
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
-	borrowed                *borrowedResults
-	initCompletedResultOnce sync.Once
-	handoffHoldActive       bool
-	initCompletedResultErr  error
+	borrowed          *borrowedResults
+	handoffHoldActive bool
+	// initCompletedResultErr is why the run's publication failed. Set by the
+	// run before it closes waitCh, read by waiters after it.
+	initCompletedResultErr error
 	// adopted records that publication adopted the recipe's live current
 	// entry in place of the new value, and adoptedRemote and adoptedMergedAt
-	// that entry's merge origin (cache evidence). Set inside
-	// initCompletedResultOnce, read by waiters after it.
+	// that entry's merge origin (cache evidence). Set by the run's publication
+	// before it closes waitCh, read by waiters after it.
 	adopted         bool
 	adoptedRemote   bool
 	adoptedMergedAt int64
@@ -4859,6 +5040,8 @@ type ongoingCall struct {
 	keptOverRemote         bool
 	keptOverRemoteMergedAt int64
 
+	// waitCh is closed when the run ends: after its callback failed, after
+	// every waiter left, or after it published its result.
 	waitCh chan struct{}
 	// reuseDeclinedCh is closed when the resolver declines reuse
 	// (DeclineReuse), to release the callers that joined the call.
@@ -4871,15 +5054,62 @@ type ongoingCall struct {
 	clientScopeLease            *engine.ClientLifecycleLease
 	releaseOperationLeaseFn     func(context.Context) error
 	releaseSharedWorkLeasesOnce sync.Once
-	// fnDone is set under callsMu once the callback has returned. A callback
-	// that returns successfully while waiters remain delegates publication and
-	// lease release to them, so the last waiter to leave must check it.
-	fnDone bool
 	// producerClosed is set under callsMu when the callback or the result's
-	// publication failed after the session whose scope the work runs under was
-	// removed. The call is retired from ongoingCalls at the same time, so a
+	// publication failed after the session whose scope the work runs under began
+	// closing. The call is retired from ongoingCalls at the same time, so a
 	// waiter from a live session can take the work over with its own callback.
 	producerClosed bool
+
+	// producerSession, producerReq and producerResolver are the session,
+	// request and type resolver of the call that started the run, taken when
+	// it started. The run publishes its own result with them, whether or not
+	// that session is still live, and no waiter ever does: a waiter of
+	// another session could claim and index the result only under its own.
+	producerSession  string
+	producerReq      *CallRequest
+	producerResolver TypeResolver
+	// session is the run's own operation on the producer's session, held from
+	// the run's start until it ends. The session's cleanup waits for it, so
+	// releasing the session cannot collect what the callback loaded before
+	// publication has claimed it.
+	session cacheOperation
+	// publishing is set under callsMu when the callback succeeded with waiters
+	// left, and the run goes on to publish. published is set under callsMu
+	// when the publication ends, which is also when the run leaves
+	// ongoingCalls. A waiter that leaves while the run is publishing takes
+	// nothing down with it: the run releases its own hold when it ends.
+	publishing bool
+	published  bool
+	// foreign are the callers of other sessions than the producer's that joined
+	// the run (foreignWaiter), kept under callsMu, and foreignActive is how many
+	// of them still wait, read without the lock. Every join goes through
+	// joinRunLocked, which classifies the caller by its session.
+	foreign       []*foreignWaiter
+	foreignActive atomic.Int32
+	// foreignOperations are the operations the run began on the sessions of its
+	// foreign waiters while it decided for them, and that outlast the decision
+	// because the session was released meanwhile. Only the run's goroutine
+	// touches them, and it ends them once the waiters are woken.
+	foreignOperations []cacheOperation
+	// sharedRecipe, sharedTerm, termSelf and termInputs are what a run that takes
+	// callers of other sessions is found by (indexSharedRunLocked). They are set
+	// before the run is indexed and never change. inputIDs are the cached results
+	// its call's frame refers to, whose session resource requirements a call
+	// joining the run reads: read from the frame when first needed
+	// (resultInputIDs), which only a call of another session that may join the
+	// run needs.
+	sharedRecipe digest.Digest
+	sharedTerm   string
+	termSelf     digest.Digest
+	termInputs   []digest.Digest
+	inputIDsOnce sync.Once
+	inputIDs     []sharedResultID
+	// joinClosed is set under callsMu when the run stops taking joins: it
+	// failed, or published, or every waiter left.
+	joinClosed bool
+	// attachHold keeps what the publication attaches alive for the producer's
+	// session once that session is released.
+	attachHold attachHold
 
 	// profOpID is the wcprof op for the shared execution of this call, when
 	// profiling is enabled. Waiters record wait events against it.
@@ -4893,6 +5123,10 @@ type ongoingCall struct {
 	// pubSpan is the OTel dagql.publishResult span of the result's
 	// publication, while it runs.
 	pubSpan trace.Span
+	// publication is where the run's publication began, once it has: a wait on
+	// the run that goes on through it ends as two (endCallWait). Set once under
+	// callsMu, and never changed.
+	publication *runPublication
 
 	// profSkip snapshots the target call's frame ProfileSkip at claim time (oc.res
 	// is not yet set when joiners wait). Every singleflight wait checks this
@@ -4900,68 +5134,44 @@ type ongoingCall struct {
 	// call_exec/native op was, keeping mint and wait consistent and dangle-proof.
 	profSkip bool
 
-	// waitsOn counts the waits this call's work has on other ongoing calls,
-	// by call. Guarded by callsMu.
-	waitsOn map[*ongoingCall]int
+	// waits are the waits this call's work has on other runs and on lazy
+	// evaluations (the wait graph). Guarded by callsMu.
+	waits waitSet
+
+	// workEnded is set under callsMu when the call's resolver has returned. What
+	// the work left running, such as a service, makes requests under the call
+	// that wait on nothing the call's end depends on.
+	workEnded bool
 
 	res *sharedResult
 }
 
-// waitsOnLocked reports whether oc's work waits on target, directly or
-// through other ongoing calls. callsMu must be held.
-func (oc *ongoingCall) waitsOnLocked(target *ongoingCall) bool {
-	seen := map[*ongoingCall]struct{}{}
-	pending := []*ongoingCall{oc}
-	for len(pending) > 0 {
-		cur := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if cur == target {
-			return true
-		}
-		if _, ok := seen[cur]; ok {
-			continue
-		}
-		seen[cur] = struct{}{}
-		for next := range cur.waitsOn {
-			pending = append(pending, next)
-		}
-	}
-	return false
+func (oc *ongoingCall) waitSet() *waitSet { return &oc.waits }
+
+// runPublication is the beginning of a run's publication: when it began, and
+// the op and the span that record it, which a wait on the run through the
+// publication targets.
+type runPublication struct {
+	at      time.Time
+	opID    uint64
+	spanCtx trace.SpanContext
 }
 
-// addWaitLocked records that the work of the ongoing call ctx runs under, if
-// any, waits on oc. callsMu must be held.
-func addWaitLocked(ctx context.Context, oc *ongoingCall) {
-	waiter, _ := ctx.Value(ongoingCallContextKey{}).(*ongoingCall)
-	if waiter == nil {
-		return
-	}
-	if waiter.waitsOn == nil {
-		waiter.waitsOn = map[*ongoingCall]int{}
-	}
-	waiter.waitsOn[oc]++
-}
+func (oc *ongoingCall) waitEnded() bool { return oc.workEnded }
 
-// removeWait undoes addWaitLocked once the wait on oc ends.
-func (c *Cache) removeWait(ctx context.Context, oc *ongoingCall) {
-	waiter, _ := ctx.Value(ongoingCallContextKey{}).(*ongoingCall)
-	if waiter == nil {
-		return
-	}
-	c.callsMu.Lock()
-	defer c.callsMu.Unlock()
-	if waiter.waitsOn[oc]--; waiter.waitsOn[oc] <= 0 {
-		delete(waiter.waitsOn, oc)
-	}
-}
+func (oc *ongoingCall) waitReuseDeclined() bool { return oc.persistDecline.isReuseDeclined() }
 
-// retireOngoingCallLocked removes oc from ongoingCalls if it is still the
-// published call for its keys; a successor started by a takeover keeps its
-// entry. callsMu must be held.
+// retireOngoingCallLocked closes the run oc to joins: it removes oc from
+// ongoingCalls if it is still the published call for its keys, since a
+// successor that took the keys over keeps its entry, and from the indexes of
+// shared runs. callsMu must be held.
 func (c *Cache) retireOngoingCallLocked(oc *ongoingCall) {
 	if c.ongoingCalls[oc.callConcurrencyKeys] == oc {
 		delete(c.ongoingCalls, oc.callConcurrencyKeys)
 	}
+	// A run that ends takes no join from any session.
+	oc.joinClosed = true
+	c.unindexSharedRunLocked(oc)
 }
 
 // errJoinedCallDeclinedReuse tells a caller that joined a call whose resolver
@@ -4976,28 +5186,14 @@ func (c *Cache) releaseJoinersOfDeclinedReuse(oc *ongoingCall) {
 	c.callsMu.Lock()
 	defer c.callsMu.Unlock()
 	c.retireOngoingCallLocked(oc)
-	close(oc.reuseDeclinedCh)
-}
-
-// sharedWorkTakeoverError tells a waiter of a shared call to run the call again
-// with its own callback: the call failed after the session that started it was
-// removed, and the waiter is still waiting.
-type sharedWorkTakeoverError struct {
-	err error
-}
-
-func (e *sharedWorkTakeoverError) Error() string { return e.err.Error() }
-func (e *sharedWorkTakeoverError) Unwrap() error { return e.err }
-
-// sharedWorkTakeover returns the takeover signal for err if oc failed because
-// its producer's session was removed and the waiter with ctx is still live.
-// Otherwise it returns err. A waiter from a removed session may take over too:
-// its session refuses to extend its scope, so it fails without running work.
-func sharedWorkTakeover(ctx context.Context, oc *ongoingCall, err error) error {
-	if !oc.producerClosed || ctx.Err() != nil {
-		return err
+	// What the run does from here is not for the waiters of other sessions
+	// either, whose copies of it end before it goes on. Each is marked in this hold
+	// of callsMu, before any is woken, so that no exclusion claims it from now on.
+	for _, fw := range oc.foreignWaitersLocked() {
+		fw.releasedByDecline = true
+		cutCopyLocked(fw)
 	}
-	return &sharedWorkTakeoverError{err: err}
+	close(oc.reuseDeclinedCh)
 }
 
 // clientScopeSessionClosed reports whether ctx runs under a client scope whose
@@ -6207,8 +6403,11 @@ type cacheContextKey struct {
 	key string
 }
 
-// ongoingCallContextKey holds the ongoing call whose work a context runs.
-type ongoingCallContextKey struct{}
+// publishingRunContextKey holds the run whose publication a context belongs
+// to, which is only the context the run publishes under, not the one its
+// callback runs under. It scopes the run's attach hold to the publication:
+// work the callback left behind claims nothing through it.
+type publishingRunContextKey struct{}
 
 type lazyEvalStackCtxKey struct{}
 type lazyEvalStackNode struct {
@@ -6852,7 +7051,9 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			producerSkip := shared.profileSkip()
 			profWait := wcprof.BeginWait(stackCtx, lazyOpID, wcprof.WaitReasonLazy)
 			otelWaitStartNS := time.Now().UnixNano()
+			endWait := c.beginLazyWait(stackCtx, attempt)
 			retry, waitErr := c.waitForLazyEvaluation(stackCtx, shared, attempt)
+			endWait()
 			profWait.End()
 			// OTel joiner wait edge: the load-bearing edge — the lazy op is in the
 			// leader's subtree, not this joiner's, so this wait is the joiner's only
@@ -6952,6 +7153,8 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			cancel:  cancel,
 			waiters: 1,
 		}
+		// What the callback waits on, it waits on as the attempt does.
+		evalCtx = withWaitNode(evalCtx, attempt)
 		// profOpID and spanCtx start invalid on every fresh attempt record. Mint
 		// either target below, while the lazy state's mu is still held, before publishing the
 		// attempt pointer. A retry whose telemetry source is disabled therefore
@@ -7011,6 +7214,10 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			c.egraphMu.Unlock()
 			ownStep.End(nil)
 		}
+		// The leader waits on its attempt as any waiter does, and its edge is in
+		// the graph before the callback runs, so the callback's own waits close a
+		// cycle through it from their first instruction.
+		endWait := c.beginLazyWait(stackCtx, attempt)
 		_, spawnStep := BeginStep(evalCtx, "lazy.spawn")
 		go func() {
 			spawnStep.End(nil)
@@ -7035,6 +7242,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			abandoned := false
 			defer c.endPartTaskBody(context.WithoutCancel(attemptCtx), token, false)
 			callbackCtx, bodyDone, err := c.runLazyEvalBody(lazyCallbackCtx, shared, lazyEval, token, continuation)
+			c.endLazyAttempt(attempt)
 			if err == nil && spec == nil {
 				completeCtx, completeStep := BeginStep(callbackCtx, "lazy.completeNative")
 				err = c.completeNativePartTask(completeCtx, installationToken)
@@ -7144,6 +7352,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 		profWait := wcprof.BeginWait(stackCtx, lazyOp.ID(), wcprof.WaitReasonLazy)
 		otelWaitStartNS := time.Now().UnixNano()
 		retry, waitErr := c.waitForLazyEvaluation(stackCtx, shared, attempt)
+		endWait()
 		profWait.End()
 		if lazySpan != nil {
 			// The leader's wait on its own lazy op is redundant with nesting but is
@@ -7949,8 +8158,11 @@ func (c *Cache) GetOrInitCall(
 		return nil, errors.New("get or init call: empty session ID")
 	}
 	scopes := callScopesFrom(ctx)
-	if scopes != nil {
-		scopes.record(req)
+	if scopes != nil && scopes.record(req) {
+		// What stands for this call is bound to its session, so the run whose
+		// resolver made it is its session's own, whether or not the resolver says so
+		// itself at its end.
+		announceBoundRun(ctx)
 	}
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
@@ -8037,15 +8249,21 @@ func (c *Cache) getOrInitCall(
 	return res, err
 }
 
-// maxSharedCallTakeovers bounds how many times one invocation takes over a
-// shared call from a removed producer, as maxLazySessionRetries does for lazy
-// evaluation.
-const maxSharedCallTakeovers = 3
-
-// getOrInitCallTakingOver runs the request, and runs it again with this
-// caller's own callback and scope when the shared call it started or joined
-// failed because its producer's session was removed: the first survivor
-// starts a new call and the others join it.
+// getOrInitCallTakingOver runs the request, and runs it again when the call it
+// joined has nothing for it:
+//
+//   - A caller released because the call declined reuse makes the call itself,
+//     in a call that joins no other, so it can't be released again.
+//   - A caller of another session that joined the run of a call (errRunOwnCall)
+//     runs the call itself in a run of its own session, which no other session
+//     can join, so that nobody joins what is already a second attempt. It
+//     joins, though, a run of its own session that another of the session's
+//     calls started meanwhile, as the session's calls always share one. The
+//     retry takes no budget, since a caller that is not a foreign waiter of a
+//     run never gets that error, and every run it starts is its own.
+//
+// Before either retry the caller's context and session are checked again: a
+// caller that is gone, or whose session is released, makes no call.
 func (c *Cache) getOrInitCallTakingOver(
 	ctx context.Context,
 	sessionID string,
@@ -8055,27 +8273,39 @@ func (c *Cache) getOrInitCallTakingOver(
 	profOp *wcprof.Op,
 ) (AnyResult, error) {
 	attempt := req
-	for takeovers := 0; ; {
-		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp)
-		// Only the bare signal releases the caller: joined with another
-		// failure, it is that failure's to return.
-		if err == errJoinedCallDeclinedReuse {
+	ownRun := false
+	for {
+		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp, ownRun)
+		// Only the bare signals release the caller: joined with another failure,
+		// it is that failure's to return.
+		if err == errJoinedCallDeclinedReuse || err == errRunOwnCall {
+			if c.testBeforeOwnRunRetry != nil {
+				c.testBeforeOwnRunRetry(sessionID)
+			}
 			if ctx.Err() != nil {
 				// The caller left as well: the call isn't its to make.
 				return nil, context.Cause(ctx)
 			}
-			// The call this one joined declined reuse of its result, which
-			// isn't this caller's own. It makes the call itself: a call that
-			// joins no other, so it can't be released again, and no part of
-			// the budget for the calls a removed session started.
-			own := *req
-			own.ConcurrencyKey = ""
-			own.ReuseDeclined = false
-			attempt = &own
+			if c.sessionIsReleased(sessionID) {
+				// So did its session: nothing is left to run the call for.
+				return nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
+			}
+			if err == errJoinedCallDeclinedReuse {
+				// The call this one joined declined reuse of its result, which
+				// isn't this caller's own. It makes the call itself: a call that
+				// joins no other, so it can't be released again.
+				own := *req
+				own.ConcurrencyKey = ""
+				own.ReuseDeclined = false
+				attempt = &own
+			} else {
+				ownRun = true
+			}
 			if ev := req.CacheEvidence; ev != nil {
-				// The new attempt decides again; the joined outcome was the
-				// first attempt's.
-				ev.Outcome = ""
+				// The new attempt decides again, and nothing of the first attempt's
+				// lookup, decision or hit is a fact about it. Core only allocates
+				// the carrier, so nothing the caller set goes with the reset.
+				*ev = *NewCacheDecision()
 			}
 			continue
 		}
@@ -8083,14 +8313,7 @@ func (c *Cache) getOrInitCallTakingOver(
 			// What runs after the call reads the caller's request.
 			req.ReuseDeclined = attempt.ReuseDeclined
 		}
-		var takeover *sharedWorkTakeoverError
-		if !errors.As(err, &takeover) {
-			return res, err
-		}
-		if takeovers == maxSharedCallTakeovers {
-			return nil, fmt.Errorf("shared call takeover budget exhausted after %d foreign-session takeovers: %w", maxSharedCallTakeovers, takeover.err)
-		}
-		takeovers++
+		return res, err
 	}
 }
 
@@ -8170,6 +8393,7 @@ func (c *Cache) getOrInitCallInner(
 	req *CallRequest,
 	fn func(context.Context) (AnyResult, error),
 	profOp *wcprof.Op,
+	ownRun bool,
 ) (AnyResult, error) {
 	if sessionID == "" {
 		return nil, errors.New("get or init call: empty session ID")
@@ -8309,8 +8533,34 @@ func (c *Cache) getOrInitCallInner(
 		callKey:        callKey,
 		concurrencyKey: req.ConcurrencyKey,
 	}
+	// The run that a foreign waiter makes when it runs its call itself is keyed
+	// by its session too, and only that session's callers find it. A call looks
+	// for such a run of its own session first, and only then for one that other
+	// sessions can join.
+	plainKeys := callConcKeys
+	ownKeys := callConcKeys
+	ownKeys.session = sessionID
+	if ownRun {
+		callConcKeys = ownKeys
+	}
+	identity := requestIdentity{recipe: callDigest, self: requestSelf, inputs: requestInputs, inputRefs: requestInputRefs}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	// A call joins a run of another session only if it takes callers of other
+	// sessions itself: its request allows it, and its concurrency key is its
+	// session, so nothing narrower than the session decides who may share it.
+	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
+		req.ConcurrencyKey == sessionID && !req.ListItem
+	// A call that may share a run reads what it needs of the graph in the hold
+	// of the lock that its lookup takes. Between that lookup and its check of
+	// ongoingCalls it takes no lock that a run's indexing holds: the run that
+	// the call's twin started could otherwise end while the call waits for it,
+	// and the call would find no run to join.
+	var probe sharedRunProbe
+	var probeOut *sharedRunProbe
+	if shareable {
+		probeOut = &probe
+	}
+	hitRes, hit, err := c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, probeOut)
 	if err != nil {
 		return nil, err
 	}
@@ -8328,39 +8578,77 @@ func (c *Cache) getOrInitCallInner(
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
-
-	c.callsMu.Lock()
-	if c.ongoingCalls == nil {
-		c.ongoingCalls = make(map[callConcurrencyKeys]*ongoingCall)
+	if c.testAfterLookupMiss != nil {
+		c.testAfterLookupMiss(req)
+	}
+	if shareable && !probe.read {
+		// The lookup missed under the write lock, so it read nothing.
+		probe = c.probeSharedRun(ctx, identity)
 	}
 
-	if req.ConcurrencyKey != "" {
-		if oc := c.ongoingCalls[callConcKeys]; oc != nil {
-			// The context's ancestry above catches a call that waits on
-			// itself through its own work. Calls started apart can reach each
-			// other too, each through the other's work: joining oc, whose work
-			// waits on this call's, would leave both waiting forever.
-			if waiter, _ := ctx.Value(ongoingCallContextKey{}).(*ongoingCall); waiter != nil && oc.waitsOnLocked(waiter) {
-				c.callsMu.Unlock()
-				return nil, ErrCacheRecursiveCall
-			}
-			if req.IsPersistable {
-				oc.isPersistable.Store(true)
-			}
-			// already an ongoing call
-			oc.waiters++
-			addWaitLocked(ctx, oc)
-			c.callsMu.Unlock()
-			if ev != nil {
-				// This invocation's own decision: it deduplicated into the
-				// concurrent identical call. Its earlier lookup-miss facts
-				// stay in the carrier but are stamped only for executed
-				// outcomes (they describe the pre-join probe, not a miss).
-				ev.Outcome = CacheOutcomeJoined
-			}
-			profOp.SetOutcomeHint(wcprof.OutcomeJoined)
-			return c.wait(ctx, sessionID, resolver, oc, req, true)
+	var (
+		confirmed   *sharedCandidate
+		stale       []*ongoingCall
+		sharedTries int
+	)
+	for {
+		c.callsMu.Lock()
+		if c.ongoingCalls == nil {
+			c.ongoingCalls = make(map[callConcurrencyKeys]*ongoingCall)
 		}
+		var oc *ongoingCall
+		if req.ConcurrencyKey != "" {
+			oc = c.ongoingCalls[ownKeys]
+			if oc == nil {
+				oc = c.ongoingCalls[plainKeys]
+				if ownRun && oc != nil && oc.producerSession != sessionID {
+					// A call that runs itself after it waited for another session's
+					// run joins no run of another session again. A run of its own
+					// session is another matter: that session's calls share one, as
+					// they always did.
+					oc = nil
+				}
+			}
+		}
+		if oc == nil && confirmed != nil {
+			// The run was checked with callsMu released: it joins only if it still
+			// takes joins.
+			if c.sharedCandidateUsableLocked(sessionID, confirmed, callDigest, probe.term) {
+				oc = confirmed.oc
+			}
+			confirmed = nil
+		}
+		if oc == nil && shareable && sharedTries < maxSharedJoinChecks {
+			if cands := c.sharedCandidatesLocked(sessionID, callDigest, probe.term); len(cands) > 0 {
+				sharedTries++
+				c.callsMu.Unlock()
+				var staleNow []*ongoingCall
+				confirmed, staleNow = c.confirmSharedCandidates(ctx, sessionID, req, identity, cands)
+				stale = append(stale, staleNow...)
+				if confirmed == nil {
+					// None of them fits: the call runs itself.
+					sharedTries = maxSharedJoinChecks
+				}
+				continue
+			}
+		}
+		if oc == nil {
+			break
+		}
+		foreign, err := c.joinRunLocked(ctx, oc, sessionID, req, identity)
+		c.callsMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if ev != nil {
+			// This invocation's own decision: it deduplicated into the
+			// concurrent identical call. Its earlier lookup-miss facts
+			// stay in the carrier but are stamped only for executed
+			// outcomes (they describe the pre-join probe, not a miss).
+			ev.Outcome = CacheOutcomeJoined
+		}
+		profOp.SetOutcomeHint(wcprof.OutcomeJoined)
+		return c.wait(ctx, sessionID, resolver, oc, req, true, foreign)
 	}
 
 	// Intentional tradeoff: we do not perform a second e-graph lookup while
@@ -8368,6 +8656,17 @@ func (c *Cache) getOrInitCallInner(
 	// singleflight entry between the first lookup and this point, which may lead
 	// to occasional redundant execution instead of a late cache hit. We accept
 	// that waste to avoid paying an extra lookup on this miss path.
+
+	// The run holds an operation of its own on the producer's session until it
+	// ends: the session's cleanup waits for the operations of the session, so
+	// releasing the session cannot collect what the callback loaded before the
+	// run's publication has claimed it. A session that is already released
+	// starts no run.
+	runSession, err := c.beginSessionOperation(sessionID)
+	if err != nil {
+		c.callsMu.Unlock()
+		return nil, fmt.Errorf("start call: %w", err)
+	}
 
 	// Make a new call with a lifecycle scope that's only canceled when all
 	// caller contexts are canceled. One shared callback owns one client scope
@@ -8380,6 +8679,7 @@ func (c *Cache) getOrInitCallInner(
 	)
 	if err != nil {
 		c.callsMu.Unlock()
+		runSession.finish(false)
 		return nil, fmt.Errorf("acquire shared client scope: %w", err)
 	}
 	callCtx, cancel := context.WithCancelCause(sharedBase)
@@ -8408,6 +8708,7 @@ func (c *Cache) getOrInitCallInner(
 		c.callsMu.Unlock()
 		cancel(err)
 		clientScopeLease.Release()
+		runSession.finish(false)
 		execOp.End(wcprof.OutcomeError)
 		if execSpan != nil {
 			execSpan.End()
@@ -8421,7 +8722,19 @@ func (c *Cache) getOrInitCallInner(
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
+	// The run publishes its result with a copy of the producer's request, so
+	// what the producer's caller does with its own request after it leaves
+	// cannot reach the publication. The copy shares the request's frame, which
+	// nothing changes once a call is made, and takes none of the caller's
+	// per-invocation evidence.
+	producerReq := *req
+	producerReq.CacheEvidence = nil
+	var runTelemetry RunTelemetrySource
+	if shareable {
+		runTelemetry = c.beginRunTelemetry(ctx, req)
+	}
 	oc := &ongoingCall{
+		runTelemetry:            runTelemetry,
 		callConcurrencyKeys:     callConcKeys,
 		ttlSeconds:              req.TTL,
 		waitCh:                  make(chan struct{}),
@@ -8434,6 +8747,10 @@ func (c *Cache) getOrInitCallInner(
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
 		releaseOperationLeaseFn: releaseOperationLease,
+		producerSession:         sessionID,
+		producerReq:             &producerReq,
+		producerResolver:        resolver,
+		session:                 runSession,
 		profOpID:                execOp.ID(),
 		// snapshot the target's skip decision for the OTel wait condition (oc.res is not
 		// set yet when joiners wait). Checking the TARGET's flag keeps the OTel
@@ -8441,9 +8758,12 @@ func (c *Cache) getOrInitCallInner(
 		// joiner must not emit a wait into it. Native is unaffected (full detail).
 		profSkip: req.ResultCall.ProfileSkip,
 	}
-	oc.sharedWorkCtx = context.WithValue(oc.sharedWorkCtx, ongoingCallContextKey{}, oc)
+	oc.sharedWorkCtx = withWaitNode(oc.sharedWorkCtx, oc)
 	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
-	addWaitLocked(ctx, oc)
+	decline.bindRun = func() { c.bindRunToProducer(oc) }
+	borrowed.onBorrow = func() { c.releaseWaitersLackingBorrowed(oc) }
+	// The call that starts the run waits on it, and is not one that joined it.
+	addWaitLocked(ctx, oc, false, nil)
 	if req.IsPersistable {
 		oc.isPersistable.Store(true)
 	}
@@ -8456,38 +8776,11 @@ func (c *Cache) getOrInitCallInner(
 	if req.ConcurrencyKey != "" {
 		c.ongoingCalls[callConcKeys] = oc
 	}
+	if shareable {
+		c.indexSharedRunLocked(oc, identity, probe, stale)
+	}
 
-	go func() {
-		defer close(oc.waitCh)
-		val, err := fn(oc.sharedWorkCtx)
-		oc.err = err
-		oc.val = val
-		execOp.EndWithResult(profErrOutcome(err), profResultID(val))
-		EndProfSpan(execSpan, &err)
-
-		c.callsMu.Lock()
-		oc.fnDone = true
-		noWaiters := oc.waiters == 0
-		// Session removal closes the producer's scope before it tears down any
-		// of the work's dependencies, so a failure after the closure may be
-		// any error teardown causes. The waiters take the work over.
-		if err != nil && oc.clientScopeLease.SessionClosed() {
-			oc.producerClosed = true
-			c.retireOngoingCallLocked(oc)
-		}
-		c.callsMu.Unlock()
-		if err != nil {
-			// A successful callback's outcome is its publication's, logged
-			// there.
-			logProducerRemovedOutcome(oc.sharedWorkCtx, "call", callKey, err)
-		}
-		if c.testAfterCallbackWaiterCheck != nil {
-			c.testAfterCallbackWaiterCheck()
-		}
-		if err != nil || noWaiters {
-			_ = oc.releaseSharedWorkLeases(context.WithoutCancel(oc.sharedWorkCtx))
-		}
-	}()
+	go c.runCall(oc, callKey, fn, execOp, execSpan)
 
 	c.callsMu.Unlock()
 	if ev != nil {
@@ -8497,7 +8790,235 @@ func (c *Cache) getOrInitCallInner(
 		ev.Outcome = CacheOutcomeExecuted
 	}
 	profOp.SetOutcomeHint(wcprof.OutcomeExecuted)
-	return c.wait(ctx, sessionID, resolver, oc, req, false)
+	return c.wait(ctx, sessionID, resolver, oc, req, false, nil)
+}
+
+// runCall is the run of a call: it runs the callback, and publishes the
+// result if the callback succeeded and a waiter is left to receive it. It ends
+// by releasing everything the run holds, finishing its operation on the
+// producer's session, and closing waitCh.
+func (c *Cache) runCall(
+	oc *ongoingCall,
+	callKey string,
+	fn func(context.Context) (AnyResult, error),
+	execOp *wcprof.Op,
+	execSpan trace.Span,
+) {
+	// However the run ends, it lets go of its session and wakes its waiters.
+	defer c.endRun(oc)
+
+	val, err := fn(oc.sharedWorkCtx)
+	oc.err = err
+	oc.val = val
+	execOp.EndWithResult(profErrOutcome(err), profResultID(val))
+	EndProfSpan(execSpan, &err)
+
+	if err != nil {
+		c.callsMu.Lock()
+		// A failed call takes no more joiners: a caller that arrives now runs
+		// the call itself, not the failure of the one that ended.
+		//
+		// A session that begins closing stops the work that needs it, and removal
+		// closes the producer's scope before it tears down any of the work's
+		// dependencies, so a failure after the closing began may be what either
+		// causes. The waiters take the work over.
+		oc.producerClosed = oc.clientScopeLease.SessionClosing()
+		c.retireOngoingCallLocked(oc)
+		c.callsMu.Unlock()
+		// A successful callback's outcome is its publication's, logged there.
+		logProducerRemovedOutcome(oc.sharedWorkCtx, "call", callKey, err)
+	}
+	if c.testAfterCallbackWaiterCheck != nil {
+		c.testAfterCallbackWaiterCheck()
+	}
+
+	c.callsMu.Lock()
+	// Whether it succeeded or failed, the call's work is over, so what the work
+	// left running, such as a service, makes requests under the call that wait on
+	// nothing the call's end depends on.
+	oc.workEnded = true
+	// The value is published only for a waiter that is still there to receive
+	// it. A waiter that leaves from now on does not stop the publication,
+	// which the run ends itself.
+	publish := err == nil && oc.waiters > 0
+	if publish {
+		oc.publishing = true
+	}
+	c.callsMu.Unlock()
+	if publish {
+		c.publishRun(oc)
+		return
+	}
+	if err == nil {
+		// No waiter is left to receive the value, so nothing publishes it and
+		// nothing owns it: the run releases it, which no collection will.
+		c.releaseUnownedValue(context.WithoutCancel(oc.sharedWorkCtx), oc, val)
+	}
+	_ = oc.releaseSharedWorkLeases(context.WithoutCancel(oc.sharedWorkCtx))
+}
+
+// endRun is the end of every run. It lets go of the run's operation on the
+// producer's session and then wakes the waiters, so a caller that returns and
+// releases its session finds the run no longer holding it: the session's
+// cleanup then runs in that release, as it did when no run held the session.
+//
+// If the session was released while the run went on, the cleanup that was held
+// back runs when the operation ends, and it can take long, since it releases
+// everything the session claimed. The waiters then belong to other sessions,
+// since the producer's own call has failed, and need nothing of that cleanup,
+// so they wake first.
+func (c *Cache) endRun(oc *ongoingCall) {
+	if oc.session.sessionReleased() {
+		close(oc.waitCh)
+		oc.session.finish(false)
+	} else {
+		oc.session.finish(false)
+		close(oc.waitCh)
+	}
+	// The same holds for a session of a foreign waiter that was released while
+	// the run decided for it: the other foreign sessions' operations ended with
+	// their decisions, before the wake.
+	oc.finishForeignOperations()
+}
+
+// freshValueRelease returns the release hook of a value that a call made and
+// the cache does not own yet, or nil if the value has none or is owned
+// elsewhere: a result the cache already holds, or an inline borrow, whose
+// storage belongs to its host.
+func freshValueRelease(val AnyResult) OnReleaseFunc {
+	if val == nil {
+		return nil
+	}
+	if shared := val.cacheSharedResult(); shared != nil && (shared.id != 0 || shared.inlineBorrow != nil) {
+		return nil
+	}
+	if onReleaser, ok := UnwrapAs[OnReleaser](val); ok {
+		return onReleaser.OnRelease
+	}
+	return nil
+}
+
+// releaseUnownedValue releases a fresh value that no publication took, once.
+// A failure is recorded with the cache's release cleanup errors, since nobody
+// is left to receive it.
+func (c *Cache) releaseUnownedValue(ctx context.Context, oc *ongoingCall, val AnyResult) {
+	release := freshValueRelease(val)
+	if release == nil {
+		return
+	}
+	if err := release(ctx); err != nil {
+		c.recordReleaseCleanupError(oc.producerSession, false, fmt.Errorf("release a value that nothing published: %w", err))
+	}
+}
+
+// publishRun publishes the result of a run whose callback succeeded, with the
+// session, request and resolver of the call that started the run, which it
+// does under the producer's scope whether or not the producer's session is
+// still live. It ends the run's life in ongoingCalls and releases the run's
+// shared leases. The run keeps the hold on the published result until the last
+// waiter leaves, and releases it itself if no waiter is left.
+func (c *Cache) publishRun(oc *ongoingCall) {
+	begunAt := time.Now()
+	var pubOp *wcprof.Op
+	if oc.profOpID != 0 {
+		// result publication (indexing, dependency attachment) parented
+		// under the shared execution op; recorded iff the execution was
+		// (the op ID carried by the context opts this into recording)
+		_, pubOp = wcprof.BeginOp(
+			wcprof.ContextWithOpID(context.Background(), oc.profOpID),
+			wcprof.OpKindInternal, "dagql.publishResult", wcprof.OpOpts{},
+		)
+	}
+	// OTel analog of pubOp: a native-parity diagnostic span,
+	// child of the already-ended call_exec span carried by sharedWorkCtx.
+	var pubSpan trace.Span
+	if oc.execSpanCtx.IsValid() {
+		pubSpan = beginOTelPublishResult(context.WithoutCancel(oc.sharedWorkCtx))
+		oc.pubSpan = pubSpan
+		RecordOpSpan(pubOp, pubSpan)
+	}
+	publication := &runPublication{at: begunAt}
+	if pubOp != nil {
+		publication.opID = pubOp.ID()
+	}
+	if pubSpan != nil {
+		publication.spanCtx = pubSpan.SpanContext()
+	}
+	c.callsMu.Lock()
+	oc.publication = publication
+	c.callsMu.Unlock()
+	pubCtx := context.WithValue(context.WithoutCancel(oc.sharedWorkCtx), publishingRunContextKey{}, oc)
+	if pubOp != nil {
+		// what publication waits for is publication's, not the ended
+		// execution's
+		pubCtx = wcprof.ContextWithOpID(pubCtx, pubOp.ID())
+	}
+	oc.attachHold.open(oc.producerSession)
+	oc.initCompletedResultErr = c.initCompletedResult(pubCtx, oc.producerResolver, oc, oc.producerReq, oc.producerSession)
+	// What the publication pinned for the producer's released session is no
+	// longer needed: the published result owns what it attached.
+	if err := c.releaseAttachHold(pubCtx, oc); err != nil {
+		c.recordReleaseCleanupError(oc.producerSession, false, fmt.Errorf("release the publication's temporary holds: %w", err))
+	}
+	if oc.initCompletedResultErr != nil && (oc.res == nil || oc.res.id == 0) {
+		// The publication failed before it registered anything, so nothing
+		// owns the value and no collection reaches it. A publication that
+		// failed after registering the result released the value itself, by
+		// rolling the result back or collecting it, and an adopted or cache-backed
+		// result is owned by the cache.
+		c.releaseUnownedValue(pubCtx, oc, oc.val)
+	}
+	if pubOp != nil {
+		var resID uint64
+		if oc.res != nil {
+			resID = uint64(oc.res.id)
+		}
+		pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
+	}
+	EndProfSpan(pubSpan, &oc.initCompletedResultErr)
+	oc.pubSpan = nil
+
+	c.callsMu.Lock()
+	oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
+		oc.res != nil &&
+		oc.isPersistable.Load() &&
+		!oc.persistDecline.isDeclined() &&
+		!oc.resDeclined
+	if oc.needsPersistedEdge {
+		oc.pendingEdge = &pendingRetention{expiresAtUnix: oc.persistedEdgeExpiresAtUnix}
+	}
+	// Publication runs under the producer's scope too; see the callback.
+	oc.producerClosed = oc.initCompletedResultErr != nil && oc.clientScopeLease.SessionClosing()
+	// The run takes no join from here on, so the foreign waiters it decides for
+	// are those it has now. A run that declined reuse released every joiner
+	// already, so it decides for none: a claim made for a waiter that is gone
+	// would take an entry for a session that discards the decision.
+	c.retireOngoingCallLocked(oc)
+	var foreign []*foreignWaiter
+	if oc.initCompletedResultErr == nil && !oc.persistDecline.isReuseDeclined() {
+		foreign = oc.foreignWaitersLocked()
+	}
+	c.callsMu.Unlock()
+	// The cache's decision for each foreign waiter is made before any waiter is
+	// woken, while the handoff hold pins the result.
+	c.decideForeignWaiters(context.WithoutCancel(oc.sharedWorkCtx), oc, foreign)
+	if c.testAfterForeignDecisions != nil {
+		c.testAfterForeignDecisions(oc)
+	}
+	c.callsMu.Lock()
+	oc.published = true
+	noWaiters := oc.waiters == 0
+	c.callsMu.Unlock()
+	logProducerRemovedOutcome(oc.sharedWorkCtx, "call", oc.callConcurrencyKeys.callKey, oc.initCompletedResultErr)
+	_ = oc.releaseSharedWorkLeases(context.WithoutCancel(oc.sharedWorkCtx))
+	if noWaiters && oc.handoffHoldActive {
+		// Every waiter left while the run published, so none is left to release
+		// the hold on the published result: the run does, and the result goes
+		// if nobody else owns it.
+		if err := c.releaseOngoingCallHandoff(pubCtx, oc); err != nil {
+			c.recordReleaseCleanupError(oc.producerSession, false, fmt.Errorf("release the published result's hold: %w", err))
+		}
+	}
 }
 
 func (c *Cache) lookupCallRequest(
@@ -8632,6 +9153,66 @@ func (c *Cache) lookupCacheForDigests(
 	return loadedHit, true, nil
 }
 
+// endCallWait records, in the profile and in the trace, that the caller waited
+// on the run oc until now.
+//
+// A caller that joined the run, and whose wait went on through the run's
+// publication, records the wait as two. The first is a wait on the call's
+// execution, which ends where publication began, and the second a wait on the
+// publication, which has its own op and span: publication goes on after the
+// execution ended, so the time the wait spent there is not a wait on the
+// execution. A wait that ended before publication began, or on a run whose
+// publication has no op or no span to wait on, is the one wait it always was.
+// So is the wait of the run's own caller: it waits on its own execution, inside
+// its own row, where publication is part of the work.
+func (c *Cache) endCallWait(ctx context.Context, oc *ongoingCall, reason wcprof.WaitReason, profWait *wcprof.Wait, joined bool, start time.Time) {
+	// The times stay time.Time for the profile, whose recorder reads the
+	// monotonic clock: a time rebuilt from wall nanoseconds would not. The
+	// trace reads wall nanoseconds, as it always has.
+	end := time.Now()
+	var pub *runPublication
+	if joined {
+		if p := c.publicationOf(oc); p != nil && p.at.Before(end) {
+			pub = p
+		}
+	}
+	// The wait on the publication begins where the publication did, or where
+	// the wait did if it began later.
+	pubFrom := start
+	if pub != nil && pub.at.After(start) {
+		pubFrom = pub.at
+	}
+	if pub != nil && pub.opID != 0 {
+		profWait.EndAt(pub.at)
+		wcprof.RecordWaitOn(ctx, pub.opID, reason, pubFrom, end)
+	} else {
+		profWait.End()
+	}
+	if oc.profSkip {
+		// check the TARGET's flag (oc.profSkip): a skipped target never minted
+		// oc.execSpanCtx, so a recording joiner must not emit a targetless wait that
+		// the structural validation would count as unresolved (distinct from a genuine
+		// invalid target, which we DO emit so mixed-recording loss still fails loud)
+		return
+	}
+	if pub == nil || !pub.spanCtx.IsValid() {
+		EmitOTelWait(ctx, oc.execSpanCtx, reason, start.UnixNano(), end.UnixNano())
+		return
+	}
+	if pub.at.After(start) {
+		EmitOTelWait(ctx, oc.execSpanCtx, reason, start.UnixNano(), pub.at.UnixNano())
+	}
+	EmitOTelWait(ctx, pub.spanCtx, reason, pubFrom.UnixNano(), end.UnixNano())
+}
+
+// publicationOf returns where the run's publication began, or nil if it has
+// not begun.
+func (c *Cache) publicationOf(oc *ongoingCall) *runPublication {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	return oc.publication
+}
+
 //nolint:gocyclo // wait is a state machine; splitting it obscures the control flow.
 func (c *Cache) wait(
 	ctx context.Context,
@@ -8640,8 +9221,9 @@ func (c *Cache) wait(
 	oc *ongoingCall,
 	req *CallRequest,
 	joined bool,
+	fw *foreignWaiter,
 ) (AnyResult, error) {
-	defer c.removeWait(ctx, oc)
+	defer c.removeWait(ctx, oc, joined, fw)
 	// The caller of the call reads its mark whatever the call's outcome: a call
 	// that declined reuse and then failed, as a prompt that was cancelled does,
 	// still stands alone, and so does what stands for it (CallScopes). A caller
@@ -8673,30 +9255,86 @@ func (c *Cache) wait(
 	// redundant-but-harmless (call_exec already nests under it). Emitted from the
 	// cache layer because a telemetry-suppressed caller never enters AroundFunc,
 	// and absolute Unix nanos so the loader can rebase to the trace epoch.
-	otelWaitStartNS := time.Now().UnixNano()
+	waitStart := time.Now()
+	// A foreign waiter's span says, while it runs, that the call waits on
+	// another session: the wait edge above is emitted only when the wait ends.
+	var sessionWait trace.Span
+	if fw != nil {
+		sessionWait = beginOTelSessionWait(ctx)
+	}
 	// A caller that joined the call is released when the resolver declines
 	// reuse. The call's own caller isn't: its result is its own.
 	var released <-chan struct{}
 	if joined {
 		released = oc.reuseDeclinedCh
 	}
+	// A foreign waiter's own session can be released while it waits: nothing is
+	// left to serve it, and the run's decision for it is moot. The run can also
+	// exclude it while it goes on, because the run's result is not for the
+	// waiter's session.
+	var (
+		sessionReleased <-chan struct{}
+		excluded        <-chan struct{}
+	)
+	var runCopy RunTelemetryCopy
+	if fw != nil {
+		sessionReleased = c.sessionLifecycle(sessionID).released
+		excluded = fw.excluded
+		runCopy = c.followRun(ctx, oc, fw, req)
+	}
 	select {
 	case <-oc.waitCh:
 		completed = true
 	case <-released:
 		canceledErr = errJoinedCallDeclinedReuse
+	case <-excluded:
+		canceledErr = errRunOwnCall
+	case <-sessionReleased:
+		canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	case <-ctx.Done():
 		canceledErr = context.Cause(ctx)
 	}
-	profWait.End()
-	if !oc.profSkip {
-		// check the TARGET's flag (oc.profSkip): a skipped target never minted
-		// oc.execSpanCtx, so a recording joiner must not emit a targetless wait that
-		// the structural validation would count as unresolved (distinct from a genuine
-		// invalid target, which we DO emit so mixed-recording loss still fails loud)
-		EmitOTelWait(ctx, oc.execSpanCtx, reason, otelWaitStartNS, time.Now().UnixNano())
+	// The wait ends where the select does. What the waiter does after it, such
+	// as stopping its copy of the run's telemetry, is not a wait on the run, and
+	// the run may have gone on to its publication meanwhile, which the wait must
+	// not name.
+	if fw != nil {
+		fw.waited = time.Since(fw.joinedAt)
+	}
+	if sessionWait != nil {
+		sessionWait.End()
+	}
+	if fw != nil && c.testAfterWaitSelect != nil {
+		c.testAfterWaitSelect(completed)
+	}
+	c.endCallWait(ctx, oc, reason, profWait, joined, waitStart)
+	if runCopy != nil {
+		// The copy of the run's telemetry is complete before the call returns,
+		// so the waiter's call span ends after it. Only a waiter that takes the
+		// run's own result gets the copy to the run's end. Any other waiter
+		// stops as one that left does and keeps what was copied: it runs its
+		// call itself, or has another entry, so what the run did to its end is
+		// not what it shows. The decision is read only once the run woke the
+		// waiter, which is after the run set it, and joined is set only on a
+		// decision that found the run's result (foreignDecision).
+		takesRun := completed && ctx.Err() == nil && !c.sessionIsReleased(sessionID) &&
+			fw.decision.joined
+		runCopy.Stop(ctx, takesRun)
 	}
 
+	if fw != nil && (completed || canceledErr == errRunOwnCall || canceledErr == errJoinedCallDeclinedReuse) {
+		// The select above picks at random among the channels that are ready. A
+		// foreign waiter whose caller was cancelled, or whose session was
+		// released, leaves with its own error whatever the run decided for it or
+		// released it for, and a release it did not make is not counted.
+		if ctx.Err() != nil {
+			completed = false
+			canceledErr = context.Cause(ctx)
+		} else if c.sessionIsReleased(sessionID) {
+			completed = false
+			canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
+		}
+	}
 	if completed && joined && oc.persistDecline.isReuseDeclined() {
 		// The call finished as it declined reuse, before this caller was
 		// released: its outcome isn't this caller's either. Leaving through
@@ -8710,31 +9348,46 @@ func (c *Cache) wait(
 	}
 
 	if !completed {
+		if fw != nil {
+			// A foreign waiter that the run released while it went on runs its call
+			// itself: the cache counts it as it counts one released at the run's end.
+			switch canceledErr {
+			case errJoinedCallDeclinedReuse:
+				c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseReuseDeclined, fw.waited)
+			case errRunOwnCall:
+				c.noteSharedRelease(ctx, oc, sessionID, c.excludedReason(fw), fw.waited)
+			}
+		}
 		c.callsMu.Lock()
-		oc.waiters--
+		c.leaveRunLocked(oc, fw)
 		lastWaiter := oc.waiters == 0
-		releaseHandoff := lastWaiter && oc.handoffHoldActive
-		// The callback releases the shared leases itself only if it finishes
-		// with an error or with no waiters left. If it already finished
-		// successfully while this waiter was admitted, it delegated release to
-		// the waiters, and the last one leaving without publishing must do it
-		// or the leases are orphaned. Both sides decide under callsMu, so
-		// exactly one of them observes the other's state.
-		orphaned := lastWaiter && oc.fnDone
-		if lastWaiter {
+		// Once the run has published, the last waiter to leave releases the
+		// hold on the published result. If the run is still publishing, it
+		// sees at its end that none is left and releases the hold itself.
+		releaseHandoff := lastWaiter && oc.published && oc.handoffHoldActive
+		if lastWaiter && !oc.publishing {
+			// The run has not reached publication: with no waiter left it stops,
+			// and a callback that finishes after that publishes nothing. A run
+			// that is publishing goes on to the end, which is its own.
 			c.retireOngoingCallLocked(oc)
 			oc.cancel(canceledErr)
 		}
 		c.callsMu.Unlock()
-		if orphaned {
-			_ = oc.releaseSharedWorkLeases(context.WithoutCancel(oc.sharedWorkCtx))
-		}
 		if releaseHandoff {
-			if relErr := c.releaseOngoingCallHandoff(ctx, oc); relErr != nil {
+			if fw != nil {
+				// What the release of the producer's value returns is the
+				// producer's, not the waiter's.
+				c.releaseHandoffForForeignWaiter(oc)
+			} else if relErr := c.releaseOngoingCallHandoff(ctx, oc); relErr != nil {
 				return nil, errors.Join(canceledErr, relErr)
 			}
 		}
 		return nil, canceledErr
+	}
+
+	if fw != nil {
+		// The run's decision for a caller of another session is the caller's.
+		return c.finishForeignWait(ctx, sessionID, resolver, oc, req, fw)
 	}
 
 	if completionErr != nil {
@@ -8746,62 +9399,9 @@ func (c *Cache) wait(
 			oc.cancel(completionErr)
 		}
 		c.callsMu.Unlock()
-		return nil, sharedWorkTakeover(ctx, oc, completionErr)
+		return nil, completionErr
 	}
 
-	oc.initCompletedResultOnce.Do(func() {
-		defer func() {
-			_ = oc.releaseSharedWorkLeases(context.WithoutCancel(oc.sharedWorkCtx))
-		}()
-		var pubOp *wcprof.Op
-		if oc.profOpID != 0 {
-			// result publication (indexing, dependency attachment) parented
-			// under the shared execution op; recorded iff the execution was
-			// (the op ID carried by the context opts this into recording)
-			_, pubOp = wcprof.BeginOp(
-				wcprof.ContextWithOpID(context.Background(), oc.profOpID),
-				wcprof.OpKindInternal, "dagql.publishResult", wcprof.OpOpts{},
-			)
-		}
-		// OTel analog of pubOp: a native-parity diagnostic span,
-		// child of the already-ended call_exec span carried by sharedWorkCtx.
-		var pubSpan trace.Span
-		if oc.execSpanCtx.IsValid() {
-			pubSpan = beginOTelPublishResult(context.WithoutCancel(oc.sharedWorkCtx))
-			oc.pubSpan = pubSpan
-			RecordOpSpan(pubOp, pubSpan)
-		}
-		pubCtx := context.WithoutCancel(oc.sharedWorkCtx)
-		if pubOp != nil {
-			// what publication waits for is publication's, not the ended
-			// execution's
-			pubCtx = wcprof.ContextWithOpID(pubCtx, pubOp.ID())
-		}
-		oc.initCompletedResultErr = c.initCompletedResult(pubCtx, resolver, oc, req, sessionID)
-		if pubOp != nil {
-			var resID uint64
-			if oc.res != nil {
-				resID = uint64(oc.res.id)
-			}
-			pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
-		}
-		EndProfSpan(pubSpan, &oc.initCompletedResultErr)
-		oc.pubSpan = nil
-		c.callsMu.Lock()
-		oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
-			oc.res != nil &&
-			oc.isPersistable.Load() &&
-			!oc.persistDecline.isDeclined() &&
-			!oc.resDeclined
-		if oc.needsPersistedEdge {
-			oc.pendingEdge = &pendingRetention{expiresAtUnix: oc.persistedEdgeExpiresAtUnix}
-		}
-		// Publication runs under the producer's scope too; see the callback.
-		oc.producerClosed = oc.initCompletedResultErr != nil && oc.clientScopeLease.SessionClosed()
-		c.retireOngoingCallLocked(oc)
-		c.callsMu.Unlock()
-		logProducerRemovedOutcome(oc.sharedWorkCtx, "call", oc.callConcurrencyKeys.callKey, oc.initCompletedResultErr)
-	})
 	if oc.initCompletedResultErr != nil {
 		c.callsMu.Lock()
 		oc.waiters--
@@ -8812,7 +9412,7 @@ func (c *Cache) wait(
 				return nil, relErr
 			}
 		}
-		return nil, sharedWorkTakeover(ctx, oc, oc.initCompletedResultErr)
+		return nil, oc.initCompletedResultErr
 	}
 	if oc.res == nil {
 		c.callsMu.Lock()
