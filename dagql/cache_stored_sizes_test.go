@@ -516,7 +516,7 @@ func TestStoredLowerPartLeavesTheRootWhatFitsTheLimit(t *testing.T) {
 	lower, err := cloud.StoredLowerPart(ctx, cloudOf(root), now, nil, limit)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{cloudOf(chain[4])}, lower.Lower, "the top of the chain's lower five")
-	require.Len(t, lower.Part, 5)
+	require.Equal(t, 5, lower.Records)
 	require.Equal(t, 9, lower.Carried)
 	all, err := cloud.StoredLowerPart(ctx, cloudOf(root), now, nil, 0)
 	require.NoError(t, err)
@@ -524,7 +524,7 @@ func TestStoredLowerPartLeavesTheRootWhatFitsTheLimit(t *testing.T) {
 	none, err := cloud.StoredLowerPart(ctx, cloudOf(root), now, nil, 1<<40)
 	require.NoError(t, err)
 	require.Empty(t, none.Lower, "within the limit, nothing goes ahead")
-	require.Empty(t, none.Part)
+	require.Zero(t, none.Records)
 
 	// The recipient holds the chain's lowest two: what's below the root is
 	// the six above them, and with room for the held row the root's merge
@@ -539,7 +539,7 @@ func TestStoredLowerPartLeavesTheRootWhatFitsTheLimit(t *testing.T) {
 	lower, err = cloud.StoredLowerPart(ctx, cloudOf(root), now, held, limit+row)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{cloudOf(chain[4])}, lower.Lower)
-	require.Len(t, lower.Part, 3)
+	require.Equal(t, 3, lower.Records)
 	require.Equal(t, 7, lower.Carried, "the root and the six above the held rows")
 }
 
@@ -609,14 +609,16 @@ func TestStoredLowerPartLeavesTheRootsMergeWithinTheLimit(t *testing.T) {
 			continue
 		}
 		split++
-		in := func(n uint64) bool {
-			_, found := slices.BinarySearch(lower.Part, n)
-			return found
+		// The part of a chain is its bottom.
+		require.Equal(t, []uint64{cloudOf(chain[lower.Records-1])}, lower.Lower)
+		part := map[uint64]bool{}
+		for _, dep := range chain[:lower.Records] {
+			part[cloudOf(dep)] = true
 		}
-		resume := &HeldBy{Cache: "cache-b", Also: func(n uint64) (uint64, bool) { return math.MaxUint64, in(n) }, Through: in}
+		resume := &HeldBy{Cache: "cache-b", Also: func(n uint64) (uint64, bool) { return math.MaxUint64, part[n] }}
 		kept, err := cloud.StoredSizes(ctx, []uint64{cloudOf(root)}, now, resume)
 		require.NoError(t, err)
-		require.LessOrEqual(t, kept[0].Bytes+kept[0].OutputBytes+lower.CallBytes, limit, "the root's merge within %d bytes, %d of the chain ahead", limit, len(lower.Part))
+		require.LessOrEqual(t, kept[0].Bytes+kept[0].OutputBytes+lower.CallBytes, limit, "the root's merge within %d bytes, %d of the chain ahead", limit, lower.Records)
 	}
 	require.NotZero(t, split, "some limits split the root")
 }

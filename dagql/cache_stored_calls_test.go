@@ -110,13 +110,8 @@ func TestStoredCallsLeavesARootTheRecipientDoesntHoldToABundle(t *testing.T) {
 func TestStoredCallsRefusesARecipientABundleAloneAnswers(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
-	for name, held := range map[string]*HeldBy{
-		"through": {Through: func(uint64) bool { return false }},
-		"whole":   {Whole: true},
-	} {
-		_, err := test.cloud.StoredCalls(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-		require.Error(t, err, name)
-	}
+	_, err := test.cloud.StoredCalls(test.ctx, []uint64{test.number}, time.Now().Unix(), &HeldBy{Whole: true})
+	require.Error(t, err)
 }
 
 // StoredCalls takes its recipient's term keys again once it has let the

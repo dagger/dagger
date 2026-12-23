@@ -377,8 +377,7 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[u
 // order, walking from each root through each row's dependencies and, with
 // edges, the rows edges gives it besides. It refuses a cycle, a dependency on
 // a row the bundle doesn't carry, a duplicate root, and a row outside the
-// closure but a held row a call alone names. rows has each of the bundle's
-// rows at its ordinal.
+// closure. rows has each of the bundle's rows at its ordinal.
 func bundleClosure(bundle ValueBundle, rows bundleRows, edges func(id uint64, row *TransferredValue) []uint64) ([]uint64, error) {
 	seen := map[uint64]uint8{}
 	var order []uint64
@@ -417,18 +416,6 @@ func bundleClosure(bundle ValueBundle, rows bundleRows, edges func(id uint64, ro
 		roots[id] = true
 		if err := walk(id); err != nil {
 			return nil, err
-		}
-	}
-	// A row outside the roots' closure is one a call alone names as its value,
-	// an entry below what a split's parts landed (HeldBy.Through): a held
-	// row, standing for the recipient's own entry, which no root needs. It is
-	// no row of the merge.
-	for i, transferred := range bundle.Calls {
-		if id := uint64(transferred.Value); seen[id] == 0 {
-			if row, ok := rows.get(id); !ok || row.Held == "" {
-				return nil, fmt.Errorf("call %d: its value's row %d is outside the roots' closure and not held", i, id)
-			}
-			seen[id] = 2
 		}
 	}
 	if len(seen) != len(bundle.Values) {
