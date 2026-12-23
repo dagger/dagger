@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -154,7 +155,7 @@ func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 			require.Len(t, built.Bundle.Values[0].ReturnedReads, tc.reads)
 			require.Equal(t, tc.leftOut, built.CallsLeftOut)
 			_, recorded := built.CallHashes[test.number]
-			require.Equal(t, tc.calls+tc.reads > 0 && !tc.unrecorded, recorded)
+			require.Equal(t, tc.calls+tc.reads+tc.leftOut > 0 && !tc.unrecorded, recorded)
 			if tc.calls > 0 {
 				require.Equal(t, roots, calls.Sent)
 				return
@@ -163,6 +164,71 @@ func TestAHeldRowLeavesOutTheCallsTheRecipientWasSent(t *testing.T) {
 			require.Empty(t, calls.Sent)
 		})
 	}
+}
+
+// A build hashes what a row carries as it walks, and copies the row later: a
+// write it gave way to in between adds no returned read to the row, and takes
+// none from it, so the record stands for what the recipient was sent. Here the
+// write has the entry drop one record for another of the same inputs.
+func TestAHeldRowCarriesTheReturnedReadsItRecords(t *testing.T) {
+	t.Parallel()
+	test := newReceiverCallTest(t)
+	cloudCtx, cloud := test.ctx, test.cloud
+	// report returns how a span of cache-a's reports that a call read answer
+	// and returned inner, and the record's answers.
+	report := func(answer string) (RemoteHolding, string) {
+		desc := test.span(t, false, 0)
+		payload, read := callReadsTestRecord(t, answer)
+		desc.Reads = payload
+		return desc, fmt.Sprint(read.Answers)
+	}
+	var kept []string
+	for i := range maxReadPlansPerInputs {
+		desc, answers := report(fmt.Sprint(i))
+		test.attach(t, cloudCtx, desc)
+		kept = append(kept, answers)
+	}
+	var sent *SentCalls
+	held := &HeldBy{Cache: "cache-a", CallsSent: func(number uint64) (SentCalls, bool) {
+		if sent == nil || number != test.number {
+			return SentCalls{}, false
+		}
+		return *sent, true
+	}}
+	// send builds cache-a the bundle of inner's held row, takes it that the
+	// merge landed, and returns the answers of the records it carried.
+	send := func() []string {
+		t.Helper()
+		built, err := cloud.StoredBundle(cloudCtx, []uint64{test.number}, time.Now().Unix(), held)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{test.number}, built.Held)
+		var answers []string
+		for _, read := range built.Bundle.Values[0].ReturnedReads {
+			answers = append(answers, fmt.Sprint(read.Answers))
+		}
+		sent = &SentCalls{Hashes: built.CallHashes[test.number].Hashes, Holder: uint64(test.inner.cacheSharedResult().id)}
+		return answers
+	}
+
+	late, lateAnswers := report("late")
+	cloud.readPieceSize = 1
+	yields := 0
+	cloud.testReadPieceYielded = func() {
+		// The first two steps walk the entry and hash its calls and reads,
+		// and the third begins the copy.
+		if yields++; yields == 3 {
+			test.attach(t, cloudCtx, late)
+		}
+	}
+	require.ElementsMatch(t, kept, send(), "those the build hashed")
+	require.GreaterOrEqual(t, yields, 3, "the write came during the build")
+	entry := storedBundleTestEntry(cloud, test.number)
+	cloud.egraphMu.RLock()
+	require.Len(t, entry.returnedReadsLocked(), maxReadPlansPerInputs, "one was dropped for it")
+	cloud.egraphMu.RUnlock()
+
+	cloud.testReadPieceYielded = nil
+	require.Equal(t, []string{lateAnswers}, send(), "the one kept meanwhile")
 }
 
 // A held row carries only the calls the recipient lacks: a call kept since it
@@ -207,14 +273,14 @@ func TestAHeldRowSendsOnlyTheCallsTheRecipientLacks(t *testing.T) {
 		for _, c := range built.Bundle.Calls {
 			recipes = append(recipes, c.Recipe.String())
 		}
-		if record, ok := built.CallHashes[test.number]; ok {
-			if leftOut == 0 {
-				require.Zero(t, record.Holder, "none was left out as sent")
-			} else {
-				require.Equal(t, holder, record.Holder, "what was left out was sent under it")
-			}
-			sent = &SentCalls{Hashes: record.Hashes, Holder: holder}
+		record, ok := built.CallHashes[test.number]
+		require.True(t, ok, "for the reply to record, or to confirm the holder")
+		if leftOut == 0 {
+			require.Zero(t, record.Holder, "none was left out as sent")
+		} else {
+			require.Equal(t, holder, record.Holder, "what was left out was sent under it")
 		}
+		sent = &SentCalls{Hashes: record.Hashes, Holder: holder}
 		return recipes
 	}
 

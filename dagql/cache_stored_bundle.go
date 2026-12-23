@@ -35,10 +35,10 @@ type StoredBundleResult struct {
 	Held []uint64
 	// CallHashes has, with HeldBy.CallsSent, by entry number, what the
 	// recipient has of each entry's calls and returned reads once it takes the
-	// bundle, for each entry the bundle carries one of: the hashes of them all
-	// (SentCalls.Hashes), and in Holder the number of the holding the build
-	// left some out for, or zero if it left none out. CallsLeftOut counts the
-	// calls left out.
+	// bundle: the hashes of them all (SentCalls.Hashes), and in Holder the
+	// number of the holding the build left some out for, or zero if it left
+	// none out. A row that leaves all of them out has one too, for its reply
+	// to confirm Holder. CallsLeftOut counts the calls left out.
 	CallHashes   map[uint64]SentCalls
 	CallsLeftOut int
 	// NotWhole are, with HeldBy.Whole, the numbers of the entries the
@@ -606,15 +606,10 @@ func (build *storedBundleBuild) seeToExpiringRow(res *sharedResult) error {
 	return nil
 }
 
-// heldRow returns the held row of res. It carries what the calls that returned
-// res read, but where the build left some of res's out as sent (leftOut).
-// Requires egraphMu.
+// heldRow returns the held row of res, with what the calls that returned res
+// read (transferredReturnedReads). Requires egraphMu.
 func (build *storedBundleBuild) heldRow(res *sharedResult) TransferredValue {
-	reads, leftOut := build.leftOut[res.id]
-	if !leftOut {
-		reads = res.returnedReadsLocked()
-	}
-	return TransferredValue{Ordinal: build.ordinals[res.id], SenderNumber: uint64(res.id), SenderReplacements: res.replacements, Record: PersistedRecord{ResultID: uint64(res.id)}, ExpiresAtUnix: res.expiresAtUnix, ReturnedReads: build.transferredKeptReads(reads)}
+	return TransferredValue{Ordinal: build.ordinals[res.id], SenderNumber: uint64(res.id), SenderReplacements: res.replacements, Record: PersistedRecord{ResultID: uint64(res.id)}, ExpiresAtUnix: res.expiresAtUnix, ReturnedReads: build.transferredReturnedReads(res)}
 }
 
 // storedBundleStandsLocked reports whether res, an entry the build carries
@@ -819,11 +814,14 @@ type storedBundleBuild struct {
 	// (recipientRecipesLocked).
 	classes map[eqClassID]listedClass
 	// callsSent tells what of a held row's calls and returned reads the
-	// recipient was sent. leftOut has, by each entry the build left some of
-	// them out of, the returned reads its row still carries. callHashes and
-	// callsLeftOut are StoredBundleResult's.
+	// recipient was sent, and leftOut are the entries the build left some of
+	// them out of. rowReads has, by each entry the walk hashed calls or
+	// returned reads of, the returned reads its row carries: the row is
+	// copied later, when others may be kept, and carries those that were
+	// hashed. callHashes and callsLeftOut are StoredBundleResult's.
 	callsSent    *callsSent
-	leftOut      map[sharedResultID][]*keptRead
+	leftOut      map[sharedResultID]bool
+	rowReads     map[sharedResultID][]*keptRead
 	callHashes   map[uint64]SentCalls
 	callsLeftOut int
 	// partial are the entries whose record the build carries without

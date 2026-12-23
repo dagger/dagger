@@ -108,8 +108,9 @@ func (s *callsSent) hadCallsLocked(terms *namedTerms, res *sharedResult) bool {
 // leaveOutSentLocked returns those of calls, the calls res's row would carry,
 // that the build sends: all of them, but for a held row those the recipient
 // wasn't sent. It notes what the recipient has of res's calls and returned
-// reads once it takes the bundle (callHashes), and what a held row leaves out
-// (leftOut). Requires egraphMu.
+// reads once it takes the bundle (callHashes), the returned reads res's row
+// carries (rowReads) and whether it leaves anything out (leftOut). Requires
+// egraphMu.
 func (build *storedBundleBuild) leaveOutSentLocked(res *sharedResult, calls []*keptCall) []*keptCall {
 	reads := res.returnedReadsLocked()
 	if len(calls) == 0 && len(reads) == 0 {
@@ -133,20 +134,23 @@ func (build *storedBundleBuild) leaveOutSentLocked(res *sharedResult, calls []*k
 			}
 			if len(newCalls) < len(calls) || len(newReads) < len(reads) {
 				if build.leftOut == nil {
-					build.leftOut = map[sharedResultID][]*keptRead{}
+					build.leftOut = map[sharedResultID]bool{}
 				}
-				build.leftOut[res.id] = newReads
+				build.leftOut[res.id] = true
 				build.callsLeftOut += len(calls) - len(newCalls)
-				if len(newCalls) == 0 && len(newReads) == 0 {
-					return nil
-				}
 				// The reply must name the entry these were sent to, or the
-				// engine replaced it and what it has is unknown.
+				// engine replaced it and what it has is unknown. That is so
+				// of a row left with nothing to carry too, so it keeps a
+				// record like any other.
 				record.Holder = sent.Holder
-				calls = newCalls
+				calls, reads = newCalls, newReads
 			}
 		}
 	}
+	if build.rowReads == nil {
+		build.rowReads = map[sharedResultID][]*keptRead{}
+	}
+	build.rowReads[res.id] = reads
 	slices.Sort(hashes)
 	record.Hashes = hashes
 	if build.callHashes == nil {
