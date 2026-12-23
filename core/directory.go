@@ -17,7 +17,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -66,10 +65,10 @@ type Directory struct {
 	// Services necessary to provision the directory.
 	Services ServiceBindings
 
-	// sparsePartAsked is set once a part of this read's own tree has had to be
-	// fetched (WithGitSparsePartRead). It's on the directory and not on its
+	// sparseParts is what this read's own tree keeps of the fetches of its
+	// parts (WithGitSparsePartRead). It's on the directory and not on its
 	// recipe, which one held as another engine's record doesn't have.
-	sparsePartAsked atomic.Bool
+	sparseParts gitSparseParts
 
 	storedDiagnostics *storedSnapshotDiagnostics
 	stored            *storedSnapshot
