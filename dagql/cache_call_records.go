@@ -441,19 +441,32 @@ func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 // call kept on it for each term its calls derive on the Cloud, naming each
 // input by digests of its class (storedBundleInputLocked): an input needs no
 // row. Only the terms the recipient's check made are candidates
-// (HeldBy.Calls): a term with none of the check's calls sends nothing.
-// Requires egraphMu.
+// (HeldBy.Calls): a term with none of the check's calls sends nothing. Nor
+// does a held row whose calls and returned reads the recipient was sent
+// (callsSent). Requires egraphMu.
 func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild) {
 	for _, res := range build.order {
-		if len(res.keptCallsLocked()) == 0 {
+		reads := len(res.returnedReadsLocked()) > 0
+		if len(res.keptCallsLocked()) == 0 && !reads {
 			continue
 		}
 		build.step()
-		for _, group := range c.keptCallTermsLocked(res) {
-			if group = c.sendableCallsLocked(build.heldBy, build.terms, group); len(group) == 0 {
+		calls := c.sendableKeptLocked(build.heldBy, build.terms, res)
+		if build.callsSent != nil && (len(calls) > 0 || reads) {
+			hash := build.callsSent.hashLocked(res, calls)
+			if sent, ok := build.heldBy.sentLocked(res, build.now); ok && build.held[res.id] && sent.Hash == hash {
+				if build.sent == nil {
+					build.sent = map[sharedResultID]bool{}
+				}
+				build.sent[res.id] = true
 				continue
 			}
-			kept := group[0]
+			if build.callHashes == nil {
+				build.callHashes = map[uint64]uint64{}
+			}
+			build.callHashes[uint64(res.id)] = hash
+		}
+		for _, kept := range calls {
 			sent := kept.id.transferred(build.ordinals[res.id])
 			sent.Inputs = make([]int, len(kept.id.inputs))
 			for k := range sent.Inputs {
@@ -513,7 +526,7 @@ func (c *Cache) storedBundleInputLocked(build *storedBundleBuild, first digest.D
 	}
 	input := c.captureInputLocked(key, build.now)
 	if key.class != 0 {
-		input.class.has = c.recipientRecipesLocked(build, key)
+		input.class.anchor, input.class.has = c.recipientRecipesLocked(build, key)
 	}
 	build.inputs = append(build.inputs, input)
 	build.inputPlaces[key] = len(build.inputs)
@@ -527,48 +540,68 @@ type listedClass struct {
 	// between two of the build's pieces can free a number, and another class
 	// takes it.
 	by digest.Digest
-	// has are recipes of the class's entries that the recipient holds or the
-	// bundle carries.
-	has []string
+	// anchor and has are the class's capturedClass.anchor and capturedClass.has.
+	anchor string
+	has    []string
 }
 
 // recipientRecipesLocked returns the recipes by which the list of key names
-// its class to the recipient (capturedClass.has), those of the class's entries
-// that the recipient holds or the bundle carries: the recipient knows its own
-// entry by no other digest of the class. Requires egraphMu.
-func (c *Cache) recipientRecipesLocked(build *storedBundleBuild, key inputListKey) []string {
+// its class to the recipient: the class's anchor, and has, those the recipient
+// holds or the bundle carries, since the recipient knows its own entry by no
+// other digest of the class (classEntriesLocked). Requires egraphMu.
+func (c *Cache) recipientRecipesLocked(build *storedBundleBuild, key inputListKey) (anchor string, has []string) {
 	seen, ok := build.classes[key.class]
 	if ok && c.eqClassRootLocked(c.egraphDigestToClass[seen.by.String()]) == key.class {
-		// This list and the one the class was looked at under must share a
-		// digest, for the recipient to know them for one class: the class's
-		// first entry may give neither of them one.
-		if seen.has == nil {
-			return []string{seen.by.String()}
-		}
-		return seen.has
+		return seen.anchor, seen.has
 	}
-	var held, carried []*sharedResult
-	for id := range c.outputEqClassResults.All(key.class) {
-		member := c.resultsByID[id]
-		switch {
-		case member == nil:
-		case build.holdsLocked(member):
-			held = append(held, member)
-		case build.ordinals[member.id] != 0:
-			carried = append(carried, member)
-		}
-	}
-	has := recipesNewestFirst(held, carried)
+	anchor, has = c.classEntriesLocked(key.class, build.now, build.holdsLocked,
+		func(id sharedResultID) bool { return build.ordinals[id] != 0 })
 	if build.classes == nil {
 		build.classes = map[eqClassID]listedClass{}
 	}
-	build.classes[key.class] = listedClass{by: key.first, has: has}
-	return has
+	build.classes[key.class] = listedClass{by: key.first, anchor: anchor, has: has}
+	return anchor, has
 }
 
-// recipesNewestFirst are recipes of the entries, those held before those
-// carried, each the newest first, as many as a list has room for.
-func recipesNewestFirst(held, carried []*sharedResult) (recipes []string) {
+// classEntriesLocked is what a list of class says of its entries to a
+// recipient that holds those holds names and gets those carries names, nil for
+// none: anchor is the class's capturedClass.anchor, has its
+// capturedClass.has. Requires egraphMu.
+func (c *Cache) classEntriesLocked(class eqClassID, nowUnix int64, holds func(*sharedResult) bool, carries func(sharedResultID) bool) (anchor string, has []string) {
+	var held, carried []*sharedResult
+	var lowest *sharedResult
+	for id := range c.outputEqClassResults.All(class) {
+		member := c.resultsByID[id]
+		if member == nil {
+			continue
+		}
+		lowest = c.listAnchorLocked(lowest, member, nowUnix)
+		switch {
+		case holds(member):
+			held = append(held, member)
+		case carries != nil && carries(id):
+			carried = append(carried, member)
+		}
+	}
+	if lowest != nil {
+		anchor = lowest.recipeKeys[0].String()
+	}
+	return anchor, recipesNewestFirst(held, carried, anchor)
+}
+
+// listAnchorLocked returns which of anchor, nil for none yet, and member, of
+// one class, anchors its lists (capturedClass.anchor): the lower-numbered of
+// those that have a recipe and haven't expired. Requires egraphMu.
+func (c *Cache) listAnchorLocked(anchor, member *sharedResult, nowUnix int64) *sharedResult {
+	if len(member.recipeKeys) == 0 || c.resultExpiredAtLocked(member, nowUnix) || anchor != nil && anchor.id < member.id {
+		return anchor
+	}
+	return member
+}
+
+// recipesNewestFirst are recipes of the entries other than anchor, those held
+// before those carried, the newest entry's first, as many as a list takes.
+func recipesNewestFirst(held, carried []*sharedResult, anchor string) (recipes []string) {
 	for _, entries := range [][]*sharedResult{held, carried} {
 		slices.SortFunc(entries, func(a, b *sharedResult) int { return cmp.Compare(b.id, a.id) })
 		for _, res := range entries {
@@ -576,7 +609,9 @@ func recipesNewestFirst(held, carried []*sharedResult) (recipes []string) {
 				if len(recipes) == maxClassDigests {
 					return recipes
 				}
-				recipes = append(recipes, recipe.String())
+				if recipe.String() != anchor {
+					recipes = append(recipes, recipe.String())
+				}
 			}
 		}
 	}

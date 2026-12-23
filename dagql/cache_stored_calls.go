@@ -24,9 +24,11 @@ type StoredCallsResult struct {
 //
 // A bundle carries a held root as a held row, and decides the calls kept on
 // it as it decides any entry's (storedBundleCallsLocked): it sends the call
-// of each term the recipient's check made (HeldBy.Calls, Terms). What else
-// the bundle carries changes nothing of that, so StoredCalls decides each
-// root alone.
+// of each term the recipient's check made (HeldBy.Calls, Terms). StoredCalls
+// decides each root alone. What else a bundle carries changes nothing of that
+// but for a recipient with CallsSent: a bundle sends calls the recipient was
+// sent when it carries an entry of an input's class that the recipient doesn't
+// hold, and StoredCalls answers for a bundle that carries none.
 //
 // A root the cache has no entry for, or one it knows only through holdings,
 // is in no list: a bundle carries nothing of it. A root the recipient
@@ -81,7 +83,7 @@ func (c *Cache) storedCallsAnswerLocked(out *StoredCallsResult, held *HeldBy, te
 		out.NotHeld = append(out.NotHeld, number)
 		return
 	}
-	if c.storedCallsLocked(held, terms, res) {
+	if c.storedCallsLocked(held, terms, res, nowUnix) {
 		out.Sent = append(out.Sent, number)
 	}
 }
@@ -89,8 +91,11 @@ func (c *Cache) storedCallsAnswerLocked(out *StoredCallsResult, held *HeldBy, te
 // storedCallsLocked is StoredCalls' answer for res, a root the recipient
 // held holds: whether a bundle sends a call kept on it, as
 // storedBundleCallsLocked decides it. Requires egraphMu.
-func (c *Cache) storedCallsLocked(held *HeldBy, terms *namedTerms, res *sharedResult) bool {
+func (c *Cache) storedCallsLocked(held *HeldBy, terms *namedTerms, res *sharedResult, nowUnix int64) bool {
 	if len(res.keptCallsLocked()) == 0 {
+		return false
+	}
+	if c.newCallsSent(held, nowUnix, nil).hasLocked(terms, res) {
 		return false
 	}
 	for _, group := range c.keptCallTermsLocked(res) {

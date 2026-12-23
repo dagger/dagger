@@ -213,14 +213,16 @@ func (c *Cache) storedRootWalkLocked(res *sharedResult, nowUnix int64, held *Hel
 		cut.build.ordinals[entry.id] = TransferOrdinal(i + 1)
 	}
 	for _, entry := range walk.order {
-		if len(entry.keptCallsLocked()) == 0 || held.heldLocked(entry, nowUnix) && held.sentLocked(entry) {
+		if len(entry.keptCallsLocked()) == 0 {
 			continue
 		}
-		for _, group := range c.keptCallTermsLocked(entry) {
-			if group = c.sendableCallsLocked(held, terms, group); len(group) == 0 {
+		if held.heldLocked(entry, nowUnix) {
+			if _, sent := held.sentLocked(entry, nowUnix); sent {
 				continue
 			}
-			walk.noteCall(group[0])
+		}
+		for _, kept := range c.sendableKeptLocked(held, terms, entry) {
+			walk.noteCall(kept)
 		}
 	}
 	cut.callBytes += storedInputListsSize(cut.build.inputs)
@@ -331,7 +333,7 @@ func (w *storedSizeWalk) visit(res *sharedResult) {
 		}
 		w.size.Records++
 		w.size.Bytes += heldRowSizeLocked(res)
-		if w.held.sentLocked(res) {
+		if _, sent := w.held.sentLocked(res, w.now); sent {
 			w.size.Bytes -= storedReturnedReadsSize(res)
 		} else {
 			w.size.CallBytes += res.callsPriceLocked()
@@ -789,7 +791,7 @@ func (c *Cache) storedCutWalk(kind wcprof.LockHolder, root uint64, nowUnix int64
 	for _, entry := range walk.order {
 		if held.heldLocked(entry, nowUnix) {
 			cut.fixed += heldRowSizeLocked(entry)
-			if held.sentLocked(entry) {
+			if _, sent := held.sentLocked(entry, nowUnix); sent {
 				cut.fixed -= storedReturnedReadsSize(entry)
 			}
 			continue
@@ -1064,6 +1066,11 @@ func storedInputListSize(input capturedInput) int64 {
 	var rest []int
 	if input.class.frame.ok() {
 		rest = append(rest, len(heldRowSizeDigest))
+	}
+	// Both the frame's digest and the anchor are counted, though the frame
+	// may be the anchor's, which the list then has once.
+	if input.class.anchor != "" {
+		rest = append(rest, len(input.class.anchor))
 	}
 	for _, dig := range slices.Concat(input.class.has, input.class.labeled, input.class.others) {
 		rest = append(rest, len(dig))
