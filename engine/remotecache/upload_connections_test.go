@@ -29,13 +29,19 @@ func TestUploadsTakeAConnectionEach(t *testing.T) {
 		offers  [][]string
 		dialled int
 		// A round's uploads each wait in the handler until all want of
-		// them have arrived, so they are in flight together.
+		// them have arrived, so they are in flight together. The handler
+		// answers before it waits, so that the wait races no client
+		// timeout: the upload still holds its connection until the
+		// response ends.
 		want, arrived int
 		all           chan struct{}
 		addrs         map[string]bool
 		protos        []int
 	)
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
 		mu.Lock()
 		addrs[r.RemoteAddr] = true
 		protos = append(protos, r.ProtoMajor)
@@ -49,7 +55,6 @@ func TestUploadsTakeAConnectionEach(t *testing.T) {
 		case <-round:
 		case <-time.After(testUploadGuard):
 		}
-		_, _ = io.Copy(io.Discard, r.Body)
 	}))
 	srv.EnableHTTP2 = true
 	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
@@ -80,7 +85,7 @@ func TestUploadsTakeAConnectionEach(t *testing.T) {
 	cfg.RootCAs = roots
 	transport.TLSClientConfig = cfg
 	t.Cleanup(transport.CloseIdleConnections)
-	put := httpPut(client, testUploadPatient)
+	put := httpPut(client, uploadConnectTimeout, testUploadPatient)
 
 	// upload makes k uploads at once, and returns how many connections they
 	// used and the HTTP versions they spoke.

@@ -69,10 +69,13 @@ const (
 	// helloTimeout bounds the wait for welcome after dialling.
 	helloTimeout = 30 * time.Second
 
-	// A blob upload that stalls fails, and frees its slot: uploadIdleTimeout
-	// bounds the time the blob store goes without reading any of the body,
-	// and uploadResponseTimeout the wait for its response once the body is
-	// sent.
+	// A blob upload that stalls fails, and frees its slot:
+	// uploadConnectTimeout bounds the wait for a connection to the blob
+	// store, uploadIdleTimeout the time the blob store then goes without
+	// reading any of the body, and uploadResponseTimeout the wait for its
+	// response once the body is sent. The transport bounds a dial and a TLS
+	// handshake itself, but not a SOCKS5 proxy's handshake.
+	uploadConnectTimeout  = time.Minute
 	uploadIdleTimeout     = time.Minute
 	uploadResponseTimeout = time.Minute
 )
@@ -272,7 +275,7 @@ func newSettings(cfg Config) *settings {
 	}
 	s := &settings{
 		Config:        cfg,
-		put:           httpPut(uploadClient(uploadResponseTimeout), uploadIdleTimeout),
+		put:           httpPut(uploadClient(uploadResponseTimeout), uploadConnectTimeout, uploadIdleTimeout),
 		getFile:       getSetFile(&http.Client{}, restoreIdleTimeout),
 		getVolume:     getVolumeRange(volumeClient(), volumeIdleTimeout),
 		decode:        decodePart,
@@ -477,18 +480,40 @@ func uploadClient(responseTimeout time.Duration) *http.Client {
 // stopped reading.
 var errUploadStalled = errors.New("the blob store stopped reading the body")
 
+// errUploadNoConnection is the error of an upload that got no connection to
+// the blob store in time.
+var errUploadNoConnection = errors.New("no connection to the blob store in time")
+
 // httpPut uploads a blob to a presigned URL. Its errors never include the URL,
-// which carries a signature. Until the request is written, the upload is
-// cancelled once no bytes of the body have been read for idle.
-func httpPut(client *http.Client, idle time.Duration) func(context.Context, string, io.Reader, int64) error {
+// which carries a signature. The upload is cancelled if the transport has no
+// connection for it within connect. From then until the request is written,
+// it is cancelled once no bytes of the body have been read for idle: setting
+// up the connection isn't the blob store reading slowly.
+func httpPut(client *http.Client, connect, idle time.Duration) func(context.Context, string, io.Reader, int64) error {
 	return func(ctx context.Context, address string, body io.Reader, size int64) error {
 		ctx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
-		stalled := time.AfterFunc(idle, func() { cancel(errUploadStalled) })
+		// One timer bounds both waits, and expired is the error of the one
+		// it bounds now.
+		var expired atomic.Pointer[error]
+		expired.Store(&errUploadNoConnection)
+		stalled := time.AfterFunc(connect, func() { cancel(*expired.Load()) })
 		defer stalled.Stop()
-		// The body's end isn't the request's: the transport reads the end
-		// before it has sent the last bytes, which wait for the blob store.
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			// GotConn comes before the transport writes any of the request,
+			// for a new connection once it is set up and for an idle one it
+			// reuses alike. If the timer has fired, its callback may not
+			// have run yet, so the cause changes only once Stop has kept it
+			// from running.
+			GotConn: func(httptrace.GotConnInfo) {
+				if stalled.Stop() {
+					expired.Store(&errUploadStalled)
+					stalled.Reset(idle)
+				}
+			},
+			// The body's end isn't the request's: the transport reads the
+			// end before it has sent the last bytes, which wait for the
+			// blob store.
 			WroteRequest: func(httptrace.WroteRequestInfo) { stalled.Stop() },
 		})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, address, &idleBody{Reader: body, timer: stalled, idle: idle})
@@ -498,7 +523,7 @@ func httpPut(client *http.Client, idle time.Duration) func(context.Context, stri
 		req.ContentLength = size
 		resp, err := client.Do(req)
 		if err != nil {
-			if cause := context.Cause(ctx); errors.Is(cause, errUploadStalled) {
+			if cause := context.Cause(ctx); errors.Is(cause, errUploadStalled) || errors.Is(cause, errUploadNoConnection) {
 				return fmt.Errorf("upload: %w", cause)
 			}
 			var urlErr *url.Error
@@ -516,7 +541,8 @@ func httpPut(client *http.Client, idle time.Duration) func(context.Context, stri
 	}
 }
 
-// idleBody is an upload's body. A read that returns bytes restarts timer.
+// idleBody is an upload's body. A read that returns bytes restarts timer with
+// idle; the transport reads the body only once it has a connection.
 // Once the request is written, httpPut stops the timer: from then on, the
 // transport's response timeout bounds the upload.
 type idleBody struct {
