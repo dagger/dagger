@@ -260,23 +260,30 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 }
 
 // reportKeptCallLocked notes that a span which carries no call reported one
-// entry keeps: under its request digest or, when the report is of a call under
-// a recipe of its own, under its term. It reports whether finding it changed
-// the entry's calls (callTermIndexLocked). Requires egraphMu for writing.
+// entry keeps (rowCallLocked). It reports whether finding it changed the
+// entry's calls. Requires egraphMu for writing.
 func (c *Cache) reportKeptCallLocked(entry *sharedResult, desc RemoteHolding) bool {
-	if len(entry.keptCallsLocked()) == 0 {
-		return false
-	}
-	call, changed := entry.keptCallsLocked()[desc.Request], false
-	if call == nil && desc.Term != nil {
-		var terms map[string]*keptCall
-		terms, changed = c.callTermIndexLocked(entry)
-		call = terms[c.termKeyLocked(desc.Term.Self, desc.Term.Inputs)]
-	}
+	call, changed := c.rowCallLocked(entry, desc)
 	if call != nil {
 		c.reportedLocked(entry, &call.reported)
 	}
 	return changed
+}
+
+// rowCallLocked returns the call entry keeps that a row reports, or nil: the
+// one under its request digest or, when the report is of a call under a recipe
+// of its own, under its term. It reports whether finding it changed the
+// entry's calls (callTermIndexLocked). Requires egraphMu for writing.
+func (c *Cache) rowCallLocked(entry *sharedResult, desc RemoteHolding) (*keptCall, bool) {
+	if len(entry.keptCallsLocked()) == 0 {
+		return nil, false
+	}
+	call := entry.keptCallsLocked()[desc.Request]
+	if call != nil || desc.Term == nil {
+		return call, false
+	}
+	terms, changed := c.callTermIndexLocked(entry)
+	return terms[c.termKeyLocked(desc.Term.Self, desc.Term.Inputs)], changed
 }
 
 // reportedLocked notes that a span reports now what entry keeps and dates by

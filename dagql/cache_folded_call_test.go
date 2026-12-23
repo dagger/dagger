@@ -228,6 +228,30 @@ func TestTheCloudKeepsNoFoldedCallThatRanOnceOrMustNotBeKept(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, keptCallCount(cloud, roots[0]), "another engine's run of the call is kept")
 	require.Equal(t, roots[0], reply.KeptOn, "and the attach names the entry that keeps it")
+
+	// The engine that ran it then hits its own entry: the row keeps nothing,
+	// and names the entry that keeps the call, so that the service goes on
+	// counting that entry as the call's.
+	hit := desc
+	hit.Executed = false
+	for _, holder := range []CacheID{"cache-c", "cache-d"} {
+		reply, err = cloud.AttachRemoteHolding(cloudCtx, HolderKey{Cache: holder, Number: number}, hit)
+		require.NoError(t, err)
+		require.Equal(t, roots[0], reply.KeptOn, "a hit on the call's own entry, on %s", holder)
+	}
+	require.Equal(t, 1, keptCallCount(cloud, roots[0]))
+
+	// So does a hit on another run of the same step, whose recipe differs from
+	// the kept call's and whose term is the same.
+	other := hit
+	other.Recipe = digest.FromString("another run of the step")
+	other.Request = other.Recipe
+	_, err = cloud.AttachRemoteHolding(cloudCtx, HolderKey{Cache: "cache-e", Number: number + 1}, other)
+	require.NoError(t, err)
+	reply, err = cloud.AttachRemoteHolding(cloudCtx, HolderKey{Cache: "cache-f", Number: number + 1}, other)
+	require.NoError(t, err)
+	require.Equal(t, roots[0], reply.KeptOn, "a hit on another run of the step")
+	require.Equal(t, 1, keptCallCount(cloud, roots[0]))
 }
 
 // A kept call names its inputs by their recipes, which two runs of one step

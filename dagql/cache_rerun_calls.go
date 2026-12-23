@@ -1,6 +1,9 @@
 package dagql
 
-import "slices"
+import (
+	"cmp"
+	"slices"
+)
 
 // A folded call is one that ran and made an entry of its own, with the content
 // of an entry the Cloud stores. No engine uploads a record of the call's own
@@ -42,44 +45,57 @@ func newRerunCall(desc RemoteHolding) (*keptCall, error) {
 	return newIdentifiedCall(callIdentity{field: desc.Field, recipe: desc.Request, self: desc.Term.Self, inputs: slices.Clone(desc.Term.Inputs)})
 }
 
-// rerunEntryLocked returns the entry a row's call may be kept on: the
-// lowest-numbered unexpired entry with a value in the class of the row's
-// recipe, when the call made an entry of its own, or nil. A call at its first
-// run has its recipe in no such class. So it is read before the row is taught,
-// which puts the recipe in the class of the row's content. Requires egraphMu.
-func (c *Cache) rerunEntryLocked(desc RemoteHolding, kept *keptCall) *sharedResult {
-	if kept == nil || desc.Request != desc.Recipe {
-		return nil
+// rerunEntryLocked returns, for a row whose call made an entry of its own,
+// the entry of the class of its recipe that keeps the call, or may: the one
+// that keeps it already, or else one with a value, the lowest-numbered of
+// either, unexpired. It returns nil when the call is never kept, when the
+// row's entry has a value, whose record teaches the recipe, and when the class
+// has no such entry, as at a call's first run. So it is read before the row is
+// taught, which puts the recipe in the class of the row's content. It also
+// reports whether looking changed what a save writes (rowCallLocked). Requires
+// egraphMu for writing.
+func (c *Cache) rerunEntryLocked(entry *sharedResult, desc RemoteHolding) (on *sharedResult, saved bool) {
+	if desc.Request != desc.Recipe || !desc.FollowsFromInputs || desc.ContentDigest == "" || !entry.noValueLocked() {
+		return nil, false
 	}
 	root := c.eqClassRootLocked(c.egraphDigestToClass[desc.Recipe.String()])
 	if root == 0 {
-		return nil
+		return nil, false
 	}
 	nowUnix := c.clockNow().Unix()
-	for id := range c.outputEqClassResults.Items(root) {
+	var stored, keeper *sharedResult
+	// All, and not Items, which sorts a large class before its first member.
+	for id := range c.outputEqClassResults.All(root) {
 		res := c.resultsByID[id]
-		if res != nil && !res.noValueLocked() && !c.resultExpiredAtLocked(res, nowUnix) {
-			return res
+		if res == nil || res.noValueLocked() || c.resultExpiredAtLocked(res, nowUnix) {
+			continue
+		}
+		if stored == nil || res.id < stored.id {
+			stored = res
+		}
+		call, changed := c.rowCallLocked(res, desc)
+		saved = saved || changed && res.persistedEnvelope != nil
+		if call != nil && (keeper == nil || res.id < keeper.id) {
+			keeper = res
 		}
 	}
-	return nil
+	return cmp.Or(keeper, stored), saved
 }
 
 // keepRerunCallLocked keeps kept on stored, which rerunEntryLocked returned
 // for the row, when the row reports a new run of the call, and returns the
 // entry that keeps the call, or 0, and whether a save of the cache writes
-// something new. entry is the row's own: if it has a value, its record teaches
-// the recipe, and nothing is kept. A row of a run already reported keeps
-// nothing, and still returns the entry that keeps the call. Requires egraphMu
-// for writing.
-func (c *Cache) keepRerunCallLocked(entry, stored *sharedResult, kept *keptCall, newRun bool) (keptOn uint64, saved bool) {
-	if stored == nil || !entry.noValueLocked() {
+// something new. Any other row of the call, as of a later hit on its own
+// entry, keeps nothing, and is told the entry that keeps it all the same: the
+// caller goes on counting that entry as the call's. Requires egraphMu for
+// writing.
+func (c *Cache) keepRerunCallLocked(stored *sharedResult, desc RemoteHolding, kept *keptCall, newRun bool) (keptOn uint64, saved bool) {
+	if stored == nil {
 		return 0, false
 	}
-	call := stored.keptCallsLocked()[kept.id.recipe]
-	changed := false
+	call, changed := c.rowCallLocked(stored, desc)
 	if call == nil {
-		if !newRun {
+		if kept == nil || !newRun {
 			return 0, false
 		}
 		call, changed = c.keepTermCallLocked(stored, kept)

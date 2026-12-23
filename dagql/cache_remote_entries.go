@@ -228,9 +228,10 @@ type RemoteChange struct {
 	// stored entry, the entry's expiry, or that its stored record's run ran.
 	Saved bool
 	// KeptOn is the entry that keeps the call of an attached holding's row,
-	// when that call made an entry of its own and is kept on another
-	// (cache_rerun_calls.go), or 0: an attach sets it, for the caller to
-	// count that entry as the call's, as it does one a call returned.
+	// when that call made an entry of its own and is kept on another, whether
+	// or not this row had it kept (cache_rerun_calls.go), or 0: an attach
+	// sets it, for the caller to count that entry as the call's, as it does
+	// one a call returned.
 	KeptOn uint64
 	// UnnamedBlobs are the layer blobs that the operation left named by no
 	// entry of the cache's pool (the entries whose values a prune can free):
@@ -911,15 +912,15 @@ func (c *Cache) attachRemoteHoldingLocked(ctx context.Context, key HolderKey, de
 		change.Candidates = []HolderKey{key}
 	}
 	if !desc.AppliedBeforeSave || entry.noValueLocked() {
-		stored := c.rerunEntryLocked(desc, kept)
+		stored, joined := c.rerunEntryLocked(entry, desc)
 		c.teachRemoteIdentityLocked(ctx, entry, desc.Field, desc.Recipe, desc.Request, desc.ContentDigest, desc.Term)
 		change.Saved = c.keepCallLocked(entry, desc, kept, read)
 		// A call runs anew only where the cache had no holding of the entry:
 		// a second row of one holding, as of a call that joined the one that
 		// ran, is the same run.
-		keptOn, saved := c.keepRerunCallLocked(entry, stored, kept, newHolding && !desc.AppliedBeforeSave)
+		keptOn, saved := c.keepRerunCallLocked(stored, desc, kept, newHolding && !desc.AppliedBeforeSave)
 		change.KeptOn = keptOn
-		change.Saved = change.Saved || saved
+		change.Saved = change.Saved || joined || saved
 	}
 	if desc.TypeName != "" && desc.TypeName != handleString(h.typeName) {
 		h.typeName = internString(desc.TypeName)
