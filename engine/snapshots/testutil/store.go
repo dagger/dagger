@@ -57,6 +57,9 @@ type Store struct {
 	BeforeSnapshotUpdate func(context.Context, ctdsnapshots.Info) error
 	// BeforeStat runs before each snapshot Stat the manager makes.
 	BeforeStat func(ctx context.Context, key string)
+	// AfterUsage runs after each snapshot usage walk the manager makes, before
+	// the manager gets the result.
+	AfterUsage func(ctx context.Context, key string)
 	// AfterInfo runs after each content Info the manager makes, with its
 	// digest and its error.
 	AfterInfo func(ctx context.Context, dgst digest.Digest, err error)
@@ -327,6 +330,14 @@ func (s *observedSnapshotter) Stat(ctx context.Context, key string) (ctdsnapshot
 		s.store.BeforeStat(ctx, key)
 	}
 	return s.Snapshotter.Stat(ctx, key)
+}
+
+func (s *observedSnapshotter) Usage(ctx context.Context, key string) (ctdsnapshots.Usage, error) {
+	usage, err := s.Snapshotter.Usage(ctx, key)
+	if s.store.AfterUsage != nil {
+		s.store.AfterUsage(ctx, key)
+	}
+	return usage, err
 }
 
 func (s *observedSnapshotter) Update(ctx context.Context, info ctdsnapshots.Info, fieldpaths ...string) (ctdsnapshots.Info, error) {

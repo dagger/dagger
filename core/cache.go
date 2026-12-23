@@ -502,14 +502,6 @@ func (cache *CacheVolume) CacheUsageMayChange() bool {
 	return true
 }
 
-func (cache *CacheVolume) invalidateSnapshotSize(ctx context.Context) error {
-	snapshot := cache.getSnapshot()
-	if snapshot == nil {
-		return nil
-	}
-	return snapshot.InvalidateSize(ctx)
-}
-
 func (cache *CacheVolume) Sync(ctx context.Context) error {
 	return cache.InitializeSnapshot(ctx)
 }

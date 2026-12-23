@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +58,6 @@ type MutableRef interface {
 	Ref
 	Commit(context.Context) (ImmutableRef, error)
 	CommitWithUsage(context.Context, snapshots.Usage) (ImmutableRef, error)
-	InvalidateSize(context.Context) error
 	// StampUpper records the state of the ref's own writable directory, to
 	// compare UpperStatus against later.
 	StampUpper(context.Context) error
@@ -185,46 +185,57 @@ func sizeFromMetadata(
 	snapshotID string,
 ) (int64, error) {
 	return sizeG.Do(ctx, snapshotID, func(ctx context.Context) (int64, error) {
-		s := md.getSize()
-		if s != sizeUnknown {
+		if s := md.getSize(); s != sizeUnknown {
 			return s, nil
 		}
-
-		var usage snapshots.Usage
-		if !md.getBlobOnly() {
-			var err error
-			usage, err = cm.Snapshotter.Usage(ctx, snapshotID)
-			if err != nil && !errors.Is(err, cerrdefs.ErrNotFound) {
-				return s, errors.Wrapf(err, "failed to get usage for %s", snapshotID)
-			}
+		size, err := measureSize(ctx, cm, md, snapshotID)
+		if err != nil {
+			return sizeUnknown, err
 		}
-
-		if dgst := md.getBlob(); dgst != "" {
-			added := make(map[digest.Digest]struct{})
-			info, err := cm.ContentStore.Info(ctx, dgst)
-			if err == nil {
-				usage.Size += cm.contentSize(info)
-				added[dgst] = struct{}{}
-			}
-			walkBlobVariantsOnly(ctx, cm.ContentStore, dgst, func(desc ocispecs.Descriptor) bool {
-				if _, ok := added[desc.Digest]; !ok {
-					if info, err := cm.ContentStore.Info(ctx, desc.Digest); err == nil {
-						usage.Size += cm.contentSize(info)
-						added[desc.Digest] = struct{}{}
-					}
-				}
-				return true
-			}, nil)
+		if err := keepSize(md, size); err != nil {
+			return sizeUnknown, err
 		}
-
-		if err := md.queueSize(usage.Size); err != nil {
-			return s, err
-		}
-		if err := md.commitMetadata(); err != nil {
-			return s, err
-		}
-		return usage.Size, nil
+		return size, nil
 	})
+}
+
+// measureSize walks the snapshot and its blobs.
+func measureSize(ctx context.Context, cm *snapshotManager, md *cacheMetadata, snapshotID string) (int64, error) {
+	var usage snapshots.Usage
+	if !md.getBlobOnly() {
+		var err error
+		usage, err = cm.Snapshotter.Usage(ctx, snapshotID)
+		if err != nil && !errors.Is(err, cerrdefs.ErrNotFound) {
+			return sizeUnknown, errors.Wrapf(err, "failed to get usage for %s", snapshotID)
+		}
+	}
+
+	if dgst := md.getBlob(); dgst != "" {
+		added := make(map[digest.Digest]struct{})
+		info, err := cm.ContentStore.Info(ctx, dgst)
+		if err == nil {
+			usage.Size += cm.contentSize(info)
+			added[dgst] = struct{}{}
+		}
+		walkBlobVariantsOnly(ctx, cm.ContentStore, dgst, func(desc ocispecs.Descriptor) bool {
+			if _, ok := added[desc.Digest]; !ok {
+				if info, err := cm.ContentStore.Info(ctx, desc.Digest); err == nil {
+					usage.Size += cm.contentSize(info)
+					added[desc.Digest] = struct{}{}
+				}
+			}
+			return true
+		}, nil)
+	}
+	return usage.Size, nil
+}
+
+// keepSize records a measured size, or sizeUnknown to have it measured again.
+func keepSize(md *cacheMetadata, size int64) error {
+	if err := md.queueSize(size); err != nil {
+		return err
+	}
+	return md.commitMetadata()
 }
 
 // cr must be mutable
@@ -322,6 +333,8 @@ type mutableRef struct {
 	onScratch bool
 	// upperStamp is the state StampUpper recorded, or nil.
 	upperStamp *upperStamp
+	// writerReleases counts the releases of writable mounts.
+	writerReleases uint64
 }
 
 // hold ref lock before calling
@@ -336,24 +349,48 @@ func (sr *mutableRef) traceLogFields() logrus.Fields {
 	return m
 }
 
+// Size returns the ref's size. It keeps a measured size until a writable mount
+// of the ref is released.
 func (sr *mutableRef) Size(ctx context.Context) (int64, error) {
-	return sizeFromMetadata(ctx, &sr.sizeG, sr.cm, sr.md, sr.snapshotID)
+	sr.mu.Lock()
+	releases := sr.writerReleases
+	sr.mu.Unlock()
+
+	// The key holds the count, so that a call made after a release doesn't join
+	// a walk that began before it.
+	return sr.sizeG.Do(ctx, strconv.FormatUint(releases, 10), func(ctx context.Context) (int64, error) {
+		if s := sr.md.getSize(); s != sizeUnknown {
+			return s, nil
+		}
+		size, err := measureSize(ctx, sr.cm, sr.md, sr.snapshotID)
+		if err != nil {
+			return sizeUnknown, err
+		}
+
+		sr.mu.Lock()
+		defer sr.mu.Unlock()
+		// A walk that a release overtook may have missed the writer's last
+		// files. After the ref's own release, another ref can have written.
+		if sr.writerReleases != releases || sr.released {
+			return size, nil
+		}
+		if err := keepSize(sr.md, size); err != nil {
+			return sizeUnknown, err
+		}
+		return size, nil
+	})
 }
 
-func (sr *mutableRef) InvalidateSize(_ context.Context) error {
-	sr.cm.mu.Lock()
-	defer sr.cm.mu.Unlock()
-
+// forgetSize drops the kept size once a writer is done with its mount.
+func (sr *mutableRef) forgetSize() error {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 
+	sr.writerReleases++
 	if sr.md.getSize() == sizeUnknown {
 		return nil
 	}
-	if err := sr.md.queueSize(sizeUnknown); err != nil {
-		return err
-	}
-	return sr.md.commitMetadata()
+	return keepSize(sr.md, sizeUnknown)
 }
 
 // layerToDistributable changes the passed in media type to the "distributable" version of the media type.
@@ -847,7 +884,7 @@ func (sr *mutableRef) mutableMount(ctx context.Context, readonly bool) (_ Mounta
 	if readonly {
 		return setReadonly(sr.mountCache), nil
 	}
-	return sr.mountCache, nil
+	return &mountableWithRelease{MountableRef: sr.mountCache, release: sr.forgetSize}, nil
 }
 
 func (sr *mutableRef) Commit(ctx context.Context) (ImmutableRef, error) {
