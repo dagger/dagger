@@ -63,7 +63,7 @@ func (t *ModuleObjectType) ConvertFromSDKResult(ctx context.Context, value any) 
 		if err != nil {
 			return nil, fmt.Errorf("current dagql server: %w", err)
 		}
-		loaded, err := dag.Load(ctx, &id)
+		loaded, err := LoadReturnedID(ctx, dag, &id)
 		if err != nil {
 			return nil, fmt.Errorf("load object ID for %q: %w", t.typeDef.Name, err)
 		}
@@ -622,9 +622,9 @@ func privateCollectionSDKInput(ctx context.Context, fields map[string]any) (any,
 		if err != nil {
 			return nil, err
 		}
-		base, err = srv.Load(dagql.WithResultScope(ctx, nil), &id)
+		base, err = LoadReturnedID(dagql.WithResultScope(ctx, nil), srv, &id)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("private collection base ID: %w", err)
 		}
 	default:
 		return nil, fmt.Errorf("invalid private collection base %T", value)

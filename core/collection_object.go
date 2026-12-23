@@ -287,9 +287,9 @@ func (obj *ModuleObject) restoreCollectionBase(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		result, err = dag.Load(dagql.WithResultScope(ctx, nil), &id)
+		result, err = LoadReturnedID(dagql.WithResultScope(ctx, nil), dag, &id)
 		if err != nil {
-			return err
+			return fmt.Errorf("collection base ID: %w", err)
 		}
 	default:
 		return fmt.Errorf("invalid collection base value %T", value)

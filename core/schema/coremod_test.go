@@ -12,7 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCoreModObjectReturnReplayability(t *testing.T) {
+// A module function's returned ID loads only as a handle to an existing
+// result. A recipe-form ID is refused before any field in it runs.
+func TestCoreModObjectReturnIDForm(t *testing.T) {
 	ctx := t.Context()
 	cache, err := dagql.NewCache(ctx, "", nil, nil)
 	require.NoError(t, err)
@@ -28,24 +30,20 @@ func TestCoreModObjectReturnReplayability(t *testing.T) {
 	server.dag = srv
 	ctx = core.ContextWithQuery(ctx, root)
 
+	// Every field that counts is a run of the recipe the test loads.
 	var executions atomic.Int32
-	const reason = "Requires explicit authorization from the calling client"
 	dagql.Fields[*core.GitPushResult]{
-		dagql.Func("unsafeNext", func(context.Context, *core.GitPushResult, struct{}) (*core.GitPushResult, error) {
-			executions.Add(1)
-			return &core.GitPushResult{}, nil
-		}).NotReplayable(reason),
-		dagql.Func("next", func(context.Context, *core.GitPushResult, struct{}) (*core.GitPushResult, error) {
+		dagql.Func("countedNext", func(context.Context, *core.GitPushResult, struct{}) (*core.GitPushResult, error) {
 			executions.Add(1)
 			return &core.GitPushResult{}, nil
 		}),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
-		dagql.Func("unsafeReceipt", func(context.Context, *core.Query, struct{}) (*core.GitPushResult, error) {
+		dagql.Func("countedReceipt", func(context.Context, *core.Query, struct{}) (*core.GitPushResult, error) {
 			executions.Add(1)
 			return &core.GitPushResult{}, nil
-		}).NotReplayable(reason),
-		dagql.Func("safeReceipt", func(context.Context, *core.Query, struct{}) (*core.GitPushResult, error) {
+		}),
+		dagql.Func("plainReceipt", func(context.Context, *core.Query, struct{}) (*core.GitPushResult, error) {
 			return &core.GitPushResult{}, nil
 		}),
 		dagql.Func("receiptFrom", func(context.Context, *core.Query, struct {
@@ -58,45 +56,26 @@ func TestCoreModObjectReturnReplayability(t *testing.T) {
 
 	obj := &CoreModObject{name: "GitPushResult"}
 	receiptType := (&core.GitPushResult{}).Type()
-	unsafe := call.New().Append(receiptType, "unsafeReceipt")
+	counted := call.New().Append(receiptType, "countedReceipt")
 	for name, id := range map[string]*call.ID{
-		"direct":   unsafe,
-		"receiver": unsafe.Append(receiptType, "next"),
-		"ID argument": call.New().Append(receiptType, "receiptFrom",
-			call.WithArgs(call.NewArgument("receipt", call.NewLiteralID(unsafe), false))),
+		"direct recipe":                          counted,
+		"recipe with a receiver":                 counted.Append(receiptType, "countedNext"),
+		"recipe with an ID argument":             call.New().Append(receiptType, "receiptFrom", call.WithArgs(call.NewArgument("receipt", call.NewLiteralID(counted), false))),
+		"recipe of a field that runs nothing":    call.New().Append(receiptType, "plainReceipt"),
+		"recipe whose receiver has another type": call.New().Append((&core.Directory{}).Type(), "plainReceipt").Append(receiptType, "countedNext"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			encoded, err := id.Encode()
 			require.NoError(t, err)
 			_, err = obj.ConvertFromSDKResult(ctx, encoded)
-			require.ErrorContains(t, err, "cannot replay module return ID")
-			require.ErrorContains(t, err, "unsafeReceipt")
-			require.ErrorContains(t, err, reason)
-			require.Zero(t, executions.Load(), "reject the entire recipe before evaluating any fields")
+			require.ErrorContains(t, err, "expected attached result ID")
+			require.Zero(t, executions.Load(), "no field of the recipe runs")
 		})
 	}
-	t.Run("forged receiver type", func(t *testing.T) {
-		id := call.New().Append((&core.Directory{}).Type(), "safeReceipt").Append(receiptType, "unsafeNext")
-		encoded, err := id.Encode()
-		require.NoError(t, err)
-		_, err = obj.ConvertFromSDKResult(ctx, encoded)
-		require.ErrorContains(t, err, "unsafeNext is not replayable")
-		require.Zero(t, executions.Load(), "a forged receiver type must not hide a non-replayable field")
-	})
-
-	t.Run("replayable recipe", func(t *testing.T) {
-		encoded, err := call.New().Append(receiptType, "safeReceipt").Encode()
-		require.NoError(t, err)
-		res, err := obj.ConvertFromSDKResult(ctx, encoded)
-		require.NoError(t, err)
-		require.Equal(t, "GitPushResult", res.Type().Name())
-	})
 
 	t.Run("existing handle", func(t *testing.T) {
-		// A legitimate call has already executed in the original caller's
-		// context. Returning its handle must not replay the producing recipe.
 		var receipt dagql.ObjectResult[*core.GitPushResult]
-		require.NoError(t, srv.Select(ctx, srv.Root(), &receipt, dagql.Selector{Field: "unsafeReceipt"}))
+		require.NoError(t, srv.Select(ctx, srv.Root(), &receipt, dagql.Selector{Field: "countedReceipt"}))
 		before := executions.Load()
 		id, err := receipt.ID()
 		require.NoError(t, err)
@@ -106,7 +85,7 @@ func TestCoreModObjectReturnReplayability(t *testing.T) {
 		res, err := obj.ConvertFromSDKResult(ctx, encoded)
 		require.NoError(t, err)
 		require.Equal(t, "GitPushResult", res.Type().Name())
-		require.Equal(t, before, executions.Load())
+		require.Equal(t, before, executions.Load(), "loading a handle runs no field")
 	})
 }
 

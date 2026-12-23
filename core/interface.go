@@ -133,8 +133,8 @@ func (iface *InterfaceType) loadImpl(ctx context.Context, id *call.ID) (*loadedI
 	if err != nil {
 		return nil, fmt.Errorf("current query: %w", err)
 	}
-	if id == nil || !id.IsHandle() || id.EngineResultID() == 0 {
-		return nil, fmt.Errorf("load interface implementation: expected attached result ID")
+	if err := requireResultHandle(id); err != nil {
+		return nil, fmt.Errorf("load interface implementation: %w", err)
 	}
 	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {

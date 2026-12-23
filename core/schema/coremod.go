@@ -894,12 +894,9 @@ func (obj *CoreModObject) ConvertFromSDKResult(ctx context.Context, value any) (
 	if err != nil {
 		return nil, fmt.Errorf("current dagql server: %w", err)
 	}
-	// Module-returned recipes are evaluated in the caller's context. Check
-	// replayability before and during loading so a forged return ID cannot
-	// execute client-dependent operations with the caller's authority.
-	val, err := dag.LoadReplayable(ctx, &idp)
+	val, err := core.LoadReturnedID(ctx, dag, &idp)
 	if err != nil {
-		return nil, fmt.Errorf("cannot replay module return ID: %w", err)
+		return nil, fmt.Errorf("load module return ID: %w", err)
 	}
 	return val, nil
 }
