@@ -96,6 +96,19 @@ type TraceImportSink interface {
 	Seal(context.Context) error
 }
 
+// MetricsDiscarder is a TraceImportSink that may have no use for a trace's
+// metrics: a whole-trace fetch into one that says so leaves them unread.
+type MetricsDiscarder interface {
+	DiscardsMetrics() bool
+}
+
+// WantsMetrics reports whether a whole-trace fetch into sink is to read the
+// trace's metrics.
+func WantsMetrics(sink TraceImportSink) bool {
+	d, ok := sink.(MetricsDiscarder)
+	return !ok || !d.DiscardsMetrics()
+}
+
 // otlp stream kinds; also the URL segment and the stats bucket name.
 const (
 	otlpTraces  = "traces"
@@ -278,7 +291,7 @@ func (c *OTLPClient) StatsSummary() string {
 
 // FetchTrace streams the whole of traceID into sink and seals it.
 //
-// The three network streams run concurrently so a slow or blocked endpoint
+// The network streams run concurrently so a slow or blocked endpoint
 // does not prevent the others from transferring. Sink callbacks remain
 // serialized: TraceImportSink deliberately makes no concurrency-safety
 // promise, and common sinks (including the OTel SDK exporters and a bare
@@ -293,6 +306,7 @@ func (c *OTLPClient) FetchTrace(ctx context.Context, traceID string, sink TraceI
 		return errors.New("no trace ID to fetch")
 	}
 
+	wantsMetrics := WantsMetrics(sink)
 	sink = &serializedTraceImportSink{sink: sink}
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.Go(func() error {
@@ -301,9 +315,11 @@ func (c *OTLPClient) FetchTrace(ctx context.Context, traceID string, sink TraceI
 	group.Go(func() error {
 		return c.streamLogs(groupCtx, traceID, sink)
 	})
-	group.Go(func() error {
-		return c.streamMetrics(groupCtx, traceID, sink)
-	})
+	if wantsMetrics {
+		group.Go(func() error {
+			return c.streamMetrics(groupCtx, traceID, sink)
+		})
+	}
 	streamErr := group.Wait()
 
 	var sealErr error

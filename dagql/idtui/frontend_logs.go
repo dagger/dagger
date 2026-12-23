@@ -165,6 +165,10 @@ func (fe *frontendLogs) LogExporter() sdklog.Exporter {
 	}
 }
 
+// DiscardsMetrics reports that this frontend shows no metrics, so a trace it
+// reads needn't fetch them.
+func (fe *frontendLogs) DiscardsMetrics() bool { return true }
+
 func (fe *frontendLogs) MetricExporter() sdkmetric.Exporter {
 	return &logsMetricExporter{fe: fe}
 }
