@@ -118,3 +118,45 @@ func TestRunKeepsPlumbingOutOfSpanLogs(t *testing.T) {
 	require.Contains(t, rec.text(), "fatal:")
 	require.NotContains(t, rec.text(), gitDir)
 }
+
+// An observer sees each command before it runs, and with its error after,
+// when its process has run and so has its ProcessState. It watches only:
+// the command's output and error are what they are without it, and a CLI
+// derived from one that has it has it too.
+func TestRunObserver(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	ctx := context.Background()
+	type seen struct {
+		subcommand string
+		err        error
+		exited     bool
+	}
+	var done []seen
+	var begun []string
+	cli := NewEngineGitCLI(WithDir(t.TempDir()), WithObserver(func(_ context.Context, cmd *exec.Cmd) func(error) {
+		begun = append(begun, cmd.Args[len(cmd.Args)-1])
+		return func(err error) {
+			done = append(done, seen{cmd.Args[len(cmd.Args)-1], err, cmd.ProcessState != nil && cmd.ProcessState.Exited()})
+		}
+	}))
+
+	out, err := cli.Run(ctx, "version")
+	require.NoError(t, err)
+	require.Contains(t, string(out), "git version")
+	_, err = cli.New(WithArgs("-c", "core.autocrlf=false")).Run(ctx, "no-such-subcommand")
+	require.Error(t, err, "the command's error is the one it would have without an observer")
+
+	require.Equal(t, []string{"version", "no-such-subcommand"}, begun)
+	require.Len(t, done, 2)
+	require.NoError(t, done[0].err)
+	require.True(t, done[0].exited)
+	require.Error(t, done[1].err)
+	require.True(t, done[1].exited, "the process had run when the observer was told")
+
+	// an observer that has nothing to do after the command says so with nil
+	quiet := NewEngineGitCLI(WithDir(t.TempDir()), WithObserver(func(context.Context, *exec.Cmd) func(error) { return nil }))
+	_, err = quiet.Run(ctx, "version")
+	require.NoError(t, err)
+}

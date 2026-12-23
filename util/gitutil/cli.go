@@ -22,8 +22,9 @@ import (
 // GitCLI carries config to pass to the git cli to make running multiple
 // commands less repetitive.
 type GitCLI struct {
-	git  string
-	exec func(context.Context, *exec.Cmd) error
+	git     string
+	exec    func(context.Context, *exec.Cmd) error
+	observe func(context.Context, *exec.Cmd) func(error)
 
 	args    []string
 	dir     string
@@ -64,6 +65,17 @@ func WithGitBinary(path string) Option {
 func WithExec(exec func(context.Context, *exec.Cmd) error) Option {
 	return func(b *GitCLI) {
 		b.exec = exec
+	}
+}
+
+// WithObserver calls observe with each command before it runs, and the
+// function it returns, if any, with the command's error once the command has
+// returned, with the command's ProcessState set if it started. It watches the
+// command and changes nothing about how it runs: the command is made, run and
+// cancelled as it is without an observer.
+func WithObserver(observe func(context.Context, *exec.Cmd) (done func(error))) Option {
+	return func(b *GitCLI) {
+		b.observe = observe
 	}
 }
 
@@ -366,20 +378,7 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 
 	finishNetwork := enginetelemetry.PrepareCommandNetwork(ctx, cmd)
 	defer finishNetwork()
-	var err error
-	if cli.confined {
-		if cli.confiner == nil {
-			err = errors.New("git confinement is not available")
-		} else {
-			err = cli.confiner.Run(ctx, cli.view, cmd)
-		}
-	} else if cli.exec != nil {
-		// remote git commands spawn helper processes that inherit FDs and don't
-		// handle parent death signal so exec.CommandContext can't be used
-		err = cli.exec(ctx, cmd)
-	} else {
-		err = cmd.Run()
-	}
+	err := cli.execCommand(ctx, cmd)
 
 	if err != nil {
 		if cli.ignoreError {
@@ -397,6 +396,34 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 		return buf.Bytes(), fmt.Errorf("git error: %w", translateError(err, errbuf.String()))
 	}
 	return buf.Bytes(), nil
+}
+
+// execCommand runs cmd as cli is set to run it: confined, through its exec
+// hook, or as a plain process. It shows cmd to the observer, if any, before the
+// command runs, and the error to the observer's function once it has returned.
+func (cli *GitCLI) execCommand(ctx context.Context, cmd *exec.Cmd) error {
+	var done func(error)
+	if cli.observe != nil {
+		done = cli.observe(ctx, cmd)
+	}
+	var err error
+	if cli.confined {
+		if cli.confiner == nil {
+			err = errors.New("git confinement is not available")
+		} else {
+			err = cli.confiner.Run(ctx, cli.view, cmd)
+		}
+	} else if cli.exec != nil {
+		// remote git commands spawn helper processes that inherit FDs and don't
+		// handle parent death signal so exec.CommandContext can't be used
+		err = cli.exec(ctx, cmd)
+	} else {
+		err = cmd.Run()
+	}
+	if done != nil {
+		done(err)
+	}
+	return err
 }
 
 func getGitSSHCommand(knownHosts string) string {
