@@ -23,8 +23,15 @@ type RemoteGitMirror struct {
 
 	// backingMu is EnsureBackingSnapshot's lock; see backingSnapshotMu.
 	backingMu sync.Mutex
-	mu        sync.Mutex
-	snapshot  bkcache.MutableRef
+	// useMu is held by a use of the mirror, from acquire to its release, and
+	// by whatever releases the snapshot, so that no snapshot in use is
+	// released. A use lasts as long as its fetch, so only another use and the
+	// release wait for it. Taken before mu.
+	useMu sync.Mutex
+	// mu guards snapshot. A use doesn't keep it: a merge, an export, a lease
+	// sync and a prune read the mirror under it while a fetch runs.
+	mu       sync.Mutex
+	snapshot bkcache.MutableRef
 }
 
 var _ dagql.PersistedObject = (*RemoteGitMirror)(nil)
@@ -50,6 +57,8 @@ func (mirror *RemoteGitMirror) OnRelease(ctx context.Context) error {
 	if mirror == nil {
 		return nil
 	}
+	mirror.useMu.Lock()
+	defer mirror.useMu.Unlock()
 	mirror.mu.Lock()
 	defer mirror.mu.Unlock()
 	if mirror.snapshot == nil {
@@ -195,12 +204,14 @@ func (mirror *RemoteGitMirror) acquire(ctx context.Context, query *Query) (_ bkc
 	if mirror == nil {
 		return nil, nil, fmt.Errorf("remote git mirror is nil")
 	}
+	mirror.useMu.Lock()
 	mirror.mu.Lock()
+	defer mirror.mu.Unlock()
 	if err := mirror.ensureSnapshotLocked(ctx, query); err != nil {
-		mirror.mu.Unlock()
+		mirror.useMu.Unlock()
 		return nil, nil, err
 	}
-	return mirror.snapshot, mirror.mu.Unlock, nil
+	return mirror.snapshot, mirror.useMu.Unlock, nil
 }
 
 func (mirror *RemoteGitMirror) ensureSnapshotLocked(ctx context.Context, query *Query) error {

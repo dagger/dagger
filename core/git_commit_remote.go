@@ -107,7 +107,8 @@ func GitRemoteCommitBase(ctx context.Context, parent dagql.ObjectResult[*GitRef]
 				// mount holds both the mirror lock and its snapshot lease. Borrow an
 				// actual read-only mount so Git cannot freshen inherited pack mtimes.
 				// Reading Mirror.snapshot directly is only safe because ref.mount →
-				// initRemote → Mirror.acquire holds mirror.mu until this callback returns.
+				// initRemote → Mirror.acquire holds mirror.useMu until this callback
+				// returns: nothing releases or replaces the snapshot of a mirror in use.
 				return MountRef(ctx, ref.repo.Mirror.Self().snapshot, func(source string, _ *mount.Mount) error {
 					return copyRemoteCommitBase(ctx, source, dest, ref.SHA, depth)
 				}, mountRefAsReadOnly)
