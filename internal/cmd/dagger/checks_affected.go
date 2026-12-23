@@ -105,6 +105,9 @@ type affectedChange struct {
 	// workspace given by a Git URL is not asked: generation can read its Git
 	// metadata, and its sides are copies without it.
 	askReads bool
+	// liveSides says that the sides are edits of the live workspace, which the
+	// session's --env applies to.
+	liveSides bool
 }
 
 // The names of the spans that time the steps of a comparison. They are hidden
@@ -1036,8 +1039,39 @@ func withoutURL(ref *core.GitRef, cwd string) *core.Workspace {
 }
 
 // newAffectedChange builds the two sides of the change the command was asked
-// about.
+// about, with the env --env names.
 func newAffectedChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace, mode affectedMode) (*affectedChange, error) {
+	change, err := readAffectedChange(ctx, dag, ws, mode)
+	if err != nil || change.before == nil || change.liveSides || workspaceEnv == "" {
+		return change, err
+	}
+	withConfigEnv(ctx, change, workspaceEnv)
+	return change, nil
+}
+
+// withConfigEnv applies env to the sides of a change that are read as values,
+// which the session's --env doesn't reach. A side that doesn't define env is
+// left as it is, except the side before the change when the changed one defines
+// it: that one then can't be planned, and every check is selected.
+func withConfigEnv(ctx context.Context, change *affectedChange, env string) {
+	defines := func(side *core.Workspace) bool {
+		names, err := side.EnvList(ctx)
+		// A side that can't be read is given env too: planning it fails, and
+		// that is reported.
+		return err != nil || slices.Contains(names, env)
+	}
+	after := defines(change.after)
+	// When the changed side defines env, the one before gets it either way, so
+	// it isn't read for this.
+	if after || defines(change.before) {
+		change.before = change.before.WithConfigEnvironment(env)
+	}
+	if after {
+		change.after = change.after.WithConfigEnvironment(env)
+	}
+}
+
+func readAffectedChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace, mode affectedMode) (*affectedChange, error) {
 	switch mode {
 	case affectedUncommitted:
 		return uncommittedChange(ctx, dag, ws)
@@ -1229,7 +1263,7 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 		paths = append(paths, namedPath{arg: p, root: root, dir: isDir})
 	}
 	before, after := ws, ws
-	change := &affectedChange{mode: affectedChanged, askReads: local}
+	change := &affectedChange{mode: affectedChanged, askReads: local, liveSides: local}
 	if slices.ContainsFunc(paths, func(n namedPath) bool { return n.root == "." }) {
 		// Without the workspace there is no config to plan the checks from, and
 		// each of them is a check of it. The engine is not asked to remove it.
