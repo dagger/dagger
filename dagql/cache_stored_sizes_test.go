@@ -876,7 +876,12 @@ func TestStoredSizesCountTheCallsKept(t *testing.T) {
 			holds := func(uint64) (uint64, bool) { return math.MaxUint64, true }
 			held := price(&HeldBy{Also: holds})
 			require.Equal(t, full.CallBytes, held.CallBytes, "a held row carries the calls")
-			sent := price(&HeldBy{Also: holds, CallsSent: func(uint64) bool { return true }})
+			// What a build sends a recipient that was sent none, sent since
+			// under the recipient's holding of the entry.
+			unsent, err := cloud.StoredBundle(ctx, roots, now, &HeldBy{Cache: "cache-a", CallsSent: func(uint64) (SentCalls, bool) { return SentCalls{}, false }})
+			require.NoError(t, err)
+			record := SentCalls{Hash: unsent.CallHashes[test.number], Holder: uint64(test.inner.cacheSharedResult().id)}
+			sent := price(&HeldBy{Cache: "cache-a", Also: holds, CallsSent: func(uint64) (SentCalls, bool) { return record, true }})
 			if expires == 0 {
 				require.Zero(t, sent.CallBytes, "the recipient was sent them")
 			} else {

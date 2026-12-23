@@ -59,8 +59,13 @@ type capturedClass struct {
 	// as many as a transferred class may have.
 	labeled, others []string
 	// has are recipes of the class's entries that the recipient of a
-	// bundle holds or gets with it.
+	// bundle holds or gets with it, other than anchor.
 	has []string
+	// anchor is, of an input's class of a bundle's call, the recipe of its
+	// lowest-numbered unexpired entry that has one. Every list of the class
+	// has it, or that entry's frame, so that the lists of two bundles share a
+	// digest, and the recipient knows them for one class.
+	anchor string
 	// cut counts the digests others leaves out.
 	cut int
 }
@@ -139,6 +144,7 @@ func (class capturedClass) digests(c *Cache, first string) (digests []string, le
 	if class.frame.ok() {
 		add(class.frame.recipeDigest(c))
 	}
+	add(digest.Digest(class.anchor), nil)
 	// One of what the recipient has goes before the labels, so that it is
 	// never left out, and the rest after them.
 	one, rest := class.has, []string(nil)

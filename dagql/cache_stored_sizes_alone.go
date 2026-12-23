@@ -166,7 +166,7 @@ func (w *aloneWalk) reach(res *sharedResult) int32 {
 	if w.held.heldLocked(res, w.now) {
 		w.nodes[at].held = true
 		w.nodes[at].bytes = heldRowSizeLocked(res)
-		if w.held.sentLocked(res) {
+		if _, sent := w.held.sentLocked(res, w.now); sent {
 			w.nodes[at].bytes -= storedReturnedReadsSize(res)
 		} else {
 			w.nodes[at].calls = res.callsPriceLocked()

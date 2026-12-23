@@ -33,6 +33,10 @@ type StoredBundleResult struct {
 	NoValue []uint64
 	// Held are the numbers of the entries the bundle carries as held rows.
 	Held []uint64
+	// CallHashes has, with HeldBy.CallsSent, by entry number, the hash of what
+	// the recipient learns of the calls and returned reads of each entry the
+	// bundle carries them of (SentCalls.Hash).
+	CallHashes map[uint64]uint64
 	// NotWhole are, with HeldBy.Whole, the numbers of the entries the
 	// recipient holds but not whole, which the bundle carries in full, in
 	// the order the build found them (HeldBy.Whole).
@@ -124,12 +128,12 @@ type HeldBy struct {
 	// matches a kept call's over the classes their inputs have when they are
 	// compared.
 	Terms []RemoteTerm
-	// CallsSent, if set, names by entry number an entry whose calls and
-	// returned reads the recipient was sent, so that a price counts none for
-	// its held row (StoredSize). It only prices: a build carries them all,
-	// and its caller takes out what was sent. It is called under the cache's
-	// lock, as Also is.
-	CallsSent func(number uint64) bool
+	// CallsSent, if set, returns by entry number what the recipient was sent
+	// of the entry's calls and returned reads, if it was sent any. A held row
+	// then carries neither while the recipient has nothing new to learn from
+	// them (callsSent), and a price counts neither once they were sent
+	// (sentLocked). It is called under the cache's lock, as Also is.
+	CallsSent func(number uint64) (SentCalls, bool)
 
 	// named indexes Terms by self digest, built once for every walk of
 	// the recipient's bundles, prices and closures (heldTerms), and
@@ -234,11 +238,20 @@ func (c *Cache) sendableCallsLocked(h *HeldBy, terms *namedTerms, group []*keptC
 	return nil
 }
 
-// sentLocked reports whether h says the recipient was sent res's calls and
-// returned reads (CallsSent). An entry that expires is sent them again with
-// every merge. Requires egraphMu.
-func (h *HeldBy) sentLocked(res *sharedResult) bool {
-	return h != nil && h.CallsSent != nil && res.expiresAtUnix == 0 && h.CallsSent(uint64(res.id))
+// sendableKeptLocked returns the calls kept on res that a bundle for the
+// recipient h sends, one of each term it may send (sendableCallsLocked).
+// Requires egraphMu.
+func (c *Cache) sendableKeptLocked(h *HeldBy, terms *namedTerms, res *sharedResult) []*keptCall {
+	if len(res.keptCallsLocked()) == 0 {
+		return nil
+	}
+	var sent []*keptCall
+	for _, group := range c.keptCallTermsLocked(res) {
+		if group = c.sendableCallsLocked(h, terms, group); len(group) > 0 {
+			sent = append(sent, group[0])
+		}
+	}
+	return sent
 }
 
 // heldLocked reports whether the recipient holds res at nowUnix. A nil
@@ -514,13 +527,16 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 	for i, res := range build.order {
 		build.step()
 		waiting = waiting || res.waitsForTaughtContentLocked()
+		if err := build.seeToExpiringRow(res); err != nil {
+			return StoredBundleResult{}, nil, err
+		}
 		if build.held[res.id] {
-			ordinal := build.ordinals[res.id]
-			build.bundle.Values = append(build.bundle.Values, TransferredValue{Ordinal: ordinal, SenderNumber: uint64(res.id), SenderReplacements: res.replacements, Record: PersistedRecord{ResultID: uint64(res.id)}, ExpiresAtUnix: res.expiresAtUnix, ReturnedReads: build.transferredReturnedReads(res)})
+			value := build.heldRow(res)
+			build.bundle.Values = append(build.bundle.Values, value)
 			if frames == nil {
 				frames = map[TransferOrdinal]entryFrame{}
 			}
-			frames[ordinal] = res.entryFrameLocked()
+			frames[value.Ordinal] = res.entryFrameLocked()
 			out.Held = append(out.Held, uint64(res.id))
 			continue
 		}
@@ -550,6 +566,7 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 	}
 	out.Bundle, out.Donors, out.stored = build.bundle, build.donors, build.stored
 	out.inputs = build.inputs
+	out.CallHashes = build.callHashes
 	out.Position = position
 	// Those the build carries.
 	for id := range build.changed {
@@ -566,6 +583,33 @@ func (c *Cache) storedBundleLocked(read *readPieces, roots []uint64, nowUnix int
 		out.RootOwners = append(out.RootOwners, build.owners[res.id])
 	}
 	return out, frames, nil
+}
+
+// seeToExpiringRow sees to the calls and returned reads of res if it expires.
+// An engine takes nothing from a row past its expiry and reports it landed all
+// the same, so no hash is kept of what a row that expires carries: it is sent
+// its calls every time. One that got its expiry since the build left them out
+// is built again, as the engine takes an expiry only with a call or a returned
+// read.
+func (build *storedBundleBuild) seeToExpiringRow(res *sharedResult) error {
+	if res.expiresAtUnix == 0 {
+		return nil
+	}
+	if build.sent[res.id] {
+		return errStoredBundleMoved
+	}
+	delete(build.callHashes, uint64(res.id))
+	return nil
+}
+
+// heldRow returns the held row of res. It carries what the calls that returned
+// res read unless the recipient was sent them (sent). Requires egraphMu.
+func (build *storedBundleBuild) heldRow(res *sharedResult) TransferredValue {
+	var reads []TransferredRead
+	if !build.sent[res.id] {
+		reads = build.transferredReturnedReads(res)
+	}
+	return TransferredValue{Ordinal: build.ordinals[res.id], SenderNumber: uint64(res.id), SenderReplacements: res.replacements, Record: PersistedRecord{ResultID: uint64(res.id)}, ExpiresAtUnix: res.expiresAtUnix, ReturnedReads: reads}
 }
 
 // storedBundleStandsLocked reports whether res, an entry the build carries
@@ -606,6 +650,11 @@ func (c *Cache) storedBundleCopiesChangedLocked(build *storedBundleBuild) bool {
 func (c *Cache) storedBundleWalkLocked(rootEntries []*sharedResult, nowUnix int64, held *HeldBy, notWhole map[sharedResultID]bool, read *readPieces) (*storedBundleBuild, error) {
 	build := &storedBundleBuild{now: nowUnix, read: read, ordinals: map[sharedResultID]TransferOrdinal{}, heldBy: held, terms: newNamedTerms(held, read), notWhole: notWhole, held: map[sharedResultID]bool{},
 		owners: map[sharedResultID]int{}}
+	build.callsSent = c.newCallsSent(held, nowUnix, func(id sharedResultID) bool { return build.ordinals[id] != 0 })
+	if build.callsSent != nil {
+		// The hash is of what the build's own lists name (recipientRecipesLocked).
+		build.callsSent.holds = build.holdsLocked
+	}
 	build.bundle.Version = ValueBundleVersion
 	if c.identity.ID != "" {
 		build.bundle.SenderCache = c.identity.String()
@@ -764,6 +813,11 @@ type storedBundleBuild struct {
 	// classes are what the build found of each class it listed an input of
 	// (recipientRecipesLocked).
 	classes map[eqClassID]listedClass
+	// callsSent tells which held rows carry no calls or returned reads, sent
+	// are those, and callHashes is StoredBundleResult.CallHashes.
+	callsSent  *callsSent
+	sent       map[sharedResultID]bool
+	callHashes map[uint64]uint64
 	// partial are the entries whose record the build carries without
 	// something a later build could carry: a part of its class it couldn't
 	// place (storedBundleOutputsLocked).
