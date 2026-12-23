@@ -389,7 +389,7 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 			// And a read of the module's files, which the lists say the sparse
 			// tree holds: they come from the lists, and the tree's files that
 			// should serve it can't be had.
-			got, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false)
+			got, _, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false, false)
 			require.NoError(t, err)
 			fullTree(t, got, full)
 			require.Positive(t, serving.Lists.Reads.Load(), "the route came from the lists, fetched for it")
@@ -408,10 +408,10 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 			require.Equal(t, "[modules.mod]\nsource = \"mod\"\n", string(data))
 			// A read of files the sparse tree doesn't hold, whose route needs the
 			// lists, and one of files it does.
-			got, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "", core.CopyFilter{Include: []string{"outside/y.txt"}}, false)
+			got, _, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "", core.CopyFilter{Include: []string{"outside/y.txt"}}, false, false)
 			require.NoError(t, err)
 			fullTree(t, got, full)
-			got, err = gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false)
+			got, _, err = gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false, false)
 			require.NoError(t, err)
 			fullTree(t, got, full)
 		})

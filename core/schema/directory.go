@@ -91,7 +91,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				The format of the digest is not guaranteed to be stable between releases of Dagger.
 				It is guaranteed to be stable between invocations of the same Dagger engine.`,
 			),
-		dagql.NodeFunc("file", s.file).FollowsFromInputs().
+		dagql.NodeFunc("file", s.selectFile).FollowsFromInputs().
 			Doc(`Retrieve a file at the given path.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),
@@ -149,7 +149,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("path").Doc(`Path to stat (e.g., "/file.txt").`),
 				dagql.Arg("doNotFollowSymlinks").Doc(`If specified, do not follow symlinks.`),
 			),
-		dagql.NodeFunc("directory", maintainContentHashing(s.subdirectory)).FollowsFromInputs().
+		dagql.NodeFunc("directory", s.selectDirectory).FollowsFromInputs().
 			Doc(`Retrieves a directory at the given path.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to retrieve. Example: "/src"`),
@@ -605,11 +605,17 @@ func withDirectoryContentDigest(
 	sourcePath string,
 	perms *int,
 ) (dagql.ObjectResult[*core.Directory], error) {
+	// Both are read before their digests are asked for, if they are reads of
+	// trees of their own.
+	parent, err := keyedSparseRead(ctx, parent)
+	if err != nil {
+		return res, err
+	}
 	parentCall, err := parent.ResultCall()
 	if err != nil {
 		return res, err
 	}
-	srcDgst, err := copySourceDigest(src, args.Gitignore)
+	srcDgst, err := copySourceDigest(ctx, src, args.Gitignore)
 	if err != nil {
 		return res, err
 	}
@@ -650,7 +656,11 @@ func withDirectoryContentDigest(
 // are all it needs. It is still keyed by src's content digest, which also says
 // where src is rooted: a stricter key than the copy needs, kept as it was. It
 // is "" when src has no content digest.
-func copySourceDigest(src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
+func copySourceDigest(ctx context.Context, src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
+	src, err := keyedSparseRead(ctx, src)
+	if err != nil {
+		return "", err
+	}
 	srcCall, err := src.ResultCall()
 	if err != nil {
 		return "", err
@@ -1358,6 +1368,17 @@ type directoryExistsArgs struct {
 }
 
 func (s *directorySchema) exists(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args directoryExistsArgs) (dagql.Boolean, error) {
+	// A read of a tree of its own is answered from its list where it can be,
+	// without its files.
+	if read := sparseReadOf(ctx, parent); read != nil {
+		exists, answered, err := read.Exists(args.Path, args.ExpectedType.Value)
+		if err != nil {
+			slog.Warn("answering exists from a sparse read's list failed; reading its files", "error", err)
+		} else if answered {
+			return dagql.NewBoolean(exists), nil
+		}
+	}
+
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return false, err

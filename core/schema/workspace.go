@@ -969,16 +969,21 @@ type workspaceDirectoryArgs struct {
 // Everything that materializes the workspace *source* (module loading,
 // lockfiles, migration, git) resolves through resolveRootfs directly and never
 // sees mounts, mirroring how changes and export exclude them.
+//
+// onUse leaves a filtered read of a Git workspace that needs a tree of its own
+// to be read when it is used (core.GitSparseRead). Without it, the read's
+// files are read here, and it is identified by them.
 func (s *workspaceSchema) resolveReadRootfs(
 	ctx context.Context,
 	ws *core.Workspace,
 	resolvedPath string,
 	filter core.CopyFilter,
 	gitignore bool,
+	onUse bool,
 ) (inst dagql.ObjectResult[*core.Directory], _ error) {
 	mounts, ok := ws.MountsDir()
 	if !ok {
-		return s.resolveRootfs(ctx, ws, resolvedPath, filter, gitignore)
+		return s.resolveSourceRootfs(ctx, ws, resolvedPath, filter, gitignore, onUse)
 	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -988,7 +993,7 @@ func (s *workspaceSchema) resolveReadRootfs(
 		return s.resolveRootfsFromDirectory(ctx, srv, ws, mounts, resolvedPath, filter, gitignore)
 	}
 	if !ws.HasMountsUnder(resolvedPath) {
-		return s.resolveRootfs(ctx, ws, resolvedPath, filter, gitignore)
+		return s.resolveSourceRootfs(ctx, ws, resolvedPath, filter, gitignore, onUse)
 	}
 	sub, err := s.resolveRootfsFromDirectory(ctx, srv, ws, mounts, resolvedPath, filter, gitignore)
 	if err != nil {
@@ -1111,7 +1116,19 @@ func (s *workspaceSchema) resolveRootfs(
 	filter core.CopyFilter,
 	gitignore bool,
 ) (dagql.ObjectResult[*core.Directory], error) {
-	inst, err := s.resolveRootfsInner(ctx, ws, resolvedPath, filter, gitignore)
+	return s.resolveSourceRootfs(ctx, ws, resolvedPath, filter, gitignore, false)
+}
+
+// resolveSourceRootfs is resolveRootfs with resolveReadRootfs's onUse.
+func (s *workspaceSchema) resolveSourceRootfs(
+	ctx context.Context,
+	ws *core.Workspace,
+	resolvedPath string,
+	filter core.CopyFilter,
+	gitignore bool,
+	onUse bool,
+) (dagql.ObjectResult[*core.Directory], error) {
+	inst, err := s.resolveRootfsInner(ctx, ws, resolvedPath, filter, gitignore, onUse)
 	if err != nil {
 		return inst, err
 	}
@@ -1135,6 +1152,7 @@ func (s *workspaceSchema) resolveRootfsInner(
 	resolvedPath string,
 	filter core.CopyFilter,
 	gitignore bool,
+	onUse bool,
 ) (inst dagql.ObjectResult[*core.Directory], _ error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -1148,15 +1166,21 @@ func (s *workspaceSchema) resolveRootfsInner(
 	}
 
 	if root, ok := ws.SourceDirectory(); ok && root.Self() != nil {
+		// A gitignore filter reads the files it applies, so it reads them here.
+		onUse = onUse && !gitignore
+		var ownTree bool
 		if sparse, ok := ws.GitSparseTree(); ok {
 			ref, _ := ws.SourceGitRef()
-			root, err = gitSparseReadRoot(ctx, srv, sparse, ref, root, resolvedPath, filter, gitignore)
+			root, ownTree, err = gitSparseReadRoot(ctx, srv, sparse, ref, root, resolvedPath, filter, gitignore, onUse)
 			if err != nil {
 				return inst, fmt.Errorf("workspace directory %q: %w", resolvedPath, err)
 			}
 		}
 		if unedited, ok := uneditedReadRoot(ctx, ws, resolvedPath, filter, gitignore); ok {
-			root = unedited
+			root, ownTree = unedited, false
+		}
+		if ownTree && onUse {
+			return s.filteredCopy(ctx, srv, root, resolvedPath, filter, false)
 		}
 		return s.resolveRootfsFromDirectory(ctx, srv, ws, root, resolvedPath, filter, gitignore)
 	}
@@ -1248,36 +1272,63 @@ func (s *workspaceSchema) resolveRootfsFromDirectory(
 		}
 		return contentKeyedFilteredRead(ctx, resolvedPath, read)
 	}
-	ctxDir := root
-	if resolvedPath != "." && resolvedPath != "" {
-		err := srv.Select(ctx, ctxDir, &ctxDir,
-			dagql.Selector{
-				Field: "directory",
-				Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(resolvedPath)}},
-			},
-		)
-		if err != nil {
-			return inst, fmt.Errorf("workspace directory %q: %w", resolvedPath, err)
-		}
-	}
-
 	if len(filter.Include) > 0 || len(filter.Exclude) > 0 || gitignore {
-		ctxDirID, err := ctxDir.ID()
+		filtered, err := s.filteredCopy(ctx, srv, root, resolvedPath, filter, gitignore)
 		if err != nil {
-			return inst, fmt.Errorf("workspace directory %q: get filtered source id: %w", resolvedPath, err)
+			return inst, err
 		}
-		withDirArgs := workspaceFilterWithDirectoryArgs(ctxDirID, filter, gitignore)
-		err = srv.Select(ctx, srv.Root(), &ctxDir,
-			dagql.Selector{Field: "directory"},
-			dagql.Selector{Field: "withDirectory", Args: withDirArgs},
-		)
-		if err != nil {
-			return inst, fmt.Errorf("workspace directory %q (filtering): %w", resolvedPath, err)
-		}
-		return contentKeyedFilteredRead(ctx, resolvedPath, ctxDir)
+		return contentKeyedFilteredRead(ctx, resolvedPath, filtered)
 	}
 
-	return ctxDir, nil
+	return s.subpathRead(ctx, srv, root, resolvedPath)
+}
+
+// subpathRead returns root's directory at resolvedPath, or root itself.
+func (s *workspaceSchema) subpathRead(
+	ctx context.Context,
+	srv *dagql.Server,
+	root dagql.ObjectResult[*core.Directory],
+	resolvedPath string,
+) (inst dagql.ObjectResult[*core.Directory], _ error) {
+	if resolvedPath == "." || resolvedPath == "" {
+		return root, nil
+	}
+	if err := srv.Select(ctx, root, &inst,
+		dagql.Selector{
+			Field: "directory",
+			Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(resolvedPath)}},
+		},
+	); err != nil {
+		return inst, fmt.Errorf("workspace directory %q: %w", resolvedPath, err)
+	}
+	return inst, nil
+}
+
+// filteredCopy returns the copy of what filter selects of root's directory at
+// resolvedPath, not yet read.
+func (s *workspaceSchema) filteredCopy(
+	ctx context.Context,
+	srv *dagql.Server,
+	root dagql.ObjectResult[*core.Directory],
+	resolvedPath string,
+	filter core.CopyFilter,
+	gitignore bool,
+) (inst dagql.ObjectResult[*core.Directory], _ error) {
+	ctxDir, err := s.subpathRead(ctx, srv, root, resolvedPath)
+	if err != nil {
+		return inst, err
+	}
+	ctxDirID, err := ctxDir.ID()
+	if err != nil {
+		return inst, fmt.Errorf("workspace directory %q: get filtered source id: %w", resolvedPath, err)
+	}
+	if err := srv.Select(ctx, srv.Root(), &inst,
+		dagql.Selector{Field: "directory"},
+		dagql.Selector{Field: "withDirectory", Args: workspaceFilterWithDirectoryArgs(ctxDirID, filter, gitignore)},
+	); err != nil {
+		return inst, fmt.Errorf("workspace directory %q (filtering): %w", resolvedPath, err)
+	}
+	return inst, nil
 }
 
 // uneditedReadRoot returns the tree an edited workspace's edits apply to, if a
@@ -1398,7 +1449,9 @@ func filteredReadContentHash(ctx context.Context, dir dagql.ObjectResult[*core.D
 // tree, checked out first.
 //
 // Either way, a read of a path the tree doesn't have fails when it's made, as
-// hashing a subdirectory of a checked-out tree does.
+// hashing a subdirectory of a checked-out tree does. ownTree reports a tree of
+// the read's own, which onUse leaves unread: it has every directory the read
+// is of, so there is nothing to fail for.
 func gitSparseReadRoot(
 	ctx context.Context,
 	srv *dagql.Server,
@@ -1408,15 +1461,16 @@ func gitSparseReadRoot(
 	resolvedPath string,
 	filter core.CopyFilter,
 	gitignore bool,
-) (dagql.ObjectResult[*core.Directory], error) {
+	onUse bool,
+) (root dagql.ObjectResult[*core.Directory], ownTree bool, _ error) {
 	isRoot := resolvedPath == "." || resolvedPath == ""
 	if isRoot && filter.IsEmpty() && !gitignore {
 		// The tree itself, which something may never read.
-		return full, nil
+		return full, false, nil
 	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
-		return full, err
+		return full, false, err
 	}
 	source := core.GitSparseReadFull
 	if !filter.IsEmpty() || gitignore {
@@ -1427,33 +1481,41 @@ func gitSparseReadRoot(
 			source = core.GitSparseReadFull
 		}
 	}
-	root := sparse.Root
+	root = sparse.Root
 	switch source {
 	case core.GitSparseReadFull:
-		return full, cache.Evaluate(ctx, full)
+		return full, false, cache.Evaluate(ctx, full)
 	case core.GitSparseReadOwn:
 		files, err := sparse.ReadFiles(ctx, resolvedPath, filter)
 		if err != nil {
 			// The sparse tree's objects list couldn't be read: the full tree
 			// serves the same read.
 			slog.Warn("reading the sparse tree's objects failed; reading the full tree", "error", err)
-			return full, cache.Evaluate(ctx, full)
+			return full, false, cache.Evaluate(ctx, full)
 		}
 		if files == nil {
 			// A sparse tree written before they listed their objects.
-			return full, cache.Evaluate(ctx, full)
+			return full, false, cache.Evaluate(ctx, full)
 		}
 		gitRef := ref.Self()
 		if gitRef == nil {
-			return full, fmt.Errorf("sparse files: workspace has no git ref")
+			return full, false, fmt.Errorf("sparse files: workspace has no git ref")
 		}
 		repo, err := gitRepositoryWithoutHead(ctx, srv, gitRef.Repo)
 		if err != nil {
-			return full, fmt.Errorf("sparse files: %w", err)
+			return full, false, fmt.Errorf("sparse files: %w", err)
 		}
 		root, err = core.LoadGitSparseFiles(ctx, srv, repo, files)
 		if err != nil {
-			return full, err
+			return full, false, err
+		}
+		ownTree = true
+		if onUse {
+			return root, true, nil
+		}
+		// The read is made now, so failing to fetch its files is its failure.
+		if err := cache.Evaluate(ctx, root); err != nil {
+			return full, false, err
 		}
 	}
 	if !isRoot {
@@ -1462,21 +1524,21 @@ func gitSparseReadRoot(
 			Field: "directory",
 			Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString(resolvedPath)}},
 		}); err != nil {
-			return full, err
+			return full, false, err
 		}
 		if err := cache.Evaluate(ctx, sub); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return full, err
+				return full, false, err
 			}
 			// The tree to copy from, this one or a tree of the read's own,
 			// couldn't be had, as a tree held as another engine's record whose
 			// content can't be fetched or made again can't: the full tree
 			// serves the same read.
 			slog.Warn("reading the sparse tree failed; reading the full tree", "path", resolvedPath, "error", err)
-			return full, cache.Evaluate(ctx, full)
+			return full, false, cache.Evaluate(ctx, full)
 		}
 	}
-	return root, nil
+	return root, ownTree, nil
 }
 
 // resolveHostOverlayRootfs resolves a read against a host-backed overlay
@@ -1922,7 +1984,9 @@ func (s *workspaceSchema) directory(
 	args workspaceDirectoryArgs,
 ) (inst dagql.ObjectResult[*core.Directory], _ error) {
 	ws := parent.Self()
-	return s.directoryAt(ctx, ws, ws.Cwd, args)
+	// A module may only select parts of the read, so it isn't read until it
+	// is used (core.GitSparseRead).
+	return s.directoryAt(ctx, ws, ws.Cwd, args, true)
 }
 
 func (s *workspaceSchema) directoryAt(
@@ -1930,12 +1994,13 @@ func (s *workspaceSchema) directoryAt(
 	ws *core.Workspace,
 	basePath string,
 	args workspaceDirectoryArgs,
+	onUse bool,
 ) (inst dagql.ObjectResult[*core.Directory], _ error) {
 	resolvedPath, err := resolveWorkspacePath(args.Path, basePath)
 	if err != nil {
 		return inst, err
 	}
-	return s.resolveReadRootfs(ctx, ws, resolvedPath, args.CopyFilter, args.Gitignore)
+	return s.resolveReadRootfs(ctx, ws, resolvedPath, args.CopyFilter, args.Gitignore, onUse)
 }
 
 type workspaceFileArgs struct {
@@ -1966,7 +2031,7 @@ func (s *workspaceSchema) fileAt(
 
 	dir, err := s.resolveReadRootfs(ctx, ws, parentDir, core.CopyFilter{
 		Include: []string{basename},
-	}, false)
+	}, false, false)
 	if err != nil {
 		return inst, fmt.Errorf("workspace file %q: %w", args.Path, err)
 	}
@@ -5467,7 +5532,7 @@ func (s *workspaceSchema) descendantRoots(
 			dir, err = s.directoryAt(ctx, ws, start, workspaceDirectoryArgs{
 				Path:       ".",
 				CopyFilter: filter,
-			})
+			}, false)
 			if err != nil {
 				return nil, err
 			}

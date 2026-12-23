@@ -2064,6 +2064,20 @@ func (pool *gitBlobPool) drain() (oids []string, trees map[string][]string) {
 	return oids, trees
 }
 
+// gitFileObjects returns the objects of files, each "mode oid path": every
+// file's but a submodule's, whose commit isn't fetched with it.
+func gitFileObjects(files []string) []string {
+	oids := make([]string, 0, len(files))
+	for _, f := range files {
+		mode, rest, _ := strings.Cut(f, " ")
+		oid, _, _ := strings.Cut(rest, " ")
+		if mode != gitModeGitlink {
+			oids = append(oids, oid)
+		}
+	}
+	return oids
+}
+
 // SparseFiles writes files, each "mode oid path", and the directories dirs
 // into a new snapshot under gitSparseTreeDir, fetching into the blobless
 // mirror whichever of the objects it doesn't hold, along with those other
@@ -2121,22 +2135,8 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 			pooled, allTrees := pool.drain()
 			// Another reader may have drained this one's.
 			maps.Copy(allTrees, trees)
-			counts, err := fetchPooled(ctx, oids, pooled, allTrees,
-				func(oids []string) ([]string, error) { return gitMissingObjects(ctx, git, oids) },
-				func(ids []string, withTrees bool) error {
-					return blobless.fetchBlobs(ctx, git, strings.NewReader(strings.Join(ids, "\n")+"\n"), withTrees)
-				})
-			// The IDs go to git on its stdin, so no command's span shows
-			// how many were asked for.
-			trace.SpanFromContext(ctx).SetAttributes(
-				attribute.Int("dagger.git.sparse.selected_objects", counts.selected),
-				attribute.Int("dagger.git.sparse.missing_objects", counts.missing),
-				attribute.Int("dagger.git.sparse.pooled_objects", counts.pooled),
-				attribute.IntSlice("dagger.git.sparse.requested_objects", counts.requests),
-				attribute.Int("dagger.git.sparse.requested_trees", counts.trees),
-			)
-			if err != nil {
-				return fmt.Errorf("fetch file contents: %w", err)
+			if err := blobless.fetchMirrorObjects(ctx, git, oids, pooled, allTrees); err != nil {
+				return err
 			}
 			return writeSparseFiles(ctx, git, root, files, dirs)
 		})
@@ -2170,8 +2170,8 @@ type gitBlobFetch struct {
 	selected int
 	// missing are those of selected that the mirror didn't hold.
 	missing int
-	// pooled are the objects other readers were waiting for that the same
-	// request fetched.
+	// pooled are the objects not its own that the same request fetched: those
+	// other readers were waiting for, and the rest of its read's.
 	pooled int
 	// requests are how many objects each request to the remote asked for, in
 	// order: a second follows one that failed.
@@ -2216,6 +2216,84 @@ func writeSparseFiles(ctx context.Context, git *gitutil.GitCLI, snapshotRoot str
 		return fmt.Errorf("write files: %w", err)
 	}
 	return os.Remove(indexFile)
+}
+
+// fetchSparsePart fetches into the blobless mirror what it lacks of files, a
+// part of a read, along with what other readers of the same repository result,
+// poolKey, are waiting for. It asks for nothing if the mirror holds all of
+// files. asked says that a request for an earlier part of the same read was
+// needed: this one then asks for what the mirror lacks of rest, the read's
+// files, as well. It sets asked once its own request succeeds.
+func (repo *RemoteGitRepository) fetchSparsePart(
+	ctx context.Context,
+	dag *dagql.Server,
+	poolKey string,
+	files, rest []string,
+	asked *atomic.Bool,
+) error {
+	// Read before the wait for the mirror, so parts taken together each find
+	// it unset, whichever of them fetches first.
+	withRest := asked.Load()
+	// As SparseFiles does, establish that this caller may read the repository
+	// before its mirror is used.
+	if _, err := repo.Remote(ctx); err != nil {
+		return err
+	}
+	blobless, err := repo.withBloblessMirror(ctx, dag)
+	if err != nil {
+		return err
+	}
+	oids := gitFileObjects(files)
+	trees := gitReadTrees(files)
+	poolAny, _ := gitBlobPools.LoadOrStore(poolKey, newGitBlobPool())
+	pool := poolAny.(*gitBlobPool)
+	pool.add(oids, trees)
+	return blobless.mount(ctx, 1, false, nil, func(ctx context.Context, git *gitutil.GitCLI) error {
+		lacking, err := gitMissingObjects(ctx, git, oids)
+		if err != nil || len(lacking) == 0 {
+			return err
+		}
+		pooled, allTrees := pool.drain()
+		// Another reader may have drained this one's.
+		maps.Copy(allTrees, trees)
+		if withRest {
+			pooled = append(pooled, gitFileObjects(rest)...)
+			maps.Copy(allTrees, gitReadTrees(rest))
+		}
+		if err := blobless.fetchMirrorObjects(ctx, git, oids, pooled, allTrees); err != nil {
+			return err
+		}
+		asked.Store(true)
+		return nil
+	})
+}
+
+// fetchMirrorObjects is fetchPooled into the blobless mirror git is of. The
+// span of the mirror's hold records what it asked for (gitBlobFetch).
+func (repo *RemoteGitRepository) fetchMirrorObjects(
+	ctx context.Context,
+	git *gitutil.GitCLI,
+	own, pooled []string,
+	trees map[string][]string,
+) error {
+	counts, err := fetchPooled(ctx, own, pooled, trees,
+		func(oids []string) ([]string, error) { return gitMissingObjects(ctx, git, oids) },
+		func(ids []string, withTrees bool) error {
+			return repo.fetchBlobs(ctx, git, strings.NewReader(strings.Join(ids, "\n")+"\n"), withTrees)
+		})
+	// The IDs go to git on its stdin, so no command's span shows how many
+	// were asked for.
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.Int("dagger.git.sparse.selected_objects", counts.selected),
+		attribute.Int("dagger.git.sparse.missing_objects", counts.missing),
+		attribute.Int("dagger.git.sparse.pooled_objects", counts.pooled),
+		attribute.IntSlice("dagger.git.sparse.requested_objects", counts.requests),
+		attribute.Int("dagger.git.sparse.requested_trees", counts.trees),
+	)
+	if err != nil {
+		return fmt.Errorf("fetch file contents: %w", err)
+	}
+	return nil
 }
 
 // fetchPooled fetches whatever own and pooled, the objects other readers are
