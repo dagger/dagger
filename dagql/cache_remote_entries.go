@@ -1417,7 +1417,7 @@ func (c *Cache) addRemoteHoldLocked(key HolderKey, session string) (change Remot
 	}
 	// The sessions holding it are read fresh (HoldingFacts): the hold
 	// names no holding.
-	h.sessions, _ = withSession(h.sessions, session)
+	h.sessions = withSession(h.sessions, session)
 	state := c.remoteCacheLocked(key.Cache)
 	held := state.sessions[session]
 	if held == nil {
