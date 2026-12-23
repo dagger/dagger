@@ -479,7 +479,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			}
 			for _, row := range result.reads {
 				if err := q.InsertMirrorResultRead(ctx, row); err != nil {
-					return fmt.Errorf("insert result_read (%d,%s,%s): %w", row.ResultID, row.CallRequest, row.ReadKey, err)
+					return fmt.Errorf("insert result_read (%d,%s,%s): %w", row.ResultID, row.Inputs, row.ReadKey, err)
 				}
 			}
 		}

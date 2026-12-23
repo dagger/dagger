@@ -134,10 +134,10 @@ func TestReadsTravelWithTheEntryTheirCallsMade(t *testing.T) {
 	require.Empty(t, b.readIndexErrorsLocked())
 }
 
-// A call that another entry's call returned comes with the record of what it
-// read, which a merge indexes on the entry it returned: of that call, not of
-// the entry's own.
-func TestReadsOfACallTravelWithTheCall(t *testing.T) {
+// The records of the calls that returned an entry travel with the entry, apart
+// from those of the calls that made it: a merge indexes them as terms the
+// engine sends nowhere.
+func TestTheReadsOfCallsThatReturnedAnEntryTravelWithIt(t *testing.T) {
 	t.Parallel()
 	h := newReadTransferTest(t)
 	frame := callRecordTestFrame("outer")
@@ -157,7 +157,7 @@ func TestReadsOfACallTravelWithTheCall(t *testing.T) {
 		bundle.InputDigests = append(bundle.InputDigests, []string{in.String()})
 		sent.Inputs = append(sent.Inputs, len(bundle.InputDigests))
 	}
-	sent.Reads = []TransferredRead{{
+	bundle.Values[0].ReturnedReads = []TransferredRead{{
 		Base:    h.base,
 		Plan:    h.plan.Digest,
 		Steps:   steps,

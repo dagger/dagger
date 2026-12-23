@@ -92,29 +92,33 @@ CREATE TABLE IF NOT EXISTS result_deps (
 ) STRICT, WITHOUT ROWID;
 
 -- result_calls are, on the Cloud, the calls engines reported returning an
--- entry other than their own: each call's identity as JSON, by request digest.
+-- entry other than their own: each call's identity as JSON, by request digest,
+-- and when a span last reported it, in Unix nanoseconds.
 -- A store from before the table has none, as no cache kept any.
 CREATE TABLE IF NOT EXISTS result_calls (
     result_id INTEGER NOT NULL,
     request_digest TEXT NOT NULL,
     call TEXT NOT NULL,
+    reported INTEGER NOT NULL,
     PRIMARY KEY(result_id, request_digest),
     FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
 -- result_reads are, on the Cloud, what the calls that returned an entry read
 -- (the read records of module functions' calls): one row for each record, by
--- its key, which is a digest of the record. call_request is empty for the
--- records of the calls that made the entry, and the request digest of the
--- call (result_calls) for a call that returned it. reads is the record as
--- compressed JSON, and plan_digest the plan it read by (read_plans).
+-- its key, which is a digest of the record. inputs is empty for the records of
+-- the calls that made the entry; for a call that returned it, it names what the
+-- record reads for, and reported is when a span last reported it, in Unix
+-- nanoseconds. reads is the record as compressed JSON, and plan_digest the plan
+-- it read by (read_plans).
 CREATE TABLE IF NOT EXISTS result_reads (
     result_id INTEGER NOT NULL,
-    call_request TEXT NOT NULL,
+    inputs TEXT NOT NULL,
     read_key TEXT NOT NULL,
     plan_digest TEXT NOT NULL,
     reads BLOB NOT NULL,
-    PRIMARY KEY(result_id, call_request, read_key),
+    reported INTEGER NOT NULL,
+    PRIMARY KEY(result_id, inputs, read_key),
     FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 

@@ -187,7 +187,7 @@ func (w *aloneWalk) reach(res *sharedResult) int32 {
 	}
 	node := &w.nodes[at]
 	node.counted = true
-	node.reads = storedReadsSize(w.c.keptReads[res.id])
+	node.reads = storedReadsSize(w.c.keptReads[res.id]) + storedReturnedReadsSize(res)
 	if bytes, ok := storedValueMeasuredLocked(res); ok {
 		node.bytes = bytes
 	} else {

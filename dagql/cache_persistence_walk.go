@@ -347,29 +347,29 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	calls := rd.calls[:0]
 	var callsPrint rowsPrint
 	for request, call := range res.keptCallsLocked() {
-		row := persistdb.MirrorResultCall{ResultID: int64(id), RequestDigest: request.String(), Call: call.saved}
-		callsPrint.add(rowPrint(seed, row))
+		row := persistdb.MirrorResultCall{ResultID: int64(id), RequestDigest: request.String(), Call: call.saved, Reported: call.reported}
+		callsPrint.add(rowPrint(seed, keptCallRowOf(row)))
 		calls = append(calls, row)
 	}
 	next.calls = callsPrint.value(seed)
 	rd.calls = calls
 
-	// The records kept for the calls that made the entry, and for each call
-	// that returned it (cache_kept_reads.go), by their keys: a record is
-	// fixed once it is kept, so its key stands for its row.
+	// The records kept for the calls that made the entry, and for those that
+	// returned it (cache_kept_reads.go), by their keys: a record is fixed once
+	// it is kept, so its key stands for it.
 	reads := rd.reads[:0]
 	var readsPrint rowsPrint
-	addRead := func(request string, r *keptRead) {
-		row := persistdb.MirrorResultRead{ResultID: int64(id), CallRequest: request, ReadKey: r.key.String(), PlanDigest: r.plan.digest.String(), Reads: r.record}
-		readsPrint.add(rowPrint(seed, keptReadRow{ResultID: row.ResultID, CallRequest: row.CallRequest, ReadKey: row.ReadKey, PlanDigest: row.PlanDigest}))
+	addRead := func(inputs string, r *keptRead, reported int64) {
+		row := persistdb.MirrorResultRead{ResultID: int64(id), Inputs: inputs, ReadKey: r.key.String(), PlanDigest: r.plan.digest.String(), Reads: r.record, Reported: reported}
+		readsPrint.add(rowPrint(seed, keptReadRowOf(row)))
 		reads = append(reads, row)
 	}
 	for _, r := range c.keptReads[id] {
-		addRead("", r)
+		addRead("", r, 0)
 	}
-	for request, call := range res.keptCallsLocked() {
-		for _, r := range call.reads {
-			addRead(request.String(), r)
+	if res.calls != nil {
+		for _, r := range res.calls.reads {
+			addRead(r.inputs.String(), r.read, r.reported)
 		}
 	}
 	next.reads = readsPrint.value(seed)
