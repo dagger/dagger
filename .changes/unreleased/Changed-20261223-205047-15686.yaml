@@ -1,0 +1,6 @@
+kind: Changed
+body: Directory copies with `exclude` patterns are faster, because they no longer read directories that the patterns exclude entirely
+time: 2026-12-23T20:50:47Z
+custom:
+    Author: sipsma
+    PR: "15686"
