@@ -21,10 +21,12 @@ import (
 //
 // The Cloud keeps a call its engines' spans report returning one of its
 // entries, as the span encodes it, on that entry, one call of each term
-// (keepTermCallLocked), and StoredBundle sends the calls with the entry. The
+// (keepTermCallLocked), and StoredBundle sends the calls with the entry, each
+// naming its inputs by digests of their classes (TransferredCall.Inputs). The
 // receiving engine derives each call's identity itself and teaches it onto
 // the entry (teachCallIdentityLocked), as its own cache would have when the
-// call completed. A call no other session can ever match
+// call completed, which knows the call's inputs by their digests alone: a
+// call brings no record of an input. A call no other session can ever match
 // (ResultCall.onlyItsSessionMatches), such as one keyed to the client that
 // made it, isn't kept: no receiving engine could use it.
 
@@ -36,6 +38,13 @@ type keptCall struct {
 	// reads are what the call read, as its engines reported (cache_kept_reads.go),
 	// which go with the call. Guarded by egraphMu.
 	reads []*keptRead
+}
+
+// inputDigest is the digest a bundle names kept's input i by first
+// (TransferredCall.Inputs), over which the recipient derives the call's term:
+// the input's recipe, as the call's encoding names it.
+func (kept *keptCall) inputDigest(i int) digest.Digest {
+	return kept.id.inputs[i]
 }
 
 // newKeptCall derives the call a span reports returning an entry of another
@@ -71,18 +80,6 @@ func decodeKeptCall(encoded string, request digest.Digest) (*keptCall, error) {
 	return &keptCall{encoded: encoded, id: id}, nil
 }
 
-// keepCallLocked keeps kept, a call that returned entry, on entry, unless
-// the entry keeps a call of its term (keepTermCallLocked), and read, the
-// record of what the call read when its span reports one, on the call the entry
-// keeps of that term, and gives the entry the expiry the span reports: as a local cache does when a call
-// completes returning an existing entry, the entry's expiry is the earliest
-// of its calls'. A request digest names a
-// computation, not a completion, so a call already kept can still report a
-// new one. A completion expires after it, so a span whose expiry has passed
-// reports a call that has expired, which no engine may hit: it is read again,
-// or read late, and neither its call nor its expiry is kept. It reports
-// whether it changed a stored entry, which a save writes. Requires egraphMu
-// for writing.
 // entryCalls are, on the Cloud, the calls its engines reported returning an
 // entry other than its own. An entry has them only once one is kept on it
 // (sharedResult.callsStateLocked), and keeps them from then on. Guarded by
@@ -123,6 +120,18 @@ func (res *sharedResult) keptCallsLocked() map[digest.Digest]*keptCall {
 	return res.calls.byRequest
 }
 
+// keepCallLocked keeps kept, a call that returned entry, on entry, unless
+// the entry keeps a call of its term (keepTermCallLocked), and read, the
+// record of what the call read when its span reports one, on the call the entry
+// keeps of that term, and gives the entry the expiry the span reports: as a local cache does when a call
+// completes returning an existing entry, the entry's expiry is the earliest
+// of its calls'. A request digest names a
+// computation, not a completion, so a call already kept can still report a
+// new one. A completion expires after it, so a span whose expiry has passed
+// reports a call that has expired, which no engine may hit: it is read again,
+// or read late, and neither its call nor its expiry is kept. It reports
+// whether it changed a stored entry, which a save writes. Requires egraphMu
+// for writing.
 func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *keptCall, read *preparedKeptRead) bool {
 	if desc.Request == "" || desc.Request == desc.Recipe {
 		return false
@@ -156,24 +165,19 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 
 // keepTermCallLocked keeps kept on entry as the one call of its term, and
 // reports whether it did. The calls of one term are one call to the cache,
-// which matches a call by its term, and a bundle sends one call of a term,
-// one the recipient can place (placeableCallLocked): a local cache adds no
-// second term of a term it has (indexWaitResultInEgraphLocked). So a call of
-// a term the entry keeps a call of adds nothing, unless a bundle can place
-// kept better than the kept call (keptCallPlacementLocked): kept then
-// replaces it. Calls of one term have their inputs in the same classes, so a
-// bundle can place either both or neither through those classes, and kept
-// replaces a call only when its own inputs are stored and the kept call's
-// aren't. The entry finds the call of
-// kept's term in its index (callTermIndex), so that keeping a call on an
-// entry of thousands takes one key, under the cache's write hold. Two calls
-// the entry kept as two terms are one term once their inputs' classes are
-// joined, which drops the index, and the entry keeps them both until a call
-// is next kept on it, which leaves one of each term of its calls
-// (joinedTermCallsLocked) and indexes them again. A stored bundle of the entry
-// carries its kept calls, so a change to them stamps the entry. It returns the call the entry keeps of kept's term, kept or the call kept
-// gave way to, and reports whether it changed the entry's calls. Requires
-// egraphMu for writing.
+// which matches a call by its term, and a bundle sends one call of a term: a
+// local cache adds no second term of a term it has
+// (indexWaitResultInEgraphLocked). So a call of a term the entry keeps a call
+// of adds nothing. The entry finds the call of kept's term in its index
+// (callTermIndex), so that keeping a call on an entry of thousands takes one
+// key, under the cache's write hold. Two calls the entry kept as two terms
+// are one term once their inputs' classes are joined, which drops the index,
+// and the entry keeps them both until a call is next kept on it, which leaves
+// one of each term of its calls (joinedTermCallsLocked) and indexes them
+// again. A stored bundle of the entry carries its kept calls, so a change to
+// them stamps the entry. It returns the call the entry keeps of kept's term,
+// kept or the call it had, and reports whether it changed the entry's calls.
+// Requires egraphMu for writing.
 func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) (*keptCall, bool) {
 	c.noteSavedEntryLocked(entry.id)
 	joined := false
@@ -196,15 +200,8 @@ func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) (*keptCa
 	}
 	key := c.keptCallTermKeyLocked(kept)
 	if other := calls.termIndex[key]; other != nil {
-		// No call places better than one whose inputs are its own stored
-		// entries, so kept is ranked, which can scan its inputs' classes,
-		// only when the kept call isn't one.
-		if otherRank := c.keptCallPlacementLocked(other); otherRank == placementOwnStored || c.keptCallPlacementLocked(kept) >= otherRank {
-			c.verifyCallTermIndexLocked(entry)
-			return other, joined
-		}
-		c.moveKeptReadsLocked(other, kept)
-		c.dropKeptCallLocked(entry, other)
+		c.verifyCallTermIndexLocked(entry)
+		return other, joined
 	}
 	if calls.byRequest == nil {
 		calls.byRequest = make(map[digest.Digest]*keptCall)
@@ -237,8 +234,7 @@ func (c *Cache) verifyCallTermIndexLocked(entry *sharedResult) {
 // joinedTermCallsLocked returns the call entry keeps of each term its calls
 // derive now, by term key, and the calls beyond those: calls kept as two terms
 // whose inputs' classes have since been joined. Of the calls of one term it
-// keeps the first, by request digest, of those a bundle places best
-// (keptCallPlacementLocked). Requires egraphMu.
+// keeps the first, by request digest. Requires egraphMu.
 func (c *Cache) joinedTermCallsLocked(entry *sharedResult) (map[string]*keptCall, []*keptCall) {
 	byRequest := entry.keptCallsLocked()
 	terms := make(map[string]*keptCall, len(byRequest))
@@ -246,16 +242,11 @@ func (c *Cache) joinedTermCallsLocked(entry *sharedResult) (map[string]*keptCall
 	for _, recipe := range slices.Sorted(maps.Keys(byRequest)) {
 		call := byRequest[recipe]
 		key := c.keptCallTermKeyLocked(call)
-		first, ok := terms[key]
-		switch {
-		case !ok:
-			terms[key] = call
-		case c.keptCallPlacementLocked(call) < c.keptCallPlacementLocked(first):
-			terms[key] = call
-			joined = append(joined, first)
-		default:
+		if _, ok := terms[key]; ok {
 			joined = append(joined, call)
+			continue
 		}
+		terms[key] = call
 	}
 	return terms, joined
 }
@@ -287,33 +278,17 @@ func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 }
 
 // storedBundleCallsLocked adds to the build, for each of its entries from
-// start, those a root's closure added and the inputs added for their calls,
-// one of the calls kept on it for each term they derive on the Cloud: one
-// the recipient can place (placeableCallLocked). Each of the call's inputs
-// goes with the row of the entry that places it, an entry of the input's
-// class (TransferredCall.Inputs): one the bundle carries in the closure of a
-// root so far; else one the recipient holds, as a held row the call alone
-// names; else one the Cloud stores, which the bundle carries as a root of its
-// own, with the root whose entry's call needs it. An input another call added doesn't place a call,
-// nor does a later root's closure: the calls chosen are those StoredSizes
-// prices, root by root. A call one of whose inputs no entry places goes with
-// 0 for that input, as for a digest-witnessed string: the recipient is taught
-// the call by that input's digest alone. It is counted, and leaves its root
-// partial, since the call can be placed once an entry of the input's class is
-// stored, which no write to the root's entry tells. Only the terms the recipient's check made are candidates
-// (HeldBy.Calls), each with all its calls: a term with none of the check's
-// calls sends nothing and isn't counted. A root that goes as a part of
-// another root's merge (HeldBy.Parts) adds no input: it sends a call only
-// if the bundle carries or the recipient holds each of its inputs, and
-// leaves the others to that root's own merge, uncounted. The entries the
-// recipient holds that the build went through (HeldBy.Through), from
-// passedStart, are taken after the others, and one a call names goes as a
-// held row the call alone names (nameLocked).
-// Requires egraphMu.
-func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start, passedStart int) error {
-	// Entries the bundle adds for a call's inputs are visited too, as are
-	// those it goes through; one it went through that a call named is in
-	// the order too, and is taken where it was gone through.
+// start, those a root's closure added, the call kept on it for each term its
+// calls derive on the Cloud, naming each input by digests of its class
+// (storedBundleInputLocked): an input needs no row. Only the terms the
+// recipient's check made are candidates (HeldBy.Calls): a term with none of
+// the check's calls sends nothing. The entries the recipient holds that the
+// build went through (HeldBy.Through), from passedStart, are taken after the
+// others, and one a call names as its value goes as a held row the call alone
+// names (nameLocked). Requires egraphMu.
+func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start, passedStart int) {
+	// A held row named for one call is in the order too, and is taken where
+	// it was gone through.
 	for i, j := start, passedStart; i < len(build.order) || j < len(build.passed); {
 		var res *sharedResult
 		if i < len(build.order) {
@@ -334,44 +309,137 @@ func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start, passedS
 			if group = c.sendableCallsLocked(build.heldBy, build.terms, group); len(group) == 0 {
 				continue
 			}
-			has := func(entry *sharedResult) bool {
-				return build.ordinary[entry.id] || build.holdsLocked(entry)
-			}
-			chosen, places, rank := c.placeableCallLocked(group, build.now, has)
-			if build.part && slices.ContainsFunc(places, func(place *sharedResult) bool { return place != nil && !has(place) }) {
-				continue
-			}
-			if rank == placementUnplaced {
-				build.unplacedCalls++
-				build.markPartial(res)
-			}
+			kept := group[0]
 			build.nameLocked(res)
-			inputs := make([]TransferOrdinal, len(places))
-			for k, place := range places {
-				if place == nil {
-					continue
+			inputs := make([]int, len(kept.id.inputs))
+			for k := range inputs {
+				// A digest-witnessed string's digest goes by no list.
+				if !kept.id.witnesses[k] {
+					inputs[k] = c.storedBundleInputLocked(build, kept.inputDigest(k))
 				}
-				if err := c.storedBundleVisitLocked(build, place, map[sharedResultID]bool{}); err != nil {
-					return fmt.Errorf("call %s input: %w", chosen.id.recipe, err)
-				}
-				build.nameLocked(place)
-				// A merge installs only what its roots need, so a stored
-				// input entry the roots' closures don't carry travels as a
-				// root of its own: carried below another call's input, it
-				// would go if that one expired. One the recipient holds
-				// goes as a held row the call alone names, no root: a merge
-				// that doesn't find it then drops the call, not the bundle.
-				if !build.ordinary[place.id] && !build.held[place.id] && !build.rootSeen[place.id] {
-					build.rootSeen[place.id] = true
-					build.callRoots = append(build.callRoots, place)
-					build.callInputs = append(build.callInputs, uint64(place.id))
-				}
-				inputs[k] = build.ordinals[place.id]
 			}
-			build.bundle.Calls = append(build.bundle.Calls, TransferredCall{Call: chosen.encoded, Value: build.ordinals[res.id], Inputs: inputs, Reads: build.transferredKeptReads(chosen.reads)})
+			build.bundle.Calls = append(build.bundle.Calls, TransferredCall{Call: kept.encoded, Value: build.ordinals[res.id], Inputs: inputs, Reads: build.transferredKeptReads(kept.reads)})
 		}
 	}
-	return nil
+}
+
+// inputListKey is what a bundle lists an input's digests once by: the digest
+// the input is named by first, and its class.
+type inputListKey struct {
+	first digest.Digest
+	class eqClassID
+}
+
+// capturedInput is a list of digests a bundle's calls name an input by, as a
+// build copies it under the graph lock: deriving the class's digests reads the
+// cache, and so is done with no lock held (digests).
+type capturedInput struct {
+	first string
+	class capturedClass
+}
+
+func (input capturedInput) digests(c *Cache) ([]string, int) {
+	return input.class.digests(c, input.first)
+}
+
+// captureInputLocked copies what the list of an input named first by first is
+// made from, of the class rooted at class, or of first alone with no class.
+// Requires egraphMu, for reading or writing.
+func (c *Cache) captureInputLocked(key inputListKey, nowUnix int64) capturedInput {
+	input := capturedInput{first: key.first.String()}
+	if key.class != 0 {
+		input.class = c.captureReadClassLocked(key.class, nowUnix)
+	}
+	return input
+}
+
+// inputListKeyLocked is the key of the list of an input named first by first.
+// Requires egraphMu.
+func (c *Cache) inputListKeyLocked(first digest.Digest) inputListKey {
+	return inputListKey{first: first, class: c.eqClassRootLocked(c.egraphDigestToClass[first.String()])}
+}
+
+// storedBundleInputLocked returns the place, counted from 1, of the list the
+// build's calls name the input of the digest first by (TransferredCall.Inputs),
+// and lists it the first time. Requires egraphMu.
+func (c *Cache) storedBundleInputLocked(build *storedBundleBuild, first digest.Digest) int {
+	key := c.inputListKeyLocked(first)
+	if place, ok := build.inputPlaces[key]; ok {
+		return place
+	}
+	if build.inputPlaces == nil {
+		build.inputPlaces = map[inputListKey]int{}
+	}
+	input := c.captureInputLocked(key, build.now)
+	if key.class != 0 {
+		input.class.has = c.recipientRecipesLocked(build, key)
+	}
+	build.inputs = append(build.inputs, input)
+	build.inputPlaces[key] = len(build.inputs)
+	return len(build.inputs)
+}
+
+// listedClass is what a build found of a class it listed an input of.
+type listedClass struct {
+	// by is the digest the class was looked at under. While by is still in
+	// the class of that number, the number is that class's: a write made
+	// between two of the build's pieces can free a number, and another class
+	// takes it.
+	by digest.Digest
+	// has are recipes of the class's entries that the recipient holds or the
+	// bundle carries.
+	has []string
+}
+
+// recipientRecipesLocked returns the recipes by which the list of key names
+// its class to the recipient (capturedClass.has), those of the class's entries
+// that the recipient holds or the bundle carries: the recipient knows its own
+// entry by no other digest of the class. Requires egraphMu.
+func (c *Cache) recipientRecipesLocked(build *storedBundleBuild, key inputListKey) []string {
+	seen, ok := build.classes[key.class]
+	if ok && c.eqClassRootLocked(c.egraphDigestToClass[seen.by.String()]) == key.class {
+		// This list and the one the class was looked at under must share a
+		// digest, for the recipient to know them for one class: the class's
+		// first entry may give neither of them one.
+		if seen.has == nil {
+			return []string{seen.by.String()}
+		}
+		return seen.has
+	}
+	var held, carried []*sharedResult
+	for id := range c.outputEqClassResults.All(key.class) {
+		member := c.resultsByID[id]
+		switch {
+		case member == nil:
+		case build.holdsLocked(member):
+			held = append(held, member)
+		case build.ordinals[member.id] != 0:
+			carried = append(carried, member)
+		}
+	}
+	has := recipesNewestFirst(held, carried)
+	if build.classes == nil {
+		build.classes = map[eqClassID]listedClass{}
+	}
+	build.classes[key.class] = listedClass{by: key.first, has: has}
+	return has
+}
+
+// recipesNewestFirst are recipes of the entries, those held before those
+// carried, each the newest first, as many as a list has room for.
+func recipesNewestFirst(held, carried []*sharedResult) (recipes []string) {
+	for _, entries := range [][]*sharedResult{held, carried} {
+		slices.SortFunc(entries, func(a, b *sharedResult) int { return cmp.Compare(b.id, a.id) })
+		for _, res := range entries {
+			for _, recipe := range res.recipeKeys {
+				if len(recipes) == maxClassDigests {
+					return recipes
+				}
+				recipes = append(recipes, recipe.String())
+			}
+		}
+	}
+	return recipes
 }
 
 // keptCallTermKeyLocked is the term a kept call derives on the Cloud, as
@@ -399,16 +467,6 @@ func (c *Cache) keptCallTermKeyLocked(kept *keptCall) string {
 		}
 	}
 	return key.String()
-}
-
-// keptCallPlacementLocked is how a bundle can place kept with what the Cloud
-// stores, for a recipient that holds none of its inputs: by the rule a bundle
-// sends a call by (callPlacementLocked), so that keeping and sending judge a
-// call's inputs alike. placementUnplaced means an input has no entry any
-// bundle can place it by. Requires egraphMu.
-func (c *Cache) keptCallPlacementLocked(kept *keptCall) callPlacement {
-	rank, _ := c.callPlacementLocked(kept, c.clockNow().Unix(), func(*sharedResult) bool { return false })
-	return rank
 }
 
 // verifyKeptCallTerms, set only by tests, checks every kept grouping of an
@@ -514,137 +572,4 @@ func (c *Cache) forgetAllCallTermsLocked() {
 			}
 		}
 	}
-}
-
-// placeableCallLocked chooses, of calls that derive one term, the one a
-// recipient can place best, and returns it with the entry that places each of
-// its inputs and its rank (callPlacementLocked), or nil for no call at all.
-// It prefers the call whose inputs are all on their own entries, which the
-// recipient holds or the bundle carries (has); then on their own entries,
-// some of which the bundle adds; then on entries of their classes, held or
-// carried; then with some of those added; and last a call with an input no
-// entry places: the first call of the group at the best of these. Requires
-// egraphMu.
-func (c *Cache) placeableCallLocked(group []*keptCall, now int64, has func(*sharedResult) bool) (*keptCall, []*sharedResult, callPlacement) {
-	var best *keptCall
-	var bestPlaces []*sharedResult
-	var bestRank callPlacement
-	for _, kept := range group {
-		rank, places := c.callPlacementLocked(kept, now, has)
-		if best == nil || rank < bestRank {
-			best, bestPlaces, bestRank = kept, places, rank
-		}
-		if bestRank == placementOwnHeld {
-			break
-		}
-	}
-	return best, bestPlaces, bestRank
-}
-
-// callPlacement ranks how a recipient can place a call's inputs, the best
-// first (callPlacementLocked).
-type callPlacement int
-
-const (
-	// placementOwnHeld: every input on its own entry, held or carried.
-	placementOwnHeld callPlacement = iota
-	// placementOwnStored: every input on its own entry, some stored only.
-	placementOwnStored
-	// placementClassHeld: some input on another entry of its class, every
-	// input's entry held or carried.
-	placementClassHeld
-	// placementClassStored: some input on another entry of its class, some
-	// input's entry stored only.
-	placementClassStored
-	// placementUnplaced: some input has no entry that can place it, so the
-	// call goes with 0 for it and the recipient knows the input by its
-	// digest alone.
-	placementUnplaced
-)
-
-// callPlacementLocked returns how the recipient can place kept's inputs and,
-// by input, the entry that places it: nil for a digest-witnessed string's
-// digest, which the recipient's own call reproduces, and for an input no
-// entry places, which the recipient's own call for the input reproduces in
-// the same way (placementUnplaced). An input is placed by an entry of its
-// class (inputPlaceLocked). Requires egraphMu.
-func (c *Cache) callPlacementLocked(kept *keptCall, now int64, has func(*sharedResult) bool) (callPlacement, []*sharedResult) {
-	places := make([]*sharedResult, len(kept.id.inputs))
-	byClass, added, unplaced := false, false, false
-	for i, input := range kept.id.inputs {
-		if kept.id.witnesses[i] {
-			continue
-		}
-		entry, own, held := c.inputPlaceLocked(input, now, has)
-		if entry == nil {
-			unplaced = true
-			continue
-		}
-		places[i] = entry
-		byClass = byClass || !own
-		added = added || !held
-	}
-	switch {
-	case unplaced:
-		return placementUnplaced, places
-	case !byClass && !added:
-		return placementOwnHeld, places
-	case !byClass:
-		return placementOwnStored, places
-	case !added:
-		return placementClassHeld, places
-	default:
-		return placementClassStored, places
-	}
-}
-
-// inputPlaceLocked returns the entry that places input, a call's input, for
-// a recipient: the entry under input's own recipe, when the recipient holds
-// it or the bundle carries it (has) or the Cloud stores it; else another
-// unexpired entry of input's class, the lowest-numbered one held or carried,
-// else the lowest-numbered one stored. The Cloud holds input in that class
-// from an engine's word, a recipe or content digest a span or record
-// reported: members of a class are interchangeable, and the recipient puts
-// input in the entry's class (TransferredCall.Inputs). own reports whether
-// the entry is input's own, and held whether the recipient holds it or the
-// bundle carries it. It returns nil when no entry can place input. Requires
-// egraphMu.
-func (c *Cache) inputPlaceLocked(input digest.Digest, now int64, has func(*sharedResult) bool) (entry *sharedResult, own, held bool) {
-	stored := func(e *sharedResult) bool { return !e.noValueLocked() && e.persistedEnvelope != nil }
-	if e := c.currentEntryForRecipeLocked(input); e != nil {
-		if has(e) {
-			return e, true, true
-		}
-		if stored(e) {
-			return e, true, false
-		}
-	}
-	root := c.eqClassRootLocked(c.egraphDigestToClass[input.String()])
-	if root == 0 {
-		return nil, false, false
-	}
-	var heldBest, storedBest *sharedResult
-	for id := range c.outputEqClassResults.All(root) {
-		member := c.resultsByID[id]
-		if member == nil || c.resultExpiredAtLocked(member, now) {
-			continue
-		}
-		switch {
-		case has(member):
-			if heldBest == nil || member.id < heldBest.id {
-				heldBest = member
-			}
-		case stored(member):
-			if storedBest == nil || member.id < storedBest.id {
-				storedBest = member
-			}
-		}
-	}
-	if heldBest != nil {
-		return heldBest, false, true
-	}
-	if storedBest != nil {
-		return storedBest, false, false
-	}
-	return nil, false, false
 }

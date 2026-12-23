@@ -767,7 +767,7 @@ type valueMergePrep struct {
 	// attaches the offers it admits with them (mergedOfferLocked).
 	chains map[uint64]map[string][]*storedLayer
 	// callOnly are the held rows outside the roots' closure, which a call
-	// alone names as the row placing an input (TransferredCall.Inputs): no
+	// alone names as its value (TransferredCall.Value): no
 	// row of the merge, never stale, each read when its call is taught.
 	callOnly map[uint64]bool
 	// staleWhy says why each of stale is stale (markStale).
@@ -790,12 +790,12 @@ type valueMergePrep struct {
 }
 
 // mergedCall is a bundle's call to teach onto the entry of a row: its
-// identity, and by input the row placing it, 0 for a witness or an input no
-// entry places (TransferredCall.Inputs).
+// identity, and by input the place in the bundle's lists of the digests that
+// name it, counted from 1, 0 for a witness (TransferredCall.Inputs).
 type mergedCall struct {
 	value  uint64
 	id     callIdentity
-	inputs []uint64
+	inputs []int
 	// reads are what the call read, made again: the records of the call that
 	// can be made (prepareMergedReads).
 	reads []*decodedRead
@@ -930,7 +930,7 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 	}
 	prep.senders = transferSenders(prep.bundle)
 	prep.markUnprepared(c)
-	if prep.calls, err = c.prepareMergedCalls(prep.bundle.Calls); err != nil {
+	if prep.calls, err = c.prepareMergedCalls(prep.bundle.Calls, prep.bundle.InputDigests); err != nil {
 		return nil, err
 	}
 	prep.reads = c.prepareMergedReads(prep.bundle, prep.calls)
@@ -1060,8 +1060,10 @@ func (prep *valueMergePrep) dropRecordCopies() {
 }
 
 // prepareMergedCalls derives the identity of each of a bundle's calls from its
-// encoding. Only an engine merges calls: the Cloud learns calls from spans.
-func (c *Cache) prepareMergedCalls(calls []TransferredCall) ([]mergedCall, error) {
+// encoding, but for its inputs', each the first of the digests the bundle
+// names it by (lists, ValueBundle.InputDigests). Only an engine merges calls:
+// the Cloud learns calls from spans.
+func (c *Cache) prepareMergedCalls(calls []TransferredCall, lists [][]string) ([]mergedCall, error) {
 	if len(calls) == 0 {
 		return nil, nil
 	}
@@ -1078,22 +1080,24 @@ func (c *Cache) prepareMergedCalls(calls []TransferredCall) ([]mergedCall, error
 		if err != nil {
 			return nil, fmt.Errorf("merge values: call %d: %w", i, err)
 		}
-		// Every input names the row that places it, or none (0) where no
-		// entry does: a witness's digest and the digest of an input the
-		// sender places by no entry are known by themselves alone, as the
-		// class of a term's input on a restarted engine is. The call is
-		// taught onto its entry over its inputs' classes.
+		// Every input but a witness is named by a list: the call is taught
+		// onto its entry over its inputs' classes, and each list says what
+		// its input's class holds. checkValueBundle has checked the places.
 		if len(transferred.Inputs) != len(id.inputs) {
-			return nil, fmt.Errorf("merge values: call %d: %d input rows for %d inputs", i, len(transferred.Inputs), len(id.inputs))
+			return nil, fmt.Errorf("merge values: call %d: %d input lists for %d inputs", i, len(transferred.Inputs), len(id.inputs))
 		}
-		inputs := make([]uint64, len(id.inputs))
-		for j, row := range transferred.Inputs {
-			if id.witnesses[j] && row != 0 {
-				return nil, fmt.Errorf("merge values: call %d: input %d is a witness, placed by row %d", i, j, row)
+		for j, place := range transferred.Inputs {
+			switch {
+			case id.witnesses[j] && place != 0:
+				return nil, fmt.Errorf("merge values: call %d: input %d is a witness, named by list %d", i, j, place)
+			case !id.witnesses[j] && place == 0:
+				return nil, fmt.Errorf("merge values: call %d: input %d is named by no list", i, j)
 			}
-			inputs[j] = uint64(row)
+			if place != 0 {
+				id.inputs[j] = digest.Digest(lists[place-1][0])
+			}
 		}
-		merged = append(merged, mergedCall{value: uint64(transferred.Value), id: id, inputs: inputs})
+		merged = append(merged, mergedCall{value: uint64(transferred.Value), id: id, inputs: slices.Clone(transferred.Inputs)})
 	}
 	return merged, nil
 }
@@ -1720,7 +1724,7 @@ func cloneValueBundle(in ValueBundle) (ValueBundle, error) {
 // record's payload when payloads is true. Without it, the copy's envelopes
 // carry the input's bytes (copyPersistedEnvelope).
 func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
-	out := ValueBundle{Version: in.Version, Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), SenderCache: in.SenderCache}
+	out := ValueBundle{Version: in.Version, Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), InputDigests: slices.Clone(in.InputDigests), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), SenderCache: in.SenderCache}
 	if in.Values != nil {
 		out.Values = make([]TransferredValue, len(in.Values))
 	}
@@ -3504,6 +3508,8 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			c.keepMergedReadsLocked(row.res, commit.prep.reads[row.ordinal])
 		}
 	}
+	// Whether each list of the inputs' digests is one class yet, by place.
+	joined := make([]bool, len(commit.prep.bundle.InputDigests))
 	for _, merged := range commit.prep.calls {
 		res, value, ok := c.mergedCallValueLocked(commit, merged)
 		if !ok {
@@ -3519,19 +3525,15 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		// As a local cache does when a call returns an existing entry, the
 		// entry takes the earliest expiry of its calls, though the entry
 		// was here before.
-		// Each input goes in the class of the entry its row lands on, an
-		// entry of the input's class on the Cloud, before the call's term
-		// is derived over its inputs' classes. An input whose row landed
-		// nowhere, or has expired, places nothing: the call isn't taught.
-		places, ok := c.mergedCallPlacesLocked(commit, merged)
-		if !ok {
-			continue
-		}
 		c.setExpiryLocked(res, mergeSharedResultExpiryUnix(res.expiresAtUnix, value.ExpiresAtUnix))
 		c.markEntryClassLocked(res.id, StampMergeExpiry)
-		for i, place := range places {
-			if place != nil {
-				c.joinDigestToResultClassLocked(ctx, merged.id.inputs[i], place)
+		// The digests of each input are one class, as they are on the
+		// Cloud, before the call's term is derived over its inputs'
+		// classes: an entry here under any of them is the input.
+		for _, place := range merged.inputs {
+			if place != 0 && !joined[place-1] {
+				joined[place-1] = true
+				c.classForDigestsLocked(ctx, commit.prep.bundle.InputDigests[place-1])
 			}
 		}
 		c.teachCallIdentityLocked(ctx, res, merged.id)
@@ -3566,47 +3568,6 @@ func (c *Cache) mergedCallValueLocked(commit *valueMergeCommit, merged mergedCal
 		return nil, nil, false
 	}
 	return res, value, true
-}
-
-// mergedCallPlacesLocked returns, by input of merged, the entry its row
-// lands on, nil for a witness or an input no entry places (row 0): a held
-// row's, the recipient's current entry of the row's recipe, if it still holds
-// it; a carried row's, the entry the commit gives it. It reports false when
-// an input's row landed nowhere: the call alone goes untaught. Requires
-// egraphMu.
-func (c *Cache) mergedCallPlacesLocked(commit *valueMergeCommit, merged mergedCall) ([]*sharedResult, bool) {
-	places := make([]*sharedResult, len(merged.inputs))
-	for i, ordinal := range merged.inputs {
-		if ordinal == 0 {
-			continue
-		}
-		if commit.prep.held[ordinal] || commit.prep.callOnly[ordinal] {
-			row := commit.prep.index[ordinal]
-			place := c.currentEntryForRecipeLocked(row.Held)
-			if c.heldRowStaleLocked(place, row.ExpiresAtUnix, commit.now) || c.resultExpiredAtLocked(place, commit.now) {
-				return nil, false
-			}
-			places[i] = place
-			continue
-		}
-		row := commit.byOrdinal[ordinal]
-		if row == nil || row.res == nil || row.expired || row.keptExpired {
-			return nil, false
-		}
-		places[i] = row.res
-	}
-	return places, true
-}
-
-// joinDigestToResultClassLocked puts dig in res's output class: dig is a
-// digest of the class on the sender, which holds it there from an engine's
-// word. Requires egraphMu for writing.
-func (c *Cache) joinDigestToResultClassLocked(ctx context.Context, dig digest.Digest, res *sharedResult) {
-	ids := []eqClassID{c.ensureEqClassForDigestLocked(ctx, dig.String())}
-	for root := range c.outputEqClassesForResultLocked(res.id) {
-		ids = append(ids, root)
-	}
-	c.mergeEqClassesLocked(ctx, ids...)
 }
 
 // unchangedCloudRowLocked reports whether row, a record of the Cloud's an

@@ -3373,9 +3373,6 @@ type Cache struct {
 	testStoredSizeMeasure        func()
 	testStoredSizesHold          func(time.Duration)
 	testStoredTransferNormalized func()
-	// testStoredSizesAloneMarks runs as StoredSizesAlone marks the roots
-	// that reach an entry and what it reaches.
-	testStoredSizesAloneMarks func()
 	// clock, nil unless WithClock sets it, is the clock the cache judges
 	// expiry by (time.Now when nil), wherever it decides one. Set once, as
 	// the cache is made.

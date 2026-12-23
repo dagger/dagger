@@ -18,10 +18,10 @@ func storedClosureTestOf(bundle ValueBundle) []StoredClosureEntry {
 }
 
 // StoredClosure lists what StoredBundle carries, without building it: the
-// same entries in the same order, the same held rows, and the same inputs of
-// the calls it sends. R over P, alone, with P held, and with R and P asked
-// for in either order; and inner, whose kept call takes the receiver as its
-// input, alone and with the receiver asked for too.
+// same entries in the same order and the same held rows. R over P, alone, with
+// P held, and with R and P asked for in either order; and inner, whose kept
+// call takes the receiver as its input, alone and with the receiver asked for
+// too.
 func TestStoredClosureListsWhatTheBundleCarries(t *testing.T) {
 	t.Parallel()
 	ctx, cloud, r, p := storedBundleTestCloud(t, "root")
@@ -47,11 +47,10 @@ func TestStoredClosureListsWhatTheBundleCarries(t *testing.T) {
 		listed, err := c.cache.StoredClosure(ctx, c.roots, now, c.held)
 		require.NoError(t, err, c.name)
 		require.Equal(t, storedClosureTestOf(built.Bundle), listed.Entries, c.name)
-		require.Equal(t, built.CallInputs, listed.CallInputs, c.name)
 	}
 	listed, err := calls.cloud.StoredClosure(ctx, []uint64{calls.number}, now, nil)
 	require.NoError(t, err)
-	require.Equal(t, []uint64{calls.receiverNumber}, listed.CallInputs, "inner's kept call takes the receiver")
+	require.Equal(t, []StoredClosureEntry{{Number: calls.number}}, listed.Entries, "a call's input is no entry of the bundle")
 }
 
 // StoredClosure refuses a recipient held whole (HeldBy.Whole), whose bundle
@@ -119,13 +118,11 @@ func TestStoredClosureLetsTheLockGoBetweenEntries(t *testing.T) {
 // A bundle built with StoredBundleAlsoRoots is the bundle built again with
 // the entries it names, of those it carries in full, as roots after the
 // others: R over P, with P's retention lasting longer than P's own value,
-// which a root travels with; and inner, whose kept call's input becomes a
-// root of its own, and no longer a root for the call alone. An entry it names
-// that the recipient holds, or that it doesn't carry, isn't made a root.
+// which a root travels with. An entry it names that the recipient holds, or
+// that it doesn't carry, isn't made a root.
 func TestStoredBundleAlsoRootsIsTheBundleBuiltAgain(t *testing.T) {
 	t.Parallel()
 	ctx, cloud, r, p := storedBundleTestCloudIn(t, "root", true)
-	calls := newReceiverCallTest(t)
 	now := time.Now().Unix()
 	// P retained to a later time than its own expiry.
 	cloud.egraphMu.Lock()
@@ -150,11 +147,9 @@ func TestStoredBundleAlsoRootsIsTheBundleBuiltAgain(t *testing.T) {
 		t.Helper()
 		require.Equal(t, storedBundleTestJSON(t, want.Bundle), storedBundleTestJSON(t, got.Bundle), name)
 		require.Equal(t, want.Donors, got.Donors, name)
-		require.Equal(t, want.CallInputs, got.CallInputs, name)
 		require.Equal(t, want.RootOwners, got.RootOwners, name)
 		require.Equal(t, want.Held, got.Held, name)
 		require.Equal(t, want.Partial, got.Partial, name)
-		require.Equal(t, want.UnplacedCalls, got.UnplacedCalls, name)
 	}
 
 	again, err := cloud.StoredBundle(ctx, []uint64{r, p}, now, nil)
@@ -172,11 +167,4 @@ func TestStoredBundleAlsoRootsIsTheBundleBuiltAgain(t *testing.T) {
 	held, err := cloud.StoredBundle(ctx, []uint64{r}, now, heldP, names(p))
 	require.NoError(t, err)
 	same("P held", plain, held)
-
-	again, err = calls.cloud.StoredBundle(ctx, []uint64{calls.number, calls.receiverNumber}, now, nil)
-	require.NoError(t, err)
-	once, err = calls.cloud.StoredBundle(ctx, []uint64{calls.number}, now, nil, names(calls.receiverNumber))
-	require.NoError(t, err)
-	same("inner, and its call's input", again, once)
-	require.Empty(t, once.CallInputs, "the input is a root of its own")
 }

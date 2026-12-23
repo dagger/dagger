@@ -139,9 +139,8 @@ func newStoredSizesAloneTest(t *testing.T, seed uint64) *storedSizesAloneTest {
 
 // For each root, StoredSizesAlone answers what StoredSizes answers for the
 // root alone, on graphs drawn at random with held rows, shared layers, blobs
-// in more than one pack and calls kept on entries whose receivers some
-// roots' closures have and others add: a root the cache lacks, and a root
-// asked twice, included.
+// in more than one pack and calls kept on entries: a root the cache lacks,
+// and a root asked twice, included.
 func TestStoredSizesAloneAreEachRootsStoredSizes(t *testing.T) {
 	t.Parallel()
 	for seed := range uint64(8) {
@@ -152,7 +151,7 @@ func TestStoredSizesAloneAreEachRootsStoredSizes(t *testing.T) {
 			roots := slices.Clone(test.entries)
 			rand.New(rand.NewPCG(seed, 2)).Shuffle(len(roots), func(i, j int) { roots[i], roots[j] = roots[j], roots[i] })
 			roots = append(roots[:min(len(roots), StoredSizesAloneMax-2)], 9_999_999, roots[0])
-			var added, without, heldRows int
+			var heldRows int
 			for _, held := range []*HeldBy{nil, {Cache: "cache-b"}} {
 				got, err := test.cloud.StoredSizesAlone(test.ctx, roots, now, held)
 				require.NoError(t, err)
@@ -163,11 +162,6 @@ func TestStoredSizesAloneAreEachRootsStoredSizes(t *testing.T) {
 					require.Equal(t, want[0], got[i], "root %d, the %dth, held by %v", root, i, held)
 					closure, err := test.cloud.StoredClosure(test.ctx, []uint64{root}, now, held)
 					require.NoError(t, err)
-					if len(closure.CallInputs) > 0 {
-						added++
-					} else {
-						without++
-					}
 					for _, entry := range closure.Entries {
 						if entry.Held {
 							heldRows++
@@ -175,8 +169,6 @@ func TestStoredSizesAloneAreEachRootsStoredSizes(t *testing.T) {
 					}
 				}
 			}
-			require.Positive(t, added, "some roots' kept calls add their inputs")
-			require.Positive(t, without, "and some roots add none")
 			require.Positive(t, heldRows, "some roots carry held rows")
 		})
 	}
@@ -291,26 +283,4 @@ func TestStoredSizesAloneCountABlobInTwoPacksInEachRootsOrder(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want[0], got[i], "root %d", root)
 	}
-}
-
-// StoredSizesAlone marks which roots reach which entries on its copy of
-// them, without egraphMu: a step for each entry of each root's closure,
-// which for roots over one closure is that closure once a root. A writer
-// waits for one piece of its reads, never for its marks. Here each mark
-// takes the write lock, which it gets only while the walk holds no piece.
-// The Cloud's body worker is stopped before the merge: it reads the merged
-// records and installs their compressed bodies under egraphMu, and could
-// hold it as the walk marks.
-func TestStoredSizesAloneMarkRootsWithoutTheLock(t *testing.T) {
-	t.Parallel()
-	ctx, cloud, r, p := storedBundleTestCloudIn(t, "root", true)
-	marks := 0
-	cloud.testStoredSizesAloneMarks = func() {
-		require.True(t, cloud.egraphMu.TryLock(), "the walk holds no piece of egraphMu as it marks")
-		cloud.egraphMu.Unlock()
-		marks++
-	}
-	_, err := cloud.StoredSizesAlone(ctx, []uint64{r, p}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Positive(t, marks)
 }
