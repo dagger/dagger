@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  An engine that sets `_DAGGER_ENGINE_SYSTEMENV_GOPROXY` now passes it as `GOPROXY` to every container, as it does `HTTP_PROXY`, and not only to the built-in Go SDK. `GOPRIVATE`, `GONOPROXY`, `GOSUMDB` and `GONOSUMDB` work the same way. Modules that build Go code, such as `dagger/go-sdk`, can then download from an internal Go proxy. A container's own value still wins.
+time: 2026-12-23T18:53:36Z
+custom:
+    Author: marcosnils
+    PR: ""

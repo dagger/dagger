@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
 	"github.com/goproxy/goproxy"
 	"github.com/stretchr/testify/require"
@@ -599,6 +600,92 @@ func (ContainerSuite) TestSystemGoProxy(ctx context.Context, t *testctx.T) {
 			Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "hi from top level hi from dep hi from dep2", strings.TrimSpace(out))
+	})
+}
+
+// Every exec gets the Go module settings of its engine, as it gets the
+// engine's HTTP proxies: a module that builds Go code downloads from the
+// engine's GOPROXY without knowing of it.
+func (ContainerSuite) TestSystemGoModuleEnv(ctx context.Context, t *testctx.T) {
+	c := proxyTestClient(ctx, t)
+
+	// A module that only this proxy has, and no checksum database knows.
+	const mod, version = "example.com/only-in-proxy", "v1.0.0"
+	proxySvc := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "zip", "busybox-extras"}).
+		WithWorkdir("/z/"+mod+"@"+version).
+		WithNewFile("go.mod", "module "+mod+"\n\ngo 1.20\n").
+		WithNewFile("p.go", "package p\n\nconst Value = \"from the engine's proxy\"\n").
+		WithWorkdir("/z").
+		WithExec([]string{"sh", "-c", `set -e
+v=/proxy/$1/@v; mkdir -p "$v"
+zip -qr "$v/$2.zip" "$1@$2"
+cp "$1@$2/go.mod" "$v/$2.mod"
+echo "{\"Version\":\"$2\"}" > "$v/$2.info"
+echo "$2" > "$v/list"`, "sh", mod, version}).
+		WithExposedPort(8080).
+		WithDefaultArgs([]string{"busybox-extras", "httpd", "-f", "-p", "8080", "-h", "/proxy"}).
+		AsService()
+
+	settings := map[string]string{
+		"GOPROXY":   "http://goproxy:8080",
+		"GOPRIVATE": "private.example.com",
+		"GONOPROXY": "none",
+		"GOSUMDB":   "sum.golang.org",
+		"GONOSUMDB": "example.com",
+	}
+	devEngine := devEngineContainerAsService(devEngineContainer(c, func(ctr *core.Container) *core.Container {
+		ctr = ctr.WithServiceBinding("goproxy", proxySvc)
+		for name, value := range settings {
+			ctr = ctr.WithEnvVariable("_DAGGER_ENGINE_SYSTEMENV_"+name, value)
+		}
+		// Only the Go module settings reach an exec that doesn't ask for one.
+		return ctr.WithEnvVariable("_DAGGER_ENGINE_SYSTEMENV_NOT_A_GO_SETTING", "leaked")
+	}))
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngine, 0, "tcp")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = tunnel.Stop(ctx)
+		_, _ = devEngine.Stop(ctx)
+	})
+	inner, err := dagger.Connect(ctx,
+		dagger.WithRunnerHost(endpoint),
+		dagger.WithWorkdir(t.TempDir()),
+		dagger.WithLogOutput(testutil.ClientLogOutput(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inner.Close() })
+
+	t.Run("a go build downloads from the engine's proxy", func(ctx context.Context, t *testctx.T) {
+		out, err := core.NewQuery(inner).Container().From(golangImage).
+			WithWorkdir("/src").
+			WithNewFile("go.mod", "module main\n\ngo 1.20\n\nrequire "+mod+" "+version+"\n").
+			WithNewFile("main.go", "package main\n\nimport p \""+mod+"\"\n\nfunc main() { print(p.Value) }\n").
+			WithExec([]string{"sh", "-c", "go mod tidy && go run . 2>&1"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "from the engine's proxy", strings.TrimSpace(out))
+	})
+
+	t.Run("each setting reaches an exec", func(ctx context.Context, t *testctx.T) {
+		out, err := core.NewQuery(inner).Container().From(alpineImage).
+			WithExec([]string{"env"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		for name, value := range settings {
+			require.Contains(t, lines, name+"="+value)
+		}
+		require.NotContains(t, out, "leaked")
+	})
+
+	t.Run("the container's own setting wins", func(ctx context.Context, t *testctx.T) {
+		out, err := core.NewQuery(inner).Container().From(alpineImage).
+			WithEnvVariable("GOPROXY", "mine").
+			WithEnvVariable("GOPRIVATE", "").
+			WithExec([]string{"sh", "-c", `echo "$GOPROXY,$GOPRIVATE,$GONOSUMDB"`}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "mine,,example.com", strings.TrimSpace(out))
 	})
 }
 

@@ -284,3 +284,26 @@ The engine reads [`engine.json`](../reference/config-files/engine-json.mdx) at s
 - **`image+kubectl://`:** put the file on the CI runner at `$XDG_CONFIG_HOME/dagger/engine.json`, by default `~/.config/dagger/engine.json`. The CLI copies it into a ConfigMap and mounts it in the engine pod
 
 A few settings, such as registry client certificates, are only available in `engine.toml`. See [Settings only in engine.toml](../reference/config-files/engine-json.mdx#settings-only-in-enginetoml).
+
+### Use a proxy or an internal Go module proxy
+
+If the network of the engines does not allow direct access to the internet, set these environment variables on the engine:
+
+| Variable on the engine | Variable in each container |
+|---|---|
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, `FTP_PROXY` | The same name, in upper case and lower case |
+| `_DAGGER_ENGINE_SYSTEMENV_GOPROXY` | `GOPROXY` |
+| `_DAGGER_ENGINE_SYSTEMENV_GOPRIVATE` | `GOPRIVATE` |
+| `_DAGGER_ENGINE_SYSTEMENV_GONOPROXY` | `GONOPROXY` |
+| `_DAGGER_ENGINE_SYSTEMENV_GOSUMDB` | `GOSUMDB` |
+| `_DAGGER_ENGINE_SYSTEMENV_GONOSUMDB` | `GONOSUMDB` |
+
+For example, to download Go modules from an internal proxy:
+
+```shell
+docker run -e _DAGGER_ENGINE_SYSTEMENV_GOPROXY=https://artifactory.example.com/api/go/go ...
+```
+
+The engine gives these variables to each container that it runs, including the containers of modules that you do not control. A module does not need a change to work in your network. If a container sets one of these variables itself, the engine does not replace it.
+
+All code that runs on the engine can read these values, so do not put credentials in them. The values are not part of the cache key: a change to a value does not run a container again.
