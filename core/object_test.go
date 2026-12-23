@@ -1587,7 +1587,7 @@ func TestModuleObjectAttachmentKeysWhatAKeyedOwnerKeeps(t *testing.T) {
 		return res
 	}
 	// attached returns each Leaf as attach was given it, for an owner keyed or not.
-	attached := func(t *testing.T, keyed bool) []dagql.AnyResult {
+	attached := func(t *testing.T, keyed, view bool) []dagql.AnyResult {
 		t.Helper()
 		obj := &ModuleObject{Module: modRes, TypeDef: outerDef, Fields: map[string]any{
 			"leaf":  leaf("direct"),
@@ -1602,6 +1602,12 @@ func TestModuleObjectAttachmentKeysWhatAKeyedOwnerKeeps(t *testing.T) {
 			})
 			assert.NilError(t, err)
 		}
+		if view {
+			viewCall, err := dagql.ChildFieldCallForResult(owner, artifactViewField, obj.Type())
+			assert.NilError(t, err)
+			owner, err = dagql.NewResultForCall(obj, viewCall)
+			assert.NilError(t, err)
+		}
 		var given []dagql.AnyResult
 		_, err = obj.AttachDependencyResults(ctx, owner, func(value dagql.AnyResult) (dagql.AnyResult, error) {
 			if kept, ok := value.Unwrap().(*ModuleObject); ok && kept.TypeDef == leafDef {
@@ -1612,13 +1618,15 @@ func TestModuleObjectAttachmentKeysWhatAKeyedOwnerKeeps(t *testing.T) {
 		assert.NilError(t, err)
 		return given
 	}
-	for _, keyed := range []bool{true, false} {
-		given := attached(t, keyed)
-		assert.Equal(t, len(given), 2, "both Leaf objects are attached, keyed %v", keyed)
-		for _, value := range given {
-			frame, err := value.ResultCall()
-			assert.NilError(t, err)
-			assert.Equal(t, frame.ContentDigest() != "", keyed, "a Leaf kept by an owner keyed %v", keyed)
+	for _, view := range []bool{false, true} {
+		for _, keyed := range []bool{true, false} {
+			given := attached(t, keyed, view)
+			assert.Equal(t, len(given), 2, "both Leaf objects are attached, keyed %v view %v", keyed, view)
+			for _, value := range given {
+				frame, err := value.ResultCall()
+				assert.NilError(t, err)
+				assert.Equal(t, frame.ContentDigest() != "", keyed, "a Leaf kept by an owner keyed %v view %v", keyed, view)
+			}
 		}
 	}
 }
