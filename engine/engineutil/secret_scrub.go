@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/text/transform"
@@ -40,7 +41,13 @@ func newSecretCensor(env, secretEnvs, secretFiles []string) (*censor, error) {
 		return nil, fmt.Errorf("could not load secrets from file: %w", err)
 	}
 	secrets = append(secrets, fileSecrets...)
+	return newCensor(secrets), nil
+}
 
+// newCensor builds the trie-backed censoring transformer for the given secret
+// values: each non-empty value, and its whitespace-trimmed variant, is replaced
+// with scrubString.
+func newCensor(secrets []string) *censor {
 	secretAsBytes := make([][]byte, 0)
 	for _, v := range secrets {
 		// Skip empty env:
@@ -63,7 +70,24 @@ func newSecretCensor(env, secretEnvs, secretFiles []string) (*censor, error) {
 		// NOTE: keep these sizes the same as the default transform sizes
 		srcBuf: make([]byte, 0, 4096),
 		dstBuf: make([]byte, 0, 4096),
-	}, nil
+	}
+}
+
+// ScrubSecretValues redacts the given secret values from s, with the same
+// matching as the exec output scrubbers: each non-empty value and its
+// whitespace-trimmed variant is replaced with "***". With no non-empty values
+// s is returned unchanged.
+func ScrubSecretValues(values []string, s string) string {
+	if s == "" || !slices.ContainsFunc(values, func(v string) bool { return v != "" }) {
+		return s
+	}
+	scrubbed, _, err := transform.String(newCensor(values), s)
+	if err != nil {
+		// The censor never fails; should transform ever, fail closed rather
+		// than hand back the unscrubbed text.
+		return string(scrubString)
+	}
+	return scrubbed
 }
 
 // ScrubStrings redacts the engine's registered session secrets from each input
