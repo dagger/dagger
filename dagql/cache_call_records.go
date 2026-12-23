@@ -105,7 +105,8 @@ func loadKeptCall(saved string, recipe digest.Digest) (*keptCall, error) {
 // transferred is the call of identity id as a bundle sends it with the row
 // numbered value, but for the places of its inputs' lists and its reads.
 func (id callIdentity) transferred(value TransferOrdinal) TransferredCall {
-	return TransferredCall{Value: value, Self: id.self, Recipe: id.recipe, Extras: id.extras, Field: id.field}
+	// A bundle's receiver owns what it is sent: the Cloud keeps id's list.
+	return TransferredCall{Value: value, Self: id.self, Recipe: id.recipe, Extras: slices.Clone(id.extras), Field: id.field}
 }
 
 // inputDigest is the digest a bundle names kept's input i by first

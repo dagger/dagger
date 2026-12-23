@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1056,7 +1057,7 @@ func (c *Cache) prepareMergedCalls(calls []TransferredCall, lists [][]string) ([
 		for j, place := range transferred.Inputs {
 			id.inputs[j] = digest.Digest(lists[place-1][0])
 		}
-		merged = append(merged, mergedCall{value: uint64(transferred.Value), id: id, inputs: slices.Clone(transferred.Inputs)})
+		merged = append(merged, mergedCall{value: uint64(transferred.Value), id: id, inputs: transferred.Inputs})
 	}
 	return merged, nil
 }
@@ -1678,7 +1679,11 @@ func cloneValueBundle(in ValueBundle) (ValueBundle, error) {
 // record's payload when payloads is true. Without it, the copy's envelopes
 // carry the input's bytes (copyPersistedEnvelope).
 func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
-	out := ValueBundle{Version: in.Version, Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), InputDigests: slices.Clone(in.InputDigests), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), SenderCache: in.SenderCache}
+	out := ValueBundle{Version: in.Version, Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), InputDigests: cloneDigestLists(in.InputDigests), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), SenderCache: in.SenderCache}
+	for i := range out.Calls {
+		call := &out.Calls[i]
+		call.Inputs, call.Extras = slices.Clone(call.Inputs), slices.Clone(call.Extras)
+	}
 	if in.Values != nil {
 		out.Values = make([]TransferredValue, len(in.Values))
 	}
@@ -1708,8 +1713,8 @@ func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 		value.Record.Call = value.Record.Call.clone()
 		value.Record.SnapshotLinks = cloneSnapshotRefLinks(value.Record.SnapshotLinks)
 		value.DependencyIDs = slices.Clone(value.DependencyIDs)
-		value.Reads = slices.Clone(value.Reads)
-		value.ReturnedReads = slices.Clone(value.ReturnedReads)
+		value.Reads = cloneTransferredReads(value.Reads)
+		value.ReturnedReads = cloneTransferredReads(value.ReturnedReads)
 		out.Values[i] = value
 	}
 	if in.Outputs != nil {
@@ -1723,6 +1728,26 @@ func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 		}
 	}
 	return out, nil
+}
+
+// cloneTransferredReads copies reads with every list and byte they hold: a
+// prepared merge keeps them.
+func cloneTransferredReads(reads []TransferredRead) []TransferredRead {
+	out := slices.Clone(reads)
+	for i := range out {
+		read := &out[i]
+		read.Steps, read.Return = bytes.Clone(read.Steps), bytes.Clone(read.Return)
+		read.NonRev, read.Answers = cloneDigestLists(read.NonRev), cloneDigestLists(read.Answers)
+	}
+	return out
+}
+
+func cloneDigestLists(lists [][]string) [][]string {
+	out := slices.Clone(lists)
+	for i := range out {
+		out[i] = slices.Clone(out[i])
+	}
+	return out
 }
 
 // cloneTransferredOutput copies output for merge to change, as

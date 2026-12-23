@@ -1606,3 +1606,63 @@ func TestAnEntryDropsTheCallReportedLongestAgo(t *testing.T) {
 		})
 	}
 }
+
+// A prepared merge keeps no list of its input's: a caller that writes into the
+// input once the merge is prepared changes no class the commit joins.
+func TestAPreparedMergeKeepsNoListOfItsInput(t *testing.T) {
+	t.Parallel()
+	h := newReadTransferTest(t)
+	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
+	name := digest.FromString
+	bundle.Calls = []TransferredCall{{
+		Value:  bundle.Values[0].Ordinal,
+		Self:   name("self"),
+		Recipe: name("recipe"),
+		Inputs: []int{1},
+		Extras: []call.ExtraDigest{{Digest: name("extra"), Label: call.ExtraDigestLabelContent}},
+	}}
+	bundle.InputDigests = [][]string{{name("input").String()}}
+	bundle.Values[0].ReturnedReads = []TransferredRead{storedReadsTestRead(t, "returned", 0)}
+	bundle.Values[0].Reads = []TransferredRead{storedReadsTestRead(t, "made", 0)}
+
+	ctx, b, _ := transferTestCache(t)
+	prepared, err := b.PrepareValueMerge(ctx, cloudCacheID, bundle)
+	require.NoError(t, err)
+	bundle.Calls[0].Extras[0].Digest = name("reused extra")
+	bundle.InputDigests[0][0] = name("reused input").String()
+	bundle.Values[0].ReturnedReads[0].Answers[0][0] = name("reused returned").String()
+	bundle.Values[0].Reads[0].Answers[0][0] = name("reused made").String()
+	_, err = b.CommitValueMerge(ctx, prepared)
+	require.NoError(t, err)
+
+	b.egraphMu.RLock()
+	defer b.egraphMu.RUnlock()
+	for _, dig := range []string{name("extra").String(), name("input").String(), readTransferAnswer("returned"), readTransferAnswer("made")} {
+		require.NotZero(t, b.egraphDigestToClass[dig], dig)
+	}
+	for _, reused := range []string{"reused extra", "reused input", "reused returned", "reused made"} {
+		require.Zero(t, b.egraphDigestToClass[name(reused).String()], reused)
+	}
+}
+
+// A built bundle owns its calls' extra digests: writing into one leaves what
+// the Cloud keeps and sends.
+func TestABundlesExtraDigestsAreItsOwn(t *testing.T) {
+	t.Parallel()
+	ctx, cloud := storedPartTestCache(t, WithBlobStore())
+	frame := callRecordTestFrame("outer")
+	content := digest.FromString("content")
+	frame.ExtraDigests = []call.ExtraDigest{{Digest: content, Label: call.ExtraDigestLabelContent}}
+	test := newCallRecordTestOf(t, ctx, cloud, frame)
+	test.attach(t, ctx, test.span(t, true, 0))
+	extras := func() []call.ExtraDigest {
+		built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
+		require.NoError(t, err)
+		require.Len(t, built.Bundle.Calls, 1)
+		return built.Bundle.Calls[0].Extras
+	}
+	first := extras()
+	require.Len(t, first, 1)
+	first[0].Digest = digest.FromString("written into")
+	require.Equal(t, content, extras()[0].Digest)
+}
