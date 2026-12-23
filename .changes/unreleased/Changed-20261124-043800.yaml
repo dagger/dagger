@@ -1,7 +1,7 @@
 kind: Changed
 body: |
   Go modules now build with github.com/dagger/otel-go
-  v1.47.1-0.20261124213443-e79f0e10530f and OpenTelemetry v1.47, whose log
+  v1.47.1-0.20261223145033-69974c585702 and OpenTelemetry v1.47, whose log
   modules are stable. Codegen drops the replace directives earlier Go SDKs
   wrote into a module's go.mod (and go.work) to pin
   go.opentelemetry.io/otel/log, sdk/log and the otlplog exporters to v0.16.0:
