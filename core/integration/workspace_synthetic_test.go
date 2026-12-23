@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -237,6 +238,69 @@ func (WorkspaceSuite) TestValueBackedWorkspaceLoadsModulesFromTree(ctx context.C
 			require.True(t, passed)
 		})
 	}
+}
+
+// A frozen workspace's modules load at once, as a live workspace's do. Their Git
+// server answers for one only once it has been asked for the other too, so
+// loading one after the other can't load both.
+func (WorkspaceSuite) TestValueBackedWorkspaceLoadsModulesConcurrently(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	module := func(name, object string) *core.Directory {
+		return core.NewQuery(c).Directory().
+			WithNewFile("dagger-module.toml", "name = \""+name+"\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("main.dang", "type "+object+" {\n  pub verify: Void @check { null }\n}\n")
+	}
+	svc := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git", "git-daemon"}).
+		With(gitUserConfig).
+		WithDirectory("/src/first", module("first", "First")).
+		WithDirectory("/src/second", module("second", "Second")).
+		WithExec([]string{"sh", "-ec", `
+			for m in first second; do
+				cd /src/$m
+				git init -q
+				git add .
+				git commit -qm $m
+				git clone -q --bare . /repos/$m.git
+			done
+		`}).
+		// git daemon runs this for every request, with the repository second.
+		// Once a request has waited in vain, every later one is refused, so
+		// that no retry gets through.
+		WithNewFile("/hook.sh", `#!/bin/sh
+case "$2" in
+*/first.git) own=first other=second ;;
+*/second.git) own=second other=first ;;
+*) exit 0 ;;
+esac
+touch /tmp/$own
+for _ in $(seq 300); do
+	test -e /tmp/failed && exit 1
+	test -e /tmp/$other && exit 0
+	sleep 0.1
+done
+touch /tmp/failed
+echo "no request for $other.git while $own.git waited" >&2
+exit 1
+`, core.ContainerWithNewFileOpts{Permissions: 0755}).
+		WithExposedPort(9418).
+		WithDefaultArgs([]string{"git", "daemon", "--verbose", "--export-all", "--base-path=/repos", "--access-hook=/hook.sh"}).
+		AsService()
+	ip := startedServiceIP(ctx, t, c, svc)
+	ws := core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", fmt.Sprintf("[modules.first]\nsource = \"git://%[1]s/first.git\"\n[modules.second]\nsource = \"git://%[1]s/second.git\"\n", ip)).
+		AsWorkspace()
+
+	checks, err := ws.Artifacts().FilterTypes([]string{"Check"}).Items(ctx)
+	require.NoError(t, err)
+	var uris []string
+	for _, check := range checks {
+		uri, err := check.URI(ctx)
+		require.NoError(t, err)
+		uris = append(uris, uri)
+	}
+	// A module that failed to load is listed too, so the count wouldn't do.
+	require.ElementsMatch(t, []string{"dag://#First.verify", "dag://#Second.verify"}, uris)
 }
 
 func (WorkspaceSuite) TestGitRefBackedSyntheticWorkspaceGeneratorLoadingIsBestEffort(ctx context.Context, t *testctx.T) {
