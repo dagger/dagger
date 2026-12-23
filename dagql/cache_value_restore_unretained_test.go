@@ -52,6 +52,41 @@ func TestRestoreValuesHoldsWhatAPartLandsUntilReleased(t *testing.T) {
 	}
 }
 
+// A held row a restore's part keeps holds its entry as a record the part lands
+// does. Two restores leave the same root unretained, the first with its record
+// and the second with a held row of it: the value outlives the first's
+// release while the second holds it, and ends with the second's.
+func TestRestoreValuesHoldsTheEntryOfAHeldRowItKeeps(t *testing.T) {
+	t.Parallel()
+	actx, a, asrv := transferTestCache(t)
+	p := persistedListTestResult(t, actx, a, asrv, "held-dep", &transferTestValue{Text: "dep"})
+	full := exportTestBundle(t, actx, a, p)
+	require.Len(t, full.Values, 1)
+	row := full.Values[0]
+	recipe, err := p.cacheSharedResult().loadResultCall().deriveRecipeDigest(a)
+	require.NoError(t, err)
+	held := full
+	held.Values = []TransferredValue{{Ordinal: row.Ordinal, SenderNumber: row.SenderNumber, SenderReplacements: row.SenderReplacements, Record: PersistedRecord{ResultID: row.SenderNumber}, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}}
+	leave := []TransferOrdinal{row.Ordinal}
+
+	bctx, b, _ := transferTestCache(t)
+	first, err := b.RestoreValues(bctx, full, leave, "")
+	require.NoError(t, err)
+	require.Len(t, first.Roots, 1)
+	number := first.Roots[0].Number
+	second, err := b.RestoreValues(bctx, held, leave, "")
+	require.NoError(t, err)
+	require.True(t, second.Committed)
+	require.Equal(t, 1, second.Rows.Held, "the part's row is a held row that merge keeps")
+	require.Len(t, second.Roots, 1)
+	require.Equal(t, number, second.Roots[0].Number, "the held row lands on the entry the record made")
+
+	require.NoError(t, first.Release(bctx))
+	require.True(t, alive(b, number), "the second restore holds the entry after the first lets go")
+	require.NoError(t, second.Release(bctx))
+	require.False(t, alive(b, number), "nothing holds an unretained root once both are released")
+}
+
 // A merge that isn't a restore's holds nothing for its caller.
 func TestMergeValuesHoldsNothing(t *testing.T) {
 	t.Parallel()
