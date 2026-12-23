@@ -3,12 +3,12 @@ package dangv2
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/Khan/genqlient/graphql"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/vito/dang/v2/pkg/dang"
 	"github.com/vito/dang/v2/pkg/introspection"
 
@@ -36,13 +36,26 @@ func DeclaresEntrypointSources(ctx context.Context, dir string, dangVersion stri
 	if err != nil {
 		return false, err
 	}
-	runDir, err := copyEntrypointDir(dir)
+	staged, err := stageDangSource(ctx, dir, ".", "entrypoint")
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("read module entrypoint source: %w", err)
 	}
-	defer os.RemoveAll(runDir)
-	return declaresEntrypointMember(ctx, runDir, EntrypointSourcesMember)
+	defer staged.release()
+	key := preparedDangKey(staged.dir, staged.version.String())
+	if declared, ok := sourcesDeclarations.Get(key); ok {
+		return declared, nil
+	}
+	declared, err := declaresEntrypointMember(ctx, staged.dir, EntrypointSourcesMember)
+	// A negative scan may be a parse failure; let the next load retry it.
+	if declared {
+		sourcesDeclarations.Add(key, true)
+	}
+	return declared, err
 }
+
+// Even a syntax cache hit copies the entire syntax tree. Remember the one
+// bit a source load needs by staged content and language version instead.
+var sourcesDeclarations, _ = lru.New[string, bool](maxStagedDangSources)
 
 // declaresEntrypointMember reports whether a type that implements
 // ModuleEntrypoint in the top-level Dang files of dir, a copy from
@@ -138,15 +151,6 @@ func EntrypointSources(
 	if err != nil {
 		return sources, err
 	}
-	var intro introspection.Response
-	f, err := schemaFile.Self().Open(ctx, dagql.ObjectResult[*core.File]{Result: schemaFile})
-	if err != nil {
-		return sources, fmt.Errorf("open schema file: %w", err)
-	}
-	defer f.Close()
-	if err := json.NewDecoder(f).Decode(&intro); err != nil {
-		return sources, fmt.Errorf("decode schema: %w", err)
-	}
 	workspaceArg, err := entrypoint.WorkspaceCallArg(workspace)
 	if err != nil {
 		return sources, err
@@ -166,28 +170,23 @@ func EntrypointSources(
 
 	_, err = dangshared.WithNestedClientServer(ctx, query, nestedClientMetadata, true, nil, dagql.ObjectResult[*core.Module]{}, func(ctx context.Context, client graphql.Client) ([]byte, error) {
 		return nil, entryDir.Self().Mount(ctx, entryDir, func(dir string) error {
-			ctx, err := ContextWithDangVersion(ctx, src.DangVersion)
+			ctx, err := contextWithEntrypointVersion(ctx, src.DangVersion)
 			if err != nil {
 				return err
 			}
-			// The entrypoint's source is read within its directory, and the
-			// module's own types and the run read that copy of it.
-			runDir, err := copyEntrypointDir(dir)
+			staged, schema, err := stageSourcesEntrypoint(ctx, dir, src, schemaFile)
 			if err != nil {
 				return err
 			}
-			defer os.RemoveAll(runDir)
+			defer staged.release()
+			ctx = withDangCallClient(ctx, client)
 			ctx = dang.ContextWithImportConfigs(ctx, dang.ImportConfig{
-				Name:       "Dagger",
-				Client:     client,
-				Schema:     ensureModuleSelfTypes(ctx, intro.Schema, src, runDir),
-				AutoImport: true,
+				Name: "Dagger", Client: dangCallClient{}, Schema: schema, AutoImport: true,
 			})
-			runCtx, err := contextWithEntrypointVersion(ctx, src.DangVersion)
-			if err != nil {
-				return err
-			}
-			env, err := runCopiedEntrypoint(runCtx, runDir, true)
+			// Reuse the program, not the Directory. A live workspace can
+			// change outside the module, and sources decides what to read.
+			moduleKey := preparedDangKey("sources", module.name, module.originalName)
+			env, _, err := runPreparedDangDir(withDangSyntaxCache(ctx), staged, src.EngineVersion, schemaFile, moduleKey)
 			if err != nil {
 				if isDangSourceError(err) {
 					return &dangSourceError{err: err}
@@ -215,6 +214,36 @@ func EntrypointSources(
 		return sources, convertError(err)
 	}
 	return sources, nil
+}
+
+// Stage the contract alongside the confined entrypoint files, but don't
+// include it in the module's own declarations. The staged path identifies
+// the program across repeated mounts of the same entrypoint.
+func stageSourcesEntrypoint(ctx context.Context, dir string, src *core.ModuleSource, schemaFile dagql.Result[*core.File]) (stagedDangSource, *introspection.Schema, error) {
+	schema, err := loadDangSchema(ctx, schemaFile)
+	if err != nil {
+		return stagedDangSource{}, nil, err
+	}
+	files, err := readConfinedDangFiles(dir, ".")
+	if err != nil {
+		return stagedDangSource{}, nil, fmt.Errorf("read module entrypoint source: %w", err)
+	}
+	for _, file := range files {
+		if file.name == entrypointInterfaceFile {
+			return stagedDangSource{}, nil, fmt.Errorf("install module entrypoint interface: %s: %w", file.name, os.ErrExist)
+		}
+	}
+	contract := dangSourceFile{name: entrypointInterfaceFile, content: []byte(sourcesEntrypointInterface)}
+	staged, err := stageDangFiles(ctx, append(files, contract), ".", src.ModuleOriginalName)
+	if err != nil {
+		return stagedDangSource{}, nil, err
+	}
+	schema = withModuleSelfTypes(schema, src, func(moduleName string) []string {
+		return declaredTypeNamesOf(moduleName, staged.version, files, true, func(file dangSourceFile) (*dang.FileBlock, error) {
+			return parseDangSource(ctx, filepath.Join(staged.dir, file.name))
+		})
+	})
+	return staged, schema, nil
 }
 
 func loadEntrypointDirectory(ctx context.Context, dag *dagql.Server, value dang.Value) (dagql.ObjectResult[*core.Directory], error) {

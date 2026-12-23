@@ -73,10 +73,12 @@ func (r *runtime) eval(
 	// The objects built in a shared evaluation, which its calls share.
 	var built *builtObjects
 	return evalDangSource(ctx, query, r.modSource, schemaFile, nestedClientMetadata, inertAttachables, fnCall, moduleContext, forTypeDefs, func(ctx context.Context, source stagedDangSource) (dang.ValueScope, error) {
-		if forTypeDefs {
+		self := moduleContext.Self()
+		if forTypeDefs || self == nil {
 			return dang.RunDir(ctx, source.dir, false)
 		}
-		env, shared, err := runPreparedDangDir(ctx, source, src.EngineVersion, schemaFile, moduleContext)
+		moduleKey := preparedDangKey(self.Name(), self.OriginalName)
+		env, shared, err := runPreparedDangDir(ctx, source, src.EngineVersion, schemaFile, moduleKey)
 		built = shared
 		return env, err
 	}, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {

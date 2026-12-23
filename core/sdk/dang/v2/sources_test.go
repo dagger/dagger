@@ -95,6 +95,28 @@ func runEntrypointDir(ctx context.Context, sourceDir string, dangVersion string,
 	return runCopiedEntrypoint(ctx, dir, sources)
 }
 
+func TestEntrypointSourcesReusesDeclarationAcrossMounts(t *testing.T) {
+	parse := parseDangSource
+	t.Cleanup(func() { parseDangSource = parse })
+	parses := 0
+	parseDangSource = func(ctx context.Context, path string) (*dang.FileBlock, error) {
+		parses++
+		return parse(ctx, path)
+	}
+	declares := func(member string) bool {
+		source := "# " + t.Name() + "\n" + entrypointSource(member, goSDKMethods)
+		dir := writeDangFiles(t, map[string]string{"main.dang": source})
+		declared, err := DeclaresEntrypointSources(t.Context(), dir, "2.1")
+		require.NoError(t, err)
+		return declared
+	}
+	require.True(t, declares(sourcesMember))
+	first := parses
+	require.True(t, declares(sourcesMember))
+	require.Equal(t, first, parses, "a syntax cache hit still copies the whole entrypoint")
+	require.False(t, declares("# no sources here\n"))
+}
+
 func TestDeclaresEntrypointSources(t *testing.T) {
 	t.Parallel()
 
