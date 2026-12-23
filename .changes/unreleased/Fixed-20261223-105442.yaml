@@ -1,0 +1,6 @@
+kind: Fixed
+body: Reading the metadata of a Git workspace's commit no longer downloads the commit's files.
+time: 2026-12-23T10:54:42-08:00
+custom:
+  Author: sipsma
+  PR: "15680"
