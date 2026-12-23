@@ -130,6 +130,17 @@ func endGitExec(ctx context.Context, op *wcprof.Op, cmd *exec.Cmd, err error) {
 	op.End(ProfStepOutcome(err))
 }
 
+// observeGitExec is how a git CLI that runs its commands itself records them
+// (gitutil.WithObserver) as beginGitExec and endGitExec do for the ones whose
+// exec function does: nothing, unless the work is being profiled.
+func observeGitExec(ctx context.Context, cmd *exec.Cmd) func(error) {
+	ctx, op := beginGitExec(ctx, cmd)
+	if op == nil {
+		return nil
+	}
+	return func(err error) { endGitExec(ctx, op, cmd, err) }
+}
+
 // gitSubcommand returns the git subcommand in a command's argv, argv[0] being
 // the git binary: the first argument that no global option takes. An argument
 // that isn't a plain subcommand name is "other", so that a profile names no

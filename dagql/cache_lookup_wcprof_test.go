@@ -55,8 +55,14 @@ func TestLookupFactsProfiledRemoteHit(t *testing.T) {
 	call, facts, res := profiledCall(t, ctx, c, srv, req)
 	require.True(t, res.HitCache())
 	require.Equal(t, "hit", call.Outcome)
-	require.Equal(t, []string{"hit.remote"}, factNames(facts))
-	require.Equal(t, profResultID(res), facts[0].ResultID)
+	// the fact, about the result it hit, and the route of the merge that made
+	// the value (none is named for a value merged with no route)
+	require.Equal(t, []string{"hit.remote", "hit.remote.unnamed"}, factNames(facts))
+	for _, fact := range facts {
+		if fact.ident == "hit.remote" {
+			require.Equal(t, profResultID(res), fact.ResultID)
+		}
+	}
 	require.Nil(t, req.CacheEvidence, "the carrier the profile armed is disarmed")
 }
 

@@ -1270,8 +1270,10 @@ func debugPartsLocked(res *sharedResult) (complete []string, partial bool, offer
 // WriteDebugCacheSnapshot writes the cache's debug snapshot to w. It holds the
 // lock of the cache's in-flight calls (callsMu) and the graph for reading while
 // it writes, so a profile records it as an op (dagql.debug_snapshot) with the
-// hold as its child (dagql.debug_snapshot.held): the calls that wait for callsMu
-// meanwhile are the ones that wait for it.
+// hold as its child (dagql.debug_snapshot.held): the hold begins when the
+// snapshot has callsMu, and its wait for the graph is a wait of the hold's, so
+// that the calls that wait for callsMu meanwhile are told from the snapshot's
+// own waits.
 func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) (rerr error) {
 	ctx, op := wcprof.BeginOp(context.Background(), wcprof.OpKindInternal, "dagql.debug_snapshot", wcprof.OpOpts{})
 	defer func() { op.EndErr(rerr) }()
@@ -1284,10 +1286,13 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 	c.debugWarmCompleteParts(context.Background())
 	sessionResults := c.debugSessionResultsSnapshot()
 	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
-	readHold := c.readGraphAs(workOther)
+	// The hold starts with callsMu, so that the calls that queue behind it
+	// while the snapshot waits for the graph are within it, and the wait for
+	// the graph is a wait of the hold's own.
+	heldCtx, heldOp := wcprof.BeginOp(ctx, wcprof.OpKindInternal, "dagql.debug_snapshot.held", wcprof.OpOpts{})
+	readHold := c.readGraph(heldCtx, workOther)
 	defer readHold.Unlock()
 	defer c.callsMu.Unlock()
-	_, heldOp := wcprof.BeginOp(ctx, wcprof.OpKindInternal, "dagql.debug_snapshot.held", wcprof.OpOpts{})
 	defer heldOp.End(wcprof.OutcomeOK)
 
 	bw := bufio.NewWriterSize(w, 128<<10)

@@ -3,7 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -107,6 +109,49 @@ func TestGitExecRecordsUsage(t *testing.T) {
 	require.Nil(t, none)
 	require.True(t, plain == got, "the command's context is returned as it was")
 	endGitExec(plain, none, cmd, nil)
+}
+
+// The commands that initialize an empty mirror, which is where a fresh engine
+// begins, are ops of the work that runs them, each with its process's reading
+// and named by its subcommand, and run as they would if it weren't profiled.
+func TestInitMirrorRepoRecordsItsCommands(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git command to run")
+	}
+	ctx, parent := profiledOp(t, "test.mirror.init")
+	blobless, plain := t.TempDir(), t.TempDir()
+	require.NoError(t, initMirrorRepo(ctx, blobless, "https://example.test/repo.git", true))
+	require.NoError(t, initMirrorRepo(ctx, plain, "https://example.test/repo.git", false))
+	parent.End(wcprof.OutcomeOK)
+
+	var buf bytes.Buffer
+	require.NoError(t, wcprof.Active().WriteDump(&buf, false))
+	header, events, err := wcprof.ReadDump(&buf)
+	require.NoError(t, err)
+	var idents []string
+	execs := map[uint64]bool{}
+	for _, ev := range events {
+		if ev.Type == "op" && ev.ParentID == parent.ID() && header.Strings[ev.ClassID] == "git.exec" {
+			idents = append(idents, header.Strings[ev.IdentID])
+			execs[ev.OpID] = true
+		}
+	}
+	// init and remote add for each mirror, and the three settings of a blobless one
+	require.ElementsMatch(t, []string{"init", "remote", "init", "remote", "config", "config", "config"}, idents)
+	var usages int
+	for _, ev := range events {
+		if ev.Type == wcprof.DumpTypeUsage && execs[ev.OpID] {
+			usages++
+			require.Equal(t, wcprof.UsageScopeProcess, header.Strings[ev.ClassID])
+		}
+	}
+	require.Equal(t, len(idents), usages, "each command's process was read")
+
+	// not profiled: the mirror is initialized all the same
+	unprofiled := t.TempDir()
+	require.NoError(t, initMirrorRepo(t.Context(), unprofiled, "https://example.test/repo.git", true))
+	_, err = os.Stat(filepath.Join(unprofiled, "HEAD"))
+	require.NoError(t, err)
 }
 
 // What LoadStorageRemote did with the repository's listing says why a session's

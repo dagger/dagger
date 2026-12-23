@@ -1299,7 +1299,6 @@ func (repo *RemoteGitRepository) initRemote(ctx context.Context, fn func(ctx con
 		retErr = errors.Join(retErr, lm.Unmount())
 	}()
 
-	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(dir))
 	initializeRepo := false
 	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); errors.Is(err, os.ErrNotExist) {
 		initializeRepo = true
@@ -1308,32 +1307,7 @@ func (repo *RemoteGitRepository) initRemote(ctx context.Context, fn func(ctx con
 	}
 	if initializeRepo {
 		if err := ProfStep(prepCtx, "git.mirror.init", lockIdent, func(ctx context.Context, _ *wcprof.Op) error {
-			// Explicitly set the Git config 'init.defaultBranch' to the
-			// implied default to suppress "hint:" output about not having a
-			// default initial branch name set, which otherwise spams unit
-			// test logs.
-			if _, err := git.Run(ctx, "-c", "init.defaultBranch=main", "init", "--bare", "--quiet"); err != nil {
-				return fmt.Errorf("failed to init repo at %s: %w", dir, err)
-			}
-
-			if _, err := git.Run(ctx, "remote", "add", "origin", repo.URL.Remote()); err != nil {
-				return fmt.Errorf("failed add origin repo at %s: %w", dir, err)
-			}
-
-			if repo.Mirror.Self().Blobless {
-				// A remote that doesn't support filters ignores this and sends
-				// everything, so such a mirror simply holds it all.
-				for _, config := range [][2]string{
-					{"extensions.partialClone", "origin"},
-					{"remote.origin.promisor", "true"},
-					{"remote.origin.partialCloneFilter", "blob:none"},
-				} {
-					if _, err := git.Run(ctx, "config", config[0], config[1]); err != nil {
-						return fmt.Errorf("failed to configure blobless mirror at %s: %w", dir, err)
-					}
-				}
-			}
-			return nil
+			return initMirrorRepo(ctx, dir, repo.URL.Remote(), repo.Mirror.Self().Blobless)
 		}); err != nil {
 			return err
 		}
@@ -1347,6 +1321,40 @@ func (repo *RemoteGitRepository) initRemote(ctx context.Context, fn func(ctx con
 	}
 	prepOp.End(wcprof.OutcomeOK)
 	return fn(ctx, dir, initializeRepo)
+}
+
+// initMirrorRepo initializes the empty mirror at dir as a bare repository with
+// remote as its origin, and as a blobless clone's when blobless is set. Its git
+// commands are ops of the work that runs them (observeGitExec), since an empty
+// mirror is where a fresh engine begins.
+func initMirrorRepo(ctx context.Context, dir, remote string, blobless bool) error {
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(dir), gitutil.WithObserver(observeGitExec))
+	// Explicitly set the Git config 'init.defaultBranch' to the
+	// implied default to suppress "hint:" output about not having a
+	// default initial branch name set, which otherwise spams unit
+	// test logs.
+	if _, err := git.Run(ctx, "-c", "init.defaultBranch=main", "init", "--bare", "--quiet"); err != nil {
+		return fmt.Errorf("failed to init repo at %s: %w", dir, err)
+	}
+
+	if _, err := git.Run(ctx, "remote", "add", "origin", remote); err != nil {
+		return fmt.Errorf("failed add origin repo at %s: %w", dir, err)
+	}
+
+	if blobless {
+		// A remote that doesn't support filters ignores this and sends
+		// everything, so such a mirror simply holds it all.
+		for _, config := range [][2]string{
+			{"extensions.partialClone", "origin"},
+			{"remote.origin.promisor", "true"},
+			{"remote.origin.partialCloneFilter", "blob:none"},
+		} {
+			if _, err := git.Run(ctx, "config", config[0], config[1]); err != nil {
+				return fmt.Errorf("failed to configure blobless mirror at %s: %w", dir, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (ref *RemoteGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
