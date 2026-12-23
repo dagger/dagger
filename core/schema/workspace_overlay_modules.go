@@ -153,13 +153,7 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 
 	// Entries load concurrently, as a live workspace's modules do (see
 	// engine/server resolveModuleLoadBatch), and are reported in name order.
-	type entryLoad struct {
-		name     string
-		mod      dagql.ObjectResult[*core.Module]
-		relevant bool
-		err      error
-	}
-	var loads []*entryLoad
+	var loads []*overlayEntryLoad
 	jobs := parallel.New().WithTracing(false)
 	for _, name := range names {
 		if wanted != nil {
@@ -182,7 +176,7 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 			continue
 		}
 
-		load := &entryLoad{name: name}
+		load := &overlayEntryLoad{name: name, entry: entry}
 		loads = append(loads, load)
 		jobs = jobs.WithJob(name, func(ctx context.Context) error {
 			src, relevant, err := s.workspaceOverlayModuleSource(ctx, srv, parent, entry, configDir, configTouched, lockTouched, lookupCtx)
@@ -191,7 +185,7 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 				load.err = fmt.Errorf("module %q: %w", load.name, err)
 			case relevant:
 				load.relevant = true
-				load.mod, load.err = s.workspaceOverlayAsModule(ctx, srv, parent, src, load.name, entry, cfg.DefaultsFromDotEnv, legacyContextSource)
+				load.mod, load.err = s.workspaceOverlayAsModule(ctx, srv, src, load.name, entry, cfg.DefaultsFromDotEnv, legacyContextSource)
 			}
 			// Kept with the entry, so that every entry loads and the error
 			// reported doesn't depend on which failed first.
@@ -202,6 +196,25 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 		return nil, nil, err
 	}
 
+	return overlayLoadResults(loads, configDir, mode)
+}
+
+// overlayEntryLoad is what loading one workspace-config entry came to.
+type overlayEntryLoad struct {
+	name     string
+	entry    workspace.ModuleEntry
+	mod      dagql.ObjectResult[*core.Module]
+	relevant bool
+	err      error
+}
+
+// overlayLoadResults reports entry loads in their order. Unless mode is
+// best-effort, the first failed one fails them all.
+func overlayLoadResults(
+	loads []*overlayEntryLoad,
+	configDir string,
+	mode core.ModuleLoadMode,
+) ([]overlayModule, []core.ModuleLoadFailure, error) {
 	var loaded []overlayModule
 	var failures []core.ModuleLoadFailure
 	for _, load := range loads {
@@ -209,10 +222,9 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 			if !mode.BestEffort() {
 				return nil, nil, load.err
 			}
-			entry := cfg.Modules[load.name]
-			failure := core.ModuleLoadFailure{Name: load.name, Message: core.DescribeLoadFailure(load.err, core.ModuleLoadBestEffort), Entrypoint: entry.Main}
-			if workspace.IsLocalRef(entry.Source, "") {
-				failure.Dir = filepath.ToSlash(workspace.ResolveModuleEntrySource(configDir, entry.Source))
+			failure := core.ModuleLoadFailure{Name: load.name, Message: core.DescribeLoadFailure(load.err, core.ModuleLoadBestEffort), Entrypoint: load.entry.Main}
+			if workspace.IsLocalRef(load.entry.Source, "") {
+				failure.Dir = filepath.ToSlash(workspace.ResolveModuleEntrySource(configDir, load.entry.Source))
 			}
 			failures = append(failures, failure)
 			continue
@@ -230,7 +242,6 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 func (s *workspaceSchema) workspaceOverlayAsModule(
 	ctx context.Context,
 	srv *dagql.Server,
-	parent dagql.ObjectResult[*core.Workspace],
 	src dagql.ObjectResult[*core.ModuleSource],
 	name string,
 	entry workspace.ModuleEntry,
