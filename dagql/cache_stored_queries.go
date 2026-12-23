@@ -35,6 +35,29 @@ func (c *Cache) equivalentEntriesLocked(dig string) []uint64 {
 	return numbers
 }
 
+// HasEquivalentEntries reports whether EquivalentEntries would name an entry,
+// at a cost that doesn't grow with the class's entries, for a caller that asks
+// of each input of a term.
+func (c *Cache) HasEquivalentEntries(dig string) bool {
+	read := c.readGraphAs(workRemote)
+	defer read.Unlock()
+	return c.hasEquivalentEntriesLocked(dig)
+}
+
+// hasEquivalentEntriesLocked is HasEquivalentEntries. Requires egraphMu.
+func (c *Cache) hasEquivalentEntriesLocked(dig string) bool {
+	classID, ok := c.egraphDigestToClass[dig]
+	if !ok {
+		return false
+	}
+	for id := range c.outputEqClassResults.All(c.eqClassRootLocked(classID)) {
+		if c.resultsByID[id] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // TermEntries returns the numbers of the entries a call's term matches, as
 // the structural lookup matches it: its self digest over its inputs'
 // classes. They are the entries of the matching terms' output classes,

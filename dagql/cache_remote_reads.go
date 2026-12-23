@@ -42,6 +42,11 @@ func (r *RemoteReads) EquivalentEntries(dig string) []uint64 {
 	return r.c.equivalentEntriesLocked(dig)
 }
 
+// HasEquivalentEntries is Cache.HasEquivalentEntries, in the hold.
+func (r *RemoteReads) HasEquivalentEntries(dig string) bool {
+	return r.c.hasEquivalentEntriesLocked(dig)
+}
+
 // TermEntries is Cache.TermEntries, in the hold.
 func (r *RemoteReads) TermEntries(self digest.Digest, inputs []digest.Digest) []uint64 {
 	return r.c.termEntriesLocked(self, inputs)
