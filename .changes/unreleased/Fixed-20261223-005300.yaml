@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  Git run on a Directory, such as by `asGit`, now reads nothing outside it and runs no program that the repository's configuration names, such as a `core.fsmonitor` command or a `filter` driver
+  `Changeset.withChangesets` now follows renames, so a file that one changeset renames and another edits is merged at its new path.
+time: 2026-12-23T00:53:00.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15675"
