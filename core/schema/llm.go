@@ -416,18 +416,11 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	// The content-block message model is only visible to v1+ module views;
 	// installing the classes with a view filter also filters their generated
 	// ID/load fields and Env/Binding extensions.
-	srv.InstallObject(dagql.NewClass[*core.LLMMessage](srv).View(AfterVersion("v1.0.0-0")))
+	messageClass := srv.InstallObject(dagql.NewClass[*core.LLMMessage](srv).View(AfterVersion("v1.0.0-0"))).(dagql.Class[*core.LLMMessage])
 	srv.InstallObject(dagql.NewClass[*core.LLMContentBlock](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.LLMSkill](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.LLMMessageOrigin](srv).View(AfterVersion("v1.0.0-0")))
-	messageUsage := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (*core.LLMTokenUsage, error) {
-		return msg.TokenUsage, nil
-	}
 	dagql.Fields[*core.LLMMessage]{
-		dagql.Func("tokenUsage", messageUsage).View(BeforeVersion(core.LLMCompactionVersion)).
-			Doc("Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."),
-		dagql.Func("tokenUsage", messageUsage).View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."),
 		dagql.Func("compacted", func(_ context.Context, msg *core.LLMMessage, _ struct{}) (bool, error) {
 			return msg.Compacted, nil
 		}).View(AfterVersion(core.LLMCompactionVersion)).
@@ -440,6 +433,17 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc(`Who put this message on the record, when it arrived through an agent mailbox.`,
 				`Null for the user's own prompts and for everything the model or tools produced.`),
 	}.Install(srv)
+	// Keep tokenUsage after the reflected fields, as in released introspection
+	// snapshots. Field order contributes to generated client schema digests.
+	messageUsage := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (*core.LLMTokenUsage, error) {
+		return msg.TokenUsage, nil
+	}
+	messageClass.Install(
+		dagql.Func("tokenUsage", messageUsage).View(BeforeVersion(core.LLMCompactionVersion)).
+			Doc("Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."),
+		dagql.Func("tokenUsage", messageUsage).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."),
+	)
 	dagql.Fields[*core.LLMContentBlock]{
 		// Give the context visualizer a weight including nested media without
 		// transferring the bytes or duplicating the image estimator in the CLI.
