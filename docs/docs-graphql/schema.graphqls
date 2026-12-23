@@ -58,7 +58,11 @@ directive @generate on FIELD_DEFINITION
 """The item lookup function of a collection."""
 directive @get on FIELD_DEFINITION
 
-"""Filter directory contents using .gitignore-style glob patterns."""
+"""
+Leave out directory contents that match these glob patterns. A pattern that
+starts with `!` brings files back. The last pattern that matches a file or one
+of its parent directories decides.
+"""
 directive @ignorePatterns(patterns: [String!]!) on ARGUMENT_DEFINITION
 
 """The stored keys field of a collection."""

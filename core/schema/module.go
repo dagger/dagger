@@ -157,7 +157,7 @@ var moduleDirectives = []dagql.DirectiveSpec{
 	},
 	{
 		Name:        "ignorePatterns",
-		Description: dagql.FormatDescription(`Filter directory contents using .gitignore-style glob patterns.`),
+		Description: dagql.FormatDescription("Leave out directory contents that match these glob patterns. A pattern that starts with `!` brings files back. The last pattern that matches a file or one of its parent directories decides."),
 		Args: dagql.NewInputSpecs(
 			dagql.InputSpec{
 				Name: "patterns",

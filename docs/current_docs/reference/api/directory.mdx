@@ -56,10 +56,20 @@ files, you'll need to manually implement the same patterns in your Dagger
 Function.
 :::
 
-To implement a pre-call filter in your Dagger Function, add an `ignore` parameter to your `Directory` argument. The `ignore` parameter follows the [`.gitignore` syntax](https://git-scm.com/docs/gitignore). Some important points to keep in mind are:
+To implement a pre-call filter in your Dagger Function, add an `ignore` parameter to your `Directory` argument. The `ignore` parameter takes patterns like the ones in a [`.dockerignore` file](https://docs.docker.com/build/concepts/context/#dockerignore-files), which do not behave like `.gitignore` patterns. The `include` and `exclude` filters take the same patterns:
 
-- The order of arguments is significant: the pattern `"**", "!**"` includes everything but `"!**", "**"` excludes everything.
-- Prefixing a path with `!` negates a previous ignore: the pattern `"!foo"` has no effect, since nothing is previously ignored, while the pattern `"**", "!foo"` excludes everything except `foo`.
+- Each pattern is matched from the root of the directory: `node_modules` matches only there, while `**/node_modules` matches at any depth.
+- A pattern that matches a directory also matches everything in it.
+- A pattern that starts with `!` takes matches back.
+- Within one list, the last pattern that matches a file, or one of its parent directories, decides.
+
+In an `ignore` or `exclude` list, a pattern leaves files out and a `!` pattern brings them back. In an `include` list, a pattern selects files and a `!` pattern removes them from the selection. An `exclude` list can still leave out a file that an `include` list selects.
+
+These `ignore` lists show how the order of patterns matters:
+
+- `"**/*_test.go", "!examples"` leaves out every Go test file except the ones under `examples`.
+- `"**", "!foo"` leaves out everything except `foo`, while `"!foo"` alone has no effect, since nothing is left out yet.
+- `"**", "!**"` keeps everything, but `"!**", "**"` leaves out everything.
 
 <Tabs groupId="language" queryString="sdk">
 <TabItem value="go" label="Go">
