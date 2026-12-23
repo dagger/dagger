@@ -36,15 +36,15 @@ type llmArchive struct {
 	usage    LLMTokenUsage
 }
 
-func (u *LLMTokenUsage) add(other *LLMTokenUsage) {
+func (usage *LLMTokenUsage) add(other *LLMTokenUsage) {
 	if other == nil {
 		return
 	}
-	u.InputTokens += other.InputTokens
-	u.OutputTokens += other.OutputTokens
-	u.CachedTokenReads += other.CachedTokenReads
-	u.CachedTokenWrites += other.CachedTokenWrites
-	u.TotalTokens += other.TotalTokens
+	usage.InputTokens += other.InputTokens
+	usage.OutputTokens += other.OutputTokens
+	usage.CachedTokenReads += other.CachedTokenReads
+	usage.CachedTokenWrites += other.CachedTokenWrites
+	usage.TotalTokens += other.TotalTokens
 }
 
 // RetainedMessageCount is the length of the active prefix installed by
@@ -85,30 +85,44 @@ func (llm *LLM) MessageHistory(includeCompacted bool) []*LLMMessage {
 	return slices.DeleteFunc(history, func(m *LLMMessage) bool { return m == nil })
 }
 
+func (m *LLMMessage) isFinalAnswer() bool {
+	return m.Role == LLMMessageRoleAssistant && len(m.ToolCalls()) == 0
+}
+
+// CompactionBoundary is the exclusive end of the completed exchanges to
+// retire. Record it in the recipe: replay can fit the very same images to
+// a different default model, changing the cost of the last exchange.
+func (llm *LLM) CompactionBoundary() int {
+	last, previous := 0, 0
+	for i, msg := range llm.Messages {
+		if msg.isFinalAnswer() {
+			previous, last = last, i+1
+		}
+	}
+	if previous > 0 {
+		var recent int64
+		for _, msg := range llm.Messages[previous:last] {
+			recent += msg.estimateTokens()
+		}
+		if recent <= 8192 {
+			return previous
+		}
+	}
+	return last
+}
+
 // compactionMask selects messages to retire. Never cut inside an assistant
 // response (including signed thinking) or between its calls and results.
 // Since the last final answer, keep every request and correction verbatim,
 // but allow earlier tool batches in that very turn to be summarized.
-func compactionMask(messages []*LLMMessage) []bool {
-	lastAnswer, previousAnswer, lastAssistant := -1, -1, -1
+func compactionMask(messages []*LLMMessage, boundary int) []bool {
+	lastAnswer, lastAssistant := -1, -1
 	for i, msg := range messages {
 		if msg.Role == LLMMessageRoleAssistant {
 			lastAssistant = i
 			if len(msg.ToolCalls()) == 0 {
-				previousAnswer, lastAnswer = lastAnswer, i
+				lastAnswer = i
 			}
-		}
-	}
-	// Keep a recent complete exchange as well when there's older work
-	// to summarize and doing so won't carry a large result forward.
-	through := lastAnswer
-	if previousAnswer >= 0 {
-		var recent int64
-		for _, msg := range messages[previousAnswer+1 : lastAnswer+1] {
-			recent += msg.estimateTokens()
-		}
-		if recent <= 8192 {
-			through = previousAnswer
 		}
 	}
 	mask := make([]bool, len(messages))
@@ -119,19 +133,27 @@ func compactionMask(messages []*LLMMessage) []bool {
 		case LLMMessageRoleSummary:
 			mask[i] = true
 		default:
-			mask[i] = i <= through || (i > lastAnswer && i < lastAssistant && (msg.Role == LLMMessageRoleAssistant || msg.IsToolResult()))
+			mask[i] = i < boundary || (i > lastAnswer && i < lastAssistant && (msg.Role == LLMMessageRoleAssistant || msg.IsToolResult()))
 		}
 	}
 	return mask
 }
 
 // WithCompaction installs a supplied handoff without calling a model. It is
-// also the pure selector recorded by generated compactions for ID replay.
+// also used outside the schema where there's no recipe to replay.
 func (llm *LLM) WithCompaction(summary string, usage LLMTokenUsage) (*LLM, error) {
+	return llm.WithCompactionAt(summary, usage, llm.CompactionBoundary())
+}
+
+// WithCompactionAt installs a handoff at its recorded exchange boundary.
+func (llm *LLM) WithCompactionAt(summary string, usage LLMTokenUsage, boundary int) (*LLM, error) {
 	if strings.TrimSpace(summary) == "" {
 		return nil, fmt.Errorf("empty compaction summary")
 	}
-	mask := compactionMask(llm.Messages)
+	if boundary < 0 || boundary > len(llm.Messages) || boundary > 0 && !llm.Messages[boundary-1].isFinalAnswer() {
+		return nil, fmt.Errorf("invalid compaction boundary %d", boundary)
+	}
+	mask := compactionMask(llm.Messages, boundary)
 	chunk := &llmArchive{previous: llm.archive}
 	if llm.archive != nil {
 		chunk.end = llm.archive.end
@@ -252,8 +274,8 @@ Include:
 
 Be concise, structured, and focused on helping the next LLM seamlessly continue the work.`
 
-func (llm *LLM) historyToSummarize() []*LLMMessage {
-	mask := compactionMask(llm.Messages)
+func (llm *LLM) historyToSummarize(boundary int) []*LLMMessage {
+	mask := compactionMask(llm.Messages, boundary)
 	var history []*LLMMessage
 	var hasWork bool
 	for i, msg := range llm.Messages {
@@ -301,13 +323,31 @@ func (llm *LLM) summaryRequest(history []*LLMMessage, window int64) ([]*LLMMessa
 // a live agent must commit even though it cannot install the handoff.
 var ErrDiscardedCompaction = errors.New("model did not return a usable compaction summary")
 
+func (llm *LLM) prepareStepMessages(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *LLMEndpoint, approval *llmStepApproval, maxTokens int) (dagql.ObjectResult[*LLM], []*LLMMessage, error) {
+	messages := renderMessagesForModel(llm.Messages)
+	threshold := llm.compaction.threshold(ep, maxTokens)
+	if threshold <= 0 || estimateOccupiedContextTokens(messages) < threshold {
+		return inst, messages, nil
+	}
+	next, err := llm.compact(ctx, inst, ep, approval, true)
+	if err != nil {
+		return next, nil, fmt.Errorf("auto-compact: %w", err)
+	}
+	messages = renderMessagesForModel(next.Self().Messages)
+	if window := ep.ContextWindow; window > 0 && estimateOccupiedContextTokens(messages) >= window {
+		return next, nil, fmt.Errorf("active context still exceeds the %d token window after compaction; reduce pending input or switch models", window)
+	}
+	return next, messages, nil
+}
+
 // Compact is the manual counterpart of the single pre-request check in Step.
 func (llm *LLM) Compact(ctx context.Context, inst dagql.ObjectResult[*LLM]) (dagql.ObjectResult[*LLM], error) {
 	return llm.compact(ctx, inst, nil, &llmStepApproval{}, false)
 }
 
 func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *LLMEndpoint, approval *llmStepApproval, automatic bool) (dagql.ObjectResult[*LLM], error) {
-	history := llm.historyToSummarize()
+	boundary := llm.CompactionBoundary()
+	history := llm.historyToSummarize(boundary)
 	if len(history) == 0 {
 		return inst, nil
 	}
@@ -350,7 +390,10 @@ func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *
 	if err != nil {
 		return inst, err
 	}
-	args := []dagql.NamedInput{{Name: "summary", Value: dagql.String(summary)}}
+	args := []dagql.NamedInput{
+		{Name: "summary", Value: dagql.String(summary)},
+		{Name: "boundary", Value: dagql.Opt(dagql.Int(boundary))},
+	}
 	if discard {
 		args = append(args, dagql.NamedInput{Name: "discard", Value: dagql.Boolean(true)})
 	}

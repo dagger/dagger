@@ -139,6 +139,70 @@ func TestCompactionProtectsOversizedPendingInput(t *testing.T) {
 	require.Equal(t, huge, kept.Self().Messages[2].ToolResultContent())
 }
 
+func TestCompactionReplayAcrossImageLimits(t *testing.T) {
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1920, 1080))))
+	content := func(blocks ...any) dagql.Selector {
+		input, err := (dagql.ArrayInput[dagql.InputObject[core.LLMContentBlockInput]]{}).Decoder().DecodeInput(blocks)
+		require.NoError(t, err)
+		return dagql.Selector{Field: "withContent", Args: []dagql.NamedInput{{Name: "content", Value: input}}}
+	}
+	answer := func(text string) dagql.Selector {
+		sel := content(map[string]any{"kind": "TEXT", "text": text})
+		sel.Field = "withResponse"
+		return sel
+	}
+	shot := map[string]any{"kind": "IMAGE", "mimeType": "image/png", "data": dagql.Bytes(buf.Bytes())}
+	// Six screenshots fit the recent-exchange budget only after Sonnet's
+	// downscaling. Neither replay direction should change what was retired.
+	const sonnet, opus = "claude-sonnet-4-6", "claude-opus-4-7"
+	for _, tc := range []struct {
+		from, to string
+		active   int
+	}{{sonnet, opus, 3}, {opus, sonnet, 1}} {
+		for _, op := range []string{"withCompaction", "compact"} {
+			t.Run(tc.from+"/"+op, func(t *testing.T) {
+				config, env, requests := compactionProvider(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+					compactionReply(w, "handoff", "")
+				})
+				config.DefaultProvider, config.DefaultModel = "anthropic", tc.from
+				ctx, dag, _ := newLiveLLMMetadataTest(t, false, config, env)
+				compact := dagql.Selector{Field: op}
+				if op == "withCompaction" {
+					compact.Args = []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}
+				}
+				var result dagql.ObjectResult[*core.LLM]
+				require.NoError(t, dag.Select(ctx, dag.Root(), &result, compactionSeed()[0],
+					dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{{Name: "model", Value: dagql.String("")}}},
+					dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("old")}}}, answer("done"),
+					content(shot, shot, shot, shot, shot, shot), answer("recent"), compact))
+				require.Len(t, result.Self().Messages, tc.active)
+				recipe, err := result.RecipeID(ctx)
+				require.NoError(t, err)
+				other := *config
+				other.DefaultModel = tc.to
+				ctx, dag, _ = newLiveLLMMetadataTest(t, false, &other, env)
+				loaded, err := dag.Load(ctx, recipe)
+				require.NoError(t, err)
+				restored := loaded.(dagql.ObjectResult[*core.LLM]).Self()
+				require.Len(t, restored.MessageHistory(true), 5)
+				require.Len(t, restored.Messages, tc.active)
+				require.Equal(t, "handoff", restored.Messages[0].TextContent())
+				if tc.active == 3 {
+					require.Len(t, restored.Messages[1].Content, 6)
+					require.Equal(t, "recent", restored.Messages[2].TextContent())
+				}
+				if op == "compact" {
+					require.Len(t, requests(), 1)
+					require.Equal(t, tc.active == 1, strings.Contains(requests()[0], "recent"))
+				} else {
+					require.Empty(t, requests())
+				}
+			})
+		}
+	}
+}
+
 func TestAutoCompactionRetiresScreenshots(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1000, 750))))

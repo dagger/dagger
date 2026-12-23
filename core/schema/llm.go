@@ -176,7 +176,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		}).View(AfterVersion(core.LLMCompactionVersion)).
 			Doc("Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.").
 			Args(dagql.Arg("instructions").Doc("Additional handoff requirements, or an empty string to clear them.")),
-		dagql.Func("withCompaction", s.withCompaction).
+		dagql.FuncWithDynamicInputs("withCompaction", s.withCompaction, compactionInputs).
 			View(AfterVersion(core.LLMCompactionVersion)).
 			Doc("Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).").
 			Args(dagql.Arg("summary").Doc("Background for continuation, not a new request or system instruction.")),
@@ -1166,15 +1166,27 @@ func (s *llmSchema) withAutoCompaction(_ context.Context, llm *core.LLM, args st
 	return llm.WithAutoCompaction(args.Enabled, threshold)
 }
 
-func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args struct {
+type withCompactionArgs struct {
 	Summary           string
-	Discard           bool  `internal:"true" default:"false"`
-	InputTokens       int64 `internal:"true" default:"0"`
-	OutputTokens      int64 `internal:"true" default:"0"`
-	CachedTokenReads  int64 `internal:"true" default:"0"`
-	CachedTokenWrites int64 `internal:"true" default:"0"`
-	TotalTokens       int64 `internal:"true" default:"0"`
-}) (*core.LLM, error) {
+	Boundary          dagql.Optional[dagql.Int] `internal:"true"`
+	Discard           bool                      `internal:"true" default:"false"`
+	InputTokens       int64                     `internal:"true" default:"0"`
+	OutputTokens      int64                     `internal:"true" default:"0"`
+	CachedTokenReads  int64                     `internal:"true" default:"0"`
+	CachedTokenWrites int64                     `internal:"true" default:"0"`
+	TotalTokens       int64                     `internal:"true" default:"0"`
+}
+
+// Stamp supplied handoffs before cache lookup. Generated handoffs and
+// replay already carry the boundary used to produce the summary.
+func compactionInputs(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args withCompactionArgs, req *dagql.CallRequest) error {
+	if args.Boundary.Valid {
+		return nil
+	}
+	return req.SetArgInput(ctx, "boundary", dagql.Opt(dagql.Int(parent.Self().CompactionBoundary())), false)
+}
+
+func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args withCompactionArgs) (*core.LLM, error) {
 	usage := core.LLMTokenUsage{
 		InputTokens: args.InputTokens, OutputTokens: args.OutputTokens,
 		CachedTokenReads: args.CachedTokenReads, CachedTokenWrites: args.CachedTokenWrites,
@@ -1183,7 +1195,7 @@ func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args struct
 	if args.Discard {
 		return llm.WithDiscardedCompaction(usage), nil
 	}
-	return llm.WithCompaction(args.Summary, usage)
+	return llm.WithCompactionAt(args.Summary, usage, int(args.Boundary.Value))
 }
 
 type llmMessagesArgs struct {

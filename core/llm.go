@@ -1930,19 +1930,11 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 	// The mailbox has drained, the previous tool batch has settled, and
 	// no tool bindings have been touched yet. Make at most one handoff
 	// here, whether driven by step, loop or a spawned agent.
-	messagesToSend := renderMessagesForModel(llm.Messages)
-	if threshold := llm.compaction.threshold(endpoint, maxTokens); threshold > 0 && estimateOccupiedContextTokens(messagesToSend) >= threshold {
-		inst, err = llm.compact(ctx, inst, endpoint, &approval, true)
-		if err != nil {
-			return inst, fmt.Errorf("auto-compact: %w", err)
-		}
-		llm = inst.Self()
-		messagesToSend = renderMessagesForModel(llm.Messages)
-		if window := endpoint.ContextWindow; window > 0 && estimateOccupiedContextTokens(messagesToSend) >= window {
-			return inst, fmt.Errorf("active context still exceeds the %d token window after compaction; reduce pending input or switch models", window)
-		}
+	inst, messagesToSend, err := llm.prepareStepMessages(ctx, inst, endpoint, &approval, maxTokens)
+	if err != nil {
+		return inst, err
 	}
-	llm = llm.Clone()
+	llm = inst.Self().Clone()
 
 	// Capture the bound state entering this step before anything can mutate it
 	// on this step's transient MCP clone - building the tool list already
