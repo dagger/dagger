@@ -95,7 +95,7 @@ func (c *Cache) storedCallsLocked(held *HeldBy, terms *namedTerms, res *sharedRe
 	if len(res.keptCallsLocked()) == 0 {
 		return false
 	}
-	if c.newCallsSent(held, nowUnix, nil).hasLocked(terms, res) {
+	if c.newCallsSent(held, nowUnix, nil).hadCallsLocked(terms, res) {
 		return false
 	}
 	for _, group := range c.keptCallTermsLocked(res) {
