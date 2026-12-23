@@ -50,6 +50,8 @@ type gitSchema struct {
 	walkRevision func(ctx context.Context, repo *core.GitRepository, base *gitutil.Ref, rev gitutil.Revision) (string, error)
 	// shortSHA overrides GitRepository.ResolveShortSHA in tests.
 	shortSHA func(ctx context.Context, repo *core.GitRepository, prefix string) (string, error)
+	// mergeBase overrides core.MergeBase in tests.
+	mergeBase func(ctx context.Context, ref, other *core.GitRef) (*core.GitRef, error)
 }
 
 func (s *gitSchema) Install(srv *dagql.Server) {
@@ -2253,6 +2255,22 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		return inst, err
 	}
 
+	return inst.WithDigestOver(ctx, gitRefContentDigest(ctx, gitRefIdentity, repo, ref))
+}
+
+// The kinds of result that gitRefContentDigest identifies, which are never one
+// to the cache.
+const (
+	gitRefIdentity            = "gitRef"
+	gitCommonAncestorIdentity = "gitCommonAncestor"
+)
+
+// gitRefContentDigest identifies a ref by what it holds, so that refs resolved
+// by different calls are one to the cache: the commit and name, the
+// repository's URL and routing, and the credentials it was read with. kind keeps
+// apart results that hold the same and must not stand in for each other. It is
+// for dagql.Result.WithDigestOver.
+func gitRefContentDigest(ctx context.Context, kind string, repo *core.GitRepository, ref *gitutil.Ref) func(dagql.InputDigests) (digest.Digest, error) {
 	// all the same as in git, but instead of the *remote* details, just use
 	// the *ref* details
 	// if the upstream remote changes in a ref we don't care about, it
@@ -2260,7 +2278,7 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 	dgstInputs := []string{
 		// Discriminate from the GitCommit and tree Directory digests, which
 		// hash the same url + SHA + bool inputs for a different result type.
-		"gitRef",
+		kind,
 		repo.URL.Value.String(),
 		string(ref.Digest()),
 		strconv.FormatBool(repo.DiscardGitDir),
@@ -2273,13 +2291,13 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 	if repo.UpstreamRemote != nil {
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
-	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+	return func(digests dagql.InputDigests) (digest.Digest, error) {
 		backendInputs, err := repositoryBackendDigestInputs(ctx, digests, repo)
 		if err != nil {
 			return "", err
 		}
 		return hashutil.HashStrings(slices.Concat(dgstInputs, backendInputs)...), nil
-	})
+	}
 }
 
 // loadRefListing returns the listing that a ref name is resolved in. A scoped
@@ -3831,11 +3849,28 @@ func (s *gitSchema) commonAncestor(
 		return inst, err
 	}
 
-	result, err := core.MergeBase(ctx, parent.Self(), other.Self())
+	mergeBase := s.mergeBase
+	if mergeBase == nil {
+		mergeBase = core.MergeBase
+	}
+	result, err := mergeBase(ctx, parent.Self(), other.Self())
 	if err != nil {
 		return inst, err
 	}
-	return dagql.NewObjectResultForCurrentCall(ctx, srv, result)
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, result)
+	if err != nil {
+		return inst, err
+	}
+	// The ancestor found for a later HEAD is the one found before, so what was
+	// read of it, such as its checkout, is reused. The digest leaves out the
+	// services the remote is reached through and its known hosts, so an
+	// ancestor reached with either keeps its own identity, rather than stand in
+	// for one reached another way. Nor is an ancestor one with a ref: a
+	// detached HEAD holds the same, and may be reached with them.
+	if remote, ok := result.Repo.Self().Backend.(*core.RemoteGitRepository); ok && (len(remote.Services) > 0 || remote.SSHKnownHosts != "") {
+		return inst, nil
+	}
+	return inst.WithDigestOver(ctx, gitRefContentDigest(ctx, gitCommonAncestorIdentity, result.Repo.Self(), result.Ref))
 }
 
 type gitLogArgs struct {

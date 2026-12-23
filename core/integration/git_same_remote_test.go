@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"strings"
 	"time"
 
 	"dagger.io/dagger"
@@ -13,9 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// sameRemoteRepo is a repository whose main and feature branches diverge from
-// its first commit. marker keeps its commits, and so every result read from
-// them, apart from any other test's.
+// sameRemoteRepo is a repository whose main, feature and other branches diverge
+// from its first commit, which release points at. marker keeps its commits, and
+// so every result read from them, apart from any other test's.
 func sameRemoteRepo(c *dagger.Client, marker string) *core.Directory {
 	return core.NewQuery(c).Container().From(alpineImage).
 		WithExec([]string{"apk", "add", "git"}).
@@ -25,6 +26,10 @@ func sameRemoteRepo(c *dagger.Client, marker string) *core.Directory {
 		WithExec([]string{"sh", "-ec", `
 			git init -q -b main
 			echo one > a.txt; git add .; git commit -qm one
+			git branch release
+			git checkout -qb other
+			echo other > d.txt; git add .; git commit -qm other
+			git checkout -q main
 			git checkout -qb feature
 			echo feature > a.txt; echo new > b.txt; git add .; git commit -qm feature
 			git checkout -q main
@@ -37,13 +42,18 @@ func sameRemoteRepo(c *dagger.Client, marker string) *core.Directory {
 // compared: repositories joined into a private one, and tree diffs made by Git
 // or given up on in favor of walking the trees.
 type gitComparisonSpans struct {
-	joins, diffs int
-	fallbacks    []string
+	joins, diffs, ancestors, checkouts int
+	fallbacks                          []string
 }
 
 func readGitComparisonSpans(db *dagui.DB) (found gitComparisonSpans) {
 	for _, span := range db.Spans.Order {
+		if strings.HasPrefix(span.Name, "git checkout ") {
+			found.checkouts++
+		}
 		switch span.Name {
+		case "GitRef.commonAncestor":
+			found.ancestors++
 		case "copying git objects: join":
 			found.joins++
 		case "diff git trees":
@@ -123,5 +133,108 @@ func (GitSuite) TestGitSameRemoteComparisons(ctx context.Context, t *testctx.T) 
 			sink.read(func(db *dagui.DB) { spans = readGitComparisonSpans(db) })
 			assert.NotZero(ct, spans.joins, "refs with different credentials skipped refJoin")
 		}, time.Minute, 100*time.Millisecond)
+	})
+
+	// The common ancestor found for a later head is the ref found for an
+	// earlier one, so what was read of it, such as its checkout, isn't read
+	// again: what a second `check --since` does for its base.
+	t.Run("a common ancestor's tree", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		password := rand.Text()
+		svc, _ := gitSmartHTTPServiceDirAuth(ctx, t, c, "",
+			makeGitDir(c, sameRemoteRepo(c, rand.Text()), "main"), "",
+			core.NewQuery(c).SetSecret("server-password", password))
+		url := "http://" + startedServiceIP(ctx, t, c, svc) + "/repo.git"
+
+		// Each session brings the credential itself.
+		repo := func(c *dagger.Client, authenticated bool) *core.GitRepository {
+			var opts core.GitOpts
+			if authenticated {
+				opts.HTTPAuthToken = core.NewQuery(c).SetSecret("token", password)
+			}
+			return core.NewQuery(c).Git(url, opts)
+		}
+		ancestorTree := func(c *dagger.Client, branch string, authenticated bool) *core.Directory {
+			git := repo(c, authenticated)
+			return git.Branch(branch).CommonAncestor(git.Branch("main")).Tree()
+		}
+		spansOf := func(branch string) gitComparisonSpans {
+			sink := newAgentTraceSink(t)
+			c := connect(ctx, t, sink.clientOpts()...)
+			entries, err := ancestorTree(c, branch, true).Entries(ctx)
+			require.NoError(t, err)
+			require.Contains(t, entries, ".git/")
+			require.NoError(t, c.Close())
+			var spans gitComparisonSpans
+			require.EventuallyWithT(t, func(ct *assert.CollectT) {
+				sink.read(func(db *dagui.DB) { spans = readGitComparisonSpans(db) })
+				assert.NotZero(ct, spans.ancestors, "the session's trace shows no commonAncestor")
+			}, time.Minute, 100*time.Millisecond)
+			return spans
+		}
+
+		require.NotZero(t, spansOf("feature").checkouts, "the trace shows no checkout of the ancestor")
+		require.Zero(t, spansOf("other").checkouts, "the same ancestor was checked out again")
+
+		// A caller still needs credentials of its own for it.
+		_, err := ancestorTree(connect(ctx, t), "other", false).Entries(ctx)
+		requireErrOut(t, err, "git authentication failed")
+
+		// A branch at the same commit is still checked out as that branch.
+		c2 := connect(ctx, t)
+		out, err := core.NewQuery(c2).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			WithMountedDirectory("/src", repo(c2, true).Branch("release").Tree()).
+			WithWorkdir("/src").
+			WithExec([]string{"sh", "-ec", "git symbolic-ref HEAD; git remote get-url origin"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "refs/heads/release\n"+url+"\n", out)
+	})
+
+	// A ref is identified without the service it is reached through, so the
+	// ancestor found through one caller's service must not stand in for the one
+	// another caller finds through its own.
+	t.Run("a common ancestor through another service", func(ctx context.Context, t *testctx.T) {
+		const hostname = "git-ancestor-service"
+		// Fixed dates give both repositories the same commits.
+		setup := "echo " + rand.Text() + " > a && git add -A && git commit -qm a && " +
+			"git checkout -qb x && echo x > x && git add -A && git commit -qm x && " +
+			"git checkout -qb y main && echo y > y && git add -A && git commit -qm y"
+
+		// session opens a session with a service of its own, holding setup and
+		// the tags, and lists the tags of the repository of the common ancestor
+		// of the branches, found in the order given.
+		session := func(first, second string, tags ...string) []string {
+			c := connect(ctx, t)
+			repoDir := core.NewQuery(c).Container().From(alpineImage).
+				WithExec([]string{"apk", "add", "git", "git-daemon"}).
+				With(gitUserConfig).
+				WithEnvVariable("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z").
+				WithEnvVariable("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z").
+				WithWorkdir("/src").
+				WithExec([]string{"sh", "-ec", "git init -q -b main && " + setup})
+			for _, tag := range tags {
+				repoDir = repoDir.WithExec([]string{"git", "tag", tag, "main"})
+			}
+			shas, err := repoDir.WithExec([]string{"git", "rev-parse", first, second}).Stdout(ctx)
+			require.NoError(t, err)
+			sha := strings.Fields(shas)
+			require.Len(t, sha, 2)
+			svc := repoDir.
+				WithExec([]string{"git", "clone", "-q", "--bare", "/src", "/root/srv/repo.git"}).
+				WithExposedPort(9418).
+				WithDefaultArgs([]string{"git", "daemon", "--verbose", "--export-all", "--base-path=/root/srv"}).
+				AsService().
+				WithHostname(hostname)
+			repo := core.NewQuery(c).Git("git://"+hostname+"/repo.git", core.GitOpts{ExperimentalServiceHost: svc})
+			got, err := repo.Ref(sha[0]).CommonAncestor(repo.Ref(sha[1])).AsRepository().Tags(ctx)
+			require.NoError(t, err)
+			return got
+		}
+
+		require.Equal(t, []string{"v1"}, session("x", "y", "v1"))
+		// The first session is still open, holding what it found.
+		require.Equal(t, []string{"v1", "v2"}, session("y", "x", "v1", "v2"))
 	})
 }
