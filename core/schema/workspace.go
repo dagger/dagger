@@ -1515,7 +1515,8 @@ func gitSparseReadRoot(
 			return root, true, nil
 		}
 		// The read is made now, so failing to fetch its files is its failure.
-		if err := cache.Evaluate(ctx, root); err != nil {
+		// A read another engine made has nothing left to fetch.
+		if err := cache.Sync(ctx, root); err != nil {
 			return full, false, err
 		}
 	}
