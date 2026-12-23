@@ -29,6 +29,10 @@ type matcher struct {
 	// a pattern can match anywhere. Only PathTree walks by them; see
 	// mayHoldIncluded.
 	includeHeads []string
+
+	// reincludes describes where each "!" exclude pattern can match. See
+	// excludesAllBeneath.
+	reincludes []reinclude
 }
 
 type matchState struct {
@@ -37,7 +41,26 @@ type matchState struct {
 
 	// includeMatched is whether the include patterns alone matched the path.
 	includeMatched bool
+	// excluded is whether the exclude patterns rejected the path.
+	excluded bool
 }
+
+// reinclude is where one "!" exclude pattern can match: the path head alone if
+// the pattern is literal, and otherwise only paths on the branch of head, its
+// literal leading directories ("" when it can match anywhere).
+type reinclude struct {
+	head    string
+	literal bool
+}
+
+// patternChars are the characters that keep a pattern component from matching
+// only itself.
+var patternChars = func() string {
+	if filepath.Separator == '\\' {
+		return "*[]?^"
+	}
+	return `*[]?^\`
+}()
 
 // newMatcher returns the matcher for a copy out of the source mounted at
 // root, whose boundary (see BoundedRootPath) is the directory its gitignore
@@ -65,10 +88,6 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 		}
 		m.include = pm
 
-		patternChars := "*[]?^"
-		if filepath.Separator != '\\' {
-			patternChars += `\`
-		}
 		m.onlyPrefixIncludes = true
 		for _, p := range pm.Patterns() {
 			if !p.Exclusion() && strings.ContainsAny(patternWithoutTrailingGlob(p), patternChars) {
@@ -76,7 +95,7 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 				break
 			}
 		}
-		m.includeHeads = includeHeads(pm.Patterns(), patternChars)
+		m.includeHeads = includeHeads(pm.Patterns())
 	}
 	if len(filter.Exclude) > 0 {
 		pm, err := patternmatcher.New(filter.Exclude)
@@ -84,6 +103,11 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 			return nil, err
 		}
 		m.exclude = pm
+		for _, p := range pm.Patterns() {
+			if p.Exclusion() {
+				m.reincludes = append(m.reincludes, newReinclude(p.String()))
+			}
+		}
 	}
 	if filter.Gitignore {
 		m.gitignoreRoot = filepath.Join(root, boundary)
@@ -96,29 +120,69 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 	return m, nil
 }
 
+// newReinclude describes where the "!" pattern can match.
+func newReinclude(pattern string) reinclude {
+	head, literal := literalHead(pattern)
+	// A pattern that isn't literal can become a regexp that matches paths not
+	// starting with head: moby leaves "{" and "|" unescaped, drops a leading
+	// byte order mark, and U+FFFD matches any byte that isn't UTF-8.
+	if !literal && strings.ContainsAny(pattern, "{|\ufeff\ufffd") {
+		head = ""
+	}
+	return reinclude{head: head, literal: literal}
+}
+
+// literalHead returns the components of pattern before the first one with a
+// pattern character, and whether those are all of it.
+func literalHead(pattern string) (head string, whole bool) {
+	parts := strings.Split(filepath.ToSlash(pattern), "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, patternChars) {
+			return strings.Join(parts[:i], "/"), false
+		}
+	}
+	return strings.Join(parts, "/"), true
+}
+
 // includeHeads returns the literal leading directories of the include
-// patterns: the components of each before the first one with a pattern
-// character. It's nil when a pattern has no such directory, so it can match
+// patterns. It's nil when a pattern has no such directory, so it can match
 // anywhere.
-func includeHeads(patterns []*patternmatcher.Pattern, patternChars string) []string {
+func includeHeads(patterns []*patternmatcher.Pattern) []string {
 	var heads []string
 	for _, p := range patterns {
 		if p.Exclusion() {
 			continue
 		}
-		var literal []string
-		for _, part := range strings.Split(filepath.ToSlash(p.String()), "/") {
-			if part == "" || part == "." || part == ".." || strings.ContainsAny(part, patternChars) {
-				break
-			}
-			literal = append(literal, part)
-		}
-		if len(literal) == 0 {
+		head, _ := literalHead(p.String())
+		if head == "" {
 			return nil
 		}
-		heads = append(heads, strings.Join(literal, "/"))
+		heads = append(heads, head)
 	}
 	return heads
+}
+
+// excludesAllBeneath reports whether the exclude patterns reject every path
+// beneath the directory rel, which matched as state.
+//
+// The matcher carries each pattern a directory matched down to everything
+// beneath it, so an excluded directory's descendants stay excluded unless a "!"
+// pattern newly matches one of them. A "!" pattern counts wherever it stands in
+// the list: the matcher skips, and doesn't carry down, an exclude pattern that
+// follows one already matched, so an earlier "!" pattern can still win below.
+func (m *matcher) excludesAllBeneath(rel string, state matchState) bool {
+	if !state.excluded {
+		return false
+	}
+	for _, r := range m.reincludes {
+		if strings.HasPrefix(r.head, rel+"/") {
+			return false
+		}
+		if !r.literal && (r.head == "" || r.head == rel || strings.HasPrefix(rel, r.head+"/")) {
+			return false
+		}
+	}
+	return true
 }
 
 // mayHoldIncluded reports whether the directory rel can hold a path the
@@ -148,7 +212,13 @@ func (m *matcher) shouldDescend(rel string, state matchState) bool {
 			return false
 		}
 	}
-	if rel == "" || m.include == nil || !m.onlyPrefixIncludes || state.includeMatched {
+	if rel == "" {
+		return true
+	}
+	if m.excludesAllBeneath(filepath.ToSlash(rel), state) {
+		return false
+	}
+	if m.include == nil || !m.onlyPrefixIncludes || state.includeMatched {
 		return true
 	}
 	// Same rule as internal/fsutil's filterFS: skip the directory unless some
@@ -203,6 +273,7 @@ func (m *matcher) includePath(rel string, abs string, isDir bool, parent matchSt
 	if m.exclude != nil {
 		excluded, excludeInfo, err := m.exclude.MatchesUsingParentResults(rel, parent.exclude)
 		state.exclude = excludeInfo
+		state.excluded = excluded
 		if err != nil {
 			return false, state, err
 		}

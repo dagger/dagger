@@ -99,6 +99,13 @@ func TestPathTreeSelectsWhatCopySelects(t *testing.T) {
 		{"/", Filter{Include: []string{"."}}},
 		{"/", Filter{Include: []string{"/a/*.txt"}}},
 		{"/a", Filter{Include: []string{"b/c/*.go"}}},
+		// Excludes that leave whole directories unread.
+		{"/", Filter{Exclude: []string{"a/**"}}},
+		{"/", Filter{Exclude: []string{"**", "!a/b/c/deep.txt"}}},
+		{"/", Filter{Exclude: []string{".dagger", "!.dagger/modules/one/main.go"}}},
+		{"/", Filter{Exclude: []string{"*", "!a", "**/c"}}},
+		{"/", Filter{Include: []string{"**/*.go"}, Exclude: []string{".dagger/modules/one/**", "a/b/**"}}},
+		{"/a", Filter{Exclude: []string{"b/**"}}},
 	} {
 		dstRoot := filepath.Join(t.TempDir(), "dst")
 		require.NoError(t, os.Mkdir(dstRoot, 0o755))
