@@ -480,7 +480,7 @@ func (cli *CliDev) publishPackageManagers(
 		return gh.writeVersionedContent(ctx, githubOrgName, "homebrew-tap", "dagger.rb", homebrew, "main", "Brew formula update for dagger version "+tag, version, homebrewVersionRe)
 	})
 	jobs = jobs.WithJob("publish nix", func(ctx context.Context) error {
-		nixArchives, err := cli.releaseNixArchives(ctx, dist, tag, checksums)
+		nixArchives, err := cli.releaseNixArchives(tag, checksums)
 		if err != nil {
 			return err
 		}

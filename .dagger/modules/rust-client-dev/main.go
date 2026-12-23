@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"dagger.io/dagger/core"
@@ -22,7 +23,6 @@ const (
 	rustGeneratedClientFilePath = "crates/dagger-sdk/src/gen.rs"
 
 	rustSdkCrate     = "dagger-sdk"
-	cargoEditVersion = "0.13.0"
 	cargoChefVersion = "0.1.62"
 
 	mockCargoRegistryName = "mock"
@@ -191,36 +191,24 @@ func (t *RustClientDev) ReleaseDryRun(
 	sourceTag string,
 ) (err error) {
 	version := strings.TrimPrefix(sourceTag, "sdk/rust/")
-	versionFlag := strings.TrimPrefix(version, "v")
-	targetVersion := versionFlag
+	targetVersion := strings.TrimPrefix(version, "v")
 	if !semver.IsValid(version) {
-		// just pick any version, it's a dry-run
-		versionFlag = "--bump=rc"
-	}
-
-	base := t.releaseContainer(versionFlag).
-		WithExec([]string{"cargo", "publish", "-p", rustSdkCrate, "-v", "--all-features", "--dry-run"})
-
-	// if the version is not a valid semver, use the one from the Cargo.toml
-	// to compare with.
-	if !semver.IsValid(version) {
-		cargoToml, err := base.File("Cargo.toml").Contents(ctx)
+		// just pick any version, it's a dry-run: the next release candidate
+		cargoToml, err := t.Source().File("Cargo.toml").Contents(ctx)
 		if err != nil {
 			return err
 		}
-		var config struct {
-			Workspace struct {
-				Package struct {
-					Version string
-				}
-			}
-		}
-		_, err = toml.Decode(cargoToml, &config)
+		targetVersion, err = nextReleaseCandidate(cargoToml)
 		if err != nil {
 			return err
 		}
-		targetVersion = config.Workspace.Package.Version
 	}
+
+	ctr, err := t.releaseContainer(ctx, targetVersion)
+	if err != nil {
+		return err
+	}
+	base := ctr.WithExec([]string{"cargo", "publish", "-p", rustSdkCrate, "-v", "--all-features", "--dry-run"})
 
 	// check we created the right files
 	_, err = base.Directory(fmt.Sprintf("./target/package/dagger-sdk-%s", targetVersion)).Sync(ctx)
@@ -264,12 +252,14 @@ func (t *RustClientDev) Release(
 	cargoRegistryIndex string,
 ) (err error) {
 	version := strings.TrimPrefix(sourceTag, "sdk/rust/")
-	versionFlag := strings.TrimPrefix(version, "v")
 	if !semver.IsValid(version) {
 		return fmt.Errorf("invalid version %q", version)
 	}
 
-	ctr := t.releaseContainer(versionFlag)
+	ctr, err := t.releaseContainer(ctx, strings.TrimPrefix(version, "v"))
+	if err != nil {
+		return err
+	}
 	args := []string{"cargo", "publish", "-p", rustSdkCrate, "-v", "--all-features"}
 	if cargoRegistryIndex != "" {
 		// Cargo alternate registries are configured through
@@ -289,14 +279,73 @@ func (t *RustClientDev) Release(
 	return err
 }
 
-func (t *RustClientDev) releaseContainer(
-	versionFlag string,
-) *dagger.Container {
-	return t.container(false).
-		// cargo-edit goes in the container's own filesystem, and the release
-		// runs without the cache volume: a cache volume's contents can be
-		// absent on any run, so no step may need what another left there.
-		WithExec([]string{"cargo", "install", "cargo-edit@" + cargoEditVersion, "--locked", "--root", "/usr/local"}).
-		WithoutMount("/root/.cargo").
-		WithExec([]string{"cargo", "set-version", "-p", rustSdkCrate, versionFlag})
+// releaseContainer is the SDK source, its version set to version, in a
+// container that publishes it.
+func (t *RustClientDev) releaseContainer(ctx context.Context, version string) (*dagger.Container, error) {
+	// The release runs without the cache volume: a cache volume's contents can
+	// be absent on any run, so no step may need what another left there.
+	ctr := t.container(false).WithoutMount("/root/.cargo")
+	cargoToml, err := ctr.File("Cargo.toml").Contents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cargoToml, err = setWorkspaceVersion(cargoToml, version)
+	if err != nil {
+		return nil, err
+	}
+	return ctr.WithNewFile("Cargo.toml", cargoToml), nil
+}
+
+// setWorkspaceVersion is cargoToml, a workspace's manifest, with version as
+// the version its crates inherit. The rest stays as it was written.
+func setWorkspaceVersion(cargoToml, version string) (string, error) {
+	lines := strings.SplitAfter(cargoToml, "\n")
+	inWorkspacePackage := false
+	for i, line := range lines {
+		if strings.HasPrefix(line, "[") {
+			inWorkspacePackage = strings.TrimSpace(line) == "[workspace.package]"
+		}
+		if inWorkspacePackage && strings.HasPrefix(line, "version = ") {
+			lines[i] = "version = " + strconv.Quote(version) + "\n"
+			return strings.Join(lines, ""), nil
+		}
+	}
+	return "", fmt.Errorf("Cargo.toml has no version in [workspace.package]")
+}
+
+// nextReleaseCandidate is the release candidate after cargoToml's workspace
+// version: the next one after a release candidate, the first one of any other
+// prerelease, and the first one of the next patch after a release.
+func nextReleaseCandidate(cargoToml string) (string, error) {
+	var config struct {
+		Workspace struct {
+			Package struct {
+				Version string
+			}
+		}
+	}
+	if _, err := toml.Decode(cargoToml, &config); err != nil {
+		return "", err
+	}
+	current := config.Workspace.Package.Version
+	if !semver.IsValid("v" + current) {
+		return "", fmt.Errorf("Cargo.toml's workspace version %q is not a version", current)
+	}
+	release, prerelease, _ := strings.Cut(current, "-")
+	if number, ok := strings.CutPrefix(prerelease, "rc."); ok {
+		n, err := strconv.Atoi(number)
+		if err != nil {
+			return "", fmt.Errorf("release candidate number of %q: %w", current, err)
+		}
+		return fmt.Sprintf("%s-rc.%d", release, n+1), nil
+	}
+	if prerelease != "" {
+		return release + "-rc.1", nil
+	}
+	dot := strings.LastIndex(release, ".")
+	patch, err := strconv.Atoi(release[dot+1:])
+	if err != nil {
+		return "", fmt.Errorf("patch number of %q: %w", current, err)
+	}
+	return fmt.Sprintf("%s.%d-rc.1", release[:dot], patch+1), nil
 }

@@ -37,7 +37,7 @@ func (cli *CliDev) Publish(
 
 	dryRun bool, // +optional
 ) (*dagger.Directory, error) {
-	dist, err := cli.releaseDist(tag, commit)
+	dist, err := cli.releaseDist(ctx, tag, commit)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +179,10 @@ func s3Path(bucket string, path string, args ...any) string {
 // +check
 // Verify that the CLI builds without actually publishing anything
 func (cli *CliDev) ReleaseDryRun(ctx context.Context) error {
+	// Before the jobs below, which would each build all the targets at once.
+	if err := cli.buildReleaseBinaries(ctx); err != nil {
+		return err
+	}
 	return parallel.New().
 		WithJob(
 			"dry-run build on all targets",
@@ -189,7 +193,7 @@ func (cli *CliDev) ReleaseDryRun(ctx context.Context) error {
 		WithJob(
 			"dry-run package release artifacts",
 			func(ctx context.Context) error {
-				dist, err := cli.releaseDist(cli.Version, "dry-run")
+				dist, err := cli.releaseDist(ctx, cli.Version, "dry-run")
 				if err != nil {
 					return err
 				}

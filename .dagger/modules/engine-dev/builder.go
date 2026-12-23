@@ -109,9 +109,10 @@ func (build *Builder) withGPUSupport() *Builder {
 // pinned releases in one layer. A commit of the source changes none of it, so
 // an image of another commit shares these layers' bytes, and a host that holds
 // one pulls none of them again.
-func (build *Builder) engineBase(ctx context.Context) (*dagger.Container, error) {
-	eg, ctx := errgroup.WithContext(ctx)
-
+//
+// It doesn't wait for the tools to build: each tool's platform is checked in
+// checks, which the caller waits for.
+func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*dagger.Container, error) {
 	if build.gpuSupport {
 		switch build.platformSpec.Architecture {
 		case "amd64":
@@ -185,18 +186,12 @@ func (build *Builder) engineBase(ctx context.Context) (*dagger.Container, error)
 	for _, plugin := range build.cniPlugins() {
 		bins = append(bins, binAndPath{path: filepath.Join("/opt/cni/bin", plugin.name), file: plugin.file})
 	}
-	tools := build.binDir(ctx, eg, bins).
+	tools := build.binDir(ctx, checks, bins).
 		WithDirectory(settings.EngineDefaultStateDir, core.NewDirectory())
 
-	ctr := base.
+	return base.
 		WithExec([]string{"sh", "-c", "mkdir -p /etc && touch /etc/fuse.conf && (grep -qxF user_allow_other /etc/fuse.conf || printf '%s\\n' user_allow_other >> /etc/fuse.conf)"}).
-		WithDirectory("/", tools)
-
-	if err := eg.Wait(); err != nil {
-		return nil, err
-	}
-
-	return ctr, nil
+		WithDirectory("/", tools), nil
 }
 
 // withEngineBinaries is ctr with the engine's binaries built from the source:
@@ -211,28 +206,28 @@ func (build *Builder) engineBase(ctx context.Context) (*dagger.Container, error)
 // engine: it builds from the engine's client package and, through it,
 // telemetry, the profiler, the snapshotter and dagql's call IDs, which most
 // commits change, as they change the engine.
-func (build *Builder) withEngineBinaries(ctx context.Context, ctr *dagger.Container) (*dagger.Container, error) {
-	eg, ctx := errgroup.WithContext(ctx)
-	helpers := build.binDir(ctx, eg, []binAndPath{
+//
+// Like engineBase, it doesn't wait for the binaries to build. A nil checks
+// skips their checks, for binaries an earlier call checks.
+func (build *Builder) withEngineBinaries(ctx context.Context, checks *errgroup.Group, ctr *dagger.Container) *dagger.Container {
+	helpers := build.binDir(ctx, checks, []binAndPath{
 		{path: "/usr/bin/dial-stdio", file: build.dialstdioBinary()},
 		{path: "/opt/cni/bin/dnsname", file: build.dnsnameBinary()},
 		{path: settings.DaggerInitPath, file: build.daggerInit()},
 	}).WithSymlink("/usr/bin/dial-stdio", "/usr/bin/buildctl")
-	initSession := build.binDir(ctx, eg, []binAndPath{
+	initSession := build.binDir(ctx, checks, []binAndPath{
 		{path: settings.DaggerInitSessionPath, file: build.binary("./cmd/init-session")},
 	})
 	engine := build.engineBinary()
-	eg.Go(func() error {
-		return build.verifyPlatform(ctx, engine)
-	})
-	ctr = ctr.
+	if checks != nil {
+		checks.Go(func() error {
+			return build.verifyPlatform(ctx, engine)
+		})
+	}
+	return ctr.
 		WithDirectory("/", helpers).
 		WithDirectory("/", initSession).
 		WithFile(settings.EngineServerPath, engine)
-	if err := eg.Wait(); err != nil {
-		return nil, err
-	}
-	return ctr, nil
 }
 
 // binAndPath is a binary and where the engine's image installs it.
@@ -242,14 +237,17 @@ type binAndPath struct {
 }
 
 // binDir is a directory of bins, each at its path, for an image to add in one
-// layer, with a check in eg of each one's platform.
-func (build *Builder) binDir(ctx context.Context, eg *errgroup.Group, bins []binAndPath) *dagger.Directory {
+// layer, with a check in checks, unless nil, of each one's platform. The check
+// builds its binary, so the binaries build side by side.
+func (build *Builder) binDir(ctx context.Context, checks *errgroup.Group, bins []binAndPath) *dagger.Directory {
 	dir := core.NewDirectory()
 	for _, bin := range bins {
 		dir = dir.WithFile(bin.path, bin.file)
-		eg.Go(func() error {
-			return build.verifyPlatform(ctx, bin.file)
-		})
+		if checks != nil {
+			checks.Go(func() error {
+				return build.verifyPlatform(ctx, bin.file)
+			})
+		}
 	}
 	return dir
 }

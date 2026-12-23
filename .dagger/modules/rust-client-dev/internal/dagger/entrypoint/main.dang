@@ -49,10 +49,10 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("Release", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Release the Rust SDK")
-            .withSourceMap(sourceMap("main.go", 254, 1))
-            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to release", sourceMap: sourceMap("main.go", 258, 2))
-            .withArg("cargoRegistryToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 260, 2))
-            .withArg("cargoRegistryIndex", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Cargo registry index URL to publish to instead of crates.io.", sourceMap: sourceMap("main.go", 264, 2))
+            .withSourceMap(sourceMap("main.go", 242, 1))
+            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to release", sourceMap: sourceMap("main.go", 246, 2))
+            .withArg("cargoRegistryToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 248, 2))
+            .withArg("cargoRegistryIndex", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Cargo registry index URL to publish to instead of crates.io.", sourceMap: sourceMap("main.go", 252, 2))
         )
         .withFunction(
           function("ReleaseDryRun", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))

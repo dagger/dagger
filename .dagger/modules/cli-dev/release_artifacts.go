@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
 
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/util/parallel"
 	"golang.org/x/mod/semver"
 
 	"dagger/cli-dev/internal/dagger"
@@ -83,9 +85,28 @@ func (cli *CliDev) releaseBinaries() *dagger.Directory {
 	return dir
 }
 
-func (cli *CliDev) releaseDist(tag, commit string) (*dagger.Directory, error) {
+// buildReleaseBinaries builds the CLI for every release target, two targets at
+// a time. Each build already compiles many packages at once, and a release
+// builds the CLI while the engine images build, so building every target at
+// once takes a lot of memory.
+func (cli *CliDev) buildReleaseBinaries(ctx context.Context) error {
+	jobs := parallel.New().WithLimit(2)
+	for _, target := range cliReleaseTargets {
+		jobs = jobs.WithJob("build CLI for "+target.Platform, func(ctx context.Context) error {
+			_, err := cli.releaseBinary(target).Sync(ctx)
+			return err
+		})
+	}
+	return jobs.Run(ctx)
+}
+
+func (cli *CliDev) releaseDist(ctx context.Context, tag, commit string) (*dagger.Directory, error) {
 	if commit == "" {
 		return nil, fmt.Errorf("commit must be set")
+	}
+	// Making the archives would build all the targets at once.
+	if err := cli.buildReleaseBinaries(ctx); err != nil {
+		return nil, err
 	}
 
 	dist := core.NewDirectory()
