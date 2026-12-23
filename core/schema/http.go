@@ -18,10 +18,47 @@ var _ SchemaResolvers = &httpSchema{}
 
 type httpSchema struct{}
 
+// httpSessionScopeInput keys an http call, and the resolution of its HTTP
+// state, to the session, unless the call names the bytes it returns: it has a
+// checksum, no authHeader to authorize and no service to reach. Those bytes are
+// the same for every session and engine, so any of them answers such a call
+// without asking the origin.
+var httpSessionScopeInput = dagql.ImplicitInput{
+	Name: "httpSessionScope",
+	Resolver: func(ctx context.Context, args map[string]dagql.Input) (dagql.Input, error) {
+		checksum, hasChecksum := httpOptionalArg(args, "checksum")
+		_, hasAuthHeader := httpOptionalArg(args, "authHeader")
+		_, hasServiceHost := httpOptionalArg(args, "experimentalServiceHost")
+		// An empty checksum is no checksum (see core.HTTPState.Resolve).
+		if hasChecksum && checksum != dagql.String("") && !hasAuthHeader && !hasServiceHost {
+			return dagql.NewString(""), nil
+		}
+		return dagql.PerSessionInput.Resolver(ctx, args)
+	},
+}
+
+// A call keyed to its session by this input is made again in a later session.
+func init() {
+	dagql.SessionScopedInput(httpSessionScopeInput.Name)
+}
+
+// httpOptionalArg returns the value of the call's optional argument name, if the
+// call has one.
+func httpOptionalArg(args map[string]dagql.Input, name string) (dagql.Typed, bool) {
+	arg, ok := args[name]
+	if !ok {
+		return nil, false
+	}
+	if optional, ok := arg.(dagql.Derefable); ok {
+		return optional.Deref()
+	}
+	return arg, true
+}
+
 func (s *httpSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("http", s.http).
-			WithInput(dagql.PerSessionInput).
+			WithInput(httpSessionScopeInput).
 			Doc(`Returns a file containing an http remote url content.`).
 			Args(
 				dagql.Arg("url").Doc(`HTTP url to get the content from (e.g., "https://docs.dagger.io").`),
@@ -50,8 +87,8 @@ func (s *httpSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("_resolve", s.httpStateResolve).
 			View(AfterVersion("v0.21.0")).
 			IsPersistable().
-			WithInput(dagql.PerSessionInput).
-			Doc(`(Internal-only) Resolve the HTTP state once per session and return the resulting file.`).
+			WithInput(httpSessionScopeInput).
+			Doc(`(Internal-only) Resolve the HTTP state, once per session unless a checksum names the body, and return the resulting file.`).
 			Args(
 				dagql.Arg("checksum").Doc(`Expected digest of the downloaded content.`),
 				dagql.Arg("permissions").Doc(`Permissions to set on the file.`),
