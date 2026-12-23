@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  The engine keeps running when its machine runs out of memory, instead of standing still for up to minutes
+  It now keeps its own program in memory, so the kernel ends a process sooner. In some loads the kernel ends more execs than before.
+time: 2026-12-23T18:56:30Z
+custom:
+    Author: sipsma
+    PR: "15701"
