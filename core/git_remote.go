@@ -839,9 +839,10 @@ func (repo *RemoteGitRepository) withBloblessMirror(ctx context.Context, dag *da
 	return &blobless, nil
 }
 
-// fetchBlobs fetches file contents by object ID into a blobless mirror, in one
-// request, the way Git asks a promisor remote for a batch of them.
-func (repo *RemoteGitRepository) fetchBlobs(ctx context.Context, git *gitutil.GitCLI, oids io.Reader) (rerr error) {
+// fetchBlobs fetches objects by ID into a blobless mirror, in one request, the
+// way Git asks a promisor remote for a batch of them: file contents, and, where
+// withTrees says the IDs hold any, trees, each with every file under it.
+func (repo *RemoteGitRepository) fetchBlobs(ctx context.Context, git *gitutil.GitCLI, ids io.Reader, withTrees bool) (rerr error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return err
@@ -857,16 +858,38 @@ func (repo *RemoteGitRepository) fetchBlobs(ctx context.Context, git *gitutil.Gi
 		return err
 	}
 	defer detach()
-	_, err = git.RunWithStdin(ctx, oids,
-		"-c", "fetch.negotiationAlgorithm=noop",
-		"fetch", "origin",
+	_, err = git.RunWithStdin(ctx, ids, gitFetchByIDArgs(withTrees)...)
+	return err
+}
+
+// gitFetchByIDArgs is the git command that fetches the objects listed on its
+// stdin into a blobless mirror.
+func gitFetchByIDArgs(withTrees bool) []string {
+	args := []string{"-c", "fetch.negotiationAlgorithm=noop"}
+	if withTrees {
+		// --refetch, below, also makes git run auto maintenance that repacks
+		// every pack of the mirror into one, inside this fetch and the hold
+		// of the mirror.
+		args = append(args, "-c", "maintenance.auto=false")
+	}
+	args = append(args, "fetch", "origin",
 		"--no-tags",
 		"--no-write-fetch-head",
 		"--recurse-submodules=no",
-		"--filter=blob:none",
 		"--stdin",
 	)
-	return err
+	if !withTrees {
+		return append(args, "--filter=blob:none")
+	}
+	// The mirror has the trees that are asked for, and git asks for nothing it
+	// has without --refetch.
+	//
+	// The filter leaves out no file, as none is 1,000 GB. It is there so that
+	// git marks the pack as a promisor pack, as it does the pack of any
+	// filtered fetch from this remote. The pack --refetch writes without a
+	// filter is an ordinary one, or loose objects if it is small, and no ref
+	// reaches the files in it, so git gc deletes them.
+	return append(args, "--refetch", "--filter=blob:limit=1000g")
 }
 
 // fetch fetches refs into the mirror; retried says the remote refused a

@@ -1,0 +1,6 @@
+kind: Changed
+body: Reading many files from a Git workspace (`-W <git URL>`) is faster on an engine that does not have them yet
+time: 2026-12-22T20:14:07Z
+custom:
+    Author: sipsma
+    PR: "15668"

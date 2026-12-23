@@ -2,7 +2,11 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha1" //nolint:gosec // Git object format, not a security primitive
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -24,6 +28,8 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // A sparse tree's snapshot holds its files under gitSparseTreeDir, beside the
@@ -48,6 +54,9 @@ const (
 const (
 	gitModeSymlink = "120000"
 	gitModeGitlink = "160000"
+	// gitModeDir is a directory in a tree object. It is what the object
+	// holds, without the leading zero git ls-tree shows.
+	gitModeDir = "40000"
 )
 
 const gitignoreFile = ".gitignore"
@@ -190,7 +199,7 @@ func (files *GitTreeFiles) Fetch(ctx context.Context, paths []string) error {
 	if len(lacking) == 0 {
 		return nil
 	}
-	if err := files.repo.fetchBlobs(ctx, files.git, strings.NewReader(strings.Join(lacking, "\n")+"\n")); err != nil {
+	if err := files.repo.fetchBlobs(ctx, files.git, strings.NewReader(strings.Join(lacking, "\n")+"\n"), false); err != nil {
 		return fmt.Errorf("fetch file contents: %w", err)
 	}
 	return nil
@@ -1110,6 +1119,138 @@ func (fs *GitSparseTreeFS) ReadFile(ctx context.Context, p string) ([]byte, erro
 	})
 }
 
+// gitReadTrees returns the directories of a read of files, each "mode oid
+// path": each one's tree ID, with the objects of the files under it. An ID is
+// computed from the read's files alone, so it is that of the commit's tree only
+// where the read selects the whole directory, and elsewhere names a tree that
+// the repository isn't expected to have.
+func gitReadTrees(files []string) map[string][]string {
+	dirs := map[string]map[string]gitTreeEntry{"": {}} // directory -> name -> entry
+	newHash := sha1.New
+	for _, f := range files {
+		mode, rest, _ := strings.Cut(f, " ")
+		oid, p, _ := strings.Cut(rest, " ")
+		if len(oid) == hex.EncodedLen(sha256.Size) {
+			newHash = sha256.New
+		}
+		// The file, and each directory above it that has no entry yet.
+		entry := gitTreeEntry{mode: mode, oid: oid}
+		for {
+			parent, name := path.Split(p)
+			parent = strings.TrimSuffix(parent, "/")
+			entries, seen := dirs[parent]
+			if !seen {
+				entries = map[string]gitTreeEntry{}
+				dirs[parent] = entries
+			}
+			entries[name] = entry
+			if seen {
+				break
+			}
+			p, entry = parent, gitTreeEntry{mode: gitModeDir}
+		}
+	}
+
+	// A tree object lists its entries in the order of their names, a
+	// directory's followed by a slash.
+	sortName := func(name string, entry gitTreeEntry) string {
+		if entry.mode == gitModeDir {
+			return name + "/"
+		}
+		return name
+	}
+	ids := map[string]string{}
+	under := map[string][]string{}
+	trees := map[string][]string{}
+	// A directory sorts after its parent, so backwards is children first.
+	for _, dir := range slices.Backward(slices.Sorted(maps.Keys(dirs))) {
+		entries := dirs[dir]
+		names := slices.SortedFunc(maps.Keys(entries), func(a, b string) int {
+			return strings.Compare(sortName(a, entries[a]), sortName(b, entries[b]))
+		})
+		var tree bytes.Buffer
+		var oids []string
+		for _, name := range names {
+			entry := entries[name]
+			switch entry.mode {
+			case gitModeDir:
+				sub := path.Join(dir, name)
+				entry.oid = ids[sub]
+				oids = append(oids, under[sub]...)
+			case gitModeGitlink:
+				// A submodule's commit is named by the tree and isn't
+				// fetched with it.
+			default:
+				oids = append(oids, entry.oid)
+			}
+			raw, err := hex.DecodeString(entry.oid)
+			if err != nil {
+				// Not an object ID: the read asks by ID, and fails there.
+				return nil
+			}
+			fmt.Fprintf(&tree, "%s %s\x00", entry.mode, name)
+			tree.Write(raw)
+		}
+		slices.Sort(oids)
+		under[dir] = slices.Compact(oids)
+
+		hash := newHash()
+		fmt.Fprintf(hash, "tree %d\x00", tree.Len())
+		hash.Write(tree.Bytes())
+		ids[dir] = hex.EncodeToString(hash.Sum(nil))
+		if len(under[dir]) > 0 {
+			trees[ids[dir]] = under[dir]
+		}
+	}
+	return trees
+}
+
+// gitTreeFetchFloor is the fewest objects a request lacks for it to ask for any
+// tree. Below it, asking by ID costs about the same, and a tree sends again
+// whatever of it the mirror holds.
+const gitTreeFetchFloor = 100
+
+// chooseGitTrees picks the trees to ask for in place of their files: the
+// largest first, each tree that the mirror has (held) and more than half of
+// whose files are lacking and aren't brought by a tree picked before it. It
+// returns them, and the lacking objects they don't bring.
+func chooseGitTrees(lacking []string, trees map[string][]string, held func(id string) bool) (picked, rest []string) {
+	if len(lacking) < gitTreeFetchFloor {
+		return nil, lacking
+	}
+	wanted := make(map[string]bool, len(lacking))
+	for _, oid := range lacking {
+		wanted[oid] = true
+	}
+	largestFirst := slices.SortedFunc(maps.Keys(trees), func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(trees[b]), len(trees[a])), strings.Compare(a, b))
+	})
+	for _, id := range largestFirst {
+		if !held(id) {
+			continue
+		}
+		brings := 0
+		for _, oid := range trees[id] {
+			if wanted[oid] {
+				brings++
+			}
+		}
+		if 2*brings <= len(trees[id]) {
+			continue
+		}
+		picked = append(picked, id)
+		for _, oid := range trees[id] {
+			delete(wanted, oid)
+		}
+	}
+	for _, oid := range lacking {
+		if wanted[oid] {
+			rest = append(rest, oid)
+		}
+	}
+	return picked, rest
+}
+
 // gitBlobPools holds, per repository result, the objects readers are waiting
 // to have fetched. Whoever of them holds the mirror next fetches all of them
 // in one request, so reads that arrive together make one request between
@@ -1120,31 +1261,45 @@ var gitBlobPools sync.Map // pool key -> *gitBlobPool
 type gitBlobPool struct {
 	mu      sync.Mutex
 	pending map[string]struct{}
+	// trees are the waiting readers' directories (gitReadTrees). A small
+	// reader that takes the mirror while a wide one waits needs them: with
+	// only the wide reader's file IDs, it would ask for all of those files one
+	// by one.
+	trees map[string][]string
 }
 
-func (pool *gitBlobPool) add(oids []string) {
+func newGitBlobPool() *gitBlobPool {
+	return &gitBlobPool{pending: map[string]struct{}{}, trees: map[string][]string{}}
+}
+
+func (pool *gitBlobPool) add(oids []string, trees map[string][]string) {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
 	for _, oid := range oids {
 		pool.pending[oid] = struct{}{}
 	}
+	maps.Copy(pool.trees, trees)
 }
 
-func (pool *gitBlobPool) drain() []string {
+func (pool *gitBlobPool) drain() (oids []string, trees map[string][]string) {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
-	oids := make([]string, 0, len(pool.pending))
+	oids = make([]string, 0, len(pool.pending))
 	for oid := range pool.pending {
 		oids = append(oids, oid)
 	}
+	trees = pool.trees
 	pool.pending = map[string]struct{}{}
-	return oids
+	pool.trees = map[string][]string{}
+	return oids, trees
 }
 
 // SparseFiles writes files, each "mode oid path", and the directories dirs
 // into a new snapshot under gitSparseTreeDir, fetching into the blobless
 // mirror whichever of the objects it doesn't hold, along with those other
-// readers of the same repository result, poolKey, are waiting for.
+// readers of the same repository result, poolKey, are waiting for, and asking
+// for a directory by its tree where that costs less (chooseGitTrees). The span
+// of the mirror's hold records how many that was (gitBlobFetch).
 func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Server, poolKey string, files, dirs []string) (_ *Directory, rerr error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -1177,9 +1332,10 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 		}
 		fmt.Fprintf(&index, "%s %s\t%s\x00", mode, oid, p)
 	}
-	poolAny, _ := gitBlobPools.LoadOrStore(poolKey, &gitBlobPool{pending: map[string]struct{}{}})
+	trees := gitReadTrees(files)
+	poolAny, _ := gitBlobPools.LoadOrStore(poolKey, newGitBlobPool())
 	pool := poolAny.(*gitBlobPool)
-	pool.add(oids)
+	pool.add(oids, trees)
 
 	checkoutRef, err := query.SnapshotManager().New(ctx, nil,
 		bkcache.WithRecordType(bkclient.UsageRecordTypeGitCheckout),
@@ -1194,11 +1350,23 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 	}()
 	err = MountRef(ctx, checkoutRef, func(root string, _ *mount.Mount) error {
 		err := blobless.mount(ctx, 1, false, nil, func(ctx context.Context, git *gitutil.GitCLI) error {
-			err := fetchPooled(oids, pool.drain(),
+			pooled, allTrees := pool.drain()
+			// Another reader may have drained this one's.
+			maps.Copy(allTrees, trees)
+			counts, err := fetchPooled(ctx, oids, pooled, allTrees,
 				func(oids []string) ([]string, error) { return gitMissingObjects(ctx, git, oids) },
-				func(oids []string) error {
-					return blobless.fetchBlobs(ctx, git, strings.NewReader(strings.Join(oids, "\n")+"\n"))
+				func(ids []string, withTrees bool) error {
+					return blobless.fetchBlobs(ctx, git, strings.NewReader(strings.Join(ids, "\n")+"\n"), withTrees)
 				})
+			// The IDs go to git on its stdin, so no command's span shows
+			// how many were asked for.
+			trace.SpanFromContext(ctx).SetAttributes(
+				attribute.Int("dagger.git.sparse.selected_objects", counts.selected),
+				attribute.Int("dagger.git.sparse.missing_objects", counts.missing),
+				attribute.Int("dagger.git.sparse.pooled_objects", counts.pooled),
+				attribute.IntSlice("dagger.git.sparse.requested_objects", counts.requests),
+				attribute.Int("dagger.git.sparse.requested_trees", counts.trees),
+			)
 			if err != nil {
 				return fmt.Errorf("fetch file contents: %w", err)
 			}
@@ -1254,23 +1422,80 @@ func (repo *RemoteGitRepository) SparseFiles(ctx context.Context, dag *dagql.Ser
 	return dir, nil
 }
 
+// gitBlobFetch counts the objects of one reader's request for file contents,
+// each object once.
+type gitBlobFetch struct {
+	// selected are the reader's own objects.
+	selected int
+	// missing are those of selected that the mirror didn't hold.
+	missing int
+	// pooled are the objects other readers were waiting for that the same
+	// request fetched.
+	pooled int
+	// requests are how many objects each request to the remote asked for, in
+	// order: a second follows one that failed.
+	requests []int
+	// trees are how many of the first request's objects were trees.
+	trees int
+}
+
 // fetchPooled fetches whatever own and pooled, the objects other readers are
-// waiting for, lack, in one request. If that fails, it fetches own's alone,
-// so another reader's objects, which may be gone from the remote, can't fail
-// this read; that reader asks for its own again when it holds the mirror.
-func fetchPooled(own, pooled []string, missing func([]string) ([]string, error), fetch func([]string) error) error {
-	lacking, err := missing(append(slices.Clone(pooled), own...))
-	if err != nil || len(lacking) == 0 {
-		return err
+// waiting for, lack, in one request, which asks for one of trees in place of its
+// files where that costs less (chooseGitTrees). If that fails, it fetches own's
+// alone, by their IDs, so that neither another reader's objects, which may be
+// gone from the remote, nor a remote that gives no tree can fail this read;
+// another reader asks for its own again when it holds the mirror.
+func fetchPooled(
+	ctx context.Context,
+	own, pooled []string,
+	trees map[string][]string,
+	missing func([]string) ([]string, error),
+	fetch func(ids []string, withTrees bool) error,
+) (counts gitBlobFetch, _ error) {
+	isOwn := make(map[string]bool, len(own))
+	for _, oid := range own {
+		isOwn[oid] = true
 	}
-	if fetch(lacking) == nil {
-		return nil
+	counts.selected = len(isOwn)
+	absent, err := missing(slices.Concat(pooled, own, slices.Collect(maps.Keys(trees))))
+	if err != nil {
+		return counts, err
 	}
+	var lacking []string
+	noTree := map[string]bool{}
+	for _, id := range absent {
+		if _, isTree := trees[id]; isTree {
+			noTree[id] = true
+		} else {
+			lacking = append(lacking, id)
+		}
+	}
+	if len(lacking) == 0 {
+		return counts, nil
+	}
+	for _, oid := range lacking {
+		if isOwn[oid] {
+			counts.missing++
+		}
+	}
+	others := len(lacking) - counts.missing
+	picked, rest := chooseGitTrees(lacking, trees, func(id string) bool { return !noTree[id] })
+	request := slices.Concat(picked, rest)
+	counts.requests = []int{len(request)}
+	counts.trees = len(picked)
+	err = fetch(request, len(picked) > 0)
+	if err == nil {
+		counts.pooled = others
+		return counts, nil
+	}
+	slog.WarnContext(ctx, "fetching file contents failed; fetching this read's own by their IDs",
+		"objects", len(request), "trees", len(picked), "error", err)
 	lacking, err = missing(own)
 	if err != nil || len(lacking) == 0 {
-		return err
+		return counts, err
 	}
-	return fetch(lacking)
+	counts.requests = append(counts.requests, len(lacking))
+	return counts, fetch(lacking, false)
 }
 
 // gitMissingObjects returns which of oids the mirror doesn't hold, without

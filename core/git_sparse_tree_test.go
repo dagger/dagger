@@ -3,9 +3,11 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -324,7 +326,9 @@ func TestGitSparseReadFiles(t *testing.T) {
 
 // TestFetchPooled checks that a reader fetching for the readers waiting with
 // it isn't failed by their objects: a pooled fetch that fails is retried with
-// the reader's own objects, and with none when the mirror holds them all.
+// the reader's own objects, and with none when the mirror holds them all. It
+// checks too what the request counts: the reader's objects, those of them the
+// mirror lacked, and others' objects that were fetched.
 func TestFetchPooled(t *testing.T) {
 	const gone = "gone"
 	for _, tc := range []struct {
@@ -334,12 +338,14 @@ func TestFetchPooled(t *testing.T) {
 		pooled  []string
 		wantErr bool
 		fetched [][]string
+		counts  gitBlobFetch
 	}{
-		{"own present, a pooled object gone", []string{"a"}, []string{"a"}, []string{gone}, false, [][]string{{gone}}},
-		{"own missing, a pooled object gone", nil, []string{"a"}, []string{gone}, false, [][]string{{"a", gone}, {"a"}}},
-		{"own gone", nil, []string{gone}, nil, true, [][]string{{gone}, {gone}}},
-		{"all fetched in one request", nil, []string{"a"}, []string{"b"}, false, [][]string{{"a", "b"}}},
-		{"nothing missing", []string{"a", "b"}, []string{"a"}, []string{"b"}, false, nil},
+		{"own present, a pooled object gone", []string{"a"}, []string{"a"}, []string{gone}, false, [][]string{{gone}}, gitBlobFetch{selected: 1, requests: []int{1}}},
+		{"own missing, a pooled object gone", nil, []string{"a"}, []string{gone}, false, [][]string{{"a", gone}, {"a"}}, gitBlobFetch{selected: 1, missing: 1, requests: []int{2, 1}}},
+		{"own gone", nil, []string{gone}, nil, true, [][]string{{gone}, {gone}}, gitBlobFetch{selected: 1, missing: 1, requests: []int{1, 1}}},
+		{"all fetched in one request", nil, []string{"a"}, []string{"b"}, false, [][]string{{"a", "b"}}, gitBlobFetch{selected: 1, missing: 1, pooled: 1, requests: []int{2}}},
+		{"some held, an object at two paths", []string{"a"}, []string{"a", "b", "b"}, []string{"a", "b", "c"}, false, [][]string{{"b", "c"}}, gitBlobFetch{selected: 2, missing: 1, pooled: 1, requests: []int{2}}},
+		{"nothing missing", []string{"a", "b"}, []string{"a"}, []string{"b"}, false, nil, gitBlobFetch{selected: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			have := map[string]bool{}
@@ -347,7 +353,7 @@ func TestFetchPooled(t *testing.T) {
 				have[oid] = true
 			}
 			var fetched [][]string
-			err := fetchPooled(tc.own, tc.pooled,
+			counts, err := fetchPooled(context.Background(), tc.own, tc.pooled, nil,
 				func(oids []string) ([]string, error) {
 					var missing []string
 					for _, oid := range oids {
@@ -358,7 +364,8 @@ func TestFetchPooled(t *testing.T) {
 					slices.Sort(missing)
 					return slices.Compact(missing), nil
 				},
-				func(oids []string) error {
+				func(oids []string, withTrees bool) error {
+					require.False(t, withTrees)
 					fetched = append(fetched, oids)
 					if slices.Contains(oids, gone) {
 						return errors.New("remote: object " + gone + " not found")
@@ -374,8 +381,247 @@ func TestFetchPooled(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, tc.fetched, fetched)
+			require.Equal(t, tc.counts, counts)
 		})
 	}
+}
+
+// gitReadTestFiles is a read of n files of one directory, and their objects.
+func gitReadTestFiles(dir string, n int) (files, oids []string) {
+	for i := range n {
+		oid := fmt.Sprintf("%040x", sha1.Sum(fmt.Appendf(nil, "%s/%d", dir, i)))
+		files = append(files, fmt.Sprintf("100644 %s %s/f%d", oid, dir, i))
+		oids = append(oids, oid)
+	}
+	slices.Sort(oids)
+	return files, oids
+}
+
+// A small reader that takes the mirror while a wide one waits asks for the wide
+// one's directory, not for each of its files.
+func TestFetchPooledAsksForAWaitingReadersTree(t *testing.T) {
+	t.Parallel()
+	wide, wideOids := gitReadTestFiles("wide", 150)
+	small, smallOids := gitReadTestFiles("small", 1)
+	wideTrees, smallTrees := gitReadTrees(wide), gitReadTrees(small)
+
+	pool := newGitBlobPool()
+	pool.add(wideOids, wideTrees)
+	pool.add(smallOids, smallTrees)
+	pooled, trees := pool.drain()
+	maps.Copy(trees, smallTrees)
+
+	var fetched []string
+	counts, err := fetchPooled(context.Background(), smallOids, pooled, trees,
+		func(ids []string) (missing []string, _ error) {
+			for _, id := range ids {
+				// The mirror has the trees of the wide directory, and none of
+				// the small read's, which selects only one file of its own.
+				if _, held := wideTrees[id]; !held {
+					missing = append(missing, id)
+				}
+			}
+			slices.Sort(missing)
+			return slices.Compact(missing), nil
+		},
+		func(ids []string, withTrees bool) error {
+			require.True(t, withTrees)
+			fetched = ids
+			return nil
+		})
+	require.NoError(t, err)
+	require.Len(t, fetched, 2)
+	require.Contains(t, wideTrees, fetched[0])
+	require.Equal(t, smallOids[0], fetched[1])
+	require.Equal(t, gitBlobFetch{selected: 1, missing: 1, pooled: 150, requests: []int{2}, trees: 1}, counts)
+}
+
+func TestChooseGitTrees(t *testing.T) {
+	t.Parallel()
+	ids := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%s%04d", prefix, i)
+		}
+		return out
+	}
+	a, b := ids("a", 100), ids("b", 100)
+	both := slices.Concat(a, b)
+	trees := map[string][]string{"both": both, "a": a, "b": b}
+	all := func(string) bool { return true }
+	for _, tc := range []struct {
+		name    string
+		lacking []string
+		held    func(string) bool
+		picked  []string
+		rest    []string
+	}{
+		{"too few lacking to ask for a tree", a[:99], all, nil, a[:99]},
+		{"a directory's tree covers those under it", both, all, []string{"both"}, nil},
+		{"a mirror without the trees", both, func(string) bool { return false }, nil, both},
+		{"exactly half of a directory lacking is not enough", a, all, []string{"a"}, nil},
+		{"more than half of a directory lacking is", slices.Concat(a, b[:1]), all, []string{"both"}, nil},
+		{"the lacking files no tree brings", slices.Concat(a, b[:30]), func(id string) bool { return id != "both" }, []string{"a"}, b[:30]},
+		{"a tree the mirror lacks, and those under it", both, func(id string) bool { return id != "both" }, []string{"a", "b"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			picked, rest := chooseGitTrees(tc.lacking, trees, tc.held)
+			require.Equal(t, tc.picked, picked)
+			require.Equal(t, tc.rest, rest)
+		})
+	}
+}
+
+// A read's computed tree IDs are git's, for each directory it selects whole.
+func TestGitReadTrees(t *testing.T) {
+	t.Parallel()
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+			source := t.TempDir()
+			gitMirrorTestRun(t, source, "init", "--quiet", "--object-format="+format, "--initial-branch=main")
+			// a/ sorts after a-b and a.txt, and before a0.
+			for _, p := range []string{"a/x", "a/deeper/y", "a-b", "a.txt", "a0", "bin/run.sh", "other/z"} {
+				require.NoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(p)), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(source, p), []byte("contents of "+p+"\n"), 0o644))
+			}
+			require.NoError(t, os.Chmod(filepath.Join(source, "bin/run.sh"), 0o755))
+			require.NoError(t, os.Symlink("../a0", filepath.Join(source, "a/link")))
+			gitMirrorTestRun(t, source, "add", "-A")
+			submodule := strings.Repeat("1", len(gitMirrorTestRun(t, source, "hash-object", "a0")))
+			gitMirrorTestRun(t, source, "update-index", "--add", "--cacheinfo", "160000,"+submodule+",a/module")
+			gitMirrorTestRun(t, source, "-c", "user.name=Dagger", "-c", "user.email=dagger@localhost", "commit", "--quiet", "-m", "base")
+
+			var files []string
+			for line := range strings.SplitSeq(gitMirrorTestRun(t, source, "ls-tree", "-r", "HEAD"), "\n") {
+				meta, p, _ := strings.Cut(line, "\t")
+				fields := strings.Fields(meta)
+				files = append(files, fields[0]+" "+fields[2]+" "+p)
+			}
+			blobs := func(rev string) []string {
+				var oids []string
+				for line := range strings.SplitSeq(gitMirrorTestRun(t, source, "ls-tree", "-r", rev), "\n") {
+					if fields := strings.Fields(line); fields[0] != gitModeGitlink {
+						oids = append(oids, fields[2])
+					}
+				}
+				slices.Sort(oids)
+				return slices.Compact(oids)
+			}
+
+			trees := gitReadTrees(files)
+			for _, dir := range []string{"", "a", "a/deeper", "bin", "other"} {
+				id := gitMirrorTestRun(t, source, "rev-parse", "HEAD:"+dir)
+				require.Equal(t, blobs("HEAD:"+dir), trees[id], "directory %q", dir)
+			}
+
+			// A read that leaves a file out has only the trees of the
+			// directories it still selects whole.
+			partial := gitReadTrees(slices.DeleteFunc(files, func(f string) bool { return strings.HasSuffix(f, " a/x") }))
+			for _, dir := range []string{"", "a"} {
+				require.NotContains(t, partial, gitMirrorTestRun(t, source, "rev-parse", "HEAD:"+dir), "directory %q", dir)
+			}
+			for _, dir := range []string{"a/deeper", "bin", "other"} {
+				require.Contains(t, partial, gitMirrorTestRun(t, source, "rev-parse", "HEAD:"+dir), "directory %q", dir)
+			}
+		})
+	}
+}
+
+// gitTreeFetchTestMirror is a blobless mirror of a one-commit source with the
+// given number of files in dir/, holding the commit's trees and none of the
+// files. It returns the source, the mirror and the files' read.
+func gitTreeFetchTestMirror(t *testing.T, n int) (source, mirror string, files, oids []string) {
+	t.Helper()
+	source = t.TempDir()
+	gitMirrorTestRun(t, source, "init", "--quiet", "--initial-branch=main")
+	require.NoError(t, os.Mkdir(filepath.Join(source, "dir"), 0o755))
+	for i := range n {
+		require.NoError(t, os.WriteFile(filepath.Join(source, "dir", fmt.Sprintf("f%d", i)), fmt.Appendf(nil, "file %d\n", i), 0o644))
+	}
+	gitMirrorTestRun(t, source, "add", "-A")
+	gitMirrorTestRun(t, source, "-c", "user.name=Dagger", "-c", "user.email=dagger@localhost", "commit", "--quiet", "-m", "base")
+	gitMirrorTestRun(t, source, "config", "uploadpack.allowFilter", "true")
+	gitMirrorTestRun(t, source, "config", "uploadpack.allowAnySHA1InWant", "true")
+	for line := range strings.SplitSeq(gitMirrorTestRun(t, source, "ls-tree", "-r", "HEAD"), "\n") {
+		meta, p, _ := strings.Cut(line, "\t")
+		fields := strings.Fields(meta)
+		files = append(files, fields[0]+" "+fields[2]+" "+p)
+		oids = append(oids, fields[2])
+	}
+
+	mirror = t.TempDir()
+	gitMirrorTestRun(t, mirror, "init", "--bare", "--quiet")
+	gitMirrorTestRun(t, mirror, "remote", "add", "origin", "file://"+source)
+	gitMirrorTestRun(t, mirror, "config", "extensions.partialClone", "origin")
+	gitMirrorTestRun(t, mirror, "config", "remote.origin.promisor", "true")
+	gitMirrorTestRun(t, mirror, "config", "remote.origin.partialCloneFilter", "blob:none")
+	// As the engine configures its mirrors.
+	gitMirrorTestRun(t, mirror, "config", "gc.autoDetach", "false")
+	gitMirrorTestRun(t, mirror, "config", "maintenance.autoDetach", "false")
+	gitMirrorTestRun(t, mirror, "fetch", "--quiet", "--filter=blob:none", "origin", "main")
+	return source, mirror, files, oids
+}
+
+// fetchGitTestRead fetches a read's files into mirror as SparseFiles does,
+// writing git's trace of the fetches to trace.
+func fetchGitTestRead(t *testing.T, mirror, trace string, files, oids []string) gitBlobFetch {
+	t.Helper()
+	ctx := context.Background()
+	git := gitutil.NewEngineGitCLI(gitutil.WithDir(mirror))
+	counts, err := fetchPooled(ctx, oids, nil, gitReadTrees(files),
+		func(ids []string) ([]string, error) { return gitMissingObjects(ctx, git, ids) },
+		func(ids []string, withTrees bool) error {
+			_, err := git.New(gitutil.WithEnv("GIT_TRACE="+trace)).RunWithStdin(ctx,
+				strings.NewReader(strings.Join(ids, "\n")+"\n"), gitFetchByIDArgs(withTrees)...)
+			return err
+		})
+	require.NoError(t, err)
+	return counts
+}
+
+// The files a fetch of a tree brings are kept as those of a fetch by their IDs
+// are, and the fetch repacks nothing.
+func TestFetchGitTreeKeepsItsFiles(t *testing.T) {
+	t.Parallel()
+	_, mirror, files, oids := gitTreeFetchTestMirror(t, 120)
+	trace := filepath.Join(t.TempDir(), "trace")
+
+	counts := fetchGitTestRead(t, mirror, trace, files, oids)
+	require.Equal(t, gitBlobFetch{selected: 120, missing: 120, requests: []int{1}, trees: 1}, counts)
+
+	traced, err := os.ReadFile(trace)
+	require.NoError(t, err)
+	require.NotContains(t, string(traced), "maintenance run")
+	require.NotContains(t, string(traced), "git repack")
+
+	packs, err := filepath.Glob(filepath.Join(mirror, "objects/pack/*.pack"))
+	require.NoError(t, err)
+	for _, pack := range packs {
+		require.FileExists(t, strings.TrimSuffix(pack, ".pack")+".promisor")
+	}
+	require.Contains(t, gitMirrorTestRun(t, mirror, "count-objects", "-v"), "count: 0\n")
+	require.Equal(t, "blob:none", gitMirrorTestRun(t, mirror, "config", "remote.origin.partialCloneFilter"))
+
+	gitMirrorTestRun(t, mirror, "gc", "--quiet", "--prune=now")
+	missing, err := gitMissingObjects(context.Background(), gitutil.NewEngineGitCLI(gitutil.WithDir(mirror)), oids)
+	require.NoError(t, err)
+	require.Empty(t, missing)
+}
+
+// A remote that gives no tree still gives the read its files.
+func TestFetchGitTreeRefused(t *testing.T) {
+	t.Parallel()
+	source, mirror, files, oids := gitTreeFetchTestMirror(t, 120)
+	gitMirrorTestRun(t, source, "config", "uploadpackfilter.blob:limit.allow", "false")
+
+	counts := fetchGitTestRead(t, mirror, filepath.Join(t.TempDir(), "trace"), files, oids)
+	require.Equal(t, gitBlobFetch{selected: 120, missing: 120, requests: []int{1, 120}, trees: 1}, counts)
+
+	missing, err := gitMissingObjects(context.Background(), gitutil.NewEngineGitCLI(gitutil.WithDir(mirror)), oids)
+	require.NoError(t, err)
+	require.Empty(t, missing)
 }
 
 // gitSparseTestPartialMirror is a blobless mirror of a one-commit source

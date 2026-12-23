@@ -796,6 +796,159 @@ git rev-parse HEAD:data/secret.txt > /oid
 	require.NotContains(t, got, secret)
 }
 
+// wideReadRepoScript makes, from the nonce it is given, a repository of 324
+// files that a read excluding **/*.log selects all of and three more that it
+// leaves out, at several depths, tagged base, and a commit tagged moved that
+// changes one of the files. It leaves a bare clone that serves partial fetches
+// at /served/repo.git.
+const wideReadRepoScript = `set -e
+git config --global user.email "root@localhost"
+git config --global user.name "Test User"
+nonce=$1
+git init -q -b main /repo
+cd /repo
+files() {
+	mkdir -p "$1"
+	i=0
+	while [ "$i" -lt "$2" ]; do
+		echo "$1/$i $nonce" > "$1/f$i"
+		i=$((i+1))
+	done
+}
+echo "# $nonce" > dagger.toml
+files app/src 60
+files app/src/nested 40
+files app/assets 20
+printf '#!/bin/sh\necho %s\n' "$nonce" > app/src/run.sh
+chmod +x app/src/run.sh
+ln -s src/f0 app/link
+files lib/a 80
+files lib/b 50
+echo "notes $nonce" > lib/notes.txt
+files svc/api/handlers 60
+files svc/api/model 10
+for log in skip.log lib/debug.log svc/api/handlers/trace.log; do
+	echo "$log $nonce" > "$log"
+done
+git add -A
+git commit -qm base
+git tag base
+echo "moved $nonce" > app/src/nested/f0
+git commit -qam moved
+git tag moved
+git clone -q --no-local --bare /repo /served/repo.git
+git -C /served/repo.git config uploadpack.allowFilter true
+git -C /served/repo.git config uploadpack.allowAnySHA1InWant true
+git -C /served/repo.git update-server-info
+`
+
+// TestGitWorkspaceSparseReadFetchesWholeDirectories asserts that a wide read of
+// a Git workspace asks for each directory it selects whole by its tree's ID and
+// for the other files by their IDs, that the same read of a commit that changed
+// one file asks for that file alone, and that both give what a full checkout
+// gives.
+func (WorkspaceSuite) TestGitWorkspaceSparseReadFetchesWholeDirectories(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	srv := core.NewQuery(c).Container().
+		From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithExec([]string{"sh", "-c", wideReadRepoScript, "sh", rand.Text()})
+	gitSrv, _ := gitSmartHTTPServiceDirAuth(ctx, t, c, "", srv.Directory("/served"), "", nil)
+	gitSrv, err := gitSrv.Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = gitSrv.Stop(ctx) })
+	host, err := gitSrv.Hostname(ctx)
+	require.NoError(t, err)
+	out, err := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"getent", "hosts", host}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	fields := strings.Fields(out)
+	require.NotEmpty(t, fields, "unexpected getent output: %q", out)
+	repo := "http://" + fields[0] + "/repo.git"
+
+	opts := core.WorkspaceDirectoryOpts{Exclude: []string{"**/*.log"}}
+	for _, read := range []struct {
+		tag   string
+		trees int
+		asked []int
+	}{
+		// app, lib/a, lib/b and svc/api/model are selected whole. The other
+		// selected files, lib/notes.txt and the 60 of svc/api/handlers, are in
+		// directories with a file left out, so they are asked by ID.
+		{"base", 4, []int{4 + 61}},
+		// One file is too few to ask for a tree.
+		{"moved", 0, []int{1}},
+	} {
+		sha, err := core.NewQuery(c).Git(repo).Tag(read.tag).CommitSHA(ctx)
+		require.NoError(t, err)
+		sink := newAgentTraceSink(t)
+		client := connect(ctx, t, append(sink.clientOpts(), dagger.WithWorkspace(repo+"@"+sha))...)
+		var res struct {
+			CurrentWorkspace struct {
+				Directory struct{ Digest string }
+			}
+		}
+		require.NoError(t, client.Do(ctx, &dagger.Request{
+			Query:     `query($exclude: [String!]) { currentWorkspace { directory(path: "/", exclude: $exclude) { digest } } }`,
+			Variables: map[string]any{"exclude": opts.Exclude},
+		}, &dagger.Response{Data: &res}), read.tag)
+
+		// The workspace of a ref reads the full checkout.
+		full, err := core.NewQuery(c).Git(repo).Ref(sha).AsWorkspace().Directory("/", opts).Digest(ctx)
+		require.NoError(t, err)
+		require.Equal(t, full, res.CurrentWorkspace.Directory.Digest, read.tag)
+
+		// The load fetches a few files by ID too: the read's fetch is the one
+		// for all 324.
+		var fetch gitFetchByID
+		require.EventuallyWithT(t, func(ct *assert.CollectT) {
+			sink.read(func(db *dagui.DB) {
+				for _, got := range gitFetchesByID(db, repo) {
+					if got.selected == 324 {
+						fetch = got
+					}
+				}
+			})
+			assert.Equal(ct, 324, fetch.selected, "%s: the trace shows no fetch for the read", read.tag)
+		}, time.Minute, 100*time.Millisecond)
+		require.Equal(t, read.trees, fetch.trees, read.tag)
+		require.Equal(t, read.asked, fetch.requests, read.tag)
+	}
+}
+
+// gitFetchByID is what the span of a hold of a Git mirror records of the files
+// fetched by ID during it.
+type gitFetchByID struct {
+	selected, trees int
+	requests        []int
+}
+
+// gitFetchesByID lists the fetches by ID a session's trace shows from the Git
+// repository at url.
+func gitFetchesByID(db *dagui.DB, url string) (fetches []gitFetchByID) {
+	for _, span := range db.Spans.Order {
+		if span.Name != "holding git mirror lock: "+url {
+			continue
+		}
+		var fetch gitFetchByID
+		for name, value := range map[string]any{
+			"dagger.git.sparse.selected_objects":  &fetch.selected,
+			"dagger.git.sparse.requested_trees":   &fetch.trees,
+			"dagger.git.sparse.requested_objects": &fetch.requests,
+		} {
+			if recorded, ok := span.ExtraAttributes.Get(name); ok {
+				_ = json.Unmarshal(recorded, value)
+			}
+		}
+		if fetch.selected > 0 {
+			fetches = append(fetches, fetch)
+		}
+	}
+	return fetches
+}
+
 // sparseTreeBuilds counts the sparse trees a session's trace shows built from
 // the Git repository at url: each is a hold of the repository's mirror lock
 // that lists a commit's tree. A copy doesn't count: a session that waits on the
