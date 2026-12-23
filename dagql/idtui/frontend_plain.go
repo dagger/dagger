@@ -125,6 +125,9 @@ type spanData struct {
 	logsPending bool
 }
 
+// plainFrame is how often the plain frontend renders what changed.
+const plainFrame = 50 * time.Millisecond
+
 type logLine struct {
 	line cursorBuffer
 	time time.Time
@@ -146,7 +149,7 @@ func newPlain(w io.Writer, db *dagui.DB) *frontendPlain {
 		contextHoldMax: 10 * time.Second,
 
 		done:   make(chan struct{}),
-		ticker: time.NewTicker(50 * time.Millisecond),
+		ticker: time.NewTicker(plainFrame),
 	}
 }
 
@@ -232,7 +235,18 @@ func (fe *frontendPlain) Run(ctx context.Context, opts dagui.FrontendOpts, run f
 					break loop
 				}
 
-				fe.render()
+				// A render holds the lock telemetry is taken in under. One
+				// that outlasts its frame would take it again at once, so
+				// leave the lock for as long as the render took.
+				if took := fe.render(); took > plainFrame {
+					select {
+					case <-time.After(took):
+					case <-fe.done:
+						break loop
+					case <-ctx.Done():
+						break loop
+					}
+				}
 			}
 			fe.render()
 		}()
@@ -552,13 +566,18 @@ func (fe PlainFrontendMetricExporter) ForceFlush(context.Context) error {
 	return nil
 }
 
-func (fe *frontendPlain) render() {
+// render prints what changed since the last frame, returning how long that
+// took, the wait for the lock apart.
+func (fe *frontendPlain) render() time.Duration {
 	fe.mu.Lock()
-	if fe.changed {
-		fe.changed = false
-		fe.renderProgress()
+	defer fe.mu.Unlock()
+	if !fe.changed {
+		return 0
 	}
-	fe.mu.Unlock()
+	fe.changed = false
+	began := time.Now()
+	fe.renderProgress()
+	return time.Since(began)
 }
 
 func (fe *frontendPlain) finalRender() {
