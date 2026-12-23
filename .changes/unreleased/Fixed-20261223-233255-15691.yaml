@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  In `include`, `exclude` and `ignore` lists, the last pattern that matches a file or one of its parent directories now always decides
+  Lists that mix `!` patterns with others can select different files than before. For example, `exclude: ["**", "!**/*.webp", "**/node_modules"]` no longer keeps `.webp` files in `node_modules` when a directory is filtered in the engine.
+time: 2026-12-23T23:32:55Z
+custom:
+    Author: sipsma
+    PR: "15691"
