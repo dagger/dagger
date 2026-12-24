@@ -350,7 +350,8 @@ defmodule Dagger.Agent do
   """
   @spec send(t(), String.t(), [
           {:reply_to, String.t() | nil},
-          {:content, [Dagger.LLMContentBlockInput.t()]}
+          {:content, [Dagger.LLMContentBlockInput.t()]},
+          {:passive, boolean() | nil}
         ]) :: {:ok, Dagger.AgentMessage.t()} | {:error, term()}
   def send(%__MODULE__{} = agent, message, optional_args \\ []) do
     query_builder =
@@ -359,6 +360,7 @@ defmodule Dagger.Agent do
       |> QB.put_arg("message", message)
       |> QB.maybe_put_arg("replyTo", optional_args[:reply_to])
       |> QB.maybe_put_arg("content", optional_args[:content])
+      |> QB.maybe_put_arg("passive", optional_args[:passive])
 
     with {:ok, id} <- Client.execute(agent.client, query_builder) do
       {:ok,

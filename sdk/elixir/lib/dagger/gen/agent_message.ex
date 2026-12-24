@@ -18,7 +18,7 @@ defmodule Dagger.AgentMessage do
   @type t() :: %__MODULE__{}
 
   @doc """
-  How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), or queued behind it (QUEUED).
+  How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), queued behind it (QUEUED), or, for a passive send, expired without entering the model's context (EXPIRED).
 
   Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.
 

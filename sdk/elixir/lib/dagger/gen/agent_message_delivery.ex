@@ -8,7 +8,7 @@ defmodule Dagger.AgentMessageDelivery do
 
   use Dagger.Core.Base, kind: :enum, name: "AgentMessageDelivery"
 
-  @type t() :: :STARTED | :STEERED | :QUEUED
+  @type t() :: :STARTED | :STEERED | :QUEUED | :EXPIRED
 
   @doc """
   The message opened a new turn: the agent was idle or newly started.
@@ -28,6 +28,12 @@ defmodule Dagger.AgentMessageDelivery do
   @spec queued() :: :QUEUED
   def queued(), do: :QUEUED
 
+  @doc """
+  The passive message was not delivered: the agent had no turn in flight, or the turn ended before its next model step.
+  """
+  @spec expired() :: :EXPIRED
+  def expired(), do: :EXPIRED
+
   @doc false
   @spec from_string(String.t()) :: t()
   def from_string(string)
@@ -35,4 +41,5 @@ defmodule Dagger.AgentMessageDelivery do
   def from_string("STARTED"), do: :STARTED
   def from_string("STEERED"), do: :STEERED
   def from_string("QUEUED"), do: :QUEUED
+  def from_string("EXPIRED"), do: :EXPIRED
 end
