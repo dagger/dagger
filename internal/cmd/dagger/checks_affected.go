@@ -17,6 +17,7 @@ import (
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
+	"github.com/dagger/dagger/core/artifact/changereason"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/slog"
@@ -166,7 +167,7 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 		return reportFromLive(ctx, dag, ws, cmd, args, change, "", nil)
 	}
 	if change.everything {
-		return reportFromLive(ctx, dag, ws, cmd, args, change, "depends on "+listPaths(change.paths), nil)
+		return reportFromLive(ctx, dag, ws, cmd, args, change, "depends on "+changereason.ListPaths(change.paths), nil)
 	}
 
 	after, verdicts, notes, err := affectedVerdicts(ctx, dag, cmd, args, change)
@@ -311,7 +312,7 @@ func swapUnloaded(ctx context.Context, dag *dagger.Client, ws *core.Workspace, c
 	})
 	for _, l := range liveChecks(live) {
 		if cause := causes[l.Item.ModuleName]; cause != "" {
-			verdicts = append(verdicts, verdict{Item: l.Item, Key: l.Key, Affected: true, Reason: "cannot be compared: " + firstLine(cause)})
+			verdicts = append(verdicts, verdict{Item: l.Item, Key: l.Key, Affected: true, Reason: changereason.CannotCompare + ": " + changereason.FirstLine(cause)})
 		}
 	}
 	return verdicts, true, nil
@@ -354,7 +355,7 @@ func reportNoneAffected(ctx context.Context, cmd *cobra.Command, change *affecte
 func sideNames(change *affectedChange) (base, changed string, unplanned func(side string) string) {
 	if change.mode == affectedChanged {
 		// A check that cannot be planned without a path depends on it.
-		depends := "depends on " + listPaths(change.paths)
+		depends := "depends on " + changereason.ListPaths(change.paths)
 		return "workspace without the named paths", "workspace", func(string) string { return depends }
 	}
 	return "base", "changed workspace", func(side string) string {
@@ -363,7 +364,7 @@ func sideNames(change *affectedChange) (base, changed string, unplanned func(sid
 }
 
 func unplannedNote(side string, err error) string {
-	return fmt.Sprintf("The %s could not be planned, so every check is selected: %s", side, firstLine(err.Error()))
+	return fmt.Sprintf("The %s could not be planned, so every check is selected: %s", side, changereason.FirstLine(err.Error()))
 }
 
 // affectedVerdicts plans the two sides of the change, both at once, and says
@@ -444,7 +445,7 @@ func compareSides(ctx context.Context, dag *dagger.Client, change *affectedChang
 	onlyAfter := "new check"
 	if change.mode == affectedChanged {
 		// A check that is not there without a path depends on it.
-		onlyAfter = "depends on " + listPaths(change.paths)
+		onlyAfter = "depends on " + changereason.ListPaths(change.paths)
 	}
 	verdicts := decide(checks, before, after, onlyAfter)
 	var notes []string
@@ -471,7 +472,7 @@ func compareSides(ctx context.Context, dag *dagger.Client, change *affectedChang
 				verdicts[i].pair = nil
 			}
 		}
-		return verdicts, append(notes, "The checks could not be compared, so those that differ are selected: "+firstLine(err.Error()))
+		return verdicts, append(notes, "The checks could not be compared, so those that differ are selected: "+changereason.FirstLine(err.Error()))
 	}
 	var facts map[handlePair]objectFacts
 	_ = affectedStep(ctx, factsSpan, func(ctx context.Context) error {
@@ -742,8 +743,8 @@ func readCheckKeys(ctx context.Context, dag *dagger.Client, checks *core.Artifac
 // addresses of the first few, read from the base's own checks.
 func removedChecksNote(ctx context.Context, dag *dagger.Client, before checkPlan, removed []string) string {
 	shown := removed
-	if len(shown) > showPaths {
-		shown = shown[:showPaths]
+	if len(shown) > changereason.ShowPaths {
+		shown = shown[:changereason.ShowPaths]
 	}
 	names := make([]string, len(shown))
 	for i, key := range shown {
@@ -858,7 +859,7 @@ func readObjectFacts(ctx context.Context, dag *dagger.Client, answers map[handle
 	for _, answer := range answers {
 		for _, d := range answer.Differences {
 			if d.Kind == "objects" && !d.Lazy && d.A != "" && d.B != "" {
-				types[handlePair{before: d.A, after: d.B}] = baseType(d.Type)
+				types[handlePair{before: d.A, after: d.B}] = changereason.BaseType(d.Type)
 			}
 		}
 	}
@@ -931,54 +932,10 @@ func fileName(ctx context.Context, dag *dagger.Client, id string) ([]string, err
 	return []string{response.Node.Name}, nil
 }
 
-// moduleNode is a module as moduleFacts reads it.
-type moduleNode struct {
-	Name   string
-	Source *moduleSourceNode
-	// Dependencies are the modules it depends on.
-	Dependencies []moduleNode
-}
-
-// moduleSourceNode is where a module is.
-type moduleSourceNode struct {
-	Kind              string
-	SourceRootSubpath string
-	SourceSubpath     string
-	OriginalSubpath   string
-}
-
-// sourceDirs lists the directories of the module and of those it depends on:
-// the directory its config is in, and the one its source is in, which can be
-// below it. A module read from a directory, as the sides of a change are, has
-// only the directory its config is in, and a source directory only when it has
-// an SDK: a module with an entrypoint has none.
-//
-// A module of the workspace has no Git source on the sides that are read: the
-// sides of a change that reads Git are copies of a tree with no URL, and so are
-// the copies of --changed on a workspace given by a URL. The copies of --changed
-// on a local workspace are of the workspace itself. A Git source is a module
-// from another repository, whose paths are not in the workspace and are not
-// listed.
-func (m moduleNode) sourceDirs() []string {
-	var dirs []string
-	if m.Source != nil && !strings.HasPrefix(m.Source.Kind, "GIT") {
-		for _, dir := range []string{m.Source.SourceRootSubpath, m.Source.OriginalSubpath, m.Source.SourceSubpath} {
-			if dir != "" {
-				dirs = append(dirs, dir)
-			}
-		}
-	}
-	for _, dep := range m.Dependencies {
-		dirs = append(dirs, dep.sourceDirs()...)
-	}
-	slices.Sort(dirs)
-	return slices.Compact(dirs)
-}
-
 // moduleFacts reads a module's name and where the sources of the module and of
 // its dependencies, as far as three levels down, are.
 func moduleFacts(ctx context.Context, dag *dagger.Client, id string) (string, []string, error) {
-	var response struct{ Node moduleNode }
+	var response struct{ Node changereason.Module }
 	err := dag.Do(ctx, &dagger.Request{
 		Query: `query($id: ID!) { node(id: $id) { ... on Module {
   name
@@ -992,7 +949,7 @@ func moduleFacts(ctx context.Context, dag *dagger.Client, id string) (string, []
 	if err != nil {
 		return "", nil, err
 	}
-	dirs := response.Node.sourceDirs()
+	dirs := response.Node.SourceDirs()
 	slog.Debug("read a changed module", "name", response.Node.Name, "sources", dirs)
 	return response.Node.Name, dirs, nil
 }
@@ -1146,7 +1103,7 @@ func sinceChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace, re
 		}
 		base := head.CommonAncestor(revision)
 		if _, err := base.CommitSHA(ctx); err != nil {
-			return nil, fmt.Errorf("%s=%s: %s and HEAD have no common ancestor in this repository (is it a shallow clone?): %s", flag, rev, rev, firstLine(err.Error()))
+			return nil, fmt.Errorf("%s=%s: %s and HEAD have no common ancestor in this repository (is it a shallow clone?): %s", flag, rev, rev, changereason.FirstLine(err.Error()))
 		}
 		baseWorkspace = withoutURL(base, cwd)
 		baseCommit = base.TargetCommit()
@@ -1233,8 +1190,8 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 	if slices.ContainsFunc(paths, func(n namedPath) bool { return n.root == "." }) {
 		// Without the workspace there is no config to plan the checks from, and
 		// each of them is a check of it. The engine is not asked to remove it.
-		change.files = []string{workspaceDir}
-		change.paths = []string{workspaceDir}
+		change.files = []string{changereason.WorkspaceDir}
+		change.paths = []string{changereason.WorkspaceDir}
 		change.everything = true
 		return change, nil
 	}
@@ -1397,7 +1354,7 @@ func changedSubmodulePaths(status string) []string {
 // gitReadError says in a sentence why the changes of a checkout cannot be
 // read.
 func gitReadError(flag string, err error) error {
-	msg := firstLine(err.Error())
+	msg := changereason.FirstLine(err.Error())
 	if strings.Contains(msg, "not in a git repository") {
 		return fmt.Errorf("%s needs a Git repository: %s", flag, msg)
 	}
