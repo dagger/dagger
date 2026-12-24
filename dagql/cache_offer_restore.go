@@ -11,16 +11,19 @@ type restoredFinalOffer struct {
 	address PersistedPartAddress
 }
 
-// Boot validates local output shapes before opening storage. Completed local
-// outputs may have an obsolete offer, whose hold ends only after link restore.
-// Rows map their outputs on all cores: mapping decodes one row's payload and
-// reads only that row.
+// restoredFinalOffersLocked returns the offers that a completed or absent
+// output has made obsolete. Their holds end only after link restore
+// (settleRestoredOffers). Only a record with an offer is mapped here: the
+// reference check has already checked the output shapes of every record
+// (validateStoredOwnershipLocked, through ValidateSnapshotScope). Rows map
+// their outputs on all cores: mapping decodes one row's payload and reads only
+// that row.
 func (c *Cache) restoredFinalOffersLocked(only map[sharedResultID]struct{}) ([]restoredFinalOffer, error) {
 	rows := make([]*sharedResult, 0, len(c.resultsByID))
 	for row := range c.restoredResultsLocked(only) {
 		// A record a blob-backed cache holds compressed has no offers: the
 		// Cloud drops every offer a merge carries.
-		if row.persistedEnvelope != nil && row.stored == nil {
+		if row.persistedEnvelope != nil && row.hasPartOffersLocked() {
 			rows = append(rows, row)
 		}
 	}
