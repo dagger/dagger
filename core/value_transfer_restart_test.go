@@ -89,6 +89,7 @@ func TestValueTransferPersistenceFinalOfferRestart(t *testing.T) {
 // A restore maps a saved record that offers no part only once, in its
 // reference check, so that check is what fails the import of a malformed one.
 func TestRestartRejectsMalformedContainerRecordWithoutOffer(t *testing.T) {
+	t.Parallel()
 	store := testutil.NewStore(t)
 	ref, _ := store.Build(t, nil, "value.txt", "rootfs bytes")
 	path := filepath.Join(t.TempDir(), "cache.db")
