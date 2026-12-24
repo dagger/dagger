@@ -76,7 +76,7 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  Occupied token threshold for the current model with default output limits, or zero when disabled or unknown.
+  Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction.
   """
   @spec auto_compaction_threshold(t()) :: {:ok, integer()} | {:error, term()}
   def auto_compaction_threshold(%__MODULE__{} = llm) do
@@ -436,7 +436,9 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.
+  Configure automatic compaction before each step, including inside loops and spawned agents.
+
+  The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
   """
   @spec with_auto_compaction(t(), boolean(), [{:threshold, integer() | nil}]) :: Dagger.LLM.t()
   def with_auto_compaction(%__MODULE__{} = llm, enabled, optional_args \\ []) do

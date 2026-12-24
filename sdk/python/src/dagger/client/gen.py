@@ -13389,7 +13389,9 @@ class LLM(Type):
 
     async def auto_compaction_threshold(self) -> int:
         """Occupied token threshold for the current model with default output
-        limits, or zero when disabled or unknown.
+        limits, or zero when disabled or unknown. The next compaction can wait
+        for a larger context than this: see the threshold argument of
+        withAutoCompaction.
 
         Returns
         -------
@@ -13874,18 +13876,27 @@ class LLM(Type):
         threshold: int | None = None,
     ) -> Self:
         """Configure automatic compaction before each step, including inside
-        loops and spawned agents. Enabled by default.
+        loops and spawned agents.
+
+        The default is set when llm creates the conversation and stays with
+        it, whoever runs it: enabled if its caller uses API v1.0.1 or later,
+        disabled for earlier ones.
 
         Parameters
         ----------
         enabled:
             Whether to compact automatically.
         threshold:
-            Trigger at this many occupied tokens, subject to model headroom.
+            Compact once the context occupies this many tokens, or fewer if
+            the model's window would leave too little room for output.
+            After a compaction that leaves the context near or above the
+            threshold, or fails to give a usable summary, the next one waits
+            until the context has grown by a quarter of the threshold or room
+            for output runs short, or until a model request fails.
             Omit to preserve the setting. Explicit zero or
             withoutAutoCompactionThreshold restores the default: 80% of the
-            current window capped at 400,000 tokens, reserving room for
-            output. Unknown windows require a positive threshold.
+            current window capped at 400,000 tokens. Unknown windows require a
+            positive threshold.
         """
         _args = [
             Arg("enabled", enabled),

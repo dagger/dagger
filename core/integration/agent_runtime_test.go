@@ -712,6 +712,43 @@ func (AgentRuntimeSuite) TestCompaction(ctx context.Context, t *testctx.T) {
 	}
 }
 
+// The API version of whoever creates a conversation sets its auto-compaction
+// default, in either direction across a module call.
+func (AgentRuntimeSuite) TestCompactionDefaultAcrossModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := sdkcore.NewQuery(c)
+	err := dag.Directory().
+		WithNewFile("dagger.json", `{"name":"legacy","engineVersion":"v1.0.0","sdk":"dang"}`).
+		WithNewFile("main.dang", `type Legacy {
+  make: LLM! {
+    llm(model: "test-model").withPrompt("legacy")
+  }
+
+  extend(base: LLM!): LLM! {
+    base.withPrompt("legacy")
+  }
+}`).AsModule().Serve(ctx)
+	require.NoError(t, err)
+	base, err := dag.LLM(sdkcore.LLMOpts{Model: "test-model"}).ID(ctx)
+	require.NoError(t, err)
+
+	type policy struct{ AutoCompactionEnabled bool }
+	res, err := testutil.QueryWithClient[struct {
+		LLM    policy `json:"llm"`
+		Legacy struct{ Make, Extend policy }
+	}](c, t, `query($base: ID!) {
+		llm(model: "test-model") { autoCompactionEnabled }
+		legacy {
+			make { autoCompactionEnabled }
+			extend(base: $base) { autoCompactionEnabled }
+		}
+	}`, &testutil.QueryOptions{Variables: map[string]any{"base": base}})
+	require.NoError(t, err)
+	require.True(t, res.LLM.AutoCompactionEnabled)
+	require.False(t, res.Legacy.Make.AutoCompactionEnabled)
+	require.True(t, res.Legacy.Extend.AutoCompactionEnabled)
+}
+
 // TestSendAwait covers the mailbox happy path: send opens a turn (STARTED),
 // response returns that turn's reply, the consumed message appears in the
 // snapshot's history (influence ⇔ append), and two sequential turns against

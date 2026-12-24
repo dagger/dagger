@@ -20,7 +20,7 @@ var _ SchemaResolvers = &llmSchema{}
 
 func (s llmSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.NodeFunc("llm", s.llm).
+		dagql.NodeFuncWithDynamicInputs("llm", s.llm, llmInputs).
 			WithInput(llmSessionInput).
 			Experimental("LLM support is not yet stabilized").
 			Doc(`Initialize a new LLM conversation.`).
@@ -35,6 +35,8 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				// llm has no view filter, so the call itself resolves in the
 				// internal view: without this, the cap is silently dropped.
 				unfilteredFieldLegacyArg("maxAPICalls"),
+				// Recorded by llmInputs, and in no released schema.
+				dagql.Arg("autoCompaction").View(core.UnfilteredFieldView).Internal(),
 			),
 		dagql.Func("llmContent", s.llmContent).
 			View(AfterVersion("v1.0.0-0")).
@@ -158,10 +160,13 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input."),
 		dagql.Func("withAutoCompaction", s.withAutoCompaction).
 			View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.").
+			Doc("Configure automatic compaction before each step, including inside loops and spawned agents.",
+				"The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.").
 			Args(
 				dagql.Arg("enabled").Doc("Whether to compact automatically."),
-				dagql.Arg("threshold").Doc("Trigger at this many occupied tokens, subject to model headroom. Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens, reserving room for output. Unknown windows require a positive threshold."),
+				dagql.Arg("threshold").Doc("Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output.",
+					"After a compaction that leaves the context near or above the threshold, or fails to give a usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.",
+					"Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens. Unknown windows require a positive threshold."),
 			),
 		dagql.Func("withoutAutoCompactionThreshold", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
 			return llm.WithAutoCompaction(llm.AutoCompactionEnabled(), new(int64))
@@ -170,7 +175,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("autoCompactionThreshold", func(ctx context.Context, llm *core.LLM, _ struct{}) (int64, error) {
 			return llm.AutoCompactionThreshold(ctx)
 		}).WithInput(llmSessionInput).View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Occupied token threshold for the current model with default output limits, or zero when disabled or unknown."),
+			Doc("Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction."),
 		dagql.Func("autoCompactionEnabled", func(_ context.Context, llm *core.LLM, _ struct{}) (bool, error) {
 			return llm.AutoCompactionEnabled(), nil
 		}).View(AfterVersion(core.LLMCompactionVersion)).Doc("Whether automatic compaction is enabled."),
@@ -1141,13 +1146,35 @@ var llmSessionInput = dagql.ImplicitInput{
 	},
 }
 
-func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Query], args struct {
+type llmArgs struct {
 	Model    dagql.Optional[dagql.String]
 	Provider dagql.Optional[dagql.String]
 	// Legacy cap on API calls, only exposed to pre-v1 module views; v1+
 	// callers pass maxSteps to loop() instead.
 	MaxAPICalls dagql.Optional[dagql.Int] `name:"maxAPICalls"`
-}) (inst dagql.ObjectResult[*core.LLM], _ error) {
+	// AutoCompaction is the default for the view that created the
+	// conversation; see llmInputs.
+	AutoCompaction dagql.Optional[dagql.Boolean]
+}
+
+// llmInputs binds the auto-compaction default to the API view creating the
+// conversation. The call itself has no view, so record the default as an
+// argument, before cache lookup: views never share a conversation with
+// different defaults, and whoever replays, spawns or observes this one,
+// from any view, keeps its policy.
+func llmInputs(ctx context.Context, _ dagql.ObjectResult[*core.Query], args llmArgs, req *dagql.CallRequest) error {
+	if args.AutoCompaction.Valid {
+		return nil
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return err
+	}
+	enabled := AfterVersion(core.LLMCompactionVersion).Contains(srv.View)
+	return req.SetArgInput(ctx, "autoCompaction", dagql.Opt(dagql.Boolean(enabled)), false)
+}
+
+func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Query], args llmArgs) (inst dagql.ObjectResult[*core.LLM], _ error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
@@ -1171,6 +1198,7 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 		case defModel != "":
 			llmArgs := []dagql.NamedInput{
 				{Name: "model", Value: dagql.Opt(dagql.NewString(defModel))},
+				{Name: "autoCompaction", Value: args.AutoCompaction},
 			}
 			if defProvider != "" {
 				llmArgs = append(llmArgs, dagql.NamedInput{
@@ -1197,6 +1225,12 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 	}
 	if args.MaxAPICalls.Valid && args.MaxAPICalls.Value.Int() > 0 {
 		llm = llm.WithMaxAPICalls(args.MaxAPICalls.Value.Int())
+	}
+	if !args.AutoCompaction.GetOr(true).Bool() {
+		llm, err = llm.WithAutoCompaction(false, nil)
+		if err != nil {
+			return inst, err
+		}
 	}
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, llm)
 }

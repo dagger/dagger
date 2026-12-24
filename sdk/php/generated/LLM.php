@@ -94,7 +94,9 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * Configure automatic compaction before each step, including inside loops and spawned agents. Enabled by default.
+     * Configure automatic compaction before each step, including inside loops and spawned agents.
+     *
+     * The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
      */
     public function withAutoCompaction(bool $enabled, ?int $threshold = null): LLM
     {
@@ -116,7 +118,7 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * Occupied token threshold for the current model with default output limits, or zero when disabled or unknown.
+     * Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction.
      */
     public function autoCompactionThreshold(): int
     {
