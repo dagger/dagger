@@ -967,8 +967,14 @@ SharedThreeScenario ==
         /\ invocations[i].call =
              IF i = 1 THEN SharedOtherCall ELSE SharedFirstCall
 
-\* The same three calls with the first one finished, and never canceled, before
-\* the second starts (CONSTRAINT): the first call's entry is published, its
+\* The first call is never canceled, and it has finished before the second
+\* starts (a CONSTRAINT, alone or as part of a scenario).
+FirstCallFinishesAlone ==
+    /\ Len(invocations) >= 1 => ~invocations[1].ownCancel
+    /\ Len(invocations) >= 2 => invocations[1].phase \in TerminalPhases
+
+\* The same three calls with the first call finishing alone
+\* (CONSTRAINT): the first call's entry is published, its
 \* session holds it and its run is over when the second call and its foreign
 \* waiter begin, so a configuration about the second call's run (the
 \* attachment of an earlier result, a result it borrows) does not pay for the
@@ -977,8 +983,7 @@ SharedThreeScenario ==
 \* first configuration without this form did not finish in 25 minutes.
 SharedEarlierScenario ==
     /\ SharedThreeScenario
-    /\ Len(invocations) >= 1 => ~invocations[1].ownCancel
-    /\ Len(invocations) >= 2 => invocations[1].phase \in TerminalPhases
+    /\ FirstCallFinishesAlone
 
 \* The two-call form for the liveness configuration (CONSTRAINT): the first
 \* call is in the first session and the second in the other, so the second

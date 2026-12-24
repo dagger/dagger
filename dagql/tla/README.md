@@ -66,7 +66,8 @@ dagger --env dev check tla-check:cache-lifecycle
 The module runs tlx 0.3.3 as
 `tlx check MODEL.tla -config X.cfg -workers N -deadlock -tlc -checkpoint 0 -maxmem 4000`.
 `-tlc` gives TLC's verdicts and state counts. `-maxmem` is a soft limit, not a
-cap: with it set to 4000, `shared_claims` still went past 10 GiB.
+cap: with it set to 4000, `shared_claims` without its `CONSTRAINT` still went
+past 10 GiB.
 
 Configuration budget: target every configuration under ~20 minutes on a
 dev box. The scenario-scoping constants (`ReleaseSessions`,
