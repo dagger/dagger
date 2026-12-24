@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // resolveTimeout bounds how long ADD waits for dnsmasq to resolve a new name.
@@ -28,14 +31,29 @@ func waitResolves(ctx context.Context, servers []string, name string, ips []net.
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if !strings.HasSuffix(name, ".") {
-		// Absolute, so that no search domain applies.
 		name += "."
 	}
 	var lastErr error
 	delay := 2 * time.Millisecond
+	var qtypes []dnsmessage.Type
+	if slices.ContainsFunc(ips, func(ip net.IP) bool { return ip.To4() != nil }) {
+		qtypes = append(qtypes, dnsmessage.TypeA)
+	}
+	if slices.ContainsFunc(ips, func(ip net.IP) bool { return ip.To4() == nil }) {
+		qtypes = append(qtypes, dnsmessage.TypeAAAA)
+	}
 	for {
 		for _, server := range servers {
-			got, err := lookupAt(ctx, server, name)
+			var got []net.IP
+			var err error
+			for _, qtype := range qtypes {
+				var answered []net.IP
+				answered, err = lookupAt(ctx, server, name, qtype)
+				if err != nil {
+					break
+				}
+				got = append(got, answered...)
+			}
 			if err == nil && containsAll(got, ips) {
 				return nil
 			}
@@ -53,27 +71,88 @@ func waitResolves(ctx context.Context, servers []string, name string, ips []net.
 	}
 }
 
-// lookupAt resolves name with the DNS server at server alone, never the
-// system's resolvers.
-func lookupAt(ctx context.Context, server, name string) ([]net.IP, error) {
-	r := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, server)
-		},
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	addrs, err := r.LookupIPAddr(ctx, name)
+// lookupAt sends one query of type qtype for name to the DNS server at
+// server, over UDP, and returns the addresses it answers. It reads neither
+// the system's hosts file nor its resolver configuration, so the answer is
+// that server's alone.
+func lookupAt(ctx context.Context, server, name string, qtype dnsmessage.Type) ([]net.IP, error) {
+	qname, err := dnsmessage.NewName(name)
 	if err != nil {
 		return nil, err
 	}
-	ips := make([]net.IP, 0, len(addrs))
-	for _, a := range addrs {
-		ips = append(ips, a.IP)
+	id := uint16(rand.Uint32())
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
+	if err := b.StartQuestions(); err != nil {
+		return nil, err
 	}
-	return ips, nil
+	if err := b.Question(dnsmessage.Question{Name: qname, Type: qtype, Class: dnsmessage.ClassINET}); err != nil {
+		return nil, err
+	}
+	query, err := b.Finish()
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "udp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 1500)
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return nil, err
+		}
+		var p dnsmessage.Parser
+		h, err := p.Start(buf[:n])
+		if err != nil || h.ID != id || !h.Response {
+			continue // not the answer to this query
+		}
+		if h.RCode != dnsmessage.RCodeSuccess {
+			return nil, fmt.Errorf("%s: %s", name, h.RCode)
+		}
+		if err := p.SkipAllQuestions(); err != nil {
+			return nil, err
+		}
+		var ips []net.IP
+		for {
+			rh, err := p.AnswerHeader()
+			if errors.Is(err, dnsmessage.ErrSectionDone) {
+				return ips, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			switch rh.Type {
+			case dnsmessage.TypeA:
+				r, err := p.AResource()
+				if err != nil {
+					return nil, err
+				}
+				ips = append(ips, net.IP(r.A[:]))
+			case dnsmessage.TypeAAAA:
+				r, err := p.AAAAResource()
+				if err != nil {
+					return nil, err
+				}
+				ips = append(ips, net.IP(r.AAAA[:]))
+			default:
+				if err := p.SkipAnswer(); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 }
 
 func containsAll(got, want []net.IP) bool {
