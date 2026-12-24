@@ -304,29 +304,35 @@ func (c *Cache) sharedRunIndexedLocked(oc *ongoingCall) bool {
 // that joined before keep waiting. A call with no run of its self digest finds
 // none and takes no lock but callsMu. callsMu must be held.
 func (c *Cache) sharedCandidatesLocked(sessionID string, recipe, self digest.Digest) []sharedCandidate {
-	usable := func(oc *ongoingCall) bool {
-		return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
-	}
 	var cands []sharedCandidate
 	byRecipe := c.sharedRunsByRecipe[recipe]
-	if usable(byRecipe) {
+	if byRecipe.takesJoinFrom(sessionID) {
 		cands = append(cands, sharedCandidate{oc: byRecipe})
 	}
 	// Joins by the self digest are only across sessions: within one session, such
 	// a join could make a call wait on itself where today it can't.
 	for _, oc := range c.sharedRunsBySelf[self] {
-		if oc != byRecipe && usable(oc) {
+		if oc != byRecipe && oc.takesJoinFrom(sessionID) {
 			cands = append(cands, sharedCandidate{oc: oc, bySelf: true})
 		}
 	}
 	return cands
 }
 
+// takesJoinFrom reports whether the run takes a join from a call of the session:
+// it has not stopped taking joins, it is another session's, and its producer's
+// session is not closing. A nil run takes none. callsMu must be held.
+func (oc *ongoingCall) takesJoinFrom(sessionID string) bool {
+	return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
+}
+
 // sharedCandidateUsableLocked reports whether a candidate that was checked is
-// still one the call may join. callsMu must be held.
+// still one the call may join: the run still takes joins, which it does not once
+// its producer's session began closing, and it is still indexed. callsMu must be
+// held.
 func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandidate, recipe, self digest.Digest) bool {
 	oc := cand.oc
-	if oc.joinClosed || oc.producerSession == sessionID {
+	if !oc.takesJoinFrom(sessionID) {
 		return false
 	}
 	if cand.bySelf {
