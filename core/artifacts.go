@@ -286,13 +286,15 @@ func (a *Artifacts) Clone() *Artifacts {
 	return a.filter(func(*Artifact) bool { return true })
 }
 
-// WithEntries returns a selection of entries that keeps a's filters and
-// collection view. The entries must be among those a expands to.
-func (a *Artifacts) WithEntries(entries []*Artifact) *Artifacts {
+// Subset returns the selection of the items kept, which are among items, all of
+// those a expands to. It keeps a's filters and collection view, and records the
+// paths of what is kept, so that its address selects nothing else (see URI).
+func (a *Artifacts) Subset(items, kept []*Artifact) *Artifacts {
 	selected := a.filter(func(*Artifact) bool { return false })
-	for _, entry := range entries {
+	for _, entry := range kept {
 		selected.Entries = append(selected.Entries, entry.Clone())
 	}
+	selected.recordSelectedPaths(&Artifacts{Entries: items})
 	return selected
 }
 

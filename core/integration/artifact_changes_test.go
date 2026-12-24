@@ -163,6 +163,46 @@ func (ArtifactChangesSuite) TestKinds(ctx context.Context, t *testctx.T) {
 		require.NotContains(t, got.Affected.uris(), "dag://#App.lint")
 	})
 
+	t.Run("the address of what is affected or removed selects no other artifact", func(ctx context.Context, t *testctx.T) {
+		addresses := func(after, before *core.Artifacts) (affected, removed string) {
+			afterID, err := after.ID(ctx)
+			require.NoError(t, err)
+			beforeID, err := before.ID(ctx)
+			require.NoError(t, err)
+			res, err := testutil.QueryWithClient[struct {
+				Node struct {
+					Changes struct{ Affected, Removed struct{ URI string } }
+				}
+			}](c, t, `query($after: ID!, $before: ID!) { node(id: $after) { ... on Artifacts {
+  changes(from: $before) { affected { uri } removed { uri } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"after": afterID, "before": beforeID}})
+			require.NoError(t, err)
+			return res.Node.Changes.Affected.URI, res.Node.Changes.Removed.URI
+		}
+		selected := func(selection *core.Artifacts, address string) []string {
+			items, err := selection.FilterURI(address).Items(ctx)
+			require.NoError(t, err)
+			uris := make([]string, len(items))
+			for i := range items {
+				uris[i], err = items[i].URI(ctx)
+				require.NoError(t, err)
+			}
+			return uris
+		}
+
+		renamed := before.WithNewFile("app-module/main.dang", strings.Replace(changesAppSource, "pub lint:", "pub vet:", 1))
+		affected, removed := addresses(renamed.Artifacts(), before.Artifacts())
+		require.ElementsMatch(t, []string{"dag://#App.tutor", "dag://#App.vet"}, selected(renamed.Artifacts(), affected))
+		require.Equal(t, []string{"dag://#App.lint"}, selected(before.Artifacts(), removed))
+
+		checks := func(ws *core.Workspace) *core.Artifacts {
+			return ws.Artifacts().FilterTypes([]string{"Check"})
+		}
+		affected, removed = addresses(checks(before.WithNewFile("README.md", "readme")), checks(before))
+		require.Equal(t, "dag://{}", affected)
+		require.Equal(t, "dag://{}", removed)
+	})
+
 	t.Run("the affected checks run", func(ctx context.Context, t *testctx.T) {
 		after := before.WithNewFile("src/a.txt", "changed")
 		afterID, err := after.Artifacts().ID(ctx)
@@ -275,6 +315,116 @@ func (ArtifactChangesSuite) TestCollectionPicks(ctx context.Context, t *testctx.
 		_, err = compareArtifactSelections(ctx, t, c, broken.Artifacts(), listed.Artifacts())
 		require.ErrorContains(t, err, "list the artifacts of the selection")
 		require.ErrorContains(t, err, "no packages here")
+	})
+}
+
+// changesAliasedSource has one collection on two routes, whose items' checks
+// say what their collection holds.
+const changesAliasedSource = `type View {
+  pub shared: Cases! = Cases(names: ["a", "b", "c"])
+  first: Cases! { shared }
+  second: Cases! { shared }
+}
+type Cases @collection {
+  pub names: [String!]! @keys
+  pub selection: CollectionDelta @delta
+  lookup(name: String!): Case! @get { Case(name: name, parent: self) }
+  removed: [String!]! { selection!.removedKeys }
+}
+type Case {
+  pub name: String!
+  pub parent: Cases!
+  pub seen: Void @check { raise "keys=" + JSON.encode(parent.names) + " removed=" + JSON.encode(parent.removed) }
+}
+`
+
+// What is affected or removed keeps the pick's view of its collections, on every
+// route to them, also when it is picked from again.
+func (ArtifactChangesSuite) TestAliasedCollectionPicks(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	before := dangModuleWorkspace(c, map[string]string{"view": changesAliasedSource}).AsWorkspace()
+	edited := func(names string) *core.Workspace {
+		const old = `Cases(names: ["a", "b", "c"])`
+		require.Contains(t, changesAliasedSource, old)
+		return before.WithNewFile("view-module/main.dang", strings.Replace(changesAliasedSource, old, "Cases(names: "+names+")", 1))
+	}
+	checks := func(ws *core.Workspace) *core.Artifacts {
+		return ws.Artifacts().FilterTypes([]string{"Check"})
+	}
+	picked := func(ws *core.Workspace) *core.Artifacts {
+		return checks(ws).FilterURI("?ViewCases=first.a&ViewCases=first.b")
+	}
+
+	type ran struct {
+		AsChecks []struct {
+			Sync struct{ Error *struct{ Message string } }
+		}
+	}
+	type narrowable struct {
+		ran
+		Narrowed ran
+	}
+	type answer struct {
+		narrowable
+		Changes struct {
+			Affected narrowable
+			Removed  ran
+		}
+	}
+	compare := func(ctx context.Context, t *testctx.T, after, before *core.Artifacts) answer {
+		afterID, err := after.ID(ctx)
+		require.NoError(t, err)
+		beforeID, err := before.ID(ctx)
+		require.NoError(t, err)
+		res, err := testutil.QueryWithClient[struct{ Node answer }](c, t, `fragment seen on Artifacts {
+  asChecks { sync { error { message } } }
+}
+query($after: ID!, $before: ID!) { node(id: $after) { ... on Artifacts {
+  ...seen
+  narrowed: filterDimensionKeys(dimension: "ViewCases", keys: ["first.b"]) { ...seen }
+  changes(from: $before) {
+    affected {
+      ...seen
+      narrowed: filterDimensionKeys(dimension: "ViewCases", keys: ["first.b"]) { ...seen }
+    }
+    removed { ...seen }
+  }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"after": afterID, "before": beforeID}})
+		require.NoError(t, err)
+		return res.Node
+	}
+	// saw are what the checks saw, one for each.
+	saw := func(t *testctx.T, got ran, want ...string) {
+		t.Helper()
+		require.Len(t, got.AsChecks, len(want))
+		for i, check := range got.AsChecks {
+			require.NotNil(t, check.Sync.Error)
+			require.Contains(t, check.Sync.Error.Message, want[i])
+		}
+	}
+	const (
+		both = `keys=["a","b"] removed=["e"]`
+		one  = `keys=["b"] removed=["a","e"]`
+	)
+
+	t.Run("a pick", func(ctx context.Context, t *testctx.T) {
+		after := edited(`["a", "b", "e"]`)
+		got := compare(ctx, t, picked(after), picked(before))
+		saw(t, got.ran, both, both)
+		saw(t, got.Narrowed, one)
+		saw(t, got.Changes.Affected.ran, both, both)
+		saw(t, got.Changes.Affected.Narrowed, one)
+	})
+
+	t.Run("a pick made from what is affected", func(ctx context.Context, t *testctx.T) {
+		after := edited(`["a", "b", "e"]`)
+		got := compare(ctx, t, checks(after).FilterURI("?ViewCases=first.a&ViewCases=first.b&ViewCases=second.a"), checks(before))
+		saw(t, got.Changes.Affected.Narrowed, one)
+	})
+
+	t.Run("what is removed", func(ctx context.Context, t *testctx.T) {
+		got := compare(ctx, t, picked(edited(`["a", "c"]`)), picked(before))
+		saw(t, got.Changes.Removed, `keys=["a","b"] removed=["c"]`)
 	})
 }
 

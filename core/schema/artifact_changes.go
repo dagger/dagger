@@ -62,7 +62,14 @@ func (s *artifactsSchema) installChanges(srv *dagql.Server) {
 		}).DoNotCacheRead("Only reads its comparison").Doc("Number of artifacts removed from the baseline selection."),
 		// Cached, so that each entry and its artifact have IDs.
 		dagql.Func("items", func(_ context.Context, c *core.ArtifactChanges, _ struct{}) (dagql.Array[*core.ArtifactChange], error) {
-			return c.Items, nil
+			// Attaching an entry writes to its artifact, so each gets a copy of
+			// the one in the selections, which the comparison owns.
+			artifacts := slices.Concat(c.Affected.Entries, c.Removed.Entries)
+			items := make(dagql.Array[*core.ArtifactChange], len(c.Items))
+			for i, item := range c.Items {
+				items[i] = &core.ArtifactChange{Kind: item.Kind, Artifact: artifacts[i].Clone(), Reason: item.Reason}
+			}
+			return items, nil
 		}).Doc("Detailed entries for every affected and removed artifact, in selection order."),
 	}.Install(srv)
 	dagql.Fields[*core.ArtifactChange]{
@@ -211,8 +218,8 @@ func compareArtifacts(
 		affected = append(affected, v.artifact)
 		listed = append(listed, v)
 	}
-	result.Affected = parent.Self().WithEntries(affected)
-	result.Removed = from.Self().WithEntries(removed)
+	result.Affected = parent.Self().Subset(items[comparedSide], affected)
+	result.Removed = from.Self().Subset(items[baselineSide], removed)
 	for i, v := range listed {
 		reason := func(context.Context) (string, error) { return v.reason, nil }
 		if v.diff != nil {
