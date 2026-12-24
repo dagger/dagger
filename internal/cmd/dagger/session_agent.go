@@ -1449,7 +1449,7 @@ func (a *sessionAgent) Clear(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	next := a.resetLLM()
+	next := a.keepAutoCompaction(ctx, a.resetLLM())
 	model, err := resolveCommandModel(ctx, next)
 	if err != nil {
 		return err
@@ -1464,6 +1464,34 @@ func (a *sessionAgent) Clear(ctx context.Context) error {
 	a.tunnels = nil
 	a.updateReferencesPreview()
 	return nil
+}
+
+// keepAutoCompaction carries the auto-compact toggle, like the selected model,
+// over to the conversation replacing the current one. The runtime's committed
+// conversation decides: the local flag trails it for attached agents.
+func (a *sessionAgent) keepAutoCompaction(ctx context.Context, next *core.LLM) *core.LLM {
+	enabled := a.ShouldAutocompact()
+	current, _ := a.llmSnapshot()
+	if rt := a.runtime(); rt != nil {
+		if id, err := rt.SnapshotID(ctx); err == nil {
+			current = core.Ref[*core.LLM](core.NewQuery(a.session.dag), id)
+		}
+	}
+	if current != nil {
+		if actual, err := current.AutoCompactionEnabled(ctx); err == nil {
+			enabled = actual
+		} else {
+			slog.Debug("could not read auto-compact setting", "error", err)
+		}
+	}
+	initial, err := next.AutoCompactionEnabled(ctx)
+	if err != nil {
+		initial = true // the default, and all an older engine can have
+	}
+	if initial == enabled {
+		return next
+	}
+	return next.WithAutoCompaction(enabled)
 }
 
 func (a *sessionAgent) History(ctx context.Context) error {

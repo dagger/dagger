@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -77,8 +78,8 @@ func chainQueryPath(q string) []string {
 }
 
 // chainDag is a dagger client answering single-chain queries with the value
-// leaves maps the chain's final field to, nested along the chain. It records
-// every query's path.
+// leaves maps the chain's final field to (or a func of the query returning
+// it), nested along the chain. It records every query's path.
 type chainDag struct {
 	mu      sync.Mutex
 	queries [][]string
@@ -102,6 +103,9 @@ func newChainDag(t *testing.T, leaves map[string]any) (*dagger.Client, *chainDag
 			leaf, ok = "local", true
 		}
 		require.True(t, ok, "unexpected query: %s", query.Query)
+		if answer, ok := leaf.(func(string) any); ok {
+			leaf = answer(query.Query)
+		}
 		for i := len(path) - 1; i >= 0; i-- {
 			leaf = map[string]any{path[i]: leaf}
 		}
@@ -178,6 +182,58 @@ func TestToggleAutoCompactionEditsRuntime(t *testing.T) {
 	require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog())
 	require.True(t, cd.sawChain("withAutoCompaction", "model"))
 	require.False(t, a.ShouldAutocompact())
+}
+
+func TestClearKeepsAutoCompactionToggle(t *testing.T) {
+	for _, attached := range []bool{false, true} {
+		for _, tc := range []struct {
+			name             string
+			current, initial bool
+			carried          string // the toggle the cleared conversation records
+		}{
+			{"turned off", false, true, "withAutoCompaction(enabled:false)"},
+			{"turned on", true, false, "withAutoCompaction(enabled:true)"},
+			{"untouched", true, true, ""},
+			{"off from the start", false, false, ""},
+		} {
+			t.Run(fmt.Sprintf("%s/attached=%t", tc.name, attached), func(t *testing.T) {
+				var adopted []string
+				a, rt, _ := idleAgent(t, map[string]any{
+					"id": "workspace",
+					"model": func(query string) any {
+						adopted = append(adopted, query)
+						return "test-model"
+					},
+					"autoCompactionEnabled": func(query string) any {
+						if strings.Contains(query, "chief-snapshot") {
+							return tc.current
+						}
+						require.Contains(t, query, "reset-base")
+						return tc.initial
+					},
+				})
+				base := core.Ref[*core.LLM](core.NewQuery(a.session.dag), "reset-base")
+				a.owned = !attached
+				if attached {
+					a.tracedReset = base
+				} else {
+					a.initialLLM = base
+					a.lastSyncedWorkspace = core.Ref[*core.Workspace](core.NewQuery(a.session.dag), "workspace")
+				}
+				a.autoCompact = !tc.current // stale until the UI refreshes
+				require.NoError(t, a.Clear(t.Context()))
+				require.Equal(t, []string{"reseed"}, rt.verbLog())
+				require.NotEmpty(t, adopted)
+				cleared := adopted[len(adopted)-1]
+				require.Contains(t, cleared, "reset-base")
+				if tc.carried == "" {
+					require.NotContains(t, cleared, "withAutoCompaction")
+				} else {
+					require.Contains(t, cleared, tc.carried)
+				}
+			})
+		}
+	}
 }
 
 func TestAutoCompactionDoesNotReseedBeforeSend(t *testing.T) {
