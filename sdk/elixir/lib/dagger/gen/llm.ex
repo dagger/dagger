@@ -87,7 +87,7 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input.
+  Generate and install a handoff summary with one model pass over the active conversation. It replaces the same messages as withCompaction, and does nothing if there are none. The model can see the conversation's tools, but calls to them are never run and make the pass fail. Does not answer pending input.
   """
   @spec compact(t()) :: Dagger.LLM.t()
   def compact(%__MODULE__{} = llm) do
@@ -455,7 +455,7 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).
+  Install a handoff summary without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available via messages(includeCompacted: true).
   """
   @spec with_compaction(t(), String.t()) :: Dagger.LLM.t()
   def with_compaction(%__MODULE__{} = llm, summary) do
