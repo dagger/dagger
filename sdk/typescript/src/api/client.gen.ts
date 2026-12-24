@@ -294,6 +294,72 @@ export type ArtifactValueOpts = {
   arguments: JSON
 }
 
+/**
+ * How an artifact differs between two artifact selections.
+ */
+export enum ArtifactChangeKind {
+  /**
+   * The baseline selection does not have the artifact.
+   */
+  Added = "ADDED",
+
+  /**
+   * Something the artifact is made from differs from the baseline.
+   */
+  Modified = "MODIFIED",
+
+  /**
+   * Only the baseline selection has the artifact.
+   */
+  Removed = "REMOVED",
+
+  /**
+   * The two could not be compared, so the artifact counts as affected.
+   */
+  Uncomparable = "UNCOMPARABLE",
+}
+
+/**
+ * Utility function to convert a ArtifactChangeKind value to its name so
+ * it can be uses as argument to call a exposed function.
+ */
+export function ArtifactChangeKindValueToName(
+  value: ArtifactChangeKind,
+): string {
+  switch (value) {
+    case ArtifactChangeKind.Added:
+      return "ADDED"
+    case ArtifactChangeKind.Modified:
+      return "MODIFIED"
+    case ArtifactChangeKind.Removed:
+      return "REMOVED"
+    case ArtifactChangeKind.Uncomparable:
+      return "UNCOMPARABLE"
+    default:
+      return value
+  }
+}
+
+/**
+ * Utility function to convert a ArtifactChangeKind name to its value so
+ * it can be properly used inside the module runtime.
+ */
+export function ArtifactChangeKindNameToValue(
+  name: string,
+): ArtifactChangeKind {
+  switch (name) {
+    case "ADDED":
+      return ArtifactChangeKind.Added
+    case "MODIFIED":
+      return ArtifactChangeKind.Modified
+    case "REMOVED":
+      return ArtifactChangeKind.Removed
+    case "UNCOMPARABLE":
+      return ArtifactChangeKind.Uncomparable
+    default:
+      return name as ArtifactChangeKind
+  }
+}
 export enum ArtifactDimensionKind {
   Collection = "COLLECTION",
   Module = "MODULE",
@@ -5848,6 +5914,205 @@ export class Artifact extends BaseClient {
   }
 }
 
+/**
+ * One affected or removed artifact from an artifact comparison.
+ */
+export class ArtifactChange extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _kind?: ArtifactChangeKind = undefined
+  private readonly _reason?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _kind?: ArtifactChangeKind,
+    _reason?: string,
+  ) {
+    super(ctx)
+
+    this._id = _id
+    this._kind = _kind
+    this._reason = _reason
+  }
+
+  /**
+   * A unique identifier for this ArtifactChange.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The artifact from this selection (for MODIFIED, ADDED, UNCOMPARABLE) or from the baseline selection (for REMOVED).
+   */
+  artifact = (): Artifact => {
+    const ctx = this._ctx.select("artifact")
+    return new Artifact(ctx)
+  }
+
+  /**
+   * How this artifact changed relative to the baseline selection.
+   */
+  kind = async (): Promise<ArtifactChangeKind> => {
+    if (this._kind) {
+      return this._kind
+    }
+
+    const ctx = this._ctx.select("kind")
+
+    const response: Awaited<ArtifactChangeKind> = await ctx.execute()
+
+    return ArtifactChangeKindNameToValue(response)
+  }
+
+  /**
+   * A concise explanation of why this artifact is included in the comparison.
+   */
+  reason = async (): Promise<string> => {
+    if (this._reason) {
+      return this._reason
+    }
+
+    const ctx = this._ctx.select("reason")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+}
+
+/**
+ * The result of comparing two artifact selections.
+ */
+export class ArtifactChanges extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _affectedCount?: number = undefined
+  private readonly _removedCount?: number = undefined
+  private readonly _unchangedCount?: number = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _affectedCount?: number,
+    _removedCount?: number,
+    _unchangedCount?: number,
+  ) {
+    super(ctx)
+
+    this._id = _id
+    this._affectedCount = _affectedCount
+    this._removedCount = _removedCount
+    this._unchangedCount = _unchangedCount
+  }
+
+  /**
+   * A unique identifier for this ArtifactChanges.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Artifacts in this selection that are modified, added, or could not be compared. Evaluated values run in this selection's workspace.
+   */
+  affected = (): Artifacts => {
+    const ctx = this._ctx.select("affected")
+    return new Artifacts(ctx)
+  }
+
+  /**
+   * Number of artifacts in this selection that are modified, added, or uncomparable.
+   */
+  affectedCount = async (): Promise<number> => {
+    if (this._affectedCount) {
+      return this._affectedCount
+    }
+
+    const ctx = this._ctx.select("affectedCount")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Detailed entries for every affected and removed artifact, in selection order.
+   */
+  items = async (): Promise<ArtifactChange[]> => {
+    type items = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("items").select("id")
+
+    const response: Awaited<items[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new ArtifactChange(ctx.copy().selectNode(r.id, "ArtifactChange")),
+    )
+  }
+
+  /**
+   * Artifacts present in the baseline selection that are absent from this selection, excluding modules that failed to load in this selection.
+   */
+  removed = (): Artifacts => {
+    const ctx = this._ctx.select("removed")
+    return new Artifacts(ctx)
+  }
+
+  /**
+   * Number of artifacts removed from the baseline selection.
+   */
+  removedCount = async (): Promise<number> => {
+    if (this._removedCount) {
+      return this._removedCount
+    }
+
+    const ctx = this._ctx.select("removedCount")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Number of artifacts in this selection whose inputs match the baseline.
+   */
+  unchangedCount = async (): Promise<number> => {
+    if (this._unchangedCount) {
+      return this._unchangedCount
+    }
+
+    const ctx = this._ctx.select("unchangedCount")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+}
+
 export class ArtifactDimension extends BaseClient {
   private readonly _id?: ID = undefined
   private readonly _collectionType?: string = undefined
@@ -6297,6 +6562,16 @@ export class Artifacts extends BaseClient {
     return response.map(
       (r) => new Service(ctx.copy().selectNode(r.id, "Service")),
     )
+  }
+
+  /**
+   * Compare this selection against an earlier selection. An artifact is unchanged when nothing it is made from differs between the two selections. Today, checks and generators are built without running them, while other artifact types call the module functions that return them.
+   * @param from The baseline selection to compare against.
+   * @experimental
+   */
+  changes = (from: Artifacts): ArtifactChanges => {
+    const ctx = this._ctx.select("changes", { from })
+    return new ArtifactChanges(ctx)
   }
 
   /**

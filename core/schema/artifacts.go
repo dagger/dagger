@@ -139,6 +139,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			View(AllVersion).
 			Doc("The keys that select this row in its matrix."),
 	}.Install(srv)
+	s.installChanges(srv)
 	artifactClass.Extend(dagql.FieldSpec{
 		Name: "value", Type: nodeInterfaceType{}, Args: dagql.NewInputSpecs(dagql.InputSpec{Name: "arguments", Type: core.JSON{}, Default: core.JSON("{}"), Description: "Field arguments as a JSON object."}),
 		Description: "Evaluate the target in the workspace that supplied this artifact.",

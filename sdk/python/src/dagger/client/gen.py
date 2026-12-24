@@ -79,6 +79,22 @@ class AgentState(Enum):
     """Blocked on input from the user."""
 
 
+class ArtifactChangeKind(Enum):
+    """How an artifact differs between two artifact selections."""
+
+    ADDED = "ADDED"
+    """The baseline selection does not have the artifact."""
+
+    MODIFIED = "MODIFIED"
+    """Something the artifact is made from differs from the baseline."""
+
+    REMOVED = "REMOVED"
+    """Only the baseline selection has the artifact."""
+
+    UNCOMPARABLE = "UNCOMPARABLE"
+    """The two could not be compared, so the artifact counts as affected."""
+
+
 class ArtifactDimensionKind(Enum):
     COLLECTION = "COLLECTION"
 
@@ -2055,6 +2071,209 @@ class Artifact(Type):
 
 
 @typecheck
+class ArtifactChange(Type):
+    """One affected or removed artifact from an artifact comparison."""
+
+    def artifact(self) -> Artifact:
+        """The artifact from this selection (for MODIFIED, ADDED, UNCOMPARABLE)
+        or from the baseline selection (for REMOVED).
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("artifact", _args)
+        return Artifact(_ctx)
+
+    async def id(self) -> str:
+        """A unique identifier for this ArtifactChange.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def kind(self) -> ArtifactChangeKind:
+        """How this artifact changed relative to the baseline selection.
+
+        Returns
+        -------
+        ArtifactChangeKind
+            How an artifact differs between two artifact selections.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("kind", _args)
+        return await _ctx.execute(ArtifactChangeKind)
+
+    async def reason(self) -> str:
+        """A concise explanation of why this artifact is included in the
+        comparison.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("reason", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
+class ArtifactChanges(Type):
+    """The result of comparing two artifact selections."""
+
+    def affected(self) -> "Artifacts":
+        """Artifacts in this selection that are modified, added, or could not be
+        compared. Evaluated values run in this selection's workspace.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("affected", _args)
+        return Artifacts(_ctx)
+
+    async def affected_count(self) -> int:
+        """Number of artifacts in this selection that are modified, added, or
+        uncomparable.
+
+        Returns
+        -------
+        int
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("affectedCount", _args)
+        return await _ctx.execute(int)
+
+    async def id(self) -> str:
+        """A unique identifier for this ArtifactChanges.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def items(self) -> list[ArtifactChange]:
+        """Detailed entries for every affected and removed artifact, in selection
+        order.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("items", _args)
+        return await _ctx.execute_object_list(ArtifactChange)
+
+    def removed(self) -> "Artifacts":
+        """Artifacts present in the baseline selection that are absent from this
+        selection, excluding modules that failed to load in this selection.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("removed", _args)
+        return Artifacts(_ctx)
+
+    async def removed_count(self) -> int:
+        """Number of artifacts removed from the baseline selection.
+
+        Returns
+        -------
+        int
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("removedCount", _args)
+        return await _ctx.execute(int)
+
+    async def unchanged_count(self) -> int:
+        """Number of artifacts in this selection whose inputs match the baseline.
+
+        Returns
+        -------
+        int
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("unchangedCount", _args)
+        return await _ctx.execute(int)
+
+
+@typecheck
 class ArtifactDimension(Type):
     async def collection_type(self) -> str | None:
         """The collection type, or null for a static dimension.
@@ -2502,6 +2721,27 @@ class Artifacts(Type):
         _args: list[Arg] = []
         _ctx = self._select("asServices", _args)
         return await _ctx.execute_object_list(Service)
+
+    def changes(self, from_: Self) -> ArtifactChanges:
+        """Compare this selection against an earlier selection. An artifact is
+        unchanged when nothing it is made from differs between the two
+        selections. Today, checks and generators are built without running
+        them, while other artifact types call the module functions that return
+        them.
+
+        .. caution::
+            Experimental: Artifact comparison APIs are likely to change.
+
+        Parameters
+        ----------
+        from_:
+            The baseline selection to compare against.
+        """
+        _args = [
+            Arg("from", from_),
+        ]
+        _ctx = self._select("changes", _args)
+        return ArtifactChanges(_ctx)
 
     async def dimension_definitions(self) -> list[ArtifactDimension]:
         """List dimensions on the selected schema paths, including empty
@@ -22923,6 +23163,9 @@ __all__ = [
     "AgentMessageDelivery",
     "AgentState",
     "Artifact",
+    "ArtifactChange",
+    "ArtifactChangeKind",
+    "ArtifactChanges",
     "ArtifactDimension",
     "ArtifactDimensionKey",
     "ArtifactDimensionKind",

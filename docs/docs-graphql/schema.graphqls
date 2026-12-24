@@ -621,6 +621,74 @@ type Artifact implements Node {
   ): Node!
 }
 
+"""One affected or removed artifact from an artifact comparison."""
+type ArtifactChange implements Node {
+  """A unique identifier for this ArtifactChange."""
+  id: ID!
+
+  """
+  The artifact from this selection (for MODIFIED, ADDED, UNCOMPARABLE) or from the baseline selection (for REMOVED).
+  """
+  artifact: Artifact!
+
+  """
+  A concise explanation of why this artifact is included in the comparison.
+  """
+  reason: String!
+
+  """How this artifact changed relative to the baseline selection."""
+  kind: ArtifactChangeKind!
+}
+
+"""How an artifact differs between two artifact selections."""
+enum ArtifactChangeKind {
+  """Something the artifact is made from differs from the baseline."""
+  MODIFIED
+
+  """The baseline selection does not have the artifact."""
+  ADDED
+
+  """Only the baseline selection has the artifact."""
+  REMOVED
+
+  """The two could not be compared, so the artifact counts as affected."""
+  UNCOMPARABLE
+}
+
+"""The result of comparing two artifact selections."""
+type ArtifactChanges implements Node {
+  """A unique identifier for this ArtifactChanges."""
+  id: ID!
+
+  """
+  Artifacts in this selection that are modified, added, or could not be
+  compared. Evaluated values run in this selection's workspace.
+  """
+  affected: Artifacts!
+
+  """
+  Artifacts present in the baseline selection that are absent from this
+  selection, excluding modules that failed to load in this selection.
+  """
+  removed: Artifacts!
+
+  """
+  Number of artifacts in this selection that are modified, added, or uncomparable.
+  """
+  affectedCount: Int!
+
+  """Number of artifacts in this selection whose inputs match the baseline."""
+  unchangedCount: Int!
+
+  """Number of artifacts removed from the baseline selection."""
+  removedCount: Int!
+
+  """
+  Detailed entries for every affected and removed artifact, in selection order.
+  """
+  items: [ArtifactChange!]!
+}
+
 type ArtifactDimension implements Node {
   """A unique identifier for this ArtifactDimension."""
   id: ID!
@@ -867,6 +935,17 @@ type Artifacts implements Node {
   The DAG address that selects this whole selection: filterUri(uri) selects the same set.
   """
   uri: String!
+
+  """
+  Compare this selection against an earlier selection. An artifact is unchanged
+  when nothing it is made from differs between the two selections. Today, checks
+  and generators are built without running them, while other artifact types call
+  the module functions that return them.
+  """
+  changes(
+    """The baseline selection to compare against."""
+    from: ID! @expectedType(name: "Artifacts")
+  ): ArtifactChanges! @experimental(reason: "Artifact comparison APIs are likely to change.")
 }
 
 """Key value object that represents a build argument."""

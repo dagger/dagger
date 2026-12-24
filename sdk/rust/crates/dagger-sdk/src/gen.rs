@@ -1428,6 +1428,161 @@ impl Node for Artifact {
     }
 }
 #[derive(Clone)]
+pub struct ArtifactChange {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ArtifactChange {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ArtifactChange {
+    fn graphql_type() -> &'static str {
+        "ArtifactChange"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ArtifactChange {
+    /// A unique identifier for this ArtifactChange.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The artifact from this selection (for MODIFIED, ADDED, UNCOMPARABLE) or from the baseline selection (for REMOVED).
+    pub fn artifact(&self) -> Artifact {
+        let query = self.selection.select("artifact");
+        Artifact {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// A concise explanation of why this artifact is included in the comparison.
+    pub async fn reason(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("reason");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// How this artifact changed relative to the baseline selection.
+    pub async fn kind(&self) -> Result<ArtifactChangeKind, DaggerError> {
+        let query = self.selection.select("kind");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for ArtifactChange {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct ArtifactChanges {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ArtifactChanges {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ArtifactChanges {
+    fn graphql_type() -> &'static str {
+        "ArtifactChanges"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ArtifactChanges {
+    /// A unique identifier for this ArtifactChanges.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Artifacts in this selection that are modified, added, or could not be compared. Evaluated values run in this selection's workspace.
+    pub fn affected(&self) -> Artifacts {
+        let query = self.selection.select("affected");
+        Artifacts {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Artifacts present in the baseline selection that are absent from this selection, excluding modules that failed to load in this selection.
+    pub fn removed(&self) -> Artifacts {
+        let query = self.selection.select("removed");
+        Artifacts {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Number of artifacts in this selection that are modified, added, or uncomparable.
+    pub async fn affected_count(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("affectedCount");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Number of artifacts in this selection whose inputs match the baseline.
+    pub async fn unchanged_count(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("unchangedCount");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Number of artifacts removed from the baseline selection.
+    pub async fn removed_count(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("removedCount");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Detailed entries for every affected and removed artifact, in selection order.
+    pub async fn items(&self) -> Result<Vec<ArtifactChange>, DaggerError> {
+        let query = self.selection.select("items");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| ArtifactChange {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("ArtifactChange"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+}
+impl Node for ArtifactChanges {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
 pub struct ArtifactDimension {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
@@ -2201,6 +2356,26 @@ impl Artifacts {
     pub async fn uri(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("uri");
         query.execute(self.graphql_client.clone()).await
+    }
+    /// Compare this selection against an earlier selection. An artifact is unchanged when nothing it is made from differs between the two selections. Today, checks and generators are built without running them, while other artifact types call the module functions that return them.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The baseline selection to compare against.
+    pub fn changes(&self, from: impl IntoID<Id>) -> ArtifactChanges {
+        let mut query = self.selection.select("changes");
+        query = query.arg_lazy(
+            "from",
+            Box::new(move || {
+                let from = from.clone();
+                Box::pin(async move { from.into_id().await.unwrap().quote() })
+            }),
+        );
+        ArtifactChanges {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
 }
 impl Node for Artifacts {
@@ -22958,6 +23133,17 @@ pub enum AgentState {
     Stopped,
     #[serde(rename = "WAITING_INPUT")]
     WaitingInput,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub enum ArtifactChangeKind {
+    #[serde(rename = "ADDED")]
+    Added,
+    #[serde(rename = "MODIFIED")]
+    Modified,
+    #[serde(rename = "REMOVED")]
+    Removed,
+    #[serde(rename = "UNCOMPARABLE")]
+    Uncomparable,
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub enum ArtifactDimensionKind {

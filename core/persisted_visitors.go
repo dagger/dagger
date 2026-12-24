@@ -736,7 +736,16 @@ func visitPersistedModTreeRefs(w *persistedRefWalker, tree *persistedModTree) er
 	return nil
 }
 
-var persistedArtifactsVisitor = persistedStructVisitor("", func(p *persistedArtifacts, w *persistedRefWalker) error {
+var persistedArtifactsVisitor = persistedStructVisitor("", visitPersistedArtifacts)
+
+var persistedArtifactChangesVisitor = persistedStructVisitor("", func(p *persistedArtifactChanges, w *persistedRefWalker) error {
+	if err := visitPersistedArtifacts(&p.Affected, w.at("Affected")); err != nil {
+		return err
+	}
+	return visitPersistedArtifacts(&p.Removed, w.at("Removed"))
+})
+
+func visitPersistedArtifacts(p *persistedArtifacts, w *persistedRefWalker) error {
 	if err := visitPersistedModTreeRefs(w.at("Tree"), &p.Tree); err != nil {
 		return err
 	}
@@ -755,7 +764,7 @@ var persistedArtifactsVisitor = persistedStructVisitor("", func(p *persistedArti
 		}
 	}
 	return nil
-})
+}
 
 var persistedAddressVisitor = persistedStructVisitor("", func(p *persistedAddressPayload, w *persistedRefWalker) error {
 	return w.child("boundWorkspaceResultID", &p.BoundWorkspaceResultID)

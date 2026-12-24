@@ -1,0 +1,306 @@
+package core
+
+// These tests cover Artifacts.changes, which compares a selection of artifacts
+// against an earlier one. The CLI's use of it is covered by the
+// checks_affected_*_test.go files.
+
+import (
+	"context"
+	"crypto/rand"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"dagger.io/dagger"
+	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/internal/testutil"
+	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/require"
+)
+
+type ArtifactChangesSuite struct{}
+
+func TestArtifactChanges(t *testing.T) {
+	testctx.New(t, Middleware()...).RunTests(ArtifactChangesSuite{})
+}
+
+// dangModuleWorkspace is a workspace of the Dang modules, each at a directory of
+// its own name.
+func dangModuleWorkspace(c *dagger.Client, modules map[string]string) *core.Directory {
+	dir := core.NewQuery(c).Directory()
+	var config strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(modules)) {
+		config.WriteString("[modules." + name + "]\nsource = \"./" + name + "-module\"\n\n")
+		dir = dir.
+			WithNewFile(name+"-module/dagger-module.toml", "name = \""+name+"\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile(name+"-module/main.dang", modules[name])
+	}
+	return dir.WithNewFile("dagger.toml", config.String())
+}
+
+const changesAppSource = `type App {
+  pub source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!src"])
+  pub lint: Void @check { source.file("src/a.txt").contents; null }
+  pub binary: File! { source.file("src/a.txt") }
+  pub tutor(base: LLM!): LLM! @agent { base }
+}`
+
+const changesDocsSource = `type Docs {
+  pub source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!docs"])
+  pub spelling: Void @check { source.file("docs/readme.md").contents; null }
+  pub pages: Directory! { source.directory("docs") }
+  pub format: Changeset! @generate { source.withNewFile("formatted", "x").changes(source) }
+}`
+
+type artifactURIs struct {
+	Items []struct{ URI string }
+}
+
+func (a artifactURIs) uris() []string {
+	uris := make([]string, len(a.Items))
+	for i, item := range a.Items {
+		uris[i] = item.URI
+	}
+	return uris
+}
+
+// comparison is what Artifacts.changes answers.
+type comparison struct {
+	AffectedCount, UnchangedCount, RemovedCount int
+	Items                                       []struct {
+		Kind, Reason string
+		Artifact     struct{ URI string }
+	}
+	Affected, Removed artifactURIs
+}
+
+// entries are the kind and reason of each entry, by the artifact's address.
+func (c comparison) entries() map[string][2]string {
+	entries := map[string][2]string{}
+	for _, item := range c.Items {
+		entries[item.Artifact.URI] = [2]string{item.Kind, item.Reason}
+	}
+	return entries
+}
+
+// compareArtifactSelections compares after with before, and returns the answer.
+func compareArtifactSelections(ctx context.Context, t *testctx.T, c *dagger.Client, after, before *core.Artifacts) (comparison, error) {
+	t.Helper()
+	afterID, err := after.ID(ctx)
+	require.NoError(t, err)
+	beforeID, err := before.ID(ctx)
+	require.NoError(t, err)
+	var res struct {
+		Node struct{ Changes comparison }
+	}
+	// Do, and not testutil's query helper, as a test ends this one by its
+	// context.
+	err = c.Do(ctx, &dagger.Request{
+		Query: `query($after: ID!, $before: ID!) { node(id: $after) { ... on Artifacts {
+  changes(from: $before) {
+    affectedCount unchangedCount removedCount
+    items { kind reason artifact { uri } }
+    affected { items { uri } }
+    removed { items { uri } }
+  }
+} } }`,
+		Variables: map[string]any{"after": afterID, "before": beforeID},
+	}, &dagger.Response{Data: &res})
+	return res.Node.Changes, err
+}
+
+// An artifact is affected when what it is made from differs.
+func (ArtifactChangesSuite) TestKinds(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	modules := map[string]string{"app": changesAppSource, "docs": changesDocsSource}
+	before := dangModuleWorkspace(c, modules).
+		WithNewFile("src/a.txt", "a").
+		WithNewFile("docs/readme.md", "docs").
+		AsWorkspace()
+	items, err := before.Artifacts().Items(ctx)
+	require.NoError(t, err)
+	total := len(items)
+
+	t.Run("an edit", func(ctx context.Context, t *testctx.T) {
+		after := before.WithNewFile("src/a.txt", "changed")
+		got, err := compareArtifactSelections(ctx, t, c, after.Artifacts(), before.Artifacts())
+		require.NoError(t, err)
+		entries := got.entries()
+		require.Equal(t, [2]string{"MODIFIED", "depends on `src/a.txt`"}, entries["dag://#App.lint"])
+		require.Equal(t, [2]string{"MODIFIED", "depends on `src/a.txt`"}, entries["dag://#App.binary"])
+		require.Equal(t, "UNCOMPARABLE", entries["dag://#App.tutor"][0])
+		require.Contains(t, entries["dag://#App.tutor"][1], "takes a conversation")
+		for _, uri := range []string{"dag://#Docs.spelling", "dag://#Docs.pages", "dag://#Docs.format"} {
+			require.NotContains(t, entries, uri)
+		}
+		require.Zero(t, got.RemovedCount)
+		require.Equal(t, total, got.AffectedCount+got.UnchangedCount)
+		require.Len(t, got.Items, got.AffectedCount)
+		require.Len(t, got.Affected.Items, got.AffectedCount)
+	})
+
+	t.Run("nothing but what takes a conversation when nothing changed", func(ctx context.Context, t *testctx.T) {
+		got, err := compareArtifactSelections(ctx, t, c, before.Artifacts(), before.Artifacts())
+		require.NoError(t, err)
+		require.Equal(t, []string{"dag://#App.tutor"}, got.Affected.uris())
+		require.Equal(t, total-1, got.UnchangedCount)
+	})
+
+	t.Run("an added and a removed artifact", func(ctx context.Context, t *testctx.T) {
+		after := before.WithNewFile("app-module/main.dang", strings.Replace(changesAppSource, "pub lint:", "pub vet:", 1))
+		got, err := compareArtifactSelections(ctx, t, c, after.Artifacts(), before.Artifacts())
+		require.NoError(t, err)
+		entries := got.entries()
+		require.Equal(t, [2]string{"ADDED", "new check"}, entries["dag://#App.vet"])
+		require.Equal(t, [2]string{"REMOVED", "removed check"}, entries["dag://#App.lint"])
+		// The module's code changed, but binary gives the same file as before.
+		require.NotContains(t, entries, "dag://#App.binary")
+		require.NotContains(t, entries, "dag://#Docs.spelling")
+		require.Equal(t, []string{"dag://#App.lint"}, got.Removed.uris())
+		require.Equal(t, 1, got.RemovedCount)
+		require.NotContains(t, got.Affected.uris(), "dag://#App.lint")
+	})
+
+	t.Run("the affected checks run", func(ctx context.Context, t *testctx.T) {
+		after := before.WithNewFile("src/a.txt", "changed")
+		afterID, err := after.Artifacts().ID(ctx)
+		require.NoError(t, err)
+		beforeID, err := before.Artifacts().ID(ctx)
+		require.NoError(t, err)
+		res, err := testutil.QueryWithClient[struct {
+			Node struct {
+				Changes struct {
+					Affected struct {
+						FilterTypes struct {
+							AsChecks []struct{ Sync struct{ Pass bool } }
+						}
+					}
+				}
+			}
+		}](c, t, `query($after: ID!, $before: ID!) { node(id: $after) { ... on Artifacts {
+  changes(from: $before) { affected { filterTypes(types: ["Check"]) { asChecks { sync { pass } } } } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"after": afterID, "before": beforeID}})
+		require.NoError(t, err)
+		checks := res.Node.Changes.Affected.FilterTypes.AsChecks
+		require.Len(t, checks, 1)
+		require.True(t, checks[0].Sync.Pass)
+	})
+}
+
+// A selection picked by collection keys is compared item by item, and what is
+// affected keeps the pick.
+func (ArtifactChangesSuite) TestCollectionPicks(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	before := dangModuleWorkspace(c, map[string]string{"view": nestedArtifactViewSource}).AsWorkspace()
+	edited := func(old, new string) *core.Workspace {
+		require.Contains(t, nestedArtifactViewSource, old)
+		return before.WithNewFile("view-module/main.dang", strings.Replace(nestedArtifactViewSource, old, new, 1))
+	}
+	picked := func(ws *core.Workspace) *core.Artifacts {
+		return ws.Artifacts().
+			FilterTypes([]string{"Check"}).
+			FilterDimensionKeys("ViewPackages", []string{"left", "right"}).
+			FilterDimensionKeys("ViewCases", []string{"Foo", "Bar"})
+	}
+
+	t.Run("an edit that changes no artifact", func(ctx context.Context, t *testctx.T) {
+		after := before.WithNewFile("README.md", "readme")
+		got, err := compareArtifactSelections(ctx, t, c, picked(after), picked(before))
+		require.NoError(t, err)
+		require.Zero(t, got.AffectedCount)
+		require.Zero(t, got.RemovedCount)
+		require.Equal(t, 3, got.UnchangedCount)
+	})
+
+	t.Run("what is affected keeps the pick", func(ctx context.Context, t *testctx.T) {
+		after := edited("packages: Packages! {", "extra: String! { \"x\" }\n  packages: Packages! {")
+		afterID, err := picked(after).ID(ctx)
+		require.NoError(t, err)
+		beforeID, err := picked(before).ID(ctx)
+		require.NoError(t, err)
+		res, err := testutil.QueryWithClient[struct {
+			Node struct {
+				Changes struct {
+					AffectedCount int
+					Affected      struct {
+						Items    []struct{ URI string }
+						AsChecks []struct {
+							Sync struct {
+								Pass  bool
+								Error *struct{ Message string }
+							}
+						}
+						FilterDimensionKeys artifactURIs
+					}
+				}
+			}
+		}](c, t, `query($after: ID!, $before: ID!) { node(id: $after) { ... on Artifacts {
+  changes(from: $before) {
+    affectedCount
+    affected {
+      items { uri }
+      asChecks { sync { pass error { message } } }
+      filterDimensionKeys(dimension: "ViewCases", keys: ["Foo", "Other"]) { items { uri } }
+    }
+  }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"after": afterID, "before": beforeID}})
+		require.NoError(t, err)
+		changes := res.Node.Changes
+		require.Equal(t, 3, changes.AffectedCount)
+		// The checks say for themselves that their collections hold the picked
+		// keys: each raises an error otherwise.
+		require.Len(t, changes.Affected.AsChecks, 3)
+		var failed int
+		for _, check := range changes.Affected.AsChecks {
+			if !check.Sync.Pass {
+				failed++
+				require.Contains(t, check.Sync.Error.Message, "Bar assertion failed")
+			}
+		}
+		require.Equal(t, 2, failed)
+		// A further pick narrows the first, and does not widen it.
+		require.Len(t, changes.Affected.FilterDimensionKeys.Items, 1)
+		require.Contains(t, changes.Affected.FilterDimensionKeys.uris()[0], "view-case=Foo")
+	})
+
+	t.Run("a side whose collections cannot be listed", func(ctx context.Context, t *testctx.T) {
+		// Without a pick, the side that does list has no package that raises.
+		listed := edited(`"right", "unused"`, `"right"`)
+		broken := edited("packages: Packages! {", "packages: Packages! {\n    raise \"no packages here\"\n   ")
+		_, err := compareArtifactSelections(ctx, t, c, listed.Artifacts(), broken.Artifacts())
+		require.ErrorContains(t, err, "list the artifacts of the baseline selection")
+		require.ErrorContains(t, err, "no packages here")
+		_, err = compareArtifactSelections(ctx, t, c, broken.Artifacts(), listed.Artifacts())
+		require.ErrorContains(t, err, "list the artifacts of the selection")
+		require.ErrorContains(t, err, "no packages here")
+	})
+}
+
+// A comparison cut short says nothing of its artifacts, so it is made again when
+// it is asked again.
+func (ArtifactChangesSuite) TestCanceled(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// The constructor, which both sides run to build their check, takes a while.
+	source := `type Slow {
+  pub waited: String! = container.from("` + alpineImage + `").withEnvVariable("NONCE", "` + rand.Text() + `").withExec(["sleep", "10"]).stdout
+  pub verify: Void @check { null }
+}`
+	before := dangModuleWorkspace(c, map[string]string{"slow": source}).AsWorkspace()
+	after := before.WithNewFile("README.md", "readme")
+	checks := func(ws *core.Workspace) *core.Artifacts {
+		return ws.Artifacts().FilterTypes([]string{"Check"})
+	}
+
+	canceled, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := compareArtifactSelections(canceled, t, c, checks(after), checks(before))
+	require.Error(t, err)
+	require.Error(t, canceled.Err(), "the comparison failed before it was cut short: %v", err)
+
+	got, err := compareArtifactSelections(ctx, t, c, checks(after), checks(before))
+	require.NoError(t, err)
+	require.Zero(t, got.AffectedCount, "%v", got.entries())
+	require.Equal(t, 1, got.UnchangedCount)
+}
