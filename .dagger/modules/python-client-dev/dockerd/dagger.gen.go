@@ -96,7 +96,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg dockerVersion", err))
 				}
 			}
-			return (*Dockerd).Attach(&parent, ctx, container, dockerVersion)
+			return (*Dockerd).Attach(&parent, container, dockerVersion), nil
 		case "Service":
 			var parent Dockerd
 			err = json.Unmarshal(parentJSON, &parent)
