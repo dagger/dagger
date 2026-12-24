@@ -3721,11 +3721,11 @@ func (lazy *ContainerWithRootFSLazy) EvaluateContainerGroup(ctx context.Context,
 			if err := cache.Evaluate(ctx, lazy.Source); err != nil {
 				return err
 			}
-			detached, err := cloneDetachedDirectoryForContainerResult(ctx, lazy.Source.Self())
+			rootfs, err := rootFSFromDirectory(ctx, lazy.Source.Self())
 			if err != nil {
 				return err
 			}
-			container.ensureFSAccessor().SetValue(detached)
+			container.ensureFSAccessor().SetValue(rootfs)
 			return nil
 		})
 	default:

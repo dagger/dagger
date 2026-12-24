@@ -187,6 +187,121 @@ func (ContainerSuite) TestWithRootFSSubdir(ctx context.Context, t *testctx.T) {
 	require.Equal(t, "Hello, world!\n", out)
 }
 
+// An image holds the root that withExec sees, also when that root is a directory
+// below the snapshot it lives in.
+func (ContainerSuite) TestWithRootFSSubdirImage(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	// The snapshot around /image holds the whole of another filesystem.
+	image := sdkcore.NewQuery(c).Container().
+		From(alpineImage).
+		WithExec([]string{"sh", "-c", "mkdir /image && cp -a /bin /lib /image/ && echo below > /image/marker"}).
+		Directory("/image")
+
+	ctr := sdkcore.NewQuery(c).Container().
+		WithRootfs(image).
+		WithExec([]string{"/bin/sh", "-c", "echo on-top > /added"})
+	check := []string{"/bin/sh", "-c", "test ! -e /image && cat /marker /added"}
+	const want = "below\non-top\n"
+
+	out, err := ctr.WithExec(check).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, out)
+
+	t.Run("tarball", func(ctx context.Context, t *testctx.T) {
+		out, err := sdkcore.NewQuery(c).Container().Import(ctr.AsTarball()).WithExec(check).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, out)
+	})
+
+	t.Run("publish", func(ctx context.Context, t *testctx.T) {
+		pushedRef, err := ctr.Publish(ctx, registryRef("container-withrootfs-subdir"))
+		require.NoError(t, err)
+
+		out, err := sdkcore.NewQuery(c).Container().From(pushedRef).WithExec(check).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, out)
+
+		parsedRef, err := name.ParseReference(pushedRef, name.Insecure)
+		require.NoError(t, err)
+		imgDesc, err := remote.Get(parsedRef, remote.WithTransport(http.DefaultTransport))
+		require.NoError(t, err)
+		img, err := imgDesc.Image()
+		require.NoError(t, err)
+		manifest, err := img.Manifest()
+		require.NoError(t, err)
+		require.Len(t, manifest.Layers, 2, "one layer for the root and one for the exec on top of it")
+	})
+}
+
+// A rootfs taken from a subdirectory is that directory as it is: its entries'
+// metadata, its own mode and owner, and links that leave it, unfollowed.
+func (ContainerSuite) TestWithRootFSSubdirKeepsDirectory(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	tools := sdkcore.NewQuery(c).Container().From(alpineImage).WithExec([]string{"apk", "add", "--no-cache", "attr"})
+	image := tools.
+		WithExec([]string{"sh", "-ec", `
+			mkdir -p /image/sub /outside
+			echo outside > /outside/file
+			cp -a /bin /lib /image/
+			cd /image
+			echo a > file
+			ln file hard
+			ln -s file rel
+			ln -s /outside/file abs
+			ln -s ../outside/file up
+			ln -s nowhere dangling
+			chown 1000:1001 sub file
+			chmod 0741 sub
+			setfattr -n user.probe -v onfile file
+			setfattr -n user.probe -v onsub sub
+			touch -h -d @1600000000 file rel abs up dangling sub
+			chown 1002:1003 .
+			chmod 0750 .
+			touch -d @1600000001 .
+		`}).
+		Directory("/image")
+
+	// Mounting a directory shows it without the mount points that an exec adds
+	// to its root. Of the root's own metadata, a mount shows only the owner that
+	// every directory with a snapshot of its own keeps, so its mode is read
+	// below.
+	list := func(dir *sdkcore.Directory) string {
+		out, err := tools.
+			WithMountedDirectory("/m", dir).
+			WithExec([]string{"sh", "-ec", `
+				cd /m
+				ls -A
+				stat -c '%u:%g' .
+				stat -c '%n %F %a %u:%g %Y' file hard rel abs up dangling sub
+				test "$(stat -c %i file)" = "$(stat -c %i hard)"
+				for l in rel abs up dangling; do readlink $l; done
+				getfattr -h -d -m - file sub
+			`}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+
+	rootfs := sdkcore.NewQuery(c).Container().WithRootfs(image).Rootfs()
+	want := list(image)
+	require.Contains(t, want, "\n1002:1003\n")
+	require.Contains(t, want, `user.probe="onfile"`)
+	require.Equal(t, want, list(rootfs))
+	stat, err := rootfs.Stat(ctx, ".")
+	require.NoError(t, err)
+	mode, err := stat.Permissions(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0o750, mode)
+
+	_, err = sdkcore.NewQuery(c).Container().
+		WithRootfs(image).
+		WithExec([]string{"/bin/sh", "-c", "test ! -e /abs && test ! -e /up && test ! -e /outside"}).
+		Sync(ctx)
+	require.NoError(t, err)
+}
+
 func (ContainerSuite) TestExecSync(ctx context.Context, t *testctx.T) {
 	// A successful sync doesn't prove anything. As soon as you call other
 	// leaves to check things, they could be the ones triggering execution.

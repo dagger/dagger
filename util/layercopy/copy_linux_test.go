@@ -4,11 +4,13 @@ package layercopy
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/continuity/sysx"
@@ -1276,5 +1278,51 @@ func TestCopyDirectoryIncludePruningKeepsCopiedPaths(t *testing.T) {
 				require.ElementsMatch(t, fullRead, read)
 			}
 		})
+	}
+}
+
+func TestCopyDirContentsRootMetadata(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	srcRoot := filepath.Join(root, "src")
+	selected := filepath.Join(srcRoot, "selected")
+	require.NoError(t, os.MkdirAll(selected, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(selected, "file.txt"), []byte("hello"), 0o644))
+	require.NoError(t, os.Chmod(selected, 0o750))
+	require.NoError(t, sysx.LSetxattr(selected, "user.root", []byte("selected"), 0))
+	if os.Geteuid() == 0 {
+		require.NoError(t, os.Chown(selected, 1234, 2345))
+	}
+	stamp := time.Unix(1600000000, 123456789)
+	require.NoError(t, os.Chtimes(selected, stamp, stamp))
+	want, err := os.Stat(selected)
+	require.NoError(t, err)
+
+	for _, keep := range []bool{false, true} {
+		dstRoot := filepath.Join(root, fmt.Sprintf("dst-%t", keep))
+		require.NoError(t, os.Mkdir(dstRoot, 0o755))
+		copier, err := NewCopier(Mount{Root: dstRoot})
+		require.NoError(t, err)
+		require.NoError(t, copier.Copy(context.Background(), Mount{Root: srcRoot}, "/selected", "/", CopyOptions{
+			CopyDirContents:  true,
+			CopyRootMetadata: keep,
+		}))
+		require.NoError(t, copier.Close())
+
+		got, err := os.Stat(dstRoot)
+		require.NoError(t, err)
+		if !keep {
+			require.Equal(t, os.FileMode(0o755), got.Mode().Perm())
+			continue
+		}
+		require.Equal(t, want.Mode(), got.Mode())
+		wantStat, gotStat := want.Sys().(*syscall.Stat_t), got.Sys().(*syscall.Stat_t)
+		require.Equal(t, wantStat.Uid, gotStat.Uid)
+		require.Equal(t, wantStat.Gid, gotStat.Gid)
+		require.True(t, got.ModTime().Equal(stamp), "mtime %s", got.ModTime())
+		value, err := sysx.LGetxattr(dstRoot, "user.root")
+		require.NoError(t, err)
+		require.Equal(t, "selected", string(value))
 	}
 }
