@@ -38,7 +38,8 @@ func (f Files) RemoveHost(hostname string, ips []net.IP) error {
 	if _, err := Remove(f.Hosts, hostname, ips); err != nil {
 		return err
 	}
-	return Reload(f.Pidfile)
+	_, err := Reload(f.Pidfile)
+	return err
 }
 
 // Remove removes the lines of the hosts file at path that name hostname at
@@ -94,17 +95,22 @@ func matches(line, hostname string, ips []net.IP) bool {
 	return ip != nil && slices.ContainsFunc(ips, ip.Equal)
 }
 
-// Reload signals dnsmasq to reload its hosts file, if it is running.
-func Reload(pidfile string) error {
+// Reload signals dnsmasq to reload its hosts file, if it is running, and
+// reports whether it was. dnsmasq reloads some time after the signal, not
+// before Reload returns.
+func Reload(pidfile string) (bool, error) {
 	proc, err := process(pidfile)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer proc.Release()
 	if !isRunning(proc) {
-		return nil
+		return false, nil
 	}
-	return proc.Signal(syscall.SIGHUP)
+	if err := proc.Signal(syscall.SIGHUP); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func isRunning(proc *os.Process) bool {
