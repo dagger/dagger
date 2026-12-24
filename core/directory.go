@@ -65,6 +65,11 @@ type Directory struct {
 	// Services necessary to provision the directory.
 	Services ServiceBindings
 
+	// sparseParts is what this read's own tree keeps of the fetches of its
+	// parts (WithGitSparsePartRead). It's on the directory and not on its
+	// recipe, which one held as another engine's record doesn't have.
+	sparseParts gitSparseParts
+
 	storedDiagnostics *storedSnapshotDiagnostics
 	stored            *storedSnapshot
 	Lazy              Lazy[*Directory]
@@ -790,6 +795,10 @@ func encodePersistedDirectoryLazy(ctx context.Context, enc *dagql.PersistEncodeC
 		payload, err := lazy.EncodePersisted(ctx, enc)
 		return persistedDirectoryLazyKindGitBundleImport, payload, err
 
+	case *DirectoryGitSparseFilesLazy:
+		payload, err := lazy.EncodePersisted(ctx, enc)
+		return persistedDirectoryLazyKindGitSparseFiles, payload, err
+
 	case *DirectoryGitCleanedLazy:
 		payload, err := lazy.EncodePersisted(ctx, enc)
 		return persistedDirectoryLazyKindGitCleaned, payload, err
@@ -879,6 +888,9 @@ func decodePersistedDirectoryLazy(ctx context.Context, dec *dagql.PersistDecodeC
 
 	case persistedDirectoryLazyKindGitBundleImport:
 		return decodeDirectoryGitBundleImportLazy(ctx, dec, payload)
+
+	case persistedDirectoryLazyKindGitSparseFiles:
+		return decodeDirectoryGitSparseFilesLazy(ctx, dec, payload)
 
 	case persistedDirectoryLazyKindGitCleaned:
 		return decodeDirectoryGitCleanedLazy(ctx, dec, payload)

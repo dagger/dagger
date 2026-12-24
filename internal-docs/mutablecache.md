@@ -54,14 +54,31 @@ The snapshot is stored as an immutable ref plus a persisted snapshot ID for relo
 
 The public `Query.http` API has two paths:
 
-1. If auth or service-host context is involved, it bypasses `HTTPState` and does a direct fetch with `FetchHTTPFile`.
+1. With an `authHeader` or an `experimentalServiceHost` argument, it bypasses `HTTPState` and does a direct fetch with `FetchHTTPFile`.
 2. Otherwise it routes through the internal persistent `_httpState` object and then `_resolve`.
 
-So the mutable-backed state object is specifically the normal unauthenticated/no-service-host path.
+### How calls are keyed
+
+`Query.http` and `HTTPState._resolve` are keyed to the session, so an origin is
+asked again in each new session. The exception is a call that names its bytes: a
+non-empty `checksum` with no auth header, no service host and no credentials in
+the URL. It has no session in its key, so later sessions, and engines that get it
+from the remote cache, match it without running it.
+
+Credentials in the URL (`https://user:password@host/file`) are sent as basic
+auth, so like an auth header they are the origin's to accept every time. Such a
+call still goes through `HTTPState`, and so still revalidates the stored body. A
+URL that doesn't parse counts as one with credentials. A token in the query
+string can't be told apart from any other query, so it doesn't count.
 
 ### Update logic
 
-`HTTPState.Resolve` does conditional requests:
+When the stored body already has the digest the caller's `checksum` names, and
+the URL has no credentials, `HTTPState.Resolve` returns it without a request.
+This covers a caller whose key differs from the one that fetched the body, such
+as one with another `name`.
+
+Otherwise it does conditional requests:
 
 - sends `If-None-Match` when it has an ETag
 - otherwise sends `If-Modified-Since` when it has a Last-Modified value

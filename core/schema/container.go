@@ -4212,7 +4212,7 @@ func (s *containerSchema) withDirectory(ctx context.Context, parent dagql.Object
 	// the parent and every argument but the source, whose copied files
 	// srcDgst stands for. A source without a content digest leaves the copy
 	// keyed by its recipe.
-	srcDgst, err := copySourceDigest(dir, args.Gitignore)
+	srcDgst, err := copySourceDigest(ctx, dir, args.Gitignore)
 	if err != nil {
 		return inst, err
 	}

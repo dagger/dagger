@@ -1019,6 +1019,16 @@ func (frame *ResultCall) ReceiverCall(ctx context.Context) (*ResultCall, error) 
 	return frame.receiverCall(c)
 }
 
+// RefCall returns the call of the result ref names, one of the frame's
+// arguments, as ReceiverCall does the receiver's.
+func (frame *ResultCall) RefCall(ctx context.Context, ref *ResultCallRef) (*ResultCall, error) {
+	c, err := EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return frame.refCall(c, ref)
+}
+
 // ReceiverCallIn is ReceiverCall with the engine cache already in hand, for
 // walks that resolve a whole chain of receivers.
 func (frame *ResultCall) ReceiverCallIn(c *Cache) (*ResultCall, error) {

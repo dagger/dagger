@@ -1070,6 +1070,13 @@ const (
 	// only by an engine with the remote cache, beside CachePartsAttr, and
 	// omitted when a size could not be read.
 	CachePartSizesAttr = "dagger.io/cache.parts.sizes"
+	// CacheSharedIntervalAttr is, on a lazy-evaluation span, when an earlier
+	// evaluation did work that this one used too: a request that brought some
+	// of this one's files along with its own, say. It is that work's start and
+	// end, as decimal Unix nanoseconds (native string array). This span's own
+	// time leaves the work out, so computing the value again takes both.
+	// Absent on any other span.
+	CacheSharedIntervalAttr = "dagger.io/cache.shared.interval"
 	// CacheTypeAttr is the name of the entry's type, such as "Container".
 	CacheTypeAttr = "dagger.io/cache.type"
 	// CacheReplacementsAttr is the decimal-string count of the times the
