@@ -198,6 +198,8 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 
+		c.markImportedBorrowedLocked()
+
 		var finalErr error
 		finalOffers, finalErr = c.finishRestoredResultsLocked(ctx, nil)
 		if finalErr != nil {
@@ -351,13 +353,19 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			if err != nil {
 				return err
 			}
+			// A borrowed link gets no lease, and a lease an earlier start
+			// attached for one is removed as stale.
+			borrowed, err := res.borrowedSnapshotKeys()
+			if err != nil {
+				return err
+			}
 			seen := make(map[snapshotOwnerKey]struct{}, len(links))
 			for _, link := range links {
 				key, err := snapshotLinkKey(link)
 				if err != nil {
 					return err
 				}
-				if _, alreadySeen := seen[key]; alreadySeen {
+				if _, alreadySeen := seen[key]; alreadySeen || link.Borrowed || borrowed[key] {
 					continue
 				}
 				seen[key] = struct{}{}

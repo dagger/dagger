@@ -104,9 +104,9 @@ func TestSnapshotTransferTypedAdoptionAndRestart(t *testing.T) {
 	require.NoError(t, bkcache.ReleaseTransferLeasesAfterRestart(ctx, consumer.Leases))
 	remaining, err = consumer.Leases.List(ctx)
 	require.NoError(t, err)
-	// Borrowed links aren't persisted: after the restart the rootfs
-	// selection's imported link attaches a lease of its own again.
-	require.Len(t, remaining, 4, "startup must remove the old transfer lease")
+	// The restart holds what the running cache did: the two owners' leases,
+	// with the rootfs selection's link borrowed from the container again.
+	require.Len(t, remaining, 3, "startup must remove the old transfer lease")
 	var sentinelSurvives bool
 	for _, owner := range remaining {
 		if owner.ID == sentinel.ID {
@@ -116,7 +116,7 @@ func TestSnapshotTransferTypedAdoptionAndRestart(t *testing.T) {
 		}
 	}
 	require.True(t, sentinelSurvives, "unrelated temporary lease must survive")
-	assertTypedSnapshotOwners(t, consumer, imported.SnapshotID(), 3)
+	assertTypedSnapshotOwners(t, consumer, imported.SnapshotID(), 2)
 	consumer.GC(t)
 	reimported, err := consumer.Manager.ImportChain(ctx, &bkcache.ExportChain{Layers: chain.Layers, Provider: provider})
 	require.NoError(t, err)
