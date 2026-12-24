@@ -286,16 +286,26 @@ func keptFromImportedRows(
 		deps, classes, calls, taught, edge, links rowsPrint
 	}
 	prints := make([]entryPrints, len(resultRows))
+	// at returns the prints of the entry numbered id, or nil when resultRows
+	// has none. A large store has several rows for each entry, so it searches
+	// the numbers alone, not kept.entries, whose every comparison would copy a
+	// whole entry, and first tries the entry it found last: the rows of one
+	// entry mostly come together.
+	ids := make([]int64, len(resultRows))
+	last := -1
 	at := func(id int64) *entryPrints {
-		i, found := slices.BinarySearchFunc(kept.entries, sharedResultID(id), func(e keptEntry, id sharedResultID) int {
-			return cmp.Compare(e.id, id)
-		})
+		if last >= 0 && ids[last] == id {
+			return &prints[last]
+		}
+		i, found := slices.BinarySearch(ids, id)
 		if !found {
 			return nil
 		}
+		last = i
 		return &prints[i]
 	}
 	for i := range resultRows {
+		ids[i] = resultRows[i].ID
 		kept.entries[i].id = sharedResultID(resultRows[i].ID)
 	}
 	for _, row := range resultDepRows {
