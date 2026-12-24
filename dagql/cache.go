@@ -490,7 +490,13 @@ type persistedEdge struct {
 // answer a call of it at another commit, are back after a restart. A store of
 // an older version has none, and is wiped on import as any store of another
 // version is.
-const cachePersistenceSchemaVersion = "30"
+//
+// 31: on the Cloud, a saved call says when a span last reported it
+// (result_calls.reported), and the records of the calls that returned an entry
+// are the entry's, with what each reads for and when it was last reported
+// (result_reads.inputs, reported). An older store has neither column, and is
+// wiped on import.
+const cachePersistenceSchemaVersion = "31"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
@@ -504,7 +510,10 @@ const cachePersistenceSchemaVersion = "30"
 // whether, and how, the Cloud learned that run ran its step. Older Cloud
 // stores name none, so every record would read as no run's; they are wiped
 // on import.
-const blobBackedStoreFormat = "compressed-records-3"
+//
+// 4: a kept call's saved row holds the call's identity, not its encoding
+// (savedCall).
+const blobBackedStoreFormat = "compressed-records-4"
 
 // persistenceSchemaVersion is the schema version the cache saves under, and
 // restores only from.
@@ -3373,9 +3382,6 @@ type Cache struct {
 	testStoredSizeMeasure        func()
 	testStoredSizesHold          func(time.Duration)
 	testStoredTransferNormalized func()
-	// testStoredSizesAloneMarks runs as StoredSizesAlone marks the roots
-	// that reach an entry and what it reaches.
-	testStoredSizesAloneMarks func()
 	// clock, nil unless WithClock sets it, is the clock the cache judges
 	// expiry by (time.Now when nil), wherever it decides one. Set once, as
 	// the cache is made.
@@ -5601,7 +5607,7 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, fmt.Errorf("attach dependency result: %w", err)
 	}
@@ -8727,7 +8733,8 @@ func (c *Cache) getOrInitCallInner(
 	if shareable {
 		probeOut = &probe
 	}
-	hitRes, hit, err := c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, probeOut)
+	var missInputs [][]digest.Digest
+	hitRes, hit, err := c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, probeOut, &missInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -8749,7 +8756,7 @@ func (c *Cache) getOrInitCallInner(
 		// still answer it (serveFromReads).
 		return nil, readVerifyMissFor(req)
 	}
-	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, profOp.ID()); ev != nil {
+	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, missInputs, profOp.ID()); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
 	if c.testAfterLookupMiss != nil {
@@ -9275,7 +9282,7 @@ func (c *Cache) lookupCallRequest(
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, false, err
 	}

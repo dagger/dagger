@@ -46,6 +46,10 @@ type capturedTransferRow struct {
 	// knownHeld marks a row of an export that selects parts held after its
 	// walk (holdKnownRows), whose links to the rows below it go with it.
 	knownHeld bool
+	// links are, once the capture left out the rows nothing in its bundle
+	// stands on (keepRows), the rows a held row it kept links to, by number,
+	// in place of its dependencies.
+	links []uint64
 	// copied is set once record, outputs and version hold the row's copy. A
 	// held row's record is copied only where the bundle reads it: its parts
 	// (copy, copyLate).
@@ -76,6 +80,10 @@ type HeldCapturedClosure struct {
 	// dropped are the rows held for left-out roots only, released with the
 	// others.
 	dropped []*capturedTransferRow
+	// linked is set once the capture left out the rows nothing in its bundle
+	// stands on (keepRows): a held row it kept goes with its links, not its
+	// dependencies.
+	linked bool
 	// unheld are the dependencies of the rows the walk found attaching,
 	// which it walks but doesn't hold.
 	unheld map[sharedResultID][]sharedResultID
@@ -127,25 +135,39 @@ func (capture *HeldCapturedClosure) Release(ctx context.Context) error {
 		return nil
 	}
 	capture.releaseOnce.Do(func() {
-		ctx = context.WithoutCancel(ctx)
-		c := capture.cache
-		c.lockGraphForCtx(ctx, workExport)
-		var queue collectionQueue
+		results := make([]*sharedResult, 0, len(capture.rows)+len(capture.dropped))
 		for _, row := range capture.rows {
-			q, err := c.decrementIncomingOwnershipLocked(ctx, row.shared, nil)
-			queue = append(queue, q...)
-			capture.releaseErr = errors.Join(capture.releaseErr, err)
+			results = append(results, row.shared)
 		}
 		for _, row := range capture.dropped {
-			q, err := c.decrementIncomingOwnershipLocked(ctx, row.shared, nil)
-			queue = append(queue, q...)
-			capture.releaseErr = errors.Join(capture.releaseErr, err)
+			results = append(results, row.shared)
 		}
-		releases, err := c.collectUnownedResultsLocked(ctx, queue)
-		c.egraphMu.Unlock()
-		capture.releaseErr = errors.Join(capture.releaseErr, err, runOnReleaseFuncs(ctx, releases))
+		capture.releaseErr = errors.Join(capture.releaseErr, capture.releaseResults(ctx, results))
 	})
 	return capture.releaseErr
+}
+
+// releaseResults releases the ownership the capture holds of results, and
+// collects those it leaves unowned.
+func (capture *HeldCapturedClosure) releaseResults(ctx context.Context, results []*sharedResult) error {
+	if len(results) == 0 {
+		return nil
+	}
+	ctx = context.WithoutCancel(ctx)
+	c := capture.cache
+	c.lockGraphForCtx(ctx, workExport)
+	var (
+		queue collectionQueue
+		err   error
+	)
+	for _, res := range results {
+		q, releaseErr := c.decrementIncomingOwnershipLocked(ctx, res, nil)
+		queue = append(queue, q...)
+		err = errors.Join(err, releaseErr)
+	}
+	releases, collectErr := c.collectUnownedResultsLocked(ctx, queue)
+	c.egraphMu.Unlock()
+	return errors.Join(err, collectErr, runOnReleaseFuncs(ctx, releases))
 }
 
 // block marks a row the capture can't capture, or refuses: err is its error,
@@ -730,30 +752,57 @@ func selectedCapturedOutput(capture *HeldCapturedClosure, selected SelectedValue
 	}
 	return nil, CapturedCodecOutput{}, fmt.Errorf("row %d has no selected part %s", row.shared.id, key)
 }
-func OpenSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outputs []SelectedValueOutput, cfg config.RefConfig) (_ *SelectedChains, rerr error) {
-	chains := &SelectedChains{}
-	defer func() {
-		if rerr != nil {
-			rerr = errors.Join(rerr, chains.Release(ctx))
-		}
-	}()
-	var chainResults []uint64
-	// opened holds each entry's chain. files are the entries of Files,
-	// each of which travels as its own content in a chain of its own;
-	// batched indexes the others, which open as one export.
-	var opened []*snapshots.ExportChain
-	type fileEntry struct {
-		entry int
-		ref   snapshots.ImmutableRef
-		path  string
+
+// OpenSelectedChains plans the chains of the selected outputs (PlanSelectedChains)
+// and builds them at once (SelectedChainsPlan.Open).
+func OpenSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outputs []SelectedValueOutput, cfg config.RefConfig) (*SelectedChains, error) {
+	plan, err := PlanSelectedChains(ctx, capture, outputs)
+	if err != nil {
+		return nil, err
 	}
-	var files []fileEntry
+	return plan.Open(ctx, cfg)
+}
+
+// selectedFileEntry is the entry of a File, which travels as its own content
+// in a chain of its own.
+type selectedFileEntry struct {
+	entry int
+	ref   snapshots.ImmutableRef
+	path  string
+}
+
+// SelectedChainsPlan is the chains of the selected outputs chosen and not yet
+// built: each entry has the snapshot it exports, held, and nothing is built or
+// pinned. It says which snapshots each chain walks (SnapshotIDs) before Open
+// builds the layers, which takes most of an export's time. A plan not opened is
+// released with Release.
+type SelectedChainsPlan struct {
+	// chains has the entries and the refs held for them, which Open's
+	// SelectedChains releases.
+	chains       *SelectedChains
+	chainResults []uint64
+	// files are the entries of Files, each of which travels as its own
+	// content in a chain of its own; batched indexes the others, which open
+	// as one export, with the refs they export.
+	files     []selectedFileEntry
+	batched   []int
+	batchRefs []snapshots.ImmutableRef
 	// sameFile is each File entry's that is the same path in the same
 	// snapshot as an earlier one, by entry: it shares that one's chain.
-	sameFile := map[int]int{}
+	sameFile map[int]int
+}
+
+// PlanSelectedChains chooses the chains of the selected outputs, holding each
+// completed output's snapshot. It builds nothing. It releases what it held
+// when it fails.
+func PlanSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outputs []SelectedValueOutput) (_ *SelectedChainsPlan, rerr error) {
+	plan := &SelectedChainsPlan{chains: &SelectedChains{}, sameFile: map[int]int{}}
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, plan.Release(ctx))
+		}
+	}()
 	firstFile := map[[2]string]int{}
-	var batched []int
-	var batchRefs []snapshots.ImmutableRef
 	seen := map[string]bool{}
 	for _, selected := range outputs {
 		row, out, err := selectedCapturedOutput(capture, selected)
@@ -776,25 +825,69 @@ func OpenSelectedChains(ctx context.Context, capture *HeldCapturedClosure, outpu
 		if err != nil {
 			return nil, err
 		}
-		chains.refs = append(chains.refs, ref)
-		chainResults = append(chainResults, uint64(row.shared.id))
-		chains.Entries = append(chains.Entries, SelectedChain{Ordinal: row.ordinal, Address: out.Address})
-		opened = append(opened, nil)
+		plan.chains.refs = append(plan.chains.refs, ref)
+		plan.chainResults = append(plan.chainResults, uint64(row.shared.id))
+		plan.chains.Entries = append(plan.chains.Entries, SelectedChain{Ordinal: row.ordinal, Address: out.Address})
 		// A File is its content: it travels as a chain of its own, not as
 		// the filesystem it was taken from.
 		if out.ValueKind == "file" && out.Value != nil {
-			entry := len(chains.Entries) - 1
+			entry := len(plan.chains.Entries) - 1
 			if first, ok := firstFile[[2]string{out.SnapshotID, out.Value.Path}]; ok {
-				sameFile[entry] = first
+				plan.sameFile[entry] = first
 				continue
 			}
 			firstFile[[2]string{out.SnapshotID, out.Value.Path}] = entry
-			files = append(files, fileEntry{entry: entry, ref: ref, path: out.Value.Path})
+			plan.files = append(plan.files, selectedFileEntry{entry: entry, ref: ref, path: out.Value.Path})
 			continue
 		}
-		batched = append(batched, len(chains.Entries)-1)
-		batchRefs = append(batchRefs, ref)
+		plan.batched = append(plan.batched, len(plan.chains.Entries)-1)
+		plan.batchRefs = append(plan.batchRefs, ref)
 	}
+	return plan, nil
+}
+
+// SnapshotIDs are the snapshots each entry's chain walks, by entry, root
+// first: the keys of the chain's Prefixes once Open has built it. A File's
+// chain has none.
+func (plan *SelectedChainsPlan) SnapshotIDs(ctx context.Context) ([][]string, error) {
+	ids := make([][]string, len(plan.chains.Entries))
+	for i, entry := range plan.batched {
+		snapshotIDs, err := plan.batchRefs[i].ChainSnapshotIDs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ids[entry] = snapshotIDs
+	}
+	return ids, nil
+}
+
+// Renumber gives each entry the ordinal its row has in capture now, which
+// a capture that left out rows (keepRows) has changed.
+func (plan *SelectedChainsPlan) Renumber(capture *HeldCapturedClosure) {
+	for i := range plan.chains.Entries {
+		plan.chains.Entries[i].Ordinal = capture.rows[sharedResultID(plan.chainResults[i])].ordinal
+	}
+}
+
+// Release releases the snapshots the plan holds. Open returns the same
+// SelectedChains the plan holds them in, which releases once, so releasing the
+// plan and the chains Open returned is the same release.
+func (plan *SelectedChainsPlan) Release(ctx context.Context) error {
+	return plan.chains.Release(ctx)
+}
+
+// Open builds the plan's chains. The SelectedChains it returns holds what the
+// plan held, and its Release releases it. Open releases it too when it fails.
+func (plan *SelectedChainsPlan) Open(ctx context.Context, cfg config.RefConfig) (_ *SelectedChains, rerr error) {
+	chains, chainResults := plan.chains, plan.chainResults
+	files, batched, batchRefs, sameFile := plan.files, plan.batched, plan.batchRefs, plan.sameFile
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, chains.Release(ctx))
+		}
+	}()
+	// opened holds each entry's chain.
+	opened := make([]*snapshots.ExportChain, len(chains.Entries))
 	// The other outputs' chains open as one export, so that their layers
 	// build together and a layer they share builds once. Each chain's
 	// profile op spans its own builds; the export's op spans the rest.
@@ -895,8 +988,8 @@ func prefixServedByDelegation(route LazyOperationRoute, rows map[sharedResultID]
 type ExportedValues struct {
 	Bundle ValueBundle
 	Chains *SelectedChains
-	// ChainTime is the wall time spent opening the selected chains, which
-	// may compress a layer the first time it is exported.
+	// ChainTime is the wall time spent choosing and opening the selected
+	// chains, which may compress a layer the first time it is exported.
 	ChainTime time.Duration
 	// Phases are where the capture's time went.
 	Phases ExportPhases
@@ -909,7 +1002,7 @@ type ExportedValues struct {
 	// says whether it merged them.
 	Rows ExportedRows
 	// LeftOutHeld counts the known rows the bundle leaves out, nothing in it
-	// standing on them (keepNeededRows), and KeptEveryRow is why it left out
+	// standing on them (keepRows), and KeptEveryRow is why it left out
 	// none though it could have: a bug, empty but for one.
 	LeftOutHeld  int
 	KeptEveryRow string
@@ -1014,8 +1107,9 @@ type ExportPhases struct {
 	BundleRecipes time.Duration
 	BundleValues  time.Duration
 	BundlePasses  int
-	// BundleKeep is leaving out of the built bundle the known rows nothing
-	// in it stands on (keepNeededRows), after its outputs and chains.
+	// BundleKeep is leaving out of the capture the known rows nothing in its
+	// bundle stands on (keepRows), once the chains are chosen and before the
+	// bundle's values are built.
 	BundleKeep time.Duration
 }
 
@@ -1333,10 +1427,12 @@ func (passes *exportPasses) count(capture *HeldCapturedClosure) {
 	passes.unpredicted += capture.unpredicted
 }
 
-// exportPass is one pass of WithExportedValues: it captures, builds the
-// bundle and its chains, and lends them to consume, unless a held row it
-// copies late, once the chains are open, changed since its walk: it then
-// consumes nothing and returns those rows, for the next pass to copy early.
+// exportPass is one pass of WithExportedValues: it captures, chooses the
+// chains of the outputs, leaves out the known rows nothing in the bundle
+// stands on, builds the bundle and the chains, and lends them to consume,
+// unless a held row it copies late, once the chains are chosen, changed since
+// its walk: it then consumes nothing and returns those rows, for the next
+// pass to copy early.
 //
 //nolint:gocyclo // one step per export phase over the held closure; splitting hides the order of the steps
 func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg config.RefConfig, passes *exportPasses, consume func(context.Context, *ExportedValues) error) (moved []sharedResultID, rerr error) {
@@ -1397,12 +1493,96 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		}
 	}
 	defer func() { rerr = errors.Join(rerr, capture.Release(ctx)) }()
-	valuesStart := time.Now()
 	if len(capture.roots) == 0 || (selection.EveryRoot && len(leftOut) > 0) {
 		err = &RootsLeftOutError{Roots: leftOut}
 		bundleOp.EndErr(err)
 		return nil, err
 	}
+	// excluded is the time of this pass's bundle phase that other phases
+	// count: choosing the chains, and the late copy.
+	var excluded time.Duration
+	finishBundle := func(err error) {
+		phases.Bundle += bundleNS + time.Since(passStart) - excluded
+		bundleOp.EndErr(err)
+	}
+	// The chains of the outputs are chosen now and built after the rows the
+	// bundle carries are decided: the snapshots a chain walks tell which known
+	// rows a part of the bundle stands on, and the rows it leaves out aren't
+	// held while the layers build, which takes most of an export's time.
+	planStart := time.Now()
+	plan, err := PlanSelectedChains(ctx, capture, capture.outputs)
+	if err != nil {
+		passes.count(capture)
+		finishBundle(err)
+		return nil, err
+	}
+	defer func() {
+		if plan != nil {
+			rerr = errors.Join(rerr, plan.Release(ctx))
+		}
+	}()
+	lineage, err := plan.SnapshotIDs(ctx)
+	if err != nil {
+		passes.count(capture)
+		finishBundle(err)
+		return nil, err
+	}
+	passes.chainTime += time.Since(planStart)
+	excluded += time.Since(planStart)
+	// walkedBy are the chains that walk each snapshot, in their order.
+	walkedBy := map[string][]int{}
+	for i, snapshotIDs := range lineage {
+		for _, snapshotID := range snapshotIDs {
+			walkedBy[snapshotID] = append(walkedBy[snapshotID], i)
+		}
+	}
+	// A held row holding a snapshot a selected chain walked has parts the
+	// bundle offers as the chain's prefixes: its record is read for them now.
+	// One that changed since its walk ends this pass.
+	lateStart := time.Now()
+	for _, row := range capture.order {
+		if !row.held || row.copied || !row.shared.ownedSnapshotLinks(func(link PersistedSnapshotRefLink) bool { return len(walkedBy[link.RefKey]) > 0 }) {
+			continue
+		}
+		if err := capture.copyLate(ctx, row); err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				passes.count(capture)
+				finishBundle(cause)
+				return nil, cause
+			}
+			moved = append(moved, row.shared.id)
+		}
+	}
+	phases.Copy += time.Since(lateStart)
+	excluded += time.Since(lateStart)
+	passes.count(capture)
+	if len(moved) > 0 {
+		finishBundle(nil)
+		return moved, nil
+	}
+	// Of the known rows, the bundle carries only those something in it
+	// stands on, a needed held row linking past those on the way down. The
+	// rows left out are released, and never built into values. The selected
+	// outputs are found first: the rows on an output's way down may go.
+	selectedOutputs, err := capture.resolveOutputs()
+	if err != nil {
+		finishBundle(err)
+		return nil, err
+	}
+	owners, routes := newOwnerRows(capture), partRoutes{}
+	keepStart := time.Now()
+	leftOutHeld, keptAll := 0, ""
+	if !c.testKeepEveryKnownRow && slices.ContainsFunc(capture.order, func(row *capturedTransferRow) bool { return row.held }) {
+		needed, outputOwners, err := capture.neededRows(selectedOutputs, plan.chains.Entries, func(snapshotID string) []int { return walkedBy[snapshotID] }, owners, routes)
+		if err != nil {
+			finishBundle(err)
+			return nil, err
+		}
+		leftOutHeld, keptAll = capture.keepRows(ctx, needed, outputOwners)
+		owners.forgetLeftOut()
+		plan.Renumber(capture)
+	}
+	phases.BundleKeep = time.Since(keepStart)
 	relocate := func(ref *PersistedRef) error {
 		if ref.RecipeID != nil || ref.ResultID == 0 {
 			return nil
@@ -1414,15 +1594,25 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		ref.ResultID = uint64(row.ordinal)
 		return nil
 	}
-	bundle := ValueBundle{Version: ValueBundleVersion, Roots: capture.roots}
+	// The bundle has a value for every row of the capture, and a capture of
+	// the known rows below its roots has tens of thousands: appending them to
+	// a slice one at a time allocated several times what they take, and held
+	// two copies of them while it grew.
+	valuesStart := time.Now()
+	bundle := ValueBundle{Version: ValueBundleVersion, Roots: capture.roots, Values: make([]TransferredValue, 0, len(capture.order))}
 	readSteps := map[*ReadPlan]json.RawMessage{}
 	for _, row := range capture.order {
 		if row.held {
 			value := TransferredValue{Ordinal: row.ordinal, SenderNumber: uint64(row.shared.id), SenderReplacements: row.replacements, Record: PersistedRecord{ResultID: uint64(row.shared.id)}, ExpiresAtUnix: row.expiry, Held: row.recipe}
 			// A row held at the walk has no dependencies here: it stands for
 			// its closure. One held after its copy keeps its links to the
-			// rows below it.
-			for _, id := range row.deps {
+			// rows below it, those it links to if the capture left out
+			// the rows nothing stands on.
+			deps := row.deps
+			if capture.linked {
+				deps = row.links
+			}
+			for _, id := range deps {
 				value.DependencyIDs = append(value.DependencyIDs, uint64(capture.rows[sharedResultID(id)].ordinal))
 			}
 			bundle.Values = append(bundle.Values, value)
@@ -1439,56 +1629,29 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		}
 		bundle.Values = append(bundle.Values, value)
 	}
-	bundleOp.End(wcprof.OutcomeOK)
 	// An export that runs again keeps the time its earlier passes spent.
 	phases.BundleValues += time.Since(valuesStart)
-	phases.Bundle += bundleNS + time.Since(passStart)
+	finishBundle(nil)
 	chainStart := time.Now()
 	chainsCtx, chainsOp := wcprof.BeginOp(ctx, wcprof.OpKindRemoteCache, "remotecache.export.chains", wcprof.OpOpts{})
-	chains, err := OpenSelectedChains(chainsCtx, capture, capture.outputs, cfg)
+	chains, err := plan.Open(chainsCtx, cfg)
+	// The chains hold what the plan did, and release it, as when Open fails.
+	plan = nil
 	chainsOp.EndErr(err)
 	passes.chainTime += time.Since(chainStart)
 	if err != nil {
-		passes.count(capture)
 		return nil, err
 	}
 	defer func() { rerr = errors.Join(rerr, chains.Release(ctx)) }()
-	// sessionRows are the rows below each row, itself included, that carry
-	// a session resource handle, sorted: each row's once, from its
-	// dependencies'.
-	sessionRows := map[sharedResultID][]uint64{}
-	var rowsNeedingSessions func(*capturedTransferRow) []uint64
-	rowsNeedingSessions = func(row *capturedTransferRow) []uint64 {
-		if ids, ok := sessionRows[row.shared.id]; ok {
-			return ids
-		}
-		if hook := capture.cache.testOwnerWalked; hook != nil {
-			hook(uint64(row.shared.id))
-		}
-		var ids []uint64
-		if row.shared.sessionResourceHandle != "" {
-			ids = append(ids, uint64(row.shared.id))
-		}
-		for _, dep := range row.deps {
-			ids = append(ids, rowsNeedingSessions(capture.rows[sharedResultID(dep)])...)
-		}
-		slices.Sort(ids)
-		ids = slices.Compact(ids)
-		sessionRows[row.shared.id] = ids
-		return ids
-	}
 	// withOwner gives an output with a chain the owner of its offer: the
 	// services it binds and the session resources its row's closure needs,
 	// relocated to ordinals.
 	withOwner := func(row *capturedTransferRow, output *TransferredOutput) error {
-		owner := PersistedOfferOwner{}
-		for _, service := range output.Value.Services {
-			owner.DependencyIDs = append(owner.DependencyIDs, service.ServiceResultID)
+		ids, err := owners.of(row, output.Value)
+		if err != nil {
+			return err
 		}
-		owner.DependencyIDs = append(owner.DependencyIDs, rowsNeedingSessions(row)...)
-		slices.Sort(owner.DependencyIDs)
-		owner.DependencyIDs = slices.Compact(owner.DependencyIDs)
-		offer := PersistedPartOffer{Address: output.Address, Value: *output.Value, Owner: owner}
+		offer := PersistedPartOffer{Address: output.Address, Value: *output.Value, Owner: PersistedOfferOwner{DependencyIDs: ids}}
 		if err := visitPersistedPartOffer(&offer, nil, relocate); err != nil {
 			return err
 		}
@@ -1499,51 +1662,27 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	// carriedBy names, for each of the chains, the bundle's output that
 	// carries it, if one does: a prefix of the chain names it. entryOf is
 	// the first chain of each selected output, by ordinal and part, and
-	// prefixesOf the chains that walked each snapshot, in their order.
+	// prefixesOf the chains that walked each snapshot to a prefix of layers,
+	// in their order, as planned: the rows the bundle carries are those the
+	// plan's snapshots tell (walkedBy). A File whose content isn't its own,
+	// as a symlink's, is exported as its snapshot's whole chain, whose
+	// snapshots the plan doesn't name, so they are no part's prefix.
 	carriedBy := make([]*ChainPrefix, len(chains.Entries))
-	entryOf := map[string]int{}
+	entryOf := chainEntryOf(chains.Entries)
 	prefixesOf := map[string][]int{}
-	for i, entry := range chains.Entries {
-		entryKey, _ := partAddressKey(entry.Address)
-		if _, ok := entryOf[fmt.Sprintf("%d:%s", entry.Ordinal, entryKey)]; !ok {
-			entryOf[fmt.Sprintf("%d:%s", entry.Ordinal, entryKey)] = i
-		}
+	for i := range chains.Entries {
 		for snapshotID, n := range chains.chains[i].Prefixes {
-			if n > 0 {
+			if n > 0 && slices.Contains(walkedBy[snapshotID], i) {
 				prefixesOf[snapshotID] = append(prefixesOf[snapshotID], i)
 			}
 		}
 	}
-	// A held row holding a snapshot a selected chain walked has parts the
-	// bundle offers as the chain's prefixes: its record is read for them
-	// now. One that changed since its walk ends this pass.
-	lateStart := time.Now()
-	for _, row := range capture.order {
-		if !row.held || row.copied || !row.shared.ownedSnapshotLinks(func(link PersistedSnapshotRefLink) bool { return len(prefixesOf[link.RefKey]) > 0 }) {
-			continue
-		}
-		if err := capture.copyLate(ctx, row); err != nil {
-			if cause := context.Cause(ctx); cause != nil {
-				passes.count(capture)
-				return nil, cause
-			}
-			moved = append(moved, row.shared.id)
-		}
-	}
-	phases.Copy += time.Since(lateStart)
-	passes.count(capture)
-	if len(moved) > 0 {
-		return moved, nil
-	}
-	for _, sel := range capture.outputs {
-		row, out, err := selectedCapturedOutput(capture, sel)
-		if err != nil {
-			return nil, err
-		}
+	for _, resolved := range selectedOutputs {
+		row, out := resolved.row, resolved.out
 		key, _ := partAddressKey(out.Address)
-		selected[fmt.Sprintf("%d:%s", row.ordinal, key)] = true
+		selected[outputKey(row.ordinal, key)] = true
 		output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State, Value: out.Value}
-		if i, ok := entryOf[fmt.Sprintf("%d:%s", row.ordinal, key)]; ok {
+		if i, ok := entryOf[outputKey(row.ordinal, key)]; ok {
 			output.Chain = &OfferedChain{Layers: chains.Entries[i].Layers}
 			carriedBy[i] = &ChainPrefix{Ordinal: row.ordinal, Address: out.Address}
 		}
@@ -1579,61 +1718,41 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	for _, output := range bundle.Outputs {
 		if output.Chain != nil {
 			key, _ := partAddressKey(output.Address)
-			offered[fmt.Sprintf("%d:%s", output.Ordinal, key)] = true
+			offered[outputKey(output.Ordinal, key)] = true
 		}
 	}
-	for _, row := range capture.order {
-		for _, out := range row.outputs {
-			// Only a snapshot a selected chain walked is a prefix: most of
-			// the closure's parts are no chain's.
-			walked := prefixesOf[out.SnapshotID]
-			if out.State != "completed" || out.SnapshotID == "" || out.Value == nil || len(walked) == 0 {
-				continue
+	err = capture.prefixParts(func(snapshotID string) []int { return prefixesOf[snapshotID] }, selected, offered, routes, func(row *capturedTransferRow, out CapturedCodecOutput, walked []int) error {
+		var layers []snapshots.ExportLayer
+		var prefix *ChainPrefix
+		for _, i := range walked {
+			n := chains.chains[i].Prefixes[out.SnapshotID]
+			if carriedBy[i] != nil {
+				prefix = &ChainPrefix{Ordinal: carriedBy[i].Ordinal, Address: carriedBy[i].Address, Layers: n}
+				break
 			}
-			key, _ := partAddressKey(out.Address)
-			if selected[fmt.Sprintf("%d:%s", row.ordinal, key)] {
-				continue
+			if layers == nil {
+				layers = chains.Entries[i].Layers[:n]
 			}
-			if hook := capture.cache.testPartRouted; hook != nil {
-				hook(uint64(row.shared.id))
-			}
-			if route, err := routePartRecord(row.record, out.Address); err == nil && prefixServedByDelegation(route, capture.rows, offered) {
-				continue
-			}
-			var layers []snapshots.ExportLayer
-			var prefix *ChainPrefix
-			for _, i := range walked {
-				n := chains.chains[i].Prefixes[out.SnapshotID]
-				if carriedBy[i] != nil {
-					prefix = &ChainPrefix{Ordinal: carriedBy[i].Ordinal, Address: carriedBy[i].Address, Layers: n}
-					break
-				}
-				if layers == nil {
-					layers = chains.Entries[i].Layers[:n]
-				}
-			}
-			output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State, Value: out.Value, Prefix: prefix}
-			if prefix == nil {
-				output.Chain = &OfferedChain{Layers: layers}
-			}
-			if err := withOwner(row, &output); err != nil {
-				return nil, err
-			}
-			bundle.Outputs = append(bundle.Outputs, output)
-			offered[fmt.Sprintf("%d:%s", row.ordinal, key)] = true
 		}
+		output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State, Value: out.Value, Prefix: prefix}
+		if prefix == nil {
+			output.Chain = &OfferedChain{Layers: layers}
+		}
+		if err := withOwner(row, &output); err != nil {
+			return err
+		}
+		bundle.Outputs = append(bundle.Outputs, output)
+		key, _ := partAddressKey(out.Address)
+		offered[outputKey(row.ordinal, key)] = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-	// Of the known rows, the bundle carries only those something in it
-	// stands on, a needed held row linking past those on the way down.
-	keepStart := time.Now()
-	order, leftOutHeld, keptAll := capture.order, 0, ""
-	if !c.testKeepEveryKnownRow {
-		order, leftOutHeld, keptAll = keepNeededRows(&bundle, chains, capture.order)
-	}
-	phases.BundleKeep = time.Since(keepStart)
+	order := capture.order
 	sources := make([]ImportedValue, len(order))
 	rows := ExportedRows{Full: make(map[uint64]RowRevision, len(order))}
 	for i, row := range order {
@@ -1649,12 +1768,12 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 }
 
 // KeepNeededBundleRows leaves out of bundle the known rows nothing in it
-// stands on, as an export's capture does (keepNeededRows), linking past them
-// and renumbering what it keeps and every ordinal bundle and chains name. It
-// is for a producer of bundles other than a capture, such as a tool that
-// rebuilds an engine's exports from a saved store, so that its bundles carry
-// what an engine's would. It returns how many held rows it left out, and,
-// when it sends the bundle as it is, why (ExportedValues.KeptEveryRow).
+// stands on, as an export's capture does of its rows (keepRows), linking past
+// them and renumbering what it keeps and every ordinal bundle and chains
+// name. It is for a producer of bundles other than a capture, such as a tool
+// that rebuilds an engine's exports from a saved store, so that its bundles
+// carry what an engine's would. It returns how many held rows it left out,
+// and, when it sends the bundle as it is, why (ExportedValues.KeptEveryRow).
 func KeepNeededBundleRows(bundle *ValueBundle, chains *SelectedChains) (leftOut int, keptEveryRow string) {
 	order := make([]*capturedTransferRow, len(bundle.Values))
 	for i, v := range bundle.Values {
@@ -1664,10 +1783,12 @@ func KeepNeededBundleRows(bundle *ValueBundle, chains *SelectedChains) (leftOut 
 	return leftOut, keptEveryRow
 }
 
-// keepNeededRows leaves out of bundle the known rows nothing in it stands
-// on, and returns the captured rows it keeps, in order, renumbered to their
-// new ordinals, how many held rows it left out, and, when it sends the
-// bundle as it is for a reason, the reason.
+// keepNeededRows leaves out of a built bundle the known rows nothing in it
+// stands on, and returns the captured rows it keeps, in order, renumbered to
+// their new ordinals, how many held rows it left out, and, when it sends the
+// bundle as it is for a reason, the reason. An export's capture decides the
+// same of its rows before it builds their values (keepRows), with the same
+// code over a graph of its rows.
 //
 // A row is needed when it is a root, a row the bundle carries in full, a
 // row an output sits on, or one named by an output's owner or services, or
@@ -1693,11 +1814,10 @@ func KeepNeededBundleRows(bundle *ValueBundle, chains *SelectedChains) (leftOut 
 // It sends the bundle as it is, with a reason, when the bundle's values
 // aren't its captured rows, one each at its ordinal (keptAllRows,
 // keptAllOrdinals), or when a needed row isn't reached through the kept
-// links (keptAllUnreached). None happens in a capture: settle renumbers the
-// kept roots' rows densely in its order, the bundle's values are built from
-// it, one each, and a bundle the merge would accept reaches every row it
-// carries from its roots, every needed row through links that keep it. A
-// reason on an export is a bug.
+// links (keptAllUnreached). A capture can only come to the last: settle
+// renumbers the kept roots' rows densely in its order, and a bundle the merge
+// would accept reaches every row it carries from its roots, every needed row
+// through links that keep it. A reason on an export is a bug.
 func keepNeededRows(bundle *ValueBundle, chains *SelectedChains, order []*capturedTransferRow) ([]*capturedTransferRow, int, string) {
 	n := len(bundle.Values)
 	if n == 0 {
@@ -1711,9 +1831,10 @@ func keepNeededRows(bundle *ValueBundle, chains *SelectedChains, order []*captur
 			return order, 0, keptAllOrdinals
 		}
 	}
-	needed, outputDeps := neededBundleRows(*bundle)
-	links := heldRowLinks(*bundle, needed)
-	kept := reachedBundleRows(*bundle, links, outputDeps)
+	needed, outputOwners := neededBundleRows(*bundle)
+	graph := bundleRowGraph(*bundle, outputOwners)
+	links := heldRowLinks(graph, needed)
+	kept := reachedRows(graph, links)
 	for i := range needed {
 		if needed[i] && !kept[i] {
 			return order, 0, keptAllUnreached
@@ -1800,10 +1921,57 @@ func serviceOrdinals(services []TransferredServiceBinding) []uint64 {
 	return out
 }
 
-// heldRowLinks returns, by index, the links each row of bundle keeps: a row
-// in full all of its dependencies, and a held row its children that are
-// needed, and links to needed rows further below it, the fewest that keep
-// each root reaching every needed row it reached in the bundle as captured.
+// rowGraph is the graph that decides which known rows a bundle carries
+// (heldRowLinks, reachedRows): its rows by index, an index being the row's
+// ordinal less one, and the edges a walk of its roots follows. A bundle
+// (bundleRowGraph) and an export's capture make one each, so that the same
+// code decides for both.
+type rowGraph struct {
+	// held marks the held rows.
+	held []bool
+	// deps are each row's dependencies: those of a row in full, which it
+	// keeps, and those a held row has before the links it keeps are chosen.
+	deps [][]int
+	// roots are the rows of the roots, in their order.
+	roots []int
+	// owners are the rows each row's offers and its outputs' owners name,
+	// which the bundle's check walks with the links (checkValueBundle).
+	owners [][]int
+}
+
+// bundleRowGraph is the graph of bundle's rows, given the rows its outputs'
+// owners name, by the output's row (neededBundleRows).
+func bundleRowGraph(bundle ValueBundle, outputOwners map[int][]uint64) rowGraph {
+	n := len(bundle.Values)
+	graph := rowGraph{held: make([]bool, n), deps: make([][]int, n), owners: make([][]int, n)}
+	add := func(rows *[]int, ordinals []uint64) {
+		for _, o := range ordinals {
+			if j := bundleRowIndex(n, o); j >= 0 {
+				*rows = append(*rows, j)
+			}
+		}
+	}
+	for i, v := range bundle.Values {
+		graph.held[i] = v.Held != ""
+		add(&graph.deps[i], v.DependencyIDs)
+		for _, offer := range v.Record.Envelope.PendingOffers {
+			add(&graph.owners[i], offer.Owner.DependencyIDs)
+		}
+	}
+	for i, ordinals := range outputOwners {
+		add(&graph.owners[i], ordinals)
+	}
+	for _, root := range bundle.Roots {
+		add(&graph.roots, []uint64{uint64(root.Ordinal)})
+	}
+	return graph
+}
+
+// heldRowLinks returns, by index, the links each held row of graph keeps: its
+// children that are needed, and links to needed rows further below it, the
+// fewest that keep each root reaching every needed row it reached in the
+// graph as it is. A row in full keeps all of its dependencies, and has no
+// links here.
 //
 // A held row that isn't needed, a link on the way down to something needed,
 // is then reached by nothing, and leaves the bundle. A row in full has only
@@ -1825,46 +1993,44 @@ func serviceOrdinals(services []TransferredServiceBinding) []uint64 {
 // Each row left out keeps, as where links past it can come from, only the
 // needed held rows above it that its roots need, at most one a root, so
 // what the walk holds grows with the rows and the roots, not with the paths.
-func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
-	n := len(bundle.Values)
-	links := make([][]uint64, n)
+func heldRowLinks(graph rowGraph, needed []bool) [][]int {
+	n := len(graph.held)
+	links := make([][]int, n)
 	leaving := false
-	for i, v := range bundle.Values {
-		if v.Held == "" {
-			links[i] = v.DependencyIDs
+	for i := range links {
+		if !graph.held[i] {
 			continue
 		}
 		leaving = leaving || !needed[i]
-		for _, dep := range v.DependencyIDs {
-			if j := bundleRowIndex(n, dep); j >= 0 && needed[j] {
-				links[i] = append(links[i], dep)
+		for _, j := range graph.deps[i] {
+			if needed[j] {
+				links[i] = append(links[i], j)
 			}
 		}
 	}
-	if !leaving || len(bundle.Roots) == 0 {
+	if !leaving || len(graph.roots) == 0 {
 		return links
 	}
-	deps := bundleDependencyRows(bundle)
-	order, acyclic := bundleRowsTopDown(deps)
+	order, acyclic := bundleRowsTopDown(graph.deps)
 	if !acyclic {
 		// The recipient refuses a cycle (bundleClosure); the bundle goes with
 		// every held row's links, for its check to say so.
-		for i, v := range bundle.Values {
-			if v.Held != "" {
-				links[i] = v.DependencyIDs
+		for i := range links {
+			if graph.held[i] {
+				links[i] = graph.deps[i]
 			}
 		}
 		return links
 	}
 	parents := make([][]int, n)
-	for i, below := range deps {
+	for i, below := range graph.deps {
 		for _, j := range below {
 			parents[j] = append(parents[j], i)
 		}
 	}
-	reached := newRootSets(bundle)
-	reached.pass(order, deps)
-	kept := newRootSets(bundle)
+	reached := newRootSets(n, graph.roots)
+	reached.pass(order, graph.deps)
+	kept := newRootSets(n, graph.roots)
 	// via are, for each row left out, the needed held rows above it that
 	// together hold every root it was reached from.
 	via := make([][]int, n)
@@ -1874,7 +2040,7 @@ func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
 			switch {
 			case !needed[p]:
 				pool = append(pool, via[p]...)
-			case bundle.Values[p].Held != "":
+			case graph.held[p]:
 				pool = append(pool, p)
 			}
 		}
@@ -1887,18 +2053,20 @@ func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
 			if best < 0 {
 				break
 			}
-			links[best] = append(links[best], uint64(bundle.Values[i].Ordinal))
+			links[best] = append(links[best], i)
 			kept.add(i, best)
 		}
 		// The kept links pass the roots on.
-		for _, o := range links[i] {
-			if j := bundleRowIndex(n, o); j >= 0 {
-				kept.add(j, i)
-			}
+		below := graph.deps[i]
+		if graph.held[i] {
+			below = links[i]
+		}
+		for _, j := range below {
+			kept.add(j, i)
 		}
 	}
-	for i, v := range bundle.Values {
-		if v.Held != "" && len(links[i]) > 1 {
+	for i := range links {
+		if len(links[i]) > 1 {
 			slices.Sort(links[i])
 			links[i] = slices.Compact(links[i])
 		}
@@ -1906,36 +2074,20 @@ func heldRowLinks(bundle ValueBundle, needed []bool) [][]uint64 {
 	return links
 }
 
-// bundleDependencyRows returns, by index, each row's dependencies' rows.
-func bundleDependencyRows(bundle ValueBundle) [][]int {
-	n := len(bundle.Values)
-	rows := make([][]int, n)
-	for i, v := range bundle.Values {
-		for _, o := range v.DependencyIDs {
-			if j := bundleRowIndex(n, o); j >= 0 {
-				rows[i] = append(rows[i], j)
-			}
-		}
-	}
-	return rows
-}
-
-// rootSets are, for each row of a bundle by index, the bundle's roots it is
+// rootSets are, for each row of a graph by index, the graph's roots it is
 // reached from, one bit a root.
 type rootSets struct {
 	words int
 	bits  []uint64
 }
 
-// newRootSets returns each row's set holding only itself, if it is a root.
-func newRootSets(bundle ValueBundle) rootSets {
-	n := len(bundle.Values)
-	sets := rootSets{words: (len(bundle.Roots) + 63) / 64}
+// newRootSets returns the sets of n rows, each holding only itself, if it is
+// one of the roots.
+func newRootSets(n int, roots []int) rootSets {
+	sets := rootSets{words: (len(roots) + 63) / 64}
 	sets.bits = make([]uint64, n*sets.words)
-	for k, root := range bundle.Roots {
-		if i := bundleRowIndex(n, uint64(root.Ordinal)); i >= 0 {
-			sets.bits[i*sets.words+k/64] |= 1 << (k % 64)
-		}
+	for k, i := range roots {
+		sets.bits[i*sets.words+k/64] |= 1 << (k % 64)
 	}
 	return sets
 }
@@ -2041,18 +2193,12 @@ func bundleRowsTopDown(walks [][]int) ([]int, bool) {
 	return order, acyclic
 }
 
-// reachedBundleRows marks, by index, the rows of bundle its roots reach
-// through links, their offers' owners and their outputs' owners, as the
-// bundle's check walks it (checkValueBundle).
-func reachedBundleRows(bundle ValueBundle, links [][]uint64, outputDeps map[int][]uint64) []bool {
-	n := len(bundle.Values)
-	kept := make([]bool, n)
-	var next []int
-	for _, root := range bundle.Roots {
-		if i := bundleRowIndex(n, uint64(root.Ordinal)); i >= 0 {
-			next = append(next, i)
-		}
-	}
+// reachedRows marks, by index, the rows of graph its roots reach through the
+// dependencies of rows in full, the links of held rows (heldRowLinks) and
+// their owners, as the bundle's check walks it (checkValueBundle).
+func reachedRows(graph rowGraph, links [][]int) []bool {
+	kept := make([]bool, len(graph.held))
+	next := slices.Clone(graph.roots)
 	for len(next) > 0 {
 		i := next[len(next)-1]
 		next = next[:len(next)-1]
@@ -2060,14 +2206,15 @@ func reachedBundleRows(bundle ValueBundle, links [][]uint64, outputDeps map[int]
 			continue
 		}
 		kept[i] = true
-		deps := slices.Clone(links[i])
-		for _, offer := range bundle.Values[i].Record.Envelope.PendingOffers {
-			deps = append(deps, offer.Owner.DependencyIDs...)
+		below := graph.deps[i]
+		if graph.held[i] {
+			below = links[i]
 		}
-		deps = append(deps, outputDeps[i]...)
-		for _, dep := range deps {
-			if j := bundleRowIndex(n, dep); j >= 0 && !kept[j] {
-				next = append(next, j)
+		for _, list := range [][]int{below, graph.owners[i]} {
+			for _, j := range list {
+				if !kept[j] {
+					next = append(next, j)
+				}
 			}
 		}
 	}
@@ -2075,11 +2222,11 @@ func reachedBundleRows(bundle ValueBundle, links [][]uint64, outputDeps map[int]
 }
 
 // renumberKeptRows leaves out of bundle the rows not kept, gives each kept
-// row its links, and renumbers the kept rows, and every ordinal the bundle
-// and chains name, densely in their order. It returns the captured rows
-// kept, renumbered, and how many held rows it left out; with none left
-// out, it changes nothing.
-func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capturedTransferRow, kept []bool, links [][]uint64) ([]*capturedTransferRow, int) {
+// held row its links (heldRowLinks), and renumbers the kept rows, and every
+// ordinal the bundle and chains name, densely in their order. It returns the
+// captured rows kept, renumbered, and how many held rows it left out; with
+// none left out, it changes nothing.
+func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capturedTransferRow, kept []bool, links [][]int) ([]*capturedTransferRow, int) {
 	n := len(bundle.Values)
 	renumber := make([]uint64, n)
 	keptRows := make([]*capturedTransferRow, 0, n)
@@ -2093,7 +2240,9 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 			continue
 		}
 		renumber[i] = uint64(len(values) + 1)
-		v.DependencyIDs = links[i]
+		if v.Held != "" {
+			v.DependencyIDs = linkOrdinals(links[i])
+		}
 		values = append(values, v)
 		keptRows = append(keptRows, order[i])
 	}
@@ -2128,6 +2277,18 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 		}
 	}
 	return keptRows, leftOut
+}
+
+// linkOrdinals are the ordinals of the rows at indexes, nil for none.
+func linkOrdinals(indexes []int) []uint64 {
+	if len(indexes) == 0 {
+		return nil
+	}
+	ordinals := make([]uint64, len(indexes))
+	for i, j := range indexes {
+		ordinals[i] = uint64(j + 1)
+	}
+	return ordinals
 }
 
 // renumberValue renumbers a value's ordinal, dependencies, and its offers'

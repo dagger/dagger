@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -92,6 +93,13 @@ type exportChainTestManager struct {
 	// the Files' chain builds begun.
 	fail       bool
 	fileStarts int
+	// onChain, when set, runs as each snapshot's chain begins to export, with
+	// the snapshot.
+	onChain func(snapshotID string)
+	// fileChains, when set, are the chains the Files of a snapshot export, by
+	// snapshot: those of a File whose content isn't its own, which exports its
+	// snapshot's chain whole.
+	fileChains map[string]*snapshots.ExportChain
 
 	mu       sync.Mutex
 	building int
@@ -144,6 +152,9 @@ func (r *exportChainTestRef) Mount(context.Context, bool) (snapshots.MountableRe
 	panic("an export's chains don't mount here")
 }
 func (r *exportChainTestRef) ExportChain(ctx context.Context, _ config.RefConfig) (*snapshots.ExportChain, error) {
+	if r.manager.onChain != nil {
+		r.manager.onChain(r.id)
+	}
 	if r.manager.chains != nil {
 		if chain, ok := r.manager.chains[r.id]; ok {
 			return chain, nil
@@ -152,6 +163,17 @@ func (r *exportChainTestRef) ExportChain(ctx context.Context, _ config.RefConfig
 	}
 	return r.manager.build(ctx)
 }
+
+// ChainSnapshotIDs are the snapshots the ref's chain walks: those the manager's
+// chain for it maps to a prefix, sorted since the fake has no lineage, or the
+// ref's own.
+func (r *exportChainTestRef) ChainSnapshotIDs(context.Context) ([]string, error) {
+	if chain, ok := r.manager.chains[r.id]; ok {
+		ids := slices.Sorted(maps.Keys(chain.Prefixes))
+		return ids, nil
+	}
+	return []string{r.id}, nil
+}
 func (r *exportChainTestRef) ExportFileChain(ctx context.Context, _ config.RefConfig, path string) (*snapshots.ExportChain, error) {
 	r.manager.mu.Lock()
 	r.manager.fileStarts++
@@ -159,6 +181,9 @@ func (r *exportChainTestRef) ExportFileChain(ctx context.Context, _ config.RefCo
 	r.manager.mu.Unlock()
 	if fail {
 		return nil, fmt.Errorf("file chain %s failed", r.id)
+	}
+	if chain, ok := r.manager.fileChains[r.id]; ok {
+		return chain, nil
 	}
 	if r.manager.chains != nil {
 		return &snapshots.ExportChain{Layers: []snapshots.ExportLayer{exportChainTestLayer(r.id + ":" + path)}}, nil
@@ -416,4 +441,26 @@ func TestExportBundleUnchanged(t *testing.T) {
 	encoded, err := json.MarshalIndent(got, "", "  ")
 	require.NoError(t, err)
 	golden.Assert(t, string(encoded)+"\n", "export-bundle.json")
+}
+
+// A plan names the snapshots each entry's chain walks before it builds
+// anything: a directory's chain the snapshots it will map to prefixes, a File's
+// none. Opening it is what builds.
+func TestSelectedChainsPlanNamesEachEntrysSnapshotsBeforeItBuilds(t *testing.T) {
+	t.Parallel()
+	mgr := &exportChainTestManager{fakeSnapshotManager: &fakeSnapshotManager{}, chains: map[string]*snapshots.ExportChain{
+		"top": {Prefixes: map[string]int{"a": 1, "top": 2}},
+	}}
+	plan := &SelectedChainsPlan{
+		chains:    &SelectedChains{Entries: make([]SelectedChain, 3)},
+		files:     []selectedFileEntry{{entry: 0, ref: &exportChainTestRef{id: "f", manager: mgr}, path: "/bin/f"}},
+		batched:   []int{1, 2},
+		batchRefs: []snapshots.ImmutableRef{&exportChainTestRef{id: "top", manager: mgr}, &exportChainTestRef{id: "other", manager: mgr}},
+		sameFile:  map[int]int{},
+	}
+	ids, err := plan.SnapshotIDs(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, [][]string{nil, {"a", "top"}, {"other"}}, ids)
+	require.Zero(t, mgr.fileStarts, "no File's chain was begun")
+	require.Zero(t, mgr.peak, "no chain was built")
 }

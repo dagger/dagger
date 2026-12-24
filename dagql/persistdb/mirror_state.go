@@ -108,16 +108,18 @@ type MirrorResultCall struct {
 	ResultID      int64
 	RequestDigest string
 	Call          string
+	Reported      int64
 }
 
 // MirrorResultRead is a read record kept on an entry (the Cloud's): of the
 // calls that made it when CallRequest is empty, else of the call it names.
 type MirrorResultRead struct {
-	ResultID    int64
-	CallRequest string
-	ReadKey     string
-	PlanDigest  string
-	Reads       []byte
+	ResultID   int64
+	Inputs     string
+	ReadKey    string
+	PlanDigest string
+	Reads      []byte
+	Reported   int64
 }
 
 type MirrorResultTaught struct {
@@ -523,19 +525,19 @@ func (q *Queries) InsertMirrorResultDep(ctx context.Context, arg MirrorResultDep
 }
 
 const insertMirrorResultCall = `
-INSERT INTO result_calls (result_id, request_digest, call) VALUES (?, ?, ?)
+INSERT INTO result_calls (result_id, request_digest, call, reported) VALUES (?, ?, ?, ?)
 `
 
 func (q *Queries) InsertMirrorResultCall(ctx context.Context, arg MirrorResultCall) error {
-	return q.execWrite(ctx, mirrorInsertResultCall, arg.ResultID, arg.RequestDigest, arg.Call)
+	return q.execWrite(ctx, mirrorInsertResultCall, arg.ResultID, arg.RequestDigest, arg.Call, arg.Reported)
 }
 
 const insertMirrorResultRead = `
-INSERT INTO result_reads (result_id, call_request, read_key, plan_digest, reads) VALUES (?, ?, ?, ?, ?)
+INSERT INTO result_reads (result_id, inputs, read_key, plan_digest, reads, reported) VALUES (?, ?, ?, ?, ?, ?)
 `
 
 func (q *Queries) InsertMirrorResultRead(ctx context.Context, arg MirrorResultRead) error {
-	return q.execWrite(ctx, mirrorInsertResultRead, arg.ResultID, arg.CallRequest, arg.ReadKey, arg.PlanDigest, arg.Reads)
+	return q.execWrite(ctx, mirrorInsertResultRead, arg.ResultID, arg.Inputs, arg.ReadKey, arg.PlanDigest, arg.Reads, arg.Reported)
 }
 
 const insertMirrorResultTaught = `
@@ -680,7 +682,7 @@ func (q *Queries) ListMirrorEqClasses(ctx context.Context) ([]MirrorEqClass, err
 }
 
 const listMirrorResultCalls = `
-SELECT result_id, request_digest, call FROM result_calls
+SELECT result_id, request_digest, call, reported FROM result_calls
 `
 
 func (q *Queries) ListMirrorResultCalls(ctx context.Context) ([]MirrorResultCall, error) {
@@ -692,7 +694,7 @@ func (q *Queries) ListMirrorResultCalls(ctx context.Context) ([]MirrorResultCall
 	var out []MirrorResultCall
 	for rows.Next() {
 		var row MirrorResultCall
-		if err := rows.Scan(&row.ResultID, &row.RequestDigest, &row.Call); err != nil {
+		if err := rows.Scan(&row.ResultID, &row.RequestDigest, &row.Call, &row.Reported); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
@@ -701,7 +703,7 @@ func (q *Queries) ListMirrorResultCalls(ctx context.Context) ([]MirrorResultCall
 }
 
 const listMirrorResultReads = `
-SELECT result_id, call_request, read_key, plan_digest, reads FROM result_reads
+SELECT result_id, inputs, read_key, plan_digest, reads, reported FROM result_reads
 `
 
 func (q *Queries) ListMirrorResultReads(ctx context.Context) ([]MirrorResultRead, error) {
@@ -713,7 +715,7 @@ func (q *Queries) ListMirrorResultReads(ctx context.Context) ([]MirrorResultRead
 	var out []MirrorResultRead
 	for rows.Next() {
 		var row MirrorResultRead
-		if err := rows.Scan(&row.ResultID, &row.CallRequest, &row.ReadKey, &row.PlanDigest, &row.Reads); err != nil {
+		if err := rows.Scan(&row.ResultID, &row.Inputs, &row.ReadKey, &row.PlanDigest, &row.Reads, &row.Reported); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

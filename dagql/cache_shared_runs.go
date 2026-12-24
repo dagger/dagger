@@ -628,7 +628,7 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
-		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil)
+		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil, nil)
 		switch {
 		case err != nil:
 			fw.decision = foreignDecision{err: err}

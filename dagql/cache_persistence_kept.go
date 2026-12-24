@@ -323,12 +323,12 @@ func keptFromImportedRows(
 	}
 	for _, row := range resultCallRows {
 		if p := at(row.ResultID); p != nil {
-			p.calls.add(rowPrint(seed, row))
+			p.calls.add(rowPrint(seed, keptCallRowOf(row)))
 		}
 	}
 	for _, row := range resultReadRows {
 		if p := at(row.ResultID); p != nil {
-			p.reads.add(rowPrint(seed, keptReadRow{ResultID: row.ResultID, CallRequest: row.CallRequest, ReadKey: row.ReadKey, PlanDigest: row.PlanDigest}))
+			p.reads.add(rowPrint(seed, keptReadRowOf(row)))
 		}
 	}
 	for _, row := range resultTaughtRows {

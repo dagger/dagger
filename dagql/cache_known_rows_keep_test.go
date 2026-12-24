@@ -63,7 +63,7 @@ func keepTestBundle() (ValueBundle, *SelectedChains, []*capturedTransferRow) {
 				Prefix:  &ChainPrefix{Ordinal: 5, Address: PersistedPartAddress{Part: "snapshot"}, Layers: 1},
 			},
 		},
-		Calls: []TransferredCall{{Call: "call", Value: 11}},
+		Calls: []TransferredCall{{Recipe: "call", Value: 11}},
 	}
 	chains := &SelectedChains{Entries: []SelectedChain{{Ordinal: 5}, {Ordinal: 11}}}
 	order := make([]*capturedTransferRow, len(bundle.Values))

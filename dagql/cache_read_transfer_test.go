@@ -134,10 +134,10 @@ func TestReadsTravelWithTheEntryTheirCallsMade(t *testing.T) {
 	require.Empty(t, b.readIndexErrorsLocked())
 }
 
-// A call that another entry's call returned comes with the record of what it
-// read, which a merge indexes on the entry it returned: of that call, not of
-// the entry's own.
-func TestReadsOfACallTravelWithTheCall(t *testing.T) {
+// The records of the calls that returned an entry travel with the entry, apart
+// from those of the calls that made it: a merge indexes them as terms the
+// engine sends nowhere.
+func TestTheReadsOfCallsThatReturnedAnEntryTravelWithIt(t *testing.T) {
 	t.Parallel()
 	h := newReadTransferTest(t)
 	frame := callRecordTestFrame("outer")
@@ -146,23 +146,25 @@ func TestReadsOfACallTravelWithTheCall(t *testing.T) {
 	require.NoError(t, err)
 	pb, err := frame.callPB(h.a)
 	require.NoError(t, err)
-	encoded, err := pb.Encode()
+	id, err := callIdentityFromPB(pb)
 	require.NoError(t, err)
 	h.index(true, "own")
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	steps, err := encodeReadPlan(h.plan)
 	require.NoError(t, err)
-	bundle.Calls = []TransferredCall{{
-		Call:  encoded,
-		Value: bundle.Values[0].Ordinal,
-		Reads: []TransferredRead{{
-			Base:    h.base,
-			Plan:    h.plan.Digest,
-			Steps:   steps,
-			NonRev:  [][]string{{h.inputDigest}},
-			Answers: [][]string{{readTransferAnswer("the call's")}},
-		}},
+	sent := id.transferred(bundle.Values[0].Ordinal)
+	for _, in := range id.inputs {
+		bundle.InputDigests = append(bundle.InputDigests, []string{in.String()})
+		sent.Inputs = append(sent.Inputs, len(bundle.InputDigests))
+	}
+	bundle.Values[0].ReturnedReads = []TransferredRead{{
+		Base:    h.base,
+		Plan:    h.plan.Digest,
+		Steps:   steps,
+		NonRev:  [][]string{{h.inputDigest}},
+		Answers: [][]string{{readTransferAnswer("the call's")}},
 	}}
+	bundle.Calls = []TransferredCall{sent}
 
 	b, number := h.merge(bundle)
 	own, call := h.find(b, "own"), h.find(b, "the call's")
@@ -189,7 +191,7 @@ func TestAMergeLeavesOutReadsItCannotMake(t *testing.T) {
 		"a class with no digest":   func(r *TransferredRead) { r.Answers = [][]string{{}} },
 		"a digest that is none":    func(r *TransferredRead) { r.Answers = [][]string{{"not a digest"}} },
 		"too many digests": func(r *TransferredRead) {
-			digests := make([]string, maxReadClassDigests+1)
+			digests := make([]string, maxClassDigests+1)
 			for i := range digests {
 				digests[i] = digest.FromString(string(rune('a' + i))).String()
 			}
@@ -466,13 +468,25 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	member = h.a.captureReadClassLocked(inputClass, now)
 	h.a.egraphMu.Unlock()
 
-	require.Equal(t, []string{readTransferAnswer("scalar")}, scalar.digests(h.a))
-	digests := noMember.digests(h.a)
-	require.Len(t, digests, maxReadClassDigests)
+	digestsOf := func(class capturedClass, first string) ([]string, int) { return class.digests(h.a, first) }
+	digests, left := digestsOf(scalar, "")
+	require.Equal(t, []string{readTransferAnswer("scalar")}, digests)
+	require.Zero(t, left)
+	// The class has twenty digests and two labeled ones.
+	digests, left = digestsOf(noMember, "")
+	require.Len(t, digests, maxClassDigests)
 	require.Equal(t, []string{manifest.Digest.String(), content.Digest.String()}, digests[:2], "the manifest digest first, then the content digest")
+	require.Equal(t, 22-maxClassDigests, left)
+	named := readTransferAnswer("the input's own")
+	digests, left = digestsOf(noMember, named)
+	require.Len(t, digests, maxClassDigests)
+	require.Equal(t, []string{named, manifest.Digest.String()}, digests[:2], "the digest a call names its input by goes first")
+	require.Equal(t, 23-maxClassDigests, left)
 
-	require.Equal(t, []string{recipe.String(), manifest.Digest.String(), content.Digest.String()}, member.digests(h.a),
+	digests, left = digestsOf(member, "")
+	require.Equal(t, []string{recipe.String(), manifest.Digest.String(), content.Digest.String()}, digests,
 		"the recipe digest, which names the entry as an answer, then the manifest digest and the content digest")
+	require.Zero(t, left)
 }
 
 // The class of an answer that is an entry of a call with a manifest digest and

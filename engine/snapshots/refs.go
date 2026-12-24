@@ -49,6 +49,11 @@ type Ref interface {
 type ImmutableRef interface {
 	Ref
 	ExportChain(ctx context.Context, cfg config.RefConfig) (*ExportChain, error)
+	// ChainSnapshotIDs are the snapshots ExportChain walks for the ref, root
+	// first, which are the keys of the exported chain's Prefixes. It lists
+	// them without exporting anything: no layer is built, and nothing is
+	// pinned.
+	ChainSnapshotIDs(ctx context.Context) ([]string, error)
 	// ExportFileChain exports the file at filePath in the ref's filesystem
 	// as a chain of its own content.
 	ExportFileChain(ctx context.Context, cfg config.RefConfig, filePath string) (*ExportChain, error)

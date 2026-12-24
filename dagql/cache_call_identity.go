@@ -17,11 +17,7 @@ type callIdentity struct {
 	recipe digest.Digest
 	self   digest.Digest
 	inputs []digest.Digest
-	// witnesses marks the inputs that are a digest-witnessed string's
-	// digest rather than an entry's recipe: a cache that makes the call
-	// reproduces them from the literal.
-	witnesses []bool
-	extras    []call.ExtraDigest
+	extras []call.ExtraDigest
 	// onlyItsSession reports that no other session can ever match the call
 	// (ResultCall.onlyItsSessionMatches).
 	onlyItsSession bool
@@ -58,18 +54,15 @@ func callIdentityFromPB(pb *callpbv1.Call) (callIdentity, error) {
 	}
 	id := callIdentity{field: pb.Field, recipe: recipe, self: self, extras: frame.ExtraDigests, onlyItsSession: frame.onlyItsSessionMatches()}
 	for _, ref := range refs {
-		var dig digest.Digest
-		witness := ref.Digest != ""
-		switch {
-		case witness:
-			dig = ref.Digest
-		default:
+		// A digest-witnessed string's input is the string's digest, and
+		// another's the recipe of what it names.
+		dig := ref.Digest
+		if dig == "" {
 			if dig, err = dec.digestOf(ref.Result); err != nil {
 				return callIdentity{}, fmt.Errorf("call identity %q: input: %w", pb.Field, err)
 			}
 		}
 		id.inputs = append(id.inputs, dig)
-		id.witnesses = append(id.witnesses, witness)
 	}
 	return id, nil
 }

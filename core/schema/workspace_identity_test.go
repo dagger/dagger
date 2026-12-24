@@ -2,14 +2,17 @@ package schema
 
 import (
 	"context"
+	"sync"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call/callpbv1"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -110,6 +113,19 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	defer provider.Shutdown(context.WithoutCancel(a1))
+	// A's calls of a field named directory, among them the read.
+	var (
+		requestsMu sync.Mutex
+		requests   []*dagql.ResultCall
+	)
+	a.dag.Around(func(ctx context.Context, req *dagql.CallRequest) (context.Context, func(dagql.AnyResult, bool, *error)) {
+		if req.Field == "directory" {
+			requestsMu.Lock()
+			requests = append(requests, req.ResultCall)
+			requestsMu.Unlock()
+		}
+		return core.AroundFunc(ctx, req)
+	})
 	traced, span := provider.Tracer("engine-a").Start(a1, "reads")
 	var moved dagql.ObjectResult[*core.Workspace]
 	require.NoError(t, a.dag.Select(traced, file(t, a, traced), &moved,
@@ -130,6 +146,23 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, call, "A's read span carries its call")
+	var pb callpbv1.Call
+	require.NoError(t, pb.Decode(call))
+	// The read's entry is a directory another call made first, so the call's
+	// identity is taken from the request the engine made for it.
+	var request *dagql.ResultCall
+	var recipe digest.Digest
+	for _, made := range requests {
+		madeRecipe, err := made.RecipeDigest(a1)
+		require.NoError(t, err)
+		if madeRecipe.String() == pb.Digest {
+			request, recipe = made, madeRecipe
+		}
+	}
+	require.NotNil(t, request, "the span's call is one A requested")
+	self, inputs, err := request.SelfDigestAndInputRefs(a1)
+	require.NoError(t, err)
+	require.Len(t, inputs, 1, "the read's one input is its receiver")
 	readNumber, ok := dagql.CacheResultNumber(readA)
 	require.True(t, ok)
 
@@ -142,8 +175,8 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	}
 	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		bundle := exported.Bundle
-		// The read's call, placed by the row of its receiver, as the Cloud
-		// sends it with the receiver it stores.
+		// The read's call, as the Cloud sends one with the receiver it stores:
+		// its identity, the receiver named by its digest.
 		movedNumber, ok := dagql.CacheResultNumber(moved)
 		require.True(t, ok)
 		var readRow, movedRow dagql.TransferOrdinal
@@ -157,7 +190,14 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		}
 		require.NotZero(t, readRow, "the read's entry is in the bundle")
 		require.NotZero(t, movedRow, "its receiver is in the bundle")
-		bundle.Calls = append(bundle.Calls, dagql.TransferredCall{Call: call, Value: readRow, Inputs: []dagql.TransferOrdinal{movedRow}})
+		bundle.InputDigests = append(bundle.InputDigests, []string{pb.ReceiverDigest})
+		bundle.Calls = append(bundle.Calls, dagql.TransferredCall{
+			Value:  readRow,
+			Recipe: recipe,
+			Self:   self,
+			Field:  pb.Field,
+			Inputs: []int{len(bundle.InputDigests)},
+		})
 		require.Len(t, exported.Chains.Entries, 1, "the read's content is offered")
 		b.cache.SetPartContentSource(fileContentsTestSource{&testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}})
 		b1 := b.session(t, "b1")
