@@ -286,6 +286,60 @@ func TestCallBatchFailedStepDoesNotStopTheBatch(t *testing.T) {
 	require.Equal(t, "c", c)
 }
 
+func TestCallBatchPanicFailsItsOwnCall(t *testing.T) {
+	const panicked = `tool "crash" panicked: kaboom`
+	crash := func(context.Context, any) (any, error) { panic("kaboom") }
+
+	t.Run("sequential", func(t *testing.T) {
+		fs := newBatchFS(nil)
+		tools := append(fs.tools(), LLMTool{Name: "crash", Call: crash})
+		results := runBatch(t.Context(), t, newMCP(), tools, []*LLMToolCall{
+			batchCall(t, 1, "crash", nil),
+			batchCall(t, 2, "write", map[string]any{"path": "a.txt", "contents": "a"}),
+		})
+		require.Equal(t, []batchResult{
+			{CallID: "call_1", Text: panicked, Errored: true},
+			{CallID: "call_2", Text: "wrote a.txt"},
+		}, results)
+	})
+
+	t.Run("concurrent", func(t *testing.T) {
+		// Neither call goes on until both are running.
+		var running sync.WaitGroup
+		running.Add(2)
+		together := func(fn LLMToolFunc) LLMToolFunc {
+			return func(ctx context.Context, args any) (any, error) {
+				running.Done()
+				running.Wait()
+				return fn(ctx, args)
+			}
+		}
+		tools := []LLMTool{
+			{Name: "crash", ReadOnly: true, Call: together(crash)},
+			{Name: "look", ReadOnly: true, Call: together(func(context.Context, any) (any, error) { return "seen", nil })},
+		}
+		results := runBatch(t.Context(), t, newMCP(), tools, []*LLMToolCall{
+			batchCall(t, 1, "crash", nil),
+			batchCall(t, 2, "look", nil),
+		})
+		require.Equal(t, []batchResult{
+			{CallID: "call_1", Text: panicked, Errored: true},
+			{CallID: "call_2", Text: "seen"},
+		}, results)
+	})
+
+	t.Run("wrapped in Timeout", func(t *testing.T) {
+		m := newMCP()
+		allTools := NewLLMToolSet()
+		require.True(t, allTools.Add(LLMTool{Name: "crash", Call: crash}))
+		m.loadBuiltins(nil, allTools)
+		results := runBatch(t.Context(), t, m, allTools.Order, []*LLMToolCall{
+			batchCall(t, 1, timeoutToolName, map[string]any{"duration": "1m", "tool": "crash", "arguments": map[string]any{}}),
+		})
+		require.Equal(t, []batchResult{{CallID: "call_1", Text: panicked, Errored: true}}, results)
+	})
+}
+
 func TestCallBatchUnevaluableChangesetFailsItsOwnCall(t *testing.T) {
 	ctx, cache, srv := containerPersistenceTestCache(t, "", newContainerPersistenceTestSnapshots(), "batch")
 	srv.InstallObject(dagql.NewClass[*Changeset](srv))
