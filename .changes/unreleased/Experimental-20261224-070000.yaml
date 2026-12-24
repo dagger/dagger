@@ -1,0 +1,8 @@
+kind: Experimental
+body: |-
+  Add `Artifacts.changes(from:)`, which compares a selection of artifacts with an earlier selection.
+  It says which artifacts are modified, added, removed or could not be compared, and why. `dagger check --since`, `--uncommitted` and `--changed` now ask the engine for this comparison.
+time: 2026-12-24T07:00:00Z
+custom:
+  Author: sipsma
+  PR: "0"
