@@ -2,8 +2,6 @@ package schema
 
 import (
 	"context"
-	"crypto/rand"
-	"errors"
 	"fmt"
 
 	"github.com/dagger/dagger/core"
@@ -812,22 +810,7 @@ func (s agentSchema) compact(ctx context.Context, parent dagql.ObjectResult[*cor
 	if err != nil {
 		return res, err
 	}
-	token := rand.Text()
-	base, err := rt.BeginConversationEdit(ctx, token)
-	if err != nil {
-		return res, err
-	}
-	defer rt.AbortConversationEdit(token)
-	next, compactErr := base.Self().Compact(ctx, base)
-	if compactErr != nil && !errors.Is(compactErr, core.ErrDiscardedCompaction) {
-		return res, compactErr
-	}
-	if compactErr != nil {
-		// Only the bill changed. Preserve it even if cancellation raced
-		// the completed pass, without installing an unusable summary.
-		return res, errors.Join(compactErr, rt.CommitConversationEdit(context.WithoutCancel(ctx), token, next))
-	}
-	if err := rt.CommitConversationEdit(ctx, token, next); err != nil {
+	if err := rt.Compact(ctx); err != nil {
 		return res, err
 	}
 	return agentSelfID(ctx, parent)

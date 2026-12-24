@@ -2342,7 +2342,7 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 			// context (preserved by WithoutCancel above), so every committed
 			// snapshot is an honest ID chain — the same mechanism LLM.Loop
 			// uses.
-			next, err := inst.Self().Step(stepCtx, inst, 0)
+			next, err := inst.Self().step(stepCtx, inst, llmStepOpts{agent: rt.self})
 			// Read the cause before the cleanup cancel below overwrites it:
 			// errAgentInterrupted means Interrupt preempted this step while
 			// the loop context stayed alive.

@@ -32,6 +32,9 @@ func (s llmSchema) Install(srv *dagql.Server) {
 					View(AfterVersion("v1.0.0-0")),
 				dagql.Arg("maxAPICalls").Doc("Cap the number of API calls for this LLM").
 					View(BeforeVersion("v1.0.0-0")),
+				// llm has no view filter, so the call itself resolves in the
+				// internal view: without this, the cap is silently dropped.
+				unfilteredFieldLegacyArg("maxAPICalls"),
 			),
 		dagql.Func("llmContent", s.llmContent).
 			View(AfterVersion("v1.0.0-0")).
@@ -1175,20 +1178,15 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 					Value: dagql.Opt(dagql.NewString(defProvider)),
 				})
 			}
+			if args.MaxAPICalls.Valid {
+				llmArgs = append(llmArgs, dagql.NamedInput{Name: "maxAPICalls", Value: args.MaxAPICalls})
+			}
 			var pinned dagql.ObjectResult[*core.LLM]
 			if err := srv.Select(ctx, parent, &pinned, dagql.Selector{
 				Field: "llm",
 				Args:  llmArgs,
 			}); err != nil {
 				return inst, err
-			}
-			if args.MaxAPICalls.Valid && args.MaxAPICalls.Value.Int() > 0 {
-				// The legacy knob only exists in pre-v1 views while provider
-				// only exists in v1+, so no single view lets the inner call
-				// carry both. Apply it to this outer call's own result; it is
-				// deliberately not part of the durable recipe anyway.
-				llm := pinned.Self().WithMaxAPICalls(args.MaxAPICalls.Value.Int())
-				return dagql.NewObjectResultForCurrentCall(ctx, srv, llm)
 			}
 			return pinned, nil
 		}

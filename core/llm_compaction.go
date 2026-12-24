@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,7 +10,11 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const LLMCompactionVersion = "v1.0.1"
@@ -307,17 +312,34 @@ func (llm *LLM) summaryRequest(history []*LLMMessage, window int64) ([]*LLMMessa
 	}, int(output), nil
 }
 
-// ErrDiscardedCompaction means Compact returned a usage-only update that
-// a live agent must commit even though it cannot install the handoff.
+// ErrDiscardedCompaction means a manual pass completed without a usable
+// summary. A live agent keeps the charge, not the handoff.
 var ErrDiscardedCompaction = errors.New("model did not return a usable compaction summary")
 
-func (llm *LLM) prepareStepMessages(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *LLMEndpoint, approval *llmStepApproval, maxTokens int) (dagql.ObjectResult[*LLM], []*LLMMessage, error) {
+// llmStepOpts carries what a step's driver knows beyond the conversation.
+type llmStepOpts struct {
+	// maxTokens is the caller's explicit output cap, or zero for the default.
+	maxTokens int
+	// spareCalls is how many provider calls the step may make beyond its own
+	// request, or nil for no limit. A handoff spends one.
+	spareCalls *int
+	// agent is the agent whose loop drives the step, committing whatever
+	// conversation it returns, even on error. Empty for a standalone step.
+	agent dagql.ObjectResult[*Agent]
+}
+
+func (llm *LLM) prepareStepMessages(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *LLMEndpoint, approval *llmStepApproval, opts llmStepOpts) (dagql.ObjectResult[*LLM], []*LLMMessage, error) {
 	messages := renderMessagesForModel(llm.Messages)
-	threshold := llm.compaction.threshold(ep, maxTokens)
+	threshold := llm.compaction.threshold(ep, opts.maxTokens)
 	if threshold <= 0 || estimateOccupiedContextTokens(messages) < threshold {
 		return inst, messages, nil
 	}
-	next, err := llm.compact(ctx, inst, ep, approval, true)
+	if opts.spareCalls != nil && *opts.spareCalls <= 0 {
+		return inst, messages, nil // the task request needs the last call
+	}
+	next, err := llm.compact(ctx, inst, ep, approval, llmCompaction{
+		llmStepOpts: opts, automatic: true, threshold: threshold,
+	})
 	if err != nil {
 		return next, nil, fmt.Errorf("auto-compact: %w", err)
 	}
@@ -330,10 +352,39 @@ func (llm *LLM) prepareStepMessages(ctx context.Context, inst dagql.ObjectResult
 
 // Compact is the manual counterpart of the single pre-request check in Step.
 func (llm *LLM) Compact(ctx context.Context, inst dagql.ObjectResult[*LLM]) (dagql.ObjectResult[*LLM], error) {
-	return llm.compact(ctx, inst, nil, &llmStepApproval{}, false)
+	return llm.compact(ctx, inst, nil, &llmStepApproval{}, llmCompaction{})
 }
 
-func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *LLMEndpoint, approval *llmStepApproval, automatic bool) (dagql.ObjectResult[*LLM], error) {
+// Compact compacts the agent's conversation in place at the next step
+// boundary, without starting or resuming the agent.
+func (rt *AgentRuntime) Compact(ctx context.Context) error {
+	token := rand.Text()
+	base, err := rt.BeginConversationEdit(ctx, token)
+	if err != nil {
+		return err
+	}
+	defer rt.AbortConversationEdit(token)
+	_, err = base.Self().compact(ctx, base, nil, &llmStepApproval{}, llmCompaction{
+		llmStepOpts: llmStepOpts{agent: rt.self},
+		commit: func(ctx context.Context, next dagql.ObjectResult[*LLM]) error {
+			return rt.CommitConversationEdit(ctx, token, next)
+		},
+	})
+	return err
+}
+
+type llmCompaction struct {
+	llmStepOpts
+	automatic bool
+	threshold int64 // that triggered an automatic pass
+	// commit installs the result as an agent's conversation, for a manual
+	// edit. Without it the caller owns what compact returns.
+	commit func(context.Context, dagql.ObjectResult[*LLM]) error
+}
+
+// compact makes at most one generation. On error it still returns the
+// conversation to keep: the original, plus the bill if the pass was charged.
+func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *LLMEndpoint, approval *llmStepApproval, opts llmCompaction) (next dagql.ObjectResult[*LLM], rerr error) {
 	boundary := llm.CompactionBoundary()
 	history := llm.historyToSummarize(boundary)
 	if len(history) == 0 {
@@ -350,30 +401,91 @@ func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *
 	if err != nil {
 		return inst, err
 	}
-	ctx, span := Tracer(ctx).Start(ctx, "compact LLM history", telemetry.Encapsulate())
-	defer span.End()
-	pass, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-	// Never Step or Loop: no tool dispatch, state mutation or recursion.
-	res, err := llm.sendQueryWithRetry(pass, approval, messages, nil, "", limit)
+	ctx, span := llm.startCompactionSpan(ctx, opts)
+	var outcome string
+	defer func() { endCompactionSpan(ctx, span, outcome, next.Self(), rerr) }()
+
+	res, err := llm.generateSummary(ctx, approval, messages, limit, opts.llmStepOpts)
 	if err != nil {
-		return inst, err
-	}
-	for _, display := range res.DisplaySpans {
-		display.End()
+		// A truncated or refused summary is still billed.
+		var finished *ModelFinishedError
+		if !errors.As(err, &finished) || !finished.TokenUsage.hasTokens() {
+			return inst, err
+		}
+		billed, billErr := opts.record(ctx, inst, "", boundary, finished.TokenUsage)
+		if billErr != nil {
+			err = errors.Join(err, billErr)
+		}
+		return billed, err
 	}
 	summary := strings.TrimSpace(res.TextContent())
 	// Some endpoints (notably the ChatGPT backend) accept no output cap.
 	// Reject unusable output even there, without dispatching requested tools.
 	discard := summary == "" || len(res.ToolCalls()) != 0 || estimateTextTokens(len(summary)) > int64(limit)
-	if !discard && automatic {
+	if !discard && opts.automatic {
 		// Only these messages change. Provider usage is the trigger, not
 		// a comparable size: it includes e.g. unchanged tool declarations.
 		discard = renderedMessageTokens([]*LLMMessage{handoffMessage(summary)}) >= renderedMessageTokens(history)
 	}
 	if discard {
-		summary = ""
+		billed, billErr := opts.record(ctx, inst, "", boundary, res.TokenUsage)
+		if billErr != nil {
+			return billed, errors.Join(ErrDiscardedCompaction, billErr)
+		}
+		outcome = telemetryattrs.LLMCompactionDiscarded
+		if !opts.automatic {
+			return billed, ErrDiscardedCompaction
+		}
+		return billed, context.Cause(ctx)
 	}
+
+	compacted, err := opts.record(ctx, inst, summary, boundary, res.TokenUsage)
+	if err != nil {
+		// The edit was canceled or refused, so only the bill can still land.
+		// If it can't either, it is for the reason already being returned.
+		billed, _ := opts.record(ctx, inst, "", boundary, res.TokenUsage)
+		return billed, err
+	}
+	if opts.commit != nil {
+		outcome = telemetryattrs.LLMCompactionApplied
+		return compacted, nil // already the agent's conversation
+	}
+	// Return the summary even if canceled before the task request, as for
+	// tool results. An agent's loop commits it regardless; for anyone else
+	// the operation ends here.
+	cause := context.Cause(ctx)
+	if cause == nil || opts.agent.Self() != nil {
+		outcome = telemetryattrs.LLMCompactionApplied
+	}
+	return compacted, cause
+}
+
+// generateSummary makes the one request. Never Step or Loop: no tool
+// dispatch, state mutation or recursion.
+func (llm *LLM) generateSummary(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, maxTokens int, opts llmStepOpts) (*LLMResponse, error) {
+	if opts.spareCalls != nil {
+		*opts.spareCalls--
+	}
+	// The caller's output cap bounds this request too, on providers that take
+	// one. It doesn't change what counts as a usable summary.
+	if opts.maxTokens > 0 {
+		maxTokens = min(maxTokens, opts.maxTokens)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	res, err := llm.sendQueryWithRetry(ctx, approval, messages, nil, "", maxTokens)
+	if err != nil {
+		return nil, err
+	}
+	for _, display := range res.DisplaySpans {
+		display.End()
+	}
+	return res, nil
+}
+
+// record materializes a pass that the provider already charged: its summary,
+// or without one just the bill. It returns inst on error.
+func (opts llmCompaction) record(ctx context.Context, inst dagql.ObjectResult[*LLM], summary string, boundary int, usage LLMTokenUsage) (dagql.ObjectResult[*LLM], error) {
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
@@ -382,21 +494,61 @@ func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *
 		{Name: "summary", Value: dagql.String(summary)},
 		{Name: "boundary", Value: dagql.Opt(dagql.Int(boundary))},
 	}
-	if discard {
+	commitCtx := ctx
+	if summary == "" {
 		args = append(args, dagql.NamedInput{Name: "discard", Value: dagql.Boolean(true)})
+		commitCtx = context.WithoutCancel(ctx)
 	}
 	var next dagql.ObjectResult[*LLM]
-	// The provider already charged this pass. Commit its pure result even
-	// if interrupted before the normal model request, as for tool results.
 	if err := srv.Select(context.WithoutCancel(ctx), inst, &next, dagql.Selector{
-		Field: "withCompaction", Args: appendUsageArgs(args, res.TokenUsage),
+		Field: "withCompaction", Args: appendUsageArgs(args, usage),
 	}); err != nil {
 		return inst, err
 	}
-	if discard && !automatic {
-		return next, ErrDiscardedCompaction
+	if opts.commit != nil {
+		if err := opts.commit(commitCtx, next); err != nil {
+			return inst, err
+		}
 	}
-	return next, context.Cause(ctx)
+	return next, nil
+}
+
+// startCompactionSpan covers one generation. Everything a live client needs
+// to recognize and attribute the operation is set at start.
+func (llm *LLM) startCompactionSpan(ctx context.Context, opts llmCompaction) (context.Context, trace.Span) {
+	mode := telemetryattrs.LLMCompactionManual
+	if opts.automatic {
+		mode = telemetryattrs.LLMCompactionAuto
+	}
+	attrs := []attribute.KeyValue{
+		attribute.Bool(telemetryattrs.LLMCompactionAttr, true),
+		attribute.String(telemetryattrs.LLMCompactionModeAttr, mode),
+		attribute.Int64(telemetryattrs.LLMCompactionBeforeAttr, llm.occupiedContextTokens()),
+	}
+	if opts.automatic {
+		attrs = append(attrs, attribute.Int64(telemetryattrs.LLMCompactionThresholdAttr, opts.threshold))
+	}
+	ctx = withTelemetryAgent(ctx, opts.agent)
+	attrs = append(attrs, genAIAgentAttrsFromContext(ctx)...)
+	return Tracer(ctx).Start(ctx, "compact LLM history", telemetry.Encapsulate(), trace.WithAttributes(attrs...))
+}
+
+// endCompactionSpan reports what became of the conversation, not whether the
+// model answered. An empty outcome means the operation did not complete.
+func endCompactionSpan(ctx context.Context, span trace.Span, outcome string, result *LLM, err error) {
+	if outcome == "" {
+		outcome = telemetryattrs.LLMCompactionFailed
+		if ctx.Err() != nil {
+			outcome = telemetryattrs.LLMCompactionCancelled
+		}
+	}
+	span.SetAttributes(attribute.String(telemetryattrs.LLMCompactionOutcomeAttr, outcome))
+	if outcome == telemetryattrs.LLMCompactionApplied {
+		span.SetAttributes(attribute.Int64(telemetryattrs.LLMCompactionAfterAttr, result.occupiedContextTokens()))
+	} else if err != nil {
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
 }
 
 // WithDiscardedCompaction accounts for a billed but unusable handoff without

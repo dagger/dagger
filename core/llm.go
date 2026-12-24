@@ -147,10 +147,10 @@ type LLM struct {
 	endpointConfigRevision string
 	endpointMtx            *sync.Mutex
 
-	// maxSteps caps the number of steps per loop when loop() itself doesn't
-	// specify a cap. Zero means no cap. Only set via the legacy
+	// maxAPICalls caps the provider calls per loop when loop() itself doesn't
+	// cap its steps. Zero means no cap. Only set via the legacy
 	// llm(maxAPICalls:) argument, kept for pre-v1 module views.
-	maxSteps int
+	maxAPICalls int
 }
 
 func (*LLM) TypeDescription() string {
@@ -1808,12 +1808,12 @@ func (llm *LLM) WithLazyToolsOwner(id *call.ID, objType dagql.ObjectType, defini
 	return llm
 }
 
-// WithMaxAPICalls sets a default cap on the number of steps per loop, used
-// when loop() doesn't specify its own cap. Kept for the legacy
+// WithMaxAPICalls sets a default cap on the provider calls per loop, used
+// when loop() doesn't cap its steps. Kept for the legacy
 // llm(maxAPICalls:) argument exposed to pre-v1 module views.
 func (llm *LLM) WithMaxAPICalls(calls int) *LLM {
 	llm = llm.Clone()
-	llm.maxSteps = calls
+	llm.maxAPICalls = calls
 	return llm
 }
 
@@ -1916,7 +1916,18 @@ func (err *ModelFinishedError) Error() string {
 // Step submits the queued prompt or tool-call results, evaluates any tool
 // calls, and materializes the resulting message history through the API as a
 // new LLM DAG node (via withResponse/withToolResult/withTools selectors).
+//
+// A standalone step always sends its own request, so under the legacy
+// llm(maxAPICalls:) cap it has none to spare for automatic compaction.
 func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxTokens int) (dagql.ObjectResult[*LLM], error) {
+	opts := llmStepOpts{maxTokens: maxTokens}
+	if llm.maxAPICalls > 0 {
+		opts.spareCalls = new(int)
+	}
+	return llm.step(ctx, inst, opts)
+}
+
+func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], opts llmStepOpts) (dagql.ObjectResult[*LLM], error) {
 	// Warm the persistent receiver before making the transient MCP clone.
 	// withResponse materializes from inst, not that clone, so resolving only
 	// on the clone would discard the endpoint and its session credential
@@ -1953,7 +1964,7 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 	// The mailbox has drained, the previous tool batch has settled, and
 	// no tool bindings have been touched yet. Make at most one handoff
 	// here, whether driven by step, loop or a spawned agent.
-	inst, messagesToSend, err := llm.prepareStepMessages(ctx, inst, endpoint, &approval, maxTokens)
+	inst, messagesToSend, err := llm.prepareStepMessages(ctx, inst, endpoint, &approval, opts)
 	if err != nil {
 		return inst, err
 	}
@@ -1986,7 +1997,7 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 
 	emitNewMessageSpans(ctx, messagesToSend, llmCallDigest)
 
-	res, err := llm.sendQueryWithRetry(ctx, &approval, messagesToSend, tools, llmCallDigest, maxTokens)
+	res, err := llm.sendQueryWithRetry(ctx, &approval, messagesToSend, tools, llmCallDigest, opts.maxTokens)
 	if err != nil {
 		return inst, err
 	}
@@ -2611,9 +2622,11 @@ func appendUsageArgs(args []dagql.NamedInput, tokenUsage LLMTokenUsage) []dagql.
 // the step cap is reached. maxTokens caps the model's output tokens on each
 // step made during this loop; zero uses the model's default.
 func (llm *LLM) Loop(ctx context.Context, inst dagql.ObjectResult[*LLM], maxSteps, maxTokens int) (dagql.ObjectResult[*LLM], error) {
-	if maxSteps <= 0 {
-		// fall back to the legacy llm(maxAPICalls:) cap, if one was set
-		maxSteps = llm.maxSteps
+	// maxSteps counts steps only. The legacy llm(maxAPICalls:) cap it falls
+	// back to counts provider calls, including any handoffs.
+	countCalls := maxSteps <= 0 && llm.maxAPICalls > 0
+	if countCalls {
+		maxSteps = llm.maxAPICalls
 	}
 
 	var steps int
@@ -2631,9 +2644,16 @@ func (llm *LLM) Loop(ctx context.Context, inst dagql.ObjectResult[*LLM], maxStep
 		}
 
 		steps++
+		opts := llmStepOpts{maxTokens: maxTokens}
+		if countCalls {
+			opts.spareCalls = new(maxSteps - steps)
+		}
 
 		var err error
-		inst, err = inst.Self().Step(ctx, inst, maxTokens)
+		inst, err = llm.step(ctx, inst, opts)
+		if countCalls {
+			steps = maxSteps - *opts.spareCalls
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				// Context was cancelled (user interrupt). Return the last
@@ -3078,8 +3098,11 @@ func (llm *LLM) TokenUsage(ctx context.Context, dag *dagql.Server) (*LLMTokenUsa
 // appended since that response and will be sent with the next request.
 func (llm *LLM) ContextTokens(ctx context.Context, dag *dagql.Server) (int, error) {
 	_ = dag
-	messages := renderMessagesForModel(llm.Messages)
-	return int(estimateOccupiedContextTokens(messages)), nil
+	return int(llm.occupiedContextTokens()), nil
+}
+
+func (llm *LLM) occupiedContextTokens() int64 {
+	return estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages))
 }
 
 func estimateOccupiedContextTokens(messages []*LLMMessage) int64 {
