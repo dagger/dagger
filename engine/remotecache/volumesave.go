@@ -209,7 +209,7 @@ func (s *session) uploadVolumeObjects(ctx context.Context, job *VolumeSave, urls
 // uploadVolumeObject PUTs one object's file, which must be the object's size
 // and have its digest.
 func (s *session) uploadVolumeObject(ctx context.Context, path string, dgst digest.Digest, size int64, address string) error {
-	return s.cfg.put(ctx, address, func() (io.ReadCloser, int64, error) {
+	return s.put(ctx, address, func() (io.ReadCloser, int64, error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, 0, err

@@ -471,6 +471,41 @@ func TestEngineStopEventCountsUncountedMisses(t *testing.T) {
 	require.Equal(t, uncounted, decodeEngineEvent[telemetryattrs.EngineStopEvent](t, stop).UncountedMisses)
 }
 
+// The stop event counts the uploads that only a second send got to the blob
+// store, by the connection the first send had.
+func TestEngineStopEventCountsUploadsKeptByResend(t *testing.T) {
+	t.Parallel()
+	ctx := boundedContext(t)
+	for _, tc := range []struct {
+		name string
+		kept []string
+		want map[string]uint64
+	}{
+		{name: "one on a reused connection and one on a new one", kept: []string{remotecache.UploadConnReused, remotecache.UploadConnNew}, want: map[string]uint64{"reused": 1, "new": 1}},
+		{name: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := openEngineEventTestCache(t, "")
+			srv, exporter := engineEventTestServer(cache)
+			srv.startEngineEvents()
+			adapter := newTestRemoteCacheAdapter(t, cache)
+			srv.remoteCacheAdapter = adapter
+			for _, connection := range tc.kept {
+				adapter.UploadKeptByResend(connection)
+			}
+			require.NoError(t, cache.Close(ctx))
+			srv.stopEngineEvents(ctx, true)
+			events := exporter.events(t)
+			stop := events[len(events)-1]
+			require.Equal(t, telemetryattrs.EngineEventStop, stop.kind)
+			require.Equal(t, tc.want, decodeEngineEvent[telemetryattrs.EngineStopEvent](t, stop).UploadsKeptByResend)
+			if tc.want == nil {
+				require.NotContains(t, string(stop.body), "uploadsKeptByResend")
+			}
+		})
+	}
+}
+
 // The stop event carries what the cache volume filler was offered and filled:
 // the counts of its stop line. Cloud reads them from the event, because an
 // engine's log lines do not reach Cloud.

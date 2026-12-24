@@ -185,7 +185,11 @@ type fakeAdapter struct {
 	fillVolumes func([]protocol.VolumeCopy, VolumeGetter)
 	// volumeSaves are the saves TakeVolumeSave returns, in order.
 	volumeSaves chan *VolumeSave
+	// resent receives each UploadKeptByResend's connection.
+	resent chan string
 }
+
+func (a *fakeAdapter) UploadKeptByResend(connection string) { a.resent <- connection }
 
 type settledCall struct {
 	period   uint64
@@ -203,6 +207,7 @@ func newFakeAdapter() *fakeAdapter {
 		ready:    make(chan []uint64, 8),
 
 		volumeSaves: make(chan *VolumeSave, 8),
+		resent:      make(chan string, 64),
 
 		readyEnded: make(chan struct{}),
 
@@ -1949,14 +1954,14 @@ func TestRunReturnsWhenCancelled(t *testing.T) {
 }
 
 // sending is s.cfg.put for a fake that takes the body.
-func sending(fake func(context.Context, string, io.Reader, int64) error) func(context.Context, string, uploadSource) error {
-	return func(ctx context.Context, address string, open uploadSource) error {
+func sending(fake func(context.Context, string, io.Reader, int64) error) func(context.Context, string, uploadSource) (string, error) {
+	return func(ctx context.Context, address string, open uploadSource) (string, error) {
 		body, size, err := open()
 		if err != nil {
-			return err
+			return "", err
 		}
 		defer body.Close()
-		return fake(ctx, address, body, size)
+		return "", fake(ctx, address, body, size)
 	}
 }
 
@@ -1976,7 +1981,7 @@ func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 // An upload's error names the blob's failure, never the signed address.
 func TestHTTPPutHidesTheAddress(t *testing.T) {
 	put := httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute, noLog)
-	err := put(t.Context(), "https://blobs.example/put?X-Amz-Signature=secret", once(bytes.NewReader(nil), 0))
+	_, err := put(t.Context(), "https://blobs.example/put?X-Amz-Signature=secret", once(bytes.NewReader(nil), 0))
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "secret")
 }

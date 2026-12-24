@@ -847,7 +847,7 @@ func (s *session) uploadPack(ctx context.Context, blobs BlobSource, up protocol.
 	}
 	// The body of the last attempt.
 	var body *packUploadBody
-	err = s.cfg.put(ctx, up.URL, func() (io.ReadCloser, int64, error) {
+	err = s.put(ctx, up.URL, func() (io.ReadCloser, int64, error) {
 		opened, err := openPack(ctx, blobs, up, header)
 		if err != nil {
 			return nil, 0, err
@@ -866,6 +866,16 @@ func (s *session) uploadPack(ctx context.Context, blobs BlobSource, up protocol.
 		return 0, fmt.Errorf("pack %s: the upload took %d of %d bytes", up.Pack, read, size)
 	}
 	return size, nil
+}
+
+// put PUTs a body to the blob store, and tells the adapter of an upload that
+// only a second send got there.
+func (s *session) put(ctx context.Context, address string, open uploadSource) error {
+	keptByResend, err := s.cfg.put(ctx, address, open)
+	if keptByResend != "" {
+		s.adapter.UploadKeptByResend(keptByResend)
+	}
+	return err
 }
 
 // openPack opens a pack's body: its header, then each member.
@@ -947,7 +957,7 @@ func (s *session) logPackUpload(ctx context.Context, exportID string, up protoco
 // uploadBlob PUTs one blob, and returns its size once it is read.
 func (s *session) uploadBlob(ctx context.Context, blobs BlobSource, dgst digest.Digest, address string) (int64, error) {
 	var size int64
-	err := s.cfg.put(ctx, address, func() (io.ReadCloser, int64, error) {
+	err := s.put(ctx, address, func() (io.ReadCloser, int64, error) {
 		body, n, err := blobs.ReadBlob(ctx, dgst)
 		if err != nil {
 			return nil, 0, err

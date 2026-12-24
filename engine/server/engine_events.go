@@ -239,6 +239,7 @@ func (srv *Server) stopEngineEvents(ctx context.Context, clean bool) {
 			PartsWithoutSource:   srv.engineCache.PartsWithoutSource(),
 			RecordRerunsNoOffers: srv.engineCache.RecordRerunsNoOffers(),
 			PackReads:            srv.engineCache.PartContentSource().PackReads(),
+			UploadsKeptByResend:  srv.uploadsKeptByResend(),
 			UncountedMisses:      srv.uncountedMisses(),
 			FirstUse:             engineFirstUse(srv.engineCache.FirstUse()),
 			LookupLockWaits:      engineLookupLockWaits(srv.engineCache.LookupLockWaits()),
@@ -271,6 +272,15 @@ func (srv *Server) uncountedMisses() uint64 {
 		return 0
 	}
 	return srv.remoteCacheAdapter.uncountedMisses()
+}
+
+// uploadsKeptByResend is the remote cache's uploads that only a second send
+// kept (RemoteCacheAdapter.UploadKeptByResend), for the engine.stop event.
+func (srv *Server) uploadsKeptByResend() map[string]uint64 {
+	if srv.remoteCacheAdapter == nil {
+		return nil
+	}
+	return srv.remoteCacheAdapter.uploadsKeptByResend()
 }
 
 // stopCuts is the remote cache work the engine gave up, for the engine.stop

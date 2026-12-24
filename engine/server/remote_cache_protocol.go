@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -816,6 +817,25 @@ func (a *RemoteCacheAdapter) Restored(report remotecache.RestoreReport) {
 	a.restoresMu.Lock()
 	defer a.restoresMu.Unlock()
 	a.restores = append(a.restores, report)
+}
+
+// UploadKeptByResend counts an upload that only a second send got to the blob
+// store, by the connection its first send had, for the engine's stop event.
+func (a *RemoteCacheAdapter) UploadKeptByResend(connection string) {
+	a.resentMu.Lock()
+	defer a.resentMu.Unlock()
+	if a.resent == nil {
+		a.resent = map[string]uint64{}
+	}
+	a.resent[connection]++
+}
+
+// uploadsKeptByResend returns the counts of UploadKeptByResend, nil when
+// there were none.
+func (a *RemoteCacheAdapter) uploadsKeptByResend() map[string]uint64 {
+	a.resentMu.Lock()
+	defer a.resentMu.Unlock()
+	return maps.Clone(a.resent)
 }
 
 // RestoresIdle gives back the memory the connection's restores held, when the

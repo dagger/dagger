@@ -169,6 +169,10 @@ type Adapter interface {
 	// Restored records what a restore did with one file, for the engine's
 	// stop event.
 	Restored(RestoreReport)
+	// UploadKeptByResend counts, for the engine's stop event, an upload that
+	// only a second send got to the blob store: connection is the one the
+	// first send had (UploadConnReused, UploadConnNew or UploadConnNone).
+	UploadKeptByResend(connection string)
 	// RestoresIdle reports that the connection's restores went idle: the last
 	// file queued ended, or was abandoned as the connection ended. The engine
 	// gives back the memory the restores held. It returns at once.
@@ -253,7 +257,7 @@ type BlobSource interface {
 type settings struct {
 	Config
 	dial       func(context.Context) (wsConn, error)
-	put        func(ctx context.Context, url string, open uploadSource) error
+	put        func(ctx context.Context, url string, open uploadSource) (keptByResend string, _ error)
 	getFile    func(context.Context, protocol.SetFileSegment) ([]byte, fetchTiming, error)
 	getVolume  VolumeGetter
 	decode     func([]byte) (dagql.ValueBundle, error)
@@ -477,6 +481,17 @@ func uploadClient(responseTimeout time.Duration) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
+// The connection the first send of an upload had, when only a second send got
+// the upload to the blob store (Adapter.UploadKeptByResend).
+const (
+	// A connection the engine had pooled.
+	UploadConnReused = "reused"
+	// A connection dialled for the send.
+	UploadConnNew = "new"
+	// None: the dial or the TLS handshake failed.
+	UploadConnNone = "no_connection"
+)
+
 // errUploadStalled is the error of an upload whose body the blob store
 // stopped reading.
 var errUploadStalled = errors.New("the blob store stopped reading the body")
@@ -493,33 +508,38 @@ type uploadSource func() (body io.ReadCloser, size int64, err error)
 // which carries a signature, and say what the upload's connection did
 // (uploadTrace). A PUT that got no response (unanswered) is sent once more, on
 // a new connection: the pooled connection it took may have been dropped without
-// the engine knowing yet. log says when the second send kept an upload.
+// the engine knowing yet. When the second send kept an upload, log says so,
+// and the PUT returns the first send's connection (keptByResend).
 //
 // Each attempt is cancelled if the transport has no connection for it within
 // connect. From then until the request is written, it is cancelled once no
 // bytes of the body have been read for idle: setting up the connection isn't
 // the blob store reading slowly.
-func httpPut(client *http.Client, connect, idle time.Duration, log *slog.Logger) func(context.Context, string, uploadSource) error {
+func httpPut(client *http.Client, connect, idle time.Duration, log *slog.Logger) func(context.Context, string, uploadSource) (keptByResend string, _ error) {
 	fresh := onNewConnection(client)
 	put := putOnce(connect, idle)
-	return func(ctx context.Context, address string, open uploadSource) error {
+	return func(ctx context.Context, address string, open uploadSource) (string, error) {
 		err := put(ctx, client, address, open)
 		var lost unanswered
 		if !errors.As(err, &lost) {
-			return err
+			return "", err
 		}
 		if again := put(ctx, fresh, address, open); again != nil {
-			return fmt.Errorf("%w; sent again on a new connection: %w", err, again)
+			return "", fmt.Errorf("%w; sent again on a new connection: %w", err, again)
 		}
 		log.WarnContext(ctx, "remote cache upload arrived on a second send", "error", err.Error())
-		return nil
+		return lost.connection, nil
 	}
 }
 
 // unanswered is the error of a PUT that got no response, for none of the
 // reasons that a second PUT would fail for too: it did not time out, the
 // engine did not end it, and its body was read.
-type unanswered struct{ error }
+type unanswered struct {
+	error
+	// connection is the one the PUT had (UploadConnReused and the others).
+	connection string
+}
 
 func (u unanswered) Unwrap() error { return u.error }
 
@@ -592,7 +612,7 @@ func putOnce(connect, idle time.Duration) func(context.Context, *http.Client, st
 			if ctx.Err() != nil || sent.failed.Load() || errors.As(err, &timeout) && timeout.Timeout() {
 				return failed(err)
 			}
-			return unanswered{failed(err)}
+			return unanswered{failed(err), trace.connection()}
 		}
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -672,6 +692,20 @@ func (t *uploadTrace) hooks() *httptrace.ClientTrace {
 			t.conn, t.got = info, time.Now()
 		},
 	}
+}
+
+// connection is the kind of connection the request had (UploadConnReused and
+// the others).
+func (t *uploadTrace) connection() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case t.got.IsZero():
+		return UploadConnNone
+	case t.conn.Reused:
+		return UploadConnReused
+	}
+	return UploadConnNew
 }
 
 // report says which connection a failed upload had, how long the upload then

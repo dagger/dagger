@@ -433,14 +433,21 @@ func newStandInUploader(t *testing.T) standInUploader {
 	return standInUploader{store: store, client: store.client(t), logs: &uploadLogs{}}
 }
 
-// put uploads size zero bytes, and says how many attempts that took.
-func (u standInUploader) put(ctx context.Context, size int) (attempts int, err error) {
+// An uploadRun is what one upload came to.
+type uploadRun struct {
+	attempts     int
+	keptByResend string
+	err          error
+}
+
+// put uploads size zero bytes.
+func (u standInUploader) put(ctx context.Context, size int) (run uploadRun) {
 	put := httpPut(u.client.Client, testUploadPatient, testUploadPatient, slog.New(slog.NewJSONHandler(u.logs, nil)))
-	err = put(ctx, u.store.url+"/put?X-Amz-Signature=secret", func() (io.ReadCloser, int64, error) {
-		attempts++
+	run.keptByResend, run.err = put(ctx, u.store.url+"/put?X-Amz-Signature=secret", func() (io.ReadCloser, int64, error) {
+		run.attempts++
 		return io.NopCloser(bytes.NewReader(make([]byte, size))), int64(size), nil
 	})
-	return attempts, err
+	return run
 }
 
 // bodyRead is how much of its body an attempt's error says was read.
@@ -454,10 +461,9 @@ func TestUploadResetCases(t *testing.T) {
 	t.Parallel()
 	// pooled warms the pool with one connection, has fault break it, and
 	// uploads once.
-	pooled := func(fault func(*testing.T, standInUploader) (release func())) func(*testing.T, standInUploader, int) (int, error) {
-		return func(t *testing.T, u standInUploader, size int) (int, error) {
-			_, err := u.put(t.Context(), smallUpload)
-			require.NoError(t, err)
+	pooled := func(fault func(*testing.T, standInUploader) (release func())) func(*testing.T, standInUploader, int) uploadRun {
+		return func(t *testing.T, u standInUploader, size int) uploadRun {
+			require.NoError(t, u.put(t.Context(), smallUpload).err)
 			release := fault(t, u)
 			defer release()
 			return u.put(t.Context(), size)
@@ -465,8 +471,8 @@ func TestUploadResetCases(t *testing.T) {
 	}
 	// fresh uploads on a new connection, the store treating the connections it
 	// accepts as faults says, in turn.
-	fresh := func(faults ...storeFault) func(*testing.T, standInUploader, int) (int, error) {
-		return func(t *testing.T, u standInUploader, size int) (int, error) {
+	fresh := func(faults ...storeFault) func(*testing.T, standInUploader, int) uploadRun {
+		return func(t *testing.T, u standInUploader, size int) uploadRun {
 			u.store.next(faults...)
 			return u.put(t.Context(), size)
 		}
@@ -474,12 +480,15 @@ func TestUploadResetCases(t *testing.T) {
 	nothing := func() {}
 	for _, tc := range []struct {
 		name string
-		run  func(*testing.T, standInUploader, int) (int, error)
+		run  func(*testing.T, standInUploader, int) uploadRun
 		// attempts is how many the upload takes, or zero when the case
 		// races between one and two.
 		attempts int
 		// lost is set when the upload must fail.
 		lost bool
+		// first is the connection the first attempt may have had, when a
+		// second one kept the upload.
+		first []string
 		// says is said of each broken connection, along with how many bytes
 		// of the body the attempt read: some, when midBody is set.
 		says    []string
@@ -490,23 +499,23 @@ func TestUploadResetCases(t *testing.T) {
 			u.client.sawClose(t)
 			return nothing
 		})},
-		{name: "2 a silent drop", attempts: 2, says: []string{"(reused connection, idle ", " after getting it"}, run: pooled(func(_ *testing.T, u standInUploader) func() {
+		{name: "2 a silent drop", first: []string{UploadConnReused}, attempts: 2, says: []string{"(reused connection, idle ", " after getting it"}, run: pooled(func(_ *testing.T, u standInUploader) func() {
 			u.store.drop()
 			return nothing
 		})},
-		{name: "4 a new connection reset in the body", attempts: 2, midBody: true, says: []string{"(new connection; failed "}, run: fresh(storeResetsInBody)},
+		{name: "4 a new connection reset in the body", first: []string{UploadConnNew}, attempts: 2, midBody: true, says: []string{"(new connection; failed "}, run: fresh(storeResetsInBody)},
 		{name: "4 every connection reset in the body", attempts: 2, lost: true, midBody: true, says: []string{"(new connection; failed "}, run: fresh(storeResetsInBody, storeResetsInBody)},
 		// The response may arrive, or the write of the body fail first.
 		{name: "5 a store that answers 503 with the body unread", lost: true, says: []string{"(new connection; failed "}, run: fresh(storeRefuses, storeRefuses)},
-		{name: "6 a reset that arrived and is not yet read", attempts: 2, says: []string{"(reused connection, idle ", "; 0 of "}, run: pooled(func(_ *testing.T, u standInUploader) func() {
+		{name: "6 a reset that arrived and is not yet read", first: []string{UploadConnReused}, attempts: 2, says: []string{"(reused connection, idle ", "; 0 of "}, run: pooled(func(_ *testing.T, u standInUploader) func() {
 			release := u.client.hold()
 			u.store.resetIdle()
 			return release
 		})},
-		{name: "8 a new connection reset after the handshake", attempts: 2, run: fresh(storeResetsAfterHandshake)},
-		{name: "9a a new connection reset at its ClientHello", attempts: 2, says: []string{"(no connection: TLS handshake failed after "}, run: fresh(storeResetsHello)},
-		{name: "9b a new connection reset after the server's handshake flight", attempts: 2, run: fresh(storeResetsAfterFlight)},
-		{name: "10 a store that refuses connections", attempts: 2, lost: true, says: []string{"(no connection: connect failed after "}, run: func(t *testing.T, u standInUploader, size int) (int, error) {
+		{name: "8 a new connection reset after the handshake", first: []string{UploadConnNew}, attempts: 2, run: fresh(storeResetsAfterHandshake)},
+		{name: "9a a new connection reset at its ClientHello", first: []string{UploadConnNone}, attempts: 2, says: []string{"(no connection: TLS handshake failed after "}, run: fresh(storeResetsHello)},
+		{name: "9b a new connection reset after the server's handshake flight", first: []string{UploadConnNew, UploadConnNone}, attempts: 2, run: fresh(storeResetsAfterFlight)},
+		{name: "10 a store that refuses connections", attempts: 2, lost: true, says: []string{"(no connection: connect failed after "}, run: func(t *testing.T, u standInUploader, size int) uploadRun {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			require.NoError(t, listener.Close())
@@ -514,14 +523,11 @@ func TestUploadResetCases(t *testing.T) {
 			return u.put(t.Context(), size)
 		}},
 		// The second send must not take the other dead connection.
-		{name: "11 two pooled connections dropped", attempts: 2, says: []string{"(reused connection, idle "}, run: func(t *testing.T, u standInUploader, size int) (int, error) {
+		{name: "11 two pooled connections dropped", first: []string{UploadConnReused}, attempts: 2, says: []string{"(reused connection, idle "}, run: func(t *testing.T, u standInUploader, size int) uploadRun {
 			u.store.gather(2)
 			warmed := make(chan error, 2)
 			for range 2 {
-				go func() {
-					_, err := u.put(t.Context(), smallUpload)
-					warmed <- err
-				}()
+				go func() { warmed <- u.put(t.Context(), smallUpload).err }()
 			}
 			require.NoError(t, <-warmed)
 			require.NoError(t, <-warmed)
@@ -536,14 +542,20 @@ func TestUploadResetCases(t *testing.T) {
 			t.Run(tc.name+", "+size.name, func(t *testing.T) {
 				t.Parallel()
 				u := newStandInUploader(t)
-				attempts, err := tc.run(t, u, size.bytes)
+				run := tc.run(t, u, size.bytes)
+				attempts, err := run.attempts, run.err
 				requests, _ := u.store.received()
-				t.Logf("attempts %d, store requests %d, error %v", attempts, requests, err)
+				t.Logf("attempts %d, store requests %d, kept by resend %q, error %v", attempts, requests, run.keptByResend, err)
 				require.Equal(t, tc.lost, err != nil, "upload lost: %v", err)
 				if tc.attempts > 0 {
 					require.Equal(t, tc.attempts, attempts, "attempts")
 				}
 				require.LessOrEqual(t, attempts, 2, "attempts")
+				if err == nil && attempts == 2 {
+					require.Contains(t, tc.first, run.keptByResend, "the first attempt's connection")
+				} else {
+					require.Empty(t, run.keptByResend)
+				}
 				// An upload that must fail cost the store two requests at most.
 				if tc.lost {
 					require.LessOrEqual(t, requests, 2, "requests at the store")
@@ -758,11 +770,12 @@ func TestUploadNotSentAgain(t *testing.T) {
 			attempts := 0
 			done := make(chan error, 1)
 			go func() {
-				done <- put(ctx, address, func() (io.ReadCloser, int64, error) {
+				_, err := put(ctx, address, func() (io.ReadCloser, int64, error) {
 					attempts++
 					r, n := body()
 					return io.NopCloser(r), n, nil
 				})
+				done <- err
 			}()
 			var err error
 			select {
@@ -866,6 +879,12 @@ func TestUploadsSurviveEveryPooledConnectionDying(t *testing.T) {
 
 			t.Logf("%d connections dialled", len(client.dialled()))
 			require.Empty(t, uploaded.Failed, "uploads lost")
+			// The adapter hears of each upload that a second send kept, the
+			// first having taken a dead pooled connection.
+			require.NotEmpty(t, adapter.resent)
+			for len(adapter.resent) > 0 {
+				require.Equal(t, UploadConnReused, <-adapter.resent)
+			}
 			_, objects := store.received()
 			for _, want := range []map[string]digest.Digest{firstWant, secondWant} {
 				for path, dgst := range want {
