@@ -1,6 +1,7 @@
 package core
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -42,35 +43,46 @@ func TestContainerCacheUsageReadsFailWhileAGroupRuns(t *testing.T) {
 	require.NoError(t, cache.EvaluateParts(ctx, baseRes, ContainerPartFS))
 	require.NoError(t, cache.EvaluateParts(ctx, baseRes, ContainerPartExecMeta))
 
+	// The group's body stays open until the test ends, whichever way it ends.
+	var releaseOnce sync.Once
+	releaseGroup := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseGroup()
+
 	evaluated := make(chan error, 1)
 	go func() { evaluated <- cache.EvaluateParts(ctx, baseRes, ContainerPartMount("/old")) }()
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
-		close(release)
 		t.Fatal("the mount group never started")
 	}
 
-	_, err := base.CacheUsageIdentitiesChecked()
-	require.ErrorIs(t, err, dagql.ErrPersistStateNotReady)
-	size, known, err := base.CacheUsageSize(ctx, nil, "usage-mounted")
-	require.NoError(t, err, "a busy container's size is unknown, not an error")
+	// Both reads and the pass run on another goroutine, under one bounded
+	// wait, so that a read that waits for the group fails the test instead of
+	// blocking it. The assertions run on the test's goroutine.
+	var (
+		identitiesErr error
+		size          int64
+		known         bool
+		sizeErr       error
+	)
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		_, identitiesErr = base.CacheUsageIdentitiesChecked()
+		size, known, sizeErr = base.CacheUsageSize(ctx, nil, "usage-mounted")
+		cache.UsageEntriesAll(ctx)
+	}()
+	select {
+	case <-read:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a usage read or pass waited for a container's running group")
+	}
+	require.ErrorIs(t, identitiesErr, dagql.ErrPersistStateNotReady)
+	require.NoError(t, sizeErr, "a busy container's size is unknown, not an error")
 	require.False(t, known)
 	require.Zero(t, size)
 
-	passed := make(chan struct{})
-	go func() {
-		cache.UsageEntriesAll(ctx)
-		close(passed)
-	}()
-	select {
-	case <-passed:
-	case <-time.After(10 * time.Second):
-		close(release)
-		t.Fatal("a usage pass waited for a container's running group")
-	}
-
-	close(release)
+	releaseGroup()
 	require.NoError(t, <-evaluated)
 
 	identities, err := base.CacheUsageIdentitiesChecked()
