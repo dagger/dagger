@@ -1145,8 +1145,6 @@ for state in before after tag; do echo "== $state"; cat "/tmp/$state.json" "/tmp
 	})
 }
 
-// With scale-out a check's object is made on a cloud engine, so a change has
-// nothing to compare: the command says so, whichever way scale-out was asked for.
 // An engine without Artifacts.changes is compared by the CLI itself.
 func (ChecksAffectedSuite) TestOlderEngine(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
@@ -1166,6 +1164,8 @@ func (ChecksAffectedSuite) TestOlderEngine(ctx context.Context, t *testctx.T) {
 	require.NotContains(t, run, "verifyDocs")
 }
 
+// With scale-out a check's object is made on a cloud engine, so a change has
+// nothing to compare: the command says so, whichever way scale-out was asked for.
 func (ChecksAffectedSuite) TestScaleOutIsRefused(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := affectedWorkspace(t, c).WithNewFile("src/a.txt", "changed")
