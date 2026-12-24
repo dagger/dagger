@@ -106,6 +106,63 @@ func TestCacheCrossSessionCallJoinsTheLiveRunByTermNotAClosingOne(t *testing.T) 
 	f.releaseSessions("a", "b", "c")
 }
 
+// A call that checked a run before its producer's session began closing does
+// not join it after: a closing run takes no more joins, whether the call found
+// the run by its recipe digest or by its self digest, and whether or not a live
+// run has taken its place.
+func TestCacheCrossSessionCallDoesNotJoinARunThatBeganClosingAfterItWasChecked(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// byRecipe is whether the call's recipe digest is the run's, and not only
+		// its self digest.
+		byRecipe bool
+	}{
+		{name: "found by its recipe digest", byRecipe: true},
+		{name: "found by its self digest", byRecipe: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestShare(t, "xclosingchecked")
+			aCtx, authority := f.scopedCtx("a")
+			producer := newCacheTestGate(t)
+			aReq := f.requestOn("a", f.receiverOf("a", "xclosingchecked-content"))
+			cReq := f.requestOn("c", f.receiverOf("c", "xclosingchecked-content"))
+			if tc.byRecipe {
+				aReq, cReq = f.request("a"), f.request("c")
+			}
+			aDone := f.call(aCtx, "a", aReq, f.gated(producer, aReq, 1, nil))
+			producer.awaitStarted(t)
+
+			// C looks for a run and checks what it finds, as a call does before it
+			// takes callsMu again to join.
+			id := requestIdentityOf(t, f.cache, cReq)
+			f.cache.callsMu.Lock()
+			cands := f.cache.sharedCandidatesLocked("c", id.recipe, id.self)
+			f.cache.callsMu.Unlock()
+			assert.Equal(t, 1, len(cands))
+			assert.Equal(t, !tc.byRecipe, cands[0].bySelf)
+			confirmed := f.cache.confirmSharedCandidates(f.ctx("c"), "c", cReq, id, cands)
+			assert.Assert(t, confirmed != nil, "C may join A's run while A's session is not closing")
+			usable := func() bool {
+				f.cache.callsMu.Lock()
+				defer f.cache.callsMu.Unlock()
+				return f.cache.sharedCandidateUsableLocked("c", confirmed, id.recipe, id.self)
+			}
+			assert.Assert(t, usable(), "C may still join A's run")
+
+			authority.BeginClosing()
+			assert.Assert(t, !usable(), "C may not join A's run once A's session began closing")
+
+			producer.release()
+			assert.NilError(t, f.receive(aDone, "A's call").err)
+			f.releaseSessions("a", "c")
+		})
+	}
+}
+
 // A caller that joined a run before its producer's session began closing keeps
 // waiting, and the run's result is its own when the run succeeds: closing
 // stops the work that needs the session, not the work that can finish without
