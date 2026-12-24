@@ -232,6 +232,12 @@ func TestChangesAnswerPlan(t *testing.T) {
 
 	plan := answer.plan(&affectedChange{mode: affectedUncommitted}, nil, true)
 	require.Equal(t, 2, plan.unchanged)
+	// The rows of the affected checks are those a listing has.
+	var listed []string
+	for _, row := range plan.listed {
+		listed = append(listed, row.URI)
+	}
+	require.Equal(t, []string{"dag://a", "dag://b", "dag://c"}, listed)
 	require.Equal(t, map[string]string{
 		"dag://a": "takes the whole workspace",
 		"dag://b": "new check",

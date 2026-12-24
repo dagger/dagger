@@ -528,7 +528,7 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 	}
 	fields := ""
 	if opts.checkIdentity {
-		fields = "moduleName path loadError description coordinates: dimensionKeys { dimension key }"
+		fields = checkIdentityFields
 	} else if opts.descriptions {
 		fields = "description"
 	}
@@ -541,18 +541,41 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		}
 	}
 	for i := range response.Node.Items {
-		item := &response.Node.Items[i]
-		addr, err := dagaddress.Parse(item.URI)
-		if err != nil {
+		if err := setListedAddress(&response.Node.Items[i]); err != nil {
 			return nil, err
-		}
-		if addr.Matrix == "" {
-			item.CLIPath = item.URI
-		} else {
-			item.Matrix = addr
 		}
 	}
 	return response.Node.Items, nil
+}
+
+// checkIdentityFields is what a listing reads of a check, besides its address
+// and type, that tells it apart across two workspaces.
+const checkIdentityFields = "moduleName path loadError description coordinates: dimensionKeys { dimension key }"
+
+// setListedAddress sets what a row's address says of it.
+func setListedAddress(item *listedArtifact) error {
+	addr, err := dagaddress.Parse(item.URI)
+	if err != nil {
+		return err
+	}
+	if addr.Matrix == "" {
+		item.CLIPath = item.URI
+	} else {
+		item.Matrix = addr
+	}
+	return nil
+}
+
+// executionItem is the row as planning and running read an artifact.
+func (item listedArtifact) executionItem() artifactExecutionItem {
+	return artifactExecutionItem{
+		URI:         item.URI,
+		TypeName:    item.TypeName,
+		ModuleName:  item.ModuleName,
+		Path:        item.Path,
+		LoadError:   item.LoadError,
+		Coordinates: item.Coordinates,
+	}
 }
 
 func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, dimensions, selected artifact.Dimensions, all *core.Artifacts) error {

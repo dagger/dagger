@@ -26,6 +26,9 @@ type affectedPlan struct {
 	// others the selection has.
 	affected  []verdict
 	unchanged int
+	// listed are the listing rows of the affected checks, when the comparison
+	// read them. A listing of selection then has no need to read it.
+	listed []listedArtifact
 	// notes are lines for the reader about the comparison.
 	notes []string
 }
@@ -112,14 +115,15 @@ func selectChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, c
 }
 
 // changesAnswer is what Artifacts.changes is asked for. A run asks which
-// checks are affected and removed, and a listing for each of those with why.
+// checks are affected and removed. A listing asks for each of those as a row of
+// it, with why.
 type changesAnswer struct {
 	UnchangedCount    int
 	Affected, Removed struct{ Items []artifactExecutionItem }
 	Items             []struct {
 		Kind     string
 		Reason   string
-		Artifact artifactExecutionItem
+		Artifact listedArtifact
 	}
 }
 
@@ -138,7 +142,7 @@ func askArtifactChanges(ctx context.Context, dag *dagger.Client, before, after *
 	}
 	fields := "affected { items { " + changedArtifactFields + " } } removed { items { " + changedArtifactFields + " } }"
 	if reasons {
-		fields = "items { kind reason artifact { " + changedArtifactFields + " } }"
+		fields = "items { kind reason artifact { uri typeName " + checkIdentityFields + " } }"
 	}
 	var response struct {
 		Selection struct{ Changes changesAnswer }
@@ -149,7 +153,15 @@ func askArtifactChanges(ctx context.Context, dag *dagger.Client, before, after *
 		} } }`,
 		Variables: map[string]any{"after": afterID, "before": beforeID},
 	}, &dagger.Response{Data: &response})
-	return response.Selection.Changes, err
+	if err != nil {
+		return changesAnswer{}, err
+	}
+	for i := range response.Selection.Changes.Items {
+		if err := setListedAddress(&response.Selection.Changes.Items[i].Artifact); err != nil {
+			return changesAnswer{}, err
+		}
+	}
+	return response.Selection.Changes, nil
 }
 
 // plan is the answer as the command reads it. reasons says which of the two
@@ -157,10 +169,12 @@ func askArtifactChanges(ctx context.Context, dag *dagger.Client, before, after *
 func (a changesAnswer) plan(change *affectedChange, after *core.Artifacts, reasons bool) affectedPlan {
 	affected, removed := a.Affected.Items, a.Removed.Items
 	var why []string
+	var listed []listedArtifact
 	if reasons {
 		for _, item := range a.Items {
+			artifact := item.Artifact.executionItem()
 			if item.Kind == "REMOVED" {
-				removed = append(removed, item.Artifact)
+				removed = append(removed, artifact)
 				continue
 			}
 			reason := item.Reason
@@ -168,12 +182,13 @@ func (a changesAnswer) plan(change *affectedChange, after *core.Artifacts, reaso
 				// A check that is not there without a path depends on it.
 				reason = "depends on " + changereason.ListPaths(change.paths)
 			}
-			affected = append(affected, item.Artifact)
+			affected = append(affected, artifact)
+			listed = append(listed, item.Artifact)
 			why = append(why, reason)
 		}
 	}
 	rankArtifactItems(affected)
-	plan := affectedPlan{selection: after, affected: make([]verdict, len(affected)), unchanged: a.UnchangedCount}
+	plan := affectedPlan{selection: after, affected: make([]verdict, len(affected)), unchanged: a.UnchangedCount, listed: listed}
 	for i, l := range liveChecks(affected) {
 		plan.affected[i] = verdict{Item: l.Item, Key: l.Key, Affected: true}
 		if reasons {

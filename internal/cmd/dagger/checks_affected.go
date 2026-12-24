@@ -203,9 +203,9 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 				if err != nil {
 					return err
 				}
-				return listAffected(ctx, dag, cmd, selection, affected, preface)
+				return listAffected(ctx, dag, cmd, selection, nil, affected, preface)
 			}
-			return listAffected(ctx, dag, cmd, plan.selection, affected, preface)
+			return listAffected(ctx, dag, cmd, plan.selection, plan.listed, affected, preface)
 		})
 	}
 	if len(affected) == 0 {
@@ -264,7 +264,7 @@ func reportFromLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace,
 	verdicts := allAffected(liveChecks(items), reason)
 	preface := affectedPreface(change, len(verdicts), len(verdicts), notes)
 	if checksListMode {
-		return listAffected(ctx, dag, cmd, checks, verdicts, preface)
+		return listAffected(ctx, dag, cmd, checks, nil, verdicts, preface)
 	}
 	finishArtifactPreparation(ctx, nil)
 	return runSelectedChecks(ctx, dag, items, preface)
@@ -1415,8 +1415,9 @@ func runSelectedChecks(ctx context.Context, dag *dagger.Client, items []artifact
 }
 
 // listAffected lists the checks that are affected, each with why, in the
-// formats any listing has. Checks supplies the rows of the chosen workspace.
-func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, checks *core.Artifacts, affected []verdict, preface []string) (rerr error) {
+// formats any listing has. Checks supplies the rows of the chosen workspace,
+// which are read unless listed already has those of the affected checks.
+func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, checks *core.Artifacts, listed []listedArtifact, affected []verdict, preface []string) (rerr error) {
 	ctx = artifactPreparationContext(ctx)
 	defer func() { finishArtifactPreparation(ctx, rerr) }()
 	for _, line := range preface {
@@ -1428,9 +1429,12 @@ func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, c
 		return nil
 	}
 	absolute, _ := cmd.Flags().GetBool("absolute")
-	listed, err := readListedArtifacts(ctx, dag, checks, artifactListOptions{absolute: absolute, checkIdentity: true})
-	if err != nil {
-		return err
+	var err error
+	if listed == nil {
+		listed, err = readListedArtifacts(ctx, dag, checks, artifactListOptions{absolute: absolute, checkIdentity: true})
+		if err != nil {
+			return err
+		}
 	}
 	rows, err := affectedRows(listed, affected)
 	if err != nil {
