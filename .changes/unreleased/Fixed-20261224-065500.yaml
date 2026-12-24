@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  Copying a file that has capabilities and more than one name keeps them
+  `withDirectory` of such a tree removed the capabilities from the copy, and from the directory it was copied from.
+time: 2026-12-24T06:55:00-08:00
+custom:
+  Author: sipsma
+  PR: "15701"
