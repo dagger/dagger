@@ -357,16 +357,16 @@ func (c *GenaiClient) processStreamResponse(
 		}
 
 		if len(res.Candidates) == 0 {
-			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: "no response from model"}
+			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: "no response from model", TokenUsage: tokenUsage}
 		}
 		candidate := res.Candidates[0]
 		if candidate.Content == nil {
-			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason)}
+			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason), TokenUsage: tokenUsage}
 		}
 		// A blocked or truncated candidate can arrive with content attached, so
 		// the finish reason is checked even when Content is set.
 		if !genaiFinishedCleanly(candidate.FinishReason) {
-			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason)}
+			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason), TokenUsage: tokenUsage}
 		}
 
 		for _, part := range candidate.Content.Parts {

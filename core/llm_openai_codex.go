@@ -327,7 +327,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 			}
 		}
 	}
-	handleCompleted := func(resp responses.Response) {
+	recordUsage := func(resp responses.Response) {
 		cachedTokens := resp.Usage.InputTokensDetails.CachedTokens
 		usage.InputTokens = uncachedInputTokens(resp.Usage.InputTokens, cachedTokens)
 		usage.CachedTokenReads = cachedTokens
@@ -342,6 +342,9 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		if usage.OutputTokens > 0 {
 			outputTokens.Record(ctx, usage.OutputTokens, metric.WithAttributes(attrs...))
 		}
+	}
+	handleCompleted := func(resp responses.Response) {
+		recordUsage(resp)
 
 		// If no text deltas arrived, collect all text parts from the final
 		// response. This is also how non-streaming responses display text.
@@ -361,6 +364,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		}
 	}
 	finishedError := func(resp responses.Response) error {
+		recordUsage(resp)
 		reason := resp.IncompleteDetails.Reason
 		if reason == "" {
 			reason = resp.Error.Message
@@ -368,7 +372,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		if reason == "" {
 			reason = string(resp.Status)
 		}
-		return &ModelFinishedError{Reason: reason}
+		return &ModelFinishedError{Reason: reason, TokenUsage: usage}
 	}
 
 	if c.endpoint.disableStreaming && !c.codex {
@@ -441,7 +445,8 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 
 	if len(contentBlocks) == 0 {
 		return nil, &ModelFinishedError{
-			Reason: "no response from model",
+			Reason:     "no response from model",
+			TokenUsage: usage,
 		}
 	}
 

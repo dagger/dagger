@@ -428,20 +428,21 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 		return nil, err
 	}
 
+	usage := LLMTokenUsage{
+		InputTokens:       acc.Usage.InputTokens,
+		OutputTokens:      acc.Usage.OutputTokens,
+		CachedTokenReads:  acc.Usage.CacheReadInputTokens,
+		CachedTokenWrites: acc.Usage.CacheCreationInputTokens,
+		TotalTokens:       acc.Usage.InputTokens + acc.Usage.OutputTokens + acc.Usage.CacheReadInputTokens + acc.Usage.CacheCreationInputTokens,
+	}
+
 	// A turn cut short — a refusal, a token or context limit — can still have
 	// streamed content before it stopped, so the stop reason has to be checked
 	// on its own rather than only when nothing accumulated. Otherwise a refusal
 	// landing a few thinking tokens in reads as a clean finish, and the caller
 	// idles on a reply carrying no text and no tool calls.
-	if !anthropicStoppedCleanly(acc.StopReason) {
-		return nil, &ModelFinishedError{Reason: string(acc.StopReason)}
-	}
-
-	// Check that we have some accumulated content.
-	if len(acc.Content) == 0 {
-		return nil, &ModelFinishedError{
-			Reason: string(acc.StopReason),
-		}
+	if !anthropicStoppedCleanly(acc.StopReason) || len(acc.Content) == 0 {
+		return nil, &ModelFinishedError{Reason: string(acc.StopReason), TokenUsage: usage}
 	}
 
 	// Process the accumulated content into content blocks.
@@ -479,14 +480,8 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 
 	displaySpans, toolCallDisplays := dp.Response()
 	return &LLMResponse{
-		Content: contentBlocks,
-		TokenUsage: LLMTokenUsage{
-			InputTokens:       acc.Usage.InputTokens,
-			OutputTokens:      acc.Usage.OutputTokens,
-			CachedTokenReads:  acc.Usage.CacheReadInputTokens,
-			CachedTokenWrites: acc.Usage.CacheCreationInputTokens,
-			TotalTokens:       acc.Usage.InputTokens + acc.Usage.OutputTokens + acc.Usage.CacheReadInputTokens + acc.Usage.CacheCreationInputTokens,
-		},
+		Content:          contentBlocks,
+		TokenUsage:       usage,
 		DisplaySpans:     displaySpans,
 		ToolCallDisplays: toolCallDisplays,
 	}, nil
