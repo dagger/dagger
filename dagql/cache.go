@@ -2852,15 +2852,7 @@ func (c *Cache) syncResultSnapshotLeasesLocked(ctx context.Context, res *sharedR
 	if err != nil {
 		return err
 	}
-	// A snapshot a dependency already holds is borrowed, as a part copied
-	// from a dependency is: the dependency is kept while res keeps its
-	// value, so its hold keeps the snapshot.
-	held := c.snapshotsHeldByDependencies(ctx, res)
-	for i := range links {
-		if _, ok := held[links[i].RefKey]; ok {
-			links[i].Borrowed = true
-		}
-	}
+	c.markDependencyBorrowed(ctx, res, links)
 
 	oldLinks := res.loadSnapshotOwnerLinks()
 
@@ -2940,24 +2932,75 @@ func (c *Cache) syncResultSnapshotLeasesLocked(ctx context.Context, res *sharedR
 	return nil
 }
 
-// snapshotsHeldByDependencies returns the snapshots the results res depends
-// on hold, owned or borrowed. A decode's lease sync gives res's dependencies
+// markDependencyBorrowed marks borrowed each link of res whose snapshot a
+// result res depends on holds. A decode's lease sync gives res's dependencies
 // as its load read them (graphReads.depsOf); otherwise they are read under
 // the graph lock.
-func (c *Cache) snapshotsHeldByDependencies(ctx context.Context, res *sharedResult) map[string]struct{} {
+func (c *Cache) markDependencyBorrowed(ctx context.Context, res *sharedResult, links []PersistedSnapshotRefLink) {
 	deps, read := graphReadsOf(ctx).depsOf(res)
 	if !read {
 		readHold := c.readLockGraphGathered(ctx, workDependency)
 		deps = c.dependencyResultsLocked(res)
 		readHold.Unlock()
 	}
-	held := map[string]struct{}{}
-	for _, dep := range deps {
-		for _, link := range dep.loadSnapshotOwnerLinks() {
-			held[link.RefKey] = struct{}{}
+	markHeldBorrowed(links, deps)
+}
+
+// markHeldBorrowed marks borrowed each link whose snapshot one of deps holds,
+// owned or borrowed, as a part copied from a dependency is: a dependency is
+// kept while its dependents keep their values, so its hold keeps the snapshot.
+func markHeldBorrowed(links []PersistedSnapshotRefLink, deps []*sharedResult) {
+	for i := range links {
+		refKey := links[i].RefKey
+		if slices.ContainsFunc(deps, func(dep *sharedResult) bool { return dep.holdsSnapshot(refKey) }) {
+			links[i].Borrowed = true
 		}
 	}
-	return held
+}
+
+// holdsSnapshot reports whether res has an owner link to the snapshot.
+func (res *sharedResult) holdsSnapshot(refKey string) bool {
+	res.payloadMu.RLock()
+	defer res.payloadMu.RUnlock()
+	links, _ := res.snapshotLinksLocked()
+	return slices.ContainsFunc(links, func(link PersistedSnapshotRefLink) bool { return link.RefKey == refKey })
+}
+
+// markImportedBorrowedLocked marks the restored links that the owner lease
+// sync would borrow, so that a restart holds the leases the running engine
+// held. Borrowed is not saved, so the mark moves no payload revision. Requires
+// egraphMu for writing.
+func (c *Cache) markImportedBorrowedLocked() {
+	for _, res := range c.resultsByID {
+		links := res.loadSnapshotOwnerLinks()
+		if len(links) == 0 || len(res.deps) == 0 {
+			continue
+		}
+		markHeldBorrowed(links, c.dependencyResultsLocked(res))
+		res.payloadMu.Lock()
+		res.snapshotState().ownerLinks = links
+		res.payloadMu.Unlock()
+	}
+}
+
+// borrowedSnapshotKeys returns the keys of res's owner links that are marked
+// borrowed, or nil when none is.
+func (res *sharedResult) borrowedSnapshotKeys() (map[snapshotOwnerKey]bool, error) {
+	var borrowed map[snapshotOwnerKey]bool
+	for _, link := range res.loadSnapshotOwnerLinks() {
+		if !link.Borrowed {
+			continue
+		}
+		key, err := snapshotLinkKey(link)
+		if err != nil {
+			return nil, err
+		}
+		if borrowed == nil {
+			borrowed = map[snapshotOwnerKey]bool{}
+		}
+		borrowed[key] = true
+	}
+	return borrowed, nil
 }
 
 // dependencyResultsLocked returns the results res depends on that are still
