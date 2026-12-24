@@ -422,6 +422,12 @@ func TestAgentReplyAfterCompactedTurn(t *testing.T) {
 			require.Equal(t, "first answer", send("first"))
 			var id core.AgentID
 			require.NoError(t, srv.Select(ctx, agent, &id, dagql.Selector{Field: "compact"}))
+			// The reply was compacted away, not taken back.
+			for _, path := range [][]dagql.Selector{{{Field: "lastReply"}}, {{Field: "snapshot"}, {Field: "lastReply"}}} {
+				var last string
+				require.NoError(t, srv.Select(ctx, agent, &last, path...))
+				require.Equal(t, "first answer", last)
+			}
 			want := response
 			if want == "" {
 				want = "(no reply)"

@@ -1848,9 +1848,11 @@ func (llm *LLM) Skills(ctx context.Context) ([]*LLMSkill, error) {
 	return listSkills(ctx, llm.mcp.skillSources())
 }
 
-// Return the last message sent by the agent
+// Return the last message sent by the agent, even if compaction has since
+// replaced it. Search in commit order: the active context can keep an older
+// reply than the ones it replaced.
 func (llm *LLM) LastReply() (string, bool) {
-	for _, msg := range slices.Backward(llm.Messages) {
+	for _, msg := range slices.Backward(llm.MessageHistory(true)) {
 		if msg.Role == LLMMessageRoleAssistant {
 			if text := msg.TextContent(); text != "" {
 				return text, true
