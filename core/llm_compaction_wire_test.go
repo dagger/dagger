@@ -212,7 +212,7 @@ func TestHandoffKeepsCodexTurn(t *testing.T) {
 	for _, handoff := range []bool{false, true, false} {
 		sent := history
 		if handoff {
-			sent = append(history[:len(history):len(history)], newTextMessage(LLMMessageRoleUser, "write a handoff"))
+			sent = append(sent[:len(sent):len(sent)], newTextMessage(LLMMessageRoleUser, "write a handoff"))
 		}
 		_, err := client.SendQuery(t.Context(), sent, nil, &LLMCallOpts{Handoff: handoff})
 		require.NoError(t, err)

@@ -288,7 +288,7 @@ func TestHandoffRequestFitsWindow(t *testing.T) {
 		"unmeasured, tools fit":       {window: 32_768, trailing: 2000, fork: true, output: 8192},
 	} {
 		t.Run(name, func(t *testing.T) {
-			llm := base.WithSystemPrompt("rules").WithPrompt("start " + strings.Repeat("😀", 50_000)).
+			llm := base.WithSystemPrompt("rules").WithPrompt("start "+strings.Repeat("😀", 50_000)).
 				WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "end"}}, LLMTokenUsage{}).
 				WithPrompt("pending")
 			if tc.measured == 0 {
