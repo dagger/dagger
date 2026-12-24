@@ -1,7 +1,7 @@
 {
   "version": 1,
   "files": {
-    "dagger.gen.go": "577966e1074df777e233bc78067a996a0472ecf82f8242c5f823048317af6a4c",
-    "rust-client-dev.gen.go": "8ddb9cd7bfa08bcbbad1d132085f69f0225dff87f3b20a79a7e1ac11f2a08ced"
+    "dagger.gen.go": "014f79acb10d04f880a9d75f59a85e0843f808d65c8fee154fa913642ebe37bf",
+    "rust-client-dev.gen.go": "8ec267b115e13370e4d5c50f77c33fd56147affe2eb659c5d9cf48a707b23a58"
   }
 }
