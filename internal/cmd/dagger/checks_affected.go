@@ -538,6 +538,14 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 	if err != nil {
 		return sideChecks{}, err
 	}
+	// Each fetch of the selection's ID evaluates it again, which can find other
+	// checks: a module that did not load may load then. The side is listed and
+	// built from one evaluation.
+	id, err := selection.ID(artifactPreparationContext(ctx))
+	if err != nil {
+		return sideChecks{}, err
+	}
+	selection = core.Loaded[*core.Artifacts](core.NewQuery(dag), id)
 	// Compare checks by their module, path and coordinates. The matrix address
 	// supplies the field suffix for scheduling and the link for the report.
 	items, err := readCheckKeys(ctx, dag, selection)

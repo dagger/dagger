@@ -3,6 +3,7 @@ package daggercmd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 )
@@ -82,6 +84,8 @@ func TestAddressCoordinates(t *testing.T) {
 type engineConn struct {
 	mu      sync.Mutex
 	queries []string
+	// ids are the object IDs the queries were asked of, by query.
+	ids []string
 	// selection answers a query of the selection's items.
 	selection string
 	// asChecks answers an asChecks query.
@@ -94,6 +98,19 @@ func (c *engineConn) asked(part string) int {
 	return len(c.queries) - len(slices.DeleteFunc(slices.Clone(c.queries), func(q string) bool { return strings.Contains(q, part) }))
 }
 
+// askedOf are the object IDs that the queries holding part were asked of.
+func (c *engineConn) askedOf(part string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ids []string
+	for i, query := range c.queries {
+		if strings.Contains(query, part) {
+			ids = append(ids, c.ids[i])
+		}
+	}
+	return ids
+}
+
 func (c *engineConn) client(t *testing.T) *dagger.Client {
 	t.Helper()
 	dag, err := dagger.Connect(t.Context(), dagger.WithConn(agentTestConn{do: func(req *http.Request) (*http.Response, error) {
@@ -104,10 +121,11 @@ func (c *engineConn) client(t *testing.T) *dagger.Client {
 		if err := json.NewDecoder(req.Body).Decode(&query); err != nil {
 			return nil, err
 		}
+		id, _ := query.Variables["id"].(string)
 		c.mu.Lock()
 		c.queries = append(c.queries, query.Query)
+		c.ids = append(c.ids, id)
 		c.mu.Unlock()
-		id, _ := query.Variables["id"].(string)
 		var body string
 		switch {
 		case strings.Contains(query.Query, "on Artifacts{id}"):
@@ -116,6 +134,11 @@ func (c *engineConn) client(t *testing.T) *dagger.Client {
 			body = c.asChecks()
 		case strings.Contains(query.Query, "value { id"):
 			body = `{"data":{"node":{"value":{"id":"value-` + id + `","reads":{"id":"reads-` + id + `"}}}}}`
+		case strings.Contains(query.Query, "configRead"):
+			body = `{"data":{"node":{"configRead":""}}}`
+		case strings.Contains(query.Query, "filterTypes"):
+			// The ID of a listed selection, which is another at each fetch.
+			body = fmt.Sprintf(`{"data":{"node":{"artifacts":{"filterTypes":{"filterParentTypes":{"id":"selection-%d"}}}}}}`, c.asked("filterTypes"))
 		default:
 			body = c.selection
 		}
@@ -204,6 +227,30 @@ func TestBuildSideBuildsASelectionAtOnce(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, conn.asked("value { id"))
 	})
+}
+
+func TestASideIsListedAndBuiltFromOneSelection(t *testing.T) {
+	// Each fetch of a selection's ID evaluates it again, which can find other
+	// checks, and a build is paired with its listing by position.
+	conn := &engineConn{
+		selection: `{"data":{"selection":{"dimensionDefinitions":[],"items":[{"id":"a","moduleName":"m","path":["m","a"],"uri":"dag://#M.a"}]}}}`,
+		asChecks:  func() string { return `{"data":{"node":{"asChecks":[{"id":"check-a"}]}}}` },
+	}
+	dag := conn.client(t)
+	cmd := &cobra.Command{Use: "check"}
+	// Without generated checks, listing asks nothing of generators.
+	cmd.Flags().Bool("generated", true, "")
+	require.NoError(t, cmd.Flags().Set("generated", "false"))
+
+	side, err := listSide(t.Context(), dag, core.Loaded[*core.Workspace](core.NewQuery(dag), core.ID("side")), cmd, nil)
+	require.NoError(t, err)
+	plan, err := buildSide(t.Context(), dag, side, semaphore.NewWeighted(planConcurrency), false)
+	require.NoError(t, err)
+	require.Equal(t, checkPlan{side.items[0].key(): {Item: "a", ID: "check-a"}}, plan)
+
+	require.Equal(t, 1, conn.asked("filterTypes"))
+	require.Equal(t, []string{"selection-1"}, conn.askedOf("items {"))
+	require.Equal(t, []string{"selection-1"}, conn.askedOf("asChecks"))
 }
 
 func TestAffectedKeysAreReadFromAddresses(t *testing.T) {
