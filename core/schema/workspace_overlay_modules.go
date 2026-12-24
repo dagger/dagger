@@ -7,12 +7,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/dagger/dagger/core"
 	coresdk "github.com/dagger/dagger/core/sdk"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/dagger/dagger/util/parallel"
 )
 
 // overlayModule is a workspace-config module loaded through the workspace's
@@ -143,11 +145,16 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 		return nil, nil, err
 	}
 
-	var loaded []overlayModule
-	var failures []core.ModuleLoadFailure
 	// The +defaultPath context for legacy entries, resolved lazily so
 	// workspaces with no such entries never materialize their root tree.
-	var legacyContextSource dagql.Optional[core.ModuleSourceID]
+	legacyContextSource := sync.OnceValues(func() (dagql.Optional[core.ModuleSourceID], error) {
+		return s.workspaceOverlayContextSource(ctx, srv, parent)
+	})
+
+	// Entries load concurrently, as a live workspace's modules do (see
+	// engine/server resolveModuleLoadBatch), and are reported in name order.
+	var loads []*overlayEntryLoad
+	jobs := parallel.New().WithTracing(false)
 	for _, name := range names {
 		if wanted != nil {
 			if _, ok := wanted[canonicalOverlayModuleName(name)]; !ok {
@@ -169,33 +176,63 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 			continue
 		}
 
-		mod, relevant, err := func() (mod dagql.ObjectResult[*core.Module], _ bool, _ error) {
+		load := &overlayEntryLoad{name: name, entry: entry}
+		loads = append(loads, load)
+		jobs = jobs.WithJob(name, func(ctx context.Context) error {
 			src, relevant, err := s.workspaceOverlayModuleSource(ctx, srv, parent, entry, configDir, configTouched, lockTouched, lookupCtx)
-			if err != nil {
-				return mod, false, fmt.Errorf("module %q: %w", name, err)
+			switch {
+			case err != nil:
+				load.err = fmt.Errorf("module %q: %w", load.name, err)
+			case relevant:
+				load.relevant = true
+				load.mod, load.err = s.workspaceOverlayAsModule(ctx, srv, src, load.name, entry, cfg.DefaultsFromDotEnv, legacyContextSource)
 			}
-			if !relevant {
-				return mod, false, nil
-			}
+			// Kept with the entry, so that every entry loads and the error
+			// reported doesn't depend on which failed first.
+			return nil
+		})
+	}
+	if err := jobs.Run(ctx); err != nil {
+		return nil, nil, err
+	}
 
-			mod, err = s.workspaceOverlayAsModule(ctx, srv, parent, src, name, entry, cfg.DefaultsFromDotEnv, &legacyContextSource)
-			return mod, true, err
-		}()
-		if err != nil {
+	return overlayLoadResults(loads, configDir, mode)
+}
+
+// overlayEntryLoad is what loading one workspace-config entry came to.
+type overlayEntryLoad struct {
+	name     string
+	entry    workspace.ModuleEntry
+	mod      dagql.ObjectResult[*core.Module]
+	relevant bool
+	err      error
+}
+
+// overlayLoadResults reports entry loads in their order. Unless mode is
+// best-effort, the first failed one fails them all.
+func overlayLoadResults(
+	loads []*overlayEntryLoad,
+	configDir string,
+	mode core.ModuleLoadMode,
+) ([]overlayModule, []core.ModuleLoadFailure, error) {
+	var loaded []overlayModule
+	var failures []core.ModuleLoadFailure
+	for _, load := range loads {
+		if load.err != nil {
 			if !mode.BestEffort() {
-				return nil, nil, err
+				return nil, nil, load.err
 			}
-			failure := core.ModuleLoadFailure{Name: name, Message: core.DescribeLoadFailure(err, core.ModuleLoadBestEffort), Entrypoint: entry.Main}
-			if workspace.IsLocalRef(entry.Source, "") {
-				failure.Dir = filepath.ToSlash(workspace.ResolveModuleEntrySource(configDir, entry.Source))
+			failure := core.ModuleLoadFailure{Name: load.name, Message: core.DescribeLoadFailure(load.err, core.ModuleLoadBestEffort), Entrypoint: load.entry.Main}
+			if workspace.IsLocalRef(load.entry.Source, "") {
+				failure.Dir = filepath.ToSlash(workspace.ResolveModuleEntrySource(configDir, load.entry.Source))
 			}
 			failures = append(failures, failure)
 			continue
 		}
-		if !relevant {
+		if !load.relevant {
 			continue
 		}
-		loaded = append(loaded, overlayModule{name: name, mod: mod})
+		loaded = append(loaded, overlayModule{name: load.name, mod: load.mod})
 	}
 	return loaded, failures, nil
 }
@@ -205,12 +242,11 @@ func (s *workspaceSchema) workspaceOverlayModulesWithLoadFailures(
 func (s *workspaceSchema) workspaceOverlayAsModule(
 	ctx context.Context,
 	srv *dagql.Server,
-	parent dagql.ObjectResult[*core.Workspace],
 	src dagql.ObjectResult[*core.ModuleSource],
 	name string,
 	entry workspace.ModuleEntry,
 	defaultsFromDotEnv bool,
-	legacyContextSource *dagql.Optional[core.ModuleSourceID],
+	legacyContextSource func() (dagql.Optional[core.ModuleSourceID], error),
 ) (mod dagql.ObjectResult[*core.Module], _ error) {
 	asModuleArgs, err := BuildLegacyAsModuleArgs(
 		name,
@@ -224,14 +260,12 @@ func (s *workspaceSchema) workspaceOverlayAsModule(
 		return mod, fmt.Errorf("module %q: %w", name, err)
 	}
 	if entry.LegacyDefaultPath {
-		if !legacyContextSource.Valid {
-			*legacyContextSource, err = s.workspaceOverlayContextSource(ctx, srv, parent)
-			if err != nil {
-				return mod, fmt.Errorf("module %q: workspace +defaultPath context: %w", name, err)
-			}
+		contextSource, err := legacyContextSource()
+		if err != nil {
+			return mod, fmt.Errorf("module %q: workspace +defaultPath context: %w", name, err)
 		}
 		asModuleArgs = append(asModuleArgs, dagql.NamedInput{
-			Name: "defaultPathContextSource", Value: *legacyContextSource,
+			Name: "defaultPathContextSource", Value: contextSource,
 		})
 	}
 
@@ -349,17 +383,9 @@ func (s *workspaceSchema) workspaceOverlayLookupContext(
 	if ws.LockFile == "" || !ws.IsValueWorkspace() && !lockTouched {
 		return func() (context.Context, error) { return ctx, nil }
 	}
-	var lockCtx context.Context
-	return func() (context.Context, error) {
-		if lockCtx == nil {
-			var err error
-			lockCtx, err = s.withWorkspaceOwnLock(ctx, ws)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return lockCtx, nil
-	}
+	return sync.OnceValues(func() (context.Context, error) {
+		return s.withWorkspaceOwnLock(ctx, ws)
+	})
 }
 
 // withWorkspaceOwnLock makes lookups under the returned context pin through

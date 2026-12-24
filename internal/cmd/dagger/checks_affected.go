@@ -105,6 +105,9 @@ type affectedChange struct {
 	// workspace given by a Git URL is not asked: generation can read its Git
 	// metadata, and its sides are copies without it.
 	askReads bool
+	// liveSides says that the sides are edits of the live workspace, which the
+	// session's --env applies to.
+	liveSides bool
 }
 
 // The names of the spans that time the steps of a comparison. They are hidden
@@ -236,10 +239,11 @@ func listLiveChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace,
 	if err != nil {
 		return nil, nil, err
 	}
-	items, err := readEvaluationItems(ctx, dag, checks, true)
+	items, err := readKeyedItems(ctx, dag, checks, "typeName directives workspace { id }")
 	if err != nil {
 		return nil, nil, err
 	}
+	rankArtifactItems(items)
 	return checks, items, nil
 }
 
@@ -374,7 +378,7 @@ func affectedVerdicts(ctx context.Context, dag *dagger.Client, cmd *cobra.Comman
 	// Both sides read the flags that were set, and pflag sorts them on the first
 	// read, which writes.
 	cmd.Flags().Visit(func(*pflag.Flag) {})
-	// The two sides share one limit on the checks being built.
+	// The two sides share one limit on the requests that build one check each.
 	limit := semaphore.NewWeighted(planConcurrency)
 	// Nothing is compared unless both sides are planned, so when one cannot be,
 	// the other is not built any further.
@@ -534,6 +538,14 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 	if err != nil {
 		return sideChecks{}, err
 	}
+	// Each fetch of the selection's ID evaluates it again, which can find other
+	// checks: a module that did not load may load then. The side is listed and
+	// built from one evaluation.
+	id, err := selection.ID(artifactPreparationContext(ctx))
+	if err != nil {
+		return sideChecks{}, err
+	}
+	selection = core.Loaded[*core.Artifacts](core.NewQuery(dag), id)
 	// Compare checks by their module, path and coordinates. The matrix address
 	// supplies the field suffix for scheduling and the link for the report.
 	items, err := readCheckKeys(ctx, dag, selection)
@@ -575,6 +587,21 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *semaphore.Weighted, askReads bool) (_ checkPlan, rerr error) {
 	ctx, span := Tracer().Start(ctx, buildSpan, telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
+	// The engine builds a selection's checks in one request, which is faster
+	// than a request for each. Checks picked by a collection key are built with
+	// a request each, of what toBuild says, several at once.
+	if side.unpicked == nil && len(side.items) > 0 {
+		plan, err := buildSelection(ctx, dag, side, askReads)
+		if err == nil {
+			return plan, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// One check's error fails that request whole. Building each check by
+		// itself keeps the error with its check.
+		slog.Debug("could not build the checks of a side at once", "error", err)
+	}
 	plan := make(checkPlan, len(side.items))
 	var mu sync.Mutex
 	var group errgroup.Group
@@ -600,6 +627,39 @@ func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *
 	// A check whose build was cut short has nothing said of it.
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	return plan, nil
+}
+
+// buildSelection is buildSide in one request: the engine builds the checks of
+// the side's selection concurrently and gives them in the order of its items.
+func buildSelection(ctx context.Context, dag *dagger.Client, side sideChecks, askReads bool) (checkPlan, error) {
+	id, err := side.selection.ID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := `query($id: ID!) { node(id: $id) { ... on Artifacts { asChecks { id } } } }`
+	if askReads {
+		query = `query($id: ID!) { node(id: $id) { ... on Artifacts { asChecks { id reads: __reads { id } } } } }`
+	}
+	var response struct {
+		Node struct{ AsChecks []builtCheck }
+	}
+	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	if err != nil {
+		return nil, err
+	}
+	built := response.Node.AsChecks
+	if len(built) != len(side.items) {
+		return nil, fmt.Errorf("asChecks gave %d checks for %d items", len(built), len(side.items))
+	}
+	plan := make(checkPlan, len(side.items))
+	for i, item := range side.items {
+		if item.LoadError != "" {
+			plan[item.key()] = unloadedValue(item)
+		} else {
+			plan[item.key()] = built[i].value(item.ID)
+		}
 	}
 	return plan, nil
 }
@@ -655,7 +715,7 @@ func readGroupLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, 
 		}
 		selection = selection.FilterURI(address.String())
 	}
-	items, err := readArtifactItems(ctx, dag, selection, "typeName directives workspace { id } "+artifactOrderFields)
+	items, err := readKeyedItems(ctx, dag, selection, "typeName directives workspace { id }")
 	if err != nil {
 		return nil, err
 	}
@@ -725,7 +785,7 @@ func matchLive(live []liveCheck, selected []verdict) ([]artifactExecutionItem, e
 
 // readCheckKeys lists the checks of a selection by what makes their keys.
 func readCheckKeys(ctx context.Context, dag *dagger.Client, checks *core.Artifacts) ([]keyedCheck, error) {
-	rows, err := readArtifactItems(ctx, dag, checks, "uri "+artifactOrderFields)
+	rows, err := readKeyedItems(ctx, dag, checks, "")
 	if err != nil {
 		return nil, err
 	}
@@ -775,24 +835,41 @@ func checkAddress(ctx context.Context, dag *dagger.Client, item, key string) str
 // once.
 const planConcurrency = 16
 
+// builtCheck is the object the engine built for a check, with what the check
+// reads when that was asked.
+type builtCheck struct {
+	ID    string
+	Reads *struct{ ID string }
+}
+
+// value is the object as the value of the check of an item.
+func (b builtCheck) value(item string) checkValue {
+	value := checkValue{Item: item, ID: b.ID}
+	if b.Reads != nil {
+		value.Reads = b.Reads.ID
+	}
+	return value
+}
+
+// unloadedValue is the value of a check whose module did not load: it has that
+// error in place of an object.
+func unloadedValue(item keyedCheck) checkValue {
+	return checkValue{Item: item.ID, Error: item.LoadError, Unloaded: item.ModuleName}
+}
+
 // checkValueOf builds one check's object, and with askReads asks what the check
 // reads. A check that cannot be built has an error of its own, so it does not
 // fail the others.
 func checkValueOf(ctx context.Context, dag *dagger.Client, item keyedCheck, askReads bool) checkValue {
 	if item.LoadError != "" {
-		return checkValue{Item: item.ID, Error: item.LoadError, Unloaded: item.ModuleName}
+		return unloadedValue(item)
 	}
 	query := `query($id: ID!) { node(id: $id) { ... on Artifact { value { id } } } }`
 	if askReads {
 		query = `query($id: ID!) { node(id: $id) { ... on Artifact { value { id ... on Check { reads: __reads { id } } } } } }`
 	}
 	var response struct {
-		Node struct {
-			Value *struct {
-				ID    string
-				Reads *struct{ ID string }
-			}
-		}
+		Node struct{ Value *builtCheck }
 	}
 	err := dag.Do(ctx, &dagger.Request{
 		Query:     query,
@@ -803,13 +880,11 @@ func checkValueOf(ctx context.Context, dag *dagger.Client, item keyedCheck, askR
 	case built != nil && built.ID != "":
 		// An error beside the check's object is of what it reads, which is then
 		// not known.
-		value := checkValue{Item: item.ID, ID: built.ID}
 		if err != nil {
 			slog.Debug("could not read what a check reads", "error", err)
-		} else if built.Reads != nil {
-			value.Reads = built.Reads.ID
+			built.Reads = nil
 		}
-		return value
+		return built.value(item.ID)
 	case err != nil:
 		return checkValue{Item: item.ID, Error: err.Error()}
 	}
@@ -1036,8 +1111,39 @@ func withoutURL(ref *core.GitRef, cwd string) *core.Workspace {
 }
 
 // newAffectedChange builds the two sides of the change the command was asked
-// about.
+// about, with the env --env names.
 func newAffectedChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace, mode affectedMode) (*affectedChange, error) {
+	change, err := readAffectedChange(ctx, dag, ws, mode)
+	if err != nil || change.before == nil || change.liveSides || workspaceEnv == "" {
+		return change, err
+	}
+	withConfigEnv(ctx, change, workspaceEnv)
+	return change, nil
+}
+
+// withConfigEnv applies env to the sides of a change that are read as values,
+// which the session's --env doesn't reach. A side that doesn't define env is
+// left as it is, except the side before the change when the changed one defines
+// it: that one then can't be planned, and every check is selected.
+func withConfigEnv(ctx context.Context, change *affectedChange, env string) {
+	defines := func(side *core.Workspace) bool {
+		names, err := side.EnvList(ctx)
+		// A side that can't be read is given env too: planning it fails, and
+		// that is reported.
+		return err != nil || slices.Contains(names, env)
+	}
+	after := defines(change.after)
+	// When the changed side defines env, the one before gets it either way, so
+	// it isn't read for this.
+	if after || defines(change.before) {
+		change.before = change.before.WithConfigEnvironment(env)
+	}
+	if after {
+		change.after = change.after.WithConfigEnvironment(env)
+	}
+}
+
+func readAffectedChange(ctx context.Context, dag *dagger.Client, ws *core.Workspace, mode affectedMode) (*affectedChange, error) {
 	switch mode {
 	case affectedUncommitted:
 		return uncommittedChange(ctx, dag, ws)
@@ -1229,7 +1335,7 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 		paths = append(paths, namedPath{arg: p, root: root, dir: isDir})
 	}
 	before, after := ws, ws
-	change := &affectedChange{mode: affectedChanged, askReads: local}
+	change := &affectedChange{mode: affectedChanged, askReads: local, liveSides: local}
 	if slices.ContainsFunc(paths, func(n namedPath) bool { return n.root == "." }) {
 		// Without the workspace there is no config to plan the checks from, and
 		// each of them is a check of it. The engine is not asked to remove it.

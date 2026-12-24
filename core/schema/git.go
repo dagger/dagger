@@ -2239,6 +2239,17 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		return inst, err
 	}
 
+	dgst, err := gitRefContentDigest(ctx, repo, ref)
+	if err != nil {
+		return inst, err
+	}
+	return inst.WithContentDigest(ctx, dgst)
+}
+
+// gitRefContentDigest identifies a ref by what it holds, so that refs resolved
+// by different calls are one to the cache: the commit and name, the
+// repository's URL and routing, and the credentials it was read with.
+func gitRefContentDigest(ctx context.Context, repo *core.GitRepository, ref *gitutil.Ref) (digest.Digest, error) {
 	// all the same as in git, but instead of the *remote* details, just use
 	// the *ref* details
 	// if the upstream remote changes in a ref we don't care about, it
@@ -2262,7 +2273,7 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
 		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
 		if err != nil {
-			return inst, err
+			return "", err
 		}
 		dgstInputs = append(dgstInputs, localInputs...)
 	}
@@ -2277,7 +2288,7 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		if remoteRepo.AuthProvider.Self() != nil {
 			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
 			if err != nil {
-				return inst, err
+				return "", err
 			}
 			dgstInputs = append(dgstInputs, "authProvider", scope.String())
 		}
@@ -2285,11 +2296,7 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))
 		}
 	}
-	inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(dgstInputs...))
-	if err != nil {
-		return inst, err
-	}
-	return inst, nil
+	return hashutil.HashStrings(dgstInputs...), nil
 }
 
 // loadRefListing returns the listing that a ref name is resolved in. A scoped
@@ -3816,7 +3823,23 @@ func (s *gitSchema) commonAncestor(
 	if err != nil {
 		return inst, err
 	}
-	return dagql.NewObjectResultForCurrentCall(ctx, srv, result)
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, result)
+	if err != nil {
+		return inst, err
+	}
+	// Identified as any ref is, the ancestor found for a later HEAD is the one
+	// found before, so what was read of it, such as its checkout, is reused.
+	// A ref's digest leaves out the services its remote is reached through and
+	// its known hosts, so an ancestor reached with either keeps its own
+	// identity, rather than stand in for one reached another way.
+	if remote, ok := result.Repo.Self().Backend.(*core.RemoteGitRepository); ok && (len(remote.Services) > 0 || remote.SSHKnownHosts != "") {
+		return inst, nil
+	}
+	dgst, err := gitRefContentDigest(ctx, result.Repo.Self(), result.Ref)
+	if err != nil {
+		return inst, err
+	}
+	return inst.WithContentDigest(ctx, dgst)
 }
 
 type gitLogArgs struct {
