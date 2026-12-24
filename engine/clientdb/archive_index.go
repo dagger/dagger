@@ -265,16 +265,13 @@ func (s *DB) CallRows(digest string, cut HighWater) (spanRow, logRow int64) {
 // the recipe closures of roots, within the cut and traceID, each once. Unlike
 // a bootstrap's verified closure it is best-effort: a frame the store does not
 // hold is skipped along with what only it references, and missing reports
-// those digests. A frame that fails to decode is skipped likewise. The
-// closures of known calls, which the caller holds, are neither returned nor
-// walked.
-func (s *DB) CallClosure(ctx context.Context, traceID string, roots, known []string, cut HighWater) ([]Log, []string, error) {
+// those digests. A frame that fails to decode is skipped likewise. A call that
+// skip reports is one the caller holds with its closure: it is neither
+// returned nor walked.
+func (s *DB) CallClosure(ctx context.Context, traceID string, roots []string, skip func(digest string) bool, cut HighWater) ([]Log, []string, error) {
 	var rows []Log
 	var missing []string
 	seen := map[string]bool{}
-	for _, digest := range known {
-		seen[digest] = true
-	}
 	stack := slices.Clone(roots)
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -286,6 +283,9 @@ func (s *DB) CallClosure(ctx context.Context, traceID string, roots, known []str
 			continue
 		}
 		seen[digest] = true
+		if skip(digest) {
+			continue
+		}
 		row, err := s.CallPayload(ctx, traceID, digest, cut)
 		if err != nil {
 			missing = append(missing, digest)

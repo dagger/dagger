@@ -4736,6 +4736,20 @@ func (s *callPayloadDeliveryStore) CallPayloadClosureCovered(digest string) bool
 	return coversTargets(s.session.callPayloadCovered[digest], s.targets)
 }
 
+// frameState reports whether every target's store has the frame, and whether
+// an export is writing it to one of them.
+func (s *callPayloadDeliveryStore) frameState(digest string) (delivered, writing bool) {
+	s.session.callPayloadMu.Lock()
+	defer s.session.callPayloadMu.Unlock()
+	states := s.session.callPayloadTargets[digest]
+	delivered = true
+	for _, target := range s.targets {
+		delivered = delivered && states[target] == callPayloadDelivered
+		writing = writing || states[target] == callPayloadWriting
+	}
+	return delivered, writing
+}
+
 func (s *callPayloadDeliveryStore) ClaimCallPayloadForRepair(digest string) (claimed, refused bool) {
 	targets, refused := s.session.claimCallPayloadForRepair(digest, s.targets)
 	return len(targets) > 0, refused
