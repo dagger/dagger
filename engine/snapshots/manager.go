@@ -136,7 +136,10 @@ type SnapshotManager interface {
 	// snapshots: their records, metadata, indexes and content-hash trees held
 	// in memory. See memory.go.
 	MemoryBytes() int64
-	DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error
+	// RestoreOwnerLeases and RemoveLeases make the owner leases match what
+	// owns snapshots after a restart.
+	RestoreOwnerLeases(ctx context.Context, owners []OwnerLease) (unheld []OwnerLease, stale []string, _ error)
+	RemoveLeases(ctx context.Context, leaseIDs []string) error
 	Close() error
 }
 
