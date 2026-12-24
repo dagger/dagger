@@ -4032,6 +4032,16 @@ type hasCacheUsageIdentity interface {
 	CacheUsageIdentities() []string
 }
 
+// hasCheckedCacheUsageIdentity is hasCacheUsageIdentity for a value that
+// other goroutines evaluate in place while the cache can already see it. It
+// reads its identities only when no evaluation is mutating it, and returns an
+// error, such as ErrPersistStateNotReady, when one is. The usage pass then
+// falls back to the row's recorded snapshot links instead of waiting on the
+// evaluation, as PersistedSnapshotRefLinksChecked does for persistence capture.
+type hasCheckedCacheUsageIdentity interface {
+	CacheUsageIdentitiesChecked() ([]string, error)
+}
+
 type cacheUsageMayChange interface {
 	// CacheUsageMayChange reports whether usage size can change over time for the
 	// same usage identity (for example mutable cache volume snapshots).
@@ -10487,17 +10497,41 @@ func cacheUsageRecordTypeFromSnapshotMetadata(ctx context.Context, snapshotManag
 	return string(md.RecordType), true, nil
 }
 
-func cacheUsageIdentitiesFromSelf(self Typed) []string {
+// cacheUsageIdentityProvider reports whether self has identities to read,
+// whether through the checked or the plain interface.
+func cacheUsageIdentityProvider(self Typed) bool {
 	if self == nil {
-		return nil
+		return false
 	}
-	identityer, ok := any(self).(hasCacheUsageIdentity)
-	if !ok {
-		return nil
+	if _, ok := any(self).(hasCheckedCacheUsageIdentity); ok {
+		return true
 	}
-	ids := append([]string(nil), identityer.CacheUsageIdentities()...)
+	_, ok := any(self).(hasCacheUsageIdentity)
+	return ok
+}
+
+// cacheUsageIdentitiesFromSelf reads self's identities. It returns an error
+// only when a checked provider cannot read them now, because an evaluation is
+// mutating the value.
+func cacheUsageIdentitiesFromSelf(self Typed) ([]string, error) {
+	if self == nil {
+		return nil, nil
+	}
+	var ids []string
+	switch provider := any(self).(type) {
+	case hasCheckedCacheUsageIdentity:
+		checked, err := provider.CacheUsageIdentitiesChecked()
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, checked...)
+	case hasCacheUsageIdentity:
+		ids = append(ids, provider.CacheUsageIdentities()...)
+	default:
+		return nil, nil
+	}
 	slices.Sort(ids)
-	return slices.Compact(ids)
+	return slices.Compact(ids), nil
 }
 
 func cacheUsageIdentitiesFromSnapshotLinks(links []PersistedSnapshotRefLink) []string {

@@ -60,8 +60,22 @@ func (c *Cache) collectUsageMeasurementInputs(ctx context.Context, measure bool)
 			}
 			input := &pending[i]
 			if input.self != nil {
-				input.identities = cacheUsageIdentitiesFromSelf(input.self)
 				input.sizeMayChange = cacheUsageSizeMayChangeFromSelf(input.self)
+				identities, err := cacheUsageIdentitiesFromSelf(input.self)
+				if err != nil {
+					// An evaluation is mutating the value, so only this row
+					// falls back to the links it last recorded, as a row with
+					// no value does. Resampling picks up what the evaluation
+					// publishes, because recording links moves payloadRevision.
+					if errors.Is(err, ErrPersistStateNotReady) {
+						slog.Debug("cache usage using recorded snapshot links for a busy value", "resultID", input.resultID, "err", err)
+					} else {
+						slog.Warn("cache usage using recorded snapshot links after a failed read", "resultID", input.resultID, "err", err)
+					}
+					input.self = nil
+					identities = cacheUsageIdentitiesFromSnapshotLinks(input.snapshotLinks)
+				}
+				input.identities = identities
 			} else {
 				input.identities = cacheUsageIdentitiesFromSnapshotLinks(input.snapshotLinks)
 			}
@@ -95,10 +109,12 @@ func cacheUsageInputLocked(res *sharedResult) cacheUsageMeasurementInput {
 		resultID: res.id, row: res, payloadRevision: state.payloadRevision,
 		existingSizeByID: make(map[string]int64, len(res.cacheUsageSizeByIdentity)),
 	}
+	// loadPayloadState already returned a private copy of the links. A row with
+	// a value keeps them for the pass too, to stand in for a value that cannot
+	// be read now.
+	input.snapshotLinks = state.snapshotOwnerLinks
 	if state.hasValue && state.self != nil {
 		input.self = state.self
-	} else {
-		input.snapshotLinks = cloneSnapshotRefLinks(state.snapshotOwnerLinks)
 	}
 	for identity, size := range res.cacheUsageSizeByIdentity {
 		input.existingSizeByID[identity] = size
@@ -113,7 +129,7 @@ func (input *cacheUsageMeasurementInput) identitiesWithoutCallbacks() bool {
 		input.identities = cacheUsageIdentitiesFromSnapshotLinks(input.snapshotLinks)
 		return true
 	}
-	if _, provider := input.self.(hasCacheUsageIdentity); provider {
+	if cacheUsageIdentityProvider(input.self) {
 		return false
 	}
 	input.identities = nil
