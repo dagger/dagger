@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 
@@ -83,4 +84,42 @@ func TestValueTransferPersistenceFinalOfferRestart(t *testing.T) {
 	require.Equal(t, "durable bytes", string(contents))
 	require.Empty(t, logs.ranAgain(t), "opening a stored snapshot is no run of its recipe")
 	require.Zero(t, b.RecordRerunsNoOffers(), "and counts nothing")
+}
+
+// A restore maps a saved record that offers no part only once, in its
+// reference check, so that check is what fails the import of a malformed one.
+func TestRestartRejectsMalformedContainerRecordWithoutOffer(t *testing.T) {
+	store := testutil.NewStore(t)
+	ref, _ := store.Build(t, nil, "value.txt", "rootfs bytes")
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, cache, srv := transferCache(t, store, path, "save")
+	platform := Platform{OS: "linux", Architecture: "amd64"}
+	root := &Directory{Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]), Platform: platform}
+	root.Dir.setValue("/")
+	root.Snapshot.setValue(ref)
+	container := NewContainer(platform)
+	container.FS.setValue(root)
+	attachTransferObject(t, ctx, cache, srv, "save", "container", container)
+	require.NoError(t, cache.ReleaseSession(ctx, "save"))
+	require.NoError(t, cache.Close(ctx))
+
+	// As saved, the record restores.
+	store.Reload(t)
+	ctx, cache, _ = transferCache(t, store, path, "intact")
+	require.Equal(t, dagql.CachePersistenceResetNone, cache.PersistenceResetReason())
+	require.NoError(t, cache.Close(ctx))
+
+	// A field its payload doesn't have, which only a strict decode refuses.
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	updated, err := db.Exec(`UPDATE result_records SET self_payload = CAST(REPLACE(CAST(self_payload AS TEXT), '"metadata":{', '"unknownField":1,"metadata":{') AS BLOB) WHERE INSTR(CAST(self_payload AS TEXT), '"metadata":{') > 0`)
+	require.NoError(t, err)
+	rows, err := updated.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, rows)
+	require.NoError(t, db.Close())
+
+	store.Reload(t)
+	_, cache, _ = transferCache(t, store, path, "malformed")
+	require.Equal(t, dagql.CachePersistenceResetImportFailure, cache.PersistenceResetReason())
 }
