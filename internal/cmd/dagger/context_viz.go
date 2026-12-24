@@ -267,8 +267,9 @@ type vizItem struct {
 	// Call is the 1-based API-call index for blocks of an assistant
 	// response, correlating the transcript with the cache chart.
 	Call int `json:"call,omitempty"`
-	// Est marks a raw chars/4 estimate. Everything else is calibrated
-	// against provider-reported usage (see the calibration pass in
+	// Est marks a raw estimate, of text and media, not yet measured by a call
+	// against the active context. Everything else is calibrated against
+	// provider-reported usage (see the calibration pass in
 	// buildContextVizSnapshot).
 	Est bool `json:"est,omitempty"`
 }
@@ -416,10 +417,12 @@ func (c *vizCalibration) measure(items []vizItem, firstResponse int, usage vizUs
 // size of everything that entered context in between — the response's own
 // blocks get the call's exact outputTokens, and the prompt growth
 // (delta - output) is spread over the between-call blocks (prompts, tool
-// results) proportionally to their estimates. Only blocks after the last
-// call keep raw estimates (matching how the engine computes contextTokens),
-// so the classified total telescopes to the measured total and the
-// "unattributed" bucket stays honest — and small.
+// results) proportionally to their estimates. Calls retained by a compaction
+// measured the context it replaced, so they calibrate nothing. Only blocks no
+// later call has measured keep raw estimates: those after the last call, or
+// everything if there was none since the compaction (matching how the engine
+// computes contextTokens). So the classified total telescopes to the measured
+// total and the "unattributed" bucket stays honest — and small.
 func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	snap := &contextVizSnapshot{
 		Agent:         conv.Agent,
