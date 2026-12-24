@@ -510,7 +510,8 @@ func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *
 	if errors.Is(err, ErrDiscardedCompaction) {
 		billed, billErr := opts.record(ctx, inst, "", boundary, usage)
 		if billErr != nil {
-			return billed, fmt.Errorf("%s: record usage: %w", err, billErr)
+			// Not ErrDiscardedCompaction: going on would lose the charge.
+			return billed, fmt.Errorf("%s: record usage: %w", err.Error(), billErr)
 		}
 		outcome = telemetryattrs.LLMCompactionDiscarded
 		return billed, err
