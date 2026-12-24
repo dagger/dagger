@@ -1887,8 +1887,11 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 	return rendered
 }
 
+// ModelFinishedError reports a request the model ended without a usable
+// response. TokenUsage is what the provider charged for it, if reported.
 type ModelFinishedError struct {
-	Reason string
+	Reason     string
+	TokenUsage LLMTokenUsage
 }
 
 func (err *ModelFinishedError) Error() string {

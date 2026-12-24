@@ -387,9 +387,12 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 		return nil, err
 	}
 
+	usage := openAICompletionUsage(chatCompletion.Usage)
+
 	if len(chatCompletion.Choices) == 0 {
 		return nil, &ModelFinishedError{
-			Reason: "no response from model",
+			Reason:     "no response from model",
+			TokenUsage: usage,
 		}
 	}
 
@@ -399,7 +402,7 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 	// finish reason is checked on its own rather than only when no blocks come
 	// out of it below. See anthropicStoppedCleanly.
 	if !openAIFinishedCleanly(choice.FinishReason) {
-		return nil, &ModelFinishedError{Reason: choice.FinishReason}
+		return nil, &ModelFinishedError{Reason: choice.FinishReason, TokenUsage: usage}
 	}
 
 	// Convert the OpenAI response into content blocks.
@@ -431,7 +434,8 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 
 	if len(contentBlocks) == 0 {
 		return nil, &ModelFinishedError{
-			Reason: choice.FinishReason,
+			Reason:     choice.FinishReason,
+			TokenUsage: usage,
 		}
 	}
 
@@ -439,7 +443,7 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 	displaySpans, toolCallDisplays := dp.Response()
 	return &LLMResponse{
 		Content:          contentBlocks,
-		TokenUsage:       openAICompletionUsage(chatCompletion.Usage),
+		TokenUsage:       usage,
 		DisplaySpans:     displaySpans,
 		ToolCallDisplays: toolCallDisplays,
 	}, nil
