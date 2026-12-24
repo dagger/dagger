@@ -185,6 +185,7 @@ type Server struct {
 	dns                     *oci.DNSConfig
 	apparmorProfile         string
 	selinux                 bool
+	seccompAllowSyscalls    []string
 	entitlements            entitlements.Set
 	enabledPlatforms        []ocispecs.Platform
 	defaultPlatform         ocispecs.Platform
@@ -417,6 +418,10 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	// setup config derived from engine config
 	//
 
+	if cfg.Security != nil && cfg.Security.Seccomp != nil {
+		srv.seccompAllowSyscalls = cfg.Security.Seccomp.AllowSyscalls
+	}
+
 	if cfg.Security != nil {
 		// prioritize out config first if it's set
 		if cfg.Security.InsecureRootCapabilities == nil || *cfg.Security.InsecureRootCapabilities {
@@ -579,15 +584,16 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 		TelemetryPubSub:  srv.telemetryPubSub,
 		SessionHandler:   srv,
 
-		Runc:                srv.runc,
-		DefaultCgroupParent: srv.cgroupParent,
-		ProcessMode:         srv.processMode,
-		DNSConfig:           srv.dns,
-		ApparmorProfile:     srv.apparmorProfile,
-		SELinux:             srv.selinux,
-		Entitlements:        srv.entitlements,
-		OOMScoreAdj:         srv.execOOMScoreAdj,
-		ParallelismSem:      parallelismSem,
+		Runc:                 srv.runc,
+		DefaultCgroupParent:  srv.cgroupParent,
+		ProcessMode:          srv.processMode,
+		DNSConfig:            srv.dns,
+		ApparmorProfile:      srv.apparmorProfile,
+		SELinux:              srv.selinux,
+		SeccompAllowSyscalls: srv.seccompAllowSyscalls,
+		Entitlements:         srv.entitlements,
+		OOMScoreAdj:          srv.execOOMScoreAdj,
+		ParallelismSem:       parallelismSem,
 
 		HostMntNS:  hostMntNS,
 		CleanMntNS: srv.cleanMntNS,

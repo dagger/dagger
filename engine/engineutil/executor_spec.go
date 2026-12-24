@@ -593,6 +593,8 @@ func (c *Client) generateBaseSpec(ctx context.Context, state *execState) error {
 	}
 	state.cleanups.Add("base OCI spec cleanup", cleanups.Infallible(ociSpecCleanup))
 
+	allowSeccompSyscalls(baseSpec, c.SeccompAllowSyscalls)
+
 	state.spec = baseSpec
 	oomScoreAdj := c.OOMScoreAdj
 	state.spec.Process.OOMScoreAdj = &oomScoreAdj
@@ -2320,4 +2322,17 @@ func setWcprofHostHeader(h http.Header, host dagql.OTelHostExec) {
 	if host.ExecRun.IsValid() && host.Propagated.IsValid() {
 		h.Set(enginetel.WcprofHostHeader, enginetel.WcprofHostHeaderValue(host.Propagated.SpanID(), host.ExecRun.SpanID()))
 	}
+}
+
+// allowSeccompSyscalls adds a rule to spec's seccomp profile that allows
+// syscalls. It leaves a spec without a seccomp profile, such as an insecure
+// container's, as it is.
+func allowSeccompSyscalls(spec *specs.Spec, syscalls []string) {
+	if len(syscalls) == 0 || spec.Linux == nil || spec.Linux.Seccomp == nil {
+		return
+	}
+	spec.Linux.Seccomp.Syscalls = append(spec.Linux.Seccomp.Syscalls, specs.LinuxSyscall{
+		Names:  slices.Clone(syscalls),
+		Action: specs.ActAllow,
+	})
 }

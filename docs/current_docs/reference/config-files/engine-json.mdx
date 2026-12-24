@@ -1,7 +1,7 @@
 ---
 title: "engine.json"
 slug: /reference/config-files/engine-json
-description: "Engine configuration: log level, registries, security, garbage collection, and resource metrics."
+description: "Engine configuration: log level, registries, security, DNS, garbage collection, and resource metrics."
 ---
 
 # engine.json
@@ -85,6 +85,37 @@ run with full root capabilities. To refuse these calls on the engine, set
 
 A call that asks for these capabilities then fails with
 `security.insecure is not allowed`.
+
+### Seccomp
+
+Containers that run without `insecureRootCapabilities` run under a default
+seccomp profile. To allow system calls that the profile does not, list them in
+`security.seccomp.allowSyscalls`:
+
+```json
+{
+  "security": {
+    "seccomp": {
+      "allowSyscalls": ["get_mempolicy", "set_mempolicy", "mbind"]
+    }
+  }
+}
+```
+
+## DNS
+
+The engine runs a DNS server for its containers, which forwards queries for
+other names to the name servers in the engine's `/etc/resolv.conf`. By default
+it queries them one at a time, in the order the file lists them. To let it
+prefer whichever name server answers fastest, set `dns.strictOrder` to `false`:
+
+```json
+{
+  "dns": {
+    "strictOrder": false
+  }
+}
+```
 
 ## Garbage collection
 
