@@ -277,7 +277,26 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	}
 
 	// What the store no longer holds goes, the rows that name a unit
-	// before the unit's own.
+	// before the unit's own: the read index first, which names entries and
+	// classes.
+	for _, id := range snapshot.goneReadTerms {
+		if err := q.DeleteMirrorReadTermInputs(ctx, id); err != nil {
+			return fmt.Errorf("delete read_term_inputs of read term %d: %w", id, err)
+		}
+		if err := q.DeleteMirrorReadTerm(ctx, id); err != nil {
+			return fmt.Errorf("delete read term %d: %w", id, err)
+		}
+	}
+	for _, key := range snapshot.goneReadSlots {
+		if err := q.DeleteMirrorReadPlanSlot(ctx, key.base, key.plan); err != nil {
+			return fmt.Errorf("delete read_plan_slot (%s,%s): %w", key.base, key.plan, err)
+		}
+	}
+	for _, planDigest := range snapshot.goneReadPlans {
+		if err := q.DeleteMirrorReadPlan(ctx, planDigest); err != nil {
+			return fmt.Errorf("delete read plan %s: %w", planDigest, err)
+		}
+	}
 	for _, id := range snapshot.goneResults {
 		for _, del := range []struct {
 			table string
@@ -287,6 +306,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			{"persisted_edges", q.DeleteMirrorPersistedEdge},
 			{"result_taught", q.DeleteMirrorResultTaught},
 			{"result_calls", q.DeleteMirrorResultCalls},
+			{"result_reads", q.DeleteMirrorResultReads},
 			{"result_deps", q.DeleteMirrorResultDeps},
 			{"result_output_eq_classes", q.DeleteMirrorResultOutputEqClasses},
 			{"result_records", q.DeleteMirrorResultRecord},
@@ -399,6 +419,31 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			}
 		}
 	}
+	for _, plan := range snapshot.readPlans {
+		if err := q.InsertMirrorReadPlan(ctx, plan); err != nil {
+			return fmt.Errorf("insert read plan %s: %w", plan.Digest, err)
+		}
+	}
+	for _, slot := range snapshot.readSlots {
+		if err := q.UpsertMirrorReadPlanSlot(ctx, slot); err != nil {
+			return fmt.Errorf("upsert read_plan_slot (%s,%s): %w", slot.BaseSelfDigest, slot.PlanDigest, err)
+		}
+	}
+	for _, term := range snapshot.readTerms {
+		if err := q.UpsertMirrorReadTerm(ctx, term.row); err != nil {
+			return fmt.Errorf("upsert read term %d: %w", term.row.ID, err)
+		}
+		if term.held {
+			if err := q.DeleteMirrorReadTermInputs(ctx, term.row.ID); err != nil {
+				return fmt.Errorf("delete read_term_inputs of read term %d: %w", term.row.ID, err)
+			}
+		}
+		for _, row := range term.inputs {
+			if err := q.InsertMirrorReadTermInput(ctx, row); err != nil {
+				return fmt.Errorf("insert read_term_input (%d,%d): %w", row.ReadTermID, row.Position, err)
+			}
+		}
+	}
 	for i := range snapshot.results {
 		result := &snapshot.results[i]
 		id := int64(result.resultID)
@@ -423,6 +468,18 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			for _, row := range result.calls {
 				if err := q.InsertMirrorResultCall(ctx, row); err != nil {
 					return fmt.Errorf("insert result_call (%d,%s): %w", row.ResultID, row.RequestDigest, err)
+				}
+			}
+		}
+		if result.write&persistWriteReads != 0 {
+			if result.held {
+				if err := q.DeleteMirrorResultReads(ctx, id); err != nil {
+					return fmt.Errorf("delete result_reads of result %d: %w", id, err)
+				}
+			}
+			for _, row := range result.reads {
+				if err := q.InsertMirrorResultRead(ctx, row); err != nil {
+					return fmt.Errorf("insert result_read (%d,%s,%s): %w", row.ResultID, row.CallRequest, row.ReadKey, err)
 				}
 			}
 		}

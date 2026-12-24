@@ -10,7 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -33,19 +37,21 @@ type sparseTreeTestEntry struct {
 	path, body string
 }
 
-// sparseTreeTestFixture is a commit's tree two ways, as a Git workspace has
-// it: its sparse workspace tree, its files under tree/ beside the manifest and
-// objects lists, as __sparseWorkspaceTree writes them, and its full checkout.
-// Each is a persistable call of the engine's, so a later session's selection
-// of either is the same result.
+// sparseTreeTestFixture is a commit's tree three ways, as a Git workspace has
+// it: the lists of its sparse workspace tree, its manifest and objects, as
+// __sparseWorkspaceLists writes them; the sparse tree's files under tree/, as
+// __sparseWorkspaceTree writes them; and its full checkout. Each is a
+// persistable call of the engine's, so a later session's selection of any is
+// the same result.
 func sparseTreeTestFixture(t *testing.T, e *transferTestEngine, entries []sparseTreeTestEntry) {
 	t.Helper()
 	sparseTreeTestFixtureOn(t, e, entries, true)
 }
 
 // sparseTreeTestFixtureOn is sparseTreeTestFixture, on an engine that builds
-// no sparse tree of its own when buildSparse is false: its sparseTreeTest
-// fails if it runs, so its tree can only be another engine's record.
+// no sparse tree of its own when buildSparse is false: its sparseListsTest and
+// sparseTreeTest fail if they run, so its lists and its tree can only be
+// another engine's record.
 func sparseTreeTestFixtureOn(t *testing.T, e *transferTestEngine, entries []sparseTreeTestEntry, buildSparse bool) {
 	t.Helper()
 	var manifest, objects strings.Builder
@@ -57,9 +63,12 @@ func sparseTreeTestFixtureOn(t *testing.T, e *transferTestEngine, entries []spar
 		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, p)), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(root, p), []byte(body), 0o644))
 	}
-	sparseRef, _ := e.store.BuildWith(t, nil, func(root string) {
+	listsRef, _ := e.store.BuildWith(t, nil, func(root string) {
 		write(root, "manifest", manifest.String())
 		write(root, "objects", objects.String())
+	})
+	sparseRef, _ := e.store.BuildWith(t, nil, func(root string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "tree"), 0o755))
 		for _, entry := range entries {
 			if entry.mark == 'f' {
 				write(root, filepath.Join("tree", entry.path), entry.body)
@@ -81,10 +90,22 @@ func sparseTreeTestFixtureOn(t *testing.T, e *transferTestEngine, entries []spar
 		d.SetSnapshot(ref)
 		return d
 	}
+	own := func() error {
+		if !buildSparse {
+			return fmt.Errorf("this engine builds no sparse tree of its own")
+		}
+		return nil
+	}
 	dagql.Fields[*core.Query]{
+		dagql.Func("sparseListsTest", func(context.Context, *core.Query, struct{}) (*core.Directory, error) {
+			if err := own(); err != nil {
+				return nil, err
+			}
+			return directory(listsRef, "/"), nil
+		}).IsPersistable(),
 		dagql.Func("sparseTreeTest", func(context.Context, *core.Query, struct{}) (*core.Directory, error) {
-			if !buildSparse {
-				return nil, fmt.Errorf("this engine builds no sparse tree of its own")
+			if err := own(); err != nil {
+				return nil, err
 			}
 			return directory(sparseRef, "/tree"), nil
 		}).IsPersistable(),
@@ -94,12 +115,65 @@ func sparseTreeTestFixtureOn(t *testing.T, e *transferTestEngine, entries []spar
 	}.Install(e.dag)
 }
 
-// sparseTreeTestTrees selects the fixture's two trees in ctx's session.
-func sparseTreeTestTrees(t *testing.T, e *transferTestEngine, ctx context.Context) (sparse, full dagql.ObjectResult[*core.Directory]) {
+// sparseTreeTestTrees selects the fixture's trees in ctx's session: the sparse
+// tree, with its lists, and the full tree.
+func sparseTreeTestTrees(t *testing.T, e *transferTestEngine, ctx context.Context) (sparse *core.GitSparseTree, full dagql.ObjectResult[*core.Directory]) {
 	t.Helper()
-	require.NoError(t, e.dag.Select(ctx, e.dag.Root(), &sparse, dagql.Selector{Field: "sparseTreeTest"}))
+	var root, lists dagql.ObjectResult[*core.Directory]
+	require.NoError(t, e.dag.Select(ctx, e.dag.Root(), &root, dagql.Selector{Field: "sparseTreeTest"}))
+	require.NoError(t, e.dag.Select(ctx, e.dag.Root(), &lists, dagql.Selector{Field: "sparseListsTest"}))
 	require.NoError(t, e.dag.Select(ctx, e.dag.Root(), &full, dagql.Selector{Field: "fullTreeTest"}))
-	return sparse, full
+	return &core.GitSparseTree{Root: root, ListsDir: lists}, full
+}
+
+// sparseTreeTestOutputs are the parts of a sparse tree a record offers to
+// another engine: the files, then the lists.
+func sparseTreeTestOutputs(sparse *core.GitSparseTree) []dagql.SelectedValueOutput {
+	return []dagql.SelectedValueOutput{
+		{Result: sparse.Root, Address: dagql.PersistedPartAddress{Part: "snapshot"}},
+		{Result: sparse.ListsDir, Address: dagql.PersistedPartAddress{Part: "snapshot"}},
+	}
+}
+
+// sparseTreeTestSource serves each part an offer names from the provider of
+// the directory path its value has: the sparse tree's lists are at / and its
+// files at /tree.
+type sparseTreeTestSource map[string]content.InfoReaderProvider
+
+func (sparseTreeTestSource) Available(dagql.PersistedPartOffer, time.Time) bool { return true }
+
+func (s sparseTreeTestSource) Provider(_ context.Context, offer dagql.PersistedPartOffer, _ *dagql.PartDemandState) content.InfoReaderProvider {
+	return s[offer.Value.Path]
+}
+
+// sparseTreeTestServing is what serves a sparse tree's two directories to an
+// engine that holds them only as another engine's record. Each provider counts
+// its reads, and fails them while its flag is set.
+type sparseTreeTestServing struct {
+	Tree, Lists         *testutil.Provider
+	TreeDown, ListsDown atomic.Bool
+}
+
+// serveSparseTree makes exported, which has the parts of
+// sparseTreeTestOutputs, the content b is served the sparse tree's two
+// directories from.
+func serveSparseTree(t *testing.T, b *transferTestEngine, exported *dagql.ExportedValues) *sparseTreeTestServing {
+	t.Helper()
+	require.Len(t, exported.Chains.Entries, 2, "the sparse tree's chain and its lists' are offered")
+	serving := &sparseTreeTestServing{}
+	down := func(flag *atomic.Bool) func(context.Context, ocispec.Descriptor) error {
+		return func(context.Context, ocispec.Descriptor) error {
+			if flag.Load() {
+				return errors.New("the sparse tree's content can't be had")
+			}
+			return nil
+		}
+	}
+	// The entries are in the order of the outputs.
+	serving.Tree = &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider, BeforeRead: down(&serving.TreeDown)}
+	serving.Lists = &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[1].Provider, BeforeRead: down(&serving.ListsDown)}
+	b.cache.SetPartContentSource(sparseTreeTestSource{"/tree": serving.Tree, "/": serving.Lists})
+	return serving
 }
 
 // sparseTreeTestEndSession ends a session, as a check's does.
@@ -139,10 +213,9 @@ func TestGitSparseTreeQuestionsReadNothingOfTheTreeInALaterSession(t *testing.T)
 	holder := e.session(t, "holder")
 	sparseTreeTestTrees(t, e, holder)
 
-	ask := func(ctx context.Context) dagql.ObjectResult[*core.Directory] {
+	ask := func(ctx context.Context) *core.GitSparseTree {
 		t.Helper()
-		root, full := sparseTreeTestTrees(t, e, ctx)
-		sparse := &core.GitSparseTree{Root: root}
+		sparse, full := sparseTreeTestTrees(t, e, ctx)
 		fs := &core.GitSparseTreeFS{Sparse: sparse, Full: full}
 
 		// The sparse tree holds dagger.toml, so it answers for it; it doesn't
@@ -154,19 +227,25 @@ func TestGitSparseTreeQuestionsReadNothingOfTheTreeInALaterSession(t *testing.T)
 		require.NoError(t, err)
 		require.True(t, exists, "a file only the full tree has is looked up there")
 
-		return root
+		return sparse
 	}
 
 	first := e.session(t, "first")
-	root := ask(first)
+	sparse := ask(first)
 	sparseTreeTestEndSession(t, e, "first")
 
 	second := e.session(t, "second")
-	rootID, ok := dagql.CacheResultNumber(root)
+	rootID, ok := dagql.CacheResultNumber(sparse.Root)
 	require.True(t, ok)
-	secondRootID, ok := dagql.CacheResultNumber(ask(second))
+	listsID, ok := dagql.CacheResultNumber(sparse.ListsDir)
+	require.True(t, ok)
+	secondSparse := ask(second)
+	secondRootID, ok := dagql.CacheResultNumber(secondSparse.Root)
+	require.True(t, ok)
+	secondListsID, ok := dagql.CacheResultNumber(secondSparse.ListsDir)
 	require.True(t, ok)
 	require.Equal(t, rootID, secondRootID, "the later session's tree is the engine's")
+	require.Equal(t, listsID, secondListsID, "and so are its lists")
 	// A read the later session makes of the full tree at its top, which the
 	// engine reports: the report would show a read of the sparse tree too.
 	_, full := sparseTreeTestTrees(t, e, second)
@@ -186,6 +265,7 @@ func TestGitSparseTreeQuestionsReadNothingOfTheTreeInALaterSession(t *testing.T)
 	}
 	require.Contains(t, secondReads, fullID, "the later session's read of the full tree is reported")
 	require.NotContains(t, secondReads, rootID, "the later session reads nothing of the sparse tree to learn what it holds")
+	require.NotContains(t, secondReads, listsID, "nor of its lists")
 }
 
 // A commit's path can be any bytes, not only UTF-8. A read that selects a file
@@ -201,25 +281,24 @@ func TestGitSparseReadFilesKeepsAPathsBytes(t *testing.T) {
 		{'a', "100644", oid, "outside/caf\xe9.txt", "Latin-1, as some commits name their files"},
 	})
 	ctx := e.session(t, "reader")
-	root, _ := sparseTreeTestTrees(t, e, ctx)
-	files, err := (&core.GitSparseTree{Root: root}).ReadFiles(ctx, "outside", core.CopyFilter{Include: []string{"*.txt"}})
+	sparse, _ := sparseTreeTestTrees(t, e, ctx)
+	files, err := sparse.ReadFiles(ctx, "outside", core.CopyFilter{Include: []string{"*.txt"}})
 	require.NoError(t, err)
 	require.Equal(t, []string{"100644 " + oid + " outside/caf\xe9.txt"}, files.Files)
 }
 
 // An engine served another engine's records gets that engine's answers to
 // detection's lookups in a Git workspace's sparse tree and never evaluates the
-// tree or reads any of its content, as an engine running a check that another
-// engine ran at the same commit is served them.
+// tree or its lists, or reads any of their content, as an engine running a
+// check that another engine ran at the same commit is served them.
 //
 // An answer can then send a read to the sparse tree on an engine that can't
-// get the tree's files, where reading the list from them would have failed and
-// sent the read to the full tree. Such a read reads the full tree, and never
-// fails: a lookup's own read the cache has no answer for, and a read of the
-// workspace's files, whose route comes from the list itself.
+// get what it holds. Such a read reads the full tree, and never fails: a
+// lookup's own read the cache has no answer for, a read of files the sparse
+// tree holds, which the lists route and the tree's files would serve, and a
+// read of files it doesn't, which the lists name.
 func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 	t.Parallel()
-	salt := transferTestSalt(t)
 	entries := []sparseTreeTestEntry{
 		{'f', "100644", strings.Repeat("1", 40), "dagger.toml", "[modules.mod]\nsource = \"mod\"\n"},
 		{'f', "100644", strings.Repeat("2", 40), "mod/dagger.json", `{"name": "mod"}`},
@@ -227,50 +306,51 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 		{'a', "100644", strings.Repeat("5", 40), "outside/z.txt", "only in the full tree"},
 		{'a', "100644", strings.Repeat("6", 40), "outside/y.txt", "only in the full tree"},
 	}
-	a := newTransferTestEngine(t, salt)
-	sparseTreeTestFixture(t, a, entries)
-	a1 := a.session(t, "a1")
-	rootA, _ := sparseTreeTestTrees(t, a, a1)
-	require.NoError(t, a.cache.Evaluate(a1, rootA))
-
-	// What A's session asked, as detection asks: the lookups of dagger.toml
-	// and big.bin, and dagger.toml's existence. It never read dagger.toml's
-	// contents.
-	sel := func(field string, args ...dagql.NamedInput) dagql.AnyResult {
+	// serve makes the tree on engine A, whose session asks the lookups
+	// detection does, and passes use an engine B that was served A's answers
+	// and holds the tree's directories only as A's record.
+	serve := func(t *testing.T, use func(b *transferTestEngine, b1 context.Context, serving *sparseTreeTestServing, sparse *core.GitSparseTree, full dagql.ObjectResult[*core.Directory])) {
 		t.Helper()
-		var res dagql.AnyResult
-		require.NoError(t, a.dag.Select(a1, rootA, &res, dagql.Selector{Field: field, Args: args}))
-		return res
-	}
-	path := func(p string) dagql.NamedInput { return dagql.NamedInput{Name: "path", Value: dagql.NewString(p)} }
-	roots := []dagql.AnyResult{
-		sel("__gitSparseCovers", path("dagger.toml")),
-		sel("__gitSparseCovers", path("mod/big.bin")),
-		sel("exists", path("dagger.toml")),
-	}
+		salt := transferTestSalt(t)
+		a := newTransferTestEngine(t, salt)
+		sparseTreeTestFixture(t, a, entries)
+		a1 := a.session(t, "a1")
+		sparseA, _ := sparseTreeTestTrees(t, a, a1)
+		require.NoError(t, a.cache.Evaluate(a1, sparseA.Root))
+		require.NoError(t, a.cache.Evaluate(a1, sparseA.ListsDir))
 
-	b := newTransferTestEngine(t, salt)
-	sparseTreeTestFixtureOn(t, b, entries, false)
-	selection := dagql.ValueSelection{
-		Roots:   roots,
-		Outputs: []dagql.SelectedValueOutput{{Result: rootA, Address: dagql.PersistedPartAddress{Part: "snapshot"}}},
-	}
-	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		require.Len(t, exported.Chains.Entries, 1, "the sparse tree's chain is offered")
-		var unavailable atomic.Bool
-		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider, BeforeRead: func(context.Context, ocispec.Descriptor) error {
-			if unavailable.Load() {
-				return errors.New("the sparse tree's content can't be had")
-			}
+		// What A's session asked, as detection asks: the lookups of dagger.toml
+		// and big.bin, and dagger.toml's existence. It never read dagger.toml's
+		// contents.
+		sel := func(from dagql.AnyObjectResult, field string, args ...dagql.NamedInput) dagql.AnyResult {
+			t.Helper()
+			var res dagql.AnyResult
+			require.NoError(t, a.dag.Select(a1, from, &res, dagql.Selector{Field: field, Args: args}))
+			return res
+		}
+		path := func(p string) dagql.NamedInput { return dagql.NamedInput{Name: "path", Value: dagql.NewString(p)} }
+		roots := []dagql.AnyResult{
+			sel(sparseA.ListsDir, "__gitSparseCovers", path("dagger.toml")),
+			sel(sparseA.ListsDir, "__gitSparseCovers", path("mod/big.bin")),
+			sel(sparseA.Root, "exists", path("dagger.toml")),
+		}
+
+		b := newTransferTestEngine(t, salt)
+		sparseTreeTestFixtureOn(t, b, entries, false)
+		selection := dagql.ValueSelection{Roots: roots, Outputs: sparseTreeTestOutputs(sparseA)}
+		require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
+			serving := serveSparseTree(t, b, exported)
+			b1 := b.session(t, "b1")
+			_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+			require.NoError(t, err)
+			sparse, full := sparseTreeTestTrees(t, b, b1)
+			use(b, b1, serving, sparse, full)
 			return nil
-		}}
-		b.cache.SetPartContentSource(fileContentsTestSource{provider})
-		b1 := b.session(t, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
-		require.NoError(t, err)
-
-		root, full := sparseTreeTestTrees(t, b, b1)
-		sparse := &core.GitSparseTree{Root: root}
+		}))
+	}
+	// lookups are detection's questions, which A's answers serve.
+	lookups := func(t *testing.T, b1 context.Context, serving *sparseTreeTestServing, sparse *core.GitSparseTree, full dagql.ObjectResult[*core.Directory]) *core.GitSparseTreeFS {
+		t.Helper()
 		fs := &core.GitSparseTreeFS{Sparse: sparse, Full: full}
 		_, exists, err := fs.Exists(b1, "dagger.toml")
 		require.NoError(t, err)
@@ -278,32 +358,64 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 		_, exists, err = fs.Exists(b1, "mod/big.bin")
 		require.NoError(t, err)
 		require.True(t, exists, "a file only the full tree has is looked up there")
-		require.Zero(t, provider.Reads.Load(), "no chain of the sparse tree's is read")
-		require.True(t, dagql.HasPendingLazyComputation(root), "the sparse tree is never evaluated")
-
-		// Now the tree's content can't be had. The cache's answer sends the
-		// read of dagger.toml's contents to the sparse tree, and it has no
-		// answer for that read itself: the full tree serves it.
-		unavailable.Store(true)
-		data, err := fs.ReadFile(b1, "dagger.toml")
-		require.NoError(t, err)
-		require.Equal(t, "[modules.mod]\nsource = \"mod\"\n", string(data))
-		// And a read of the workspace's files, whose route needs the list:
-		// one a tree of its own would serve, and one this tree would.
-		got, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "", core.CopyFilter{Include: []string{"outside/y.txt"}}, false)
-		require.NoError(t, err)
+		require.Zero(t, serving.Tree.Reads.Load(), "no file of the sparse tree is read")
+		require.Zero(t, serving.Lists.Reads.Load(), "nor its lists")
+		require.True(t, dagql.HasPendingLazyComputation(sparse.Root), "the sparse tree is never evaluated")
+		require.True(t, dagql.HasPendingLazyComputation(sparse.ListsDir), "nor are its lists")
+		return fs
+	}
+	// fullTree is whether a read came from the full tree.
+	fullTree := func(t *testing.T, got, full dagql.ObjectResult[*core.Directory]) {
+		t.Helper()
 		gotID, ok := dagql.CacheResultNumber(got)
 		require.True(t, ok)
 		fullID, ok := dagql.CacheResultNumber(full)
 		require.True(t, ok)
 		require.Equal(t, fullID, gotID, "the read comes from the full tree")
-		got, err = gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false)
-		require.NoError(t, err)
-		gotID, ok = dagql.CacheResultNumber(got)
-		require.True(t, ok)
-		require.Equal(t, fullID, gotID, "the planned read comes from the full tree")
-		return nil
-	}))
+	}
+
+	t.Run("the files can't be had", func(t *testing.T) {
+		t.Parallel()
+		serve(t, func(b *transferTestEngine, b1 context.Context, serving *sparseTreeTestServing, sparse *core.GitSparseTree, full dagql.ObjectResult[*core.Directory]) {
+			fs := lookups(t, b1, serving, sparse, full)
+
+			// The cache's answer sends the read of dagger.toml's contents to the
+			// sparse tree, and it has no answer for that read itself: the full
+			// tree serves it.
+			serving.TreeDown.Store(true)
+			data, err := fs.ReadFile(b1, "dagger.toml")
+			require.NoError(t, err)
+			require.Equal(t, "[modules.mod]\nsource = \"mod\"\n", string(data))
+			// And a read of the module's files, which the lists say the sparse
+			// tree holds: they come from the lists, and the tree's files that
+			// should serve it can't be had.
+			got, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false)
+			require.NoError(t, err)
+			fullTree(t, got, full)
+			require.Positive(t, serving.Lists.Reads.Load(), "the route came from the lists, fetched for it")
+		})
+	})
+
+	t.Run("neither can be had", func(t *testing.T) {
+		t.Parallel()
+		serve(t, func(b *transferTestEngine, b1 context.Context, serving *sparseTreeTestServing, sparse *core.GitSparseTree, full dagql.ObjectResult[*core.Directory]) {
+			fs := lookups(t, b1, serving, sparse, full)
+
+			serving.TreeDown.Store(true)
+			serving.ListsDown.Store(true)
+			data, err := fs.ReadFile(b1, "dagger.toml")
+			require.NoError(t, err)
+			require.Equal(t, "[modules.mod]\nsource = \"mod\"\n", string(data))
+			// A read of files the sparse tree doesn't hold, whose route needs the
+			// lists, and one of files it does.
+			got, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "", core.CopyFilter{Include: []string{"outside/y.txt"}}, false)
+			require.NoError(t, err)
+			fullTree(t, got, full)
+			got, err = gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false)
+			require.NoError(t, err)
+			fullTree(t, got, full)
+		})
+	})
 }
 
 // A read of a Git workspace's files that runs asks its sparse tree where it
@@ -324,13 +436,12 @@ func TestGitSparseReadsAreNotCalls(t *testing.T) {
 		{'a', "100644", strings.Repeat("5", 40), "outside/z.txt", "only in the full tree"},
 	})
 	ctx := e.session(t, "reader")
-	root, full := sparseTreeTestTrees(t, e, ctx)
+	sparse, full := sparseTreeTestTrees(t, e, ctx)
 
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	defer provider.Shutdown(context.WithoutCancel(ctx))
 	ctx, span := provider.Tracer("sparse-reads").Start(ctx, "reads")
-	sparse := &core.GitSparseTree{Root: root}
 	for i := range 20 {
 		source, err := sparse.ReadSource(ctx, "mod", core.CopyFilter{Include: []string{"dagger.json", fmt.Sprintf("main%d.go", i)}})
 		require.NoError(t, err)
@@ -368,9 +479,25 @@ func TestGitSparseReadsAreNotCalls(t *testing.T) {
 func sparseTreeTestWorkspace(t *testing.T, e *transferTestEngine, ctx context.Context, session string, edit func(*core.Workspace) *core.Workspace) dagql.ObjectResult[*core.Workspace] {
 	t.Helper()
 	sparse, full := sparseTreeTestTrees(t, e, ctx)
+	return sparseTreeTestWorkspaceOf(t, e, ctx, session, sparse, full, edit)
+}
+
+// sparseTreeTestWorkspaceOf is sparseTreeTestWorkspace over the trees a test
+// selected itself, and attaches the sparse tree it is given: the workspace holds
+// that tree's results from then on.
+func sparseTreeTestWorkspaceOf(
+	t *testing.T,
+	e *transferTestEngine,
+	ctx context.Context,
+	session string,
+	sparse *core.GitSparseTree,
+	full dagql.ObjectResult[*core.Directory],
+	edit func(*core.Workspace) *core.Workspace,
+) dagql.ObjectResult[*core.Workspace] {
+	t.Helper()
 	ws := &core.Workspace{}
 	ws.SetRootfs(full)
-	ws.SetSource(&core.WorkspaceSourceGitRef{Sparse: &core.GitSparseTree{Root: sparse}})
+	ws.SetSource(&core.WorkspaceSourceGitRef{Sparse: sparse})
 	if edit != nil {
 		ws = edit(ws)
 	}
@@ -489,8 +616,9 @@ func TestModuleLoadingOnAnEngineServedAnothersAnswers(t *testing.T) {
 	a := newTransferTestEngine(t, salt)
 	sparseTreeTestFixture(t, a, entries)
 	a1 := a.session(t, "a1")
-	rootA, _ := sparseTreeTestTrees(t, a, a1)
-	require.NoError(t, a.cache.Evaluate(a1, rootA))
+	sparseA, _ := sparseTreeTestTrees(t, a, a1)
+	require.NoError(t, a.cache.Evaluate(a1, sparseA.Root))
+	require.NoError(t, a.cache.Evaluate(a1, sparseA.ListsDir))
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	defer provider.Shutdown(context.WithoutCancel(a1))
@@ -533,22 +661,125 @@ func TestModuleLoadingOnAnEngineServedAnothersAnswers(t *testing.T) {
 
 	b := newTransferTestEngine(t, salt)
 	sparseTreeTestFixtureOn(t, b, entries, false)
-	selection := dagql.ValueSelection{
-		Roots:   roots,
-		Outputs: []dagql.SelectedValueOutput{{Result: rootA, Address: dagql.PersistedPartAddress{Part: "snapshot"}}},
-	}
+	selection := dagql.ValueSelection{Roots: roots, Outputs: sparseTreeTestOutputs(sparseA)}
 	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		require.Len(t, exported.Chains.Entries, 1, "the sparse tree's chain is offered")
-		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
-		b.cache.SetPartContentSource(fileContentsTestSource{provider})
+		serving := serveSparseTree(t, b, exported)
 		b1 := b.session(t, "b1")
 		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
 		require.NoError(t, err)
 
 		probe(t, sparseTreeTestModuleFS(sparseTreeTestWorkspace(t, b, b1, "b1", nil)), b1)
-		root, _ := sparseTreeTestTrees(t, b, b1)
-		require.Zero(t, provider.Reads.Load(), "no chain of the sparse tree's is read")
-		require.True(t, dagql.HasPendingLazyComputation(root), "the sparse tree is never evaluated")
+		sparse, _ := sparseTreeTestTrees(t, b, b1)
+		require.Zero(t, serving.Tree.Reads.Load(), "no file of the sparse tree is read")
+		require.Zero(t, serving.Lists.Reads.Load(), "nor its lists")
+		require.True(t, dagql.HasPendingLazyComputation(sparse.Root), "the sparse tree is never evaluated")
+		require.True(t, dagql.HasPendingLazyComputation(sparse.ListsDir), "nor are its lists")
+		return nil
+	}))
+}
+
+// A fresh engine that was served a Git workspace's record loads the workspace as
+// a session does: it selects the sparse tree's two directories, which are its
+// record's, and the load asks for the lists in the background. The workspace's
+// reads then carry the digests of the files they select, the same ones the
+// engine that made the record gave them, though that engine's files of the
+// commit are not here and are never fetched: a file, a filtered directory and a
+// subdirectory that filters nothing. Before the lists are held a read has no
+// digest, and runs as it would without one.
+func TestAFreshEngineNamesAWorkspacesReadsByItsListsAlone(t *testing.T) {
+	t.Parallel()
+	entries := []sparseTreeTestEntry{
+		{'f', "100644", strings.Repeat("1", 40), "dagger.toml", "[modules.mod]\nsource = \"mod\"\n"},
+		{'f', "100644", strings.Repeat("2", 40), "mod/dagger.json", `{"name": "mod"}`},
+		{'f', "100644", strings.Repeat("3", 40), "mod/main.go", "package main\n"},
+		{'f', "100644", strings.Repeat("4", 40), "mod/sub/x.txt", "x\n"},
+		{'a', "100644", strings.Repeat("5", 40), "mod/big.bin", "only in the full tree"},
+		{'a', "100644", strings.Repeat("6", 40), "outside/z.txt", "only in the full tree"},
+	}
+	reads := []struct {
+		name string
+		key  func(context.Context, dagql.ObjectResult[*core.Workspace], *dagql.CallRequest) error
+	}{
+		{"a file", func(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], req *dagql.CallRequest) error {
+			return workspaceFileReadCacheKey(ctx, ws, workspaceFileArgs{Path: "mod/dagger.json"}, req)
+		}},
+		{"a filtered directory", func(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], req *dagql.CallRequest) error {
+			return workspaceDirectoryReadCacheKey(ctx, ws, workspaceDirectoryArgs{Path: "mod", CopyFilter: core.CopyFilter{Include: []string{"dagger.json"}}}, req)
+		}},
+		{"an unfiltered subdirectory", func(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], req *dagql.CallRequest) error {
+			return workspaceDirectoryReadCacheKey(ctx, ws, workspaceDirectoryArgs{Path: "mod/sub"}, req)
+		}},
+	}
+	// manifestOf is the digest a read of ws is named by, as its call is keyed.
+	manifestOf := func(t *testing.T, ctx context.Context, ws dagql.ObjectResult[*core.Workspace], key func(context.Context, dagql.ObjectResult[*core.Workspace], *dagql.CallRequest) error) (digest.Digest, bool) {
+		t.Helper()
+		req := &dagql.CallRequest{ResultCall: &dagql.ResultCall{}}
+		require.NoError(t, key(ctx, ws, req))
+		for _, extra := range req.ExtraDigests {
+			if extra.Label == call.ExtraDigestLabelManifest {
+				return extra.Digest, true
+			}
+		}
+		return "", false
+	}
+
+	salt := transferTestSalt(t)
+	a := newTransferTestEngine(t, salt)
+	sparseTreeTestFixture(t, a, entries)
+	a1 := a.session(t, "a1")
+	sparseA, fullA := sparseTreeTestTrees(t, a, a1)
+	require.NoError(t, a.cache.Evaluate(a1, sparseA.Root))
+	require.NoError(t, a.cache.Evaluate(a1, sparseA.ListsDir))
+	wsA := sparseTreeTestWorkspaceOf(t, a, a1, "a1", sparseA, fullA, nil)
+	want := make([]digest.Digest, len(reads))
+	for i, read := range reads {
+		var ok bool
+		want[i], ok = manifestOf(t, a1, wsA, read.key)
+		require.True(t, ok, "the engine that made the tree names %s by its files", read.name)
+	}
+	require.Len(t, map[digest.Digest]bool{want[0]: true, want[1]: true, want[2]: true}, 3, "the three reads are named apart")
+
+	// What A's session kept of the tree's directories: the record B is served.
+	var covers dagql.AnyResult
+	require.NoError(t, a.dag.Select(a1, sparseA.ListsDir, &covers, dagql.Selector{Field: "__gitSparseCovers", Args: []dagql.NamedInput{{Name: "path", Value: dagql.NewString("dagger.toml")}}}))
+	var exists dagql.AnyResult
+	require.NoError(t, a.dag.Select(a1, sparseA.Root, &exists, dagql.Selector{Field: "exists", Args: []dagql.NamedInput{{Name: "path", Value: dagql.NewString("dagger.toml")}}}))
+
+	b := newTransferTestEngine(t, salt)
+	sparseTreeTestFixtureOn(t, b, entries, false)
+	selection := dagql.ValueSelection{Roots: []dagql.AnyResult{covers, exists}, Outputs: sparseTreeTestOutputs(sparseA)}
+	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
+		serving := serveSparseTree(t, b, exported)
+		b1 := b.session(t, "b1")
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+		require.NoError(t, err)
+
+		// The session loads the workspace: its trees are the record's, and the
+		// lists are asked for.
+		sparse, full := sparseTreeTestTrees(t, b, b1)
+		wsB := sparseTreeTestWorkspaceOf(t, b, b1, "b1", sparse, full, nil)
+		for _, read := range reads {
+			_, ok := manifestOf(t, b1, wsB, read.key)
+			require.False(t, ok, "%s has no digest before the lists are held, and runs as it does without one", read.name)
+		}
+		require.Zero(t, serving.Lists.Reads.Load(), "naming a read does not fetch the lists")
+		sparse.DemandLists(b1, b.dag)
+		held := func() bool {
+			_, held := sparse.ListsDir.Self().Snapshot.Peek()
+			return held
+		}
+		require.Eventually(t, held, 30*time.Second, 5*time.Millisecond, "the lists are fetched in the background")
+
+		for i, read := range reads {
+			got, ok := manifestOf(t, b1, wsB, read.key)
+			require.True(t, ok, "%s is named by its files once the lists are held", read.name)
+			require.Equal(t, want[i], got, "%s has the digest the engine that made the tree gave it", read.name)
+			t.Logf("%s: %s", read.name, got)
+		}
+		require.Positive(t, serving.Lists.Reads.Load(), "the lists came from the record's content")
+		require.Zero(t, serving.Tree.Reads.Load(), "no file of the sparse tree was read")
+		_, rootHeld := sparse.Root.Self().Snapshot.Peek()
+		require.False(t, rootHeld, "and the tree is not held")
 		return nil
 	}))
 }

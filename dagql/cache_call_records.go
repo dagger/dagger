@@ -33,6 +33,9 @@ import (
 type keptCall struct {
 	encoded string
 	id      callIdentity
+	// reads are what the call read, as its engines reported (cache_kept_reads.go),
+	// which go with the call. Guarded by egraphMu.
+	reads []*keptRead
 }
 
 // newKeptCall derives the call a span reports returning an entry of another
@@ -69,8 +72,9 @@ func decodeKeptCall(encoded string, request digest.Digest) (*keptCall, error) {
 }
 
 // keepCallLocked keeps kept, a call that returned entry, on entry, unless
-// the entry keeps a call of its term (keepTermCallLocked), and gives the
-// entry the expiry the span reports: as a local cache does when a call
+// the entry keeps a call of its term (keepTermCallLocked), and read, the
+// record of what the call read when its span reports one, on the call the entry
+// keeps of that term, and gives the entry the expiry the span reports: as a local cache does when a call
 // completes returning an existing entry, the entry's expiry is the earliest
 // of its calls'. A request digest names a
 // computation, not a completion, so a call already kept can still report a
@@ -119,7 +123,7 @@ func (res *sharedResult) keptCallsLocked() map[digest.Digest]*keptCall {
 	return res.calls.byRequest
 }
 
-func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *keptCall) bool {
+func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *keptCall, read *preparedKeptRead) bool {
 	if desc.Request == "" || desc.Request == desc.Recipe {
 		return false
 	}
@@ -133,7 +137,17 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 		changed = true
 	}
 	if kept != nil {
-		if _, ok := entry.keptCallsLocked()[kept.id.recipe]; !ok && c.keepTermCallLocked(entry, kept) {
+		// The call of kept's term the entry keeps after this, which is the one
+		// that stays whether kept or another: the cache matches a call by its
+		// term, so what kept read is what that call read.
+		call := entry.keptCallsLocked()[kept.id.recipe]
+		if call == nil {
+			var termChanged bool
+			if call, termChanged = c.keepTermCallLocked(entry, kept); termChanged {
+				changed = true
+			}
+		}
+		if read != nil && c.keepReadLocked(entry, call, read) {
 			changed = true
 		}
 	}
@@ -159,15 +173,21 @@ func (c *Cache) keepCallLocked(entry *sharedResult, desc RemoteHolding, kept *ke
 // (joinedTermCallsLocked) and indexes them again. A stored bundle of the entry
 // carries its kept calls, so a change to them stamps the entry, with a cause
 // that tells a term the bundle can send from one it can't, for diagnostics.
-// It reports whether it changed the entry's calls. Requires egraphMu for
-// writing.
-func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) bool {
+// It returns the call the entry keeps of kept's term, kept or the call kept
+// gave way to, and reports whether it changed the entry's calls. Requires
+// egraphMu for writing.
+func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) (*keptCall, bool) {
 	c.noteSavedEntryLocked(entry.id)
 	joined := false
 	calls := entry.callsStateLocked()
 	if calls.termIndex == nil {
 		terms, joinedCalls := c.joinedTermCallsLocked(entry)
 		for _, call := range joinedCalls {
+			// The call of a term is one call to the cache: the call that stays
+			// of the term is given what the dropped one read.
+			if stays := terms[c.keptCallTermKeyLocked(call)]; stays != nil {
+				c.moveKeptReadsLocked(call, stays)
+			}
 			c.dropKeptCallLocked(entry, call)
 		}
 		if len(joinedCalls) > 0 {
@@ -183,8 +203,9 @@ func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) bool {
 		// only when the kept call isn't one.
 		if otherRank := c.keptCallPlacementLocked(other); otherRank == placementOwnStored || c.keptCallPlacementLocked(kept) >= otherRank {
 			c.verifyCallTermIndexLocked(entry)
-			return joined
+			return other, joined
 		}
+		c.moveKeptReadsLocked(other, kept)
 		c.dropKeptCallLocked(entry, other)
 	}
 	cause := StampKeptCallNewTerm
@@ -199,7 +220,7 @@ func (c *Cache) keepTermCallLocked(entry *sharedResult, kept *keptCall) bool {
 	c.stampEntryLocked(entry, cause)
 	c.indexKeptCallLocked(entry, kept)
 	c.verifyCallTermIndexLocked(entry)
-	return true
+	return kept, true
 }
 
 // verifyCallTermIndexLocked, with verifyKeptCallTerms, checks entry's index
@@ -250,6 +271,8 @@ func (c *Cache) joinedTermCallsLocked(entry *sharedResult) (map[string]*keptCall
 // writing.
 func (c *Cache) dropKeptCallLocked(entry *sharedResult, kept *keptCall) {
 	c.noteSavedEntryLocked(entry.id)
+	c.releaseKeptReadsLocked(kept.reads)
+	kept.reads = nil
 	calls := entry.callsStateLocked()
 	delete(calls.byRequest, kept.id.recipe)
 	if calls.termIndex != nil {
@@ -349,7 +372,7 @@ func (c *Cache) storedBundleCallsLocked(build *storedBundleBuild, start, passedS
 				}
 				inputs[k] = build.ordinals[place.id]
 			}
-			build.bundle.Calls = append(build.bundle.Calls, TransferredCall{Call: chosen.encoded, Value: build.ordinals[res.id], Inputs: inputs})
+			build.bundle.Calls = append(build.bundle.Calls, TransferredCall{Call: chosen.encoded, Value: build.ordinals[res.id], Inputs: inputs, Reads: build.transferredKeptReads(chosen.reads)})
 		}
 	}
 	return nil

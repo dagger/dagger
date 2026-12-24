@@ -39,9 +39,15 @@ func requireNothingToSave(t *testing.T, ctx context.Context, c *Cache) {
 	require.Empty(t, entries, "entries a save would write")
 	require.Empty(t, snapshot.terms, "terms")
 	require.Empty(t, snapshot.classes, "classes")
+	require.Empty(t, snapshot.readTerms, "read terms")
+	require.Empty(t, snapshot.readPlans, "read plans")
+	require.Empty(t, snapshot.readSlots, "read plan slots")
 	require.Empty(t, snapshot.goneResults, "entries a save would delete")
 	require.Empty(t, snapshot.goneTerms, "terms a save would delete")
 	require.Empty(t, snapshot.goneClasses, "classes a save would delete")
+	require.Empty(t, snapshot.goneReadTerms, "read terms a save would delete")
+	require.Empty(t, snapshot.goneReadPlans, "read plans a save would delete")
+	require.Empty(t, snapshot.goneReadSlots, "read plan slots a save would delete")
 }
 
 // storedMeta is the value the store at c's database holds under key.
@@ -103,6 +109,8 @@ func TestAFollowerThatTakesOverIsTheStoresWriter(t *testing.T) {
 	w := newCatchUpWorld(t)
 
 	w.merge()
+	w.read(0, 0)
+	w.read(1, 1)
 	w.store(0)
 	w.unite(0, 2)
 	w.teach()
@@ -113,6 +121,7 @@ func TestAFollowerThatTakesOverIsTheStoresWriter(t *testing.T) {
 	// Its own changes, of every kind, are saved and followed.
 	w.merge()
 	w.store(1)
+	w.read(0, 2)
 	w.prune(0)
 	w.teach()
 	w.save()

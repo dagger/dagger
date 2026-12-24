@@ -59,6 +59,41 @@ type MirrorTermInput struct {
 	ProvenanceKind string
 }
 
+// MirrorReadPlan is a plan a read term reads by: its steps as JSON, by its
+// digest.
+type MirrorReadPlan struct {
+	Digest   string
+	PlanJSON []byte
+}
+
+// MirrorReadPlanSlot is a plan as one base holds it, with when the base last
+// used it.
+type MirrorReadPlanSlot struct {
+	BaseSelfDigest     string
+	PlanDigest         string
+	LastUsedAtUnixNano int64
+}
+
+// MirrorReadTerm is what one call of a module function read: its target, the
+// plan and the base it read by, and how many of its classes are those of its
+// inputs (the rest are its answers, in read_term_inputs). ReturnJSON is empty
+// for a call that is given the target itself.
+type MirrorReadTerm struct {
+	ID             int64
+	TargetResultID int64
+	BaseSelfDigest string
+	PlanDigest     string
+	NonRevCount    int64
+	ReturnJSON     []byte
+	OwnCall        bool
+}
+
+type MirrorReadTermInput struct {
+	ReadTermID     int64
+	Position       int64
+	InputEqClassID int64
+}
+
 type MirrorResultOutputEqClass struct {
 	ResultID  int64
 	EqClassID int64
@@ -73,6 +108,16 @@ type MirrorResultCall struct {
 	ResultID      int64
 	RequestDigest string
 	Call          string
+}
+
+// MirrorResultRead is a read record kept on an entry (the Cloud's): of the
+// calls that made it when CallRequest is empty, else of the call it names.
+type MirrorResultRead struct {
+	ResultID    int64
+	CallRequest string
+	ReadKey     string
+	PlanDigest  string
+	Reads       []byte
 }
 
 type MirrorResultTaught struct {
@@ -129,9 +174,14 @@ const (
 	mirrorInsertEqClassDigest
 	mirrorUpsertTerm
 	mirrorInsertTermInput
+	mirrorInsertReadPlan
+	mirrorUpsertReadPlanSlot
+	mirrorUpsertReadTerm
+	mirrorInsertReadTermInput
 	mirrorInsertResultOutputEqClass
 	mirrorInsertResultDep
 	mirrorInsertResultCall
+	mirrorInsertResultRead
 	mirrorInsertResultTaught
 	mirrorInsertPersistedEdge
 	mirrorInsertResultSnapshotLink
@@ -145,9 +195,14 @@ const (
 	mirrorDeleteEqClassDigests
 	mirrorDeleteTerm
 	mirrorDeleteTermInputs
+	mirrorDeleteReadPlan
+	mirrorDeleteReadPlanSlot
+	mirrorDeleteReadTerm
+	mirrorDeleteReadTermInputs
 	mirrorDeleteResultOutputEqClasses
 	mirrorDeleteResultDeps
 	mirrorDeleteResultCalls
+	mirrorDeleteResultReads
 	mirrorDeleteResultTaught
 	mirrorDeletePersistedEdge
 	mirrorDeleteResultSnapshotLinks
@@ -161,9 +216,14 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorInsertEqClassDigest:          insertMirrorEqClassDigest,
 	mirrorUpsertTerm:                   upsertMirrorTerm,
 	mirrorInsertTermInput:              insertMirrorTermInput,
+	mirrorInsertReadPlan:               insertMirrorReadPlan,
+	mirrorUpsertReadPlanSlot:           upsertMirrorReadPlanSlot,
+	mirrorUpsertReadTerm:               upsertMirrorReadTerm,
+	mirrorInsertReadTermInput:          insertMirrorReadTermInput,
 	mirrorInsertResultOutputEqClass:    insertMirrorResultOutputEqClass,
 	mirrorInsertResultDep:              insertMirrorResultDep,
 	mirrorInsertResultCall:             insertMirrorResultCall,
+	mirrorInsertResultRead:             insertMirrorResultRead,
 	mirrorInsertResultTaught:           insertMirrorResultTaught,
 	mirrorInsertPersistedEdge:          insertMirrorPersistedEdge,
 	mirrorInsertResultSnapshotLink:     insertMirrorResultSnapshotLink,
@@ -177,9 +237,14 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorDeleteEqClassDigests:         `DELETE FROM eq_class_digests WHERE eq_class_id = ?`,
 	mirrorDeleteTerm:                   `DELETE FROM terms WHERE id = ?`,
 	mirrorDeleteTermInputs:             `DELETE FROM term_inputs WHERE term_id = ?`,
+	mirrorDeleteReadPlan:               `DELETE FROM read_plans WHERE digest = ?`,
+	mirrorDeleteReadPlanSlot:           `DELETE FROM read_plan_slots WHERE base_self_digest = ? AND plan_digest = ?`,
+	mirrorDeleteReadTerm:               `DELETE FROM read_terms WHERE id = ?`,
+	mirrorDeleteReadTermInputs:         `DELETE FROM read_term_inputs WHERE read_term_id = ?`,
 	mirrorDeleteResultOutputEqClasses:  `DELETE FROM result_output_eq_classes WHERE result_id = ?`,
 	mirrorDeleteResultDeps:             `DELETE FROM result_deps WHERE parent_result_id = ?`,
 	mirrorDeleteResultCalls:            `DELETE FROM result_calls WHERE result_id = ?`,
+	mirrorDeleteResultReads:            `DELETE FROM result_reads WHERE result_id = ?`,
 	mirrorDeleteResultTaught:           `DELETE FROM result_taught WHERE result_id = ?`,
 	mirrorDeletePersistedEdge:          `DELETE FROM persisted_edges WHERE result_id = ?`,
 	mirrorDeleteResultSnapshotLinks:    `DELETE FROM result_snapshot_links WHERE result_id = ?`,
@@ -262,6 +327,22 @@ func (q *Queries) DeleteMirrorTermInputs(ctx context.Context, termID int64) erro
 	return q.execWrite(ctx, mirrorDeleteTermInputs, termID)
 }
 
+func (q *Queries) DeleteMirrorReadPlan(ctx context.Context, digest string) error {
+	return q.execWrite(ctx, mirrorDeleteReadPlan, digest)
+}
+
+func (q *Queries) DeleteMirrorReadPlanSlot(ctx context.Context, baseSelfDigest, planDigest string) error {
+	return q.execWrite(ctx, mirrorDeleteReadPlanSlot, baseSelfDigest, planDigest)
+}
+
+func (q *Queries) DeleteMirrorReadTerm(ctx context.Context, id int64) error {
+	return q.execWrite(ctx, mirrorDeleteReadTerm, id)
+}
+
+func (q *Queries) DeleteMirrorReadTermInputs(ctx context.Context, readTermID int64) error {
+	return q.execWrite(ctx, mirrorDeleteReadTermInputs, readTermID)
+}
+
 func (q *Queries) DeleteMirrorResultOutputEqClasses(ctx context.Context, resultID int64) error {
 	return q.execWrite(ctx, mirrorDeleteResultOutputEqClasses, resultID)
 }
@@ -272,6 +353,10 @@ func (q *Queries) DeleteMirrorResultDeps(ctx context.Context, parentResultID int
 
 func (q *Queries) DeleteMirrorResultCalls(ctx context.Context, resultID int64) error {
 	return q.execWrite(ctx, mirrorDeleteResultCalls, resultID)
+}
+
+func (q *Queries) DeleteMirrorResultReads(ctx context.Context, resultID int64) error {
+	return q.execWrite(ctx, mirrorDeleteResultReads, resultID)
 }
 
 func (q *Queries) DeleteMirrorResultTaught(ctx context.Context, resultID int64) error {
@@ -370,6 +455,57 @@ func (q *Queries) InsertMirrorTermInput(ctx context.Context, arg MirrorTermInput
 	return q.execWrite(ctx, mirrorInsertTermInput, arg.TermID, arg.Position, arg.InputEqClassID, arg.ProvenanceKind)
 }
 
+const insertMirrorReadPlan = `
+INSERT INTO read_plans (digest, plan_json) VALUES (?, ?)
+ON CONFLICT (digest) DO UPDATE SET plan_json = excluded.plan_json
+`
+
+// InsertMirrorReadPlan writes a plan. A plan's digest is of its steps, so a row
+// the database holds is the same plan, unless it is one a restore could not
+// read, which the write replaces.
+func (q *Queries) InsertMirrorReadPlan(ctx context.Context, arg MirrorReadPlan) error {
+	return q.execWrite(ctx, mirrorInsertReadPlan, arg.Digest, arg.PlanJSON)
+}
+
+const upsertMirrorReadPlanSlot = `
+INSERT INTO read_plan_slots (base_self_digest, plan_digest, last_used_at_unix_nano) VALUES (?, ?, ?)
+ON CONFLICT (base_self_digest, plan_digest) DO UPDATE SET
+	last_used_at_unix_nano = excluded.last_used_at_unix_nano
+`
+
+func (q *Queries) UpsertMirrorReadPlanSlot(ctx context.Context, arg MirrorReadPlanSlot) error {
+	return q.execWrite(ctx, mirrorUpsertReadPlanSlot, arg.BaseSelfDigest, arg.PlanDigest, arg.LastUsedAtUnixNano)
+}
+
+const upsertMirrorReadTerm = `
+INSERT INTO read_terms (id, target_result_id, base_self_digest, plan_digest, non_rev_count, return_json, own_call) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (id) DO UPDATE SET
+	target_result_id = excluded.target_result_id,
+	base_self_digest = excluded.base_self_digest,
+	plan_digest = excluded.plan_digest,
+	non_rev_count = excluded.non_rev_count,
+	return_json = excluded.return_json,
+	own_call = excluded.own_call
+`
+
+// UpsertMirrorReadTerm writes a read term's row. A term with no return writes
+// an empty one: the column is never null.
+func (q *Queries) UpsertMirrorReadTerm(ctx context.Context, arg MirrorReadTerm) error {
+	ret := arg.ReturnJSON
+	if ret == nil {
+		ret = []byte{}
+	}
+	return q.execWrite(ctx, mirrorUpsertReadTerm, arg.ID, arg.TargetResultID, arg.BaseSelfDigest, arg.PlanDigest, arg.NonRevCount, ret, arg.OwnCall)
+}
+
+const insertMirrorReadTermInput = `
+INSERT INTO read_term_inputs (read_term_id, position, input_eq_class_id) VALUES (?, ?, ?)
+`
+
+func (q *Queries) InsertMirrorReadTermInput(ctx context.Context, arg MirrorReadTermInput) error {
+	return q.execWrite(ctx, mirrorInsertReadTermInput, arg.ReadTermID, arg.Position, arg.InputEqClassID)
+}
+
 const insertMirrorResultOutputEqClass = `
 INSERT INTO result_output_eq_classes (result_id, eq_class_id) VALUES (?, ?)
 `
@@ -392,6 +528,14 @@ INSERT INTO result_calls (result_id, request_digest, call) VALUES (?, ?, ?)
 
 func (q *Queries) InsertMirrorResultCall(ctx context.Context, arg MirrorResultCall) error {
 	return q.execWrite(ctx, mirrorInsertResultCall, arg.ResultID, arg.RequestDigest, arg.Call)
+}
+
+const insertMirrorResultRead = `
+INSERT INTO result_reads (result_id, call_request, read_key, plan_digest, reads) VALUES (?, ?, ?, ?, ?)
+`
+
+func (q *Queries) InsertMirrorResultRead(ctx context.Context, arg MirrorResultRead) error {
+	return q.execWrite(ctx, mirrorInsertResultRead, arg.ResultID, arg.CallRequest, arg.ReadKey, arg.PlanDigest, arg.Reads)
 }
 
 const insertMirrorResultTaught = `
@@ -556,6 +700,27 @@ func (q *Queries) ListMirrorResultCalls(ctx context.Context) ([]MirrorResultCall
 	return out, rows.Err()
 }
 
+const listMirrorResultReads = `
+SELECT result_id, call_request, read_key, plan_digest, reads FROM result_reads
+`
+
+func (q *Queries) ListMirrorResultReads(ctx context.Context) ([]MirrorResultRead, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorResultReads)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorResultRead
+	for rows.Next() {
+		var row MirrorResultRead
+		if err := rows.Scan(&row.ResultID, &row.CallRequest, &row.ReadKey, &row.PlanDigest, &row.Reads); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 const listMirrorResultTaught = `
 SELECT result_id, position, digest, given FROM result_taught ORDER BY result_id, position
 `
@@ -648,6 +813,82 @@ func (q *Queries) ListMirrorTermInputs(ctx context.Context) ([]MirrorTermInput, 
 	for rows.Next() {
 		var row MirrorTermInput
 		if err := rows.Scan(&row.TermID, &row.Position, &row.InputEqClassID, &row.ProvenanceKind); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorReadPlans = `SELECT digest, plan_json FROM read_plans`
+
+func (q *Queries) ListMirrorReadPlans(ctx context.Context) ([]MirrorReadPlan, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorReadPlans)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorReadPlan
+	for rows.Next() {
+		var row MirrorReadPlan
+		if err := rows.Scan(&row.Digest, &row.PlanJSON); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorReadPlanSlots = `SELECT base_self_digest, plan_digest, last_used_at_unix_nano FROM read_plan_slots`
+
+func (q *Queries) ListMirrorReadPlanSlots(ctx context.Context) ([]MirrorReadPlanSlot, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorReadPlanSlots)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorReadPlanSlot
+	for rows.Next() {
+		var row MirrorReadPlanSlot
+		if err := rows.Scan(&row.BaseSelfDigest, &row.PlanDigest, &row.LastUsedAtUnixNano); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorReadTerms = `SELECT id, target_result_id, base_self_digest, plan_digest, non_rev_count, return_json, own_call FROM read_terms`
+
+func (q *Queries) ListMirrorReadTerms(ctx context.Context) ([]MirrorReadTerm, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorReadTerms)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorReadTerm
+	for rows.Next() {
+		var row MirrorReadTerm
+		if err := rows.Scan(&row.ID, &row.TargetResultID, &row.BaseSelfDigest, &row.PlanDigest, &row.NonRevCount, &row.ReturnJSON, &row.OwnCall); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorReadTermInputs = `SELECT read_term_id, position, input_eq_class_id FROM read_term_inputs`
+
+func (q *Queries) ListMirrorReadTermInputs(ctx context.Context) ([]MirrorReadTermInput, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorReadTermInputs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorReadTermInput
+	for rows.Next() {
+		var row MirrorReadTermInput
+		if err := rows.Scan(&row.ReadTermID, &row.Position, &row.InputEqClassID); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

@@ -111,6 +111,7 @@ func (sdk *dangSDK) Codegen(
 	ctx context.Context,
 	deps *core.SchemaBuilder,
 	source dagql.ObjectResult[*core.ModuleSource],
+	_ bool,
 ) (_ *core.GeneratedCode, rerr error) {
 	return &core.GeneratedCode{
 		// no-op

@@ -204,6 +204,8 @@ func NewServer[T Typed](_ context.Context, root T) (*Server, error) {
 				},
 			),
 			DoNotCache: "There's no point caching the loading call of an ID vs. letting the ID's calls cache on their own.",
+			// the result is the one the ID names
+			ReadMetadata: ReadMetadata{HandleIdentity: true},
 		},
 		func(ctx context.Context, _ AnyResult, args map[string]Input) (AnyResult, error) {
 			idable, ok := args["id"].(IDable)
@@ -2951,6 +2953,21 @@ type Selector struct {
 	Args  []NamedInput
 	Nth   int
 	View  call.View
+
+	// ReadVerifyNoExec asks that the call be answered from the cache alone:
+	// if it would have to run anything, it fails with a miss instead. It is
+	// copied onto the call's request only (CallRequest.ReadVerifyNoExec), never
+	// onto the context, so nothing that does run inherits it.
+	ReadVerifyNoExec bool
+
+	// ReadVerifyManifest asks for the same, but only for a call whose field
+	// gave it a manifest digest (call.ExtraDigestLabelManifest). Such a call
+	// is found by that digest when the cache holds a result of the same files.
+	// When it holds none, running the call would read the files to find out
+	// whether they are those of a record, which a caller checking a record
+	// against them has no need of: the miss carries the digest, which a record
+	// holds or does not.
+	ReadVerifyManifest bool
 }
 
 func (sel Selector) String() string {

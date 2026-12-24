@@ -14,15 +14,21 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/layercopy"
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -40,8 +46,8 @@ func (s *sparseManifestTestServer) Server(context.Context) (*dagql.Server, error
 	return s.srv, nil
 }
 
-// TestGitSparseTreeManifestOfAMergedRecord reads the manifest of a sparse tree
-// this engine holds only as another engine's record, as a question about it
+// TestGitSparseTreeManifestOfAMergedRecord reads the manifest of the lists of a
+// sparse tree this engine holds only as another engine's record, as a question about it
 // that misses does when loading a workspace asks it: from a context with no
 // dagql server. Failing here leaves the workspace reading its full checkout,
 // whatever the sparse tree holds.
@@ -51,7 +57,7 @@ func TestGitSparseTreeManifestOfAMergedRecord(t *testing.T) {
 	bctx, b, bsrv := transferCache(t, bStore, filepath.Join(t.TempDir(), "b.db"), "b")
 
 	ref, _ := aStore.Build(t, nil, gitSparseManifestFile, "fdagger.toml\x00agone.txt\x00")
-	original := attachTransferObject(t, actx, a, asrv, "a", "sparseTree", partTestDirectory(ref, "/"+gitSparseTreeDir))
+	original := attachTransferObject(t, actx, a, asrv, "a", "sparseLists", partTestDirectory(ref, "/"))
 	require.NoError(t, a.Evaluate(actx, original))
 
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{
@@ -83,19 +89,63 @@ func TestGitSparseTreeManifestOfAMergedRecord(t *testing.T) {
 	}))
 }
 
+// partPathContentSource serves each part an offer names from the provider of
+// the directory path its value has, so that a test whose parts are directories
+// at different paths counts what is read of each.
+type partPathContentSource map[string]content.InfoReaderProvider
+
+func (partPathContentSource) Available(dagql.PersistedPartOffer, time.Time) bool { return true }
+
+func (s partPathContentSource) Provider(_ context.Context, offer dagql.PersistedPartOffer, _ *dagql.PartDemandState) content.InfoReaderProvider {
+	return s[offer.Value.Path]
+}
+
+// mergedGitWorkspace is what serves the sparse tree of a Git workspace merged
+// from another cache: a provider of the lists' content and one of the tree's
+// files, each counting its reads, and failing them while its flag is set.
+type mergedGitWorkspace struct {
+	Lists, Tree         *testutil.Provider
+	ListsDown, TreeDown atomic.Bool
+	// ListsBlocked makes a read of the lists wait until its context is done.
+	ListsBlocked atomic.Bool
+}
+
+// mergedGitEnv is the engine that merged a Git workspace, and the workspace as
+// that engine loaded it.
+type mergedGitEnv struct {
+	Ctx   context.Context
+	Store *testutil.Store
+	Cache *dagql.Cache
+	Srv   *dagql.Server
+	Ws    *Workspace
+	// ID is the workspace's result number in the engine, and Path the file of
+	// the engine's persistence.
+	ID   uint64
+	Path string
+}
+
+// The commit's tree as a merged Git workspace's lists hold it: dagger.toml is in
+// the sparse tree and gone.txt only in the full one.
+const (
+	mergedGitManifest = "fdagger.toml\x00agone.txt\x00"
+	mergedGitObjects  = "100644 1111111111111111111111111111111111111111 dagger.toml\x00100644 2222222222222222222222222222222222222222 gone.txt\x00"
+)
+
 // withMergedGitWorkspace merges a Git workspace's record, with its sparse tree,
 // from one cache into another, and passes use the workspace as the receiving
-// engine loads it. Its sparse tree's content comes through the provider
-// wrapProvider makes.
+// engine loads it. The lists and the files of the sparse tree are two
+// directories, each served by a provider of m, which may fail its reads from
+// the start.
 func withMergedGitWorkspace(
 	t *testing.T,
-	wrapProvider func(content.InfoReaderProvider) content.InfoReaderProvider,
-	use func(ctx context.Context, bStore *testutil.Store, cache *dagql.Cache, srv *dagql.Server, ws *Workspace),
+	m *mergedGitWorkspace,
+	use func(env *mergedGitEnv),
 ) {
 	t.Helper()
 	aStore, bStore := testutil.NewStore(t), testutil.NewStore(t)
 	actx, a, asrv := transferCache(t, aStore, filepath.Join(t.TempDir(), "a.db"), "a")
-	bctx, b, bsrv := transferCache(t, bStore, filepath.Join(t.TempDir(), "b.db"), "b")
+	bPath := filepath.Join(t.TempDir(), "b.db")
+	bctx, b, bsrv := transferCache(t, bStore, bPath, "b")
 	for _, srv := range []*dagql.Server{asrv, bsrv} {
 		srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{}))
 		srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRef]{}))
@@ -109,26 +159,57 @@ func withMergedGitWorkspace(
 	gitRef := &gitutil.Ref{SHA: strings.Repeat("a", 40)}
 	ref := attachTransferObject(t, actx, a, asrv, "a", "ref", &GitRef{Repo: repo, Ref: gitRef, Backend: &RemoteGitRef{Ref: gitRef, repo: remote}})
 
-	snapshot, _ := aStore.Build(t, nil, gitSparseManifestFile, "fdagger.toml\x00agone.txt\x00")
-	root := attachTransferObject(t, actx, a, asrv, "a", "sparseTree", partTestDirectory(snapshot, "/"+gitSparseTreeDir))
+	listsSnapshot, _ := aStore.BuildWith(t, nil, func(root string) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseManifestFile), []byte(mergedGitManifest), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseObjectsFile), []byte(mergedGitObjects), 0o644))
+	})
+	treeSnapshot, _ := aStore.BuildWith(t, nil, func(root string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, gitSparseTreeDir), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseTreeDir, "dagger.toml"), []byte("from the sparse tree"), 0o644))
+	})
+	lists := attachTransferObject(t, actx, a, asrv, "a", "sparseLists", partTestDirectory(listsSnapshot, "/"))
+	root := attachTransferObject(t, actx, a, asrv, "a", "sparseTree", partTestDirectory(treeSnapshot, "/"+gitSparseTreeDir))
+	require.NoError(t, a.Evaluate(actx, lists))
 	require.NoError(t, a.Evaluate(actx, root))
 
 	ws := &Workspace{Address: "https://example.com/repo.git", Cwd: "."}
-	ws.SetSource(&WorkspaceSourceGitRef{Ref: ref.Result, Sparse: &GitSparseTree{Root: root}})
+	ws.SetSource(&WorkspaceSourceGitRef{Ref: ref.Result, Sparse: &GitSparseTree{Root: root, ListsDir: lists}})
 	original := attachTransferObject(t, actx, a, asrv, "a", "workspace", ws)
 
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{
-		Roots:   []dagql.AnyResult{original},
-		Outputs: []dagql.SelectedValueOutput{{Result: root, Address: dagql.PersistedPartAddress{Part: "snapshot"}}},
+		Roots: []dagql.AnyResult{original},
+		Outputs: []dagql.SelectedValueOutput{
+			{Result: root, Address: dagql.PersistedPartAddress{Part: "snapshot"}},
+			{Result: lists, Address: dagql.PersistedPartAddress{Part: "snapshot"}},
+		},
 	}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		require.Len(t, exported.Chains.Entries, 1)
-		b.SetPartContentSource(partTestContentSource{wrapProvider(exported.Chains.Entries[0].Provider)})
+		require.Len(t, exported.Chains.Entries, 2, "the tree's chain and the lists' are offered")
+		down := func(flag *atomic.Bool) func(context.Context, ocispec.Descriptor) error {
+			return func(context.Context, ocispec.Descriptor) error {
+				if flag.Load() {
+					return errPartInjectedProvider
+				}
+				return nil
+			}
+		}
+		// The entries are in the order of the outputs.
+		m.Tree = &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider, BeforeRead: down(&m.TreeDown)}
+		m.Lists = &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[1].Provider, BeforeRead: func(ctx context.Context, desc ocispec.Descriptor) error {
+			if m.ListsBlocked.Load() {
+				<-ctx.Done()
+				return context.Cause(ctx)
+			}
+			return down(&m.ListsDown)(ctx, desc)
+		}}
+		b.SetPartContentSource(partPathContentSource{"/" + gitSparseTreeDir: m.Tree, "/": m.Lists})
 		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
 		require.NoError(t, err)
 		imported := reply.Imported()
-		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
+		// A result is decoded on the server it is given, and the context of the
+		// load may carry none.
+		loaded, err := b.LoadResultByResultID(dagql.ContextWithServer(bctx, nil), "", bsrv, imported[0].ResultID)
 		require.NoError(t, err)
-		use(bctx, bStore, b, bsrv, loaded.(dagql.ObjectResult[*Workspace]).Self())
+		use(&mergedGitEnv{Ctx: bctx, Store: bStore, Cache: b, Srv: bsrv, Ws: loaded.(dagql.ObjectResult[*Workspace]).Self(), ID: imported[0].ResultID, Path: bPath})
 		return nil
 	}))
 }
@@ -139,34 +220,33 @@ func withMergedGitWorkspace(
 // tree, the workspace reads its config from the full tree, which checks the
 // whole repository out.
 func TestGitWorkspaceKeepsItsSparseTreeInAMergedRecord(t *testing.T) {
-	withMergedGitWorkspace(t, func(provider content.InfoReaderProvider) content.InfoReaderProvider {
-		return provider
-	}, func(ctx context.Context, _ *testutil.Store, _ *dagql.Cache, _ *dagql.Server, ws *Workspace) {
-		sparse, ok := ws.GitSparseTree()
+	t.Parallel()
+	withMergedGitWorkspace(t, &mergedGitWorkspace{}, func(env *mergedGitEnv) {
+		ctx := env.Ctx
+		sparse, ok := env.Ws.GitSparseTree()
 		require.True(t, ok, "a merged Git workspace must keep its sparse tree")
-		covered, err := GitSparseTreeCovers(ctx, sparse.Root, "dagger.toml")
+		covered, err := GitSparseTreeCovers(ctx, sparse.ListsDir, "dagger.toml")
 		require.NoError(t, err)
 		require.True(t, covered)
-		covered, err = GitSparseTreeCovers(ctx, sparse.Root, "gone.txt")
+		covered, err = GitSparseTreeCovers(ctx, sparse.ListsDir, "gone.txt")
 		require.NoError(t, err)
 		require.False(t, covered)
 	})
 }
 
 // TestGitWorkspaceReadsFullTreeWithoutSparseContent checks a merged workspace
-// whose sparse tree's content can't be had: its reads must come from the full
-// tree, with its files, and not fail. The record promises content the engine
-// doesn't hold yet, so this is where a merged sparse tree can let a read down.
+// whose sparse tree's content can't be had, its lists or its files: its reads
+// must come from the full tree, with its files, and not fail. The record
+// promises content the engine doesn't hold yet, so this is where a merged
+// sparse tree can let a read down.
 func TestGitWorkspaceReadsFullTreeWithoutSparseContent(t *testing.T) {
-	withMergedGitWorkspace(t, func(provider content.InfoReaderProvider) content.InfoReaderProvider {
-		return &testutil.Provider{
-			InfoReaderProvider: provider,
-			BeforeRead: func(context.Context, ocispec.Descriptor) error {
-				return errPartInjectedProvider
-			},
-		}
-	}, func(ctx context.Context, bStore *testutil.Store, cache *dagql.Cache, srv *dagql.Server, ws *Workspace) {
-		sparse, ok := ws.GitSparseTree()
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsDown.Store(true)
+	m.TreeDown.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		ctx, bStore, cache, srv := env.Ctx, env.Store, env.Cache, env.Srv
+		sparse, ok := env.Ws.GitSparseTree()
 		require.True(t, ok, "a merged Git workspace must keep its sparse tree")
 		installGitSparseTreeQuestions(srv)
 
@@ -194,6 +274,216 @@ func TestGitWorkspaceReadsFullTreeWithoutSparseContent(t *testing.T) {
 			_, err := sparse.ReadSource(ctx, ".", CopyFilter{Include: []string{"dagger.toml"}})
 			require.ErrorIs(t, err, errPartInjectedProvider)
 		}
+	})
+}
+
+// listsHeld is whether the engine holds the lists' snapshot of sparse.
+func listsHeld(sparse *GitSparseTree) bool {
+	_, held := sparse.ListsDir.Self().Snapshot.Peek()
+	return held
+}
+
+// treeHeld is whether the engine holds the files' snapshot of sparse.
+func treeHeld(sparse *GitSparseTree) bool {
+	_, held := sparse.Root.Self().Snapshot.Peek()
+	return held
+}
+
+// mergedGitFileDigest is what names a read of dagger.toml by its file, as the
+// lists of the merged workspaces hold it.
+func mergedGitFileDigest(t *testing.T) digest.Digest {
+	t.Helper()
+	want, ok := gitSparseTestManifest(
+		gitSparseTestEntry{gitModeFile, strings.Repeat("1", 40), "dagger.toml"},
+		gitSparseTestEntry{gitModeFile, strings.Repeat("2", 40), "gone.txt"},
+	).fileDigest("dagger.toml")
+	require.True(t, ok)
+	return want
+}
+
+// A Git workspace merged from another cache is loaded as a session loads it,
+// and loading asks for the lists of its sparse tree in the background. The
+// lists are small compared with the tree's files, so the engine comes to hold them
+// without reading any of the files, and names a read of the workspace by the
+// files it selects as the engine that made the record did. Until the lists
+// are held, a read has no such name and runs as it does without one.
+func TestGitWorkspaceHoldsItsListsWithoutItsFilesAfterAMerge(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		ctx := env.Ctx
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		require.Eventually(t, func() bool { return listsHeld(sparse) }, 30*time.Second, 5*time.Millisecond, "the lists are asked for when the workspace is loaded")
+		require.Positive(t, m.Lists.Reads.Load(), "they came from the record's content")
+		require.False(t, treeHeld(sparse), "the tree's files are not held")
+
+		got, ok := sparse.FileDigest(ctx, "dagger.toml")
+		require.True(t, ok, "a read is named by the files it selects once the lists are held")
+		require.Equal(t, mergedGitFileDigest(t), got)
+		_, ok = sparse.CopyDigest(ctx, "", CopyFilter{Include: []string{"*.toml"}}, false)
+		require.True(t, ok)
+		require.Zero(t, m.Tree.Reads.Load(), "naming reads read none of the tree's files")
+		require.False(t, treeHeld(sparse))
+	})
+}
+
+// The lists are asked for once. A call that finds them not held starts no
+// second fetch, which a workspace's every read would make, and one that can't
+// get them leaves the reads that ask unnamed. A fetch that failed doesn't
+// stop a tree that is loaded again from asking: it is not held, and the next
+// load asks.
+func TestGitWorkspaceAsksForItsListsOnce(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsDown.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		ctx := env.Ctx
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		require.Eventually(t, func() bool { return m.Lists.Reads.Load() > 0 }, 30*time.Second, 5*time.Millisecond, "loading asked for the lists")
+		// Wait until the attempt that failed has stopped reading.
+		var last int64
+		var still int
+		require.Eventually(t, func() bool {
+			now := m.Lists.Reads.Load()
+			if now == last {
+				still++
+			} else {
+				still = 0
+			}
+			last = now
+			return still >= 3
+		}, 30*time.Second, 100*time.Millisecond)
+		attempts := m.Lists.Reads.Load()
+		require.False(t, listsHeld(sparse))
+		_, ok = sparse.FileDigest(ctx, "dagger.toml")
+		require.False(t, ok, "a read has no name where the lists are not held")
+
+		for range 5 {
+			sparse.DemandLists(ctx, env.Srv)
+			_, ok = sparse.FileDigest(ctx, "dagger.toml")
+			require.False(t, ok)
+		}
+		require.Never(t, func() bool { return m.Lists.Reads.Load() > attempts }, 500*time.Millisecond, 10*time.Millisecond, "the lists were asked for again")
+
+		// The tree as another load makes it asks again, and gets them now.
+		m.ListsDown.Store(false)
+		reloaded := &GitSparseTree{Root: sparse.Root, ListsDir: sparse.ListsDir}
+		reloaded.DemandLists(ctx, env.Srv)
+		require.Eventually(t, func() bool { return listsHeld(reloaded) }, 30*time.Second, 5*time.Millisecond)
+		got, ok := reloaded.FileDigest(ctx, "dagger.toml")
+		require.True(t, ok)
+		require.Equal(t, mergedGitFileDigest(t), got)
+		require.Zero(t, m.Tree.Reads.Load())
+	})
+}
+
+// requestScopeContext is ctx as a request of the engine has it: under a scope
+// that holds a lease of the request, which the caller releases when the request
+// returns.
+func requestScopeContext(t *testing.T, ctx context.Context, session string) (context.Context, *engine.ClientLifecycleLease) {
+	t.Helper()
+	var newLease func(engine.ClientLeaseKind, string) *engine.ClientLifecycleLease
+	newLease = func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease {
+		return engine.NewClientLifecycleLease(kind, owner, nil, func(kind engine.ClientLeaseKind, owner string) (*engine.ClientLifecycleLease, error) {
+			return newLease(kind, owner), nil
+		})
+	}
+	request := newLease(engine.ClientLeaseRequest, "request")
+	scope, err := engine.NewClientScope(&engine.ClientMetadata{ClientID: session, SessionID: session}, request)
+	require.NoError(t, err)
+	scoped, err := engine.ContextWithClientScope(ctx, scope)
+	require.NoError(t, err)
+	return scoped, request
+}
+
+// The request that loads a workspace returns before the lists are fetched, and
+// releases its lease of the client's scope. The fetch holds one of its own, which
+// it took while the request's was held, so that the lists are had all the same.
+func TestGitWorkspaceAsksForItsListsAfterItsRequestReturns(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsDown.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		// The load's own attempt has failed and stopped.
+		var last int64
+		var still int
+		require.Eventually(t, func() bool {
+			now := m.Lists.Reads.Load()
+			if now > 0 && now == last {
+				still++
+			} else {
+				still = 0
+			}
+			last = now
+			return still >= 3
+		}, 30*time.Second, 100*time.Millisecond)
+		require.False(t, listsHeld(sparse))
+		m.ListsDown.Store(false)
+
+		ctx, request := requestScopeContext(t, env.Ctx, "b")
+		fresh := &GitSparseTree{Root: sparse.Root, ListsDir: sparse.ListsDir}
+		fresh.DemandLists(ctx, env.Srv)
+		request.Release()
+		require.Eventually(t, func() bool { return listsHeld(fresh) }, 30*time.Second, 5*time.Millisecond, "the fetch outlives the request that asked for it")
+	})
+}
+
+// A fetch of the lists that has stalled doesn't hold the release of its
+// session: the release waits for every operation of the session, so the fetch
+// ends when the release starts.
+func TestGitWorkspaceDoesNotHoldItsSessionForItsLists(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	m.ListsBlocked.Store(true)
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		require.Eventually(t, func() bool { return m.Lists.Reads.Load() > 0 }, 30*time.Second, 5*time.Millisecond, "loading asked for the lists, and the fetch stalls")
+		require.NoError(t, env.Cache.ReleaseSession(env.Ctx, "b"))
+		waitCtx, cancel := context.WithTimeout(env.Ctx, 10*time.Second)
+		defer cancel()
+		require.NoError(t, env.Cache.WaitSessionRelease(waitCtx, "b"), "the release of the session waits for a fetch of the lists that stalls")
+	})
+}
+
+// A Git workspace restored after the engine restarts has the lists of its
+// sparse tree as it had them, restored lazily like any directory, and asks for
+// them when it is loaded: the lists' result is part of the workspace's record,
+// so a restart keeps it, and the files' snapshot is still not held.
+func TestGitWorkspaceAsksForItsRestoredLists(t *testing.T) {
+	t.Parallel()
+	m := &mergedGitWorkspace{}
+	withMergedGitWorkspace(t, m, func(env *mergedGitEnv) {
+		sparse, ok := env.Ws.GitSparseTree()
+		require.True(t, ok)
+		require.Eventually(t, func() bool { return listsHeld(sparse) }, 30*time.Second, 5*time.Millisecond)
+
+		require.NoError(t, env.Cache.ReleaseSession(env.Ctx, "b"))
+		require.NoError(t, env.Cache.Close(env.Ctx))
+		env.Store.Reload(t)
+		bctx, b, bsrv := transferCache(t, env.Store, env.Path, "restart")
+		require.Equal(t, dagql.CachePersistenceResetNone, b.PersistenceResetReason())
+		for _, class := range []func(*dagql.Server){
+			func(srv *dagql.Server) { srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{})) },
+			func(srv *dagql.Server) { srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRef]{})) },
+			func(srv *dagql.Server) { srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{})) },
+		} {
+			class(bsrv)
+		}
+		b.SetPartContentSource(partPathContentSource{"/" + gitSparseTreeDir: m.Tree, "/": m.Lists})
+		loaded, err := b.LoadResultByResultID(dagql.ContextWithServer(bctx, nil), "restart", bsrv, env.ID)
+		require.NoError(t, err)
+		restored, ok := loaded.(dagql.ObjectResult[*Workspace]).Self().GitSparseTree()
+		require.True(t, ok)
+		require.NotNil(t, restored.ListsDir.Self(), "the lists are part of the restored record")
+		require.Eventually(t, func() bool { return listsHeld(restored) }, 30*time.Second, 5*time.Millisecond, "loading the restored workspace asks for its lists")
+		require.False(t, treeHeld(restored))
+		require.Zero(t, m.Tree.Reads.Load())
+		got, ok := restored.FileDigest(bctx, "dagger.toml")
+		require.True(t, ok)
+		require.Equal(t, mergedGitFileDigest(t), got)
 	})
 }
 
@@ -322,6 +612,274 @@ func TestGitSparseReadFiles(t *testing.T) {
 		"100644 i1 data/sub/.gitignore",
 		"100755 f0 data/run.sh",
 	}, got.Files)
+}
+
+// gitSparseTestEntry is a path of a commit's tree for a test.
+type gitSparseTestEntry struct{ mode, oid, path string }
+
+// gitSparseTestManifest is the manifest and objects list of a sparse tree
+// holding entries, as the engine reads them.
+func gitSparseTestManifest(entries ...gitSparseTestEntry) *gitSparseManifest {
+	var objects, manifest strings.Builder
+	for _, e := range entries {
+		objects.WriteString(e.mode + " " + e.oid + " " + e.path + "\x00")
+		mark := byte(gitSparseEntryAbsent)
+		switch e.mode {
+		case gitModeSymlink:
+			mark = gitSparseEntrySymlink
+		case gitModeGitlink:
+			mark = gitSparseEntryGitlink
+		}
+		manifest.WriteByte(mark)
+		manifest.WriteString(e.path + "\x00")
+	}
+	m := parseGitSparseManifest([]byte(manifest.String()))
+	m.objects = parseGitSparseObjects([]byte(objects.String()))
+	return m
+}
+
+// TestGitSparseReadDigests checks what names a read of a Git workspace by its
+// files: two commits that give a read the same files give it one digest, and
+// anything that can change what the read returns changes it. A digest that
+// left something out would give a commit another commit's files.
+func TestGitSparseReadDigests(t *testing.T) {
+	const reg, exe, link = gitModeFile, gitModeExecutable, gitModeSymlink
+	base := []gitSparseTestEntry{
+		{reg, "a0", ".gitattributes"},
+		{reg, "a1", "docs/.gitattributes"},
+		{reg, "a2", "other/.gitattributes"},
+		{reg, "i0", ".gitignore"},
+		{reg, "i1", "docs/sub/.gitignore"},
+		{reg, "r0", "docs/README.md"},
+		{reg, "r0", "a/README.md"},
+		{exe, "s0", "docs/run.sh"},
+		{reg, "k0", "docs/sub/keep.txt"},
+		{reg, "x0", "other/x.txt"},
+		{reg, "m0", "main.go"},
+	}
+	// with returns the entries with the changes, which replace the entry of
+	// their path or add one, or remove it when the oid is "-".
+	with := func(changes ...gitSparseTestEntry) *gitSparseManifest {
+		var out []gitSparseTestEntry
+		for _, e := range base {
+			keep := true
+			for _, c := range changes {
+				keep = keep && c.path != e.path
+			}
+			if keep {
+				out = append(out, e)
+			}
+		}
+		for _, c := range changes {
+			if c.oid != "-" {
+				out = append(out, c)
+			}
+		}
+		return gitSparseTestManifest(out...)
+	}
+	same := with()
+
+	type digestOf func(m *gitSparseManifest) (string, bool)
+	file := func(p string) digestOf {
+		return func(m *gitSparseManifest) (string, bool) {
+			d, ok := m.fileDigest(p)
+			return d.String(), ok
+		}
+	}
+	copied := func(dir string, filter CopyFilter, gitignore bool) digestOf {
+		return func(m *gitSparseManifest) (string, bool) {
+			d, ok := m.copyDigest(dir, filter, gitignore)
+			return d.String(), ok
+		}
+	}
+	view := func(dir string) digestOf {
+		return func(m *gitSparseManifest) (string, bool) {
+			d, ok := m.viewDigest(dir)
+			return d.String(), ok
+		}
+	}
+	// differs asserts that the read has a digest from each tree and that they
+	// differ.
+	differs := func(t *testing.T, read digestOf, a, b *gitSparseManifest) {
+		t.Helper()
+		da, ok := read(a)
+		require.True(t, ok)
+		db, ok := read(b)
+		require.True(t, ok)
+		require.NotEqual(t, da, db)
+	}
+	// equal asserts that the read has one digest from both trees.
+	equal := func(t *testing.T, read digestOf, a, b *gitSparseManifest) {
+		t.Helper()
+		da, ok := read(a)
+		require.True(t, ok)
+		db, ok := read(b)
+		require.True(t, ok)
+		require.Equal(t, da, db)
+	}
+	none := func(t *testing.T, read digestOf, m *gitSparseManifest) {
+		t.Helper()
+		d, ok := read(m)
+		require.False(t, ok, "digest %q", d)
+	}
+
+	t.Run("a file", func(t *testing.T) {
+		read := file("docs/run.sh")
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "x1", "other/x.txt"}))
+		// attributes apply from a file's directory and the ones above it, not
+		// from another directory or one below
+		equal(t, read, same, with(gitSparseTestEntry{reg, "a9", "other/.gitattributes"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "a9", "docs/sub/.gitattributes"}))
+		differs(t, read, same, with(gitSparseTestEntry{exe, "s1", "docs/run.sh"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "s0", "docs/run.sh"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", ".gitattributes"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", "docs/.gitattributes"}))
+	})
+	t.Run("a file's attributes decide by the file's path", func(t *testing.T) {
+		// two paths of one blob read the same bytes only if the attributes
+		// that apply to each do, so neither digest can stand for the other
+		docs, other := file("docs/README.md"), file("a/README.md")
+		dd, ok := docs(same)
+		require.True(t, ok)
+		do, ok := other(same)
+		require.True(t, ok)
+		require.NotEqual(t, dd, do)
+		differs(t, other, same, with(gitSparseTestEntry{reg, "a9", "a/.gitattributes"}))
+		equal(t, docs, same, with(gitSparseTestEntry{reg, "a9", "a/.gitattributes"}))
+	})
+	t.Run("a file with no digest", func(t *testing.T) {
+		none(t, file("no/such/file"), same)
+		none(t, file("docs"), same)
+		none(t, file("docs/run.sh/under"), same)
+		none(t, file("link"), with(gitSparseTestEntry{link, "l0", "link"}))
+		none(t, file("link/x.txt"), with(gitSparseTestEntry{link, "l0", "link"}, gitSparseTestEntry{reg, "x9", "real/x.txt"}))
+		none(t, file("sub"), with(gitSparseTestEntry{gitModeGitlink, "g0", "sub"}))
+		none(t, file("main.go"), with(gitSparseTestEntry{gitModeGitlink, "g0", "vendor/sub"}))
+		none(t, file("main.go"), &gitSparseManifest{tree: same.tree, entries: same.entries})
+	})
+
+	t.Run("a copy", func(t *testing.T) {
+		goFiles := CopyFilter{Include: []string{"*.md", "*.sh"}}
+		read := copied("docs", goFiles, false)
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "x1", "docs/sub/keep.txt"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "i9", "docs/sub/.gitignore"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "r1", "docs/README.md"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "z0", "docs/new.md"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "s0", "docs/run.sh"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "-", "docs/README.md"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", ".gitattributes"}))
+		// what roots and filters the read is part of its digest
+		dd, _ := read(same)
+		for name, other := range map[string]digestOf{
+			"another directory": copied("docs/sub", goFiles, false),
+			"another include":   copied("docs", CopyFilter{Include: []string{"*.md"}}, false),
+			"an exclude":        copied("docs", CopyFilter{Include: goFiles.Include, Exclude: []string{"**/sub"}}, false),
+			"gitignore":         copied("docs", goFiles, true),
+		} {
+			do, ok := other(same)
+			require.True(t, ok, name)
+			require.NotEqual(t, dd, do, name)
+		}
+	})
+	t.Run("a copy with gitignore reads the ignore files", func(t *testing.T) {
+		read := copied("docs", CopyFilter{Include: []string{"*.md"}}, true)
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "i9", ".gitignore"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "i9", "docs/sub/.gitignore"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "i9", "other/.gitignore"}))
+		none(t, read, with(gitSparseTestEntry{link, "i9", ".gitignore"}))
+		none(t, read, with(gitSparseTestEntry{link, "i9", "docs/sub/.gitignore"}))
+		// without gitignore, no ignore file is read
+		equal(t, copied("docs", CopyFilter{Include: []string{"*.md"}}, false), same, with(gitSparseTestEntry{reg, "i9", ".gitignore"}))
+		// a symlink in the files the copy selects is a link in it, and the same one
+		withLink := with(gitSparseTestEntry{link, "l0", "docs/link"})
+		differs(t, copied("docs", CopyFilter{Include: []string{"link"}}, false), withLink, with(gitSparseTestEntry{link, "l1", "docs/link"}))
+	})
+	t.Run("a copy with no digest", func(t *testing.T) {
+		filter := CopyFilter{Include: []string{"*.md"}}
+		none(t, copied("no/such/dir", filter, false), same)
+		none(t, copied("main.go", filter, false), same)
+		none(t, copied("link/docs", filter, false), with(gitSparseTestEntry{link, "l0", "link"}))
+		none(t, copied("docs", CopyFilter{}, false), same)
+		none(t, copied("docs", filter, false), with(gitSparseTestEntry{gitModeGitlink, "g0", "vendor/sub"}))
+		d, ok := copied("", filter, false)(same)
+		require.True(t, ok, "the root has a digest %q", d)
+		d2, ok := copied(".", filter, false)(same)
+		require.True(t, ok)
+		require.Equal(t, d, d2, "the root is one directory however it is spelled")
+	})
+
+	t.Run("a view", func(t *testing.T) {
+		read := view("docs")
+		equal(t, read, same, with(gitSparseTestEntry{reg, "m1", "main.go"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "x1", "other/x.txt"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "a9", "other/.gitattributes"}))
+		equal(t, read, same, with(gitSparseTestEntry{reg, "i9", ".gitignore"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "k1", "docs/sub/keep.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{exe, "k0", "docs/sub/keep.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "z0", "docs/sub/new.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "-", "docs/sub/keep.txt"}))
+		differs(t, read, same, with(gitSparseTestEntry{reg, "a9", ".gitattributes"}))
+		// it is rooted where it is, as a view's content digest is
+		dd, _ := read(same)
+		ds, _ := view("docs/sub")(same)
+		require.NotEqual(t, dd, ds)
+		// and is no copy of the same files
+		dc, _ := copied("docs", CopyFilter{Include: []string{"**"}}, false)(same)
+		require.NotEqual(t, dd, dc)
+	})
+	t.Run("a view with no digest", func(t *testing.T) {
+		none(t, view("docs"), with(gitSparseTestEntry{link, "l1", "docs/out"}))
+		none(t, view("docs"), with(gitSparseTestEntry{link, "l1", "docs/sub/out"}))
+		none(t, view("docs"), with(gitSparseTestEntry{gitModeGitlink, "g0", "docs/vendor"}))
+		none(t, view("docs"), with(gitSparseTestEntry{gitModeGitlink, "g0", "vendor/sub"}))
+		none(t, view("docs"), with(gitSparseTestEntry{link, "a9", "docs/.gitattributes"}))
+		none(t, view("docs"), with(gitSparseTestEntry{link, "a9", ".gitattributes"}))
+		none(t, view("no/such/dir"), same)
+		none(t, view("main.go"), same)
+		none(t, view("link/docs"), with(gitSparseTestEntry{link, "l0", "link"}))
+		none(t, view(""), same)
+		none(t, view("."), same)
+		// a symlink somewhere the view can't reach changes nothing
+		d, ok := view("docs")(with(gitSparseTestEntry{link, "l1", "other/out"}))
+		require.True(t, ok)
+		dd, _ := view("docs")(same)
+		require.Equal(t, dd, d)
+	})
+	t.Run("a name that selects other files than its own", func(t *testing.T) {
+		// the read of a file includes its name as a pattern, which here
+		// selects the file that has no brackets
+		m := with(gitSparseTestEntry{reg, "b0", "docs/a[1].txt"}, gitSparseTestEntry{reg, "b1", "docs/a1.txt"})
+		none(t, file("docs/a[1].txt"), m)
+		_, ok := file("docs/a1.txt")(m)
+		require.True(t, ok)
+	})
+	t.Run("a directory is rooted where it is", func(t *testing.T) {
+		// docs holds only sub, so the two directories select the same files,
+		// and the trees they make differ in where those files are
+		only := gitSparseTestManifest(gitSparseTestEntry{reg, "k0", "docs/sub/keep.txt"})
+		dd, ok := view("docs")(only)
+		require.True(t, ok)
+		ds, ok := view("docs/sub")(only)
+		require.True(t, ok)
+		require.NotEqual(t, dd, ds)
+		everything := CopyFilter{Include: []string{"**"}}
+		cd, ok := copied("docs", everything, false)(only)
+		require.True(t, ok)
+		cs, ok := copied("docs/sub", everything, false)(only)
+		require.True(t, ok)
+		require.NotEqual(t, cd, cs)
+	})
+	t.Run("both spellings of a path are one read", func(t *testing.T) {
+		a, _ := view("docs")(same)
+		b, _ := view("/docs/")(same)
+		require.Equal(t, a, b)
+		fa, _ := file("docs/run.sh")(same)
+		fb, _ := file("/docs/run.sh")(same)
+		require.Equal(t, fa, fb)
+	})
 }
 
 // TestFetchPooled checks that a reader fetching for the readers waiting with
@@ -659,61 +1217,408 @@ func gitSparseTestPartialMirror(t *testing.T, held ...string) (mirror, sha strin
 	return mirror, sha, oids
 }
 
-// TestGitTreeFilesAsksOnlyAboutTheObjectsItFetches asserts that reading a
-// commit's tree in a blobless mirror lists the tree and asks the mirror about
-// the contents a fetch would take, and no more: not every object of the
-// commit, which on an empty mirror is all of them. What it would fetch is
-// exactly the contents the mirror lacks.
-func TestGitTreeFilesAsksOnlyAboutTheObjectsItFetches(t *testing.T) {
+// TestGitTreeFilesListsOnlyTheTree asserts that reading a commit's tree in a
+// blobless mirror lists the tree and no more: not every object of the commit,
+// which on an empty mirror is all of them.
+func TestGitTreeFilesListsOnlyTheTree(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	mirror, sha, oids := gitSparseTestPartialMirror(t, "held.txt")
+	mirror, sha, _ := gitSparseTestPartialMirror(t, "held.txt")
 
-	type run struct {
-		args  []string
-		stdin string
-	}
-	var runs []run
+	var commands []string
 	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
 		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
-			r := run{args: slices.Clone(cmd.Args)}
+			commands = append(commands, strings.Join(cmd.Args[1:], " "))
+			return cmd.Run()
+		}))
+
+	files, err := LoadGitTreeFiles(ctx, git, sha, nil)
+	require.NoError(t, err)
+	require.True(t, files.Has("dir/also-missing.txt"))
+	require.NotEmpty(t, commands)
+	for _, c := range commands {
+		require.NotContains(t, c, "rev-list", "reading the tree must not walk the commit's objects")
+	}
+}
+
+// TestListTreeFilesWritesAFileAndRemovesIt asserts that git writes the listing
+// into a file of the engine's temp dir itself, not into a pipe that Go empties,
+// and that the file is gone afterward, whether the listing worked or not.
+func TestListTreeFilesWritesAFileAndRemovesIt(t *testing.T) {
+	// not parallel: it sets the engine's temp dir
+	ctx := t.Context()
+	mirror, sha, _ := gitSparseTestPartialMirror(t, "held.txt")
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	left := func() []string {
+		entries, err := os.ReadDir(tmp)
+		require.NoError(t, err)
+		return slices.Collect(func(yield func(string) bool) {
+			for _, e := range entries {
+				if !yield(e.Name()) {
+					return
+				}
+			}
+		})
+	}
+
+	var stdout any
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
+		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
+			stdout = cmd.Stdout
+			require.Len(t, left(), 1, "the file exists while git runs")
+			return cmd.Run()
+		}))
+
+	listing, err := listTreeFiles(ctx, git, sha)
+	require.NoError(t, err)
+	require.IsType(t, (*os.File)(nil), stdout, "git writes the listing itself")
+	require.Contains(t, string(listing), "\tdir/also-missing.txt\x00")
+	require.Contains(t, string(listing), "\theld.txt\x00")
+	require.Empty(t, left())
+
+	_, err = listTreeFiles(ctx, git, strings.Repeat("0", 40))
+	require.Error(t, err)
+	require.Empty(t, left(), "a failed listing leaves no file")
+}
+
+// TestGitMissingObjects asserts that what a fetch of some objects would take is
+// exactly the ones the mirror lacks, and that it asks the mirror about those
+// objects only.
+func TestGitMissingObjects(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mirror, _, oids := gitSparseTestPartialMirror(t, "held.txt")
+
+	var stdin []string
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(mirror), gitutil.WithEnv("GIT_NO_LAZY_FETCH=1"),
+		gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
 			if cmd.Stdin != nil {
 				in, err := io.ReadAll(cmd.Stdin)
 				if err != nil {
 					return err
 				}
-				r.stdin = string(in)
-				cmd.Stdin = strings.NewReader(r.stdin)
+				stdin = append(stdin, string(in))
+				cmd.Stdin = strings.NewReader(string(in))
 			}
-			runs = append(runs, r)
 			return cmd.Run()
 		}))
-	commands := func() []string {
-		var out []string
-		for _, r := range runs {
-			out = append(out, strings.Join(r.args[1:], " "))
-		}
-		return out
-	}
 
-	files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: mirror}}, git, sha)
-	require.NoError(t, err)
-	require.True(t, files.Has("dir/also-missing.txt"))
-	for _, c := range commands() {
-		require.NotContains(t, c, "rev-list", "reading the tree must not walk the commit's objects")
-	}
-
-	// Contents the mirror holds need nothing fetched, and only they are asked about.
-	runs = nil
-	require.NoError(t, files.Fetch(ctx, []string{"held.txt", "no/such/path"}))
-	require.Len(t, runs, 1, "commands run: %v", commands())
-	require.Contains(t, strings.Join(runs[0].args, " "), "cat-file --batch-check")
-	require.Equal(t, oids["held.txt"]+"\n", runs[0].stdin)
-
-	// What a fetch of all three would take is the two the mirror lacks.
-	lacking, err := gitMissingObjects(ctx, git, []string{oids["held.txt"], oids["missing.txt"], oids["dir/also-missing.txt"]})
+	asked := []string{oids["held.txt"], oids["missing.txt"], oids["dir/also-missing.txt"]}
+	lacking, err := gitMissingObjects(ctx, git, asked)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{oids["missing.txt"], oids["dir/also-missing.txt"]}, lacking)
+	require.Equal(t, []string{strings.Join(slices.Sorted(slices.Values(asked)), "\n") + "\n"}, stdin)
+}
+
+// TestGitTreeFilesLoadsContentsByObjectID asserts what a workspace's plan gets
+// when it reads files by their object IDs, as __sparseFiles reads them, rather
+// than from the mirror: the bytes the mirror holds for each file, in one load
+// of the files it asks for, with nothing loaded twice and no mirror held.
+//
+// The bytes are not a given. checkout-index applies the attributes of the
+// files it writes, and cat-file blob doesn't, so a tree whose attributes say
+// `* text eol=crlf` writes a file with CRLF line ends when its .gitattributes is
+// written along with it. The list the plan sends holds only the files it asks
+// for, so none is converted.
+func TestGitTreeFilesLoadsContentsByObjectID(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source := historyRepo(t, "sha1")
+	for p, content := range map[string]string{
+		".gitattributes":         "* text eol=crlf\n",
+		"dagger.toml":            "name = \"ws\"\nsource = \"mod\"\n",
+		"mod/dagger-module.toml": "name = \"mod\"\nsdk = \"go\"\n",
+		"mod/other.txt":          "not asked for\n",
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(p)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(source, p), []byte(content), 0o644))
+	}
+	require.NoError(t, os.Symlink("dagger.toml", filepath.Join(source, "link.toml")))
+	gitMirrorTestRun(t, source, "add", "-A")
+	gitMirrorTestRun(t, source, "commit", "-m", "base")
+	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
+
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
+	files, err := LoadGitTreeFiles(ctx, git, sha, nil)
+	require.NoError(t, err)
+	oid := func(p string) string { return gitMirrorTestRun(t, source, "rev-parse", sha+":"+p) }
+
+	// What the mirror holds for each file is the bytes of its object.
+	asked := []string{"dagger.toml", "mod/dagger-module.toml"}
+	want := map[string][]byte{}
+	for _, p := range asked {
+		want[p], err = git.Run(ctx, "cat-file", "blob", oid(p))
+		require.NoError(t, err)
+		require.NotContains(t, string(want[p]), "\r")
+	}
+
+	// The write that loads one list, the same one __sparseFiles runs.
+	var loads [][]string
+	written := func(list []string) GitFileReader {
+		root := t.TempDir()
+		require.NoError(t, writeSparseFiles(ctx, git, root, list, nil))
+		return func(_ context.Context, p string) ([]byte, error) {
+			return os.ReadFile(filepath.Join(root, gitSparseTreeDir, p))
+		}
+	}
+	files.load = func(_ context.Context, list []string) (GitFileReader, error) {
+		loads = append(loads, list)
+		return written(list), nil
+	}
+
+	_, err = files.Read(ctx, "dagger.toml")
+	require.ErrorContains(t, err, "weren't loaded", "a file is read after it is loaded")
+
+	// A symlink and a path the tree doesn't have have nothing to load; the
+	// others are loaded in one request, as the list a read of them would send.
+	require.NoError(t, files.Fetch(ctx, []string{"mod/dagger-module.toml", "link.toml", "no/such/path", "dagger.toml", "dagger.toml"}))
+	// The list is sorted as a read's is, by what each entry says.
+	require.Equal(t, [][]string{slices.Sorted(slices.Values([]string{
+		gitModeFile + " " + oid("dagger.toml") + " dagger.toml",
+		gitModeFile + " " + oid("mod/dagger-module.toml") + " mod/dagger-module.toml",
+	}))}, loads)
+	for _, p := range asked {
+		got, err := files.Read(ctx, p)
+		require.NoError(t, err)
+		require.Equal(t, string(want[p]), string(got), p)
+	}
+	_, err = files.Read(ctx, "link.toml")
+	require.ErrorIs(t, err, ErrGitTreeEntryHasNoContents, "a symlink's contents are its target, which a loaded file can't give")
+	_, err = files.Read(ctx, "no/such/path")
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// What was loaded isn't loaded again.
+	require.NoError(t, files.Fetch(ctx, asked))
+	require.Len(t, loads, 1)
+
+	// The difference this guards: with the attribute file among the files
+	// written, the same objects are written with CRLF line ends.
+	converted := written([]string{
+		gitModeFile + " " + oid(".gitattributes") + " .gitattributes",
+		gitModeFile + " " + oid("dagger.toml") + " dagger.toml",
+	})
+	got, err := converted(ctx, "dagger.toml")
+	require.NoError(t, err)
+	require.Contains(t, string(got), "\r\n")
+	require.NotEqual(t, string(want["dagger.toml"]), string(got))
+}
+
+// gitSparseTestMount is GitSparseFilesMount over the mirror git reads, as
+// __sparseFiles writes the files it is asked for: into a snapshot of their own,
+// with their object times.
+func gitSparseTestMount(t *testing.T, git *gitutil.GitCLI) GitSparseFilesMount {
+	return func(ctx context.Context, list []string, use func(dir string) error) error {
+		root := t.TempDir()
+		if err := os.Chmod(root, 0o755); err != nil {
+			return err
+		}
+		if err := writeSparseFiles(ctx, git, root, list, nil); err != nil {
+			return err
+		}
+		objects := gitCheckoutObjects{}
+		for _, entry := range list {
+			_, oid, p := splitGitSparseReadFile(entry)
+			objects[path.Join(gitSparseTreeDir, p)] = oid
+		}
+		if err := normalizeGitCheckoutTimes(ctx, root, "", objects); err != nil {
+			return err
+		}
+		return use(filepath.Join(root, gitSparseTreeDir))
+	}
+}
+
+// referenceSparseTree writes a sparse tree as it was written before its files
+// came from a read by object ID: out of the mirror that holds their objects,
+// with one checkout-index of the files the manifest marks as held.
+func referenceSparseTree(ctx context.Context, files *GitTreeFiles, git *gitutil.GitCLI, snapshotRoot string, marks map[string]byte) error {
+	held := make([]string, 0, len(marks))
+	for p, mark := range marks {
+		if (mark == gitSparseEntryFile || mark == gitSparseEntrySymlink) && files.Has(p) {
+			held = append(held, p)
+		}
+	}
+	slices.Sort(held)
+	dest := filepath.Join(snapshotRoot, gitSparseTreeDir)
+	rootInfo, err := os.Stat(snapshotRoot)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(dest, rootInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	if err := os.Chmod(dest, rootInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	var index bytes.Buffer
+	for _, p := range held {
+		entry := files.entries[p]
+		fmt.Fprintf(&index, "%s %s\t%s\x00", entry.mode, entry.oid, p)
+	}
+	indexFile := filepath.Join(snapshotRoot, "index")
+	checkout := git.New(gitutil.WithWorkTree(dest), gitutil.WithIndexFile(indexFile))
+	if _, err := checkout.RunWithStdin(ctx, &index, "update-index", "-z", "--add", "--index-info"); err != nil {
+		return err
+	}
+	if _, err := checkout.Run(ctx, "checkout-index", "--all", "--force"); err != nil {
+		return err
+	}
+	return os.Remove(indexFile)
+}
+
+// gitTestTreeEntry is what a tree holds at a path, as far as a reader of the
+// tree can tell.
+type gitTestTreeEntry struct {
+	Type     os.FileMode
+	Perm     os.FileMode
+	UID, GID uint32
+	Size     int64
+	Time     time.Time
+	Content  string
+}
+
+// gitTestTree lists everything below root.
+func gitTestTree(t *testing.T, root string) map[string]gitTestTreeEntry {
+	t.Helper()
+	out := map[string]gitTestTreeEntry{}
+	require.NoError(t, filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		entry := gitTestTreeEntry{Type: info.Mode().Type(), Perm: info.Mode().Perm(), Time: info.ModTime()}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			entry.UID, entry.GID = st.Uid, st.Gid
+		}
+		switch {
+		case info.Mode().IsRegular():
+			content, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			entry.Size, entry.Content = info.Size(), string(content)
+		case info.Mode()&os.ModeSymlink != 0:
+			entry.Content, err = os.Readlink(p)
+			if err != nil {
+				return err
+			}
+		}
+		out[filepath.ToSlash(rel)] = entry
+		return nil
+	}))
+	return out
+}
+
+// A sparse tree whose files come from a read by object ID is the tree its files
+// come to from the mirror: the same paths and directories, contents with the
+// tree's attributes applied, modes, symlinks and their targets, owners and
+// times, and for each commit of a history whether it changes a held file, an
+// unheld one, or the directories.
+func TestGitSparseTreeFromLoadedFilesIsTheTreeFromTheMirror(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source := historyRepo(t, "sha1")
+	write := func(files map[string]string) {
+		for p, content := range files {
+			require.NoError(t, os.MkdirAll(filepath.Join(source, filepath.Dir(p)), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(source, p), []byte(content), 0o644))
+		}
+	}
+	commit := func(msg string) string {
+		gitMirrorTestRun(t, source, "add", "-A")
+		gitMirrorTestRun(t, source, "commit", "-m", msg)
+		return gitMirrorTestRun(t, source, "rev-parse", "HEAD")
+	}
+	write(map[string]string{
+		// Attributes convert what they cover when written along with it.
+		".gitattributes":          "*.txt text eol=crlf\n",
+		"sub/.gitattributes":      "*.dat -text\n",
+		".gitignore":              "ignored\n",
+		"sub/.gitignore":          "also-ignored\n",
+		"dagger.toml":             "name = \"ws\"\n",
+		"notes.txt":               "line one\nline two\n",
+		"sub/deep/held.txt":       "held\nand converted\n",
+		"sub/deep/raw.dat":        "raw\nbytes\n",
+		"sub/unheld.txt":          "not held\n",
+		"unheld-dir/only.txt":     "a directory with no held file\n",
+		"unheld-dir/nested/x.txt": "x\n",
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(source, "run.sh"), []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.Symlink("notes.txt", filepath.Join(source, "link-to-file")))
+	require.NoError(t, os.Symlink("unheld-dir/nested", filepath.Join(source, "link-to-dir")))
+	require.NoError(t, os.Symlink("../nowhere", filepath.Join(source, "sub", "dangling")))
+	x := commit("x")
+
+	// y changes a file no tree holds, and makes a directory.
+	write(map[string]string{"sub/unheld.txt": "edited, not held\n", "newdir/deeper/f.txt": "new\n"})
+	y := commit("y")
+	// z changes a held file.
+	write(map[string]string{"dagger.toml": "name = \"ws\"\nsource = \"mod\"\n"})
+	z := commit("z")
+
+	planned := []string{"dagger.toml", "sub/deep/held.txt", "run.sh", "sub/deep/raw.dat"}
+	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
+	build := func(sha string) (reference, loaded map[string]gitTestTreeEntry, held []string) {
+		files, err := LoadGitTreeFiles(ctx, git, sha, nil)
+		require.NoError(t, err)
+		marks := parseGitSparseManifest(files.sparseManifest(planned)).entries
+
+		// A snapshot's root is 0755; a temporary directory's is not.
+		referenceRoot, loadedRoot := t.TempDir(), t.TempDir()
+		require.NoError(t, os.Chmod(referenceRoot, 0o755))
+		require.NoError(t, os.Chmod(loadedRoot, 0o755))
+		require.NoError(t, referenceSparseTree(ctx, files, git, referenceRoot, marks))
+		require.NoError(t, files.writeSparseDirs(referenceRoot))
+		require.NoError(t, normalizeGitCheckoutTimes(ctx, referenceRoot, "", files.checkoutObjects()))
+
+		held = files.heldEntries(marks)
+		require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: loadedRoot}, held, gitSparseTestMount(t, git)))
+		require.NoError(t, files.writeSparseDirs(loadedRoot))
+		require.NoError(t, normalizeGitCheckoutTimes(ctx, loadedRoot, "", files.checkoutObjects()))
+		return gitTestTree(t, referenceRoot), gitTestTree(t, loadedRoot), held
+	}
+
+	heldAt := map[string][]string{}
+	for name, sha := range map[string]string{"x": x, "y": y, "z": z} {
+		reference, loaded, held := build(sha)
+		require.Equal(t, reference, loaded, "the tree at %s", name)
+		heldAt[name] = held
+
+		// The comparison covers what it is meant to: attributes applied, a
+		// mode, symlinks to a file, a directory and nothing, and directories
+		// no held file is in.
+		require.Equal(t, "held\r\nand converted\r\n", loaded["tree/sub/deep/held.txt"].Content)
+		require.Equal(t, "raw\nbytes\n", loaded["tree/sub/deep/raw.dat"].Content)
+		require.Equal(t, os.FileMode(0o755), loaded["tree/run.sh"].Perm)
+		require.Equal(t, "notes.txt", loaded["tree/link-to-file"].Content)
+		require.Equal(t, "unheld-dir/nested", loaded["tree/link-to-dir"].Content)
+		require.Equal(t, "../nowhere", loaded["tree/sub/dangling"].Content)
+		require.Equal(t, os.ModeDir, loaded["tree/unheld-dir/nested"].Type)
+		require.NotContains(t, loaded, "tree/sub/unheld.txt")
+		require.NotContains(t, loaded, "tree/notes.txt")
+	}
+
+	// A commit that changes no held file lists the files the commit before it
+	// listed, which is the same read of them; one that changes a held file
+	// doesn't.
+	require.Equal(t, heldAt["x"], heldAt["y"])
+	require.NotEqual(t, heldAt["y"], heldAt["z"])
+
+	// Nothing held: a tree of directories and no read of any files.
+	files, err := LoadGitTreeFiles(ctx, git, x, nil)
+	require.NoError(t, err)
+	root := t.TempDir()
+	require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: root}, nil, func(context.Context, []string, func(string) error) error {
+		return errors.New("a tree that holds no files reads none")
+	}))
+	require.DirExists(t, filepath.Join(root, gitSparseTreeDir))
 }
 
 // TestGitSparseDirs asserts the plan of a sparse tree's directories: every
@@ -747,9 +1652,9 @@ func TestGitSparseDirs(t *testing.T) {
 	require.Empty(t, gitSparseDirs([]string{"only.txt"}))
 }
 
-// A sparse tree's lists beside its files are written in path order, so two
-// runs of one commit write the same bytes: __sparseWorkspaceTree declares
-// that its content follows from its inputs. A tree of many paths ranged in
+// A sparse tree's lists are written in path order, so two runs of one commit
+// write the same bytes: __sparseWorkspaceLists declares that its content
+// follows from its inputs. A tree of many paths ranged in
 // map order would write them in another order nearly every time.
 func TestGitSparseTreeListsAreInPathOrder(t *testing.T) {
 	t.Parallel()
@@ -773,16 +1678,12 @@ func TestGitSparseTreeListsAreInPathOrder(t *testing.T) {
 	}
 	require.Equal(t, objects.String(), string(files.objectList()))
 
-	root := t.TempDir()
-	require.NoError(t, files.writeSubmodulesManifest(root))
-	manifest, err := os.ReadFile(filepath.Join(root, gitSparseManifestFile))
-	require.NoError(t, err)
-	require.Equal(t, gitlinks.String(), string(manifest))
+	require.Equal(t, gitlinks.String(), string(files.submodulesManifest()))
 }
 
 // A sparse tree's files have the times a full checkout of the commit gives the
 // same paths, those of their object IDs, so what a read selects is the same
-// from either. Its lists beside tree/, and every directory, keep the fixed time.
+// from either. Its lists, and every directory, keep the fixed time.
 func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -803,14 +1704,18 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	sha := gitMirrorTestRun(t, source, "rev-parse", "HEAD")
 
 	git := gitutil.NewEngineGitCLI(gitutil.WithGitDir(filepath.Join(source, ".git")))
-	files, err := LoadGitTreeFiles(ctx, &RemoteGitRepository{URL: &gitutil.GitURL{Scheme: "file", Path: source}}, git, sha)
+	files, err := LoadGitTreeFiles(ctx, git, sha, nil)
 	require.NoError(t, err)
+	// The lists and the tree are two snapshots, as __sparseWorkspaceLists and
+	// __sparseWorkspaceTree write them.
+	manifest := files.sparseManifest([]string{"a.txt", "dir/deeper/c.txt"})
+	lists := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(lists, gitSparseObjectsFile), files.objectList(), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(lists, gitSparseManifestFile), manifest, 0o600))
+	require.NoError(t, normalizeGitCheckoutTimes(ctx, lists, "", nil))
 	root := t.TempDir()
-	manifest, err := files.writeSparseTree(ctx, root, []string{"a.txt", "dir/deeper/c.txt"})
-	require.NoError(t, err)
+	require.NoError(t, files.writeSparseTree(ctx, layercopy.Mount{Root: root}, files.heldEntries(parseGitSparseManifest(manifest).entries), gitSparseTestMount(t, git)))
 	require.NoError(t, files.writeSparseDirs(root))
-	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseObjectsFile), files.objectList(), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(root, gitSparseManifestFile), manifest, 0o600))
 	require.NoError(t, normalizeGitCheckoutTimes(ctx, root, "", files.checkoutObjects()))
 
 	// The paths written are the two selected, and the symlink every sparse tree holds.
@@ -833,8 +1738,105 @@ func TestGitSparseTreeFilesHaveTheirObjectTimes(t *testing.T) {
 	}
 
 	for _, list := range []string{gitSparseObjectsFile, gitSparseManifestFile} {
-		info, err := os.Lstat(filepath.Join(root, list))
+		info, err := os.Lstat(filepath.Join(lists, list))
 		require.NoError(t, err)
 		require.Equal(t, gitCheckoutTime.Unix(), info.ModTime().Unix(), list)
 	}
+}
+
+// The lock a Git workspace holds is identified by the lists of its sparse tree
+// as the engine finds it in the full tree: the file at the canonical path, else
+// the one at the legacy path, else none. A file is identified as any read of it
+// is, so the same lock at two commits is one identity and an edit to it is
+// another; a lock the lists cannot tell is not identified.
+func TestGitSparseLockIdentity(t *testing.T) {
+	t.Parallel()
+	const reg, exe, link = gitModeFile, gitModeExecutable, gitModeSymlink
+	tree := func(entries ...gitSparseTestEntry) *gitSparseManifest {
+		return gitSparseTestManifest(append([]gitSparseTestEntry{
+			{reg, "m0", "main.go"},
+			{reg, "x0", "app/x.go"},
+		}, entries...)...)
+	}
+	identity := func(t *testing.T, m *gitSparseManifest, lock string) string {
+		t.Helper()
+		id, ok := m.lockIdentity(lock)
+		require.True(t, ok, "the lists tell the lock at %q", lock)
+		return id
+	}
+	undecided := func(t *testing.T, m *gitSparseManifest, lock string) {
+		t.Helper()
+		id, ok := m.lockIdentity(lock)
+		require.False(t, ok, "identity %q", id)
+	}
+
+	t.Run("no lock", func(t *testing.T) {
+		t.Parallel()
+		// a workspace that holds none has the same identity whatever else it
+		// holds, whether or not it has the directory a legacy lock sits in
+		require.Equal(t, workspaceLockNone, identity(t, tree(), "dagger.lock"))
+		require.Equal(t, workspaceLockNone, identity(t, tree(gitSparseTestEntry{reg, "c0", "docs/readme"}), "dagger.lock"))
+		require.Equal(t, workspaceLockNone, identity(t, tree(gitSparseTestEntry{reg, "c0", ".dagger/config"}), "dagger.lock"))
+		require.Equal(t, workspaceLockNone, identity(t, tree(), "app/dagger.lock"), "a lock in a directory of the tree")
+		require.Equal(t, workspaceLockNone, identity(t, tree(), "nowhere/dagger.lock"), "a lock in a directory the tree does not have")
+		// a lock elsewhere is none for the workspace that looks at its own path
+		require.Equal(t, workspaceLockNone, identity(t, tree(gitSparseTestEntry{reg, "l0", "app/dagger.lock"}), "dagger.lock"))
+	})
+
+	t.Run("a lock that is a file", func(t *testing.T) {
+		t.Parallel()
+		lock := gitSparseTestEntry{reg, "l0", "dagger.lock"}
+		base := identity(t, tree(lock), "dagger.lock")
+		require.NotEqual(t, workspaceLockNone, base)
+		require.Equal(t, base, identity(t, tree(lock, gitSparseTestEntry{reg, "m1", "main.go"}, gitSparseTestEntry{reg, "n0", "app/new.go"}), "dagger.lock"), "what else a commit holds is not the lock")
+		require.Equal(t, base, identity(t, tree(lock, gitSparseTestEntry{reg, "g0", "other/.gitattributes"}), "dagger.lock"), "attributes of another directory do not apply")
+		require.NotEqual(t, base, identity(t, tree(gitSparseTestEntry{reg, "l1", "dagger.lock"}), "dagger.lock"), "an edited lock")
+		require.NotEqual(t, base, identity(t, tree(gitSparseTestEntry{exe, "l0", "dagger.lock"}), "dagger.lock"), "a lock of another mode")
+		require.NotEqual(t, base, identity(t, tree(lock, gitSparseTestEntry{reg, "g0", ".gitattributes"}), "dagger.lock"), "attributes that apply to it")
+
+		nested := gitSparseTestEntry{reg, "l0", "app/dagger.lock"}
+		inApp := identity(t, tree(nested), "app/dagger.lock")
+		require.NotEqual(t, workspaceLockNone, inApp)
+		require.NotEqual(t, base, inApp, "the same file at another path is another read")
+		require.NotEqual(t, inApp, identity(t, tree(gitSparseTestEntry{reg, "l1", "app/dagger.lock"}), "app/dagger.lock"))
+	})
+
+	t.Run("the legacy lock", func(t *testing.T) {
+		t.Parallel()
+		legacy := gitSparseTestEntry{reg, "l0", ".dagger/lock"}
+		only := identity(t, tree(legacy), "dagger.lock")
+		require.NotEqual(t, workspaceLockNone, only, "the engine reads the legacy file where there is no canonical one")
+		require.NotEqual(t, only, identity(t, tree(gitSparseTestEntry{reg, "l1", ".dagger/lock"}), "dagger.lock"))
+
+		// the canonical file is the one that is read, whatever the legacy one holds
+		both := identity(t, tree(gitSparseTestEntry{reg, "c0", "dagger.lock"}, legacy), "dagger.lock")
+		require.Equal(t, both, identity(t, tree(gitSparseTestEntry{reg, "c0", "dagger.lock"}, gitSparseTestEntry{reg, "l1", ".dagger/lock"}), "dagger.lock"))
+		require.Equal(t, both, identity(t, tree(gitSparseTestEntry{reg, "c0", "dagger.lock"}), "dagger.lock"))
+		require.NotEqual(t, both, only)
+
+		appLegacy := identity(t, tree(gitSparseTestEntry{reg, "l0", "app/.dagger/lock"}), "app/dagger.lock")
+		require.NotEqual(t, workspaceLockNone, appLegacy)
+	})
+
+	t.Run("a lock the lists cannot tell", func(t *testing.T) {
+		t.Parallel()
+		// a symlink or a directory where the lock is, or on the way to it
+		undecided(t, tree(gitSparseTestEntry{link, "s0", "dagger.lock"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{reg, "d0", "dagger.lock/inside"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{link, "s0", ".dagger"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{reg, "d0", ".dagger"}), "dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{link, "s0", "linked"}), "linked/dagger.lock")
+		undecided(t, tree(gitSparseTestEntry{link, "s0", "dagger.lock"}, gitSparseTestEntry{reg, "l0", ".dagger/lock"}), "dagger.lock")
+		// a legacy lock that is a symlink is no file the engine reads, and its
+		// canonical path is absent
+		undecided(t, tree(gitSparseTestEntry{link, "s0", ".dagger/lock"}), "dagger.lock")
+
+		// a tree whose lists do not say what it holds
+		noObjects := tree()
+		noObjects.objects = nil
+		undecided(t, noObjects, "dagger.lock")
+		submodules := tree(gitSparseTestEntry{reg, "l0", "dagger.lock"})
+		submodules.submodules = true
+		undecided(t, submodules, "dagger.lock")
+	})
 }

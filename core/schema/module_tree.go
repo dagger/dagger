@@ -31,6 +31,24 @@ func moduleTreePath(moduleDir, address string) (string, error) {
 	return target, nil
 }
 
+// callerTreeIsACommit is whether the tree callerTreeModuleSource reads for a
+// caller is that of a commit, which the module of a plan made again at another
+// commit finds again at its own: a workspace identified by its content, or a
+// module served from a revision of a Git tree. A tree on a host is not.
+func callerTreeIsACommit(caller dagql.ObjectResult[*core.Module]) bool {
+	if caller.Self() == nil || !caller.Self().Source.Valid {
+		return false
+	}
+	src := caller.Self().Source.Value.Self()
+	if src == nil {
+		return false
+	}
+	if ws := src.Workspace.Self(); ws != nil {
+		return ws.HasContentIdentity()
+	}
+	return src.CarriesRevision()
+}
+
 // callerTreeModuleSource loads the module at a local address inside the tree
 // the calling module was loaded from: the workspace it was loaded through, or
 // else its git repository at the pinned commit, the directory it was built

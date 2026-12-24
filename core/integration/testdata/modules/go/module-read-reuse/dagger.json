@@ -1,0 +1,17 @@
+{
+  "name": "probe",
+  "engineVersion": "latest",
+  "sdk": {
+    "source": "go"
+  },
+  "dependencies": [
+    {
+      "name": "dep",
+      "source": "../dep"
+    },
+    {
+      "name": "ctor",
+      "source": "../ctor"
+    }
+  ]
+}

@@ -146,6 +146,8 @@ func NewClass[T Typed](srv *Server, opts_ ...ClassOpts[T]) Class[T] {
 					Internal:    true,
 				}),
 				DoNotCache: "IDs describe the current attached result; cache hits could return stale runtime handles for an equivalent object.",
+				// the handle's ID is the result it names, and a recipe is not
+				ReadMetadata: ReadMetadata{HandleIdentity: true},
 			},
 			Func: func(ctx context.Context, self ObjectResult[T], args map[string]Input, _ call.View) (AnyResult, error) {
 				recipe, _ := args["recipe"].(Boolean)
@@ -676,7 +678,18 @@ func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[str
 	}
 }
 
-func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selector) (ObjectResult[T], *preselectResult, error) {
+func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selector) (_ ObjectResult[T], _ *preselectResult, rerr error) {
+	// What the field's hooks read of the commit the caller runs at counts as
+	// the call's own read, when a function is recording its calls. A call that
+	// fails to be planned never reaches the cache, so the function hears of
+	// the failure here.
+	callerCtx := ctx
+	ctx, marks := planningReadMarks(ctx)
+	defer func() {
+		if rerr != nil {
+			planFailed(callerCtx, r.class.TypeName()+"."+sel.Field)
+		}
+	}()
 	if sel.Nth != 0 {
 		// An item of a list is a result of its own only through
 		// Result.NthValue, which names the item by its list's row. A call
@@ -735,6 +748,12 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			Args:              frameArgs,
 			ImplicitInputs:    implicitInputs,
 		},
+		// The arguments as the caller gave them, before the field's hook adds
+		// or replaces any: the hook edits Args in place, so this is a copy.
+		AuthoredArgs:              slices.Clone(frameArgs),
+		ReadMetadata:              field.Spec.ReadMetadata,
+		ReadVerifyNoExec:          sel.ReadVerifyNoExec,
+		readMarks:                 marks,
 		TTL:                       field.Spec.TTL,
 		DoNotCache:                field.Spec.DoNotCache != "",
 		IsPersistable:             field.Spec.IsPersistable,
@@ -812,6 +831,12 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			return implicitInputs[i].Name < implicitInputs[j].Name
 		})
 		req.ImplicitInputs = implicitInputs
+	}
+
+	if sel.ReadVerifyManifest && slices.ContainsFunc(req.ExtraDigests, func(extra call.ExtraDigest) bool {
+		return extra.Label == call.ExtraDigestLabelManifest && extra.Digest != ""
+	}) {
+		req.ReadVerifyNoExec = true
 	}
 
 	return r, &preselectResult{
@@ -1149,10 +1174,9 @@ type FieldSpec struct {
 	// declare it: two runs of it over the same inputs give the same result,
 	// every byte of what an engine stores and sends of it, file times left
 	// out. For a directory that is its whole snapshot, not only the path the
-	// directory names, which is all core's content digest covers: a sparse
-	// tree keeps its lists beside its files. Nothing it writes may come from
-	// the order of a map's walk or of goroutines finishing, from a clock or a
-	// random id, or from the engine's own state. Another
+	// directory names, which is all core's content digest covers. Nothing it
+	// writes may come from the order of a map's walk or of goroutines finishing,
+	// from a clock or a random id, or from the engine's own state. Another
 	// cache's run of such a call is then the same result as this cache's own
 	// wherever their inputs are, and the next run gives the content a stored
 	// run has: a stored value over it goes out without its content
@@ -1182,6 +1206,10 @@ type FieldSpec struct {
 	// work is what the caller's span reports, such as a check's body. The span
 	// keeps its call attributes.
 	CallerAttributedTelemetry bool
+
+	// ReadMetadata is what the field declares about the reads of the module
+	// function that calls it. Every request for a call of the field carries it.
+	ReadMetadata ReadMetadata
 
 	// extend is used during installation to copy the spec of a previous field
 	// with the same name
@@ -1844,6 +1872,57 @@ func (field Field[T]) PassthroughTelemetry() Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.PassthroughTelemetry = true
+	return field
+}
+
+// PinCaller marks the field as dispatching module functions inside its
+// resolver. See ReadMetadata.PinCaller.
+func (field Field[T]) PinCaller() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.PinCaller = true
+	return field
+}
+
+// AmbientHandle marks the field as returning a handle to the commit the
+// function runs at, without taking it. See ReadMetadata.AmbientHandle.
+func (field Field[T]) AmbientHandle() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.AmbientHandle = true
+	field.Spec.ReadMetadata.PassthroughHandle = true
+	return field
+}
+
+// StaticImplementationField marks the field as one of a handle whose value the
+// function's implementation fixes. See ReadMetadata.StaticImplementationField.
+func (field Field[T]) StaticImplementationField() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.StaticImplementationField = true
+	return field
+}
+
+// CallIdentity marks the field as saying what the call's own key fixes. See
+// ReadMetadata.CallIdentity.
+func (field Field[T]) CallIdentity() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.CallIdentity = true
+	return field
+}
+
+// ClientEffect marks the field as changing what the client of the function is
+// served. The field must not be cached. See ReadMetadata.ClientEffect.
+func (field Field[T]) ClientEffect() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.ClientEffect = true
 	return field
 }
 

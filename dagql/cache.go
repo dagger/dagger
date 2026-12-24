@@ -207,6 +207,29 @@ const (
 	cacheMetadataClassSlotEstimatedBytes int64 = 21
 	cacheMetadataDigestEstimatedBytes    int64 = 235
 	cacheMetadataEdgeEstimatedBytes      int64 = 21
+
+	// The read index's (cache_reads.go): a plan, each of its steps and
+	// arguments, and a literal an argument holds.
+	cacheMetadataReadPlanEstimatedBytes    int64 = 128
+	cacheMetadataReadStepEstimatedBytes    int64 = 128
+	cacheMetadataReadArgEstimatedBytes     int64 = 32
+	cacheMetadataReadLiteralEstimatedBytes int64 = 192
+	// a call of the recipe a literal holds, and each digest it names
+	cacheMetadataReadFrameEstimatedBytes  int64 = 256
+	cacheMetadataReadDigestEstimatedBytes int64 = 96
+
+	// A plan as a base keeps it for one set of non-revision inputs (a slot),
+	// with its place in the bucket's table, and each class of those inputs,
+	// which the slot and the key of its bucket both hold.
+	cacheMetadataReadSlotEstimatedBytes      int64 = 256
+	cacheMetadataReadSlotInputEstimatedBytes int64 = 16
+
+	// A read term, and each class it names with that class's entries in the
+	// index's tables.
+	cacheMetadataReadTermEstimatedBytes      int64 = 160
+	cacheMetadataReadTermInputEstimatedBytes int64 = 96
+	// a place of the plan that a term's rebuilt value takes a result from
+	cacheMetadataReadRefEstimatedBytes int64 = 32
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
@@ -267,7 +290,10 @@ type CacheMetadataEstimate struct {
 	// depend on how many entries it has held, which these two bound.
 	GraphMapEntries [GraphMapCount]int64
 	GraphMapRemoved [GraphMapCount]int64
-	EstimatedBytes  int64
+	// ReadIndexBytes is what the read index holds (cache_reads.go), or on the
+	// Cloud what it keeps of the read records (cache_kept_reads.go).
+	ReadIndexBytes int64
+	EstimatedBytes int64
 }
 
 // CachePayloadSizer is implemented by values that can retain a large
@@ -458,7 +484,13 @@ type persistedEdge struct {
 // that holds no result of its own has no row. An older store holds a row for
 // each item, and at the second level of a list of lists those rows hold the
 // items of the wrong positions, so older stores are wiped on import.
-const cachePersistenceSchemaVersion = "29"
+//
+// 30: the read index is saved (read_plans, read_plan_slots, read_terms and
+// read_term_inputs), so that what a function read, and the results that
+// answer a call of it at another commit, are back after a restart. A store of
+// an older version has none, and is wiped on import as any store of another
+// version is.
+const cachePersistenceSchemaVersion = "30"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
@@ -2236,6 +2268,43 @@ func (c *Cache) ReleaseSession(ctx context.Context, sessionID string) error {
 	return cleanupErr
 }
 
+// CancelOnSessionRelease calls cancel when the session that ctx runs in is
+// released (ReleaseSession), or at once when it already is. It is for work that
+// outlives the request that starts it but not its session: the release of a
+// session finishes only when the session's operations have (WaitSessionRelease),
+// so work that waits on something slow would hold the session's teardown. stop
+// ends the watch, which the work calls when it ends. A context that has no
+// cache or no session is never released, and its stop does nothing.
+func CancelOnSessionRelease(ctx context.Context, cancel context.CancelFunc) (stop func()) {
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return func() {}
+	}
+	sessionID := ""
+	if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil {
+		sessionID = clientMetadata.SessionID
+	}
+	state := cache.sessionLifecycle(sessionID)
+	if state == nil {
+		return func() {}
+	}
+	select {
+	case <-state.released:
+		cancel()
+		return func() {}
+	default:
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-state.released:
+			cancel()
+		case <-done:
+		}
+	}()
+	return sync.OnceFunc(func() { close(done) })
+}
+
 // WaitSessionRelease waits for cleanup started by ReleaseSession to finish.
 // Unlike ReleaseSession, its return is a completion barrier: all per-session
 // cleanup hooks have returned and no cache operation can produce more work for
@@ -3121,6 +3190,7 @@ func wipeSQLiteFiles(dbPath string) error {
 const (
 	egraphLockIdent        = "dagql.egraph"
 	sessionsLockIdent      = "dagql.sessions"
+	callsMuIdent           = "dagql.calls"
 	resultDecodeLockIdent  = "dagql.result.decode"
 	resultPayloadLockIdent = "dagql.result.payload"
 )
@@ -3598,6 +3668,16 @@ type Cache struct {
 	// (forgetCallTermsLocked).
 	callInputEntries map[string]map[sharedResultID]int
 
+	// keptReadPlans, keptReads and keptReadBytes are, on the Cloud, what it
+	// keeps of the read records its engines sent (cache_kept_reads.go): the
+	// plans they read by, once each, the records of the calls that made each
+	// entry, and what all of them hold. The records of a call that returned an
+	// entry are on its kept call. An engine keeps none of it (reads). Guarded
+	// by egraphMu.
+	keptReadPlans map[digest.Digest]*internedReadPlan
+	keptReads     map[sharedResultID][]*keptRead
+	keptReadBytes int64
+
 	// the parent of the given eqClassID, slice is index by eqClassID so it's
 	// conceptually a map of eqClassID->parent eqClassID
 	egraphParents []eqClassID
@@ -3696,6 +3776,11 @@ type Cache struct {
 	// map of eq class -> all terms that have it as an input, needed during repair to
 	// figure out all the terms that need repair after eq class union
 	inputEqClassToTerms idSetIndex[eqClassID, egraphTermID]
+
+	// reads is what the calls of module functions read, which answers a call
+	// again at another commit (cache_reads.go). Its terms are not terms of the
+	// e-graph, though they use its classes.
+	reads readIndex
 
 	// reverse index from canonical output eq class to all terms whose outputs are
 	// currently represented by that class
@@ -3813,6 +3898,9 @@ type Cache struct {
 	testAfterLazyEvalFinish         func(*lazyEvalAttempt)
 	testAfterLazyEvalJoin           func(*lazyEvalAttempt)
 	testAfterCallbackWaiterCheck    func()
+	// testBeforePublicationLock runs in a run, at the end of its publication,
+	// before the publication takes callsMu for the last time.
+	testBeforePublicationLock func()
 	// testBeforeForeignDecision runs in a run, in the operation it began on the
 	// session of a foreign waiter, before it decides for the waiter, and
 	// testAfterForeignDecisions after it decided for
@@ -4165,10 +4253,15 @@ type sharedResult struct {
 	// it has a value of its own and poolRefs is above 0
 	// (cache_pool_measure.go). Both guarded by egraphMu.
 	poolRefs int32
-	// recipeRunLogged is set once the entry's value, a record from another
-	// engine with no download address for any part, has been logged as run
-	// again (logRecordRunForWantOfOffers).
-	recipeRunLogged atomic.Bool
+	// atomicBits are the entry's flags that are set once it is shared, by code
+	// that holds no lock for writing: entryRecipeRunLogged, and in the bits of
+	// entryReadMarksMask what the resolver that made the entry's value read of
+	// the commit its caller ran at from outside its inputs, when its call was
+	// keyed to its session (readMarkAmbientRevision): a later call in that
+	// session that this entry answers did the same read. The marks are set at
+	// publication. The bits share the word of an atomic flag because the
+	// entry has no byte left for them (TestAnEntryFitsGosSizeClassOf576Bytes).
+	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
 	// persistDeclined records that the call that computed the entry's value
@@ -5021,7 +5114,37 @@ type ongoingCall struct {
 	expiryLimit *expiryLimit
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
-	borrowed          *borrowedResults
+	borrowed *borrowedResults
+	// readCollector collects what the calls of the module function this call
+	// runs read, and is nil for any other call. resolverMarks are what the
+	// resolver of a call keyed to its session read of the commit it ran at
+	// (cachedReadContext).
+	readCollector *ReadCollector
+	resolverMarks *readMarks
+	// readUnrecorded is why the call has no record of what its function read,
+	// when it has none: from the hook before the function ran, or from the
+	// collector when it finished (finishReadWork, in the callback's
+	// goroutine, so read after the call completes).
+	readUnrecorded readUnrecorded
+	// readReport is the record the call made, or was answered by, when the call
+	// returned the entry of another call: it travels with the call
+	// (CacheDecision.CallReads). Set with readUnrecorded.
+	readReport *callReadReport
+	// readServed is the record that answered the call before its callback
+	// ran, when one did (serveFromReads), and readHit is whether one did.
+	// Set in the run, so read after the call completes.
+	readServed *readServed
+	readHit    bool
+	// readPlansChecked and readStepsChecked are how many plans the check made
+	// again before the callback ran or a record answered the call, and how
+	// many steps those made. readStepsByManifest is how many of those steps a
+	// manifest digest answered without a result.
+	readPlansChecked    int
+	readStepsChecked    int
+	readStepsByManifest int
+	// readPlansEvicted is how many plans the bound evicted as the call's own
+	// record was indexed.
+	readPlansEvicted  int
 	handoffHoldActive bool
 	// initCompletedResultErr is why the run's publication failed. Set by the
 	// run before it closes waitCh, read by waiters after it.
@@ -5033,12 +5156,16 @@ type ongoingCall struct {
 	adopted         bool
 	adoptedRemote   bool
 	adoptedMergedAt int64
+	// adoptedRoute is the route of that merge.
+	adoptedRoute MergeRoute
 	// keptOverRemote records that publication found the recipe's current
 	// entry holding a Cloud merge's record and kept the new value, whose
 	// content was made, in its place, and keptOverRemoteMergedAt when that
 	// merge committed (cache evidence). Set and read as adopted is.
 	keptOverRemote         bool
 	keptOverRemoteMergedAt int64
+	// keptOverRemoteRoute is the route of that merge.
+	keptOverRemoteRoute MergeRoute
 
 	// waitCh is closed when the run ends: after its callback failed, after
 	// every waiter left, or after it published its result.
@@ -7118,6 +7245,12 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			lz.mu.Unlock()
 			return fmt.Errorf("acquire lazy client scope: %w", err)
 		}
+		// The deferred work is the value's, which an earlier call made, and not
+		// the read of whichever function forces it: a function that syncs a
+		// container runs the container's execs under its own read state, and
+		// they would mark it as having read the commit from outside its inputs,
+		// and take the calls they make as its own steps.
+		attemptBase = WithoutReadState(attemptBase)
 		attemptCtx, cancel := context.WithCancelCause(attemptBase)
 		attemptOp, err := c.beginContextOperation(attemptCtx)
 		if err != nil {
@@ -7606,6 +7739,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 		PayloadBytes:    c.resultPayloadBytes.Load(),
 		FrameBytes:      c.resultFrameBytes.Load(),
 		ExternalBytes:   external,
+		ReadIndexBytes:  c.reads.bytes + c.keptReadBytes,
 	}
 	for _, owner := range c.offerOwners {
 		estimate.OfferOwnerBytes += offerMetadataBytes(owner)
@@ -7627,7 +7761,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 	if !state.refreshedAt.IsZero() {
 		estimate.StateRefreshedUnixNano = state.refreshedAt.UnixNano()
 	}
-	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes +
+	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes + estimate.ReadIndexBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
@@ -7669,6 +7803,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.noteSavedEntryLocked(res.id)
 	c.forgetListItemLocked(res)
 	c.unindexKeptCallsLocked(res)
+	c.dropKeptReadsLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
@@ -8157,6 +8292,12 @@ func (c *Cache) GetOrInitCall(
 	if sessionID == "" {
 		return nil, errors.New("get or init call: empty session ID")
 	}
+	// The report is this invocation's: the calls its resolver makes, whose
+	// shared work may outlive this caller, are made without it.
+	report := callReportFrom(ctx)
+	if report != nil {
+		ctx = withoutCallReport(ctx)
+	}
 	scopes := callScopesFrom(ctx)
 	if scopes != nil && scopes.record(req) {
 		// What stands for this call is bound to its session, so the run whose
@@ -8164,11 +8305,16 @@ func (c *Cache) GetOrInitCall(
 		// itself at its end.
 		announceBoundRun(ctx)
 	}
+	reads := readStateFrom(ctx)
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("get or init call: %w", err)
 	}
-	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn)
+	var cr callReads
+	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
+	if report != nil {
+		report.reuseDeclined.Store(cr.reuseDeclined)
+	}
 	var hit *CacheDecision
 	if callErr == nil {
 		if ev := req.CacheEvidence; ev != nil && ev.Outcome == CacheOutcomeHit && ev.hitLoad != nil {
@@ -8179,14 +8325,23 @@ func (c *Cache) GetOrInitCall(
 		c.recordCallResultExpiry(ctx, scopes, req, res)
 	}
 	// A call that declined reuse and failed stands alone as one that didn't.
-	scopes.recordCallReuseDeclined(req)
+	scopes.recordCallReuseDeclined(req, cr.reuseDeclined)
 	if op.finish(callErr == nil && res != nil) {
-		return nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
+		res, callErr = nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
+	}
+	switch {
+	case reads.collector != nil:
+		c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, &cr)
+	case reads.marks != nil:
+		c.passMarksUp(ctx, reads.marks, req, res, &cr)
+	}
+	if callErr != nil {
+		return nil, callErr
 	}
 	if hit != nil {
 		hit.HitServedAtUnixNano = time.Now().UnixNano()
 	}
-	return res, callErr
+	return res, nil
 }
 
 func (c *Cache) getOrInitCall(
@@ -8195,6 +8350,7 @@ func (c *Cache) getOrInitCall(
 	resolver TypeResolver,
 	req *CallRequest,
 	fn func(context.Context) (AnyResult, error),
+	cr *callReads,
 ) (AnyResult, error) {
 	// Native wcprof is deliberately NOT filtered by profile-skip: it is opt-in / dev-only,
 	// off the volume-constrained always-on path, and its value is full detail — so it
@@ -8202,7 +8358,7 @@ func (c *Cache) getOrInitCall(
 	// (volume-constrained, always-on) skips that class. ProfileSkip never reaches a
 	// native profiling check.
 	if !wcprof.Enabled(ctx) || req == nil || req.ResultCall == nil {
-		return c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, nil)
+		return c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, nil, cr)
 	}
 	// a call the server's telemetry spanned starts where its span did: the
 	// telemetry's preparation since is the call's
@@ -8227,7 +8383,7 @@ func (c *Cache) getOrInitCall(
 		// parent what they report to wcprof under the call's span.
 		wcprof.MapOTelSpan(ctx, profOp.ID(), sc.TraceID().String(), sc.SpanID().String())
 	}
-	res, err := c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, profOp)
+	res, err := c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, profOp, cr)
 	profLookupFacts(ctx, profOp, req.CacheEvidence, res)
 	if armed {
 		req.CacheEvidence = nil
@@ -8271,11 +8427,12 @@ func (c *Cache) getOrInitCallTakingOver(
 	req *CallRequest,
 	fn func(context.Context) (AnyResult, error),
 	profOp *wcprof.Op,
+	cr *callReads,
 ) (AnyResult, error) {
 	attempt := req
 	ownRun := false
 	for {
-		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp, ownRun)
+		res, err := c.getOrInitCallInner(ctx, sessionID, resolver, attempt, fn, profOp, ownRun, cr)
 		// Only the bare signals release the caller: joined with another failure,
 		// it is that failure's to return.
 		if err == errJoinedCallDeclinedReuse || err == errRunOwnCall {
@@ -8296,7 +8453,6 @@ func (c *Cache) getOrInitCallTakingOver(
 				// joins no other, so it can't be released again.
 				own := *req
 				own.ConcurrencyKey = ""
-				own.ReuseDeclined = false
 				attempt = &own
 			} else {
 				ownRun = true
@@ -8308,10 +8464,6 @@ func (c *Cache) getOrInitCallTakingOver(
 				*ev = *NewCacheDecision()
 			}
 			continue
-		}
-		if attempt != req {
-			// What runs after the call reads the caller's request.
-			req.ReuseDeclined = attempt.ReuseDeclined
 		}
 		return res, err
 	}
@@ -8394,6 +8546,7 @@ func (c *Cache) getOrInitCallInner(
 	fn func(context.Context) (AnyResult, error),
 	profOp *wcprof.Op,
 	ownRun bool,
+	cr *callReads,
 ) (AnyResult, error) {
 	if sessionID == "" {
 		return nil, errors.New("get or init call: empty session ID")
@@ -8413,6 +8566,10 @@ func (c *Cache) getOrInitCallInner(
 	}
 
 	if req.DoNotCache {
+		if req.ReadVerifyNoExec {
+			// nothing is cached for it to answer from
+			return nil, ErrReadVerifyMiss
+		}
 		// don't cache, don't dedupe calls, just call it
 		if ev != nil {
 			// Identity derivation is skipped on this path, so the outcome is
@@ -8422,7 +8579,7 @@ func (c *Cache) getOrInitCallInner(
 
 		// An uncached call runs whenever the call above it does: its reads
 		// count as that call's do.
-		val, err := fn(ctx)
+		val, err := fn(uncachedReadContext(ctx, req, cr))
 		if err != nil {
 			return nil, err
 		}
@@ -8533,6 +8690,12 @@ func (c *Cache) getOrInitCallInner(
 		callKey:        callKey,
 		concurrencyKey: req.ConcurrencyKey,
 	}
+	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook != nil && req.ConcurrencyKey != "" {
+		// A call that is asked to be answered from the cache alone fails when
+		// it is not, which a call that runs must not: it shares no work with
+		// the calls that do.
+		callConcKeys.concurrencyKey += "\x00read-verify"
+	}
 	// The run that a foreign waiter makes when it runs its call itself is keyed
 	// by its session too, and only that session's callers find it. A call looks
 	// for such a run of its own session first, and only then for one that other
@@ -8548,8 +8711,12 @@ func (c *Cache) getOrInitCallInner(
 	// A call joins a run of another session only if it takes callers of other
 	// sessions itself: its request allows it, and its concurrency key is its
 	// session, so nothing narrower than the session decides who may share it.
+	// A call that is asked to be answered from the cache alone is neither: it
+	// ends in a miss where a call that runs does not, so it waits on no run of
+	// another session, and none waits on its run, as within a session
+	// (callConcKeys).
 	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
-		req.ConcurrencyKey == sessionID && !req.ListItem
+		req.ConcurrencyKey == sessionID && !req.ListItem && !req.ReadVerifyNoExec
 	// A call that may share a run reads what it needs of the graph in the hold
 	// of the lock that its lookup takes. Between that lookup and its check of
 	// ongoingCalls it takes no lock that a run's indexing holds: the run that
@@ -8575,7 +8742,14 @@ func (c *Cache) getOrInitCallInner(
 		c.captureSessionResultInstallSpan(ctx, sessionID, hitRes)
 		return hitRes, nil
 	}
-	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
+	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook == nil {
+		// Asked to be answered from the cache alone, and it is not: nothing
+		// of it is looked for elsewhere, as it is for a call that runs. A call
+		// of a module function goes on, for a record of another commit's may
+		// still answer it (serveFromReads).
+		return nil, readVerifyMissFor(req)
+	}
+	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, profOp.ID()); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
 	if c.testAfterLookupMiss != nil {
@@ -8585,14 +8759,13 @@ func (c *Cache) getOrInitCallInner(
 		// The lookup missed under the write lock, so it read nothing.
 		probe = c.probeSharedRun(ctx, identity)
 	}
-
 	var (
 		confirmed   *sharedCandidate
 		stale       []*ongoingCall
 		sharedTries int
 	)
 	for {
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		if c.ongoingCalls == nil {
 			c.ongoingCalls = make(map[callConcurrencyKeys]*ongoingCall)
 		}
@@ -8648,7 +8821,7 @@ func (c *Cache) getOrInitCallInner(
 			ev.Outcome = CacheOutcomeJoined
 		}
 		profOp.SetOutcomeHint(wcprof.OutcomeJoined)
-		return c.wait(ctx, sessionID, resolver, oc, req, true, foreign)
+		return c.wait(ctx, sessionID, resolver, oc, req, true, foreign, cr)
 	}
 
 	// Intentional tradeoff: we do not perform a second e-graph lookup while
@@ -8722,6 +8895,7 @@ func (c *Cache) getOrInitCallInner(
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
+	sharedWorkCtx, resolverMarks := cachedReadContext(sharedWorkCtx, req)
 	// The run publishes its result with a copy of the producer's request, so
 	// what the producer's caller does with its own request after it leaves
 	// cannot reach the publication. The copy shares the request's frame, which
@@ -8746,6 +8920,7 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
+		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		producerSession:         sessionID,
 		producerReq:             &producerReq,
@@ -8790,7 +8965,7 @@ func (c *Cache) getOrInitCallInner(
 		ev.Outcome = CacheOutcomeExecuted
 	}
 	profOp.SetOutcomeHint(wcprof.OutcomeExecuted)
-	return c.wait(ctx, sessionID, resolver, oc, req, false, nil)
+	return c.wait(ctx, sessionID, resolver, oc, req, false, nil, cr)
 }
 
 // runCall is the run of a call: it runs the callback, and publishes the
@@ -8807,14 +8982,48 @@ func (c *Cache) runCall(
 	// However the run ends, it lets go of its session and wakes its waiters.
 	defer c.endRun(oc)
 
-	val, err := fn(oc.sharedWorkCtx)
+	// A call of a module function that runs records what the function reads.
+	// Its hook is asked here, in the run, and not before the call has found
+	// whether there is a run to join: a call that joins one asks nothing, and
+	// what the hook loads of the graph is never between a call's lookup and
+	// its check of ongoingCalls. A call keyed to its session is made again in
+	// every session: no record of it answers a call at another commit, and its
+	// own resolver's marks are what its result carries.
+	if req := oc.producerReq; req.ReadMetadata.PlanHook != nil {
+		if req.ResultCall.SessionBound() {
+			oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
+		} else {
+			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, digest.Digest(callKey))
+		}
+	}
+
+	// A call of a module function may be answered by what a call at another
+	// commit read, before it runs.
+	val, served := AnyResult(nil), false
+	if oc.producerReq.ReadMetadata.PlanHook != nil {
+		val, served = c.serveFromReads(oc, oc.producerSession, oc.producerResolver)
+	}
+	var err error
+	switch {
+	case served:
+	case oc.producerReq.ReadVerifyNoExec && oc.producerReq.ReadMetadata.PlanHook != nil:
+		// asked to be answered from the cache alone, and it is not
+		err = ErrReadVerifyMiss
+	default:
+		// The collector is the function's alone: the run's shared context,
+		// which a caller that waits for the run reads, never carries it.
+		fnCtx := oc.sharedWorkCtx
+		if oc.readCollector != nil {
+			fnCtx = ContextWithReadCollector(fnCtx, oc.readCollector)
+		}
+		val, err = fn(fnCtx)
+	}
 	oc.err = err
 	oc.val = val
-	execOp.EndWithResult(profErrOutcome(err), profResultID(val))
 	EndProfSpan(execSpan, &err)
 
 	if err != nil {
-		c.callsMu.Lock()
+		wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
 		// A failed call takes no more joiners: a caller that arrives now runs
 		// the call itself, not the failure of the one that ended.
 		//
@@ -8832,7 +9041,7 @@ func (c *Cache) runCall(
 		c.testAfterCallbackWaiterCheck()
 	}
 
-	c.callsMu.Lock()
+	wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
 	// Whether it succeeded or failed, the call's work is over, so what the work
 	// left running, such as a service, makes requests under the call that wait on
 	// nothing the call's end depends on.
@@ -8845,6 +9054,9 @@ func (c *Cache) runCall(
 		oc.publishing = true
 	}
 	c.callsMu.Unlock()
+	// The execution's op ends once the callback has taken and let go of
+	// callsMu, so that a wait for it is within the op it names.
+	execOp.EndWithResult(profErrOutcome(err), profResultID(val))
 	if publish {
 		c.publishRun(oc)
 		return
@@ -8947,7 +9159,8 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	c.callsMu.Lock()
 	oc.publication = publication
 	c.callsMu.Unlock()
-	pubCtx := context.WithValue(context.WithoutCancel(oc.sharedWorkCtx), publishingRunContextKey{}, oc)
+	// No call made in publication is one of the function that ran.
+	pubCtx := context.WithValue(WithoutReadState(context.WithoutCancel(oc.sharedWorkCtx)), publishingRunContextKey{}, oc)
 	if pubOp != nil {
 		// what publication waits for is publication's, not the ended
 		// execution's
@@ -8960,6 +9173,9 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	if err := c.releaseAttachHold(pubCtx, oc); err != nil {
 		c.recordReleaseCleanupError(oc.producerSession, false, fmt.Errorf("release the publication's temporary holds: %w", err))
 	}
+	if oc.initCompletedResultErr == nil {
+		c.finishReadWork(pubCtx, oc)
+	}
 	if oc.initCompletedResultErr != nil && (oc.res == nil || oc.res.id == 0) {
 		// The publication failed before it registered anything, so nothing
 		// owns the value and no collection reaches it. A publication that
@@ -8968,17 +9184,15 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 		// result is owned by the cache.
 		c.releaseUnownedValue(pubCtx, oc, oc.val)
 	}
-	if pubOp != nil {
-		var resID uint64
-		if oc.res != nil {
-			resID = uint64(oc.res.id)
-		}
-		pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
-	}
 	EndProfSpan(pubSpan, &oc.initCompletedResultErr)
 	oc.pubSpan = nil
 
-	c.callsMu.Lock()
+	// The publication's op ends once it has taken and let go of callsMu, so
+	// that a wait for it is within the op it names.
+	if c.testBeforePublicationLock != nil {
+		c.testBeforePublicationLock()
+	}
+	wcprof.Lock(pubCtx, &c.callsMu, callsMuIdent)
 	oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
 		oc.res != nil &&
 		oc.isPersistable.Load() &&
@@ -8999,6 +9213,13 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 		foreign = oc.foreignWaitersLocked()
 	}
 	c.callsMu.Unlock()
+	if pubOp != nil {
+		var resID uint64
+		if oc.res != nil {
+			resID = uint64(oc.res.id)
+		}
+		pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
+	}
 	// The cache's decision for each foreign waiter is made before any waiter is
 	// woken, while the handoff hold pins the result.
 	c.decideForeignWaiters(context.WithoutCancel(oc.sharedWorkCtx), oc, foreign)
@@ -9222,6 +9443,7 @@ func (c *Cache) wait(
 	req *CallRequest,
 	joined bool,
 	fw *foreignWaiter,
+	cr *callReads,
 ) (AnyResult, error) {
 	defer c.removeWait(ctx, oc, joined, fw)
 	// The caller of the call reads its mark whatever the call's outcome: a call
@@ -9230,13 +9452,22 @@ func (c *Cache) wait(
 	// that joined the call never ran it: it reads the mark of the call it makes
 	// itself once released (getOrInitCallTakingOver).
 	if !joined {
-		defer func() { req.ReuseDeclined = oc.persistDecline.isReuseDeclined() }()
+		defer func() { cr.reuseDeclined = oc.persistDecline.isReuseDeclined() }()
 	}
 	var (
 		completionErr error
 		canceledErr   error
 		completed     bool
 	)
+	// What the resolver read of the commit is the call's, even when it ends
+	// in no result: the function that made the call may have caught the error.
+	// A caller that joined the call takes it only with the call's outcome: one
+	// that is released, or whose context ends, leaves without it.
+	defer func() {
+		if !joined || completed {
+			cr.resolver |= oc.resolverMarks.load()
+		}
+	}()
 
 	reason := wcprof.WaitReasonCallExec
 	if joined {
@@ -9358,7 +9589,7 @@ func (c *Cache) wait(
 				c.noteSharedRelease(ctx, oc, sessionID, c.excludedReason(fw), fw.waited)
 			}
 		}
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		c.leaveRunLocked(oc, fw)
 		lastWaiter := oc.waiters == 0
 		// Once the run has published, the last waiter to leave releases the
@@ -9391,7 +9622,13 @@ func (c *Cache) wait(
 	}
 
 	if completionErr != nil {
-		c.callsMu.Lock()
+		if ev := req.CacheEvidence; ev != nil && errors.Is(completionErr, ErrReadVerifyMiss) {
+			// A call asked to be answered from the cache alone is never run, so
+			// the cache did not choose to execute it: its outcome, set before
+			// the answer was known, is none.
+			ev.Outcome = ""
+		}
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		oc.waiters--
 		lastWaiter := oc.waiters == 0
 		if lastWaiter {
@@ -9403,7 +9640,7 @@ func (c *Cache) wait(
 	}
 
 	if oc.initCompletedResultErr != nil {
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		oc.waiters--
 		lastWaiter := oc.waiters == 0
 		c.callsMu.Unlock()
@@ -9415,7 +9652,7 @@ func (c *Cache) wait(
 		return nil, oc.initCompletedResultErr
 	}
 	if oc.res == nil {
-		c.callsMu.Lock()
+		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		oc.waiters--
 		lastWaiter := oc.waiters == 0
 		c.callsMu.Unlock()
@@ -9438,13 +9675,24 @@ func (c *Cache) wait(
 		ev.Adopted = oc.adopted
 		ev.AdoptedRemote = oc.adoptedRemote
 		ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
+		ev.AdoptedMergedRoute = oc.adoptedRoute
 		ev.KeptOverRemote = oc.keptOverRemote
 		ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
+		ev.KeptOverRemoteMergedRoute = oc.keptOverRemoteRoute
+		c.noteReadOutcome(ev, oc)
+		if !joined {
+			// What the work cost is the caller's that did it, and a span of
+			// each waiter would count it again.
+			ev.ReadPlansChecked, ev.ReadStepsChecked = oc.readPlansChecked, oc.readStepsChecked
+			ev.ReadStepsByManifest = oc.readStepsByManifest
+			ev.ReadPlansEvicted = oc.readPlansEvicted
+			ev.ReadUnrecorded, ev.ReadUnrecordedCall = oc.readUnrecorded.code, oc.readUnrecorded.call
+		}
 	}
 
 	retRes := Result[Typed]{
 		shared:   oc.res,
-		hitCache: false,
+		hitCache: oc.readHit,
 	}
 	claimErr := c.trackSessionResult(ctx, sessionID, retRes, false)
 	if claimErr == nil {
@@ -9454,7 +9702,7 @@ func (c *Cache) wait(
 	if c.testBeforeWaiterLeave != nil {
 		c.testBeforeWaiterLeave()
 	}
-	c.callsMu.Lock()
+	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 	oc.waiters--
 	lastWaiter := oc.waiters == 0
 	c.callsMu.Unlock()
@@ -9991,6 +10239,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				c.setExpiryLocked(cur, nowUnix)
 				oc.keptOverRemote = true
 				oc.keptOverRemoteMergedAt = cur.merged.mergedAt()
+				oc.keptOverRemoteRoute = cur.merged.mergeRoute()
 			} else {
 				// Indexing reads the adopted entry's frame's recipe digest under
 				// egraphMu. A frame stored by another path, such as the copy of
@@ -10020,6 +10269,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				oc.adopted = true
 				oc.adoptedRemote = cur.imported
 				oc.adoptedMergedAt = cur.merged.mergedAt()
+				oc.adoptedRoute = cur.merged.mergeRoute()
 				break
 			}
 		}

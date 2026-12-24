@@ -32,9 +32,13 @@ type workspaceSchema struct{}
 var _ SchemaResolvers = &workspaceSchema{}
 
 func (s *workspaceSchema) Install(srv *dagql.Server) {
+	// A function that reads through its session's workspace reads the commit
+	// that workspace is at: the field is the handle to it, which a call at
+	// another commit finds again in its own session (ReadMetadata.AmbientHandle).
 	currentWorkspaceField := dagql.NodeFunc("currentWorkspace", s.currentWorkspace).
 		NotReplayable("Requires the originating workspace client").
 		WithInput(dagql.PerCallInput).
+		AmbientHandle().
 		Doc("Detect and return the current workspace.").
 		Experimental("Highly experimental API extracted from a more ambitious workspace implementation.").
 		PassthroughTelemetry()
@@ -214,7 +218,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.Func("initialized", s.legacyInitialized).
 			View(BeforeVersion("v1.0.0-0")).
 			Doc("Whether .dagger/config.toml exists."),
-		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceFilesReadCacheKey[workspaceDirectoryArgs]).
+		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceDirectoryReadCacheKey).
 			Doc(`Returns a Directory from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
@@ -223,7 +227,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("include").Doc(`Include only artifacts that match the given pattern (e.g., ["app/", "package.*"]).`),
 				dagql.Arg("gitignore").Doc(`Apply .gitignore filter rules inside the directory.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFilesReadCacheKey[workspaceFileArgs]).
+		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFileReadCacheKey).
 			Doc(`Returns a File from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
@@ -830,6 +834,7 @@ func (s *workspaceSchema) currentWorkspace(
 	// workspace, so module tools observe edits the agent has applied. This
 	// mirrors loadWorkspaceArg's preference for the bound workspace.
 	if boundWS, ok := core.WorkspaceFromContext(ctx); ok {
+		markUncheckableWorkspace(ctx, boundWS.Self())
 		return boundWS, nil
 	}
 
@@ -837,6 +842,7 @@ func (s *workspaceSchema) currentWorkspace(
 	if err != nil {
 		return inst, err
 	}
+	markUncheckableWorkspace(ctx, ws)
 	// Artifact discovery also lists the modules the client served beside the
 	// workspace's own, so they are part of a workspace identified by content.
 	if ws.HasContentIdentity() {
@@ -858,6 +864,17 @@ func (s *workspaceSchema) currentWorkspace(
 	// Each call is keyed separately, since a host checkout can change between
 	// calls. A workspace that holds its own content can't.
 	return withWorkspaceContentIdentity(ctx, inst)
+}
+
+// markUncheckableWorkspace notes that a function that reads through ws reads
+// what no plan made again at another commit can check, when ws is read from a
+// client's host, where its files change between calls whatever the commit is.
+// A workspace that holds its own content is read at the commit it holds, which
+// a plan checks by what it returns.
+func markUncheckableWorkspace(ctx context.Context, ws *core.Workspace) {
+	if !ws.HasContentIdentity() {
+		dagql.MarkUncheckableRead(ctx)
+	}
 }
 
 // withWorkspaceContentIdentity identifies a workspace that holds its own
@@ -1664,6 +1681,36 @@ func workspaceRootfs(ws *core.Workspace) (dagql.ObjectResult[*core.Directory], e
 	return rootfs, nil
 }
 
+// gitWorkspaceLists returns the lists of paths and objects of a Git workspace
+// with no edits, which answer questions of its tree without making the full
+// checkout. They are for a read that runs: it is false where they can't
+// answer, and the read goes to the full tree.
+func gitWorkspaceLists(ctx context.Context, ws *core.Workspace) (*core.GitSparseLists, bool) {
+	sparse, ok := ws.GitSparseTree()
+	if !ok {
+		return nil, false
+	}
+	return sparse.Lists(ctx)
+}
+
+// listedExistsFS answers whether a path exists from a Git workspace's lists
+// where they decide it, and from its full tree where they don't.
+type listedExistsFS struct {
+	lists *core.GitSparseLists
+	full  core.StatFS
+}
+
+func (fs *listedExistsFS) Stat(ctx context.Context, p string) (string, *core.Stat, error) {
+	return fs.full.Stat(ctx, p)
+}
+
+func (fs *listedExistsFS) Exists(ctx context.Context, p string) (string, bool, error) {
+	if exists, decided := fs.lists.PathExists(p); decided {
+		return path.Dir(p), exists, nil
+	}
+	return core.StatFSExists(ctx, fs.full, p)
+}
+
 func (s *workspaceSchema) workspaceOverlayRootfs(ctx context.Context, ws *core.Workspace) (dagql.ObjectResult[*core.Directory], error) {
 	if ws == nil {
 		return dagql.ObjectResult[*core.Directory]{}, fmt.Errorf("workspace is required")
@@ -1770,6 +1817,101 @@ func workspaceFilesReadCacheKey[A any](ctx context.Context, parent dagql.ObjectR
 		if _, mounted := ws.MountsDir(); !mounted {
 			req.ResultCall.FollowsFromInputs = true
 		}
+	}
+	return nil
+}
+
+// gitWorkspaceSparseTree is the sparse tree of a Git workspace whose reads come
+// from its commit's files alone, as workspaceFilesReadCacheKey says: one with no
+// edits and no mounts.
+func gitWorkspaceSparseTree(ws *core.Workspace) (*core.GitSparseTree, bool) {
+	if _, mounted := ws.MountsDir(); mounted {
+		return nil, false
+	}
+	return ws.GitSparseTree()
+}
+
+// withManifestDigest names the call's result by the files its read selects
+// (call.ExtraDigestLabelManifest), so that the same read at another commit
+// finds it before anything runs.
+func withManifestDigest(req *dagql.CallRequest, dgst digest.Digest) {
+	req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+		Label:  call.ExtraDigestLabelManifest,
+		Digest: dgst,
+	})
+}
+
+// workspaceFileReadCacheKey keys a read of a file like
+// workspaceFilesReadCacheKey, and also names a read of a Git workspace by the
+// file it selects (core.GitSparseTree.FileDigest). A commit that doesn't change
+// the file, or any attribute file that applies to it, reads what the commit
+// before it did, so the call finds that result where it was read. A path the
+// digest can't be made for runs as it does without one.
+func workspaceFileReadCacheKey(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.Workspace],
+	args workspaceFileArgs,
+	req *dagql.CallRequest,
+) error {
+	if err := workspaceFilesReadCacheKey(ctx, parent, args, req); err != nil {
+		return err
+	}
+	ws := parent.Self()
+	sparse, ok := gitWorkspaceSparseTree(ws)
+	if !ok {
+		return nil
+	}
+	// A path that escapes the workspace is the call's error to report.
+	resolvedPath, err := resolveWorkspacePath(args.Path, ws.Cwd)
+	if err != nil {
+		return nil //nolint:nilerr // the call has no digest, and reports the error when it runs
+	}
+	if dgst, ok := sparse.FileDigest(ctx, resolvedPath); ok {
+		withManifestDigest(req, dgst)
+	}
+	return nil
+}
+
+// workspaceDirectoryReadCacheKey keys a read of a directory like
+// workspaceFilesReadCacheKey, and also names a read of a Git workspace by the
+// files it selects (core.GitSparseTree.CopyDigest and ViewDigest). A read that
+// filters is a copy of those files, which another commit that holds the same
+// ones makes the same. An unfiltered read of a subdirectory is confined to its
+// own root and named by its files unless a symlink or submodule is at, above
+// or under it; a submodule's files are not in the lists, and directories with
+// symlinks are still left to the full read. The root without a filter is the
+// tree itself, and has no digest.
+func workspaceDirectoryReadCacheKey(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.Workspace],
+	args workspaceDirectoryArgs,
+	req *dagql.CallRequest,
+) error {
+	if err := workspaceFilesReadCacheKey(ctx, parent, args, req); err != nil {
+		return err
+	}
+	ws := parent.Self()
+	sparse, ok := gitWorkspaceSparseTree(ws)
+	if !ok {
+		return nil
+	}
+	// A path that escapes the workspace is the call's error to report.
+	resolvedPath, err := resolveWorkspacePath(args.Path, ws.Cwd)
+	if err != nil {
+		return nil //nolint:nilerr // the call has no digest, and reports the error when it runs
+	}
+	var (
+		dgst  digest.Digest
+		found bool
+	)
+	switch {
+	case !args.CopyFilter.IsEmpty() || args.Gitignore:
+		dgst, found = sparse.CopyDigest(ctx, resolvedPath, args.CopyFilter, args.Gitignore)
+	case resolvedPath != "." && resolvedPath != "":
+		dgst, found = sparse.ViewDigest(ctx, resolvedPath)
+	}
+	if found {
+		withManifestDigest(req, dgst)
 	}
 	return nil
 }
@@ -2287,13 +2429,19 @@ func (s *workspaceSchema) glob(
 			matches = mergeGlobMatches(matches, overlayMatches, ws.OverlayPathTouched)
 		}
 	} else {
-		rootfs, err := workspaceRootfs(ws)
-		if err != nil {
-			return nil, err
+		listed := false
+		if lists, ok := gitWorkspaceLists(ctx, ws); ok {
+			matches, listed = lists.Glob(ctx, args.Pattern)
 		}
-		matches, err = globDirectoryTree(ctx, rootfs, args.Pattern)
-		if err != nil {
-			return nil, fmt.Errorf("glob: %w", err)
+		if !listed {
+			rootfs, err := workspaceRootfs(ws)
+			if err != nil {
+				return nil, err
+			}
+			matches, err = globDirectoryTree(ctx, rootfs, args.Pattern)
+			if err != nil {
+				return nil, fmt.Errorf("glob: %w", err)
+			}
 		}
 	}
 
@@ -5112,6 +5260,9 @@ func (s *workspaceSchema) findUp(
 			return none, err
 		}
 		statFS = &core.DirectoryStatFS{Dir: rootfs}
+		if lists, ok := gitWorkspaceLists(ctx, ws); ok {
+			statFS = &listedExistsFS{lists: lists, full: statFS}
+		}
 	}
 
 	// Mounted content is visible to findUp like any other workspace read: the
@@ -5285,33 +5436,70 @@ func (s *workspaceSchema) descendantRoots(
 	for i, name := range markers {
 		include[i] = "**/" + name
 	}
-	dir, err := s.directoryAt(ctx, ws, start, workspaceDirectoryArgs{
-		Path: ".",
-		CopyFilter: core.CopyFilter{
-			Include: include,
-			Exclude: exclude,
-		},
-	})
-	if err != nil {
-		return nil, err
+	filter := core.CopyFilter{
+		Include: include,
+		Exclude: exclude,
 	}
-	srv, err := core.CurrentDagqlServer(ctx)
-	if err != nil {
-		return nil, err
+	// A Git workspace's lists name the files the copy of the markers holds, so
+	// where they decide the glob of the copy, the copy is not made, and the
+	// markers are not read. A copy under mounts holds their content too, which
+	// the lists don't.
+	var (
+		lists  *core.GitSparseLists
+		listed bool
+	)
+	if _, mounted := ws.MountsDir(); !mounted {
+		lists, listed = gitWorkspaceLists(ctx, ws)
 	}
-	var dirs []string
-	for _, name := range markers {
-		var matches dagql.Array[dagql.String]
-		if err := srv.Select(ctx, dir, &matches, dagql.Selector{
+	var (
+		dir  dagql.ObjectResult[*core.Directory]
+		made bool
+	)
+	globCopy := func(name string) ([]string, error) {
+		pattern := "**/" + name
+		if listed {
+			if matches, ok := lists.GlobCopy(ctx, start, filter, pattern); ok {
+				return matches, nil
+			}
+		}
+		if !made {
+			var err error
+			dir, err = s.directoryAt(ctx, ws, start, workspaceDirectoryArgs{
+				Path:       ".",
+				CopyFilter: filter,
+			})
+			if err != nil {
+				return nil, err
+			}
+			made = true
+		}
+		srv, err := core.CurrentDagqlServer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var selected dagql.Array[dagql.String]
+		if err := srv.Select(ctx, dir, &selected, dagql.Selector{
 			Field: "glob",
 			Args: []dagql.NamedInput{
-				{Name: "pattern", Value: dagql.NewString("**/" + name)},
+				{Name: "pattern", Value: dagql.NewString(pattern)},
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("glob %s: %w", name, err)
 		}
+		matches := make([]string, len(selected))
+		for i, match := range selected {
+			matches[i] = match.String()
+		}
+		return matches, nil
+	}
+	var dirs []string
+	for _, name := range markers {
+		matches, err := globCopy(name)
+		if err != nil {
+			return nil, err
+		}
 		for _, match := range matches {
-			descendant := path.Dir(match.String())
+			descendant := path.Dir(match)
 			if descendant == "/" || descendant == "" {
 				descendant = "."
 			}

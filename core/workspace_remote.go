@@ -9,6 +9,7 @@ import (
 	"github.com/dagger/dagger/core/gitref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/util/gitutil"
 )
 
@@ -213,8 +214,8 @@ func CloneWorkspaceGitTree(
 }
 
 // LoadGitWorkspaceSparseTree loads the files of a workspace's commit that
-// loading it reads. It's nil for a repository that isn't remote, which has its
-// objects at hand.
+// loading it reads, and the lists of its tree. It's nil for a repository that
+// isn't remote, which has its objects at hand.
 func LoadGitWorkspaceSparseTree(
 	ctx context.Context,
 	dag *dagql.Server,
@@ -224,14 +225,19 @@ func LoadGitWorkspaceSparseTree(
 	if _, ok := gitRef.Self().Backend.(*RemoteGitRef); !ok {
 		return nil, nil
 	}
-	var root dagql.ObjectResult[*Directory]
-	if err := dag.Select(ctx, gitRef, &root, dagql.Selector{
-		Field: "__sparseWorkspaceTree",
-		Args:  []dagql.NamedInput{{Name: "cwd", Value: dagql.String(cwd)}},
-	}); err != nil {
+	// The lists first: the tree is made from them, and a workspace needs only
+	// them to be identified by what it reads.
+	var lists, root dagql.ObjectResult[*Directory]
+	args := []dagql.NamedInput{{Name: "cwd", Value: dagql.String(cwd)}}
+	if err := dag.Select(ctx, gitRef, &lists, dagql.Selector{Field: "__sparseWorkspaceLists", Args: args}); err != nil {
 		return nil, err
 	}
-	return &GitSparseTree{Root: root}, nil
+	if err := dag.Select(ctx, gitRef, &root, dagql.Selector{Field: "__sparseWorkspaceTree", Args: args}); err != nil {
+		return nil, err
+	}
+	sparse := &GitSparseTree{Root: root, ListsDir: lists}
+	sparse.DemandLists(ctx, dag)
+	return sparse, nil
 }
 
 // LoadGitSparseFiles loads a sparse tree holding exactly files, identified by
@@ -250,4 +256,56 @@ func LoadGitSparseFiles(
 	}
 	err := dag.Select(ctx, repo, &root, dagql.Selector{Field: "__sparseFiles", Args: args})
 	return root, err
+}
+
+// GitFilesLoaderOf loads the files a workspace's plan reads from repo, its
+// workspace's repository without the head it pins it to, as reads by object ID
+// (LoadGitSparseFiles). A read is identified by its objects and not by a
+// commit, so the commits that don't change a file read it once, and an engine
+// that holds the record reads it without the mirror.
+func GitFilesLoaderOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]) GitFilesLoader {
+	return func(ctx context.Context, files []string) (GitFileReader, error) {
+		root, err := LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, p string) ([]byte, error) {
+			return DirectoryReadFile(ctx, root, p)
+		}, nil
+	}
+}
+
+// GitSparseFilesMountOf loads the files a workspace's sparse tree holds from
+// repo, its workspace's repository without the head it pins it to, as a read by
+// object ID (LoadGitSparseFiles). The read is identified by its objects and not
+// by a commit, so a commit that changes none of the files has the same read as
+// the commit before it, and an engine that holds the record has the files
+// without the mirror.
+func GitSparseFilesMountOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]) GitSparseFilesMount {
+	return func(ctx context.Context, files []string, use func(dir string) error) error {
+		root, err := ProfStepValue(ctx, "git.sparse.tree.load", "", func(ctx context.Context, op *wcprof.Op) (dagql.ObjectResult[*Directory], error) {
+			SetProfIdentf(op, "files=%d", len(files))
+			return LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+		})
+		if err != nil {
+			return err
+		}
+		// The mount op ends when use starts, so it holds what it takes to have
+		// the files at hand (evaluating the read's snapshot, which installs it
+		// when the read is held only as another engine's record) and not what use
+		// then does with them.
+		mountCtx, mountOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.sparse.tree.mount", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+		entered := false
+		// A read held only as another engine's record decodes its snapshot
+		// from the server in the context.
+		err = root.Self().Mount(dagql.ContextWithServer(mountCtx, dag), root, func(dir string) error {
+			entered = true
+			mountOp.End(wcprof.OutcomeOK)
+			return use(dir)
+		})
+		if !entered {
+			mountOp.End(ProfStepOutcome(err))
+		}
+		return err
+	}
 }

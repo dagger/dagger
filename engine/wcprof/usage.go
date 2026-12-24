@@ -86,6 +86,11 @@ const (
 	UsageScopeExecSched = "exec_sched"
 )
 
+// UsageScopeProcess is the reading of a child process the engine ran itself
+// (such as git), taken from the kernel's account of the process and the
+// descendants it waited for, once it has exited.
+const UsageScopeProcess = "process"
+
 type usageRecord struct {
 	opID    uint64
 	scopeID uint32

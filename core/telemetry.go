@@ -56,6 +56,9 @@ func AroundFunc(
 // cache, on the function call whose work made the call, which requires
 // what the result requires if it tracks borrowing (FunctionCall.NoteWorkResult).
 func noteModuleCallResult(ctx context.Context, res dagql.AnyResult) error {
+	// Which function call made this one is the engine's bookkeeping, no read
+	// of the commit by the function that made it.
+	ctx = dagql.WithoutReadState(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil //nolint:nilerr // not a client's call: no function call made it
@@ -104,7 +107,8 @@ func aroundFuncTelemetry(
 	// the object call site.
 	req.ResultCall.ProfileSkip = profileSkip(req.ReceiverTypeName, req.Field)
 	if dagql.IsSkipped(ctx) {
-		return hiddenCallEvidence(ctx, req)
+		hiddenCtx, report, done := hiddenCallEvidence(ctx, req)
+		return dagql.ContextWithCallReport(hiddenCtx, report), done
 	}
 	if req.NoTelemetry {
 		// A cached call that shows no span of its own is still the cache's:
@@ -114,8 +118,8 @@ func aroundFuncTelemetry(
 		// where they are in the session's spans, which a span between them and
 		// the caller would move (the frontend drops the whole subtree of an
 		// internal call that didn't fail).
-		_, done := hiddenCallEvidence(ctx, req)
-		return ctx, done
+		_, report, done := hiddenCallEvidence(ctx, req)
+		return dagql.ContextWithCallReport(ctx, report), done
 	}
 	introspection, internalRoot, receiver, returnsError := callChainInfo(ctx, req.ResultCall)
 	if introspection {
@@ -160,7 +164,11 @@ func aroundFuncTelemetry(
 		}
 		if seenKeys, seenKeysErr := q.TelemetrySeenKeyStore(ctx); seenKeysErr == nil {
 			repeat := req.DoNotCache && !req.DeduplicateTelemetry
-			if !dagql.ShouldEmitTelemetry(ctx, seenKeys, callDigest.String(), repeat) {
+			seenKey := callDigest.String()
+			if req.ReadVerifyNoExec {
+				seenKey = readVerifySeenKey(seenKey)
+			}
+			if !dagql.ShouldEmitTelemetry(ctx, seenKeys, seenKey, repeat) {
 				recordCallPayloads(ctx, payloadKeys, callDigest.String(), req.ResultCall)
 				return ctx, dagql.NoopDone
 			}
@@ -255,6 +263,10 @@ func aroundFuncTelemetry(
 		end = dagql.EndProfSpan
 	}
 	initCacheEvidence(span, req)
+	// The call tells the span whether it declined reuse of its result when it
+	// returns (dagql.CallReport).
+	report := dagql.NewCallReport()
+	ctx = dagql.ContextWithCallReport(ctx, report)
 
 	// Fill any gaps in this call's recipe closure over the payload log lane.
 	// A recording span carries its own frame, so its root is not logged; the
@@ -271,8 +283,8 @@ func aroundFuncTelemetry(
 			"digest", callDigest.String(),
 		)
 
-		defer endCallSpan(ctx, span, err, end)
-		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
+		defer endCallSpan(ctx, span, spanEndError(err), end)
+		span.SetAttributes(callEndAttrs(ctx, span, req, report.ReuseDeclined(), res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
 }
@@ -309,20 +321,24 @@ func endCallSpan(ctx context.Context, span trace.Span, err *error, end func(trac
 // of the entry it returned as telemetryattrs.CacheRecipeAttr.
 // A request whose client opted out of telemetry (dagql.IsTelemetrySuppressed)
 // reports nothing, as before.
-func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Context, func(dagql.AnyResult, bool, *error)) {
+//
+// A call that reports gets the report it tells the span by whether it declined
+// reuse of its result (dagql.CallReport), which the caller puts in the context
+// of the call. A call that reports nothing has no report.
+func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Context, *dagql.CallReport, func(dagql.AnyResult, bool, *error)) {
 	if req.ResultCall.ProfileSkip || dagql.IsTelemetrySuppressed(ctx) {
-		return ctx, dagql.NoopDone
+		return ctx, nil, dagql.NoopDone
 	}
 	callDigest, err := req.RecipeDigest(ctx)
 	if err != nil {
-		return ctx, dagql.NoopDone
+		return ctx, nil, dagql.NoopDone
 	}
 	req.CacheReported = true
 	if q, err := CurrentQuery(ctx); err == nil {
 		if seenKeys, err := q.TelemetrySeenKeyStore(ctx); err == nil {
 			repeat := req.DoNotCache && !req.DeduplicateTelemetry
 			if !dagql.ShouldEmitTelemetry(ctx, seenKeys, hiddenCallSeenKey(callDigest.String()), repeat) {
-				return ctx, dagql.NoopDone
+				return ctx, nil, dagql.NoopDone
 			}
 		}
 	}
@@ -349,9 +365,10 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 	}
 	ctx, span := Tracer(ctx).Start(ctx, spanName, trace.WithAttributes(attrs...))
 	initCacheEvidence(span, req)
-	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
-		defer EndCallSpan(ctx, span, err)
-		end := callEndAttrs(ctx, span, req, res, cached)
+	report := dagql.NewCallReport()
+	return ctx, report, func(res dagql.AnyResult, cached bool, err *error) {
+		defer EndCallSpan(ctx, span, spanEndError(err))
+		end := callEndAttrs(ctx, span, req, report.ReuseDeclined(), res, cached)
 		for i, attr := range end {
 			if attr.Key == telemetry.DagOutputAttr {
 				end[i] = attribute.String(telemetryattrs.CacheRecipeAttr, attr.Value.AsString())
@@ -372,10 +389,16 @@ func appendCallUIAttrs(ctx context.Context, attrs []attribute.KeyValue, req *dag
 	// UIInternal would also hide its descendants from ReadLogs on the check.
 	// Keep dagql.IsInternal for callerAttributionSpan.
 	checkBody := req.CallerAttributedTelemetry && req.PassthroughTelemetry
-	if !checkBody && isUIInternal(ctx, internalRoot) {
+	// A call asked to be answered from the cache alone is the cache's own
+	// question, which a function's plan makes to see whether another commit's
+	// record answers it. The session's view shows the calls the function
+	// makes, not these, so its span is internal, hidden below
+	// dagui.ShowInternalVerbosity, and passthrough, never a row of its own at
+	// any verbosity.
+	if (!checkBody && isUIInternal(ctx, internalRoot)) || req.ReadVerifyNoExec {
 		attrs = append(attrs, attribute.Bool(telemetry.UIInternalAttr, true))
 	}
-	if req.PassthroughTelemetry {
+	if req.PassthroughTelemetry || req.ReadVerifyNoExec {
 		attrs = append(attrs, attribute.Bool(telemetry.UIPassthroughAttr, true))
 	}
 	return attrs
@@ -397,6 +420,26 @@ func callerAttributionSpan(ctx context.Context, q *Query, parent trace.SpanConte
 		}
 	}
 	return parent
+}
+
+// readVerifySeenKey is the session's deduplication key of the report of a call
+// asked to be answered from the cache alone (dagql.CallRequest.ReadVerifyNoExec),
+// apart from the keys of the calls that run. Such a call that is not answered
+// ran nothing, and the call of the same digest that the function makes next
+// does: it must report as any call does, which a key they shared would stop.
+func readVerifySeenKey(callDigest string) string {
+	return "read-verify:" + callDigest
+}
+
+// spanEndError is the error a call's span ends with. A call asked to be
+// answered from the cache alone that is not has failed no work, so its span
+// does not end with the miss, which would show the call asked for as failed.
+func spanEndError(err *error) *error {
+	if err != nil && errors.Is(*err, dagql.ErrReadVerifyMiss) {
+		var none error
+		return &none
+	}
+	return err
 }
 
 // isUIInternal reports whether a call's span is internal machinery rather
@@ -546,6 +589,7 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 			attrs = append(attrs, attribute.String(telemetryattrs.CacheMissRemoteLookupAttr, ev.MissRemoteLookup))
 		}
 	}
+	attrs = appendReadEvidenceAttrs(attrs, ev)
 	attrs = appendAdoptionAttrs(attrs, ev)
 	attrs = appendPersistedAttr(attrs, ev)
 	if ev.LookupAtUnixNano != 0 {
@@ -658,6 +702,38 @@ func appendRemoteMissAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) 
 	return attrs
 }
 
+// appendReadEvidenceAttrs stamps what a call read of the commit that the cache
+// decided: the plans a call that missed made again, why a call that ran has no
+// record, and the record of what a function read that a call of it made or was
+// answered by, when the call returned the entry of another call, which the
+// remote cache keeps with the call it learns from this span.
+func appendReadEvidenceAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) []attribute.KeyValue {
+	if ev.ReadPlansChecked > 0 {
+		attrs = append(attrs,
+			attribute.String(telemetryattrs.CacheReadPlansCheckedAttr, strconv.Itoa(ev.ReadPlansChecked)),
+			attribute.String(telemetryattrs.CacheReadStepsCheckedAttr, strconv.Itoa(ev.ReadStepsChecked)))
+		if ev.ReadStepsByManifest > 0 {
+			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadStepsByManifestAttr, strconv.Itoa(ev.ReadStepsByManifest)))
+		}
+	}
+	if ev.ReadPlansEvicted > 0 {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadPlansEvictedAttr, strconv.Itoa(ev.ReadPlansEvicted)))
+	}
+	if ev.Outcome == dagql.CacheOutcomeExecuted && ev.ReadUnrecorded != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedAttr, ev.ReadUnrecorded))
+		if ev.ReadUnrecordedCall != "" {
+			attrs = append(attrs, attribute.String(telemetryattrs.CacheReadUnrecordedCallAttr, ev.ReadUnrecordedCall))
+		}
+	}
+	if ev.CallReads != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CallReadsAttr, ev.CallReads))
+	}
+	if ev.CallReadsOmittedBytes > 0 {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReadOmittedBytesAttr, strconv.Itoa(ev.CallReadsOmittedBytes)))
+	}
+	return attrs
+}
+
 // appendAdoptionAttrs appends the facts of a publication that adopted its
 // recipe's live entry, or kept its made value over a Cloud merge's record.
 func appendAdoptionAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) []attribute.KeyValue {
@@ -735,6 +811,9 @@ func parseCallerCalleeRefs(ctx context.Context, q *Query, frame *dagql.ResultCal
 	if frame == nil || frame.Module == nil {
 		return nil, nil
 	}
+	// Who made the call is for telemetry, no read of the commit by the
+	// function that made it.
+	ctx = dagql.WithoutReadState(ctx)
 	cm, _ := q.MainClientCallerMetadata(ctx)
 	fc, _ := q.CurrentFunctionCall(ctx)
 	m, _ := q.CurrentModule(ctx)
@@ -837,19 +916,19 @@ func normalizeRef(ref string) string {
 // go on the span in one call: each SetAttributes that outgrows the span's
 // attribute slice copies the whole slice. 16 holds a typical call's status
 // and cache evidence.
-func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, res dagql.AnyResult, cached bool) []attribute.KeyValue {
+func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, reuseDeclined bool, res dagql.AnyResult, cached bool) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 16)
 	attrs = appendStatusAttrs(ctx, attrs, res, cached, req.ResultCall)
 	// A call that declined reuse of its result says nothing of its content:
 	// it would join the request to a result no other call may be answered
 	// with.
-	if span.IsRecording() && !req.ReuseDeclined {
+	if span.IsRecording() && !reuseDeclined {
 		attrs = dagql.AppendContentPreferredDigestAttr(ctx, attrs, req.ResultCall, res)
 	}
 	attrs = appendPendingAttrs(attrs, res)
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
 	attrs = appendFollowsFromInputsAttr(attrs, req)
-	return appendReuseDeclinedAttr(attrs, req)
+	return appendReuseDeclinedAttr(attrs, reuseDeclined)
 }
 
 // appendReuseDeclinedAttr stamps a call's declaration that its result is its
@@ -857,8 +936,8 @@ func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, 
 // the span reports the request's recipe and the output the call returned
 // whatever the evidence is, and a reader must never read the one as an
 // answer to the other when the call declined reuse.
-func appendReuseDeclinedAttr(attrs []attribute.KeyValue, req *dagql.CallRequest) []attribute.KeyValue {
-	if !req.ReuseDeclined {
+func appendReuseDeclinedAttr(attrs []attribute.KeyValue, reuseDeclined bool) []attribute.KeyValue {
+	if !reuseDeclined {
 		return attrs
 	}
 	return append(attrs, attribute.String(telemetryattrs.CacheReuseDeclinedAttr, "true"))

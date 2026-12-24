@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"time"
@@ -278,10 +279,10 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("filename").Doc("The filename from the module source."),
 				dagql.Arg("line").Doc("The line number within the filename."),
 				dagql.Arg("column").Doc("The column number within the line."),
-				dagql.Arg("url").Doc("The browser URL for this source map, if any.").Internal(),
 			),
 
 		dagql.FuncWithDynamicInputs("currentModule", s.currentModule, s.currentModuleCacheKey).
+			AmbientHandle().
 			Doc(`The module currently being served in the session, if any.`),
 
 		dagql.Func("currentTypeDefs", s.currentTypeDefs).
@@ -298,6 +299,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 		dagql.Func("currentFunctionCall", s.currentFunctionCall).
 			WithInput(dagql.PerClientInput).
+			CallIdentity().
 			Doc(`The FunctionCall context that the SDK caller is currently executing in.`,
 				`If the caller is not currently executing in a function, this will
 				return an error.`),
@@ -305,6 +307,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("serveModule", s.serveModule).
 			View(AfterVersion("v1.0.0-0")).
 			DoNotCache(`Mutates the calling session's global schema.`).
+			ClientEffect().
 			Doc(`Load the module at the given address and serve its API in the current session.`,
 				`A local address resolves against the caller's workspace, so a generated
 				client can serve the module it is bound to without reaching for the
@@ -335,6 +338,8 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Args:       dagql.NewInputSpecs(),
 			DoNotCache: "Depends on the ambient module function call context.",
 			ViewFilter: AfterVersion("v1.0.0-0"),
+			// the receiver of the call is what the call's own key and slots fix
+			ReadMetadata: dagql.ReadMetadata{CallIdentity: true},
 		},
 		func(ctx context.Context, _ dagql.AnyResult, _ map[string]dagql.Input) (dagql.AnyResult, error) {
 			query, err := core.CurrentQuery(ctx)
@@ -446,6 +451,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 	dagql.Fields[*core.CurrentModule]{
 		dagql.NodeFunc("contextDirectory", s.currentModuleContextDirectory).
+			StaticImplementationField().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The module's context directory loaded into the engine (plus any generated code that may have been created).`,
 				`It holds the module's source code and every other file the engine loaded for the module, at their paths relative to the context root. Use sourceSubpath to locate the source code in it.`),
@@ -454,6 +460,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Doc(`The dependencies of the module.`),
 
 		dagql.NodeFunc("generatedContextDirectory", s.currentModuleGeneratedContextDirectory).
+			StaticImplementationField().
 			Doc("The generated files and directories made on top of the module source's context directory."),
 
 		dagql.FuncWithDynamicInputs("gitRef", s.currentModuleGitRef, s.currentModuleNamingCacheKey).
@@ -465,18 +472,22 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				`A function result cached across sessions is not recomputed when the repository changes: use the PER_SESSION or NEVER cache policy for a function that returns what it reads from this field.`),
 
 		dagql.Func("name", s.currentModuleName).
+			StaticImplementationField().
 			Doc(`The name of the module being executed in`),
 
 		dagql.FuncWithDynamicInputs("naming", s.currentModuleNaming, s.currentModuleNamingCacheKey).
+			StaticImplementationField().
 			View(AfterVersion("v1.0.0-beta.26")).
 			Experimental(identifierExperimental).
 			Doc(`The names the engine gives this module's own declarations: the same as its source's ModuleSource.naming, for module runtimes, which have no ModuleSource.`,
 				`It answers for the module under its own name (ModuleSource.moduleName), by the naming rules of the version the module is named by. A workspace or toolchain that loads the module under another name namespaces its types under that name instead, which this doesn't reflect.`),
 
 		dagql.NodeFunc("source", s.currentModuleSource).
+			StaticImplementationField().
 			Doc(`The directory containing the module's source code loaded into the engine (plus any generated code that may have been created).`),
 
 		dagql.Func("sourceSubpath", s.currentModuleSourceSubpath).
+			StaticImplementationField().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The path to the directory containing the module's source code, relative to the context directory.`),
 
@@ -585,6 +596,11 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	dagql.Fields[*core.FunctionCallArgValue]{}.Install(dag)
 
 	dagql.Fields[*core.SourceMap]{}.Install(dag)
+	// Installed after the struct's own fields, so url stays the last one.
+	dagql.Fields[*core.SourceMap]{
+		dagql.NodeFuncWithDynamicInputs("url", s.sourceMapURL, s.sourceMapURLCacheKey).
+			Doc(`The URL to the file, if any. This can be used to link to the source map in the browser.`),
+	}.Install(dag)
 
 	dagql.Fields[*core.TypeDef]{
 		dagql.Func("withOptional", s.typeDefWithOptional).
@@ -1645,23 +1661,60 @@ func (s *moduleSchema) sourceMap(ctx context.Context, _ *core.Query, args struct
 	Filename string
 	Line     int
 	Column   int
-	URL      dagql.Optional[dagql.String] `internal:"true"`
 }) (*core.SourceMap, error) {
 	var module string
 	if args.Module.Valid {
 		module = string(args.Module.Value)
-	}
-	var url string
-	if args.URL.Valid {
-		url = string(args.URL.Value)
 	}
 	return &core.SourceMap{
 		Module:   module,
 		Filename: args.Filename,
 		Line:     args.Line,
 		Column:   args.Column,
-		URL:      url,
 	}, nil
+}
+
+// sourceMapURLCacheKey keys SourceMap.url by the repository and commit its
+// module is loaded from. The source map itself is the same at every commit, so
+// without this key one commit's link would answer for another's. It asks
+// core.SourceMapGit, as the resolver does, so that the two agree on which
+// source maps have a link.
+func (s *moduleSchema) sourceMapURLCacheKey(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.SourceMap],
+	_ struct{},
+	req *dagql.CallRequest,
+) error {
+	git, err := core.SourceMapGit(ctx, parent.Self())
+	if err != nil {
+		return err
+	}
+	var base string
+	if git != nil {
+		base = hashutil.HashStrings(git.HTMLRepoURL, git.Commit).String()
+	}
+	return req.SetImplicitInput(ctx, "sourceMapGitBase", dagql.NewString(base))
+}
+
+// sourceMapURL is the browser link to the source map's file in the git
+// repository of the module that owns it, or "" if the source map points into
+// no file, or if that module is not served to the caller or is not loaded from
+// git.
+func (s *moduleSchema) sourceMapURL(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.SourceMap],
+	_ struct{},
+) (dagql.String, error) {
+	sourceMap := parent.Self()
+	git, err := core.SourceMapGit(ctx, sourceMap)
+	if err != nil || git == nil {
+		return "", err
+	}
+	link, err := git.Link(sourceMap.Filename, sourceMap.Line, sourceMap.Column)
+	if err != nil {
+		return "", fmt.Errorf("source map link: %w", err)
+	}
+	return dagql.String(link), nil
 }
 
 func (s *moduleSchema) functionWithDescription(ctx context.Context, fn *core.Function, args struct {
@@ -2329,6 +2382,11 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		return void, fmt.Errorf("serve module %q: use a module address or an explicit workspace path such as %q; installed module names are not accepted", args.Address, "./"+args.Address)
 	}
 
+	// A call that a plan made again at another commit can make again is one
+	// that serves a module of the tree the caller is a commit of: it finds the
+	// module in that commit's own tree. Any other call reads what no plan can
+	// check (reportServe).
+	replayable := false
 	var src dagql.ObjectResult[*core.ModuleSource]
 	if kind == core.ModuleSourceKindGit {
 		sel := gitClientModuleSourceSelector(args.Address, args.RefPin)
@@ -2368,6 +2426,7 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		// A module's code may run in a process the engine does not treat as the
 		// module, such as one its entrypoint starts; the nearest ancestor that
 		// is a module is the one whose tree the address names.
+		replayable = callerTreeIsACommit(caller)
 		if src, err = callerTreeModuleSource(ctx, dag, caller, args.Address); err != nil {
 			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 		}
@@ -2393,7 +2452,33 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule"}); err != nil {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	}
-	return void, self.ServeModule(ctx, mod, false, false)
+	if err := self.ServeModule(ctx, mod, false, false); err != nil {
+		return void, err
+	}
+	reportServe(ctx, mod, replayable)
+	return void, nil
+}
+
+// reportServe says what a call of serveModule did, for the plan of the function
+// that made it (dagql.ReadMetadata.ClientEffect): the static implementation of
+// the module it served, which is decided by what the call read of the commit, so
+// that a plan made again at another commit is answered only where it serves the
+// same module. A call that no plan can make again marks what it read instead.
+func reportServe(ctx context.Context, mod dagql.ObjectResult[*core.Module], replayable bool) {
+	if !replayable {
+		dagql.MarkUncheckableRead(ctx)
+		return
+	}
+	if !dagql.WantsReadAnswer(ctx) {
+		return
+	}
+	static, err := mod.Self().StaticImplementationDigest(dagql.WithoutReadState(ctx))
+	if err != nil {
+		// the call is made all the same: its function has no record
+		slog.Warn("a call that serves a module reports no answer to the plan of its function", "module", mod.Self().Name(), "err", err)
+		return
+	}
+	dagql.NoteReadAnswer(ctx, hashutil.HashStrings("Query.serveModule", static.String()).String())
 }
 
 // gitClientModuleSourceSelector selects the module source that a generated
@@ -2985,7 +3070,7 @@ func (s *moduleSchema) moduleIntrospectionSchemaJSON(
 	mod *core.Module,
 	args struct{},
 ) (dagql.Result[*core.File], error) {
-	return mod.Deps.SchemaIntrospectionJSONFileForModule(ctx)
+	return mod.Deps.SchemaIntrospectionJSONFileForCodegen(ctx)
 }
 
 func (s *moduleSchema) moduleDependencies(
@@ -3194,6 +3279,10 @@ func (s *moduleSchema) currentModuleGeneratedContextDirectory(
 // already initialized and executing, so its dependencies must not be
 // re-resolved from config: that requires network access and, for private git
 // dependencies, credentials that the runtime caller does not necessarily hold.
+//
+// The generated files have no link to the files of the modules loaded from
+// git: what a running module reads of itself names no commit, so a function's
+// call can be answered at another commit of the module's repository.
 func (s *moduleSchema) currentModuleGeneratedDiff(
 	ctx context.Context,
 	mod dagql.ObjectResult[*core.CurrentModule],
@@ -3203,7 +3292,7 @@ func (s *moduleSchema) currentModuleGeneratedDiff(
 	if curSrc.Self() == nil {
 		return res, errors.New("invalid unset current module source")
 	}
-	return (&moduleSourceSchema{}).generatedContextDiff(ctx, curSrc, curMod.Deps)
+	return (&moduleSourceSchema{}).generatedContextDiff(ctx, curSrc, curMod.Deps, false)
 }
 
 func (s *moduleSchema) currentModuleDependencies(
@@ -3482,14 +3571,13 @@ func (s *moduleSchema) moduleImplementationScoped(
 		return inst, fmt.Errorf("failed to get source implementation digest for module: no module source available")
 	}
 	src := parentMod.Self().Source.Value.Self()
-	sourceDigest, err := src.SourceImplementationDigest(ctx)
+	// What no revision decides, then the revision: StaticImplementationDigest
+	// keys the module without the second.
+	implementationInputs, err := parentMod.Self().ImplementationInputs(ctx)
 	if err != nil {
-		return inst, fmt.Errorf("failed to get source implementation digest for module: %w", err)
+		return inst, err
 	}
-	scopedDigestInputs := []string{"Module._implementationScoped", sourceDigest.String()}
-	if parentMod.Self().AsModuleVariantDigest != "" {
-		scopedDigestInputs = append(scopedDigestInputs, parentMod.Self().AsModuleVariantDigest)
-	}
+	scopedDigestInputs := append([]string{"Module._implementationScoped"}, implementationInputs...)
 	// A git module's code can serve modules beside it in its repository, which
 	// its own files do not cover; its commit covers the whole tree.
 	if src.Kind == core.ModuleSourceKindGit && src.Git != nil {
@@ -3518,10 +3606,8 @@ func (s *moduleSchema) moduleImplementationScoped(
 			scopedDigestInputs = append(scopedDigestInputs, "originGitCommit:"+repo.Remote.Head.SHA)
 		}
 	}
-	// The origin namespaces the module's cache volumes, so the same files
-	// served from two origins must not share the execs that create them.
-	if origin := src.OriginSymbolic(); origin != "" {
-		scopedDigestInputs = append(scopedDigestInputs, "originSymbolic:"+origin)
+	if origin := parentMod.Self().OriginInput(); origin != "" {
+		scopedDigestInputs = append(scopedDigestInputs, origin)
 	}
 	scopedDigest := hashutil.HashStrings(scopedDigestInputs...)
 	dag, err := core.CurrentDagqlServer(ctx)

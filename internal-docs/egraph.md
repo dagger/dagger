@@ -429,6 +429,7 @@ This removes a materialized result from the graph when ownership drains to zero.
 
 It:
 
+- removes the read terms the result is the target of (see "Read Index")
 - removes result-term associations
 - removes exact digest indexes recorded for the result
 - for broadly indexed imported results, also scans affected output classes to
@@ -447,7 +448,8 @@ or change ownership timing.
 This is maintenance rather than hot-path lookup, but it matters.
 
 A class ends when its last use goes (no live term takes it as an input or
-gives it as an output, and no entry names it as an output class), when a
+gives it as an output, no read term takes it as an input, and no entry names
+it as an output class), when a
 union joins it into another, or when it was made and never used. The cache
 keeps each class's uses as terms and entries name it
 (`dagql/cache_eqclass_uses.go`), and the operation that ends a class notes it.
@@ -621,6 +623,386 @@ That last step is the actual congruence-closure behavior.
 
 This is why the implementation is more than "union-find over digests." The term
 repair step is what propagates "equivalent inputs imply equivalent outputs."
+
+## Read Index
+
+`dagql/cache_reads.go` keeps what a module function's calls read, so that a
+call can be answered again at another commit of its module. It sits beside the
+e-graph and uses its classes, and its terms are **not** `egraphTerm`s.
+
+- A `ReadPlan` is the steps a function reads by, in order, with its
+  arguments as the caller wrote them. Its digest is of the steps alone, so a
+  function that reads the same way at every commit has one plan.
+- A `ReadTerm` ties the result a call returned (its target) to a plan and to
+  eq-classes: those of the call's non-revision inputs and of what each frontier
+  step returned (the answers).
+- A base (`BaseSelfDigest`) keeps at most `maxReadPlansPerInputs` plans for each
+  set of non-revision inputs, the ones used last, by the same `boundedBucket`
+  rule other candidate lists use. A call is answered only by a plan that has
+  terms with its own inputs, so those are the plans its lookup tries: a function
+  called on a hundred workspaces keeps the plans of each, and a workspace's
+  plans neither displace another's nor cost its lookup a check. A bucket holds
+  a base's plans for one set of inputs, under the classes of the inputs
+  (`readPlansKey`), and a plan in it is a slot (`readPlanSlot`) that has the
+  terms of that plan and those inputs. The index holds one plan for all the
+  slots that read by it (`heldReadPlan`) and counts its bytes once. A plan
+  leaves when the bound evicts it, or with its last term.
+- Each term is indexed under a key for every count of its answers from none to
+  all, so a plan being made again is checked step by step, and the last step
+  finds the terms. Lookups only read, so a reader holding `egraphMu` for
+  reading may use them.
+- A term uses the class of each of its inputs (`egraphUses`), so no class it
+  names is freed while it is indexed. A union that joins a class a term names
+  into another re-keys the term (`joinReadTermsLocked`), and unions nothing:
+  two terms that came to share a key are two answers, and their targets'
+  classes stay apart. This is why the terms are not e-graph terms, which
+  congruence closure would merge. The union also re-keeps the plans of a base
+  for inputs that named the joined class (`rejoinReadSlotsLocked`): two sets of
+  inputs that became one have one bucket, a plan both had is one slot with the
+  terms of both, and the bound evicts from the bucket as it does when a record
+  is indexed.
+- A term leaves with its target (`removeResultFromEgraphLocked`). A save
+  writes the index with the cache (`dagql/cache_persistence_reads.go`:
+  `read_terms`, `read_term_inputs`, `read_plans`, `read_plan_slots`), as it
+  follows the index's changes, and a restart makes each record again from its
+  plan's steps. What the cache keeps of it is counted in
+  `CacheMetadataEstimate.ReadIndexBytes`, and in
+  `BlobCacheUsage.ReadIndexBytes` for a cache that keeps its values in blobs.
+
+### Recording What A Function Read
+
+`dagql/cache_read_collector.go` makes the records. A field that runs a module
+function declares a `ReadPlanHook` (`ReadMetadata.PlanHook`). When a call of
+it runs, `runCall` asks the hook about the call at the start of the run
+(`Prepare`: the base, the inputs that carry the commit, the other inputs) and
+puts a `ReadCollector` in the context of the function. A call that joins a run
+never starts one and asks nothing. No hook is asked between a call's lookup
+and its check of the calls that are running, because what a hook loads of the
+graph takes the graph lock, and a call that waited for it there could find that
+the run it would have joined had ended. The collector sees each call
+the function makes directly, as it exits `GetOrInitCall`, whether the call was
+answered by the cache, joined a call that was running, or ran. It does not see
+the calls a cached call's own resolver makes: that call's result stands for
+them, as `CallScopes` treats them. A call that is not cached runs whenever
+the function does, but from a context of its own, which a plan could not make
+its calls again from, so the calls its resolver makes are not steps: the
+collector only decides whether they leave the function a record
+(`readState.pinOnly`).
+
+- A call that takes a value that carries the commit (a tainted one), or runs
+  a module function, is a step: a handle derivation when its field declares
+  `PassthroughHandle` (the plan reads through the result and keeps no
+  answer), and otherwise a frontier read, with the answer a call at another
+  commit must return. An object's answer is the class of its entry, named by
+  the entry's recipe digest, as a term names an input (a content digest or a
+  manifest digest that the entry has is a digest of the same class, so a
+  result of the class has the same answer whichever of them names it), and a
+  value's is the class named by a digest of its type and literal.
+- A call that takes a result that has a place in the plan, one a frontier read
+  returned or an input of the call, and returns an object, derives a value
+  from it: a step with no answer, since the plan checks what it takes, whose
+  result has a place of its own. One that cannot be made again (not cached
+  under its own key, failed, a list's item, given a result inside a list or an
+  object) is no step and pins nothing, but its result is remembered as made
+  from the plan (`ReadCollector.reached`), and so is the result of any call
+  that takes it. A step that nothing takes the result of is pruned.
+- A step takes each result it is given from a place of the plan: a slot (an
+  input that carries the commit), the step that returned it, or one of the
+  call's other inputs that is a result (`ReadRefInput`). Any other result is a
+  recipe of its own that holds no entry of the cache. A result made from the
+  plan (`reached`), a recipe that names one or one that has a place, a recipe
+  with a sensitive argument, and one with a call that is not a field's, cannot
+  be a plan's: a kept call that takes one pins the function. The collector
+  decides this from the calls it saw, not from the frame of the entry a
+  result has: when the cache answers a derivation, the entry it returns keeps
+  the frame of the call that made it first, which names the results of that
+  call.
+- A function's process names a result by the number an ID gave it, and an ID
+  is resolved to the lowest-numbered usable result of its output class, which
+  can be an older one. The reference the cache makes of such an ID keeps the
+  number it named (`ResultCallRef.named`, runtime only), and the collector looks
+  a reference up by that number first and by the resolved one second. A call that
+  hands a handle through (`HandleIdentity`, as loading a result from its ID does)
+  gives the result it returns the place of the result its ID named
+  (`handThrough`), and pins the function when the plan holds that result in
+  another way. A slot is found by the number its ID named as well as by the
+  result it resolved to when the call was made (`nameAs`), since the cache's
+  pick can move between two decodes of one ID. An input is not: it is found by
+  the resolved number and keyed by its answer, so a move costs a recipe in a
+  plan and never a wrong answer.
+- Two slots that are one result, or an input that is also a slot, are no
+  slots the collector can tell apart: what is read through the second would
+  be recorded through the first. Such a call has no collector. Two inputs that
+  are one result are compared by what they are, so they are no hazard.
+- A call the function makes twice, with the same results taken from the same
+  places, is one step. Calls that run together on a cold cache each make an
+  entry, because the cache keeps one current entry per recipe and a read made
+  through two results of one class has two recipes, so a step seen again can
+  return another result. The step is the same when the two agree. A frontier
+  read agrees when its answers are equal. A read that returned an object, a
+  derivation and a handle agree when the entries are of one class of the graph
+  (`readResultsAgree`: the entries are the output of classes, and one of them is
+  the same), which the cache holds as interchangeable. The later result takes
+  the place of the step, a result of a frontier read or a derivation among the
+  step's outputs and a handle's among the places it carries the commit, so a
+  call that takes either takes it from the step. An entry that has the step's
+  place already, which the cache returns for a later call (the same call made
+  again hits by its own recipe, and a call through another handle of the class
+  hits by the lowest entry of the class, which need not be the first recorded),
+  is the step's. A value read twice with two answers pins the function
+  (`read_differs_when_repeated`), whatever the graph says of the entries: two
+  calls of one step take results of one class, so their entries are of one
+  class whatever they returned. So does an effect whose answers differ.
+- The steps are in the same order for the same reads, whatever order the calls
+  returned in (`finish`): by depth, and by the digests of the steps within it.
+- Anything else the function does that a plan cannot make again pins the
+  function: it has no record, and caches as it does without a hook. The
+  reasons are listed at the top of the file.
+- The collector keeps results and digests while the function runs. The class
+  of each answer is taken in the hold of the cache that indexes the record
+  (`finishReadRecord`), as no class number may be kept across a hold.
+- What a call reads of the commit outside its inputs (`MarkAmbientRevision`)
+  pins the function. The marks of a call's planning are set on its request,
+  and so are those of its resolver when the call is not cached, unless the
+  request has none and a function is collecting: the resolver's are then kept
+  in the call's own `callReads` (`callReads.marks`). Those of the resolver of a
+  call keyed to its session are kept on its result (`sharedResult.readMarks`),
+  so a later call that the result answers has read the same, and the calls
+  made inside that resolver tell it, as marks, that they ran module
+  functions. What a resolver read is its call's even when the call fails
+  (`callReads.resolver`, which the run sets from `ongoingCall.resolverMarks`,
+  so the call that ran the resolver and every call that joined it have it).
+  The resolver of any other cached call sets none: its key must hold what it
+  read.
+- The workspace lock a call looked something up in (a container's tag, a Git
+  ref, a vanity URL) is what a plan checks by a step of its own, and no pin
+  (`MarkWorkspaceLockRead`). The commit decides the lock of a Git workspace,
+  so the function keeps the one step that reads it (`ReadStepWorkspaceLock`)
+  however many lookups it made, with the identity of the lock as its answer:
+  the hook tells it as the commit gives it (`ReadPlanCall.WorkspaceLockIdentity`),
+  from the workspace's sparse tree for a Git workspace. Two commits that give
+  the same lock answer the same, so a function that read it is answered at
+  another commit with the same lock and runs at one whose lock differs, even
+  where the lookups it made would return the same. A lock that is a file of a
+  client's disk marks the read as uncheckable, and so does a lock the hook
+  cannot tell apart; a hook that gives no way to tell it pins like a read of the
+  commit. The mark is kept on the result of a call keyed to its session as the
+  pin is, so a function that finds a lookup that the session already made has
+  read the lock too. A declaration of a field (`readsCovered`) covers none of it.
+- A module function keyed to its session, and one whose result is bound to its
+  session, leave no record.
+- A field that reads the commit from outside its inputs in a way a plan can
+  state says so, and its reads are covered (`ReadMetadata.readsCovered`). The
+  collector and a replay use the same test, so a plan never holds a step that
+  fails every time it is made again, nor a call the collector would have
+  pinned. A declaration covers a call that the function makes itself and that
+  returned, or a step that is made again. It covers no call that a resolver
+  makes which is not cached, or is keyed to its session: such a call is no
+  step, and what it read is the reads of the call above it, which the marks
+  tell that call (`passMarksUp`). It covers no call that failed either.
+  - `AmbientHandle`: the field returns a handle to the commit the function runs
+    at, without taking it (`Query.currentModule`). Its call is a handle step on
+    the root of the schema. A replay makes it again under the context the
+    module gives for the commit of the call (`ReadPlanCall.Context`), where it
+    returns that commit's handle. Inside a resolver keyed to its session, a
+    call of it tells the resolver that it read the commit, whatever the field
+    stamped.
+  - `StaticImplementationField`: the field of a handle returns what the
+    function's implementation fixes, whatever the commit (`CurrentModule.name`).
+    A call of it on a result that carries the commit is a derivation with no
+    answer, and its result carries nothing of the commit.
+  - `CallIdentity`: the field says what the call's own key fixes
+    (`Query.currentFunctionCall`). A call of it is no step.
+- A field that hands a handle through (`HandleIdentity`: `<Type>.id`, and
+  loading a result from its ID) is no step either, and what it takes does not
+  pin the function, but its reads from outside its inputs are not covered. An
+  ID that names a recipe and not a handle does pin it, taken or returned,
+  since the recipe of a result of the commit names the commit it was made at
+  (`namesRecipe`).
+
+### Naming A Read By The Files It Selects
+
+A read of a Git workspace that nothing but its commit's files decides, one with
+no edits and no mounts (`Workspace.file`, and `Workspace.directory` with or
+without a filter), is named by the files it selects, so that the same read at
+another commit finds the result before anything runs. Its field's cache key
+gives the call a manifest digest (`call.ExtraDigestLabelManifest`,
+`withManifestDigest` in `core/schema/workspace.go`). The call is found by it as
+by any other digest of its class, and it is a digest of the same class as the
+call's recipe: two reads whose files are the same are one class, whichever
+commit made them.
+
+- The digest is a function of the selected files (each one's mode and object
+  ID), of the attribute and ignore files that apply to them, and of where the
+  read is rooted, and of no commit (`core/git_sparse_tree.go`). Its domain says
+  what the read is: `ws-git-file` for a file, `ws-git-dir-copy` for a directory
+  read with a filter, which copies the files that select, and `ws-git-dir-view`
+  for one with none, a view into the whole tree.
+- A read has no digest where the lists of the commit's tree can't tell what it
+  selects: the lists are not held by this engine (`heldManifest`), the tree has
+  submodules or was written without its objects' IDs, the path is not a regular
+  file reached through directories only (for a file) or not a directory of the
+  tree (for a directory), a gitignore filter would read an ignore file that is a
+  symlink, or the read is a view of the root, which is the tree itself. Such a
+  read runs as it did without one.
+- A view's digest names the files under its directory when no symlink or
+  submodule is at, above or under it. A subdirectory view stays confined to its
+  own root, so refusing symlinks under it is stricter than confinement
+  requires; a submodule's files are not in the lists, and directories with
+  symlinks are still left to the full read.
+- A call that carries a manifest digest may be asked for with
+  `Selector.ReadVerifyManifest`, which makes it a `ReadVerifyNoExec` call, and
+  has no effect on a call that carries none. A plan that is made again asks each
+  of its steps this way: where the cache holds no result of those files, the
+  call does not run to read them, and the plan learns that from the miss
+  (`readVerifyMiss`).
+
+The lists of a commit's tree (its manifest and the list of its objects) are a
+directory of their own, `GitRef.__sparseWorkspaceLists`, small compared with
+the files, which `GitRef.__sparseWorkspaceTree` fetches (`GitSparseTree.ListsDir`
+and `GitSparseTree.Root`). An engine that holds the tree only as another
+engine's record needs the lists and not the files to name a read.
+
+- Whether a lookup of a path answers as the full tree does is a call on the lists
+  (`__gitSparseCovers`), which workspace detection and the config readers ask in
+  every session under no cached call: a hit answers it from the call's record
+  without the lists, and a miss reads the manifest from the lists' snapshot.
+- A read asks for the digest only where this engine already holds the lists'
+  snapshot (`Snapshot.Peek()`), so it never waits for them. When loading the
+  workspace finds them not held, it asks for them in the background, once,
+  bounded in time and by the session (`GitSparseTree.DemandLists`). A read made
+  before they arrive has no digest, and runs.
+- A part of a value that its sender left out, which no source supplies and no
+  operation of the value makes, is made by running the call of its entry again
+  (`runCallForPart`, `dagql/cache_part_demand.go`): for the lists, a fetch from
+  Git.
+
+### Answering A Call From Another Commit's Record
+
+`dagql/cache_read_serve.go` is the only reader of the records
+(`serveFromReads`). A call of a module function that misses by its own key
+joins the singleflight as any call does. The call that runs asks its hook at
+the start of its run (`beginReadRecord`). When the hook has prepared it (it has
+a collector), the call looks, before its callback does, at the plans the base
+keeps for the call's non-revision inputs (`readPlansLocked`, at most eight)
+and makes each one again at the commit of this call: the steps run on
+`ReadPlanCall.Server`, in the plan's order, as the function made them. After
+every step that returns an answer, the
+index is asked whether any term has the call's other inputs and the answers so
+far, and a plan that has none is dropped before its remaining steps are made.
+The graph lock is taken for that brief look, and never while a step runs.
+
+- A step that takes what the commit changes runs: a handle derivation, or a
+  read, made from a slot, or from a step that no read has yet been compared
+  with. This is what compares the commits.
+- The steps are made under the module's context (`ReadPlanCall.Context`) but
+  not under the call's own scopes: the call has declined to persist, limited
+  its expiry and borrowed session resources for nothing the steps do, so the
+  steps carry none of its `persistDecline`, `expiryLimit` or `borrowedResults`,
+  and no collector. A step that reads the commit from outside its inputs, as
+  the plan did not (`MarkAmbientRevision`, or a hook or resolver that sets
+  `readMarkAmbientRevision`), fails the plan. A module function's step is no
+  such read, whatever its hook does at planning time to the function above it
+  (`readState.replaying`).
+- A step that takes only results of the plan that were compared (a value
+  derived from a read's result or from an input), and a step that is a module
+  function's call, are asked for from the cache alone
+  (`Selector.ReadVerifyNoExec`). dagql honors that for every call: after a
+  miss by the call's own key, and for a call that is never cached, it returns
+  `ErrReadVerifyMiss` and runs nothing. A call of a module function that is
+  asked this way still tries its own records (`serveFromReads`), as it would
+  if it were called by a function, and it never runs its callback. Such a call
+  has a singleflight key of its own (`concurrencyKey + "\x00read-verify"`),
+  because it may fail where the call that runs it must not, and the two must
+  not share their work. Across sessions it is not shareable (`shareable` in
+  `getOrInitCallInner`): it joins no run of another session, and no other
+  session joins its run.
+- The step that reads the workspace lock has no call to make: the plan asks the
+  hook which lock the commit gives, and the answer is compared as any other. A
+  step that reads the lock when it is made again is no read the plan did not
+  compare where the plan has that step, and fails the plan where it has none.
+- Each step is asked for with `Selector.ReadVerifyManifest`, which has an effect
+  only on a step whose call names its result by a manifest digest (see
+  [Naming A Read By The Files It Selects](#naming-a-read-by-the-files-it-selects)).
+  Where the cache holds a result of that digest, the step is answered as any
+  other is. Where it holds none, a step that is a leaf of the plan
+  (`ReadPlan.isLeaf`) is answered by the digest the miss carries
+  (`readVerifyMiss`): a call that carries a digest returns a result of its
+  class whether it hits or runs, so the digest is the answer the step would
+  have had. That answer has to be one that a record holds (`readPrefixHeld`):
+  where the cache holds no class for the digest, the files differ from every
+  read it knows, and the plan is not made again. Such a step has no result,
+  which nothing needs, except to name it as a place of what the function
+  returned: `replayReadRef` refuses that, and a record that does is not served.
+  A call reports how many steps a digest answered this way as
+  `ReadStepsByManifest`, summed over the plans it checked.
+- A literal in a step is the result of the cache that its recipe is, found by
+  the recipe's digest (`resultIDForCall`, a read of the graph). Nothing makes
+  a recipe again: a literal the cache does not hold fails the plan, which is
+  dropped.
+- A term answers the call when its target can be given to the call: it has
+  not expired, none of its parts is missing with no source to make it
+  (`servableLocked`), the call's session has the resources it requires, and its
+  value can be given. The terms of a plan are tried newest first, and a target
+  that cannot be given leaves the next. An object, and a value made of results
+  (a list of objects, a nullable object), is the target itself, as a hit on it
+  is. A scalar or a list of scalars is a copy, published under the call's own
+  frame, so that the call keeps nothing of the commit it was recorded at. The
+  copy is the value the call's own resolver would have returned
+  (`copyReadServedValue`): the value without the nullable view that a decoded
+  row of a nullable type holds it through, which the cache attaches nothing
+  of, and a list made again, with a result of its own for each item, framed as
+  an item of the call. Publishing it attaches those items as rows of the call,
+  so the call depends on its own items and on none of the call that made the
+  target. A null is given as no value, as a resolver that returned none gives
+  it. What the call is given in either of those two cases is its own result, so
+  it requires the session resources its target does
+  (`RequireSessionResourcesOf`) and is not persisted if its target was not
+  (`DeclinePersistence`). The call's session owns the target before the lock is
+  let go, as it does for a hit, and the call has the target's expiry.
+- The call that was answered is indexed as a record of its own, by the plan
+  it matched and the answers it got, so a call at a third commit finds it as
+  well. It is a hit: `HitCache()` is true, and a call with cache evidence
+  reports route `read-record` and where its target came from (`HitRemote`
+  and the merge that installed it). A call that missed by its own key also
+  reports how many plans were made again and how many steps they made
+  (`ReadPlansChecked`, `ReadStepsChecked`), which is what a check that fails
+  costs. A call whose record the bound on the base's plans for its inputs kept
+  only by evicting plans reports how many (`ReadPlansEvicted`), so that a
+  function whose plans are many shows it where it happens.
+- A call that waited for the run of a call that a record answered, of its
+  session or of another, is a hit as well, with the same route and origin. A
+  call that waited for a run that executed stays joined and reports the record
+  that run made (`CallReads`). What the work cost (the plans and steps made
+  again) is reported by the call that did it only (`noteReadOutcome`).
+
+Everything that goes wrong (a hook that cannot prepare, a step that fails, a
+target that cannot be loaded) fails nothing: the call runs.
+
+### Sending What A Function Read To Another Engine
+
+The remote cache moves a record between engines as digests, since the classes a
+record names mean nothing to a cache that doesn't hold them
+(`TransferredRead`: the base, the plan's digest and steps, how a call at
+another commit is given the entry, and for the call's other inputs and for each
+answer the digests of a member of its class, recipe first).
+
+- An entry carries the records of the calls that made it
+  (`TransferredValue.Reads`), so a cache that merges the entry indexes them
+  with it.
+- A call that returned an entry another call made has a record of its own, which
+  the entry does not carry. The call's span reports it as
+  `dagger.io/cache.call.reads` (`dagql/cache_call_reads.go`): the record as JSON,
+  compressed with zstd and base64 encoded, at most `maxCallReadsBytes` (16 KiB)
+  compressed. A larger record is left out, and the span says how large it was
+  (`dagger.io/cache.read_omitted_bytes`). The remote cache keeps the record
+  with the call it keeps, and sends it with the call
+  (`TransferredCall.Reads`). A call whose record is its entry's own reports none.
+- Bundle version 16 (`ValueBundleVersion`) is the first that carries these.
+  An engine merges only its own version.
+- The Cloud runs no module function and keeps each record as an engine sent it,
+  compressed, with the entry or the call it came with (`dagql/cache_kept_reads.go`),
+  each plan once by its digest, and counts the bytes in `ReadIndexBytes`.
 
 ## Why Input Provenance Exists
 

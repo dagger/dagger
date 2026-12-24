@@ -40,9 +40,14 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		eqClassDigestRows       []persistdb.MirrorEqClassDigest
 		termRows                []persistdb.MirrorTerm
 		termInputRows           []persistdb.MirrorTermInput
+		readPlanRows            []persistdb.MirrorReadPlan
+		readPlanSlotRows        []persistdb.MirrorReadPlanSlot
+		readTermRows            []persistdb.MirrorReadTerm
+		readTermInputRows       []persistdb.MirrorReadTermInput
 		resultOutputEqClassRows []persistdb.MirrorResultOutputEqClass
 		persistedEdgeRows       []persistdb.MirrorPersistedEdge
 		resultCallRows          []persistdb.MirrorResultCall
+		resultReadRows          []persistdb.MirrorResultRead
 		resultTaughtRows        []persistdb.MirrorResultTaught
 		resultDepRows           []persistdb.MirrorResultDep
 		resultSnapshotRows      []persistdb.MirrorResultSnapshotLink
@@ -63,9 +68,14 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	listMirrorRows(lists, listCtx, "eq_class_digests", &eqClassDigestRows, q.ListMirrorEqClassDigests)
 	listMirrorRows(lists, listCtx, "terms", &termRows, q.ListMirrorTerms)
 	listMirrorRows(lists, listCtx, "term_inputs", &termInputRows, q.ListMirrorTermInputs)
+	listMirrorRows(lists, listCtx, "read_plans", &readPlanRows, q.ListMirrorReadPlans)
+	listMirrorRows(lists, listCtx, "read_plan_slots", &readPlanSlotRows, q.ListMirrorReadPlanSlots)
+	listMirrorRows(lists, listCtx, "read_terms", &readTermRows, q.ListMirrorReadTerms)
+	listMirrorRows(lists, listCtx, "read_term_inputs", &readTermInputRows, q.ListMirrorReadTermInputs)
 	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, q.ListMirrorResultOutputEqClasses)
 	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, q.ListMirrorPersistedEdges)
 	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, q.ListMirrorResultCalls)
+	listMirrorRows(lists, listCtx, "result_reads", &resultReadRows, q.ListMirrorResultReads)
 	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, q.ListMirrorResultTaught)
 	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, q.ListMirrorResultDeps)
 	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, q.ListMirrorResultSnapshotLinks)
@@ -80,6 +90,9 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	if len(resultRows) == 0 && len(eqClassRows) == 0 && len(termRows) == 0 {
 		return c.reconcileEmptyOwnerLeases(ctx)
 	}
+	// A plan is made again from its steps and must have the digest it was
+	// saved under, which takes no lock of the cache's.
+	readPlans := c.decodeReadPlans(readPlanRows)
 	// A blob-backed cache counts its writes on from where its last save
 	// read them, as each restored entry takes back its change stamp, so a
 	// stored bundle's position taken before the restart compares after it
@@ -160,6 +173,14 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 
+		// The records kept for an entry's calls, and for the calls that returned
+		// it, are as they were saved, to be read when a bundle is made of them.
+		// A row whose plan or call is gone is left out, with a log: the entry
+		// keeps what it has, and the next save writes it so.
+		if restored, dropped := c.restoreKeptReadsLocked(resultReadRows, readPlanRows, readPlans); restored+dropped > 0 {
+			slog.Debug("dagql persistence: restored read records of the Cloud", "restored", restored, "dropped", dropped)
+		}
+
 		// An entry's taught content digests come back in order, with how many
 		// its saved frame had taken; the body worker gives it the rest once
 		// it starts (queueRestoredTaughtContent).
@@ -184,6 +205,11 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			if err := c.installResultOutputEqClassLocked(row); err != nil {
 				return err
 			}
+		}
+
+		// The classes and the entries are back, which the read index names.
+		if restored, dropped := c.restoreReadIndexLocked(readPlans, readPlanSlotRows, readTermRows, readTermInputRows); restored+dropped > 0 {
+			slog.Debug("dagql persistence: restored the read index", "records", restored, "left out", dropped)
 		}
 
 		for _, row := range resultDepRows {
@@ -214,6 +240,15 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		if c.nextEgraphTermID == 0 {
 			c.nextEgraphTermID = 1
 		}
+		// A class that nothing restored uses has ended, as one made and never
+		// used has: the collector frees it. A save names only classes that
+		// something it saves uses, so only a record or an entry the restore left
+		// out leaves one.
+		for _, row := range eqClassRows {
+			if id := eqClassID(row.ID); c.egraphParents[id] == id && c.egraphUses[id] == 0 {
+				c.endedEqClasses = append(c.endedEqClasses, id)
+			}
+		}
 		// The restore wrote every entry at once, outside the pool's kept
 		// measure: it is counted once, from the walk.
 		c.poolRecountLocked()
@@ -228,7 +263,8 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// with it, so what the restore's own work changes from here on, such as
 	// an offer it settles, is written then.
 	kept := keptFromImportedRows(c.persistSeed, resultRows, eqClassRows, eqClassDigestRows, termRows, termInputRows,
-		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultTaughtRows, resultDepRows, resultSnapshotRows)
+		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultReadRows, resultTaughtRows, resultDepRows, resultSnapshotRows,
+		readPlanRows, readPlanSlotRows, readTermRows, readTermInputRows, readPlans)
 	if err := c.indexRestoredEntries(indexed); err != nil {
 		return err
 	}

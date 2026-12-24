@@ -755,11 +755,15 @@ const (
 	// CacheHitRouteRecipe (exact recipe-digest match), CacheHitRouteDigest
 	// (extra-digest equivalence, e.g. a content digest carried by the request),
 	// or CacheHitRouteStructural (structural term over the call's self digest
-	// and its inputs' equivalence classes).
+	// and its inputs' equivalence classes), or CacheHitRouteReadRecord (a
+	// module function's call at another commit, which read the same as this
+	// call does: the calls the function made were made again here, and
+	// returned what they did there).
 	CacheHitRouteAttr       = "dagger.io/cache.hit.route"
 	CacheHitRouteRecipe     = "recipe"
 	CacheHitRouteDigest     = "digest"
 	CacheHitRouteStructural = "structural"
+	CacheHitRouteReadRecord = "read-record"
 
 	// CacheHitRemoteAttr ("true", hits only, absent otherwise) records that
 	// the value the hit served came from the remote cache: a Cloud merge
@@ -858,6 +862,56 @@ const (
 	// CacheMissRequirementsGrewAttr: the hit's session-resource requirements
 	// grew after it was chosen, beyond what this session has loaded.
 	CacheMissRequirementsGrewAttr = "dagger.io/cache.miss.requirements_grew"
+
+	// CacheReadPlansCheckedAttr and CacheReadStepsCheckedAttr (decimal
+	// strings, hits and executed misses, absent when no plan was checked) say
+	// what a module function's call that missed by its own key cost before it
+	// ran or was answered by a record of what the function read at another
+	// commit (CacheHitRouteReadRecord): how many plans of such reads were made
+	// again here, and how many steps those made. A check that finds nothing
+	// costs them as one that answers.
+	CacheReadPlansCheckedAttr = "dagger.io/cache.read.plans_checked"
+	CacheReadStepsCheckedAttr = "dagger.io/cache.read.steps_checked"
+	// CacheReadStepsByManifestAttr (a decimal string, present when it is not
+	// zero) is how many of those steps a manifest digest answered alone: the
+	// cache held no result of the step, and the class of its digest was the
+	// answer the record had. A hit on a record whose steps all found a result
+	// does not have it.
+	CacheReadStepsByManifestAttr = "dagger.io/cache.read.steps_by_manifest"
+	// CacheReadPlansEvictedAttr (a decimal string, present when it is not
+	// zero) is how many plans of what the function read the cache evicted to
+	// keep the record of this call: a base keeps at most eight plans for one
+	// set of the call's inputs, and a record that is one too many evicts the
+	// plan used longest ago, with its records, or is not kept when it is that
+	// plan itself. Without it the call evicted none.
+	CacheReadPlansEvictedAttr = "dagger.io/cache.read.plans_evicted"
+
+	// CacheReadUnrecordedAttr (executed calls of module functions that
+	// succeeded, absent when a record of what the function read was kept and
+	// for a call that failed, which has no result to keep one for) says why
+	// none was: a
+	// fixed code, such as "uncheckable_read" or "hook_declined", for the rule
+	// that ended the function's chance of one. Without a record no call of
+	// the function at another commit is answered from this one. The detail
+	// of the reason stays in the engine's log, and no value of the call is
+	// reported. CacheReadUnrecordedCallAttr is the call that ended the chance
+	// ("Query.currentWorkspace"), absent when the function's own result or the
+	// hook did.
+	CacheReadUnrecordedAttr     = "dagger.io/cache.read.unrecorded"
+	CacheReadUnrecordedCallAttr = "dagger.io/cache.read.unrecorded_call"
+
+	// CallReadsAttr (calls of module functions that returned the entry of
+	// another call, absent otherwise) is the record of what the function read
+	// that the call made or was answered by, for the remote cache to send
+	// with the call it keeps (dagger.io/dag.call) to an engine that runs the
+	// function at another commit: a JSON record (dagql.TransferredRead) that
+	// names its classes by digests, compressed with zstd and base64 encoded.
+	// The record is at most 16 KiB compressed. A larger one is left out, and
+	// CacheReadOmittedBytesAttr (a decimal string, as the other cache facts
+	// are) says how large it was compressed, so a trace shows why an engine
+	// that started fresh ran the function.
+	CallReadsAttr             = "dagger.io/cache.call.reads"
+	CacheReadOmittedBytesAttr = "dagger.io/cache.read_omitted_bytes"
 
 	// Remote candidates a miss lost, each "true", executed misses only,
 	// absent otherwise. A remote candidate is a value a Cloud merge installed

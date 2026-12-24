@@ -3679,7 +3679,20 @@ func (srv *Server) serveShutdown(w http.ResponseWriter, r *http.Request, client 
 // their constructors on the Query root.
 // When main is true, the module's main-object methods are promoted
 // onto the Query root.
+//
+// Under the replay of a read plan (core.ActiveModuleCall) the module is served
+// to the calls of that plan, which run as the function's module does though no
+// client of it exists: the client of ctx is the one that made the call the plan
+// answers, and is served nothing.
 func (srv *Server) ServeModule(ctx context.Context, mod dagql.ObjectResult[*core.Module], includeDependencies bool, main bool) error {
+	if active, ok := core.ActiveModuleCallFromContext(ctx); ok {
+		if includeDependencies {
+			return errors.New("a plan made again serves no module with its dependencies")
+		}
+		return active.UpdateDeps(func(deps *core.SchemaBuilder) (*core.SchemaBuilder, error) {
+			return servedWith(deps, core.NewUserMod(mod), core.InstallOpts{Main: main})
+		})
+	}
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return err
@@ -3737,17 +3750,29 @@ func (srv *Server) ServeModule(ctx context.Context, mod dagql.ObjectResult[*core
 //
 // Not threadsafe: client.stateMu must be held when calling.
 func (srv *Server) serveModule(client *clientRuntime, mod core.Mod, opts core.InstallOpts) error {
-	existing, ok := client.servedMods.Lookup(mod.Name())
+	served, err := servedWith(client.servedMods, mod, opts)
+	if err != nil {
+		return err
+	}
+	client.servedMods = served
+	return nil
+}
+
+// servedWith is the modules served with mod added under the given install
+// policy, or an error if a module of its name is served from another source.
+// It is the one rule for what a client may be served, which a client is
+// served by and the replay of a read plan serves its calls by.
+func servedWith(served *core.SchemaBuilder, mod core.Mod, opts core.InstallOpts) (*core.SchemaBuilder, error) {
+	existing, ok := served.Lookup(mod.Name())
 	if ok {
 		if !isSameModuleReference(existing.GetSource(), mod.GetSource()) {
-			return fmt.Errorf("module %s (source: %s | pin: %s) already exists with different source %s (pin: %s)",
+			return nil, fmt.Errorf("module %s (source: %s | pin: %s) already exists with different source %s (pin: %s)",
 				mod.Name(), mod.GetSource().AsString(), mod.GetSource().Pin(), existing.GetSource().AsString(), existing.GetSource().Pin(),
 			)
 		}
 	}
 	// With handles deduplication and promotion internally.
-	client.servedMods = client.servedMods.With(mod, opts).ClientOwned()
-	return nil
+	return served.With(mod, opts).ClientOwned(), nil
 }
 
 // Returns true if the module source a is the same as b or they come from the
@@ -3774,8 +3799,18 @@ func isSameModuleReference(a *core.ModuleSource, b *core.ModuleSource) bool {
 func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspace.Lock, bool, error) {
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
+		dagql.MarkAmbientRevision(ctx)
 		return nil, false, err
 	}
+	// The read is of the lock of the workspace the client is served, whether it
+	// is asked for with a writable binding or not, since both look at the same
+	// workspace and the binding only changes which lock they return. A plan
+	// checks it with a step of its own (dagql.ReadStepWorkspaceLock), whose
+	// answer is the identity of the lock the commit gives
+	// (core.Workspace.LockIdentity). That identity is also what refuses a host's
+	// workspace, whose lock is a file on the client's disk that changes between
+	// calls whatever the commit is: the function that read it has no record.
+	dagql.MarkWorkspaceLockRead(ctx)
 	if !requireWritable {
 		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
@@ -4221,8 +4256,17 @@ func (srv *Server) flushWorkspaceLocks(ctx context.Context, client *clientRuntim
 }
 
 // If the current client is coming from a function, return the module that function is from
+//
+// Under the replay of a read plan, it is the module the plan is made again
+// for (core.ActiveModuleCall). Otherwise it is a read of the commit the
+// caller runs at, which a function that is being recorded has no record of
+// unless the call that made it covers it (dagql.MarkAmbientRevision).
 func (srv *Server) CurrentModule(ctx context.Context) (dagql.ObjectResult[*core.Module], error) {
 	var zero dagql.ObjectResult[*core.Module]
+	if active, ok := core.ActiveModuleCallFromContext(ctx); ok {
+		return active.Module(), nil
+	}
+	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return zero, err
@@ -4240,6 +4284,10 @@ func (srv *Server) CurrentModule(ctx context.Context) (dagql.ObjectResult[*core.
 // If the current client is a module client or a client created by a module function, returns that module.
 func (srv *Server) ModuleParent(ctx context.Context) (dagql.ObjectResult[*core.Module], error) {
 	var zero dagql.ObjectResult[*core.Module]
+	if active, ok := core.ActiveModuleCallFromContext(ctx); ok {
+		return active.Module(), nil
+	}
+	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return zero, err
@@ -4265,6 +4313,7 @@ func (srv *Server) ModuleParent(ctx context.Context) (dagql.ObjectResult[*core.M
 // call created. A process that a call's code starts, a module entrypoint's
 // included, does that call's work.
 func (srv *Server) EnclosingFunctionCall(ctx context.Context) (*core.FunctionCall, error) {
+	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -4286,6 +4335,7 @@ func (srv *Server) EnclosingFunctionCall(ctx context.Context) (*core.FunctionCal
 
 // If the current client is coming from a function, return the function call metadata
 func (srv *Server) CurrentFunctionCall(ctx context.Context) (*core.FunctionCall, error) {
+	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -4301,6 +4351,10 @@ func (srv *Server) CurrentFunctionCall(ctx context.Context) (*core.FunctionCall,
 
 // Return the modules being served to the current client
 func (srv *Server) CurrentServedDeps(ctx context.Context) (*core.SchemaBuilder, error) {
+	if active, ok := core.ActiveModuleCallFromContext(ctx); ok {
+		return active.Deps(), nil
+	}
+	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.workspaceRuntimeFromContext(ctx)
 	if err != nil {
 		return nil, err

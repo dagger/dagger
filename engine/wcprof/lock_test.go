@@ -624,6 +624,46 @@ func TestObservedHoldCostsNoAllocation(t *testing.T) {
 	}
 }
 
+// BenchmarkMutex measures a lock and an unlock that don't wait, and goroutines
+// contending on every core, for a sync.Mutex and for one taken by Lock as an
+// engine with no recorder takes the lock of its in-flight calls.
+func BenchmarkMutex(b *testing.B) {
+	withoutRecorderB(b)
+	ctx := context.Background()
+	b.Run("sync/uncontended", func(b *testing.B) {
+		var mu sync.Mutex
+		for b.Loop() {
+			mu.Lock()
+			mu.Unlock() //nolint:staticcheck // SA2001: the lock's own cost.
+		}
+	})
+	b.Run("wcprof/uncontended", func(b *testing.B) {
+		var mu sync.Mutex
+		for b.Loop() {
+			Lock(ctx, &mu, "bench.mu")
+			mu.Unlock()
+		}
+	})
+	b.Run("sync/contended", func(b *testing.B) {
+		var mu sync.Mutex
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				mu.Lock()
+				mu.Unlock() //nolint:staticcheck // SA2001: the lock's own cost.
+			}
+		})
+	})
+	b.Run("wcprof/contended", func(b *testing.B) {
+		var mu sync.Mutex
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				Lock(ctx, &mu, "bench.mu")
+				mu.Unlock()
+			}
+		})
+	})
+}
+
 // BenchmarkRWMutex measures a write and a read of the lock that don't wait,
 // and writers and readers contending on every core, for a sync.RWMutex and
 // for an RWMutex taken as an engine with no recorder takes the graph lock.

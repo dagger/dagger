@@ -117,6 +117,9 @@ type CallInput struct {
 }
 
 func (fn *ModuleFunction) recordCall(ctx context.Context) {
+	// Analytics ask which module the caller is in, which is no read of the
+	// commit by the function that made the call.
+	ctx = dagql.WithoutReadState(ctx)
 	mod := fn.mod.Self()
 	if fn.metadata.Name == "" {
 		return
@@ -1011,11 +1014,16 @@ func declaresGitClients(call *dagql.ResultCall) bool {
 // denial, without being asked about. Only joins are kept apart: the agent is
 // not part of the call's cache key, so recipes and cached results are
 // unchanged (see declineOwnerSecretReuse for those).
+//
+// The agent is found under no read state: the call's planning marks what it
+// reads of the commit its caller runs at, and the caller's function call, which
+// the agent is looked up from, is not that read. With it marked, every call of
+// a module function that a function made would leave the function no record.
 func agentConcurrencyKey(ctx context.Context, req *dagql.CallRequest) {
 	if req == nil || req.ConcurrencyKey == "" {
 		return
 	}
-	if agent, ok := CallerAgent(ctx); ok && agent.Self().Handle != "" {
+	if agent, ok := CallerAgent(dagql.WithoutReadState(ctx)); ok && agent.Self().Handle != "" {
 		req.ConcurrencyKey += "\x00agent:" + agent.Self().Handle
 	}
 }
@@ -1301,6 +1309,9 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// wait graph: that is how a cycle between sessions through the module's
 	// requests is found.
 	fnCall.waitNode = dagql.CurrentWaitNode(ctx)
+	// The calls its module makes are the direct calls of the function that
+	// the cache records what it reads from.
+	fnCall.readCollector = dagql.CurrentReadCollector(ctx)
 	// A call made as the engine's own work, such as an SDK building a
 	// module's runtime, carries that to everything its module does to answer
 	// it: its calls are internal in telemetry, as the engine's own selects
@@ -1353,30 +1364,39 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		return nil, fmt.Errorf("convert return value: %w", err)
 	}
 
-	if returnValue != nil && fn.hasWorkspaceArgs() {
-		returnType := fn.returnType
-		for nullable, ok := returnType.(*NullableType); ok; nullable, ok = returnType.(*NullableType) {
-			returnType = nullable.Inner
-		}
-		if _, ok := returnType.(*ModuleObjectType); ok {
-			returnedContent := NewCollectedContent()
-			if err := fn.returnType.CollectContent(ctx, returnValue, returnedContent); err != nil {
-				return nil, fmt.Errorf("collect content: %w", err)
-			}
-
-			// If this function accepts Workspace args and returns a user module
-			// object, set a content digest on the result derived from all content
-			// it returned. This ensures downstream calls that reference this
-			// result get a different cache key when the underlying content
-			// changes.
-			returnValue, err = returnValue.WithContentDigestAny(ctx, returnedContent.Digest())
-			if err != nil {
-				return nil, fmt.Errorf("set content digest on module function return value: %w", err)
-			}
-		}
+	returnValue, err = fn.withReturnedContentDigest(ctx, returnValue)
+	if err != nil {
+		return nil, err
 	}
 
 	declineOwnerSecretReuse(ctx, fnCall, returnValue)
+	return returnValue, nil
+}
+
+// withReturnedContentDigest gives the object a function returned a content
+// digest, when the function accepts Workspace args and returns a user module
+// object: one derived from all the content it returned. This ensures downstream
+// calls that reference the result get a different cache key when the
+// underlying content changes. The result is returnValue otherwise.
+func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnValue dagql.AnyResult) (dagql.AnyResult, error) {
+	if returnValue == nil || !fn.hasWorkspaceArgs() {
+		return returnValue, nil
+	}
+	returnType := fn.returnType
+	for nullable, ok := returnType.(*NullableType); ok; nullable, ok = returnType.(*NullableType) {
+		returnType = nullable.Inner
+	}
+	if _, ok := returnType.(*ModuleObjectType); !ok {
+		return returnValue, nil
+	}
+	returnedContent := NewCollectedContent()
+	if err := fn.returnType.CollectContent(ctx, returnValue, returnedContent); err != nil {
+		return nil, fmt.Errorf("collect content: %w", err)
+	}
+	returnValue, err := returnValue.WithContentDigestAny(ctx, returnedContent.Digest())
+	if err != nil {
+		return nil, fmt.Errorf("set content digest on module function return value: %w", err)
+	}
 	return returnValue, nil
 }
 
@@ -1800,6 +1820,10 @@ func (fn *ModuleFunction) loadContextualGitArg(
 // the direct-client signals and are swallowed; any other error is a real lookup
 // failure.
 func callerInModuleFunction(ctx context.Context) (bool, error) {
+	if _, ok := ActiveModuleCallFromContext(ctx); ok {
+		// the replay of a plan is made as the module's function makes its calls
+		return true, nil
+	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return false, fmt.Errorf("get current query: %w", err)
