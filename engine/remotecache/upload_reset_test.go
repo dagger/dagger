@@ -699,6 +699,21 @@ func TestUploadNotSentAgain(t *testing.T) {
 			},
 		},
 		{
+			name: "a response that redirects",
+			address: func(t *testing.T, _ context.CancelCauseFunc) string {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					// Nothing listens there.
+					http.Redirect(w, r, "http://127.0.0.1:1/?X-Amz-Signature=secret", http.StatusFound)
+				}))
+				t.Cleanup(srv.Close)
+				return srv.URL + "/put?X-Amz-Signature=secret"
+			},
+			check: func(t *testing.T, err error) {
+				require.ErrorContains(t, err, "302 Found")
+			},
+		},
+		{
 			name: "a session that ends",
 			address: func(t *testing.T, endSession context.CancelCauseFunc) string {
 				release := make(chan struct{})

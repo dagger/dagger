@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -582,17 +581,15 @@ func putOnce(connect, idle time.Duration) func(context.Context, *http.Client, st
 		failed := func(err error) error {
 			return fmt.Errorf("upload: %w (%s)", err, trace.report(sent.read.Load(), size))
 		}
-		resp, err := client.Do(req)
+		// One round trip: a client follows a redirect with a GET, whose
+		// answer would then stand for the PUT's.
+		resp, err := client.Transport.RoundTrip(req)
 		if err != nil {
 			if cause := context.Cause(ctx); errors.Is(cause, errUploadStalled) || errors.Is(cause, errUploadNoConnection) {
 				return failed(cause)
 			}
-			var urlErr *url.Error
-			if errors.As(err, &urlErr) {
-				err = urlErr.Err
-			}
 			var timeout net.Error
-			if resp != nil || ctx.Err() != nil || sent.failed.Load() || errors.As(err, &timeout) && timeout.Timeout() {
+			if ctx.Err() != nil || sent.failed.Load() || errors.As(err, &timeout) && timeout.Timeout() {
 				return failed(err)
 			}
 			return unanswered{failed(err)}
