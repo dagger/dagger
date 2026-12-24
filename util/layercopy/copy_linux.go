@@ -145,6 +145,10 @@ func (c *Copier) copy(ctx context.Context, src *source, matcher *matcher, srcPat
 				return err
 			}
 		}
+		if opts.CopyRootMetadata {
+			// After the entries, whose creation changes the directory's mtime.
+			return c.dest.applyMetadataPath(filepath.Join(c.dest.writeRoot, rel), &root, opts)
+		}
 		return nil
 	}
 
