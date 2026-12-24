@@ -405,6 +405,12 @@ func (c *Copier) copyRegular(ent sourceEntry, realPath string, opts CopyOptions)
 			if err := os.Link(linkSrc, realPath); err != nil && !isHardlinkFallback(err) {
 				return err
 			} else if err == nil {
+				// A link to the source's own inode has the source's metadata
+				// already, and writing it again would change the source: a
+				// chown clears a file's capabilities.
+				if _, shared := c.dest.crossLinks[ino]; shared && opts.Chown == nil && opts.Mode == nil {
+					return nil
+				}
 				return c.dest.applyMetadataPath(realPath, &ent, opts)
 			}
 		}

@@ -1326,3 +1326,39 @@ func TestCopyDirContentsRootMetadata(t *testing.T) {
 		require.Equal(t, "selected", string(value))
 	}
 }
+
+// A file's second name is linked to its first, which is the source's own inode.
+// Applying metadata to that inode again would change the source: a chown clears
+// the file's capabilities.
+func TestCopyHardlinkedFileKeepsCapability(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		t.Skip("setting a file capability needs root")
+	}
+
+	root := t.TempDir()
+	srcRoot := filepath.Join(root, "src")
+	dstRoot := filepath.Join(root, "dst")
+	require.NoError(t, os.Mkdir(srcRoot, 0o755))
+	require.NoError(t, os.Mkdir(dstRoot, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(srcRoot, "a"), []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.Link(filepath.Join(srcRoot, "a"), filepath.Join(srcRoot, "b")))
+	// VFS_CAP_REVISION_2 with the effective flag, permitting CAP_NET_BIND_SERVICE.
+	capability := []byte{1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	require.NoError(t, sysx.LSetxattr(filepath.Join(srcRoot, "a"), "security.capability", capability, 0))
+
+	copier, err := NewCopier(Mount{Root: dstRoot})
+	require.NoError(t, err)
+	require.NoError(t, copier.Copy(context.Background(), Mount{Root: srcRoot}, "/", "/", CopyOptions{CopyDirContents: true}))
+	require.NoError(t, copier.Close())
+
+	for _, file := range []string{
+		filepath.Join(srcRoot, "a"),
+		filepath.Join(dstRoot, "a"),
+		filepath.Join(dstRoot, "b"),
+	} {
+		got, err := sysx.LGetxattr(file, "security.capability")
+		require.NoError(t, err, file)
+		require.Equal(t, capability, got, file)
+	}
+}
