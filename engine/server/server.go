@@ -901,14 +901,8 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	}
 	// NewCache has restored durable snapshot owners. Previous process transfer
 	// refs no longer exist, and this server has not admitted any new work yet.
-	if err := bkcache.ReleaseTransferLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
-		return localCacheStateResetNone, fmt.Errorf("release previous snapshot transfers: %w", err)
-	}
-	if err := bkcache.ReleaseOperationLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
-		return localCacheStateResetNone, fmt.Errorf("release previous operation leases: %w", err)
-	}
-	if err := resolver.ReleasePullLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
-		return localCacheStateResetNone, fmt.Errorf("release previous image pull leases: %w", err)
+	if err := bkcache.ReleaseLeasesAfterRestart(ctx, srv.leaseManager, resolver.ImagePullLeaseLabel); err != nil {
+		return localCacheStateResetNone, fmt.Errorf("release previous leases: %w", err)
 	}
 
 	return localCacheStateResetNone, nil
