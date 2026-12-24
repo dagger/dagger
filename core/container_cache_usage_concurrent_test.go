@@ -1,14 +1,41 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/dagql"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
+
+// loopUsagePasses runs whole usage passes, as cache GC does, in n goroutines
+// until the function it returns is called, which waits for them.
+func loopUsagePasses(ctx context.Context, cache *dagql.Cache, n int) (stop func()) {
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for range n {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				cache.UsageEntriesAll(ctx)
+			}
+		}()
+	}
+	return func() {
+		close(done)
+		readers.Wait()
+	}
+}
 
 // The cache holds a container from the moment its call returns, and the call's
 // evaluation then mutates that same container in place. A usage pass that runs
@@ -23,27 +50,7 @@ import (
 // once, copying the parent's two mounts and then removing one.
 func TestCacheUsagePassWhileContainersEvaluateMountRemoval(t *testing.T) {
 	ctx, cache, srv, sessionID := newContainerPartsTestCtx(t)
-
-	stop := make(chan struct{})
-	var readers sync.WaitGroup
-	for range 3 {
-		readers.Add(1)
-		go func() {
-			defer readers.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				cache.UsageEntriesAll(ctx)
-			}
-		}()
-	}
-	defer func() {
-		close(stop)
-		readers.Wait()
-	}()
+	defer loopUsagePasses(ctx, cache, 3)()
 
 	for i := range 150 {
 		name := fmt.Sprintf("usage-removal-%d", i)
@@ -78,5 +85,31 @@ func TestCacheUsagePassWhileContainersEvaluateMountRemoval(t *testing.T) {
 		require.NoError(t, cache.EvaluateParts(ctx, childRes, ContainerPartMetadata))
 		require.Nil(t, child.mountAt("/old"))
 		require.NotNil(t, child.mountAt("/keep"))
+	}
+}
+
+// The cache can see a container as soon as its call returns, before the cache
+// has attached the container's dependencies, and attaching rewrites the
+// FilesSource and filesShared of every mount that has a files source. A usage
+// pass that runs meanwhile must not copy those mounts.
+func TestCacheUsagePassWhileContainersAttachFilesMounts(t *testing.T) {
+	ctx, cache, srv, sessionID := newContainerPartsTestCtx(t)
+	defer loopUsagePasses(ctx, cache, 3)()
+
+	for i := range 150 {
+		mounts := make(ContainerMounts, 0, 8)
+		for j := range 8 {
+			mounts = append(mounts, ContainerMount{
+				Target:      fmt.Sprintf("/files-%d", j),
+				Readonly:    true,
+				FilesSource: &FilesMountSource{},
+				filesShared: filesNamesShared,
+			})
+		}
+		attachContainerPartsTestResult(t, ctx, cache, srv, sessionID, fmt.Sprintf("usage-attach-%d", i), &Container{
+			FS:           new(LazyAccessor[*Directory, *Container]),
+			MetaSnapshot: new(LazyAccessor[bkcache.ImmutableRef, *Container]),
+			Mounts:       mounts,
+		})
 	}
 }

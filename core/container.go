@@ -1581,8 +1581,11 @@ func (container *Container) fsLinks(links []dagql.PersistedSnapshotRefLink) []da
 }
 
 // mountLinks appends the link of mount i's source, if it holds a snapshot.
+// It reads the mount's fields one by one and never copies the mount: while a
+// container is attached, which happens after the cache can already see it,
+// attachment rewrites the mount's FilesSource and filesShared.
 func (container *Container) mountLinks(links []dagql.PersistedSnapshotRefLink, i int) []dagql.PersistedSnapshotRefLink {
-	mnt := container.Mounts[i]
+	mnt := &container.Mounts[i]
 	if mnt.DirectorySource != nil {
 		if dir, ok := mnt.DirectorySource.Peek(); ok && dir != nil {
 			if snapshot, ok := dir.Snapshot.Peek(); ok && snapshot != nil {
@@ -1713,7 +1716,9 @@ func (container *Container) cacheUsageHolding(identity string) (ref bkcache.Immu
 			}
 		}
 	}
-	for _, mnt := range container.Mounts {
+	// The mounts are read through pointers, as mountLinks reads them.
+	for i := range container.Mounts {
+		mnt := &container.Mounts[i]
 		if mnt.DirectorySource != nil {
 			if dir, ok := mnt.DirectorySource.Peek(); ok && dir != nil {
 				if snapshot, ok := dir.Snapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
