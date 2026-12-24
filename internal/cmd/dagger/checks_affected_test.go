@@ -3,12 +3,14 @@ package daggercmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/dagger/dagger/core/artifact/changereason"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -207,6 +209,47 @@ func TestAffectedListing(t *testing.T) {
 	table.Reset()
 	require.NoError(t, writeArtifactTable(&table, []listedArtifact{row}, nil))
 	require.NotContains(t, table.String(), "REASON")
+}
+
+// What the engine says of a comparison is what the command reports, with the
+// wording of --changed.
+func TestChangesAnswerPlan(t *testing.T) {
+	var answer changesAnswer
+	require.NoError(t, json.Unmarshal([]byte(`{"unchangedCount": 2, "items": [
+		{"kind": "MODIFIED", "reason": "takes the whole workspace", "artifact": {"uri": "dag://a", "path": ["a"]}},
+		{"kind": "ADDED", "reason": "new check", "artifact": {"uri": "dag://b", "path": ["b"]}},
+		{"kind": "UNCOMPARABLE", "reason": "`+changereason.NotLoadedBefore+`", "artifact": {"uri": "dag://c", "path": ["c"]}},
+		{"kind": "REMOVED", "reason": "removed check", "artifact": {"uri": "dag://d", "path": ["d"]}}
+	]}`), &answer))
+	reasons := func(plan affectedPlan) map[string]string {
+		reasons := map[string]string{}
+		for _, v := range plan.affected {
+			require.True(t, v.Affected)
+			reasons[v.Item.URI] = v.Reason
+		}
+		return reasons
+	}
+
+	plan := answer.plan(&affectedChange{mode: affectedUncommitted}, nil, true)
+	require.Equal(t, 2, plan.unchanged)
+	require.Equal(t, map[string]string{
+		"dag://a": "takes the whole workspace",
+		"dag://b": "new check",
+		"dag://c": changereason.NotLoadedBefore,
+	}, reasons(plan))
+	require.Len(t, plan.notes, 1)
+	require.Contains(t, plan.notes[0], "removes 1 check")
+	require.Contains(t, plan.notes[0], "dag://d")
+
+	// --changed compares with a workspace without the paths: a check that is
+	// not in it depends on them, and nothing is removed by the change.
+	plan = answer.plan(&affectedChange{mode: affectedChanged, paths: []string{"docs/"}}, nil, true)
+	require.Equal(t, map[string]string{
+		"dag://a": "takes the whole workspace",
+		"dag://b": "depends on `docs/`",
+		"dag://c": "depends on `docs/`",
+	}, reasons(plan))
+	require.Empty(t, plan.notes)
 }
 
 func gitIn(t *testing.T, dir string, args ...string) string {
