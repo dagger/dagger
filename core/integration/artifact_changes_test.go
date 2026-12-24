@@ -434,7 +434,7 @@ func (ArtifactChangesSuite) TestCanceled(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	// The constructor, which both sides run to build their check, takes a while.
 	source := `type Slow {
-  pub waited: String! = container.from("` + alpineImage + `").withEnvVariable("NONCE", "` + rand.Text() + `").withExec(["sleep", "10"]).stdout
+  pub waited: String! = container.from("` + alpineImage + `").withEnvVariable("NONCE", "` + rand.Text() + `").withExec(["sleep", "4"]).stdout
   pub verify: Void @check { null }
 }`
 	before := dangModuleWorkspace(c, map[string]string{"slow": source}).AsWorkspace()
@@ -443,9 +443,17 @@ func (ArtifactChangesSuite) TestCanceled(ctx context.Context, t *testctx.T) {
 		return ws.Artifacts().FilterTypes([]string{"Check"})
 	}
 
-	canceled, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Loading the module and pulling the image come first, so that the timeout
+	// falls in an evaluation.
+	_, err := core.NewQuery(c).Container().From(alpineImage).Sync(ctx)
+	require.NoError(t, err)
+	for _, ws := range []*core.Workspace{before, after} {
+		_, err = checks(ws).Items(ctx)
+		require.NoError(t, err)
+	}
+	canceled, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, err := compareArtifactSelections(canceled, t, c, checks(after), checks(before))
+	_, err = compareArtifactSelections(canceled, t, c, checks(after), checks(before))
 	require.Error(t, err)
 	require.Error(t, canceled.Err(), "the comparison failed before it was cut short: %v", err)
 
