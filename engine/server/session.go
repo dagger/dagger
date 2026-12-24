@@ -3982,6 +3982,9 @@ func readWorkspaceLockState(ctx context.Context, bk interface {
 		if conflictErr := workspace.LockfileMergeConflictError(err); conflictErr != nil {
 			return nil, conflictErr
 		}
+		if entryErr := workspace.LockfileInvalidEntryError(err); entryErr != nil {
+			return nil, entryErr
+		}
 		console(ctx, "Warning: resetting invalid workspace lockfile.")
 		slog.WarnContext(ctx, "invalid workspace lockfile; using an empty lock", "path", readPath, "error", err)
 		return workspace.NewLock(), nil
@@ -4099,6 +4102,9 @@ func readWorkspaceLockFromTree(
 		}
 		if conflictErr := workspace.LockfileMergeConflictError(err); conflictErr != nil {
 			return nil, conflictErr
+		}
+		if entryErr := workspace.LockfileInvalidEntryError(err); entryErr != nil {
+			return nil, entryErr
 		}
 		console(ctx, "Warning: ignoring invalid workspace lockfile.")
 		slog.WarnContext(ctx, "invalid workspace lockfile in remote Git workspace; ignoring it", "path", lockPath, "error", err)
