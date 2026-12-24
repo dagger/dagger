@@ -39,7 +39,7 @@ func (s mcpServer) genMcpToolHandler(tool LLMTool) mcpserver.ToolHandlerFunc {
 			return nil, fmt.Errorf("[dagger] expected MCP request method \"tools/call\" but received %q", request.Method)
 		}
 
-		result, err := tool.Call(ctx, request.Params.Arguments)
+		result, err := callTool(ctx, &tool, request.Params.Arguments)
 		// TODO: differentiate user module's error from dagger error for better error message
 		if err != nil {
 			res := mcp.NewToolResultText(s.env.toolErrorResponse(ctx, err))

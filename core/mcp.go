@@ -12,6 +12,7 @@ import (
 	"maps"
 	"path"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -2182,7 +2183,7 @@ func (m *MCP) CallContent(ctx context.Context, tools []LLMTool, toolCall *LLMToo
 		// Workspace-typed args resolve against it, not the ambient workspace.
 		toolCtx = WorkspaceToContext(toolCtx, m.workspace)
 	}
-	result, err := tool.Call(toolCtx, args)
+	result, err := callTool(toolCtx, tool, args)
 	if err != nil {
 		return errorResult(m.toolErrorResponse(ctx, err))
 	}
@@ -2222,6 +2223,22 @@ func (m *MCP) CallContent(ctx context.Context, tools []LLMTool, toolCall *LLMToo
 		res.Text = string(jsonBytes)
 	}
 	return res
+}
+
+// callTool runs a tool, returning a panic in it as an error. Tool calls run on
+// goroutines with no GraphQL resolver above them to recover (an agent's loop,
+// a served MCP session's workers), so a panic escaping one would end the
+// engine process and every session on it. The model sees the error; the stack
+// goes only to the engine log. This can't catch a panic in a goroutine the
+// tool starts itself.
+func callTool(ctx context.Context, tool *LLMTool, args any) (result any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("tool panicked", "tool", tool.Name, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			result, err = nil, fmt.Errorf("tool %q panicked: %v", tool.Name, r)
+		}
+	}()
+	return tool.Call(ctx, args)
 }
 
 // mcpContentBlocks translates MCP wire content without flattening media into

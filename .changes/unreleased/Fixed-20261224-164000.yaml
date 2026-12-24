@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+  A panic in an agent's tool, such as a bug in the interpreter behind `DangEval`, now fails that tool call instead of ending the engine and every session on it
+
+  The model reads what panicked and carries on; the stack goes to the engine log. `dagger mcp` tool calls are covered too.
+time: 2026-12-24T16:40:00.000000000+00:00
+custom:
+    Author: vito
+    PR: "15704"

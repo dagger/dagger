@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/clientdb"
+	"github.com/dagger/dagger/engine/slog"
 )
 
 // A Dang tool call's result is shaped as a module tool call's: the report
@@ -386,6 +389,55 @@ func (f fakeDangTools) Eval(ctx context.Context, _ DangToolEnv, _ DangEvalArgs) 
 }
 
 func (fakeDangTools) Reassigned(string) []string { return nil }
+
+// panickingDangTools has no report: Eval dereferences the nil pointer, as a
+// bug in the interpreter would.
+type panickingDangTools struct {
+	fakeDangTools
+	report *DangReport
+}
+
+func (p panickingDangTools) Eval(context.Context, DangToolEnv, DangEvalArgs) (DangReport, error) {
+	return *p.report, nil
+}
+
+// A panic in a tool fails its call: the model reads what panicked, the call's
+// span is failed, and only the engine log has the stack.
+func TestToolPanicFailsTheCall(t *testing.T) {
+	var engineLog bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&engineLog, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	sr, ctx := recordingTestRecorder(t)
+	recorder := &stateRecorder{}
+	ctx = telemetry.WithLoggerProvider(ctx, sdklog.NewLoggerProvider(sdklog.WithProcessor(recorder)))
+
+	const want = `tool "DangEval" panicked: runtime error: invalid memory address or nil pointer dereference`
+	m := newMCP()
+	tools := NewLLMToolSet()
+	m.addDangTools(&dagql.Server{}, tools, panickingDangTools{})
+	res := m.CallContent(ctx, tools.Order, &LLMToolCall{CallID: "call_1", Name: dangEvalToolName, Arguments: JSON(`{"source":"1"}`)})
+	require.Equal(t, &LLMContentBlock{Kind: LLMContentToolResult, CallID: "call_1", Text: want, Errored: true}, res)
+
+	ended := sr.Ended()
+	require.Len(t, ended, 1)
+	require.Equal(t, codes.Error, ended[0].Status().Code)
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	var logs strings.Builder
+	for _, rec := range recorder.records {
+		logs.WriteString(rec.body)
+	}
+	require.Equal(t, want+"\n", logs.String())
+
+	var entry struct{ Tool, Panic, Stack string }
+	require.NoError(t, json.Unmarshal(engineLog.Bytes(), &entry), engineLog.String())
+	require.Equal(t, dangEvalToolName, entry.Tool)
+	require.Equal(t, "runtime error: invalid memory address or nil pointer dereference", entry.Panic)
+	require.Contains(t, entry.Stack, "panickingDangTools.Eval", "the stack reaches the code that panicked")
+}
 
 // A Dang tool call's span logs its report once: the tool logs it, and the
 // call doesn't log its result again, but for the skill nudge it appends. A

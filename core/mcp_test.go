@@ -96,6 +96,22 @@ func TestToolErrorResponseScopesLogs(t *testing.T) {
 	require.Equal(t, failure.Error(), m.toolErrorResponse(failedTelemetry, failure))
 }
 
+// A served MCP session (dagger mcp) runs its tools without CallContent, on the
+// server's own worker goroutines.
+func TestMCPServerToolPanicFailsTheCall(t *testing.T) {
+	handler := (mcpServer{env: newMCP()}).genMcpToolHandler(LLMTool{
+		Name: "crash",
+		Call: func(context.Context, any) (any, error) { panic("kaboom") },
+	})
+	request := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "crash"}}
+	request.Method = "tools/call"
+	result, err := handler(t.Context(), request)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Len(t, result.Content, 1)
+	require.Equal(t, `tool "crash" panicked: kaboom`, result.Content[0].(mcp.TextContent).Text)
+}
+
 func TestCallPreservesHeaderArgs(t *testing.T) {
 	sr, ctx := recordingTestRecorder(t)
 	result, failed := newMCP().Call(ctx, []LLMTool{{
