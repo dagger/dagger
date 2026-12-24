@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  Images of a container whose rootfs is a subdirectory, as in `withRootfs(dir.directory("sub"))`, now hold that directory at `/`
+  `asTarball`, `export` and `publish` wrote the whole filesystem around the directory, so what ran inside the engine was missing or misplaced in the image.
+time: 2026-12-24T06:17:00-08:00
+custom:
+  Author: sipsma
+  PR: "15701"
