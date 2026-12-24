@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,9 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
+
+// noLog is the logger of a test that reads none.
+var noLog = slog.New(slog.DiscardHandler)
 
 const (
 	// The shortened timeouts a test means an upload to trip.
@@ -108,10 +112,10 @@ func TestStalledUploadFails(t *testing.T) {
 		put   func(context.Context, string, uploadSource) error
 		check func(*testing.T, error)
 	}{
-		{name: "the blob store reads none of the body", readBody: false, size: 64 << 20, put: httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadIdle), check: func(t *testing.T, err error) {
+		{name: "the blob store reads none of the body", readBody: false, size: 64 << 20, put: httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadIdle, noLog), check: func(t *testing.T, err error) {
 			require.ErrorIs(t, err, errUploadStalled)
 		}},
-		{name: "the blob store reads the body and never answers", readBody: true, size: 1 << 20, put: httpPut(uploadClient(testUploadResponse), uploadConnectTimeout, testUploadPatient), check: func(t *testing.T, err error) {
+		{name: "the blob store reads the body and never answers", readBody: true, size: 1 << 20, put: httpPut(uploadClient(testUploadResponse), uploadConnectTimeout, testUploadPatient, noLog), check: func(t *testing.T, err error) {
 			require.ErrorContains(t, err, "timeout awaiting response headers")
 		}},
 	} {
@@ -134,7 +138,7 @@ func TestSlowUploadIsNotCutOff(t *testing.T) {
 		received.Store(n)
 	}))
 	t.Cleanup(srv.Close)
-	put := httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadPatient)
+	put := httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadPatient, noLog)
 	// 12 pieces 100 ms apart: longer than the idle timeout in all, with every
 	// pause a tenth of it.
 	const size = 12 << 10
@@ -167,7 +171,7 @@ func TestSlowHandshakeIsNotAStall(t *testing.T) {
 	transport.TLSClientConfig = cfg
 	t.Cleanup(transport.CloseIdleConnections)
 	const size = 64 << 10
-	require.NoError(t, putWithin(t, httpPut(client, uploadConnectTimeout, testUploadIdle), srv.URL, io.LimitReader(zeros{}, size), size))
+	require.NoError(t, putWithin(t, httpPut(client, uploadConnectTimeout, testUploadIdle, noLog), srv.URL, io.LimitReader(zeros{}, size), size))
 	require.Equal(t, int64(size), received.Load())
 }
 
@@ -198,7 +202,7 @@ func TestUploadWithoutAConnectionFails(t *testing.T) {
 	client := uploadClient(testUploadPatient)
 	client.Transport.(*http.Transport).Proxy = http.ProxyURL(&url.URL{Scheme: "socks5", Host: ln.Addr().String()})
 	const size = 1 << 10
-	err = putWithin(t, httpPut(client, testUploadIdle, testUploadPatient), "https://127.0.0.1:1/put?X-Amz-Signature=secret", io.LimitReader(zeros{}, size), size)
+	err = putWithin(t, httpPut(client, testUploadIdle, testUploadPatient, noLog), "https://127.0.0.1:1/put?X-Amz-Signature=secret", io.LimitReader(zeros{}, size), size)
 	require.ErrorIs(t, err, errUploadNoConnection)
 	require.NotContains(t, err.Error(), "secret")
 	select {
@@ -219,7 +223,7 @@ func TestStalledUploadFreesItsSlot(t *testing.T) {
 	s, conn := testSession(t, adapter)
 	// The good upload must finish; the stalled one still fails, at the
 	// response timeout.
-	s.cfg.put = httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadPatient)
+	s.cfg.put = httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadPatient, noLog)
 	s.uploadSlots = make(chan struct{}, 1)
 	store := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

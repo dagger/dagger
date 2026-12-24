@@ -277,7 +277,7 @@ func newSettings(cfg Config) *settings {
 	}
 	s := &settings{
 		Config:        cfg,
-		put:           httpPut(uploadClient(uploadResponseTimeout), uploadConnectTimeout, uploadIdleTimeout),
+		put:           httpPut(uploadClient(uploadResponseTimeout), uploadConnectTimeout, uploadIdleTimeout, cfg.Logger),
 		getFile:       getSetFile(&http.Client{}, restoreIdleTimeout),
 		getVolume:     getVolumeRange(volumeClient(), volumeIdleTimeout),
 		decode:        decodePart,
@@ -492,12 +492,55 @@ type uploadSource func() (body io.ReadCloser, size int64, err error)
 
 // httpPut uploads a blob to a presigned URL. Its errors never include the URL,
 // which carries a signature, and say what the upload's connection did
-// (uploadTrace). The upload is cancelled if the transport has no connection for
-// it within connect. From then until the request is written, it is cancelled
-// once no bytes of the body have been read for idle: setting up the connection
-// isn't the blob store reading slowly.
-func httpPut(client *http.Client, connect, idle time.Duration) func(context.Context, string, uploadSource) error {
+// (uploadTrace). A PUT that got no response (unanswered) is sent once more, on
+// a new connection: the pooled connection it took may have been dropped without
+// the engine knowing yet. log says when the second send kept an upload.
+//
+// Each attempt is cancelled if the transport has no connection for it within
+// connect. From then until the request is written, it is cancelled once no
+// bytes of the body have been read for idle: setting up the connection isn't
+// the blob store reading slowly.
+func httpPut(client *http.Client, connect, idle time.Duration, log *slog.Logger) func(context.Context, string, uploadSource) error {
+	fresh := onNewConnection(client)
+	put := putOnce(connect, idle)
 	return func(ctx context.Context, address string, open uploadSource) error {
+		err := put(ctx, client, address, open)
+		var lost unanswered
+		if !errors.As(err, &lost) {
+			return err
+		}
+		if again := put(ctx, fresh, address, open); again != nil {
+			return fmt.Errorf("%w; sent again on a new connection: %w", err, again)
+		}
+		log.WarnContext(ctx, "remote cache upload arrived on a second send", "error", err.Error())
+		return nil
+	}
+}
+
+// unanswered is the error of a PUT that got no response, for none of the
+// reasons that a second PUT would fail for too: it did not time out, the
+// engine did not end it, and its body was read.
+type unanswered struct{ error }
+
+func (u unanswered) Unwrap() error { return u.error }
+
+// onNewConnection is client with a connection of its own for every request: a
+// PUT sent again must not take another pooled connection.
+func onNewConnection(client *http.Client) *http.Client {
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		return client
+	}
+	transport = transport.Clone()
+	transport.DisableKeepAlives = true
+	fresh := *client
+	fresh.Transport = transport
+	return &fresh
+}
+
+// putOnce makes one attempt at a PUT.
+func putOnce(connect, idle time.Duration) func(context.Context, *http.Client, string, uploadSource) error {
+	return func(ctx context.Context, client *http.Client, address string, open uploadSource) error {
 		body, size, err := open()
 		if err != nil {
 			return err
@@ -548,7 +591,11 @@ func httpPut(client *http.Client, connect, idle time.Duration) func(context.Cont
 			if errors.As(err, &urlErr) {
 				err = urlErr.Err
 			}
-			return failed(err)
+			var timeout net.Error
+			if resp != nil || ctx.Err() != nil || sent.failed.Load() || errors.As(err, &timeout) && timeout.Timeout() {
+				return failed(err)
+			}
+			return unanswered{failed(err)}
 		}
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -573,8 +620,9 @@ type idleBody struct {
 	io.Reader
 	timer *time.Timer
 	idle  time.Duration
-	// read counts the bytes read.
-	read atomic.Int64
+	// read counts the bytes read; failed is set when a read failed.
+	read   atomic.Int64
+	failed atomic.Bool
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
@@ -582,6 +630,9 @@ func (b *idleBody) Read(p []byte) (int, error) {
 	if n > 0 {
 		b.read.Add(int64(n))
 		b.timer.Reset(b.idle)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.failed.Store(true)
 	}
 	return n, err
 }
