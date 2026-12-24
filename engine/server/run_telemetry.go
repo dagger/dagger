@@ -249,6 +249,19 @@ type runCopier struct {
 	asked       map[string][2]int64
 	framesAsked int
 
+	// waiterStores is the view of the waiter's payload claims that a producer
+	// of the waiter's client has. It says which frames the waiter's stores hold
+	// already, such as those that another copy delivered, which this copy then
+	// does not read (holds).
+	waiterStores *callPayloadDeliveryStore
+	// epoch is the release epoch that delivered rests on, and uncovered are
+	// the frames of delivered that are not yet recorded as covered.
+	epoch     uint64
+	uncovered []string
+	// unsettled says that the last post left a frame that another export is
+	// still writing.
+	unsettled bool
+
 	nSpans    int
 	nLogBytes int64
 	capped    bool
@@ -271,6 +284,10 @@ func (c *runCopy) open() (*runCopier, error) {
 	waiterSess := srv.daggerSessionByID(c.waiterSession)
 	if waiterSess == nil {
 		return nil, errors.New("the waiter's session is gone")
+	}
+	waiterRoute, err := waiterSess.telemetryRouteOriginClientID(c.waiterOrigin)
+	if err != nil {
+		return nil, fmt.Errorf("route the waiter's telemetry: %w", err)
 	}
 	// The run's own client's store, or the nearest ancestor's that something
 	// reads, holds everything beneath its call: spans of nested clients are
@@ -315,16 +332,17 @@ func (c *runCopy) open() (*runCopier, error) {
 		opts = append(opts, clientdb.TailAlso(runAttribution.String(), isCheckRunSpan))
 	}
 	return &runCopier{
-		c:         c,
-		db:        db,
-		tail:      db.TailSubtree(runCall.String(), opts...),
-		trace:     runTrace.String(),
-		target:    target,
-		spans:     waiterSess.postedSpanExporter(c.waiterOrigin),
-		logs:      waiterSess.postedLogExporter(c.waiterOrigin),
-		open:      map[string]openCopy{},
-		pending:   map[string]struct{}{},
-		delivered: map[string]struct{}{},
+		c:            c,
+		db:           db,
+		tail:         db.TailSubtree(runCall.String(), opts...),
+		trace:        runTrace.String(),
+		target:       target,
+		spans:        waiterSess.postedSpanExporter(c.waiterOrigin),
+		logs:         waiterSess.postedLogExporter(c.waiterOrigin),
+		waiterStores: &callPayloadDeliveryStore{session: waiterSess, targets: waiterRoute},
+		open:         map[string]openCopy{},
+		pending:      map[string]struct{}{},
+		delivered:    map[string]struct{}{},
 	}, nil
 }
 
@@ -388,6 +406,14 @@ func (cp *runCopier) stopped(ctx context.Context) (cut bool) {
 			return true
 		case posted || more:
 			continue
+		// A frame that another export is writing, or a write that failed since
+		// the frames were read, is not settled: look again, while there is time.
+		case cp.unsettled || cp.waiterStores.CallPayloadReleaseEpoch() != cp.epoch:
+			select {
+			case <-time.After(telemetry.NearlyImmediate):
+				continue
+			case <-ctx.Done():
+			}
 		}
 		return false
 	}
@@ -506,7 +532,25 @@ func (cp *runCopier) want(in []*tracepb.ResourceSpans) {
 // a payload its own client emitted. A frame that the store does not hold yet,
 // whether a copied span names it or a frame that is delivered references it,
 // stays pending, and is asked for again once the store has changed.
-func (cp *runCopier) postFrames(ctx context.Context) error {
+//
+// A frame that the waiter's stores hold with all that it references is not read
+// (holds, settle).
+func (cp *runCopier) postFrames(ctx context.Context) (rerr error) {
+	defer func() {
+		if rerr == nil {
+			cp.settle()
+		}
+	}()
+	cp.unsettled = false
+	if epoch := cp.waiterStores.CallPayloadReleaseEpoch(); epoch != cp.epoch {
+		// A write failed, and released a claim: a frame that the copy posted,
+		// or left to the waiter's stores, may be missing from them.
+		for digest := range cp.delivered {
+			cp.pending[digest] = struct{}{}
+		}
+		clear(cp.delivered)
+		cp.epoch, cp.uncovered, cp.pendingAdded = epoch, nil, true
+	}
 	if len(cp.pending) == 0 {
 		return nil
 	}
@@ -521,11 +565,7 @@ func (cp *runCopier) postFrames(ctx context.Context) error {
 		}
 		roots = append(roots, digest)
 	}
-	known := make([]string, 0, len(cp.delivered))
-	for digest := range cp.delivered {
-		known = append(known, digest)
-	}
-	rows, missing, err := cp.db.CallClosure(ctx, cp.trace, roots, known, hw)
+	rows, missing, err := cp.db.CallClosure(ctx, cp.trace, roots, cp.holds, hw)
 	if err != nil {
 		return fmt.Errorf("read the frames of copied calls: %w", err)
 	}
@@ -554,10 +594,52 @@ func (cp *runCopier) postFrames(ctx context.Context) error {
 		return fmt.Errorf("post the frames of copied calls: %w", err)
 	}
 	for _, digest := range payloadDigests(out) {
+		delivered, writing := cp.waiterStores.frameState(digest)
+		if !delivered {
+			// The waiter's session drops a record of a frame that another
+			// export is writing, and that write may fail.
+			cp.pending[digest] = struct{}{}
+			if writing {
+				cp.pendingAdded, cp.unsettled = true, true
+			}
+			continue
+		}
 		cp.delivered[digest] = struct{}{}
+		cp.uncovered = append(cp.uncovered, digest)
 		delete(cp.pending, digest)
 	}
 	return nil
+}
+
+// settle takes off pending what the waiter's stores hold, which can change while
+// the run's store does not. Once nothing is pending, it records what the copy
+// delivered as covered, as a producer's closure walk does, so that later copies
+// and walks stop there.
+func (cp *runCopier) settle() {
+	for digest := range cp.pending {
+		if cp.holds(digest) {
+			cp.delivered[digest] = struct{}{}
+			delete(cp.pending, digest)
+		}
+	}
+	// A copy with a frame pending may have delivered a frame and not one that
+	// it references, and a copy that was cut records nothing.
+	if len(cp.pending) == 0 && len(cp.uncovered) > 0 && !cp.c.cut.Load() {
+		cp.waiterStores.CoverCallPayloadClosures(cp.uncovered, cp.epoch)
+		cp.uncovered = cp.uncovered[:0]
+	}
+}
+
+// holds reports whether the copy need not read a frame: it delivered the frame,
+// or the waiter's stores have it and a closure walk or a copy recorded it as
+// covered. As for a producer's replay, a covered closure may hold a frame not
+// yet written, which the trace lacks if every retry fails after the copy ended.
+func (cp *runCopier) holds(digest string) bool {
+	if _, done := cp.delivered[digest]; done {
+		return true
+	}
+	delivered, _ := cp.waiterStores.frameState(digest)
+	return delivered && cp.waiterStores.CallPayloadClosureCovered(digest)
 }
 
 // frameRows is the rows of the run's store that carry a call's frame within the
