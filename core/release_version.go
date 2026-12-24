@@ -108,6 +108,10 @@ func parseReleaseTag(candidate releaseTagCandidate) (parsedReleaseTag, bool) {
 	if !ok {
 		return parsedReleaseTag{}, false
 	}
+	// Reject 8-digit tags with no dot (e.g. YYYYMMDD dated snapshots like alpine:20261128).
+	if len(version.RawParts) == 1 && len(version.RawParts[0]) == 8 {
+		return parsedReleaseTag{}, false
+	}
 	return parsedReleaseTag{
 		releaseTagCandidate: candidate,
 		Semver:              version,
