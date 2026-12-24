@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,43 +42,26 @@ func (cm *snapshotManager) newResourcePin(ctx context.Context) (*resourcePin, co
 	return &resourcePin{cm: cm, id: l.ID}, leases.WithLease(ctx, l.ID), nil
 }
 
-// ReleaseTransferLeasesAfterRestart must run only at startup, after durable
-// snapshot owners have been restored and before any transfers can start.
-// Retained typed refs are not released at clean shutdown. Their Go ownership
-// ends with that process, so only durable owners should survive its transfers.
-func ReleaseTransferLeasesAfterRestart(ctx context.Context, lm leases.Manager) error {
+// ReleaseLeasesAfterRestart deletes the leases an earlier process left behind,
+// from one listing: the snapshot transfer and operation leases, and those with
+// any of labels set. They hold resources for work that ended with that
+// process, and operation leases never expire. It must run only at startup,
+// after durable snapshot owners have been restored and before anything creates
+// such a lease: retained typed refs are not released at clean shutdown, so
+// only durable owners should survive their process.
+func ReleaseLeasesAfterRestart(ctx context.Context, lm leases.Manager, labels ...string) error {
 	previous, err := lm.List(ctx)
 	if err != nil {
-		return fmt.Errorf("list snapshot transfer leases: %w", err)
+		return fmt.Errorf("list previous leases: %w", err)
 	}
+	labels = append([]string{snapshotTransferLeaseLabel, operationLeaseLabel}, labels...)
 	var rerr error
 	for _, lease := range previous {
-		if lease.Labels[snapshotTransferLeaseLabel] != "true" {
+		if !slices.ContainsFunc(labels, func(label string) bool { return lease.Labels[label] == "true" }) {
 			continue
 		}
 		if err := lm.Delete(ctx, lease); err != nil && !cerrdefs.IsNotFound(err) {
-			rerr = stderrors.Join(rerr, fmt.Errorf("release previous snapshot transfer lease %s: %w", lease.ID, err))
-		}
-	}
-	return rerr
-}
-
-// ReleaseOperationLeasesAfterRestart deletes the operation leases an earlier
-// process left behind. Those leases never expire, so they would otherwise
-// retain their snapshots forever. It must run only at startup, before any
-// operation can start.
-func ReleaseOperationLeasesAfterRestart(ctx context.Context, lm leases.Manager) error {
-	previous, err := lm.List(ctx)
-	if err != nil {
-		return fmt.Errorf("list operation leases: %w", err)
-	}
-	var rerr error
-	for _, lease := range previous {
-		if lease.Labels[operationLeaseLabel] != "true" {
-			continue
-		}
-		if err := lm.Delete(ctx, lease); err != nil && !cerrdefs.IsNotFound(err) {
-			rerr = stderrors.Join(rerr, fmt.Errorf("release previous operation lease %s: %w", lease.ID, err))
+			rerr = stderrors.Join(rerr, fmt.Errorf("release previous lease %s: %w", lease.ID, err))
 		}
 	}
 	return rerr
@@ -199,7 +183,7 @@ func (s *lazyLeaseScope) ensure(ctx context.Context) (context.Context, error) {
 // leases it never expires: containerd stops treating an expired lease as a
 // root, so any garbage collection after the deadline would delete snapshots a
 // long-running exec or service is still using. The scope deletes the lease
-// when its operation ends, and ReleaseOperationLeasesAfterRestart deletes any
+// when its operation ends, and ReleaseLeasesAfterRestart deletes any
 // an earlier process left behind.
 func newOperationLease(ctx context.Context, lm leases.Manager, opts ...leases.Opt) (*LeaseRef, context.Context, error) {
 	opts = append([]leases.Opt{leases.WithRandomID()}, opts...)
