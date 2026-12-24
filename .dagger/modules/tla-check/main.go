@@ -337,12 +337,10 @@ func runTLX(ctx context.Context, ctr *dagger.Container, model, cfg, workers stri
 }
 
 // quickConfigs lists the CacheLifecycle and SnapshotChain configurations that
-// take at most 20 seconds on one core. Quick runs them along with all of
-// ClientLifecycle's, and every run gives each of them one worker. Two
-// configurations that must fail take longer, so only the full run checks them:
-// probe_shared_runs_closing_own_run and
-// probe_shared_runs_served_during_cleanup. Keep the list in sync when
-// configurations are added or their costs change materially.
+// take at most 20 seconds on one dedicated core. Quick runs them along with
+// all of ClientLifecycle's, and every run gives each of them one worker. Keep
+// the list in sync when configurations are added or their costs change
+// materially.
 var quickConfigs = []string{
 	"attach_error",
 	"attach_error_restart",
@@ -378,6 +376,7 @@ var quickConfigs = []string{
 	"probe_shared_runs_attach_held",
 	"probe_shared_runs_bind_excluded",
 	"probe_shared_runs_borrow_excluded",
+	"probe_shared_runs_closing_own_run",
 	"probe_shared_runs_closing_served",
 	"probe_shared_runs_hit",
 	"probe_shared_runs_live_served",
@@ -386,10 +385,12 @@ var quickConfigs = []string{
 	"probe_shared_runs_producer_left",
 	"probe_shared_runs_publish_after_release",
 	"probe_shared_runs_served",
+	"probe_shared_runs_served_during_cleanup",
 	"recipe_adopt_filter",
 	"recipe_adopt_liveness",
 	"recipe_expiry_restart",
 	"release_claim_race",
+	"release_inflight",
 	"release_wait",
 	"shared_claims_prune_stale_edge",
 	"shared_claims_stale_edge",
@@ -397,13 +398,16 @@ var quickConfigs = []string{
 	"shared_runs_attach_nohold",
 	"shared_runs_bind",
 	"shared_runs_bind_keeps",
+	"shared_runs_borrow",
 	"shared_runs_closing_joins",
+	"shared_runs_closing_live",
 	"shared_runs_decide_ignores",
 	"shared_runs_decide_under_producer",
 	"shared_runs_expire",
 	"shared_runs_fail",
 	"shared_runs_join_unchecked",
 	"shared_runs_live",
+	"shared_runs_live_release",
 	"shared_runs_served_no_persist",
 	"shared_runs_takes_failure",
 	"snapshot_apart",
@@ -443,10 +447,10 @@ func (m *TlaCheck) CacheLifecycle(ctx context.Context) error {
 	return runConfigs(ctx, "cache", configs)
 }
 
-// Quick model-checks the configurations that finish in seconds, from all three
-// specs, with their expectations enforced. It finishes in about two minutes and is
-// the right default while iterating; it does not replace the full
-// CacheLifecycle run.
+// Quick model-checks the configurations that finish in seconds, from all
+// three specs, with their expectations enforced. It finishes in about three
+// minutes and is the right default while iterating; it does not replace the
+// full CacheLifecycle run.
 // +check
 func (m *TlaCheck) Quick(ctx context.Context) error {
 	configs := m.clientConfigs()
