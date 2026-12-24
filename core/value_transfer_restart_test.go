@@ -74,7 +74,7 @@ func TestValueTransferPersistenceFinalOfferRestart(t *testing.T) {
 	require.Empty(t, record.Envelope.PendingOffers, "the restart ended the final offer")
 	cachetest.ReleaseSessionAndWait(t, probeCtx, b, "probe")
 	assertTypedSnapshotOwners(t, bStore, acquired.SnapshotID(), 1)
-	require.NoError(t, bkcache.ReleaseTransferLeasesAfterRestart(bCtx, bStore.Leases))
+	require.NoError(t, bkcache.ReleaseLeasesAfterRestart(bCtx, bStore.Leases))
 	bStore.GC(t)
 	loaded, err = b.LoadResultByResultID(bCtx, "restarted", bServer, values[0].ResultID)
 	require.NoError(t, err)

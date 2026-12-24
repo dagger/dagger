@@ -101,7 +101,7 @@ func TestSnapshotTransferTypedAdoptionAndRestart(t *testing.T) {
 	require.NoError(t, consumer.Manager.LoadPersistentMetadata(bkcache.PersistentMetadataRows{}))
 	ctx, cache, srv = transferCache(t, consumer, dbPath, "after")
 	require.Equal(t, dagql.CachePersistenceResetNone, cache.PersistenceResetReason())
-	require.NoError(t, bkcache.ReleaseTransferLeasesAfterRestart(ctx, consumer.Leases))
+	require.NoError(t, bkcache.ReleaseLeasesAfterRestart(ctx, consumer.Leases))
 	remaining, err = consumer.Leases.List(ctx)
 	require.NoError(t, err)
 	// The restart holds what the running cache did: the two owners' leases,
