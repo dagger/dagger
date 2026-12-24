@@ -574,7 +574,7 @@ func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*co
 	if err != nil {
 		return nil, err
 	}
-	return llmMessageList(ctx, llm, args), nil
+	return llm.MessageHistory(args.IncludeCompacted), nil
 }
 
 func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {

@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/dagger/dagger/core"
@@ -42,6 +43,18 @@ func TestCompactionViews(t *testing.T) {
 		_, srv := newNestingTestServer(t, view)
 		schema := srv.SchemaForView(view)
 		available := view == "v1.0.1"
+		// Field order contributes to the digests of generated clients.
+		var messageFields []string
+		for _, field := range schema.Types["LLMMessage"].Fields {
+			messageFields = append(messageFields, field.Name)
+		}
+		want := []string{"id", "origin", "role", "content", "tokenUsage"}
+		if available {
+			want = slices.Insert(want, 1, "compacted")
+		}
+		require.Equal(t, want, messageFields, view)
+		require.Equal(t, "The role that produced this message.", schema.Types["LLMMessage"].Fields.ForName("role").Description)
+		require.Equal(t, "The message's content blocks, in the order the model produced them.", schema.Types["LLMMessage"].Fields.ForName("content").Description)
 		if !available {
 			require.Equal(t, "The full message history, as structured messages.", schema.Types["LLM"].Fields.ForName("messages").Description)
 			require.Equal(t, "Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.", schema.Types["LLMMessage"].Fields.ForName("tokenUsage").Description)
@@ -211,7 +224,9 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 		last := msgs[len(msgs)-1].Self()
 		require.Equal(t, core.LLMMessageRoleUser, last.Role, reader.name)
 		require.Equal(t, "remember forty-two", last.TextContent(), reader.name)
-		require.NotNil(t, last.TokenUsage, "%s: tokenUsage is non-null, like LLM.messages", reader.name)
+		var lastUsage dagql.ObjectResult[*core.LLMTokenUsage]
+		require.NoError(t, reader.srv.Select(reader.ctx, msgs[len(msgs)-1], &lastUsage, dagql.Selector{Field: "tokenUsage"}))
+		require.NotNil(t, lastUsage.Self(), "%s: tokenUsage is non-null, like LLM.messages", reader.name)
 
 		// Each message is addressable, as the generated clients need: they
 		// select its ID and load it back.

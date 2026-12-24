@@ -14,18 +14,6 @@ import (
 
 const LLMCompactionVersion = "v1.0.1"
 
-// LegacyMessages keeps old SDK enum decoders working after an automatic
-// compaction. Give them the model-facing, labeled note, not a bare prompt.
-func (llm *LLM) LegacyMessages() []*LLMMessage {
-	messages := slices.Clone(llm.Messages)
-	for i, msg := range messages {
-		if msg.Role == LLMMessageRoleSummary {
-			messages[i] = renderMessagesForModel([]*LLMMessage{msg})[0]
-		}
-	}
-	return messages
-}
-
 // An immutable delta, never an LLM, MCP or a copy of the retained prefix.
 // Positions order the original messages even when a request survives several
 // compactions and the summary precedes it on the wire.

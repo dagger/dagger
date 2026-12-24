@@ -921,9 +921,12 @@ func originInput(origin *LLMMessageOrigin) (dagql.InputObject[LLMMessageOriginIn
 // LLMMessage represents a single message in the LLM conversation history.
 // Content is a list of typed content blocks, supporting multi-modal and
 // multi-part messages (e.g. thinking + text + tool calls in one turn).
+//
+// The API reads messages through accessors in core/schema, not reflected
+// fields: views older than summaries get each one ForLegacyReader.
 type LLMMessage struct {
-	Role    LLMMessageRole     `field:"true" json:"role" doc:"The role that produced this message."`
-	Content []*LLMContentBlock `field:"true" json:"content" doc:"The message's content blocks, in the order the model produced them."`
+	Role    LLMMessageRole     `json:"role"`
+	Content []*LLMContentBlock `json:"content"`
 
 	Compacted bool `json:"compacted,omitempty"`
 	// One-based position at the last compaction. New messages have no position yet.
@@ -953,6 +956,18 @@ func (*LLMMessage) Type() *ast.Type {
 		NamedType: "LLMMessage",
 		NonNull:   true,
 	}
+}
+
+// ForLegacyReader renders a summary for schemas without the SUMMARY role, as
+// the labeled background note the model sees. Released schemas promise zero
+// usage on everything but assistant responses. Other messages are unchanged.
+func (m *LLMMessage) ForLegacyReader() *LLMMessage {
+	if m.Role != LLMMessageRoleSummary {
+		return m
+	}
+	note := renderMessagesForModel([]*LLMMessage{m})[0]
+	note.TokenUsage = nil
+	return note
 }
 
 func (m *LLMMessage) Clone() *LLMMessage {

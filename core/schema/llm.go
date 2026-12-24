@@ -433,17 +433,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc(`Who put this message on the record, when it arrived through an agent mailbox.`,
 				`Null for the user's own prompts and for everything the model or tools produced.`),
 	}.Install(srv)
-	// Keep tokenUsage after the reflected fields, as in released introspection
-	// snapshots. Field order contributes to generated client schema digests.
-	messageUsage := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (*core.LLMTokenUsage, error) {
-		return msg.TokenUsage, nil
-	}
-	messageClass.Install(
-		dagql.Func("tokenUsage", messageUsage).View(BeforeVersion(core.LLMCompactionVersion)).
-			Doc("Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."),
-		dagql.Func("tokenUsage", messageUsage).View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."),
-	)
+	installMessageAccessors(messageClass)
 	dagql.Fields[*core.LLMContentBlock]{
 		// Give the context visualizer a weight including nested media without
 		// transferring the bytes or duplicating the image estimator in the CLI.
@@ -458,6 +448,55 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	core.LLMMessageOriginKinds.Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMContentBlockInput{}).Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMMessageOriginInput{}).Install(srv, AfterVersion("v1.0.0-0"))
+}
+
+// installMessageAccessors gates how a summary reads on the reader's view, not
+// on how it got the message: a newer client can pass one by ID to an older
+// module, whose SDK can't decode the SUMMARY role.
+//
+// Keep the fields after origin and in this order, as in released introspection
+// snapshots. Field order contributes to generated client schema digests.
+func installMessageAccessors(class dagql.Class[*core.LLMMessage]) {
+	role := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (core.LLMMessageRole, error) {
+		return msg.Role, nil
+	}
+	content := func(_ context.Context, msg *core.LLMMessage, _ struct{}) ([]*core.LLMContentBlock, error) {
+		return msg.Content, nil
+	}
+	usage := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (*core.LLMTokenUsage, error) {
+		if msg.TokenUsage == nil {
+			// The field is non-null, so messages that never had usage
+			// recorded (prompts, tool results) serve zeros.
+			return &core.LLMTokenUsage{}, nil
+		}
+		return msg.TokenUsage, nil
+	}
+	const (
+		roleDoc    = "The role that produced this message."
+		contentDoc = "The message's content blocks, in the order the model produced them."
+	)
+	before, after := BeforeVersion(core.LLMCompactionVersion), AfterVersion(core.LLMCompactionVersion)
+	accessors := []dagql.Field[*core.LLMMessage]{
+		dagql.Func("role", forLegacyReader(role)).View(before).Doc(roleDoc),
+		dagql.Func("role", role).View(after).Doc(roleDoc),
+		dagql.Func("content", forLegacyReader(content)).View(before).Doc(contentDoc),
+		dagql.Func("content", content).View(after).Doc(contentDoc),
+	}
+	for _, accessor := range accessors {
+		accessor.Spec.Trivial = true // like a reflected field
+	}
+	class.Install(append(accessors,
+		dagql.Func("tokenUsage", forLegacyReader(usage)).View(before).
+			Doc("Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."),
+		dagql.Func("tokenUsage", usage).View(after).
+			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."),
+	)...)
+}
+
+func forLegacyReader[T any](get func(context.Context, *core.LLMMessage, struct{}) (T, error)) func(context.Context, *core.LLMMessage, struct{}) (T, error) {
+	return func(ctx context.Context, msg *core.LLMMessage, args struct{}) (T, error) {
+		return get(ctx, msg.ForLegacyReader(), args)
+	}
 }
 
 func (s *llmSchema) messageOrigin(_ context.Context, msg *core.LLMMessage, _ struct{}) (dagql.Nullable[*core.LLMMessageOrigin], error) {
@@ -1216,28 +1255,10 @@ func includeCompactedArg() dagql.Argument {
 	return dagql.Arg("includeCompacted").View(AfterVersion(core.LLMCompactionVersion)).Doc("Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.")
 }
 
-func (s *llmSchema) messages(ctx context.Context, llm *core.LLM, args llmMessagesArgs) ([]*core.LLMMessage, error) {
-	return llmMessageList(ctx, llm, args), nil
-}
-
-// llmMessageList serves a conversation's history as the messages field
-// returns it (LLM.messages, Agent.messages).
-func llmMessageList(ctx context.Context, llm *core.LLM, args llmMessagesArgs) []*core.LLMMessage {
-	history := llm.MessageHistory(args.IncludeCompacted)
-	if BeforeVersion(core.LLMCompactionVersion).Contains(currentCallView(ctx)) {
-		history = llm.LegacyMessages()
-	}
-	// tokenUsage is a non-null field, so messages that never had usage
-	// recorded (prompts, tool results) must serve zeros rather than nil.
-	msgs := make([]*core.LLMMessage, len(history))
-	for i, msg := range history {
-		if msg.TokenUsage == nil {
-			msg = msg.Clone()
-			msg.TokenUsage = &core.LLMTokenUsage{}
-		}
-		msgs[i] = msg
-	}
-	return msgs
+// messages shares the conversation's immutable messages. A following reader
+// asks for the whole archive again at every step, so don't copy its media.
+func (s *llmSchema) messages(_ context.Context, llm *core.LLM, args llmMessagesArgs) ([]*core.LLMMessage, error) {
+	return llm.MessageHistory(args.IncludeCompacted), nil
 }
 
 func (s *llmSchema) transcript(ctx context.Context, llm *core.LLM, _ struct{}) (string, error) {

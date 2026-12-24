@@ -35,10 +35,20 @@ func compactionSeed() []dagql.Selector {
 // Speak the Anthropic streaming protocol so assertions cover the actual wire
 // request (including tools), not the engine's candidate context or telemetry.
 func compactionReply(w http.ResponseWriter, text, toolID string) {
+	providerReply{text: text, toolID: toolID, input: 998, output: 1}.write(w)
+}
+
+type providerReply struct {
+	text, toolID  string
+	input, output int
+	stop          string
+}
+
+func (r providerReply) write(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/event-stream")
-	fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":998,\"output_tokens\":0}}}\n\n")
+	fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}}\n\n", r.input)
 	reason, lastBlock := "end_turn", 0
-	if toolID != "" {
+	if r.toolID != "" {
 		reason, lastBlock = "tool_use", 1
 		// A real stretch of work for the handoff to shrink, independent of
 		// request overhead reported by the provider.
@@ -51,12 +61,15 @@ data: {"type":"content_block_stop","index":0}
 event: content_block_start
 data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"ListServices","id":%q,"input":{}}}
 
-`, strings.Repeat("progress ", 40), toolID)
+`, strings.Repeat("progress ", 40), r.toolID)
 	} else {
 		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
-		fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":%q}}\n\n", text)
+		fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":%q}}\n\n", r.text)
 	}
-	fmt.Fprintf(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%q},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", lastBlock, reason)
+	if r.stop != "" {
+		reason = r.stop
+	}
+	fmt.Fprintf(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%q},\"usage\":{\"output_tokens\":%d}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", lastBlock, reason, r.output)
 }
 
 func compactionProvider(t *testing.T, respond func(int, http.ResponseWriter, *http.Request)) (*engine.LLMConfig, *llmAuthSecrets, func() []string) {
