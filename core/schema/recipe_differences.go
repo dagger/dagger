@@ -54,7 +54,7 @@ func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args
 	if err != nil {
 		return nil, err
 	}
-	walker := recipediff.NewWalker(&recipeSource{cache: cache, srv: srv, moduleTypes: map[string]bool{}, stored: map[uint64]*recipediff.Stored{}})
+	walker := newRecipeWalker(cache, srv)
 	out := make([]recipePair, len(args.A))
 	for i := range args.A {
 		diff, err := s.compareRecipes(ctx, srv, walker, args.A[i], args.B[i])
@@ -72,16 +72,24 @@ func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args
 }
 
 func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, walker *recipediff.Walker, a, b dagql.AnyID) (*recipediff.Diff, error) {
-	resultIDs := [2]uint64{}
+	results := [2]dagql.AnyResult{}
 	for i, any := range []dagql.AnyID{a, b} {
 		id, err := any.ID()
 		if err != nil {
 			return nil, err
 		}
-		res, err := srv.LoadType(ctx, id)
+		results[i], err = srv.LoadType(ctx, id)
 		if err != nil {
 			return nil, err
 		}
+	}
+	return compareResultRecipes(walker, results[0], results[1])
+}
+
+// compareResultRecipes says where the recipes that made two results part.
+func compareResultRecipes(walker *recipediff.Walker, a, b dagql.AnyResult) (*recipediff.Diff, error) {
+	resultIDs := [2]uint64{}
+	for i, res := range []dagql.AnyResult{a, b} {
 		// A check's address only labels it, and the shortest one depends on the
 		// other checks of its workspace. What runs is the check without it (see
 		// checkSchema.sync), so that is what is compared. The label also holds
@@ -100,6 +108,12 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 		resultIDs[i] = loaded.EngineResultID()
 	}
 	return walker.Compare(resultIDs[0], resultIDs[1])
+}
+
+// newRecipeWalker returns a walker over the recipes the engine's cache holds. It
+// compares pairs one at a time.
+func newRecipeWalker(cache *dagql.Cache, srv *dagql.Server) *recipediff.Walker {
+	return recipediff.NewWalker(&recipeSource{cache: cache, srv: srv, moduleTypes: map[string]bool{}, stored: map[uint64]*recipediff.Stored{}})
 }
 
 // recipeSource is the engine's cache as the walk reads it.

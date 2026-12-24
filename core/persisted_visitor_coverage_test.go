@@ -44,6 +44,8 @@ var persistedVisitorPayloadTypes = map[string]any{
 	"core.Artifact":                      persistedArtifacts{},
 	"core.ArtifactMatrix":                persistedArtifactMatrix{},
 	"core.Artifacts":                     persistedArtifacts{},
+	"core.ArtifactChange":                persistedArtifactChanges{},
+	"core.ArtifactChanges":               persistedArtifactChanges{},
 	"core.Expertise":                     persistedArtifacts{},
 	"core.Address":                       persistedAddressPayload{},
 	"core.WorkspaceSDK":                  persistedWorkspaceSDK{},
