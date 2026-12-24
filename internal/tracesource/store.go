@@ -255,6 +255,9 @@ func (a *Store) FetchTrace(ctx context.Context, traceID string, sink cloud.Trace
 	if _, err := a.reader.Logs(ctx, traceID, opts, func(_ int64, req *collogspb.ExportLogsServiceRequest) error { return sink.ImportLogs(ctx, req) }); err != nil {
 		return err
 	}
+	if !cloud.WantsMetrics(sink) {
+		return nil
+	}
 	opts.HighWater = a.manifest.HighWater.Metrics
 	if _, err := a.reader.Metrics(ctx, traceID, opts, func(_ int64, req *colmetricspb.ExportMetricsServiceRequest) error {
 		return sink.ImportMetrics(ctx, req)

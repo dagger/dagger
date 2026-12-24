@@ -25,6 +25,7 @@ import (
 	"github.com/dagger/dagger/util/cleanups"
 	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
+	"go.opentelemetry.io/otel/trace"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -316,6 +317,7 @@ func traceRunSource(ctx context.Context, tf idtui.TraceFrontend, traceID string,
 	// outlive; it is not a pre-report drain.
 	var streamFg fetchGroup
 	loader := newTraceLoader(ctx, source, traceID)
+	loader.foldReplay(Frontend)
 	cleanup := func() error {
 		cancel()
 		_ = loader.wait()
@@ -679,6 +681,8 @@ type traceLoader struct {
 	// importer folds spans and logs into the frontend's exporters. The
 	// imported trace is the whole session, so its root stays a real root.
 	importer *enginetel.TraceImporter
+	// discardsMetrics is set when the frontend does nothing with metrics.
+	discardsMetrics bool
 
 	mu sync.Mutex
 	// filter holds the spans whose subtrees have been requested (or whose
@@ -744,6 +748,20 @@ type traceLoader struct {
 	fg  fetchGroup
 }
 
+// foldReplay has a frontend that prints the trace as it reads it, and so gets
+// the whole of it, fold what it is about to be given.
+func (l *traceLoader) foldReplay(fe idtui.Frontend) {
+	replay, ok := fe.(idtui.ReplayFrontend)
+	if !ok {
+		return
+	}
+	id, err := trace.TraceIDFromHex(l.traceID)
+	if err != nil {
+		return // the fetch reports it
+	}
+	l.importer.Observe = replay.FoldReplay(dagui.TraceID{TraceID: id})
+}
+
 func newTraceLoader(ctx context.Context, client tracesource.Source, traceID string) *traceLoader {
 	return newTraceLoaderFor(ctx, client, traceID, Frontend)
 }
@@ -758,18 +776,20 @@ func newTraceLoaderFor(ctx context.Context, client tracesource.Source, traceID s
 	// This trace is the whole session: its root is the primary span, not a
 	// second root to render through.
 	importer.KeepRoots = true
+	metrics, _ := fe.(cloud.MetricsDiscarder)
 	return &traceLoader{
-		ctx:         ctx,
-		client:      client,
-		traceID:     traceID,
-		importer:    importer,
-		filter:      map[dagui.SpanID]bool{{}: true}, // subscribe to roots first
-		support:     map[dagui.SpanID]bool{},
-		logReq:      map[string]uint64{},
-		logSem:      make(chan struct{}, 8),
-		logReleased: map[string]uint64{},
-		imported:    map[dagui.SpanID]bool{},
-		sem:         make(chan struct{}, 8),
+		ctx:             ctx,
+		client:          client,
+		traceID:         traceID,
+		importer:        importer,
+		discardsMetrics: metrics != nil && metrics.DiscardsMetrics(),
+		filter:          map[dagui.SpanID]bool{{}: true}, // subscribe to roots first
+		support:         map[dagui.SpanID]bool{},
+		logReq:          map[string]uint64{},
+		logSem:          make(chan struct{}, 8),
+		logReleased:     map[string]uint64{},
+		imported:        map[dagui.SpanID]bool{},
+		sem:             make(chan struct{}, 8),
 	}
 }
 
@@ -788,6 +808,12 @@ func (s loaderSink) ImportSpans(ctx context.Context, req *coltracepb.ExportTrace
 
 func (s loaderSink) ImportLogs(ctx context.Context, req *collogspb.ExportLogsServiceRequest) error {
 	return s.importer.ImportLogs(ctx, req)
+}
+
+// DiscardsMetrics reports whether the frontend has no use for metrics, so a
+// whole-trace fetch needn't read them.
+func (s loaderSink) DiscardsMetrics() bool {
+	return s.discardsMetrics
 }
 
 func (s loaderSink) ImportMetrics(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest) error {

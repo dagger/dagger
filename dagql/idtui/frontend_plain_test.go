@@ -3,6 +3,7 @@ package idtui
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -16,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/util/cleanups"
 )
 
 func plainTestSpan(id, parent int, name string, start, end time.Time) sdktrace.ReadOnlySpan {
@@ -108,4 +110,81 @@ func TestPlainVirtualLogPrintsOnNextFrame(t *testing.T) {
 	fe.SetCloudURL(ctx, "https://dagger.cloud/traces/example", "", true)
 	fe.render()
 	require.Contains(t, out.String(), "https://dagger.cloud/traces/example")
+}
+
+// stallingWriter takes stall over its first write, and notes when that ended
+// and when a write first holds then.
+type stallingWriter struct {
+	stall        time.Duration
+	then         string
+	stalled, saw time.Time
+	first, next  chan struct{}
+}
+
+func (w *stallingWriter) Write(p []byte) (int, error) {
+	switch {
+	case w.stalled.IsZero():
+		close(w.first)
+		time.Sleep(w.stall)
+		w.stalled = time.Now()
+	case w.saw.IsZero() && strings.Contains(string(p), w.then):
+		w.saw = time.Now()
+		close(w.next)
+	}
+	return len(p), nil
+}
+
+// A render that outlasts its frame leaves the reader of telemetry as long as
+// it took before the next one: rendering again at once, a view that takes
+// seconds would let the reader in for one batch at a time.
+func TestPlainSlowRenderLeavesTheReaderItsTurn(t *testing.T) {
+	const slow = 200 * time.Millisecond
+	out := &stallingWriter{stall: slow, then: "later", first: make(chan struct{}), next: make(chan struct{})}
+	fe := NewPlain(out).(*frontendPlain)
+	t.Cleanup(fe.ticker.Stop)
+	start := time.Unix(100, 0)
+	err := fe.Run(t.Context(), dagui.FrontendOpts{Verbosity: dagui.ShowCompletedVerbosity}, func(ctx context.Context) (cleanups.CleanupF, error) {
+		export := func(span sdktrace.ReadOnlySpan) error {
+			return fe.SpanExporter().ExportSpans(ctx, []sdktrace.ReadOnlySpan{span})
+		}
+		if err := export(plainTestSpan(1, 0, "sooner", start, start.Add(time.Second))); err != nil {
+			return nil, err
+		}
+		wait := func(rendered chan struct{}) error {
+			select {
+			case <-rendered:
+				return nil
+			case <-time.After(10 * time.Second):
+				return errors.New("a frame never rendered")
+			}
+		}
+		if err := wait(out.first); err != nil {
+			return nil, err
+		}
+		// taken in as soon as the slow render ends
+		if err := export(plainTestSpan(2, 0, "later", start.Add(time.Second), start.Add(2*time.Second))); err != nil {
+			return nil, err
+		}
+		// printed by a frame: the final render hasn't begun
+		return nil, wait(out.next)
+	})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, out.saw.Sub(out.stalled), slow)
+}
+
+// Only a render's own work makes it slow: one that waited for telemetry to be
+// taken in isn't paced as if it had taken that long itself.
+func TestPlainRenderDoesNotTimeItsWaitForTheLock(t *testing.T) {
+	const held = 200 * time.Millisecond
+	fe := NewPlain(io.Discard).(*frontendPlain)
+	t.Cleanup(fe.ticker.Stop)
+	require.NoError(t, fe.SpanExporter().ExportSpans(t.Context(), []sdktrace.ReadOnlySpan{
+		plainTestSpan(1, 0, "span", time.Unix(100, 0), time.Unix(101, 0)),
+	}))
+	fe.mu.Lock()
+	go func() {
+		time.Sleep(held)
+		fe.mu.Unlock()
+	}()
+	require.Less(t, fe.render(), held)
 }

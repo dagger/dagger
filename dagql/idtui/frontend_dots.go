@@ -23,6 +23,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
 type frontendDots struct {
@@ -108,6 +109,9 @@ func (fe *frontendDots) Run(ctx context.Context, opts dagui.FrontendOpts, f func
 		fmt.Fprintln(fe.out)
 		fmt.Fprintln(fe.out)
 		if reportErr != nil {
+			// The report of a failed run may show any span, and its logs.
+			fe.logs.replay.unfold()
+			fe.logs.loadReportLogs(func(dagui.SpanID) bool { return true })
 			fe.reporter.err = reportErr
 			if renderErr := fe.renderFinalReport(); renderErr != nil {
 				runErr = renderErr
@@ -150,20 +154,25 @@ func (fe *frontendDots) renderFinalMessages(preFinalMessage string) {
 }
 
 func (fe *frontendDots) renderFinalTests() bool {
-	view := fe.db.TestView()
-	if !view.HasTests() {
-		return false
+	return fe.logs.renderFinalTests(fe.Opts())
+}
+
+// FoldReplay folds the spans that can't print while a trace is read back, once
+// its run has succeeded: until then a report of the run may show any of them.
+// As logs, it folds nothing at -vv.
+func (fe *frontendDots) FoldReplay(trace dagui.TraceID) func([]*tracepb.ResourceSpans) {
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+	if fe.opts.DotOutputFilePath != "" || fe.opts.Verbosity >= dagui.ShowInternalVerbosity {
+		// the graph draws every span
+		return nil
 	}
-	tv := &TestView{
-		Profile:         fe.profile,
-		AgentStyle:      agentStyle(fe.Opts()),
-		Logs:            fe.logs.testLogs,
-		SummaryLogLines: -1,
+	fe.logs.replay = newReplayFold(fe.db, &fe.opts, trace, false)
+	return func(batch []*tracepb.ResourceSpans) {
+		fe.mu.Lock()
+		defer fe.mu.Unlock()
+		fe.logs.replay.observe(batch)
 	}
-	for _, line := range tv.renderTestSummaryLines(fe.out, view, 80, finalTestViewHeight(tv)) {
-		fmt.Fprintln(fe.out, line)
-	}
-	return true
 }
 
 func (fe *frontendDots) Opts() *dagui.FrontendOpts {
@@ -212,6 +221,10 @@ func (fe *frontendDots) LogExporter() sdklog.Exporter {
 	}
 }
 
+// DiscardsMetrics reports that this frontend shows no metrics, so a trace it
+// reads needn't fetch them.
+func (fe *frontendDots) DiscardsMetrics() bool { return true }
+
 func (fe *frontendDots) MetricExporter() sdkmetric.Exporter {
 	return &dotsMetricExporter{fe: fe}
 }
@@ -245,11 +258,17 @@ func (e *dotsSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Rea
 	if err := e.db.ExportSpans(ctx, spans); err != nil {
 		return err
 	}
+	e.logs.replay.exported(spans)
+	e.logs.replay.startFoldingOnSuccess()
 
 	dotsPrefix := e.out.String(CaretRightFilled).Foreground(termenv.ANSIBrightBlack).String() + " "
 
 	for _, span := range spans {
 		id := dagui.SpanID{SpanID: span.SpanContext().SpanID()}
+		if e.db.Fold().IsFolded(id) {
+			e.logs.spanFolded(id)
+			continue
+		}
 		dbSpan := e.db.Spans.Map[id]
 		if dbSpan == nil {
 			continue // Span not found in DB?
@@ -263,7 +282,7 @@ func (e *dotsSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Rea
 			continue // Span hasn't ended yet
 		}
 
-		if !streamsSpan(e.db, &e.opts, dbSpan) {
+		if !e.logs.streams(dbSpan) {
 			continue
 		}
 

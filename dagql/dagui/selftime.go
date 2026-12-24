@@ -901,6 +901,12 @@ func (hb *TimeBreakdown) BlockedNow(now time.Time) (TimeSegment, bool) {
 // websocket) must include these for visible rows or the live decomposition
 // silently degrades to the wall-clock lie.
 func (span *Span) TimeBreakdownSpans(visit func(*Span)) {
+	span.timeBreakdownSpans(visit, func(*Span) {})
+}
+
+// timeBreakdownSpans is TimeBreakdownSpans, also telling named of each span
+// the breakdown may name a wait by (shownBlocker).
+func (span *Span) timeBreakdownSpans(visit, named func(*Span)) {
 	if span == nil || span.db == nil {
 		return
 	}
@@ -949,6 +955,7 @@ func (span *Span) TimeBreakdownSpans(visit func(*Span)) {
 		// shownBlocker names a hidden operation by its nearest drawn
 		// ancestor, so the breakdown draws on that ancestry too.
 		blockerAncestry(resolved, span, visitOnce)
+		named(shownBlocker(resolved, span))
 		visitLabelSpans(resolved, 0)
 		if resolved != nil && resolved != c {
 			emit(resolved, depth)

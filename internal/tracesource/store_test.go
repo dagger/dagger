@@ -172,6 +172,22 @@ func TestStoreSkipsTelemetryOnlyBootstrap(t *testing.T) {
 	require.False(t, sink.imported)
 }
 
+type spansAndLogsSink struct{ importSink }
+
+func (*spansAndLogsSink) DiscardsMetrics() bool { return true }
+
+// A sink that discards metrics doesn't have them read.
+func TestStoreWholeTraceSkipsDiscardedMetrics(t *testing.T) {
+	r := &archiveReader{}
+	s := NewStore(r, archive.Manifest{TraceID: "trace", HighWater: archive.HighWater{Spans: 10, Logs: 20, Metrics: 30}})
+	sink := &spansAndLogsSink{}
+	require.NoError(t, s.FetchTrace(t.Context(), "trace", sink))
+	require.Len(t, r.spans, 1)
+	require.Len(t, r.logs, 1)
+	require.Empty(t, r.metrics)
+	require.Equal(t, 1, sink.seals)
+}
+
 func TestStoreWholeTraceAndFailure(t *testing.T) {
 	r := &archiveReader{}
 	s := NewStore(r, archive.Manifest{TraceID: "trace", HighWater: archive.HighWater{Spans: 10, Logs: 20, Metrics: 30}})
