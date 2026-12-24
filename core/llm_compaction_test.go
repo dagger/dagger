@@ -92,6 +92,8 @@ func TestCompactionTrigger(t *testing.T) {
 	require.NoError(t, err)
 	// Threshold 80k, a response fits up to 91_808.
 	ep := &LLMEndpoint{ContextWindow: 100_000}
+	// A full response fits up to 179_520, and a short one up to 191_808.
+	large := &LLMEndpoint{ContextWindow: 200_000, DefaultMaxTokens: 64_000}
 	unknown := &LLMEndpoint{}
 	tokens := int64(80_000)
 	base, err = base.WithAutoCompaction(true, &tokens)
@@ -104,8 +106,14 @@ func TestCompactionTrigger(t *testing.T) {
 		{ep, 10_000, 80_000}, // a useful pass changes nothing
 		{ep, 65_000, 85_000},
 		{ep, 80_000, 91_808},
-		{ep, 91_808, 100_000},
+		{ep, 91_808, 92_832},
 		{ep, 100_000, 80_000}, // stuck: only a pass can help
+		{large, 150_000, 170_000},
+		{large, 170_000, 179_520},
+		{large, 179_520, 191_808},
+		{large, 191_808, 192_832},
+		{large, 199_500, 200_000},
+		{large, 200_000, 80_000},
 		{unknown, 80_000, 100_000},
 		{unknown, 500_000, 520_000},
 	} {
@@ -128,6 +136,41 @@ func TestCompactionTrigger(t *testing.T) {
 	} {
 		require.EqualValues(t, 80_000, reset.compaction.trigger(unknown, 0), name)
 	}
+	discarded.allowCompaction()
+	require.EqualValues(t, 80_000, discarded.WithPrompt("resumed").compaction.trigger(unknown, 0))
+}
+
+// A pass sizes what it leaves by the messages alone. The next request also
+// counts e.g. tool declarations, which must not pass for growth.
+func TestCompactionSettlesOnMeasuredContext(t *testing.T) {
+	base, err := (&Query{}).NewLLM(t.Context(), "unknown", "")
+	require.NoError(t, err)
+	call := []*LLMContentBlock{{Kind: LLMContentToolCall, CallID: "1"}}
+	compacted, err := base.WithPrompt("task").WithResponse(call, LLMTokenUsage{InputTokens: 2000, OutputTokens: 5}).
+		WithToolResult("1", "ok", false).WithResponse(call, LLMTokenUsage{InputTokens: 2000, OutputTokens: 5}).
+		WithToolResult("1", "ok", false).WithCompaction("handoff", LLMTokenUsage{})
+	require.NoError(t, err)
+	left := compacted.compaction.settled
+	require.Less(t, left, int64(100))
+
+	// Whatever joins the context before the request is growth, not overhead.
+	more := compacted.WithPrompt(strings.Repeat("x", 400))
+	added := more.occupiedContextTokens() - left
+	require.Positive(t, added)
+	measured := more.WithResponse(call, LLMTokenUsage{InputTokens: 1000, CachedTokenReads: 1000, OutputTokens: 50})
+	require.EqualValues(t, 2000-added, measured.compaction.settled)
+	require.EqualValues(t, added+50, measured.occupiedContextTokens()-measured.compaction.settled)
+
+	// Later responses only add to the measured size.
+	next := measured.WithToolResult("1", "ok", false).WithResponse(call, LLMTokenUsage{InputTokens: 3000, OutputTokens: 5})
+	require.Equal(t, measured.compaction.settled, next.compaction.settled)
+	// Without usage there is nothing to go by.
+	require.Equal(t, left, compacted.WithResponse(call, LLMTokenUsage{}).compaction.settled)
+	// A discarded pass already starts from a measurement.
+	discarded := next.WithDiscardedCompaction(LLMTokenUsage{})
+	settled := discarded.compaction.settled
+	require.EqualValues(t, 3005, settled)
+	require.Equal(t, settled, discarded.WithResponse(call, LLMTokenUsage{InputTokens: 9000}).compaction.settled)
 }
 
 // The reply to report is the latest one, wherever compaction left it.

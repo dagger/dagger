@@ -19,15 +19,16 @@ func isHandoff(request string) bool {
 	return strings.Contains(request, "CONTEXT CHECKPOINT COMPACTION")
 }
 
-// A legacy client can't turn compaction off, but can cap its API calls. Every
-// response here fills the context past the threshold.
+// A legacy conversation that a newer client made compact keeps its cap on API
+// calls. Every response here fills the context past the threshold, and grows
+// it enough to try again.
 func TestCompactionWithinCallLimit(t *testing.T) {
 	const legacy, modern call.View = "v0.21.5", "v1.0.1"
 	start := func(t *testing.T, limit int, tools bool) (context.Context, *dagql.Server, dagql.ObjectResult[*core.LLM], func() (handoffs, tasks int)) {
 		t.Helper()
 		var requests func() []string
 		config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, _ *http.Request) {
-			reply := providerReply{text: "answer", input: 2000, output: 1}
+			reply := providerReply{text: "answer", input: 2000, output: 300}
 			if n > 10 {
 				http.Error(w, "limit ignored", http.StatusBadRequest)
 				return

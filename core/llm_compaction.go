@@ -17,6 +17,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// LLMCompactionVersion is the first API view with compaction. Conversations
+// created in an earlier one don't compact automatically by default: its
+// clients couldn't read what was replaced, or turn it off.
 const LLMCompactionVersion = "v1.0.1"
 
 // An immutable delta, never an LLM, MCP or a copy of the retained prefix.
@@ -202,8 +205,44 @@ type llmCompactionConfig struct {
 	instructions string
 	// settled is the occupancy the last pass left behind, summary or not. It
 	// is reset when the model, the policy or the guidance changes, as the next
-	// pass may then do better.
+	// pass may then do better, and when a request fails (see
+	// allowCompaction). Guarded by endpointMtx on a shared LLM.
 	settled int64
+}
+
+// compactionConfig reads the policy of an LLM that others may share.
+func (llm *LLM) compactionConfig() llmCompactionConfig {
+	llm.endpointMtx.Lock()
+	defer llm.endpointMtx.Unlock()
+	return llm.compaction
+}
+
+// allowCompaction ends the wait for growth after the last pass, because the
+// model request made with this context failed. The context may be why, and
+// then it can't grow: without another pass, every retry would fail too.
+//
+// Like the endpoint memo, this is set in place on the conversation a retry
+// starts from, not recorded: a failed step returns no other one.
+func (llm *LLM) allowCompaction() {
+	llm.endpointMtx.Lock()
+	defer llm.endpointMtx.Unlock()
+	llm.compaction.settled = 0
+}
+
+// measureSettled moves settled to the terms the next check uses, once a
+// response reports the size of its request. Until then it is an estimate of
+// the messages alone, and the difference (e.g. tool declarations) would pass
+// for growth. Call it before appending the response.
+func (llm *LLM) measureSettled(usage LLMTokenUsage) {
+	if llm.compaction.settled <= 0 || !usage.hasTokens() {
+		return
+	}
+	messages := renderMessagesForModel(llm.Messages)
+	if lastMeasuredMessage(messages) >= 0 {
+		return // settled already starts from a measurement
+	}
+	overhead := usage.contextTokens() - usage.OutputTokens - estimateOccupiedContextTokens(messages)
+	llm.compaction.settled = max(1, llm.compaction.settled+overhead)
 }
 
 func (llm *LLM) AutoCompactionEnabled() bool { return !llm.compaction.disabled }
@@ -214,7 +253,7 @@ func (llm *LLM) AutoCompactionThreshold(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return llm.compaction.threshold(ep, 0), nil
+	return llm.compactionConfig().threshold(ep, 0), nil
 }
 
 func (llm *LLM) WithAutoCompaction(enabled bool, threshold *int64) (*LLM, error) {
@@ -270,7 +309,8 @@ func usableWindow(ep *LLMEndpoint, maxTokens int) int64 {
 // threshold, unless the last pass couldn't get the context well below it. Each
 // one costs about a full context, so don't try again at every step: wait until
 // the context has grown by a quarter of the threshold, but still try when a
-// response no longer fits and again when the context itself doesn't.
+// full response no longer fits, and again before there is hardly room for any.
+// From there to the window, a little growth is enough.
 func (c llmCompactionConfig) trigger(ep *LLMEndpoint, maxTokens int) int64 {
 	threshold := c.threshold(ep, maxTokens)
 	if threshold <= 0 || c.settled <= 0 {
@@ -278,11 +318,16 @@ func (c llmCompactionConfig) trigger(ep *LLMEndpoint, maxTokens int) int64 {
 	}
 	next := c.settled + max(1, threshold/4)
 	if window := ep.ContextWindow; window > 0 {
-		switch usable := usableWindow(ep, maxTokens); {
+		usable := usableWindow(ep, maxTokens)
+		// A response is clamped to what its request leaves of the window.
+		cramped := window - min(window/4, minResponseTokens+llmContextSafetyTokens)
+		switch {
 		case c.settled < usable:
 			next = min(next, usable)
+		case c.settled < cramped:
+			next = min(next, cramped)
 		case c.settled < window:
-			next = min(next, window)
+			next = min(next, c.settled+minResponseTokens/4, window)
 		default:
 			return threshold // nothing else can make progress
 		}
@@ -297,7 +342,14 @@ const (
 	// models that may reason, as providers count reasoning as output. Most do
 	// so by default, whether or not an effort is configured.
 	summaryReasoningTokens = 16_384
+	// minResponseTokens is the room below which the task's response is likely
+	// to be cut off.
+	minResponseTokens = 4096
 )
+
+// LLMCompactionTimeout bounds one handoff request, retries included. It is a
+// variable only for tests.
+var LLMCompactionTimeout = 3 * time.Minute
 
 // summaryOutputTokens is the output cap of a summary request.
 func summaryOutputTokens(ep *LLMEndpoint) int64 {
@@ -392,8 +444,9 @@ func (llm *LLM) summaryRequest(history []*LLMMessage, ep *LLMEndpoint) ([]*LLMMe
 	}, int(output), nil
 }
 
-// ErrDiscardedCompaction means the model finished without a usable summary.
-// The charge is recorded, and the conversation is otherwise unchanged.
+// ErrDiscardedCompaction means the model finished without a usable summary, or
+// didn't finish in time. The charge, as far as it is known, is recorded, and
+// the conversation is otherwise unchanged.
 var ErrDiscardedCompaction = errors.New("model did not return a usable compaction summary")
 
 // llmStepOpts carries what a step's driver knows beyond the conversation.
@@ -410,7 +463,7 @@ type llmStepOpts struct {
 
 func (llm *LLM) prepareStepMessages(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *LLMEndpoint, approval *llmStepApproval, opts llmStepOpts) (dagql.ObjectResult[*LLM], []*LLMMessage, error) {
 	messages := renderMessagesForModel(llm.Messages)
-	threshold := llm.compaction.trigger(ep, opts.maxTokens)
+	threshold := llm.compactionConfig().trigger(ep, opts.maxTokens)
 	if threshold <= 0 || estimateOccupiedContextTokens(messages) < threshold {
 		return inst, messages, nil
 	}
@@ -542,8 +595,8 @@ func (llm *LLM) compact(ctx context.Context, inst dagql.ObjectResult[*LLM], ep *
 }
 
 // generateSummary makes the one request. Never Step or Loop: no tool
-// dispatch, state mutation or recursion. If the model finished without a
-// usable summary, the error is ErrDiscardedCompaction and usage is the charge.
+// dispatch, state mutation or recursion. If the model gave no usable summary,
+// the error is ErrDiscardedCompaction and usage is the known charge.
 func (llm *LLM) generateSummary(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, output int, effort string, opts llmStepOpts) (summary string, usage LLMTokenUsage, _ error) {
 	if opts.spareCalls != nil {
 		*opts.spareCalls--
@@ -554,15 +607,23 @@ func (llm *LLM) generateSummary(ctx context.Context, approval *llmStepApproval, 
 	if opts.maxTokens > 0 {
 		output = min(output, opts.maxTokens)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	timeout := LLMCompactionTimeout
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	res, err := llm.sendWithRetry(ctx, approval, messages, nil, LLMCallOpts{MaxTokens: output, ReasoningEffort: effort})
+	res, err := llm.sendWithRetry(callCtx, approval, messages, nil, LLMCallOpts{
+		MaxTokens: output, ReasoningEffort: effort, PartialUsage: &usage,
+	})
 	if err != nil {
 		var finished *ModelFinishedError
 		if errors.As(err, &finished) { // e.g. truncated or refused, but billed
 			return "", finished.TokenUsage, fmt.Errorf("%w: %w", ErrDiscardedCompaction, err)
 		}
-		return "", usage, err
+		// Only this pass ran out of time: neither the caller nor the
+		// provider gave up on it.
+		if ctx.Err() == nil && callCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+			return "", usage, fmt.Errorf("%w: not finished within %s: %w", ErrDiscardedCompaction, timeout, err)
+		}
+		return "", LLMTokenUsage{}, err
 	}
 	for _, display := range res.DisplaySpans {
 		display.End()

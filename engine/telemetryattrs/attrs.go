@@ -398,8 +398,9 @@ const (
 	//     compacted explicitly, its runtime committed the edit.
 	//   - "discarded": the model finished, but the summary was unusable (e.g.
 	//     cut off by an output limit) or, in an automatic compaction, no smaller
-	//     than what it would replace. Only the usage was recorded. An automatic
-	//     compaction lets the step go on with its context as it was.
+	//     than what it would replace. Or it didn't finish within the time a
+	//     compaction gets. Only the usage reported so far was recorded. An
+	//     automatic compaction lets the step go on with its context as it was.
 	//   - "failed": the request or the edit failed.
 	//   - "cancelled": the caller canceled before the summary was installed.
 	LLMCompactionOutcomeAttr = "dagger.io/llm.compaction.outcome"

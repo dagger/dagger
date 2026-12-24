@@ -424,16 +424,17 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 		}
 	}
 
-	if err := stream.Err(); err != nil {
-		return nil, err
-	}
-
 	usage := LLMTokenUsage{
 		InputTokens:       acc.Usage.InputTokens,
 		OutputTokens:      acc.Usage.OutputTokens,
 		CachedTokenReads:  acc.Usage.CacheReadInputTokens,
 		CachedTokenWrites: acc.Usage.CacheCreationInputTokens,
 		TotalTokens:       acc.Usage.InputTokens + acc.Usage.OutputTokens + acc.Usage.CacheReadInputTokens + acc.Usage.CacheCreationInputTokens,
+	}
+
+	if err := stream.Err(); err != nil {
+		opts.reportPartialUsage(ctx, usage)
+		return nil, err
 	}
 
 	// A turn cut short — a refusal, a token or context limit — can still have

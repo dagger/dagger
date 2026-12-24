@@ -522,8 +522,11 @@ func TestAgentAutoCompaction(t *testing.T) {
 	interrupted := make(chan struct{})
 	config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, r *http.Request) {
 		switch n {
-		case 1, 2, 5:
+		case 1, 2:
 			compactionReply(w, "", fmt.Sprintf("tool-%d", n))
+		case 5:
+			// Enough growth over the 998 tokens the first handoff left.
+			providerReply{toolID: "tool-5", input: 998, output: 300}.write(w)
 		case 3:
 			close(interrupted)
 			select {
@@ -585,7 +588,7 @@ func TestAgentAutoCompaction(t *testing.T) {
 	require.Equal(t, "handoff-6", active[1].TextContent())
 	var usage dagql.ObjectResult[*core.LLMTokenUsage]
 	require.NoError(t, srv.Select(ctx, agent, &usage, dagql.Selector{Field: "tokenUsage"}))
-	require.EqualValues(t, 6*999, usage.Self().TotalTokens)
+	require.EqualValues(t, 5*999+998+300, usage.Self().TotalTokens)
 	wire := requests()
 	require.Len(t, wire, 7)
 	for _, i := range []int{2, 3, 5} {

@@ -286,6 +286,16 @@ type LLMCallOpts struct {
 	// CallDigest is this turn's LLM state digest, set on the live display spans
 	// the provider creates so the TUI can branch the conversation from them.
 	CallDigest string
+
+	// PartialUsage, if set, receives the usage the provider had reported when
+	// ctx ended this API call. Most report none before the end.
+	PartialUsage *LLMTokenUsage
+}
+
+func (opts *LLMCallOpts) reportPartialUsage(ctx context.Context, usage LLMTokenUsage) {
+	if opts != nil && opts.PartialUsage != nil && ctx.Err() != nil {
+		*opts.PartialUsage = usage
+	}
 }
 
 // LLMResponse is the internal result returned by a provider's SendQuery.
@@ -1763,6 +1773,7 @@ func (llm *LLM) WithSystemPromptOwner(prompt, owner string) *LLM {
 // The content blocks come directly from the LLMResponse.
 func (llm *LLM) WithResponse(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage) *LLM {
 	llm = llm.Clone()
+	llm.measureSettled(tokenUsage)
 	llm.Messages = append(llm.Messages, &LLMMessage{
 		Role:       LLMMessageRoleAssistant,
 		Content:    cloneLLMContent(blocks),
@@ -2015,6 +2026,9 @@ func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], opts ll
 
 	res, err := llm.sendQueryWithRetry(ctx, &approval, messagesToSend, tools, llmCallDigest, opts.maxTokens)
 	if err != nil {
+		if ctx.Err() == nil {
+			inst.Self().allowCompaction()
+		}
 		return inst, err
 	}
 
@@ -3122,21 +3136,27 @@ func (llm *LLM) occupiedContextTokens() int64 {
 	return estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages))
 }
 
-func estimateOccupiedContextTokens(messages []*LLMMessage) int64 {
-	lastUsageIndex := -1
-	var tokens int64
+// lastMeasuredMessage is the index of the last message whose usage measured
+// the context up to it, or -1.
+func lastMeasuredMessage(messages []*LLMMessage) int {
 	for i := len(messages) - 1; i >= 0; i-- {
 		usage := messages[i].TokenUsage
 		// Retained responses measured a different prefix, and a summary's
 		// usage measures the separate handoff request.
 		if messages[i].position == 0 && usage != nil && usage.hasTokens() {
-			lastUsageIndex = i
-			tokens = usage.contextTokens()
-			break
+			return i
 		}
 	}
+	return -1
+}
 
-	for i := lastUsageIndex + 1; i < len(messages); i++ {
+func estimateOccupiedContextTokens(messages []*LLMMessage) int64 {
+	var tokens int64
+	last := lastMeasuredMessage(messages)
+	if last >= 0 {
+		tokens = messages[last].TokenUsage.contextTokens()
+	}
+	for i := last + 1; i < len(messages); i++ {
 		tokens += messages[i].estimateTokens()
 	}
 	return tokens

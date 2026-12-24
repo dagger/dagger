@@ -611,6 +611,7 @@ func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tool
 		tokenHandler,
 	)
 	if err != nil {
+		opts.reportPartialUsage(ctx, tokenUsage)
 		return nil, err
 	}
 
