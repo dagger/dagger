@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -66,13 +67,12 @@ type fakeSnapshotManager struct {
 	snapshotSizeCalls   []string
 	// leaseMu guards attachCalls, removeCalls and attachBlockDone: the cache
 	// attaches owner leases concurrently.
-	leaseMu             sync.Mutex
-	attachCalls         []struct{ LeaseID, SnapshotID string }
-	removeCalls         []string
-	deleteStaleKeep     map[string]struct{}
-	deleteStaleCallSeen bool
-	attachStarted       chan struct{}
-	allowAttach         chan struct{}
+	leaseMu        sync.Mutex
+	attachCalls    []struct{ LeaseID, SnapshotID string }
+	removeCalls    []string
+	restoredOwners []bkcache.OwnerLease
+	attachStarted  chan struct{}
+	allowAttach    chan struct{}
 	// attachBlockDone makes the attachStarted/allowAttach block apply to the
 	// first AttachLease call only, so a retried sync proceeds unblocked.
 	attachBlockDone bool
@@ -232,13 +232,13 @@ func (m *fakeSnapshotManager) PersistentMetadataRows() bkcache.PersistentMetadat
 
 func (*fakeSnapshotManager) MemoryBytes() int64 { return 0 }
 
-func (m *fakeSnapshotManager) DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error {
-	_ = ctx
-	m.deleteStaleCallSeen = true
-	m.deleteStaleKeep = make(map[string]struct{}, len(keep))
-	for leaseID := range keep {
-		m.deleteStaleKeep[leaseID] = struct{}{}
-	}
+// RestoreOwnerLeases holds no lease, so every owner is attached.
+func (m *fakeSnapshotManager) RestoreOwnerLeases(_ context.Context, owners []bkcache.OwnerLease) ([]bkcache.OwnerLease, []string, error) {
+	m.restoredOwners = slices.Clone(owners)
+	return owners, nil, nil
+}
+
+func (*fakeSnapshotManager) RemoveLeases(context.Context, []string) error {
 	return nil
 }
 
@@ -378,9 +378,10 @@ func TestCachePersistenceImportHydratesSnapshotMetadataAndSyncsOwnerLeases(t *te
 	assert.Equal(t, resultSnapshotLeaseID(resultID, "snapshot"), snapshotManagerB.attachCalls[0].LeaseID)
 	assert.Equal(t, "snapshot-a", snapshotManagerB.attachCalls[0].SnapshotID)
 
-	assert.Assert(t, snapshotManagerB.deleteStaleCallSeen)
-	_, keepFound := snapshotManagerB.deleteStaleKeep[resultSnapshotLeaseID(resultID, "snapshot")]
-	assert.Assert(t, keepFound)
+	assert.DeepEqual(t, snapshotManagerB.restoredOwners, []bkcache.OwnerLease{{
+		LeaseID:    resultSnapshotLeaseID(resultID, "snapshot"),
+		SnapshotID: "snapshot-a",
+	}})
 }
 
 func importedSnapshotLinkUsageTestCache(t *testing.T, ctx context.Context, snapshotID string, sizeBytes int64) (*Cache, *fakeSnapshotManager) {

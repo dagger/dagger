@@ -209,9 +209,10 @@ func (m *resolverOutputManager) PinSnapshot(ctx context.Context, id string) (bkc
 }
 func (m *resolverOutputManager) RemoveLease(context.Context, string) error { return nil }
 
-func (m *resolverOutputManager) DeleteStaleDaggerOwnerLeases(context.Context, map[string]struct{}) error {
-	return nil
+func (m *resolverOutputManager) RestoreOwnerLeases(_ context.Context, owners []bkcache.OwnerLease) ([]bkcache.OwnerLease, []string, error) {
+	return owners, nil, nil
 }
+func (m *resolverOutputManager) RemoveLeases(context.Context, []string) error { return nil }
 func (m *resolverOutputManager) New(ctx context.Context, parent bkcache.ImmutableRef, _ ...bkcache.RefOption) (bkcache.MutableRef, error) {
 	root := m.t.TempDir()
 	if parent != nil {

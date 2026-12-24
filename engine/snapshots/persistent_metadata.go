@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	stderrors "errors"
+	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/metadata/boltutil"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
@@ -560,23 +563,185 @@ func (cm *snapshotManager) RemoveLease(ctx context.Context, leaseID string) erro
 	return nil
 }
 
-func (cm *snapshotManager) DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error {
-	leasesList, err := cm.LeaseManager.List(ctx)
-	if err != nil {
-		return pkgerrors.Wrap(err, "list leases")
+// OwnerLease names a durable owner lease and the snapshot it owns.
+type OwnerLease struct {
+	LeaseID    string
+	SnapshotID string
+}
+
+// RestoreOwnerLeases takes up, after a restart, the ownership that the durable
+// leases of owners give, and writes nothing: a lease that still holds its
+// snapshot, that snapshot's ancestors and their blobs is only read. All the
+// leases are read in one transaction and the snapshotter is walked once, which
+// costs far less than attaching each lease again.
+//
+// It returns the owners whose lease lacks any of these, which the caller
+// attaches with AttachLease, and the dagql result leases that no owner names,
+// which the caller removes with RemoveLeases once it has attached. Call it
+// before anything else attaches or removes these leases.
+func (cm *snapshotManager) RestoreOwnerLeases(ctx context.Context, owners []OwnerLease) (unheld []OwnerLease, stale []string, _ error) {
+	ctx = cm.withLeaseNamespace(ctx)
+	owned := make(map[string]struct{}, len(owners))
+	for _, owner := range owners {
+		owned[owner.LeaseID] = struct{}{}
 	}
 
-	var rerr error
-	for _, lease := range leasesList {
-		if !strings.HasPrefix(lease.ID, dagqlResultLeasePrefix) {
-			continue
+	resources := make(map[string][]leases.Resource, len(owners))
+	if err := cm.viewMetadata(ctx, func(ctx context.Context) error {
+		list, err := cm.LeaseManager.List(ctx)
+		if err != nil {
+			return pkgerrors.Wrap(err, "list leases")
 		}
-		if _, ok := keep[lease.ID]; ok {
-			continue
+		for _, lease := range list {
+			if _, ok := owned[lease.ID]; !ok {
+				if strings.HasPrefix(lease.ID, dagqlResultLeasePrefix) {
+					stale = append(stale, lease.ID)
+				}
+				continue
+			}
+			held, err := cm.LeaseManager.ListResources(ctx, lease)
+			if err != nil {
+				// The owner is left unheld, and AttachLease repairs it.
+				slog.Warn("read owner lease; attaching it again", "lease", lease.ID, "err", err)
+				continue
+			}
+			resources[lease.ID] = held
 		}
-		rerr = stderrors.Join(rerr, cm.RemoveLease(ctx, lease.ID))
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
-	return rerr
+	if len(resources) == 0 {
+		return owners, stale, nil
+	}
+
+	// Walked after the leases are read: a snapshot a lease already names is
+	// kept by it, so one the walk finds stays.
+	walked := map[string]walkedSnapshot{}
+	if err := cm.Snapshotter.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+		walked[info.Name] = walkedSnapshot{parent: info.Parent, blob: digest.Digest(info.Labels[snapshotBlobGCLabel])}
+		return nil
+	}); err != nil {
+		slog.Warn("walk snapshots; attaching each owner lease again", "err", err)
+		return owners, stale, nil
+	}
+
+	for _, owner := range owners {
+		if !cm.restoreOwner(ctx, owner, resources[owner.LeaseID], walked) {
+			unheld = append(unheld, owner)
+		}
+	}
+	return unheld, stale, nil
+}
+
+// walkedSnapshot is what RestoreOwnerLeases keeps of each snapshot.
+type walkedSnapshot struct {
+	parent string
+	// blob is the one the snapshot's label names, if any.
+	blob digest.Digest
+}
+
+// restoreOwner records owner's lease as the owner of its snapshot and that
+// snapshot's ancestors, as AttachLease does, and reports whether it could:
+// false when the lease's resources lack any of them or of their blobs.
+func (cm *snapshotManager) restoreOwner(ctx context.Context, owner OwnerLease, resources []leases.Resource, walked map[string]walkedSnapshot) bool {
+	if len(resources) == 0 || owner.SnapshotID == "" {
+		return false
+	}
+	var chain []string
+	labeledBlobs := map[string]digest.Digest{}
+	for snapshotID := owner.SnapshotID; snapshotID != ""; {
+		snapshot, ok := walked[snapshotID]
+		if !ok {
+			return false
+		}
+		chain = append(chain, snapshotID)
+		if snapshot.blob != "" {
+			labeledBlobs[snapshotID] = snapshot.blob
+		}
+		snapshotID = snapshot.parent
+	}
+
+	held := make(map[leases.Resource]struct{}, len(resources))
+	for _, resource := range resources {
+		held[resource] = struct{}{}
+	}
+	blobs := cm.snapshotBlobs(ctx, chain, labeledBlobs)
+	snapshotType := "snapshots/" + cm.Snapshotter.Name()
+	for _, snapshotID := range chain {
+		if _, ok := held[leases.Resource{ID: snapshotID, Type: snapshotType}]; !ok {
+			return false
+		}
+		for _, dgst := range blobs[snapshotID] {
+			if _, ok := held[leases.Resource{ID: dgst.String(), Type: "content"}]; !ok {
+				return false
+			}
+		}
+	}
+
+	for _, snapshotID := range chain {
+		attached := make(map[digest.Digest]struct{}, len(blobs[snapshotID]))
+		for _, dgst := range blobs[snapshotID] {
+			attached[dgst] = struct{}{}
+		}
+		if len(cm.addSnapshotOwner(ctx, snapshotID, owner.LeaseID, attached)) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// RemoveLeases removes owner leases, as RemoveLease does each, in one metadata
+// transaction: a restart can find many that no result owns.
+func (cm *snapshotManager) RemoveLeases(ctx context.Context, leaseIDs []string) error {
+	if len(leaseIDs) == 0 {
+		return nil
+	}
+	ctx = cm.withLeaseNamespace(ctx)
+
+	// Locked in one order, so that two calls can't wait for each other.
+	leaseIDs = slices.Compact(slices.Sorted(slices.Values(leaseIDs)))
+	for _, leaseID := range leaseIDs {
+		cm.ownerLeaseLocker.Lock(leaseID)
+	}
+	defer func() {
+		for _, leaseID := range leaseIDs {
+			cm.ownerLeaseLocker.Unlock(leaseID)
+		}
+	}()
+
+	removed := make([]string, 0, len(leaseIDs))
+	committed, err := cm.writeLease(ctx, func(ctx context.Context) error {
+		var rerr error
+		for _, leaseID := range leaseIDs {
+			err := cm.LeaseManager.Delete(ctx, leases.Lease{ID: leaseID})
+			if err != nil && !cerrdefs.IsNotFound(err) {
+				rerr = stderrors.Join(rerr, pkgerrors.Wrapf(err, "delete owner lease %s", leaseID))
+				continue
+			}
+			removed = append(removed, leaseID)
+		}
+		return rerr
+	})
+	if committed {
+		wcprof.Lock(ctx, &cm.mu, managerMuProfIdent)
+		for _, leaseID := range removed {
+			cm.removeOwnerLeaseLocked(leaseID)
+		}
+		cm.mu.Unlock()
+	}
+	return err
+}
+
+// viewMetadata runs fn's metadata reads in one transaction, when the manager
+// has the metadata database.
+func (cm *snapshotManager) viewMetadata(ctx context.Context, fn func(context.Context) error) error {
+	if cm.metadataDB == nil {
+		return fn(ctx)
+	}
+	return cm.metadataDB.View(func(tx *bolt.Tx) error {
+		return fn(boltutil.WithTransaction(ctx, tx))
+	})
 }
 
 // withLeaseNamespace attaches the lease manager's namespace to ctx once, for

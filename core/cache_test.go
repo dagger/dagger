@@ -42,10 +42,9 @@ type cacheVolumeTestSnapshotManager struct {
 	loadedRows            bkcache.PersistentMetadataRows
 	// leaseMu guards attachCalls and removeCalls: the cache attaches owner
 	// leases concurrently.
-	leaseMu         sync.Mutex
-	attachCalls     []struct{ leaseID, snapshotID string }
-	removeCalls     []string
-	deleteStaleKeep map[string]struct{}
+	leaseMu     sync.Mutex
+	attachCalls []struct{ leaseID, snapshotID string }
+	removeCalls []string
 
 	getBySnapshotIDCalls        []string
 	getMutableBySnapshotIDCalls []string
@@ -193,12 +192,11 @@ func (*cacheVolumeTestSnapshotManager) PersistentMetadataRows() bkcache.Persiste
 
 func (*cacheVolumeTestSnapshotManager) MemoryBytes() int64 { return 0 }
 
-func (m *cacheVolumeTestSnapshotManager) DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error {
-	_ = ctx
-	m.deleteStaleKeep = make(map[string]struct{}, len(keep))
-	for leaseID := range keep {
-		m.deleteStaleKeep[leaseID] = struct{}{}
-	}
+func (*cacheVolumeTestSnapshotManager) RestoreOwnerLeases(_ context.Context, owners []bkcache.OwnerLease) ([]bkcache.OwnerLease, []string, error) {
+	return owners, nil, nil
+}
+
+func (*cacheVolumeTestSnapshotManager) RemoveLeases(context.Context, []string) error {
 	return nil
 }
 
