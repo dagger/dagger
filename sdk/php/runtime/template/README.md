@@ -447,4 +447,4 @@ public function myDaggerFunction(
 }
 ```
 
-`Ignore` follows the [`.gitignore` syntax](https://git-scm.com/docs/gitignore/en) and should be referred to for further detail.
+`Ignore` takes patterns like the ones in a [`.dockerignore` file](https://docs.docker.com/build/concepts/context/#dockerignore-files), matched from the root of the directory. A pattern that starts with `!` brings files back. The last pattern that matches a file or one of its parent directories decides.

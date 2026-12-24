@@ -854,7 +854,7 @@ public function readDir(
 }
 ```
 
-`#[Ignore]` filters paths loaded for a `Directory` argument using Git ignore patterns. Use a `Workspace` argument to read the project from the invocation directory.
+`#[Ignore]` filters paths loaded for a `Directory` argument. The last pattern that matches a file, or one of its parent directories, decides whether the file is left out. The [`Directory` filters](../api/directory.mdx#pre-call-filtering) section has the other pattern rules. Use a `Workspace` argument to read the project from the invocation directory.
 
 ### Secrets
 

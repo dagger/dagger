@@ -176,71 +176,53 @@ func (pm *PatternMatcher) MatchesUsingParentResult(file string, parentMatched bo
 }
 
 // MatchInfo tracks information about parent dir matches while traversing a
-// filesystem.
+// filesystem. The zero value means nothing is known about the parents, so
+// matching with it checks them too.
 type MatchInfo struct {
-	parentMatched []bool
+	// last counts, from 1, the last pattern that matched the path or one of
+	// its parent directories, and is 0 if none did.
+	last int
+	// known tells a path no pattern matched from the zero value.
+	known bool
+}
+
+// LastMatch returns the index in Patterns of the last pattern that matched the
+// path or one of its parent directories, or -1 if none did. When no pattern is
+// a "!" one, it may be an earlier pattern that matched, as they all decide the
+// same.
+func (mi MatchInfo) LastMatch() int {
+	return mi.last - 1
 }
 
 // MatchesUsingParentResults returns true if "file" matches any of the patterns
 // and isn't excluded by any of the subsequent patterns. The functionality is
-// the same as Matches, but as an optimization, the caller passes in
-// intermediate results from matching the parent directory.
+// the same as MatchesOrParentMatches, but as an optimization, the caller passes
+// in the result of matching the parent directory.
 //
 // The "file" argument should be a slash-delimited path.
 //
 // MatchesUsingParentResults is not safe to call concurrently.
 func (pm *PatternMatcher) MatchesUsingParentResults(file string, parentMatchInfo MatchInfo) (bool, MatchInfo, error) {
-	parentMatched := parentMatchInfo.parentMatched
-	if len(parentMatched) != 0 && len(parentMatched) != len(pm.patterns) {
-		return false, MatchInfo{}, errors.New("wrong number of values in parentMatched")
+	if parentMatchInfo.last > len(pm.patterns) {
+		return false, MatchInfo{}, errors.New("parent match info is from another matcher")
 	}
 
 	file = filepath.FromSlash(file)
-	matched := false
 
-	matchInfo := MatchInfo{
-		parentMatched: make([]bool, len(pm.patterns)),
-	}
-	for i, pattern := range pm.patterns {
-		match := false
-		// If the parent matched this pattern, we don't need to recheck.
-		if len(parentMatched) != 0 {
-			match = parentMatched[i]
-		}
-
-		if !match {
-			// Skip evaluation if this is an inclusion and the filename
-			// already matched the pattern, or it's an exclusion and it has
-			// not matched the pattern yet.
-			if pattern.exclusion != matched {
-				continue
-			}
-
-			match = pattern.match(file)
-
-			// If the zero value of MatchInfo was passed in, we don't have
-			// any information about the parent dir's match results, and we
-			// apply the same logic as MatchesOrParentMatches.
-			if !match && len(parentMatched) == 0 {
-				if parentPath := filepath.Dir(file); parentPath != "." {
-					parentPathDirs := strings.Split(parentPath, string(os.PathSeparator))
-					// Check to see if the pattern matches one of our parent dirs.
-					for i := range parentPathDirs {
-						match = pattern.match(strings.Join(parentPathDirs[:i+1], string(os.PathSeparator)))
-						if match {
-							break
-						}
-					}
-				}
+	// The last pattern that matches the path or a parent directory decides.
+	// The parents' patterns match here too, so only a later one can take over.
+	info := MatchInfo{last: parentMatchInfo.last, known: true}
+	if pm.exclusions || info.last == 0 {
+		for i := len(pm.patterns); i > info.last; i-- {
+			pattern := pm.patterns[i-1]
+			if pattern.match(file) || (!parentMatchInfo.known && pattern.matchesParent(file)) {
+				info.last = i
+				break
 			}
 		}
-		matchInfo.parentMatched[i] = match
-
-		if match {
-			matched = !pattern.exclusion
-		}
 	}
-	return matched, matchInfo, nil
+	matched := info.last > 0 && !pm.patterns[info.last-1].exclusion
+	return matched, info, nil
 }
 
 // Exclusions returns true if any of the patterns define exclusions
@@ -335,6 +317,21 @@ func (p *Pattern) Match(path string) (bool, error) {
 		return !p.exclusion, nil
 	}
 	return false, nil
+}
+
+// matchesParent reports whether the pattern matches a parent directory of file.
+func (p *Pattern) matchesParent(file string) bool {
+	parentPath := filepath.Dir(file)
+	if parentPath == "." {
+		return false
+	}
+	parentPathDirs := strings.Split(parentPath, string(os.PathSeparator))
+	for i := range parentPathDirs {
+		if p.match(strings.Join(parentPathDirs[:i+1], string(os.PathSeparator))) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pattern) match(path string) bool {
@@ -499,8 +496,13 @@ func globSuffixParts(pattern, sl string) (prefix, suffix string, recursive, ok b
 	return prefix, suffix, recursive, true
 }
 
-// globLiteral reports whether compile matches s character for character.
-// It passes "^" into the regexp unescaped, as an anchor.
+// globLiteral reports whether a glob means every character of s as itself, so
+// that comparing strings matches it. It doesn't mean "^" that way, which compile
+// passes into the regexp unescaped, as an anchor.
+//
+// The regexp would also read some of the characters accepted here another way:
+// "{", "|" and "}" aren't escaped, a leading byte order mark is dropped, and
+// U+FFFD matches a byte that isn't UTF-8.
 func globLiteral(s, sl string) bool {
 	special := "*?[]^"
 	if sl != `\` {

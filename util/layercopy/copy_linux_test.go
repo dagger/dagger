@@ -4,8 +4,10 @@ package layercopy
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -1162,7 +1164,7 @@ func writeFilterTestTree(t *testing.T, root string) {
 // filteredCopy copies srcRoot into a new destination with the given filter.
 // It returns the copied paths, directories ending in a slash, and the source
 // directories the copy read. If noPrune is set, the copy walks the whole tree,
-// as it did before include filters pruned directories.
+// as it did before the filters pruned directories.
 func filteredCopy(t *testing.T, srcRoot string, filter Filter, noPrune bool) (copied []string, read []string) {
 	t.Helper()
 
@@ -1179,6 +1181,9 @@ func filteredCopy(t *testing.T, srcRoot string, filter Filter, noPrune bool) (co
 	require.NoError(t, err)
 	if noPrune {
 		m.onlyPrefixIncludes = false
+		// As if a last "!" exclude pattern could match anywhere.
+		m.reincludes = []reinclude{{index: math.MaxInt}}
+		m.excludedTrees = nil
 	}
 	require.NoError(t, copier.copy(context.Background(), src, m, "/", "/out", CopyOptions{
 		Filter:          filter,
@@ -1263,6 +1268,164 @@ func TestCopyDirectoryIncludePruningKeepsCopiedPaths(t *testing.T) {
 		{name: "double star only", filter: Filter{Include: []string{"**"}}},
 		{name: "wildcard mixed with literal", filter: Filter{Include: []string{"top.txt", "*/x"}}},
 		{name: "wildcard with negation", filter: Filter{Include: []string{"**/*.txt", "!a/sibling"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			want, fullRead := filteredCopy(t, srcRoot, tc.filter, true)
+			got, read := filteredCopy(t, srcRoot, tc.filter, false)
+			require.Equal(t, want, got)
+			if tc.prunes {
+				require.Less(t, len(read), len(fullRead))
+			} else {
+				require.ElementsMatch(t, fullRead, read)
+			}
+		})
+	}
+}
+
+func TestCopyDirectoryExcludeSkipsRejectedDirs(t *testing.T) {
+	t.Parallel()
+
+	srcRoot := t.TempDir()
+	writeFilterTestTree(t, srcRoot)
+
+	copied, read := filteredCopy(t, srcRoot, Filter{Exclude: []string{"a/b", "other"}}, false)
+	require.Equal(t, []string{"a/", "a/sibling/", "a/sibling/x/", "a/sibling/x/y.txt", "a/skip.txt", "ab/", "ab/z.txt", "top.txt"}, copied)
+	require.ElementsMatch(t, []string{"", "a", "a/sibling", "a/sibling/x", "ab"}, read)
+
+	// Excluded directories on the way to what a "!" pattern re-includes are
+	// still read, and no others.
+	copied, read = filteredCopy(t, srcRoot, Filter{Exclude: []string{"**", "!a/b/c/deep.txt"}}, false)
+	require.Equal(t, []string{"a/", "a/b/", "a/b/c/", "a/b/c/deep.txt"}, copied)
+	require.ElementsMatch(t, []string{"", "a", "a/b", "a/b/c"}, read)
+
+	// "a/**" rejects what a holds, not a itself, which is copied unread.
+	copied, read = filteredCopy(t, srcRoot, Filter{Exclude: []string{"a/**"}}, false)
+	require.Equal(t, []string{"a/", "ab/", "ab/z.txt", "other/", "other/b/", "other/b/keep.txt", "top.txt"}, copied)
+	require.ElementsMatch(t, []string{"", "ab", "other", "other/b"}, read)
+}
+
+func TestCopyDirectoryExcludeKeepsNewlineNames(t *testing.T) {
+	t.Parallel()
+
+	srcRoot := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(srcRoot, "x", "foo"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(srcRoot, "x", "foo", "n\nl"), nil, 0o644))
+
+	// A wildcard makes the pattern a regexp, whose "." matches no newline, so
+	// "*/foo/**" does not reject this file, and "x/foo/**" does.
+	copied, _ := filteredCopy(t, srcRoot, Filter{Exclude: []string{"*/foo/**"}}, false)
+	require.Equal(t, []string{"x/", "x/foo/", "x/foo/n\nl"}, copied)
+
+	copied, read := filteredCopy(t, srcRoot, Filter{Exclude: []string{"x/foo/**"}}, false)
+	require.Equal(t, []string{"x/", "x/foo/"}, copied)
+	require.ElementsMatch(t, []string{"", "x"}, read)
+}
+
+func TestCopyDirectoryExcludeKeepsNonUTF8Names(t *testing.T) {
+	t.Parallel()
+
+	srcRoot := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(srcRoot, "\xff"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(srcRoot, "\xff", "file.txt"), nil, 0o644))
+
+	// A regexp's U+FFFD matches a byte that isn't UTF-8.
+	copied, _ := filteredCopy(t, srcRoot, Filter{Exclude: []string{"*", "!\ufffd/fil?.txt"}}, false)
+	require.Equal(t, []string{"\xff/", "\xff/file.txt"}, copied)
+
+	// With one "*" as its only wildcard, the U+FFFD is compared as it is.
+	copied, _ = filteredCopy(t, srcRoot, Filter{Exclude: []string{"*", "!\ufffd/*.txt"}}, false)
+	require.Empty(t, copied)
+}
+
+// A pattern whose only wildcard is one "*" or "**/*" matches its other
+// characters as they are, though a regexp would read some of them another way.
+func TestCopyDirectoryExcludeMatchesOneStarPatternsLiterally(t *testing.T) {
+	t.Parallel()
+
+	srcRoot := t.TempDir()
+	for _, dir := range []string{"a", "a{1}", "a|b", "\ufeffa"} {
+		require.NoError(t, os.Mkdir(filepath.Join(srcRoot, dir), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(srcRoot, dir, "f.txt"), nil, 0o644))
+	}
+	all := []string{"a/", "a/f.txt", "a{1}/", "a{1}/f.txt", "a|b/", "a|b/f.txt", "\ufeffa/", "\ufeffa/f.txt"}
+
+	for _, tc := range []struct {
+		pattern  string
+		excluded string
+	}{
+		{pattern: "a{1}/*.txt", excluded: "a{1}/f.txt"},
+		{pattern: "a{1}/**/*.txt", excluded: "a{1}/f.txt"},
+		{pattern: "a|b/*", excluded: "a|b/f.txt"},
+		{pattern: "\ufeffa/*.txt", excluded: "\ufeffa/f.txt"},
+	} {
+		want := slices.DeleteFunc(slices.Clone(all), func(path string) bool { return path == tc.excluded })
+		copied, _ := filteredCopy(t, srcRoot, Filter{Exclude: []string{tc.pattern}}, false)
+		require.Equal(t, want, copied, tc.pattern)
+	}
+}
+
+func TestCopyDirectoryExcludePruningKeepsCopiedPaths(t *testing.T) {
+	t.Parallel()
+
+	srcRoot := t.TempDir()
+	writeFilterTestTree(t, srcRoot)
+
+	exclude := func(patterns ...string) Filter { return Filter{Exclude: patterns} }
+	for _, tc := range []struct {
+		name   string
+		filter Filter
+		// prunes is whether the copy walks fewer directories than the full tree.
+		prunes bool
+	}{
+		{name: "dir", filter: exclude("a/b"), prunes: true},
+		{name: "name prefix of sibling", filter: exclude("a"), prunes: true},
+		{name: "trailing double star", filter: exclude("a/b/**"), prunes: true},
+		{name: "trailing double star at the top", filter: exclude("a/**"), prunes: true},
+		{name: "several trailing double stars", filter: exclude("a/b/**", "other/**", "top.txt/**"), prunes: true},
+		{name: "trailing star", filter: exclude("a/*"), prunes: true},
+		{name: "star at root", filter: exclude("*"), prunes: true},
+		{name: "double star at root", filter: exclude("**"), prunes: true},
+		{name: "rooted double star", filter: exclude("/**")},
+		{name: "trailing slash", filter: exclude("a/b/"), prunes: true},
+		{name: "leading dot slash", filter: exclude("./a/b"), prunes: true},
+		{name: "leading slash", filter: exclude("/a")},
+		{name: "dot dot", filter: exclude("other/../a"), prunes: true},
+		{name: "wildcard dir", filter: exclude("*/b"), prunes: true},
+		{name: "wildcard dir then double star", filter: exclude("*/b/**"), prunes: true},
+		{name: "leading double star", filter: exclude("**/b"), prunes: true},
+		{name: "question mark", filter: exclude("?/b"), prunes: true},
+		{name: "character class", filter: exclude("[ao]*/b"), prunes: true},
+
+		{name: "negation alone", filter: exclude("!a")},
+		{name: "negation before the exclude", filter: exclude("!a/b/c/deep.txt", "a"), prunes: true},
+		{name: "negation after the exclude", filter: exclude("a", "!a/b/c/deep.txt"), prunes: true},
+		{name: "negated dir", filter: exclude("a", "!a/b"), prunes: true},
+		{name: "negated by its own name", filter: exclude("**", "a/**", "!a"), prunes: true},
+		{name: "negation under a double star", filter: exclude("a/**", "!a/b/keep.txt"), prunes: true},
+		{name: "negation elsewhere", filter: exclude("a", "!other/b/keep.txt"), prunes: true},
+		{name: "wildcard negation anywhere", filter: exclude("a", "!**/*.txt")},
+		{name: "wildcard negation under a dir", filter: exclude("a", "ab", "!a/*/keep.txt"), prunes: true},
+		{name: "wildcard negation dir", filter: exclude("*", "!*/b"), prunes: false},
+		{name: "negation with leading dot slash", filter: exclude("a", "!./a/b/keep.txt")},
+		// Each of these "!" patterns matches paths its spelling doesn't start with.
+		{name: "negation with a byte order mark", filter: exclude("a", "!\ufeffa/*.tx?")},
+		{name: "negation with an alternation", filter: exclude("other", "!x/*|b/keep.txt")},
+		{name: "negation with a repetition", filter: exclude("a", "!a{1}/*.tx?")},
+		{name: "literal negation with braces", filter: exclude("a", "!x{1}|y"), prunes: true},
+		// With one "*" their text matches as it is, but the copy still walks a.
+		{name: "one star negation with a byte order mark", filter: exclude("a", "!\ufeffa/*.txt")},
+		{name: "one star negation with a repetition", filter: exclude("a", "!a{1}/*.txt")},
+		{name: "junk in a negated dir", filter: exclude("*", "!a", "**/c"), prunes: true},
+		{name: "negation before a later exclude", filter: exclude("**", "!**/*.txt", "a/b"), prunes: true},
+		{name: "wildcard negation before the exclude", filter: exclude("!**/*.txt", "a"), prunes: true},
+		{name: "wildcard negation before a trailing double star", filter: exclude("!**/*.txt", "a/**"), prunes: true},
+
+		{name: "include and exclude", filter: Filter{Include: []string{"a"}, Exclude: []string{"a/b"}}, prunes: true},
+		{name: "include in an excluded dir", filter: Filter{Include: []string{"a/b/keep.txt"}, Exclude: []string{"a/b"}}, prunes: true},
+		{name: "wildcard include and exclude", filter: Filter{Include: []string{"**/*.txt"}, Exclude: []string{"a", "other/**"}}, prunes: true},
+		{name: "only and exclude", filter: Filter{Only: map[string]struct{}{"a/b/keep.txt": {}, "top.txt": {}}, Exclude: []string{"a/b"}}, prunes: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

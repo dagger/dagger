@@ -183,8 +183,9 @@ type Test {
   `@agent` (see below), `@cache`.
 - Arg-level: `@defaultPath(path: ...)` on `Directory!` args — relative paths
   resolve against the module, `"/"` against the context root;
-  `@ignorePatterns(patterns: [...])` filters with gitignore-style patterns
-  (allowlisting via `"!keep"` works). Positional and named args both parse.
+  `@ignorePatterns(patterns: [...])` leaves out files that match glob patterns
+  (`"!keep"` brings files back, and the last pattern that matches a file or one
+  of its parent directories decides). Positional and named args both parse.
 - Placement: suffix (`screen: String! @cache(...)`) or prefix on the line
   before the declaration.
 - Agent idiom:
