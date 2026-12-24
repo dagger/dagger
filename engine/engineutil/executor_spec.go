@@ -1298,13 +1298,25 @@ func (c *Client) setProxyEnvs(_ context.Context, state *execState) error {
 		}
 	}
 
-	if state.execMD == nil {
-		return nil
+	var entries []string
+	if state.execMD != nil {
+		entries = append(entries, state.execMD.SystemEnvNames...)
+	}
+	// Last, so that an entry the container has with a fallback keeps it.
+	entries = append(entries, goModuleEnvNames...)
+	if state.origEnvMap["GOPRIVATE"] != "" {
+		// The go command defaults these two to GOPRIVATE. The engine's would
+		// send the modules the container calls private to a proxy or a public
+		// checksum database.
+		entries = slices.DeleteFunc(entries, func(entry string) bool {
+			return entry == "GONOPROXY" || entry == "GONOSUMDB"
+		})
 	}
 
-	for _, entry := range state.execMD.SystemEnvNames {
+	handled := map[string]bool{}
+	for _, entry := range entries {
 		systemEnvName, fallback, hasFallback := strings.Cut(entry, "=")
-		if _, ok := state.origEnvMap[systemEnvName]; ok {
+		if _, ok := state.origEnvMap[systemEnvName]; ok || handled[systemEnvName] {
 			// don't overwrite explicit user-provided values
 			continue
 		}
@@ -1314,6 +1326,7 @@ func (c *Client) setProxyEnvs(_ context.Context, state *execState) error {
 			systemVal, ok = fallback, true
 		}
 		if ok {
+			handled[systemEnvName] = true
 			state.spec.Process.Env = append(state.spec.Process.Env, systemEnvName+"="+systemVal)
 		}
 	}

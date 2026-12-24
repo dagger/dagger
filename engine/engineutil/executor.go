@@ -196,6 +196,20 @@ func SystemEnvValue(name string) (string, bool) {
 	return os.LookupEnv(systemEnvPrefix + name)
 }
 
+// goModuleEnvNames are the system env variables every exec gets from an engine
+// that sets them, as it gets the engine's HTTP proxies: where the go command
+// downloads modules from depends on the engine's network, and the code that
+// downloads them is often a module its caller can't change. Like the HTTP
+// proxies they are not in an exec's cache key: go.sum decides what a download
+// holds.
+var goModuleEnvNames = []string{
+	"GOPROXY",
+	"GOPRIVATE",
+	"GONOPROXY",
+	"GOSUMDB",
+	"GONOSUMDB",
+}
+
 // ExecSlot is an exec's place under the engine's max parallelism. The exec
 // gives it up as soon as its command calls the Dagger API, because from then
 // on it mostly waits on the work it asked for, which may need slots of its own.
