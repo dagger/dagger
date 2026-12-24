@@ -27,7 +27,7 @@ func (lazy *ContainerDirectoryLazy) materializeSelection(ctx context.Context, di
 	defer source.Close()
 	dir.Platform = parent.Platform
 	dir.Services = slices.Clone(parent.Services)
-	return dir.materializeSelection(ctx, func(copier *layercopy.Copier) error {
+	return dir.materializeSelection(ctx, "Directory.directory resolveBrokenSymlinks", func(copier *layercopy.Copier) error {
 		err := copier.CopySelection(ctx, "", absPath(parent.Config.WorkingDir, lazy.Path), layercopy.SelectionOptions{Source: source})
 		if errors.Is(err, unix.ENOTDIR) {
 			return notADirectoryError{err}

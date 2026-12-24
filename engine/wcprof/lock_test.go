@@ -205,6 +205,18 @@ func TestReleasedHolderIsNotNamed(t *testing.T) {
 	}
 }
 
+// A new lock whose first taker has the mutex but hasn't marked itself yet
+// has no holder to name: a wait names it unknown, never as hold 0.
+func TestUnmarkedFirstHolderIsNotNamed(t *testing.T) {
+	r := withTestRecorder(t, 0)
+	waiterCtx, _ := BeginOp(context.Background(), OpKindLazy, "Container.withExec", OpOpts{})
+	var mu RWMutex
+	mu.RWMutex.Lock()
+	if w := lockWait(t, r, waiterCtx, &mu, mu.RWMutex.Unlock); w.ResultID != HolderUnknown {
+		t.Fatalf("wait %+v: want holder HolderUnknown", w)
+	}
+}
+
 // Readers carry no acquisition time: one reader's time would count the idle
 // time before a later reader as held.
 func TestReadersHaveNoAcquisitionTime(t *testing.T) {

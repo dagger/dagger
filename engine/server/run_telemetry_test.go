@@ -188,6 +188,26 @@ func (e *runCopyEnv) waiterRows() ([]clientdb.Span, []clientdb.Log, error) {
 	return spans, logs, err
 }
 
+// never fails the test if the condition is true at any of its polls, which
+// begin at once and then follow each other tick apart until d has passed. It
+// polls on the test's own goroutine, so that no poll is still reading the
+// waiter's store when it returns. require.Never cannot promise that: it returns
+// at its deadline while the poll it started last goes on, and a poll that runs
+// late can open the store again as the cleanup of t.TempDir removes the store's
+// files, which makes that cleanup fail.
+func (e *runCopyEnv) never(d, tick time.Duration, condition func() bool, msg string) {
+	e.t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		require.False(e.t, condition(), msg)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		time.Sleep(min(tick, remaining))
+	}
+}
+
 // awaitCopied waits until the waiter's store holds a span of each name.
 func (e *runCopyEnv) awaitCopied(names ...string) {
 	e.t.Helper()
@@ -268,11 +288,12 @@ func (e *runCopyEnv) copier() *runCopier {
 			SourceCallSpanID: rcRunCall[:],
 			Resource:         telemetry.ResourcePtrToPB(rcRunResource),
 		},
-		spans:     waiter.postedSpanExporter("wclient"),
-		logs:      waiter.postedLogExporter("wclient"),
-		open:      map[string]openCopy{},
-		pending:   map[string]struct{}{},
-		delivered: map[string]struct{}{},
+		spans:        waiter.postedSpanExporter("wclient"),
+		logs:         waiter.postedLogExporter("wclient"),
+		waiterStores: &callPayloadDeliveryStore{session: waiter, targets: []string{"wclient"}},
+		open:         map[string]openCopy{},
+		pending:      map[string]struct{}{},
+		delivered:    map[string]struct{}{},
 	}
 }
 
@@ -365,18 +386,16 @@ func TestRunCopyCutDropsWhatTheRunEmitsAfter(t *testing.T) {
 	// The copy polls the run's store every NearlyImmediate: it reads what the
 	// run emitted after the cut, and posts none of it, before its waiter stops
 	// it.
-	require.Never(t, func() bool {
+	e.never(500*time.Millisecond, 10*time.Millisecond, func() bool {
 		spans, logs, err := e.waiterRows()
-		if err != nil {
-			return false
-		}
+		require.NoError(t, err)
 		for _, s := range spans {
 			if s.Name == "after" {
 				return true
 			}
 		}
 		return len(logs) > 0
-	}, 500*time.Millisecond, 10*time.Millisecond, "the copy posted what the run emitted after it was cut")
+	}, "the copy posted what the run emitted after it was cut")
 	cp.Stop(t.Context(), false)
 
 	newest := e.newest()
@@ -399,20 +418,10 @@ func TestRunCopyOfAWaiterThatLeavesStopsWhereItIs(t *testing.T) {
 	cp.Stop(t.Context(), false)
 	e.emit(rcSpan{id: trace.SpanID{0xe2}, parent: rcRunCall, name: "after"})
 
-	// The condition runs in a goroutine of its own, which can still be reading the
-	// store when the test ends: it must not fail the test, as newest does.
-	require.Never(t, func() bool {
-		spans, _, err := e.waiterRows()
-		if err != nil {
-			return false
-		}
-		for _, s := range spans {
-			if s.Name == "after" {
-				return true
-			}
-		}
-		return false
-	}, 200*time.Millisecond, 10*time.Millisecond, "a copy that was stopped went on")
+	e.never(200*time.Millisecond, 10*time.Millisecond, func() bool {
+		_, ok := e.newest()["after"]
+		return ok
+	}, "a copy that was stopped went on")
 	require.True(t, rcAttrs(t, e.newest()["before"])[telemetryattrs.TelemetryCopyCutAttr].GetBoolValue())
 }
 
@@ -702,6 +711,177 @@ func TestRunCopyAsksForAMissingFrameAgainOnlyWhenItsRowsChange(t *testing.T) {
 	want()
 	require.Equal(t, 5, cp.framesAsked, "a frame whose payload reached the store is asked for again, and delivered")
 	require.Contains(t, e.deliveredFrames(), digest)
+}
+
+// rcPosts records the frames a copy posts to its waiter's session, which are
+// those it read from the run's store, and runs after once they are posted.
+type rcPosts struct {
+	sdklog.Exporter
+	t      *testing.T
+	frames []string
+	after  func()
+}
+
+func (p *rcPosts) Export(ctx context.Context, records []sdklog.Record) error {
+	for _, rec := range records {
+		frame, payload, err := classifyCallPayloadRecord(rec)
+		require.NoError(p.t, err)
+		if payload {
+			p.frames = append(p.frames, frame)
+		}
+	}
+	err := p.Exporter.Export(ctx, records)
+	if p.after != nil {
+		p.after()
+	}
+	return err
+}
+
+// rcWant has a copy post the frames of calls, as it does for the calls that its
+// copied spans name.
+func rcWant(t *testing.T, cp *runCopier, digests ...string) {
+	t.Helper()
+	for _, digest := range digests {
+		cp.pending[digest] = struct{}{}
+	}
+	cp.pendingAdded = true
+	require.NoError(t, cp.postFrames(t.Context()))
+}
+
+// Copies into one session read each frame of a run once: a later one reads none
+// that an earlier one delivered with all that it references, and reads a new
+// call's frame without walking into them.
+func TestRunCopiesIntoOneSessionReadEachFrameOnce(t *testing.T) {
+	t.Parallel()
+	e := newRunCopyEnv(t)
+	call, callBody, receiverBody, receiverDigest := rcFrame(t)
+	next := &callpbv1.Call{Field: "withExec", Type: call.Type, ReceiverDigest: call.Digest}
+	next.Digest = digest.FromString(next.String()).String()
+	nextBody, err := proto.Marshal(next)
+	require.NoError(t, err)
+	e.payload(receiverBody, receiverDigest)
+	e.payload(callBody, call.Digest)
+	e.payload(nextBody, next.Digest)
+
+	posted := func(want string) []string {
+		cp := e.copier()
+		posts := &rcPosts{Exporter: cp.logs, t: t}
+		cp.logs = posts
+		rcWant(t, cp, want)
+		require.Empty(t, cp.pending)
+		return posts.frames
+	}
+	require.ElementsMatch(t, []string{call.Digest, receiverDigest}, posted(call.Digest))
+	require.Empty(t, posted(call.Digest), "the session holds the call's frame and all that it references")
+	require.Equal(t, []string{next.Digest}, posted(next.Digest), "the walk stops at what the session holds")
+	require.ElementsMatch(t, []string{call.Digest, receiverDigest, next.Digest}, e.deliveredFrames())
+}
+
+// A copy that was cut records nothing as covered. One cut before a frame that a
+// delivered frame references arrived leaves the next copy to walk the delivered
+// frame and deliver the other, and one cut as it posts records nothing though it
+// has nothing pending.
+func TestRunCopyThatWasCutCoversNothing(t *testing.T) {
+	t.Parallel()
+	e := newRunCopyEnv(t)
+	call, callBody, receiverBody, receiverDigest := rcFrame(t)
+	e.payload(callBody, call.Digest)
+
+	first := e.copier()
+	rcWant(t, first, call.Digest)
+	first.c.Cut()
+	e.payload(receiverBody, receiverDigest)
+	require.ErrorIs(t, first.postFrames(t.Context()), errRunCopyCut)
+
+	rcWant(t, e.copier(), call.Digest)
+	require.ElementsMatch(t, []string{call.Digest, receiverDigest}, e.deliveredFrames(),
+		"the cut copy had not delivered what the call references")
+
+	otherBody, otherDigest := serverCallPayload(t, "other", "frame")
+	e.payload(otherBody, otherDigest)
+	last := e.copier()
+	last.logs = &rcPosts{Exporter: last.logs, t: t, after: last.c.Cut}
+	rcWant(t, last, otherDigest)
+	require.Empty(t, last.pending)
+	require.False(t, last.waiterStores.CallPayloadClosureCovered(otherDigest))
+}
+
+// A frame that another export of the waiter's session is writing is not
+// delivered yet: the copy keeps it pending and records nothing as covered, and
+// posts it once that write has failed.
+func TestRunCopyPostsAFrameWhoseOtherWriteFailed(t *testing.T) {
+	t.Parallel()
+	e := newRunCopyEnv(t)
+	call, callBody, receiverBody, receiverDigest := rcFrame(t)
+	e.payload(receiverBody, receiverDigest)
+	e.payload(callBody, call.Digest)
+	waiter, targets := e.srv.daggerSessions["waiter"], []string{"wclient"}
+	require.Equal(t, targets, waiter.takeCallPayloadForWrite(receiverDigest, targets))
+
+	cp := e.copier()
+	rcWant(t, cp, call.Digest)
+	require.Equal(t, []string{call.Digest}, e.deliveredFrames())
+	require.Contains(t, cp.pending, receiverDigest)
+	require.False(t, cp.waiterStores.CallPayloadClosureCovered(call.Digest))
+
+	waiter.settleCallPayload(receiverDigest, targets, false, false)
+	require.NoError(t, cp.postFrames(t.Context()))
+	require.ElementsMatch(t, []string{call.Digest, receiverDigest}, e.deliveredFrames())
+	require.Empty(t, cp.pending)
+	require.True(t, cp.waiterStores.CallPayloadClosureCovered(call.Digest))
+}
+
+// A frame that the waiter's own session delivers and covers while the run's
+// store is idle is no longer pending, and the copy then covers what references
+// it, without reading the run's store again.
+func TestRunCopyTakesOffPendingWhatTheWaiterCameToHold(t *testing.T) {
+	t.Parallel()
+	e := newRunCopyEnv(t)
+	call, callBody, _, receiverDigest := rcFrame(t)
+	e.payload(callBody, call.Digest)
+	cp := e.copier()
+	rcWant(t, cp, call.Digest)
+	require.Contains(t, cp.pending, receiverDigest)
+	asked := cp.framesAsked
+
+	// the waiter's session emits the receiver's frame itself
+	waiter, targets := e.srv.daggerSessions["waiter"], []string{"wclient"}
+	require.Equal(t, targets, waiter.takeCallPayloadForWrite(receiverDigest, targets))
+	waiter.settleCallPayload(receiverDigest, targets, true, false)
+	require.True(t, cp.waiterStores.CoverCallPayloadClosures([]string{receiverDigest}, cp.waiterStores.CallPayloadReleaseEpoch()))
+
+	require.NoError(t, cp.postFrames(t.Context()))
+	require.Empty(t, cp.pending)
+	require.Equal(t, asked, cp.framesAsked, "the run's store was not asked again")
+	require.True(t, cp.waiterStores.CallPayloadClosureCovered(call.Digest))
+}
+
+// Stopping a copy waits, within the drain's bound, for a frame that another
+// export of the waiter's session is writing, so that the copy can post it if
+// that write fails.
+func TestRunCopyStopWaitsForAFrameBeingWritten(t *testing.T) {
+	t.Parallel()
+	e := newRunCopyEnv(t)
+	call, callBody, receiverBody, receiverDigest := rcFrame(t)
+	e.payload(receiverBody, receiverDigest)
+	waiter, targets := e.srv.daggerSessions["waiter"], []string{"wclient"}
+	require.Equal(t, targets, waiter.takeCallPayloadForWrite(receiverDigest, targets))
+	e.emit(rcSpan{id: trace.SpanID{0xe1}, parent: rcRunCall, name: "Container.from", ended: true, attrs: []attribute.KeyValue{
+		attribute.String(telemetry.DagCallAttr, base64.StdEncoding.EncodeToString(callBody)),
+		attribute.String(telemetry.DagDigestAttr, call.Digest),
+	}})
+	cp := e.follow()
+	e.awaitCopied("Container.from")
+
+	failed := make(chan struct{})
+	go func() {
+		defer close(failed)
+		time.Sleep(500 * time.Millisecond)
+		waiter.settleCallPayload(receiverDigest, targets, false, false)
+	}()
+	cp.Stop(t.Context(), true)
+	<-failed
+	require.Contains(t, e.deliveredFrames(), receiverDigest)
 }
 
 // The copy asks for the frames of the calls that its copied spans name, which is

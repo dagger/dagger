@@ -17,11 +17,14 @@ import (
 //
 // A call that misses the cache and finds no run of its own session to join can
 // wait on a running call of another session that is the same call: the one with
-// its recipe digest, or the one whose term is its term. The join is the cache's
-// own decision, made early. A foreign waiter checks what a cache hit would
-// check, as far as it can be known before the run ends, and the run makes the
-// rest of the decision for it, with the ordinary selection and claim of a hit,
-// when its result is published.
+// its recipe digest, or the one whose term is its term. A run is found by its
+// recipe digest or by its self digest, which is its call's field and arguments
+// without the results it takes as inputs, and a call that finds a run by its
+// self digest joins it only if its term is the run's term, as both stand when
+// the call looks. The join is the cache's own decision, made early. A foreign
+// waiter checks what a cache hit would check, as far as it can be known before
+// the run ends, and the run makes the rest of the decision for it, with the
+// ordinary selection and claim of a hit, when its result is published.
 //
 // A run takes callers of other sessions only if it is a shared run: the caller
 // that started it set CallRequest.CrossSessionJoin, and its concurrency key is
@@ -129,49 +132,16 @@ type foreignDecision struct {
 	err error
 }
 
-// sharedRunProbe is what a call that may start or join a shared run learns
-// from the graph.
-type sharedRunProbe struct {
-	// term is the digest of the call's term, or "" when one of the call's inputs
-	// has no equivalence class yet, so that no term can be formed. A missing term
-	// is never a key.
-	term string
-	// read is whether the lookup of the call read term, in the same hold of the
-	// graph lock as its miss, so that the call takes the lock no second time
-	// before it looks for a run (probeSharedRun).
-	read bool
-}
-
 // sharedCandidate is a shared run that a call may join.
 type sharedCandidate struct {
 	oc *ongoingCall
-	// byTerm is whether the run was found by its term and not its recipe digest.
-	byTerm bool
+	// bySelf is whether the run was found by its self digest and not its recipe
+	// digest. Its term then has to be the call's term.
+	bySelf bool
 	// borrowed is how many results the run's resolver had borrowed session
 	// resources through when the candidate was checked. A join made after more
 	// are borrowed is checked again.
 	borrowed int
-}
-
-// probeTermLocked is the digest of the term of a call with the self digest self
-// and the input digests inputs, or "" when one of its inputs has no equivalence
-// class yet. The term is computed from the request even when the lookup stopped
-// early at a candidate under the recipe digest, so that the run a call then
-// starts can be found by it. egraphMu must be held.
-func (c *Cache) probeTermLocked(self digest.Digest, inputs []digest.Digest) string {
-	if classes, missing := c.termInputClassesLocked(inputs); missing < 0 {
-		return calcEgraphTermDigest(self, classes)
-	}
-	return ""
-}
-
-// probeSharedRun reads what the graph says of a call that may start or join a
-// shared run. A call whose lookup missed under the write lock reads it here,
-// since the lookup did not.
-func (c *Cache) probeSharedRun(ctx context.Context, id requestIdentity) sharedRunProbe {
-	read := c.lookupReadLockGraph(ctx)
-	defer read.Unlock()
-	return sharedRunProbe{term: c.probeTermLocked(id.self, id.inputs)}
 }
 
 // unionRequiredResources adds what res requires to the set into, which it may
@@ -275,87 +245,98 @@ func (c *Cache) sessionHoldsAll(sessionID string, required *set.TreeSet[SessionR
 }
 
 // indexSharedRunLocked makes oc, the run of a call that takes callers of other
-// sessions, findable by its recipe digest and by its term. The first run to
-// take a key keeps it while it takes joins, and a run that finds its key taken
-// stays the session's own. A run takes over a slot from a run that no longer
-// takes joins: for a term slot, a run the call's join checks found stale
-// (stale), if the slot still holds it, and for either slot, a run whose
-// producer's session is closing. callsMu must be held.
-func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe sharedRunProbe, stale []*ongoingCall) {
+// sessions, findable by its recipe digest and by its self digest. The first run
+// to take a recipe digest keeps it while it takes joins, and a run that finds
+// its recipe digest taken stays findable by its self digest alone. A run takes
+// over the recipe digest of a run whose producer's session is closing. The runs
+// of a self digest are in the order they started. callsMu must be held.
+func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity) {
 	oc.sharedRecipe = id.recipe
-	oc.sharedTerm = probe.term
 	oc.termSelf = id.self
 	oc.termInputs = id.inputs
 	if c.sharedRunsByRecipe == nil {
 		c.sharedRunsByRecipe = make(map[digest.Digest]*ongoingCall)
 	}
-	if c.sharedRunsByTerm == nil {
-		c.sharedRunsByTerm = make(map[string]*ongoingCall)
+	if c.sharedRunsBySelf == nil {
+		c.sharedRunsBySelf = make(map[digest.Digest][]*ongoingCall)
 	}
 	if holder, taken := c.sharedRunsByRecipe[id.recipe]; !taken || holder.clientScopeLease.SessionClosing() {
 		c.sharedRunsByRecipe[id.recipe] = oc
 	}
-	if probe.term != "" {
-		if holder, taken := c.sharedRunsByTerm[probe.term]; !taken || slices.Contains(stale, holder) || holder.clientScopeLease.SessionClosing() {
-			c.sharedRunsByTerm[probe.term] = oc
-		}
-	}
+	c.sharedRunsBySelf[id.self] = append(c.sharedRunsBySelf[id.self], oc)
 }
 
 // unindexSharedRunLocked takes oc out of the indexes of shared runs. callsMu
 // must be held.
 func (c *Cache) unindexSharedRunLocked(oc *ongoingCall) {
-	if oc.sharedRecipe != "" && c.sharedRunsByRecipe[oc.sharedRecipe] == oc {
+	if oc.sharedRecipe == "" {
+		// The run was never indexed.
+		return
+	}
+	if c.sharedRunsByRecipe[oc.sharedRecipe] == oc {
 		delete(c.sharedRunsByRecipe, oc.sharedRecipe)
 	}
-	if oc.sharedTerm != "" && c.sharedRunsByTerm[oc.sharedTerm] == oc {
-		delete(c.sharedRunsByTerm, oc.sharedTerm)
+	runs := c.sharedRunsBySelf[oc.termSelf]
+	at := slices.Index(runs, oc)
+	switch {
+	case at < 0:
+	case len(runs) == 1:
+		delete(c.sharedRunsBySelf, oc.termSelf)
+	default:
+		c.sharedRunsBySelf[oc.termSelf] = slices.Delete(runs, at, at+1)
 	}
 }
 
-// sharedRunIndexedLocked reports whether oc is findable in either index of
+// sharedRunIndexedLocked reports whether oc is findable in the indexes of
 // shared runs, and takes joins: a run whose producer's session is closing stays
-// in the indexes until a live run takes its slot or it ends, but takes none.
+// in them until a live run takes its recipe digest or it ends, but takes none.
 // callsMu must be held.
 func (c *Cache) sharedRunIndexedLocked(oc *ongoingCall) bool {
 	return oc.sharedRecipe != "" && !oc.clientScopeLease.SessionClosing() &&
-		(c.sharedRunsByRecipe[oc.sharedRecipe] == oc || oc.sharedTerm != "" && c.sharedRunsByTerm[oc.sharedTerm] == oc)
+		slices.Contains(c.sharedRunsBySelf[oc.termSelf], oc)
 }
 
 // sharedCandidatesLocked returns the shared runs of other sessions that a call
-// of the session may join, the one with its recipe digest first. A run whose
-// producer's session is closing takes no more joins: the work that needs that
-// session stops, so a call that joined it would wait for a run that is likely
-// to end in a failure. Callers that joined before keep waiting. callsMu must be
-// held.
-func (c *Cache) sharedCandidatesLocked(sessionID string, recipe digest.Digest, term string) []sharedCandidate {
-	usable := func(oc *ongoingCall) bool {
-		return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
-	}
+// of the session may join: the one with its recipe digest first, then the runs
+// with its self digest, oldest first. A run whose producer's session is closing
+// takes no more joins: the work that needs that session stops, so a call that
+// joined it would wait for a run that is likely to end in a failure. Callers
+// that joined before keep waiting. A call with no run of its self digest finds
+// none and takes no lock but callsMu. callsMu must be held.
+func (c *Cache) sharedCandidatesLocked(sessionID string, recipe, self digest.Digest) []sharedCandidate {
 	var cands []sharedCandidate
 	byRecipe := c.sharedRunsByRecipe[recipe]
-	if usable(byRecipe) {
+	if byRecipe.takesJoinFrom(sessionID) {
 		cands = append(cands, sharedCandidate{oc: byRecipe})
 	}
-	// Term joins are only across sessions: within one session, a term join could
-	// make a call wait on itself where today it can't.
-	if term != "" {
-		if byTerm := c.sharedRunsByTerm[term]; usable(byTerm) && byTerm != byRecipe {
-			cands = append(cands, sharedCandidate{oc: byTerm, byTerm: true})
+	// Joins by the self digest are only across sessions: within one session, such
+	// a join could make a call wait on itself where today it can't.
+	for _, oc := range c.sharedRunsBySelf[self] {
+		if oc != byRecipe && oc.takesJoinFrom(sessionID) {
+			cands = append(cands, sharedCandidate{oc: oc, bySelf: true})
 		}
 	}
 	return cands
 }
 
+// takesJoinFrom reports whether the run takes a join from a call of the session:
+// it has not stopped taking joins, it is another session's, and its producer's
+// session is not closing. A nil run takes none. callsMu must be held.
+func (oc *ongoingCall) takesJoinFrom(sessionID string) bool {
+	return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
+}
+
 // sharedCandidateUsableLocked reports whether a candidate that was checked is
-// still one the call may join. callsMu must be held.
-func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandidate, recipe digest.Digest, term string) bool {
+// still one the call may join: the run still takes joins, which it does not once
+// its producer's session began closing, and it is still indexed. callsMu must be
+// held.
+func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandidate, recipe, self digest.Digest) bool {
 	oc := cand.oc
-	if oc.joinClosed || oc.producerSession == sessionID {
+	if !oc.takesJoinFrom(sessionID) {
 		return false
 	}
-	if cand.byTerm {
-		if c.sharedRunsByTerm[term] != oc {
+	if cand.bySelf {
+		if !slices.Contains(c.sharedRunsBySelf[self], oc) {
 			return false
 		}
 	} else if c.sharedRunsByRecipe[recipe] != oc {
@@ -371,64 +352,76 @@ func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandid
 //   - the session holds every session resource handle that the run's input
 //     results require now, and that the results the run's resolver borrowed
 //     session resources through require;
-//   - a run found by its term is the call's own: the cache reuses the number of
-//     a freed equivalence class for a new one, so the term a run was indexed by
-//     can later stand for other inputs, and both calls' terms are formed again
-//     now. The call's own lookup would also have stopped earlier, at an entry
-//     under its recipe digest or one of its extra digests, so a call that has
-//     one does not join by term.
+//   - a run found by its self digest is the call's own: its term and the call's
+//     are the same as the classes of their inputs stand now
+//     (termJoinHoldsLocked). No term is kept from the time the run started,
+//     because joining classes moves an input to another class, and the cache
+//     reuses the number of a freed class for a new one, so a kept term could
+//     name no call, or other inputs. The call's own lookup would also have
+//     stopped earlier, at an entry under its recipe digest or one of its extra
+//     digests, so a call that has one does not join by its self digest.
 //
-// It also returns the runs found by their term whose own term no longer owns
-// the key they are indexed under (termStaleLocked), whatever else the call
-// would have found wrong with them: a run the call may not join for any other
-// reason is not stale.
-func (c *Cache) confirmSharedCandidates(ctx context.Context, sessionID string, req *CallRequest, id requestIdentity, cands []sharedCandidate) (join *sharedCandidate, stale []*ongoingCall) {
+// The classes of the call's inputs are read once, and only when a run found by
+// its self digest is reached.
+func (c *Cache) confirmSharedCandidates(ctx context.Context, sessionID string, req *CallRequest, id requestIdentity, cands []sharedCandidate) *sharedCandidate {
 	read := c.lookupReadLockGraph(ctx)
 	defer read.Unlock()
 	nowUnix := c.clockNow().Unix()
+	var (
+		classes       []eqClassID
+		mayJoinByTerm bool
+		formed        bool
+	)
 	for i := range cands {
 		cand := &cands[i]
 		oc := cand.oc
-		if cand.byTerm && c.termStaleLocked(oc) {
-			stale = append(stale, oc)
-			continue
+		if cand.bySelf {
+			if !formed {
+				classes, mayJoinByTerm = c.callJoinClassesLocked(req, id, nowUnix)
+				formed = true
+			}
+			if !mayJoinByTerm || !c.termJoinHoldsLocked(classes, oc) {
+				continue
+			}
 		}
 		borrowed := oc.borrowed.load()
 		cand.borrowed = len(borrowed)
 		if !c.sessionHoldsAll(sessionID, c.requiredByRunLocked(oc, borrowed)) {
 			continue
 		}
-		if cand.byTerm && !c.termJoinHoldsLocked(req, id, oc, nowUnix) {
-			continue
-		}
-		return cand, stale
+		return cand
 	}
-	return nil, stale
+	return nil
 }
 
-// termStaleLocked reports whether the run's own term no longer owns the key it
-// is indexed under: one of its inputs has no class now, or its inputs are in
-// other classes than when it started. The caller holds the graph lock.
-func (c *Cache) termStaleLocked(oc *ongoingCall) bool {
-	classes, missing := c.termInputClassesLocked(oc.termInputs)
-	return missing >= 0 || calcEgraphTermDigest(oc.termSelf, classes) != oc.sharedTerm
-}
-
-// termJoinHoldsLocked reports whether the call's term is the run's, as both are
-// now. The caller holds the graph lock.
-func (c *Cache) termJoinHoldsLocked(req *CallRequest, id requestIdentity, oc *ongoingCall, nowUnix int64) bool {
+// callJoinClassesLocked is the classes that the inputs of a call that looks for
+// a run to join by its self digest are in now: the call's term, with its self
+// digest, which a run found by it has too. ok is false when the call may not
+// join by its self digest, because its own digests find an entry or one of its
+// inputs has no equivalence class. The caller holds the graph lock.
+func (c *Cache) callJoinClassesLocked(req *CallRequest, id requestIdentity, nowUnix int64) (classes []eqClassID, ok bool) {
 	if match := c.lookupMatchForDigestsLocked(id.recipe, req.ResultCall.ExtraDigests, nowUnix); match.candidates != nil && !match.candidates.Empty() {
-		return false
+		return nil, false
 	}
 	classes, missing := c.termInputClassesLocked(id.inputs)
-	if missing >= 0 {
+	return classes, missing < 0
+}
+
+// termJoinHoldsLocked reports whether the term of the run's call is the term of
+// a call whose inputs are in classes, as both stand now. A run found by the self
+// digest of a call has that self digest, so the terms are the same exactly when
+// the inputs are in the same classes. The caller holds the graph lock.
+func (c *Cache) termJoinHoldsLocked(classes []eqClassID, oc *ongoingCall) bool {
+	if len(oc.termInputs) != len(classes) {
 		return false
 	}
-	runClasses, runMissing := c.termInputClassesLocked(oc.termInputs)
-	if runMissing >= 0 {
-		return false
+	for i, input := range oc.termInputs {
+		classID, ok := c.egraphDigestToClass[input.String()]
+		if !ok || c.eqClassRootLocked(classID) != classes[i] {
+			return false
+		}
 	}
-	return calcEgraphTermDigest(id.self, classes) == calcEgraphTermDigest(oc.termSelf, runClasses)
+	return true
 }
 
 // joinRunLocked admits a call as a waiter of oc. A caller of another session
@@ -628,7 +621,7 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
-		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil)
+		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs)
 		switch {
 		case err != nil:
 			fw.decision = foreignDecision{err: err}
@@ -811,18 +804,13 @@ func (c *Cache) SharedCallStats() SharedCallStats {
 	stats.ReleaseWait = c.sharedReleaseWait
 	c.sharedReleaseMu.Unlock()
 	c.callsMu.Lock()
-	running := make(map[*ongoingCall]struct{}, len(c.sharedRunsByRecipe)+len(c.sharedRunsByTerm))
-	for _, oc := range c.sharedRunsByRecipe {
-		if !oc.clientScopeLease.SessionClosing() {
-			running[oc] = struct{}{}
+	for _, runs := range c.sharedRunsBySelf {
+		for _, oc := range runs {
+			if !oc.clientScopeLease.SessionClosing() {
+				stats.Running++
+			}
 		}
 	}
-	for _, oc := range c.sharedRunsByTerm {
-		if !oc.clientScopeLease.SessionClosing() {
-			running[oc] = struct{}{}
-		}
-	}
-	stats.Running = len(running)
 	c.callsMu.Unlock()
 	return stats
 }

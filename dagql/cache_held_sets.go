@@ -138,23 +138,28 @@ func compareHandles(a, b unique.Handle[string]) int {
 	return cmp.Compare(handleString(a), handleString(b))
 }
 
-// withSession returns sessions with session, and whether it is new.
-func withSession(sessions []unique.Handle[string], session string) ([]unique.Handle[string], bool) {
+// withSession returns sessions with session: sessions itself when it has it,
+// a new slice otherwise.
+func withSession(sessions []unique.Handle[string], session string) []unique.Handle[string] {
 	h := internString(session)
 	i, found := slices.BinarySearchFunc(sessions, h, compareHandles)
 	if found {
-		return sessions, false
+		return sessions
 	}
 	out := make([]unique.Handle[string], len(sessions)+1)
 	copy(out, sessions[:i])
 	out[i] = h
 	copy(out[i+1:], sessions[i:])
-	return out, true
+	return out
 }
 
-// withoutSession returns sessions without session, and whether it had it.
+// withoutSession returns sessions without session, and whether it had it. It
+// makes no handle: making one can wait for the collector, for as long as a
+// mark phase, and a session's end runs under locks.
 func withoutSession(sessions []unique.Handle[string], session string) ([]unique.Handle[string], bool) {
-	i, found := slices.BinarySearchFunc(sessions, internString(session), compareHandles)
+	i, found := slices.BinarySearchFunc(sessions, session, func(h unique.Handle[string], session string) int {
+		return cmp.Compare(handleString(h), session)
+	})
 	if !found {
 		return sessions, false
 	}

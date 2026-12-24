@@ -2534,6 +2534,61 @@ func cleanDotsAndSlashes(path string) string {
 	return filepath.Join(cleaned...)
 }
 
+// rootFSFromDirectory returns a container's own copy of src, to be its root
+// filesystem. Image export and publish write a rootfs snapshot whole, whatever
+// path the directory selects in it, so a directory below the snapshot's root is
+// copied into a snapshot of its own.
+func rootFSFromDirectory(ctx context.Context, src *Directory) (*Directory, error) {
+	detached, err := cloneDetachedDirectoryForContainerResult(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	dirPath, _ := detached.Dir.Peek()
+	if path.Clean("/"+dirPath) == "/" {
+		return detached, nil
+	}
+	defer func() {
+		_ = detached.OnRelease(context.WithoutCancel(ctx))
+	}()
+	source, _ := detached.Snapshot.Peek()
+
+	root := &Directory{
+		Platform: detached.Platform,
+		Services: detached.Services,
+		Dir:      new(LazyAccessor[string, *Directory]),
+		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+	}
+	if source == nil {
+		scratchPath, scratch, err := loadCanonicalScratchDirectory(ctx)
+		if err != nil {
+			return nil, err
+		}
+		root.SetPath(scratchPath)
+		root.SetSnapshot(scratch)
+		return root, nil
+	}
+	err = root.materializeSelection(ctx, "Container.withRootfs", func(copier *layercopy.Copier) error {
+		return MountRef(ctx, source, func(mounted string, mnt *mount.Mount) error {
+			boundary, err := viewBase(mounted, dirPath)
+			if err != nil {
+				return err
+			}
+			// A plain copy keeps every link as it is. The exec that sees the
+			// directory as its root resolves links within it, so none needs the
+			// repair that materializeSubdirectory makes.
+			return copier.Copy(ctx, layercopy.Mount{Root: mounted, Mount: mnt, Boundary: boundary}, boundary, "/", layercopy.CopyOptions{
+				CopyDirContents:  true,
+				CopyRootMetadata: true,
+				ReplaceExisting:  true,
+			})
+		}, mountRefAsReadOnly)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return root, nil
+}
+
 // materializeSubdirectory resolves links while the parent is still available.
 // Its new snapshot contains only the selection and the copied link targets.
 func (dir *Directory) materializeSubdirectory(ctx context.Context, source bkcache.ImmutableRef, parentPath, subdir string) error {
@@ -2549,7 +2604,7 @@ func (dir *Directory) materializeSubdirectory(ctx context.Context, source bkcach
 		dir.SetSnapshot(ref)
 		return nil
 	}
-	return dir.materializeSelection(ctx, func(copier *layercopy.Copier) error {
+	return dir.materializeSelection(ctx, "Directory.directory resolveBrokenSymlinks", func(copier *layercopy.Copier) error {
 		return MountRef(ctx, source, func(root string, _ *mount.Mount) error {
 			// The parent's logical root is the boundary, even when its backing
 			// snapshot still contains siblings from an earlier selection.
@@ -2580,14 +2635,14 @@ func (dir *Directory) materializeSubdirectory(ctx context.Context, source bkcach
 	})
 }
 
-func (dir *Directory) materializeSelection(ctx context.Context, copySelection func(*layercopy.Copier) error) error {
+func (dir *Directory) materializeSelection(ctx context.Context, description string, copySelection func(*layercopy.Copier) error) error {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return err
 	}
 	ref, err := query.SnapshotManager().New(ctx, nil,
 		bkcache.WithRecordType(bkclient.UsageRecordTypeRegular),
-		bkcache.WithDescription("Directory.directory resolveBrokenSymlinks"))
+		bkcache.WithDescription(description))
 	if err != nil {
 		return err
 	}

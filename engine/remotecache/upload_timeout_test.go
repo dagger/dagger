@@ -2,9 +2,13 @@ package remotecache
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,10 +107,10 @@ func TestStalledUploadFails(t *testing.T) {
 		put   func(context.Context, string, io.Reader, int64) error
 		check func(*testing.T, error)
 	}{
-		{name: "the blob store reads none of the body", readBody: false, size: 64 << 20, put: httpPut(uploadClient(testUploadPatient), testUploadIdle), check: func(t *testing.T, err error) {
+		{name: "the blob store reads none of the body", readBody: false, size: 64 << 20, put: httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadIdle), check: func(t *testing.T, err error) {
 			require.ErrorIs(t, err, errUploadStalled)
 		}},
-		{name: "the blob store reads the body and never answers", readBody: true, size: 1 << 20, put: httpPut(uploadClient(testUploadResponse), testUploadPatient), check: func(t *testing.T, err error) {
+		{name: "the blob store reads the body and never answers", readBody: true, size: 1 << 20, put: httpPut(uploadClient(testUploadResponse), uploadConnectTimeout, testUploadPatient), check: func(t *testing.T, err error) {
 			require.ErrorContains(t, err, "timeout awaiting response headers")
 		}},
 	} {
@@ -129,7 +133,7 @@ func TestSlowUploadIsNotCutOff(t *testing.T) {
 		received.Store(n)
 	}))
 	t.Cleanup(srv.Close)
-	put := httpPut(uploadClient(testUploadPatient), testUploadPatient)
+	put := httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadPatient)
 	// 12 pieces 100 ms apart: longer than the idle timeout in all, with every
 	// pause a tenth of it.
 	const size = 12 << 10
@@ -137,6 +141,70 @@ func TestSlowUploadIsNotCutOff(t *testing.T) {
 	require.NoError(t, putWithin(t, put, srv.URL, &slowBody{remaining: size, pause: testUploadPatient / 10}, size))
 	require.Greater(t, time.Since(start), testUploadPatient, "the upload took longer than the idle timeout in all")
 	require.Equal(t, int64(size), received.Load())
+}
+
+// An upload whose connection is slow to set up is not cut off as stalled:
+// its idle time counts from when it has the connection.
+func TestSlowHandshakeIsNotAStall(t *testing.T) {
+	var received atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		received.Store(n)
+	}))
+	// The TLS handshake takes twice the idle timeout.
+	srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		time.Sleep(2 * testUploadIdle)
+		return nil, nil
+	}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	client := uploadClient(testUploadPatient)
+	transport := client.Transport.(*http.Transport)
+	cfg := transport.TLSClientConfig.Clone()
+	cfg.RootCAs = x509.NewCertPool()
+	cfg.RootCAs.AddCert(srv.Certificate())
+	transport.TLSClientConfig = cfg
+	t.Cleanup(transport.CloseIdleConnections)
+	const size = 64 << 10
+	require.NoError(t, putWithin(t, httpPut(client, uploadConnectTimeout, testUploadIdle), srv.URL, io.LimitReader(zeros{}, size), size))
+	require.Equal(t, int64(size), received.Load())
+}
+
+// An upload that gets no connection fails within its connect timeout. Here
+// a SOCKS5 proxy takes the TCP connection and never answers the greeting, a
+// wait the transport doesn't bound.
+func TestUploadWithoutAConnectionFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+	})
+	greeted := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Version, one method, the method.
+		if _, err := io.ReadFull(conn, make([]byte, 3)); err == nil {
+			close(greeted)
+		}
+		<-done
+	}()
+	client := uploadClient(testUploadPatient)
+	client.Transport.(*http.Transport).Proxy = http.ProxyURL(&url.URL{Scheme: "socks5", Host: ln.Addr().String()})
+	const size = 1 << 10
+	err = putWithin(t, httpPut(client, testUploadIdle, testUploadPatient), "https://127.0.0.1:1/put?X-Amz-Signature=secret", io.LimitReader(zeros{}, size), size)
+	require.ErrorIs(t, err, errUploadNoConnection)
+	require.NotContains(t, err.Error(), "secret")
+	select {
+	case <-greeted:
+	case <-time.After(testUploadGuard):
+		t.Fatal("the upload never greeted the proxy")
+	}
 }
 
 // A stalled upload fails and frees its slot: with a single slot, the next
@@ -150,7 +218,7 @@ func TestStalledUploadFreesItsSlot(t *testing.T) {
 	s, conn := testSession(t, adapter)
 	// The good upload must finish; the stalled one still fails, at the
 	// response timeout.
-	s.cfg.put = httpPut(uploadClient(testUploadPatient), testUploadPatient)
+	s.cfg.put = httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadPatient)
 	s.uploadSlots = make(chan struct{}, 1)
 	store := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

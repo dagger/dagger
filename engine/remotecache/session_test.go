@@ -1043,7 +1043,7 @@ func TestUploadLoggedQueued(t *testing.T) {
 func TestUploadLoggedFailure(t *testing.T) {
 	dgst := digest.FromString("one")
 	s, conn, logs, exportID := uploadSession(t, blobs{dgst: "one"})
-	s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute)
+	s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute)
 	address := "https://blobs.example/put?X-Amz-Signature=secret"
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{dgst: address}}))
 	require.Len(t, decode[protocol.Uploaded](t, conn.next(t)).Failed, 1)
@@ -1192,7 +1192,7 @@ func TestExportEndedLogged(t *testing.T) {
 		adapter := newFakeAdapter()
 		adapter.export = exportOf(blobs{d1: "first"})
 		s, conn, logs := loggedSession(t, adapter)
-		s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute)
+		s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
 		exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{d1: "https://blobs.example/put?X-Amz-Signature=secret"}}))
@@ -1953,7 +1953,7 @@ func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 
 // An upload's error names the blob's failure, never the signed address.
 func TestHTTPPutHidesTheAddress(t *testing.T) {
-	put := httpPut(&http.Client{Transport: failingTransport{}}, time.Minute)
+	put := httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute)
 	err := put(t.Context(), "https://blobs.example/put?X-Amz-Signature=secret", bytes.NewReader(nil), 0)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "secret")

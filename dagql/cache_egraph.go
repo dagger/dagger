@@ -1332,32 +1332,13 @@ func (c *Cache) lookupCacheForRequest(
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
 ) (AnyResult, bool, error) {
-	return c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, requestDigest, requestSelf, requestInputs, requestInputRefs, nil)
-}
-
-// lookupCacheForRequestProbing is lookupCacheForRequest that, when probe is not
-// nil and the lookup misses under the read lock, also reads the term of the
-// request in the same hold of the lock, so that a call that may start or join a
-// shared run does not take the lock a second time before it looks for a run
-// (probeSharedRun).
-func (c *Cache) lookupCacheForRequestProbing(
-	ctx context.Context,
-	sessionID string,
-	resolver TypeResolver,
-	req *CallRequest,
-	requestDigest digest.Digest,
-	requestSelf digest.Digest,
-	requestInputs []digest.Digest,
-	requestInputRefs []ResultCallStructuralInputRef,
-	probe *sharedRunProbe,
-) (AnyResult, bool, error) {
 	if sessionID == "" {
 		return nil, false, errors.New("lookup cache for request: empty session ID")
 	}
 	if resolver == nil {
 		return nil, false, errors.New("lookup cache for request: type resolver is nil")
 	}
-	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, probe)
+	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs)
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -1376,7 +1357,6 @@ func (c *Cache) selectAndClaim(
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
-	probe *sharedRunProbe,
 ) (claimedHit, bool, error) {
 	if sessionID == "" {
 		return claimedHit{}, false, errors.New("lookup cache for request: empty session ID")
@@ -1392,9 +1372,6 @@ func (c *Cache) selectAndClaim(
 	readHold := c.lookupReadLockGraph(ctx)
 	retRes, hit, persistedEdgeExpiresAtUnix, needsWrite, err := c.lookupCacheForRequestLocked(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, true)
 	if err != nil || (!hit && !needsWrite) {
-		if err == nil && probe != nil {
-			*probe = sharedRunProbe{term: c.probeTermLocked(requestSelf, requestInputs), read: true}
-		}
 		readHold.Unlock()
 		return claimedHit{}, false, err
 	}
