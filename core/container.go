@@ -1662,10 +1662,22 @@ func (container *Container) partSnapshotID(part dagql.PartKey) string {
 	return snapshot.SnapshotID()
 }
 
-func (container *Container) CacheUsageIdentities() []string {
+// CacheUsageIdentitiesChecked returns the snapshot identities the container
+// holds, which the cache uses to deduplicate physical storage across results
+// that share snapshots. It reads them under the publication guard, so while an
+// evaluation is mutating the container the cache can already see, it fails
+// with dagql.ErrPersistStateNotReady instead of racing the evaluation.
+func (container *Container) CacheUsageIdentitiesChecked() ([]string, error) {
+	if container == nil {
+		return nil, nil
+	}
+	links, err := container.PersistedSnapshotRefLinksChecked()
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[string]struct{})
 	var identities []string
-	for _, link := range container.PersistedSnapshotRefLinks() {
+	for _, link := range links {
 		if link.RefKey == "" {
 			continue
 		}
@@ -1675,10 +1687,60 @@ func (container *Container) CacheUsageIdentities() []string {
 		}
 	}
 	slices.Sort(identities)
-	return identities
+	return identities, nil
 }
 
-//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
+// cacheUsageHolding finds, under the publication guard, the snapshot ref that
+// holds identity and whether the container holds identity at all. A container
+// restored from persistence holds identities it has no ref for yet. Sizing a
+// ref walks directories, so the caller sizes it after the guard is released.
+func (container *Container) cacheUsageHolding(identity string) (ref bkcache.ImmutableRef, owned bool, err error) {
+	unlock, err := container.tryPartPublicationGuard()
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
+
+	if container.MetaSnapshot != nil {
+		if snapshot, ok := container.MetaSnapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
+			return snapshot, true, nil
+		}
+	}
+	if container.FS != nil {
+		if dir, ok := container.FS.Peek(); ok && dir != nil {
+			if snapshot, ok := dir.Snapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
+				return snapshot, true, nil
+			}
+		}
+	}
+	for _, mnt := range container.Mounts {
+		if mnt.DirectorySource != nil {
+			if dir, ok := mnt.DirectorySource.Peek(); ok && dir != nil {
+				if snapshot, ok := dir.Snapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
+					return snapshot, true, nil
+				}
+			}
+		}
+		if mnt.FileSource != nil {
+			if file, ok := mnt.FileSource.Peek(); ok && file != nil {
+				if snapshot, ok := file.Snapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
+					return snapshot, true, nil
+				}
+			}
+		}
+	}
+	for _, link := range container.PersistedSnapshotRefLinks() {
+		if link.RefKey == identity {
+			return nil, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// CacheUsageSize sizes one of the container's snapshot identities. It reads the
+// container's fields under the publication guard, so while an evaluation is
+// mutating the container its size is unknown (ok false), and the previous size
+// stands until the next usage pass.
 func (container *Container) CacheUsageSize(ctx context.Context, sizeProvider dagql.CacheUsageSizeProvider, identity string) (int64, bool, error) {
 	if container != nil {
 		if view := container.acquiredOutput.Load(); view != nil {
@@ -1696,65 +1758,23 @@ func (container *Container) CacheUsageSize(ctx context.Context, sizeProvider dag
 		return 0, false, nil
 	}
 
-	if container.MetaSnapshot != nil {
-		if snapshot, ok := container.MetaSnapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
-			size, err := snapshot.Size(ctx)
-			if err != nil {
-				return 0, false, err
-			}
-			return size, true, nil
+	ref, owned, err := container.cacheUsageHolding(identity)
+	if err != nil {
+		if stderrors.Is(err, dagql.ErrPersistStateNotReady) {
+			// An evaluation is mutating the container, so its size is unknown
+			// for now and the previous size stands.
+			return 0, false, nil
 		}
+		return 0, false, err
 	}
-
-	if container.FS != nil {
-		if dir, ok := container.FS.Peek(); ok && dir != nil {
-			if snapshot, ok := dir.Snapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
-				size, err := snapshot.Size(ctx)
-				if err != nil {
-					return 0, false, err
-				}
-				return size, true, nil
-			}
+	if ref != nil {
+		size, err := ref.Size(ctx)
+		if err != nil {
+			return 0, false, err
 		}
+		return size, true, nil
 	}
-
-	for _, mnt := range container.Mounts {
-		if mnt.DirectorySource != nil {
-			if dir, ok := mnt.DirectorySource.Peek(); ok && dir != nil {
-				if snapshot, ok := dir.Snapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
-					size, err := snapshot.Size(ctx)
-					if err != nil {
-						return 0, false, err
-					}
-					return size, true, nil
-				}
-			}
-		}
-		if mnt.FileSource != nil {
-			if file, ok := mnt.FileSource.Peek(); ok && file != nil {
-				if snapshot, ok := file.Snapshot.Peek(); ok && snapshot != nil && snapshot.SnapshotID() == identity {
-					size, err := snapshot.Size(ctx)
-					if err != nil {
-						return 0, false, err
-					}
-					return size, true, nil
-				}
-			}
-		}
-	}
-
-	owned := false
-	for _, ownedIdentity := range container.CacheUsageIdentities() {
-		if ownedIdentity == identity {
-			owned = true
-			break
-		}
-	}
-	if !owned {
-		return 0, false, nil
-	}
-
-	if sizeProvider == nil {
+	if !owned || sizeProvider == nil {
 		return 0, false, nil
 	}
 	size, err := sizeProvider.SnapshotSize(ctx, identity)
