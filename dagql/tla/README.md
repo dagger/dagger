@@ -834,15 +834,14 @@ publication ran in the waiter's `sync.Once`; the model now follows the run.
 
 What the model describes now, and what changed in it:
 
-- A run holds an operation on its producer's session from its start to its
-  end (`CreateOc`, `RunEnd`, `RunFinishOp`), so that session's cleanup waits
-  for the run. A released session starts no run (`CreateOcRefused`). Refusing
-  is a forward step of the calling invocation, so it sits in `WaiterProgress`
-  with the other steps that fairness requires. `liveness_release` checks it:
-  without that one line in `WaiterProgress`, TLC reports an
-  `EventuallyTerminal` violation in which two invocations stay in `join` for
-  ever, because their session is released and `CreateOcRefused` is their only
-  enabled step.
+- A run holds an operation on its producer's session from `CreateOc` until
+  `endRun` (below), so that session's cleanup waits for the run. A released
+  session starts no run (`CreateOcRefused`). Refusing is a forward step of the
+  calling invocation, so it sits in `WaiterProgress` with the other steps that
+  fairness requires. `liveness_release` checks it: without that one line in
+  `WaiterProgress`, TLC reports an `EventuallyTerminal` violation in which two
+  invocations stay in `join` for ever, because their session is released and
+  `CreateOcRefused` is their only enabled step.
 - A waiter that leaves does not stop a publication. The run reads the waiter
   count when it leaves the index (`PubUnregister`), and if no waiter is left,
   it releases the hold on the published result itself (`RunReleaseHold`).
@@ -858,17 +857,14 @@ What the model describes now, and what changed in it:
 - A canceled executor always ends (`FnWindDown` no longer depends on
   `ModelNestedCalls`), because the run it belongs to holds an operation on its
   session.
-- `endRun` has two orders. If the producer's session was released, `waitCh`
-  closes first and the operation ends after, because ending it can start the
-  session's cleanup (`RunEnd`, then `RunFinishOp`). Otherwise the operation
-  ends and `waitCh` closes in one step (`RunEnd`). The read of the session and
-  the first step are one action; the session's cleanup is a separate set of
-  actions in either order.
+- `endRun` wakes the waiters (it closes `waitCh`) and ends the run's
+  operation, in one of two orders. If the producer's session was released,
+  `waitCh` closes first and the operation ends after, because ending it can
+  start the session's cleanup. Otherwise the operation ends first.
 - The mutation constant `DelegatedReleaseOnly` became `AbandonKeepsLeases`:
   a run that publishes nothing never releases its leases.
 
-Four steps are merged, each because the gap between them shows nothing the
-model does not already reach:
+Some steps of the code are one step in the model:
 
 - `FnComplete` also makes `runCall`'s decision to publish. A fn that is
   running has a waiter (the last waiter to leave cancels it), so a success is
@@ -876,23 +872,60 @@ model does not already reach:
   the publication under way just as well.
 - `PubUnregister` also sets `published`. There is no foreign waiter yet for
   the run to decide for between the two.
-- When the producer's session is live, `RunEnd` ends the run's operation and
-  closes `waitCh` in one step. In the gap, a waiter that is left holds an
-  operation of its own, so a release that marks the session there only defers
-  its cleanup, exactly as it does right after `waitCh` closes. With no waiter
-  left, nobody observes `waitCh`. A waiter's cancellation needs no closed
-  `waitCh`. When the session was released, the two steps stay apart
-  (`RunEnd`, `RunFinishOp`), because the cleanup that ending the operation
-  starts is the part a woken waiter can overlap.
-- `FnWindDown` also releases the leases and ends the run (`RunEnd`'s step),
-  because a canceled run has nothing in the gap to show. Between the release
-  of the leases and `endRun`, `runCall` takes no lock, touches no result and
-  wakes no waiter, and a canceled run has no waiter left and is out of the
-  index. The window in which the executor can still issue nested calls is the
+- `endRun` has no step of its own. The step that ends the run's work does it
+  too: `FnComplete`'s error arms, `FnWindDown`, or the last step of the
+  publication (`PubUnregister`, `RunPublished` or `RunReleaseHold`). The model
+  keeps the operation apart from `waitCh` in one case only: the producer's
+  session was released, and under `ModelSharedRuns` a waiter is left.
+  `RunFinishOp` then ends the operation.
+- `WaiterClaim` claims the session edge and also does `waiters--`, which the
+  code does in a second critical section, under `callsMu`.
+
+Folding `endRun` into the step before it adds no behavior, and loses little:
+
+- No action needs `waitCh` still open, so whatever could happen between the
+  two can happen after `endRun`.
+- A release that marks the producer's session between them can mark just
+  before the step instead, because the step reads nothing that the mark
+  changes.
+- With the session released, a waiter of the producer's session holds an
+  operation of its own until it has left, so the session's cleanup cannot
+  start before then, whichever of `waitCh` and the run's operation ends first.
+  A foreign waiter holds none on that session, so with `ModelSharedRuns` the
+  two stay apart while a waiter is left. With no waiter left, nobody observes
+  `waitCh`.
+- A canceled run has no waiter left and is out of the index, and between the
+  release of its leases and `endRun`, `runCall` takes no lock and touches no
+  result. The window in which the executor can still issue nested calls is the
   one `FnWindDown` closes, and `SpawnNested` still admits a call while the
   executor is `canceled`. A run that keeps its leases (`orphaned_lease`) is
   still caught, because `SharedLeaseReleasedWhenRetired` is checked in the
   step that ends the run.
+
+In `WaiterClaim`, decrementing right after the claim is one of the orders the
+two critical sections allow, so the one step reaches nothing they do not. In
+the other orders, a waiter that has claimed is still counted while other
+waiters act, which changes only which waiter is last and drops the hold.
+
+**What the model gives up.** The merged steps skip a few orderings, and no
+current check fails in them:
+
+- A waiter that claimed before a release cannot be the last to leave after a
+  waiter that the release refused. `release_claim_race` reaches 32 such
+  settled states only with the two steps apart.
+- A run of the same call and session cannot start before the older run has
+  ended, so a release never finds the older run still holding the session
+  after the newer one finished. `attach_error_restart` reaches 288 such settled
+  states only with `endRun` as its own step.
+- With the session released and no foreign waiter possible, the model does not
+  reach the state in which every waiter is gone and only the run's operation
+  still holds the session.
+
+The two counts compare every reachable state of the models with and without
+these two merges, symmetry and liveness off, on six small configurations,
+leaving out the states inside a merged step. The merged model reached nothing
+that the other does not, and it missed none in the other four (`attach_error`,
+`drain_orphan`, `shared_runs_fail` and `shared_runs_live_release`).
 
 One state difference is removed rather than a step. `PubUnregister` sets
 `runReleases` only when the handoff hold is still held, and `RunReleaseHold`
@@ -1207,19 +1240,16 @@ recipes of one class, persistable requests and no session releasing, judges
 both; `shared_runs_served_no_persist` drops the waiter's own application and
 must violate `ForeignPersistIntentDurable`.
 
-### Why `RunEnd` stays one step with foreign waiters
+### `endRun` with foreign waiters
 
-The merged `RunEnd` of [The run lifecycle](#the-run-lifecycle) rests on this: a
-waiter left in the gap holds an operation of its own in the producer's
-session. A foreign waiter's operation is in its own session instead. When
-only foreign waiters are left, ending the run's operation can bring the
-producer's operation count to zero, and a release that marks the producer's
-session in the gap starts its cleanup before `waitCh` closes. The merge still
-loses nothing, because no waiter action has a `~waitClosed` guard: every step
-a foreign waiter can take in the gap (its cancellation, its exclusion, its
-session's release), it can take after `waitCh` closes, and the cleanup steps
-are separate actions that interleave with a woken waiter in either case.
-`RunEnd` is the only action guarded by `~waitClosed`.
+`endRun` is part of the run's last step when foreign waiters are left too. A
+foreign waiter's operation is in its own session, so when only foreign waiters
+are left and the producer's session is live, that step can bring the producer's
+operation count to zero, and a release that marks the session afterwards
+starts its cleanup at once. A release that marks it before the step leaves
+`RunFinishOp` to end the operation after `waitCh` closed, so a foreign waiter
+can still be served while the cleanup is held back
+(`probe_shared_runs_served_during_cleanup` reaches that).
 
 ### Properties
 
