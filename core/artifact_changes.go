@@ -36,7 +36,7 @@ func (k ArtifactChangeKind) ToLiteral() call.Literal   { return ArtifactChangeKi
 
 // ArtifactChange is one artifact that a comparison lists.
 type ArtifactChange struct {
-	Kind     ArtifactChangeKind `field:"true" doc:"How this artifact changed relative to the baseline selection."`
+	Kind     ArtifactChangeKind `field:"true" doc:"How this artifact changed relative to the baseline selection." doNotCache:"simple field selection"`
 	Artifact *Artifact
 	// Reason says why the artifact is listed. It is worked out only when asked,
 	// as saying why can read what changed.
