@@ -399,7 +399,9 @@ const (
 // put1 uploads size zero bytes to the store.
 func put1(ctx context.Context, client *standInClient, store *standInStore, size int) error {
 	put := httpPut(client.Client, testUploadPatient, testUploadPatient)
-	return put(ctx, store.url+"/put?X-Amz-Signature=secret", bytes.NewReader(make([]byte, size)), int64(size))
+	return put(ctx, store.url+"/put?X-Amz-Signature=secret", func() (io.ReadCloser, int64, error) {
+		return io.NopCloser(bytes.NewReader(make([]byte, size))), int64(size), nil
+	})
 }
 
 // bodyRead is how much of its body a failed upload's error says was read.

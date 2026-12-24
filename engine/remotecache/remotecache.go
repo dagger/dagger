@@ -254,7 +254,7 @@ type BlobSource interface {
 type settings struct {
 	Config
 	dial       func(context.Context) (wsConn, error)
-	put        func(ctx context.Context, url string, body io.Reader, size int64) error
+	put        func(ctx context.Context, url string, open uploadSource) error
 	getFile    func(context.Context, protocol.SetFileSegment) ([]byte, fetchTiming, error)
 	getVolume  VolumeGetter
 	decode     func([]byte) (dagql.ValueBundle, error)
@@ -486,14 +486,22 @@ var errUploadStalled = errors.New("the blob store stopped reading the body")
 // the blob store in time.
 var errUploadNoConnection = errors.New("no connection to the blob store in time")
 
+// An uploadSource opens a PUT's body from its start, and says its size. Each
+// attempt at the PUT opens a body of its own, and closes it.
+type uploadSource func() (body io.ReadCloser, size int64, err error)
+
 // httpPut uploads a blob to a presigned URL. Its errors never include the URL,
 // which carries a signature, and say what the upload's connection did
 // (uploadTrace). The upload is cancelled if the transport has no connection for
 // it within connect. From then until the request is written, it is cancelled
 // once no bytes of the body have been read for idle: setting up the connection
 // isn't the blob store reading slowly.
-func httpPut(client *http.Client, connect, idle time.Duration) func(context.Context, string, io.Reader, int64) error {
-	return func(ctx context.Context, address string, body io.Reader, size int64) error {
+func httpPut(client *http.Client, connect, idle time.Duration) func(context.Context, string, uploadSource) error {
+	return func(ctx context.Context, address string, open uploadSource) error {
+		body, size, err := open()
+		if err != nil {
+			return err
+		}
 		ctx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
 		// One timer bounds both waits, and expired is the error of the one
@@ -522,8 +530,9 @@ func httpPut(client *http.Client, connect, idle time.Duration) func(context.Cont
 		hooks.WroteRequest = func(httptrace.WroteRequestInfo) { stalled.Stop() }
 		ctx = httptrace.WithClientTrace(ctx, hooks)
 		sent := &idleBody{Reader: body, timer: stalled, idle: idle}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, address, sent)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, address, putBody{sent, body})
 		if err != nil {
+			_ = body.Close()
 			return errors.New("invalid upload address")
 		}
 		req.ContentLength = size
@@ -548,6 +557,12 @@ func httpPut(client *http.Client, connect, idle time.Duration) func(context.Cont
 		}
 		return nil
 	}
+}
+
+// putBody is an attempt's request body: the transport closes it.
+type putBody struct {
+	*idleBody
+	io.Closer
 }
 
 // idleBody is an upload's body. A read that returns bytes restarts timer with

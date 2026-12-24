@@ -845,21 +845,17 @@ func (s *session) uploadPack(ctx context.Context, blobs BlobSource, up protocol.
 	if err != nil {
 		return 0, err
 	}
-	body := &packUploadBody{parts: []io.Reader{bytes.NewReader(header)}}
-	defer body.Close()
-	for _, m := range up.Members {
-		r, n, err := blobs.ReadBlob(ctx, m.Digest)
+	// The body of the last attempt.
+	var body *packUploadBody
+	err = s.cfg.put(ctx, up.URL, func() (io.ReadCloser, int64, error) {
+		opened, err := openPack(ctx, blobs, up, header)
 		if err != nil {
-			return 0, fmt.Errorf("pack member %s: %w", m.Digest, err)
+			return nil, 0, err
 		}
-		body.closers = append(body.closers, r)
-		if n != m.Size {
-			return 0, fmt.Errorf("pack member %s has %d bytes, the pack says %d", m.Digest, n, m.Size)
-		}
-		body.parts = append(body.parts, newVerifiedBlob(r, m.Digest, n))
-	}
-	body.reader = io.MultiReader(body.parts...)
-	if err := s.cfg.put(ctx, up.URL, body, size); err != nil {
+		body = opened
+		return opened, size, nil
+	})
+	if err != nil {
 		return 0, err
 	}
 	read, err := body.result()
@@ -870,6 +866,29 @@ func (s *session) uploadPack(ctx context.Context, blobs BlobSource, up protocol.
 		return 0, fmt.Errorf("pack %s: the upload took %d of %d bytes", up.Pack, read, size)
 	}
 	return size, nil
+}
+
+// openPack opens a pack's body: its header, then each member.
+func openPack(ctx context.Context, blobs BlobSource, up protocol.UploadPack, header []byte) (_ *packUploadBody, rerr error) {
+	body := &packUploadBody{parts: []io.Reader{bytes.NewReader(header)}}
+	defer func() {
+		if rerr != nil {
+			_ = body.Close()
+		}
+	}()
+	for _, m := range up.Members {
+		r, n, err := blobs.ReadBlob(ctx, m.Digest)
+		if err != nil {
+			return nil, fmt.Errorf("pack member %s: %w", m.Digest, err)
+		}
+		body.closers = append(body.closers, r)
+		if n != m.Size {
+			return nil, fmt.Errorf("pack member %s has %d bytes, the pack says %d", m.Digest, n, m.Size)
+		}
+		body.parts = append(body.parts, newVerifiedBlob(r, m.Digest, n))
+	}
+	body.reader = io.MultiReader(body.parts...)
+	return body, nil
 }
 
 // packUploadBody is a pack's PUT body: its header, then its members, opened
@@ -927,12 +946,22 @@ func (s *session) logPackUpload(ctx context.Context, exportID string, up protoco
 
 // uploadBlob PUTs one blob, and returns its size once it is read.
 func (s *session) uploadBlob(ctx context.Context, blobs BlobSource, dgst digest.Digest, address string) (int64, error) {
-	body, size, err := blobs.ReadBlob(ctx, dgst)
-	if err != nil {
-		return 0, err
-	}
-	defer body.Close()
-	return size, s.cfg.put(ctx, address, newVerifiedBlob(body, dgst, size), size)
+	var size int64
+	err := s.cfg.put(ctx, address, func() (io.ReadCloser, int64, error) {
+		body, n, err := blobs.ReadBlob(ctx, dgst)
+		if err != nil {
+			return nil, 0, err
+		}
+		size = n
+		return blobBody{newVerifiedBlob(body, dgst, n), body}, n, nil
+	})
+	return size, err
+}
+
+// blobBody is a blob's PUT body: its verified bytes, closed with their reader.
+type blobBody struct {
+	*verifiedBlob
+	io.Closer
 }
 
 // verifiedBlob reads a blob of size bytes for upload, and fails the read

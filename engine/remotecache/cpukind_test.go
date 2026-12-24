@@ -36,11 +36,11 @@ func TestWorkIsLabeledByKind(t *testing.T) {
 		return consume(ctx, Export{Bundle: testBundle(), Blobs: blobs{d: "blob"}})
 	}
 	s, conn := testSession(t, adapter)
-	s.cfg.put = func(ctx context.Context, _ string, body io.Reader, _ int64) error {
+	s.cfg.put = sending(func(ctx context.Context, _ string, body io.Reader, _ int64) error {
 		kinds <- "upload=" + kindOf(ctx)
 		_, err := io.Copy(io.Discard, body)
 		return err
-	}
+	})
 
 	s.dispatch(request(t, 7, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: *testBundle()}))
 	conn.next(t)

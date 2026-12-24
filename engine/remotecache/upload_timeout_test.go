@@ -81,10 +81,10 @@ func (b *slowBody) Read(p []byte) (int, error) {
 
 // putWithin runs put, and fails the test if it hasn't returned within
 // testUploadGuard.
-func putWithin(t *testing.T, put func(context.Context, string, io.Reader, int64) error, address string, body io.Reader, size int64) error {
+func putWithin(t *testing.T, put func(context.Context, string, uploadSource) error, address string, body io.Reader, size int64) error {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() { done <- put(t.Context(), address, body, size) }()
+	go func() { done <- put(t.Context(), address, once(body, size)) }()
 	select {
 	case err := <-done:
 		return err
@@ -105,7 +105,7 @@ func TestStalledUploadFails(t *testing.T) {
 		size int64
 		// put has the short timeout of the stall the case makes, and the
 		// patient one for the phase that must go through.
-		put   func(context.Context, string, io.Reader, int64) error
+		put   func(context.Context, string, uploadSource) error
 		check func(*testing.T, error)
 	}{
 		{name: "the blob store reads none of the body", readBody: false, size: 64 << 20, put: httpPut(uploadClient(testUploadPatient), uploadConnectTimeout, testUploadIdle), check: func(t *testing.T, err error) {

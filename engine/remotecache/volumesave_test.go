@@ -119,7 +119,7 @@ func TestSaveVolumeUploadsWhatTheServiceAsksFor(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn := testSession(t, adapter)
 	var p puts
-	s.cfg.put = p.put
+	s.cfg.put = sending(p.put)
 	s.go_(s.volumeSaves)
 	v := newSavedVolume(t)
 	adapter.volumeSaves <- v.save
@@ -149,7 +149,7 @@ func TestSaveVolumeOfACopyTheServiceHas(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn := testSession(t, adapter)
 	var p puts
-	s.cfg.put = p.put
+	s.cfg.put = sending(p.put)
 	s.go_(s.volumeSaves)
 	v := newSavedVolume(t)
 	adapter.volumeSaves <- v.save
@@ -167,7 +167,7 @@ func TestSaveVolumeTheServiceDeclines(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn := testSession(t, adapter)
 	var p puts
-	s.cfg.put = p.put
+	s.cfg.put = sending(p.put)
 	s.go_(s.volumeSaves)
 	v := newSavedVolume(t)
 	adapter.volumeSaves <- v.save
@@ -201,7 +201,7 @@ func TestSaveVolumeFailedUpload(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn := testSession(t, adapter)
 	entered, cutOff := make(chan struct{}), make(chan struct{})
-	s.cfg.put = func(ctx context.Context, address string, body io.Reader, size int64) error {
+	s.cfg.put = sending(func(ctx context.Context, address string, body io.Reader, size int64) error {
 		if address == "put-manifest" {
 			// Fails while the other upload is under way.
 			<-entered
@@ -211,7 +211,7 @@ func TestSaveVolumeFailedUpload(t *testing.T) {
 		close(entered)
 		<-ctx.Done()
 		return context.Cause(ctx)
-	}
+	})
 	s.go_(s.volumeSaves)
 	v := newSavedVolume(t)
 	adapter.volumeSaves <- v.save
@@ -242,7 +242,7 @@ func TestSaveVolumeFileThatChanged(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn := testSession(t, adapter)
 	var p puts
-	s.cfg.put = p.put
+	s.cfg.put = sending(p.put)
 	s.go_(s.volumeSaves)
 	v := newSavedVolume(t)
 	require.NoError(t, os.WriteFile(v.save.Files[v.data1], []byte("the first DATA"), 0o644))
@@ -263,7 +263,7 @@ func TestSaveVolumeObjectOfAnEarlierCopyIsGone(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn := testSession(t, adapter)
 	var p puts
-	s.cfg.put = p.put
+	s.cfg.put = sending(p.put)
 	s.go_(s.volumeSaves)
 	v := newSavedVolume(t)
 	adapter.volumeSaves <- v.save
@@ -365,11 +365,11 @@ func TestSaveVolumeGivenUp(t *testing.T) {
 	adapter := newFakeAdapter()
 	s, conn := testSession(t, adapter)
 	started := make(chan struct{})
-	s.cfg.put = func(ctx context.Context, _ string, _ io.Reader, _ int64) error {
+	s.cfg.put = sending(func(ctx context.Context, _ string, _ io.Reader, _ int64) error {
 		close(started)
 		<-ctx.Done()
 		return context.Cause(ctx)
-	}
+	})
 	s.go_(s.volumeSaves)
 	v := newSavedVolume(t)
 	giveUp := errors.New("the engine gave up")
