@@ -6641,6 +6641,15 @@ impl ContainerRegistryAuthProvider {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
+    /// The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
 }
 impl Node for ContainerRegistryAuthProvider {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
@@ -11193,6 +11202,15 @@ impl GitHttpAuthProvider {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
+    /// The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
 }
 impl Node for GitHttpAuthProvider {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
@@ -12552,6 +12570,15 @@ impl Host {
     pub async fn id(&self) -> Result<Id, DaggerError> {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
+    }
+    /// The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider.
+    pub fn providers(&self) -> Service {
+        let query = self.selection.select("providers");
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
     /// Accesses a directory on the host.
     ///

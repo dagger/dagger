@@ -25,6 +25,20 @@ defmodule Dagger.GitHTTPAuthProvider do
 
     Client.execute(git_http_auth_provider.client, query_builder)
   end
+
+  @doc """
+  The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+  """
+  @spec socket(t()) :: Dagger.Socket.t()
+  def socket(%__MODULE__{} = git_http_auth_provider) do
+    query_builder =
+      git_http_auth_provider.query_builder |> QB.select("socket")
+
+    %Dagger.Socket{
+      query_builder: query_builder,
+      client: git_http_auth_provider.client
+    }
+  end
 end
 
 defimpl Jason.Encoder, for: Dagger.GitHTTPAuthProvider do

@@ -23,6 +23,15 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider.
+     */
+    public function providers(): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('providers');
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Accesses a directory on the host.
      */
     public function directory(

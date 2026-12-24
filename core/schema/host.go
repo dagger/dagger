@@ -88,6 +88,13 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Host]{
+		dagql.NodeFunc("providers", hostProviders).
+			View(serviceEndpointsView).WithInput(dagql.PerCallInput).
+			NotReplayable("Host provider sockets belong to the serving client session.").
+			Doc("The current client's git-auth and registry-auth sockets. Only give these endpoints to trusted code. Each endpoint can read credentials from its host provider."),
+		dagql.Func("__hostProviderSocket", hostProviderSocket).
+			View(hostProviderView).WithInput(dagql.PerCallInput).
+			NotReplayable("Host provider sockets belong to the serving client session."),
 		dagql.NodeFunc("directory", s.directory).
 			NotReplayable("Reads a directory from the originating client").
 			WithInput(dagql.RequestedCacheInput("noCache")).
