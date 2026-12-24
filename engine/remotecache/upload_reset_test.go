@@ -15,6 +15,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -401,6 +402,9 @@ func put1(ctx context.Context, client *standInClient, store *standInStore, size 
 	return put(ctx, store.url+"/put?X-Amz-Signature=secret", bytes.NewReader(make([]byte, size)), int64(size))
 }
 
+// bodyRead is how much of its body a failed upload's error says was read.
+var bodyRead = regexp.MustCompile(`; (\d+) of (\d+) body bytes read\)$`)
+
 // What each way a pooled or a new connection can break costs an upload, sent
 // as the engine sends it, and what a failed upload's error says of its
 // connection. A case's line says how many uploads were lost, what their errors
@@ -417,10 +421,11 @@ func TestUploadResetCases(t *testing.T) {
 			return []error{put1(t.Context(), client, store, size)}
 		}
 	}
-	// fresh uploads on a new connection that the store treats so.
-	fresh := func(fault storeFault) func(*testing.T, *standInClient, *standInStore, int) []error {
+	// fresh uploads on a new connection, the store treating the connections it
+	// accepts as faults says, in turn.
+	fresh := func(faults ...storeFault) func(*testing.T, *standInClient, *standInStore, int) []error {
 		return func(t *testing.T, client *standInClient, store *standInStore, size int) []error {
-			store.next(fault)
+			store.next(faults...)
 			return []error{put1(t.Context(), client, store, size)}
 		}
 	}
@@ -428,31 +433,34 @@ func TestUploadResetCases(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T, *standInClient, *standInStore, int) []error
-		// kept is set when no upload may be lost.
-		kept bool
-		// says is in the error of a lost upload.
-		says []string
+		// lost is set when the upload fails.
+		lost bool
+		// says is in the error of a lost upload, which also says how many
+		// bytes of the body were read: some, when midBody is set.
+		says    []string
+		midBody bool
 	}{
-		{name: "1 an idle close that the client sees", kept: true, run: pooled(func(t *testing.T, c *standInClient, s *standInStore) func() {
+		{name: "1 an idle close that the client sees", run: pooled(func(t *testing.T, c *standInClient, s *standInStore) func() {
 			s.closeIdle()
 			c.sawClose(t)
 			return nothing
 		})},
-		{name: "2 a silent drop", says: []string{"(reused connection, idle ", " after getting it"}, run: pooled(func(_ *testing.T, _ *standInClient, s *standInStore) func() {
+		{name: "2 a silent drop", lost: true, says: []string{"(reused connection, idle ", " after getting it"}, run: pooled(func(_ *testing.T, _ *standInClient, s *standInStore) func() {
 			s.drop()
 			return nothing
 		})},
-		{name: "4 a new connection reset in the body", says: []string{"(new connection; failed "}, run: fresh(storeResetsInBody)},
-		{name: "5 a 503 with the body unread", says: []string{"(new connection; failed "}, run: fresh(storeRefuses)},
-		{name: "6 a reset that arrived and is not yet read", says: []string{"(reused connection, idle ", "; 0 of "}, run: pooled(func(_ *testing.T, c *standInClient, s *standInStore) func() {
+		{name: "4 a new connection reset in the body", midBody: true, lost: true, says: []string{"(new connection; failed "}, run: fresh(storeResetsInBody)},
+		{name: "4 every connection reset in the body", midBody: true, lost: true, says: []string{"(new connection; failed "}, run: fresh(storeResetsInBody, storeResetsInBody)},
+		{name: "5 a store that answers 503 with the body unread", lost: true, says: []string{"(new connection; failed "}, run: fresh(storeRefuses, storeRefuses)},
+		{name: "6 a reset that arrived and is not yet read", lost: true, says: []string{"(reused connection, idle ", "; 0 of "}, run: pooled(func(_ *testing.T, c *standInClient, s *standInStore) func() {
 			release := c.hold()
 			s.resetIdle()
 			return release
 		})},
-		{name: "8 a new connection reset after the handshake", says: []string{"(new connection; failed "}, run: fresh(storeResetsAfterHandshake)},
-		{name: "9a a new connection reset at its ClientHello", says: []string{"(no connection: TLS handshake failed after "}, run: fresh(storeResetsHello)},
-		{name: "9b a new connection reset after the server's handshake flight", run: fresh(storeResetsAfterFlight)},
-		{name: "10 a store that refuses connections", says: []string{"(no connection: connect failed after "}, run: func(t *testing.T, client *standInClient, store *standInStore, size int) []error {
+		{name: "8 a new connection reset after the handshake", lost: true, says: []string{"(new connection; failed "}, run: fresh(storeResetsAfterHandshake)},
+		{name: "9a a new connection reset at its ClientHello", lost: true, says: []string{"(no connection: TLS handshake failed after "}, run: fresh(storeResetsHello)},
+		{name: "9b a new connection reset after the server's handshake flight", lost: true, run: fresh(storeResetsAfterFlight)},
+		{name: "10 a store that refuses connections", lost: true, says: []string{"(no connection: connect failed after "}, run: func(t *testing.T, client *standInClient, store *standInStore, size int) []error {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			require.NoError(t, listener.Close())
@@ -476,10 +484,20 @@ func TestUploadResetCases(t *testing.T) {
 						for _, said := range tc.says {
 							require.ErrorContains(t, err, said)
 						}
+						read := bodyRead.FindStringSubmatch(err.Error())
+						require.NotNil(t, read, "%v", err)
+						require.Equal(t, strconv.Itoa(size.bytes), read[2], "the body's size")
+						// The store reset only once it had some of the
+						// body, so the transport had read some of it.
+						if tc.midBody {
+							require.NotEqual(t, "0", read[1], "body bytes read")
+						}
 					}
 				}
 				t.Logf("%s; store requests %d", &tally, store.received())
-				if tc.kept {
+				if tc.lost {
+					require.Equal(t, tally.made, tally.lost, "uploads lost")
+				} else {
 					require.Zero(t, tally.lost, "uploads lost")
 				}
 			})
