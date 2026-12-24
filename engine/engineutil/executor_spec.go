@@ -1304,6 +1304,14 @@ func (c *Client) setProxyEnvs(_ context.Context, state *execState) error {
 	}
 	// Last, so that an entry the container has with a fallback keeps it.
 	entries = append(entries, goModuleEnvNames...)
+	if state.origEnvMap["GOPRIVATE"] != "" {
+		// The go command defaults these two to GOPRIVATE. The engine's would
+		// send the modules the container calls private to a proxy or a public
+		// checksum database.
+		entries = slices.DeleteFunc(entries, func(entry string) bool {
+			return entry == "GONOPROXY" || entry == "GONOSUMDB"
+		})
+	}
 
 	handled := map[string]bool{}
 	for _, entry := range entries {

@@ -304,6 +304,14 @@ For example, to download Go modules from an internal proxy:
 docker run -e _DAGGER_ENGINE_SYSTEMENV_GOPROXY=https://artifactory.example.com/api/go/go ...
 ```
 
-The engine gives these variables to each container that it runs, including the containers of modules that you do not control. A module does not need a change to work in your network. If a container sets one of these variables itself, the engine does not replace it.
+The engine gives these variables to each container that it runs, including the containers of modules that you do not control. If a container sets one of these variables itself, the engine does not replace it. If a container sets `GOPRIVATE`, the engine also does not give it `GONOPROXY` and `GONOSUMDB`, because Go uses `GOPRIVATE` as their default.
 
-All code that runs on the engine can read these values, so do not put credentials in them. The values are not part of the cache key: a change to a value does not run a container again.
+:::warning
+All code that runs on the engine can read these values. Do not put credentials in them.
+:::
+
+The values are not part of the cache key: a change to a value does not run a container again.
+
+`GOPRIVATE` also tells Go not to use the proxy for the modules that it matches. Go then downloads them from their Git repositories. If your proxy serves these modules, also set `_DAGGER_ENGINE_SYSTEMENV_GONOPROXY=none`.
+
+Some modules set `GOPROXY` themselves. The engine does not change it for them. This includes the Go modules that `dagger.io/sdk/go` generates to build with `dagger/go`. For these modules, set `daggerGo = false` in the settings of the module's scope in `dagger.toml`, and then run `dagger generate`.

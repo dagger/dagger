@@ -678,6 +678,19 @@ echo "$2" > "$v/list"`, "sh", mod, version}).
 		require.NotContains(t, out, "leaked")
 	})
 
+	// The go command defaults GONOPROXY and GONOSUMDB to GOPRIVATE. The
+	// engine's would send the container's private modules to its proxy and
+	// their names to a public checksum database.
+	t.Run("the container's GOPRIVATE keeps its effect", func(ctx context.Context, t *testctx.T) {
+		const private = "github.com/acme/*"
+		out, err := core.NewQuery(inner).Container().From(golangImage).
+			WithEnvVariable("GOPRIVATE", private).
+			WithExec([]string{"go", "env", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOPROXY"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{private, private, private, settings["GOPROXY"]}, strings.Fields(out))
+	})
+
 	t.Run("the container's own setting wins", func(ctx context.Context, t *testctx.T) {
 		out, err := core.NewQuery(inner).Container().From(alpineImage).
 			WithEnvVariable("GOPROXY", "mine").
