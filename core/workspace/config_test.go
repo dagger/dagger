@@ -1578,12 +1578,12 @@ input = "dev"
 func TestServiceForwards(t *testing.T) {
 	t.Parallel()
 	input := []byte(`[forwards]
-"shop:web" = ["3000:http", "/tmp/shop.sock:http"]
+"shop:web" = ["3000:http", "9090:metrics"]
 "shop:api" = ["0:8080"]
 `)
 	cfg, err := ParseConfigAt(t.Context(), input, ".")
 	require.NoError(t, err)
-	require.Equal(t, []string{"3000:http", "/tmp/shop.sock:http"}, cfg.Forwards["shop:web"])
+	require.Equal(t, []string{"3000:http", "9090:metrics"}, cfg.Forwards["shop:web"])
 	roundtrip, err := ParseConfig(SerializeConfig(cfg))
 	require.NoError(t, err)
 	require.Equal(t, cfg.Forwards, roundtrip.Forwards)

@@ -94,7 +94,7 @@ type Config struct {
 	CheckGenerated *bool                  `json:"check-generated,omitempty" toml:"check-generated,omitempty"`
 	Env            map[string]EnvOverlay  `json:"env,omitempty" toml:"env"`
 	Ports          map[string]PortMapping `json:"ports,omitempty" toml:"ports,omitempty"`
-	// Forwards maps each service name to its LISTENER:ENDPOINT rules for dagger start.
+	// Forwards maps each service name to its HOST_PORT:ENDPOINT rules for dagger start.
 	Forwards map[string][]string `json:"forwards,omitempty" toml:"forwards,omitempty"`
 }
 

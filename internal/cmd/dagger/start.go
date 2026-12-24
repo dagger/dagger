@@ -29,7 +29,7 @@ var (
 
 func init() {
 	registerCommandArtifactFlags(startCmd)
-	startCmd.Flags().StringArrayVar(&startForwards, "forward", nil, "Forward `LISTENER:ENDPOINT` by service port or name (repeatable)")
+	startCmd.Flags().StringArrayVar(&startForwards, "forward", nil, "Forward `HOST_PORT:ENDPOINT` by service port or name (repeatable)")
 	startCmd.Flags().BoolVarP(&startListMode, "list", "l", false, "List available services")
 	startCmd.Flags().BoolVar(&startAllInterfaces, "all-interfaces", false, "Listen on all host interfaces (default 127.0.0.1)")
 }
@@ -71,14 +71,13 @@ var startCmd = &cobra.Command{
 				if startListMode {
 					return listArtifactSelection(ctx, dag, services, cmd)
 				}
-				return runServices(ctx, engineClient, services)
+				return runServices(ctx, dag, services)
 			},
 		)
 	},
 }
 
-func runServices(ctx context.Context, ec *client.Client, services *core.Artifacts) (rerr error) {
-	dag := ec.Dagger()
+func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifacts) (rerr error) {
 	ctx = artifactExecutionContext(ctx)
 	ctx, zoomSpan := Tracer().Start(ctx, "services", telemetry.Passthrough())
 	// The report uses this span's failure to include the cause and its logs.
@@ -101,6 +100,7 @@ func runServices(ctx context.Context, ec *client.Client, services *core.Artifact
 	if err != nil {
 		return err
 	}
+	query := core.NewQuery(dag)
 	targets := make([]startTarget, len(results))
 	for i, result := range results {
 		if result.Value == nil || result.Value.Type != "Service" {
@@ -111,38 +111,27 @@ func runServices(ctx context.Context, ec *client.Client, services *core.Artifact
 			return err
 		}
 		targets[i] = startTarget{
-			uri: result.Artifact.URI, path: strings.Join(result.Artifact.Path, "/"),
-			service: core.Ref[*core.Service](core.NewQuery(dag), result.Value.ID), endpoints: eps,
+			uri:       result.Artifact.URI,
+			path:      strings.Join(result.Artifact.Path, "/"),
+			service:   core.Ref[*core.Service](query, result.Value.ID),
+			endpoints: eps,
 		}
 	}
 	if err := configureStartForwards(cfg, targets, startForwards); err != nil {
 		return err
 	}
-	if err := prepareStartTargets(core.NewQuery(dag), targets); err != nil {
+
+	if err := reserveStartPorts(targets); err != nil {
 		return err
 	}
-
 	jobs, runCtx := errgroup.WithContext(ctx)
 	for _, target := range targets {
 		jobs.Go(func() (err error) {
 			serviceCtx, span := Tracer().Start(runCtx, target.uri, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, target.uri), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
 			defer telemetry.EndWithCause(span, &err)
-			urls, err := target.runLocalForwards(serviceCtx, jobs, ec)
+			urls, err := target.start(serviceCtx, query)
 			if err != nil {
 				return err
-			}
-			if len(target.endpoints) > 0 {
-				tunnel, err := core.NewQuery(dag).Host().Tunnel(target.tunnel, core.HostTunnelOpts{AllInterfaces: startAllInterfaces}).Start(serviceCtx)
-				if err != nil {
-					return err
-				}
-				for _, ep := range target.endpoints {
-					addr, err := tunnel.Address(serviceCtx, ep.Name)
-					if err != nil {
-						return err
-					}
-					urls = append(urls, ep.scheme(addr)+"://"+addr)
-				}
 			}
 			span.SetAttributes(attribute.StringSlice(telemetryattrs.ServiceURLsAttr, urls))
 			_, ready := Tracer().Start(serviceCtx, "ready "+strings.Join(urls, " "), trace.WithAttributes(attribute.StringSlice(telemetryattrs.ServiceURLsAttr, urls)))
@@ -158,32 +147,6 @@ func runServices(ctx context.Context, ec *client.Client, services *core.Artifact
 	return err
 }
 
-// Reserve fixed listeners before selecting any automatic host ports.
-func prepareStartTargets(query *core.Query, targets []startTarget) error {
-	claimed := map[int]string{}
-	for _, t := range targets {
-		for _, b := range t.forwards {
-			if b.port == 0 {
-				continue
-			}
-			if owner, taken := claimed[b.port]; taken {
-				return fmt.Errorf("%s: host port %d already mapped by %s", t.uri, b.port, owner)
-			}
-			if b.host == "" && !hostPortFree(b.port) {
-				return fmt.Errorf("%s: service needs port %d, which another process uses", t.uri, b.port)
-			}
-			claimed[b.port] = t.uri
-		}
-	}
-	for i := range targets {
-		if err := targets[i].prepare(query, claimed); err != nil {
-			return fmt.Errorf("%s: %w", targets[i].uri, err)
-		}
-	}
-	return nil
-}
-
-// Only automatic host ports can fall back to a free port.
 func automaticHostPort(uri string, ep startEndpoint, claimed map[int]string) (int, error) {
 	port := *ep.TCPPort
 	if owner, taken := claimed[port]; port != 0 && (taken || !hostPortFree(port)) {
@@ -201,7 +164,6 @@ func automaticHostPort(uri string, ep startEndpoint, claimed map[int]string) (in
 	return port, nil
 }
 
-// startEndpoint is an endpoint of a service that dagger start runs.
 type startEndpoint struct {
 	Name         string
 	TCPPort      *int

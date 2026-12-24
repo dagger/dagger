@@ -18,7 +18,7 @@ The adjacent [`dagger.lock`](./dagger-lock.mdx) records the resolved references 
 | --- | --- | --- |
 | `modules` | table | Installed modules, keyed by install name. See [`[modules.<name>]`](#modulesname). |
 | `sdks` | table | Installed SDK providers and their generation scopes. See [`[sdks.<name>]`](#sdksname). |
-| `forwards` | table | Host ports and Unix sockets, keyed by service. See [`[forwards]`](#forwards). |
+| `forwards` | table | Host ports, keyed by service. See [`[forwards]`](#forwards). |
 | `ports` | table | Host port mappings for services, keyed by host port. See [`[ports.<port>]`](#portsport). |
 | `env` | table | Named environment overlays. See [`[env.<name>]`](#envname). |
 | `ignore` | array | Path patterns excluded when loading the workspace. |
@@ -142,18 +142,17 @@ contains only clients passes an empty name to the SDK.
 
 ## `[forwards]`
 
-Set the default listeners for each service that [`dagger start`](../../using/services.mdx#choose-a-host-port-or-unix-socket) runs. Each key is a service path in the form `<module>:<service>`. Each value is a list of `LISTENER:ENDPOINT` rules.
+Set default host ports for [`dagger start`](../../using/services.mdx#choose-a-host-port). Each key is a service path in the form `<module>:<service>`. Give each service one or more `HOST_PORT:ENDPOINT` rules.
 
 ```toml
 [forwards]
 "shop:web" = ["3000:http", "9090:metrics"]
-"shop:db" = ["/tmp/shop.sock:5432"]
+"shop:db" = ["5433:5432"]
 ```
 
-- For `LISTENER`, use a host TCP port, an IP address and port (such as `127.0.0.1:3000` or `[::1]:3000`), or an absolute Unix socket path. Use port `0` for a free port. Addresses outside the local loopback interface require `--all-interfaces`.
-- For `ENDPOINT`, use the endpoint name or the service's TCP port. Use the name if the endpoint has no TCP port. The endpoint must permit the requested type of connection and port.
+Use an endpoint name or a TCP port after the colon. Use the name if the endpoint has no TCP port. Set the host port to `0` for a free port.
 
-For each service in this table, Dagger forwards only the listed endpoints. Use `--forward` to replace the listeners for one endpoint for one run. For example, `--forward 4000:http` leaves `metrics` on port `9090`.
+Dagger forwards only the listed endpoints for each configured service. For one run, `--forward 4000:http` moves `http` to port 4000 and keeps `metrics` on port 9090.
 
 Use either `[forwards]` or `[ports.<port>]` for each service.
 
@@ -176,7 +175,7 @@ backendPort = 8080
 
 The endpoint can have any name. `dagger start` skips UDP and IP-only endpoints. Exactly one remaining endpoint must expose TCP port `8080`. If none does, expose the port in the module or change `backendPort` to a port the service exposes.
 
-To change the host port for one run, use [`dagger start --forward`](../../using/services.mdx#choose-a-host-port-or-unix-socket).
+To change the host port for one run, use [`dagger start --forward`](../../using/services.mdx#choose-a-host-port).
 
 ## `[env.<name>]`
 

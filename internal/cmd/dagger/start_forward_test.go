@@ -1,6 +1,7 @@
 package daggercmd
 
 import (
+	"fmt"
 	"testing"
 
 	"dagger.io/dagger/core"
@@ -8,40 +9,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestParseStartForward(t *testing.T) {
-	for _, tc := range []struct {
-		rule string
-		want startForward
-	}{
-		{"8080:80", startForward{port: 8080, endpoint: "80"}},
-		{"0:http", startForward{endpoint: "http"}},
-		{"127.0.0.1:8080:http", startForward{host: "127.0.0.1", port: 8080, endpoint: "http"}},
-		{"[::1]:0:http", startForward{host: "::1", endpoint: "http"}},
-		{"/tmp/web:dev.sock:http", startForward{path: "/tmp/web:dev.sock", endpoint: "http"}},
-	} {
-		got, err := parseStartForward(tc.rule)
-		require.NoError(t, err)
-		require.Equal(t, tc.want, got)
-	}
-	for _, rule := range []string{"", ":http", "8080:", "8080", "-1:http", "65536:80", "localhost:abc:http", "relative.sock:http", "unix://1234:http"} {
-		_, err := parseStartForward(rule)
-		require.Error(t, err, rule)
-	}
-}
-
 func TestStartForwardResolution(t *testing.T) {
 	port := 80
 	targets := []startTarget{{uri: "web", path: "web", endpoints: []startEndpoint{
 		{Name: "http", TCPPort: &port, ForwardLevel: core.ForwardLevelAnyProtocol},
-		{Name: "admin", ForwardLevel: core.ForwardLevelAnyProtocol},
+		{Name: "1234", ForwardLevel: core.ForwardLevelAnyProtocol},
 		{Name: "raw", TCPPort: &port, ForwardLevel: core.ForwardLevelIp},
 	}}}
+	for _, rule := range []string{"80", "80:", "-1:http", "65536:80", "/tmp/web.sock:http"} {
+		_, _, err := resolveStartForward(targets, rule)
+		require.ErrorContains(t, err, "HOST_PORT:ENDPOINT", rule)
+	}
 	_, b, err := resolveStartForward(targets, "0:80")
 	require.NoError(t, err)
 	require.Equal(t, "http", b.ep.Name)
-	_, b, err = resolveStartForward(targets, "8081:admin")
+	_, b, err = resolveStartForward(targets, "8081:1234")
 	require.NoError(t, err)
-	require.Equal(t, "admin", b.ep.Name)
+	require.Equal(t, "1234", b.ep.Name)
 	_, _, err = resolveStartForward(targets, "80:raw")
 	require.ErrorContains(t, err, "IP")
 	_, _, err = resolveStartForward(targets, "0:missing")
@@ -50,9 +34,6 @@ func TestStartForwardResolution(t *testing.T) {
 		_, _, err = resolveStartForward(append(targets, targets[0]), rule)
 		require.ErrorContains(t, err, "ambiguous")
 	}
-	targets[0].endpoints[0].ForwardLevel = core.ForwardLevelTcpAnyPort
-	_, _, err = resolveStartForward(targets, "/tmp/web.sock:http")
-	require.ErrorContains(t, err, "requires TCP")
 	targets[0].endpoints[0].ForwardLevel = core.ForwardLevelTcpSamePort
 	_, _, err = resolveStartForward(targets, "0:http")
 	require.ErrorContains(t, err, "same TCP port")
@@ -70,12 +51,11 @@ func TestStartForwardOverrides(t *testing.T) {
 
 	err := configureStartForwards(cfg, targets, []string{"4000:8080", "0:http"})
 	require.NoError(t, err)
-	rules := targets[0].forwards
-	require.Len(t, rules, 3)
-	require.Equal(t, "metrics", rules[2].ep.Name)
-	require.Equal(t, 9090, rules[2].port)
-	require.Equal(t, 4000, rules[0].port)
-	require.Equal(t, 0, rules[1].port)
+	var got []string
+	for _, f := range targets[0].forwards {
+		got = append(got, fmt.Sprintf("%d:%s", f.port, f.ep.Name))
+	}
+	require.ElementsMatch(t, []string{"4000:http", "0:http", "9090:metrics"}, got)
 
 	cfg.Forwards = nil
 	cfg.Ports = map[string]workspace.PortMapping{"3000": {BackendService: "shop:web", BackendPort: 8080}}
@@ -96,4 +76,11 @@ func TestStartForwardDefaults(t *testing.T) {
 	cfg.Ports["3001"] = workspace.PortMapping{BackendService: "shop:web", BackendPort: 80}
 	_, err = startDefaults(cfg, "shop/web")
 	require.ErrorContains(t, err, "multiple forwarding configurations")
+}
+
+func TestStartForwardEmptyList(t *testing.T) {
+	cfg := &workspace.Config{Forwards: map[string][]string{"web": {}}}
+	port := 80
+	targets := []startTarget{{path: "web", endpoints: []startEndpoint{{Name: "http", TCPPort: &port}}}}
+	require.ErrorContains(t, configureStartForwards(cfg, targets, nil), "no endpoints")
 }

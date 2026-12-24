@@ -42,7 +42,7 @@ curl http://127.0.0.1:8080
 
 Dagger tries to use the service's TCP port on the host. If that port is busy, Dagger selects a free port when the service allows it. If the service requires that exact port, startup fails. To set workspace defaults, add [forwarding rules to `dagger.toml`](../reference/config-files/dagger-toml.mdx#forwards).
 
-## Choose a host port or Unix socket
+## Choose a host port
 
 Use `--forward` to change the host port for one run. The host port comes first. This command forwards host port 3000 to port 8080 on `web`.
 
@@ -62,18 +62,6 @@ If `web` exposes port 8080 as `http`, use the name instead of the port number. S
 dagger start web --forward 0:http
 ```
 
-If the endpoint permits Unix sockets, use an absolute path for the listener.
-
-```shell
-dagger start web --forward /tmp/web.sock:http
-```
-
-In another terminal, connect to the socket.
-
-```shell
-curl --unix-socket /tmp/web.sock http://localhost/
-```
-
 Repeat `--forward` to add more listeners. Each rule must match exactly one endpoint across the selected services. If two services have an endpoint named `http`, select one service or use its port number.
 
 A flag replaces the workspace defaults for that endpoint only. Without workspace defaults, Dagger still forwards the other TCP endpoints automatically.
@@ -86,7 +74,7 @@ By default, only programs on the local machine can connect. Use `--all-interface
 dagger start web --all-interfaces
 ```
 
-This opens the forwarded TCP ports on all host interfaces unless a rule specifies an IP address. Dagger still prints a local address. On another machine, replace `127.0.0.1` with the host's network address.
+This opens the forwarded TCP ports on all host interfaces. Dagger still prints a local address. On another machine, replace `127.0.0.1` with the host's network address.
 
 ## Use a server already running on the host {#host-to-container-networking}
 

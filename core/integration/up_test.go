@@ -840,38 +840,18 @@ func (UpSuite) TestStartForward(ctx context.Context, t *testctx.T) {
 	env, err := upTestEnv(t, c)
 	require.NoError(t, err)
 
-	t.Run("forward an endpoint without a port", func(ctx context.Context, t *testctx.T) {
-		// Only the named endpoint is available. The server still uses port 80.
-		out, err := env.WithWorkdir("hello-with-services-dang").
-			WithNewFile("dagger.json", `{"name":"hello-with-services-dang","engineVersion":"latest","sdk":{"source":"dang"}}`).
-			WithNewFile("main.dang", `type HelloWithServicesDang {
+	web := env.WithWorkdir("hello-with-services-dang").
+		WithNewFile("dagger.json", `{"name":"hello-with-services-dang","engineVersion":"latest","sdk":{"source":"dang"}}`).
+		WithNewFile("main.dang", `type HelloWithServicesDang {
   @up
   pub web: Service! {
     service.withEndpoint("preview", container.from("nginx:alpine")
       .withExposedPort(80).asService.endpointByName("tcp-80").withoutTcpPort)
   }
-}`).
-			WithExec([]string{"apk", "add", "curl"}).
-			WithExec([]string{"sh", "-ec", `
-dagger --progress=plain start web --forward 0:preview --forward /tmp/web.sock:preview >/tmp/start.log 2>&1 &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true; cat /tmp/start.log' EXIT
-i=0
-until grep -q 'ready .*http://127.0.0.1:' /tmp/start.log; do
-    kill -0 "$pid"
-    i=$((i+1))
-    [ "$i" -lt 180 ]
-    sleep 1
-done
-url=$(grep 'ready ' /tmp/start.log | grep -o 'http://127\.0\.0\.1:[0-9]*' | head -1)
-curl -fsS --max-time 10 "$url" | grep 'Welcome to nginx'
-curl -fsS --max-time 10 --unix-socket /tmp/web.sock http://localhost/ | grep 'Welcome to nginx'
-kill -INT "$pid"
-wait "$pid" || true
-test ! -e /tmp/web.sock
-`}).CombinedOutput(ctx)
-		require.NoError(t, err, out)
-	})
+}`)
+	_, err = web.With(daggerUpVerify("web --forward 8080:preview", "http://127.0.0.1:8080", "nginx", "OK", 120)).Sync(ctx)
+	require.NoError(t, err)
+
 	workspace := env.WithNewFile("dagger.toml", `[modules.hello-with-services-dang]
 source = "hello-with-services-dang"
 up.skip = ["redis", "infra/database"]
@@ -884,9 +864,8 @@ up.skip = ["redis", "infra/database"]
 		{"override the listener by name", "--forward 4000:tcp-80", "4000"},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
-			out, err := workspace.With(daggerUpVerify(tc.args, "http://127.0.0.1:"+tc.port, "nginx", "OK: forwarded", 120)).CombinedOutput(ctx)
+			_, err := workspace.With(daggerUpVerify(tc.args, "http://127.0.0.1:"+tc.port, "nginx", "OK: forwarded", 120)).Sync(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "OK: forwarded")
 		})
 	}
 }

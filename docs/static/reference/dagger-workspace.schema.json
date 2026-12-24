@@ -57,7 +57,7 @@
             "type": "array"
           },
           "type": "object",
-          "description": "Forwards maps each service name to its LISTENER:ENDPOINT rules for dagger start."
+          "description": "Forwards maps each service name to its HOST_PORT:ENDPOINT rules for dagger start."
         }
       },
       "additionalProperties": false,
