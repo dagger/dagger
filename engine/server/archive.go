@@ -648,7 +648,12 @@ func (srv *Server) serveArchiveCallClosure(w http.ResponseWriter, r *http.Reques
 		return writeArchiveFailure(w, &archive.Failure{Kind: archive.FailureIO, Err: err})
 	}
 	defer db.Close()
-	rows, missing, err := db.CallClosure(r.Context(), m.TraceID, q.Digests, q.Known, clientdb.HighWater{Spans: cut.Spans, Logs: cut.Logs, Metrics: cut.Metrics})
+	known := make(map[string]bool, len(q.Known))
+	for _, digest := range q.Known {
+		known[digest] = true
+	}
+	rows, missing, err := db.CallClosure(r.Context(), m.TraceID, q.Digests, func(digest string) bool { return known[digest] },
+		clientdb.HighWater{Spans: cut.Spans, Logs: cut.Logs, Metrics: cut.Metrics})
 	if err != nil {
 		return writeArchiveFailure(w, &archive.Failure{Kind: archive.FailureIO, Err: err})
 	}
