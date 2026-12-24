@@ -3067,34 +3067,6 @@ func (c *Cache) SyncResultSnapshotOwnerLeases(ctx context.Context, res AnyResult
 	return c.syncResultSnapshotLeases(ctx, shared)
 }
 
-func (c *Cache) desiredImportedOwnerLeaseIDs(ctx context.Context) (map[string]struct{}, error) {
-	if c == nil {
-		return nil, nil
-	}
-
-	read := c.readGraphAs(workUpkeep)
-	results := make([]*sharedResult, 0, len(c.resultsByID))
-	for _, res := range c.resultsByID {
-		if res != nil {
-			results = append(results, res)
-		}
-	}
-	read.Unlock()
-
-	desired := make(map[string]struct{})
-	for _, res := range results {
-		links, err := desiredSnapshotLinksForResult(ctx, res, false)
-		if err != nil {
-			return nil, err
-		}
-		for _, link := range links {
-			desired[resultSnapshotLeaseID(res.id, link.Role, link.OutputPath)] = struct{}{}
-		}
-	}
-
-	return desired, nil
-}
-
 func prepareCacheDBs(ctx context.Context, dbPath string, blobBacked bool) (*sql.DB, *persistdb.Queries, error) {
 	// for now, it's okay if an engine loses its cache after a catastrophic
 	// crash (it's just a cache afterall), we'll take the better performance.

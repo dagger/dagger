@@ -373,10 +373,6 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			return fmt.Errorf("hydrate snapshot metadata: %w", err)
 		}
 
-		desiredLeaseIDs, err := c.desiredImportedOwnerLeaseIDs(ctx)
-		if err != nil {
-			return err
-		}
 		readHold := c.readGraphAs(workUpkeep)
 		results := make([]*sharedResult, 0, len(c.resultsByID))
 		for _, res := range c.resultsByID {
@@ -385,12 +381,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 		readHold.Unlock()
-		type ownerLeaseAttach struct {
-			resultID sharedResultID
-			key      snapshotOwnerKey
-			refKey   string
-		}
-		var attaches []ownerLeaseAttach
+		var owners []bkcache.OwnerLease
 		for _, res := range results {
 			links, err := desiredSnapshotLinksForResult(ctx, res, false)
 			if err != nil {
@@ -406,24 +397,24 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 					continue
 				}
 				seen[key] = struct{}{}
-				attaches = append(attaches, ownerLeaseAttach{resultID: res.id, key: key, refKey: link.RefKey})
+				owners = append(owners, bkcache.OwnerLease{LeaseID: resultSnapshotLeaseIDForKey(res.id, key), SnapshotID: link.RefKey})
 			}
 		}
+		// The leases a clean stop left are whole, and only read.
+		unheld, stale, err := c.snapshotManager.RestoreOwnerLeases(ctx, owners)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errOwnerLeaseReconciliation, err)
+		}
 		// Each owner lease is its own, so leases attach on all cores.
-		if err := forEachIndexParallel(len(attaches), func(i int) error {
-			attach := attaches[i]
-			if err := c.snapshotManager.AttachLease(
-				ctx,
-				resultSnapshotLeaseIDForKey(attach.resultID, attach.key),
-				attach.refKey,
-			); err != nil {
-				return fmt.Errorf("attach imported result %d owner lease %q: %w", attach.resultID, attach.key.Role, err)
+		if err := forEachIndexParallel(len(unheld), func(i int) error {
+			if err := c.snapshotManager.AttachLease(ctx, unheld[i].LeaseID, unheld[i].SnapshotID); err != nil {
+				return fmt.Errorf("attach imported owner lease %q: %w", unheld[i].LeaseID, err)
 			}
 			return nil
 		}); err != nil {
 			return err
 		}
-		if err := c.snapshotManager.DeleteStaleDaggerOwnerLeases(ctx, desiredLeaseIDs); err != nil {
+		if err := c.snapshotManager.RemoveLeases(ctx, stale); err != nil {
 			return fmt.Errorf("%w: %w", errOwnerLeaseReconciliation, err)
 		}
 	}
