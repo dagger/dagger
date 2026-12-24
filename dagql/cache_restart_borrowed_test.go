@@ -134,6 +134,9 @@ func testCacheRestartBorrowedSnapshot(t *testing.T, leftover bool) {
 
 // A link that a restart marks borrowed gets its lease when the result later
 // has to own the snapshot.
+//
+// It does not run in parallel: it shares persistRetryDecodeSnapshotID, which
+// names the snapshot of every persistRetryDecodeObj, with the decode tests.
 func TestCacheRestartBorrowedSnapshotLinkBecomesOwned(t *testing.T) {
 	ctx := cacheTestContext(t.Context())
 	dbPath := filepath.Join(t.TempDir(), "cache.db")
