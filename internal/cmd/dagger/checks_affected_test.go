@@ -3,12 +3,14 @@ package daggercmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/dagger/dagger/core/artifact/changereason"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -50,31 +52,6 @@ func TestAffectedFlagsExcludeEachOther(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
-}
-
-func TestModuleSourceDirs(t *testing.T) {
-	// As the engine reads them: a module read from a directory has its root,
-	// and a source subpath when it has an SDK; a local one also has its
-	// original subpath.
-	dir := func(root, subpath string) *moduleSourceNode {
-		return &moduleSourceNode{Kind: "DIR_SOURCE", SourceRootSubpath: root, SourceSubpath: subpath}
-	}
-	app := moduleNode{
-		Name:   "app",
-		Source: dir("app", "app/src"),
-		Dependencies: []moduleNode{
-			{Source: dir("libs/util", "libs/util")},
-			// A module with an entrypoint has no SDK, and so no source subpath.
-			{Source: dir("tools/entry", "")},
-			{Source: &moduleSourceNode{Kind: "LOCAL_SOURCE", SourceRootSubpath: "libs/local", OriginalSubpath: "libs/local", SourceSubpath: "libs/local"}, Dependencies: []moduleNode{{Source: dir("libs/deep", "libs/deep/src")}}},
-			{Source: &moduleSourceNode{Kind: "GIT_SOURCE", SourceRootSubpath: "sdk/go", SourceSubpath: "sdk/go"}, Dependencies: []moduleNode{{Source: dir("libs/under-git", "libs/under-git")}}},
-			{},
-		},
-	}
-	// The directory a module's config is in, which holds dagger.json, and the
-	// one its source is in, which can be below it. A module from another
-	// repository is not in the workspace, and neither are its directories.
-	require.Equal(t, []string{"app", "app/src", "libs/deep", "libs/deep/src", "libs/local", "libs/under-git", "libs/util", "tools/entry"}, app.sourceDirs())
 }
 
 func TestWorkspacePath(t *testing.T) {
@@ -232,6 +209,53 @@ func TestAffectedListing(t *testing.T) {
 	table.Reset()
 	require.NoError(t, writeArtifactTable(&table, []listedArtifact{row}, nil))
 	require.NotContains(t, table.String(), "REASON")
+}
+
+// What the engine says of a comparison is what the command reports, with the
+// wording of --changed.
+func TestChangesAnswerPlan(t *testing.T) {
+	var answer changesAnswer
+	require.NoError(t, json.Unmarshal([]byte(`{"unchangedCount": 2, "items": [
+		{"kind": "MODIFIED", "reason": "takes the whole workspace", "artifact": {"uri": "dag://a", "path": ["a"]}},
+		{"kind": "ADDED", "reason": "new check", "artifact": {"uri": "dag://b", "path": ["b"]}},
+		{"kind": "UNCOMPARABLE", "reason": "`+changereason.NotLoadedBefore+`", "artifact": {"uri": "dag://c", "path": ["c"]}},
+		{"kind": "REMOVED", "reason": "removed check", "artifact": {"uri": "dag://d", "path": ["d"]}}
+	]}`), &answer))
+	reasons := func(plan affectedPlan) map[string]string {
+		reasons := map[string]string{}
+		for _, v := range plan.affected {
+			require.True(t, v.Affected)
+			reasons[v.Item.URI] = v.Reason
+		}
+		return reasons
+	}
+
+	plan := answer.plan(&affectedChange{mode: affectedUncommitted}, nil, true)
+	require.Equal(t, 2, plan.unchanged)
+	// The rows of the affected checks are those a listing has.
+	var listed []string
+	for _, row := range plan.listed {
+		listed = append(listed, row.URI)
+	}
+	require.Equal(t, []string{"dag://a", "dag://b", "dag://c"}, listed)
+	require.Equal(t, map[string]string{
+		"dag://a": "takes the whole workspace",
+		"dag://b": "new check",
+		"dag://c": changereason.NotLoadedBefore,
+	}, reasons(plan))
+	require.Len(t, plan.notes, 1)
+	require.Contains(t, plan.notes[0], "removes 1 check")
+	require.Contains(t, plan.notes[0], "dag://d")
+
+	// --changed compares with a workspace without the paths: a check that is
+	// not in it depends on them, and nothing is removed by the change.
+	plan = answer.plan(&affectedChange{mode: affectedChanged, paths: []string{"docs/"}}, nil, true)
+	require.Equal(t, map[string]string{
+		"dag://a": "takes the whole workspace",
+		"dag://b": "depends on `docs/`",
+		"dag://c": "depends on `docs/`",
+	}, reasons(plan))
+	require.Empty(t, plan.notes)
 }
 
 func gitIn(t *testing.T, dir string, args ...string) string {

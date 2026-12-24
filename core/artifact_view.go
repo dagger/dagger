@@ -61,6 +61,11 @@ type artifactViewRule struct {
 	UniqueType bool
 }
 
+func (r artifactViewRule) equal(other artifactViewRule) bool {
+	return r.MatrixKeys == other.MatrixKeys && r.Dimension == other.Dimension && r.Type == other.Type &&
+		r.UniqueType == other.UniqueType && slices.Equal(r.Keys, other.Keys)
+}
+
 type artifactViewState struct {
 	Rules []artifactViewRule
 	Paths []artifactViewPath

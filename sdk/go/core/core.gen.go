@@ -1434,6 +1434,301 @@ func (r *Artifact) AsNode() Node {
 	}
 }
 
+// One affected or removed artifact from an artifact comparison.
+type ArtifactChange struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id     *ID
+	kind   *ArtifactChangeKind
+	reason *string
+}
+
+func (r *ArtifactChange) WithGraphQLQuery(q *querybuilder.Selection) *ArtifactChange {
+	return &ArtifactChange{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ArtifactChange that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ArtifactChange) withLoadedID(q *querybuilder.Selection, id ID) *ArtifactChange {
+	return &ArtifactChange{query: q, id: &id}
+}
+
+// The artifact from this selection (for MODIFIED, ADDED, UNCOMPARABLE) or from the baseline selection (for REMOVED).
+func (r *ArtifactChange) Artifact() *Artifact {
+	q := r.query.Select("artifact")
+
+	return &Artifact{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// A unique identifier for this ArtifactChange.
+func (r *ArtifactChange) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ArtifactChange) XXX_GraphQLType() string {
+	return "ArtifactChange"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ArtifactChange) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ArtifactChange) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ArtifactChange) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// How this artifact changed relative to the baseline selection.
+func (r *ArtifactChange) Kind(ctx context.Context) (ArtifactChangeKind, error) {
+	if r.kind != nil {
+		return *r.kind, nil
+	}
+	q := r.query.Select("kind")
+
+	var response ArtifactChangeKind
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A concise explanation of why this artifact is included in the comparison.
+func (r *ArtifactChange) Reason(ctx context.Context) (string, error) {
+	if r.reason != nil {
+		return *r.reason, nil
+	}
+	q := r.query.Select("reason")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this ArtifactChange as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ArtifactChange) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// The result of comparing two artifact selections.
+type ArtifactChanges struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	affectedCount  *int
+	id             *ID
+	removedCount   *int
+	unchangedCount *int
+}
+
+func (r *ArtifactChanges) WithGraphQLQuery(q *querybuilder.Selection) *ArtifactChanges {
+	return &ArtifactChanges{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ArtifactChanges that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ArtifactChanges) withLoadedID(q *querybuilder.Selection, id ID) *ArtifactChanges {
+	return &ArtifactChanges{query: q, id: &id}
+}
+
+// Artifacts in this selection that are modified, added, or could not be compared. Evaluated values run in this selection's workspace.
+func (r *ArtifactChanges) Affected() *Artifacts {
+	q := r.query.Select("affected")
+
+	return &Artifacts{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Number of artifacts in this selection that are modified, added, or uncomparable.
+func (r *ArtifactChanges) AffectedCount(ctx context.Context) (int, error) {
+	if r.affectedCount != nil {
+		return *r.affectedCount, nil
+	}
+	q := r.query.Select("affectedCount")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this ArtifactChanges.
+func (r *ArtifactChanges) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ArtifactChanges) XXX_GraphQLType() string {
+	return "ArtifactChanges"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ArtifactChanges) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ArtifactChanges) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ArtifactChanges) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Detailed entries for every affected and removed artifact, in selection order.
+func (r *ArtifactChanges) Items(ctx context.Context) ([]ArtifactChange, error) {
+	q := r.query.Select("items")
+
+	q = q.Select("id")
+
+	type items struct {
+		Id ID
+	}
+
+	convert := func(fields []items) []ArtifactChange {
+		out := []ArtifactChange{}
+
+		for i := range fields {
+			val := ArtifactChange{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "ArtifactChange")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []items
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
+// Artifacts present in the baseline selection that are absent from this selection, excluding modules that failed to load in this selection.
+func (r *ArtifactChanges) Removed() *Artifacts {
+	q := r.query.Select("removed")
+
+	return &Artifacts{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Number of artifacts removed from the baseline selection.
+func (r *ArtifactChanges) RemovedCount(ctx context.Context) (int, error) {
+	if r.removedCount != nil {
+		return *r.removedCount, nil
+	}
+	q := r.query.Select("removedCount")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Number of artifacts in this selection whose inputs match the baseline.
+func (r *ArtifactChanges) UnchangedCount(ctx context.Context) (int, error) {
+	if r.unchangedCount != nil {
+		return *r.unchangedCount, nil
+	}
+	q := r.query.Select("unchangedCount")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this ArtifactChanges as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ArtifactChanges) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
 type ArtifactDimension struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -2065,6 +2360,20 @@ func (r *Artifacts) AsServices(ctx context.Context) ([]Service, error) {
 	}
 
 	return convert(response), nil
+}
+
+// Compare this selection against an earlier selection. An artifact is unchanged when nothing it is made from differs between the two selections. Today, checks and generators are built without running them, while other artifact types call the module functions that return them.
+//
+// Experimental: Artifact comparison APIs are likely to change.
+func (r *Artifacts) Changes(from *Artifacts) *ArtifactChanges {
+	assertNotNil("from", from)
+	q := r.query.Select("changes")
+	q = q.Arg("from", from)
+
+	return &ArtifactChanges{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
@@ -26602,6 +26911,77 @@ const (
 
 	// The loop failed; snapshot holds the completed prefix. Resume retries.
 	AgentStateFailed AgentState = "FAILED"
+)
+
+// How an artifact differs between two artifact selections.
+type ArtifactChangeKind string
+
+func (ArtifactChangeKind) IsEnum() {}
+
+func (v ArtifactChangeKind) Name() string {
+	switch v {
+	case ArtifactChangeKindModified:
+		return "MODIFIED"
+	case ArtifactChangeKindAdded:
+		return "ADDED"
+	case ArtifactChangeKindRemoved:
+		return "REMOVED"
+	case ArtifactChangeKindUncomparable:
+		return "UNCOMPARABLE"
+	default:
+		return ""
+	}
+}
+
+func (v ArtifactChangeKind) Value() string {
+	return string(v)
+}
+
+func (v *ArtifactChangeKind) MarshalJSON() ([]byte, error) {
+	if *v == "" {
+		return []byte(`""`), nil
+	}
+	name := v.Name()
+	if name == "" {
+		return nil, fmt.Errorf("invalid enum value %q", *v)
+	}
+	return json.Marshal(name)
+}
+
+func (v *ArtifactChangeKind) UnmarshalJSON(dt []byte) error {
+	var s string
+	if err := json.Unmarshal(dt, &s); err != nil {
+		return err
+	}
+	switch s {
+	case "":
+		*v = ""
+	case "ADDED":
+		*v = ArtifactChangeKindAdded
+	case "MODIFIED":
+		*v = ArtifactChangeKindModified
+	case "REMOVED":
+		*v = ArtifactChangeKindRemoved
+	case "UNCOMPARABLE":
+		*v = ArtifactChangeKindUncomparable
+	default:
+		return fmt.Errorf("invalid enum value %q", s)
+	}
+	return nil
+}
+
+const (
+	// Something the artifact is made from differs from the baseline.
+	ArtifactChangeKindModified ArtifactChangeKind = "MODIFIED"
+
+	// The baseline selection does not have the artifact.
+	ArtifactChangeKindAdded ArtifactChangeKind = "ADDED"
+
+	// Only the baseline selection has the artifact.
+	ArtifactChangeKindRemoved ArtifactChangeKind = "REMOVED"
+
+	// The two could not be compared, so the artifact counts as affected.
+	ArtifactChangeKindUncomparable ArtifactChangeKind = "UNCOMPARABLE"
 )
 
 type ArtifactDimensionKind string

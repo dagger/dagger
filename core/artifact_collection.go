@@ -415,7 +415,10 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(discovery.rules) == 0 {
+	// Items that were listed under these key filters have the view that the
+	// listing built. It could not be built again from them, as expanding an item
+	// evaluates no collection.
+	if len(discovery.rules) == 0 || a.listedUnder(discovery.rules) {
 		return a.expand(ctx, artifactCollectionKeys)
 	}
 	ctx = dagql.WithResultScope(ctx, nil)
@@ -431,12 +434,18 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 		filters = append(filters, ArtifactDimensionFilter{Dimension: rule.Dimension, Keys: rule.Keys, MatrixKeys: rule.MatrixKeys})
 	}
 	rootsCtx := withArtifactReceivers(discoveryCtx)
+	// Items being picked from by further keys evaluate no collection either, so
+	// all of theirs are found from the roots.
+	fromItems := slices.ContainsFunc(a.Entries, (*Artifact).IsCollectionItem)
 	for _, root := range roots {
 		if !a.matchesAbsenceFilters(root.DimensionDefinitions()) {
 			continue
 		}
 		if !slices.ContainsFunc(filters, func(filter ArtifactDimensionFilter) bool {
 			dimension := root.Node.CollectionDimension
+			if fromItems {
+				return dimensionMatches(dimension, filter.Dimension)
+			}
 			return filter.Dimension == dimension.Identifier && filter.Dimension != dimension.CollectionType
 		}) {
 			continue
@@ -461,6 +470,14 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 		entry.View = view
 	}
 	return expanded, nil
+}
+
+// listedUnder reports whether every entry is an item that was listed under
+// rules, and so has the view of that listing.
+func (a *Artifacts) listedUnder(rules []artifactViewRule) bool {
+	return len(a.Entries) > 0 && !slices.ContainsFunc(a.Entries, func(entry *Artifact) bool {
+		return entry.View == nil || !slices.EqualFunc(entry.View.state.Rules, rules, artifactViewRule.equal)
+	})
 }
 
 // artifactCollectionKeyFunc evaluates a collection receiver, never the item or leaf.

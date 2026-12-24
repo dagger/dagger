@@ -120,7 +120,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		}).View(AllVersion).Doc("The GraphQL type name of the artifact value.").DoNotCacheRead(readsArtifact),
 		dagql.Func("loadError", s.loadError).Doc("A module load failure, or an empty string if discovery succeeded.").DoNotCacheRead(readsArtifact),
 		dagql.Func("arguments", s.arguments).Doc("The arguments accepted by the artifact field."),
-		dagql.Func("description", s.description).Doc("The description of the field that supplies this artifact."),
+		dagql.Func("description", s.description).Doc("The description of the field that supplies this artifact.").DoNotCacheRead(readsArtifact),
 		dagql.Func("workspace", s.artifactWorkspace).Doc("The workspace this artifact was discovered in; its address is relative to it. Null for an artifact without a workspace, such as one of an LLM's bound tool objects (see LLM.artifacts).").DoNotCacheRead(readsArtifact),
 		dagql.Func("uri", s.artifactURI).View(AllVersion).
 			Doc("The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.").
@@ -139,6 +139,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			View(AllVersion).
 			Doc("The keys that select this row in its matrix."),
 	}.Install(srv)
+	s.installChanges(srv)
 	artifactClass.Extend(dagql.FieldSpec{
 		Name: "value", Type: nodeInterfaceType{}, Args: dagql.NewInputSpecs(dagql.InputSpec{Name: "arguments", Type: core.JSON{}, Default: core.JSON("{}"), Description: "Field arguments as a JSON object."}),
 		Description: "Evaluate the target in the workspace that supplied this artifact.",

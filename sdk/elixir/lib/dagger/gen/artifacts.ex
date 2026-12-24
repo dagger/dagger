@@ -131,6 +131,24 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
+  Compare this selection against an earlier selection. An artifact is unchanged when nothing it is made from differs between the two selections. Today, checks and generators are built without running them, while other artifact types call the module functions that return them.
+
+  > #### Experimental {: .warning}
+  >
+  > "Artifact comparison APIs are likely to change."
+  """
+  @spec changes(t(), Dagger.Artifacts.t()) :: Dagger.ArtifactChanges.t()
+  def changes(%__MODULE__{} = artifacts, from) do
+    query_builder =
+      artifacts.query_builder |> QB.select("changes") |> QB.put_arg("from", Dagger.ID.id!(from))
+
+    %Dagger.ArtifactChanges{
+      query_builder: query_builder,
+      client: artifacts.client
+    }
+  end
+
+  @doc """
   List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
   """
   @spec dimension_definitions(t()) :: {:ok, [Dagger.ArtifactDimension.t()]} | {:error, term()}
