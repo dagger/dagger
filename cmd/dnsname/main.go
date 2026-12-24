@@ -31,6 +31,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"strings"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
@@ -70,7 +72,10 @@ func cmdAdd(args *skel.CmdArgs) error {
 		if err != nil {
 			return err
 		}
-		if reloaded {
+		// dnsmasq listens on the bridge's addresses in its own network
+		// namespace. Under RootlessKit, CNI runs in a detached namespace, where
+		// those addresses have no listener, so the wait would only time out.
+		if reloaded && !inOtherNetNS(netConf.Pidfile) {
 			// The caller looks the name up as soon as ADD returns.
 			name := podname
 			if name == "" {
@@ -237,4 +242,25 @@ func parseConfig(stdin []byte, args string) (*DNSNameConf, *current.Result, stri
 		return nil, nil, "", err
 	}
 	return &conf, result, string(e.K8S_POD_NAME), nil
+}
+
+// inOtherNetNS reports whether the process whose PID is in pidfile is known
+// to be in another network namespace than this process. Reading another
+// process's namespace needs ptrace access to it, which a container without
+// CAP_SYS_PTRACE lacks for dnsmasq once it has changed its credentials; then
+// it is not known.
+func inOtherNetNS(pidfile string) bool {
+	pid, err := os.ReadFile(pidfile)
+	if err != nil {
+		return false
+	}
+	theirs, err := os.Stat(fmt.Sprintf("/proc/%s/ns/net", strings.TrimSpace(string(pid))))
+	if err != nil {
+		return false
+	}
+	ours, err := os.Stat("/proc/self/ns/net")
+	if err != nil {
+		return false
+	}
+	return !os.SameFile(ours, theirs)
 }
