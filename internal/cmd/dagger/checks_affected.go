@@ -23,7 +23,6 @@ import (
 	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
@@ -31,9 +30,11 @@ import (
 // This file is `dagger check` run on only the checks a change affects.
 //
 // The change is two workspaces: one as it was before the change, one with it.
-// The checks of each are planned, and a check is not affected when both sides
-// plan it as the same object. The checks that are affected run in the live
-// workspace, as `dagger check` runs them.
+// The engine compares the checks of each by Artifacts.changes (see
+// checks_affected_engine.go). An engine without it is compared here instead:
+// the checks of each side are planned, and a check is not affected when both
+// sides plan it as the same object. The checks that are affected run in the
+// live workspace, as `dagger check` runs them.
 
 const (
 	uncommittedFlag = "uncommitted"
@@ -170,7 +171,7 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 		return reportFromLive(ctx, dag, ws, cmd, args, change, "depends on "+changereason.ListPaths(change.paths), nil)
 	}
 
-	after, verdicts, notes, err := affectedVerdicts(ctx, dag, cmd, args, change)
+	plan, err := planAffected(ctx, dag, cmd, args, change)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -182,15 +183,15 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 		_, changed, unplanned := sideNames(change)
 		return reportFromLive(ctx, dag, ws, cmd, args, change, unplanned(changed), []string{unplannedNote(changed, err)})
 	}
-	verdicts, swapped, err := swapUnloaded(ctx, dag, ws, cmd, args, after, verdicts)
+	affected, swapped, err := swapUnloaded(ctx, dag, ws, cmd, args, plan.affected)
 	if err != nil {
 		return err
 	}
-	if len(verdicts) == 0 {
-		return reportWithoutChange(ctx, dag, change.after, after.selection, cmd, args)
+	total := len(affected) + plan.unchanged
+	if total == 0 {
+		return reportWithoutChange(ctx, dag, change.after, plan.selection, cmd, args)
 	}
-	affected := affectedOnly(verdicts)
-	preface := affectedPreface(change, len(affected), len(verdicts), notes)
+	preface := affectedPreface(change, len(affected), total, plan.notes)
 	if checksListMode {
 		// Listing ends the preparation, as it does for any listing.
 		return affectedStep(ctx, listSpan, func(ctx context.Context) error {
@@ -204,7 +205,7 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 				}
 				return listAffected(ctx, dag, cmd, selection, affected, preface)
 			}
-			return listAffected(ctx, dag, cmd, after.selection, affected, preface)
+			return listAffected(ctx, dag, cmd, plan.selection, affected, preface)
 		})
 	}
 	if len(affected) == 0 {
@@ -213,7 +214,7 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 	}
 	var items []artifactExecutionItem
 	if err := affectedStep(ctx, findChecksSpan, func(ctx context.Context) (err error) {
-		if len(affected) == len(verdicts) {
+		if plan.unchanged == 0 {
 			items, err = findAllInLive(ctx, dag, ws, cmd, args, affected)
 		} else {
 			items, err = findInLive(ctx, dag, ws, cmd, args, affected)
@@ -283,15 +284,16 @@ func reportWithoutChange(ctx context.Context, dag *dagger.Client, ws *core.Works
 // load a module, the checks the live workspace has of that module, where it
 // loads there: nothing says they are unaffected. swapped is set when it did.
 // The live workspace is listed only when there is such a module.
-func swapUnloaded(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, after sideChecks, verdicts []verdict) (_ []verdict, swapped bool, _ error) {
+func swapUnloaded(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, affected []verdict) (_ []verdict, swapped bool, _ error) {
+	// A check that stands for a module is always affected.
 	causes := map[string]string{}
-	for _, item := range after.items {
-		if item.LoadError != "" {
-			causes[item.ModuleName] = item.LoadError
+	for _, v := range affected {
+		if v.Item.LoadError != "" {
+			causes[v.Item.ModuleName] = v.Item.LoadError
 		}
 	}
 	if len(causes) == 0 {
-		return verdicts, false, nil
+		return affected, false, nil
 	}
 	_, live, err := listLiveChecks(ctx, dag, ws, cmd, args)
 	if err != nil {
@@ -305,17 +307,17 @@ func swapUnloaded(ctx context.Context, dag *dagger.Client, ws *core.Workspace, c
 		}
 	}
 	if len(causes) == 0 {
-		return verdicts, false, nil
+		return affected, false, nil
 	}
-	verdicts = slices.DeleteFunc(verdicts, func(v verdict) bool {
+	affected = slices.DeleteFunc(affected, func(v verdict) bool {
 		return v.Item.LoadError != "" && causes[v.Item.ModuleName] != ""
 	})
 	for _, l := range liveChecks(live) {
 		if cause := causes[l.Item.ModuleName]; cause != "" {
-			verdicts = append(verdicts, verdict{Item: l.Item, Key: l.Key, Affected: true, Reason: changereason.CannotCompare + ": " + changereason.FirstLine(cause)})
+			affected = append(affected, verdict{Item: l.Item, Key: l.Key, Affected: true, Reason: changereason.CannotCompare + ": " + changereason.FirstLine(cause)})
 		}
 	}
-	return verdicts, true, nil
+	return affected, true, nil
 }
 
 // affectedOnly are the verdicts of the checks that are affected.
@@ -367,14 +369,22 @@ func unplannedNote(side string, err error) string {
 	return fmt.Sprintf("The %s could not be planned, so every check is selected: %s", side, changereason.FirstLine(err.Error()))
 }
 
+// compareHere plans and compares the two sides of the change in the client, for
+// an engine that has no Artifacts.changes.
+func compareHere(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, args []string, change *affectedChange) (affectedPlan, error) {
+	after, verdicts, notes, err := affectedVerdicts(ctx, dag, cmd, args, change)
+	if err != nil {
+		return affectedPlan{}, err
+	}
+	affected := affectedOnly(verdicts)
+	return affectedPlan{selection: after.selection, affected: affected, unchanged: len(verdicts) - len(affected), notes: notes}, nil
+}
+
 // affectedVerdicts plans the two sides of the change, both at once, and says
 // what the change does to each check of the changed side. It fails when the
 // checks of that side cannot be listed. The notes are lines for the reader
-// about what could not be done.
+// about what could not be done. The command's flags must have been read once.
 func affectedVerdicts(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, args []string, change *affectedChange) (sideChecks, []verdict, []string, error) {
-	// Both sides read the flags that were set, and pflag sorts them on the first
-	// read, which writes.
-	cmd.Flags().Visit(func(*pflag.Flag) {})
 	// The two sides share one limit on the checks being built.
 	limit := semaphore.NewWeighted(planConcurrency)
 	// Nothing is compared unless both sides are planned, so when one cannot be,
