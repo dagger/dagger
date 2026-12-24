@@ -256,7 +256,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 	}
 
 	// Configure reasoning effort if specified
-	if effort := c.endpoint.ReasoningEffort; effort != "" && effort != "none" && canReason {
+	if effort := c.endpoint.effortFor(opts); effort != "" && effort != "none" && canReason {
 		params.Reasoning = shared.ReasoningParam{
 			Effort: shared.ReasoningEffort(effort),
 		}

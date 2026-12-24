@@ -167,7 +167,7 @@ func TestAutoCompactionTelemetry(t *testing.T) {
 		{name: "applied", reply: handoff, outcome: "applied", requests: 4, charged: 999},
 		{name: "not smaller", reply: func(w http.ResponseWriter) { compactionReply(w, strings.Repeat("x", 5000), "") }, outcome: "discarded", requests: 4, charged: 999},
 		{name: "rejected", reply: func(w http.ResponseWriter) { http.Error(w, "no", http.StatusBadRequest) }, outcome: "failed", requests: 3},
-		{name: "truncated", reply: providerReply{text: "secret", input: 998, output: 4096, stop: "max_tokens"}.write, outcome: "failed", requests: 3, charged: 998 + 4096},
+		{name: "truncated", reply: providerReply{text: "secret", input: 998, output: 4096, stop: "max_tokens"}.write, outcome: "discarded", requests: 4, charged: 998 + 4096},
 		{name: "interrupted request", interrupt: "request", outcome: "cancelled", requests: 3},
 		// The loop commits what the step returned, so the summary counts.
 		{name: "interrupted after reply", reply: handoff, interrupt: "reply", outcome: "applied", requests: 3, charged: 999},
@@ -245,6 +245,7 @@ func TestManualCompactionTelemetry(t *testing.T) {
 	}{
 		{name: "applied", reply: handoff, outcome: "applied", charged: 999},
 		{name: "unusable", reply: func(w http.ResponseWriter) { compactionReply(w, "", "not-run") }, outcome: "discarded", charged: 999},
+		{name: "truncated", reply: providerReply{text: "secret", input: 998, output: 4096, stop: "max_tokens"}.write, outcome: "discarded", charged: 998 + 4096},
 		{name: "rejected", reply: func(w http.ResponseWriter) { http.Error(w, "no", http.StatusBadRequest) }, outcome: "failed"},
 		{name: "canceled request", stop: "request", outcome: "cancelled"},
 		// Generated and charged, but never the agent's conversation.

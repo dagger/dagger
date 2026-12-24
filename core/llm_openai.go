@@ -339,9 +339,9 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 	// which it translates for whichever upstream model serves the request.
 	// "none" passes through too: OpenRouter reads it as reasoning off, which
 	// must override a model that reasons by default.
-	if c.endpoint.Provider == OpenRouter && c.endpoint.ReasoningEffort != "" {
+	if effort := c.endpoint.effortFor(opts); c.endpoint.Provider == OpenRouter && effort != "" {
 		params.SetExtraFields(map[string]any{
-			"reasoning": map[string]any{"effort": c.endpoint.ReasoningEffort},
+			"reasoning": map[string]any{"effort": effort},
 		})
 	}
 

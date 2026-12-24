@@ -541,7 +541,7 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 		maxTokens = int64(opts.MaxTokens)
 	}
 
-	effort := c.endpoint.ReasoningEffort
+	effort := c.endpoint.effortFor(opts)
 	if effort == "" || effort == "none" || c.endpoint.ReasoningMode == LLMReasoningUnsupported {
 		// Cap max_tokens to the context window's remaining space; the API
 		// rejects requests whose input tokens + max_tokens exceed it.

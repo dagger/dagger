@@ -592,7 +592,7 @@ func TestAgentAutoCompaction(t *testing.T) {
 		require.Contains(t, wire[i], handoffGuidance)
 		require.Contains(t, wire[i], "CONTEXT CHECKPOINT COMPACTION")
 		require.NotContains(t, wire[i], `"tools"`)
-		require.Contains(t, wire[i], `"max_tokens":4096`)
+		require.Contains(t, wire[i], `"max_tokens":20480`)
 	}
 	require.Contains(t, wire[5], "handoff-4")
 	last := wire[6]

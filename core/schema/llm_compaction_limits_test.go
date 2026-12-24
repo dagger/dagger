@@ -118,7 +118,7 @@ func TestLegacyCallLimitFromQuery(t *testing.T) {
 // The caller's cap on the model's output covers the handoff it didn't ask for.
 func TestCompactionWithinOutputLimit(t *testing.T) {
 	for _, op := range []string{"step", "loop"} {
-		for _, tc := range []struct{ limit, handoff int }{{128, 128}, {10_000, 4096}} {
+		for _, tc := range []struct{ limit, handoff int }{{128, 128}, {10_000, 10_000}, {50_000, 20_480}} {
 			t.Run(fmt.Sprintf("%s/%d", op, tc.limit), func(t *testing.T) {
 				config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, _ *http.Request) {
 					providerReply{text: "handoff", input: 2000, output: 1}.write(w)
@@ -148,13 +148,13 @@ func TestAgentKeepsTruncatedHandoffUsage(t *testing.T) {
 	truncated := providerReply{text: "half a hand", input: 998, output: 4096, stop: "max_tokens"}
 	config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, _ *http.Request) {
 		switch n {
-		case 1, 2:
+		case 1, 2, 4:
 			compactionReply(w, "", fmt.Sprintf("tool-%d", n))
-		case 3, 4, 7, 8:
+		case 3, 6, 7:
 			truncated.write(w)
-		case 5, 9:
+		case 8:
 			compactionReply(w, "handoff", "")
-		case 6:
+		case 5:
 			compactionReply(w, "done", "")
 		default:
 			http.Error(w, "unexpected extra request", http.StatusBadRequest)
@@ -188,32 +188,20 @@ func TestAgentKeepsTruncatedHandoffUsage(t *testing.T) {
 		return roles
 	}
 
-	// Automatic: the turn fails with the provider's reason and its input
-	// pending. A resume tries again, at a new charge.
+	// Automatic: the turn goes on with its context, without paying for
+	// another attempt at the next step.
 	_, err = agents.Send(ctx, agent, "task", "")
 	require.NoError(t, err)
-	for i := range 2 {
-		if i > 0 {
-			require.NoError(t, agents.Resume(ctx, rt))
-		}
-		state, err := rt.WaitSettled(ctx)
-		require.NoError(t, err)
-		require.Equal(t, core.AgentStateFailed, state)
-		require.Equal(t, "auto-compact: model finished: max_tokens", rt.LoopError())
-		require.Len(t, requests(), 3+i)
-		check(2*reply + (i+1)*charge)
-		require.NotContains(t, read(true), core.LLMMessageRoleSummary)
-		require.Len(t, read(false), 6)
-		require.True(t, rt.Snapshot().Self().HasPending())
-	}
-	require.NoError(t, agents.Resume(ctx, rt))
 	state, err := rt.WaitSettled(ctx)
 	require.NoError(t, err)
 	require.Equal(t, core.AgentStateIdle, state)
-	check(4*reply + 2*charge)
-	require.EqualValues(t, 2, server.calls.Load(), "no action repeated")
+	require.Len(t, requests(), 5)
+	check(4*reply + charge)
+	require.NotContains(t, read(true), core.LLMMessageRoleSummary)
+	require.EqualValues(t, 3, server.calls.Load(), "no action repeated")
 
-	// Manual: the same, leaving the idle agent and its last handoff alone.
+	// Manual: the caller gets the provider's reason, and the idle agent keeps
+	// its conversation.
 	before := read(false)
 	compact := func() error {
 		var id core.AgentID
@@ -223,12 +211,12 @@ func TestAgentKeepsTruncatedHandoffUsage(t *testing.T) {
 		var finished *core.ModelFinishedError
 		require.ErrorAs(t, compact(), &finished)
 		require.Equal(t, "max_tokens", finished.Reason)
-		check(4*reply + (3+i)*charge)
+		check(4*reply + (2+i)*charge)
 		require.Equal(t, before, read(false))
 		require.Equal(t, core.AgentStateIdle, rt.State())
 	}
 	require.NoError(t, compact())
-	check(5*reply + 4*charge)
-	require.Len(t, requests(), 9)
+	check(5*reply + 3*charge)
+	require.Len(t, requests(), 8)
 	require.Equal(t, []core.LLMMessageRole{core.LLMMessageRoleSystem, core.LLMMessageRoleSummary}, read(false))
 }

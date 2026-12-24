@@ -62,17 +62,17 @@ func TestGenaiThinkingConfig(t *testing.T) {
 
 	// Empty / "none" effort leaves the provider's thinking defaults alone.
 	for _, effort := range []string{"", "none"} {
-		assert.Nil(t, newClient(effort).thinkingConfig(), "effort %q should omit thinking configuration", effort)
+		assert.Nil(t, newClient(effort).thinkingConfig(nil), "effort %q should omit thinking configuration", effort)
 	}
 
 	// A real effort requests thought summaries and maps to Gemini's uppercase
 	// thinking level.
-	cfg := newClient("high").thinkingConfig()
+	cfg := newClient("high").thinkingConfig(nil)
 	require.NotNil(t, cfg)
 	assert.True(t, cfg.IncludeThoughts)
 	assert.Equal(t, genai.ThinkingLevelHigh, cfg.ThinkingLevel)
 
-	cfg = newClient("low").thinkingConfig()
+	cfg = newClient("low").thinkingConfig(nil)
 	require.NotNil(t, cfg)
 	assert.Equal(t, genai.ThinkingLevelLow, cfg.ThinkingLevel)
 }
@@ -85,7 +85,7 @@ func TestGenaiThinkingConfigByModel(t *testing.T) {
 			client := &GenaiClient{endpoint: endpoint}
 			for effort, budget := range map[string]int32{"low": 1024, "medium": 8192, "high": 16384, "custom": -1} {
 				endpoint.ReasoningEffort = effort
-				cfg := client.thinkingConfig()
+				cfg := client.thinkingConfig(nil)
 				require.NotNil(t, cfg)
 				assert.True(t, cfg.IncludeThoughts)
 				if model == "gemini-2.5-pro" || model == "gemini-2.5-flash" {
@@ -104,12 +104,12 @@ func TestGenaiThinkingConfigByModel(t *testing.T) {
 			}
 			for _, effort := range []string{"", "none"} {
 				endpoint.ReasoningEffort = effort
-				assert.Nil(t, client.thinkingConfig())
+				assert.Nil(t, client.thinkingConfig(nil))
 			}
 		})
 	}
 	client := &GenaiClient{endpoint: &LLMEndpoint{ReasoningEffort: "high", ReasoningMode: LLMReasoningUnsupported}}
-	assert.Nil(t, client.thinkingConfig())
+	assert.Nil(t, client.thinkingConfig(nil))
 }
 
 // TestGenaiThinkingRoundTrip exercises the send path: a captured thinking block

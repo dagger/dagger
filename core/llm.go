@@ -224,6 +224,14 @@ type LLMEndpoint struct {
 	apiCompat        string
 }
 
+// effortFor returns the reasoning effort to request for one API call.
+func (endpoint *LLMEndpoint) effortFor(opts *LLMCallOpts) string {
+	if opts != nil && opts.ReasoningEffort != "" {
+		return opts.ReasoningEffort
+	}
+	return endpoint.ReasoningEffort
+}
+
 type LLMProvider string
 
 // LLMClient interface defines the methods that each provider must implement
@@ -270,6 +278,10 @@ type LLMCallOpts struct {
 	// model's default cap (LLMEndpoint.DefaultMaxTokens) or leave the choice
 	// to the provider.
 	MaxTokens int
+
+	// ReasoningEffort overrides LLMEndpoint.ReasoningEffort for this API call,
+	// if set. The endpoint (and the access approved for it) stays the same.
+	ReasoningEffort string
 
 	// CallDigest is this turn's LLM state digest, set on the live display spans
 	// the provider creates so the TUI can branch the conversation from them.
@@ -1594,6 +1606,7 @@ func (llm *LLM) WithModel(model, provider string) *LLM {
 	llm = llm.Clone()
 	llm.model = model
 	llm.provider = provider
+	llm.compaction.settled = 0
 	// No lock: the clone is not shared with anyone yet, and locking its own
 	// fresh mutex would protect nothing.
 	llm.endpoint = nil
@@ -1660,6 +1673,7 @@ func (llm *LLM) WithPromptFile(ctx context.Context, file *File) (*LLM, error) {
 func (llm *LLM) WithoutMessageHistory() *LLM {
 	llm = llm.Clone()
 	llm.archive = nil
+	llm.compaction.settled = 0
 	llm.discardedUsage = LLMTokenUsage{}
 	llm.Messages = slices.DeleteFunc(llm.Messages, func(msg *LLMMessage) bool {
 		return msg.Role != LLMMessageRoleSystem
@@ -2453,6 +2467,10 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
 func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
+	return llm.sendWithRetry(ctx, approval, messages, tools, LLMCallOpts{MaxTokens: maxTokens, CallDigest: llmCallDigest})
+}
+
+func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, opts LLMCallOpts) (*LLMResponse, error) {
 	for i, msg := range messages {
 		if msg == nil {
 			return nil, fmt.Errorf("message %d: nil message", i)
@@ -2488,10 +2506,7 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApprova
 		// spans (thinking, response, tool calls); it sets the call digest on them
 		// so the TUI can branch from a span, and ends them (or the loop does for
 		// text/thinking spans, once tool results are applied).
-		res, sendErr = client.SendQuery(ctx, messages, tools, &LLMCallOpts{
-			MaxTokens:  maxTokens,
-			CallDigest: llmCallDigest,
-		})
+		res, sendErr = client.SendQuery(ctx, messages, tools, &opts)
 		if sendErr != nil {
 			var finished *ModelFinishedError
 			if errors.As(sendErr, &finished) {

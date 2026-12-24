@@ -464,8 +464,8 @@ func decodeThoughtSignature(signature string) []byte {
 // (omitting the config does not necessarily disable the model's thinking).
 // Known budget-only models, such as Gemini 2.5, reject thinkingLevel; newer
 // and uncatalogued models receive the requested native level.
-func (c *GenaiClient) thinkingConfig() *genai.ThinkingConfig {
-	effort := c.endpoint.ReasoningEffort
+func (c *GenaiClient) thinkingConfig(opts *LLMCallOpts) *genai.ThinkingConfig {
+	effort := c.endpoint.effortFor(opts)
 	if effort == "" || effort == "none" || c.endpoint.ReasoningMode == LLMReasoningUnsupported {
 		return nil
 	}
@@ -559,7 +559,7 @@ func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tool
 	config := &genai.GenerateContentConfig{
 		SystemInstruction: systemInstruction,
 		Tools:             genaiTools,
-		ThinkingConfig:    c.thinkingConfig(),
+		ThinkingConfig:    c.thinkingConfig(opts),
 	}
 	// Apply an explicit maxTokens cap; left unset, Gemini defaults to the
 	// model's maximum output tokens.

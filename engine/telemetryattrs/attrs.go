@@ -376,7 +376,8 @@ const (
 	LLMCompactionManual   = "manual"
 
 	// LLMCompactionThresholdAttr is the effective occupied-token threshold
-	// that triggered an automatic compaction. Absent for a manual one. (int64)
+	// that triggered an automatic compaction, raised if the previous one left
+	// the context near or above it. Absent for a manual one. (int64)
 	LLMCompactionThresholdAttr = "dagger.io/llm.compaction.threshold"
 
 	// LLMCompactionBeforeAttr and LLMCompactionAfterAttr are the estimated
@@ -395,11 +396,11 @@ const (
 	//
 	//   - "applied": the summary replaced the older messages. For an agent
 	//     compacted explicitly, its runtime committed the edit.
-	//   - "discarded": the model answered, but the summary was unusable or, in
-	//     an automatic compaction, no smaller than what it would replace. Only
-	//     the usage was recorded.
-	//   - "failed": the request or the edit failed, including a summary cut
-	//     off by an output limit. Usage the provider reported is recorded.
+	//   - "discarded": the model finished, but the summary was unusable (e.g.
+	//     cut off by an output limit) or, in an automatic compaction, no smaller
+	//     than what it would replace. Only the usage was recorded. An automatic
+	//     compaction lets the step go on with its context as it was.
+	//   - "failed": the request or the edit failed.
 	//   - "cancelled": the caller canceled before the summary was installed.
 	LLMCompactionOutcomeAttr = "dagger.io/llm.compaction.outcome"
 	LLMCompactionApplied     = "applied"
