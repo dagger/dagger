@@ -97,6 +97,34 @@ func (w *catchUpWorld) store(i int) {
 	w.setPart(w.roots[i%len(w.roots)])
 }
 
+// observe gives an entry the record of a run that read a path of a directory
+// it had at mount, in place of the one it holds. A record of another mount or
+// path is another record, and records of the same path name the same list.
+func (w *catchUpWorld) observe(i int, mount string, read string) {
+	w.t.Helper()
+	w.leader.egraphMu.RLock()
+	res := w.leader.resultsByID[sharedResultID(w.roots[i%len(w.roots)])]
+	w.leader.egraphMu.RUnlock()
+	if res == nil {
+		// An entry the leader has collected takes none.
+		return
+	}
+	record := observedTestRecord(read)
+	record.Reads[0].Mount = mount
+	w.leader.setObserved(w.ctx, res, record)
+}
+
+// observedRecordOf is the record c holds of the entry numbered id, as it is
+// saved, or "".
+func observedRecordOf(c *Cache, id uint64) string {
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	if entry := c.observedByResult[sharedResultID(id)]; entry != nil {
+		return string(entry.encoded)
+	}
+	return ""
+}
+
 // prune drops the value of an entry, and collects what that leaves no holding.
 func (w *catchUpWorld) prune(i int) {
 	w.t.Helper()
@@ -233,7 +261,19 @@ func TestAFollowerCatchesUpToWhatTheLeaderSaved(t *testing.T) {
 	w.save()
 	w.catchUp()
 
+	// An entry's record comes with it, and stays with it when a save writes
+	// the entry for another reason.
+	w.observe(0, "/src", "go.mod")
+	w.save()
+	w.catchUp()
+
 	w.store(0)
+	w.save()
+	w.catchUp()
+
+	// A record that changes, and the record of another entry.
+	w.observe(0, "/src", "go.sum")
+	w.observe(1, "/other", "go.sum")
 	w.save()
 	w.catchUp()
 
@@ -241,6 +281,7 @@ func TestAFollowerCatchesUpToWhatTheLeaderSaved(t *testing.T) {
 	w.save()
 	w.catchUp()
 
+	// An entry that goes takes its record with it.
 	w.prune(1)
 	w.save()
 	w.catchUp()
@@ -249,6 +290,136 @@ func TestAFollowerCatchesUpToWhatTheLeaderSaved(t *testing.T) {
 	w.prune(0)
 	w.save()
 	w.catchUp()
+}
+
+// A follower that catches up to a save that wrote an entry holds the record
+// the store holds of it, and none for an entry the store no longer holds: the
+// save that rewrote the entry does not take its record, and an entry that is
+// gone leaves none.
+func TestAFollowerKeepsTheRecordsOfTheEntriesASaveWrote(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.observe(0, "/src", "go.mod")
+	w.observe(1, "/other", "go.sum")
+	w.save()
+	w.catchUp()
+	first, second := w.roots[0], w.roots[1]
+	record := observedRecordOf(w.leader, first)
+	require.NotEmpty(t, record, "the leader holds the record it was given")
+	require.Equal(t, record, observedRecordOf(w.follower, first))
+	require.Equal(t, observedRecordOf(w.leader, second), observedRecordOf(w.follower, second))
+
+	// The save writes the entry for another reason than its record.
+	w.store(0)
+	w.save()
+	w.catchUp()
+	require.Equal(t, record, observedRecordOf(w.follower, first), "the entry the save rewrote has its record")
+
+	// The record changes.
+	w.observe(0, "/src", "go.sum")
+	w.save()
+	w.catchUp()
+	changed := observedRecordOf(w.leader, first)
+	require.NotEqual(t, record, changed)
+	require.Equal(t, changed, observedRecordOf(w.follower, first), "the record the store holds now")
+
+	// The entry goes with its record.
+	w.prune(1)
+	w.save()
+	w.catchUp()
+	require.Empty(t, observedRecordOf(w.leader, second))
+	require.Empty(t, observedRecordOf(w.follower, second), "the record of an entry the store lost")
+}
+
+// pendingObservedLists are the lists c's next save would delete.
+func pendingObservedLists(c *Cache) []string {
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	var names []string
+	for name := range c.observedListsDropped {
+		names = append(names, string(name))
+	}
+	slices.Sort(names)
+	return names
+}
+
+// A follower that catches up to a save that deleted an observed list holds
+// no drop of it: the store has deleted the list, the copy mirrors the store, and
+// a follower makes no save to drain a drop.
+func TestAFollowerHoldsNoDropOfAnObservedListTheStoreDeleted(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.observe(0, "/src", "go.mod")
+	w.save()
+	w.catchUp()
+
+	// The record that named the list is replaced by one that names another,
+	// and the save deletes the list.
+	w.observe(0, "/src", "go.sum")
+	w.save()
+	require.NoError(t, w.follower.CatchUpFollower(w.ctx))
+	require.Empty(t, pendingObservedLists(w.follower), "the list the store deleted")
+	require.Empty(t, pendingObservedLists(w.leader), "the leader's save drained its own")
+
+	// The entry that held the other list goes too.
+	w.prune(0)
+	w.save()
+	require.NoError(t, w.follower.CatchUpFollower(w.ctx))
+	require.Empty(t, pendingObservedLists(w.follower), "the list of an entry the store lost")
+}
+
+// A follower that caught up to a save that deleted an observed list takes the
+// store over with no list to delete, because the store has deleted it already:
+// its first save writes no unit and deletes none (requireNothingToSave).
+func TestAFollowerThatTakesOverHasNoObservedListToDelete(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.observe(0, "/src", "go.mod")
+	w.save()
+	w.catchUp()
+
+	// A save replaces the record that named the list, and deletes the list. The
+	// follower catches up without the comparison catchUp makes, which fails on
+	// the drop itself.
+	w.observe(0, "/src", "go.sum")
+	w.save()
+	require.NoError(t, w.follower.CatchUpFollower(w.ctx))
+	w.takeOverAsIs()
+}
+
+// A list that a record names again once it has gone is held as a restore of the
+// store holds it, whether it comes back in a later catch-up or within the one
+// that sees it go.
+func TestAFollowerCatchesUpToAnObservedListThatComesBack(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.observe(0, "/src", "go.mod")
+	w.save()
+	w.catchUp()
+
+	// The list goes, and an entry of another mount names it again later.
+	w.observe(0, "/src", "go.sum")
+	w.save()
+	w.catchUp()
+	require.Empty(t, pendingObservedLists(w.follower))
+	w.observe(1, "/other", "go.mod")
+	w.save()
+	w.catchUp()
+	require.Empty(t, pendingObservedLists(w.follower))
+
+	// The list goes and comes back between two saves a follower reads at once.
+	w.observe(1, "/other", "main.go")
+	w.save()
+	w.observe(1, "/other", "go.mod")
+	w.save()
+	w.catchUp()
+	require.Empty(t, pendingObservedLists(w.follower))
+
+	w.takeOver()
 }
 
 // A follower that is several saves behind applies each unit as the last save
@@ -327,7 +498,7 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 			w.merge()
 			w.save()
 			for step := 0; step < 14; step++ {
-				switch n := rng.Intn(10); {
+				switch n := rng.Intn(12); {
 				case n < 3:
 					w.merge()
 				case n < 4:
@@ -338,6 +509,8 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 					w.unite(rng.Intn(1<<10), rng.Intn(1<<10))
 				case n < 8:
 					w.prune(rng.Intn(1 << 10))
+				case n < 10:
+					w.observe(rng.Intn(1<<10), []string{"/src", "/other"}[rng.Intn(2)], []string{"go.mod", "go.sum", "main.go"}[rng.Intn(3)])
 				default:
 					w.teach()
 				}

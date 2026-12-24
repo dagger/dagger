@@ -284,6 +284,7 @@
                 "reference/api/naming-term",
                 "reference/api/node",
                 "reference/api/object-type-def",
+                "reference/api/observed-directory",
                 "reference/api/port",
                 "reference/api/prompt",
                 "reference/api/prompt-answer",

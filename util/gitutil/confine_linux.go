@@ -352,8 +352,8 @@ func mountAttributesOf(statfsFlags uint64) uintptr {
 // runInView builds the root of the view, moves to it, and runs cmd in it. It
 // must run on a locked thread that is not unlocked afterwards.
 func (c *Launcher) runInView(ctx context.Context, plan *viewPlan, cmd *exec.Cmd) error {
-	// The root and working directory that the thread changes are its own, and
-	// it can move to another mount namespace.
+	// The root, working directory and umask that the thread changes are its
+	// own, and it can move to another mount namespace.
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return fmt.Errorf("unshare fs attributes: %w", err)
 	}
@@ -427,6 +427,13 @@ func (c *Launcher) runInView(ctx context.Context, plan *viewPlan, cmd *exec.Cmd)
 	if err := restrictCapabilities(); err != nil {
 		return err
 	}
+
+	// The command has the umask of a process in a container, not the engine's
+	// 0, with which Git leaves what it writes (a checkout's files, say) with
+	// mode 666 and 777. It is set after the view is built, whose own paths have
+	// modes of their own, and it is the thread's own, so it ends with the
+	// thread; the command inherits it.
+	syscall.Umask(0o022)
 
 	// A process that dies when the engine does, however it ends the command
 	// first: with the command at the top of its PID namespace, killing it

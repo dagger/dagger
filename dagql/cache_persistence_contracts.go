@@ -3,6 +3,8 @@ package dagql
 import (
 	"fmt"
 
+	"github.com/opencontainers/go-digest"
+
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 )
 
@@ -57,6 +59,8 @@ type persistResultSnapshot struct {
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
 	calls                 []persistdb.MirrorResultCall
 	taught                []persistdb.MirrorResultTaught
+	observed              *persistdb.MirrorResultObserved
+	observedLists         []persistdb.MirrorObservedList
 	edge                  *persistdb.MirrorPersistedEdge
 	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
 	write                 persistEntryWrites
@@ -84,6 +88,7 @@ const (
 	persistWriteClasses
 	persistWriteCalls
 	persistWriteTaught
+	persistWriteObserved
 	persistWriteEdge
 )
 
@@ -108,13 +113,17 @@ type persistClassSnapshot struct {
 // of everything the store holds, which the database holds once the save
 // commits (next).
 type persistStateSnapshot struct {
-	nextResultID          sharedResultID
-	results               []persistResultSnapshot
-	terms                 []persistTermSnapshot
-	classes               []persistClassSnapshot
-	goneResults           []int64
-	goneTerms             []int64
-	goneClasses           []int64
+	nextResultID sharedResultID
+	results      []persistResultSnapshot
+	terms        []persistTermSnapshot
+	classes      []persistClassSnapshot
+	goneResults  []int64
+	goneTerms    []int64
+	goneClasses  []int64
+	// goneObservedLists are the lists the cache dropped
+	// (Cache.observedListsDropped), which go before the save writes the lists
+	// its records name.
+	goneObservedLists     map[digest.Digest]uint64
 	snapshotContentLinks  []persistdb.MirrorSnapshotContentLink
 	snapshotContentHashes []persistdb.MirrorSnapshotContentHash
 	importedLayerByBlob   []persistdb.MirrorImportedLayerBlobIndex

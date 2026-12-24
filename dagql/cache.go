@@ -260,6 +260,11 @@ type CacheMetadataEstimate struct {
 	// from one to the next takes (snapshotChainBytes). It is counted as it stands
 	// and not credited to any result: removing results does not free it.
 	UsageChainBytes int64
+	// ObservedBytes is what the observed records the cache holds take: each
+	// record and each list of paths that records share, and the maps that hold
+	// them (cache_observed_bytes.go). A result's record goes when the result
+	// does, and a list when no record names it.
+	ObservedBytes int64
 	// GraphMapEntries and GraphMapRemoved are, for each map of the graph that a
 	// prune may rebuild (GraphMapName), its length and the keys deleted from it
 	// since it was made (mapSlack). The estimate does not charge them: a profile
@@ -458,7 +463,20 @@ type persistedEdge struct {
 // that holds no result of its own has no row. An older store holds a row for
 // each item, and at the second level of a list of lists those rows hold the
 // items of the wrong positions, so older stores are wiped on import.
-const cachePersistenceSchemaVersion = "29"
+//
+// 30: a result may carry an observed record (result_observed_records,
+// observed_lists), saved in tables of its own and tied to the result only by
+// its id. An engine that predates them replaces a result's value in place
+// under the same id (mergeReplace) and leaves the record behind, so the next
+// engine to read the store attaches it to the new value. The record lists only
+// what the old value read, so an edit to something only the new value read
+// could pass for no change, and the new value's outputs be reused where they
+// should be computed again. Stores of another version are wiped on import,
+// which closes that on an upgrade and on a downgrade. Version 30 also covers
+// the content checksum of a host-synced directory, which now equals the
+// engine's checksum of the same files: an old store's Directory.digest answers
+// would otherwise sit beside new ones.
+const cachePersistenceSchemaVersion = "30"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
@@ -1204,6 +1222,9 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 	if _, found := c.resultsByID[shared.id]; !found {
 		return false, 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
 	}
+	if collector := observedCollectorFrom(ctx); collector != nil {
+		collector.hand(shared)
+	}
 	if c.sessionResultIDsBySession == nil {
 		c.sessionResultIDsBySession = make(map[string]map[sharedResultID]struct{})
 	}
@@ -1367,6 +1388,8 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 	if res == nil {
 		return false, nil
 	}
+	// What else follows from deps and cascades to their parents with them.
+	observedChanged := c.setObservedBelowLocked(res)
 
 	var reqs *set.TreeSet[SessionResourceHandle]
 	for _, handle := range []SessionResourceHandle{res.sessionResourceHandle, res.boundSession} {
@@ -1396,7 +1419,7 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 		reqs = nil
 	}
 	if sessionResourceSetsEqual(res.requiredSessionResources, reqs) {
-		return false, nil
+		return observedChanged, nil
 	}
 	res.requiredSessionResources = reqs
 	res.requiredSessionResourcesGen.Add(1)
@@ -2360,6 +2383,7 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	delete(c.sessionResourcesBySession, plan.sessionID)
 	delete(c.sessionVolatileVarsBySession, plan.sessionID)
 	delete(c.sessionHandlesBySession, plan.sessionID)
+	c.releaseSessionServices(plan.sessionID)
 	c.sessionMu.Unlock()
 	return rerr
 }
@@ -3728,6 +3752,27 @@ type Cache struct {
 
 	// Explicit retained-root edges for persisted results.
 	persistedEdgesByResult map[sharedResultID]persistedEdge
+	// observedByResult holds what each entry's run read of the directories it
+	// observed, and observedByKey indexes the entries a lookup may find by
+	// their record's key (cache_observed.go). Guarded by egraphMu.
+	observedByResult map[sharedResultID]*observedEntry
+	observedByKey    map[digest.Digest][]*sharedResult
+	// observedLists holds the paths those records name, each list once.
+	// observedListsDropped are the lists no record names any more, which the
+	// database may still hold, each by the number of its drop
+	// (observedListDrops). Guarded by egraphMu.
+	observedLists        map[digest.Digest]*observedList
+	observedListsDropped map[digest.Digest]uint64
+	observedListDrops    uint64
+	// observedBytes is what the records and lists the cache holds took when it
+	// held them (observedEntryBytes, observedListBytes), which the estimate's
+	// term for the records is made of (observedBytesLocked). Guarded by
+	// egraphMu.
+	observedBytes int64
+	// sessionServices count each session's services (ServiceStarted). Guarded
+	// by sessionServicesMu.
+	sessionServicesMu sync.Mutex
+	sessionServices   map[string]*sessionServices
 
 	// per-term input provenance indicates whether each input slot was
 	// result-backed or digest-only when the term was observed
@@ -4165,10 +4210,11 @@ type sharedResult struct {
 	// it has a value of its own and poolRefs is above 0
 	// (cache_pool_measure.go). Both guarded by egraphMu.
 	poolRefs int32
-	// recipeRunLogged is set once the entry's value, a record from another
-	// engine with no download address for any part, has been logged as run
-	// again (logRecordRunForWantOfOffers).
-	recipeRunLogged atomic.Bool
+	// flags holds the entry's recipeRunLogged and observedBelow, each a bit
+	// that its methods set and read by atomic operations, so that both take
+	// the four bytes one atomic.Bool did: the entry has no byte to spare for
+	// another bool (TestAnEntryFitsGosSizeClassOf576Bytes).
+	flags atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
 	// persistDeclined records that the call that computed the entry's value
@@ -4327,6 +4373,40 @@ type sharedResult struct {
 	// value is registered as lazy or an evaluation of it starts
 	// (lazyState), as on every entry whose value is never lazy.
 	lazy atomic.Pointer[resultLazy]
+}
+
+// The bits of sharedResult.flags.
+const (
+	entryRecipeRunLogged uint32 = 1 << iota
+	entryObservedBelow
+)
+
+// recipeRunLogged is whether the entry's value, a record from another engine
+// with no download address for any part, has been logged as run again
+// (logRecordRunForWantOfOffers).
+func (res *sharedResult) recipeRunLogged() bool {
+	return res.flags.Load()&entryRecipeRunLogged != 0
+}
+
+// markRecipeRunLogged sets recipeRunLogged, and reports whether this call did,
+// and not another.
+func (res *sharedResult) markRecipeRunLogged() bool {
+	return res.flags.Or(entryRecipeRunLogged)&entryRecipeRunLogged == 0
+}
+
+// observedBelow is whether a walk for observed records goes through the entry
+// (setObservedBelowLocked). It is set with egraphMu held for writing, and read
+// with it held for reading.
+func (res *sharedResult) observedBelow() bool {
+	return res.flags.Load()&entryObservedBelow != 0
+}
+
+func (res *sharedResult) setObservedBelow(below bool) {
+	if below {
+		res.flags.Or(entryObservedBelow)
+	} else {
+		res.flags.And(^entryObservedBelow)
+	}
 }
 
 // resultSnapshots are the snapshots an entry's value owns, and the leases
@@ -5021,7 +5101,10 @@ type ongoingCall struct {
 	expiryLimit *expiryLimit
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
-	borrowed          *borrowedResults
+	borrowed *borrowedResults
+	// observed takes the record the resolver gives its result
+	// (SetObservedRecord).
+	observed          *observedSink
 	handoffHoldActive bool
 	// initCompletedResultErr is why the run's publication failed. Set by the
 	// run before it closes waitCh, read by waiters after it.
@@ -7199,6 +7282,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			attempt.spanCtx = lazySpan.SpanContext()
 			RecordOpSpan(lazyOp, lazySpan)
 		}
+		lazyCallbackCtx, observed := withObservedSink(lazyCallbackCtx)
 		g.attempt = attempt
 		lz.mu.Unlock()
 		if spec == nil && lazyEval != nil && storedPart == "" {
@@ -7247,6 +7331,10 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 				completeCtx, completeStep := BeginStep(callbackCtx, "lazy.completeNative")
 				err = c.completeNativePartTask(completeCtx, installationToken)
 				completeStep.End(err)
+			}
+			if err == nil {
+				record, _, _, _, _ := observed.load()
+				c.setObserved(context.WithoutCancel(callbackCtx), shared, record)
 			}
 
 			retireCtx, retireStep := BeginStep(evalCtx, "lazy.retire")
@@ -7617,6 +7705,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 		estimate.UsageChainBytes = c.usageChainBytes.Load()
 	}
 	estimate.StateByStructure = state.refreshBytes
+	estimate.ObservedBytes = c.observedBytesLocked()
 	for i, m := range c.graphMapList() {
 		if i >= GraphMapCount {
 			break
@@ -7627,7 +7716,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 	if !state.refreshedAt.IsZero() {
 		estimate.StateRefreshedUnixNano = state.refreshedAt.UnixNano()
 	}
-	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes +
+	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes + estimate.ObservedBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
@@ -7669,6 +7758,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.noteSavedEntryLocked(res.id)
 	c.forgetListItemLocked(res)
 	c.unindexKeptCallsLocked(res)
+	c.dropObservedLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
@@ -8169,6 +8259,15 @@ func (c *Cache) GetOrInitCall(
 		return nil, fmt.Errorf("get or init call: %w", err)
 	}
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn)
+	if req != nil {
+		if collector := observedCollectorFrom(ctx); collector != nil {
+			if callErr != nil {
+				collector.fail(req.ResultCall)
+			} else {
+				collector.answered(req.ResultCall, res)
+			}
+		}
+	}
 	var hit *CacheDecision
 	if callErr == nil {
 		if ev := req.CacheEvidence; ev != nil && ev.Outcome == CacheOutcomeHit && ev.hitLoad != nil {
@@ -8721,6 +8820,7 @@ func (c *Cache) getOrInitCallInner(
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, expiryLimitKey{}, expiry)
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
+	sharedWorkCtx, observed := withObservedSink(sharedWorkCtx)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
 	// The run publishes its result with a copy of the producer's request, so
 	// what the producer's caller does with its own request after it leaves
@@ -8746,6 +8846,7 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
+		observed:                observed,
 		releaseOperationLeaseFn: releaseOperationLease,
 		producerSession:         sessionID,
 		producerReq:             &producerReq,
@@ -8808,6 +8909,9 @@ func (c *Cache) runCall(
 	defer c.endRun(oc)
 
 	val, err := fn(oc.sharedWorkCtx)
+	if err == nil {
+		c.noteObservedRun(oc.sharedWorkCtx, oc.observed, oc.producerReq.ResultCall)
+	}
 	oc.err = err
 	oc.val = val
 	execOp.EndWithResult(profErrOutcome(err), profResultID(val))
@@ -9746,6 +9850,15 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			return fmt.Errorf("derive result digest: %w", err)
 		}
 	}
+	// What names a module call that executed here, derived before the lock
+	// (see executionName).
+	var requestName, madeName digest.Digest
+	if isModuleRun(req.ResultCall) {
+		requestName = c.executionName(req.ResultCall)
+		if made := oc.res.loadResultCall(); isModuleRun(made) {
+			madeName = c.executionName(made)
+		}
+	}
 	type resultCallDep struct {
 		resultID sharedResultID
 		path     string
@@ -10155,6 +10268,39 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if _, err := c.recomputeRequiredSessionResourcesLocked(oc.res); err != nil {
 		return failPartialPublication(err)
 	}
+	// A result the call took from the cache keeps its own run's record.
+	record, also, ran, unknown, readsContext := oc.observed.load()
+	if resWasCacheBacked {
+		record = nil
+	} else if record != nil {
+		named := *record
+		named.Run = ran
+		if reuseDeclined {
+			// No other call may be answered with the result, so no lookup may
+			// find its record. What the run read stays with the result, for the
+			// work that is handed it.
+			named.Key = ""
+		}
+		record = &named
+	}
+	// A module's field has run once it returns: what it read is in also. A call
+	// that reads nothing has read all it will.
+	var of []digest.Digest
+	if ran != "" && (req.ResultCall.Module != nil || oc.observed.readsNone()) {
+		of = []digest.Digest{ran}
+	}
+	// A module call that executed here leaves the evidence of it, whichever way
+	// it ran, as a call that reads context may be answered from the cache later
+	// with no run of its own (CollectObservedReads). The result is named for
+	// the call that made it too, unless it was already there.
+	var executed []digest.Digest
+	if requestName != "" {
+		executed = append(executed, requestName)
+	}
+	if !resWasCacheBacked && madeName != "" {
+		executed = append(executed, madeName)
+	}
+	c.setObservedLocked(oc.res, record, also, of, unknown, readsContext, executed, len(executed) > 0 && !resWasCacheBacked)
 	// The cache-backed path already took the handoff hold when it adopted the
 	// canonical result above; only fresh results take it here.
 	if !oc.handoffHoldActive {

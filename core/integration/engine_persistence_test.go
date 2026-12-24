@@ -388,7 +388,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		upB, tunnelB, b := startEngineWithClientOpts(c, ctx, t, stateKey, clientOpts, engineWithPersistenceTestGC(ctx, t))
 		t.Cleanup(func() { stopEngine(ctx, t, upB, tunnelB, b) })
 		// Read the restored result by its handle. A fresh host import would
-		// recreate the XXH3 records and hide their loss across the restart.
+		// recreate the records and hide their loss across the restart.
 		restored := core.Ref[*core.Directory](core.NewQuery(b), hostID)
 		originalToken, err := action(b, restored.Directory("before"))
 		require.NoError(t, err)
@@ -1049,6 +1049,44 @@ COPY src /app/src
 			require.Zero(t, row.Value.Counts["writerBody"])
 			require.Zero(t, row.Value.Counts["directoryCommit"])
 			logRow("pending ancestor completed", row)
+		}
+	})
+
+	t.Run("an observed exec's result is reused after restart", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		opts := engineWithPersistenceTestGC(ctx, t)
+		stateKey := "observed-" + rand.Text()
+		// The outputs are random, so two equal ones are one run's: its stdout,
+		// a file of its root filesystem and one of a mount it wrote to.
+		const script = `random() { head -c 16 /dev/urandom | od -An -tx1; }; cat /src/read; random; random >/in-rootfs; random >/work/in-mount`
+		run := func(client *dagger.Client, read, unread string) []string {
+			query := core.NewQuery(client)
+			src := query.Directory().WithNewFile("read", read).WithNewFile("unread", unread)
+			ctr := query.Container().From(alpineImage).
+				WithMountedDirectory("/work", query.Directory()).
+				WithMountedObservedDirectory("/src", src.Observed()).
+				WithExec([]string{"sh", "-c", script})
+			stdout, err := ctr.Stdout(ctx)
+			require.NoError(t, err)
+			rootfs, err := ctr.File("/in-rootfs").Contents(ctx)
+			require.NoError(t, err)
+			mount, err := ctr.File("/work/in-mount").Contents(ctx)
+			require.NoError(t, err)
+			return []string{stdout, rootfs, mount}
+		}
+
+		upA, tunnelA, a := startEngine(c, ctx, t, stateKey, opts)
+		t.Cleanup(func() { stopEngine(ctx, t, upA, tunnelA, a) })
+		first := run(a, "one", "one")
+		stopEngine(ctx, t, upA, tunnelA, a)
+		upA, tunnelA, a = nil, nil, nil
+
+		upB, tunnelB, b := startEngine(c, ctx, t, stateKey, opts)
+		t.Cleanup(func() { stopEngine(ctx, t, upB, tunnelB, b) })
+		require.Equal(t, first, run(b, "one", "two"))
+		changed := run(b, "two", "two")
+		for i := range first {
+			require.NotEqual(t, first[i], changed[i])
 		}
 	})
 

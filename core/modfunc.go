@@ -916,6 +916,15 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	// The kind of source the module reads its context from keys every call of
+	// it: a function reads that context through its own contextual arguments
+	// and through the functions it calls (see contextKindInput).
+	if kind := contextKind(fn.mod.Self()); kind != "" {
+		if err := req.SetImplicitInput(ctx, contextKindInput, dagql.NewString(kind)); err != nil {
+			return err
+		}
+	}
+
 	clientsDigest, err := fn.declaredClientsDigest(ctx)
 	if err != nil {
 		return err
@@ -1307,6 +1316,12 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// are, down through any module it calls in turn.
 	fnCall.engineWork = IsEngineWork(ctx)
 
+	ctx, observation, err := observeFunctionCall(ctx, curCall, fnCall)
+	if err != nil {
+		return nil, err
+	}
+	defer observation.release()
+
 	// hide all this internal plumbing making up the call
 	hideCtx := dagql.WithSkip(ctx)
 
@@ -1353,30 +1368,20 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		return nil, fmt.Errorf("convert return value: %w", err)
 	}
 
-	if returnValue != nil && fn.hasWorkspaceArgs() {
-		returnType := fn.returnType
-		for nullable, ok := returnType.(*NullableType); ok; nullable, ok = returnType.(*NullableType) {
-			returnType = nullable.Inner
-		}
-		if _, ok := returnType.(*ModuleObjectType); ok {
-			returnedContent := NewCollectedContent()
-			if err := fn.returnType.CollectContent(ctx, returnValue, returnedContent); err != nil {
-				return nil, fmt.Errorf("collect content: %w", err)
-			}
-
-			// If this function accepts Workspace args and returns a user module
-			// object, set a content digest on the result derived from all content
-			// it returned. This ensures downstream calls that reference this
-			// result get a different cache key when the underlying content
-			// changes.
-			returnValue, err = returnValue.WithContentDigestAny(ctx, returnedContent.Digest())
-			if err != nil {
-				return nil, fmt.Errorf("set content digest on module function return value: %w", err)
-			}
+	// If this function accepts Workspace args and returns a user module object,
+	// key the result on all the content it returned. This ensures downstream
+	// calls that reference this result get a different cache key when the
+	// underlying content changes.
+	if returnValue != nil && fn.hasWorkspaceArgs() && isModuleObjectType(fn.returnType) {
+		returnValue, err = withModuleObjectContent(ctx, fn.returnType, returnValue)
+		if err != nil {
+			return nil, fmt.Errorf("module function return value: %w", err)
 		}
 	}
 
 	declineOwnerSecretReuse(ctx, fnCall, returnValue)
+	observation.record(ctx)
+
 	return returnValue, nil
 }
 
@@ -1646,6 +1651,9 @@ func (fn *ModuleFunction) loadContextualArg(
 	if arg.DefaultPath == "" {
 		return nil, fmt.Errorf("argument %q is not a contextual argument", arg.OriginalName)
 	}
+	// A call made by the work of a check reads the module's context here, which
+	// the check's key does not hold.
+	dagql.MarkReadsContext(ctx)
 
 	switch arg.TypeDef.Self().AsObject.Value.Self().Name {
 	case "Directory":

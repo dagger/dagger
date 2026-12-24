@@ -5554,6 +5554,68 @@ class Container(Type):
         _ctx = self._select("withMountedFiles", _args)
         return Container(_ctx)
 
+    def with_mounted_observed_directory(
+        self,
+        path: str,
+        source: "ObservedDirectory",
+        *,
+        owner: str | None = "",
+        expand: bool | None = False,
+    ) -> Self:
+        """Retrieves this container plus an observed directory mounted at the
+        given path.
+
+        Only the processes of an exec can read the mount: reading a path in it
+        through the container is an error, and so is running a service with
+        it, other than a terminal. What an exec writes to it is discarded.
+
+        The result of an exec also serves the same exec over another
+        directory, if everything the exec read of this one is the same there.
+        A check that passed likewise stays passed while everything its work
+        read is the same.
+
+        Neither happens while a service runs in the session, as the service
+        may tell a run what the mount doesn't show: no earlier result is then
+        taken for another directory, and what runs then is never taken for
+        another directory later.
+
+        Only what is read through the mount counts. What an exec or a check
+        learns of the directory another way is not seen, and can leave a stale
+        result in place. Avoid:
+
+        - a cache volume that another exec fills from files this one doesn't
+        read, such as node_modules installed from a lockfile. A cache whose
+        entries are found by reading the files they were made from, as Go's
+        module and build caches are, is safe.
+
+        - a service of another session, reached by its full domain name or
+        through the host.
+
+        Parameters
+        ----------
+        path:
+            Location of the mounted directory (e.g., "/mnt/directory").
+        source:
+            Identifier of the observed directory.
+        owner:
+            A user:group to set for the mounted directory and its contents.
+            The user and group can either be an ID (1000:1000) or a name
+            (foo:bar).
+            If the group is omitted, it defaults to the same as the user.
+        expand:
+            Replace "${VAR}" or "$VAR" in the value of path according to the
+            current environment variables defined in the container (e.g.
+            "/$VAR/foo").
+        """
+        _args = [
+            Arg("path", path),
+            Arg("source", source),
+            Arg("owner", owner, ""),
+            Arg("expand", expand, False),
+        ]
+        _ctx = self._select("withMountedObservedDirectory", _args)
+        return Container(_ctx)
+
     def with_mounted_secret(
         self,
         path: str,
@@ -7220,6 +7282,18 @@ class Directory(Type):
         _ctx = self._select("name", _args)
         return await _ctx.execute(str)
 
+    def observed(self) -> "ObservedDirectory":
+        """Returns this directory as one that can only be mounted
+        (Container.withMountedObservedDirectory), so that the engine can
+        record what is read of it.
+
+        The result of an exec that mounts it also serves the same exec over
+        another directory, if everything the exec read is the same there.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("observed", _args)
+        return ObservedDirectory(_ctx)
+
     async def search(
         self,
         pattern: str,
@@ -7312,8 +7386,22 @@ class Directory(Type):
         _ctx = self._select("stat", _args)
         return await _ctx.execute_object(Stat)
 
-    async def sync(self) -> Self:
+    async def sync(
+        self,
+        *,
+        key_by_content: bool | None = None,
+    ) -> Self:
         """Force evaluation in the engine.
+
+        Parameters
+        ----------
+        key_by_content:
+            Also key the directory by its content, so that what consumes it is
+            cached across any two recipes that produce the same directory.
+            This hashes the directory. A directory that already has a content
+            key, such as a copy keyed by its arguments, gets this key as well.
+            A directory below the root of its filesystem is keyed by its path
+            in that filesystem as well as its files.
 
         Raises
         ------
@@ -7322,7 +7410,9 @@ class Directory(Type):
         QueryError
             If the API returns an error.
         """
-        _args: list[Arg] = []
+        _args = [
+            Arg("keyByContent", key_by_content, None),
+        ]
         return await self._ctx.execute_sync(self, "sync", _args)
 
     def __await__(self):
@@ -9756,6 +9846,7 @@ class Function(Type):
         source_map: "SourceMap | None" = None,
         deprecated: str | None = None,
         default_address: str | None = "",
+        batch: bool | None = None,
     ) -> Self:
         """Returns the function with the provided argument
 
@@ -9780,6 +9871,11 @@ class Function(Type):
         deprecated:
             If deprecated, the reason or migration path.
         default_address:
+        batch:
+            Marks a check's required argument of an enclosing collection as
+            one the check takes only to share work with its other items. It is
+            left out of what identifies the check's run, so the result must
+            not depend on which items it holds.
         """
         _args = [
             Arg("name", name),
@@ -9791,6 +9887,7 @@ class Function(Type):
             Arg("sourceMap", source_map, None),
             Arg("deprecated", deprecated, None),
             Arg("defaultAddress", default_address, ""),
+            Arg("batch", batch, None),
         ]
         _ctx = self._select("withArg", _args)
         return Function(_ctx)
@@ -9893,6 +9990,26 @@ class FunctionArg(Type):
     """An argument accepted by a function.  This is a specification for an
     argument at function definition time, not an argument passed at
     function call time."""
+
+    async def batch(self) -> bool:
+        """Whether the argument is left out of what identifies a check's run,
+        which takes it only to share work.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("batch", _args)
+        return await _ctx.execute(bool)
 
     async def default_address(self) -> str:
         """Only applies to arguments of type Container. If the argument is not
@@ -16897,6 +17014,41 @@ class ObjectTypeDef(Type):
 
 
 @typecheck
+class ObservedDirectory(Type):
+    """A directory that can only be mounted, so that the engine can record
+    what is read of it. Its ID is opaque: don't make what a check does
+    depend on its value."""
+
+    async def id(self) -> str:
+        """A unique identifier for this ObservedDirectory.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
 class Port(Type):
     """A port exposed by a container."""
 
@@ -23018,6 +23170,7 @@ __all__ = [
     "NetworkProtocol",
     "Node",
     "ObjectTypeDef",
+    "ObservedDirectory",
     "PatchConflict",
     "PipelineLabel",
     "Platform",

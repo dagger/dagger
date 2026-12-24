@@ -47,6 +47,21 @@ type Mount struct {
 	Selector string
 	Dest     string
 	Readonly bool
+	// Observation, if set, takes what the process reads of the mount.
+	Observation *Observation
+}
+
+// Observation is what a process read of one of its mounts, filled in once the
+// process has exited. The paths are from the root of the mounted filesystem,
+// which holds the mounted directory under the mount's Selector.
+type Observation struct {
+	// Complete is set when Looked and Listed hold every read. Where reads
+	// can't be recorded it stays false.
+	Complete bool
+	// Looked are the paths looked up, found or not.
+	Looked []string
+	// Listed are the directories whose names were read.
+	Listed []string
 }
 
 type WinSize struct {

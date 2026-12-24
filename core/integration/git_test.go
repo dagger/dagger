@@ -283,6 +283,30 @@ func requireSampleGitRepo(ctx context.Context, t *testctx.T, c *dagger.Client, r
 	requireStrictBranch(ctx, t, repo, "refs/tags/v0.9.5")
 }
 
+// A local repository's checkout has the modes a remote clone's has, and not
+// those the engine's own umask of 0 would leave.
+func (GitSuite) TestLocalCheckoutModes(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	head := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithWorkdir("/repo").
+		WithExec([]string{"sh", "-ec", `
+			git init -q && mkdir sub && echo one >sub/file && echo two >tool && chmod +x tool
+			git add . && git -c user.name=test -c user.email=test@localhost commit -qm one`}).
+		Directory("/repo").AsGit().Head()
+	for name, tree := range map[string]*core.Directory{
+		"with .git":    head.Tree(),
+		"without .git": head.Tree(core.GitRefTreeOpts{DiscardGitDir: true}),
+	} {
+		out, err := core.NewQuery(c).Container().From(alpineImage).
+			WithDirectory("/tree", tree).
+			WithExec([]string{"stat", "-c", "%a %n", "/tree/sub", "/tree/sub/file", "/tree/tool"}).
+			Stdout(ctx)
+		require.NoError(t, err, name)
+		require.Equal(t, "755 /tree/sub\n644 /tree/sub/file\n755 /tree/tool\n", out, name)
+	}
+}
+
 func (GitSuite) TestGitCommit(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	repo := core.NewQuery(c).Git("https://github.com/dagger/dagger")

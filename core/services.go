@@ -159,6 +159,10 @@ type RunningService struct {
 	stoppers int
 
 	releaseOnce sync.Once
+
+	// countExit ends the service's count among its session's
+	// (dagql.Cache.ServiceStarted).
+	countExit func()
 }
 
 // ServiceKey is a unique identifier for a service.
@@ -1150,6 +1154,11 @@ func (svc *RunningService) ReleaseTrackedRefs(ctx context.Context) error {
 func (svc *RunningService) releaseTrackedRefsOnce(ctx context.Context) error {
 	var rerr error
 	svc.releaseOnce.Do(func() {
+		// Every way a service ends leads here: a start that failed, a stop,
+		// or its own exit.
+		if svc.countExit != nil {
+			svc.countExit()
+		}
 		rerr = svc.ReleaseTrackedRefs(context.WithoutCancel(ctx))
 	})
 	return rerr
@@ -1397,6 +1406,12 @@ func (ss *Services) startWithKey(
 			defer close(start.done)
 
 			opts.startupDone = ctx.Done()
+			// A service may tell its session's runs what is in no record of
+			// theirs, so it is counted from before it can answer. A context
+			// with no cache has no records.
+			if cache, err := dagql.EngineCache(svcCtx); err == nil {
+				running.countExit = cache.ServiceStarted(key.SessionID)
+			}
 			if err := svc.Start(svcCtx, running, key.Digest, opts); err != nil {
 				start.err = err
 				profOp.End(wcprof.OutcomeError)

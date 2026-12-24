@@ -1305,6 +1305,8 @@ func applyArgDirectives(ctx context.Context, env dang.ValueScope, argArgs []dagq
 		}
 		for _, dir := range argDirs.Value {
 			switch dir.Name {
+			case "batch":
+				argArgs = append(argArgs, dagql.NamedInput{Name: "batch", Value: dagql.Opt(dagql.Boolean(true))})
 			case "defaultPath":
 				for _, a := range dir.Args {
 					if a.Key == "path" { // TODO: positional

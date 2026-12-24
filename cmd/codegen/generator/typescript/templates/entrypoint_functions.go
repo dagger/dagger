@@ -237,6 +237,9 @@ func (c *entrypointFuncCtx) renderArgCall(arg *TypedefArgument) string {
 	if arg.DefaultAddress != "" {
 		opts["defaultAddress"] = jsString(arg.DefaultAddress)
 	}
+	if arg.Batch {
+		opts["batch"] = "true"
+	}
 	if len(arg.Ignore) > 0 {
 		ignores := make([]string, len(arg.Ignore))
 		for i, p := range arg.Ignore {

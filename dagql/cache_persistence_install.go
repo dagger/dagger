@@ -8,6 +8,7 @@ import (
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/persistdb"
+	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -224,6 +225,46 @@ func (c *Cache) installResultTaughtLocked(row persistdb.MirrorResultTaught) erro
 		c.restoredTaught = append(c.restoredTaught, res)
 	}
 	return nil
+}
+
+// installObservedLocked installs the observed records of entries that are
+// installed, each with its entry, and the lists of paths they name, as the
+// store holds them. A record or a list that can't be read costs the lookups
+// that would have found it, no more: its entry counts as having read all it
+// could.
+func (c *Cache) installObservedLocked(listRows []persistdb.MirrorObservedList, rows []persistdb.MirrorResultObserved) {
+	lists := make(map[digest.Digest]*observedList, len(listRows))
+	for _, row := range listRows {
+		list := &observedList{saved: row.Paths}
+		if err := json.Unmarshal(row.Paths, &list.paths); err != nil {
+			slog.Warn("skipping unreadable observed list", "digest", row.Digest, "error", err)
+			continue
+		}
+		lists[digest.Digest(row.Digest)] = list
+	}
+	for _, row := range rows {
+		res := c.resultsByID[sharedResultID(row.ResultID)]
+		if res == nil {
+			slog.Warn("skipping observed record of a missing result", "resultID", row.ResultID)
+			continue
+		}
+		entry, err := decodeObservedEntry(row.Record, lists)
+		if err != nil {
+			slog.Warn("skipping unreadable observed record", "resultID", row.ResultID, "error", err)
+			continue
+		}
+		c.holdObservedLocked(res, entry)
+	}
+	// The store holds every list read. One no record names goes with the next
+	// save.
+	for _, row := range listRows {
+		name := digest.Digest(row.Digest)
+		if list := c.observedLists[name]; list != nil {
+			list.captured.Store(true)
+		} else {
+			c.dropObservedListLocked(name)
+		}
+	}
 }
 
 // installPersistedEdgeLocked installs an entry's retention edge, which owns

@@ -8,10 +8,12 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	bkcontenthash "github.com/dagger/dagger/engine/contenthash"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
@@ -24,14 +26,59 @@ import (
 
 var checksumG singleflight.Group[string, digest.Digest]
 
+// ExtraDigestLabelTree labels, on the call of a directory rooted at /, the
+// digest of the tree it holds: the digest Directory.digest returns, which is
+// also the content digest of a directory rooted at / that is keyed by its
+// files (GetContentHashFromDirectory). Directory.digest reads it
+// (TreeDigest), so it gives that digest without evaluating the directory. A
+// directory without the label has it worked out from its snapshot.
+//
+// The label is only set where the digest is that of the tree, so a content
+// digest that is not (a directory rooted below /, or one keyed by the copy
+// that made it) never has it, and the label stays right when a later content
+// digest replaces the one it was set with.
+const ExtraDigestLabelTree = "tree"
+
+// TreeLabels is the labels (ExtraDigestLabelTree) that go with the content
+// digest GetContentHashFromDirectory gives a directory rooted at dirPath: the
+// tree label for a directory rooted at /, whose content digest is the digest
+// of its tree, and none for one rooted below it, whose content digest also
+// holds where it is rooted.
+func TreeLabels(dirPath string) []string {
+	if path.Join("/", dirPath) != "/" {
+		return nil
+	}
+	return []string{ExtraDigestLabelTree}
+}
+
+// TreeDigest returns the digest of the tree of dir (ExtraDigestLabelTree),
+// when its call records it. It reads the call, so it doesn't evaluate dir.
+func TreeDigest(dir dagql.ObjectResult[*Directory]) (digest.Digest, bool) {
+	frame, err := dir.ResultCall()
+	if err != nil || frame == nil {
+		return "", false
+	}
+	return treeDigestOf(frame)
+}
+
+func treeDigestOf(frame *dagql.ResultCall) (digest.Digest, bool) {
+	for i := len(frame.ExtraDigests) - 1; i >= 0; i-- {
+		if extra := frame.ExtraDigests[i]; extra.Label == ExtraDigestLabelTree && extra.Digest != "" {
+			return extra.Digest, true
+		}
+	}
+	return "", false
+}
+
 // GetContentHashFromDirectory returns the content digest of the directory
 // rooted at dirPath in snapshot. A Directory is rooted at its path within its
 // snapshot, and that path is part of what it is: Directory.name reads it, and
 // Directory.diff takes only directories rooted at /. So the content digest of
 // a directory rooted anywhere but / says where its files are rooted as well as
 // what they are, as a file's says its path, and filesDigest is the hash of its
-// files alone. A directory rooted at / is keyed by its files alone, and
-// filesDigest is "".
+// files alone. A copy that applies .gitignore rules reads them from its
+// source's root down, so the files are all the key needs of them.
+// A directory rooted at / is keyed by its files alone, and filesDigest is "".
 func GetContentHashFromDirectory(
 	ctx context.Context,
 	snapshot bkcache.ImmutableRef,
@@ -59,6 +106,79 @@ func GetContentHashFromDirectory(
 	dagql.TraceEGraphDebug(ctx, "directory_content_hash_from_ref", "phase", "runtime", "path", hashPath, "snapshot_ref_id", snapshot.SnapshotID(), "content_digest", contentDigest, "files_digest", filesDigest)
 
 	return contentDigest, filesDigest, nil
+}
+
+// GetContentHashFromFilter returns the content digest of the directory that
+// filtering the directory rooted at dirPath in snapshot makes, which is the
+// digest GetContentHashFromDirectory gives that directory, without making it.
+// It is the digest of the files filter selects, as the copy that makes them
+// selects them (bkcontenthash.ChecksumFiltered). A filter that applies
+// .gitignore rules reads files, and is an error.
+func GetContentHashFromFilter(
+	ctx context.Context,
+	snapshot bkcache.ImmutableRef,
+	dirPath string,
+	filter CopyFilter,
+) (digest.Digest, error) {
+	if snapshot == nil {
+		return "", fmt.Errorf("failed to get directory snapshot: nil")
+	}
+	if filter.Gitignore {
+		return "", fmt.Errorf("failed to get the content hash of a .gitignore filter")
+	}
+	header, err := emptyRootHeader(ctx)
+	if err != nil {
+		return "", err
+	}
+	dgst, err := bkcontenthash.ChecksumFiltered(ctx, snapshot, dirPath, layercopy.Filter{
+		Include: filter.Include,
+		Exclude: filter.Exclude,
+	}, header)
+	if err != nil {
+		return "", fmt.Errorf("failed to get content hash of a filtered directory: %w", err)
+	}
+	return dgst, nil
+}
+
+// emptyRoot is the digest of the header of the root of an empty directory, as
+// the snapshot manager makes one, which the root of a copy into a new directory
+// keeps (Directory.withDirectory). It is the same for every one.
+var emptyRoot struct {
+	mu   sync.Mutex
+	dgst digest.Digest
+}
+
+func emptyRootHeader(ctx context.Context) (digest.Digest, error) {
+	emptyRoot.mu.Lock()
+	defer emptyRoot.mu.Unlock()
+	if emptyRoot.dgst != "" {
+		return emptyRoot.dgst, nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get current query: %w", err)
+	}
+	ref, err := query.SnapshotManager().New(
+		ctx,
+		nil,
+		bkcache.WithRecordType(bkclient.UsageRecordTypeRegular),
+		bkcache.WithDescription("Directory.filter: an empty directory"),
+	)
+	if err != nil {
+		return "", fmt.Errorf("snapshotmanager.New failed: %w", err)
+	}
+	defer ref.Release(context.WithoutCancel(ctx))
+	committed, err := ref.Commit(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to commit an empty directory: %w", err)
+	}
+	defer committed.Release(context.WithoutCancel(ctx))
+	dgst, err := bkcontenthash.RootHeaderDigest(ctx, committed)
+	if err != nil {
+		return "", fmt.Errorf("failed to hash the root of an empty directory: %w", err)
+	}
+	emptyRoot.dgst = dgst
+	return dgst, nil
 }
 
 func GetContentHashFromFile(
@@ -155,6 +275,48 @@ func KeyFileByContent(ctx context.Context, file dagql.ObjectResult[*File]) (dagq
 		return file, err
 	}
 	return file.WithContentDigest(ctx, dgst)
+}
+
+// KeyDirectoryOnSync keys dir on its content for Directory.sync(keyByContent:),
+// evaluating it. A directory keyed some other way, as by the arguments of the
+// copy that made it, gets this key too, so equal directories are one however
+// they were made. KeyDirectoryByContent, which keys the directory of a module's
+// context or of an address, leaves a directory that has a key as it is.
+func KeyDirectoryOnSync(ctx context.Context, dir dagql.ObjectResult[*Directory]) (dagql.ObjectResult[*Directory], error) {
+	frame, err := dir.ResultCall()
+	if err != nil {
+		return dir, err
+	}
+	// A sync can leave a result completed on another engine to its reader, so
+	// bring the content here to hash it.
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return dir, err
+	}
+	if err := cache.Evaluate(ctx, dir); err != nil {
+		return dir, err
+	}
+	snapshot, ok := dir.Self().Snapshot.Peek()
+	if !ok {
+		return dir, fmt.Errorf("directory snapshot not set after evaluation")
+	}
+	dirPath, ok := dir.Self().Dir.Peek()
+	if !ok {
+		return dir, fmt.Errorf("directory path not set after evaluation")
+	}
+	// The directory is a published result, which others read, so its hash of
+	// its files alone is left unset.
+	dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
+	if err != nil {
+		return dir, err
+	}
+	labels := TreeLabels(dirPath)
+	if frame.ContentDigest() == dgst {
+		if _, ok := treeDigestOf(frame); ok || len(labels) == 0 {
+			return dir, nil
+		}
+	}
+	return dir.WithContentDigest(ctx, dgst, labels...)
 }
 
 // GetContentHashFromCopySources returns the content hash of what an unfiltered

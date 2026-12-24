@@ -1328,6 +1328,45 @@ defmodule Dagger.Container do
   end
 
   @doc """
+  Retrieves this container plus an observed directory mounted at the given path.
+
+  Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it, other than a terminal. What an exec writes to it is discarded.
+
+  The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
+
+  Neither happens while a service runs in the session, as the service may tell a run what the mount doesn't show: no earlier result is then taken for another directory, and what runs then is never taken for another directory later.
+
+  Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
+
+  - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
+
+  - a service of another session, reached by its full domain name or through the host.
+  """
+  @spec with_mounted_observed_directory(t(), String.t(), Dagger.ObservedDirectory.t(), [
+          {:owner, String.t() | nil},
+          {:expand, boolean() | nil}
+        ]) :: Dagger.Container.t()
+  def with_mounted_observed_directory(
+        %__MODULE__{} = container,
+        path,
+        source,
+        optional_args \\ []
+      ) do
+    query_builder =
+      container.query_builder
+      |> QB.select("withMountedObservedDirectory")
+      |> QB.put_arg("path", path)
+      |> QB.put_arg("source", Dagger.ID.id!(source))
+      |> QB.maybe_put_arg("owner", optional_args[:owner])
+      |> QB.maybe_put_arg("expand", optional_args[:expand])
+
+    %Dagger.Container{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
   Retrieves this container plus a secret mounted into a file at the given path.
   """
   @spec with_mounted_secret(t(), String.t(), Dagger.Secret.t(), [

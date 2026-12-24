@@ -99,6 +99,10 @@ func TestPathTreeSelectsWhatCopySelects(t *testing.T) {
 		{"/", Filter{Include: []string{"."}}},
 		{"/", Filter{Include: []string{"/a/*.txt"}}},
 		{"/a", Filter{Include: []string{"b/c/*.go"}}},
+		// The forms a Go module's sources select by.
+		{"/", Filter{Include: []string{"**/go.mod", "a/*.go", "a/b/c/*.go", "docs/**"}, Exclude: []string{"a/*_test.go", "a/b/c/deep.go"}}},
+		{"/", Filter{Include: []string{"a/b/**", "go.mod", "**/dagger.json"}, Exclude: []string{"a/b/c/**"}}},
+		{"/a", Filter{Include: []string{"b/*", "*.txt"}, Exclude: []string{"b/c/*"}}},
 	} {
 		dstRoot := filepath.Join(t.TempDir(), "dst")
 		require.NoError(t, os.Mkdir(dstRoot, 0o755))

@@ -268,6 +268,8 @@ class Module:
                         default_address=param.default_address,
                         ignore=param.ignore,
                         deprecated=param.deprecated,
+                        # Only when set: an older engine's API has no batch.
+                        **({"batch": True} if param.batch else {}),
                     )
 
                 type_def = (

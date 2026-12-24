@@ -42,6 +42,7 @@ func requireNothingToSave(t *testing.T, ctx context.Context, c *Cache) {
 	require.Empty(t, snapshot.goneResults, "entries a save would delete")
 	require.Empty(t, snapshot.goneTerms, "terms a save would delete")
 	require.Empty(t, snapshot.goneClasses, "classes a save would delete")
+	require.Empty(t, snapshot.goneObservedLists, "observed lists a save would delete")
 }
 
 // storedMeta is the value the store at c's database holds under key.
@@ -104,6 +105,7 @@ func TestAFollowerThatTakesOverIsTheStoresWriter(t *testing.T) {
 
 	w.merge()
 	w.store(0)
+	w.observe(0, "/src", "go.mod")
 	w.unite(0, 2)
 	w.teach()
 	w.save()
@@ -113,6 +115,7 @@ func TestAFollowerThatTakesOverIsTheStoresWriter(t *testing.T) {
 	// Its own changes, of every kind, are saved and followed.
 	w.merge()
 	w.store(1)
+	w.observe(1, "/src", "go.sum")
 	w.prune(0)
 	w.teach()
 	w.save()

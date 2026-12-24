@@ -370,7 +370,14 @@ type ImportedValue struct {
 // 15: a list a module returns carries its items inline, with no row for each
 // item. A bundle of version 14 or older may carry the items of the wrong
 // positions at the second level of a list of lists, so it is not merged.
-const ValueBundleVersion = 15
+// 16: a call's frame carries Trivial, and a module function call names the kind
+// of the source its module reads its context from (contextKind) among its
+// implicit inputs, so such a call has another recipe than one a bundle of
+// version 15 holds. A frame's content digests differ too: the content checksum
+// of a host-synced directory is the engine's checksum of the same files, and a
+// null no longer has the digest of a value that holds nothing. A bundle of
+// version 15 or older is not merged.
+const ValueBundleVersion = 16
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.

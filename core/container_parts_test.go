@@ -1820,3 +1820,50 @@ func TestContainerMountedFileChainCopiesFromNearestWriter(t *testing.T) {
 	require.NoError(t, cache.EvaluateParts(ctx, middle, ContainerPartMount("/a")))
 	require.Equal(t, "/source/0", containerPartsTestMountedFilePath(t, middle, "/a"))
 }
+
+// A copy of several parts that fails partway leaves the destination as it was,
+// holding nothing of the source: the exec that wanted them runs instead.
+func TestCopyContainerPartsAllOrNone(t *testing.T) {
+	var released int
+	snapshotManager := &cacheVolumeTestSnapshotManager{
+		// The exec metadata's snapshot opens again; the mount's doesn't.
+		immutableBySnapshotID: map[string]bkcache.ImmutableRef{
+			"meta": &cacheVolumeTestImmutableRef{id: "meta-copy", snapshotID: "meta", release: func(context.Context) error {
+				released++
+				return nil
+			}},
+		},
+	}
+	queryServer := &cacheVolumeTestQueryServer{mockServer: &mockServer{}, cacheManager: snapshotManager}
+	ctx, cache, srv, sessionID := newContainerPartsTestCtxWithQueryServer(t, queryServer)
+	ctx = ContextWithQuery(ctx, &Query{Server: queryServer})
+
+	newContainer := func() *Container {
+		return &Container{
+			FS:           new(LazyAccessor[*Directory, *Container]),
+			MetaSnapshot: new(LazyAccessor[bkcache.ImmutableRef, *Container]),
+			Mounts: ContainerMounts{{
+				Target:          "/out",
+				DirectorySource: new(LazyAccessor[*Directory, *Container]),
+			}},
+		}
+	}
+	src := newContainer()
+	src.Lazy = &containerPartsTestBaseOp{
+		LazyState:      NewLazyState(),
+		workdir:        "/",
+		mountTargets:   []string{"/out"},
+		metaSnapshot:   &cacheVolumeTestImmutableRef{id: "meta", snapshotID: "meta"},
+		mountSnapshots: map[string]bkcache.ImmutableRef{"/out": &cacheVolumeTestImmutableRef{id: "out", snapshotID: "gone"}},
+	}
+	srcRes := attachContainerPartsTestResult(t, ctx, cache, srv, sessionID, "copy-parts-source", src)
+
+	dst := newContainer()
+	err := copyContainerParts(ctx, cache, dst, srcRes, []dagql.PartKey{ContainerPartExecMeta, ContainerPartMount("/out")})
+	require.Error(t, err)
+	require.Equal(t, 1, released)
+	_, metaSet := dst.MetaSnapshot.Peek()
+	require.False(t, metaSet)
+	_, mountSet := dst.Mounts[0].DirectorySource.Peek()
+	require.False(t, mountSet)
+}

@@ -67,3 +67,29 @@ func TestLocatePath(t *testing.T) {
 	_, _, err := locatePath(ctr, "/cache/x")
 	require.ErrorContains(t, err, "cannot retrieve path from cache")
 }
+
+// With an observed mount, every spelling of a path goes to the mount it names:
+// into the observed one it is refused, and into one nested in that it is read
+// there.
+func TestLocatePathWithAnObservedMount(t *testing.T) {
+	ctr := &Container{Mounts: []ContainerMount{
+		{Target: "/src", ObservedSource: "observed"},
+		{Target: "/src/child/"},
+	}}
+
+	for _, path := range []string{"/src", "/src/a", "/etc/../src/a", "/src/child/../a"} {
+		_, _, err := locatePath(ctr, path)
+		require.ErrorContains(t, err, "observed directory mount", path)
+	}
+	for _, path := range []string{"/src/child/a", "/src/./child/a", "/src//child/a", "/etc/../src/child/a"} {
+		mnt, sub, err := locatePath(ctr, path)
+		require.NoError(t, err, path)
+		require.NotNil(t, mnt, path)
+		require.Equal(t, "/src/child/", mnt.Target, path)
+		require.Equal(t, "a", sub, path)
+	}
+	mnt, sub, err := locatePath(ctr, "/src/../etc/hosts")
+	require.NoError(t, err)
+	require.Nil(t, mnt)
+	require.Equal(t, "/etc/hosts", sub)
+}

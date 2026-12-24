@@ -389,6 +389,7 @@ var persistedContainerRecipeVisitors = map[string]persistedLazyVisitor{
 	"withFile":                          parentAndSource("sourceResultID", func(p *persistedContainerWithFileLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithFileLazy) *uint64 { return &p.SourceResultID }),
 	"withNewFile":                       parentAndSource("sourceResultID", func(p *persistedContainerWithFileLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithFileLazy) *uint64 { return &p.SourceResultID }),
 	"withMountedDirectory":              parentAndSource("sourceResultID", func(p *persistedContainerWithMountedDirectoryLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithMountedDirectoryLazy) *uint64 { return &p.SourceResultID }),
+	"withMountedObservedDirectory":      parentAndSource("sourceResultID", func(p *persistedContainerWithMountedDirectoryLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithMountedDirectoryLazy) *uint64 { return &p.SourceResultID }),
 	"withMountedFile":                   parentAndSource("sourceResultID", func(p *persistedContainerWithMountedFileLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithMountedFileLazy) *uint64 { return &p.SourceResultID }),
 	"__withMountedPathDockerfileCompat": parentAndSource("sourceResultID", func(p *persistedContainerWithMountedPathDockerfileCompatLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithMountedPathDockerfileCompatLazy) *uint64 { return &p.SourceResultID }),
 	"withMountedCache":                  parentAndSource("cacheResultID", func(p *persistedContainerWithMountedCacheLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithMountedCacheLazy) *uint64 { return &p.CacheResultID }),
@@ -889,6 +890,12 @@ var persistedEnumTypeDefVisitor = persistedStructVisitor("", func(p *persistedEn
 
 var persistedEnumMemberTypeDefVisitor = persistedStructVisitor("", func(p *persistedEnumMemberTypeDef, w *persistedRefWalker) error {
 	return w.child("sourceMapResultID", &p.SourceMapResultID)
+})
+
+var persistedObservedDirectoryVisitor = persistedStructVisitor("", func(p *uint64, w *persistedRefWalker) error {
+	changed, err := dagql.VisitPersistedRow(w.visit, dagql.PersistedRefChild, w.path, p)
+	w.note(changed)
+	return err
 })
 
 var persistedCollectionTypeDefVisitor = persistedStructVisitor("", func(p *uint64, w *persistedRefWalker) error {

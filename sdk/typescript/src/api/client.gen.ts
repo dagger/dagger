@@ -1480,6 +1480,22 @@ export type ContainerWithMountedFilesOpts = {
   expand?: boolean
 }
 
+export type ContainerWithMountedObservedDirectoryOpts = {
+  /**
+   * A user:group to set for the mounted directory and its contents.
+   *
+   * The user and group can either be an ID (1000:1000) or a name (foo:bar).
+   *
+   * If the group is omitted, it defaults to the same as the user.
+   */
+  owner?: string
+
+  /**
+   * Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   */
+  expand?: boolean
+}
+
 export type ContainerWithMountedSecretOpts = {
   /**
    * A user:group to set for the mounted secret.
@@ -1963,6 +1979,13 @@ export type DirectoryStatOpts = {
    * If specified, do not follow symlinks.
    */
   doNotFollowSymlinks?: boolean
+}
+
+export type DirectorySyncOpts = {
+  /**
+   * Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory that already has a content key, such as a copy keyed by its arguments, gets this key as well. A directory below the root of its filesystem is keyed by its path in that filesystem as well as its files.
+   */
+  keyByContent?: boolean
 }
 
 export type DirectoryTerminalOpts = {
@@ -2481,6 +2504,11 @@ export type FunctionWithArgOpts = {
    */
   deprecated?: string
   defaultAddress?: string
+
+  /**
+   * Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
+   */
+  batch?: boolean
 }
 
 export type FunctionWithCachePolicyOpts = {
@@ -8397,6 +8425,42 @@ export class Container extends BaseClient {
   }
 
   /**
+   * Retrieves this container plus an observed directory mounted at the given path.
+   *
+   * Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it, other than a terminal. What an exec writes to it is discarded.
+   *
+   * The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
+   *
+   * Neither happens while a service runs in the session, as the service may tell a run what the mount doesn't show: no earlier result is then taken for another directory, and what runs then is never taken for another directory later.
+   *
+   * Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
+   *
+   * - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
+   *
+   * - a service of another session, reached by its full domain name or through the host.
+   * @param path Location of the mounted directory (e.g., "/mnt/directory").
+   * @param source Identifier of the observed directory.
+   * @param opts.owner A user:group to set for the mounted directory and its contents.
+   *
+   * The user and group can either be an ID (1000:1000) or a name (foo:bar).
+   *
+   * If the group is omitted, it defaults to the same as the user.
+   * @param opts.expand Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   */
+  withMountedObservedDirectory = (
+    path: string,
+    source: ObservedDirectory,
+    opts?: ContainerWithMountedObservedDirectoryOpts,
+  ): Container => {
+    const ctx = this._ctx.select("withMountedObservedDirectory", {
+      path,
+      source,
+      ...opts,
+    })
+    return new Container(ctx)
+  }
+
+  /**
    * Retrieves this container plus a secret mounted into a file at the given path.
    * @param path Location of the secret file (e.g., "/tmp/secret.txt").
    * @param source Identifier of the secret to mount.
@@ -9478,6 +9542,16 @@ export class Directory extends BaseClient {
   }
 
   /**
+   * Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+   *
+   * The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+   */
+  observed = (): ObservedDirectory => {
+    const ctx = this._ctx.select("observed")
+    return new ObservedDirectory(ctx)
+  }
+
+  /**
    * Searches for content matching the given regular expression or literal string.
    *
    * Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.
@@ -9532,9 +9606,10 @@ export class Directory extends BaseClient {
 
   /**
    * Force evaluation in the engine.
+   * @param opts.keyByContent Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory that already has a content key, such as a copy keyed by its arguments, gets this key as well. A directory below the root of its filesystem is keyed by its path in that filesystem as well as its files.
    */
-  sync = async (): Promise<Directory> => {
-    const ctx = this._ctx.select("sync")
+  sync = async (opts?: DirectorySyncOpts): Promise<Directory> => {
+    const ctx = this._ctx.select("sync", { ...opts })
 
     const response: Awaited<ID> = await ctx.execute()
 
@@ -11555,6 +11630,7 @@ export class Function_ extends BaseClient {
    * @param opts.ignore Patterns to ignore when loading the contextual argument value.
    * @param opts.sourceMap The source map for the argument definition.
    * @param opts.deprecated If deprecated, the reason or migration path.
+   * @param opts.batch Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
    */
   withArg = (
     name: string,
@@ -11654,6 +11730,7 @@ export class Function_ extends BaseClient {
  */
 export class FunctionArg extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _batch?: boolean = undefined
   private readonly _defaultAddress?: string = undefined
   private readonly _defaultPath?: string = undefined
   private readonly _defaultValue?: JSON = undefined
@@ -11667,6 +11744,7 @@ export class FunctionArg extends BaseClient {
   constructor(
     ctx?: Context,
     _id?: ID,
+    _batch?: boolean,
     _defaultAddress?: string,
     _defaultPath?: string,
     _defaultValue?: JSON,
@@ -11677,6 +11755,7 @@ export class FunctionArg extends BaseClient {
     super(ctx)
 
     this._id = _id
+    this._batch = _batch
     this._defaultAddress = _defaultAddress
     this._defaultPath = _defaultPath
     this._defaultValue = _defaultValue
@@ -11696,6 +11775,21 @@ export class FunctionArg extends BaseClient {
     const ctx = this._ctx.select("id")
 
     const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+   */
+  batch = async (): Promise<boolean> => {
+    if (this._batch) {
+      return this._batch
+    }
+
+    const ctx = this._ctx.select("batch")
+
+    const response: Awaited<boolean> = await ctx.execute()
 
     return response
   }
@@ -17399,6 +17493,37 @@ export class ObjectTypeDef extends BaseClient {
     const ctx = this._ctx.select("sourceModuleName")
 
     const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+}
+
+/**
+ * A directory that can only be mounted, so that the engine can record what is read of it. Its ID is opaque: don't make what a check does depend on its value.
+ */
+export class ObservedDirectory extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this ObservedDirectory.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
 
     return response
   }

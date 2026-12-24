@@ -337,7 +337,7 @@ func (router *partRouter) writeSetError() error {
 func containerRoutingMetadata(p persistedContainerMetadataValue) (*Container, error) {
 	ctr := &Container{Config: p.Config, Platform: p.Platform}
 	for _, m := range p.Mounts {
-		mount := ContainerMount{Target: m.Target, Readonly: m.Readonly}
+		mount := ContainerMount{Target: m.Target, Readonly: m.Readonly, ObservedSource: m.ObservedSource}
 		switch m.Kind {
 		case persistedContainerMountKindDirectory:
 			mount.DirectorySource = new(LazyAccessor[*Directory, *Container])
@@ -381,7 +381,7 @@ func decodeContainerRecipeRoute(field string, raw json.RawMessage) (containerRec
 			return route, err
 		}
 		route.volatileCacheHit = p.VolatileCacheHitParentResultID != 0
-	case "withMountedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
+	case "withMountedDirectory", "withMountedObservedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
 		var p struct {
 			Target string `json:"target"`
 		}
@@ -417,7 +417,7 @@ func containerRecipeGroups(field string, route containerRecipeRoute, ctr *Contai
 		return (&ContainerExecLazy{}).ContainerLazyGroups(context.Background(), ctr, parts)
 	case "from", "withRootfs":
 		return (&ContainerFromImageRefLazy{}).ContainerLazyGroups(context.Background(), ctr, parts)
-	case "withMountedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
+	case "withMountedDirectory", "withMountedObservedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
 		return containerMountWriterGroups(ctr, route.target, parts)
 	case "withDirectory", "withFile", "withNewFile", "withoutDirectory", "withoutFile", "withoutFiles", "withSymlink":
 		return containerPathWriterGroups(ctr, []string{route.path}, parts)

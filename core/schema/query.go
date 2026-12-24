@@ -108,7 +108,7 @@ func (s *querySchema) Install(srv *dagql.Server) {
 			View(AllVersion).
 			DoNotCache("Reads the cache as it is when asked.").
 			Doc("(Internal-only) Say where the recipes that made two objects part.",
-				"Each pair of IDs, one from a and one from b, gets one answer in the order given: the inputs where the recipes differ, each with the calls that lead to it and, for two objects, a handle to each. Nothing is evaluated, and no value an input was given is shown.").
+				"Each pair of IDs, one from a and one from b, gets one answer in the order given: the inputs where the recipes differ, each with the calls that lead to it and, for two objects, a handle to each. No call of either recipe is run, and no value an input was given is shown. Observed directories that differ are read, to name the files that do.").
 			Args(
 				dagql.Arg("a").Doc("Handles to the objects on the first side."),
 				dagql.Arg("b").Doc("Handles to the objects on the second side, as many as the first."),

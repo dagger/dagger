@@ -114,7 +114,7 @@ func TestCachePruneMetadataEstimateLogsOnlyAfterTrigger(t *testing.T) {
 	// The record carries every term of the estimate, before the prune and after
 	// it, so that the estimate under any weights can be worked out from it.
 	for _, when := range []string{"before", "afterPrune"} {
-		for _, term := range []string{"Results", "Terms", "ClassSlots", "Digests", "OfferOwnerBytes", "PayloadBytes", "FrameBytes", "StateBytes", "UsageBytes", "UsageChainBytes", "ExternalBytes", "EstimatedBytes"} {
+		for _, term := range []string{"Results", "Terms", "ClassSlots", "Digests", "OfferOwnerBytes", "PayloadBytes", "FrameBytes", "StateBytes", "UsageBytes", "UsageChainBytes", "ObservedBytes", "ExternalBytes", "EstimatedBytes"} {
 			assert.Assert(t, strings.Contains(logs.String(), " "+when+term+"="), "the prune record has no %s%s", when, term)
 		}
 	}
@@ -147,7 +147,7 @@ func TestCacheMetadataEstimateCountsTheDigestsOfTheDigestIndex(t *testing.T) {
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount)+
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)+
 		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount)+
-		estimate.OfferOwnerBytes+estimate.PayloadBytes+estimate.FrameBytes+estimate.StateBytes+estimate.UsageBytes+estimate.UsageChainBytes+estimate.ExternalBytes, estimate.EstimatedBytes)
+		estimate.OfferOwnerBytes+estimate.PayloadBytes+estimate.FrameBytes+estimate.StateBytes+estimate.UsageBytes+estimate.UsageChainBytes+estimate.ObservedBytes+estimate.ExternalBytes, estimate.EstimatedBytes)
 }
 
 func TestCacheMetadataPruneCandidateOrder(t *testing.T) {

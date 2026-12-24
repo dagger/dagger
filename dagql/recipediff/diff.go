@@ -3,8 +3,9 @@
 //
 // A recipe is the DAG of calls that made a result. The walk reads the calls of
 // results the cache already holds, and what the cache knows about how they
-// relate. It never loads or evaluates a result, and it reports no value an
-// input was given, only its name and kind.
+// relate. It never evaluates a result, and it reports no value an input was
+// given, only its name and kind. It loads none either, but for what the
+// Source loads to describe an object of a module's type (Result.Described).
 package recipediff
 
 import (
@@ -33,12 +34,12 @@ type Result struct {
 	// Lazy reports that reading the result's content would run the calls that
 	// make it.
 	Lazy bool
-	// Stored reads what the result holds, for an object of a module's own type
-	// that the cache holds decoded: the walk compares such objects by it, as
-	// their content digest is made of it. It returns nil where the cache does
-	// not hold the value, or holds a shape of it that the walk does not read.
-	// It never loads, decodes or evaluates anything.
-	Stored func() *Stored
+	// Described describes what the content digest of an object of a module's
+	// own type is made of, as a call whose arguments are the object's fields
+	// (core.DescribeModuleObject): the walk compares such objects by it. It is
+	// nil for any other result, and returns nil where the object cannot be
+	// described. It evaluates nothing.
+	Described func() *dagql.ResultCall
 }
 
 // Source is the cache as the walk reads it.
@@ -96,6 +97,14 @@ type Difference struct {
 	// Lazy reports that one of the two still has deferred work, so that
 	// reading it could run what makes it. There are no handles then.
 	Lazy bool `json:"lazy,omitempty"`
+	// Paths are what differs between two objects a client can't read, filled
+	// in by whoever asked for the walk.
+	Paths []string `json:"paths,omitempty"`
+	// Unread reports that the objects are observed directories of two checks,
+	// and that no recorded run of the first could be used for the first
+	// directory, so that which of the paths that differ the check reads is not
+	// known and Paths is empty. It is filled in by whoever asked for the walk.
+	Unread bool `json:"unread,omitempty"`
 
 	// For Value: the argument, with a list index or field name where the value
 	// is inside one, and the kind of value each side gave it ("absent" when a
@@ -153,6 +162,11 @@ func NewWalker(src Source) *Walker {
 // compared, and where one of those differs, the difference is looked for
 // inside it. What differs in the call itself, such as a plain value, its type,
 // its view or its list index, is reported as well: each is a cause of its own.
+//
+// Two differences between objects are one when the cache holds the results of
+// the first interchangeable with those of the second, on both sides, as two
+// loads of one module are: the first is reported. Such a difference still takes
+// one of the MaxDifferences places of its call while the walk looks for others.
 func (w *Walker) Compare(a, b uint64) (*Diff, error) {
 	na, err := w.resolve(&dagql.ResultCallRef{ResultID: a})
 	if err != nil {
@@ -175,7 +189,7 @@ func (w *Walker) Compare(a, b uint64) (*Diff, error) {
 		return nil, err
 	}
 	root := Step{Call: rootName, Module: moduleName(na.frame)}
-	for _, f := range out.diffs.list {
+	for _, f := range withoutInterchangeable(out.diffs.list) {
 		d := f.d
 		d.Path = []Step{root}
 		for s := f.path; s != nil; s = s.next {
@@ -237,6 +251,21 @@ type found struct {
 	d    Difference
 	key  string
 	path *step
+	// objects is the pair a difference of kind Objects is about, and nil for
+	// any other.
+	objects *objectPair
+}
+
+// objectPair is the two calls that a difference between objects is about.
+type objectPair struct {
+	w    *Walker
+	a, b nodeKey
+}
+
+// interchangeable reports whether each side of the pair is the same result as
+// the same side of the other, or one the cache holds interchangeable with it.
+func (p *objectPair) interchangeable(q *objectPair) bool {
+	return p.w.sameResult(p.a, q.a) && p.w.sameResult(p.b, q.b)
 }
 
 // differences are the distinct differences found at or below one call. Two
@@ -261,6 +290,27 @@ func (ds *differences) add(f found) {
 	}
 	ds.seen[f.key] = true
 	ds.list = append(ds.list, f)
+}
+
+// withoutInterchangeable returns the differences of the list but those between
+// objects that the cache holds interchangeable, on both sides, with the objects
+// of an earlier difference that is kept. A difference left out so has one in
+// the answer that the cache holds interchangeable with it as it is, and not
+// through a third result: the cache can hold two results interchangeable with a
+// third and not with each other. It is done once, for the whole answer, because
+// a difference left out at a call below could be the one that another is left
+// out for.
+func withoutInterchangeable(list []found) []found {
+	kept := make([]found, 0, len(list))
+	for _, f := range list {
+		if f.objects != nil && slices.ContainsFunc(kept, func(k found) bool {
+			return k.objects != nil && f.objects.interchangeable(k.objects)
+		}) {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept
 }
 
 // addUnder adds the differences of a call reached through the step to.
@@ -301,8 +351,8 @@ func (w *Walker) compare(a, b node) (*outcome, error) {
 		// An object of a module's own type is identified by what it holds, so
 		// that is where two of them differ. Its call is walked only when what
 		// it holds says nothing: its inputs are the same, or are not read here.
-		if stored := w.compareStored(a, b); stored != nil {
-			out = stored
+		if described := w.compareDescribed(a, b); described != nil {
+			out = described
 			break
 		}
 		var err error
@@ -341,7 +391,24 @@ func (w *Walker) objects(a, b node, note string) found {
 	if tb := typeString(b.frame.Type); tb != d.Type {
 		d.Type += " / " + tb
 	}
-	return found{d: d, key: "objects " + a.String() + " " + b.String()}
+	return found{
+		d:       d,
+		key:     "objects " + a.String() + " " + b.String(),
+		objects: &objectPair{w: w, a: a.nodeKey, b: b.nodeKey},
+	}
+}
+
+// sameResult reports whether two calls are one result, or the cache holds their
+// results interchangeable. Two calls with no result of their own are the same
+// only where they are one call.
+func (w *Walker) sameResult(a, b nodeKey) bool {
+	switch {
+	case a == b:
+		return true
+	case a.id == 0 || b.id == 0:
+		return false
+	}
+	return w.src.EquivalentResults(a.id, b.id)
 }
 
 // handle is the ID a client can load the result with.
@@ -552,6 +619,9 @@ func (n *frameDiff) compareArgs(as, bs []*dagql.ResultCallArg, prefix, edge stri
 // the argument's name, with where in it the value is; edge says what the
 // argument is.
 func (n *frameDiff) compareLiterals(a, b *dagql.ResultCallLiteral, name, edge string) error {
+	if n.field {
+		return n.compareFieldValues(a, b, name)
+	}
 	if a != nil && b != nil && a.Kind == b.Kind {
 		switch a.Kind {
 		case dagql.ResultCallLiteralKindResultRef:

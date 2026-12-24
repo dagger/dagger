@@ -5606,6 +5606,53 @@ func (r *Container) WithMountedFiles(path string, sources []*File, opts ...Conta
 	}
 }
 
+// ContainerWithMountedObservedDirectoryOpts contains options for Container.WithMountedObservedDirectory
+type ContainerWithMountedObservedDirectoryOpts struct {
+	// A user:group to set for the mounted directory and its contents.
+	//
+	// The user and group can either be an ID (1000:1000) or a name (foo:bar).
+	//
+	// If the group is omitted, it defaults to the same as the user.
+	Owner string
+	// Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+	Expand bool
+}
+
+// Retrieves this container plus an observed directory mounted at the given path.
+//
+// Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it, other than a terminal. What an exec writes to it is discarded.
+//
+// The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
+//
+// Neither happens while a service runs in the session, as the service may tell a run what the mount doesn't show: no earlier result is then taken for another directory, and what runs then is never taken for another directory later.
+//
+// Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
+//
+// - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
+//
+// - a service of another session, reached by its full domain name or through the host.
+func (r *Container) WithMountedObservedDirectory(path string, source *ObservedDirectory, opts ...ContainerWithMountedObservedDirectoryOpts) *Container {
+	assertNotNil("source", source)
+	q := r.query.Select("withMountedObservedDirectory")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `owner` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Owner) {
+			q = q.Arg("owner", opts[i].Owner)
+		}
+		// `expand` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Expand) {
+			q = q.Arg("expand", opts[i].Expand)
+		}
+	}
+	q = q.Arg("path", path)
+	q = q.Arg("source", source)
+
+	return &Container{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // ContainerWithMountedSecretOpts contains options for Container.WithMountedSecret
 type ContainerWithMountedSecretOpts struct {
 	// A user:group to set for the mounted secret.
@@ -7342,6 +7389,18 @@ func (r *Directory) Name(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
+// Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+//
+// The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+func (r *Directory) Observed() *ObservedDirectory {
+	q := r.query.Select("observed")
+
+	return &ObservedDirectory{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // DirectorySearchOpts contains options for Directory.Search
 type DirectorySearchOpts struct {
 	// Directory or file paths to search
@@ -7476,9 +7535,21 @@ func (r *Directory) Stat(ctx context.Context, path string, opts ...DirectoryStat
 	}, nil
 }
 
+// DirectorySyncOpts contains options for Directory.Sync
+type DirectorySyncOpts struct {
+	// Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory that already has a content key, such as a copy keyed by its arguments, gets this key as well. A directory below the root of its filesystem is keyed by its path in that filesystem as well as its files.
+	KeyByContent bool
+}
+
 // Force evaluation in the engine.
-func (r *Directory) Sync(ctx context.Context) (*Directory, error) {
+func (r *Directory) Sync(ctx context.Context, opts ...DirectorySyncOpts) (*Directory, error) {
 	q := r.query.Select("sync")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `keyByContent` optional argument
+		if !querybuilder.IsZeroValue(opts[i].KeyByContent) {
+			q = q.Arg("keyByContent", opts[i].KeyByContent)
+		}
+	}
 
 	var id ID
 	if err := q.Bind(&id).Execute(ctx); err != nil {
@@ -10528,6 +10599,8 @@ type FunctionWithArgOpts struct {
 	Deprecated string
 
 	DefaultAddress string
+	// Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
+	Batch bool
 }
 
 // Returns the function with the provided argument
@@ -10562,6 +10635,10 @@ func (r *Function) WithArg(name string, typeDef *TypeDef, opts ...FunctionWithAr
 		// `defaultAddress` optional argument
 		if !querybuilder.IsZeroValue(opts[i].DefaultAddress) {
 			q = q.Arg("defaultAddress", opts[i].DefaultAddress)
+		}
+		// `batch` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Batch) {
+			q = q.Arg("batch", opts[i].Batch)
 		}
 	}
 	q = q.Arg("name", name)
@@ -10690,6 +10767,7 @@ type FunctionArg struct {
 	// field again.
 	refetchID bool
 
+	batch          *bool
 	defaultAddress *string
 	defaultPath    *string
 	defaultValue   *JSON
@@ -10712,6 +10790,19 @@ func (r *FunctionArg) WithGraphQLQuery(q *querybuilder.Selection) *FunctionArg {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *FunctionArg) withLoadedID(q *querybuilder.Selection, id ID) *FunctionArg {
 	return &FunctionArg{query: q, id: &id}
+}
+
+// Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+func (r *FunctionArg) Batch(ctx context.Context) (bool, error) {
+	if r.batch != nil {
+		return *r.batch, nil
+	}
+	q := r.query.Select("batch")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // Only applies to arguments of type Container. If the argument is not set, load it from the given address (e.g. alpine:latest)
@@ -19004,6 +19095,87 @@ func (r *ObjectTypeDef) SourceModuleName(ctx context.Context) (string, error) {
 // AsNode returns this ObjectTypeDef as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *ObjectTypeDef) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A directory that can only be mounted, so that the engine can record what is read of it. Its ID is opaque: don't make what a check does depend on its value.
+type ObservedDirectory struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *ObservedDirectory) WithGraphQLQuery(q *querybuilder.Selection) *ObservedDirectory {
+	return &ObservedDirectory{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ObservedDirectory that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ObservedDirectory) withLoadedID(q *querybuilder.Selection, id ID) *ObservedDirectory {
+	return &ObservedDirectory{query: q, id: &id}
+}
+
+// A unique identifier for this ObservedDirectory.
+func (r *ObservedDirectory) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ObservedDirectory) XXX_GraphQLType() string {
+	return "ObservedDirectory"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ObservedDirectory) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ObservedDirectory) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ObservedDirectory) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// AsNode returns this ObservedDirectory as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ObservedDirectory) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,

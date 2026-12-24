@@ -162,6 +162,10 @@ type ExecutionMetadata struct {
 	// that work, in the cache's wait graph.
 	WaitNode dagql.WaitNode `json:"-"`
 
+	// ObservedCollector takes what the exec's nested clients are handed
+	// (dagql.ObservedCollector), handed over like CallerRecipe.
+	ObservedCollector *dagql.ObservedCollector `json:"-"`
+
 	// ServiceAliases groups binding aliases by the address the running
 	// service registered. These names contain session and module domains
 	// and must never enter an exec cache key.
@@ -1239,8 +1243,8 @@ func (nopCloser) Close() error { return nil }
 
 // ContextForRequests returns ctx carrying what the requests of a process in the
 // exec are made under: the exec's call as their caller, what their part reads
-// count as, and the work that runs the exec. Metadata that has none of them
-// leaves ctx as it is.
+// count as, what they are handed (dagql.WithObservedCollector), and the work
+// that runs the exec. Metadata that has none of them leaves ctx as it is.
 func (md *ExecutionMetadata) ContextForRequests(ctx context.Context) context.Context {
 	if md == nil {
 		return ctx
@@ -1249,5 +1253,6 @@ func (md *ExecutionMetadata) ContextForRequests(ctx context.Context) context.Con
 		ctx = dagql.ContextWithCallerRecipe(ctx, md.CallerRecipe)
 	}
 	ctx = dagql.ContextWithReadScope(ctx, md.ReadScope)
+	ctx = dagql.WithObservedCollector(ctx, md.ObservedCollector)
 	return dagql.ContextWithWaitNode(ctx, md.WaitNode)
 }
