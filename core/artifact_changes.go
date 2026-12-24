@@ -118,6 +118,9 @@ func encodeArtifactChanges(enc *dagql.PersistEncodeContext, affected, removed []
 	}
 	for i, into := range []*persistedArtifacts{&payload.Affected, &payload.Removed} {
 		s := selections[i]
+		if s == nil {
+			continue
+		}
 		var err error
 		*into, err = persistArtifacts(enc, s.Entries, s.CollectionRoots, s.Selector, s.AllDimensions, s.AllPaths, s.CompleteSchema)
 		if err != nil {
