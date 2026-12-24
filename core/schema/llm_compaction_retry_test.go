@@ -271,8 +271,8 @@ func TestDiscardedCompactionOverWindow(t *testing.T) {
 	require.Len(t, requests(), 2)
 }
 
-// Reasoning counts as output. The effort chosen for the task must not leave a
-// handoff without room for its text.
+// Reasoning counts as output, and a handoff keeps the task's effort: another
+// would miss the prompt cache. So it has to have room for both.
 func TestCompactionWithReasoning(t *testing.T) {
 	type payload struct {
 		MaxTokens    int                     `json:"max_tokens"`
@@ -286,13 +286,13 @@ func TestCompactionWithReasoning(t *testing.T) {
 					compactionReply(w, "answer", "")
 					return
 				}
-				// Even at the lightest effort, think past the text limit.
+				// Think past the text limit.
 				var request payload
 				if err := json.Unmarshal([]byte(requests()[n-1]), &request); err != nil {
 					t.Error(err)
 				}
 				reply := providerReply{text: "handoff", input: 998, output: 6000}
-				if request.MaxTokens < reply.output || request.OutputConfig.Effort != "low" {
+				if request.MaxTokens < reply.output {
 					reply.output, reply.stop = request.MaxTokens, "max_tokens"
 				}
 				reply.write(w)
@@ -311,11 +311,9 @@ func TestCompactionWithReasoning(t *testing.T) {
 				got = append(got, p)
 			}
 			require.Len(t, got, 3)
-			require.Equal(t, 20_480, got[1].MaxTokens)
-			require.Equal(t, "low", got[1].OutputConfig.Effort)
-			for _, i := range []int{0, 2} {
-				require.Equal(t, 128_000, got[i].MaxTokens)
-				require.Equal(t, effort, got[i].OutputConfig.Effort, "the task keeps its effort")
+			for i, limit := range []int{128_000, 20_480, 128_000} {
+				require.Equal(t, limit, got[i].MaxTokens)
+				require.Equal(t, effort, got[i].OutputConfig.Effort)
 			}
 		})
 	}

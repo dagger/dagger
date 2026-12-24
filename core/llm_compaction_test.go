@@ -193,7 +193,6 @@ func TestLastReplyAfterCompaction(t *testing.T) {
 	}
 	check(base.WithPrompt("hi"), "(no reply)")
 	first := check(respond(base.WithPrompt("one"), text("first")), "first")
-	// The second exchange stays active, but the progress after it doesn't.
 	second := respond(first.WithPrompt("two"), text("second"))
 	turn := respond(second.WithPrompt("three"), text("progress"), call("1")).WithToolResult("1", "ok", false)
 	turn = check(respond(turn, call("2")).WithToolResult("2", "ok", false), "progress")
@@ -202,66 +201,133 @@ func TestLastReplyAfterCompaction(t *testing.T) {
 	require.Equal(t, "(no reply)", got)
 }
 
-// Providers count reasoning as output, and most models reason by default.
+// Providers count reasoning as output, and most models reason by default. A
+// handoff reasons as much as the task, or it couldn't read the prompt cache.
 func TestSummaryReasoning(t *testing.T) {
 	router := &LLMRouter{}
 	for _, tc := range []struct {
 		model, provider, effort string
-		wantEffort              string
-		wantOutput              int64
+		want                    int64
 	}{
-		{"claude-sonnet-4-6", "anthropic", "high", "low", 20_480},
-		{"claude-sonnet-4-6", "anthropic", "none", "", 20_480},
-		{"claude-haiku-4-5", "anthropic", "max", "low", 20_480}, // takes a budget
-		{"gpt-6.1-sol", "openai", "max", "low", 20_480},
-		{"gpt-6-sol", "openai", "high", "low", 20_480}, // also lists "none"
-		{"gpt-6.1-sol", "openai", "", "", 20_480},
-		{"gpt-5.4-pro", "openai", "xhigh", "medium", 20_480}, // takes no less
-		{"gpt-4o", "openai", "", "", 4096},                   // can't reason
-		{"gemini-2.5-pro", "google", "high", "low", 20_480},
-		{"gemini-3.6-flash", "google", "high", "minimal", 20_480},
-		{"not-catalogued", "openai", "", "", 4096},
-		{"not-catalogued", "openai", "high", "low", 20_480},
+		{"claude-sonnet-4-6", "anthropic", "high", 20_480},
+		{"claude-sonnet-4-6", "anthropic", "none", 20_480},
+		{"claude-haiku-4-5", "anthropic", "max", 20_480}, // takes a budget
+		{"gpt-6.1-sol", "openai", "max", 20_480},
+		{"gpt-6.1-sol", "openai", "", 20_480},
+		{"gpt-4o", "openai", "", 4096}, // can't reason
+		{"gemini-2.5-pro", "google", "high", 20_480},
+		{"not-catalogued", "openai", "", 4096},
+		{"not-catalogued", "openai", "high", 20_480},
 	} {
 		t.Run(tc.provider+"/"+tc.model+"/"+tc.effort, func(t *testing.T) {
 			ep, err := router.Route(tc.model, tc.provider)
 			require.NoError(t, err)
 			ep.ReasoningEffort = tc.effort
-			require.Equal(t, tc.wantEffort, summaryEffort(ep))
-			require.Equal(t, tc.wantOutput, summaryOutputTokens(ep))
+			require.Equal(t, tc.want, summaryOutputTokens(ep))
 		})
 	}
 }
 
-// The override applies to one request, in each provider's own terms.
-func TestCallReasoningEffort(t *testing.T) {
-	opts := &LLMCallOpts{MaxTokens: 20_480, ReasoningEffort: "low"}
-	endpoint := func(provider LLMProvider, mode LLMReasoningMode) *LLMEndpoint {
-		return &LLMEndpoint{Provider: provider, Model: "gpt-6.1-sol", Key: "sk", ReasoningEffort: "high", ReasoningMode: mode}
-	}
-	anthropic := &AnthropicClient{endpoint: endpoint(Anthropic, LLMReasoningEffort)}
-	require.EqualValues(t, "low", anthropic.reasoningParams(nil, nil, opts).outputConfig.Effort)
-	require.EqualValues(t, "high", anthropic.reasoningParams(nil, nil, &LLMCallOpts{}).outputConfig.Effort)
-	anthropic.endpoint.ReasoningMode = LLMReasoningBudget
-	require.EqualValues(t, 4096, anthropic.reasoningParams(nil, nil, opts).thinking.OfEnabled.BudgetTokens)
+// Every completed exchange is retired, whatever its size. What the user still
+// waits for stays, and so does the latest tool batch.
+func TestCompactionRetiresCompletedExchanges(t *testing.T) {
+	base, err := (&Query{}).NewLLM(t.Context(), "unknown", "")
+	require.NoError(t, err)
+	answer := func(text string) []*LLMContentBlock { return []*LLMContentBlock{{Kind: LLMContentText, Text: text}} }
+	call := func(id string) []*LLMContentBlock { return []*LLMContentBlock{{Kind: LLMContentToolCall, CallID: id}} }
+	for name, size := range map[string]int{"short": 10, "long": 100_000} {
+		t.Run(name, func(t *testing.T) {
+			llm := base.WithSystemPrompt("rules").WithPrompt("Which fix?").
+				WithResponse(answer(strings.Repeat("A or B? ", size)), LLMTokenUsage{}).
+				WithPrompt("B, because A breaks replay").WithResponse(answer("Agreed: B."), LLMTokenUsage{}).
+				WithPrompt("Implement it").WithResponse(call("1"), LLMTokenUsage{}).WithToolResult("1", "read", false).
+				WithPrompt("Without new dependencies").WithResponse(call("2"), LLMTokenUsage{}).WithToolResult("2", "written", false)
+			compacted, err := llm.WithCompaction("handoff", LLMTokenUsage{})
+			require.NoError(t, err)
+			var active []string
+			for _, msg := range compacted.Messages {
+				active = append(active, msg.TextContent()+msg.ToolResultContent())
+			}
+			require.Equal(t, []string{"rules", "handoff", "Implement it", "Without new dependencies", "", "written"}, active)
+			require.Len(t, compacted.MessageHistory(true), 12)
 
-	google := &GenaiClient{endpoint: endpoint(Google, LLMReasoningBudget)}
-	require.EqualValues(t, 1024, *google.thinkingConfig(opts).ThinkingBudget)
-	require.EqualValues(t, 16_384, *google.thinkingConfig(nil).ThinkingBudget)
-
-	server, requests := codexStubServer(t, func(int) string { return "turn" })
-	openai := endpoint(OpenAI, LLMReasoningEffort)
-	openai.BaseURL = server.URL
-	client := newOpenAIResponsesClient(openai)
-	for _, opts := range []*LLMCallOpts{opts, {}} {
-		_, err := client.SendQuery(t.Context(), llmTestHistory(), nil, opts)
-		require.NoError(t, err)
+			// A recipe that recorded an earlier boundary keeps what it kept.
+			pinned, err := llm.WithCompactionAt("handoff", LLMTokenUsage{}, 3)
+			require.NoError(t, err)
+			require.Len(t, pinned.Messages, 8)
+			require.Equal(t, "B, because A breaks replay", pinned.Messages[2].TextContent())
+		})
 	}
-	seen := requests()
-	require.Len(t, seen, 2)
-	require.Contains(t, string(seen[0].body), `"reasoning":{"effort":"low"}`)
-	require.Contains(t, string(seen[0].body), `"max_output_tokens":20480`)
-	require.Contains(t, string(seen[1].body), `"reasoning":{"effort":"high"}`)
+}
+
+// The whole conversation is sent whenever it fits. Otherwise the transcript is
+// bounded, and labeled as partial.
+func TestHandoffRequestFitsWindow(t *testing.T) {
+	base, err := (&Query{}).NewLLM(t.Context(), "unknown", "")
+	require.NoError(t, err)
+	call := []*LLMContentBlock{{Kind: LLMContentToolCall, CallID: "1"}}
+	tools := []LLMTool{{Name: "read", Description: strings.Repeat("d", 40_000)}} // 10k tokens
+	const m = 1_000_000
+	for name, tc := range map[string]struct {
+		window    int64
+		measured  int64
+		trailing  int // tokens after the measurement
+		maxTokens int
+		fork      bool
+		output    int
+	}{
+		"400k of 1M":                  {window: m, measured: 400_000, fork: true, output: 20_480},
+		"default threshold of 200k":   {window: 200_000, measured: 160_000, trailing: 14_000, fork: true, output: 20_480},
+		"nearly full 200k":            {window: 200_000, measured: 160_000, trailing: 16_000, output: 20_480},
+		"huge result":                 {window: 200_000, measured: 100_000, trailing: 300_000, output: 20_480},
+		"caller's cap leaves room":    {window: 200_000, measured: 160_000, trailing: 16_000, maxTokens: 8000, fork: true, output: 8000},
+		"unknown window":              {measured: 100_000, fork: true, output: 20_480},
+		"unknown window, more":        {measured: 104_000, output: 20_480},
+		"small window":                {window: 8192, measured: 4000, fork: true, output: 2048},
+		"unmeasured, tools don't fit": {window: 16_384, trailing: 2000, output: 4096},
+		"unmeasured, tools fit":       {window: 32_768, trailing: 2000, fork: true, output: 8192},
+	} {
+		t.Run(name, func(t *testing.T) {
+			llm := base.WithSystemPrompt("rules").WithPrompt("start " + strings.Repeat("😀", 50_000)).
+				WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "end"}}, LLMTokenUsage{}).
+				WithPrompt("pending")
+			if tc.measured == 0 {
+				llm = base.WithSystemPrompt("rules").WithPrompt("start").
+					WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "end"}}, LLMTokenUsage{}).WithPrompt("pending")
+			}
+			llm = llm.WithResponse(call, LLMTokenUsage{InputTokens: tc.measured}).
+				WithToolResult("1", strings.Repeat("r", 4*tc.trailing), false).
+				WithCompactionInstructions("keep test names")
+			ep := &LLMEndpoint{ContextWindow: tc.window, ReasoningMode: LLMReasoningEffort}
+			req, err := llm.handoffRequestWith(ep, tools, llm.messagesToRetire(llm.CompactionBoundary()), tc.maxTokens)
+			require.NoError(t, err)
+			require.Equal(t, tc.fork, req.opts.Handoff)
+			require.Equal(t, tc.output, req.opts.MaxTokens)
+			last := req.messages[len(req.messages)-1]
+			require.Equal(t, LLMMessageRoleUser, last.Role)
+			if tc.fork {
+				require.Len(t, req.tools, 1)
+				require.Equal(t, llm.Messages, req.messages[:len(req.messages)-1])
+				require.Contains(t, last.TextContent(), "keep test names")
+				require.NotContains(t, last.TextContent(), partialHandoffRules)
+				return
+			}
+			window := tc.window
+			if window == 0 {
+				window = unknownContextWindow
+			}
+			require.Len(t, req.messages, 2)
+			require.Empty(t, req.tools)
+			require.Contains(t, req.messages[0].TextContent(), partialHandoffRules)
+			require.Contains(t, req.messages[0].TextContent(), "keep test names")
+			require.Less(t, estimateOccupiedContextTokens(req.messages)+int64(tc.output), window)
+			text := last.TextContent()
+			require.True(t, utf8.ValidString(text))
+			require.Contains(t, text, "start")
+			require.Contains(t, text, "end")
+			require.NotContains(t, text, "pending")
+		})
+	}
 }
 
 func TestCompactionBoundsOversizedHistory(t *testing.T) {
@@ -270,17 +336,17 @@ func TestCompactionBoundsOversizedHistory(t *testing.T) {
 	base = base.WithPrompt("start").WithResponse([]*LLMContentBlock{{Kind: LLMContentToolCall, CallID: "big"}}, LLMTokenUsage{}).
 		WithToolResult("big", strings.Repeat("😀", 100_000), false).
 		WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "end"}}, LLMTokenUsage{}).WithPrompt("pending")
-	history := base.historyToSummarize(base.CompactionBoundary())
+	retired := base.messagesToRetire(base.CompactionBoundary())
 	small := &LLMEndpoint{ContextWindow: 8192}
-	messages, limit, err := base.summaryRequest(history, small)
+	req, err := base.handoffRequestWith(small, nil, retired, 0)
 	require.NoError(t, err)
-	require.Less(t, estimateOccupiedContextTokens(messages)+int64(limit), int64(8192))
-	text := messages[1].TextContent()
+	require.Less(t, estimateOccupiedContextTokens(req.messages)+int64(req.opts.MaxTokens), int64(8192))
+	text := req.messages[1].TextContent()
 	require.True(t, utf8.ValidString(text))
 	require.Contains(t, text, "start")
 	require.Contains(t, text, "omitted")
 	require.Contains(t, text, "end")
 	require.NotContains(t, text, "pending")
-	_, _, err = base.WithCompactionInstructions(strings.Repeat("x", 100_000)).summaryRequest(history, small)
+	_, err = base.WithCompactionInstructions(strings.Repeat("x", 100_000)).handoffRequestWith(small, nil, retired, 0)
 	require.Error(t, err)
 }

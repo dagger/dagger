@@ -166,48 +166,50 @@ func TestCompactionReplayAcrossImageLimits(t *testing.T) {
 		return sel
 	}
 	shot := map[string]any{"kind": "IMAGE", "mimeType": "image/png", "data": dagql.Bytes(buf.Bytes())}
-	// Six screenshots fit the recent-exchange budget only after Sonnet's
-	// downscaling. Neither replay direction should change what was retired.
+	// Models take images of different sizes, so a replay under another default
+	// refits the screenshots. That must not change what was retired. Recipes
+	// may have recorded an older boundary, which kept the last exchange.
 	const sonnet, opus = "claude-sonnet-4-6", "claude-opus-4-7"
-	for _, tc := range []struct {
-		from, to string
-		active   int
-	}{{sonnet, opus, 3}, {opus, sonnet, 1}} {
-		for _, op := range []string{"withCompaction", "compact"} {
-			t.Run(tc.from+"/"+op, func(t *testing.T) {
+	for from, to := range map[string]string{sonnet: opus, opus: sonnet} {
+		for op, active := range map[string]int{"withCompaction": 1, "pinned withCompaction": 3, "compact": 1} {
+			t.Run(from+"/"+op, func(t *testing.T) {
 				config, env, requests := compactionProvider(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
 					compactionReply(w, "handoff", "")
 				})
-				config.DefaultProvider, config.DefaultModel = "anthropic", tc.from
+				config.DefaultProvider, config.DefaultModel = "anthropic", from
 				ctx, dag, _ := newLiveLLMMetadataTest(t, false, config, env)
-				compact := dagql.Selector{Field: op}
-				if op == "withCompaction" {
-					compact.Args = []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}
+				compact := dagql.Selector{Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}}
+				switch op {
+				case "compact":
+					compact = dagql.Selector{Field: op}
+				case "pinned withCompaction":
+					compact.Args = append(compact.Args, dagql.NamedInput{Name: "boundary", Value: dagql.Opt(dagql.Int(2))})
 				}
 				var result dagql.ObjectResult[*core.LLM]
 				require.NoError(t, dag.Select(ctx, dag.Root(), &result, compactionSeed()[0],
 					dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{{Name: "model", Value: dagql.String("")}}},
 					dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("old")}}}, answer("done"),
 					content(shot, shot, shot, shot, shot, shot), answer("recent"), compact))
-				require.Len(t, result.Self().Messages, tc.active)
+				require.Len(t, result.Self().Messages, active)
 				recipe, err := result.RecipeID(ctx)
 				require.NoError(t, err)
 				other := *config
-				other.DefaultModel = tc.to
+				other.DefaultModel = to
 				ctx, dag, _ = newLiveLLMMetadataTest(t, false, &other, env)
 				loaded, err := dag.Load(ctx, recipe)
 				require.NoError(t, err)
 				restored := loaded.(dagql.ObjectResult[*core.LLM]).Self()
 				require.Len(t, restored.MessageHistory(true), 5)
-				require.Len(t, restored.Messages, tc.active)
+				require.Len(t, restored.Messages, active)
 				require.Equal(t, "handoff", restored.Messages[0].TextContent())
-				if tc.active == 3 {
+				if active == 3 {
 					require.Len(t, restored.Messages[1].Content, 6)
 					require.Equal(t, "recent", restored.Messages[2].TextContent())
 				}
 				if op == "compact" {
 					require.Len(t, requests(), 1)
-					require.Equal(t, tc.active == 1, strings.Contains(requests()[0], "recent"))
+					require.Contains(t, requests()[0], "recent")
+					require.Equal(t, 6, strings.Count(requests()[0], `"type":"image"`))
 				} else {
 					require.Empty(t, requests())
 				}
@@ -265,7 +267,7 @@ func TestAutoCompactionRetiresScreenshots(t *testing.T) {
 			wire := requests()
 			require.Len(t, wire, 3)
 			require.Contains(t, wire[0], `"type":"image"`)
-			require.NotContains(t, wire[1], `"type":"image"`)
+			require.Contains(t, wire[1], `"type":"image"`)
 			require.Equal(t, core.LLMMessageRoleSummary, result.Self().Messages[1].Role)
 			require.NotContains(t, wire[2], `"type":"image"`)
 			require.Contains(t, wire[2], "screenshot handoff")
@@ -332,9 +334,9 @@ func TestLLMCompaction(t *testing.T) {
 			}
 			require.NoError(t, err)
 			if tc.wantPass {
-				require.Contains(t, wire[1], handoffGuidance)
-				require.Contains(t, wire[1], "CONTEXT CHECKPOINT COMPACTION")
-				require.NotContains(t, wire[1], `"tools"`)
+				temporary := requireForkOf(t, wire[0], wire[1])
+				require.Contains(t, temporary, handoffGuidance)
+				require.Contains(t, temporary, "CONTEXT CHECKPOINT COMPACTION")
 			}
 			if tc.operation == "compact" {
 				require.Len(t, wire, 2)
@@ -591,13 +593,15 @@ func TestAgentAutoCompaction(t *testing.T) {
 	require.EqualValues(t, 5*999+998+300, usage.Self().TotalTokens)
 	wire := requests()
 	require.Len(t, wire, 7)
-	for _, i := range []int{2, 3, 5} {
-		require.Contains(t, wire[i], handoffGuidance)
-		require.Contains(t, wire[i], "CONTEXT CHECKPOINT COMPACTION")
-		require.NotContains(t, wire[i], `"tools"`)
+	for i, previous := range map[int]int{2: 1, 3: 1, 5: 4} {
+		temporary := requireForkOf(t, wire[previous], wire[i])
+		require.Contains(t, temporary, handoffGuidance)
+		require.Contains(t, temporary, "CONTEXT CHECKPOINT COMPACTION")
 		require.Contains(t, wire[i], `"max_tokens":20480`)
 	}
-	require.Contains(t, wire[5], "handoff-4")
+	for _, text := range []string{"original user request", "handoff-4", `"tool_use_id":"tool-2"`, `"tool_use_id":"tool-5"`} {
+		require.Contains(t, wire[5], text)
+	}
 	last := wire[6]
 	for _, text := range []string{"original user request", "permanent instructions", "handoff-6", `"id":"tool-5"`, `"tool_use_id":"tool-5"`} {
 		require.Equal(t, 1, strings.Count(last, text), text)
@@ -618,5 +622,5 @@ func TestAgentAutoCompaction(t *testing.T) {
 		require.Equal(t, "handoff-8", active[1].TextContent())
 	}
 	require.Len(t, requests(), 8)
-	require.Contains(t, requests()[7], handoffGuidance)
+	require.Contains(t, requireForkOf(t, wire[6], requests()[7]), handoffGuidance)
 }

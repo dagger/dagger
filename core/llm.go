@@ -224,14 +224,6 @@ type LLMEndpoint struct {
 	apiCompat        string
 }
 
-// effortFor returns the reasoning effort to request for one API call.
-func (endpoint *LLMEndpoint) effortFor(opts *LLMCallOpts) string {
-	if opts != nil && opts.ReasoningEffort != "" {
-		return opts.ReasoningEffort
-	}
-	return endpoint.ReasoningEffort
-}
-
 type LLMProvider string
 
 // LLMClient interface defines the methods that each provider must implement
@@ -279,9 +271,20 @@ type LLMCallOpts struct {
 	// to the provider.
 	MaxTokens int
 
-	// ReasoningEffort overrides LLMEndpoint.ReasoningEffort for this API call,
-	// if set. The endpoint (and the access approved for it) stays the same.
-	ReasoningEffort string
+	// Handoff marks a compaction's request: an ordinary one, plus a temporary
+	// last message asking for a summary (see LLM.newHandoffRequest). Providers
+	// must send everything before that message as they would without it, or the
+	// prompt cache misses. They disable tool calls only where that keeps it.
+	Handoff bool
+
+	// StepMaxTokens is the MaxTokens of the conversation's ordinary requests,
+	// for a Handoff, whose own is lower. A thinking budget derives from it.
+	StepMaxTokens int
+
+	// RequireFinish fails a response that ended without saying that it was
+	// finished, such as a stream cut off midway. Ordinary requests tolerate
+	// that, but half a summary must not replace the conversation.
+	RequireFinish bool
 
 	// CallDigest is this turn's LLM state digest, set on the live display spans
 	// the provider creates so the TUI can branch the conversation from them.
@@ -290,6 +293,14 @@ type LLMCallOpts struct {
 	// PartialUsage, if set, receives the usage the provider had reported when
 	// ctx ended this API call. Most report none before the end.
 	PartialUsage *LLMTokenUsage
+}
+
+// conversation is history without the temporary message of a Handoff.
+func (opts *LLMCallOpts) conversation(history []*LLMMessage) []*LLMMessage {
+	if opts != nil && opts.Handoff && len(history) > 0 {
+		return history[:len(history)-1]
+	}
+	return history
 }
 
 func (opts *LLMCallOpts) reportPartialUsage(ctx context.Context, usage LLMTokenUsage) {
@@ -1928,6 +1939,10 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 	}
 	return rendered
 }
+
+// unfinishedResponse is a ModelFinishedError.Reason; see
+// LLMCallOpts.RequireFinish.
+const unfinishedResponse = "response ended early"
 
 // ModelFinishedError reports a request the model ended without a usable
 // response. TokenUsage is what the provider charged for it, if reported.

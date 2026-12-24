@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -146,7 +147,12 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 	// Convert content-block messages to Anthropic-specific message parameters.
 	var messages []anthropic.MessageParam
 	var systemPrompts []anthropic.TextBlockParam
-	for _, msg := range history {
+	for i, msg := range history {
+		if opts.Handoff && i == len(history)-1 {
+			// Before the temporary message, which may be merged into the last
+			// user message: only what later requests repeat is worth caching.
+			cacheLastUserBlock(messages)
+		}
 		if msg == nil {
 			return nil, fmt.Errorf("anthropic: nil message")
 		}
@@ -261,29 +267,8 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 	if len(systemPrompts) > 0 {
 		systemPrompts[len(systemPrompts)-1].CacheControl = ephemeral
 	}
-	if len(messages) > 0 {
-		for i := len(messages) - 1; i >= 0; i-- {
-			if messages[i].Role != anthropic.MessageParamRoleUser {
-				continue
-			}
-			blocks := messages[i].Content
-			if len(blocks) > 0 {
-				lastBlock := &blocks[len(blocks)-1]
-				switch {
-				case lastBlock.OfText != nil:
-					lastBlock.OfText.CacheControl = ephemeral
-				case lastBlock.OfToolUse != nil:
-					lastBlock.OfToolUse.CacheControl = ephemeral
-				case lastBlock.OfToolResult != nil:
-					lastBlock.OfToolResult.CacheControl = ephemeral
-				case lastBlock.OfImage != nil:
-					lastBlock.OfImage.CacheControl = ephemeral
-				case lastBlock.OfDocument != nil:
-					lastBlock.OfDocument.CacheControl = ephemeral
-				}
-			}
-			break
-		}
+	if !opts.Handoff {
+		cacheLastUserBlock(messages)
 	}
 
 	// Convert tools to Anthropic tool format.
@@ -442,6 +427,9 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 	// on its own rather than only when nothing accumulated. Otherwise a refusal
 	// landing a few thinking tokens in reads as a clean finish, and the caller
 	// idles on a reply carrying no text and no tool calls.
+	if opts.RequireFinish && acc.StopReason == "" {
+		return nil, &ModelFinishedError{Reason: unfinishedResponse, TokenUsage: usage}
+	}
 	if !anthropicStoppedCleanly(acc.StopReason) || len(acc.Content) == 0 {
 		return nil, &ModelFinishedError{Reason: string(acc.StopReason), TokenUsage: usage}
 	}
@@ -488,6 +476,32 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 	}, nil
 }
 
+// cacheLastUserBlock puts a cache breakpoint on the last block of the last user
+// message.
+func cacheLastUserBlock(messages []anthropic.MessageParam) {
+	for _, msg := range slices.Backward(messages) {
+		if msg.Role != anthropic.MessageParamRoleUser {
+			continue
+		}
+		if len(msg.Content) == 0 {
+			return
+		}
+		switch last := msg.Content[len(msg.Content)-1]; {
+		case last.OfText != nil:
+			last.OfText.CacheControl = ephemeral
+		case last.OfToolUse != nil:
+			last.OfToolUse.CacheControl = ephemeral
+		case last.OfToolResult != nil:
+			last.OfToolResult.CacheControl = ephemeral
+		case last.OfImage != nil:
+			last.OfImage.CacheControl = ephemeral
+		case last.OfDocument != nil:
+			last.OfDocument.CacheControl = ephemeral
+		}
+		return
+	}
+}
+
 // anthropicReasoning is a request's output-token cap and reasoning
 // configuration, as worked out by reasoningParams.
 type anthropicReasoning struct {
@@ -529,6 +543,18 @@ const (
 //     mapped from the effort level;
 //   - models that can't reason get no reasoning configuration at all.
 func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool, opts *LLMCallOpts) anthropicReasoning {
+	if opts != nil && opts.Handoff {
+		// Changing the reasoning configuration would miss the cache, and a
+		// budget depends on the output cap. Take the step's own, and lower only
+		// the cap, leaving room for the budget and the summary.
+		step := c.reasoningParams(opts.conversation(history), tools, &LLMCallOpts{MaxTokens: opts.StepMaxTokens})
+		output := int64(opts.MaxTokens)
+		if budget := step.thinking.GetBudgetTokens(); budget != nil {
+			output = max(output, *budget+summaryMaxTokens)
+		}
+		step.maxTokens = min(step.maxTokens, output)
+		return step
+	}
 	// The API requires max_tokens; default to the model's own output cap
 	// (from the catwalk catalog) so replies are never artificially truncated,
 	// keeping a conservative fallback for models the catalog doesn't know
@@ -542,7 +568,7 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 		maxTokens = int64(opts.MaxTokens)
 	}
 
-	effort := c.endpoint.effortFor(opts)
+	effort := c.endpoint.ReasoningEffort
 	if effort == "" || effort == "none" || c.endpoint.ReasoningMode == LLMReasoningUnsupported {
 		// Cap max_tokens to the context window's remaining space; the API
 		// rejects requests whose input tokens + max_tokens exceed it.

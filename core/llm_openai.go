@@ -339,7 +339,7 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 	// which it translates for whichever upstream model serves the request.
 	// "none" passes through too: OpenRouter reads it as reasoning off, which
 	// must override a model that reasons by default.
-	if effort := c.endpoint.effortFor(opts); c.endpoint.Provider == OpenRouter && effort != "" {
+	if effort := c.endpoint.ReasoningEffort; c.endpoint.Provider == OpenRouter && effort != "" {
 		params.SetExtraFields(map[string]any{
 			"reasoning": map[string]any{"effort": effort},
 		})
@@ -374,7 +374,7 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 	var chatCompletion *openai.ChatCompletion
 	var signatures map[int64]string
 
-	reqOpts := c.endpoint.copilotRequestOptions(history)
+	reqOpts := c.endpoint.copilotRequestOptions(opts.conversation(history))
 	if len(tools) > 0 && c.disableStreaming {
 		chatCompletion, signatures, err = c.queryWithoutStreaming(ctx, params, outputTokens, inputTokens, inputTokensCacheReads, attrs, dp, reqOpts...)
 	} else {
@@ -404,6 +404,9 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 	if !openAIFinishedCleanly(choice.FinishReason) {
 		return nil, &ModelFinishedError{Reason: choice.FinishReason, TokenUsage: usage}
 	}
+	if opts.RequireFinish && choice.FinishReason == "" {
+		return nil, &ModelFinishedError{Reason: unfinishedResponse, TokenUsage: usage}
+	}
 
 	// Convert the OpenAI response into content blocks.
 	var contentBlocks []*LLMContentBlock
@@ -414,7 +417,7 @@ func (c *OpenAIClient) SendQuery(ctx context.Context, history []*LLMMessage, too
 		})
 	}
 	for i, call := range choice.Message.ToolCalls {
-		if call.Function.Name == "" {
+		if call.Function.Name == "" && !opts.Handoff { // a handoff refuses any call
 			slog.Warn("skipping tool call with empty name", "toolCall", call)
 			continue
 		}
