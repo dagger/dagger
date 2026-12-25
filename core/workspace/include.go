@@ -110,6 +110,12 @@ func MergeIncludedConfig(included, current *Config, currentKeys map[string]bool)
 	mergeIncludedModules(merged, current, currentKeys)
 	mergeIncludedEnvs(merged, current)
 	mergeIncludedPorts(merged, current)
+	for name, rules := range current.Forwards {
+		if merged.Forwards == nil {
+			merged.Forwards = map[string][]string{}
+		}
+		merged.Forwards[name] = slices.Clone(rules)
+	}
 
 	return merged, nil
 }
