@@ -83,6 +83,16 @@ func noteModuleCallResult(ctx context.Context, res dagql.AnyResult) error {
 	return nil
 }
 
+func callSpanName(req *dagql.CallRequest, receiver *dagql.ResultCall) string {
+	base := "Unknown"
+	if receiver != nil && receiver.Type != nil {
+		base = receiver.Type.NamedType
+	} else if req.Receiver == nil {
+		base = "Query"
+	}
+	return fmt.Sprintf("%s.%s", base, req.Field)
+}
+
 func aroundFuncTelemetry(
 	ctx context.Context,
 	req *dagql.CallRequest,
@@ -127,14 +137,7 @@ func aroundFuncTelemetry(
 		return ctx, dagql.NoopDone
 	}
 
-	base := "Unknown"
-	if receiver != nil && receiver.Type != nil {
-		base = receiver.Type.NamedType
-	} else if req.Receiver == nil {
-		base = "Query"
-	}
-	spanName := fmt.Sprintf("%s.%s", base, req.Field)
-
+	spanName := callSpanName(req, receiver)
 	callDigest, err := req.RecipeDigest(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "failed to derive call digest", "field", spanName, "err", err)
@@ -147,6 +150,14 @@ func aroundFuncTelemetry(
 	// A repeat of a call already reported in this session is reported too:
 	// the service knows it from its first span.
 	req.CacheReported = !req.ResultCall.ProfileSkip
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		// An untraced call can still ask the remote cache, but no trace
+		// reader receives its spans or payload logs. Leave the session's
+		// span dedupe and payload claims untouched so a later traced call
+		// can deliver these frames in its own trace.
+		return ctx, dagql.NoopDone
+	}
+
 	var q *Query
 	var payloadKeys dagql.CallPayloadSeenKeyStore
 	if currentQuery, currentQueryErr := CurrentQuery(ctx); currentQueryErr == nil {
