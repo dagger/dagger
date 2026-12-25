@@ -236,14 +236,14 @@ func (a *Expertise) AttachDependencyResults(ctx context.Context, owner dagql.Any
 //     the record. A new entry alone does not refresh its module.
 //   - Other recorded entries and their contributions are untouched.
 //
-// A dependency's system prompts and skill directories, made inside a function
-// of another module the entry calls, are re-stamped as the entry's module's
-// once the entry returns (see claimDependencyContributions), so a refresh
-// replaces them rather than adding them again. Tool bindings keep their
-// dependency owner: they are kept one per type, so a refresh rebinds rather
-// than duplicates them, and a binding shared by several modules' entries must
-// not change hands. Contributions of entries composed by a nested composition
-// stay theirs.
+// A dependency's system prompts, skill directories and compaction
+// instructions, made inside a function of another module the entry calls, are
+// re-stamped as the entry's module's once the entry returns (see
+// claimDependencyContributions), so a refresh replaces them rather than adding
+// them again. Tool bindings keep their dependency owner: they are kept one per
+// type, so a refresh rebinds rather than duplicates them, and a binding shared
+// by several modules' entries must not change hands. Contributions of entries
+// composed by a nested composition stay theirs.
 //
 // An entry requiring an Agent is skipped on a conversation without an owning
 // agent: a new one neither runs nor is recorded. A module with such a recorded
@@ -437,10 +437,11 @@ func refreshedModules(base dagql.ObjectResult[*LLM], record dagql.ObjectResultAr
 }
 
 // claimDependencyContributions re-stamps, as entry's module's own, the system
-// prompts and skill directories entry added with another owner: those a
-// dependency's function made while the entry ran. Without this, refreshing the
-// entry's module would clear only its own contributions and rerun the entry,
-// adding the dependency's contributions again beside the old ones.
+// prompts, skill directories and compaction instructions entry added with
+// another owner: those a dependency's function made while the entry ran.
+// Without this, refreshing the entry's module would clear only its own
+// contributions and rerun the entry, adding the dependency's contributions
+// again beside the old ones.
 //
 // Only additions are claimed: what after holds beyond a prefix equal to
 // before. An entry that rewrote what it was given (or built a new
@@ -476,26 +477,19 @@ func claimDependencyContributions(ctx context.Context, srv *dagql.Server, before
 	claims := func(o string) bool { return o != owner && !nested[o] }
 
 	prev, next := before.Self(), after.Self()
-	var messages dagql.ArrayInput[dagql.Int]
-	if len(next.Messages) > len(prev.Messages) && slices.EqualFunc(prev.Messages, next.Messages[:len(prev.Messages)], sameContribution) {
-		for i := len(prev.Messages); i < len(next.Messages); i++ {
-			if msg := next.Messages[i]; msg.Role == LLMMessageRoleSystem && claims(msg.CompositionOwner) {
-				messages = append(messages, dagql.Int(i))
-			}
-		}
-	}
+	messages := claimedAdditions(prev.Messages, next.Messages, sameContribution, func(msg *LLMMessage) bool {
+		return msg.Role == LLMMessageRoleSystem && claims(msg.CompositionOwner)
+	})
 	var skills dagql.ArrayInput[dagql.Int]
 	if prev.mcp != nil && next.mcp != nil {
-		prevDirs, nextDirs := prev.mcp.skillDirs, next.mcp.skillDirs
-		if len(nextDirs) > len(prevDirs) && slices.EqualFunc(prevDirs, nextDirs[:len(prevDirs)], sameSkillDirectory) {
-			for i := len(prevDirs); i < len(nextDirs); i++ {
-				if claims(nextDirs[i].Owner) {
-					skills = append(skills, dagql.Int(i))
-				}
-			}
-		}
+		skills = claimedAdditions(prev.mcp.skillDirs, next.mcp.skillDirs, sameSkillDirectory, func(dir ownedSkillDirectory) bool {
+			return claims(dir.Owner)
+		})
 	}
-	if len(messages) == 0 && len(skills) == 0 {
+	instructions := claimedAdditions(prev.compaction.instructions, next.compaction.instructions,
+		func(a, b ownedInstructions) bool { return a == b },
+		func(added ownedInstructions) bool { return claims(added.Owner) })
+	if len(messages) == 0 && len(skills) == 0 && len(instructions) == 0 {
 		return after, nil
 	}
 	args := []dagql.NamedInput{{Name: "owner", Value: dagql.String(owner)}}
@@ -511,8 +505,25 @@ func claimDependencyContributions(ctx context.Context, srv *dagql.Server, before
 	if len(skills) > 0 {
 		args = append(args, dagql.NamedInput{Name: "skills", Value: skills})
 	}
+	if len(instructions) > 0 {
+		args = append(args, dagql.NamedInput{Name: "instructions", Value: instructions})
+	}
 	err := srv.Select(ctx, after, &after, dagql.Selector{Field: "__withContributionOwner", Args: args})
 	return after, err
+}
+
+// claimedAdditions returns the indices of what next holds beyond a prefix equal
+// to prev and claims accepts.
+func claimedAdditions[T any](prev, next []T, same func(a, b T) bool, claims func(T) bool) (indices dagql.ArrayInput[dagql.Int]) {
+	if len(next) <= len(prev) || !slices.EqualFunc(prev, next[:len(prev)], same) {
+		return nil
+	}
+	for i := len(prev); i < len(next); i++ {
+		if claims(next[i]) {
+			indices = append(indices, dagql.Int(i))
+		}
+	}
+	return indices
 }
 
 // sameContribution compares messages by value, including their owner.

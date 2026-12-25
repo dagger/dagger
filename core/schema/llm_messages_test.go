@@ -112,7 +112,7 @@ func TestFullHistorySharesMedia(t *testing.T) {
 			{Name: "errored", Value: dagql.Boolean(false)}, {Name: "blocks", Value: blocks(document)},
 		}},
 		dagql.Selector{Field: "withResponse", Args: []dagql.NamedInput{{Name: "content", Value: blocks(map[string]any{"kind": "TEXT", "text": "seen"})}}},
-		dagql.Selector{Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}},
+		dagql.Selector{Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}},
 	))
 	original := llm.Self().MessageHistory(true)[2]
 	require.Nil(t, original.TokenUsage)

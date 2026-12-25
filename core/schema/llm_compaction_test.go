@@ -28,8 +28,19 @@ func compactionSeed() []dagql.Selector {
 		{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("claude-sonnet-4-6"))}}},
 		{Field: "withSystemPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("permanent instructions")}}},
 		{Field: "withCompactionInstructions", Args: []dagql.NamedInput{{Name: "instructions", Value: dagql.String(handoffGuidance)}}},
-		{Field: "withAutoCompaction", Args: []dagql.NamedInput{{Name: "enabled", Value: dagql.Boolean(true)}, {Name: "threshold", Value: dagql.Opt(dagql.Int(1000))}}},
+		thresholdSelector(1000),
 	}
+}
+
+func thresholdSelector(tokens int) dagql.Selector {
+	return dagql.Selector{Field: "withAutoCompactionThreshold", Args: []dagql.NamedInput{{Name: "tokens", Value: dagql.Int(tokens)}}}
+}
+
+func autoCompactionSelector(enabled bool) dagql.Selector {
+	if enabled {
+		return dagql.Selector{Field: "withAutoCompaction"}
+	}
+	return dagql.Selector{Field: "withoutAutoCompaction"}
 }
 
 // Speak the Anthropic streaming protocol so assertions cover the actual wire
@@ -104,20 +115,25 @@ func TestCompactionThresholdFollowsModel(t *testing.T) {
 	}}, &llmAuthSecrets{})
 	var base, switched dagql.ObjectResult[*core.LLM]
 	require.NoError(t, dag.Select(ctx, dag.Root(), &base, compactionSeed()[0]))
-	var known, unknown, custom, restored int
-	require.NoError(t, dag.Select(ctx, base, &known, dagql.Selector{Field: "autoCompactionThreshold"}))
-	require.Positive(t, known)
+	read := func(llm dagql.ObjectResult[*core.LLM], sels ...dagql.Selector) (threshold dagql.Nullable[dagql.Int]) {
+		t.Helper()
+		require.NoError(t, dag.Select(ctx, llm, &threshold, append(sels, dagql.Selector{Field: "autoCompactionThreshold"})...))
+		return threshold
+	}
+	known := read(base)
+	require.True(t, known.Valid)
+	require.Equal(t, known, read(base, autoCompactionSelector(false)), "the threshold doesn't depend on the toggle")
 	require.NoError(t, dag.Select(ctx, base, &switched, dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{
 		{Name: "model", Value: dagql.String("claude-not-in-catalog")},
 	}}))
-	require.NoError(t, dag.Select(ctx, switched, &unknown, dagql.Selector{Field: "autoCompactionThreshold"}))
-	require.Zero(t, unknown)
-	require.NoError(t, dag.Select(ctx, switched, &custom, compactionSeed()[3], dagql.Selector{Field: "autoCompactionThreshold"}))
-	require.Equal(t, 1000, custom)
-	require.NoError(t, dag.Select(ctx, switched, &restored, dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{
+	require.False(t, read(switched).Valid, "an unknown window has no default threshold")
+	custom := dagql.NonNull(dagql.Int(1000))
+	require.Equal(t, custom, read(switched, thresholdSelector(1000)))
+	require.Equal(t, custom, read(switched, thresholdSelector(1000), autoCompactionSelector(false)))
+	require.False(t, read(switched, thresholdSelector(1000), dagql.Selector{Field: "withoutAutoCompactionThreshold"}).Valid)
+	require.Equal(t, known, read(switched, dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{
 		{Name: "model", Value: dagql.String("claude-sonnet-4-6")},
-	}}, dagql.Selector{Field: "autoCompactionThreshold"}))
-	require.Equal(t, known, restored)
+	}}))
 }
 
 func TestCompactionProtectsOversizedPendingInput(t *testing.T) {
@@ -171,18 +187,18 @@ func TestCompactionReplayAcrossImageLimits(t *testing.T) {
 	// may have recorded an older boundary, which kept the last exchange.
 	const sonnet, opus = "claude-sonnet-4-6", "claude-opus-4-7"
 	for from, to := range map[string]string{sonnet: opus, opus: sonnet} {
-		for op, active := range map[string]int{"withCompaction": 1, "pinned withCompaction": 3, "compact": 1} {
+		for op, active := range map[string]int{"withCompactionSummary": 1, "pinned withCompactionSummary": 3, "compact": 1} {
 			t.Run(from+"/"+op, func(t *testing.T) {
 				config, env, requests := compactionProvider(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
 					compactionReply(w, "handoff", "")
 				})
 				config.DefaultProvider, config.DefaultModel = "anthropic", from
 				ctx, dag, _ := newLiveLLMMetadataTest(t, false, config, env)
-				compact := dagql.Selector{Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}}
+				compact := dagql.Selector{Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}}
 				switch op {
 				case "compact":
 					compact = dagql.Selector{Field: op}
-				case "pinned withCompaction":
+				case "pinned withCompactionSummary":
 					compact.Args = append(compact.Args, dagql.NamedInput{Name: "boundary", Value: dagql.Opt(dagql.Int(2))})
 				}
 				var result dagql.ObjectResult[*core.LLM]
@@ -319,9 +335,7 @@ func TestLLMCompaction(t *testing.T) {
 			}
 			require.NoError(t, dag.Select(ctx, dag.Root(), &base, append(compactionSeed(), prompt(earlier), dagql.Selector{Field: "step"})...))
 			// 999 provider tokens plus one new token, independent of spend.
-			require.NoError(t, dag.Select(ctx, base, &pending, dagql.Selector{Field: "withAutoCompaction", Args: []dagql.NamedInput{
-				{Name: "enabled", Value: dagql.Boolean(tc.name != "disabled")}, {Name: "threshold", Value: dagql.Opt(dagql.Int(tc.threshold))},
-			}}, prompt("p9q7")))
+			require.NoError(t, dag.Select(ctx, base, &pending, autoCompactionSelector(tc.name != "disabled"), thresholdSelector(tc.threshold), prompt("p9q7")))
 			err := dag.Select(ctx, pending, &result, dagql.Selector{Field: tc.operation})
 			wire := requests()
 			require.Zero(t, server.serviceLookups.Load())
@@ -329,7 +343,7 @@ func TestLLMCompaction(t *testing.T) {
 				require.ErrorContains(t, err, "auto-compact")
 				require.Len(t, wire, 2)
 				require.True(t, pending.Self().HasPending())
-				require.Contains(t, pending.Self().Transcript(), "earlier request 123")
+				require.Contains(t, pending.Self().Transcript(false), "earlier request 123")
 				return
 			}
 			require.NoError(t, err)
@@ -344,7 +358,7 @@ func TestLLMCompaction(t *testing.T) {
 				require.Equal(t, "p9q7", result.Self().Messages[2].TextContent())
 				recipe, err := result.RecipeID(ctx)
 				require.NoError(t, err)
-				require.Equal(t, "withCompaction", recipe.Field())
+				require.Equal(t, "withCompactionSummary", recipe.Field())
 			} else {
 				count := 2
 				if tc.wantPass {

@@ -134,9 +134,7 @@ func TestCompactionAfterDiscard(t *testing.T) {
 			defer cancel()
 			seed := []dagql.Selector{{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String(tc.model))}}}}
 			if tc.threshold > 0 {
-				seed = append(seed, dagql.Selector{Field: "withAutoCompaction", Args: []dagql.NamedInput{
-					{Name: "enabled", Value: dagql.Boolean(true)}, {Name: "threshold", Value: dagql.Opt(dagql.Int(tc.threshold))},
-				}})
+				seed = append(seed, thresholdSelector(tc.threshold))
 			}
 			var base dagql.ObjectResult[*core.LLM]
 			require.NoError(t, srv.Select(ctx, srv.Root(), &base, seed...))

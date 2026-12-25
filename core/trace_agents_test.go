@@ -179,7 +179,7 @@ func agentTraceStore(t *testing.T) (*clientdb.DB, *clientdb.DBs) {
 
 	chief := newConversation(t).prompt("chief task: fix the bug").
 		toolCall("staff_spawn", "call-1", `{"task":"find the bug"}`).toolResult("call-1", "spawned worker").
-		step("withCompaction", "summary", "handoff: worker investigating").
+		step("withCompactionSummary", "summary", "handoff: worker investigating").
 		reply("all done: the bug is fixed")
 	worker := newConversation(t).prompt("worker task: find the bug")
 	for i := range agentWorkerRounds {

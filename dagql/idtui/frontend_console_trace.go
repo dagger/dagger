@@ -302,8 +302,11 @@ var consoleCheckpointConfig = map[string]bool{
 	"withSmallModel":                 true,
 	"withReasoningEffort":            true,
 	"withAutoCompaction":             true,
+	"withoutAutoCompaction":          true,
+	"withAutoCompactionThreshold":    true,
 	"withoutAutoCompactionThreshold": true,
 	"withCompactionInstructions":     true,
+	"withoutCompactionInstructions":  true,
 	"attempt":                        true,
 	"__withExpertise":                true,
 	"__withOwnerAgent":               true,
@@ -540,7 +543,7 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 	case "withPromptFile", "withContentFile":
 		fail("a user message was read from a file whose contents are not recorded in the checkpoint")
 		return
-	case "withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompaction":
+	case "withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompactionSummary", "withCompaction":
 	default:
 		fail("unrecognized checkpoint selector skipped; it may have changed the conversation")
 		return
@@ -552,7 +555,7 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 	}
 	origin := consoleOrigin(args["origin"])
 	switch frame.Field {
-	case "withCompaction":
+	case "withCompactionSummary", "withCompaction": // its name in development traces
 		if discarded, _ := args["discard"].(bool); discarded {
 			return // usage-only update, no new message
 		}
@@ -731,7 +734,7 @@ func consoleLiteralValue(literal *callpbv1.Literal, lenient bool) (any, error) {
 
 const consoleGapRole = "GAP"
 
-var consoleMessageSelectors = []string{"withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompaction"}
+var consoleMessageSelectors = []string{"withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompactionSummary", "withCompaction"}
 
 // isConsoleSpineSelector reports whether the decoder knows frame as a core
 // LLM message or configuration selector.

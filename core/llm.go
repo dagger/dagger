@@ -1711,9 +1711,10 @@ func (llm *LLM) WithoutSystemPrompts() *LLM {
 	return llm
 }
 
-// WithoutComposition removes system prompts, tools, and skill directories
-// installed by the named module. Unowned state is never removed, even for an
-// empty owner. History, other modules' contributions, and configuration survive.
+// WithoutComposition removes system prompts, tools, skill directories, and
+// compaction instructions installed by the named module. Unowned state is never
+// removed, even for an empty owner. History, other modules' contributions, and
+// configuration survive.
 func (llm *LLM) WithoutComposition(owner string) *LLM {
 	llm = llm.Clone()
 	if owner == "" {
@@ -1728,15 +1729,17 @@ func (llm *LLM) WithoutComposition(owner string) *LLM {
 	llm.mcp.skillDirs = slices.DeleteFunc(llm.mcp.skillDirs, func(dir ownedSkillDirectory) bool {
 		return compositionOwnerMatches(dir.Owner, owner)
 	})
-	return llm
+	return llm.withoutCompactionInstructions(func(instructions ownedInstructions) bool {
+		return compositionOwnerMatches(instructions.Owner, owner)
+	})
 }
 
 // WithContributionOwner re-stamps the system prompts at the given message
-// indices and the skill directories at the given indices as installed by
-// owner, so WithoutComposition(owner) removes them. Composition uses it to
-// make a dependency's contributions, made while an entry ran, the entry's
-// module's own (see claimDependencyContributions).
-func (llm *LLM) WithContributionOwner(owner string, messages, skills []int) (*LLM, error) {
+// indices, and the skill directories and compaction instructions at the given
+// indices, as installed by owner, so WithoutComposition(owner) removes them.
+// Composition uses it to make a dependency's contributions, made while an
+// entry ran, the entry's module's own (see claimDependencyContributions).
+func (llm *LLM) WithContributionOwner(owner string, messages, skills, instructions []int) (*LLM, error) {
 	llm = llm.Clone()
 	for _, i := range messages {
 		if i < 0 || i >= len(llm.Messages) {
@@ -1756,6 +1759,13 @@ func (llm *LLM) WithContributionOwner(owner string, messages, skills []int) (*LL
 			return nil, fmt.Errorf("claim skill directory %d: out of range (%d directories)", i, len(llm.mcp.skillDirs))
 		}
 		llm.mcp.skillDirs[i].Owner = owner
+	}
+	llm.compaction.instructions = slices.Clone(llm.compaction.instructions)
+	for _, i := range instructions {
+		if i < 0 || i >= len(llm.compaction.instructions) {
+			return nil, fmt.Errorf("claim compaction instructions %d: out of range (%d entries)", i, len(llm.compaction.instructions))
+		}
+		llm.compaction.instructions[i].Owner = owner
 	}
 	return llm, nil
 }
@@ -3012,10 +3022,11 @@ func emitAssistantMessageSpan(ctx context.Context, msg *LLMMessage, callDigest s
 
 // Transcript returns the message history as plain text suitable for LLM
 // consumption (e.g. for summarization). Role-tagged lines, tool calls shown
-// as function signatures, and tool results included inline.
-func (llm *LLM) Transcript() string {
+// as function signatures, and tool results included inline. It renders the
+// messages MessageHistory returns, in that order.
+func (llm *LLM) Transcript(includeCompacted bool) string {
 	var parts []string
-	for _, msg := range llm.Messages {
+	for _, msg := range llm.MessageHistory(includeCompacted) {
 		switch msg.Role {
 		case LLMMessageRoleUser:
 			for _, block := range msg.Content {

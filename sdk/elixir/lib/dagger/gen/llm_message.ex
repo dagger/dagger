@@ -110,6 +110,8 @@ defmodule Dagger.LLMMessage do
 
   @doc """
   Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
+
+  For a summary this is what generating it cost, including the conversation sent to the model, not the length of its text. A summary supplied with withCompactionSummary cost nothing.
   """
   @spec token_usage(t()) :: Dagger.LLMTokenUsage.t()
   def token_usage(%__MODULE__{} = llm_message) do

@@ -248,15 +248,18 @@ func TestConsoleCompactedCheckpoint(t *testing.T) {
 		return call.NewArgument(name, lit, false)
 	}
 	id := call.New().Append(llmType, "llm").
-		Append(llmType, "withAutoCompaction", call.WithArgs(arg("enabled", true))).
+		Append(llmType, "withAutoCompaction").
+		Append(llmType, "withoutAutoCompaction").
+		Append(llmType, "withAutoCompactionThreshold", call.WithArgs(arg("tokens", int64(1000)))).
+		Append(llmType, "withoutCompactionInstructions").
 		Append(llmType, "withCompactionInstructions", call.WithArgs(arg("instructions", "guidance"))).
 		Append(llmType, "withPrompt", call.WithArgs(arg("prompt", "task"))).
 		Append(llmType, "withResponse", call.WithArgs(arg("content", []any{map[string]any{"kind": "TOOL_CALL", "toolName": "edit", "callId": "1", "arguments": "{}"}}))).
 		Append(llmType, "withToolResult", call.WithArgs(arg("callId", "1"), arg("content", "applied"))).
-		Append(llmType, "withCompaction", call.WithArgs(arg("summary", "first"))).
-		Append(llmType, "withCompaction", call.WithArgs(arg("summary", ""), arg("discard", true))).
+		Append(llmType, "withCompactionSummary", call.WithArgs(arg("summary", "first"))).
+		Append(llmType, "withCompactionSummary", call.WithArgs(arg("summary", ""), arg("discard", true))).
 		Append(llmType, "withoutAutoCompactionThreshold").
-		Append(llmType, "withCompaction", call.WithArgs(arg("summary", "second")))
+		Append(llmType, "withCompaction", call.WithArgs(arg("summary", "second"))) // the name in development traces
 	decode := func(id *call.ID) consoleAgentSnapshot {
 		pb, err := id.ToProto()
 		require.NoError(t, err)
@@ -273,7 +276,7 @@ func TestConsoleCompactedCheckpoint(t *testing.T) {
 	require.Len(t, selectConsoleTranscript(messages, "SUMMARY", "", nil), 2)
 	require.Len(t, selectConsoleTranscript(messages, "", "edit", nil), 2)
 	require.Empty(t, decode(id.Append(llmType, "withoutMessageHistory")).Snapshot.Messages)
-	require.Len(t, decode(id.Append(llmType, "withCompaction")).Gaps, 1)
+	require.Len(t, decode(id.Append(llmType, "withCompactionSummary")).Gaps, 1)
 }
 
 func TestConsoleRecordedCheckpoint(t *testing.T) {

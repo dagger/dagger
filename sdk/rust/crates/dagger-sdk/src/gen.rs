@@ -743,7 +743,13 @@ pub struct Agent {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct AgentMessagesOpts {
-    /// Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+    /// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+    #[builder(setter(into, strip_option), default)]
+    pub include_compacted: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct AgentTranscriptOpts {
+    /// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
     #[builder(setter(into, strip_option), default)]
     pub include_compacted: Option<bool>,
 }
@@ -866,7 +872,8 @@ impl Agent {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+    /// The active conversation as of the last committed step, as structured messages in the order they are sent to the model: what snapshot's messages would return.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
     /// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
     /// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
     ///
@@ -889,7 +896,8 @@ impl Agent {
             })
             .collect())
     }
-    /// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+    /// The active conversation as of the last committed step, as structured messages in the order they are sent to the model: what snapshot's messages would return.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
     /// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
     /// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
     ///
@@ -918,19 +926,38 @@ impl Agent {
             })
             .collect())
     }
-    /// The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+    /// The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
     /// Readable from any session that holds the agent, like messages.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn transcript(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("transcript");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+    /// The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
+    /// Readable from any session that holds the agent, like messages.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn transcript_opts(&self, opts: AgentTranscriptOpts) -> Result<String, DaggerError> {
+        let mut query = self.selection.select("transcript");
+        if let Some(include_compacted) = opts.include_compacted {
+            query = query.arg("includeCompacted", include_compacted);
+        }
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The text of the model's most recent reply as of the last committed step, even if it has been compacted since: what snapshot's lastReply would return. A compaction summary is not a reply.
     /// Readable from any session that holds the agent, like messages.
     pub async fn last_reply(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("lastReply");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+    /// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
     /// Readable from any session that holds the agent, like messages.
     pub fn token_usage(&self) -> LlmTokenUsage {
         let query = self.selection.select("tokenUsage");
@@ -1012,7 +1039,9 @@ impl Agent {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.
+    /// Summarize the agent's conversation to free up context, like LLM.compact, but in place: waits for the next step boundary, then replaces the agent's own conversation.
+    /// Neither starts, wakes nor resumes the agent, and leaves its mailbox and an open turn as they are. Changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary, leaving the messages as they were.
+    /// Only the session that owns the agent may compact it.
     pub async fn compact(&self) -> Result<Agent, DaggerError> {
         let query = self.selection.select("compact");
         let id: Id = query.execute(self.graphql_client.clone()).await?;
@@ -13462,17 +13491,15 @@ pub struct Llm {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmMessagesOpts {
-    /// Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+    /// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
     #[builder(setter(into, strip_option), default)]
     pub include_compacted: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
-pub struct LlmWithAutoCompactionOpts {
-    /// Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output.
-    /// After a compaction that leaves the context near or above the threshold, or fails to give a usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
-    /// Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens. Unknown windows require a positive threshold.
+pub struct LlmTranscriptOpts {
+    /// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
     #[builder(setter(into, strip_option), default)]
-    pub threshold: Option<isize>,
+    pub include_compacted: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmArtifactsOpts<'a> {
@@ -13539,16 +13566,18 @@ pub struct LlmWithToolsOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmLoopOpts {
-    /// Cap the number of steps. The loop fails if the cap is reached before the model ends its turn.
+    /// Cap the number of steps. The loop fails if the cap is reached before the model ends its turn. This limits conversation steps, not model requests: automatic compaction may make an additional request before a step.
     #[builder(setter(into, strip_option), default)]
     pub max_steps: Option<isize>,
     /// Cap the model's output tokens on each step. Defaults to the model's maximum.
+    /// Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
     #[builder(setter(into, strip_option), default)]
     pub max_tokens: Option<isize>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmStepOpts {
     /// Cap the model's output tokens for this step. Defaults to the model's maximum.
+    /// Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
     #[builder(setter(into, strip_option), default)]
     pub max_tokens: Option<isize>,
 }
@@ -13651,7 +13680,8 @@ impl Llm {
         let query = self.selection.select("contextWindow");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The active conversation as structured messages, in request order.
+    /// The active conversation as structured messages, in the order they are sent to the model.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
     ///
     /// # Arguments
     ///
@@ -13672,7 +13702,8 @@ impl Llm {
             })
             .collect())
     }
-    /// The active conversation as structured messages, in request order.
+    /// The active conversation as structured messages, in the order they are sent to the model.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
     ///
     /// # Arguments
     ///
@@ -13699,7 +13730,8 @@ impl Llm {
             })
             .collect())
     }
-    /// Generate and install a handoff summary with one model pass over the active conversation. It replaces the same messages as withCompaction, and does nothing if there are none. The model can see the conversation's tools, but calls to them are never run and make the pass fail. Does not answer pending input.
+    /// Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.
+    /// Makes no request and changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary. The model can see the conversation's tools, but calls to them are never run and make the summary unusable. Does not answer pending input.
     pub fn compact(&self) -> Llm {
         let query = self.selection.select("compact");
         Llm {
@@ -13708,42 +13740,48 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Configure automatic compaction before each step, including inside loops and spawned agents.
+    /// Compact automatically before a step, including inside loops and spawned agents, once the context reaches the threshold. Keeps the threshold: see withAutoCompactionThreshold.
+    /// If the model doesn't return a usable summary, it is discarded and the step continues with the original context, as long as that still fits the model's window.
     /// The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
-    ///
-    /// # Arguments
-    ///
-    /// * `enabled` - Whether to compact automatically.
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn with_auto_compaction(&self, enabled: bool) -> Llm {
-        let mut query = self.selection.select("withAutoCompaction");
-        query = query.arg("enabled", enabled);
+    pub fn with_auto_compaction(&self) -> Llm {
+        let query = self.selection.select("withAutoCompaction");
         Llm {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Configure automatic compaction before each step, including inside loops and spawned agents.
-    /// The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
-    ///
-    /// # Arguments
-    ///
-    /// * `enabled` - Whether to compact automatically.
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn with_auto_compaction_opts(&self, enabled: bool, opts: LlmWithAutoCompactionOpts) -> Llm {
-        let mut query = self.selection.select("withAutoCompaction");
-        query = query.arg("enabled", enabled);
-        if let Some(threshold) = opts.threshold {
-            query = query.arg("threshold", threshold);
-        }
+    /// Don't compact automatically. Keeps the threshold, for a later withAutoCompaction. The compact function still works.
+    pub fn without_auto_compaction(&self) -> Llm {
+        let query = self.selection.select("withoutAutoCompaction");
         Llm {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+    /// Whether automatic compaction is enabled.
+    pub async fn auto_compaction_enabled(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("autoCompactionEnabled");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set how large the context may grow before automatic compaction. Doesn't change whether automatic compaction is enabled.
+    /// After a compaction that leaves the context near or above the threshold, or gives no usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
+    ///
+    /// # Arguments
+    ///
+    /// * `tokens` - Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output. Must be positive.
+    pub fn with_auto_compaction_threshold(&self, tokens: isize) -> Llm {
+        let mut query = self.selection.select("withAutoCompactionThreshold");
+        query = query.arg("tokens", tokens);
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Restore the model's default threshold: 80% of its context window, capped at 400,000 tokens, or less if that would leave too little room for output. Doesn't change whether automatic compaction is enabled.
+    /// A model whose context window is unknown has no default, so it needs withAutoCompactionThreshold to compact automatically.
     pub fn without_auto_compaction_threshold(&self) -> Llm {
         let query = self.selection.select("withoutAutoCompactionThreshold");
         Llm {
@@ -13752,21 +13790,17 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction.
+    /// The number of tokens in the context that calls for automatic compaction with the current model and default output limits, whether or not automatic compaction is enabled. Null if no threshold is set and the model's context window is unknown.
+    /// The next compaction can happen at another size: earlier if a step's maxTokens needs more room, or later after a compaction that freed up little. See withAutoCompactionThreshold.
     pub async fn auto_compaction_threshold(&self) -> Result<isize, DaggerError> {
         let query = self.selection.select("autoCompactionThreshold");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Whether automatic compaction is enabled.
-    pub async fn auto_compaction_enabled(&self) -> Result<bool, DaggerError> {
-        let query = self.selection.select("autoCompactionEnabled");
-        query.execute(self.graphql_client.clone()).await
-    }
-    /// Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.
+    /// Add guidance for generated summaries, manual and automatic, e.g. what to preserve. Repeatable: all of it applies, in order, in addition to the built-in handoff instructions. The model doesn't see it in ordinary requests, and it doesn't affect summaries supplied with withCompactionSummary.
     ///
     /// # Arguments
     ///
-    /// * `instructions` - Additional handoff requirements, or an empty string to clear them.
+    /// * `instructions` - The guidance to add. An empty string adds nothing.
     pub fn with_compaction_instructions(&self, instructions: impl Into<String>) -> Llm {
         let mut query = self.selection.select("withCompactionInstructions");
         query = query.arg("instructions", instructions.into());
@@ -13776,13 +13810,22 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Install a handoff summary without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available via messages(includeCompacted: true).
+    /// Remove all guidance added with withCompactionInstructions. The built-in handoff instructions still apply.
+    pub fn without_compaction_instructions(&self) -> Llm {
+        let query = self.selection.select("withoutCompactionInstructions");
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Replace older messages with the given summary, without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available with messages(includeCompacted: true).
     ///
     /// # Arguments
     ///
-    /// * `summary` - Background for continuation, not a new request or system instruction.
-    pub fn with_compaction(&self, summary: impl Into<String>) -> Llm {
-        let mut query = self.selection.select("withCompaction");
+    /// * `summary` - Background for the model to continue from, not a new request or system instruction.
+    pub fn with_compaction_summary(&self, summary: impl Into<String>) -> Llm {
+        let mut query = self.selection.select("withCompactionSummary");
         query = query.arg("summary", summary.into());
         Llm {
             proc: self.proc.clone(),
@@ -13790,12 +13833,30 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).
+    /// The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn transcript(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("transcript");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Clear the message history, keeping only the system prompts.
+    /// The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+    /// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn transcript_opts(&self, opts: LlmTranscriptOpts) -> Result<String, DaggerError> {
+        let mut query = self.selection.select("transcript");
+        if let Some(include_compacted) = opts.include_compacted {
+            query = query.arg("includeCompacted", include_compacted);
+        }
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Clear the message history, keeping only the system prompts. Unlike compaction this is destructive: the resulting conversation has no record of the messages, including those already compacted, or of their token usage.
     pub fn without_message_history(&self) -> Llm {
         let query = self.selection.select("withoutMessageHistory");
         Llm {
@@ -13813,7 +13874,7 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// The text of the model's most recent reply.
+    /// The text of the model's most recent reply, even if it has been compacted since. A compaction summary is not a reply.
     pub async fn last_reply(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("lastReply");
         query.execute(self.graphql_client.clone()).await
@@ -14319,6 +14380,7 @@ impl Llm {
         })
     }
     /// Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.
+    /// A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
     ///
     /// # Arguments
     ///
@@ -14332,6 +14394,7 @@ impl Llm {
         }
     }
     /// Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.
+    /// A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
     ///
     /// # Arguments
     ///
@@ -14351,6 +14414,7 @@ impl Llm {
         }
     }
     /// Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.
+    /// A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
     ///
     /// # Arguments
     ///
@@ -14364,6 +14428,7 @@ impl Llm {
         }
     }
     /// Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.
+    /// A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
     ///
     /// # Arguments
     ///
@@ -14480,7 +14545,7 @@ impl Llm {
         let query = self.selection.select("tools");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The cumulative token usage, summed across every API call in the conversation.
+    /// The cumulative token usage, summed across every API call in the conversation. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
     pub fn token_usage(&self) -> LlmTokenUsage {
         let query = self.selection.select("tokenUsage");
         LlmTokenUsage {
@@ -14489,7 +14554,7 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// estimated number of tokens currently occupying the context window; unlike tokenUsage this is not cumulative over the session
+    /// The estimated number of tokens the active conversation occupies in the context window. Unlike tokenUsage this is not cumulative: compaction reduces it.
     pub async fn context_tokens(&self) -> Result<isize, DaggerError> {
         let query = self.selection.select("contextTokens");
         query.execute(self.graphql_client.clone()).await
@@ -14856,6 +14921,7 @@ impl LlmMessage {
             .collect())
     }
     /// Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
+    /// For a summary this is what generating it cost, including the conversation sent to the model, not the length of its text. A summary supplied with withCompactionSummary cost nothing.
     pub fn token_usage(&self) -> LlmTokenUsage {
         let query = self.selection.select("tokenUsage");
         LlmTokenUsage {

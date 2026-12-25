@@ -172,6 +172,10 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Doc(`The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.`,
 				`The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).`,
 				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`).
+			ViewDoc(compactionView, `The active conversation as of the last committed step, as structured messages in the order they are sent to the model: what snapshot's messages would return.`,
+				historyOrderDoc,
+				`The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).`,
+				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`).
 			Args(includeCompactedArg()),
 
 		dagql.NodeFunc("transcript", s.transcript).
@@ -179,13 +183,19 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
 			Doc(`The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.`,
-				`Readable from any session that holds the agent, like messages.`),
+				`Readable from any session that holds the agent, like messages.`).
+			ViewDoc(compactionView, `The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.`,
+				historyOrderDoc,
+				`Readable from any session that holds the agent, like messages.`).
+			Args(includeCompactedArg()),
 
 		dagql.NodeFunc("lastReply", s.lastReply).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
 			Doc(`The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.`,
+				`Readable from any session that holds the agent, like messages.`).
+			ViewDoc(compactionView, `The text of the model's most recent reply as of the last committed step, even if it has been compacted since: what snapshot's lastReply would return. A compaction summary is not a reply.`,
 				`Readable from any session that holds the agent, like messages.`),
 
 		dagql.NodeFuncWithDynamicInputs("tokenUsage", s.tokenUsage, agentConversationCacheKey).
@@ -193,6 +203,8 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Experimental("Agent APIs are likely to change.").
 			Reevaluate().
 			Doc(`The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.`,
+				`Readable from any session that holds the agent, like messages.`).
+			ViewDoc(compactionView, `The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.`,
 				`Readable from any session that holds the agent, like messages.`),
 
 		dagql.NodeFunc("send", s.send).
@@ -229,10 +241,12 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("compact", s.compact).
-			View(AfterVersion(core.LLMCompactionVersion)).
+			View(compactionView).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Compacts the live conversation at a step boundary.").
-			Doc(`Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.`),
+			Doc(`Summarize the agent's conversation to free up context, like LLM.compact, but in place: waits for the next step boundary, then replaces the agent's own conversation.`,
+				`Neither starts, wakes nor resumes the agent, and leaves its mailbox and an open turn as they are. Changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary, leaving the messages as they were.`,
+				`Only the session that owns the agent may compact it.`),
 
 		dagql.NodeFunc("pause", s.pause).
 			Experimental("Agent APIs are likely to change.").
@@ -567,7 +581,7 @@ func agentConversationCacheKey[A any](ctx context.Context, parent dagql.ObjectRe
 	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest.String()))
 }
 
-func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmMessagesArgs) ([]*core.LLMMessage, error) {
+func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmHistoryArgs) ([]*core.LLMMessage, error) {
 	llm, err := agentConversation(ctx, parent)
 	if err != nil {
 		return nil, err
@@ -575,12 +589,12 @@ func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*co
 	return llm.MessageHistory(args.IncludeCompacted), nil
 }
 
-func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
+func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmHistoryArgs) (string, error) {
 	llm, err := agentConversation(ctx, parent)
 	if err != nil {
 		return "", err
 	}
-	return llm.Transcript(), nil
+	return llm.Transcript(args.IncludeCompacted), nil
 }
 
 func (s agentSchema) lastReply(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {

@@ -367,7 +367,7 @@ func (a *sessionAgent) ToggleAutocompact() {
 			return nil, err
 		}
 		enabled = !current
-		return llm.WithAutoCompaction(enabled), nil
+		return setAutoCompaction(llm, enabled), nil
 	})
 	if err != nil {
 		slog.Error("failed to toggle auto-compact", "error", err)
@@ -1491,7 +1491,15 @@ func (a *sessionAgent) keepAutoCompaction(ctx context.Context, next *core.LLM) *
 	if initial == enabled {
 		return next
 	}
-	return next.WithAutoCompaction(enabled)
+	return setAutoCompaction(next, enabled)
+}
+
+// setAutoCompaction leaves the conversation's threshold alone.
+func setAutoCompaction(llm *core.LLM, enabled bool) *core.LLM {
+	if enabled {
+		return llm.WithAutoCompaction()
+	}
+	return llm.WithoutAutoCompaction()
 }
 
 func (a *sessionAgent) History(ctx context.Context) error {

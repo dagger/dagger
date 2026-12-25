@@ -356,7 +356,7 @@ const (
 	// Stamped on the encapsulated "compact LLM history" span, which covers one
 	// real summary generation, from just before its provider request until the
 	// result is installed or given up on. A check below the threshold and a
-	// supplied summary (LLM.withCompaction) emit no span. The span also
+	// supplied summary (LLM.withCompactionSummary) emit no span. The span also
 	// carries the gen_ai.agent.* identity of the agent whose conversation is
 	// compacted, absent for a standalone conversation.
 	//

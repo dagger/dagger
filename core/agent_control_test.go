@@ -39,7 +39,7 @@ func TestIdleNotificationAfterCompaction(t *testing.T) {
 	before := notice(llm, true)
 	require.Contains(t, before, "original answer")
 	for range 2 {
-		llm, err = llm.WithCompaction("not an answer", LLMTokenUsage{})
+		llm, err = llm.WithCompactionSummary("not an answer", LLMTokenUsage{})
 		require.NoError(t, err)
 		require.Equal(t, before, notice(llm, false))
 	}

@@ -18,6 +18,21 @@ type llmSchema struct {
 
 var _ SchemaResolvers = &llmSchema{}
 
+// Views from the first with compaction on, and the v1 views released before
+// it, whose descriptions stay as they were.
+var (
+	compactionView       = AfterVersion(core.LLMCompactionVersion)
+	beforeCompactionView = core.WithinView(AfterVersion("v1.0.0-0"), BeforeVersion(core.LLMCompactionVersion))
+)
+
+const (
+	historyOrderDoc = "With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order."
+
+	stepCompactionDoc = "A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step."
+
+	maxTokensCompactionDoc = "Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together."
+)
+
 func (s llmSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
 		dagql.NodeFuncWithDynamicInputs("llm", s.llm, llmInputs).
@@ -124,12 +139,13 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		// entry's module's own, by position, so replay reproduces it (see
 		// core.ComposeExpertise).
 		dagql.Func("__withContributionOwner", func(_ context.Context, llm *core.LLM, args struct {
-			Owner       string
-			Messages    []int `default:"[]"`
-			Skills      []int `default:"[]"`
-			ActiveCount int   `default:"0"` // for checkpoint readers after compaction
+			Owner        string
+			Messages     []int `default:"[]"`
+			Skills       []int `default:"[]"`
+			Instructions []int `default:"[]"`
+			ActiveCount  int   `default:"0"` // for checkpoint readers after compaction
 		}) (*core.LLM, error) {
-			return llm.WithContributionOwner(args.Owner, args.Messages, args.Skills)
+			return llm.WithContributionOwner(args.Owner, args.Messages, args.Skills, args.Instructions)
 		}).View(AfterVersion("v1.0.0-0")),
 		dagql.Func("model", s.model).
 			WithInput(llmSessionInput).
@@ -144,55 +160,65 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		// The CLI context visualizer needs the same calibration boundary as contextTokens.
 		dagql.Func("__retainedMessageCount", func(_ context.Context, llm *core.LLM, _ struct{}) (int, error) {
 			return llm.RetainedMessageCount(), nil
-		}).View(AfterVersion(core.LLMCompactionVersion)),
+		}).View(compactionView),
 		dagql.Func("messages", s.messages).
-			View(core.WithinView(AfterVersion("v1.0.0-0"), BeforeVersion(core.LLMCompactionVersion))).
+			View(AfterVersion("v1.0.0-0")).
 			Doc("The full message history, as structured messages.").
-			Args(includeCompactedArg()),
-		dagql.Func("messages", s.messages).
-			View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("The active conversation as structured messages, in request order.").
+			ViewDoc(compactionView, "The active conversation as structured messages, in the order they are sent to the model.", historyOrderDoc).
 			Args(includeCompactedArg()),
 		dagql.NodeFunc("compact", func(ctx context.Context, parent dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.ObjectResult[*core.LLM], error) {
 			return parent.Self().Compact(ctx, parent)
 		}).
-			View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Generate and install a handoff summary with one model pass over the active conversation. It replaces the same messages as withCompaction, and does nothing if there are none. The model can see the conversation's tools, but calls to them are never run and make the pass fail. Does not answer pending input."),
+			View(compactionView).
+			Doc("Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.",
+				"Makes no request and changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary. The model can see the conversation's tools, but calls to them are never run and make the summary unusable. Does not answer pending input."),
 		dagql.Func("withAutoCompaction", s.withAutoCompaction).
-			View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Configure automatic compaction before each step, including inside loops and spawned agents.",
-				"The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.").
-			Args(
-				dagql.Arg("enabled").Doc("Whether to compact automatically."),
-				dagql.Arg("threshold").Doc("Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output.",
-					"After a compaction that leaves the context near or above the threshold, or fails to give a usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.",
-					"Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens. Unknown windows require a positive threshold."),
-			),
-		dagql.Func("withoutAutoCompactionThreshold", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
-			return llm.WithAutoCompaction(llm.AutoCompactionEnabled(), new(int64))
-		}).View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go."),
-		dagql.Func("autoCompactionThreshold", func(ctx context.Context, llm *core.LLM, _ struct{}) (int64, error) {
-			return llm.AutoCompactionThreshold(ctx)
-		}).WithInput(llmSessionInput).View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction."),
+			View(compactionView).
+			Doc("Compact automatically before a step, including inside loops and spawned agents, once the context reaches the threshold. Keeps the threshold: see withAutoCompactionThreshold.",
+				"If the model doesn't return a usable summary, it is discarded and the step continues with the original context, as long as that still fits the model's window.",
+				"The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones."),
+		dagql.Func("withoutAutoCompaction", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.WithAutoCompaction(false), nil
+		}).View(compactionView).
+			Doc("Don't compact automatically. Keeps the threshold, for a later withAutoCompaction. The compact function still works."),
 		dagql.Func("autoCompactionEnabled", func(_ context.Context, llm *core.LLM, _ struct{}) (bool, error) {
 			return llm.AutoCompactionEnabled(), nil
-		}).View(AfterVersion(core.LLMCompactionVersion)).Doc("Whether automatic compaction is enabled."),
-		dagql.Func("withCompactionInstructions", func(_ context.Context, llm *core.LLM, args struct{ Instructions string }) (*core.LLM, error) {
-			return llm.WithCompactionInstructions(args.Instructions), nil
-		}).View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.").
-			Args(dagql.Arg("instructions").Doc("Additional handoff requirements, or an empty string to clear them.")),
-		dagql.FuncWithDynamicInputs("withCompaction", s.withCompaction, compactionInputs).
-			View(AfterVersion(core.LLMCompactionVersion)).
-			Doc("Install a handoff summary without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available via messages(includeCompacted: true).").
-			Args(dagql.Arg("summary").Doc("Background for continuation, not a new request or system instruction.")),
+		}).View(compactionView).Doc("Whether automatic compaction is enabled."),
+		dagql.Func("withAutoCompactionThreshold", s.withAutoCompactionThreshold).
+			View(compactionView).
+			Doc("Set how large the context may grow before automatic compaction. Doesn't change whether automatic compaction is enabled.",
+				"After a compaction that leaves the context near or above the threshold, or gives no usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.").
+			Args(dagql.Arg("tokens").Doc("Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output. Must be positive.")),
+		dagql.Func("withoutAutoCompactionThreshold", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.WithAutoCompactionThreshold(0), nil
+		}).View(compactionView).
+			Doc("Restore the model's default threshold: 80% of its context window, capped at 400,000 tokens, or less if that would leave too little room for output. Doesn't change whether automatic compaction is enabled.",
+				"A model whose context window is unknown has no default, so it needs withAutoCompactionThreshold to compact automatically."),
+		dagql.Func("autoCompactionThreshold", s.autoCompactionThreshold).
+			WithInput(llmSessionInput).View(compactionView).
+			Doc("The number of tokens in the context that calls for automatic compaction with the current model and default output limits, whether or not automatic compaction is enabled. Null if no threshold is set and the model's context window is unknown.",
+				"The next compaction can happen at another size: earlier if a step's maxTokens needs more room, or later after a compaction that freed up little. See withAutoCompactionThreshold."),
+		withLLMCallerOwner(dagql.Func("withCompactionInstructions", s.withCompactionInstructions)).
+			View(compactionView).
+			Doc("Add guidance for generated summaries, manual and automatic, e.g. what to preserve. Repeatable: all of it applies, in order, in addition to the built-in handoff instructions. The model doesn't see it in ordinary requests, and it doesn't affect summaries supplied with withCompactionSummary.").
+			Args(dagql.Arg("instructions").Doc("The guidance to add. An empty string adds nothing.")),
+		dagql.Func("withoutCompactionInstructions", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.WithoutCompactionInstructions(), nil
+		}).View(compactionView).
+			Doc("Remove all guidance added with withCompactionInstructions. The built-in handoff instructions still apply."),
+		withCompactionSummaryField("withCompactionSummary").
+			Doc("Replace older messages with the given summary, without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available with messages(includeCompacted: true).").
+			Args(dagql.Arg("summary").Doc("Background for the model to continue from, not a new request or system instruction.")),
+		// What withCompactionSummary was called while in development.
+		withCompactionSummaryField("withCompaction").ReplayOnly(),
 		dagql.Func("transcript", s.transcript).
 			View(AfterVersion("v1.0.0-0")).
-			Doc("The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization)."),
+			Doc("The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).").
+			ViewDoc(compactionView, "The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.", historyOrderDoc).
+			Args(includeCompactedArg()),
 		dagql.Func("withoutMessageHistory", s.withoutMessageHistory).
-			Doc("Clear the message history, keeping only the system prompts."),
+			Doc("Clear the message history, keeping only the system prompts.").
+			ViewDoc(compactionView, "Clear the message history, keeping only the system prompts. Unlike compaction this is destructive: the resulting conversation has no record of the messages, including those already compacted, or of their token usage."),
 		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).
 			View(BeforeVersion(removeDefaultPromptVersion)).
 			Doc("Clear the user-added system prompts, keeping only the default system prompt."),
@@ -200,7 +226,8 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			View(AfterVersion(removeDefaultPromptVersion)).
 			Doc("Clear all system prompts."),
 		dagql.Func("lastReply", s.lastReply).
-			Doc("The text of the model's most recent reply."),
+			Doc("The text of the model's most recent reply.").
+			ViewDoc(compactionView, "The text of the model's most recent reply, even if it has been compacted since. A compaction summary is not a reply."),
 		dagql.Func("withWorkspace", s.withWorkspace).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Bind the LLM to a workspace, exposing its modules as tools exactly as the Dagger CLI would serve them for that workspace.").
@@ -354,17 +381,25 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("Force evaluation of the conversation's pending operations (prompts, steps, loops) in the engine."),
 		dagql.NodeFunc("loop", s.loop).
 			Doc("Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.").
+			ViewDoc(compactionView, "Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.", stepCompactionDoc).
 			Args(
 				dagql.Arg("maxSteps").Doc("Cap the number of steps. The loop fails if the cap is reached before the model ends its turn.").
-					View(AfterVersion("v1.0.0-0")),
+					View(beforeCompactionView),
+				dagql.Arg("maxSteps").Doc("Cap the number of steps. The loop fails if the cap is reached before the model ends its turn. This limits conversation steps, not model requests: automatic compaction may make an additional request before a step.").
+					View(compactionView),
 				dagql.Arg("maxTokens").Doc("Cap the model's output tokens on each step. Defaults to the model's maximum.").
-					View(AfterVersion("v1.0.0-0")),
+					View(beforeCompactionView),
+				dagql.Arg("maxTokens").Doc("Cap the model's output tokens on each step. Defaults to the model's maximum.", maxTokensCompactionDoc).
+					View(compactionView),
 			),
 		dagql.NodeFunc("step", s.step).
 			Doc("Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.").
+			ViewDoc(compactionView, "Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.", stepCompactionDoc).
 			Args(
 				dagql.Arg("maxTokens").Doc("Cap the model's output tokens for this step. Defaults to the model's maximum.").
-					View(AfterVersion("v1.0.0-0")),
+					View(beforeCompactionView),
+				dagql.Arg("maxTokens").Doc("Cap the model's output tokens for this step. Defaults to the model's maximum.", maxTokensCompactionDoc).
+					View(compactionView),
 			),
 		dagql.NodeFunc("spawn", s.spawn).
 			Experimental("Agent APIs are likely to change.").
@@ -415,10 +450,12 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("tools", s.tools).
 			Doc("Render documentation for the tools currently exposed to the model."),
 		dagql.Func("tokenUsage", s.tokenUsage).
-			Doc("The cumulative token usage, summed across every API call in the conversation."),
+			Doc("The cumulative token usage, summed across every API call in the conversation.").
+			ViewDoc(compactionView, "The cumulative token usage, summed across every API call in the conversation. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage."),
 		dagql.Func("contextTokens", s.contextTokens).
 			View(AfterVersion("v1.0.0-0")).
-			Doc("estimated number of tokens currently occupying the context window; unlike tokenUsage this is not cumulative over the session"),
+			Doc("estimated number of tokens currently occupying the context window; unlike tokenUsage this is not cumulative over the session").
+			ViewDoc(compactionView, "The estimated number of tokens the active conversation occupies in the context window. Unlike tokenUsage this is not cumulative: compaction reduces it."),
 	}).Install(srv)
 	dagql.Fields[*core.LLMTokenUsage]{}.Install(srv)
 	// The content-block message model is only visible to v1+ module views;
@@ -431,7 +468,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.LLMMessage]{
 		dagql.Func("compacted", func(_ context.Context, msg *core.LLMMessage, _ struct{}) (bool, error) {
 			return msg.Compacted, nil
-		}).View(AfterVersion(core.LLMCompactionVersion)).
+		}).View(compactionView).
 			Doc("Whether this message has been replaced by a summary and is no longer in the active context."),
 		// Origin is an explicit nullable accessor rather than field:"true":
 		// absent (the user's own prompts, model output, tool results) is the
@@ -447,7 +484,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		// transferring the bytes or duplicating the image estimator in the CLI.
 		dagql.Func("__estimatedTokens", func(_ context.Context, block *core.LLMContentBlock, _ struct{}) (int64, error) {
 			return block.EstimatedTokens(), nil
-		}).View(AfterVersion(core.LLMCompactionVersion)),
+		}).View(compactionView),
 	}.Install(srv)
 	dagql.Fields[*core.LLMSkill]{}.Install(srv)
 	dagql.Fields[*core.LLMMessageOrigin]{}.Install(srv)
@@ -497,7 +534,8 @@ func installMessageAccessors(class dagql.Class[*core.LLMMessage]) {
 		dagql.Func("tokenUsage", forLegacyReader(usage)).View(before).
 			Doc("Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."),
 		dagql.Func("tokenUsage", usage).View(after).
-			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."),
+			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.",
+				"For a summary this is what generating it cost, including the conversation sent to the model, not the length of its text. A summary supplied with withCompactionSummary cost nothing."),
 	)...)
 }
 
@@ -1227,27 +1265,53 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 		llm = llm.WithMaxAPICalls(args.MaxAPICalls.Value.Int())
 	}
 	if !args.AutoCompaction.GetOr(true).Bool() {
-		llm, err = llm.WithAutoCompaction(false, nil)
-		if err != nil {
-			return inst, err
-		}
+		llm = llm.WithAutoCompaction(false)
 	}
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, llm)
 }
 
+// The arguments are from development, before the threshold and turning
+// compaction off had functions of their own. Recipes may have recorded them,
+// and dropping "enabled" would turn compaction on.
 func (s *llmSchema) withAutoCompaction(_ context.Context, llm *core.LLM, args struct {
-	Enabled   bool
-	Threshold dagql.Optional[dagql.Int]
+	Enabled   dagql.Optional[dagql.Boolean] `internal:"true"`
+	Threshold dagql.Optional[dagql.Int]     `internal:"true"`
 }) (*core.LLM, error) {
-	var threshold *int64
+	llm = llm.WithAutoCompaction(args.Enabled.GetOr(true).Bool())
 	if args.Threshold.Valid {
-		tokens := int64(args.Threshold.Value)
-		threshold = &tokens
+		llm = llm.WithAutoCompactionThreshold(max(0, args.Threshold.Value.Int64()))
 	}
-	return llm.WithAutoCompaction(args.Enabled, threshold)
+	return llm, nil
 }
 
-type withCompactionArgs struct {
+func (s *llmSchema) withAutoCompactionThreshold(_ context.Context, llm *core.LLM, args struct{ Tokens int64 }) (*core.LLM, error) {
+	if args.Tokens <= 0 {
+		return nil, fmt.Errorf("compaction threshold must be positive, not %d: use withoutAutoCompactionThreshold to restore the model's default, or withoutAutoCompaction to turn automatic compaction off", args.Tokens)
+	}
+	return llm.WithAutoCompactionThreshold(args.Tokens), nil
+}
+
+func (s *llmSchema) autoCompactionThreshold(ctx context.Context, llm *core.LLM, _ struct{}) (dagql.Nullable[dagql.Int], error) {
+	none := dagql.Null[dagql.Int]()
+	tokens, err := llm.AutoCompactionThreshold(ctx)
+	if err != nil || tokens <= 0 {
+		return none, err
+	}
+	return dagql.NonNull(dagql.NewInt(int(tokens))), nil
+}
+
+func (s *llmSchema) withCompactionInstructions(_ context.Context, llm *core.LLM, args struct {
+	Instructions string
+	Owner        dagql.Optional[dagql.String] `internal:"true"`
+}) (*core.LLM, error) {
+	return llm.WithCompactionInstructions(args.Instructions, string(args.Owner.Value)), nil
+}
+
+func withCompactionSummaryField(name string) dagql.Field[*core.LLM] {
+	return dagql.FuncWithDynamicInputs(name, withCompactionSummary, compactionInputs).View(compactionView)
+}
+
+type withCompactionSummaryArgs struct {
 	Summary           string
 	Boundary          dagql.Optional[dagql.Int] `internal:"true"`
 	Discard           bool                      `internal:"true" default:"false"`
@@ -1260,14 +1324,14 @@ type withCompactionArgs struct {
 
 // Stamp supplied handoffs before cache lookup. Generated handoffs and
 // replay already carry the boundary used to produce the summary.
-func compactionInputs(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args withCompactionArgs, req *dagql.CallRequest) error {
+func compactionInputs(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args withCompactionSummaryArgs, req *dagql.CallRequest) error {
 	if args.Boundary.Valid {
 		return nil
 	}
 	return req.SetArgInput(ctx, "boundary", dagql.Opt(dagql.Int(parent.Self().CompactionBoundary())), false)
 }
 
-func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args withCompactionArgs) (*core.LLM, error) {
+func withCompactionSummary(_ context.Context, llm *core.LLM, args withCompactionSummaryArgs) (*core.LLM, error) {
 	usage := core.LLMTokenUsage{
 		InputTokens: args.InputTokens, OutputTokens: args.OutputTokens,
 		CachedTokenReads: args.CachedTokenReads, CachedTokenWrites: args.CachedTokenWrites,
@@ -1276,25 +1340,25 @@ func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args withCo
 	if args.Discard {
 		return llm.WithDiscardedCompaction(usage), nil
 	}
-	return llm.WithCompactionAt(args.Summary, usage, int(args.Boundary.Value))
+	return llm.WithCompactionSummaryAt(args.Summary, usage, int(args.Boundary.Value))
 }
 
-type llmMessagesArgs struct {
+type llmHistoryArgs struct {
 	IncludeCompacted bool `default:"false"`
 }
 
 func includeCompactedArg() dagql.Argument {
-	return dagql.Arg("includeCompacted").View(AfterVersion(core.LLMCompactionVersion)).Doc("Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.")
+	return dagql.Arg("includeCompacted").View(compactionView).Doc("Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.")
 }
 
 // messages shares the conversation's immutable messages. A following reader
 // asks for the whole archive again at every step, so don't copy its media.
-func (s *llmSchema) messages(_ context.Context, llm *core.LLM, args llmMessagesArgs) ([]*core.LLMMessage, error) {
+func (s *llmSchema) messages(_ context.Context, llm *core.LLM, args llmHistoryArgs) ([]*core.LLMMessage, error) {
 	return llm.MessageHistory(args.IncludeCompacted), nil
 }
 
-func (s *llmSchema) transcript(ctx context.Context, llm *core.LLM, _ struct{}) (string, error) {
-	return llm.Transcript(), nil
+func (s *llmSchema) transcript(ctx context.Context, llm *core.LLM, args llmHistoryArgs) (string, error) {
+	return llm.Transcript(args.IncludeCompacted), nil
 }
 
 func (s *llmSchema) tools(ctx context.Context, llm *core.LLM, _ struct{}) (string, error) {

@@ -180,7 +180,8 @@ func TestToggleAutoCompactionEditsRuntime(t *testing.T) {
 	rt.setState(core.AgentStatePaused)
 	a.ToggleAutocompact()
 	require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog())
-	require.True(t, cd.sawChain("withAutoCompaction", "model"))
+	require.True(t, cd.sawChain("withoutAutoCompaction", "model"))
+	require.False(t, cd.sawChain("withAutoCompaction"))
 	require.False(t, a.ShouldAutocompact())
 }
 
@@ -191,8 +192,8 @@ func TestClearKeepsAutoCompactionToggle(t *testing.T) {
 			current, initial bool
 			carried          string // the toggle the cleared conversation records
 		}{
-			{"turned off", false, true, "withAutoCompaction(enabled:false)"},
-			{"turned on", true, false, "withAutoCompaction(enabled:true)"},
+			{"turned off", false, true, "withoutAutoCompaction"},
+			{"turned on", true, false, "withAutoCompaction"},
 			{"untouched", true, true, ""},
 			{"off from the start", false, false, ""},
 		} {
@@ -227,9 +228,9 @@ func TestClearKeepsAutoCompactionToggle(t *testing.T) {
 				cleared := adopted[len(adopted)-1]
 				require.Contains(t, cleared, "reset-base")
 				if tc.carried == "" {
-					require.NotContains(t, cleared, "withAutoCompaction")
+					require.NotContains(t, cleared, "AutoCompaction")
 				} else {
-					require.Contains(t, cleared, tc.carried)
+					require.Contains(t, chainQueryPath(cleared), tc.carried)
 				}
 			})
 		}

@@ -125,14 +125,14 @@ func compactionMask(messages []*LLMMessage, boundary int) []bool {
 	return mask
 }
 
-// WithCompaction installs a supplied handoff without calling a model. It is
-// also used outside the schema where there's no recipe to replay.
-func (llm *LLM) WithCompaction(summary string, usage LLMTokenUsage) (*LLM, error) {
-	return llm.WithCompactionAt(summary, usage, llm.CompactionBoundary())
+// WithCompactionSummary installs a supplied handoff without calling a model.
+// It is also used outside the schema where there's no recipe to replay.
+func (llm *LLM) WithCompactionSummary(summary string, usage LLMTokenUsage) (*LLM, error) {
+	return llm.WithCompactionSummaryAt(summary, usage, llm.CompactionBoundary())
 }
 
-// WithCompactionAt installs a handoff at its recorded exchange boundary.
-func (llm *LLM) WithCompactionAt(summary string, usage LLMTokenUsage, boundary int) (*LLM, error) {
+// WithCompactionSummaryAt installs a handoff at its recorded exchange boundary.
+func (llm *LLM) WithCompactionSummaryAt(summary string, usage LLMTokenUsage, boundary int) (*LLM, error) {
 	if strings.TrimSpace(summary) == "" {
 		return nil, fmt.Errorf("empty compaction summary")
 	}
@@ -187,9 +187,13 @@ func renderedMessageTokens(messages []*LLMMessage) int64 {
 }
 
 type llmCompactionConfig struct {
-	disabled     bool
-	tokens       int64
-	instructions string
+	disabled bool
+	// tokens is the configured threshold, or zero for the model's default. It
+	// is independent of disabled.
+	tokens int64
+	// instructions are the callers' guidance for generated summaries, in the
+	// order given. Clones share the backing array, so never modify it.
+	instructions []ownedInstructions
 	// settled is the occupancy the last pass left behind, summary or not. It
 	// is reset when the model, the policy or the guidance changes, as the next
 	// pass may then do better, and when a request fails (see
@@ -234,7 +238,9 @@ func (llm *LLM) measureSettled(usage LLMTokenUsage) {
 
 func (llm *LLM) AutoCompactionEnabled() bool { return !llm.compaction.disabled }
 
-// AutoCompactionThreshold reports the policy for a step with default output limits.
+// AutoCompactionThreshold is the threshold for a step with default output
+// limits, whether or not automatic compaction is enabled. It is zero if none is
+// configured and the model's window is unknown.
 func (llm *LLM) AutoCompactionThreshold(ctx context.Context) (int64, error) {
 	ep, err := llm.Route(ctx)
 	if err != nil {
@@ -243,33 +249,71 @@ func (llm *LLM) AutoCompactionThreshold(ctx context.Context) (int64, error) {
 	return llm.compactionConfig().threshold(ep, 0), nil
 }
 
-func (llm *LLM) WithAutoCompaction(enabled bool, threshold *int64) (*LLM, error) {
+// WithAutoCompaction turns automatic compaction on or off, keeping the
+// threshold.
+func (llm *LLM) WithAutoCompaction(enabled bool) *LLM {
 	out := llm.Clone()
 	out.compaction.disabled = !enabled
 	out.compaction.settled = 0
-	if threshold != nil {
-		if *threshold < 0 {
-			return nil, fmt.Errorf("compaction threshold cannot be negative")
-		}
-		out.compaction.tokens = *threshold
-	}
-	return out, nil
+	return out
 }
 
-func (llm *LLM) WithCompactionInstructions(instructions string) *LLM {
+// WithAutoCompactionThreshold sets the threshold, or restores the model's
+// default if tokens is zero, without turning automatic compaction on or off.
+func (llm *LLM) WithAutoCompactionThreshold(tokens int64) *LLM {
 	out := llm.Clone()
-	out.compaction.instructions = instructions
+	out.compaction.tokens = tokens
 	out.compaction.settled = 0
 	return out
+}
+
+// ownedInstructions is guidance for generated summaries, with the module that
+// contributed it (see CompositionOwner).
+type ownedInstructions struct {
+	Owner string
+	Text  string
+}
+
+// WithCompactionInstructions adds guidance for generated summaries, after any
+// there is. Blank guidance adds nothing.
+func (llm *LLM) WithCompactionInstructions(instructions, owner string) *LLM {
+	out := llm.Clone()
+	if strings.TrimSpace(instructions) == "" {
+		return out
+	}
+	out.compaction.instructions = append(slices.Clone(out.compaction.instructions), ownedInstructions{Owner: owner, Text: instructions})
+	out.compaction.settled = 0
+	return out
+}
+
+// WithoutCompactionInstructions removes all guidance, whoever added it. The
+// built-in instructions always apply.
+func (llm *LLM) WithoutCompactionInstructions() *LLM {
+	return llm.withoutCompactionInstructions(func(ownedInstructions) bool { return true })
+}
+
+func (llm *LLM) withoutCompactionInstructions(remove func(ownedInstructions) bool) *LLM {
+	out := llm.Clone()
+	if slices.ContainsFunc(out.compaction.instructions, remove) {
+		out.compaction.instructions = slices.DeleteFunc(slices.Clone(out.compaction.instructions), remove)
+		out.compaction.settled = 0
+	}
+	return out
+}
+
+// CompactionInstructions joins the guidance callers added.
+func (llm *LLM) CompactionInstructions() string {
+	texts := make([]string, len(llm.compaction.instructions))
+	for i, instructions := range llm.compaction.instructions {
+		texts[i] = strings.TrimSpace(instructions.Text)
+	}
+	return strings.Join(texts, "\n\n")
 }
 
 // A preferred working size, not a replacement for the resolved hard limit.
 // Reserve a useful response even on smaller models without treating a huge
 // maximum output allowance as the expected size of every answer.
 func (c llmCompactionConfig) threshold(ep *LLMEndpoint, maxTokens int) int64 {
-	if c.disabled {
-		return 0
-	}
 	window := ep.ContextWindow
 	if window <= 0 {
 		return c.tokens
@@ -292,13 +336,16 @@ func usableWindow(ep *LLMEndpoint, maxTokens int) int64 {
 	return ep.ContextWindow - min(ep.ContextWindow/2, reserve)
 }
 
-// trigger is the occupancy that calls for the next automatic pass. That is the
-// threshold, unless the last pass couldn't get the context well below it. Each
-// one costs about a full context, so don't try again at every step: wait until
-// the context has grown by a quarter of the threshold, but still try when a
-// full response no longer fits, and again before there is hardly room for any.
-// From there to the window, a little growth is enough.
+// trigger is the occupancy that calls for the next automatic pass, or zero for
+// none. That is the threshold, unless the last pass couldn't get the context
+// well below it. Each one costs about a full context, so don't try again at
+// every step: wait until the context has grown by a quarter of the threshold,
+// but still try when a full response no longer fits, and again before there is
+// hardly room for any. From there to the window, a little growth is enough.
 func (c llmCompactionConfig) trigger(ep *LLMEndpoint, maxTokens int) int64 {
+	if c.disabled {
+		return 0
+	}
 	threshold := c.threshold(ep, maxTokens)
 	if threshold <= 0 || c.settled <= 0 {
 		return threshold
@@ -452,7 +499,7 @@ func (llm *LLM) newHandoffRequest(ctx context.Context, ep *LLMEndpoint, retired 
 
 func (llm *LLM) handoffRequestWith(ep *LLMEndpoint, tools []LLMTool, retired []*LLMMessage, maxTokens int) (*handoffRequest, error) {
 	guidance := ""
-	if extra := strings.TrimSpace(llm.compaction.instructions); extra != "" {
+	if extra := llm.CompactionInstructions(); extra != "" {
 		guidance = "\n\nAdditional handoff requirements:\n" + extra
 	}
 	window := ep.ContextWindow
@@ -503,7 +550,7 @@ func boundedTranscript(messages []*LLMMessage, budget int64) (string, error) {
 	if budget < 256 {
 		return "", errors.New("compaction instructions leave no room for history in the model's context window")
 	}
-	transcript := (&LLM{Messages: renderMessagesForModel(messages)}).Transcript()
+	transcript := (&LLM{Messages: renderMessagesForModel(messages)}).Transcript(false)
 	if int64(len(transcript)) > budget {
 		keep := budget - int64(len(gap))
 		transcript = strings.ToValidUTF8(transcript[:keep/2]+gap+transcript[int64(len(transcript))-keep/2:], "")
@@ -728,7 +775,7 @@ func (opts llmCompaction) record(ctx context.Context, inst dagql.ObjectResult[*L
 	}
 	var next dagql.ObjectResult[*LLM]
 	if err := srv.Select(context.WithoutCancel(ctx), inst, &next, dagql.Selector{
-		Field: "withCompaction", Args: appendUsageArgs(args, usage),
+		Field: "withCompactionSummary", Args: appendUsageArgs(args, usage),
 	}); err != nil {
 		return inst, err
 	}

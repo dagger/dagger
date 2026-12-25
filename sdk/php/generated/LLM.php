@@ -73,7 +73,9 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * The active conversation as structured messages, in request order.
+     * The active conversation as structured messages, in the order they are sent to the model.
+     *
+     * With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
      */
     public function messages(?bool $includeCompacted = false): array
     {
@@ -85,7 +87,9 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * Generate and install a handoff summary with one model pass over the active conversation. It replaces the same messages as withCompaction, and does nothing if there are none. The model can see the conversation's tools, but calls to them are never run and make the pass fail. Does not answer pending input.
+     * Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.
+     *
+     * Makes no request and changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary. The model can see the conversation's tools, but calls to them are never run and make the summary unusable. Does not answer pending input.
      */
     public function compact(): LLM
     {
@@ -94,36 +98,25 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * Configure automatic compaction before each step, including inside loops and spawned agents.
+     * Compact automatically before a step, including inside loops and spawned agents, once the context reaches the threshold. Keeps the threshold: see withAutoCompactionThreshold.
+     *
+     * If the model doesn't return a usable summary, it is discarded and the step continues with the original context, as long as that still fits the model's window.
      *
      * The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
      */
-    public function withAutoCompaction(bool $enabled, ?int $threshold = null): LLM
+    public function withAutoCompaction(): LLM
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withAutoCompaction');
-        $innerQueryBuilder->setArgument('enabled', $enabled);
-        if (null !== $threshold) {
-        $innerQueryBuilder->setArgument('threshold', $threshold);
-        }
         return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+     * Don't compact automatically. Keeps the threshold, for a later withAutoCompaction. The compact function still works.
      */
-    public function withoutAutoCompactionThreshold(): LLM
+    public function withoutAutoCompaction(): LLM
     {
-        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutAutoCompactionThreshold');
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutAutoCompaction');
         return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
-    }
-
-    /**
-     * Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction.
-     */
-    public function autoCompactionThreshold(): int
-    {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('autoCompactionThreshold');
-        return (int)$this->queryLeaf($leafQueryBuilder, 'autoCompactionThreshold');
     }
 
     /**
@@ -136,7 +129,41 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.
+     * Set how large the context may grow before automatic compaction. Doesn't change whether automatic compaction is enabled.
+     *
+     * After a compaction that leaves the context near or above the threshold, or gives no usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
+     */
+    public function withAutoCompactionThreshold(int $tokens): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withAutoCompactionThreshold');
+        $innerQueryBuilder->setArgument('tokens', $tokens);
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Restore the model's default threshold: 80% of its context window, capped at 400,000 tokens, or less if that would leave too little room for output. Doesn't change whether automatic compaction is enabled.
+     *
+     * A model whose context window is unknown has no default, so it needs withAutoCompactionThreshold to compact automatically.
+     */
+    public function withoutAutoCompactionThreshold(): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutAutoCompactionThreshold');
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * The number of tokens in the context that calls for automatic compaction with the current model and default output limits, whether or not automatic compaction is enabled. Null if no threshold is set and the model's context window is unknown.
+     *
+     * The next compaction can happen at another size: earlier if a step's maxTokens needs more room, or later after a compaction that freed up little. See withAutoCompactionThreshold.
+     */
+    public function autoCompactionThreshold(): int
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('autoCompactionThreshold');
+        return (int)$this->queryLeaf($leafQueryBuilder, 'autoCompactionThreshold');
+    }
+
+    /**
+     * Add guidance for generated summaries, manual and automatic, e.g. what to preserve. Repeatable: all of it applies, in order, in addition to the built-in handoff instructions. The model doesn't see it in ordinary requests, and it doesn't affect summaries supplied with withCompactionSummary.
      */
     public function withCompactionInstructions(string $instructions): LLM
     {
@@ -146,26 +173,40 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * Install a handoff summary without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available via messages(includeCompacted: true).
+     * Remove all guidance added with withCompactionInstructions. The built-in handoff instructions still apply.
      */
-    public function withCompaction(string $summary): LLM
+    public function withoutCompactionInstructions(): LLM
     {
-        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withCompaction');
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutCompactionInstructions');
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Replace older messages with the given summary, without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available with messages(includeCompacted: true).
+     */
+    public function withCompactionSummary(string $summary): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withCompactionSummary');
         $innerQueryBuilder->setArgument('summary', $summary);
         return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).
+     * The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+     *
+     * With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
      */
-    public function transcript(): string
+    public function transcript(?bool $includeCompacted = false): string
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('transcript');
+        if (null !== $includeCompacted) {
+        $leafQueryBuilder->setArgument('includeCompacted', $includeCompacted);
+        }
         return (string)$this->queryLeaf($leafQueryBuilder, 'transcript');
     }
 
     /**
-     * Clear the message history, keeping only the system prompts.
+     * Clear the message history, keeping only the system prompts. Unlike compaction this is destructive: the resulting conversation has no record of the messages, including those already compacted, or of their token usage.
      */
     public function withoutMessageHistory(): LLM
     {
@@ -183,7 +224,7 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * The text of the model's most recent reply.
+     * The text of the model's most recent reply, even if it has been compacted since. A compaction summary is not a reply.
      */
     public function lastReply(): string
     {
@@ -432,6 +473,8 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
 
     /**
      * Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.
+     *
+     * A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
      */
     public function loop(?int $maxSteps = null, ?int $maxTokens = null): LLM
     {
@@ -447,6 +490,8 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
 
     /**
      * Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.
+     *
+     * A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
      */
     public function step(?int $maxTokens = null): LLM
     {
@@ -539,7 +584,7 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * The cumulative token usage, summed across every API call in the conversation.
+     * The cumulative token usage, summed across every API call in the conversation. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
      */
     public function tokenUsage(): LLMTokenUsage
     {
@@ -548,7 +593,7 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
-     * estimated number of tokens currently occupying the context window; unlike tokenUsage this is not cumulative over the session
+     * The estimated number of tokens the active conversation occupies in the context window. Unlike tokenUsage this is not cumulative: compaction reduces it.
      */
     public function contextTokens(): int
     {

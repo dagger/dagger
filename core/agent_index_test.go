@@ -316,7 +316,7 @@ func TestAgentCrossSessionConversation(t *testing.T) {
 		require.NoError(t, err, name)
 		llm := res.Self()
 		require.Same(t, committed.Self(), llm, name)
-		require.Contains(t, llm.Transcript(), "[Assistant]: forty-two", name)
+		require.Contains(t, llm.Transcript(false), "[Assistant]: forty-two", name)
 		reply, ok := llm.LastReply()
 		require.True(t, ok, name)
 		require.Equal(t, "forty-two", reply, name)

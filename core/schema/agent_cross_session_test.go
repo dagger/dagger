@@ -241,7 +241,7 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 
 		var transcript string
 		require.NoError(t, reader.srv.Select(reader.ctx, reader.agent, &transcript, dagql.Selector{Field: "transcript"}), reader.name)
-		require.Equal(t, ownerSnapshot.Self().Transcript(), transcript, reader.name)
+		require.Equal(t, ownerSnapshot.Self().Transcript(false), transcript, reader.name)
 		require.Contains(t, transcript, "[User]: remember forty-two", reader.name)
 
 		var lastReply string
@@ -286,9 +286,9 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	// context even when both are read from the same committed conversation.
 	var compacted dagql.ObjectResult[*core.LLM]
 	require.NoError(t, srvA.Select(ctxA, ownerSnapshot, &compacted, dagql.Selector{
-		Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("first")}},
+		Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("first")}},
 	}, dagql.Selector{
-		Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("second")}},
+		Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("second")}},
 	}))
 	require.NoError(t, arsA.Reseed(ctxA, worker, compacted))
 	var full, active dagql.Array[*core.LLMMessage]
@@ -300,6 +300,21 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	require.Equal(t, "first", full[len(full)-2].TextContent())
 	require.True(t, full[len(full)-2].Compacted)
 	require.Equal(t, core.LLMMessageRoleSummary, full[len(full)-1].Role)
+	for includeCompacted, want := range map[bool]string{
+		false: "[Summary]: second\n\n[User]: remember forty-two",
+		true:  "[User]: remember forty-two\n\n[Summary]: first\n\n[Summary]: second",
+	} {
+		read := dagql.Selector{Field: "transcript", Args: []dagql.NamedInput{{Name: "includeCompacted", Value: dagql.Boolean(includeCompacted)}}}
+		for name, sels := range map[string][]dagql.Selector{"Agent": {read}, "LLM": {{Field: "snapshot"}, read}} {
+			var transcript string
+			if name == "Agent" {
+				require.NoError(t, srvB.Select(ctxB, remote, &transcript, sels...))
+				require.Equal(t, want, transcript, "another session")
+			}
+			require.NoError(t, srvA.Select(ctxA, own, &transcript, sels...))
+			require.Equal(t, want, transcript, name)
+		}
+	}
 	var foreignEdit core.AgentID
 	err = srvB.Select(ctxB, remote, &foreignEdit, dagql.Selector{Field: "compact"})
 	require.ErrorContains(t, err, "owned by another session")

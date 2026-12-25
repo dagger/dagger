@@ -339,15 +339,10 @@ func TestStandaloneCompactionTelemetry(t *testing.T) {
 	caller, err := spawnIdentityAgent(ctx, srv, base)
 	require.NoError(t, err)
 	ctx = core.AgentToContext(ctx, caller)
-	threshold := func(tokens int) dagql.Selector {
-		return dagql.Selector{Field: "withAutoCompaction", Args: []dagql.NamedInput{
-			{Name: "enabled", Value: dagql.Boolean(true)}, {Name: "threshold", Value: dagql.Opt(dagql.Int(tokens))},
-		}}
-	}
 	step := dagql.Selector{Field: "step"}
 	require.NoError(t, srv.Select(ctx, base, &llm, promptSelector("first"+strings.Repeat(" detail", 100)), step, promptSelector("second")))
-	require.NoError(t, srv.Select(ctx, llm, &result, threshold(100_000), step))
-	require.NoError(t, srv.Select(ctx, llm, &result, dagql.Selector{Field: "withCompaction", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("supplied")}}}))
+	require.NoError(t, srv.Select(ctx, llm, &result, thresholdSelector(100_000), step))
+	require.NoError(t, srv.Select(ctx, llm, &result, dagql.Selector{Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("supplied")}}}))
 	spans.finished(t, 0) // below the threshold, and nothing generated
 
 	require.NoError(t, srv.Select(ctx, llm, &result, step))
@@ -365,6 +360,6 @@ func TestStandaloneCompactionTelemetry(t *testing.T) {
 		cancel()
 		waitCanceled(ctx)
 	}
-	require.Error(t, srv.Select(ctx, llm, &result, threshold(1000), promptSelector("third"), step))
+	require.Error(t, srv.Select(ctx, llm, &result, thresholdSelector(1000), promptSelector("third"), step))
 	spans.finished(t, 4)[3].check(t, "auto", "cancelled", nil)
 }

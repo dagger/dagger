@@ -20,13 +20,13 @@ func TestCompactionHistory(t *testing.T) {
 			{Kind: LLMContentToolCall, CallID: "2"},
 			{Kind: LLMContentToolCall, CallID: "3"},
 		}, LLMTokenUsage{TotalTokens: 1000}).WithToolResult("2", "ok", false).WithToolResult("3", "failed", true)
-	first, err := base.WithCompaction("first", LLMTokenUsage{TotalTokens: 800})
+	first, err := base.WithCompactionSummary("first", LLMTokenUsage{TotalTokens: 800})
 	require.NoError(t, err)
 	require.Len(t, first.archive.removed, 2)
 	require.Equal(t, "signed", first.Messages[4].Content[0].Signature)
 	require.Equal(t, "2", first.Messages[5].ToolResultCallID())
 	require.True(t, first.Messages[6].ToolResultErrored())
-	second, err := first.WithSystemPrompt("late").WithCompaction("second", LLMTokenUsage{TotalTokens: 900})
+	second, err := first.WithSystemPrompt("late").WithCompactionSummary("second", LLMTokenUsage{TotalTokens: 900})
 	require.NoError(t, err)
 	require.Same(t, first.archive, second.archive.previous)
 	require.Len(t, second.archive.removed, 1)
@@ -47,7 +47,7 @@ func TestCompactionHistory(t *testing.T) {
 	require.Equal(t, LLMMessageRoleSummary, second.Messages[2].Role)
 	require.Equal(t, "original", wire[3].TextContent())
 	require.Equal(t, "correction", wire[4].TextContent())
-	require.NotContains(t, second.Transcript(), "old result")
+	require.NotContains(t, second.Transcript(false), "old result")
 	usage, err := second.TokenUsage(ctx, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 3200, usage.TotalTokens)
@@ -60,7 +60,7 @@ func TestCompactionHistory(t *testing.T) {
 	usage, err = cleared.TokenUsage(ctx, nil)
 	require.NoError(t, err)
 	require.Zero(t, usage.TotalTokens)
-	_, err = cleared.WithCompaction(" ", LLMTokenUsage{})
+	_, err = cleared.WithCompactionSummary(" ", LLMTokenUsage{})
 	require.Error(t, err)
 }
 
@@ -74,17 +74,18 @@ func TestCompactionPolicy(t *testing.T) {
 	require.EqualValues(t, 80_000, base.WithModel("smaller", "").compaction.threshold(small, 0))
 	require.Less(t, base.compaction.threshold(small, 30_000), int64(70_000))
 	require.Zero(t, base.compaction.threshold(unknown, 0))
-	threshold := int64(123_456)
-	custom, err := base.WithAutoCompaction(true, &threshold)
-	require.NoError(t, err)
-	require.Equal(t, threshold, custom.compaction.threshold(unknown, 0))
+	custom := base.WithAutoCompactionThreshold(123_456)
+	require.EqualValues(t, 123_456, custom.compaction.threshold(unknown, 0))
 	require.Less(t, custom.compaction.threshold(small, 0), small.ContextWindow)
-	off, err := custom.WithAutoCompaction(false, nil)
-	require.NoError(t, err)
-	require.Zero(t, off.compaction.threshold(million, 0))
-	threshold = -1
-	_, err = base.WithAutoCompaction(true, &threshold)
-	require.Error(t, err)
+	// Off keeps the threshold, but nothing triggers a pass.
+	for want, llm := range map[int64]*LLM{123_456: custom, 400_000: custom.WithAutoCompactionThreshold(0)} {
+		off := llm.WithAutoCompaction(false)
+		require.Equal(t, want, llm.compaction.trigger(million, 0))
+		require.Equal(t, want, off.compaction.threshold(million, 0))
+		require.Zero(t, off.compaction.trigger(million, 0))
+		require.Equal(t, want, off.WithAutoCompaction(true).compaction.trigger(million, 0))
+	}
+	require.False(t, custom.WithAutoCompaction(false).WithAutoCompactionThreshold(100_000).AutoCompactionEnabled())
 }
 
 func TestCompactionTrigger(t *testing.T) {
@@ -95,9 +96,7 @@ func TestCompactionTrigger(t *testing.T) {
 	// A full response fits up to 179_520, and a short one up to 191_808.
 	large := &LLMEndpoint{ContextWindow: 200_000, DefaultMaxTokens: 64_000}
 	unknown := &LLMEndpoint{}
-	tokens := int64(80_000)
-	base, err = base.WithAutoCompaction(true, &tokens)
-	require.NoError(t, err)
+	base = base.WithAutoCompactionThreshold(80_000)
 	for _, tc := range []struct {
 		ep            *LLMEndpoint
 		settled, want int64
@@ -125,14 +124,12 @@ func TestCompactionTrigger(t *testing.T) {
 	discarded := base.WithPrompt(strings.Repeat("x", 400_000)).WithDiscardedCompaction(LLMTokenUsage{TotalTokens: 7})
 	require.EqualValues(t, 120_000, discarded.compaction.trigger(unknown, 0))
 	require.EqualValues(t, 120_000, discarded.WithPrompt("more").compaction.trigger(unknown, 0))
-	reenabled, err := discarded.WithAutoCompaction(true, nil)
-	require.NoError(t, err)
-	off, err := discarded.WithAutoCompaction(false, nil)
-	require.NoError(t, err)
-	require.Zero(t, off.compaction.trigger(unknown, 0))
+	guided := discarded.WithCompactionInstructions("shorter", "")
+	require.Zero(t, discarded.WithAutoCompaction(false).compaction.trigger(unknown, 0))
 	for name, reset := range map[string]*LLM{
 		"model": discarded.WithModel("other", ""), "history": discarded.WithoutMessageHistory(),
-		"guidance": discarded.WithCompactionInstructions("shorter"), "policy": reenabled,
+		"policy": discarded.WithAutoCompaction(true), "threshold": discarded.WithAutoCompactionThreshold(80_000),
+		"guidance": guided, "no guidance": guided.WithDiscardedCompaction(LLMTokenUsage{}).WithoutCompactionInstructions(),
 	} {
 		require.EqualValues(t, 80_000, reset.compaction.trigger(unknown, 0), name)
 	}
@@ -148,7 +145,7 @@ func TestCompactionSettlesOnMeasuredContext(t *testing.T) {
 	call := []*LLMContentBlock{{Kind: LLMContentToolCall, CallID: "1"}}
 	compacted, err := base.WithPrompt("task").WithResponse(call, LLMTokenUsage{InputTokens: 2000, OutputTokens: 5}).
 		WithToolResult("1", "ok", false).WithResponse(call, LLMTokenUsage{InputTokens: 2000, OutputTokens: 5}).
-		WithToolResult("1", "ok", false).WithCompaction("handoff", LLMTokenUsage{})
+		WithToolResult("1", "ok", false).WithCompactionSummary("handoff", LLMTokenUsage{})
 	require.NoError(t, err)
 	left := compacted.compaction.settled
 	require.Less(t, left, int64(100))
@@ -182,7 +179,7 @@ func TestLastReplyAfterCompaction(t *testing.T) {
 	respond := func(llm *LLM, blocks ...*LLMContentBlock) *LLM { return llm.WithResponse(blocks, LLMTokenUsage{}) }
 	check := func(llm *LLM, want string) *LLM {
 		t.Helper()
-		compacted, err := llm.WithCompaction("handoff", LLMTokenUsage{})
+		compacted, err := llm.WithCompactionSummary("handoff", LLMTokenUsage{})
 		require.NoError(t, err)
 		for _, llm := range []*LLM{llm, compacted} {
 			got, found := llm.LastReply()
@@ -242,7 +239,7 @@ func TestCompactionRetiresCompletedExchanges(t *testing.T) {
 				WithPrompt("B, because A breaks replay").WithResponse(answer("Agreed: B."), LLMTokenUsage{}).
 				WithPrompt("Implement it").WithResponse(call("1"), LLMTokenUsage{}).WithToolResult("1", "read", false).
 				WithPrompt("Without new dependencies").WithResponse(call("2"), LLMTokenUsage{}).WithToolResult("2", "written", false)
-			compacted, err := llm.WithCompaction("handoff", LLMTokenUsage{})
+			compacted, err := llm.WithCompactionSummary("handoff", LLMTokenUsage{})
 			require.NoError(t, err)
 			var active []string
 			for _, msg := range compacted.Messages {
@@ -252,7 +249,7 @@ func TestCompactionRetiresCompletedExchanges(t *testing.T) {
 			require.Len(t, compacted.MessageHistory(true), 12)
 
 			// A recipe that recorded an earlier boundary keeps what it kept.
-			pinned, err := llm.WithCompactionAt("handoff", LLMTokenUsage{}, 3)
+			pinned, err := llm.WithCompactionSummaryAt("handoff", LLMTokenUsage{}, 3)
 			require.NoError(t, err)
 			require.Len(t, pinned.Messages, 8)
 			require.Equal(t, "B, because A breaks replay", pinned.Messages[2].TextContent())
@@ -297,7 +294,7 @@ func TestHandoffRequestFitsWindow(t *testing.T) {
 			}
 			llm = llm.WithResponse(call, LLMTokenUsage{InputTokens: tc.measured}).
 				WithToolResult("1", strings.Repeat("r", 4*tc.trailing), false).
-				WithCompactionInstructions("keep test names")
+				WithCompactionInstructions("keep test names", "")
 			ep := &LLMEndpoint{ContextWindow: tc.window, ReasoningMode: LLMReasoningEffort}
 			req, err := llm.handoffRequestWith(ep, tools, llm.messagesToRetire(llm.CompactionBoundary()), tc.maxTokens)
 			require.NoError(t, err)
@@ -330,6 +327,67 @@ func TestHandoffRequestFitsWindow(t *testing.T) {
 	}
 }
 
+// Guidance accumulates, whoever adds it, and each contributor can take back
+// its own.
+func TestCompactionInstructions(t *testing.T) {
+	base, err := (&Query{}).NewLLM(t.Context(), "unknown", "")
+	require.NoError(t, err)
+	call := []*LLMContentBlock{{Kind: LLMContentToolCall, CallID: "1"}}
+	base = base.WithPrompt("old").WithResponse(call, LLMTokenUsage{}).WithToolResult("1", "ok", false).
+		WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "done"}}, LLMTokenUsage{})
+	// What the model is asked for, in the fork and in the bounded fallback.
+	guidance := func(llm *LLM, tools ...LLMTool) string {
+		t.Helper()
+		ep := &LLMEndpoint{ContextWindow: 16_384}
+		req, err := llm.handoffRequestWith(ep, tools, llm.messagesToRetire(llm.CompactionBoundary()), 0)
+		require.NoError(t, err)
+		require.Equal(t, len(tools) == 0, req.opts.Handoff)
+		ask := req.messages[len(req.messages)-1]
+		if !req.opts.Handoff {
+			ask = req.messages[0]
+		}
+		builtin, extra, _ := strings.Cut(ask.TextContent(), "\n\nAdditional handoff requirements:\n")
+		require.Contains(t, builtin, "CONTEXT CHECKPOINT COMPACTION")
+		return extra
+	}
+	huge := LLMTool{Name: "read", Description: strings.Repeat("d", 60_000)}
+
+	one := base.WithCompactionInstructions("Preserve exact failing tests.\n", "a")
+	both := one.WithCompactionInstructions("Preserve the branch.", "b")
+	other := one.WithCompactionInstructions("Preserve open questions.", "") // must not share both's list
+	for _, tools := range [][]LLMTool{nil, {huge}} {
+		require.Empty(t, guidance(base, tools...))
+		require.Equal(t, "Preserve exact failing tests.\n\nPreserve the branch.", guidance(both, tools...))
+	}
+	require.Equal(t, "Preserve exact failing tests.\n\nPreserve open questions.", guidance(other))
+	for _, blank := range []string{"", " \n"} {
+		require.Equal(t, guidance(both), guidance(both.WithCompactionInstructions(blank, "a")), "blank isn't a reset")
+	}
+	require.Equal(t, "Preserve the branch.", guidance(both.WithoutComposition("a")))
+	require.Equal(t, guidance(other), guidance(other.WithoutComposition("")), "the user's own guidance stays")
+	require.Empty(t, guidance(both.WithoutCompactionInstructions()))
+	require.NotEmpty(t, guidance(both), "the original is unchanged")
+}
+
+// Both views read the same through messages and transcript. A summary is sent
+// before what it left in the context, but was committed after it.
+func TestTranscriptIncludesCompacted(t *testing.T) {
+	base, err := (&Query{}).NewLLM(t.Context(), "unknown", "")
+	require.NoError(t, err)
+	answer := []*LLMContentBlock{{Kind: LLMContentText, Text: "answer"}}
+	llm := base.WithSystemPrompt("rules").WithPrompt("first").WithResponse(answer, LLMTokenUsage{}).WithPrompt("follow-up")
+	require.Equal(t, llm.Transcript(false), llm.Transcript(true))
+	llm, err = llm.WithCompactionSummary("old", LLMTokenUsage{})
+	require.NoError(t, err)
+	require.Equal(t, "[Summary]: old\n\n[User]: follow-up", llm.Transcript(false))
+	require.Equal(t, "[User]: first\n\n[Assistant]: answer\n\n[User]: follow-up\n\n[Summary]: old", llm.Transcript(true))
+	llm, err = llm.WithResponse(answer, LLMTokenUsage{}).WithPrompt("last").WithCompactionSummary("newer", LLMTokenUsage{})
+	require.NoError(t, err)
+	require.Equal(t, "[Summary]: newer\n\n[User]: last", llm.Transcript(false))
+	require.Equal(t, "[User]: first\n\n[Assistant]: answer\n\n[User]: follow-up\n\n[Summary]: old\n\n"+
+		"[Assistant]: answer\n\n[User]: last\n\n[Summary]: newer", llm.Transcript(true))
+}
+
 func TestCompactionBoundsOversizedHistory(t *testing.T) {
 	base, err := (&Query{}).NewLLM(t.Context(), "unknown", "")
 	require.NoError(t, err)
@@ -347,6 +405,6 @@ func TestCompactionBoundsOversizedHistory(t *testing.T) {
 	require.Contains(t, text, "omitted")
 	require.Contains(t, text, "end")
 	require.NotContains(t, text, "pending")
-	_, err = base.WithCompactionInstructions(strings.Repeat("x", 100_000)).handoffRequestWith(small, nil, retired, 0)
+	_, err = base.WithCompactionInstructions(strings.Repeat("x", 100_000), "").handoffRequestWith(small, nil, retired, 0)
 	require.Error(t, err)
 }

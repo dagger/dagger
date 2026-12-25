@@ -136,7 +136,8 @@ func TestAutoCompactionDefault(t *testing.T) {
 	}
 }
 
-// How the default is recorded isn't API: callers use withAutoCompaction.
+// How the default is recorded isn't API: callers use withAutoCompaction
+// and withoutAutoCompaction.
 func TestAutoCompactionDefaultArgIsHidden(t *testing.T) {
 	for _, view := range []call.View{"v0.21.5", "v1.0.0", "v1.0.1"} {
 		_, srv := newNestingTestServer(t, view)
@@ -239,7 +240,7 @@ func TestAutoCompactionExplicitSetting(t *testing.T) {
 				var llm dagql.ObjectResult[*core.LLM]
 				require.NoError(t, srv.Select(ctx, srv.Root(), &llm, llmSelector(""),
 					// The legacy views don't have this field: a newer client set it.
-					dagql.Selector{Field: "withAutoCompaction", Args: []dagql.NamedInput{{Name: "enabled", Value: dagql.Boolean(enabled)}}},
+					autoCompactionSelector(enabled),
 					promptSelector(firstRequest), loop, promptSelector("second request"), loop))
 				handoffs, tasks := count()
 				require.Len(t, tasks, 2)
