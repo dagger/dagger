@@ -180,6 +180,7 @@ func (ls *FileSyncer) syncParentDirs(
 			stat.Uid = 0
 			stat.Gid = 0
 			stat.Xattrs = nil
+			clearUmaskGroupWrite(stat)
 			stats[i] = stat
 			return nil
 		})
