@@ -560,7 +560,10 @@ func TestAgentAutoCompaction(t *testing.T) {
 	})
 	ctx, srv, agents, server := compactionSession(t, config, env)
 	var base dagql.ObjectResult[*core.LLM]
-	require.NoError(t, srv.Select(ctx, srv.Root(), &base, compactionSeed()...))
+	const branchGuidance = "Keep the current branch"
+	require.NoError(t, srv.Select(ctx, srv.Root(), &base, append(compactionSeed(), dagql.Selector{
+		Field: "withCompactionInstructions", Args: []dagql.NamedInput{{Name: "instructions", Value: dagql.String(branchGuidance)}},
+	})...))
 	agent, err := spawnIdentityAgent(ctx, srv, base)
 	require.NoError(t, err)
 	rt, err := agents.Require(ctx, agent)
@@ -602,6 +605,22 @@ func TestAgentAutoCompaction(t *testing.T) {
 	require.Len(t, active, 6)
 	require.Equal(t, core.LLMMessageRoleSummary, active[1].Role)
 	require.Equal(t, "handoff-6", active[1].TextContent())
+	// The transcripts tell the same two stories, in the same orders.
+	for includeCompacted, story := range map[bool]string{
+		true:  "User Assistant Tool Assistant Tool Summary Assistant Tool Summary Assistant",
+		false: "Summary User Assistant Tool Assistant",
+	} {
+		var transcript string
+		require.NoError(t, srv.Select(ctx, agent, &transcript, dagql.Selector{Field: "transcript", Args: []dagql.NamedInput{{Name: "includeCompacted", Value: dagql.Boolean(includeCompacted)}}}))
+		var got []string
+		for _, line := range strings.Split(transcript, "\n") {
+			// A reply's text and its tool calls are separate lines.
+			if label, ok := strings.CutPrefix(line, "["); ok && !strings.HasPrefix(label, "Assistant tool calls]") {
+				got = append(got, strings.FieldsFunc(label, func(r rune) bool { return r == ' ' || r == ']' })[0])
+			}
+		}
+		require.Equal(t, story, strings.Join(got, " "), transcript)
+	}
 	var usage dagql.ObjectResult[*core.LLMTokenUsage]
 	require.NoError(t, srv.Select(ctx, agent, &usage, dagql.Selector{Field: "tokenUsage"}))
 	require.EqualValues(t, 5*999+998+300, usage.Self().TotalTokens)
@@ -609,7 +628,7 @@ func TestAgentAutoCompaction(t *testing.T) {
 	require.Len(t, wire, 7)
 	for i, previous := range map[int]int{2: 1, 3: 1, 5: 4} {
 		temporary := requireForkOf(t, wire[previous], wire[i])
-		require.Contains(t, temporary, handoffGuidance)
+		require.Contains(t, temporary, handoffGuidance+"\n\n"+branchGuidance)
 		require.Contains(t, temporary, "CONTEXT CHECKPOINT COMPACTION")
 		require.Contains(t, wire[i], `"max_tokens":20480`)
 	}
@@ -620,7 +639,7 @@ func TestAgentAutoCompaction(t *testing.T) {
 	for _, text := range []string{"original user request", "permanent instructions", "handoff-6", `"id":"tool-5"`, `"tool_use_id":"tool-5"`} {
 		require.Equal(t, 1, strings.Count(last, text), text)
 	}
-	for _, text := range []string{"tool-1", "tool-2", "handoff-4", handoffGuidance} {
+	for _, text := range []string{"tool-1", "tool-2", "handoff-4", handoffGuidance, branchGuidance} {
 		require.NotContains(t, last, text)
 	}
 
@@ -636,5 +655,5 @@ func TestAgentAutoCompaction(t *testing.T) {
 		require.Equal(t, "handoff-8", active[1].TextContent())
 	}
 	require.Len(t, requests(), 8)
-	require.Contains(t, requireForkOf(t, wire[6], requests()[7]), handoffGuidance)
+	require.Contains(t, requireForkOf(t, wire[6], requests()[7]), handoffGuidance+"\n\n"+branchGuidance)
 }
