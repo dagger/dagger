@@ -1,0 +1,6 @@
+kind: Added
+body: '`@dagger.io/core` exports its client as `core`, so TypeScript code can `import { core } from "@dagger.io/core"`. `dag` remains the same client under its earlier name, so existing code keeps working.'
+time: 2026-12-21T18:12:41+01:00
+custom:
+  Author: TomChv
+  PR: "15646"

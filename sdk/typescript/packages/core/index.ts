@@ -1,6 +1,6 @@
 /**
- * The `@dagger.io/core` entry point: the generated bindings, `dag`, and the
- * typed `connect`.
+ * The `@dagger.io/core` entry point: the generated bindings, `core` (also
+ * exported as `dag`, its earlier name), and the typed `connect`.
  *
  * Published from this repo because its version is the engine release: the
  * bindings beside this file describe one engine's schema.
@@ -16,6 +16,9 @@ import { ENGINE_VERSION } from "./engineVersion.js"
 setEngineVersion(ENGINE_VERSION)
 
 export * from "./client.gen.js"
+// Aliased here because dagger/typescript-sdk's codegen renders client.gen.ts and
+// names the client `dag`, which existing code imports and so keeps.
+export { dag as core } from "./client.gen.js"
 export { connect } from "./connect.js"
 export type { CallbackFct } from "./connect.js"
 export { socket, gitHTTPAuth, registryAuth } from "./socket.js"
