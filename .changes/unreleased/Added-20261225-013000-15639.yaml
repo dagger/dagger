@@ -1,0 +1,8 @@
+kind: Added
+body: |-
+  LLM conversations and agents compact their context without losing history
+  When a conversation's context reaches 80% of the model's window, or 400,000 tokens, the engine asks the same model for a summary and continues from that, with the unanswered messages and latest tool results kept as they are. This applies to `LLM.step`, `LLM.loop` and spawned agents, for conversations created through API v1.0.1 or later. Turn it off with `withoutAutoCompaction`, or change the size with `withAutoCompactionThreshold`. `LLM.compact` and `Agent.compact` compact on demand, `withCompactionSummary` applies a summary of your own, and `withCompactionInstructions` adds guidance for generated ones. Replaced messages stay available with `messages(includeCompacted: true)` and `transcript(includeCompacted: true)`.
+time: 2026-12-25T01:30:00.000000000+00:00
+custom:
+    Author: vito
+    PR: "15639"

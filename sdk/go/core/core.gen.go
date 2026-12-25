@@ -467,6 +467,7 @@ type Agent struct {
 	// field again.
 	refetchID bool
 
+	compact    *ID
 	error      *string
 	handle     *string
 	id         *ID
@@ -496,6 +497,26 @@ func (r *Agent) WithGraphQLQuery(q *querybuilder.Selection) *Agent {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *Agent) withLoadedID(q *querybuilder.Selection, id ID) *Agent {
 	return &Agent{query: q, id: &id}
+}
+
+// Summarize the agent's conversation to free up context, like LLM.compact, but in place: waits for the next step boundary, then replaces the agent's own conversation.
+//
+// Neither starts, wakes nor resumes the agent, and leaves its mailbox and an open turn as they are. Changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary, leaving the messages as they were.
+//
+// Only the session that owns the agent may compact it.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Agent) Compact(ctx context.Context) (*Agent, error) {
+	q := r.query.Select("compact")
+
+	var id ID
+	if err := q.Bind(&id).Execute(ctx); err != nil {
+		return nil, err
+	}
+	return &Agent{
+		query: selectNode(q.Root(), id, "Agent"),
+		id:    &id,
+	}, nil
 }
 
 // Why the loop failed, for a FAILED agent; empty otherwise.
@@ -580,7 +601,7 @@ func (r *Agent) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+// The text of the model's most recent reply as of the last committed step, even if it has been compacted since: what snapshot's lastReply would return. A compaction summary is not a reply.
 //
 // Readable from any session that holds the agent, like messages.
 //
@@ -614,15 +635,29 @@ func (r *Agent) Message(ref string) *AgentMessage {
 	}
 }
 
-// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+// AgentMessagesOpts contains options for Agent.Messages
+type AgentMessagesOpts struct {
+	// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+	IncludeCompacted bool
+}
+
+// The active conversation as of the last committed step, as structured messages in the order they are sent to the model: what snapshot's messages would return.
+//
+// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
 //
 // The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
 //
 // Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
 //
 // Experimental: Agent APIs are likely to change.
-func (r *Agent) Messages(ctx context.Context) ([]LLMMessage, error) {
+func (r *Agent) Messages(ctx context.Context, opts ...AgentMessagesOpts) ([]LLMMessage, error) {
 	q := r.query.Select("messages")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `includeCompacted` optional argument
+		if !querybuilder.IsZeroValue(opts[i].IncludeCompacted) {
+			q = q.Arg("includeCompacted", opts[i].IncludeCompacted)
+		}
+	}
 
 	q = q.Select("id")
 
@@ -925,7 +960,7 @@ func (r *Agent) Stop(ctx context.Context, opts ...AgentStopOpts) (*Agent, error)
 	}, nil
 }
 
-// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
 //
 // Readable from any session that holds the agent, like messages.
 //
@@ -939,16 +974,30 @@ func (r *Agent) TokenUsage() *LLMTokenUsage {
 	}
 }
 
-// The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+// AgentTranscriptOpts contains options for Agent.Transcript
+type AgentTranscriptOpts struct {
+	// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+	IncludeCompacted bool
+}
+
+// The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+//
+// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
 //
 // Readable from any session that holds the agent, like messages.
 //
 // Experimental: Agent APIs are likely to change.
-func (r *Agent) Transcript(ctx context.Context) (string, error) {
+func (r *Agent) Transcript(ctx context.Context, opts ...AgentTranscriptOpts) (string, error) {
 	if r.transcript != nil {
 		return *r.transcript, nil
 	}
 	q := r.query.Select("transcript")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `includeCompacted` optional argument
+		if !querybuilder.IsZeroValue(opts[i].IncludeCompacted) {
+			q = q.Arg("includeCompacted", opts[i].IncludeCompacted)
+		}
+	}
 
 	var response string
 
@@ -14840,18 +14889,20 @@ type LLM struct {
 	// field again.
 	refetchID bool
 
-	contextTokens   *int
-	contextWindow   *int
-	hasPending      *bool
-	id              *ID
-	lastReply       *string
-	model           *string
-	provider        *string
-	reasoningEffort *string
-	spawn           *ID
-	sync            *ID
-	tools           *string
-	transcript      *string
+	autoCompactionEnabled   *bool
+	autoCompactionThreshold *int
+	contextTokens           *int
+	contextWindow           *int
+	hasPending              *bool
+	id                      *ID
+	lastReply               *string
+	model                   *string
+	provider                *string
+	reasoningEffort         *string
+	spawn                   *ID
+	sync                    *ID
+	tools                   *string
+	transcript              *string
 }
 type WithLLMFunc func(r *LLM) *LLM
 
@@ -14923,6 +14974,46 @@ func (r *LLM) Artifacts(opts ...LLMArtifactsOpts) *Artifacts {
 	}
 }
 
+// Whether automatic compaction is enabled.
+func (r *LLM) AutoCompactionEnabled(ctx context.Context) (bool, error) {
+	if r.autoCompactionEnabled != nil {
+		return *r.autoCompactionEnabled, nil
+	}
+	q := r.query.Select("autoCompactionEnabled")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The number of tokens in the context that calls for automatic compaction with the current model and default output limits, whether or not automatic compaction is enabled. Null if no threshold is set and the model's context window is unknown.
+//
+// The next compaction can happen at another size: earlier if a step's maxTokens needs more room, or later after a compaction that freed up little. See withAutoCompactionThreshold.
+func (r *LLM) AutoCompactionThreshold(ctx context.Context) (int, error) {
+	if r.autoCompactionThreshold != nil {
+		return *r.autoCompactionThreshold, nil
+	}
+	q := r.query.Select("autoCompactionThreshold")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.
+//
+// Makes no request and changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary. The model can see the conversation's tools, but calls to them are never run and make the summary unusable. Does not answer pending input.
+func (r *LLM) Compact() *LLM {
+	q := r.query.Select("compact")
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Run expertise on this conversation, passing it through each function in order, and record it in expertise.
 //
 // Composing an entry that is already recorded refreshes its module: the module's contributions are cleared, all of its recorded entries run again, and compatible tool state is kept. Other contributions are untouched.
@@ -14938,7 +15029,7 @@ func (r *LLM) Compose(expertise []*Expertise) *LLM {
 	}
 }
 
-// estimated number of tokens currently occupying the context window; unlike tokenUsage this is not cumulative over the session
+// The estimated number of tokens the active conversation occupies in the context window. Unlike tokenUsage this is not cumulative: compaction reduces it.
 func (r *LLM) ContextTokens(ctx context.Context) (int, error) {
 	if r.contextTokens != nil {
 		return *r.contextTokens, nil
@@ -15067,7 +15158,7 @@ func (r *LLM) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// The text of the model's most recent reply.
+// The text of the model's most recent reply, even if it has been compacted since. A compaction summary is not a reply.
 func (r *LLM) LastReply(ctx context.Context) (string, error) {
 	if r.lastReply != nil {
 		return *r.lastReply, nil
@@ -15082,13 +15173,17 @@ func (r *LLM) LastReply(ctx context.Context) (string, error) {
 
 // LLMLoopOpts contains options for LLM.Loop
 type LLMLoopOpts struct {
-	// Cap the number of steps. The loop fails if the cap is reached before the model ends its turn.
+	// Cap the number of steps. The loop fails if the cap is reached before the model ends its turn. This limits conversation steps, not model requests: automatic compaction may make an additional request before a step.
 	MaxSteps int
 	// Cap the model's output tokens on each step. Defaults to the model's maximum.
+	//
+	// Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
 	MaxTokens int
 }
 
 // Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.
+//
+// A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
 func (r *LLM) Loop(opts ...LLMLoopOpts) *LLM {
 	q := r.query.Select("loop")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -15108,9 +15203,23 @@ func (r *LLM) Loop(opts ...LLMLoopOpts) *LLM {
 	}
 }
 
-// The full message history, as structured messages.
-func (r *LLM) Messages(ctx context.Context) ([]LLMMessage, error) {
+// LLMMessagesOpts contains options for LLM.Messages
+type LLMMessagesOpts struct {
+	// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+	IncludeCompacted bool
+}
+
+// The active conversation as structured messages, in the order they are sent to the model.
+//
+// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
+func (r *LLM) Messages(ctx context.Context, opts ...LLMMessagesOpts) ([]LLMMessage, error) {
 	q := r.query.Select("messages")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `includeCompacted` optional argument
+		if !querybuilder.IsZeroValue(opts[i].IncludeCompacted) {
+			q = q.Arg("includeCompacted", opts[i].IncludeCompacted)
+		}
+	}
 
 	q = q.Select("id")
 
@@ -15284,10 +15393,14 @@ func (r *LLM) Spawn(ctx context.Context, opts ...LLMSpawnOpts) (*Agent, error) {
 // LLMStepOpts contains options for LLM.Step
 type LLMStepOpts struct {
 	// Cap the model's output tokens for this step. Defaults to the model's maximum.
+	//
+	// Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
 	MaxTokens int
 }
 
 // Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.
+//
+// A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
 func (r *LLM) Step(opts ...LLMStepOpts) *LLM {
 	q := r.query.Select("step")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -15317,7 +15430,7 @@ func (r *LLM) Sync(ctx context.Context) (*LLM, error) {
 	}, nil
 }
 
-// The cumulative token usage, summed across every API call in the conversation.
+// The cumulative token usage, summed across every API call in the conversation. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
 func (r *LLM) TokenUsage() *LLMTokenUsage {
 	q := r.query.Select("tokenUsage")
 
@@ -15340,17 +15453,80 @@ func (r *LLM) Tools(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).
-func (r *LLM) Transcript(ctx context.Context) (string, error) {
+// LLMTranscriptOpts contains options for LLM.Transcript
+type LLMTranscriptOpts struct {
+	// Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+	IncludeCompacted bool
+}
+
+// The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+//
+// With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
+func (r *LLM) Transcript(ctx context.Context, opts ...LLMTranscriptOpts) (string, error) {
 	if r.transcript != nil {
 		return *r.transcript, nil
 	}
 	q := r.query.Select("transcript")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `includeCompacted` optional argument
+		if !querybuilder.IsZeroValue(opts[i].IncludeCompacted) {
+			q = q.Arg("includeCompacted", opts[i].IncludeCompacted)
+		}
+	}
 
 	var response string
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
+}
+
+// Compact automatically before a step, including inside loops and spawned agents, once the context reaches the threshold. Keeps the threshold: see withAutoCompactionThreshold.
+//
+// If the model doesn't return a usable summary, it is discarded and the step continues with the original context, as long as that still fits the model's window.
+//
+// The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
+func (r *LLM) WithAutoCompaction() *LLM {
+	q := r.query.Select("withAutoCompaction")
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set how large the context may grow before automatic compaction. Doesn't change whether automatic compaction is enabled.
+//
+// After a compaction that leaves the context near or above the threshold, or gives no usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
+func (r *LLM) WithAutoCompactionThreshold(tokens int) *LLM {
+	q := r.query.Select("withAutoCompactionThreshold")
+	q = q.Arg("tokens", tokens)
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Add guidance for generated summaries, manual and automatic, e.g. what to preserve. Repeatable: all of it applies, in order, in addition to the built-in handoff instructions. The model doesn't see it in ordinary requests, and it doesn't affect summaries supplied with withCompactionSummary.
+func (r *LLM) WithCompactionInstructions(instructions string) *LLM {
+	q := r.query.Select("withCompactionInstructions")
+	q = q.Arg("instructions", instructions)
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Replace older messages with the given summary, without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available with messages(includeCompacted: true).
+func (r *LLM) WithCompactionSummary(summary string) *LLM {
+	q := r.query.Select("withCompactionSummary")
+	q = q.Arg("summary", summary)
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // LLMWithContentOpts contains options for LLM.WithContent
@@ -15628,7 +15804,39 @@ func (r *LLM) WithWorkspace(workspace *Workspace) *LLM {
 	}
 }
 
-// Clear the message history, keeping only the system prompts.
+// Don't compact automatically. Keeps the threshold, for a later withAutoCompaction. The compact function still works.
+func (r *LLM) WithoutAutoCompaction() *LLM {
+	q := r.query.Select("withoutAutoCompaction")
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Restore the model's default threshold: 80% of its context window, capped at 400,000 tokens, or less if that would leave too little room for output. Doesn't change whether automatic compaction is enabled.
+//
+// A model whose context window is unknown has no default, so it needs withAutoCompactionThreshold to compact automatically.
+func (r *LLM) WithoutAutoCompactionThreshold() *LLM {
+	q := r.query.Select("withoutAutoCompactionThreshold")
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Remove all guidance added with withCompactionInstructions. The built-in handoff instructions still apply.
+func (r *LLM) WithoutCompactionInstructions() *LLM {
+	q := r.query.Select("withoutCompactionInstructions")
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Clear the message history, keeping only the system prompts. Unlike compaction this is destructive: the resulting conversation has no record of the messages, including those already compacted, or of their token usage.
 func (r *LLM) WithoutMessageHistory() *LLM {
 	q := r.query.Select("withoutMessageHistory")
 
@@ -16095,8 +16303,9 @@ type LLMMessage struct {
 	// field again.
 	refetchID bool
 
-	id   *ID
-	role *LLMMessageRole
+	compacted *bool
+	id        *ID
+	role      *LLMMessageRole
 }
 
 func (r *LLMMessage) WithGraphQLQuery(q *querybuilder.Selection) *LLMMessage {
@@ -16112,6 +16321,19 @@ func (r *LLMMessage) WithGraphQLQuery(q *querybuilder.Selection) *LLMMessage {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *LLMMessage) withLoadedID(q *querybuilder.Selection, id ID) *LLMMessage {
 	return &LLMMessage{query: q, id: &id}
+}
+
+// Whether this message has been replaced by a summary and is no longer in the active context.
+func (r *LLMMessage) Compacted(ctx context.Context) (bool, error) {
+	if r.compacted != nil {
+		return *r.compacted, nil
+	}
+	q := r.query.Select("compacted")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // The message's content blocks, in the order the model produced them.
@@ -16227,7 +16449,9 @@ func (r *LLMMessage) Role(ctx context.Context) (LLMMessageRole, error) {
 	return response, q.Execute(ctx)
 }
 
-// Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.
+// Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
+//
+// For a summary this is what generating it cost, including the conversation sent to the model, not the length of its text. A summary supplied with withCompactionSummary cost nothing.
 func (r *LLMMessage) TokenUsage() *LLMTokenUsage {
 	q := r.query.Select("tokenUsage")
 
@@ -27738,6 +27962,8 @@ func (v LLMMessageRole) Name() string {
 		return "ASSISTANT"
 	case LLMMessageRoleSystem:
 		return "SYSTEM"
+	case LLMMessageRoleSummary:
+		return "SUMMARY"
 	default:
 		return ""
 	}
@@ -27768,6 +27994,8 @@ func (v *LLMMessageRole) UnmarshalJSON(dt []byte) error {
 		*v = ""
 	case "ASSISTANT":
 		*v = LLMMessageRoleAssistant
+	case "SUMMARY":
+		*v = LLMMessageRoleSummary
 	case "SYSTEM":
 		*v = LLMMessageRoleSystem
 	case "USER":
@@ -27787,6 +28015,9 @@ const (
 
 	// A system prompt.
 	LLMMessageRoleSystem LLMMessageRole = "SYSTEM"
+
+	// A compaction boundary containing a handoff summary, not a user request.
+	LLMMessageRoleSummary LLMMessageRole = "SUMMARY"
 )
 
 // Experimental features of a module

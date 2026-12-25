@@ -351,6 +351,65 @@ const (
 	// in the sender's own runtime, when it is a reply. (string)
 	LLMMessageOriginReplyToAttr = "dagger.io/llm.origin.reply_to"
 
+	// LLM history compaction (dagger.io/llm.compaction*).
+	//
+	// Stamped on the encapsulated "compact LLM history" span, which covers one
+	// real summary generation, from just before its provider request until the
+	// result is installed or given up on. A check below the threshold and a
+	// supplied summary (LLM.withCompactionSummary) emit no span. The span also
+	// carries the gen_ai.agent.* identity of the agent whose conversation is
+	// compacted, absent for a standalone conversation.
+	//
+	// Every attribute but the outcome and after is set at span start, so live
+	// clients see it. They never carry conversation content. Compaction itself
+	// doesn't depend on any of this: LLM.messages(includeCompacted:) is the
+	// record of what was replaced.
+
+	// LLMCompactionAttr marks the span. (bool, always true)
+	LLMCompactionAttr = "dagger.io/llm.compaction"
+
+	// LLMCompactionModeAttr is what started the compaction: "auto" for the
+	// check before a model request, "manual" for an explicit compact call.
+	// (string)
+	LLMCompactionModeAttr = "dagger.io/llm.compaction.mode"
+	LLMCompactionAuto     = "auto"
+	LLMCompactionManual   = "manual"
+
+	// LLMCompactionThresholdAttr is the effective occupied-token threshold
+	// that triggered an automatic compaction, raised if the previous one left
+	// the context near or above it. Absent for a manual one. (int64)
+	LLMCompactionThresholdAttr = "dagger.io/llm.compaction.threshold"
+
+	// LLMCompactionBeforeAttr and LLMCompactionAfterAttr are the estimated
+	// tokens occupying the context window (LLM.contextTokens) before and after
+	// the compaction. They are neither cumulative usage nor the size of the
+	// summary request. Before starts from the last response's reported usage,
+	// if any, and so includes e.g. tool schemas; after sizes the new messages
+	// alone, until a request measures them. After is set at span end, only
+	// when the outcome is "applied": otherwise the context is unchanged.
+	// (int64)
+	LLMCompactionBeforeAttr = "dagger.io/llm.compaction.before"
+	LLMCompactionAfterAttr  = "dagger.io/llm.compaction.after"
+
+	// LLMCompactionOutcomeAttr is what became of the conversation, set at span
+	// end. (string)
+	//
+	//   - "applied": the summary replaced the older messages. For an agent
+	//     compacted explicitly, its runtime committed the edit.
+	//   - "discarded": the model finished, but the summary was unusable (e.g.
+	//     cut off by an output limit, or with a tool call, which is never run)
+	//     or, in an automatic compaction, no smaller than what it would
+	//     replace. Or it didn't finish within the time a
+	//     compaction gets. Only the usage reported so far was recorded. An
+	//     automatic compaction lets the step go on with its context as it was.
+	//   - "failed": the request or the edit failed.
+	//   - "cancelled": the caller canceled before the summary was installed.
+	LLMCompactionOutcomeAttr = "dagger.io/llm.compaction.outcome"
+	LLMCompactionApplied     = "applied"
+	LLMCompactionDiscarded   = "discarded"
+	LLMCompactionFailed      = "failed"
+	LLMCompactionCancelled   = "cancelled"
+
 	// ServiceAttr marks the long-lived exec span of a started service. It is
 	// the authoritative "a service instance ran here" marker: the span exists
 	// iff the service actually started, is running exactly while the service

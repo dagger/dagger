@@ -8,6 +8,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/scrub"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 // recordedMessage mirrors the JSON shape of a conversation exported with the
@@ -155,7 +156,7 @@ func (c *RecordedResponseProvider) SendQuery(ctx context.Context, history []*LLM
 	rendered := renderMessagesForModel(c.messages[:len(history)])
 	for i, message := range history {
 		mediaMismatch := !cmp.Equal(recordingMedia(rendered[i]), recordingMedia(message))
-		if mediaMismatch || scrub.Stabilize(message.TextContent()) != scrub.Stabilize(rendered[i].TextContent()) || message.Role != c.messages[i].Role {
+		if mediaMismatch || scrub.Stabilize(message.TextContent()) != scrub.Stabilize(rendered[i].TextContent()) || message.Role != rendered[i].Role {
 			reason := ""
 			if mediaMismatch {
 				reason = " (media mismatch)"
@@ -163,7 +164,7 @@ func (c *RecordedResponseProvider) SendQuery(ctx context.Context, history []*LLM
 			return nil, fmt.Errorf(
 				"message history diverges at index %d%s:\n%s",
 				i, reason,
-				cmp.Diff(recordingDiffMessage(c.messages[i]), recordingDiffMessage(message)),
+				cmp.Diff(recordingDiffMessage(rendered[i]), recordingDiffMessage(message), cmpopts.IgnoreUnexported(LLMMessage{})),
 			)
 		}
 	}

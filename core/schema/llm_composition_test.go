@@ -3,12 +3,16 @@ package schema
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
+	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -77,10 +81,12 @@ func TestLLMCompositionOwnerSelectorsRoundTrip(t *testing.T) {
 			setCaller(test.caller)
 			promptArgs := []dagql.NamedInput{{Name: "prompt", Value: dagql.String("same prompt")}}
 			toolArgs := []dagql.NamedInput{{Name: "object", Value: dagql.NewAnyID(toolID)}}
+			guideArgs := []dagql.NamedInput{{Name: "instructions", Value: dagql.String("same guidance")}}
 			skillArgs := []dagql.NamedInput{{Name: "directory", Value: dagql.NewID[*core.Directory](dirID)}}
 			if test.owner.Valid {
 				promptArgs = append(promptArgs, dagql.NamedInput{Name: "owner", Value: test.owner})
 				toolArgs = append(toolArgs, dagql.NamedInput{Name: "owner", Value: test.owner})
+				guideArgs = append(guideArgs, dagql.NamedInput{Name: "owner", Value: test.owner})
 				skillArgs = append(skillArgs, dagql.NamedInput{Name: "owner", Value: test.owner})
 			}
 			// Each call uses the same receiver and inputs across callers, so a
@@ -89,6 +95,7 @@ func TestLLMCompositionOwnerSelectorsRoundTrip(t *testing.T) {
 				{Field: "withSystemPrompt", Args: promptArgs},
 				{Field: "withTools", Args: toolArgs},
 				{Field: "withSkills", Args: skillArgs},
+				{Field: "withCompactionInstructions", Args: guideArgs},
 			} {
 				var result dagql.ObjectResult[*core.LLM]
 				require.NoError(t, srv.Select(ctx, seed, &result, sel))
@@ -102,6 +109,7 @@ func TestLLMCompositionOwnerSelectorsRoundTrip(t *testing.T) {
 				dagql.Selector{Field: "withSystemPrompt", Args: promptArgs},
 				dagql.Selector{Field: "withTools", Args: toolArgs},
 				dagql.Selector{Field: "withSkills", Args: skillArgs},
+				dagql.Selector{Field: "withCompactionInstructions", Args: guideArgs},
 			))
 			require.Empty(t, llm.Self().Messages[0].CompositionOwner)
 			require.Equal(t, test.want, llm.Self().Messages[1].CompositionOwner)
@@ -125,6 +133,8 @@ func TestLLMCompositionOwnerSelectorsRoundTrip(t *testing.T) {
 			require.Equal(t, test.want, restored.Messages[1].CompositionOwner)
 			require.Equal(t, []string{test.want}, compositionRecipeOwners(t, &decoded, "withTools"))
 			require.Equal(t, []string{test.want}, compositionRecipeOwners(t, &decoded, "withSkills"))
+			require.Equal(t, []string{test.want}, compositionRecipeOwners(t, &decoded, "withCompactionInstructions"))
+			require.Equal(t, "same guidance", restored.CompactionInstructions())
 
 			var removed dagql.ObjectResult[*core.LLM]
 			require.NoError(t, srv.Select(ctx, llm, &removed, dagql.Selector{
@@ -132,8 +142,10 @@ func TestLLMCompositionOwnerSelectorsRoundTrip(t *testing.T) {
 			}))
 			if test.want == "group-A" {
 				require.Len(t, removed.Self().Messages, 1)
+				require.Empty(t, removed.Self().CompactionInstructions())
 			} else {
 				require.Len(t, removed.Self().Messages, 2)
+				require.Equal(t, "same guidance", removed.Self().CompactionInstructions())
 			}
 		})
 	}
@@ -197,7 +209,7 @@ func TestLLMCompositionOwnerSelectorsRoundTrip(t *testing.T) {
 		})
 	}
 
-	for _, name := range []string{"withTools", "withSystemPrompt", "withSkills"} {
+	for _, name := range []string{"withTools", "withSystemPrompt", "withSkills", "withCompactionInstructions"} {
 		field, ok := llmType.FieldSpec(name, srv.View)
 		require.True(t, ok)
 		owner, ok := field.Args.Input("owner", srv.View)
@@ -274,17 +286,19 @@ func newCompositionScopeSession(t *testing.T, runs *int) (context.Context, *dagq
 	}
 	entry := newEntry("contribute")
 	// The fixture functions stand in for module functions: like a module's
-	// code, they own the contributions they make under their module's name.
+	// code, they own the contributions they make under their module's name:
+	// a system prompt, and the same text as guidance for compaction.
 	prompt := func(ctx context.Context, base dagql.ID[*core.LLM], fn, text string) (dagql.ObjectResult[*core.LLM], error) {
 		*runs++
 		llm, err := base.Load(ctx, srv)
 		if err != nil {
 			return llm, err
 		}
-		err = srv.Select(ctx, llm, &llm, dagql.Selector{Field: "withSystemPrompt", Args: []dagql.NamedInput{
-			{Name: "prompt", Value: dagql.String(text)},
-			{Name: "owner", Value: dagql.Opt(dagql.String(core.CompositionOwner(moduleOf(fn).Self())))},
-		}})
+		owner := dagql.NamedInput{Name: "owner", Value: dagql.Opt(dagql.String(core.CompositionOwner(moduleOf(fn).Self())))}
+		err = srv.Select(ctx, llm, &llm,
+			dagql.Selector{Field: "withSystemPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String(text)}, owner}},
+			dagql.Selector{Field: "withCompactionInstructions", Args: []dagql.NamedInput{{Name: "instructions", Value: dagql.String(text)}, owner}},
+		)
 		return llm, err
 	}
 	// composeNested composes the named entry into the base its caller is
@@ -417,11 +431,19 @@ func recordIDs(t *testing.T, llm dagql.ObjectResult[*core.LLM]) []dagql.ID[*core
 	return ids
 }
 
-func messageTexts(llm *core.LLM) []string {
-	var texts []string
+// messageTexts lists the conversation's messages, and checks that it holds the
+// guidance the fixture entries contributed with theirs.
+func messageTexts(t *testing.T, llm *core.LLM) []string {
+	t.Helper()
+	var texts, owned []string
 	for _, msg := range llm.Messages {
 		texts = append(texts, msg.TextContent())
+		if msg.CompositionOwner != "" {
+			owned = append(owned, msg.TextContent())
+		}
 	}
+	// Compaction guidance is composed, refreshed and replayed the same way.
+	require.Equal(t, strings.Join(owned, "\n\n"), llm.CompactionInstructions())
 	return texts
 }
 
@@ -497,7 +519,7 @@ func TestComposeRefreshesModuleAsOneBatch(t *testing.T) {
 	}
 
 	composed := composeExpertise(t, ctx, srv, seed, observing, other, contribute)
-	require.Equal(t, []string{"observed 0 messages", "other prompt", "fixture prompt"}, messageTexts(composed.Self()))
+	require.Equal(t, []string{"observed 0 messages", "other prompt", "fixture prompt"}, messageTexts(t, composed.Self()))
 	record := identities(composed)
 	require.Len(t, record, 3)
 	require.Equal(t, 3, runs)
@@ -505,20 +527,20 @@ func TestComposeRefreshesModuleAsOneBatch(t *testing.T) {
 	// The observing entry runs first and sees only the other module's
 	// prompt: its sibling's old contribution was cleared before it ran.
 	refreshed := composeExpertise(t, ctx, srv, composed, observing, contribute)
-	require.Equal(t, []string{"other prompt", "observed 1 messages", "fixture prompt"}, messageTexts(refreshed.Self()))
+	require.Equal(t, []string{"other prompt", "observed 1 messages", "fixture prompt"}, messageTexts(t, refreshed.Self()))
 	require.Equal(t, record, identities(refreshed))
 	require.Equal(t, 5, runs, "the other module's entry does not run again")
 
 	// Giving one entry refreshes its whole module, in record order.
 	for _, given := range []dagql.ID[*core.Expertise]{contribute, observing} {
 		reordered := composeExpertise(t, ctx, srv, composed, given)
-		require.Equal(t, []string{"other prompt", "observed 1 messages", "fixture prompt"}, messageTexts(reordered.Self()))
+		require.Equal(t, []string{"other prompt", "observed 1 messages", "fixture prompt"}, messageTexts(t, reordered.Self()))
 		require.Equal(t, record, identities(reordered))
 	}
 
 	// Composing every recorded entry refreshes every module.
 	all := composeExpertise(t, ctx, srv, composed, recordIDs(t, composed)...)
-	require.Equal(t, []string{"observed 0 messages", "other prompt", "fixture prompt"}, messageTexts(all.Self()))
+	require.Equal(t, []string{"observed 0 messages", "other prompt", "fixture prompt"}, messageTexts(t, all.Self()))
 	require.Equal(t, record, identities(all))
 }
 
@@ -534,12 +556,12 @@ func TestComposeNewEntryDoesNotRefreshModule(t *testing.T) {
 
 	composed := composeExpertise(t, ctx, srv, seed, contribute)
 	promoted := composeExpertise(t, ctx, srv, composed, observing)
-	require.Equal(t, []string{"fixture prompt", "observed 1 messages"}, messageTexts(promoted.Self()))
+	require.Equal(t, []string{"fixture prompt", "observed 1 messages"}, messageTexts(t, promoted.Self()))
 	require.Len(t, promoted.Self().Expertise, 2)
 	require.Equal(t, 2, runs, "the recorded sibling does not run again")
 
 	reloaded := composeExpertise(t, ctx, srv, promoted, recordIDs(t, promoted)...)
-	require.Equal(t, []string{"fixture prompt", "observed 1 messages"}, messageTexts(reloaded.Self()))
+	require.Equal(t, []string{"fixture prompt", "observed 1 messages"}, messageTexts(t, reloaded.Self()))
 	require.Len(t, reloaded.Self().Expertise, 2)
 	require.Equal(t, 4, runs)
 }
@@ -569,12 +591,12 @@ func TestComposeUnownedAgentArguments(t *testing.T) {
 	composed := composeExpertise(t, ctx, srv, seed, required, optional)
 	require.Equal(t, 1, runs, "only the optional-Agent entry runs")
 	require.Len(t, composed.Self().Expertise, 1)
-	require.Equal(t, []string{"maybe agent: null"}, messageTexts(composed.Self()))
+	require.Equal(t, []string{"maybe agent: null"}, messageTexts(t, composed.Self()))
 
 	composed = composeExpertise(t, ctx, srv, composed, recordIDs(t, composed)...)
 	require.Equal(t, 2, runs)
 	require.Len(t, composed.Self().Expertise, 1)
-	require.Equal(t, []string{"maybe agent: null"}, messageTexts(composed.Self()))
+	require.Equal(t, []string{"maybe agent: null"}, messageTexts(t, composed.Self()))
 }
 
 // A recorded entry requiring an Agent, composed again into a conversation
@@ -605,6 +627,10 @@ func TestComposeKeepsRecordedEntrySkippedWithoutOwner(t *testing.T) {
 			{Name: "prompt", Value: dagql.String("worker role")},
 			{Name: "owner", Value: dagql.Opt(dagql.String("fixture"))},
 		}},
+		dagql.Selector{Field: "withCompactionInstructions", Args: []dagql.NamedInput{
+			{Name: "instructions", Value: dagql.String("worker role")},
+			{Name: "owner", Value: dagql.Opt(dagql.String("fixture"))},
+		}},
 		dagql.Selector{Field: "__withExpertise", Args: []dagql.NamedInput{{Name: "expertise", Value: dagql.ArrayInput[dagql.ID[*core.Expertise]]{dagql.NewID[*core.Expertise](requiredID)}}}},
 	))
 	require.Empty(t, recorded.Self().OwnerAgentHandle)
@@ -613,7 +639,7 @@ func TestComposeKeepsRecordedEntrySkippedWithoutOwner(t *testing.T) {
 	// in place: not cleared, not rerun, still first in the record.
 	composed := composeExpertise(t, ctx, srv, recorded, append(recordIDs(t, recorded), dagql.NewID[*core.Expertise](optionalID))...)
 	require.Equal(t, 1, runs, "only the new optional-Agent entry runs")
-	require.Equal(t, []string{"worker role", "maybe agent: null"}, messageTexts(composed.Self()))
+	require.Equal(t, []string{"worker role", "maybe agent: null"}, messageTexts(t, composed.Self()))
 	require.Len(t, composed.Self().Expertise, 2)
 	key, err := composed.Self().Expertise[0].Self().Identity()
 	require.NoError(t, err)
@@ -622,14 +648,14 @@ func TestComposeKeepsRecordedEntrySkippedWithoutOwner(t *testing.T) {
 	// Composing only the skipped recorded entry leaves the conversation as is.
 	again := composeExpertise(t, ctx, srv, recorded, recordIDs(t, recorded)...)
 	require.Equal(t, 1, runs)
-	require.Equal(t, []string{"worker role"}, messageTexts(again.Self()))
+	require.Equal(t, []string{"worker role"}, messageTexts(t, again.Self()))
 	require.Len(t, again.Self().Expertise, 1)
 
 	// So does refreshing the runnable sibling: rerunning it would require
 	// clearing the module's skipped entry's contributions too.
 	again = composeExpertise(t, ctx, srv, composed, dagql.NewID[*core.Expertise](optionalID))
 	require.Equal(t, 1, runs)
-	require.Equal(t, []string{"worker role", "maybe agent: null"}, messageTexts(again.Self()))
+	require.Equal(t, []string{"worker role", "maybe agent: null"}, messageTexts(t, again.Self()))
 	require.Len(t, again.Self().Expertise, 2)
 }
 
@@ -652,7 +678,7 @@ func TestComposeNestedSibling(t *testing.T) {
 		return keys
 	}
 	composed := composeExpertise(t, ctx, srv, seed, composer)
-	require.Equal(t, []string{"fixture prompt", "sibling composer"}, messageTexts(composed.Self()))
+	require.Equal(t, []string{"fixture prompt", "sibling composer"}, messageTexts(t, composed.Self()))
 	want := identities(composed)
 	require.Equal(t, []string{"dag://#Query.composeSibling", "dag://#Query.contribute"}, want)
 	require.Empty(t, composed.Self().ComposingExpertise)
@@ -666,7 +692,7 @@ func TestComposeNestedSibling(t *testing.T) {
 	require.NoError(t, err)
 	restored, ok := dagql.UnwrapAs[*core.LLM](replayed)
 	require.True(t, ok)
-	require.Equal(t, messageTexts(composed.Self()), messageTexts(restored))
+	require.Equal(t, messageTexts(t, composed.Self()), messageTexts(t, restored))
 	require.Len(t, restored.Expertise, 2)
 	require.Empty(t, restored.ComposingExpertise)
 	runs = 2
@@ -675,7 +701,7 @@ func TestComposeNestedSibling(t *testing.T) {
 	// finds its sibling recorded and leaves it to the refresh.
 	for _, given := range [][]dagql.ID[*core.Expertise]{{composer}, recordIDs(t, composed)} {
 		refreshed := composeExpertise(t, ctx, srv, composed, given...)
-		require.Equal(t, []string{"sibling composer", "fixture prompt"}, messageTexts(refreshed.Self()))
+		require.Equal(t, []string{"sibling composer", "fixture prompt"}, messageTexts(t, refreshed.Self()))
 		require.Equal(t, want, identities(refreshed))
 		require.Empty(t, refreshed.Self().ComposingExpertise)
 	}
@@ -686,7 +712,7 @@ func TestComposeNestedSibling(t *testing.T) {
 	// leaves it alone rather than running it twice.
 	runs = 0
 	together := composeExpertise(t, ctx, srv, seed, composer, contribute)
-	require.Equal(t, []string{"sibling composer", "fixture prompt"}, messageTexts(together.Self()))
+	require.Equal(t, []string{"sibling composer", "fixture prompt"}, messageTexts(t, together.Self()))
 	require.Equal(t, want, identities(together))
 	require.Equal(t, 2, runs)
 }
@@ -699,10 +725,10 @@ func TestComposeNestedSelf(t *testing.T) {
 	require.NoError(t, srv.Select(ctx, srv.Root(), &seed, dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("test-model"))}}}))
 	self := fixtureEntryID(t, ctx, srv, "composeSelf")
 	composed := composeExpertise(t, ctx, srv, seed, self)
-	require.Equal(t, []string{"self composer"}, messageTexts(composed.Self()))
+	require.Equal(t, []string{"self composer"}, messageTexts(t, composed.Self()))
 	require.Len(t, composed.Self().Expertise, 1)
 	refreshed := composeExpertise(t, ctx, srv, composed, self)
-	require.Equal(t, []string{"self composer"}, messageTexts(refreshed.Self()))
+	require.Equal(t, []string{"self composer"}, messageTexts(t, refreshed.Self()))
 	require.Len(t, refreshed.Self().Expertise, 1)
 	require.Equal(t, 2, runs)
 }
@@ -718,6 +744,53 @@ func messageOwners(llm *core.LLM) []string {
 // A dependency's prompt, made while an entry ran, becomes the entry's
 // module's: refreshing the module replaces it rather than adding it again
 // beside the old one, and replay reproduces the claim.
+func TestCompactedCheckpointContributionOwner(t *testing.T) {
+	runs := 0
+	ctx, srv := newCompositionScopeSession(t, &runs)
+	content, err := (dagql.ArrayInput[dagql.InputObject[core.LLMContentBlockInput]]{}).Decoder().DecodeInput([]any{
+		map[string]any{"kind": "TEXT", "text": "reply"},
+	})
+	require.NoError(t, err)
+	var seed dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &seed,
+		dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("test-model"))}}},
+		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("task")}}},
+		dagql.Selector{Field: "withResponse", Args: []dagql.NamedInput{{Name: "content", Value: content}}},
+		dagql.Selector{Field: "withSystemPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("keep")}}},
+		dagql.Selector{Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("handoff")}}}))
+	entry := fixtureEntryID(t, ctx, srv, "contributeViaDependency")
+	composed := composeExpertise(t, ctx, srv, seed, entry)
+	refreshed := composeExpertise(t, ctx, srv, composed, entry)
+	recipe, err := refreshed.RecipeID(ctx)
+	require.NoError(t, err)
+	pb, err := recipe.ToProto()
+	require.NoError(t, err)
+	db := dagui.NewDB()
+	db.Calls = pb.GetRecipe().CallsByDigest
+	decode := func() idtui.TraceTranscript {
+		snap, err := idtui.DecodeTraceConversation(db, idtui.TraceAgent{}, recipe.Digest().String())
+		require.NoError(t, err)
+		return snap
+	}
+	got := decode()
+	require.Empty(t, got.Gaps)
+	var texts []string
+	for _, msg := range got.Snapshot.Messages {
+		texts = append(texts, msg.Content[0].Text)
+	}
+	require.Equal(t, []string{"task", "reply", "keep", "handoff", "donor prompt", "via dependency"}, texts)
+	// A trace without the offset must not silently reassign "keep".
+	for _, frame := range db.Calls {
+		if frame.Field == "__withContributionOwner" {
+			frame.Args = slices.DeleteFunc(frame.Args, func(arg *callpbv1.Argument) bool { return arg.Name == "activeCount" })
+		}
+	}
+	partial := decode()
+	require.NotEmpty(t, partial.Gaps)
+	require.Equal(t, "keep", partial.Snapshot.Messages[2].Content[0].Text)
+}
+
+// Test the same ownership rule without compaction and through engine replay.
 func TestComposeClaimsDependencyContributions(t *testing.T) {
 	runs := 0
 	ctx, srv := newCompositionScopeSession(t, &runs)
@@ -728,11 +801,11 @@ func TestComposeClaimsDependencyContributions(t *testing.T) {
 	owners := []string{"fixture", "fixture"}
 
 	composed := composeExpertise(t, ctx, srv, seed, entry)
-	require.Equal(t, texts, messageTexts(composed.Self()))
+	require.Equal(t, texts, messageTexts(t, composed.Self()))
 	require.Equal(t, owners, messageOwners(composed.Self()))
 	for range 2 {
 		composed = composeExpertise(t, ctx, srv, composed, recordIDs(t, composed)...)
-		require.Equal(t, texts, messageTexts(composed.Self()), "a refresh must not add the dependency's prompt again")
+		require.Equal(t, texts, messageTexts(t, composed.Self()), "a refresh must not add the dependency's prompt again")
 		require.Equal(t, owners, messageOwners(composed.Self()))
 	}
 
@@ -743,7 +816,7 @@ func TestComposeClaimsDependencyContributions(t *testing.T) {
 	require.NoError(t, err)
 	restored, ok := dagql.UnwrapAs[*core.LLM](replayed)
 	require.True(t, ok)
-	require.Equal(t, texts, messageTexts(restored))
+	require.Equal(t, texts, messageTexts(t, restored))
 	require.Equal(t, owners, messageOwners(restored))
 }
 
@@ -761,12 +834,12 @@ func TestComposeNestedOtherModuleKeepsContributions(t *testing.T) {
 	owners := []string{"other", "fixture"}
 
 	composed := composeExpertise(t, ctx, srv, seed, composer)
-	require.Equal(t, texts, messageTexts(composed.Self()))
+	require.Equal(t, texts, messageTexts(t, composed.Self()))
 	require.Equal(t, owners, messageOwners(composed.Self()))
 	require.Len(t, composed.Self().Expertise, 2)
 
 	refreshed := composeExpertise(t, ctx, srv, composed, composer)
-	require.Equal(t, texts, messageTexts(refreshed.Self()))
+	require.Equal(t, texts, messageTexts(t, refreshed.Self()))
 	require.Equal(t, owners, messageOwners(refreshed.Self()))
 	require.Len(t, refreshed.Self().Expertise, 2)
 }

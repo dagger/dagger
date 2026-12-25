@@ -54,11 +54,13 @@ type transcriptOpts struct {
 	Offset, Limit, Clip           int
 }
 
+func traceTranscriptRoles() []string {
+	return []string{"", "user", "assistant", "tool", "system", "summary", "gap"}
+}
+
 func (opts transcriptOpts) validate() (*regexp.Regexp, error) {
-	switch strings.ToUpper(opts.Role) {
-	case "", "USER", "ASSISTANT", "TOOL", "SYSTEM", "GAP":
-	default:
-		return nil, fmt.Errorf("invalid role %q: want user, assistant, tool, system or gap", opts.Role)
+	if !slices.Contains(traceTranscriptRoles(), strings.ToLower(opts.Role)) {
+		return nil, fmt.Errorf("invalid role %q: want one of %s", opts.Role, strings.Join(traceTranscriptRoles()[1:], ", "))
 	}
 	if opts.Offset < 0 {
 		return nil, fmt.Errorf("invalid offset %d: want a non-negative integer", opts.Offset)

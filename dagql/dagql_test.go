@@ -2753,6 +2753,43 @@ func TestViewsCaching(t *testing.T) {
 	assert.Equal(t, "firstView", res.Global) // this is cached from the first query!
 }
 
+// A description can change in newer views without changing what a call records,
+// so views still share its results.
+func TestViewDoc(t *testing.T) {
+	srv := newExternalDagqlServerForTest(t, Query{})
+	callView := func(ctx context.Context, _ Query, _ struct{}) (string, error) {
+		return string(dagql.CurrentCall(ctx).View), nil
+	}
+	dagql.Fields[Query]{
+		dagql.Func("shared", callView).Doc("Before.").
+			ViewDoc(dagql.ExactView("secondView"), "After.", "More."),
+	}.Install(srv)
+	doc := func(view call.View) string { return srv.SchemaForView(view).Query.Fields.ForName("shared").Description }
+	require.Equal(t, "Before.", doc("firstView"))
+	require.Equal(t, "After.\n\nMore.", doc("secondView"))
+	srv.View = "secondView"
+	var res struct{ Shared string }
+	req(t, newTestClient(srv), `{ shared }`, &res)
+	require.Empty(t, res.Shared)
+}
+
+// A replay-only field exists for recorded recipes, not for new queries.
+func TestReplayOnlyField(t *testing.T) {
+	ctx := dagql.ContextWithCache(testContext(), newCache(t))
+	srv := newExternalDagqlServerForTest(t, Query{})
+	points.Install[Query](srv)
+	oldPoint := dagql.Func("oldPoint", func(context.Context, Query, struct{}) (*points.Point, error) {
+		return &points.Point{X: 1}, nil
+	})
+	dagql.Fields[Query]{oldPoint.ReplayOnly()}.Install(srv)
+
+	require.Nil(t, srv.SchemaForView("").Query.Fields.ForName("oldPoint"))
+	reqFail(t, newTestClient(srv), `{ oldPoint { x } }`, "Cannot query field")
+	loaded, err := srv.Load(ctx, call.New().Append((&points.Point{}).Type(), "oldPoint"))
+	require.NoError(t, err)
+	require.Equal(t, 1, loaded.(dagql.ObjectResult[*points.Point]).Self().X)
+}
+
 // ContextWithSelectorViews makes a query select the fields it picks at the
 // picked view, recorded in their calls, rather than the server's. Fields it
 // doesn't pick, and fields absent from the picked view, keep the server's.

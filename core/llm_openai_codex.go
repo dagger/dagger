@@ -249,9 +249,14 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 	}
 	if len(toolParams) > 0 {
 		params.Tools = toolParams
-		params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
-			OfToolChoiceMode: param.NewOpt(responses.ToolChoiceOptionsAuto),
+		choice := responses.ToolChoiceOptionsAuto
+		if opts.Handoff && c.endpoint.Provider == OpenAI {
+			// OpenAI documents that this keeps the prompt cache. Codex and
+			// Copilot don't, so there a tool call is only refused afterwards.
+			// https://developers.openai.com/api/docs/guides/prompt-caching
+			choice = responses.ToolChoiceOptionsNone
 		}
+		params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{OfToolChoiceMode: param.NewOpt(choice)}
 		params.ParallelToolCalls = param.NewOpt(true)
 	}
 
@@ -267,9 +272,10 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		}
 	}
 
-	turn := codexTurnIndex(history)
+	conversation := opts.conversation(history)
+	turn := codexTurnIndex(conversation)
 	var httpResp *http.Response
-	reqOpts := append(c.endpoint.copilotRequestOptions(history), option.WithResponseInto(&httpResp))
+	reqOpts := append(c.endpoint.copilotRequestOptions(conversation), option.WithResponseInto(&httpResp))
 	if c.codex {
 		reqOpts = append(reqOpts, c.turnRequestOptions(cacheKey, turn)...)
 	}
@@ -283,6 +289,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 	var reasonIdx int64
 	var hasReasoning bool
 	var hasMessageItems bool
+	var completed bool
 
 	// Both delivery modes use the same item and usage handling so encrypted
 	// reasoning, tool calls and cache accounting survive non-streaming turns.
@@ -327,7 +334,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 			}
 		}
 	}
-	handleCompleted := func(resp responses.Response) {
+	recordUsage := func(resp responses.Response) {
 		cachedTokens := resp.Usage.InputTokensDetails.CachedTokens
 		usage.InputTokens = uncachedInputTokens(resp.Usage.InputTokens, cachedTokens)
 		usage.CachedTokenReads = cachedTokens
@@ -342,6 +349,10 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		if usage.OutputTokens > 0 {
 			outputTokens.Record(ctx, usage.OutputTokens, metric.WithAttributes(attrs...))
 		}
+	}
+	handleCompleted := func(resp responses.Response) {
+		completed = true
+		recordUsage(resp)
 
 		// If no text deltas arrived, collect all text parts from the final
 		// response. This is also how non-streaming responses display text.
@@ -361,6 +372,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		}
 	}
 	finishedError := func(resp responses.Response) error {
+		recordUsage(resp)
 		reason := resp.IncompleteDetails.Reason
 		if reason == "" {
 			reason = resp.Error.Message
@@ -368,7 +380,7 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 		if reason == "" {
 			reason = string(resp.Status)
 		}
-		return &ModelFinishedError{Reason: reason}
+		return &ModelFinishedError{Reason: reason, TokenUsage: usage}
 	}
 
 	if c.endpoint.disableStreaming && !c.codex {
@@ -421,6 +433,9 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 			return nil, err
 		}
 	}
+	if opts.RequireFinish && !completed {
+		return nil, &ModelFinishedError{Reason: unfinishedResponse, TokenUsage: usage}
+	}
 	// Close the streamed text response phase (if any).
 	dp.Close(0)
 
@@ -441,7 +456,8 @@ func (c *OpenAIResponsesClient) SendQuery(ctx context.Context, history []*LLMMes
 
 	if len(contentBlocks) == 0 {
 		return nil, &ModelFinishedError{
-			Reason: "no response from model",
+			Reason:     "no response from model",
+			TokenUsage: usage,
 		}
 	}
 

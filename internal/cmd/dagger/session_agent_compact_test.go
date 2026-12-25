@@ -3,6 +3,8 @@ package daggercmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -15,12 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Compaction summaries, branch summaries, and the tool results of a reply a
-// branch kept leave a conversation ending in input the model has not
-// answered. The engine holds such input to lead the next message; resume is a
-// no-op on it. These tests pin the CLI's half: like Pi's /tree and Claude
-// Code's /rewind, /compact, auto-compaction and every kind of branch never
-// resume or send on their own.
+// Neither a handoff nor a branch starts a new turn. Automatic compaction
+// belongs to the engine, not the CLI's send path.
 
 // chainQueryPath returns the field path of a single-chain GraphQL query as
 // the SDK renders it (`query{node(id:"x"){withPrompt(...){model}}}` ->
@@ -80,8 +78,8 @@ func chainQueryPath(q string) []string {
 }
 
 // chainDag is a dagger client answering single-chain queries with the value
-// leaves maps the chain's final field to, nested along the chain. It records
-// every query's path.
+// leaves maps the chain's final field to (or a func of the query returning
+// it), nested along the chain. It records every query's path.
 type chainDag struct {
 	mu      sync.Mutex
 	queries [][]string
@@ -105,6 +103,9 @@ func newChainDag(t *testing.T, leaves map[string]any) (*dagger.Client, *chainDag
 			leaf, ok = "local", true
 		}
 		require.True(t, ok, "unexpected query: %s", query.Query)
+		if answer, ok := leaf.(func(string) any); ok {
+			leaf = answer(query.Query)
+		}
 		for i := len(path) - 1; i >= 0; i-- {
 			leaf = map[string]any{path[i]: leaf}
 		}
@@ -153,18 +154,90 @@ func idleAgent(t *testing.T, leaves map[string]any) (*sessionAgent, *fakeRuntime
 }
 
 func TestCompactInPlaceDoesNotStartATurn(t *testing.T) {
-	a, rt, cd := idleAgent(t, map[string]any{
-		"lastReply": "the summary",
-		"model":     "test-model",
-	})
-	require.NoError(t, a.CompactInPlace(t.Context()))
-	require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog(),
-		"/compact edits at a boundary; an idle agent stays idle without resume or send")
-	require.True(t, cd.sawChain("withoutMessageHistory", "withPrompt", "model"),
-		"the summary note leads the compacted conversation")
+	for _, compactErr := range []error{nil, errors.New("discarded handoff")} {
+		a, rt, cd := idleAgent(t, map[string]any{"model": "test-model"})
+		rt.compactErr = compactErr
+		before, _ := a.llmSnapshot()
+		require.ErrorIs(t, a.CompactInPlace(t.Context()), compactErr)
+		require.Equal(t, []string{"compact"}, rt.verbLog())
+		llm, _ := a.llmSnapshot()
+		require.NotSame(t, before, llm, "refresh even the usage-only update")
+		require.True(t, cd.sawChain("node", "model"))
+		require.False(t, cd.sawChain("withoutMessageHistory"))
+	}
 }
 
-func TestAutoCompactionSummaryLeadsThePrompt(t *testing.T) {
+func TestCompactUnspawnedConversation(t *testing.T) {
+	a, _, cd := idleAgent(t, map[string]any{"model": "test-model", "sync": "compacted"})
+	a.dropAgent()
+	require.NoError(t, a.CompactInPlace(t.Context()))
+	require.True(t, cd.sawChain("compact", "sync"))
+	require.False(t, cd.sawChain("spawn"))
+}
+
+func TestToggleAutoCompactionEditsRuntime(t *testing.T) {
+	a, rt, cd := idleAgent(t, map[string]any{"model": "test-model", "autoCompactionEnabled": true})
+	rt.setState(core.AgentStatePaused)
+	a.ToggleAutocompact()
+	require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog())
+	require.True(t, cd.sawChain("withoutAutoCompaction", "model"))
+	require.False(t, cd.sawChain("withAutoCompaction"))
+	require.False(t, a.ShouldAutocompact())
+}
+
+func TestClearKeepsAutoCompactionToggle(t *testing.T) {
+	for _, attached := range []bool{false, true} {
+		for _, tc := range []struct {
+			name             string
+			current, initial bool
+			carried          string // the toggle the cleared conversation records
+		}{
+			{"turned off", false, true, "withoutAutoCompaction"},
+			{"turned on", true, false, "withAutoCompaction"},
+			{"untouched", true, true, ""},
+			{"off from the start", false, false, ""},
+		} {
+			t.Run(fmt.Sprintf("%s/attached=%t", tc.name, attached), func(t *testing.T) {
+				var adopted []string
+				a, rt, _ := idleAgent(t, map[string]any{
+					"id": "workspace",
+					"model": func(query string) any {
+						adopted = append(adopted, query)
+						return "test-model"
+					},
+					"autoCompactionEnabled": func(query string) any {
+						if strings.Contains(query, "chief-snapshot") {
+							return tc.current
+						}
+						require.Contains(t, query, "reset-base")
+						return tc.initial
+					},
+				})
+				base := core.Ref[*core.LLM](core.NewQuery(a.session.dag), "reset-base")
+				a.owned = !attached
+				if attached {
+					a.tracedReset = base
+				} else {
+					a.initialLLM = base
+					a.lastSyncedWorkspace = core.Ref[*core.Workspace](core.NewQuery(a.session.dag), "workspace")
+				}
+				a.autoCompact = !tc.current // stale until the UI refreshes
+				require.NoError(t, a.Clear(t.Context()))
+				require.Equal(t, []string{"reseed"}, rt.verbLog())
+				require.NotEmpty(t, adopted)
+				cleared := adopted[len(adopted)-1]
+				require.Contains(t, cleared, "reset-base")
+				if tc.carried == "" {
+					require.NotContains(t, cleared, "AutoCompaction")
+				} else {
+					require.Contains(t, chainQueryPath(cleared), tc.carried)
+				}
+			})
+		}
+	}
+}
+
+func TestAutoCompactionDoesNotReseedBeforeSend(t *testing.T) {
 	a, rt, cd := idleAgent(t, map[string]any{
 		"lastReply":     "the summary",
 		"model":         "test-model",
@@ -173,10 +246,10 @@ func TestAutoCompactionSummaryLeadsThePrompt(t *testing.T) {
 	})
 	a.autoCompact = true
 	require.NoError(t, a.WithPrompt(t.Context(), "next prompt"))
-	require.Equal(t, []string{"reseed", "send", "resume"}, rt.verbLog(),
-		"the compacted conversation is reseeded before the prompt is sent, and only the send's own resume follows")
+	require.Equal(t, []string{"send", "resume"}, rt.verbLog())
 	require.Equal(t, []string{"next prompt"}, rt.sent)
-	require.True(t, cd.sawChain("withoutMessageHistory", "withPrompt", "model"))
+	require.False(t, cd.sawChain("compact"))
+	require.False(t, cd.sawChain("contextWindow"))
 }
 
 func TestBranchWithSummaryDoesNotStartATurn(t *testing.T) {

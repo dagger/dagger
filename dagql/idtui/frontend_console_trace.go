@@ -292,19 +292,25 @@ func decodeLoadedCheckpoint(db *dagui.DB, agent consoleAgent) (consoleAgentSnaps
 // conversation without adding messages to it. Their ID arguments (tools,
 // workspaces, expertise, ...) are never followed.
 var consoleCheckpointConfig = map[string]bool{
-	"withoutDefaultSystemPrompt": true,
-	"withMCPServer":              true,
-	"withMcpServer":              true, // from the identifier casing cut on
-	"withSkills":                 true,
-	"withTools":                  true,
-	"withWorkspace":              true,
-	"withModel":                  true,
-	"withSmallModel":             true,
-	"withReasoningEffort":        true,
-	"attempt":                    true,
-	"__withExpertise":            true,
-	"__withOwnerAgent":           true,
-	"__withImagesFitted":         true, // only re-encodes image bytes
+	"withoutDefaultSystemPrompt":     true,
+	"withMCPServer":                  true,
+	"withMcpServer":                  true, // from the identifier casing cut on
+	"withSkills":                     true,
+	"withTools":                      true,
+	"withWorkspace":                  true,
+	"withModel":                      true,
+	"withSmallModel":                 true,
+	"withReasoningEffort":            true,
+	"withAutoCompaction":             true,
+	"withoutAutoCompaction":          true,
+	"withAutoCompactionThreshold":    true,
+	"withoutAutoCompactionThreshold": true,
+	"withCompactionInstructions":     true,
+	"withoutCompactionInstructions":  true,
+	"attempt":                        true,
+	"__withExpertise":                true,
+	"__withOwnerAgent":               true,
+	"__withImagesFitted":             true, // only re-encodes image bytes
 	// Legacy recorded checkpoints; no longer emitted or evaluated.
 	"__withCompositionOwner": true,
 }
@@ -452,9 +458,31 @@ func (d *consoleCheckpointDecoder) drop(remove func(consoleDecodedMessage) bool)
 	d.messages = slices.DeleteFunc(d.messages, remove)
 }
 
-// restamp sets the owner of the system prompt at index in the conversation,
-// counting decoded messages but not gaps. It reports whether there was one.
-func (d *consoleCheckpointDecoder) restamp(index int, owner string) bool {
+// restamp receives an active index, while messages is in commit order.
+// Claims after a handoff name newly appended prompts, so count backwards
+// through the shared suffix. Never guess through a gap or an older handoff.
+func (d *consoleCheckpointDecoder) restamp(index, activeCount int, owner string) bool {
+	if activeCount > 0 {
+		if index < 0 || index >= activeCount || activeCount-index > len(d.messages) {
+			return false
+		}
+		i := len(d.messages) - (activeCount - index)
+		for _, msg := range d.messages[i:] {
+			if msg.message.Role == "GAP" || msg.message.Role == "SUMMARY" {
+				return false
+			}
+		}
+		if d.messages[i].message.Role != "SYSTEM" {
+			return false
+		}
+		d.messages[i].owner = owner
+		return true
+	}
+	// Legacy checkpoints lack the suffix offset. Only use absolute
+	// indices while the active view hasn't diverged from the transcript.
+	if slices.ContainsFunc(d.messages, func(m consoleDecodedMessage) bool { return m.message.Role == "SUMMARY" }) {
+		return false
+	}
 	for i := range d.messages {
 		if d.messages[i].message.Role == "GAP" {
 			continue
@@ -491,9 +519,10 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 		args, _ := consoleFrameArgs(frame, true)
 		owner, _ := args["owner"].(string)
 		indices, _ := args["messages"].([]any)
+		activeCount, _ := args["activeCount"].(int64)
 		for _, raw := range indices {
 			index, ok := raw.(int64)
-			if !ok || !d.restamp(int(index), owner) {
+			if !ok || !d.restamp(int(index), int(activeCount), owner) {
 				fail("message %v is not in the decoded transcript; its owner was not updated", raw)
 			}
 		}
@@ -514,7 +543,7 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 	case "withPromptFile", "withContentFile":
 		fail("a user message was read from a file whose contents are not recorded in the checkpoint")
 		return
-	case "withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult":
+	case "withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompactionSummary", "withCompaction":
 	default:
 		fail("unrecognized checkpoint selector skipped; it may have changed the conversation")
 		return
@@ -526,6 +555,18 @@ func (d *consoleCheckpointDecoder) apply(frame *callpbv1.Call) {
 	}
 	origin := consoleOrigin(args["origin"])
 	switch frame.Field {
+	case "withCompactionSummary", "withCompaction": // its name in development traces
+		if discarded, _ := args["discard"].(bool); discarded {
+			return // usage-only update, no new message
+		}
+		summary, _ := args["summary"].(string)
+		if strings.TrimSpace(summary) == "" {
+			fail("missing summary")
+			return
+		}
+		// Like messages(includeCompacted: true), keep the original work
+		// and append the handoff at its commit position, not wire position.
+		d.add("SUMMARY", nil, "", consoleTranscriptBlock{Kind: "TEXT", Text: summary})
 	case "withPrompt", "withSystemPrompt":
 		prompt, ok := args["prompt"].(string)
 		if !ok {
@@ -693,7 +734,7 @@ func consoleLiteralValue(literal *callpbv1.Literal, lenient bool) (any, error) {
 
 const consoleGapRole = "GAP"
 
-var consoleMessageSelectors = []string{"withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult"}
+var consoleMessageSelectors = []string{"withPrompt", "withSystemPrompt", "withContent", "withResponse", "withToolResult", "withCompactionSummary", "withCompaction"}
 
 // isConsoleSpineSelector reports whether the decoder knows frame as a core
 // LLM message or configuration selector.

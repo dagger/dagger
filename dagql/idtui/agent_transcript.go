@@ -65,7 +65,7 @@ func IsTraceConversationFrame(db *dagui.DB, digest string) bool {
 }
 
 // SelectTraceTranscript filters messages by role (USER, ASSISTANT, TOOL,
-// SYSTEM, GAP; "" = all but system), tool name and grep, keeping each
+// SYSTEM, SUMMARY, GAP; "" = all but system), tool name and grep, keeping each
 // message's index in the whole transcript.
 func SelectTraceTranscript(messages []TraceTranscriptMessage, role, tool string, grep *regexp.Regexp) []TraceTranscriptMessage {
 	return selectConsoleTranscript(messages, strings.ToUpper(role), tool, grep)

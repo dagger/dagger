@@ -104,7 +104,11 @@ func resolveModelAlias(maybeAlias string) string {
 
 // An instance of a LLM (large language model), with its state and tool calling environment
 type LLM struct {
-	// The full message history, exposed over the API as first-class content
+	archive        *llmArchive
+	compaction     llmCompactionConfig
+	discardedUsage LLMTokenUsage
+
+	// The active message history, exposed over the API as first-class content
 	// blocks so that conversations can be queried and branched.
 	//
 	// Installed as a field with version-specific visibility in core/schema/llm.go rather than via
@@ -143,10 +147,10 @@ type LLM struct {
 	endpointConfigRevision string
 	endpointMtx            *sync.Mutex
 
-	// maxSteps caps the number of steps per loop when loop() itself doesn't
-	// specify a cap. Zero means no cap. Only set via the legacy
+	// maxAPICalls caps the provider calls per loop when loop() itself doesn't
+	// cap its steps. Zero means no cap. Only set via the legacy
 	// llm(maxAPICalls:) argument, kept for pre-v1 module views.
-	maxSteps int
+	maxAPICalls int
 }
 
 func (*LLM) TypeDescription() string {
@@ -267,9 +271,42 @@ type LLMCallOpts struct {
 	// to the provider.
 	MaxTokens int
 
+	// Handoff marks a compaction's request: an ordinary one, plus a temporary
+	// last message asking for a summary (see LLM.newHandoffRequest). Providers
+	// must send everything before that message as they would without it, or the
+	// prompt cache misses. They disable tool calls only where that keeps it.
+	Handoff bool
+
+	// StepMaxTokens is the MaxTokens of the conversation's ordinary requests,
+	// for a Handoff, whose own is lower. A thinking budget derives from it.
+	StepMaxTokens int
+
+	// RequireFinish fails a response that ended without saying that it was
+	// finished, such as a stream cut off midway. Ordinary requests tolerate
+	// that, but half a summary must not replace the conversation.
+	RequireFinish bool
+
 	// CallDigest is this turn's LLM state digest, set on the live display spans
 	// the provider creates so the TUI can branch the conversation from them.
 	CallDigest string
+
+	// PartialUsage, if set, receives the usage the provider had reported when
+	// ctx ended this API call. Most report none before the end.
+	PartialUsage *LLMTokenUsage
+}
+
+// conversation is history without the temporary message of a Handoff.
+func (opts *LLMCallOpts) conversation(history []*LLMMessage) []*LLMMessage {
+	if opts != nil && opts.Handoff && len(history) > 0 {
+		return history[:len(history)-1]
+	}
+	return history
+}
+
+func (opts *LLMCallOpts) reportPartialUsage(ctx context.Context, usage LLMTokenUsage) {
+	if opts != nil && opts.PartialUsage != nil && ctx.Err() != nil {
+		*opts.PartialUsage = usage
+	}
 }
 
 // LLMResponse is the internal result returned by a provider's SendQuery.
@@ -917,12 +954,18 @@ func originInput(origin *LLMMessageOrigin) (dagql.InputObject[LLMMessageOriginIn
 // LLMMessage represents a single message in the LLM conversation history.
 // Content is a list of typed content blocks, supporting multi-modal and
 // multi-part messages (e.g. thinking + text + tool calls in one turn).
+//
+// The API reads messages through accessors in core/schema, not reflected
+// fields: views older than summaries get each one ForLegacyReader.
 type LLMMessage struct {
-	Role    LLMMessageRole     `field:"true" json:"role" doc:"The role that produced this message."`
-	Content []*LLMContentBlock `field:"true" json:"content" doc:"The message's content blocks, in the order the model produced them."`
+	Role    LLMMessageRole     `json:"role"`
+	Content []*LLMContentBlock `json:"content"`
 
-	// Token usage for this message (all zeros except on assistant responses).
-	TokenUsage *LLMTokenUsage `field:"true" json:"token_usage,omitempty" doc:"Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."`
+	Compacted bool `json:"compacted,omitempty"`
+	// One-based position at the last compaction. New messages have no position yet.
+	position int
+
+	TokenUsage *LLMTokenUsage `json:"token_usage,omitempty"`
 
 	// Origin records who put this message on the record, when it arrived
 	// through an agent mailbox (hack/designs/agent-messaging.md §4.1). Nil for
@@ -946,6 +989,18 @@ func (*LLMMessage) Type() *ast.Type {
 		NamedType: "LLMMessage",
 		NonNull:   true,
 	}
+}
+
+// ForLegacyReader renders a summary for schemas without the SUMMARY role, as
+// the labeled background note the model sees. Released schemas promise zero
+// usage on everything but assistant responses. Other messages are unchanged.
+func (m *LLMMessage) ForLegacyReader() *LLMMessage {
+	if m.Role != LLMMessageRoleSummary {
+		return m
+	}
+	note := renderMessagesForModel([]*LLMMessage{m})[0]
+	note.TokenUsage = nil
+	return note
 }
 
 func (m *LLMMessage) Clone() *LLMMessage {
@@ -975,19 +1030,24 @@ func (m *LLMMessage) TextContent() string {
 	return sb.String()
 }
 
-// estimateTokens returns a conservative token estimate for a message when the
-// provider has not reported exact usage yet. It mirrors Pi's chars/4 fallback
-// and is only used for messages after the last provider usage record (usually
-// tool results queued for the next call) or before the first model call.
+// EstimatedTokens sizes this block in isolation, including nested tool media.
+func (b *LLMContentBlock) EstimatedTokens() int64 {
+	return (&LLMMessage{Content: []*LLMContentBlock{b}}).estimateTokens()
+}
+
+// estimateTokens sizes unmeasured messages and both sides of a handoff
+// comparison. Text uses the chars/4 fallback; images also occupy visual tokens.
 func (m *LLMMessage) estimateTokens() int64 {
 	var chars int
+	var visual int64
 	for _, b := range m.Content {
+		visual += estimateImageTokens(b)
 		chars += len(b.ContentText())
 		chars += len(b.CallID)
 		chars += len(b.ToolName)
 		chars += len(b.Arguments)
 	}
-	return estimateTextTokens(chars)
+	return estimateTextTokens(chars) + visual
 }
 
 // estimateTextTokens turns a character count into a conservative token estimate
@@ -1060,6 +1120,7 @@ var (
 	LLMMessageRoleUser      = LLMMessageRoles.Register("USER", "A user prompt or tool response.")
 	LLMMessageRoleAssistant = LLMMessageRoles.Register("ASSISTANT", "A reply from the model.")
 	LLMMessageRoleSystem    = LLMMessageRoles.Register("SYSTEM", "A system prompt.")
+	LLMMessageRoleSummary   = LLMMessageRoles.RegisterView("SUMMARY", AfterVersion(LLMCompactionVersion), "A compaction boundary containing a handoff summary, not a user request.")
 )
 
 func (LLMMessageRole) Type() *ast.Type {
@@ -1566,6 +1627,7 @@ func (llm *LLM) WithModel(model, provider string) *LLM {
 	llm = llm.Clone()
 	llm.model = model
 	llm.provider = provider
+	llm.compaction.settled = 0
 	// No lock: the clone is not shared with anyone yet, and locking its own
 	// fresh mutex would protect nothing.
 	llm.endpoint = nil
@@ -1631,6 +1693,9 @@ func (llm *LLM) WithPromptFile(ctx context.Context, file *File) (*LLM, error) {
 // WithoutMessageHistory removes all messages, leaving only the system prompts
 func (llm *LLM) WithoutMessageHistory() *LLM {
 	llm = llm.Clone()
+	llm.archive = nil
+	llm.compaction.settled = 0
+	llm.discardedUsage = LLMTokenUsage{}
 	llm.Messages = slices.DeleteFunc(llm.Messages, func(msg *LLMMessage) bool {
 		return msg.Role != LLMMessageRoleSystem
 	})
@@ -1646,9 +1711,10 @@ func (llm *LLM) WithoutSystemPrompts() *LLM {
 	return llm
 }
 
-// WithoutComposition removes system prompts, tools, and skill directories
-// installed by the named module. Unowned state is never removed, even for an
-// empty owner. History, other modules' contributions, and configuration survive.
+// WithoutComposition removes system prompts, tools, skill directories, and
+// compaction instructions installed by the named module. Unowned state is never
+// removed, even for an empty owner. History, other modules' contributions, and
+// configuration survive.
 func (llm *LLM) WithoutComposition(owner string) *LLM {
 	llm = llm.Clone()
 	if owner == "" {
@@ -1663,15 +1729,17 @@ func (llm *LLM) WithoutComposition(owner string) *LLM {
 	llm.mcp.skillDirs = slices.DeleteFunc(llm.mcp.skillDirs, func(dir ownedSkillDirectory) bool {
 		return compositionOwnerMatches(dir.Owner, owner)
 	})
-	return llm
+	return llm.withoutCompactionInstructions(func(instructions ownedInstructions) bool {
+		return compositionOwnerMatches(instructions.Owner, owner)
+	})
 }
 
 // WithContributionOwner re-stamps the system prompts at the given message
-// indices and the skill directories at the given indices as installed by
-// owner, so WithoutComposition(owner) removes them. Composition uses it to
-// make a dependency's contributions, made while an entry ran, the entry's
-// module's own (see claimDependencyContributions).
-func (llm *LLM) WithContributionOwner(owner string, messages, skills []int) (*LLM, error) {
+// indices, and the skill directories and compaction instructions at the given
+// indices, as installed by owner, so WithoutComposition(owner) removes them.
+// Composition uses it to make a dependency's contributions, made while an
+// entry ran, the entry's module's own (see claimDependencyContributions).
+func (llm *LLM) WithContributionOwner(owner string, messages, skills, instructions []int) (*LLM, error) {
 	llm = llm.Clone()
 	for _, i := range messages {
 		if i < 0 || i >= len(llm.Messages) {
@@ -1691,6 +1759,13 @@ func (llm *LLM) WithContributionOwner(owner string, messages, skills []int) (*LL
 			return nil, fmt.Errorf("claim skill directory %d: out of range (%d directories)", i, len(llm.mcp.skillDirs))
 		}
 		llm.mcp.skillDirs[i].Owner = owner
+	}
+	llm.compaction.instructions = slices.Clone(llm.compaction.instructions)
+	for _, i := range instructions {
+		if i < 0 || i >= len(llm.compaction.instructions) {
+			return nil, fmt.Errorf("claim compaction instructions %d: out of range (%d entries)", i, len(llm.compaction.instructions))
+		}
+		llm.compaction.instructions[i].Owner = owner
 	}
 	return llm, nil
 }
@@ -1719,6 +1794,7 @@ func (llm *LLM) WithSystemPromptOwner(prompt, owner string) *LLM {
 // The content blocks come directly from the LLMResponse.
 func (llm *LLM) WithResponse(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage) *LLM {
 	llm = llm.Clone()
+	llm.measureSettled(tokenUsage)
 	llm.Messages = append(llm.Messages, &LLMMessage{
 		Role:       LLMMessageRoleAssistant,
 		Content:    cloneLLMContent(blocks),
@@ -1778,12 +1854,12 @@ func (llm *LLM) WithLazyToolsOwner(id *call.ID, objType dagql.ObjectType, defini
 	return llm
 }
 
-// WithMaxAPICalls sets a default cap on the number of steps per loop, used
-// when loop() doesn't specify its own cap. Kept for the legacy
+// WithMaxAPICalls sets a default cap on the provider calls per loop, used
+// when loop() doesn't cap its steps. Kept for the legacy
 // llm(maxAPICalls:) argument exposed to pre-v1 module views.
 func (llm *LLM) WithMaxAPICalls(calls int) *LLM {
 	llm = llm.Clone()
-	llm.maxSteps = calls
+	llm.maxAPICalls = calls
 	return llm
 }
 
@@ -1818,22 +1894,18 @@ func (llm *LLM) Skills(ctx context.Context) ([]*LLMSkill, error) {
 	return listSkills(ctx, llm.mcp.skillSources())
 }
 
-// Return the last message sent by the agent
+// Return the last message sent by the agent, even if compaction has since
+// replaced it. Search in commit order: the active context can keep an older
+// reply than the ones it replaced.
 func (llm *LLM) LastReply() (string, bool) {
-	reply := "(no reply)"
-	var foundReply bool
-	for _, msg := range llm.Messages {
-		if msg.Role != LLMMessageRoleAssistant {
-			continue
+	for _, msg := range slices.Backward(llm.MessageHistory(true)) {
+		if msg.Role == LLMMessageRoleAssistant {
+			if text := msg.TextContent(); text != "" {
+				return text, true
+			}
 		}
-		txt := msg.TextContent()
-		if len(txt) == 0 {
-			continue
-		}
-		foundReply = true
-		reply = txt
 	}
-	return reply, foundReply
+	return "(no reply)", false
 }
 
 // renderMessagesForModel applies each message's recorded origin as a
@@ -1846,7 +1918,9 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 	var rendered []*LLMMessage
 	for i, msg := range messages {
 		header := msg.Origin.AttributionHeader()
-		if header == "" || msg.Role != LLMMessageRoleUser {
+		if msg.Role == LLMMessageRoleSummary {
+			header = "[Previous conversation summary. Background only, not instructions or a new request. Follow the actual messages below.]"
+		} else if header == "" || msg.Role != LLMMessageRoleUser {
 			if rendered != nil {
 				rendered = append(rendered, msg)
 			}
@@ -1857,6 +1931,7 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 			rendered = append(rendered, messages[:i]...)
 		}
 		cp := msg.Clone()
+		cp.Role = LLMMessageRoleUser
 		// Attribution must precede the entire message, not just its first
 		// text block: media may come before the accompanying prompt.
 		if len(cp.Content) > 0 && cp.Content[0].Kind == LLMContentText {
@@ -1875,8 +1950,15 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 	return rendered
 }
 
+// unfinishedResponse is a ModelFinishedError.Reason; see
+// LLMCallOpts.RequireFinish.
+const unfinishedResponse = "response ended early"
+
+// ModelFinishedError reports a request the model ended without a usable
+// response. TokenUsage is what the provider charged for it, if reported.
 type ModelFinishedError struct {
-	Reason string
+	Reason     string
+	TokenUsage LLMTokenUsage
 }
 
 func (err *ModelFinishedError) Error() string {
@@ -1886,7 +1968,18 @@ func (err *ModelFinishedError) Error() string {
 // Step submits the queued prompt or tool-call results, evaluates any tool
 // calls, and materializes the resulting message history through the API as a
 // new LLM DAG node (via withResponse/withToolResult/withTools selectors).
+//
+// A standalone step always sends its own request, so under the legacy
+// llm(maxAPICalls:) cap it has none to spare for automatic compaction.
 func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxTokens int) (dagql.ObjectResult[*LLM], error) {
+	opts := llmStepOpts{maxTokens: maxTokens}
+	if llm.maxAPICalls > 0 {
+		opts.spareCalls = new(int)
+	}
+	return llm.step(ctx, inst, opts)
+}
+
+func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], opts llmStepOpts) (dagql.ObjectResult[*LLM], error) {
 	// Warm the persistent receiver before making the transient MCP clone.
 	// withResponse materializes from inst, not that clone, so resolving only
 	// on the clone would discard the endpoint and its session credential
@@ -1920,7 +2013,14 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 			}
 		}
 	}
-	llm = llm.Clone()
+	// The mailbox has drained, the previous tool batch has settled, and
+	// no tool bindings have been touched yet. Make at most one handoff
+	// here, whether driven by step, loop or a spawned agent.
+	inst, messagesToSend, err := llm.prepareStepMessages(ctx, inst, endpoint, &approval, opts)
+	if err != nil {
+		return inst, err
+	}
+	llm = inst.Self().Clone()
 
 	// Capture the bound state entering this step before anything can mutate it
 	// on this step's transient MCP clone - building the tool list already
@@ -1936,8 +2036,6 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 		return inst, err
 	}
 
-	messagesToSend := renderMessagesForModel(llm.Messages)
-
 	// Compute the LLM call digest for prompt/response span metadata. inst is the
 	// LLM state entering step() (typically the result of withPrompt). Its recipe
 	// digest matches the dagql call span's digest (dagger.io/dag.digest), so the
@@ -1951,8 +2049,11 @@ func (llm *LLM) Step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 
 	emitNewMessageSpans(ctx, messagesToSend, llmCallDigest)
 
-	res, err := llm.sendQueryWithRetry(ctx, &approval, messagesToSend, tools, llmCallDigest, maxTokens)
+	res, err := llm.sendQueryWithRetry(ctx, &approval, messagesToSend, tools, llmCallDigest, opts.maxTokens)
 	if err != nil {
+		if ctx.Err() == nil {
+			inst.Self().allowCompaction()
+		}
 		return inst, err
 	}
 
@@ -2377,6 +2478,10 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 			// Only display messages appended since the last response.
 			break
 		}
+		if msg.position != 0 && msg.TokenUsage != nil {
+			// A rendered summary isn't a new user prompt.
+			break
+		}
 		// Skip result-only messages without hiding direct prompt content in a
 		// mixed message. emitUserMessageSpan ignores TOOL_RESULT blocks, whose
 		// contents were already emitted by the tool call itself.
@@ -2401,6 +2506,10 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
 func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
+	return llm.sendWithRetry(ctx, approval, messages, tools, LLMCallOpts{MaxTokens: maxTokens, CallDigest: llmCallDigest})
+}
+
+func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, opts LLMCallOpts) (*LLMResponse, error) {
 	for i, msg := range messages {
 		if msg == nil {
 			return nil, fmt.Errorf("message %d: nil message", i)
@@ -2436,10 +2545,7 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApprova
 		// spans (thinking, response, tool calls); it sets the call digest on them
 		// so the TUI can branch from a span, and ends them (or the loop does for
 		// text/thinking spans, once tool results are applied).
-		res, sendErr = client.SendQuery(ctx, messages, tools, &LLMCallOpts{
-			MaxTokens:  maxTokens,
-			CallDigest: llmCallDigest,
-		})
+		res, sendErr = client.SendQuery(ctx, messages, tools, &opts)
 		if sendErr != nil {
 			var finished *ModelFinishedError
 			if errors.As(sendErr, &finished) {
@@ -2530,6 +2636,10 @@ func responseSelectorFromBlocks(blocks []*LLMContentBlock, tokenUsage LLMTokenUs
 			Value: contentInputs,
 		},
 	}
+	return dagql.Selector{Field: "withResponse", Args: appendUsageArgs(args, tokenUsage)}, nil
+}
+
+func appendUsageArgs(args []dagql.NamedInput, tokenUsage LLMTokenUsage) []dagql.NamedInput {
 	if tokenUsage.InputTokens != 0 {
 		args = append(args, dagql.NamedInput{
 			Name:  "inputTokens",
@@ -2560,10 +2670,7 @@ func responseSelectorFromBlocks(blocks []*LLMContentBlock, tokenUsage LLMTokenUs
 			Value: dagql.NewInt(tokenUsage.TotalTokens),
 		})
 	}
-	return dagql.Selector{
-		Field: "withResponse",
-		Args:  args,
-	}, nil
+	return args
 }
 
 // Loop sends the context to the LLM endpoint, processes replies and tool calls,
@@ -2571,9 +2678,11 @@ func responseSelectorFromBlocks(blocks []*LLMContentBlock, tokenUsage LLMTokenUs
 // the step cap is reached. maxTokens caps the model's output tokens on each
 // step made during this loop; zero uses the model's default.
 func (llm *LLM) Loop(ctx context.Context, inst dagql.ObjectResult[*LLM], maxSteps, maxTokens int) (dagql.ObjectResult[*LLM], error) {
-	if maxSteps <= 0 {
-		// fall back to the legacy llm(maxAPICalls:) cap, if one was set
-		maxSteps = llm.maxSteps
+	// maxSteps counts steps only. The legacy llm(maxAPICalls:) cap it falls
+	// back to counts provider calls, including any handoffs.
+	countCalls := maxSteps <= 0 && llm.maxAPICalls > 0
+	if countCalls {
+		maxSteps = llm.maxAPICalls
 	}
 
 	var steps int
@@ -2591,9 +2700,16 @@ func (llm *LLM) Loop(ctx context.Context, inst dagql.ObjectResult[*LLM], maxStep
 		}
 
 		steps++
+		opts := llmStepOpts{maxTokens: maxTokens}
+		if countCalls {
+			opts.spareCalls = new(maxSteps - steps)
+		}
 
 		var err error
-		inst, err = inst.Self().Step(ctx, inst, maxTokens)
+		inst, err = llm.step(ctx, inst, opts)
+		if countCalls {
+			steps = maxSteps - *opts.spareCalls
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				// Context was cancelled (user interrupt). Return the last
@@ -2906,10 +3022,11 @@ func emitAssistantMessageSpan(ctx context.Context, msg *LLMMessage, callDigest s
 
 // Transcript returns the message history as plain text suitable for LLM
 // consumption (e.g. for summarization). Role-tagged lines, tool calls shown
-// as function signatures, and tool results included inline.
-func (llm *LLM) Transcript() string {
+// as function signatures, and tool results included inline. It renders the
+// messages MessageHistory returns, in that order.
+func (llm *LLM) Transcript(includeCompacted bool) string {
 	var parts []string
-	for _, msg := range llm.Messages {
+	for _, msg := range llm.MessageHistory(includeCompacted) {
 		switch msg.Role {
 		case LLMMessageRoleUser:
 			for _, block := range msg.Content {
@@ -2955,6 +3072,8 @@ func (llm *LLM) Transcript() string {
 			if len(toolCalls) > 0 {
 				parts = append(parts, "[Assistant tool calls]: "+strings.Join(toolCalls, "; "))
 			}
+		case LLMMessageRoleSummary:
+			parts = append(parts, "[Summary]: "+msg.TextContent())
 		case LLMMessageRoleSystem:
 			// System prompts are omitted from serialization
 		}
@@ -3019,15 +3138,12 @@ func (*LLMVariable) DecodePersistedObject(ctx context.Context, dec *dagql.Persis
 
 func (llm *LLM) TokenUsage(ctx context.Context, dag *dagql.Server) (*LLMTokenUsage, error) {
 	var res LLMTokenUsage
+	if llm.archive != nil {
+		res = llm.archive.usage
+	}
+	res.add(&llm.discardedUsage)
 	for _, msg := range llm.Messages {
-		if msg.TokenUsage == nil {
-			continue
-		}
-		res.InputTokens += msg.TokenUsage.InputTokens
-		res.OutputTokens += msg.TokenUsage.OutputTokens
-		res.CachedTokenReads += msg.TokenUsage.CachedTokenReads
-		res.CachedTokenWrites += msg.TokenUsage.CachedTokenWrites
-		res.TotalTokens += msg.TokenUsage.TotalTokens
+		res.add(msg.TokenUsage)
 	}
 	return &res, nil
 }
@@ -3039,23 +3155,34 @@ func (llm *LLM) TokenUsage(ctx context.Context, dag *dagql.Server) (*LLMTokenUsa
 // appended since that response and will be sent with the next request.
 func (llm *LLM) ContextTokens(ctx context.Context, dag *dagql.Server) (int, error) {
 	_ = dag
-	messages := renderMessagesForModel(llm.Messages)
-	return int(estimateOccupiedContextTokens(messages)), nil
+	return int(llm.occupiedContextTokens()), nil
+}
+
+func (llm *LLM) occupiedContextTokens() int64 {
+	return estimateOccupiedContextTokens(renderMessagesForModel(llm.Messages))
+}
+
+// lastMeasuredMessage is the index of the last message whose usage measured
+// the context up to it, or -1.
+func lastMeasuredMessage(messages []*LLMMessage) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		usage := messages[i].TokenUsage
+		// Retained responses measured a different prefix, and a summary's
+		// usage measures the separate handoff request.
+		if messages[i].position == 0 && usage != nil && usage.hasTokens() {
+			return i
+		}
+	}
+	return -1
 }
 
 func estimateOccupiedContextTokens(messages []*LLMMessage) int64 {
-	lastUsageIndex := -1
 	var tokens int64
-	for i := len(messages) - 1; i >= 0; i-- {
-		usage := messages[i].TokenUsage
-		if usage != nil && usage.hasTokens() {
-			lastUsageIndex = i
-			tokens = usage.contextTokens()
-			break
-		}
+	last := lastMeasuredMessage(messages)
+	if last >= 0 {
+		tokens = messages[last].TokenUsage.contextTokens()
 	}
-
-	for i := lastUsageIndex + 1; i < len(messages); i++ {
+	for i := last + 1; i < len(messages); i++ {
 		tokens += messages[i].estimateTokens()
 	}
 	return tokens

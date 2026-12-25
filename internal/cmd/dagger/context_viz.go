@@ -52,7 +52,10 @@ const contextVizQuery = `query ContextViz($id: ID!) {
       model
       provider
       contextWindow
+      autoCompactionEnabled
+      autoCompactionThreshold
       contextTokens
+      retained: __retainedMessageCount
       tools
       skills {
         name
@@ -62,6 +65,7 @@ const contextVizQuery = `query ContextViz($id: ID!) {
         role
         content {
           kind
+          estimatedTokens: __estimatedTokens
           text
           callId
           toolName
@@ -83,13 +87,15 @@ const contextVizQuery = `query ContextViz($id: ID!) {
 // vizConversation is the raw engine snapshot the classifier consumes.
 type vizConversation struct {
 	Agent         string
-	AutoCompact   bool
+	AutoCompact   bool         `json:"autoCompactionEnabled"`
+	Threshold     int          `json:"autoCompactionThreshold"`
 	Model         string       `json:"model"`
 	Provider      string       `json:"provider"`
 	ContextWindow *int         `json:"contextWindow"`
 	ContextTokens int          `json:"contextTokens"`
 	Tools         string       `json:"tools"`
 	Skills        []vizSkill   `json:"skills"`
+	Retained      int          `json:"retained"`
 	Messages      []vizMessage `json:"messages"`
 }
 
@@ -105,12 +111,13 @@ type vizMessage struct {
 }
 
 type vizBlock struct {
-	Kind      string `json:"kind"`
-	Text      string `json:"text"`
-	CallID    string `json:"callId"`
-	ToolName  string `json:"toolName"`
-	Arguments string `json:"arguments"`
-	Errored   bool   `json:"errored"`
+	EstimatedTokens int64  `json:"estimatedTokens"`
+	Kind            string `json:"kind"`
+	Text            string `json:"text"`
+	CallID          string `json:"callId"`
+	ToolName        string `json:"toolName"`
+	Arguments       string `json:"arguments"`
+	Errored         bool   `json:"errored"`
 }
 
 type vizUsage struct {
@@ -260,8 +267,9 @@ type vizItem struct {
 	// Call is the 1-based API-call index for blocks of an assistant
 	// response, correlating the transcript with the cache chart.
 	Call int `json:"call,omitempty"`
-	// Est marks a raw chars/4 estimate. Everything else is calibrated
-	// against provider-reported usage (see the calibration pass in
+	// Est marks a raw estimate, of text and media, not yet measured by a call
+	// against the active context. Everything else is calibrated against
+	// provider-reported usage (see the calibration pass in
 	// buildContextVizSnapshot).
 	Est bool `json:"est,omitempty"`
 }
@@ -345,53 +353,76 @@ func vizLabel(text string, max int) string {
 const vizCacheMissSlack = 256
 
 // vizDistribute spreads a measured token budget over the given items
-// proportionally to their raw chars/4 estimates, marking them calibrated.
+// proportionally to their current weights, marking them calibrated.
 // The last item absorbs the rounding remainder so the group sums exactly to
 // the budget. Returns any budget that could not be attributed (no items).
-func vizDistribute(items []vizItem, idxs []int, budget int64) (unattributed int64) {
-	if len(idxs) == 0 {
+func vizDistribute(items []vizItem, budget int64) (unattributed int64) {
+	if len(items) == 0 {
 		return budget
 	}
-	if budget < 0 {
-		budget = 0
-	}
 	var estSum int64
-	for _, idx := range idxs {
-		estSum += items[idx].Tokens
+	for i := range items {
+		estSum += items[i].Tokens
 	}
 	var allocated int64
-	for j, idx := range idxs {
+	for i := range items {
 		var share int64
 		switch {
-		case j == len(idxs)-1:
+		case i == len(items)-1:
 			share = budget - allocated
 		case estSum > 0:
-			share = budget * items[idx].Tokens / estSum
+			share = budget * items[i].Tokens / estSum
 		default:
 			// All-empty blocks: split the budget evenly.
-			share = budget / int64(len(idxs))
+			share = budget / int64(len(items))
 		}
-		items[idx].Tokens = share
-		items[idx].Est = false
+		items[i].Tokens = share
+		items[i].Est = false
 		allocated += share
 	}
 	return 0
+}
+
+type vizCalibration struct {
+	windowStart  int // first item not covered by the last measurement
+	prevContext  int64
+	unattributed int64
+}
+
+func (c *vizCalibration) measure(items []vizItem, firstResponse int, usage vizUsage) {
+	occupied := usage.contextTokens()
+	input := occupied - usage.OutputTokens
+	if input < c.prevContext {
+		// Turning off thinking can drop thousands of tokens from the
+		// prefix. Recalibrate all prior items, including any pending input,
+		// without changing historical usage in the call chart.
+		*c = vizCalibration{}
+	} else if occupied == c.prevContext {
+		// No measured growth or output. Leave this window for the next call.
+		return
+	}
+	c.unattributed += vizDistribute(items[c.windowStart:firstResponse], input-c.prevContext)
+	c.unattributed += vizDistribute(items[firstResponse:], usage.OutputTokens)
+	c.prevContext = occupied
+	c.windowStart = len(items)
 }
 
 // buildContextVizSnapshot classifies a raw conversation into the snapshot the
 // web UI renders. Pure: everything it needs is in the vizConversation.
 //
 // Token accounting happens in two passes. Classification first sizes every
-// block with the engine's chars/4 heuristic. Then calibration reconciles
+// block with the engine's text and media estimates. Calibration reconciles
 // those estimates with the provider-reported usage on each API call: call k
 // occupies contextTokens_k, so the delta against call k-1 is the MEASURED
 // size of everything that entered context in between — the response's own
 // blocks get the call's exact outputTokens, and the prompt growth
 // (delta - output) is spread over the between-call blocks (prompts, tool
-// results) proportionally to their estimates. Only blocks after the last
-// call keep raw estimates (matching how the engine computes contextTokens),
-// so the classified total telescopes to the measured total and the
-// "unattributed" bucket stays honest — and small.
+// results) proportionally to their estimates. Calls retained by a compaction
+// measured the context it replaced, so they calibrate nothing. Only blocks no
+// later call has measured keep raw estimates: those after the last call, or
+// everything if there was none since the compaction (matching how the engine
+// computes contextTokens). So the classified total telescopes to the measured
+// total and the "unattributed" bucket stays honest — and small.
 func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	snap := &contextVizSnapshot{
 		Agent:         conv.Agent,
@@ -408,23 +439,16 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	if conv.ContextWindow != nil {
 		snap.ContextWindow = *conv.ContextWindow
 	}
-	if conv.AutoCompact {
-		snap.ReserveTokens = autoCompactReserveTokens
+	if conv.AutoCompact && conv.Threshold > 0 {
+		snap.ReserveTokens = max(0, snap.ContextWindow-max(conv.ContextTokens, conv.Threshold))
 	}
 
-	addItem := func(item vizItem) int {
+	addItem := func(item vizItem) {
 		item.Index = len(snap.Items)
 		item.Est = true
 		snap.Items = append(snap.Items, item)
-		return item.Index
 	}
-
-	// window collects the indexes of items not yet calibrated against a
-	// measured API call: the fixed context, then everything added since the
-	// last calibrated call.
-	var window []int
-	var prevContext int64 // occupied context as of the last calibrated call
-	var unattributed int64
+	var calibration vizCalibration
 
 	// Tool schemas ride along on every API call, before any message. The
 	// inventory is a second view of this same context, not additional tokens.
@@ -432,16 +456,15 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	if conv.Tools != "" {
 		item, index := snap.buildToolInventory(conv.Tools)
 		toolsByName = index
-		window = append(window, addItem(item))
+		addItem(item)
 	}
 
 	callIdx := 0
 	callTool := map[string]string{}
 	var prevCache *vizUsage
-	for _, msg := range conv.Messages {
+	for i, msg := range conv.Messages {
 		isCall := msg.Role == "ASSISTANT" && msg.TokenUsage.hasTokens()
 		firstItem := len(snap.Items)
-		var responseItems []int
 		for _, block := range msg.Content {
 			item := vizItem{
 				Role: msg.Role,
@@ -452,18 +475,16 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 				switch msg.Role {
 				case "SYSTEM":
 					item.Category = vizCatSystem
-				case "ASSISTANT":
+				case "ASSISTANT", "SUMMARY":
 					item.Category = vizCatAssistant
 				default:
 					item.Category = vizCatUser
 				}
 				item.Label = vizLabel(block.Text, 120)
-				item.Tokens = vizEstimateTokens(len(block.Text))
 				item.Text = block.Text
 			case "THINKING":
 				item.Category = vizCatThinking
 				item.Label = vizLabel(block.Text, 120)
-				item.Tokens = vizEstimateTokens(len(block.Text))
 				item.Text = block.Text
 			case "TOOL_CALL":
 				if i, ok := toolsByName[block.ToolName]; ok {
@@ -473,7 +494,6 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 				item.Category = vizCatToolCall
 				item.ToolName = block.ToolName
 				item.Label = block.ToolName
-				item.Tokens = vizEstimateTokens(len(block.ToolName) + len(block.Arguments))
 				item.Text = block.Arguments
 			case "TOOL_RESULT":
 				toolName := callTool[block.CallID]
@@ -487,26 +507,24 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 					toolName = "tool"
 				}
 				item.Label = toolName + " → " + vizLabel(block.Text, 80)
-				item.Tokens = vizEstimateTokens(len(block.Text))
 				item.Text = block.Text
 				item.Errored = block.Errored
+			case "IMAGE":
+				item.Category = vizCatUser
+				item.Label = block.Kind
 			default:
-				// Future block kinds (images, audio): keep them visible
-				// rather than silently dropping context.
 				item.Category = vizCatOverhead
 				item.Label = block.Kind
-				item.Tokens = vizEstimateTokens(len(block.Text) + len(block.Arguments))
 				item.Text = block.Text
+			}
+			item.Tokens = block.EstimatedTokens
+			if item.Tokens == 0 {
+				item.Tokens = vizEstimateTokens(len(block.Text) + len(block.ToolName) + len(block.Arguments))
 			}
 			if isCall {
 				item.Call = callIdx + 1
 			}
-			idx := addItem(item)
-			if isCall {
-				responseItems = append(responseItems, idx)
-			} else {
-				window = append(window, idx)
-			}
+			addItem(item)
 		}
 		if !isCall {
 			continue
@@ -535,28 +553,18 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 			prevCache = &usage
 		}
 		snap.Calls = append(snap.Calls, call)
-
-		// Calibrate: this call measured the occupied context, so the growth
-		// since the last calibrated call is the measured size of the window
-		// plus this response. The response's own blocks are measured exactly
-		// (outputTokens); the rest of the growth is the prompt-side content.
-		occupied := msg.TokenUsage.contextTokens()
-		delta := occupied - prevContext
-		if delta <= 0 {
-			// The context did not measurably grow (unusual: e.g. restored
-			// history with partial usage). Keep this window's raw estimates
-			// and let a later call's delta cover it.
-			window = append(window, responseItems...)
-			continue
+		// Retained calls measured the old prefix. Keep them on the cache
+		// chart, but let the first fresh call calibrate their items.
+		if i >= conv.Retained {
+			calibration.measure(snap.Items, firstItem, msg.TokenUsage)
 		}
-		prevContext = occupied
-		outBudget := min(msg.TokenUsage.OutputTokens, delta)
-		unattributed += vizDistribute(snap.Items, window, delta-outBudget)
-		unattributed += vizDistribute(snap.Items, responseItems, outBudget)
-		window = window[:0]
 	}
 
-	// Total per category from the (now calibrated) items.
+	snap.totalCategories(calibration.unattributed)
+	return snap
+}
+
+func (snap *contextVizSnapshot) totalCategories(unattributed int64) {
 	totals := map[string]int64{}
 	for _, item := range snap.Items {
 		totals[item.Category] += item.Tokens
@@ -571,7 +579,7 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 	// genuine unattributed overhead -- e.g. provider-side wrapping the
 	// usage numbers report but no block accounts for. Keep it visible
 	// rather than hiding it.
-	if gap := int64(conv.ContextTokens) - snap.ClassifiedTokens; gap > 0 {
+	if gap := int64(snap.ContextTokens) - snap.ClassifiedTokens; gap > 0 {
 		totals[vizCatOverhead] += gap
 		snap.ClassifiedTokens += gap
 	}
@@ -579,8 +587,6 @@ func buildContextVizSnapshot(conv *vizConversation) *contextVizSnapshot {
 		cat.Tokens = totals[cat.ID]
 		snap.Categories = append(snap.Categories, cat)
 	}
-
-	return snap
 }
 
 func (snap *contextVizSnapshot) buildToolInventory(definitions string) (vizItem, map[string]int) {
@@ -653,7 +659,6 @@ func (s *LLMSession) fetchContextVizConversation(ctx context.Context) (*vizConve
 	}
 	conv := res.Node
 	conv.Agent = target.Name()
-	conv.AutoCompact = target.ShouldAutocompact()
 	return &conv, nil
 }
 

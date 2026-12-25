@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/dagger/dagger/core"
@@ -34,6 +35,36 @@ func TestAgentCrossSessionViews(t *testing.T) {
 				require.NotContains(t, field.Description, text, name)
 			}
 		}
+	}
+}
+
+func TestCompactionViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34", "v1.0.0", "v1.0.1"} {
+		_, srv := newNestingTestServer(t, view)
+		schema := srv.SchemaForView(view)
+		available := view == "v1.0.1"
+		// Field order contributes to the digests of generated clients.
+		var messageFields []string
+		for _, field := range schema.Types["LLMMessage"].Fields {
+			messageFields = append(messageFields, field.Name)
+		}
+		want := []string{"id", "origin", "role", "content", "tokenUsage"}
+		if available {
+			want = slices.Insert(want, 1, "compacted")
+		}
+		require.Equal(t, want, messageFields, view)
+		require.Equal(t, "The role that produced this message.", schema.Types["LLMMessage"].Fields.ForName("role").Description)
+		require.Equal(t, "The message's content blocks, in the order the model produced them.", schema.Types["LLMMessage"].Fields.ForName("content").Description)
+		if !available {
+			require.Equal(t, "The full message history, as structured messages.", schema.Types["LLM"].Fields.ForName("messages").Description)
+			require.Equal(t, "Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.", schema.Types["LLMMessage"].Fields.ForName("tokenUsage").Description)
+		}
+		for _, name := range []string{"Agent", "LLM"} {
+			fields := schema.Types[name].Fields
+			require.Equal(t, available, fields.ForName("compact") != nil)
+			require.Equal(t, available, fields.ForName("messages").Arguments.ForName("includeCompacted") != nil)
+		}
+		require.Equal(t, available, schema.Types["LLMMessageRole"].EnumValues.ForName("SUMMARY") != nil)
 	}
 }
 
@@ -193,7 +224,9 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 		last := msgs[len(msgs)-1].Self()
 		require.Equal(t, core.LLMMessageRoleUser, last.Role, reader.name)
 		require.Equal(t, "remember forty-two", last.TextContent(), reader.name)
-		require.NotNil(t, last.TokenUsage, "%s: tokenUsage is non-null, like LLM.messages", reader.name)
+		var lastUsage dagql.ObjectResult[*core.LLMTokenUsage]
+		require.NoError(t, reader.srv.Select(reader.ctx, msgs[len(msgs)-1], &lastUsage, dagql.Selector{Field: "tokenUsage"}))
+		require.NotNil(t, lastUsage.Self(), "%s: tokenUsage is non-null, like LLM.messages", reader.name)
 
 		// Each message is addressable, as the generated clients need: they
 		// select its ID and load it back.
@@ -208,7 +241,7 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 
 		var transcript string
 		require.NoError(t, reader.srv.Select(reader.ctx, reader.agent, &transcript, dagql.Selector{Field: "transcript"}), reader.name)
-		require.Equal(t, ownerSnapshot.Self().Transcript(), transcript, reader.name)
+		require.Equal(t, ownerSnapshot.Self().Transcript(false), transcript, reader.name)
 		require.Contains(t, transcript, "[User]: remember forty-two", reader.name)
 
 		var lastReply string
@@ -248,6 +281,46 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	require.NoError(t, arsA.Reseed(ctxA, worker, ownerSnapshot))
 	require.Equal(t, "remember forty-two", lastText(ctxB, srvB, remote))
 	require.Equal(t, before, lastMessageDigest(t, ctxB, srvB, remote))
+
+	// Full history is also a data-only read, keyed separately from active
+	// context even when both are read from the same committed conversation.
+	var compacted dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srvA.Select(ctxA, ownerSnapshot, &compacted, dagql.Selector{
+		Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("first")}},
+	}, dagql.Selector{
+		Field: "withCompactionSummary", Args: []dagql.NamedInput{{Name: "summary", Value: dagql.String("second")}},
+	}))
+	require.NoError(t, arsA.Reseed(ctxA, worker, compacted))
+	var full, active dagql.Array[*core.LLMMessage]
+	require.NoError(t, srvB.Select(ctxB, remote, &full, dagql.Selector{
+		Field: "messages", Args: []dagql.NamedInput{{Name: "includeCompacted", Value: dagql.Boolean(true)}},
+	}))
+	require.NoError(t, srvB.Select(ctxB, remote, &active, dagql.Selector{Field: "messages"}))
+	require.Len(t, full, len(active)+1)
+	require.Equal(t, "first", full[len(full)-2].TextContent())
+	require.True(t, full[len(full)-2].Compacted)
+	require.Equal(t, core.LLMMessageRoleSummary, full[len(full)-1].Role)
+	for includeCompacted, want := range map[bool]string{
+		false: "[Summary]: second\n\n[User]: remember forty-two",
+		true:  "[User]: remember forty-two\n\n[Summary]: first\n\n[Summary]: second",
+	} {
+		read := dagql.Selector{Field: "transcript", Args: []dagql.NamedInput{{Name: "includeCompacted", Value: dagql.Boolean(includeCompacted)}}}
+		for name, sels := range map[string][]dagql.Selector{"Agent": {read}, "LLM": {{Field: "snapshot"}, read}} {
+			var transcript string
+			if name == "Agent" {
+				require.NoError(t, srvB.Select(ctxB, remote, &transcript, sels...))
+				require.Equal(t, want, transcript, "another session")
+			}
+			require.NoError(t, srvA.Select(ctxA, own, &transcript, sels...))
+			require.Equal(t, want, transcript, name)
+		}
+	}
+	var foreignEdit core.AgentID
+	err = srvB.Select(ctxB, remote, &foreignEdit, dagql.Selector{Field: "compact"})
+	require.ErrorContains(t, err, "owned by another session")
+	require.Equal(t, "second", active[len(active)-2].TextContent())
+	require.Equal(t, "remember forty-two", active[len(active)-1].TextContent())
+	require.Equal(t, core.AgentStatePaused, ownerRT.State())
 
 	// The agent dies with its session: lookups fail, and a held reference
 	// reports that rather than an idle agent.
