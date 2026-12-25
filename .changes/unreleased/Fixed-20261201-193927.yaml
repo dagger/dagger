@@ -1,0 +1,11 @@
+kind: Fixed
+body: |-
+    Importing a host directory now clears the group write bit of its files and
+    directories, unless they are world-writable. That bit usually comes from the
+    umask a checkout was made under, so a checkout under umask 002 (`0664`,
+    `0775`) now gets the same digest as one under umask 022 (`0644`, `0755`) and
+    shares its cached results.
+time: 2026-12-01T19:39:27.000000000Z
+custom:
+    Author: imharjot
+    PR: "15308"
