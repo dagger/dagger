@@ -640,11 +640,13 @@ func copyEntrypointDir(sourceDir string) (_ string, rerr error) {
 	return dir, nil
 }
 
+const entrypointInterfaceFile = "__module_entrypoint.dang"
+
 // runCopiedEntrypoint installs the entrypoint interface in dir, a copy from
 // copyEntrypointDir, and runs it.
 func runCopiedEntrypoint(ctx context.Context, dir string, sources bool) (dang.ValueScope, error) {
 	ctx = withDangSyntaxCache(ctx)
-	contractPath := filepath.Join(dir, "__module_entrypoint.dang")
+	contractPath := filepath.Join(dir, entrypointInterfaceFile)
 	contract, err := os.OpenFile(contractPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("install module entrypoint interface: %w", err)
