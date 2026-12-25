@@ -162,7 +162,7 @@ func TestMediaToolResultSelectors(t *testing.T) {
 	media := &LLMContentBlock{Kind: LLMContentImage, MIMEType: "image/png", Data: []byte("image")}
 	msg := &LLMMessage{Role: LLMMessageRoleUser, Content: []*LLMContentBlock{{Kind: LLMContentToolResult, CallID: "call-1", Text: "caption", Content: []*LLMContentBlock{media}}}}
 	t.Run("attached", func(t *testing.T) {
-		sels, err := toolResultSelectors(nil, []*LLMMessage{msg}, nil)
+		sels, err := toolResultSelectors(nil, []*LLMMessage{msg}, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, sels, 1)
 		require.Equal(t, "withToolResult", sels[0].Field)
@@ -172,7 +172,7 @@ func TestMediaToolResultSelectors(t *testing.T) {
 		require.Equal(t, media.Data, inputs[0].Value.Data.Value)
 	})
 	t.Run("continuation", func(t *testing.T) {
-		sels, err := toolResultSelectors(&LLM{}, []*LLMMessage{msg}, map[string]string{"call-1": "reload"})
+		sels, err := toolResultSelectors(&LLM{}, []*LLMMessage{msg}, map[string]string{"call-1": "reload"}, nil)
 		require.NoError(t, err)
 		require.Equal(t, "withContent", sels[0].Field)
 		inputs := sels[0].Args[0].Value.(dagql.ArrayInput[dagql.InputObject[LLMContentBlockInput]])
