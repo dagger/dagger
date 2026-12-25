@@ -75,7 +75,7 @@ func TestRunArtifactItemsStartsInRankOrder(t *testing.T) {
 		{ID: core.ID("c"), URI: "c", StartRank: 3},
 		{ID: core.ID("d"), URI: "d", StartRank: 1},
 	}
-	results, err := runArtifactItems(t.Context(), dag, items, false, 1)
+	results, err := runArtifactItems(t.Context(), dag, items, false, 1, nil)
 	require.NoError(t, err)
 	for i, result := range results {
 		require.Nil(t, result.Error, "item %d", i)
