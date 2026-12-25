@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  The refusal to install a second module for an SDK that is already provided suggests `dagger mod update`.
+time: 2026-12-12T14:07:19.000000000Z
+custom:
+    Author: Neirda24
+    PR: "15485"

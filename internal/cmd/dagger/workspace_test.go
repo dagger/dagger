@@ -101,6 +101,18 @@ func TestUpdateMovedToLockUpdate(t *testing.T) {
 	}
 }
 
+func TestDevelopRemoved(t *testing.T) {
+	cmd, args, err := rootCmd.Find([]string{"develop"})
+	require.NoError(t, err)
+	require.Same(t, developAliasCmd, cmd)
+	require.Empty(t, args)
+	require.True(t, cmd.Hidden)
+	require.True(t, cmd.DisableFlagParsing)
+	for _, args := range [][]string{nil, {"--sdk", "go"}, {"--recursive", "--source", "."}} {
+		require.EqualError(t, cmd.RunE(cmd, args), "dagger develop has been removed; use dagger generate to regenerate SDK code")
+	}
+}
+
 func TestWorkspaceUpdateMovedToLockUpdate(t *testing.T) {
 	for _, command := range []string{"workspace", "ws"} {
 		cmd, args, err := rootCmd.Find([]string{command, "update"})

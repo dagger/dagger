@@ -276,7 +276,7 @@ func moduleInitSuccessMessage(name, modulePath string, plan workspace.ModuleInit
 		if plan.Main {
 			return fmt.Sprintf("Automatically installed module %q as the workspace main.\n", name)
 		}
-		return fmt.Sprintf("Automatically installed module %q.\n", name)
+		return fmt.Sprintf("Automatically installed module %q.\nNot the workspace main: call it with dagger call %s FUNCTION.\n", name, name)
 	}
 	message := fmt.Sprintf("Installed module %q.\n", name)
 	if plan.AutomaticMain {
