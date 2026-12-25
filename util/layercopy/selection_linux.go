@@ -14,20 +14,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// SelectionOptions controls access to a directory selection's source.
-type SelectionOptions struct {
-	Source SelectionSource
-}
-
-// SelectionSource supplies pinned entries from a logical filesystem. Open
-// must confine access and return an O_PATH descriptor without following the
-// final link. A held parent permits a one-component child open. Children
-// adds mountpoints to names read from the pinned directory.
-type SelectionSource interface {
-	Open(name string, parent *os.Root) (*os.File, error)
-	Children(name string, names []string) ([]string, error)
-}
-
 // CopySelection copies a directory to the destination root. It repairs links
 // that would break when the parent is removed, and preserves other links,
 // including links that already have no target. The source is a mounted view
