@@ -1,0 +1,6 @@
+kind: Fixed
+body: Fix an IndexError when a function parameter is named `_`
+time: 2026-12-10T05:58:09Z
+custom:
+    Author: sajdakabir
+    PR: "15452"
