@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -32,6 +34,24 @@ func TestCloudChecksCommandAndHiddenAlias(t *testing.T) {
 	}
 	require.NotContains(t, renderHelp(t, cloudCheckCmd), "ALIASES")
 	require.NotContains(t, renderHelp(t, cloudCmd), "checks, check")
+}
+
+func TestCloudChecksListTokenOrg(t *testing.T) {
+	startFakeCloudChecks(t, func(operation string, variables map[string]any) string {
+		if operation == "GetModuleChecks" && variables["org"] == "acme" {
+			return `{"org":{"moduleChecks":[]}}`
+		}
+		return ""
+	})
+	daggerCloudWithConfig(t, []string{"DAGGER_CLOUD_TOKEN=dag_acme_secret", "DAGGER_CLOUD_URL=" + os.Getenv("DAGGER_CLOUD_URL")},
+		[]string{"cloud", "checks", "list", "-W", "github.com/acme/project@main"},
+		map[string]string{"credentials.json": `{"access_token":"local"}`, "org.json": `{"name":"other"}`},
+		func(t *testing.T, err error, out, stderr *bytes.Buffer) {
+			require.NoError(t, err, stderr.String())
+			require.Equal(t, 1, strings.Count(stderr.String(), "Using DAGGER_CLOUD_TOKEN"))
+			require.NotContains(t, stderr.String(), "secret")
+			require.NotContains(t, out.String(), "DAGGER_CLOUD_TOKEN")
+		})
 }
 
 func TestCloudChecksCommandPrompt(t *testing.T) {
@@ -76,6 +96,7 @@ func TestCloudChecksPrerequisiteCommands(t *testing.T) {
 // the operation's data or "" for an unexpected operation, and records the
 // operations it served.
 type fakeCloudChecks struct {
+	mu         sync.Mutex
 	operations []string
 	variables  map[string]map[string]any
 }
@@ -104,6 +125,8 @@ func startFakeCloudChecks(t *testing.T, respond func(operation string, variables
 				operation = "OrgByName"
 			}
 		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
 		fake.operations = append(fake.operations, operation)
 		fake.variables[operation] = request.Variables
 		response := respond(operation, request.Variables)
@@ -143,6 +166,8 @@ func runCloudChecksOn(t *testing.T, enabled bool, repo string) (string, error) {
 // UpdateOrgRepoSettings sent.
 func requireRepoSetting(t *testing.T, fake *fakeCloudChecks, org string, want map[string]any) {
 	t.Helper()
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
 	variables := fake.variables["UpdateOrgRepoSettings"]
 	require.NotNil(t, variables, "UpdateOrgRepoSettings was not called")
 	require.Equal(t, org, variables["org"])
