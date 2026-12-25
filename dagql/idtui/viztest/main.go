@@ -879,3 +879,18 @@ func (v *Viztest) LogWithChildren(ctx context.Context) string {
 		Sync(ctx)
 	return "This is the result of the call."
 }
+
+// ListElementArg passes an element of a list a core call returned to
+// another call, which renders it as an index on the list's selector.
+// +cache="session"
+func (*Viztest) ListElementArg(ctx context.Context) (string, error) {
+	items, err := dag.JSON().WithContents(`["first","second"]`).AsArray(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(items) != 2 {
+		return "", fmt.Errorf("expected 2 items, got %d", len(items))
+	}
+	picked, err := dag.JSON().WithField([]string{"picked"}, &items[1]).Contents(ctx)
+	return string(picked), err
+}
