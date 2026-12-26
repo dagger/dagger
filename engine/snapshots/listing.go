@@ -796,13 +796,12 @@ func listingContents(ctx context.Context, cs content.Provider, listing ocispecs.
 	}
 	defer rc.Close()
 	contentType := listingContentType(listing)
-	var contents []ocispecs.Descriptor
-	seen := map[digest.Digest]bool{}
+	var named namedContents
 	tr := tar.NewReader(rc)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return contents, nil
+			return named.descs, nil
 		}
 		if err != nil {
 			return nil, errors.Wrapf(err, "read listing %s", listing.Digest)
@@ -811,11 +810,28 @@ func listingContents(ctx context.Context, cs content.Provider, listing ocispecs.
 		if err != nil {
 			return nil, errors.Wrapf(err, "listing %s", listing.Digest)
 		}
-		if ok && !seen[desc.Digest] {
-			seen[desc.Digest] = true
-			contents = append(contents, desc)
+		if ok {
+			named.add(desc)
 		}
 	}
+}
+
+// namedContents is the content blobs a listing's entries name, in the order
+// it first names them, each once.
+type namedContents struct {
+	descs []ocispecs.Descriptor
+	seen  map[digest.Digest]bool
+}
+
+func (n *namedContents) add(desc ocispecs.Descriptor) {
+	if n.seen[desc.Digest] {
+		return
+	}
+	if n.seen == nil {
+		n.seen = map[digest.Digest]bool{}
+	}
+	n.seen[desc.Digest] = true
+	n.descs = append(n.descs, desc)
 }
 
 // contentOf returns the content blob an entry of a listing names, if any.
@@ -886,6 +902,10 @@ type listingTar struct {
 	// files and fileBytes count the regular files the rebuilt tar has held
 	// so far, and their bytes (writeExpandedListing).
 	files, fileBytes atomic.Int64
+	// named is the content blobs the rebuild has read an entry for. It is
+	// the listing's, whole, once the whole tar has been read; read it only
+	// after Close.
+	named namedContents
 }
 
 // errListingTarClosed stops a rebuild nothing reads any more.
@@ -941,7 +961,7 @@ func listingContentType(listing ocispecs.Descriptor) string {
 // for: each entry whose body is a content blob gets its size back and its
 // body from the blob, which must be in cs, and loses the PAX records that
 // named it. Every other entry is the listing's. It counts each regular file
-// it writes, and its bytes, in l.
+// it writes, and its bytes, in l, and collects there the blobs it names.
 func writeExpandedListing(ctx context.Context, w io.Writer, listing io.Reader, cs content.Provider, contentType string, l *listingTar) error {
 	tr := tar.NewReader(listing)
 	tw := tar.NewWriter(w)
@@ -972,6 +992,7 @@ func writeExpandedListing(ctx context.Context, w io.Writer, listing io.Reader, c
 			}
 			continue
 		}
+		l.named.add(desc)
 		raw, err := strconv.ParseInt(hdr.PAXRecords[paxContentRaw], 10, 64)
 		if err != nil {
 			return errors.Wrapf(err, "entry %s has an invalid size", hdr.Name)

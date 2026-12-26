@@ -213,7 +213,7 @@ func (cm *snapshotManager) importLayer(
 			_ = mut.Release(context.WithoutCancel(ctx))
 		}
 	}()
-	if err := cm.applyLayer(ctx, mut, desc, chainMode, clock, false); err != nil {
+	if _, err := cm.applyLayer(ctx, mut, desc, chainMode, clock, false); err != nil {
 		return nil, err
 	}
 
@@ -247,7 +247,7 @@ func (cm *snapshotManager) acquireImportLock(ctx context.Context, key string, cl
 // acquireDecodeSlot takes one of the manager's decode slots, adding the wait
 // to the clock's timing and profile, and returns what gives it back, which
 // can be called more than once. A chain import takes one for each layer's
-// apply, and one to read each listing's contents, so that no more layers than
+// apply, and one for each listing it reads for its contents, so that no more layers than
 // the slots hold a decoder and the buffers of an apply at once, whatever the
 // imports they belong to.
 //
@@ -400,23 +400,25 @@ func (cm *snapshotManager) acquireApplySlot(ctx context.Context, chainMode bool,
 	return cm.acquireDecodeSlot(ctx, clock)
 }
 
-// applyLayer applies desc's blob to mut. apart says mut was prepared with no
-// parent for a rebase on commit (cm.applyLayersApart): its directory is then
-// written in place, with the layer's whiteouts as overlay whiteouts, as it is
-// for a snapshot with parents.
-func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc ocispecs.Descriptor, chainMode bool, clock importClock, apart bool) error {
+// applyLayer applies desc's blob to mut, and returns the content blobs a
+// listing's apply read, which are the ones it names; nothing for a layer that
+// is no listing. apart says mut was prepared with no parent for a rebase on
+// commit (cm.applyLayersApart): its directory is then written in place, with
+// the layer's whiteouts as overlay whiteouts, as it is for a snapshot with
+// parents.
+func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc ocispecs.Descriptor, chainMode bool, clock importClock, apart bool) ([]ocispecs.Descriptor, error) {
 	release, err := cm.acquireApplySlot(ctx, chainMode, clock)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer release()
 	mountable, err := mut.Mount(ctx, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mounts, unmount, err := mountable.Mount()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if apart {
 		mounts = upperOverlay(mounts)
@@ -446,12 +448,12 @@ func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc 
 	case IsListing(desc):
 		if cm.applyFrom == nil {
 			_ = unmount()
-			return chainError(ctx, chainMode, desc, "apply", errors.New("the engine has no applier for a listing"))
+			return nil, chainError(ctx, chainMode, desc, "apply", errors.New("the engine has no applier for a listing"))
 		}
 		listing, err = openListingTar(ctx, cm.ContentStore, desc)
 		if err != nil {
 			_ = unmount()
-			return chainError(ctx, chainMode, desc, "apply", err)
+			return nil, chainError(ctx, chainMode, desc, "apply", err)
 		}
 		applier = cm.applyFrom(aheadProvider{digest: desc.Digest, tar: listing})
 		applyDesc = ocispecs.Descriptor{MediaType: ocispecs.MediaTypeImageLayer, Digest: desc.Digest, Size: desc.Size}
@@ -459,7 +461,7 @@ func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc 
 		ahead, err = cm.decompressAhead(ctx, desc)
 		if err != nil {
 			_ = unmount()
-			return chainError(ctx, chainMode, desc, "apply", err)
+			return nil, chainError(ctx, chainMode, desc, "apply", err)
 		}
 		applier = cm.applyFrom(aheadProvider{digest: desc.Digest, tar: ahead})
 		applyDesc = ocispecs.Descriptor{MediaType: ocispecs.MediaTypeImageLayer, Digest: desc.Digest, Size: desc.Size}
@@ -502,7 +504,7 @@ func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc 
 	}
 	if err != nil {
 		_ = unmount()
-		return chainError(ctx, chainMode, desc, "apply", err)
+		return nil, chainError(ctx, chainMode, desc, "apply", err)
 	}
 	// The snapshot is found again by diffID, so its content must be the
 	// diffID's, as containerd's unpacker also requires.
@@ -512,7 +514,7 @@ func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc 
 	}
 	if err != nil {
 		_ = unmount()
-		return chainError(ctx, chainMode, desc, "apply", err)
+		return nil, chainError(ctx, chainMode, desc, "apply", err)
 	}
 	if unpack != nil {
 		// a successful apply consumed the whole blob even if the
@@ -520,7 +522,12 @@ func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc 
 		unpack.Update(desc.Size)
 		unpack.Finish()
 	}
-	return unmount()
+	var named []ocispecs.Descriptor
+	if listing != nil {
+		// The diff ID matched, so the whole tar was rebuilt.
+		named = listing.named.descs
+	}
+	return named, unmount()
 }
 
 type trustedLayerKey struct{}

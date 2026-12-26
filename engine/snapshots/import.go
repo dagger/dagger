@@ -158,6 +158,7 @@ func (cm *snapshotManager) importChainApart(ctx context.Context, chain *ExportCh
 	}
 	applyCtx, cancel := context.WithCancelCause(ctx)
 	results := make([]chan appliedLayer, len(chain.Layers))
+	carried := make([]carriedBlob, len(chain.Layers))
 	next := first
 	defer func() {
 		cancel(nil)
@@ -172,8 +173,11 @@ func (cm *snapshotManager) importChainApart(ctx context.Context, chain *ExportCh
 			ahead.fill(ctx, next)
 			ch := make(chan appliedLayer, 1)
 			results[next] = ch
+			if IsContent(chain.Layers[next].Descriptor) {
+				carried[next].done = make(chan struct{})
+			}
 			go func(j int, held *contentFetch) {
-				ch <- cm.applyChainLayer(applyCtx, chain, j, chainIDs[j], held)
+				ch <- cm.applyChainLayer(applyCtx, chain, j, chainIDs[j], held, carried[:j+1])
 			}(next, ahead.take(next))
 		}
 		applied := <-results[i]
@@ -238,10 +242,18 @@ func chainIDsFrom(chain *ExportChain) ([]digest.Digest, error) {
 // layer, which this import then reuses: it applies nothing. held is the
 // layer's download started ahead, if any, which it lets go of. A chain whose
 // blobs arrive by chain.Await waits for the layer's before taking the lock.
-func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportChain, i int, chainID digest.Digest, held *contentFetch) (applied appliedLayer) {
+//
+// carried is the chain's content blobs as far as entry i. A listing whose
+// blobs may not all be in (carriedIn) is read for the ones it names, which
+// are fetched before its apply; otherwise its apply reads it once and finds
+// them there.
+func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportChain, i int, chainID digest.Digest, held *contentFetch, carried []carriedBlob) (applied appliedLayer) {
 	desc := chain.Layers[i].Descriptor
 	clock := importClock{timing: &applied.timing, prof: wcprof.Enabled(ctx)}
 	defer cm.dropFetch(ctx, held)
+	if IsContent(desc) {
+		defer close(carried[i].done)
+	}
 	if applied.err = cm.awaitLayer(ctx, chain, i); applied.err != nil {
 		return applied
 	}
@@ -250,6 +262,7 @@ func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportCha
 	if IsContent(desc) {
 		if cm.chainLocalPrefix(ctx, chain) <= i {
 			applied.err = cm.fetchLayerContent(ctx, desc, chain.Provider, true, &chainLayer{owner: chain, ahead: held}, clock)
+			carried[i].fetched = applied.err == nil
 		}
 		return applied
 	}
@@ -263,8 +276,11 @@ func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportCha
 	if applied.err = cm.fetchLayerContent(ctx, desc, chain.Provider, true, &chainLayer{owner: chain, ahead: held}, clock); applied.err != nil {
 		return applied
 	}
-	if applied.contents, applied.err = cm.fetchListingContents(ctx, desc, chain.Provider, true, &chainLayer{owner: chain}, clock); applied.err != nil {
-		return applied
+	fetchNamed := IsListing(desc) && !carriedIn(ctx, chain, carried, i)
+	if fetchNamed {
+		if applied.contents, applied.err = cm.fetchListingContents(ctx, desc, chain.Provider, true, &chainLayer{owner: chain}, clock); applied.err != nil {
+			return applied
+		}
 	}
 	mut, err := cm.New(ctx, nil, nil, WithDescription(fmt.Sprintf("import snapshot layer %s", desc.Digest)))
 	if err != nil {
@@ -272,13 +288,69 @@ func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportCha
 		return applied
 	}
 	applyCtx, implicit := withImplicitDirs(ctx)
-	if applied.err = cm.applyLayer(applyCtx, mut, desc, true, clock, true); applied.err != nil {
+	named, err := cm.applyLayer(applyCtx, mut, desc, true, clock, true)
+	if err != nil {
 		_ = mut.Release(context.WithoutCancel(ctx))
+		applied.err = err
 		return applied
+	}
+	if !fetchNamed {
+		applied.contents = named
+		cm.contentMemo.noteAll(named)
 	}
 	applied.mut = mut
 	applied.implicit = implicit.dirs
 	return applied
+}
+
+// carriedBlob is what a chain imported apart knows of one of its content
+// blobs, at the blob's own entry. done, nil for an entry that isn't imported
+// apart, closes once the import is through with the entry. fetched, set
+// before that, says the blob is in the content store, pinned to the import's
+// lease.
+type carriedBlob struct {
+	done    chan struct{}
+	fetched bool
+}
+
+// carriedIn reports whether every content blob chain carries before layer i
+// has been fetched by this import. It waits for those directly before the
+// layer, which its listing is the first to name, and for no earlier one: a
+// listing must not wait for the download of a blob it may not name.
+func carriedIn(ctx context.Context, chain *ExportChain, carried []carriedBlob, i int) bool {
+	directly := true
+	for k := i - 1; k >= 0; k-- {
+		if !IsContent(chain.Layers[k].Descriptor) {
+			directly = false
+			continue
+		}
+		blob := &carried[k]
+		if blob.done == nil {
+			return false
+		}
+		select {
+		case <-blob.done:
+		default:
+			if !directly {
+				return false
+			}
+			var wait *wcprof.Wait
+			if wcprof.Enabled(ctx) {
+				wait = wcprof.BeginWaitIdent(ctx, "snapshots.carriedBlob", wcprof.WaitReasonIO)
+			}
+			select {
+			case <-blob.done:
+			case <-ctx.Done():
+				wait.End()
+				return false
+			}
+			wait.End()
+		}
+		if !blob.fetched {
+			return false
+		}
+	}
+	return true
 }
 
 // errApplyInOrder is what commitAppliedLayer returns for a layer whose

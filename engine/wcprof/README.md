@@ -135,11 +135,13 @@ Current hook points:
   digest as ident and its size in bytes, and a lock wait on
   `snapshots.importLayer`. A layer whose blob the import awaits from another
   source (a chain's `Await`) is an `io` wait on `snapshots.awaitLayer:<digest>`
-  for as long as it waits. Each metadata write transaction the snapshot
-  manager makes, as when it attaches a lease to a snapshot and its parents,
-  is an `internal` op `snapshot.metadata.write`, like a containerd
-  snapshotter call's, from asking for the database's single writer to the
-  commit's end.
+  for as long as it waits. A listing that waits for the content blobs its
+  chain carries directly before it, to apply without reading them out of it
+  first, is an `io` wait on `snapshots.carriedBlob`. Each metadata write
+  transaction the snapshot manager makes, as when it attaches a lease to a
+  snapshot and its parents, is an `internal` op `snapshot.metadata.write`,
+  like a containerd snapshotter call's, from asking for the database's single
+  writer to the commit's end.
 - `engine/snapshots` owner leases: `AttachLease` and `RemoveLease` record a
   lock wait on `snapshots.snapshotManager.mu` when another holder blocks the
   manager's lock (`wcprof.Lock`), as do a chain import's index lookups, its layer reuse
