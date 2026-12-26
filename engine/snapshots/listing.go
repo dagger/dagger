@@ -943,6 +943,15 @@ func openListingTar(ctx context.Context, cs content.Provider, listing ocispecs.D
 
 func (l *listingTar) Read(p []byte) (int, error) { return l.r.Read(p) }
 
+// names is the content blobs the listing names, once its whole tar has been
+// read and it is closed. A layer with no listing, a nil l, names none.
+func (l *listingTar) names() []ocispecs.Descriptor {
+	if l == nil {
+		return nil
+	}
+	return l.named.descs
+}
+
 // Close stops the rebuild and waits for it to end.
 func (l *listingTar) Close() {
 	l.r.CloseWithError(errListingTarClosed)
