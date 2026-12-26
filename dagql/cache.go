@@ -6787,17 +6787,21 @@ type OperationCompletedElsewhere interface{ OperationCompletedElsewhere() bool }
 // result merged from another engine's record of an operation that completed
 // there has nothing left to complete either: its sync returns at once, and
 // its content comes when something reads it, downloaded or computed as any
-// read of the result gets it. A result that keeps its receiver's parts but
+// read of the result gets it. A result that holds its receiver's parts but
 // its own (PersistedPartDelegator), as a Container's withEnvVariable does,
 // has its own parts for its operation: its sync completes them and syncs the
-// receiver, by the same Sync, and the parts it keeps of the receiver come as
-// the receiver's would. Any other result evaluates as Evaluate does.
+// receiver, by the same Sync, and the parts it holds of the receiver come as
+// the receiver's would. One whose call drops or covers a part of its
+// receiver, as a Container's withoutMount does, syncs the receiver only when
+// a receiver below it completed elsewhere, because a sync of a receiver
+// pending here would make that part too. Otherwise, as any other result, it
+// evaluates as Evaluate does, which computes only the parts it holds.
 func (c *Cache) Sync(ctx context.Context, res AnyResult) error {
 	if CompletedElsewhere(res) {
 		return nil
 	}
-	receiver, own, ok := c.delegatedSync(ctx, res)
-	if !ok {
+	receiver, own, every, ok := c.delegatedSync(ctx, res)
+	if !ok || !every && !c.completedElsewhereBelow(ctx, receiver) {
 		return c.Evaluate(ctx, res)
 	}
 	if len(own) > 0 {
@@ -6808,37 +6812,51 @@ func (c *Cache) Sync(ctx context.Context, res AnyResult) error {
 	return c.Sync(ctx, receiver)
 }
 
-// delegatedSync is, for a result whose family says it keeps its receiver's
-// parts but own (PersistedPartDelegator), the receiver and those own parts.
-// It reports false for any other result, and for one whose receiver it can't
-// load, which then evaluates whole.
-func (c *Cache) delegatedSync(ctx context.Context, res AnyResult) (AnyResult, []PartKey, bool) {
+// completedElsewhereBelow reports whether res, or a receiver it reaches
+// through results that hold their receivers' parts, completed elsewhere.
+func (c *Cache) completedElsewhereBelow(ctx context.Context, res AnyResult) bool {
+	for !CompletedElsewhere(res) {
+		receiver, _, _, ok := c.delegatedSync(ctx, res)
+		if !ok {
+			return false
+		}
+		res = receiver
+	}
+	return true
+}
+
+// delegatedSync is, for a result whose family says it holds its receiver's
+// parts but own (PersistedPartDelegator), the receiver, those own parts and
+// whether it holds every part of the receiver. It reports ok false for any
+// other result, and for one whose receiver it can't load, which then
+// evaluates whole.
+func (c *Cache) delegatedSync(ctx context.Context, res AnyResult) (receiver AnyResult, own []PartKey, every, ok bool) {
 	shared := res.cacheSharedResult()
 	self, call := shared.loadSelf(), shared.loadResultCall()
 	if self == nil || call == nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	family, ok := PersistedObjectFamilyFor(self)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	delegator, ok := family.Transfer.(PersistedPartDelegator)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	id, own, ok := delegator.DelegatedParts(call)
+	id, own, every, ok := delegator.DelegatedParts(call)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	server := CurrentDagqlServer(ctx)
 	if server == nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	receiver, err := c.loadResultByResultID(ctx, "", server, id)
 	if err != nil || receiver == nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	return receiver, own, true
+	return receiver, own, every, true
 }
 
 // CompletedElsewhere reports whether res was merged from another engine's

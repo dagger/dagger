@@ -21,12 +21,14 @@ type PersistedPartRouter interface {
 	RouteParts(PersistedPayloadVisit, PartKey) (LazyOperationRoute, error)
 }
 
-// PersistedPartDelegator says, from a result's call alone, that the result
-// keeps every part of its receiver unchanged but own, its own parts: the
+// PersistedPartDelegator says, from a result's call alone, that each part the
+// result holds is its receiver's, unchanged, but own, its own parts: the
 // calls whose parts its routes delegate (PartDelegation) once a record is
 // captured. Such a result's own operation is its own parts' (Cache.Sync).
+// every says that it holds every part of its receiver. It is false of a call
+// that drops or covers one, as a Container's withoutMount does.
 type PersistedPartDelegator interface {
-	DelegatedParts(call *ResultCall) (receiver uint64, own []PartKey, ok bool)
+	DelegatedParts(call *ResultCall) (receiver uint64, own []PartKey, every, ok bool)
 }
 
 // PersistedPartsRouter routes several parts of one payload, decoding the
