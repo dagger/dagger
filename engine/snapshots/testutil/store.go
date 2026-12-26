@@ -63,6 +63,8 @@ type Store struct {
 	// AfterInfo runs after each content Info the manager makes, with its
 	// digest and its error.
 	AfterInfo func(ctx context.Context, dgst digest.Digest, err error)
+	// BeforeReaderAt runs before each content reader the manager opens.
+	BeforeReaderAt func(ctx context.Context, desc ocispecs.Descriptor)
 	// LeaseCommitErr, when set, rolls back each transaction the manager
 	// makes through SnapshotManagerOpt.MetadataDB and returns it.
 	LeaseCommitErr error
@@ -428,6 +430,9 @@ func (s observedContent) Info(ctx context.Context, dgst digest.Digest) (content.
 
 // ReaderAt counts the bytes read from the content store in ContentRead.
 func (s observedContent) ReaderAt(ctx context.Context, desc ocispecs.Descriptor) (content.ReaderAt, error) {
+	if s.owner.BeforeReaderAt != nil {
+		s.owner.BeforeReaderAt(ctx, desc)
+	}
 	ra, err := s.Store.ReaderAt(ctx, desc)
 	if err != nil {
 		return nil, err
