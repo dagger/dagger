@@ -12,6 +12,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -20,34 +21,117 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A Container's own parts and the receiver it keeps the rest of, by its
+// A Container's own parts and the receiver it holds the rest of, by its
 // call alone, are what its routes delegate once a record is captured: the
-// same metadata calls, on an exact receiver, keep every part but metadata.
+// same metadata calls, on an exact receiver, hold every part but metadata as
+// the receiver's. Those that drop or cover a mount don't hold every part.
 func TestPartDelegatedPartsByTheCallAlone(t *testing.T) {
 	t.Parallel()
 	codec := foreignFamilyCodec("Container")
-	fields := []string{"withWorkdir", "withEnvVariable", "withoutDefaultArgs", "__withSystemEnvVariable", "withEntrypoint", "withUnixSocket", "withoutUnixSocket", "withoutEnvVariable"}
-	for _, field := range fields {
+	fields := map[string]bool{"withMountedCache": false, "withoutMount": false}
+	for _, field := range []string{"withWorkdir", "withEnvVariable", "withoutDefaultArgs", "__withSystemEnvVariable", "withEntrypoint", "withUnixSocket", "withoutUnixSocket", "withoutEnvVariable"} {
+		fields[field] = true
+	}
+	for field, wantEvery := range fields {
 		frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Type: dagql.NewResultCallType((&Container{}).Type()), Receiver: &dagql.ResultCallRef{ResultID: 42}}
-		receiver, own, ok := codec.DelegatedParts(frame)
+		receiver, own, every, ok := codec.DelegatedParts(frame)
 		require.True(t, ok, field)
 		require.EqualValues(t, 42, receiver, field)
 		require.Equal(t, []dagql.PartKey{ContainerPartMetadata}, own, field)
+		require.Equal(t, wantEvery, every, field)
 	}
 	for name, frame := range map[string]*dagql.ResultCall{
 		"another field":       {Kind: dagql.ResultCallKindField, Field: "withExec", Type: dagql.NewResultCallType((&Container{}).Type()), Receiver: &dagql.ResultCallRef{ResultID: 42}},
-		"a dropped mount":     {Kind: dagql.ResultCallKindField, Field: "withoutMount", Type: dagql.NewResultCallType((&Container{}).Type()), Receiver: &dagql.ResultCallRef{ResultID: 42}},
-		"a covered mount":     {Kind: dagql.ResultCallKindField, Field: "withMountedCache", Type: dagql.NewResultCallType((&Container{}).Type()), Receiver: &dagql.ResultCallRef{ResultID: 42}},
 		"a module's field":    {Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Type: dagql.NewResultCallType((&Container{}).Type()), Receiver: &dagql.ResultCallRef{ResultID: 42}, Module: &dagql.ResultCallModule{Name: "user-defined"}},
 		"an nth item":         {Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Type: dagql.NewResultCallType((&Container{}).Type()), Receiver: &dagql.ResultCallRef{ResultID: 42}, Nth: 1},
 		"no receiver":         {Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Type: dagql.NewResultCallType((&Container{}).Type())},
 		"an inexact receiver": {Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Type: dagql.NewResultCallType((&Container{}).Type()), Receiver: &dagql.ResultCallRef{Call: &dagql.ResultCall{Field: "container"}}},
 	} {
-		_, _, ok := codec.DelegatedParts(frame)
+		_, _, _, ok := codec.DelegatedParts(frame)
 		require.False(t, ok, name)
 	}
-	_, _, ok := foreignFamilyCodec("Directory").DelegatedParts(&dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Receiver: &dagql.ResultCallRef{ResultID: 42}})
+	_, _, _, ok := foreignFamilyCodec("Directory").DelegatedParts(&dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Receiver: &dagql.ResultCallRef{ResultID: 42}})
 	require.False(t, ok, "only a Container's parts")
+}
+
+// A sync of a container whose call dropped or covered a mount, over a
+// receiver that completed elsewhere, completes the call's metadata and
+// fetches nothing of the receiver's content. A read gets a part then.
+func TestPartDelegationSyncOverAReceiverCompletedElsewhere(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"withoutMount", "withMountedCache"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			aStore, bStore := testutil.NewStore(t), testutil.NewStore(t)
+			actx, a, asrv := transferCache(t, aStore, "", "a")
+			bctx, b, bsrv := transferCache(t, bStore, "", "b")
+			for _, srv := range []*dagql.Server{asrv, bsrv} {
+				srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*CacheVolume]{}))
+			}
+			platform := Platform{OS: "linux", Architecture: "amd64"}
+			fsRef, _ := aStore.Build(t, nil, "payload", "rootfs bytes")
+			mountRef, _ := aStore.Build(t, nil, "mounted", "mount bytes")
+			base := NewContainer(platform)
+			base.FS.setValue(partTestDirectory(fsRef, "/"))
+			mounted := new(LazyAccessor[*Directory, *Container])
+			mounted.setValue(partTestDirectory(mountRef, "/"))
+			base.Mounts = ContainerMounts{{Target: "/mnt", DirectorySource: mounted}}
+			root := attachTransferObject(t, actx, a, asrv, "a", "delegationBase", base)
+
+			// child is a result of field on parent, holding mounts.
+			child := func(parent dagql.ObjectResult[*Container], field string, mounts ContainerMounts, lazy Lazy[*Container]) dagql.ObjectResult[*Container] {
+				value := &Container{
+					FS:           new(LazyAccessor[*Directory, *Container]),
+					MetaSnapshot: new(LazyAccessor[bkcache.ImmutableRef, *Container]),
+					Platform:     platform,
+					Mounts:       mounts,
+					Lazy:         lazy,
+				}
+				return attachDelegationChild(t, actx, a, asrv, "a", field, parent, value)
+			}
+			mountedDirectory := func() ContainerMounts {
+				return ContainerMounts{{Target: "/mnt", DirectorySource: new(LazyAccessor[*Directory, *Container])}}
+			}
+			// The receiver's operation completes on A, so its record tells B so.
+			receiver := child(root, "withEnvVariable", mountedDirectory(), &ContainerWithEnvVariableLazy{LazyState: NewLazyState(), Parent: root, Name: "FOO", Value: "bar"})
+			require.NoError(t, a.Evaluate(actx, receiver))
+
+			// The result's own operation is pending in its record.
+			var result dagql.ObjectResult[*Container]
+			switch field {
+			case "withoutMount":
+				result = child(receiver, field, nil, &ContainerWithoutMountLazy{LazyState: NewLazyState(), Parent: receiver, Target: "/mnt"})
+			case "withMountedCache":
+				volume := attachContainerPartsTestObject(t, actx, a, asrv, "a", "delegationVolume", NewCache("delegation", "ns", dagql.Null[dagql.ObjectResult[*Directory]](), CacheSharingModeShared, ""))
+				mounts := ContainerMounts{{Target: "/mnt", CacheSource: &CacheMountSource{Volume: volume}}}
+				result = child(receiver, field, mounts, &ContainerWithMountedCacheLazy{LazyState: NewLazyState(), Parent: receiver, Target: "/mnt", Cache: volume})
+			}
+
+			selection := dagql.ValueSelection{Roots: []dagql.AnyResult{result}, Outputs: []dagql.SelectedValueOutput{{Result: root, Address: dagql.PersistedPartAddress{Part: "fs"}}}}
+			require.NoError(t, a.WithExportedValues(actx, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
+				provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
+				b.SetPartContentSource(partTestContentSource{provider})
+				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+				require.NoError(t, err)
+				loaded, err := b.LoadResultByResultID(bctx, "", bsrv, reply.Imported()[0].ResultID)
+				require.NoError(t, err)
+				got := loaded.(dagql.ObjectResult[*Container])
+
+				require.NoError(t, b.Sync(bctx, got))
+				require.Zero(t, provider.Reads.Load(), "a sync fetches nothing")
+				require.False(t, dagql.CompletedElsewhere(got), "the result's own operation was not on record as completed")
+
+				require.NoError(t, b.EvaluateParts(bctx, got, ContainerPartFS))
+				require.Positive(t, provider.Reads.Load(), "a read fetches the part")
+				dir, ok := got.Self().FS.Peek()
+				require.True(t, ok)
+				snapshot, ok := dir.Snapshot.Peek()
+				require.True(t, ok)
+				testutil.CheckFile(t, snapshot, "payload", "rootfs bytes")
+				return nil
+			}))
+		})
+	}
 }
 
 func TestPartDelegationPureRoutes(t *testing.T) {
