@@ -29,6 +29,7 @@ type ContainerWithExposedPortOpts = core.ContainerWithExposedPortOpts
 type ContainerWithMountedCacheOpts = core.ContainerWithMountedCacheOpts
 type ContainerWithMountedDirectoryOpts = core.ContainerWithMountedDirectoryOpts
 type ContainerWithMountedSecretOpts = core.ContainerWithMountedSecretOpts
+type ContainerWithMountedTempOpts = core.ContainerWithMountedTempOpts
 type Directory = core.Directory
 type DirectoryExistsOpts = core.DirectoryExistsOpts
 type DirectoryFilterOpts = core.DirectoryFilterOpts
