@@ -554,13 +554,13 @@ func firstLine(s string) string {
 
 // withSeedEngine is ctr, a container of an engine's build, after an exec
 // that starts that engine, runs cmd as its client once it listens, and stops
-// it. The engine's state is a mounted empty directory: a snapshot with no
-// parent, which the outer engine mounts as a plain directory on its disk, so
-// the engine inside can put its overlays on it, and which has no name, so the
-// exec is cached exactly when its inputs are the same. The engine starts
-// holding seed's entries as its own image's when ctr's engine-image-entries
-// finds their bundle of the version it merges, and otherwise, or with none,
-// starts without any and says why.
+// it. The engine's state is a temporary mount on the outer engine's disk: a
+// plain directory there, so the engine inside can put its overlays on it, and
+// no output of the exec, so nothing keeps or uploads the state, which is
+// removed once the exec ends. The engine starts holding seed's entries as its
+// own image's when ctr's engine-image-entries finds their bundle of the
+// version it merges, and otherwise, or with none, starts without any and says
+// why.
 func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cmd []string) *dagger.Container {
 	if seed.entries != nil {
 		ctr = ctr.WithMountedDirectory(releaseEntriesPath, seed.entries, core.ContainerWithMountedDirectoryOpts{ReadOnly: true})
@@ -569,7 +569,7 @@ func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cm
 	}
 	return ctr.
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", settings.DaggerCLIPath).
-		WithMountedDirectory(settings.EngineDefaultStateDir, core.NewDirectory()).
+		WithMountedTemp(settings.EngineDefaultStateDir, core.ContainerWithMountedTempOpts{Disk: true}).
 		WithExec(
 			withoutOuterSession(append([]string{
 				"sh", "-c", seedEngineScript, "seed-engine",
