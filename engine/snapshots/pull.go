@@ -256,9 +256,15 @@ func (cm *snapshotManager) acquireImportLock(ctx context.Context, key string, cl
 // store, and gives it back when its decoding ends. An apply reads a listing's
 // content blobs through decoders of their own, one at a time, under the slot
 // it already holds.
+//
+// A layer far ahead of its commit (farLayer) takes one of the places kept for
+// such layers first; its wait for that is part of its wait for a slot.
 func (cm *snapshotManager) acquireDecodeSlot(ctx context.Context, clock importClock) (func(), error) {
 	waitStart := clock.now()
-	err := cm.decodeSlots.Acquire(ctx, 1)
+	leave, err := farLayerFrom(ctx).enter(ctx)
+	if err == nil {
+		err = cm.decodeSlots.Acquire(ctx, 1)
+	}
 	waited := clock.now()
 	if clock.timing != nil {
 		clock.timing.SlotWait += waited.Sub(waitStart)
@@ -267,9 +273,10 @@ func (cm *snapshotManager) acquireDecodeSlot(ctx context.Context, clock importCl
 		wcprof.RecordWaitAt(ctx, "snapshots.decodeSlot", wcprof.WaitReasonLock, waitStart, waited)
 	}
 	if err != nil {
+		leave()
 		return nil, cmp.Or(context.Cause(ctx), err)
 	}
-	return sync.OnceFunc(func() { cm.decodeSlots.Release(1) }), nil
+	return sync.OnceFunc(func() { cm.decodeSlots.Release(1); leave() }), nil
 }
 
 // reuseImportedLayer returns the snapshot the engine already imported for a
