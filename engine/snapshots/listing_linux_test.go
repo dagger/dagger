@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -471,4 +472,149 @@ func TestImportChainOverlayListings(t *testing.T) {
 			})
 		}
 	}
+}
+
+// countOpens counts the content readers store's manager opens from now on,
+// and returns how many it has opened for a layer's blob.
+func countOpens(store *testutil.Store) func(bkcache.ExportLayer) int {
+	var mu sync.Mutex
+	opens := map[digest.Digest]int{}
+	store.BeforeReaderAt = func(_ context.Context, desc ocispecs.Descriptor) {
+		mu.Lock()
+		defer mu.Unlock()
+		opens[desc.Digest]++
+	}
+	return func(layer bkcache.ExportLayer) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return opens[layer.Descriptor.Digest]
+	}
+}
+
+// A layer applied apart reads its listing once, for its apply, when the import
+// has fetched every content blob the chain carries before it. A layer imported
+// in order reads it first for the blobs it names, as does one the chain
+// carries a blob before that the import didn't fetch, such as one before a
+// layer the engine had already: it fetches that blob then.
+func TestImportChainReadsAListingTwiceOnlyForABlobItMayMiss(t *testing.T) {
+	t.Parallel()
+	shared, own := listingBody("read once shared", bkcache.ListingInlineMax+36<<10), listingBody("read once own", bkcache.ListingInlineMax+26<<10)
+	producer := testutil.NewStore(t)
+	a, ab := listingsTree(t, producer, shared, own)
+	chain := exportChains(t, []bkcache.ImmutableRef{ab}, listingsConfig(compression.New(compression.Zstd)))[0]
+	require.Equal(t, []string{"content", "listing", "content", "listing"}, chainKinds(chain))
+	files := map[string]string{"a/shared-1.bin": shared, "b/own.bin": own, "b/shared-3.bin": shared}
+	for _, mode := range decodeStores {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			reads := 2
+			if mode.apart {
+				reads = 1
+			}
+			t.Run("every blob fetched", func(t *testing.T) {
+				t.Parallel()
+				consumer := newDecodeStore(t, mode.apart, 2)
+				opens := countOpens(consumer)
+				// The upper layer's own blob arrives once the lower listing
+				// applies, and so once the blob the two share is in: the
+				// upper listing doesn't wait for that one.
+				lower := make(chan struct{})
+				var once sync.Once
+				consumer.BeforeApply = func(_ context.Context, desc ocispecs.Descriptor) error {
+					if desc.Digest == chain.Layers[1].Descriptor.Digest {
+						once.Do(func() { close(lower) })
+					}
+					return nil
+				}
+				provider := newGatedProvider(chain, chain.Layers[2].Descriptor.Digest.String(), nil, lower)
+				ref := importChain(t, consumer, supplied(chain, provider))
+				require.Equal(t, reads, opens(chain.Layers[1]), "reads of the lower listing")
+				require.Equal(t, reads, opens(chain.Layers[3]), "reads of the upper listing")
+				requireDecodeTree(t, mode.apart, ref, files)
+			})
+			t.Run("a blob before a held layer", func(t *testing.T) {
+				t.Parallel()
+				consumer := newDecodeStore(t, mode.apart, 2)
+				// The layer the engine has came as a tar, so the blob the
+				// chain carries before its listing was never fetched.
+				held := exportChain(t, a)
+				importChain(t, consumer, supplied(held, held.Provider))
+				opens := countOpens(consumer)
+				ref := importChain(t, consumer, supplied(chain, chain.Provider))
+				require.Equal(t, 2, opens(chain.Layers[3]), "reads of the upper listing")
+				requireDecodeTree(t, mode.apart, ref, files)
+			})
+		})
+	}
+}
+
+// A listing naming a blob its chain never carried, which no exporter writes,
+// is read first where its layer imports in order, and the blob fetched. A
+// layer applied apart finds it missing in its apply, which fails as the
+// chain's content: the chain is unusable, and no more than that.
+func TestImportChainListingOfABlobItsChainNeverCarried(t *testing.T) {
+	t.Parallel()
+	body := listingBody("never carried", bkcache.ListingInlineMax+46<<10)
+	producer := testutil.NewStore(t)
+	ref, _ := producer.BuildWith(t, nil, func(root string) {
+		writeExportFile(t, root, "data.bin", body)
+	})
+	whole := exportChains(t, []bkcache.ImmutableRef{ref}, listingsConfig(compression.New(compression.Zstd)))[0]
+	require.Equal(t, []string{"content", "listing"}, chainKinds(whole))
+	chain := &bkcache.ExportChain{Layers: whole.Layers[1:]}
+	for _, mode := range decodeStores {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			consumer := newDecodeStore(t, mode.apart, 2)
+			imported, err := consumer.Manager.ImportChain(context.Background(), supplied(chain, whole.Provider))
+			if !mode.apart {
+				require.NoError(t, err)
+				require.NoError(t, imported.Release(context.Background()))
+				return
+			}
+			var contentErr *bkcache.ChainContentError
+			require.ErrorAs(t, err, &contentErr)
+			require.Equal(t, "apply", contentErr.Stage)
+			require.Equal(t, chain.Layers[0].Descriptor.Digest, contentErr.Layer)
+		})
+	}
+}
+
+// A listing doesn't wait for a blob only an earlier listing names: it is read
+// for the ones it does name, and applies while the other's download is held.
+func TestImportChainAppliesAListingWhileAnEarlierOnesBlobDownloads(t *testing.T) {
+	t.Parallel()
+	producer := testutil.NewStore(t)
+	chain, files := decodeChain(t, producer, "held-blob", 2)
+	consumer := newDecodeStore(t, true, 2)
+	upper := chain.Layers[len(chain.Layers)-1].Descriptor.Digest
+	applied := make(chan struct{})
+	var once sync.Once
+	consumer.BeforeApply = func(_ context.Context, desc ocispecs.Descriptor) error {
+		if desc.Digest == upper {
+			once.Do(func() { close(applied) })
+		}
+		return nil
+	}
+	release := make(chan struct{})
+	provider := newGatedProvider(chain, chain.Layers[0].Descriptor.Digest.String(), nil, release)
+	var ref bkcache.ImmutableRef
+	var err error
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		defer close(done)
+		ref, err = consumer.Manager.ImportChain(ctx, supplied(chain, provider))
+	}()
+	select {
+	case <-applied:
+	case <-time.After(30 * time.Second):
+		t.Error("the upper listing waited for the lower one's blob")
+	}
+	close(release)
+	<-done
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ref.Release(context.Background())) })
+	requireDecodeTree(t, true, ref, files)
 }

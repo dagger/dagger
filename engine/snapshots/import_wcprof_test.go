@@ -95,6 +95,11 @@ func importPhases(t *testing.T, root uint64) (_ map[importPhase]profiledEvent, _
 				// The manager's lock, when another holder blocks it.
 				continue
 			}
+			if ev.ident == "snapshots.carriedBlob" {
+				// A listing's wait for the blobs carried directly before it.
+				require.Equal(t, "io", ev.Reason)
+				continue
+			}
 			require.Equal(t, "lock", ev.Reason)
 			require.LessOrEqual(t, ev.StartNS, ev.EndNS)
 			switch ev.ident {

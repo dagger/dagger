@@ -172,7 +172,7 @@ type ImportTiming struct {
 	// import of the same layer onto the same parent, or of the same layers.
 	LayerWait time.Duration
 	// SlotWait is the wait for one of the engine's decode slots (decodeSlots),
-	// taken by each layer for its apply and by each listing to name its
+	// taken by each layer for its apply and by each listing read to name its
 	// contents: the time layers spend waiting because as many layers as the
 	// slots are decoding already, on every import of the engine.
 	SlotWait time.Duration
