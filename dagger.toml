@@ -164,7 +164,7 @@ source = "dagger.io/sdk/dang@main"
 check.skip = ["generate/stale"]
 
 [modules.go-sdk]
-source = "github.com/dagger/go-sdk@91f1b1a12bff720789ab2d7ed7183df61d2376f6"
+source = "github.com/dagger/go-sdk@a5b87b524fe11e7ed1654f39c812fa3e570ccc0b"
 
 [modules.go-sdk.settings]
 lock = true
@@ -266,7 +266,7 @@ is-module = true
 
 [sdks.dang.scopes.".dagger/modules/go-client-dev"]
 is-module = true
-clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.7.0", "github.com/dagger/go-sdk/helpers/core-codegen@91f1b1a12bff720789ab2d7ed7183df61d2376f6"]
+clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.7.0", "github.com/dagger/go-sdk/helpers/core-codegen@a5b87b524fe11e7ed1654f39c812fa3e570ccc0b"]
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true
@@ -326,7 +326,7 @@ clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900", 
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/docs-dev"]
 is-module = true
@@ -336,7 +336,7 @@ clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/docs-dev/docusaurus",
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/docs-dev/docusaurus"]
 is-module = true
@@ -345,7 +345,7 @@ is-module = true
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/engine-dev"]
 is-module = true
@@ -355,7 +355,7 @@ clients = ["./.dagger/modules/changie", "./.dagger/modules/cli-dev", "github.com
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/engine-dev/notify"]
 is-module = true
@@ -364,7 +364,7 @@ is-module = true
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/engine-tests"]
 is-module = true
@@ -374,7 +374,7 @@ clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/php-client-dev"]
 is-module = true
@@ -384,7 +384,7 @@ clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", ".
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/python-client-dev"]
 is-module = true
@@ -394,7 +394,7 @@ clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", ".
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/python-client-dev/dockerd"]
 is-module = true
@@ -403,7 +403,7 @@ is-module = true
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/release"]
 is-module = true
@@ -413,7 +413,7 @@ clients = ["./.dagger/modules/changie", "./.dagger/modules/cli-dev", "./.dagger/
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/release/apko"]
 is-module = true
@@ -423,7 +423,7 @@ clients = ["./.dagger/modules/release/registry-config"]
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 globalClient = true
 
 [sdks.go.scopes.".dagger/modules/release/gh"]
@@ -434,7 +434,7 @@ clients = ["./.dagger/modules/release/apko"]
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/release/registry-config"]
 is-module = true
@@ -443,7 +443,7 @@ is-module = true
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/rust-client-dev"]
 is-module = true
@@ -453,7 +453,7 @@ clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema"]
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes.".dagger/modules/tla-check"]
 is-module = true
@@ -462,7 +462,7 @@ is-module = true
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."modules/git-releaser"]
 is-module = true
@@ -472,7 +472,7 @@ clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"]
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."dagql/idtui/viztest"]
 is-module = true
@@ -487,7 +487,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/benchmark-lots-functions"]
 is-module = true
@@ -498,7 +498,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cache-random"]
 is-module = true
@@ -509,7 +509,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-cache-volume"]
 is-module = true
@@ -520,7 +520,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-core-container"]
 is-module = true
@@ -531,7 +531,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-custom-enum"]
 is-module = true
@@ -542,7 +542,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-directory-arg"]
 is-module = true
@@ -553,7 +553,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-enum"]
 is-module = true
@@ -564,7 +564,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-enum-list"]
 is-module = true
@@ -575,7 +575,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-exit"]
 is-module = true
@@ -586,7 +586,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-file-arg"]
 is-module = true
@@ -597,7 +597,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-findup"]
 is-module = true
@@ -608,7 +608,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-git-arg"]
 is-module = true
@@ -619,7 +619,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-git-dir"]
 is-module = true
@@ -630,7 +630,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-help"]
 is-module = true
@@ -641,7 +641,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-list-args"]
 is-module = true
@@ -652,7 +652,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-module-args"]
 is-module = true
@@ -663,7 +663,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-platform"]
 is-module = true
@@ -674,7 +674,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-platform-list"]
 is-module = true
@@ -685,7 +685,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-return-container"]
 is-module = true
@@ -696,7 +696,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-return-directory"]
 is-module = true
@@ -707,7 +707,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-return-file"]
 is-module = true
@@ -718,7 +718,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-return-list-objects"]
 is-module = true
@@ -729,7 +729,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-return-object"]
 is-module = true
@@ -740,7 +740,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-return-secret"]
 is-module = true
@@ -751,7 +751,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-save-output"]
 is-module = true
@@ -762,7 +762,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-secret-arg"]
 is-module = true
@@ -773,7 +773,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-service-binding"]
 is-module = true
@@ -784,7 +784,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-service-direct"]
 is-module = true
@@ -795,7 +795,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-basic"]
 is-module = true
@@ -806,7 +806,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-nested"]
 is-module = true
@@ -817,7 +817,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-no-access"]
 is-module = true
@@ -828,7 +828,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-sync"]
 is-module = true
@@ -839,7 +839,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-unsupported-functions"]
 is-module = true
@@ -850,7 +850,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-duplicate"]
 is-module = true
@@ -861,7 +861,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-empty"]
 is-module = true
@@ -872,7 +872,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-value-1"]
 is-module = true
@@ -883,7 +883,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-value-2"]
 is-module = true
@@ -894,7 +894,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-value-3"]
 is-module = true
@@ -905,7 +905,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-value-4"]
 is-module = true
@@ -916,7 +916,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-value-5"]
 is-module = true
@@ -927,7 +927,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-weird-enum-value-6"]
 is-module = true
@@ -938,7 +938,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cloud-trace-url"]
 is-module = true
@@ -949,7 +949,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/codegen-optionals-dep"]
 is-module = true
@@ -960,7 +960,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/constructor-basic"]
 is-module = true
@@ -971,7 +971,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/constructor-fields-only"]
 is-module = true
@@ -982,7 +982,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/constructor-return-error"]
 is-module = true
@@ -993,7 +993,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/container-save-nested"]
 is-module = true
@@ -1004,7 +1004,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/contextual-cache"]
 is-module = true
@@ -1015,7 +1015,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-function-args"]
 is-module = true
@@ -1026,7 +1026,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-function-basic"]
 is-module = true
@@ -1037,7 +1037,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-holder-runtime"]
 is-module = true
@@ -1048,7 +1048,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-impl-one"]
 is-module = true
@@ -1059,7 +1059,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-impl-two"]
 is-module = true
@@ -1070,7 +1070,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-private-field-cred"]
 is-module = true
@@ -1081,7 +1081,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-secret-contenthash"]
 is-module = true
@@ -1092,7 +1092,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-secret-plaintext"]
 is-module = true
@@ -1103,7 +1103,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-secret-set"]
 is-module = true
@@ -1114,7 +1114,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/dangling-interface"]
 is-module = true
@@ -1125,7 +1125,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/exec-error"]
 is-module = true
@@ -1136,7 +1136,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/functions-introspection"]
 is-module = true
@@ -1147,7 +1147,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/global-var-dag"]
 is-module = true
@@ -1158,7 +1158,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/https-client"]
 is-module = true
@@ -1169,7 +1169,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/iface-call-mallard"]
 is-module = true
@@ -1180,7 +1180,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/optional-defaults"]
 is-module = true
@@ -1191,7 +1191,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/path-context-git-01"]
 is-module = true
@@ -1202,7 +1202,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/path-context-git-detect-dirty"]
 is-module = true
@@ -1213,7 +1213,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/path-gitignore"]
 is-module = true
@@ -1224,7 +1224,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/persist-inline-object-field"]
 is-module = true
@@ -1235,7 +1235,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/persisted-core-returns"]
 is-module = true
@@ -1246,7 +1246,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/private-field"]
 is-module = true
@@ -1257,7 +1257,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/reevaluate-main-ctor"]
 is-module = true
@@ -1268,7 +1268,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/ref-local-remote-format"]
 is-module = true
@@ -1279,7 +1279,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-cache-control"]
 is-module = true
@@ -1290,7 +1290,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-cache-set-secret"]
 is-module = true
@@ -1301,7 +1301,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-dockerfile-secret"]
 is-module = true
@@ -1312,7 +1312,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-empty-field"]
 is-module = true
@@ -1323,7 +1323,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-empty-field-constructor"]
 is-module = true
@@ -1334,7 +1334,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-parent-field"]
 is-module = true
@@ -1345,7 +1345,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-parent-field-constructor"]
 is-module = true
@@ -1356,7 +1356,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-parent-field-private"]
 is-module = true
@@ -1367,7 +1367,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-return-nil-field"]
 is-module = true
@@ -1378,7 +1378,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-service-multiple-containers"]
 is-module = true
@@ -1389,7 +1389,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-service-reuse"]
 is-module = true
@@ -1400,7 +1400,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/service-bind-hostname-producer"]
 is-module = true
@@ -1411,7 +1411,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/service-content-addressed-caller"]
 is-module = true
@@ -1422,7 +1422,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/service-content-addressed-hoster"]
 is-module = true
@@ -1433,7 +1433,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/service-hostname-caller"]
 is-module = true
@@ -1444,7 +1444,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/service-hostname-hoster"]
 is-module = true
@@ -1455,7 +1455,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/service-relayer"]
 is-module = true
@@ -1466,7 +1466,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/service-starter"]
 is-module = true
@@ -1477,7 +1477,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/shell-default-container"]
 is-module = true
@@ -1488,7 +1488,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/shell-iface-mallard"]
 is-module = true
@@ -1499,7 +1499,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/shell-passing-id"]
 is-module = true
@@ -1510,7 +1510,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-arg-null"]
 is-module = true
@@ -1521,7 +1521,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-arg-own-type-01"]
 is-module = true
@@ -1532,7 +1532,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-custom-enum-type-01"]
 is-module = true
@@ -1543,7 +1543,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-custom-types-01"]
 is-module = true
@@ -1554,7 +1554,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-enum-type-01"]
 is-module = true
@@ -1565,7 +1565,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-i-dable-type-01"]
 is-module = true
@@ -1576,7 +1576,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-return-complex-thing-01"]
 is-module = true
@@ -1587,7 +1587,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-return-composite-core-01"]
 is-module = true
@@ -1598,7 +1598,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-return-nested-object-01"]
 is-module = true
@@ -1609,7 +1609,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-return-object-01"]
 is-module = true
@@ -1620,7 +1620,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-return-type-detection-01"]
 is-module = true
@@ -1631,7 +1631,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-scalar-type-01"]
 is-module = true
@@ -1642,7 +1642,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/vault-ttl"]
 is-module = true
@@ -1653,7 +1653,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/wrapped-container"]
 is-module = true
@@ -1664,7 +1664,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/description-single"]
 is-module = true
@@ -1675,7 +1675,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/description-multi"]
 is-module = true
@@ -1686,7 +1686,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/shell-empty"]
 is-module = true
@@ -1697,7 +1697,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/agent-hirer"]
 is-module = true
@@ -1708,7 +1708,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/agent-poker"]
 is-module = true
@@ -1719,7 +1719,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/agent-skiller"]
 is-module = true
@@ -1730,7 +1730,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cacert-terminal"]
 is-module = true
@@ -1741,7 +1741,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-volume"]
 is-module = true
@@ -1752,7 +1752,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-context-directory-default"]
 is-module = true
@@ -1763,7 +1763,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-contextual-private"]
 is-module = true
@@ -1774,7 +1774,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-dockerbuild-socket"]
 is-module = true
@@ -1785,7 +1785,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-private-git-arg"]
 is-module = true
@@ -1796,7 +1796,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-secret-uri-container"]
 is-module = true
@@ -1807,7 +1807,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-socket"]
 is-module = true
@@ -1818,7 +1818,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/path-default-path-no-cache"]
 is-module = true
@@ -1829,7 +1829,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/shell-secret-uri"]
 is-module = true
@@ -1840,7 +1840,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/unicode-path"]
 is-module = true
@@ -1851,7 +1851,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/planning-collection"]
 is-module = true
@@ -1862,7 +1862,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/planning-collection-session"]
 is-module = true
@@ -1873,7 +1873,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/planning-collection-never"]
 is-module = true
@@ -1884,7 +1884,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/planning-image-collection"]
 is-module = true
@@ -1895,7 +1895,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/planning-directory-collection"]
 is-module = true
@@ -1906,7 +1906,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-attachable"]
 is-module = true
@@ -1917,7 +1917,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-basic"]
 is-module = true
@@ -1928,7 +1928,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-bound-service-crash"]
 is-module = true
@@ -1939,7 +1939,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-default"]
 is-module = true
@@ -1950,7 +1950,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-directory"]
 is-module = true
@@ -1961,7 +1961,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-nested-client"]
 is-module = true
@@ -1972,7 +1972,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-on-failure"]
 is-module = true
@@ -1983,7 +1983,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/terminal-override-args"]
 is-module = true
@@ -1994,7 +1994,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/benchmark-parallel-dep"]
 is-module = true
@@ -2006,7 +2006,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/benchmark-parallel-dep/dep"]
 is-module = true
@@ -2017,7 +2017,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-back-and-forth"]
 is-module = true
@@ -2029,7 +2029,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-back-and-forth/dep"]
 is-module = true
@@ -2040,7 +2040,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-dep-container"]
 is-module = true
@@ -2052,7 +2052,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-dep-container/dep"]
 is-module = true
@@ -2063,7 +2063,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-dep-sock"]
 is-module = true
@@ -2075,7 +2075,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/call-socket-dep-sock/dep"]
 is-module = true
@@ -2086,7 +2086,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-secret-same-name"]
 is-module = true
@@ -2098,7 +2098,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-secret-same-name/secreter"]
 is-module = true
@@ -2109,7 +2109,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-services"]
 is-module = true
@@ -2121,7 +2121,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/cross-session-services/servicer"]
 is-module = true
@@ -2132,7 +2132,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/local-dep-parent"]
 is-module = true
@@ -2144,7 +2144,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/local-dep-parent/dep"]
 is-module = true
@@ -2155,7 +2155,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/multi-dep-parent"]
 is-module = true
@@ -2167,7 +2167,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/multi-dep-parent/bar"]
 is-module = true
@@ -2178,7 +2178,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/multi-dep-parent/foo"]
 is-module = true
@@ -2189,7 +2189,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/path-ignore-prefilters-explicit-directory-args-01"]
 is-module = true
@@ -2201,7 +2201,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/path-ignore-prefilters-explicit-directory-args-01/dep"]
 is-module = true
@@ -2212,7 +2212,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/reevaluate-arg-reuse"]
 is-module = true
@@ -2224,7 +2224,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/reevaluate-arg-reuse/dep"]
 is-module = true
@@ -2235,7 +2235,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-float"]
 is-module = true
@@ -2247,7 +2247,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-float/dep"]
 is-module = true
@@ -2258,7 +2258,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-cache-normal"]
 is-module = true
@@ -2270,7 +2270,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-cache-normal/secreter"]
 is-module = true
@@ -2281,7 +2281,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-cached"]
 is-module = true
@@ -2293,7 +2293,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-cached/dep"]
 is-module = true
@@ -2304,7 +2304,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-arg"]
 is-module = true
@@ -2316,7 +2316,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-arg/dep"]
 is-module = true
@@ -2327,7 +2327,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-field"]
 is-module = true
@@ -2339,7 +2339,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-field/dep"]
 is-module = true
@@ -2350,7 +2350,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-private-field"]
 is-module = true
@@ -2362,7 +2362,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-private-field/dep"]
 is-module = true
@@ -2373,7 +2373,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-return"]
 is-module = true
@@ -2385,7 +2385,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-embedded-return/dep"]
 is-module = true
@@ -2396,7 +2396,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-pass"]
 is-module = true
@@ -2408,7 +2408,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/runtime-secret-pass/secreter"]
 is-module = true
@@ -2419,7 +2419,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-custom-conflicting-enum"]
 is-module = true
@@ -2431,7 +2431,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-custom-conflicting-enum/dep"]
 is-module = true
@@ -2442,7 +2442,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-custom-enum-type-04"]
 is-module = true
@@ -2454,7 +2454,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.go.scopes."core/integration/testdata/modules/go/type-custom-enum-type-04/dep"]
 is-module = true
@@ -2465,7 +2465,7 @@ dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
 globalClient = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0"
 
 [sdks.dang.scopes.".dagger/modules/dev"]
 clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/cli-dev"]

@@ -638,7 +638,7 @@ func (r *PythonClientDevDocsSnippets) AsNode() Node {
 }
 
 // The Python SDK's checks and generators that run a dev engine
-type PythonClientDevEngineChecks struct { // python-client-dev (../../main.go:435:6)
+type PythonClientDevEngineChecks struct { // python-client-dev (../../main.go:436:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -658,10 +658,10 @@ func (r *PythonClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection
 }
 
 // Regenerate the core Python client library
-func (r *PythonClientDevEngineChecks) ClientLibrary() *Changeset { // python-client-dev (../../main.go:445:1)
+func (r *PythonClientDevEngineChecks) ClientLibrary() *Generator { // python-client-dev (../../main.go:446:1)
 	q := r.query.Select("clientLibrary")
 
-	return new(Changeset).WithGraphQLQuery(q)
+	return new(Generator).WithGraphQLQuery(q)
 }
 
 // A unique identifier for this PythonClientDevEngineChecks.
@@ -720,7 +720,7 @@ func (r *PythonClientDevEngineChecks) UnmarshalJSON(bs []byte) error {
 }
 
 // Test the publishing process
-func (r *PythonClientDevEngineChecks) ReleaseDryRun() *Check { // python-client-dev (../../main.go:493:1)
+func (r *PythonClientDevEngineChecks) ReleaseDryRun() *Check { // python-client-dev (../../main.go:494:1)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)

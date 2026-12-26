@@ -19,6 +19,7 @@ type Changeset = core.Changeset
 type Check = core.Check
 type Directory = core.Directory
 type File = core.File
+type Generator = core.Generator
 type GitRef = core.GitRef
 type ID = core.ID
 type Node = core.Node

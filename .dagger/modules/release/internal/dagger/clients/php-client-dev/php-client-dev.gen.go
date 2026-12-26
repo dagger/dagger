@@ -335,10 +335,10 @@ func (r *PhpClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection) *
 }
 
 // Regenerate the PHP SDK API
-func (r *PhpClientDevEngineChecks) API() *Changeset { // php-client-dev (../../main.go:334:1)
+func (r *PhpClientDevEngineChecks) API() *Generator { // php-client-dev (../../main.go:334:1)
 	q := r.query.Select("api")
 
-	return new(Changeset).WithGraphQLQuery(q)
+	return new(Generator).WithGraphQLQuery(q)
 }
 
 // A unique identifier for this PhpClientDevEngineChecks.

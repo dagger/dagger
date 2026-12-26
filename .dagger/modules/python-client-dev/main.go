@@ -390,10 +390,11 @@ func (t PythonClientDev) Provision(
 		WithExposedPort(8000).
 		AsService()
 
-	httpServerURL, err := httpServer.Endpoint(ctx, dagger.ServiceEndpointOpts{Scheme: "http"})
+	hostname, err := httpServer.Hostname(ctx)
 	if err != nil {
 		return nil, err
 	}
+	httpServerURL := "http://" + hostname + ":8000"
 	archiveURL := fmt.Sprintf("%s/%s", httpServerURL, archiveName)
 	checksumsURL := fmt.Sprintf("%s/%s", archiveURL, checksumsName)
 

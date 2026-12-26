@@ -1,0 +1,6 @@
+kind: Changed
+body: |
+  Engine images ship the Go library builds for modules that target v1.0.0, which the current Go SDK writes, instead of v1.0.0-beta.32. A Go module that still targets v1.0.0-beta.32 builds the library itself.
+time: 2026-12-23T23:55:00Z
+custom:
+  Author: sipsma

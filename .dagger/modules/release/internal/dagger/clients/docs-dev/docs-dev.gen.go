@@ -269,7 +269,7 @@ type DocsDevReferencesGenerateOpts struct {
 }
 
 // Regenerate the GraphQL schema and API reference pages
-func (r *DocsDevReferences) Generate(opts ...DocsDevReferencesGenerateOpts) *Changeset { // docs-dev (../../main.go:271:1)
+func (r *DocsDevReferences) Generate(opts ...DocsDevReferencesGenerateOpts) *Generator { // docs-dev (../../main.go:271:1)
 	q := r.query.Select("generate")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `version` optional argument
@@ -282,7 +282,7 @@ func (r *DocsDevReferences) Generate(opts ...DocsDevReferencesGenerateOpts) *Cha
 		}
 	}
 
-	return new(Changeset).WithGraphQLQuery(q)
+	return new(Generator).WithGraphQLQuery(q)
 }
 
 // A unique identifier for this DocsDevReferences.

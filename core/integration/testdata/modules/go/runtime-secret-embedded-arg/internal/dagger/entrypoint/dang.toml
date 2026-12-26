@@ -1,5 +1,11 @@
 dang = "2.1"
 
 [imports]
+
 [imports.Dagger]
-dagger = "v1.0.0-beta.27"
+dagger = "v1.0.0"
+
+[imports.Dagger.modules]
+
+[imports.Dagger.modules.go]
+source = "github.com/dagger/go@f69d10fa111c67caf715581f36918ccf72bb0dc0"
