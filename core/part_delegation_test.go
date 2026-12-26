@@ -50,8 +50,9 @@ func TestPartDelegatedPartsByTheCallAlone(t *testing.T) {
 		_, _, _, ok := codec.DelegatedParts(frame)
 		require.False(t, ok, name)
 	}
-	_, _, _, ok := foreignFamilyCodec("Directory").DelegatedParts(&dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Receiver: &dagql.ResultCallRef{ResultID: 42}})
+	receiver, _, _, ok := foreignFamilyCodec("Directory").DelegatedParts(&dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "withEnvVariable", Receiver: &dagql.ResultCallRef{ResultID: 42}})
 	require.False(t, ok, "only a Container's parts")
+	require.Zero(t, receiver)
 }
 
 // A sync of a container whose call dropped or covered a mount, over a
