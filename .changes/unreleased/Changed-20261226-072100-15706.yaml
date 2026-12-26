@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  On an engine that uses a remote cache, `sync` of a cached container that ends in `withoutMount` or `withMountedCache` no longer downloads its whole filesystem. The files are downloaded when something reads them.
+time: 2026-12-26T07:21:00Z
+custom:
+  Author: sipsma
+  PR: "15706"

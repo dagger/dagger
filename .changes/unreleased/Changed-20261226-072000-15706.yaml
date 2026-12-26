@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  An engine that starts with a large saved cache accepts connections sooner. It no longer writes a lease again for every snapshot that its saved results hold, only for the ones that lack one.
+time: 2026-12-26T07:20:00Z
+custom:
+  Author: sipsma
+  PR: "15706"
