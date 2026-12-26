@@ -895,6 +895,7 @@ func (t partInstallTiming) fields() []any {
 		"apply", t.Apply,
 		"files", t.Files,
 		"file_bytes", t.FileBytes,
+		"reapplied", t.Reapplied,
 		"import", t.imported,
 		"streams", t.streams,
 		"range", t.rangeMode,
