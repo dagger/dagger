@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  An engine that uses a remote cache unpacks the layers of a long cached result at the same time, instead of one after another. Installing such a result takes less time and more memory while it runs.
+time: 2026-12-26T07:22:00Z
+custom:
+  Author: sipsma
+  PR: "15706"

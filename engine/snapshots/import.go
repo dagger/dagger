@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/log"
@@ -23,7 +24,8 @@ import (
 // layers whose blobs one pack holds are one download, its read. Layers apply
 // strictly in order, unless the snapshotter can rebase (cm.applyLayersApart):
 // the layers from that first one then apply at once, up to chainAheadWindow
-// of them, and are committed onto their parents in order.
+// of them past the one committing, and are committed onto their parents in
+// order.
 //
 // A content blob in the chain is no layer: it is fetched in its turn, as a
 // layer's blob is, and a listing after it reads it when it applies. The
@@ -146,11 +148,22 @@ func (a appliedLayer) release(ctx context.Context) {
 	}
 }
 
+// chainFetchPlaces is how many entries of a chain imported apart download at
+// once.
+const chainFetchPlaces = chainAheadWindow + 1
+
 // importChainApart imports chain's layers from first onto *current: each
-// applies into a snapshot of its own as soon as its blob is in, up to
-// chainAheadWindow past the one committing, and is committed onto its parent
-// in order. A layer another import already has is imported in order instead,
-// which reuses it.
+// applies into a snapshot of its own as soon as its blob is in, and is
+// committed onto its parent in order. A layer another import already has is
+// imported in order instead, which reuses it.
+//
+// The entries start in chain order, up to chainAheadWindow layers past the
+// one committing. Content blobs don't count against that, so that a layer
+// whose listing names many doesn't wait for the layers before it to commit.
+// What bounds the blobs fetched at once is that each entry starts with one of
+// chainFetchPlaces places, which it gives back once it has what it downloads. A
+// layer that starts more than chainAheadWindow entries ahead is a farLayer,
+// which holds no decode slot the layers near commit need.
 func (cm *snapshotManager) importChainApart(ctx context.Context, chain *ExportChain, first int, ahead *chainAhead, current *ImmutableRef, importInOrder func(int) error) (rerr error) {
 	chainIDs, err := chainIDsFrom(chain)
 	if err != nil {
@@ -158,7 +171,38 @@ func (cm *snapshotManager) importChainApart(ctx context.Context, chain *ExportCh
 	}
 	applyCtx, cancel := context.WithCancelCause(ctx)
 	results := make([]chan appliedLayer, len(chain.Layers))
-	next := first
+	carried := make([]carriedBlob, len(chain.Layers))
+	places := make(chan struct{}, chainFetchPlaces)
+	far := make([]*farLayer, len(chain.Layers))
+	// next is the first entry not started, near the first one not yet within
+	// chainAheadWindow entries of the one committing, and layers how many of
+	// the layers started are past that one.
+	next, near, layers := first, first, 0
+	// start starts entry next while i commits, with a place taken for it.
+	start := func(i int) {
+		j := next
+		next++
+		ahead.fill(ctx, j)
+		ch := make(chan appliedLayer, 1)
+		results[j] = ch
+		layerCtx := applyCtx
+		if IsContent(chain.Layers[j].Descriptor) {
+			carried[j].done = make(chan struct{})
+		} else {
+			if j > i {
+				layers++
+			}
+			if j > i+chainAheadWindow {
+				far[j] = newFarLayer(cm.farDecodeSlots)
+				layerCtx = withFarLayer(applyCtx, far[j])
+			}
+		}
+		go func(held *contentFetch) {
+			fetched := sync.OnceFunc(func() { <-places })
+			defer fetched()
+			ch <- cm.applyChainLayer(layerCtx, chain, j, chainIDs[j], held, carried[:j+1], fetched)
+		}(ahead.take(j))
+	}
 	defer func() {
 		cancel(nil)
 		for _, ch := range results {
@@ -168,15 +212,28 @@ func (cm *snapshotManager) importChainApart(ctx context.Context, chain *ExportCh
 		}
 	}()
 	for i := first; i < len(chain.Layers); i++ {
-		for ; next < len(chain.Layers) && next <= i+chainAheadWindow; next++ {
-			ahead.fill(ctx, next)
-			ch := make(chan appliedLayer, 1)
-			results[next] = ch
-			go func(j int, held *contentFetch) {
-				ch <- cm.applyChainLayer(applyCtx, chain, j, chainIDs[j], held)
-			}(next, ahead.take(next))
+		if i < next && !IsContent(chain.Layers[i].Descriptor) {
+			layers--
 		}
-		applied := <-results[i]
+		for ; near < next && near <= i+chainAheadWindow; near++ {
+			far[near].reach()
+		}
+		var applied appliedLayer
+		for waiting := true; waiting; {
+			// The next entry starts, if the window holds it, once there is a
+			// place for its fetch. Entry i itself always finds one: the
+			// entries before it have all fetched.
+			var place chan<- struct{}
+			if next < len(chain.Layers) && (next == i || layers < chainAheadWindow || IsContent(chain.Layers[next].Descriptor)) {
+				place = places
+			}
+			select {
+			case place <- struct{}{}:
+				start(i)
+			case applied = <-results[i]:
+				waiting = false
+			}
+		}
 		results[i] = nil
 		if chain.Timing != nil {
 			chain.Timing.add(applied.timing)
@@ -238,10 +295,18 @@ func chainIDsFrom(chain *ExportChain) ([]digest.Digest, error) {
 // layer, which this import then reuses: it applies nothing. held is the
 // layer's download started ahead, if any, which it lets go of. A chain whose
 // blobs arrive by chain.Await waits for the layer's before taking the lock.
-func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportChain, i int, chainID digest.Digest, held *contentFetch) (applied appliedLayer) {
+//
+// carried is the chain's content blobs as far as entry i. A listing whose
+// blobs may not all be in (carriedIn) is read for the ones it names, which
+// are fetched before its apply; otherwise its apply reads it once and finds
+// them there. fetched is called once what the entry downloads is in.
+func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportChain, i int, chainID digest.Digest, held *contentFetch, carried []carriedBlob, fetched func()) (applied appliedLayer) {
 	desc := chain.Layers[i].Descriptor
 	clock := importClock{timing: &applied.timing, prof: wcprof.Enabled(ctx)}
 	defer cm.dropFetch(ctx, held)
+	if IsContent(desc) {
+		defer close(carried[i].done)
+	}
 	if applied.err = cm.awaitLayer(ctx, chain, i); applied.err != nil {
 		return applied
 	}
@@ -250,6 +315,7 @@ func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportCha
 	if IsContent(desc) {
 		if cm.chainLocalPrefix(ctx, chain) <= i {
 			applied.err = cm.fetchLayerContent(ctx, desc, chain.Provider, true, &chainLayer{owner: chain, ahead: held}, clock)
+			carried[i].fetched = applied.err == nil
 		}
 		return applied
 	}
@@ -263,22 +329,162 @@ func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportCha
 	if applied.err = cm.fetchLayerContent(ctx, desc, chain.Provider, true, &chainLayer{owner: chain, ahead: held}, clock); applied.err != nil {
 		return applied
 	}
-	if applied.contents, applied.err = cm.fetchListingContents(ctx, desc, chain.Provider, true, &chainLayer{owner: chain}, clock); applied.err != nil {
-		return applied
+	fetchNamed := IsListing(desc) && !carriedIn(ctx, chain, carried, i)
+	if fetchNamed {
+		if applied.contents, applied.err = cm.fetchListingContents(ctx, desc, chain.Provider, true, &chainLayer{owner: chain}, clock); applied.err != nil {
+			return applied
+		}
 	}
+	fetched()
 	mut, err := cm.New(ctx, nil, nil, WithDescription(fmt.Sprintf("import snapshot layer %s", desc.Digest)))
 	if err != nil {
 		applied.err = err
 		return applied
 	}
 	applyCtx, implicit := withImplicitDirs(ctx)
-	if applied.err = cm.applyLayer(applyCtx, mut, desc, true, clock, true); applied.err != nil {
+	named, err := cm.applyLayer(applyCtx, mut, desc, true, clock, true)
+	if err != nil {
 		_ = mut.Release(context.WithoutCancel(ctx))
+		applied.err = err
 		return applied
+	}
+	if !fetchNamed {
+		applied.contents = named
+		cm.contentMemo.noteAll(named)
 	}
 	applied.mut = mut
 	applied.implicit = implicit.dirs
 	return applied
+}
+
+// carriedBlob is what a chain imported apart knows of one of its content
+// blobs, at the blob's own entry. done, nil for an entry that isn't imported
+// apart, closes once the import is through with the entry. fetched, set
+// before that, says the blob is in the content store, pinned to the import's
+// lease.
+type carriedBlob struct {
+	done    chan struct{}
+	fetched bool
+}
+
+// carriedIn reports whether every content blob chain carries before layer i
+// has been fetched by this import. It waits for those directly before the
+// layer, which its listing is the first to name, and for no earlier one: a
+// listing must not wait for the download of a blob it may not name.
+func carriedIn(ctx context.Context, chain *ExportChain, carried []carriedBlob, i int) bool {
+	directly := true
+	for k := i - 1; k >= 0; k-- {
+		if !IsContent(chain.Layers[k].Descriptor) {
+			directly = false
+			continue
+		}
+		blob := &carried[k]
+		if blob.done == nil {
+			return false
+		}
+		select {
+		case <-blob.done:
+		default:
+			if !directly {
+				return false
+			}
+			var wait *wcprof.Wait
+			if wcprof.Enabled(ctx) {
+				wait = wcprof.BeginWaitIdent(ctx, "snapshots.carriedBlob", wcprof.WaitReasonIO)
+			}
+			select {
+			case <-blob.done:
+			case <-ctx.Done():
+				wait.End()
+				return false
+			}
+			wait.End()
+		}
+		if !blob.fetched {
+			return false
+		}
+	}
+	return true
+}
+
+// farLayer is a layer a chain imported apart starts more than
+// chainAheadWindow entries past the one committing, as content blobs let it.
+// While it stays that far, it takes a decode slot only with one of the places
+// the engine keeps for such layers, half the slots, so that the layers next
+// to commit, of this import or another, find the other half.
+type farLayer struct {
+	places chan struct{}
+	// near closes once the layer is no longer far.
+	near chan struct{}
+
+	mu sync.Mutex
+	// holding says the layer has one of places.
+	holding bool
+}
+
+func newFarLayer(places chan struct{}) *farLayer {
+	return &farLayer{places: places, near: make(chan struct{})}
+}
+
+// enter takes the place a far layer needs before it takes a decode slot,
+// waiting for one or for the layer to come near, whichever is first, and
+// returns what gives the place back. A layer that isn't far, nil or reached,
+// needs none.
+func (f *farLayer) enter(ctx context.Context) (leave func(), _ error) {
+	if f == nil {
+		return func() {}, nil
+	}
+	select {
+	case <-f.near:
+	case f.places <- struct{}{}:
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.holding = true
+		select {
+		case <-f.near:
+			f.leaveLocked()
+		default:
+		}
+	case <-ctx.Done():
+		return func() {}, context.Cause(ctx)
+	}
+	return f.leave, nil
+}
+
+func (f *farLayer) leave() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.leaveLocked()
+}
+
+func (f *farLayer) leaveLocked() {
+	if f.holding {
+		f.holding = false
+		<-f.places
+	}
+}
+
+// reach says the layer is near its commit: it needs no place from now on.
+func (f *farLayer) reach() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	close(f.near)
+	f.leaveLocked()
+}
+
+type farLayerKey struct{}
+
+// withFarLayer marks ctx as that of f's apply, for the decode slots it takes.
+func withFarLayer(ctx context.Context, f *farLayer) context.Context {
+	return context.WithValue(ctx, farLayerKey{}, f)
+}
+
+func farLayerFrom(ctx context.Context) *farLayer {
+	f, _ := ctx.Value(farLayerKey{}).(*farLayer)
+	return f
 }
 
 // errApplyInOrder is what commitAppliedLayer returns for a layer whose

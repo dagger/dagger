@@ -73,8 +73,11 @@ func (m *rekeyObservedManager) AttachLease(ctx context.Context, id, key string) 
 	m.attaches.Add(1)
 	return m.SnapshotManager.AttachLease(ctx, id, key)
 }
-func (m *rekeyObservedManager) DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error {
+func (m *rekeyObservedManager) RestoreOwnerLeases(ctx context.Context, owners []bkcache.OwnerLease) ([]bkcache.OwnerLease, []string, error) {
 	m.scans++
+	return m.SnapshotManager.RestoreOwnerLeases(ctx, owners)
+}
+func (m *rekeyObservedManager) RemoveLeases(ctx context.Context, ids []string) error {
 	before, err := m.leases.List(ctx)
 	if err != nil {
 		return err
@@ -83,13 +86,11 @@ func (m *rekeyObservedManager) DeleteStaleDaggerOwnerLeases(ctx context.Context,
 	for _, l := range before {
 		if strings.HasPrefix(l.ID, "dagql/result/") {
 			count++
-			if _, ok := keep[l.ID]; !ok {
-				m.removed++
-			}
 		}
 	}
 	m.peak = max(m.peak, count)
-	return m.SnapshotManager.DeleteStaleDaggerOwnerLeases(ctx, keep)
+	m.removed += len(ids)
+	return m.SnapshotManager.RemoveLeases(ctx, ids)
 }
 func TestPartScopeRootRekeyCost(t *testing.T) {
 	for _, n := range []int{1, 32} {
@@ -142,8 +143,8 @@ type failedScopeScan struct{ bkcache.SnapshotManager }
 
 var errScopeScan = errors.New("stale owner lease scan failed")
 
-func (failedScopeScan) DeleteStaleDaggerOwnerLeases(context.Context, map[string]struct{}) error {
-	return errScopeScan
+func (failedScopeScan) RestoreOwnerLeases(context.Context, []bkcache.OwnerLease) ([]bkcache.OwnerLease, []string, error) {
+	return nil, nil, errScopeScan
 }
 func TestPartScopeBootScanFailure(t *testing.T) {
 	for _, persistent := range []bool{false, true} {

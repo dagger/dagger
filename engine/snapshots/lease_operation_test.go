@@ -50,9 +50,9 @@ func TestOperationLeaseDoesNotExpire(t *testing.T) {
 	require.NoError(t, err, "a live operation's snapshot must survive collection")
 }
 
-// Operation leases left by an earlier process are released at startup, so
-// their snapshots do not stay on disk forever.
-func TestReleaseOperationLeasesAfterRestart(t *testing.T) {
+// Leases that an earlier process left are released at startup, so their
+// snapshots do not stay on disk forever.
+func TestReleaseLeasesAfterRestart(t *testing.T) {
 	store := testutil.NewStore(t)
 	scopeCtx, _, err := bkcache.WithLazyLease(context.Background(), store.Leases, bkcache.MakeTemporary)
 	require.NoError(t, err)
@@ -63,9 +63,24 @@ func TestReleaseOperationLeasesAfterRestart(t *testing.T) {
 	snapshotID := leftover.SnapshotID()
 	// The process ends without releasing the ref or its operation scope.
 
-	kept, _ := store.Build(t, nil, "kept", "kept data")
+	kept, keptLease := store.Build(t, nil, "kept", "kept data")
+	const callersLabel = "dagger.io/a-callers-lease"
+	leftLeases := []string{"left-transfer", "left-callers"}
+	for i, label := range []string{"dagger.io/snapshot-transfer", callersLabel} {
+		_, err := store.Leases.Create(context.Background(), leases.WithID(leftLeases[i]), leases.WithLabels(map[string]string{label: "true"}))
+		require.NoError(t, err)
+	}
 
-	require.NoError(t, bkcache.ReleaseOperationLeasesAfterRestart(context.Background(), store.Leases))
+	require.NoError(t, bkcache.ReleaseLeasesAfterRestart(context.Background(), store.Leases, callersLabel))
+	all, err := store.Leases.List(context.Background())
+	require.NoError(t, err)
+	var ids []string
+	for _, lease := range all {
+		ids = append(ids, lease.ID)
+	}
+	require.Contains(t, ids, keptLease)
+	require.NotContains(t, ids, leftLeases[0])
+	require.NotContains(t, ids, leftLeases[1])
 	store.GC(t)
 	requireSnapshotGone(t, store, snapshotID)
 	testutil.CheckFile(t, kept, "kept", "kept data")

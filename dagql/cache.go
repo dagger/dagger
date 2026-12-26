@@ -2852,15 +2852,7 @@ func (c *Cache) syncResultSnapshotLeasesLocked(ctx context.Context, res *sharedR
 	if err != nil {
 		return err
 	}
-	// A snapshot a dependency already holds is borrowed, as a part copied
-	// from a dependency is: the dependency is kept while res keeps its
-	// value, so its hold keeps the snapshot.
-	held := c.snapshotsHeldByDependencies(ctx, res)
-	for i := range links {
-		if _, ok := held[links[i].RefKey]; ok {
-			links[i].Borrowed = true
-		}
-	}
+	c.markDependencyBorrowed(ctx, res, links)
 
 	oldLinks := res.loadSnapshotOwnerLinks()
 
@@ -2940,24 +2932,75 @@ func (c *Cache) syncResultSnapshotLeasesLocked(ctx context.Context, res *sharedR
 	return nil
 }
 
-// snapshotsHeldByDependencies returns the snapshots the results res depends
-// on hold, owned or borrowed. A decode's lease sync gives res's dependencies
+// markDependencyBorrowed marks borrowed each link of res whose snapshot a
+// result res depends on holds. A decode's lease sync gives res's dependencies
 // as its load read them (graphReads.depsOf); otherwise they are read under
 // the graph lock.
-func (c *Cache) snapshotsHeldByDependencies(ctx context.Context, res *sharedResult) map[string]struct{} {
+func (c *Cache) markDependencyBorrowed(ctx context.Context, res *sharedResult, links []PersistedSnapshotRefLink) {
 	deps, read := graphReadsOf(ctx).depsOf(res)
 	if !read {
 		readHold := c.readLockGraphGathered(ctx, workDependency)
 		deps = c.dependencyResultsLocked(res)
 		readHold.Unlock()
 	}
-	held := map[string]struct{}{}
-	for _, dep := range deps {
-		for _, link := range dep.loadSnapshotOwnerLinks() {
-			held[link.RefKey] = struct{}{}
+	markHeldBorrowed(links, deps)
+}
+
+// markHeldBorrowed marks borrowed each link whose snapshot one of deps holds,
+// owned or borrowed, as a part copied from a dependency is: a dependency is
+// kept while its dependents keep their values, so its hold keeps the snapshot.
+func markHeldBorrowed(links []PersistedSnapshotRefLink, deps []*sharedResult) {
+	for i := range links {
+		refKey := links[i].RefKey
+		if slices.ContainsFunc(deps, func(dep *sharedResult) bool { return dep.holdsSnapshot(refKey) }) {
+			links[i].Borrowed = true
 		}
 	}
-	return held
+}
+
+// holdsSnapshot reports whether res has an owner link to the snapshot.
+func (res *sharedResult) holdsSnapshot(refKey string) bool {
+	res.payloadMu.RLock()
+	defer res.payloadMu.RUnlock()
+	links, _ := res.snapshotLinksLocked()
+	return slices.ContainsFunc(links, func(link PersistedSnapshotRefLink) bool { return link.RefKey == refKey })
+}
+
+// markImportedBorrowedLocked marks the restored links that the owner lease
+// sync would borrow, so that a restart holds the leases the running engine
+// held. Borrowed is not saved, so the mark moves no payload revision. Requires
+// egraphMu for writing.
+func (c *Cache) markImportedBorrowedLocked() {
+	for _, res := range c.resultsByID {
+		links := res.loadSnapshotOwnerLinks()
+		if len(links) == 0 || len(res.deps) == 0 {
+			continue
+		}
+		markHeldBorrowed(links, c.dependencyResultsLocked(res))
+		res.payloadMu.Lock()
+		res.snapshotState().ownerLinks = links
+		res.payloadMu.Unlock()
+	}
+}
+
+// borrowedSnapshotKeys returns the keys of res's owner links that are marked
+// borrowed, or nil when none is.
+func (res *sharedResult) borrowedSnapshotKeys() (map[snapshotOwnerKey]bool, error) {
+	var borrowed map[snapshotOwnerKey]bool
+	for _, link := range res.loadSnapshotOwnerLinks() {
+		if !link.Borrowed {
+			continue
+		}
+		key, err := snapshotLinkKey(link)
+		if err != nil {
+			return nil, err
+		}
+		if borrowed == nil {
+			borrowed = map[snapshotOwnerKey]bool{}
+		}
+		borrowed[key] = true
+	}
+	return borrowed, nil
 }
 
 // dependencyResultsLocked returns the results res depends on that are still
@@ -2987,34 +3030,6 @@ func (c *Cache) SyncResultSnapshotOwnerLeases(ctx context.Context, res AnyResult
 		return nil
 	}
 	return c.syncResultSnapshotLeases(ctx, shared)
-}
-
-func (c *Cache) desiredImportedOwnerLeaseIDs(ctx context.Context) (map[string]struct{}, error) {
-	if c == nil {
-		return nil, nil
-	}
-
-	read := c.readGraphAs(workUpkeep)
-	results := make([]*sharedResult, 0, len(c.resultsByID))
-	for _, res := range c.resultsByID {
-		if res != nil {
-			results = append(results, res)
-		}
-	}
-	read.Unlock()
-
-	desired := make(map[string]struct{})
-	for _, res := range results {
-		links, err := desiredSnapshotLinksForResult(ctx, res, false)
-		if err != nil {
-			return nil, err
-		}
-		for _, link := range links {
-			desired[resultSnapshotLeaseID(res.id, link.Role, link.OutputPath)] = struct{}{}
-		}
-	}
-
-	return desired, nil
 }
 
 func prepareCacheDBs(ctx context.Context, dbPath string, blobBacked bool) (*sql.DB, *persistdb.Queries, error) {
@@ -6639,17 +6654,21 @@ type OperationCompletedElsewhere interface{ OperationCompletedElsewhere() bool }
 // result merged from another engine's record of an operation that completed
 // there has nothing left to complete either: its sync returns at once, and
 // its content comes when something reads it, downloaded or computed as any
-// read of the result gets it. A result that keeps its receiver's parts but
+// read of the result gets it. A result that holds its receiver's parts but
 // its own (PersistedPartDelegator), as a Container's withEnvVariable does,
 // has its own parts for its operation: its sync completes them and syncs the
-// receiver, by the same Sync, and the parts it keeps of the receiver come as
-// the receiver's would. Any other result evaluates as Evaluate does.
+// receiver, by the same Sync, and the parts it holds of the receiver come as
+// the receiver's would. One whose call drops or covers a part of its
+// receiver, as a Container's withoutMount does, syncs the receiver only when
+// a receiver below it completed elsewhere, because a sync of a receiver
+// pending here would make that part too. Otherwise, as any other result, it
+// evaluates as Evaluate does, which computes only the parts it holds.
 func (c *Cache) Sync(ctx context.Context, res AnyResult) error {
 	if CompletedElsewhere(res) {
 		return nil
 	}
-	receiver, own, ok := c.delegatedSync(ctx, res)
-	if !ok {
+	receiver, own, every, ok := c.delegatedSync(ctx, res)
+	if !ok || !every && !c.completedElsewhereBelow(ctx, receiver) {
 		return c.Evaluate(ctx, res)
 	}
 	if len(own) > 0 {
@@ -6660,37 +6679,51 @@ func (c *Cache) Sync(ctx context.Context, res AnyResult) error {
 	return c.Sync(ctx, receiver)
 }
 
-// delegatedSync is, for a result whose family says it keeps its receiver's
-// parts but own (PersistedPartDelegator), the receiver and those own parts.
-// It reports false for any other result, and for one whose receiver it can't
-// load, which then evaluates whole.
-func (c *Cache) delegatedSync(ctx context.Context, res AnyResult) (AnyResult, []PartKey, bool) {
+// completedElsewhereBelow reports whether res, or a receiver it reaches
+// through results that hold their receivers' parts, completed elsewhere.
+func (c *Cache) completedElsewhereBelow(ctx context.Context, res AnyResult) bool {
+	for !CompletedElsewhere(res) {
+		receiver, _, _, ok := c.delegatedSync(ctx, res)
+		if !ok {
+			return false
+		}
+		res = receiver
+	}
+	return true
+}
+
+// delegatedSync is, for a result whose family says it holds its receiver's
+// parts but own (PersistedPartDelegator), the receiver, those own parts and
+// whether it holds every part of the receiver. It reports ok false for any
+// other result, and for one whose receiver it can't load, which then
+// evaluates whole.
+func (c *Cache) delegatedSync(ctx context.Context, res AnyResult) (receiver AnyResult, own []PartKey, every, ok bool) {
 	shared := res.cacheSharedResult()
 	self, call := shared.loadSelf(), shared.loadResultCall()
 	if self == nil || call == nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	family, ok := PersistedObjectFamilyFor(self)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	delegator, ok := family.Transfer.(PersistedPartDelegator)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	id, own, ok := delegator.DelegatedParts(call)
+	id, own, every, ok := delegator.DelegatedParts(call)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	server := CurrentDagqlServer(ctx)
 	if server == nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	receiver, err := c.loadResultByResultID(ctx, "", server, id)
 	if err != nil || receiver == nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	return receiver, own, true
+	return receiver, own, every, true
 }
 
 // CompletedElsewhere reports whether res was merged from another engine's
