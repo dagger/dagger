@@ -522,12 +522,8 @@ func (cm *snapshotManager) applyLayer(ctx context.Context, mut MutableRef, desc 
 		unpack.Update(desc.Size)
 		unpack.Finish()
 	}
-	var named []ocispecs.Descriptor
-	if listing != nil {
-		// The diff ID matched, so the whole tar was rebuilt.
-		named = listing.named.descs
-	}
-	return named, unmount()
+	// The diff ID matched, so a listing's whole tar was rebuilt.
+	return listing.names(), unmount()
 }
 
 type trustedLayerKey struct{}
