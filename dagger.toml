@@ -355,7 +355,7 @@ clients = ["./.dagger/modules/changie", "./.dagger/modules/cli-dev", "github.com
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
-targetVersion = "v1.0.0-beta.27"
+targetVersion = "v1.0.0-beta.29"
 
 [sdks.go.scopes.".dagger/modules/engine-dev/notify"]
 is-module = true
