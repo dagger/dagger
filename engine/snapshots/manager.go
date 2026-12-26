@@ -218,6 +218,9 @@ type snapshotManager struct {
 	// holds a decoder, and the buffers of its apply, for as long as it takes
 	// (acquireDecodeSlot).
 	decodeSlots *semaphore.Weighted
+	// farDecodeSlots are the places of the layers of chain imports that are
+	// far ahead of their commit (farLayer), which bound the slots they hold.
+	farDecodeSlots chan struct{}
 
 	// mem counts the memory of the maps above (memory.go). Written by the
 	// helpers of memory.go under mu, and read without it.
@@ -250,6 +253,7 @@ func NewSnapshotManager(opt SnapshotManagerOpt) (SnapshotManager, error) {
 	}
 	decodeSlots := cmp.Or(opt.DecodeSlots, compressutil.DecodeSlots)
 	cm.decodeSlots = semaphore.NewWeighted(int64(decodeSlots))
+	cm.farDecodeSlots = make(chan struct{}, max(1, decodeSlots/2))
 	if cm.localMounter == nil {
 		cm.localMounter = func(ms []mount.Mount) Mounter { return LocalMounterWithMounts(ms) }
 	}
