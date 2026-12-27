@@ -368,3 +368,74 @@ func TestSharedSchemaKeepsClientState(t *testing.T) {
 		dagql.Selector{Field: "receiverProbe", Args: []dagql.NamedInput{{Name: "state", Value: dagql.NewString("hostHistories")}}}))
 	require.True(t, bool(owned))
 }
+
+// A module first served for its types, as a dependency, then installed with
+// settings is served with those settings, by a server of its own: the one
+// built before is not reused, and clients serving the same set still share.
+func TestSharedSchemaServesInstalledSettings(t *testing.T) {
+	f := newModuleOwnershipTest(t)
+	facade, ok := f.root.Server.(*moduleObjectTestServer)
+	require.True(t, ok)
+	facade.session = NewSchemaBuilderMemo()
+	runtime := &clientStateRuntime{moduleOwnershipRuntime: f.runtime, roots: map[string]map[*Query]struct{}{}}
+	stringType := newTypeDefDetachedResult(t, f.dag, "settings-greeting-string", &TypeDef{Kind: TypeDefKindString})
+	coreMod := &sharedTestCoreMod{base: f.dag}
+
+	const sessionID = "installed-settings-session"
+	setupCtx := f.session(sessionID)
+	newDep := func(op string, defaultValue JSON) dagql.ObjectResult[*Module] {
+		mod := f.module(setupCtx, "example", moduleOwnershipModuleOpts{explicitConstructor: true})
+		mod.Self().Source.Value.Self().SDKImpl = runtime
+		// Each module has a constructor of its own, not one shared by name.
+		obj := *mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+		ctor := *obj.Constructor.Value.Self()
+		ctor.Args = dagql.ObjectResultArray[*FunctionArg]{newTypeDefDetachedResult(t, f.dag, op,
+			NewFunctionArg("greeting", stringType, "", defaultValue, "", "", nil, nil))}
+		obj.Constructor = dagql.NonNull(newTypeDefDetachedResult(t, f.dag, op+"-constructor", &ctor))
+		objRes := newTypeDefDetachedResult(t, f.dag, op+"-def", &obj)
+		mod.Self().ObjectDefs = dagql.ObjectResultArray[*TypeDef]{
+			newTypeDefDetachedResult(t, f.dag, op+"-type", (&TypeDef{}).WithObjectTypeDef(objRes)),
+		}
+		return mod
+	}
+	// Settings reach the constructor's arguments when the module is loaded.
+	plain := newDep("settings-greeting-plain", nil)
+	configured := newDep("settings-greeting-configured", JSON(`"from settings"`))
+
+	schema := func(clientID string, build func(*SchemaBuilder) *SchemaBuilder) (context.Context, *dagql.Server) {
+		t.Helper()
+		root := NewRoot(facade)
+		ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{ClientID: clientID, SessionID: sessionID})
+		ctx = ContextWithQuery(dagql.ContextWithCache(ctx, f.cache), root)
+		srv, err := build(NewSchemaBuilder(root, []Mod{coreMod})).ClientOwned().Schema(ctx)
+		require.NoError(t, err)
+		return ctx, srv
+	}
+	typesOnly := func(b *SchemaBuilder) *SchemaBuilder {
+		return b.With(NewUserMod(plain), InstallOpts{SkipConstructor: true})
+	}
+	dependencyFirst := func(b *SchemaBuilder) *SchemaBuilder {
+		return typesOnly(b).With(NewUserMod(configured), InstallOpts{})
+	}
+	installedFirst := func(b *SchemaBuilder) *SchemaBuilder {
+		return typesOnly(b.With(NewUserMod(configured), InstallOpts{}))
+	}
+
+	_, before := schema("client-a", typesOnly)
+	_, ok = before.Root().ObjectType().FieldSpec("example", "")
+	require.False(t, ok, "a dependency that is not installed has no constructor")
+
+	ctx, srv := schema("client-a", dependencyFirst)
+	require.NotSame(t, before, srv)
+	var out dagql.String
+	require.NoError(t, srv.Select(ctx, srv.Root(), &out,
+		dagql.Selector{Field: "example"},
+		dagql.Selector{Field: "check", Args: []dagql.NamedInput{{Name: "label", Value: dagql.NewString("x")}}},
+	))
+	require.Equal(t, "from settings:x", out.String())
+
+	_, again := schema("client-b", dependencyFirst)
+	require.True(t, srv == again, "clients serving the same module set share its server")
+	_, reversed := schema("client-b", installedFirst)
+	require.True(t, srv == reversed, "the order the modules are served in does not matter")
+}
