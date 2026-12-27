@@ -330,7 +330,7 @@ func gitClientsCallDigest(ctx context.Context, t *testing.T, src *ModuleSource) 
 	mod := &Module{Source: dagql.NonNull(srcRes)}
 	modRes, err := dagql.NewObjectResultForCall(mod, srv, testResultCall("module", mod, nil))
 	require.NoError(t, err)
-	digest, err := (&ModuleFunction{mod: modRes}).declaredGitClientsDigest(ctx)
+	digest, err := declaredGitClientsDigest(ctx, modRes.Self())
 	require.NoError(t, err)
 	return digest
 }

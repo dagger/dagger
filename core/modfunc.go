@@ -916,7 +916,13 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
-	clientsDigest, err := fn.declaredClientsDigest(ctx)
+	return setDeclaredClientsInputs(ctx, fn.mod.Self(), req)
+}
+
+// setDeclaredClientsInputs puts the clients declared for mod into the cache
+// identity of req, a call whose work runs mod's code.
+func setDeclaredClientsInputs(ctx context.Context, mod *Module, req *dagql.CallRequest) error {
+	clientsDigest, err := declaredClientsDigest(ctx, mod)
 	if err != nil {
 		return err
 	}
@@ -925,12 +931,13 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 			return err
 		}
 	}
-	gitClientsDigest, err := fn.declaredGitClientsDigest(ctx)
+	gitClientsDigest, err := declaredGitClientsDigest(ctx, mod)
 	if err != nil || gitClientsDigest == "" {
 		return err
 	}
 	// A result that used credentials the session lent to a declared client
-	// requires them instead, as the call returns (see Call).
+	// requires them instead, as the call returns (see
+	// FunctionCall.requireBorrowed).
 	return req.SetImplicitInput(ctx, declaredGitClientsInput, dagql.NewString(gitClientsDigest))
 }
 
@@ -1021,10 +1028,9 @@ func agentConcurrencyKey(ctx context.Context, req *dagql.CallRequest) {
 }
 
 // declaredGitClientsDigest digests the git clients that the config governing
-// the function's module declares, which its code may serve with the session's
-// git credentials. It is empty when there are none.
-func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string, error) {
-	mod := fn.mod.Self()
+// mod declares, which its code may serve with the session's git credentials.
+// It is empty when there are none.
+func declaredGitClientsDigest(ctx context.Context, mod *Module) (string, error) {
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
 	}
@@ -1049,15 +1055,14 @@ func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string,
 	return hashutil.HashStrings(append([]string{declaredGitClientsInput}, slices.Compact(keys)...)...).String(), nil
 }
 
-// declaredClientsDigest digests the local clients declared for the function's
-// module, and theirs in turn. It is empty when there are none.
+// declaredClientsDigest digests the local clients declared for mod, and theirs
+// in turn. It is empty when there are none.
 //
 // A module loaded as a directory through a workspace that is not the host's
 // takes them from that workspace's selected config, read from the module's own
 // tree, and its clients from that workspace. A local module's are the current
 // workspace's. A module of a Git source is keyed on its commit instead.
-func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, error) {
-	mod := fn.mod.Self()
+func declaredClientsDigest(ctx context.Context, mod *Module) (string, error) {
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
 	}
@@ -1259,20 +1264,13 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		InputArgs: callInputs,
 	})
 	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
-	fnCall.declineReuseWhenPrompted(ctx)
 	defer func() { declineReuseOfFailedCall(ctx, fnCall, rerr) }()
-	fnCall.composingAgentHandle = composingAgentHandle(ctx)
-	fnCall.inheritedAgentHandle = inheritedAgentHandle(ctx)
 	if fn.objDef != nil {
 		fnCall.ParentName = fn.objDef.OriginalName
 	}
 	fnCall.cacheTTLSeconds = fn.explicitCacheTTLSeconds()
 	if declaresGitClients(curCall) {
-		fnCall.trackBorrowing(func(res dagql.AnyResult) {
-			// Only an early notice: a result the cache doesn't hold is reported when
-			// the call ends, by the call below that requires what the call borrowed.
-			_ = dagql.RequireSessionResourcesOf(ctx, res)
-		})
+		fnCall.trackBorrowingUnder(ctx)
 	}
 	// Carry the receiver object (with its dagql ID) engine-side so the module can
 	// reach it via Query.currentNode. It rides the fnCall by reference into the
@@ -1281,31 +1279,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	if obj, ok := opts.ParentTyped.(dagql.AnyObjectResult); ok {
 		fnCall.parentTyped = obj
 	}
-	// Stamp the agent whose turn dispatched this call, so the function's own
-	// nested API calls can resolve it (core.CallerAgent): message provenance
-	// and the waits-for deadlock guard read it at the engine's central
-	// enqueue/await paths. CallerAgent rather than AgentFromContext, so a
-	// module function calling another module function propagates the agent
-	// through arbitrary nesting.
-	if caller, ok := CallerAgent(ctx); ok {
-		fnCall.SetCallerAgent(caller)
-	}
-	// The function's own call, which the cache installed as the caller of
-	// what runs under it, is the caller of the calls its module makes.
-	fnCall.callerRecipe = dagql.CallerRecipe(ctx)
-	// The part reads they make count as reads made under the function's
-	// call, which the recipe alone doesn't say: a session-bound call's own
-	// reads count, under the call above it.
-	fnCall.readScope = dagql.CurrentReadScope(ctx)
-	// The waits of those calls are the waits of this one's run, in the cache's
-	// wait graph: that is how a cycle between sessions through the module's
-	// requests is found.
-	fnCall.waitNode = dagql.CurrentWaitNode(ctx)
-	// A call made as the engine's own work, such as an SDK building a
-	// module's runtime, carries that to everything its module does to answer
-	// it: its calls are internal in telemetry, as the engine's own selects
-	// are, down through any module it calls in turn.
-	fnCall.engineWork = IsEngineWork(ctx)
+	fnCall.runUnder(ctx)
 
 	// hide all this internal plumbing making up the call
 	hideCtx := dagql.WithSkip(ctx)
@@ -1324,7 +1298,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	stopCall()
 	// What the function's work borrowed of the session's resources, which
 	// its key doesn't name, its result requires.
-	if borrowErr := dagql.RequireSessionResourcesOf(ctx, fnCall.borrowedResults()...); borrowErr != nil {
+	if borrowErr := fnCall.requireBorrowed(ctx); borrowErr != nil {
 		return nil, borrowErr
 	}
 	returned, returnedSet, returnStateErr := fnCall.returnResult()

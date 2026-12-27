@@ -2986,6 +2986,41 @@ func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	return &fnCall
 }
 
+// runUnder makes the call the work of the cached call whose resolver runs under
+// ctx. The requests the call's module makes come through a client of its own,
+// which Go context values don't reach, so the call carries to them what ctx
+// says of the run (see ContextForRequests).
+func (fnCall *FunctionCall) runUnder(ctx context.Context) {
+	fnCall.declineReuseWhenPrompted(ctx)
+	// Stamp the agent whose turn dispatched this call, so the function's own
+	// nested API calls can resolve it (core.CallerAgent): message provenance
+	// and the waits-for deadlock guard read it at the engine's central
+	// enqueue/await paths. CallerAgent rather than AgentFromContext, so a
+	// module function calling another module function propagates the agent
+	// through arbitrary nesting.
+	if caller, ok := CallerAgent(ctx); ok {
+		fnCall.SetCallerAgent(caller)
+	}
+	fnCall.composingAgentHandle = composingAgentHandle(ctx)
+	fnCall.inheritedAgentHandle = inheritedAgentHandle(ctx)
+	// The cached call, which the cache installed as the caller of what runs
+	// under it, is the caller of the calls the module makes.
+	fnCall.callerRecipe = dagql.CallerRecipe(ctx)
+	// The part reads they make count as reads made under the cached call,
+	// which the recipe alone doesn't say: a session-bound call's own reads
+	// count, under the call above it.
+	fnCall.readScope = dagql.CurrentReadScope(ctx)
+	// The waits of those calls are the waits of this one's run, in the cache's
+	// wait graph: that is how a cycle between sessions through the module's
+	// requests is found.
+	fnCall.waitNode = dagql.CurrentWaitNode(ctx)
+	// A call made as the engine's own work, such as an SDK building a
+	// module's runtime, carries that to everything its module does to answer
+	// it: its calls are internal in telemetry, as the engine's own selects
+	// are, down through any module it calls in turn.
+	fnCall.engineWork = IsEngineWork(ctx)
+}
+
 // functionCallBorrowed holds what a call's work used that may hold
 // resources the session lent it, for a call whose result must require them.
 type functionCallBorrowed struct {
@@ -3005,6 +3040,23 @@ type functionCallBorrowed struct {
 // requires are released at once (dagql.RequireSessionResourcesOf).
 func (fnCall *FunctionCall) trackBorrowing(notify func(dagql.AnyResult)) {
 	fnCall.borrowed = &functionCallBorrowed{notify: notify}
+}
+
+// trackBorrowingUnder has the call track what its work borrows, and has the
+// result of the cached call whose resolver runs under ctx require it.
+func (fnCall *FunctionCall) trackBorrowingUnder(ctx context.Context) {
+	fnCall.trackBorrowing(func(res dagql.AnyResult) {
+		// Only an early notice: a result the cache doesn't hold is reported when
+		// the call ends, by requireBorrowed.
+		_ = dagql.RequireSessionResourcesOf(ctx, res)
+	})
+}
+
+// requireBorrowed has the result of the cached call whose resolver runs under
+// ctx require what the call's work borrowed of the session's resources, which
+// the cached call's key doesn't name.
+func (fnCall *FunctionCall) requireBorrowed(ctx context.Context) error {
+	return dagql.RequireSessionResourcesOf(ctx, fnCall.borrowedResults()...)
 }
 
 // TracksBorrowing reports whether the call records what its work borrows
