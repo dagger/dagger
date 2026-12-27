@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/wcprof"
 )
 
@@ -48,7 +49,7 @@ func factNames(facts []profiledEvent) []string {
 func TestLookupFactsProfiledRemoteHit(t *testing.T) {
 	bundle := mergeTestSource(t, "root", "sent")
 	ctx, c, srv := transferTestCache(t)
-	_, err := c.MergeValues(ctx, cloudCacheID, bundle)
+	_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 
 	req := &CallRequest{ResultCall: evidenceRemoteTestRootFrame(), IsPersistable: true}
@@ -71,7 +72,7 @@ func TestLookupFactsProfiledRemoteHit(t *testing.T) {
 func TestLookupFactsProfiledExpiredRemote(t *testing.T) {
 	bundle := mergeTestSource(t, "root", "sent")
 	ctx, c, srv := transferTestCache(t)
-	reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+	reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	merged, err := c.LoadResultByResultID(ctx, "", srv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)

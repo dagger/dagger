@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,7 +28,7 @@ func TestPrepareValueMergeReservesItsNumbersBesideAReader(t *testing.T) {
 	done := make(chan prepared, 1)
 	c.egraphMu.RLock()
 	go func() {
-		p, err := c.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		done <- prepared{p, err}
 	}()
 	var got prepared
@@ -70,7 +71,7 @@ func TestResultIDsStayUniqueBesideMergesReservations(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() {
-			replies[i], errs[i] = c.MergeValues(ctx, cloudCacheID, bundles[i])
+			replies[i], errs[i] = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundles[i]))
 		})
 		wg.Go(func() {
 			frame := cacheTestIntCall(fmt.Sprint("call ", i))
@@ -119,7 +120,7 @@ func TestAReopenedCacheNumbersAboveAMergesReservation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, cache, srv := persistedListTestCache(t, path)
 	persistedListTestResult(t, ctx, cache, srv, "before", Int(1))
-	p, err := cache.PrepareValueMerge(ctx, cloudCacheID, splitTestSource(t))
+	p, err := cache.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(splitTestSource(t)))
 	require.NoError(t, err)
 	reply, err := cache.CommitValueMerge(ctx, p)
 	require.NoError(t, err)

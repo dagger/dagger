@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/stretchr/testify/require"
 )
@@ -49,10 +50,10 @@ func BenchmarkMergeValues(b *testing.B) {
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: sent}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, 2*roots)
+	require.Len(b, bundle.Rows, 2*roots)
 
 	var merging, longest time.Duration
 	b.ResetTimer()
@@ -150,7 +151,7 @@ func BenchmarkWithExportedValuesSharedClosure(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		require.NoError(b, c.WithExportedValues(ctx, selection, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-			records = len(values.Bundle.Values)
+			records = len(values.Bundle.Rows)
 			b.StopTimer()
 			encoded, err := json.Marshal(values.Bundle)
 			require.NoError(b, err)
@@ -283,10 +284,10 @@ func benchmarkMergeLargeRecords(b *testing.B, shape mergeBenchShape, existing bo
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: roots}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, shape.records)
+	require.Len(b, bundle.Rows, shape.records)
 	encoded, err := json.Marshal(bundle)
 	require.NoError(b, err)
 
@@ -413,10 +414,10 @@ func benchmarkValueMergeSplit(b *testing.B, shape mergeBenchShape) {
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: roots}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, shape.records)
+	require.Len(b, bundle.Rows, shape.records)
 	encoded, err := json.Marshal(bundle)
 	require.NoError(b, err)
 
@@ -549,10 +550,10 @@ func benchmarkMergeResent(b *testing.B, shape mergeBenchShape) {
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: roots}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, shape.records)
+	require.Len(b, bundle.Rows, shape.records)
 	encoded, err := json.Marshal(bundle)
 	require.NoError(b, err)
 

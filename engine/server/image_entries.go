@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -67,8 +66,8 @@ func (srv *Server) mergeImageBundle(ctx context.Context, dir string) error {
 		return fmt.Errorf("engine image entries: %w", err)
 	}
 	start := time.Now()
-	var bundle dagql.ValueBundle
-	if err := json.Unmarshal(raw, &bundle); err != nil {
+	bundle, err := dagql.DecodeImageBundle(raw)
+	if err != nil {
 		return fmt.Errorf("engine image entries: %w", err)
 	}
 	blobs, size, err := checkImageBlobs(root, bundle)

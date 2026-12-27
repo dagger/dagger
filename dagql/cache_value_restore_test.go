@@ -5,6 +5,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -14,10 +15,10 @@ func TestRestoreValuesMergesAsMergeValues(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestSource(t, "root", "value")
 	mctx, m, _ := transferTestCache(t)
-	merged, err := m.MergeValues(mctx, cloudCacheID, bundle)
+	merged, err := m.MergeValues(mctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	rctx, r, _ := transferTestCache(t)
-	restored, err := r.RestoreValues(rctx, bundle, nil, "")
+	restored, err := r.RestoreValues(rctx, protocoltest.Download(bundle), nil, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, restored.Release(context.Background())) })
 	require.True(t, restored.Committed)
@@ -95,11 +96,11 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	transferTestDependency(a, actx, rb, ra)
 	transferTestDependency(a, actx, rc, rb)
 	store := newTestStore(t)
-	store.merge(exportTestBundle(t, actx, a, rc, rd))
+	store.merge(uploadTestBundle(t, actx, a, rc, rd))
 	na, nb, nc, nd := store.numberOf(a, ra), store.numberOf(a, rb), store.numberOf(a, rc), store.numberOf(a, rd)
 	// B holds A's record, C holds B's, and D holds nothing.
 	partB, partC, partD := store.bundleFor([]uint64{na}, nb), store.bundleFor([]uint64{nb}, nc), store.bundle(nd)
-	recipeB := store.entry(nb).identity.Recipe
+	recipeB := store.entry(nb).about.Recipe
 
 	ectx, engine, _ := transferTestCache(t)
 	entries := func() int {
@@ -125,7 +126,7 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, landed.Release(context.Background())) })
 	require.True(t, landed.Committed)
 	require.Empty(t, landed.Stale)
-	require.Equal(t, before+len(partD.Values), entries(), "D lands its own rows, and nothing of B")
+	require.Equal(t, before+len(partD.Rows), entries(), "D lands its own rows, and nothing of B")
 	require.False(t, holdsB())
 
 	octx, other, _ := transferTestCache(t)
@@ -139,7 +140,7 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, again.Committed)
 	require.NotEmpty(t, again.Stale, "C names B's record, which the refused part would have landed")
-	require.Equal(t, before+len(partD.Values), entries(), "and commits nothing")
+	require.Equal(t, before+len(partD.Rows), entries(), "and commits nothing")
 	require.False(t, holdsB())
 }
 
@@ -154,7 +155,7 @@ func restoreTestPayloads(bundle ValueBundle) [][]byte {
 			walk(item)
 		}
 	}
-	for _, value := range bundle.Values {
+	for _, value := range bundle.Rows {
 		walk(value.Record.Envelope)
 	}
 	return copies
@@ -174,14 +175,14 @@ func restoreTestSet(t *testing.T) ValueBundle {
 	actx, a, asrv := transferTestCache(t)
 	root := persistedListTestResult(t, actx, a, asrv, "set-object", &transferTestValue{Text: "object"})
 	transferTestDependency(a, actx, root, persistedListTestResult(t, actx, a, asrv, "set-dep", String("dep")))
-	exported := exportTestBundle(t, actx, a, root)
-	require.Len(t, exported.Values, 2)
+	exported := uploadTestBundle(t, actx, a, root)
+	require.Len(t, exported.Rows, 2)
 
 	store := newTestStore(t)
 	bundle := store.bundle(store.merge(exported)...)
-	require.Len(t, bundle.Values, 2)
+	require.Len(t, bundle.Rows, 2)
 	var objects, scalars int
-	for _, value := range bundle.Values {
+	for _, value := range bundle.Rows {
 		require.NotNil(t, value.Parts, "the record carries its parts")
 		if len(value.Record.Envelope.ObjectJSON) > 0 {
 			objects++
@@ -218,14 +219,14 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 		merged, err := c.checkValueMerge(cloudCacheID, bundle, false)
 		require.NoError(t, err)
 		var objects, scalars int
-		for i, value := range bundle.Values {
+		for i, value := range bundle.Rows {
 			sent := value.Record.Envelope
 			for _, pair := range []struct {
 				sent, restored, merged []byte
 				count                  *int
 			}{
-				{sent.ObjectJSON, checked.prep.bundle.Values[i].Record.Envelope.ObjectJSON, merged.bundle.Values[i].Record.Envelope.ObjectJSON, &objects},
-				{sent.ScalarJSON, checked.prep.bundle.Values[i].Record.Envelope.ScalarJSON, merged.bundle.Values[i].Record.Envelope.ScalarJSON, &scalars},
+				{sent.ObjectJSON, checked.prep.bundle.Rows[i].Record.Envelope.ObjectJSON, merged.bundle.Rows[i].Record.Envelope.ObjectJSON, &objects},
+				{sent.ScalarJSON, checked.prep.bundle.Rows[i].Record.Envelope.ScalarJSON, merged.bundle.Rows[i].Record.Envelope.ScalarJSON, &scalars},
 			} {
 				if len(pair.sent) == 0 {
 					continue
@@ -284,7 +285,7 @@ func TestRestoreCheckSharesPayloadBytes(t *testing.T) {
 			defer c.egraphMu.RUnlock()
 			var objects, scalars int
 			for _, landed := range reply.Values {
-				for _, sent := range bundle.Values {
+				for _, sent := range bundle.Rows {
 					if sent.Ordinal != landed.Ordinal {
 						continue
 					}

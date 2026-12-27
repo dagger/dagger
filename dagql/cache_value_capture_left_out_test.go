@@ -45,8 +45,8 @@ func heldOwnershipCounts(results []AnyResult) map[*sharedResult]int64 {
 
 func senderNumbers(bundle ValueBundle) map[uint64]bool {
 	numbers := map[uint64]bool{}
-	for _, value := range bundle.Values {
-		numbers[value.SenderNumber] = true
+	for _, value := range bundle.Rows {
+		numbers[value.Number] = true
 	}
 	return numbers
 }
@@ -128,7 +128,7 @@ func TestExportLeavesOutRootsReachingABusyRow(t *testing.T) {
 			require.Len(t, values.Bundle.Roots, 1)
 			require.Equal(t, map[uint64]bool{rowNumber(rows.ready): true, rowNumber(rows.base): true}, senderNumbers(values.Bundle), "the ready root goes with its closure only")
 			require.Equal(t, values.Bundle.Roots[0].Ordinal, ordinalOfNumber(t, values.Bundle, rowNumber(rows.ready)))
-			_, err = validateValueBundle(values.Bundle)
+			err = validateValueBundle(values.Bundle)
 			require.NoError(t, err, "the bundle of the kept roots is whole")
 			for r, count := range owners {
 				require.Equal(t, count, r.incomingOwnershipCount.Load(), "the capture releases every row it held")
@@ -272,15 +272,15 @@ func TestExportLeavesOutTheOutputsOfLeftOutRoots(t *testing.T) {
 		return nil
 	}))
 	require.Len(t, values.LeftOut, 1)
-	require.Len(t, values.Bundle.Values, 1)
+	require.Len(t, values.Bundle.Rows, 1)
 	require.Len(t, values.Bundle.Outputs, 1, "only the kept root's output")
-	require.Equal(t, values.Bundle.Values[0].Ordinal, values.Bundle.Outputs[0].Ordinal)
+	require.Equal(t, values.Bundle.Rows[0].Ordinal, values.Bundle.Outputs[0].Ordinal)
 }
 
 func ordinalOfNumber(t *testing.T, bundle ValueBundle, number uint64) TransferOrdinal {
 	t.Helper()
-	for _, value := range bundle.Values {
-		if value.SenderNumber == number {
+	for _, value := range bundle.Rows {
+		if value.Number == number {
 			return value.Ordinal
 		}
 	}

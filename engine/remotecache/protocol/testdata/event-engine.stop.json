@@ -1,0 +1,138 @@
+{
+  "clean": true,
+  "savedEntries": 2,
+  "peakResident": 3,
+  "restores": [
+    {
+      "check": "test-base",
+      "kind": "head",
+      "digest": "sha256:9f2e6d33a3717ee826353a404ba4618d1aeeb6879ad7936bce8ed5f46814924d",
+      "bytes": 1,
+      "arrived": 2,
+      "fetchStarted": 3,
+      "fetched": 4,
+      "parts": [
+        {
+          "records": 1,
+          "committed": 2,
+          "late": 3,
+          "worstLate": 4,
+          "leastLate": 5,
+          "lockWait": 6,
+          "commitHold": 7,
+          "decode": 8,
+          "precheck": 9,
+          "prepare": 10,
+          "commit": 11,
+          "priorityWait": 12,
+          "prepareLockWait": 13,
+          "prepareLockWaits": {
+            "lock": 14
+          },
+          "decodeWait": 15
+        }
+      ],
+      "complete": true,
+      "already": true,
+      "error": "stopped",
+      "peakBefore": 5,
+      "peakAfter": 6,
+      "decode": 7,
+      "precheck": 8,
+      "prepare": 9,
+      "commit": 10,
+      "firstPart": 11,
+      "ended": 12,
+      "window": {
+        "wall": 1,
+        "cpu": 2,
+        "gcCpu": 3,
+        "gcAssist": 4,
+        "gcCycles": 5,
+        "schedWaits": 6,
+        "schedWait": 7,
+        "runqWait": 11,
+        "lookupLockWaits": {
+          "lookup": {
+            "waits": 1,
+            "total": 2,
+            "longest": 3
+          }
+        },
+        "firstUses": {
+          "eager": {
+            "prepared": 1,
+            "total": 2,
+            "longest": 3
+          }
+        }
+      }
+    }
+  ],
+  "partsWithoutSource": {
+    "call_run": 1
+  },
+  "recordRerunsNoOffers": 2,
+  "packReads": {
+    "resumed": 3
+  },
+  "uncountedMisses": 4,
+  "firstUse": {
+    "prepared": 1,
+    "refused": 2,
+    "total": 3,
+    "longest": 4,
+    "longestRecipe": "sha256:e1d8e552330911f9f779f85b6f2c00a15e790dcc3fbb3b28f5da1d660a30c5b8",
+    "longestBytes": 5,
+    "longestPrepare": 6,
+    "longestLockWait": 7,
+    "paths": {
+      "eager": {
+        "prepared": 1,
+        "total": 2,
+        "longest": 3
+      }
+    },
+    "savePrepared": 8,
+    "saveRefused": 9,
+    "saveTotal": 10,
+    "saveWall": 11,
+    "routes": {
+      "merge": {
+        "merges": 1,
+        "sent": 2,
+        "merged": 3,
+        "firstUses": 4,
+        "total": 5,
+        "used": 6
+      }
+    }
+  },
+  "lookupLockWaits": {
+    "landing": {
+      "lookup": {
+        "waits": 1,
+        "total": 2,
+        "longest": 3
+      }
+    },
+    "other": {
+      "lookup": {
+        "waits": 1,
+        "total": 2,
+        "longest": 3
+      }
+    }
+  },
+  "stopCuts": {
+    "exports": 1,
+    "volumeCopies": 2
+  },
+  "volumeFills": {
+    "offered": 1,
+    "started": 2,
+    "unmounted": 3,
+    "unmountedBytes": 4,
+    "downloadedBytes": 5
+  }
+}

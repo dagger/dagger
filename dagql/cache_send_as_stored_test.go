@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,9 +46,9 @@ func sentRecord(t *testing.T, value TransferredValue) PersistedRecord {
 // number, in the record and in its root envelope.
 func requireNamesItself(t *testing.T, value TransferredValue) {
 	t.Helper()
-	require.Equal(t, value.SenderNumber, value.Record.ResultID, "row %d names itself by its entry's number", value.Ordinal)
+	require.Equal(t, value.Number, value.Record.ResultID, "row %d names itself by its entry's number", value.Ordinal)
 	if value.Record.Envelope.ResultID != 0 {
-		require.Equal(t, value.SenderNumber, value.Record.Envelope.ResultID, "row %d's envelope names its entry's number", value.Ordinal)
+		require.Equal(t, value.Number, value.Record.Envelope.ResultID, "row %d's envelope names its entry's number", value.Ordinal)
 	}
 }
 
@@ -58,31 +59,11 @@ func TestExportSendsRecordsAsTheEngineHoldsThem(t *testing.T) {
 	t.Parallel()
 	ctx, c, r, p := sendAsStoredTestEngine(t)
 	bundle := exportTestBundle(t, ctx, c, r)
-	require.Len(t, bundle.Values, 2)
-	for _, value := range bundle.Values {
+	require.Len(t, bundle.Rows, 2)
+	for _, value := range bundle.Rows {
 		requireNamesItself(t, value)
-		if value.SenderNumber == rowNumber(r) {
+		if value.Number == rowNumber(r) {
 			require.Equal(t, rowNumber(p), sentChild(t, value), "R names P by P's entry number")
-		}
-	}
-}
-
-// A store sends each record at its own entry numbers, in which it had the record written
-// (SentValues.Record): the record names itself and those it references by them.
-func TestAStoreSendsRecordsAtItsOwnNumbers(t *testing.T) {
-	t.Parallel()
-	ctx, c, r, p := sendAsStoredTestEngine(t)
-	store := newTestStore(t)
-	store.merge(exportTestBundle(t, ctx, c, r))
-	rStored, pStored := store.numberOf(c, r), store.numberOf(c, p)
-	require.NotEqual(t, rowNumber(r), rStored)
-
-	got := store.bundle(rStored)
-	require.Len(t, got.Values, 2)
-	for _, value := range got.Values {
-		requireNamesItself(t, value)
-		if value.SenderNumber == rStored {
-			require.Equal(t, pStored, sentChild(t, value), "R names P by the store's number")
 		}
 	}
 }
@@ -95,19 +76,19 @@ func TestMergeValuesRefusesAReferenceOutsideTheBundle(t *testing.T) {
 	bundle := exportTestBundle(t, ctx, c, r)
 	var broken ValueBundle
 	require.NoError(t, json.Unmarshal(mustTransferJSON(t, bundle), &broken))
-	for i := range broken.Values {
-		if broken.Values[i].SenderNumber != rowNumber(r) {
+	for i := range broken.Rows {
+		if broken.Rows[i].Number != rowNumber(r) {
 			continue
 		}
 		payload, err := json.Marshal(&transferTestValue{Text: "root", Child: 424242})
 		require.NoError(t, err)
-		broken.Values[i].Record.Envelope.ObjectJSON = payload
+		broken.Rows[i].Record.Envelope.ObjectJSON = payload
 	}
 	bctx, b, _ := transferTestCache(t)
 	b.egraphMu.RLock()
 	before := len(b.resultsByID)
 	b.egraphMu.RUnlock()
-	_, err := b.MergeValues(bctx, cloudCacheID, broken)
+	_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(broken))
 	require.ErrorContains(t, err, "424242")
 	b.egraphMu.RLock()
 	defer b.egraphMu.RUnlock()

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,7 +36,7 @@ func mergeAfterMovingTheClock(t *testing.T, expiresIn, clockAt time.Duration) (r
 	b.egraphMu.Unlock()
 	offset.Store(int64(clockAt))
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(row.id), reply.Imported()[0].ResultID, "the record lands on the recipe's entry, replaced or kept")
 	b.egraphMu.RLock()

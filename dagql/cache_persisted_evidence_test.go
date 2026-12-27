@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,7 +21,7 @@ func TestAHitOnARestoredRecordSaysWhetherTheCallKeptIt(t *testing.T) {
 	bundle := exportTestBundle(t, actx, a, made)
 
 	bctx, b, bsrv := transferTestCache(t)
-	reply, err := b.RestoreValues(bctx, bundle, nil, "a set file")
+	reply, err := b.RestoreValues(bctx, protocoltest.Download(bundle), nil, "a set file")
 	require.NoError(t, err)
 	require.Len(t, reply.Roots, 1)
 	require.True(t, reply.Roots[0].Retained, "the file retains its root")

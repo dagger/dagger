@@ -10,11 +10,10 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // PersistEncodeContext is the explicit context handed to every persisted
@@ -370,46 +369,12 @@ const (
 	PersistedRefLocalBacking PersistedRefKind = "local_backing"
 )
 
-// PersistedRefPathElem is one declared position: a field name or a list
-// index relative to the enclosing owner.
-type PersistedRefPathElem struct {
-	Field   string `json:"field,omitempty"`
-	Index   int    `json:"index,omitempty"`
-	IsIndex bool   `json:"isIndex,omitempty"`
-}
-
-// PersistedRefPath is the declared position of a reference relative to its
-// exact owner row, interpreted by codec family and envelope version.
-type PersistedRefPath []PersistedRefPathElem
-
-// Field appends a declared field position.
-func (p PersistedRefPath) Field(name string) PersistedRefPath {
-	cp := make(PersistedRefPath, len(p), len(p)+1)
-	copy(cp, p)
-	return append(cp, PersistedRefPathElem{Field: name})
-}
-
-// Index appends a declared list position.
-func (p PersistedRefPath) Index(i int) PersistedRefPath {
-	cp := make(PersistedRefPath, len(p), len(p)+1)
-	copy(cp, p)
-	return append(cp, PersistedRefPathElem{Index: i, IsIndex: true})
-}
-
-func (p PersistedRefPath) String() string {
-	var sb strings.Builder
-	for _, elem := range p {
-		if elem.IsIndex {
-			sb.WriteString("[" + strconv.Itoa(elem.Index) + "]")
-			continue
-		}
-		if sb.Len() > 0 {
-			sb.WriteString(".")
-		}
-		sb.WriteString(elem.Field)
-	}
-	return sb.String()
-}
+// The declared position of a reference, which the remote cache protocol
+// shares.
+type (
+	PersistedRefPathElem = protocol.PersistedRefPathElem
+	PersistedRefPath     = protocol.PersistedRefPath
+)
 
 // PersistedRef is one declared reference reported by VisitEncodedReferences.
 // Row references carry ResultID; storage roles carry Role and RefKey. A

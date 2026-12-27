@@ -1,0 +1,38 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "offered",
+  "body": {
+    "items": [
+      {
+        "number": 201,
+        "replacements": 1,
+        "deps": [
+          202
+        ],
+        "parts": [
+          {
+            "address": {
+              "outputPath": [
+                {
+                  "field": "mounts"
+                },
+                {
+                  "index": 2,
+                  "isIndex": true
+                }
+              ],
+              "part": "rootfs"
+            },
+            "outcome": "invalid",
+            "message": "no such part"
+          }
+        ]
+      },
+      {
+        "number": 203,
+        "gone": true
+      }
+    ]
+  }
+}

@@ -48,36 +48,6 @@ func foldedTestRecipe(t *testing.T, c *Cache, res AnyResult) digest.Digest {
 	return recipe
 }
 
-// foldedTestRow is what a store learns from one span of
-// producer's cache: the entry's recipe, the call's request, term
-// and content, what the call declares when the entry is its own, and the call
-// itself when it returned an entry of another recipe.
-func foldedTestRow(t *testing.T, producer *Cache, recipe digest.Digest, frame *ResultCall, content digest.Digest, executed bool) Observation {
-	t.Helper()
-	request, err := frame.deriveRecipeDigest(producer)
-	require.NoError(t, err)
-	self, refs, err := frame.selfDigestAndInputRefs(producer)
-	require.NoError(t, err)
-	term := &RemoteTerm{Self: self}
-	for _, ref := range refs {
-		input, err := ref.inputDigest(producer)
-		require.NoError(t, err)
-		term.Inputs = append(term.Inputs, input)
-	}
-	desc := Observation{Recipe: recipe, Request: request, Term: term, ContentDigest: content, Executed: executed, CallRow: request == recipe}
-	if executed {
-		require.Equal(t, recipe, request, "an executed call returned its own entry")
-		desc.FollowsFromInputs = frame.FollowsFromInputs
-	} else {
-		require.NotEqual(t, recipe, request, "a repeated ask returned another entry")
-		pb, err := frame.callPB(producer)
-		require.NoError(t, err)
-		desc.Call, err = pb.Encode()
-		require.NoError(t, err)
-	}
-	return desc
-}
-
 // foldedTestEngine is an engine cache that ran the call "file" of ref, and
 // its receiver, giving the file content, and the entry the call made.
 func foldedTestEngine(t *testing.T, ref string, content digest.Digest) (*Cache, AnyResult) {
@@ -96,7 +66,7 @@ func foldedTestStored(t *testing.T, content digest.Digest) (*testStore, []uint64
 	tree := foldedTestRun(t, ctx, producer, srv, "test-session", true, foldedTestTreeFrame("a"), "tree a", "")
 	file := foldedTestRun(t, ctx, producer, srv, "test-session", true, foldedTestFileFrame("a"), "file", content)
 	store := newTestStore(t)
-	return store, store.merge(exportTestBundle(t, ctx, producer, file, tree))
+	return store, store.merge(uploadTestBundle(t, ctx, producer, file, tree))
 }
 
 // foldedTestFresh is a fresh engine cache that merged the store's bundle of
@@ -135,7 +105,7 @@ func TestAFreshEngineHitsAFoldedCall(t *testing.T) {
 	content := digest.FromString("file content")
 	store, roots := foldedTestStored(t, content)
 	engine, file := foldedTestEngine(t, "t", content)
-	store.keep(roots[0], foldedTestRow(t, engine, foldedTestRecipe(t, engine, file), foldedTestFileFrame("t"), content, true))
+	store.keep(roots[0], testStoreRowOf(t, engine, foldedTestRecipe(t, engine, file), foldedTestFileFrame("t")))
 	require.Len(t, store.entry(roots[0]).calls, 1)
 
 	ctx, fresh, srv := foldedTestFresh(t, store, roots)
@@ -154,7 +124,7 @@ func TestAKeptFoldedCallAnswersOverAnotherRunOfItsReceiver(t *testing.T) {
 	content := digest.FromString("file content")
 	store, roots := foldedTestStored(t, content)
 	engine, file := foldedTestEngine(t, "r", content)
-	store.keep(roots[0], foldedTestRow(t, engine, foldedTestRecipe(t, engine, file), foldedTestFileFrame("r"), content, true))
+	store.keep(roots[0], testStoreRowOf(t, engine, foldedTestRecipe(t, engine, file), foldedTestFileFrame("r")))
 
 	ctx, fresh, srv := foldedTestFresh(t, store, roots)
 	foldedTestRun(t, ctx, fresh, srv, "test-session", true, foldedTestTreeFrame("r"), "another tree r", "")
@@ -185,7 +155,7 @@ func TestAFreshEngineHitsAFoldedCallThatAKeptCallNames(t *testing.T) {
 	file := foldedTestRun(t, ctx, first, srv, "test-session", true, foldedTestFileFrame("a"), "file", content)
 	copied := foldedTestRun(t, ctx, first, srv, "test-session", true, copyFrame("a"), "copy", "")
 	store := newTestStore(t)
-	roots := store.merge(exportTestBundle(t, ctx, first, copied, file, tree))
+	roots := store.merge(uploadTestBundle(t, ctx, first, copied, file, tree))
 	recipeCopy := foldedTestRecipe(t, first, copied)
 
 	// The second engine runs the file of another tree, and its copy hits.
@@ -198,7 +168,7 @@ func TestAFreshEngineHitsAFoldedCallThatAKeptCallNames(t *testing.T) {
 	// The store learns that t's file is a's, by their content, and keeps the
 	// copy's call, which hit. It doesn't keep the file's, which ran once.
 	store.join(foldedTestRecipe(t, second, fileT), content)
-	store.observe(foldedTestRow(t, second, recipeCopy, copyFrame("t"), "", false))
+	store.observe(testStoreRowOf(t, second, recipeCopy, copyFrame("t")))
 	require.Empty(t, store.entry(roots[1]).calls)
 	require.Len(t, store.entry(roots[0]).calls, 1)
 
@@ -297,9 +267,9 @@ func TestAFreshEnginesFoldedCallHitsByItsTermOnlyOverAnEqualReceiver(t *testing.
 			recipeT := foldedTestRecipe(t, engineT, fileT)
 
 			store := newTestStore(t)
-			roots := store.merge(exportTestBundle(t, aCtx, engineA, fileA, treeA))
+			roots := store.merge(uploadTestBundle(t, aCtx, engineA, fileA, treeA))
 			if tc.sendReceiver {
-				roots = append(roots, store.merge(exportTestBundle(t, tCtx, engineT, treeT))...)
+				roots = append(roots, store.merge(uploadTestBundle(t, tCtx, engineT, treeT))...)
 			}
 			bundle := store.bundle(roots...)
 			require.Empty(t, bundle.Calls, "no kept call")

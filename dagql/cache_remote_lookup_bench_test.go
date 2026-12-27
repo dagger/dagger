@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -227,7 +228,7 @@ func BenchmarkRemoteMiss(b *testing.B) {
 				require.Len(b, inputs, n)
 				lookups := &bridge.lookups
 				miss := func(missed digest.Digest, inputs []digest.Digest) {
-					if did := benchRemoteMiss(b, c, ctx, req, missed, self, inputs, refs); did != RemoteLookupQueued {
+					if did := benchRemoteMiss(b, c, ctx, req, missed, self, inputs, refs); did != telemetryattrs.CacheMissRemoteLookupQueued {
 						b.Fatal(did)
 					}
 				}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
@@ -927,8 +928,38 @@ func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, 
 	}
 	attrs = appendPendingAttrs(attrs, res)
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
+	attrs = appendCallExtrasAttr(ctx, attrs, req, reuseDeclined)
 	attrs = appendFollowsFromInputsAttr(attrs, req)
 	return appendReuseDeclinedAttr(attrs, reuseDeclined)
+}
+
+// appendCallExtrasAttr stamps the extra digests of the call's own request
+// (telemetryattrs.CallExtrasAttr) on a call that returned the entry of another
+// recipe and that the remote cache may keep on that entry: one that reached a
+// cache decision, that another session can match and that didn't decline reuse
+// of its result. attrs has the recipe of the returned entry already
+// (appendStatusAttrs).
+func appendCallExtrasAttr(ctx context.Context, attrs []attribute.KeyValue, req *dagql.CallRequest, reuseDeclined bool) []attribute.KeyValue {
+	ev := req.CacheEvidence
+	if ev == nil || ev.Outcome == "" || !ev.OtherSessionsMatch || reuseDeclined {
+		return attrs
+	}
+	output := slices.IndexFunc(attrs, func(attr attribute.KeyValue) bool {
+		return attr.Key == telemetry.DagOutputAttr
+	})
+	if output < 0 {
+		return attrs
+	}
+	request, err := req.RecipeDigest(ctx)
+	if err != nil || attrs[output].Value.AsString() == request.String() {
+		return attrs
+	}
+	extras, err := protocol.EncodeCallExtras(ev.ExtraDigests)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to encode the call's extra digests", "field", req.Field, "err", err)
+		return attrs
+	}
+	return append(attrs, attribute.String(telemetryattrs.CallExtrasAttr, extras))
 }
 
 // appendReuseDeclinedAttr stamps a call's declaration that its result is its

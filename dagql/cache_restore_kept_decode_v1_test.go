@@ -9,8 +9,7 @@ import (
 )
 
 // restoreKeptDecodeBundle is protocol.decodeBundle
-// (engine/remotecache/protocol/setfile_json_v1.go), which this package's tests
-// can't import: it imports this package.
+// (engine/remotecache/protocol/setfile_json_v1.go), which isn't exported.
 func restoreKeptDecodeBundle(dec *zstd.Decoder, part []byte, bundle *ValueBundle) error {
 	raw, err := dec.DecodeAll(part, nil)
 	if err != nil {

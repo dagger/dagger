@@ -13,6 +13,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 )
@@ -351,7 +352,7 @@ func TestModuleLoadedOutlivesItsSession(t *testing.T) {
 	selection := dagql.ValueSelection{Roots: []dagql.AnyResult{kept}}
 	require.NoError(t, a.cache.WithExportedValues(later, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		b1 := b.session(t, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		require.True(t, moduleIdentityTestLoad(t, b, b1, moduleIdentityTestSource(t, b, b1, "kept")).HitCache(),
 			"another engine sent the module loads nothing again")

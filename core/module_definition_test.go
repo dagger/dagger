@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/stretchr/testify/require"
 )
@@ -81,7 +82,7 @@ func TestModuleDefinitionTravelsInBundle(t *testing.T) {
 		bundle = values.Bundle
 		return nil
 	}))
-	require.Len(t, bundle.Values, 4, "module, definition, typedef, object typedef")
+	require.Len(t, bundle.Rows, 4, "module, definition, typedef, object typedef")
 
 	bctx, b, srvB := containerPersistenceTestCache(t, filepath.Join(t.TempDir(), "b.db"), newContainerPersistenceTestSnapshots(), "b")
 	moduleDefinitionTestClasses(srvB)
@@ -89,7 +90,7 @@ func TestModuleDefinitionTravelsInBundle(t *testing.T) {
 	for i := range 5 {
 		attachTransferObject(t, bctx, b, srvB, "b", "padding", &Module{NameField: string(rune('p' + i))})
 	}
-	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	mapping := reply.Imported()
 	require.Len(t, mapping, 1)

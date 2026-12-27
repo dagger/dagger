@@ -71,7 +71,7 @@ func TestFreshEngineGivesAServiceTheContentPreferredDigestItsProducerUsed(t *tes
 	produced := contentPreferredTestDigest(t, a, service.cacheSharedResult())
 
 	store := newTestStore(t)
-	numbers := store.merge(exportTestBundle(t, actx, a, service))
+	numbers := store.merge(uploadTestBundle(t, actx, a, service))
 	require.Len(t, numbers, 1)
 
 	bctx, b, bsrv := transferTestCache(t)
@@ -188,7 +188,7 @@ func TestAServiceFromTheCloudKeepsItsNameThroughItsFirstUse(t *testing.T) {
 	produced := contentPreferredTestDigest(t, a, service.cacheSharedResult())
 
 	store := newTestStore(t)
-	numbers := store.merge(exportTestBundle(t, actx, a, service))
+	numbers := store.merge(uploadTestBundle(t, actx, a, service))
 	require.Len(t, numbers, 1)
 
 	for _, arm := range []string{"unprepared", "prepared at merge"} {
@@ -197,8 +197,8 @@ func TestAServiceFromTheCloudKeepsItsNameThroughItsFirstUse(t *testing.T) {
 		require.NoError(t, b.TeachContentDigest(bctx, own, digest.FromString("binary content")))
 		bundle := store.bundle(numbers...)
 		if arm == "prepared at merge" {
-			for i := range bundle.Values {
-				bundle.Values[i].Parts = nil
+			for i := range bundle.Rows {
+				bundle.Rows[i].Parts = nil
 			}
 		}
 		_, err := b.MergeValues(bctx, cloudCacheID, bundle)

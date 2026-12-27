@@ -42,6 +42,18 @@ func declaredPartsOf(outputs []CapturedCodecOutput) ([]declaredPart, error) {
 	return parts, nil
 }
 
+// transferredPartsOf returns the parts of rec as a bundle carries them. Each of
+// its payloads is decoded through memos.
+func transferredPartsOf(rec PersistedRecord, memos payloadMemos) (TransferredRecordParts, error) {
+	outputs, err := mapMemoTransferredOutputs(rec, memos)
+	if err != nil {
+		return TransferredRecordParts{}, err
+	}
+	// A record with an output at an address that has no key declares none.
+	declared, _ := declaredPartsOf(outputs)
+	return transferredRecordParts(declared, memoRecordCompletePartKeys(rec, memos)), nil
+}
+
 // transferredRecordParts are a record's parts as a bundle carries them
 // (TransferredValue.Parts): those whose keys are complete, which it proves
 // complete, and those it declares absent or pending, each sorted by its key.

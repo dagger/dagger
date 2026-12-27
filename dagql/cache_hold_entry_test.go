@@ -38,8 +38,8 @@ func TestHoldEntryHoldsWithoutASession(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{held}}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		require.Len(t, values.Bundle.Values, 1)
-		require.Equal(t, number, values.Bundle.Values[0].SenderNumber)
+		require.Len(t, values.Bundle.Rows, 1)
+		require.Equal(t, number, values.Bundle.Rows[0].Number)
 		return nil
 	}))
 
@@ -63,8 +63,8 @@ func TestHoldEntryHoldsANilResult(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, release(ctx)) }()
 	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{held}}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		require.Len(t, values.Bundle.Values, 1)
-		require.Equal(t, persistedResultKindNull, values.Bundle.Values[0].Record.Envelope.Kind, "a null record")
+		require.Len(t, values.Bundle.Rows, 1)
+		require.Equal(t, persistedResultKindNull, values.Bundle.Rows[0].Record.Envelope.Kind, "a null record")
 		return nil
 	}))
 }

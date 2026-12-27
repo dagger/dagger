@@ -44,7 +44,7 @@ func recordsOnlyCapture(t *testing.T, ctx context.Context, c *Cache, known *Know
 	defer func() { c.testTransferCopied = nil }()
 	var bundle ValueBundle
 	var rows ExportedRows
-	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{root}, Known: known}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
+	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{root}, Known: known, ForStore: true}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
 		bundle, rows = values.Bundle, values.Rows
 		return nil
 	}))
@@ -59,11 +59,11 @@ func knownRowsTestNumber(res AnyResult) uint64 {
 // those of the rows it carries in full.
 func heldNumbers(bundle ValueBundle) (held, full map[uint64]bool) {
 	held, full = map[uint64]bool{}, map[uint64]bool{}
-	for _, row := range bundle.Values {
+	for _, row := range bundle.Rows {
 		if row.Held != "" {
-			held[row.SenderNumber] = true
+			held[row.Number] = true
 		} else {
-			full[row.SenderNumber] = true
+			full[row.Number] = true
 		}
 	}
 	return held, full
@@ -91,7 +91,7 @@ func TestRecordsOnlyExportHoldsKnownRows(t *testing.T) {
 	require.False(t, copied[core], "the held row's record isn't copied")
 	require.False(t, copied[base])
 	require.Equal(t, []uint64{core}, rows.Held)
-	_, err := validateValueBundle(second)
+	err := validateValueBundle(second)
 	require.NoError(t, err)
 }
 
@@ -176,7 +176,7 @@ func TestRecordsOnlyExportCarriesASharedRecipeInFull(t *testing.T) {
 	require.Empty(t, held, "the old entry goes in full beside the new one")
 	require.Equal(t, map[uint64]bool{knownRowsTestNumber(root): true, knownRowsTestNumber(old): true, knownRowsTestNumber(fresh): true}, full)
 	require.Empty(t, rows.Held)
-	_, err := validateValueBundle(bundle)
+	err := validateValueBundle(bundle)
 	require.NoError(t, err)
 }
 

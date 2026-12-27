@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
@@ -197,6 +199,14 @@ func exportTestBundle(t testing.TB, ctx context.Context, c *Cache, roots ...AnyR
 	return bundle
 }
 
+// uploadTestBundle is the bundle that an engine sends a store for roots.
+func uploadTestBundle(t testing.TB, ctx context.Context, c *Cache, roots ...AnyResult) ValueBundle {
+	t.Helper()
+	var bundle ValueBundle
+	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: roots, ForStore: true}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error { bundle = values.Bundle; return nil }))
+	return bundle
+}
+
 // cloudTestBundle exports roots from c and sends each offer on a row of the
 // bundle as the Cloud sends a part it stores: as that row's
 // output, with its owner, and the rows its owner and its Services name in the
@@ -218,8 +228,8 @@ func cloudTestBundle(t *testing.T, ctx context.Context, c *Cache, roots ...AnyRe
 	for {
 		bundle := exportTestBundle(t, ctx, c, sent...)
 		ordinals := map[uint64]uint64{}
-		for _, value := range bundle.Values {
-			ordinals[value.SenderNumber] = uint64(value.Ordinal)
+		for _, value := range bundle.Rows {
+			ordinals[value.Number] = uint64(value.Ordinal)
 		}
 		var offers []TransferredOutput
 		var missing []AnyResult
@@ -243,9 +253,9 @@ func cloudTestBundle(t *testing.T, ctx context.Context, c *Cache, roots ...AnyRe
 			require.NotNil(t, row, "an offer names row %d", *id)
 			missing = append(missing, Result[Typed]{shared: row})
 		}
-		for _, value := range bundle.Values {
+		for _, value := range bundle.Rows {
 			c.egraphMu.RLock()
-			held := c.resultsByID[sharedResultID(value.SenderNumber)].testPartOffers()
+			held := c.resultsByID[sharedResultID(value.Number)].testPartOffers()
 			c.egraphMu.RUnlock()
 			for _, slot := range held {
 				copied, err := clonePartOffers([]PersistedPartOffer{slot.record()})
@@ -257,7 +267,8 @@ func cloudTestBundle(t *testing.T, ctx context.Context, c *Cache, roots ...AnyRe
 				for i := range offer.Value.Services {
 					relocate(&offer.Value.Services[i].ServiceResultID)
 				}
-				offers = append(offers, TransferredOutput{Ordinal: value.Ordinal, Address: offer.Address, State: "completed", Value: &offer.Value, Chain: &offer.Chain, Owner: &offer.Owner})
+				offered := WirePartValue(offer.Value)
+				offers = append(offers, TransferredOutput{Ordinal: value.Ordinal, Address: offer.Address, State: "completed", Value: &offered, Chain: &offer.Chain, Owner: &offer.Owner})
 			}
 		}
 		if len(missing) > 0 {
@@ -266,9 +277,9 @@ func cloudTestBundle(t *testing.T, ctx context.Context, c *Cache, roots ...AnyRe
 		}
 		bundle.Roots = bundle.Roots[:len(roots)]
 		for row, expiry := range lifted {
-			for i := range bundle.Values {
-				if bundle.Values[i].SenderNumber == uint64(row.id) {
-					bundle.Values[i].ExpiresAtUnix = expiry
+			for i := range bundle.Rows {
+				if bundle.Rows[i].Number == uint64(row.id) {
+					bundle.Rows[i].ExpiresAtUnix = expiry
 				}
 			}
 		}
@@ -345,8 +356,8 @@ func TestValueTransferCaptureTakesAValueWithAnOfferOnACompletedOutput(t *testing
 		bundle = values.Bundle
 		return nil
 	}))
-	require.Len(t, bundle.Values, 1)
-	require.Empty(t, bundle.Values[0].Record.Envelope.PendingOffers)
+	require.Len(t, bundle.Rows, 1)
+	require.Empty(t, bundle.Rows[0].Record.Envelope.PendingOffers)
 	c.egraphMu.RLock()
 	offers := len(res.testPartOffers())
 	c.egraphMu.RUnlock()
@@ -371,8 +382,8 @@ func TestValueTransferCapture(t *testing.T) {
 		// The root's record carries no offers, so the row only its offer's
 		// owner reaches doesn't go.
 		require.Equal(t, map[uint64]bool{rowNumber(root): true, rowNumber(left): true, rowNumber(leaf): true}, senderNumbers(bundle))
-		rootValue := bundle.Values[int(bundle.Roots[0].Ordinal)-1]
-		require.Len(t, rootValue.DependencyIDs, 1)
+		rootValue := bundle.Rows[int(bundle.Roots[0].Ordinal)-1]
+		require.Len(t, rootValue.Deps, 1)
 		require.Empty(t, rootValue.Record.Envelope.PendingOffers)
 		require.Zero(t, c.activeGlobalOperations.Load())
 	})
@@ -439,7 +450,7 @@ func TestValueTransferReferences(t *testing.T) {
 	for i := range 7 {
 		persistedListTestResult(t, bctx, b, bsrv, "padding-"+string(rune('a'+i)), String("unrelated"))
 	}
-	mappingReply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	mappingReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	mapping := mappingReply.Imported()
 	require.NoError(t, err)
 	require.Len(t, mapping, 1)
@@ -453,7 +464,7 @@ func TestValueTransferReferences(t *testing.T) {
 	require.Equal(t, Int(9007199254740993), item.Unwrap())
 	require.NotEqual(t, value.cacheSharedResult().id, item.cacheSharedResult().id)
 	forward := exportTestBundle(t, bctx, b, imported)
-	require.Equal(t, bundle.Values[0].Record.Envelope.ScalarJSON, forward.Values[0].Record.Envelope.ScalarJSON)
+	require.Equal(t, bundle.Rows[0].Record.Envelope.ScalarJSON, forward.Rows[0].Record.Envelope.ScalarJSON)
 	for _, bad := range []string{"dangling", "cycle", "root", "body", "unreachable"} {
 		t.Run(bad, func(t *testing.T) {
 			raw, err := json.Marshal(bundle)
@@ -462,18 +473,18 @@ func TestValueTransferReferences(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &broken))
 			switch bad {
 			case "dangling":
-				broken.Values[1].DependencyIDs = []uint64{99}
+				broken.Rows[1].Deps = []TransferOrdinal{99}
 			case "cycle":
-				broken.Values[0].DependencyIDs = []uint64{2}
+				broken.Rows[0].Deps = []TransferOrdinal{2}
 			case "root":
 				broken.Roots[0].Ordinal = 999
 			case "body":
-				broken.Values[0].Record.Envelope.Items = []PersistedResultEnvelope{{}}
+				broken.Rows[0].Record.Envelope.Items = []PersistedResultEnvelope{{}}
 			case "unreachable":
 				broken.Roots[0].Ordinal = 1
 			}
 			before := len(b.resultsByID)
-			_, err = b.MergeValues(bctx, cloudCacheID, broken)
+			_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(broken))
 			require.Error(t, err)
 			require.Len(t, b.resultsByID, before)
 		})
@@ -486,9 +497,9 @@ func TestValueTransferReferences(t *testing.T) {
 		var withExtra ValueBundle
 		require.NoError(t, json.Unmarshal(raw, &withExtra))
 		extra := digest.FromString("carried")
-		withExtra.Values[0].Record.Call.ExtraDigests = []call.ExtraDigest{{Digest: extra, Label: call.ExtraDigestLabelContent}}
+		withExtra.Rows[0].Record.Call.ExtraDigests = []call.ExtraDigest{{Digest: extra, Label: call.ExtraDigestLabelContent}}
 		cctx, c, _ := transferTestCache(t)
-		_, err = c.MergeValues(cctx, cloudCacheID, withExtra)
+		_, err = c.MergeValues(cctx, cloudCacheID, protocoltest.Download(withExtra))
 		require.NoError(t, err)
 		c.egraphMu.RLock()
 		results := slices.Collect(c.entriesOfClassLocked(c.classOfDigestLocked(extra.String())))
@@ -512,7 +523,7 @@ func TestValueTransferImportPublication(t *testing.T) {
 			}
 			return nil
 		}
-		_, err := b.MergeValues(ctx, cloudCacheID, bundle)
+		_, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.ErrorIs(t, err, injected)
 		require.Empty(t, b.resultsByID)
 		require.Empty(t, b.persistedEdgesByResult)
@@ -531,7 +542,7 @@ func TestValueTransferImportPublication(t *testing.T) {
 			} else {
 				b.testBeforeTransferCommit = cancel
 			}
-			mappingReply, err := b.MergeValues(ctx, cloudCacheID, bundle)
+			mappingReply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 			mapping := mappingReply.Imported()
 			if committed {
 				require.NoError(t, err)
@@ -547,7 +558,7 @@ func TestValueTransferImportPublication(t *testing.T) {
 		ctx, b, _ := transferTestCache(t)
 		expiry := time.Now().Add(time.Hour).Unix()
 		bundle.Roots[0].ExpiresAtUnix = expiry
-		mappingReply, err := b.MergeValues(ctx, cloudCacheID, bundle)
+		mappingReply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		mapping := mappingReply.Imported()
 		require.NoError(t, err)
 		require.Equal(t, expiry, b.persistedEdgesByResult[sharedResultID(mapping[0].ResultID)].expiresAtUnix)
@@ -567,7 +578,7 @@ func TestValueTransferReferencesExtras(t *testing.T) {
 	value := persistedListTestResult(t, ctx, c, srv, "recipe", &transferTestValue{Text: "recipe", Recipe: raw})
 	bundle := exportTestBundle(t, ctx, c, value)
 	var payload transferTestValue
-	require.NoError(t, json.Unmarshal(bundle.Values[0].Record.Envelope.ObjectJSON, &payload))
+	require.NoError(t, json.Unmarshal(bundle.Rows[0].Record.Envelope.ObjectJSON, &payload))
 	var copied call.ID
 	require.NoError(t, copied.Decode(payload.Recipe))
 	require.Equal(t, childContent, copied.ContentDigest())
@@ -578,11 +589,11 @@ func TestValueTransferReferencesExtras(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, filtered.Digest(), copied.Digest())
 	bctx, b, _ := transferTestCache(t)
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	// The original recipe, as the sender holds it, is accepted as it is.
-	bundle.Values[0].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":"original","recipe":` + string(mustTransferJSON(t, raw)) + `}`)
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	bundle.Rows[0].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":"original","recipe":` + string(mustTransferJSON(t, raw)) + `}`)
+	_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 }
 func mustTransferJSON(t *testing.T, v any) []byte {
@@ -625,7 +636,7 @@ func TestValueTransferPersistenceDecodePublication(t *testing.T) {
 	source := persistedListTestResult(t, ctx, a, srv, "encoded-source", &transferTestValue{Text: "old"})
 	bundle := exportTestBundle(t, ctx, a, source)
 	ctx, b, srv := transferTestCache(t)
-	mappingReply, err := b.MergeValues(ctx, cloudCacheID, bundle)
+	mappingReply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	mapping := mappingReply.Imported()
 	require.NoError(t, err)
 	id := mapping[0].ResultID
@@ -698,7 +709,7 @@ func TestResolveChainPrefixes(t *testing.T) {
 	}
 
 	b := bundle(ChainPrefix{Ordinal: 3, Address: fs, Layers: 2})
-	require.NoError(t, ResolveChainPrefixes(b))
+	require.NoError(t, protocol.ResolveChainPrefixes(b))
 	require.Nil(t, b.Outputs[1].Prefix)
 	require.Equal(t, chain[:2], b.Outputs[1].Chain.Layers)
 	require.Equal(t, 2, cap(b.Outputs[1].Chain.Layers), "an append to the prefix's layers can't reach its chain's")
@@ -714,7 +725,7 @@ func TestResolveChainPrefixes(t *testing.T) {
 		RenewalKey: "renew",
 		Packs:      map[digest.Digest]digest.Digest{chain[1].Descriptor.Digest: pack, chain[2].Descriptor.Digest: pack},
 	}
-	require.NoError(t, ResolveChainPrefixes(addressed))
+	require.NoError(t, protocol.ResolveChainPrefixes(addressed))
 	got := addressed.Outputs[1].Chain
 	require.Equal(t, map[digest.Digest]BlobAddress{chain[0].Descriptor.Digest: {URL: "dagger-image:" + string(chain[0].Descriptor.Digest)}}, got.Addresses)
 	require.Equal(t, map[digest.Digest]digest.Digest{chain[1].Descriptor.Digest: pack}, got.Packs)
@@ -732,7 +743,7 @@ func TestResolveChainPrefixes(t *testing.T) {
 		{"a chain and a prefix both", bundle(ChainPrefix{Ordinal: 3, Address: fs, Layers: 1}, TransferredOutput{Ordinal: 4, Address: fs, State: "completed", Chain: &OfferedChain{Layers: chain}, Prefix: &ChainPrefix{Ordinal: 3, Address: fs, Layers: 1}})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, ResolveChainPrefixes(tc.bundle))
+			require.Error(t, protocol.ResolveChainPrefixes(tc.bundle))
 		})
 	}
 }
@@ -788,9 +799,9 @@ func TestExportLeavesOutOutputsOutsideTheClosureOnRequest(t *testing.T) {
 		bundle = values.Bundle
 		return nil
 	}))
-	require.Len(t, bundle.Values, 1)
+	require.Len(t, bundle.Rows, 1)
 	require.Len(t, bundle.Outputs, 1, "only the output inside the closure")
-	require.Equal(t, bundle.Values[0].Ordinal, bundle.Outputs[0].Ordinal)
+	require.Equal(t, bundle.Rows[0].Ordinal, bundle.Outputs[0].Ordinal)
 }
 
 func testValueTransferCaptureConcurrent(t *testing.T) {
@@ -850,9 +861,9 @@ func testValueTransferImportConcurrent(t *testing.T) {
 		entered, commit := make(chan struct{}), make(chan struct{})
 		b.testBeforeTransferCommit = func() { close(entered); <-commit }
 		done := make(chan error, 1)
-		go func() { _, err := b.MergeValues(ctx, cloudCacheID, bundle); done <- err }()
+		go func() { _, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle)); done <- err }()
 		<-entered
-		for _, value := range bundle.Values {
+		for _, value := range bundle.Rows {
 			_, err := b.LoadResultByResultID(ctx, "consumer", bsrv, uint64(value.Ordinal))
 			require.ErrorContains(t, err, "missing shared result")
 		}
@@ -861,8 +872,8 @@ func testValueTransferImportConcurrent(t *testing.T) {
 		b.egraphMu.RLock()
 		resultCount := len(b.resultsByID)
 		b.egraphMu.RUnlock()
-		require.Equal(t, len(bundle.Values), resultCount)
-		for _, value := range bundle.Values {
+		require.Equal(t, len(bundle.Rows), resultCount)
+		for _, value := range bundle.Rows {
 			_, err := b.LoadResultByResultID(ctx, "consumer", bsrv, uint64(value.Ordinal))
 			require.NoError(t, err)
 		}
@@ -874,7 +885,7 @@ func testValueTransferImportConcurrent(t *testing.T) {
 		entered, commit := make(chan struct{}), make(chan struct{})
 		b.testBeforeTransferCommit = func() { close(entered); <-commit }
 		done := make(chan error, 1)
-		go func() { _, err := b.MergeValues(ctx, cloudCacheID, bundle); done <- err }()
+		go func() { _, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle)); done <- err }()
 		<-entered
 		closed := make(chan error, 1)
 		go func() { closed <- b.Close(ctx) }()

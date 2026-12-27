@@ -3,6 +3,7 @@ package dagql
 import (
 	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -125,7 +126,7 @@ func checkSenderAddresses(from CacheID, bundle ValueBundle) error {
 			return err
 		}
 	}
-	for _, value := range bundle.Values {
+	for _, value := range bundle.Rows {
 		for i := range value.Record.Envelope.PendingOffers {
 			if err := checkChain(&value.Record.Envelope.PendingOffers[i].Chain); err != nil {
 				return err
@@ -327,6 +328,30 @@ func (c *Cache) SetImageEntriesCause(cause string) {
 type ImageBundleWriter interface {
 	WriteBundle(context.Context, ValueBundle) error
 	WriteBlob(ctx context.Context, d digest.Digest, r io.Reader) error
+}
+
+// imageBundle is an engine image's bundle as a file holds it. The image can be
+// of another release than the engine that reads it, so the version comes first.
+type imageBundle struct {
+	Version int `json:"version"`
+	ValueBundle
+}
+
+// EncodeImageBundle returns the file of an engine image's bundle.
+func EncodeImageBundle(bundle ValueBundle) ([]byte, error) {
+	return json.Marshal(imageBundle{Version: ValueBundleVersion, ValueBundle: bundle})
+}
+
+// DecodeImageBundle returns the bundle of an engine image's file. It refuses one
+// of another version than an engine of this source writes (ValueBundleVersion).
+func DecodeImageBundle(file []byte) (ValueBundle, error) {
+	var bundle imageBundle
+	err := json.Unmarshal(file, &bundle)
+	// What another version's file has can fail to decode for that alone.
+	if bundle.Version != ValueBundleVersion && (err == nil || bundle.Version != 0) {
+		return ValueBundle{}, fmt.Errorf("unsupported value bundle version %d", bundle.Version)
+	}
+	return bundle.ValueBundle, err
 }
 
 // ExportImageBundle exports results for an engine image to ship: each

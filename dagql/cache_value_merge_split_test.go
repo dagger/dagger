@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,7 +19,7 @@ func splitTestSource(t *testing.T) ValueBundle {
 	root := persistedListTestResult(t, ctx, c, srv, "split-root", &transferTestValue{Text: "sent"})
 	transferTestDependency(c, ctx, root, persistedListTestResult(t, ctx, c, srv, "split-dep", String("dep")))
 	bundle := exportTestBundle(t, ctx, c, root)
-	require.Len(t, bundle.Values, 2)
+	require.Len(t, bundle.Rows, 2)
 	return bundle
 }
 
@@ -56,7 +57,7 @@ func TestPreparedValueMergeCommitsAsMergeValues(t *testing.T) {
 			}
 
 			mctx, merged := newTarget()
-			want, err := merged.MergeValues(mctx, cloudCacheID, bundle)
+			want, err := merged.MergeValues(mctx, cloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			require.True(t, want.Committed)
 
@@ -68,7 +69,7 @@ func TestPreparedValueMergeCommitsAsMergeValues(t *testing.T) {
 				}
 				return nil
 			}
-			p, err := split.PrepareValueMerge(sctx, cloudCacheID, bundle)
+			p, err := split.PrepareValueMerge(sctx, cloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			got, err := split.CommitValueMerge(sctx, p)
 			require.NoError(t, err)
@@ -92,7 +93,7 @@ func TestPreparedValueMergeReleaseEndsItsOperation(t *testing.T) {
 	ctx, engine := bareTestCache(t)
 	reserved := engine.nextSharedResultID.Load()
 
-	p, err := engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
+	p, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, engine.activeGlobalOperations.Load(), "the prepared merge holds an operation")
 	require.Zero(t, splitTestEntries(engine), "preparing changes nothing")
@@ -102,20 +103,20 @@ func TestPreparedValueMergeReleaseEndsItsOperation(t *testing.T) {
 	total, sum := cacheTestPayloadTotalConsistent(engine)
 	require.Equal(t, sum, total)
 
-	reply, err := engine.MergeValues(ctx, cloudCacheID, bundle)
+	reply, err := engine.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	for _, value := range reply.Values {
-		require.GreaterOrEqual(t, value.Number, reserved+uint64(len(bundle.Values)), "the released numbers are not reused")
+		require.GreaterOrEqual(t, value.Number, reserved+uint64(len(bundle.Rows)), "the released numbers are not reused")
 	}
 
 	bad := mergeTestSource(t, "bad-root", "sent")
 	mergeTestBadPayload(t, bad)
-	failed, err := engine.PrepareValueMerge(ctx, cloudCacheID, bad)
+	failed, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bad))
 	require.ErrorContains(t, err, "codec dagql_test.Transfer")
 	require.Nil(t, failed)
 	require.Zero(t, engine.activeGlobalOperations.Load(), "a failed preparation holds nothing")
 
-	p, err = engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
+	p, err = engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	closing, closed := make(chan struct{}), make(chan error, 1)
 	engine.testAfterCacheClosing = func() { close(closing) }
@@ -151,7 +152,7 @@ func TestCommitValueMergeDecidesByTheCacheAtCommit(t *testing.T) {
 			}
 			return nil
 		}
-		p, err := c.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		mergeTestExpire(c, local.cacheSharedResult())
 		reply, err := c.CommitValueMerge(ctx, p)
@@ -172,7 +173,7 @@ func TestCommitValueMergeDecidesByTheCacheAtCommit(t *testing.T) {
 		t.Parallel()
 		bundle := splitTestSource(t)
 		ctx, c, srv := transferTestCache(t)
-		p, err := c.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		local := persistedListTestResult(t, ctx, c, srv, "split-root", &transferTestValue{Text: "local"})
 		reply, err := c.CommitValueMerge(ctx, p)
@@ -190,9 +191,9 @@ func TestCommitValueMergeDecidesByTheCacheAtCommit(t *testing.T) {
 		t.Parallel()
 		bundle := splitTestSource(t)
 		ctx, engine := bareTestCache(t)
-		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
-		first, err := engine.MergeValues(ctx, cloudCacheID, bundle)
+		first, err := engine.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		entries := splitTestEntries(engine)
 		reply, err := engine.CommitValueMerge(ctx, p)
@@ -224,7 +225,7 @@ func TestPreparedValueMergeCancellation(t *testing.T) {
 			}
 			return nil
 		}
-		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.ErrorIs(t, err, context.Canceled)
 		require.Nil(t, p)
 		require.Zero(t, engine.activeGlobalOperations.Load())
@@ -242,30 +243,30 @@ func TestPreparedValueMergeCancellation(t *testing.T) {
 		entries := splitTestEntries(c)
 		cancelled, cancel := context.WithCancel(ctx)
 		c.testTransferPlanPrepared = func(i int) error {
-			if i == len(bundle.Values) {
+			if i == len(bundle.Rows) {
 				cancel()
 			}
 			return nil
 		}
-		p, err := c.PrepareValueMerge(cancelled, cloudCacheID, bundle)
+		p, err := c.PrepareValueMerge(cancelled, cloudCacheID, protocoltest.Download(bundle))
 		require.ErrorIs(t, err, context.Canceled)
 		require.Nil(t, p)
 		require.Zero(t, c.activeGlobalOperations.Load())
 		require.Equal(t, entries, splitTestEntries(c))
 
 		c.testTransferPlanPrepared = nil
-		p, err = c.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err = c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		light := p.prep.light
 		p.Release()
-		require.Len(t, light, len(bundle.Values), "every record is prepared light")
+		require.Len(t, light, len(bundle.Rows), "every record is prepared light")
 	})
 
 	t.Run("committing", func(t *testing.T) {
 		t.Parallel()
 		bundle := splitTestSource(t)
 		ctx, engine := bareTestCache(t)
-		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
@@ -299,7 +300,7 @@ func TestPreparedValueMergeCancellation(t *testing.T) {
 			published <- err
 		}()
 		<-attachStarted
-		p, err := b.PrepareValueMerge(bctx, cloudCacheID, bundle)
+		p, err := b.PrepareValueMerge(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		waited := make(chan sharedResultID, 1)
 		b.testMergeWaitsOnAttachment = func(res *sharedResult) { waited <- res.id }
@@ -332,7 +333,7 @@ func TestPreparedValueMergeHasOneTerminalAction(t *testing.T) {
 	prepare := func(t *testing.T) (context.Context, *Cache, *PreparedValueMerge) {
 		t.Helper()
 		ctx, engine := bareTestCache(t)
-		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
+		p, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		return ctx, engine, p
 	}
@@ -420,7 +421,7 @@ func TestPreparedValueMergeHasOneTerminalAction(t *testing.T) {
 				continue
 			}
 			require.True(t, reply.Committed)
-			require.Equal(t, len(bundle.Values), splitTestEntries(engine))
+			require.Equal(t, len(bundle.Rows), splitTestEntries(engine))
 		}
 	})
 }

@@ -1,0 +1,28 @@
+{
+  "pool": "v1.0.0+r18",
+  "parts": [
+    {
+      "bytes": 100,
+      "records": 3,
+      "unretained": [
+        2
+      ],
+      "fetch": [
+        {
+          "ordinal": 1,
+          "part": "rootfs"
+        }
+      ]
+    },
+    {
+      "bytes": 7,
+      "records": 0
+    }
+  ],
+  "workspace": "github.com/dagger/dagger",
+  "module": "engine-tests",
+  "check": "test-base",
+  "line": "main",
+  "kind": "head",
+  "built": "2026-01-02T03:04:05.000000006Z"
+}

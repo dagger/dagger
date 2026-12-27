@@ -48,7 +48,7 @@ func TestExportChecksANormalizedPayloadsReferencesOnce(t *testing.T) {
 	transferTestCodecSteps.Store(&steps)
 	defer transferTestCodecSteps.Store(nil)
 	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{root}}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		require.Len(t, values.Bundle.Values, 2)
+		require.Len(t, values.Bundle.Rows, 2)
 		return nil
 	}))
 	mu.Lock()

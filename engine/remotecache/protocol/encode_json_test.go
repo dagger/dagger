@@ -1,6 +1,6 @@
 //go:build go1.27 && goexperiment.jsonv2
 
-package protocol
+package protocol_test
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // A merge's message is encoded once, in place: what encoding it allocates
@@ -23,10 +23,10 @@ import (
 // race detector doesn't change the count.
 func TestMergeMessageIsEncodedInPlace(t *testing.T) {
 	merge := recordsMerge()
-	data, err := EncodeEnvelope(1, 0, TypeMerge, merge)
+	data, err := protocol.EncodeEnvelope(1, 0, protocol.TypeMerge, merge)
 	require.NoError(t, err)
 	allocated := allocatedBy(5, func() {
-		if _, err := EncodeEnvelope(1, 0, TypeMerge, merge); err != nil {
+		if _, err := protocol.EncodeEnvelope(1, 0, protocol.TypeMerge, merge); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -39,11 +39,11 @@ func TestMergeMessageIsEncodedInPlace(t *testing.T) {
 func TestEncodeEnvelopeIsTheEnvelopesJSONForRecords(t *testing.T) {
 	t.Parallel()
 	merge := recordsMerge()
-	env, err := NewEnvelope(9, 0, TypeMerge, merge)
+	env, err := protocol.NewEnvelope(9, 0, protocol.TypeMerge, merge)
 	require.NoError(t, err)
 	want, err := json.Marshal(env)
 	require.NoError(t, err)
-	got, err := EncodeEnvelope(9, 0, TypeMerge, merge)
+	got, err := protocol.EncodeEnvelope(9, 0, protocol.TypeMerge, merge)
 	require.NoError(t, err)
 	require.Equal(t, string(want), string(got))
 }
@@ -61,16 +61,16 @@ func TestSetFilePartIsEncodedInPlace(t *testing.T) {
 	require.NoError(t, err)
 	defer enc.Close()
 	bundle := recordsMerge().Bundle
-	shared, err := dagql.ShareChainLayers(bundle)
+	shared, err := protocol.ShareChainLayers(bundle)
 	require.NoError(t, err)
 	raw, err := json.Marshal(shared)
 	require.NoError(t, err)
 	var buf bytes.Buffer
-	part, _, err := EncodeSetFilePart(enc, &buf, bundle)
+	part, _, err := protocol.EncodeSetFilePart(enc, &buf, bundle)
 	require.NoError(t, err)
 	require.Equal(t, string(raw), buf.String(), "the part's JSON is json.Marshal's")
 	allocated := allocatedBy(5, func() {
-		if _, _, err := EncodeSetFilePart(enc, &buf, bundle); err != nil {
+		if _, _, err := protocol.EncodeSetFilePart(enc, &buf, bundle); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -106,20 +106,20 @@ func (c *byteCount) Write(p []byte) (int, error) {
 // allocates.
 func TestWriteEnvelopeWritesTheMessageAsItIsEncoded(t *testing.T) {
 	merge := recordsMerge()
-	want, err := EncodeEnvelope(9, 0, TypeMerge, merge)
+	want, err := protocol.EncodeEnvelope(9, 0, protocol.TypeMerge, merge)
 	require.NoError(t, err)
 	var w writeRecorder
-	require.NoError(t, WriteEnvelope(&w, 9, 0, TypeMerge, merge))
+	require.NoError(t, protocol.WriteEnvelope(&w, 9, 0, protocol.TypeMerge, merge))
 	require.Equal(t, string(want), w.buf.String())
 	require.Less(t, w.largest, len(want)/8, "the largest write of a %d-byte message", len(want))
 	whole := allocatedBy(5, func() {
-		if _, err := EncodeEnvelope(9, 0, TypeMerge, merge); err != nil {
+		if _, err := protocol.EncodeEnvelope(9, 0, protocol.TypeMerge, merge); err != nil {
 			t.Fatal(err)
 		}
 	})
 	written := allocatedBy(5, func() {
 		var n byteCount
-		if err := WriteEnvelope(&n, 9, 0, TypeMerge, merge); err != nil {
+		if err := protocol.WriteEnvelope(&n, 9, 0, protocol.TypeMerge, merge); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -151,7 +151,7 @@ func TestWriteEnvelopeStopsAtAWriterThatRefuses(t *testing.T) {
 	t.Parallel()
 	merge := recordsMerge()
 	w := &fullWriter{room: 64 << 10}
-	err := WriteEnvelope(w, 9, 0, TypeMerge, merge)
+	err := protocol.WriteEnvelope(w, 9, 0, protocol.TypeMerge, merge)
 	require.ErrorIs(t, err, errFull)
 	require.Equal(t, 1, w.refused, "no write after the first refused")
 	require.LessOrEqual(t, w.written, w.room)

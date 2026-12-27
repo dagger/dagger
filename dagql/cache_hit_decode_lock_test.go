@@ -137,7 +137,7 @@ func hitDecodeTestCloudChain(t testing.TB, prefix string, n int) (context.Contex
 	asrv.InstallObject(NewClass(asrv, ClassOpts[*decodeChainValue]{}))
 	root, field := hitDecodeTestChain(t, actx, a, asrv, prefix, n)
 	store := newTestStore(t)
-	bundle := store.bundle(store.merge(exportTestBundle(t, actx, a, root))...)
+	bundle := store.bundle(store.merge(uploadTestBundle(t, actx, a, root))...)
 
 	ctx := cacheTestContext(t.Context())
 	engine, err := NewCache(ctx, "", &fakeSnapshotManager{}, nil)

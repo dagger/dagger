@@ -9,6 +9,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
 
@@ -118,7 +119,7 @@ func withSecretReplayOnB(t *testing.T, check func(*secretReplayOnB)) {
 	head := a.secretHead(t, actx, secret)
 	require.Equal(t, []string{"real-a"}, a.plaintexts(), "A's call read the plaintext its session set")
 
-	reply, err := b.cache.MergeValues(b.session(t, "merge"), dagql.CloudCacheID, a.export(t, actx, head))
+	reply, err := b.cache.MergeValues(b.session(t, "merge"), dagql.CloudCacheID, protocoltest.Download(a.export(t, actx, head)))
 	require.NoError(t, err)
 	require.Len(t, reply.Imported(), 1, "the head lands on B")
 	check(&secretReplayOnB{a: a, b: b, handle: secret.Self().Handle, head: reply.Imported()[0].ResultID})

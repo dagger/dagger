@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -33,18 +34,6 @@ const (
 	// returned, and then its oldest quarter: a merge that lands now is
 	// late for recent misses far more than for old ones.
 	remoteLookupLogCapacity = 1 << 14
-)
-
-// What a miss did about a remote lookup, as its evidence records it
-// (CacheDecision.MissRemoteLookup).
-const (
-	// RemoteLookupQueued: the miss queued a lookup.
-	RemoteLookupQueued = "queued"
-	// RemoteLookupAsked: the call's recipe was already asked for on the
-	// connection.
-	RemoteLookupAsked = "asked"
-	// RemoteLookupDropped: the lookup queue was full.
-	RemoteLookupDropped = "dropped"
 )
 
 // RemoteMiss is a call the cache missed, as a remote lookup names it: its
@@ -137,7 +126,8 @@ func (b *RemoteCacheBridge) StopRemoteLookups() {
 
 // noteRemoteMiss queues a miss, unless its recipe was asked for already on
 // this connection. A full queue drops it, and counts it. It returns what it
-// did, or "" when no connection serves lookups.
+// did (telemetryattrs.CacheMissRemoteLookupAttr), or "" when no connection
+// serves lookups.
 func (b *RemoteCacheBridge) noteRemoteMiss(miss RemoteMiss) string {
 	l := &b.lookups
 	l.mu.Lock()
@@ -146,11 +136,11 @@ func (b *RemoteCacheBridge) noteRemoteMiss(miss RemoteMiss) string {
 		return ""
 	}
 	if _, ok := l.asked[miss.Recipe]; ok {
-		return RemoteLookupAsked
+		return telemetryattrs.CacheMissRemoteLookupAsked
 	}
 	if len(l.queue) >= remoteLookupQueueCapacity {
 		l.dropped++
-		return RemoteLookupDropped
+		return telemetryattrs.CacheMissRemoteLookupDropped
 	}
 	if len(l.asked) >= remoteLookupAskedCapacity {
 		clear(l.asked)
@@ -167,7 +157,7 @@ func (b *RemoteCacheBridge) noteRemoteMiss(miss RemoteMiss) string {
 	case l.notify <- struct{}{}:
 	default:
 	}
-	return RemoteLookupQueued
+	return telemetryattrs.CacheMissRemoteLookupQueued
 }
 
 // TakeRemoteMisses waits for queued misses and takes at most limit of them.

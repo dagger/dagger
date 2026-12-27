@@ -1,0 +1,125 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "offer",
+  "body": {
+    "items": [
+      {
+        "number": 201,
+        "offers": [
+          {
+            "offer": {
+              "address": {
+                "outputPath": [
+                  {
+                    "field": "mounts"
+                  },
+                  {
+                    "index": 2,
+                    "isIndex": true
+                  }
+                ],
+                "part": "rootfs"
+              },
+              "value": {
+                "kind": "a kind of value",
+                "services": [
+                  103
+                ],
+                "record": {
+                  "any": [
+                    "json",
+                    {
+                      "service": 1
+                    }
+                  ],
+                  "html": "\u003ca\u0026b\u003e"
+                }
+              },
+              "chain": {
+                "layers": [
+                  {
+                    "Descriptor": {
+                      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                      "digest": "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2",
+                      "size": 1234,
+                      "urls": [
+                        "https://layers.test/base"
+                      ],
+                      "annotations": {
+                        "containerd.io/uncompressed": "sha256:faee5144a93a8ae0e4073783c61c51b01ba3ab7e8499d8c892a7f297a39d1fac"
+                      },
+                      "data": "YmFzZQ==",
+                      "platform": {
+                        "architecture": "arm",
+                        "os": "linux",
+                        "os.version": "10",
+                        "os.features": [
+                          "feature"
+                        ],
+                        "variant": "v7"
+                      },
+                      "artifactType": "application/vnd.test"
+                    },
+                    "Description": "layer base",
+                    "CreatedAt": "2026-01-02T03:04:05.000000006Z",
+                    "Computed": true
+                  },
+                  {
+                    "Descriptor": {
+                      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                      "digest": "sha256:28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39",
+                      "size": 1234,
+                      "urls": [
+                        "https://layers.test/top"
+                      ],
+                      "annotations": {
+                        "containerd.io/uncompressed": "sha256:e590f3331b82377c1ae6b74e2a498304284fcb9c5f85193444d79f5214d5a3fd"
+                      },
+                      "data": "dG9w",
+                      "platform": {
+                        "architecture": "arm",
+                        "os": "linux",
+                        "os.version": "10",
+                        "os.features": [
+                          "feature"
+                        ],
+                        "variant": "v7"
+                      },
+                      "artifactType": "application/vnd.test"
+                    },
+                    "Description": "layer top",
+                    "CreatedAt": "2026-01-02T03:04:05.000000006Z",
+                    "Computed": true
+                  }
+                ],
+                "addresses": {
+                  "sha256:28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39": {
+                    "url": "https://blobs.test/top",
+                    "expiresAtUnix": 1800000000
+                  },
+                  "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": {
+                    "url": "https://blobs.test/base",
+                    "expiresAtUnix": 1800000000
+                  }
+                },
+                "renewalKey": "renew-base",
+                "packs": {
+                  "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": "sha256:4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226"
+                }
+              },
+              "owner": {
+                "dependencyIDs": [
+                  103
+                ]
+              }
+            },
+            "cloudNumber": 101,
+            "cloudExpiresAtUnix": 1800000000,
+            "cloudStored": true
+          }
+        ]
+      }
+    ]
+  }
+}

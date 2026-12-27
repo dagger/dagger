@@ -44,30 +44,24 @@ func newCallRecordTestOf(t *testing.T, frame *ResultCall) *callRecordTest {
 		func(context.Context) (AnyResult, error) { return test.inner, nil })
 	require.NoError(t, err)
 	require.Equal(t, test.inner.cacheSharedResult().id, got.cacheSharedResult().id, "outer returned inner's entry")
-	numbers := test.store.merge(exportTestBundle(t, ctx, producer, test.inner))
+	numbers := test.store.merge(uploadTestBundle(t, ctx, producer, test.inner))
 	require.Len(t, numbers, 1)
 	test.number = numbers[0]
 	return test
 }
 
-// span is the row that the engine's span of the outer call is: the call's request, its
-// term and its encoding, on inner's entry, with expiry.
-func (test *callRecordTest) span(t *testing.T, withCall bool, expiresAtUnix int64) Observation {
+// span is the row of the engine's span of the outer call, on inner's entry: with the call,
+// if the span has it for a store to keep, and with expiry.
+func (test *callRecordTest) span(t *testing.T, withCall bool, expiresAtUnix int64) testStoreRow {
 	t.Helper()
 	recipe, err := test.inner.cacheSharedResult().loadResultCall().deriveRecipeDigest(test.producer)
 	require.NoError(t, err)
-	request, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	self, _, err := test.frame.selfDigestAndInputRefs(test.producer)
-	require.NoError(t, err)
-	desc := Observation{Recipe: recipe, Request: request, Field: "outer", Term: &RemoteTerm{Self: self}, ExpiresAtUnix: expiresAtUnix}
-	if withCall {
-		pb, err := test.frame.callPB(test.producer)
-		require.NoError(t, err)
-		desc.Call, err = pb.Encode()
-		require.NoError(t, err)
+	row := testStoreRowOf(t, test.producer, recipe, test.frame)
+	row.ExpiresAtUnix = expiresAtUnix
+	if !withCall {
+		row.Call = nil
 	}
-	return desc
+	return row
 }
 
 // freshHits merges the bundle into a new engine cache and reports whether the
@@ -115,27 +109,6 @@ func TestCallRecordHitsOnAFreshEngine(t *testing.T) {
 			require.Equal(t, withCall, test.freshHits(t, bundle))
 		})
 	}
-}
-
-// perClientTestFrame is the call "outer" as client makes it: keyed to the
-// client, as a call with cachePerClient is, and with no extra digest.
-func perClientTestFrame(client string) *ResultCall {
-	frame := callRecordTestFrame("outer")
-	frame.ImplicitInputs = []*ResultCallArg{{Name: PerClientInput.Name, Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: client}}}
-	return frame
-}
-
-// A call keyed to the client that made it names its client in its recipe and in its
-// term, so no other client can match it: a store has nothing of it to keep, nor of what
-// it read.
-func TestCallRecordKeyedToItsClientIsNotRead(t *testing.T) {
-	t.Parallel()
-	test := newCallRecordTestOf(t, perClientTestFrame("a"))
-	row := test.span(t, true, 0)
-	row.Reads, _ = callReadsTestRecord(t, "answer")
-	sent, read := ReadSentCall(row)
-	require.Nil(t, sent)
-	require.Nil(t, read)
 }
 
 // A call whose input is a digest-witnessed string's digest, which no entry
@@ -195,7 +168,7 @@ func newReceiverCallTest(t *testing.T) *receiverCallTest {
 	_, err = producer.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: test.frame, IsPersistable: true},
 		func(context.Context) (AnyResult, error) { return test.inner, nil })
 	require.NoError(t, err)
-	numbers := test.store.merge(exportTestBundle(t, ctx, producer, test.inner, receiver))
+	numbers := test.store.merge(uploadTestBundle(t, ctx, producer, test.inner, receiver))
 	require.Len(t, numbers, 2)
 	test.number, test.receiverNumber = numbers[0], numbers[1]
 	test.store.observe(test.span(t, true, 0))
@@ -241,7 +214,7 @@ func TestCallRecordHitsOverAnEquivalentReceiver(t *testing.T) {
 			test := newReceiverCallTest(t)
 			bundle := test.store.bundle(roots(test)...)
 			require.Len(t, bundle.Calls, 1)
-			require.Len(t, bundle.Values, len(roots(test)))
+			require.Len(t, bundle.Rows, len(roots(test)))
 			require.True(t, test.freshReceiverHits(t, bundle))
 		})
 	}
@@ -265,7 +238,7 @@ func newUnexportedReceiverCallTest(t *testing.T, receiver, outer *ResultCall) *c
 		func(context.Context) (AnyResult, error) { return test.inner, nil })
 	require.NoError(t, err)
 	require.Equal(t, test.inner.cacheSharedResult().id, got.cacheSharedResult().id, "outer returned inner's entry")
-	numbers := test.store.merge(exportTestBundle(t, ctx, producer, test.inner))
+	numbers := test.store.merge(uploadTestBundle(t, ctx, producer, test.inner))
 	require.Len(t, numbers, 1, "the receiver is not exported")
 	test.number = numbers[0]
 	test.store.observe(test.span(t, true, 0))
@@ -392,7 +365,7 @@ func TestCallRecordExpiresOnAnEntryTheEngineHad(t *testing.T) {
 				bundle = test.store.bundleFor([]uint64{test.number}, test.number)
 			}
 			require.Len(t, bundle.Calls, 1)
-			require.Equal(t, held, bundle.Values[0].Held != "")
+			require.Equal(t, held, bundle.Rows[0].Held != "")
 			_, err = fresh.MergeValues(freshCtx, CloudCacheID, bundle)
 			require.NoError(t, err)
 			before, err := fresh.GetOrInitCall(freshCtx, "test-session", srv,
@@ -432,7 +405,7 @@ func TestCallRecordOnAnExpiredRowLeavesTheEnginesValueAlone(t *testing.T) {
 	parent := persistedListTestResult(t, ctx, producer, srv, "parent", &transferTestValue{Text: "parent"})
 	transferTestDependency(producer, ctx, parent, inner)
 	store := newTestStore(t)
-	numbers := store.merge(exportTestBundle(t, ctx, producer, parent))
+	numbers := store.merge(uploadTestBundle(t, ctx, producer, parent))
 	require.Len(t, numbers, 1)
 	test := &callRecordTest{ctx: ctx, producer: producer, frame: frame, inner: inner}
 	// The store's inner has expired; its live parent still carries it.
@@ -483,7 +456,7 @@ func TestCallRecordExpiredCallIsNotTaughtOnAValueTheEngineKept(t *testing.T) {
 		func(context.Context) (AnyResult, error) { return inner, nil })
 	require.NoError(t, err)
 	store := newTestStore(t)
-	stored := store.merge(exportTestBundle(t, pctx, producer, inner))
+	stored := store.merge(uploadTestBundle(t, pctx, producer, inner))
 	require.Len(t, stored, 1)
 	fctx, fresh, srv := transferTestCache(t)
 	_, err = fresh.MergeValues(fctx, CloudCacheID, store.bundle(stored...))
@@ -491,7 +464,7 @@ func TestCallRecordExpiredCallIsNotTaughtOnAValueTheEngineKept(t *testing.T) {
 	// A live parent keeps the inner row in its closure after the outer TTL.
 	parent := persistedListTestResult(t, pctx, producer, producerSrv, "parent", &transferTestValue{Text: "parent"})
 	transferTestDependency(producer, pctx, parent, inner)
-	numbers := store.merge(exportTestBundle(t, pctx, producer, parent))
+	numbers := store.merge(uploadTestBundle(t, pctx, producer, parent))
 	require.Len(t, numbers, 1)
 	expires := time.Now().Add(-time.Second).Unix()
 	store.observe((&callRecordTest{producer: producer, frame: frame, inner: inner}).span(t, true, expires))
@@ -518,23 +491,23 @@ func TestAPreparedMergeKeepsNoListOfItsInput(t *testing.T) {
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	name := digest.FromString
 	bundle.Calls = []TransferredCall{{
-		Value:  bundle.Values[0].Ordinal,
+		Value:  bundle.Rows[0].Ordinal,
 		Self:   name("self"),
 		Recipe: name("recipe"),
 		Inputs: []int{1},
 		Extras: []call.ExtraDigest{{Digest: name("extra"), Label: call.ExtraDigestLabelContent}},
 	}}
 	bundle.InputDigests = [][]string{{name("input").String()}}
-	bundle.Values[0].ReturnedReads = []TransferredRead{sentReadTest(t, "returned")}
-	bundle.Values[0].Reads = []TransferredRead{sentReadTest(t, "made")}
+	bundle.Rows[0].ReturnedReads = []TransferredRead{sentReadTest(t, "returned")}
+	bundle.Rows[0].Reads = []TransferredRead{sentReadTest(t, "made")}
 
 	ctx, b, _ := transferTestCache(t)
 	prepared, err := b.PrepareValueMerge(ctx, cloudCacheID, bundle)
 	require.NoError(t, err)
 	bundle.Calls[0].Extras[0].Digest = name("reused extra")
 	bundle.InputDigests[0][0] = name("reused input").String()
-	bundle.Values[0].ReturnedReads[0].Answers[0][0] = name("reused returned").String()
-	bundle.Values[0].Reads[0].Answers[0][0] = name("reused made").String()
+	bundle.Rows[0].ReturnedReads[0].Answers[0][0] = name("reused returned").String()
+	bundle.Rows[0].Reads[0].Answers[0][0] = name("reused made").String()
 	_, err = b.CommitValueMerge(ctx, prepared)
 	require.NoError(t, err)
 

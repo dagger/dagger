@@ -2,28 +2,16 @@ package dagql
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // canonicalPath is the storage scope key, separate from a full part address.
 func canonicalPath(path PersistedRefPath) (string, error) {
-	for _, elem := range path {
-		if elem.IsIndex {
-			if elem.Index < 0 || elem.Field != "" {
-				return "", fmt.Errorf("invalid path index")
-			}
-		} else if elem.Field == "" || elem.Index != 0 {
-			return "", fmt.Errorf("invalid path field")
-		}
-	}
-	if path == nil {
-		path = PersistedRefPath{}
-	}
-	data, err := json.Marshal(path)
-	return string(data), err
+	return protocol.CanonicalPath(path)
 }
 
 func cloneSnapshotRefLinks(links []PersistedSnapshotRefLink) []PersistedSnapshotRefLink {

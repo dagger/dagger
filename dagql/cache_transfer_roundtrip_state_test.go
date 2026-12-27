@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -21,8 +22,8 @@ func TestTransferRoundTripState(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 	var held []uint64
-	for _, value := range first.Values {
-		held = append(held, value.SenderNumber)
+	for _, value := range first.Rows {
+		held = append(held, value.Number)
 	}
 	reply, err = b.MergeValues(ctx, cloudCacheID, store.bundleFor(held, roots...))
 	require.NoError(t, err)
@@ -37,40 +38,52 @@ func TestTransferRoundTripState(t *testing.T) {
 		defer func() { require.NoError(t, release(ctx)) }()
 		results = append(results, res)
 	}
-	bundle := exportTestBundle(t, ctx, b, results...)
-	sent, err := ReadSentValues(bundle)
-	require.NoError(t, err)
-	require.Len(t, sent.Order, len(store.entries))
-	recipeOf := func(ordinal TransferOrdinal) digest.Digest { return sent.Identities[sent.Place(ordinal)].Recipe }
-	number := func(ordinal TransferOrdinal) uint64 { return store.numbers[recipeOf(ordinal)] }
-	for _, place := range sent.Order {
-		row, id := bundle.Values[place], sent.Identities[place]
-		entry := store.entry(store.numbers[id.Recipe])
-		// A receiver is a row of its bundle.
-		want := entry.identity
-		require.Equal(t, want.Receiver == 0, id.Receiver == 0)
-		want.Receiver = id.Receiver
-		require.Equal(t, want, id)
-		record, err := sent.Record(place, number)
-		require.NoError(t, err)
-		require.Equal(t, roundTripJSON(t, entry.record), roundTripJSON(t, record.StoredRecord))
-		require.Equal(t, entry.parts, record.Parts)
-		var deps []uint64
-		for _, dep := range row.DependencyIDs {
-			deps = append(deps, number(TransferOrdinal(dep)))
+	bundle := uploadTestBundle(t, ctx, b, results...)
+	require.Len(t, bundle.Rows, len(store.entries))
+	// The store's numbers, by the second engine's.
+	numbers := map[uint64]uint64{}
+	recipes := map[TransferOrdinal]digest.Digest{}
+	for _, row := range bundle.Rows {
+		numbers[row.Number], recipes[row.Ordinal] = store.numbers[row.About.Recipe], row.About.Recipe
+	}
+	for _, row := range bundle.Rows {
+		entry := store.entry(numbers[row.Number])
+		about := entry.about
+		about.Imported = true
+		require.Equal(t, &about, row.About)
+		require.Equal(t, &entry.parts, row.Parts)
+
+		var record PersistedRecord
+		require.NoError(t, json.Unmarshal(entry.record, &record))
+		sent := map[uint64]uint64{record.ResultID: entry.number}
+		var deps []digest.Digest
+		for _, dep := range entry.deps {
+			sent[dep.sender] = dep.entry
+			deps = append(deps, store.entry(dep.entry).about.Recipe)
 		}
-		require.ElementsMatch(t, entry.deps, deps)
+		var got []digest.Digest
+		for _, dep := range row.Deps {
+			got = append(got, recipes[dep])
+		}
+		require.ElementsMatch(t, deps, got)
+		record.Envelope.Imported = true
+		require.Equal(t, roundTripJSON(t, record, sent), roundTripJSON(t, row.Record, numbers))
 	}
 }
 
-// roundTripJSON is the JSON that a stored record has.
-func roundTripJSON(t *testing.T, record StoredRecord) string {
+// roundTripJSON is the JSON of a record once the numbers that it has are the others that
+// numbers has for them.
+func roundTripJSON(t *testing.T, record PersistedRecord, numbers map[uint64]uint64) string {
 	t.Helper()
-	var whole []byte
-	for _, part := range [][]byte{record.Envelope, record.Call} {
-		raw, err := decompressRecordJSON(nil, part, "record")
-		require.NoError(t, err)
-		whole = append(append(whole, raw...), '\n')
-	}
-	return string(whole)
+	record, err := VisitEncodedReferences(record, func(ref *PersistedRef) error {
+		if ref.RecipeID == nil && ref.ResultID != 0 {
+			require.Contains(t, numbers, ref.ResultID)
+			ref.ResultID = numbers[ref.ResultID]
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	raw, err := json.Marshal(record)
+	require.NoError(t, err)
+	return string(raw)
 }

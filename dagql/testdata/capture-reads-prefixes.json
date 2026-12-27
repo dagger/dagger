@@ -8,7 +8,7 @@
       "SenderNumber": 1,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 1,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -23,7 +23,7 @@
       "SenderNumber": 2,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 2,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -40,7 +40,7 @@
       "SenderNumber": 3,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 3,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -57,7 +57,7 @@
       "SenderNumber": 4,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 4,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -74,7 +74,7 @@
       "SenderNumber": 5,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 5,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -91,7 +91,7 @@
       "SenderNumber": 6,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 6,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -109,7 +109,7 @@
       "SenderNumber": 7,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 7,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -126,7 +126,7 @@
       "SenderNumber": 8,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 8,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -141,7 +141,7 @@
       "SenderNumber": 9,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 9,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""

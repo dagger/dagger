@@ -37,8 +37,8 @@ func TestValueTransferOfferCopyFailure(t *testing.T) {
 		bundle = values.Bundle
 		return nil
 	}))
-	require.Len(t, bundle.Values, 1, "the value goes without its offer or the offer's owner")
-	require.Empty(t, bundle.Values[0].Record.Envelope.PendingOffers)
+	require.Len(t, bundle.Rows, 1, "the value goes without its offer or the offer's owner")
+	require.Empty(t, bundle.Rows[0].Record.Envelope.PendingOffers)
 	// Both captures released the graph lock and leaked no capture hold.
 	c.egraphMu.Lock()
 	after := row.incomingOwnershipCount.Load()

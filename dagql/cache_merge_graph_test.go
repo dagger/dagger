@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +37,7 @@ func TestMergeGraphRefusesACycleThroughANewOffer(t *testing.T) {
 		require.NoError(t, b.AddExplicitDependency(bctx, keptM, keptK, "test"))
 
 		before := mergeGraphTestState(t, b)
-		reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+		reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.ErrorContains(t, err, "cycle")
 		require.False(t, reply.Committed, "refused before the commit")
 		require.Equal(t, before, mergeGraphTestState(t, b), "and the engine is unchanged")
@@ -59,7 +60,7 @@ func TestMergeGraphRefusesACycleThroughANewOffer(t *testing.T) {
 		require.NoError(t, b.AddExplicitDependency(bctx, keptY, keptM, "test"))
 
 		before := mergeGraphTestState(t, b)
-		reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+		reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.ErrorContains(t, err, "cycle")
 		require.False(t, reply.Committed, "refused before the commit")
 		require.Equal(t, before, mergeGraphTestState(t, b), "and the engine is unchanged")
@@ -87,7 +88,7 @@ func TestMergeGraphOfNewEntriesVisitsOnlyThem(t *testing.T) {
 	}
 	ectx, engine := bareTestCache(t)
 	ctx, c, _, stored := chain(t)
-	_, err := engine.MergeValues(ectx, cloudCacheID, exportTestBundle(t, ctx, c, stored))
+	_, err := engine.MergeValues(ectx, cloudCacheID, protocoltest.Download(exportTestBundle(t, ctx, c, stored)))
 	require.NoError(t, err)
 
 	dctx, d, dsrv, head := chain(t)
@@ -96,7 +97,7 @@ func TestMergeGraphOfNewEntriesVisitsOnlyThem(t *testing.T) {
 	require.NoError(t, d.AddExplicitDependency(dctx, n1, head, "test"))
 	require.NoError(t, d.AddExplicitDependency(dctx, n2, n1, "test"))
 	bundle := exportTestBundle(t, dctx, d, n2)
-	require.Len(t, bundle.Values, length+2)
+	require.Len(t, bundle.Rows, length+2)
 
 	var (
 		mu      sync.Mutex
@@ -107,7 +108,7 @@ func TestMergeGraphOfNewEntriesVisitsOnlyThem(t *testing.T) {
 		defer mu.Unlock()
 		visited = append(visited, id)
 	}
-	reply, err := engine.MergeValues(ectx, cloudCacheID, bundle)
+	reply, err := engine.MergeValues(ectx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	var created []sharedResultID
 	for _, value := range reply.Values {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/egraph"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 )
@@ -32,11 +33,9 @@ import (
 // record whose entries have gone is found as one whose entries are there
 // (restoreReadIndexLocked keeps the classes that no entry holds).
 
-// maxClassDigests is the most digests a transferred class may have: a sender
-// names a class of a read record, or of a call's input, by the digests of one
-// of its members and the labeled digests of the class, and a recipient that is
-// sent more than a few has been sent something that is not a class.
-const maxClassDigests = 8
+// maxClassDigests is the most digests a transferred class may have
+// (protocol.MaxClassDigests).
+const maxClassDigests = protocol.MaxClassDigests
 
 // capturedRead is one term of an entry, as an export copies it under the graph
 // lock: what is left to do to it, deriving the digests of its classes and
@@ -279,37 +278,10 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 	if len(read.Answers) != plan.frontier {
 		return nil, fmt.Errorf("it has %d answers for a plan of %d frontier steps", len(read.Answers), plan.frontier)
 	}
-	if err := checkReadClasses(read); err != nil {
+	if err := protocol.CheckReadClasses(read); err != nil {
 		return nil, err
 	}
 	return out, nil
-}
-
-// checkReadClasses checks that each class of a record has the digests of one
-// class, as many as a class travels by.
-func checkReadClasses(read TransferredRead) error {
-	for _, class := range slices.Concat(read.NonRev, read.Answers) {
-		if err := checkTransferredClass(class); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// checkTransferredClass checks that class, the digests a bundle names a class
-// by, has as many digests as a class travels by.
-func checkTransferredClass(class []string) error {
-	if len(class) == 0 || len(class) > maxClassDigests {
-		return fmt.Errorf("a class has %d digests", len(class))
-	}
-	for _, dig := range class {
-		// An algorithm:encoded form, which go-digest doesn't validate of the
-		// xxh3 digests a recipe has.
-		if algorithm, encoded, ok := strings.Cut(dig, ":"); !ok || algorithm == "" || encoded == "" {
-			return fmt.Errorf("a class has %q, which is not a digest", dig)
-		}
-	}
-	return nil
 }
 
 // prepareMergedReads makes the records of a bundle's values again, by
@@ -339,8 +311,8 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle) (reads, returned map[uint
 			(*into)[uint64(ordinal)] = append((*into)[uint64(ordinal)], decoded)
 		}
 	}
-	for i := range bundle.Values {
-		value := &bundle.Values[i]
+	for i := range bundle.Rows {
+		value := &bundle.Rows[i]
 		prepare(&reads, value.Ordinal, value.Reads)
 		prepare(&returned, value.Ordinal, value.ReturnedReads)
 	}

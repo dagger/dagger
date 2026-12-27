@@ -1,0 +1,32 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "saveVolume",
+  "body": {
+    "copy": {
+      "volume": {
+        "namespace": "ns",
+        "key": "go-mod",
+        "sharing": "shared",
+        "owner": "1000",
+        "source": "source",
+        "mergeable": true,
+        "platform": "linux/amd64"
+      },
+      "objects": [
+        {
+          "digest": "sha256:2958d416d08aa5a472d7b509036cb7eafd542add84527e66a145ea64cb4cdc75",
+          "size": 9,
+          "address": {
+            "url": "https://blobs.test/object",
+            "expiresAtUnix": 1800000000
+          }
+        }
+      ],
+      "from": "run-1"
+    },
+    "claims": [
+      "claim"
+    ]
+  }
+}

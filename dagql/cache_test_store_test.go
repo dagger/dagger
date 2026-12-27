@@ -8,18 +8,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
-// testStore keeps what engines send it and sends it on, as the remote cache's store
-// does, for the tests of what an engine sends to one and merges from one. It isn't a
-// Cache: it reads and writes with what this package has for such a store
-// (cache_value_sent.go), and numbers its entries itself. It decides nothing that the
-// tests are about: it keeps the first record of a recipe until that expires, and each
-// part and each call that it is given.
+// testStore keeps what engines send it and sends it on, as the remote cache service does,
+// for the tests of what an engine sends to it and merges from it. It has the JSON of
+// bundles, and to it a record is bytes: what it knows of a value is what the value's row
+// says beside the record (protocol.Row). It numbers its entries itself, unlike any engine,
+// and decides nothing that the tests are about: it keeps the first record of a recipe until
+// that expires, and each part and each call that it is given.
 type testStore struct {
 	t       testing.TB
 	id      string
@@ -35,17 +37,63 @@ type testStore struct {
 type testStoreEntry struct {
 	number, replacements uint64
 	// stamp counts the store's writes at the entry's last change.
-	stamp         uint64
-	identity      SentIdentity
-	record        StoredRecord
-	parts         TransferredRecordParts
-	deps          []uint64
+	stamp  uint64
+	about  protocol.About
+	record json.RawMessage
+	parts  protocol.RecordParts
+	// deps are the record's dependencies, and more are those that the entry has besides:
+	// what its parts name.
+	deps []testStoreDep
+	more []uint64
+	// contents are the content digests that the store has learned since it has the record.
+	contents      []digest.Digest
 	expiresAtUnix int64
 	// offers are the parts that the store has the layers of. They name entries by
 	// the store's numbers.
-	offers          []PersistedPartOffer
-	reads, returned []TransferredRead
-	calls           []*SentCall
+	offers          []protocol.PartOffer
+	reads, returned []protocol.Read
+	calls           []testStoreCall
+}
+
+// testStoreDep is a dependency of a record: the entry, and the number that the record has
+// for it, which is that of the engine that sent the record.
+type testStoreDep struct{ entry, sender uint64 }
+
+// testStoreRow is what a store learns from the span of an engine's call that returned an
+// entry.
+type testStoreRow struct {
+	// Recipe is the recipe of the entry, and Request that of the call.
+	Recipe, Request digest.Digest
+	// Call is the call, or nil if the span has none for a store to keep.
+	Call *testStoreCall
+	// Reads is what the call read, as the span has it (protocol.EncodeCallReads).
+	Reads string
+	// ExpiresAtUnix is the expiry that the call gave the entry (0: none).
+	ExpiresAtUnix int64
+}
+
+// testStoreCall is a call that returned the entry of another, as a store keeps it on the
+// entry: its recipe, its term and the extra digests of its request.
+type testStoreCall struct {
+	Recipe, Self digest.Digest
+	Inputs       []digest.Digest
+	Extras       []call.ExtraDigest
+}
+
+// testStoreRowOf is the row of the call of frame on c, which returned the entry of recipe.
+func testStoreRowOf(t testing.TB, c *Cache, recipe digest.Digest, frame *ResultCall) testStoreRow {
+	t.Helper()
+	request, err := frame.deriveRecipeDigest(c)
+	require.NoError(t, err)
+	self, refs, err := frame.selfDigestAndInputRefs(c)
+	require.NoError(t, err)
+	kept := &testStoreCall{Recipe: request, Self: self, Extras: frame.ExtraDigests}
+	for _, ref := range refs {
+		input, err := ref.inputDigest(c)
+		require.NoError(t, err)
+		kept.Inputs = append(kept.Inputs, input)
+	}
+	return testStoreRow{Recipe: recipe, Request: request, Call: kept}
 }
 
 func newTestStore(t testing.TB) *testStore {
@@ -62,53 +110,65 @@ func (s *testStore) merge(bundle ValueBundle) []uint64 {
 	// As it goes over the network.
 	raw, err := json.Marshal(bundle)
 	require.NoError(s.t, err)
-	bundle = ValueBundle{}
-	require.NoError(s.t, json.Unmarshal(raw, &bundle))
-	sent, err := ReadSentValues(bundle)
-	require.NoError(s.t, err)
-	outputs := map[TransferOrdinal][]TransferredOutput{}
-	for _, output := range sent.Bundle.Outputs {
+	var sent protocol.Bundle[json.RawMessage]
+	require.NoError(s.t, json.Unmarshal(raw, &sent))
+
+	outputs := map[protocol.Ordinal][]protocol.Output{}
+	for _, output := range sent.Outputs {
 		outputs[output.Ordinal] = append(outputs[output.Ordinal], output)
 	}
 	now := time.Now().Unix()
-	number := func(ordinal TransferOrdinal) uint64 { return s.numbers[sent.Identities[sent.Place(ordinal)].Recipe] }
-	for _, place := range sent.Order {
-		row, id := sent.Bundle.Values[place], sent.Identities[place]
-		had := s.entries[s.numbers[id.Recipe]]
+	entries, senders, kept := map[protocol.Ordinal]uint64{}, map[protocol.Ordinal]uint64{}, map[protocol.Ordinal]*testStoreEntry{}
+	for _, row := range sent.Rows {
+		senders[row.Ordinal] = row.Number
+		require.Empty(s.t, row.DepNumbers, "row %d has numbers that only the store gives", row.Ordinal)
 		if row.Held != "" {
+			had := s.entries[s.numbers[row.Held]]
 			require.NotNil(s.t, had, "the store has the value of held row %d", row.Ordinal)
-			require.Empty(s.t, CheckHeldOutputs(outputs[row.Ordinal], had.parts), "the outputs on held row %d", row.Ordinal)
+			require.Empty(s.t, protocol.CheckHeldOutputs(outputs[row.Ordinal], had.parts), "the outputs on held row %d", row.Ordinal)
+			require.Empty(s.t, row.Record, "held row %d", row.Ordinal)
+			require.Nil(s.t, row.About, "held row %d", row.Ordinal)
+			require.Nil(s.t, row.Parts, "held row %d", row.Ordinal)
+			entries[row.Ordinal] = had.number
 			continue
 		}
-		s.join(append([]digest.Digest{id.Recipe}, extraDigestsOf(id)...)...)
+		require.NotNil(s.t, row.About, "row %d", row.Ordinal)
+		require.NotNil(s.t, row.Parts, "row %d", row.Ordinal)
+		recipe := row.About.Recipe
+		s.join(append([]digest.Digest{recipe}, extraDigestsOf(row.About.Extras)...)...)
+		had := s.entries[s.numbers[recipe]]
 		if had != nil && (had.expiresAtUnix == 0 || had.expiresAtUnix > now) {
+			entries[row.Ordinal] = had.number
 			continue
 		}
-		entry := &testStoreEntry{number: 1001 + uint64(len(s.entries)), identity: id, expiresAtUnix: row.ExpiresAtUnix}
+		entry := &testStoreEntry{number: 1_000_001 + uint64(len(s.entries))}
 		if had != nil {
-			entry.number, entry.replacements, entry.offers = had.number, had.replacements+1, had.offers
+			entry.number, entry.replacements, entry.offers, entry.more = had.number, had.replacements+1, had.offers, had.more
 		}
-		s.numbers[id.Recipe], s.entries[entry.number] = entry.number, entry
-		record, err := sent.Record(place, number)
-		require.NoError(s.t, err)
-		entry.record, entry.parts = record.StoredRecord, record.Parts
-		for _, dep := range row.DependencyIDs {
-			entry.deps = append(entry.deps, number(TransferOrdinal(dep)))
-		}
-		entry.reads, err = CheckTransferredReads(row.Reads, map[digest.Digest]*ReadPlan{})
-		require.NoError(s.t, err)
+		entry.about, entry.record, entry.parts = *row.About, row.Record, *row.Parts
+		entry.reads, entry.expiresAtUnix = row.Reads, row.ExpiresAtUnix
+		s.numbers[recipe], s.entries[entry.number] = entry.number, entry
+		entries[row.Ordinal], kept[row.Ordinal] = entry.number, entry
 		s.changed(entry)
 	}
+	// A row can come before those that it depends on.
+	for _, row := range sent.Rows {
+		if entry := kept[row.Ordinal]; entry != nil {
+			for _, dep := range row.Deps {
+				entry.deps = append(entry.deps, testStoreDep{entry: entries[dep], sender: senders[dep]})
+			}
+		}
+	}
 	var roots []uint64
-	for _, root := range sent.Bundle.Roots {
-		roots = append(roots, number(root.Ordinal))
+	for _, root := range sent.Roots {
+		roots = append(roots, entries[root.Ordinal])
 	}
 	return roots
 }
 
-func extraDigestsOf(id SentIdentity) []digest.Digest {
+func extraDigestsOf(extras []call.ExtraDigest) []digest.Digest {
 	var out []digest.Digest
-	for _, extra := range id.Extras {
+	for _, extra := range extras {
 		out = append(out, extra.Digest)
 	}
 	return out
@@ -150,7 +210,7 @@ func (s *testStore) numberOf(c *Cache, res AnyResult) uint64 {
 
 // observe keeps what the row of an engine's call says of the entry of its recipe: the
 // call, if it was another entry's own, what that read, and when the value expires.
-func (s *testStore) observe(row Observation) *testStoreEntry {
+func (s *testStore) observe(row testStoreRow) *testStoreEntry {
 	s.t.Helper()
 	require.Contains(s.t, s.numbers, row.Recipe)
 	return s.keep(s.numbers[row.Recipe], row)
@@ -158,20 +218,17 @@ func (s *testStore) observe(row Observation) *testStoreEntry {
 
 // keep is observe for a call whose value is kept by another entry than that of its
 // recipe, as is a call that made an equal value of its own.
-func (s *testStore) keep(number uint64, row Observation) *testStoreEntry {
+func (s *testStore) keep(number uint64, row testStoreRow) *testStoreEntry {
 	s.t.Helper()
 	entry := s.entry(number)
-	digests := []digest.Digest{entry.identity.Recipe, row.Recipe, row.Request}
-	if row.ContentDigest != "" {
-		digests = append(digests, row.ContentDigest)
+	s.join(entry.about.Recipe, row.Recipe, row.Request)
+	if row.Call != nil {
+		entry.calls = append(entry.calls, *row.Call)
 	}
-	s.join(digests...)
-	sent, read := ReadSentCall(row)
-	if sent != nil && sent.Recipe != entry.identity.Recipe {
-		entry.calls = append(entry.calls, sent)
-	}
-	if read != nil {
-		entry.returned = append(entry.returned, *read)
+	if row.Reads != "" {
+		read, err := protocol.DecodeCallReads(row.Reads)
+		require.NoError(s.t, err)
+		entry.returned = append(entry.returned, read)
 	}
 	entry.expiresAtUnix = mergeSharedResultExpiryUnix(entry.expiresAtUnix, row.ExpiresAtUnix)
 	s.changed(entry)
@@ -183,11 +240,11 @@ func (s *testStore) state() map[digest.Digest][]digest.Digest {
 	state := map[digest.Digest][]digest.Digest{}
 	for _, entry := range s.entries {
 		deps := []digest.Digest{}
-		for _, dep := range entry.deps {
-			deps = append(deps, s.entries[dep].identity.Recipe)
+		for _, dep := range entry.below() {
+			deps = append(deps, s.entries[dep].about.Recipe)
 		}
 		slices.Sort(deps)
-		state[entry.identity.Recipe] = deps
+		state[entry.about.Recipe] = slices.Compact(deps)
 	}
 	return state
 }
@@ -197,10 +254,40 @@ func (s *testStore) state() map[digest.Digest][]digest.Digest {
 func (s *testStore) setPart(number uint64, part PersistedPartOffer) {
 	s.t.Helper()
 	entry := s.entry(number)
-	entry.offers = append(slices.DeleteFunc(entry.offers, func(other PersistedPartOffer) bool {
+	entry.offers = append(slices.DeleteFunc(entry.offers, func(other protocol.PartOffer) bool {
 		return other.Address.Part == part.Address.Part && slices.Equal(other.Address.OutputPath, part.Address.OutputPath)
-	}), part)
+	}), WirePartOffer(part))
 	s.changed(entry)
+}
+
+// dependOn has an entry depend on another, as one does that a part of it names.
+func (s *testStore) dependOn(number, dep uint64) {
+	entry := s.entry(number)
+	entry.more = append(entry.more, dep)
+	s.changed(entry)
+}
+
+// teach has the store learn that content is the content digest of an entry's value.
+func (s *testStore) teach(number uint64, content digest.Digest) {
+	entry := s.entry(number)
+	entry.contents = append(entry.contents, content)
+	s.join(entry.about.Recipe, content)
+	s.changed(entry)
+}
+
+// coalesce has the store keep one entry for the values of two, which it has found to be the
+// same.
+func (s *testStore) coalesce(gone, kept uint64) {
+	s.numbers[s.entry(gone).about.Recipe] = kept
+	delete(s.entries, gone)
+	for _, entry := range s.entries {
+		for i := range entry.deps {
+			if entry.deps[i].entry == gone {
+				entry.deps[i].entry = kept
+				s.changed(entry)
+			}
+		}
+	}
 }
 
 // bundle returns the bundle of roots, as an engine receives it.
@@ -220,80 +307,86 @@ func (s *testStore) bundleFor(held []uint64, roots ...uint64) ValueBundle {
 	return got
 }
 
-// built is the bundle of bundleFor before it is encoded: its records are compressed, as
-// the store has them.
-func (s *testStore) built(held []uint64, roots ...uint64) ValueBundle {
+// built is the bundle of bundleFor before it is encoded.
+func (s *testStore) built(held []uint64, roots ...uint64) protocol.Bundle[json.RawMessage] {
 	s.t.Helper()
-	b := ValueBundle{Version: ValueBundleVersion, SenderCache: s.id}
-	ordinals := map[uint64]TransferOrdinal{}
+	b := protocol.Bundle[json.RawMessage]{Store: s.id}
+	ordinals := map[uint64]protocol.Ordinal{}
 	var visit func(number uint64)
 	visit = func(number uint64) {
 		if ordinals[number] != 0 {
 			return
 		}
 		entry := s.entry(number)
-		value := TransferredValue{SenderNumber: number, SenderReplacements: entry.replacements, ExpiresAtUnix: entry.expiresAtUnix, ReturnedReads: entry.returned}
+		row := protocol.Row[json.RawMessage]{Number: number, Replacements: entry.replacements, ExpiresAtUnix: entry.expiresAtUnix, ReturnedReads: entry.returned}
 		if slices.Contains(held, number) {
-			value.Held, value.Record.ResultID = entry.identity.Recipe, number
+			row.Held = entry.about.Recipe
 		} else {
 			for _, below := range entry.below() {
 				visit(below)
 			}
-			value.SetStored(number, entry.record)
-			value.SenderStamp, value.Parts, value.Reads = entry.stamp, &entry.parts, entry.reads
-			for _, dep := range entry.deps {
-				value.DependencyIDs = append(value.DependencyIDs, uint64(ordinals[dep]))
+			for _, offer := range entry.offers {
+				for _, named := range offer.Owner.DependencyIDs {
+					visit(named)
+				}
 			}
-			slices.Sort(value.DependencyIDs)
+			row.Stamp, row.Record, row.Contents, row.Parts, row.Reads = entry.stamp, entry.record, entry.contents, &entry.parts, entry.reads
+			for _, dep := range entry.deps {
+				row.Deps, row.DepNumbers = append(row.Deps, ordinals[dep.entry]), append(row.DepNumbers, dep.sender)
+			}
+			for _, dep := range entry.more {
+				// The record has no number for what it doesn't refer to.
+				if !slices.Contains(row.Deps, ordinals[dep]) {
+					row.Deps, row.DepNumbers = append(row.Deps, ordinals[dep]), append(row.DepNumbers, 0)
+				}
+			}
 		}
-		value.Ordinal = TransferOrdinal(len(b.Values) + 1)
-		ordinals[number] = value.Ordinal
-		b.Values = append(b.Values, value)
+		row.Ordinal = protocol.Ordinal(len(b.Rows) + 1)
+		ordinals[number] = row.Ordinal
+		b.Rows = append(b.Rows, row)
 	}
 	for _, root := range roots {
 		visit(root)
-		b.Roots = append(b.Roots, TransferredRoot{Ordinal: ordinals[root], ExpiresAtUnix: s.entry(root).expiresAtUnix})
+		b.Roots = append(b.Roots, protocol.Root{Ordinal: ordinals[root], ExpiresAtUnix: s.entry(root).expiresAtUnix})
 	}
 	lists := map[string]int{}
-	for i := range b.Values {
-		entry := s.entry(b.Values[i].SenderNumber)
+	for i := range b.Rows {
+		entry := s.entry(b.Rows[i].Number)
 		for _, sent := range entry.calls {
-			b.Calls = append(b.Calls, TransferredCall{
-				Value: b.Values[i].Ordinal, Inputs: s.inputLists(&b, lists, sent.Inputs),
-				Self: sent.Self, Recipe: sent.Recipe, Extras: sent.Extras, Field: sent.Field,
+			b.Calls = append(b.Calls, protocol.Call{
+				Value: b.Rows[i].Ordinal, Inputs: s.inputLists(&b, lists, sent.Inputs),
+				Self: sent.Self, Recipe: sent.Recipe, Extras: sent.Extras,
 			})
 		}
-		if b.Values[i].Held != "" {
+		if b.Rows[i].Held != "" {
 			continue
 		}
-		for _, part := range entry.offers {
-			part, err := clonePartOffer(part)
-			require.NoError(s.t, err)
-			require.NoError(s.t, visitPersistedPartOffer(&part, nil, func(ref *PersistedRef) error {
-				ordinal, ok := ordinals[ref.ResultID]
-				if !ok {
-					return fmt.Errorf("part of entry %d names entry %d", entry.number, ref.ResultID)
+		for _, offer := range entry.offers {
+			ordinalsOf := func(numbers []uint64) (of []uint64) {
+				for _, number := range numbers {
+					require.Contains(s.t, ordinals, number, "a part of entry %d names entry %d", entry.number, number)
+					of = append(of, uint64(ordinals[number]))
 				}
-				ref.ResultID = uint64(ordinal)
-				return nil
-			}))
-			b.Outputs = append(b.Outputs, TransferredOutput{Ordinal: b.Values[i].Ordinal, Address: part.Address, State: "completed", Value: &part.Value, Chain: &part.Chain, Owner: &part.Owner})
+				return of
+			}
+			value, chain := offer.Value, offer.Chain
+			value.Services = ordinalsOf(value.Services)
+			b.Outputs = append(b.Outputs, protocol.Output{
+				Ordinal: b.Rows[i].Ordinal, Address: offer.Address, State: "completed", Value: &value, Chain: &chain,
+				Owner: &protocol.PersistedOfferOwner{DependencyIDs: ordinalsOf(offer.Owner.DependencyIDs)},
+			})
 		}
 	}
-	b, err := ShareChainLayers(b)
+	b, err := protocol.ShareChainLayers(b)
 	require.NoError(s.t, err)
 	return b
 }
 
-// below are the entries that go with an entry: its dependencies, and those that its
-// parts name.
+// below are an entry's dependencies.
 func (entry *testStoreEntry) below() []uint64 {
-	below := slices.Clone(entry.deps)
-	for _, part := range entry.offers {
-		below = append(below, part.Owner.DependencyIDs...)
-		for _, service := range part.Value.Services {
-			below = append(below, service.ServiceResultID)
-		}
+	below := slices.Clone(entry.more)
+	for _, dep := range entry.deps {
+		below = append(below, dep.entry)
 	}
 	return below
 }
@@ -301,7 +394,7 @@ func (entry *testStoreEntry) below() []uint64 {
 // inputLists gives a call's inputs their lists in the bundle: the digest that the call's
 // term has, and the others that the store knows the same value by. lists has the places
 // of those that the bundle has.
-func (s *testStore) inputLists(b *ValueBundle, lists map[string]int, inputs []digest.Digest) []int {
+func (s *testStore) inputLists(b *protocol.Bundle[json.RawMessage], lists map[string]int, inputs []digest.Digest) []int {
 	var places []int
 	for _, input := range inputs {
 		list := []string{input.String()}
@@ -318,19 +411,6 @@ func (s *testStore) inputLists(b *ValueBundle, lists map[string]int, inputs []di
 		places = append(places, lists[key])
 	}
 	return places
-}
-
-// mergeTestRecords is an engine's export of unrelated values, each about the size of a
-// module's type definitions.
-func mergeTestRecords(t testing.TB, records int) ValueBundle {
-	t.Helper()
-	ctx, c, srv := transferTestCache(t)
-	var roots []AnyResult
-	for i := range records {
-		field := fmt.Sprintf("body-%d", i)
-		roots = append(roots, persistedListTestResult(t, ctx, c, srv, field, &transferTestValue{Text: field, Fields: mergeBenchBody(field, 64)}))
-	}
-	return exportTestBundle(t, ctx, c, roots...)
 }
 
 // bareTestCache is an engine's cache with no database, and the context of a call to it.
@@ -370,7 +450,7 @@ func storeTestPair(t testing.TB, text string) (store *testStore, root, dep uint6
 	p := persistedListTestResult(t, ctx, c, srv, "bundle-dep", &transferTestValue{Text: "dep"})
 	transferTestDependency(c, ctx, r, p)
 	store = newTestStore(t)
-	store.merge(exportTestBundle(t, ctx, c, r))
+	store.merge(uploadTestBundle(t, ctx, c, r))
 	return store, store.numberOf(c, r), store.numberOf(c, p)
 }
 
@@ -417,7 +497,7 @@ func storeTestPool(t testing.TB) (*testStore, []uint64) {
 		roots = append(roots, publish(fmt.Sprintf("root-%d", i), prev, true))
 	}
 	store := newTestStore(t)
-	numbers := store.merge(exportTestBundle(t, ctx, c, roots...))
+	numbers := store.merge(uploadTestBundle(t, ctx, c, roots...))
 	for i, res := range stored {
 		store.setPart(store.numberOf(c, res), storeTestPart(uint64(i)))
 	}
@@ -462,7 +542,7 @@ func sentReadTest(t *testing.T, name string) TransferredRead {
 	t.Helper()
 	h := newReadTransferTest(t)
 	h.index(true, name)
-	return exportTestBundle(t, h.ctx, h.a, h.value).Values[0].Reads[0]
+	return exportTestBundle(t, h.ctx, h.a, h.value).Rows[0].Reads[0]
 }
 
 func testDigest(name string) digest.Digest { return digest.FromString(name) }

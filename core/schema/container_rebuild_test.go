@@ -10,6 +10,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
 
@@ -152,7 +153,7 @@ func importForRebuild(t *testing.T, a *transferTestEngine, actx context.Context,
 	bundle := a.export(t, actx, value)
 	// Rebuilding decodes saved operations against the session's server.
 	bctx := dagql.ContextWithServer(b.session(t, "b1"), b.dag)
-	reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, bundle)
+	reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Len(t, reply.Imported(), 1)
 	loaded, err := b.cache.LoadResultByResultID(bctx, "b1-session", b.dag, reply.Imported()[0].ResultID)

@@ -6,6 +6,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 )
 
@@ -177,10 +178,10 @@ type CacheDecision struct {
 	MissFreshInputs []int
 
 	// MissRemoteLookup is what the miss did about asking the remote cache
-	// service for the call's value (RemoteLookupQueued, RemoteLookupAsked or
-	// RemoteLookupDropped), or "" when it asked nothing: no connection serves
-	// lookups, or no other engine can have the call (Cache.noteRemoteMiss).
-	// Meaningful only for misses (Outcome executed).
+	// service for the call's value, a value of
+	// telemetryattrs.CacheMissRemoteLookupAttr, or "" when it asked nothing: no
+	// connection serves lookups, or no other engine can have the call
+	// (Cache.noteRemoteMiss). Meaningful only for misses (Outcome executed).
 	MissRemoteLookup string
 
 	// Adopted records that the publication this call executed or joined
@@ -212,6 +213,15 @@ type CacheDecision struct {
 	// for the equivalence lookup (receiver, reference-valued arguments in
 	// order, digest witnesses, module). Nil for CacheOutcomeUncached.
 	StructuralInputs []digest.Digest
+
+	// OtherSessionsMatch reports that a session other than the call's own, on
+	// this engine or another, can match the call (!onlyItsSessionMatches), and
+	// ExtraDigests are the extra digests of the call's request that another
+	// cache is told of (transferExtras), nil if it has none. The remote cache
+	// keeps such a call on the entry it returned. Both are unset for
+	// CacheOutcomeUncached.
+	OtherSessionsMatch bool
+	ExtraDigests       []call.ExtraDigest
 
 	// PairingDigest is the self digest derived with implicit inputs excluded —
 	// the cross-run pairing anchor. Empty for CacheOutcomeUncached.

@@ -39,6 +39,8 @@ type capturedTransferRow struct {
 	// transfer is the record as the bundle carries it, naming rows by the
 	// engine's entry numbers.
 	transfer PersistedRecord
+	// parts are transfer's parts, if the bundle says them (ForStore).
+	parts *TransferredRecordParts
 	// held makes the row a held row, of recipe: the selection's recipient
 	// knows it, so the bundle carries no record for it and nothing below it.
 	held   bool
@@ -1333,8 +1335,9 @@ func (capture *HeldCapturedClosure) holdKnownRows(selection ValueSelection, carr
 // checkRecords checks each copied record as the bundle will carry it: its
 // references, its normalization and its payload, the normalized payloads'
 // references walked once (normalizeCheckedTransferRecord). One that fails
-// refuses the roots that reach its row.
-func (capture *HeldCapturedClosure) checkRecords() {
+// refuses the roots that reach its row. For a store (ForStore), it reads the
+// record's parts too, from the check's decodes of its payloads.
+func (capture *HeldCapturedClosure) checkRecords(forStore bool) {
 	for _, row := range capture.order {
 		if _, blocked := capture.blocked[row.shared.id]; blocked || row.held {
 			continue
@@ -1348,7 +1351,13 @@ func (capture *HeldCapturedClosure) checkRecords() {
 			capture.block(row.shared.id, "", fmt.Errorf("row %d: %w", row.shared.id, err))
 			continue
 		}
-		normalized, err := normalizeCheckedTransferRecord(row.record, row.deps)
+		memos := payloadMemos{}
+		normalized, err := normalizeCheckedTransferRecord(row.record, row.deps, memos)
+		if err == nil && forStore {
+			var parts TransferredRecordParts
+			parts, err = transferredPartsOf(normalized, memos)
+			row.parts = &parts
+		}
 		if err != nil {
 			capture.block(row.shared.id, BusyOther, fmt.Errorf("row %d: %w", row.shared.id, err))
 			continue
@@ -1452,7 +1461,7 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		phases.BundlePasses++
 		passStart = time.Now()
 		_, bundleOp = wcprof.BeginOp(ctx, wcprof.OpKindRemoteCache, "remotecache.export.bundle", wcprof.OpOpts{})
-		capture.checkRecords()
+		capture.checkRecords(selection.ForStore)
 		checked := time.Now()
 		phases.BundleCheck += checked.Sub(passStart)
 		leftOut, err = capture.settle(selection)
@@ -1589,11 +1598,18 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	// a slice one at a time allocated several times what they take, and held
 	// two copies of them while it grew.
 	valuesStart := time.Now()
-	bundle := ValueBundle{Version: ValueBundleVersion, Roots: capture.roots, Values: make([]TransferredValue, 0, len(capture.order))}
+	bundle := ValueBundle{Roots: capture.roots, Rows: make([]TransferredValue, 0, len(capture.order))}
 	readSteps := map[*ReadPlan]json.RawMessage{}
+	ids := bundleIdentities{held: func(number uint64) (digest.Digest, bool) {
+		row := capture.rows[sharedResultID(number)]
+		if row == nil || !row.held {
+			return "", false
+		}
+		return row.recipe, true
+	}}
 	for _, row := range capture.order {
 		if row.held {
-			value := TransferredValue{Ordinal: row.ordinal, SenderNumber: uint64(row.shared.id), SenderReplacements: row.replacements, Record: PersistedRecord{ResultID: uint64(row.shared.id)}, ExpiresAtUnix: row.expiry, Held: row.recipe}
+			value := TransferredValue{Ordinal: row.ordinal, Number: uint64(row.shared.id), Replacements: row.replacements, ExpiresAtUnix: row.expiry, Held: row.recipe}
 			// A row held at the walk has no dependencies here: it stands for
 			// its closure. One held after its copy keeps its links to the
 			// rows below it, those it links to if the capture left out
@@ -1603,9 +1619,9 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 				deps = row.links
 			}
 			for _, id := range deps {
-				value.DependencyIDs = append(value.DependencyIDs, uint64(capture.rows[sharedResultID(id)].ordinal))
+				value.Deps = append(value.Deps, capture.rows[sharedResultID(id)].ordinal)
 			}
-			bundle.Values = append(bundle.Values, value)
+			bundle.Rows = append(bundle.Rows, value)
 			continue
 		}
 		// The record goes as the engine holds it, without its offers,
@@ -1613,11 +1629,20 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		// the receiver maps (transferSenderNumbers); its references were
 		// checked against its dependencies when it was normalized
 		// (checkRecords), and every dependency is a row of the bundle.
-		value := TransferredValue{Ordinal: row.ordinal, SenderNumber: uint64(row.shared.id), SenderReplacements: row.replacements, Record: row.transfer, ExpiresAtUnix: row.expiry, Reads: c.transferredReads(row.reads, readSteps)}
-		for _, id := range row.deps {
-			value.DependencyIDs = append(value.DependencyIDs, uint64(capture.rows[sharedResultID(id)].ordinal))
+		value := TransferredValue{Ordinal: row.ordinal, Number: uint64(row.shared.id), Replacements: row.replacements, Record: row.transfer, ExpiresAtUnix: row.expiry, Parts: row.parts, Reads: c.transferredReads(row.reads, readSteps)}
+		if selection.ForStore {
+			identity, err := ids.plan(uint64(row.shared.id), row.transfer.Call)
+			if err != nil {
+				err = fmt.Errorf("row %d: %w", row.shared.id, err)
+				finishBundle(err)
+				return nil, err
+			}
+			value.About = aboutOf(row.transfer, identity)
 		}
-		bundle.Values = append(bundle.Values, value)
+		for _, id := range row.deps {
+			value.Deps = append(value.Deps, capture.rows[sharedResultID(id)].ordinal)
+		}
+		bundle.Rows = append(bundle.Rows, value)
 	}
 	// An export that runs again keeps the time its earlier passes spent.
 	phases.BundleValues += time.Since(valuesStart)
@@ -1636,16 +1661,17 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	// withOwner gives an output with a chain the owner of its offer: the
 	// services it binds and the session resources its row's closure needs,
 	// relocated to ordinals.
-	withOwner := func(row *capturedTransferRow, output *TransferredOutput) error {
-		ids, err := owners.of(row, output.Value)
+	withOwner := func(row *capturedTransferRow, output *TransferredOutput, value *SnapshotValue) error {
+		ids, err := owners.of(row, value)
 		if err != nil {
 			return err
 		}
-		offer := PersistedPartOffer{Address: output.Address, Value: *output.Value, Owner: PersistedOfferOwner{DependencyIDs: ids}}
+		offer := PersistedPartOffer{Address: output.Address, Value: *value, Owner: PersistedOfferOwner{DependencyIDs: ids}}
 		if err := visitPersistedPartOffer(&offer, nil, relocate); err != nil {
 			return err
 		}
-		output.Value, output.Owner = &offer.Value, &offer.Owner
+		wire := WirePartValue(offer.Value)
+		output.Value, output.Owner = &wire, &offer.Owner
 		return nil
 	}
 	selected := map[string]bool{}
@@ -1671,17 +1697,17 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		row, out := resolved.row, resolved.out
 		key, _ := partAddressKey(out.Address)
 		selected[outputKey(row.ordinal, key)] = true
-		output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State, Value: out.Value}
+		output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State}
 		if i, ok := entryOf[outputKey(row.ordinal, key)]; ok {
 			output.Chain = &OfferedChain{Layers: chains.Entries[i].Layers}
 			carriedBy[i] = &ChainPrefix{Ordinal: row.ordinal, Address: out.Address}
 		}
 		if output.Chain != nil {
-			if err := withOwner(row, &output); err != nil {
+			if err := withOwner(row, &output, out.Value); err != nil {
 				return nil, err
 			}
-		} else if output.Value != nil {
-			value := *output.Value
+		} else if out.Value != nil {
+			value := *out.Value
 			value.Services = slices.Clone(value.Services)
 			for i := range value.Services {
 				id := value.Services[i].ServiceResultID
@@ -1691,7 +1717,8 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 				}
 				value.Services[i].ServiceResultID = ref.ResultID
 			}
-			output.Value = &value
+			wire := WirePartValue(value)
+			output.Value = &wire
 		}
 		bundle.Outputs = append(bundle.Outputs, output)
 	}
@@ -1724,11 +1751,11 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 				layers = chains.Entries[i].Layers[:n]
 			}
 		}
-		output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State, Value: out.Value, Prefix: prefix}
+		output := TransferredOutput{Ordinal: row.ordinal, Address: out.Address, State: out.State, Prefix: prefix}
 		if prefix == nil {
 			output.Chain = &OfferedChain{Layers: layers}
 		}
-		if err := withOwner(row, &output); err != nil {
+		if err := withOwner(row, &output, out.Value); err != nil {
 			return err
 		}
 		bundle.Outputs = append(bundle.Outputs, output)

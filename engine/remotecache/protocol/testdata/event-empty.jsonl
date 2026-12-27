@@ -1,0 +1,9 @@
+{"engineVersion":"","engineName":"","restored":false,"restoredEntries":0}
+{"drops":null}
+{"parts":null}
+{"reads":null}
+{"clean":false,"savedEntries":0}
+{"drops":[{"resultId":0,"droppedAtUnixNano":0}]}
+{"parts":[{"resultId":0,"part":"","deps":null}]}
+{"reads":[{"resultId":0}]}
+{"clean":false,"savedEntries":0,"restores":[{"check":"","kind":"","digest":"","bytes":0,"arrived":0,"parts":[{"records":0,"committed":0}],"window":{"wall":0,"cpu":0,"lookupLockWaits":{"":{"waits":0,"total":0}},"firstUses":{"":{"prepared":0,"total":0}}}}],"firstUse":{"paths":{"":{"prepared":0,"total":0}},"routes":{"":{"merges":0,"sent":0,"merged":0}}},"lookupLockWaits":{"landing":{"":{"waits":0,"total":0}},"other":{"":{"waits":0,"total":0}}}}

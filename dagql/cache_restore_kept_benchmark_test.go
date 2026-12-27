@@ -108,7 +108,7 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 	srv := newDagqlServerForTest(b, &persistCodecRoot{})
 	srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
 	actx := srvToContext(ContextWithCache(ctx, a), srv)
-	stored := map[AnyResult]bool{}
+	var stored []AnyResult
 	publish := func(field string, child AnyResult, store bool) AnyResult {
 		value := &transferTestValue{Text: field, Fields: mergeBenchBody(field, s.fields)}
 		if child != nil {
@@ -123,7 +123,7 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 			transferTestDependency(a, actx, res, child)
 		}
 		if store {
-			stored[res] = true
+			stored = append(stored, res)
 		}
 		return res
 	}
@@ -144,9 +144,9 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 			}
 			roots = append(roots, publish(fmt.Sprintf("root-%d-%d", p, j), prev, true))
 		}
-		rootNumbers[p] = store.merge(benchExportBundle(b, actx, a, roots...))
+		rootNumbers[p] = store.merge(uploadTestBundle(b, actx, a, roots...))
 	}
-	for res := range stored {
+	for _, res := range stored {
 		if number := store.numberOf(a, res); !setStored[number] {
 			setStored[number] = true
 			store.setPart(number, storeTestPart(number))
@@ -162,7 +162,7 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 		bundle := store.built(nil, roots...)
 		raw, err := json.Marshal(bundle)
 		require.NoError(b, err)
-		return enc.EncodeAll(raw, nil), len(bundle.Values), len(raw)
+		return enc.EncodeAll(raw, nil), len(bundle.Rows), len(raw)
 	}
 	for p := range s.parts {
 		part, records, jsonLen := encode(rootNumbers[p])
@@ -303,26 +303,25 @@ func (r *restoreRun) noteEntries(part ValueBundle, reply MergeReply) {
 	for _, value := range reply.Values {
 		landed[value.Ordinal] = value
 	}
-	for _, value := range part.Values {
+	for _, value := range part.Rows {
 		if value.Held != "" {
 			continue
 		}
 		merged := landed[value.Ordinal]
-		if i, ok := r.placed[value.SenderNumber]; ok {
+		if i, ok := r.placed[value.Number]; ok {
 			if merged.Number != 0 {
 				r.entries[i], r.complete[i] = merged.Number, merged.Parts
 			}
 			continue
 		}
-		r.placed[value.SenderNumber] = len(r.entries)
+		r.placed[value.Number] = len(r.entries)
 		r.entries = append(r.entries, merged.Number)
 		r.complete = append(r.complete, merged.Parts)
 	}
 }
 
-// packCompleteParts is protocol.PackCompleteParts
-// (engine/remotecache/protocol/entries.go), which this package's tests can't
-// import: it imports this package.
+// packCompleteParts is a copy of protocol.PackCompleteParts
+// (engine/remotecache/protocol/entries.go).
 func packCompleteParts(parts [][]PersistedPartAddress) ([]PersistedPartAddress, []byte) {
 	var table []PersistedPartAddress
 	index := map[string]uint64{}
@@ -381,7 +380,7 @@ func restoreKeptFile(ctx context.Context, b *testing.B, c *Cache, parts [][]byte
 		})
 		require.True(b, reply.Committed)
 		run.note.run(func() { run.noteEntries(bundle, reply) })
-		run.records += len(bundle.Values)
+		run.records += len(bundle.Rows)
 		run.parts++
 		run.prepare += reply.Prepare
 		run.commit += reply.Commit
@@ -390,7 +389,6 @@ func restoreKeptFile(ctx context.Context, b *testing.B, c *Cache, parts [][]byte
 		run.rows.Held += reply.Rows.Held
 		run.rows.Kept += reply.Rows.Kept
 		run.rows.Created += reply.Rows.Created
-		run.rows.Stored += reply.Rows.Stored
 		run.rows.Replaced += reply.Rows.Replaced
 		run.rows.Retired += reply.Rows.Retired
 		run.rows.Unchanged += reply.Rows.Unchanged
@@ -840,7 +838,7 @@ func BenchmarkRestoreKeptPartLive(b *testing.B) {
 				require.True(b, reply.Committed)
 				p, checked = nil, nil
 				afterCommit := restoreKeptLive()
-				records := float64(len(bundle.Values))
+				records := float64(len(bundle.Rows))
 				runtime.KeepAlive(bundle)
 
 				b.StopTimer()

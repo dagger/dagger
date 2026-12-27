@@ -1,0 +1,312 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "exported",
+  "body": {
+    "exportID": "export-1",
+    "bundle": {
+      "roots": [
+        {
+          "ordinal": 1,
+          "expiresAtUnix": 1800000002
+        }
+      ],
+      "values": [
+        {
+          "ordinal": 1,
+          "senderNumber": 101,
+          "senderReplacements": 2,
+          "senderStamp": 33,
+          "record": {
+            "any": {
+              "json": [
+                101,
+                2.5,
+                null,
+                true
+              ]
+            },
+            "html": "\u003ca\u0026b\u003e"
+          },
+          "dependencyIDs": [
+            2,
+            3
+          ],
+          "expiresAtUnix": 1800000001,
+          "about": {
+            "recipe": "sha256:1b865ed3a3f854605d3dff260ca9332e4b74131e9ee946ed3eaae9e5628f43e4",
+            "self": "sha256:a4f243afa10010ae4a2d09d18eb535669c402da5fe8682a12ed9d627849f3dfc",
+            "inputs": [
+              {
+                "digest": "sha256:c20dea4d876b5b8fb0a1814b43017030cea6d4ac30b2d9ae71b404d2faba49b5",
+                "result": true
+              },
+              {
+                "digest": "sha256:b74f83c9353b55cd27a6083e8a136486e5be81e8d2f9e83576c931d2400ceaa1"
+              }
+            ],
+            "extras": [
+              {
+                "Digest": "sha256:05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+                "Label": "manifest"
+              }
+            ],
+            "field": "withFile",
+            "type": "Directory",
+            "imported": true
+          },
+          "parts": {
+            "complete": [
+              {
+                "outputPath": [
+                  {
+                    "field": "mounts"
+                  },
+                  {
+                    "index": 2,
+                    "isIndex": true
+                  }
+                ],
+                "part": "rootfs"
+              }
+            ],
+            "declared": [
+              {
+                "address": {
+                  "outputPath": [
+                    {
+                      "field": "mounts"
+                    },
+                    {
+                      "index": 2,
+                      "isIndex": true
+                    }
+                  ],
+                  "part": "rootfs"
+                },
+                "state": "pending",
+                "kind": "directory"
+              }
+            ]
+          },
+          "reads": [
+            {
+              "base": "sha256:2609365c181d03a6c4475e74af0ab715cc6606c763ce82e08c4c09c732930625",
+              "plan": "sha256:ebb94eddd832e6a107fea79ad4c5390287c6afb079fe53f2755e82e84b74d9db",
+              "steps": [
+                {
+                  "field": "file",
+                  "args": [
+                    "\u003ca\u0026b\u003e"
+                  ]
+                }
+              ],
+              "return": {
+                "step": 0
+              },
+              "nonRev": [
+                [
+                  "sha256:c96c6d5be8d08a12e7b5cdc1b207fa6b2430974c86803d8891675e76fd992c20",
+                  "content:sha256:ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73"
+                ]
+              ],
+              "answers": [
+                [
+                  "sha256:0db52f4076c082518412afd3dd3576e2cb0c63703fd7fed5e23ade60efef31d9"
+                ]
+              ]
+            }
+          ],
+          "returnedReads": [
+            {
+              "base": "sha256:80716e03c1150e4c83bc9a8d6e1b425960489c4ff24f9552ac35c09da1ea6948",
+              "plan": "sha256:b4af988649ce531195983c2146a82f9af5e20567a286355417d2f2e782ebfad1",
+              "steps": [
+                {
+                  "field": "file",
+                  "args": [
+                    "\u003ca\u0026b\u003e"
+                  ]
+                }
+              ],
+              "return": {
+                "step": 0
+              },
+              "nonRev": [
+                [
+                  "sha256:c96c6d5be8d08a12e7b5cdc1b207fa6b2430974c86803d8891675e76fd992c20",
+                  "content:sha256:ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73"
+                ]
+              ],
+              "answers": [
+                [
+                  "sha256:0db52f4076c082518412afd3dd3576e2cb0c63703fd7fed5e23ade60efef31d9"
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "ordinal": 2,
+          "senderNumber": 102,
+          "held": "sha256:c20dea4d876b5b8fb0a1814b43017030cea6d4ac30b2d9ae71b404d2faba49b5"
+        },
+        {
+          "ordinal": 3,
+          "senderNumber": 103,
+          "record": {
+            "any": {
+              "json": [
+                103,
+                2.5,
+                null,
+                true
+              ]
+            },
+            "html": "\u003ca\u0026b\u003e"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "ordinal": 1,
+          "address": {
+            "outputPath": [
+              {
+                "field": "mounts"
+              },
+              {
+                "index": 2,
+                "isIndex": true
+              }
+            ],
+            "part": "rootfs"
+          },
+          "state": "complete",
+          "value": {
+            "kind": "a kind of value",
+            "services": [
+              103
+            ],
+            "record": {
+              "any": [
+                "json",
+                {
+                  "service": 1
+                }
+              ],
+              "html": "\u003ca\u0026b\u003e"
+            }
+          },
+          "chain": {
+            "layers": [
+              {
+                "Descriptor": {
+                  "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                  "digest": "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2",
+                  "size": 1234,
+                  "urls": [
+                    "https://layers.test/base"
+                  ],
+                  "annotations": {
+                    "containerd.io/uncompressed": "sha256:faee5144a93a8ae0e4073783c61c51b01ba3ab7e8499d8c892a7f297a39d1fac"
+                  },
+                  "data": "YmFzZQ==",
+                  "platform": {
+                    "architecture": "arm",
+                    "os": "linux",
+                    "os.version": "10",
+                    "os.features": [
+                      "feature"
+                    ],
+                    "variant": "v7"
+                  },
+                  "artifactType": "application/vnd.test"
+                },
+                "Description": "layer base",
+                "CreatedAt": "2026-01-02T03:04:05.000000006Z",
+                "Computed": true
+              },
+              {
+                "Descriptor": {
+                  "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                  "digest": "sha256:28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39",
+                  "size": 1234,
+                  "urls": [
+                    "https://layers.test/top"
+                  ],
+                  "annotations": {
+                    "containerd.io/uncompressed": "sha256:e590f3331b82377c1ae6b74e2a498304284fcb9c5f85193444d79f5214d5a3fd"
+                  },
+                  "data": "dG9w",
+                  "platform": {
+                    "architecture": "arm",
+                    "os": "linux",
+                    "os.version": "10",
+                    "os.features": [
+                      "feature"
+                    ],
+                    "variant": "v7"
+                  },
+                  "artifactType": "application/vnd.test"
+                },
+                "Description": "layer top",
+                "CreatedAt": "2026-01-02T03:04:05.000000006Z",
+                "Computed": true
+              }
+            ],
+            "addresses": {
+              "sha256:28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39": {
+                "url": "https://blobs.test/top",
+                "expiresAtUnix": 1800000000
+              },
+              "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": {
+                "url": "https://blobs.test/base",
+                "expiresAtUnix": 1800000000
+              }
+            },
+            "renewalKey": "renew-base",
+            "packs": {
+              "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": "sha256:4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226"
+            }
+          },
+          "owner": {
+            "dependencyIDs": [
+              3
+            ]
+          }
+        },
+        {
+          "ordinal": 3,
+          "address": {
+            "part": "rootfs"
+          },
+          "state": "complete",
+          "prefix": {
+            "ordinal": 1,
+            "address": {
+              "outputPath": [
+                {
+                  "field": "mounts"
+                },
+                {
+                  "index": 2,
+                  "isIndex": true
+                }
+              ],
+              "part": "rootfs"
+            },
+            "layers": 1
+          }
+        }
+      ]
+    },
+    "skipped": [
+      {
+        "number": 104,
+        "reason": "busy",
+        "message": "evaluating"
+      }
+    ]
+  }
+}

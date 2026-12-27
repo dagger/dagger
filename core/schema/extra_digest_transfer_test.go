@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -285,7 +286,7 @@ func TestEquivalentResultHitsAfterMergeIntoAnotherEngine(t *testing.T) {
 
 			bundle := a.export(t, actx, first)
 			bctx := b.session(t, "b1")
-			reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, bundle)
+			reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			require.Len(t, reply.Imported(), 1, "the root lands on the other engine")
 			onB := tc.build(t, b, bctx, tc.then)

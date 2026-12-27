@@ -17,6 +17,7 @@ import (
 	"gotest.tools/v3/assert"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 )
 
@@ -102,7 +103,7 @@ func TestCacheEvidenceExpiredRemote(t *testing.T) {
 		t.Parallel()
 		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		merged, err := c.LoadResultByResultID(ctx, "", srv, reply.Imported()[0].ResultID)
 		assert.NilError(t, err)
@@ -192,7 +193,7 @@ func TestCacheEvidenceAdoptedRemote(t *testing.T) {
 		mergeErr error
 	)
 	c.testBeforePublicationIndex = func(*ongoingCall) {
-		once.Do(func() { reply, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle) })
+		once.Do(func() { reply, mergeErr = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle)) })
 	}
 	frame := evidenceRemoteTestRootFrame()
 	req := &CallRequest{ResultCall: frame, IsPersistable: true, CacheEvidence: NewCacheDecision()}
@@ -231,7 +232,7 @@ func TestCacheEvidenceKeptOverRemote(t *testing.T) {
 	)
 	c.testBeforePublicationIndex = func(*ongoingCall) {
 		once.Do(func() {
-			reply, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle)
+			reply, mergeErr = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 			if mergeErr != nil {
 				return
 			}
@@ -313,7 +314,7 @@ func TestCacheEvidenceKeptOverRemoteByReport(t *testing.T) {
 			mergeErr error
 		)
 		c.testBeforePublicationIndex = func(*ongoingCall) {
-			once.Do(func() { _, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle) })
+			once.Do(func() { _, mergeErr = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle)) })
 		}
 		frame := evidenceRemoteTestRootFrame()
 		req := &CallRequest{ResultCall: frame, IsPersistable: true, CacheEvidence: NewCacheDecision()}
@@ -394,7 +395,7 @@ func TestLazySpanCacheStateRemote(t *testing.T) {
 		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		before := time.Now().UnixNano()
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		after := time.Now().UnixNano()
 		merged, err := c.LoadResultByResultID(ctx, "", srv, reply.Imported()[0].ResultID)
@@ -463,7 +464,7 @@ func TestCacheEvidenceRemoteFactsChangeNoDecision(t *testing.T) {
 		var once sync.Once
 		var mergeErr error
 		c.testBeforePublicationIndex = func(*ongoingCall) {
-			once.Do(func() { _, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle) })
+			once.Do(func() { _, mergeErr = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle)) })
 		}
 		frame := evidenceRemoteTestRootFrame()
 		req := &CallRequest{ResultCall: frame, IsPersistable: true}

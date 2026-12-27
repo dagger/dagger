@@ -96,7 +96,8 @@ func (frame *ResultCall) SessionBound() bool {
 // in its term, and it has no extra digest, such as a content digest, by
 // which another session's call can find its result. An engine asks the
 // remote cache service about no miss of such a call (noteRemoteMiss), and
-// the Cloud keeps no such call on the entry it returned (decodeCallToKeep).
+// its span tells the Cloud of no call to keep on the entry it returned
+// (CacheDecision.OtherSessionsMatch).
 //
 // Only the call's own key counts. A call that isn't keyed to its client,
 // made on a receiver that is, can still be matched by its term on another

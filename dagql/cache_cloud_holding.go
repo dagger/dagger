@@ -248,7 +248,7 @@ func (c *Cache) HasPartOffer(res AnyResult, part PartKey) bool {
 
 // cloudMergeNote is what an engine last merged of its Cloud holding's entry:
 // the Cloud cache's identity and the entry's change stamp the merged value
-// carried (ValueBundle.SenderCache, TransferredValue.SenderStamp), and the
+// carried (ValueBundle.Store, TransferredValue.Stamp), and the
 // engine entry's own transfer revision once the merge left it. A later value
 // of the same Cloud entry from the same start of the same cache at the same
 // stamp carries the same record and expiry, and while the engine entry's

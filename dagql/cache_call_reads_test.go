@@ -9,20 +9,10 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
-
-// callReadsTestEncode is the attribute that reports read: its JSON, compressed
-// and base64 encoded, as encodeCallReads writes it.
-func callReadsTestEncode(t *testing.T, read TransferredRead) string {
-	t.Helper()
-	raw, err := json.Marshal(read)
-	require.NoError(t, err)
-	codecs, err := recordJSONCodec()
-	require.NoError(t, err)
-	return base64.StdEncoding.EncodeToString(codecs.encoder.EncodeAll(raw, nil))
-}
 
 // callReadsTestReport is what a call that returned the entry of the harness
 // would report of term: a call of a request that is not its entry's recipe.
@@ -90,7 +80,7 @@ func TestACallThatReturnedAnotherCallsEntryReportsWhatItRead(t *testing.T) {
 	require.Equal(t, resultID(other), resultID(res))
 	require.NotEmpty(t, foreign.CallReads)
 	require.Zero(t, foreign.CallReadsOmittedBytes)
-	read, err := decodeCallReads(foreign.CallReads)
+	read, err := protocol.DecodeCallReads(foreign.CallReads)
 	require.NoError(t, err)
 	plan := h.onlyPlan(hook)
 	require.Equal(t, hook.base, read.Base)
@@ -194,7 +184,7 @@ func TestACallAnsweredByARecordReportsItWhenItReturnedAnotherCallsEntry(t *testi
 	require.NoError(t, err)
 	require.Equal(t, CacheOutcomeExecuted, w.evidence.Outcome)
 	require.NotEmpty(t, w.evidence.CallReads, "the call that ran reports its record")
-	ran, err := decodeCallReads(w.evidence.CallReads)
+	ran, err := protocol.DecodeCallReads(w.evidence.CallReads)
 	require.NoError(t, err)
 
 	w.evidence = NewCacheDecision()
@@ -204,14 +194,14 @@ func TestACallAnsweredByARecordReportsItWhenItReturnedAnotherCallsEntry(t *testi
 	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
 	require.Equal(t, resultID(made), resultID(served), "the entry the function returned at commit 1")
 	require.NotEmpty(t, w.evidence.CallReads, "the call that was answered reports it too")
-	answered, err := decodeCallReads(w.evidence.CallReads)
+	answered, err := protocol.DecodeCallReads(w.evidence.CallReads)
 	require.NoError(t, err)
 	require.Equal(t, ran, answered)
 }
 
 // A call whose request is the recipe of the entry it returned reports none: it
-// made an entry beside another entry of its recipe, no store keeps a call for it
-// (callToKeep), and the record would have none to go with.
+// made an entry beside another entry of its recipe, no store keeps a call for it,
+// and the record would have none to go with.
 func TestACallOfTheRecipeOfItsEntryReportsNone(t *testing.T) {
 	t.Parallel()
 	h := newReadTransferTest(t)
@@ -245,7 +235,7 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	payload, omitted := h.a.encodeCallReads(callReadsTestReport(h, term))
 	require.NotEmpty(t, payload, "a plan of no steps is reported")
 	require.Zero(t, omitted)
-	read, err := decodeCallReads(payload)
+	read, err := protocol.DecodeCallReads(payload)
 	require.NoError(t, err)
 	require.JSONEq(t, "[]", string(read.Steps), "no steps is an empty list, and not null")
 
@@ -255,7 +245,7 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	test.store.observe(row)
 	file := test.store.bundle(test.number)
 	require.Len(t, file.Calls, 1)
-	require.Len(t, file.Values[0].ReturnedReads, 1, "the store has the record")
+	require.Len(t, file.Rows[0].ReturnedReads, 1, "the store has the record")
 
 	engineCtx, engine, _ := transferTestCache(t)
 	unchangedRowsTestLand(t, engineCtx, engine, file)
@@ -263,50 +253,6 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	defer engine.egraphMu.RUnlock()
 	require.Len(t, engine.readTermsForDigestsLocked(h.base, none.Digest, []string{h.inputDigest}, nil), 1, "the engine answers by it")
 	require.Empty(t, engine.readIndexErrorsLocked())
-}
-
-// A record that can't be read is left out with a log, and the call it came with is taken:
-// what a function read is a cache of what it does.
-func TestARecordASpanReportsThatCanNotBeReadLeavesItsCall(t *testing.T) {
-	t.Parallel()
-	_, good := callReadsTestRecord(t, "answer")
-	noBase, noSteps, noPlan := good, good, good
-	noBase.Base, noSteps.Steps, noPlan.Plan = "", nil, ""
-	emptyClass, notDigest := good, good
-	emptyClass.Answers = [][]string{{}}
-	notDigest.Answers = [][]string{{"nonsense"}}
-	codecs, err := recordJSONCodec()
-	require.NoError(t, err)
-	test := newCallRecordTest(t)
-	for name, payload := range map[string]string{
-		"not base64":               "not base64!",
-		"not compressed":           base64.StdEncoding.EncodeToString([]byte("not compressed")),
-		"not a record":             base64.StdEncoding.EncodeToString(codecs.encoder.EncodeAll([]byte("not a record"), nil)),
-		"no base":                  callReadsTestEncode(t, noBase),
-		"no plan":                  callReadsTestEncode(t, noPlan),
-		"no steps":                 callReadsTestEncode(t, noSteps),
-		"a class of no digests":    callReadsTestEncode(t, emptyClass),
-		"a digest that is not one": callReadsTestEncode(t, notDigest),
-	} {
-		row := test.span(t, true, 0)
-		row.Reads = payload
-		sent, read := ReadSentCall(row)
-		require.NotNil(t, sent, name)
-		require.Nil(t, read, name)
-	}
-}
-
-// A store keeps a record as the engine sent it, and doesn't make its plan again: an engine
-// checks the plan when it indexes the record, and the store trusts the engines of its
-// organization.
-func TestARecordASpanReportsIsReadAsSent(t *testing.T) {
-	t.Parallel()
-	_, sent := callReadsTestRecord(t, "answer")
-	sent.Plan = digest.FromString("a plan its steps do not have")
-	row := newCallRecordTest(t).span(t, true, 0)
-	row.Reads = callReadsTestEncode(t, sent)
-	_, read := ReadSentCall(row)
-	require.Equal(t, &sent, read)
 }
 
 // A record can reach an engine without the call that read it. The engine's entry takes
@@ -343,9 +289,9 @@ func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 			}
 			later := test.store.bundleFor(has, test.number)
 			later.Calls, later.InputDigests = nil, nil
-			require.Len(t, later.Values, 1)
-			require.Equal(t, held, later.Values[0].Held != "")
-			require.Len(t, later.Values[0].ReturnedReads, 1)
+			require.Len(t, later.Rows, 1)
+			require.Equal(t, held, later.Rows[0].Held != "")
+			require.Len(t, later.Rows[0].ReturnedReads, 1)
 			reply, err = b.MergeValues(ctx, cloudCacheID, later)
 			require.NoError(t, err)
 			require.Empty(t, reply.Stale)

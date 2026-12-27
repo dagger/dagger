@@ -426,7 +426,7 @@ func TestContainerDemandLiveAbsentPart(t *testing.T) {
 			require.EqualValues(t, 1, runs.Load())
 
 			offer := dagql.PersistedPartOffer{Address: dagql.PersistedPartAddress{Part: test.offered}, Value: dagql.SnapshotValue{Kind: test.kind, Path: "/"}}
-			out, err := cache.OfferParts(ctx, res, []dagql.CloudPartOffer{{Offer: offer, CloudNumber: 1}})
+			out, err := cache.OfferParts(ctx, res, []dagql.CloudPartOffer{{Offer: dagql.WirePartOffer(offer), CloudNumber: 1}})
 			require.NoError(t, err)
 			require.Equal(t, dagql.OfferAccepted, out[0].Outcome, "the offer puts the row under part acquisition")
 

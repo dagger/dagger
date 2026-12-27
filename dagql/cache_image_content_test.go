@@ -1,13 +1,16 @@
 package dagql
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
@@ -169,7 +172,7 @@ func TestMergeValuesChecksTheSendersAddresses(t *testing.T) {
 		bundle := mergeTestImageOffered(t, "root", imageTestLayerOffer(ImageBlobAddress))
 		bundle.Addresses = map[digest.Digest]BlobAddress{digest.FromString("x"): ImageBlobAddress(digest.FromString("x"))}
 		ctx, b, _ := transferTestCache(t)
-		_, err := b.MergeValues(ctx, CloudCacheID, bundle)
+		_, err := b.MergeValues(ctx, CloudCacheID, protocoltest.Download(bundle))
 		require.ErrorContains(t, err, "in the engine image")
 	})
 }
@@ -248,7 +251,7 @@ func TestCloudMergeGivesAnImageRecordWithoutAPartItsPart(t *testing.T) {
 		return cloudTestBundle(t, ctx, c, root)
 	}
 	image := bundle(t, ImageBlobAddress, false)
-	require.Len(t, image.Values, 2, "the root and its closure's record")
+	require.Len(t, image.Rows, 2, "the root and its closure's record")
 	require.Len(t, image.Outputs, 1, "a part for the root alone")
 	cloud := bundle(t, func(digest.Digest) BlobAddress { return BlobAddress{URL: "https://fixed.invalid/blob"} }, true)
 	require.Len(t, cloud.Outputs, 2, "a part for each")
@@ -272,7 +275,7 @@ func TestCloudMergeGivesAnImageRecordWithoutAPartItsPart(t *testing.T) {
 	require.NotNil(t, root, "the image ships the root's part")
 	require.NotNil(t, dep, "the image ships the dependency's record without a part")
 
-	_, err = b.MergeValues(ctx, CloudCacheID, cloud)
+	_, err = b.MergeValues(ctx, CloudCacheID, protocoltest.Download(cloud))
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	rootOffers, depOffers := root.testPartOffers(), dep.testPartOffers()
@@ -383,7 +386,7 @@ func TestImageEntries(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	bundle := cloudTestBundle(t, ctx, c, root)
-	require.Len(t, bundle.Values, 2, "the root and its closure's record")
+	require.Len(t, bundle.Rows, 2, "the root and its closure's record")
 	require.Len(t, bundle.Outputs, 1, "a part for the root alone")
 
 	bctx, b, bsrv := transferTestCache(t)
@@ -401,4 +404,27 @@ func TestImageEntries(t *testing.T) {
 	entries := b.ImageEntries()
 	require.Equal(t, merged, entries)
 	require.NotContains(t, entries, uint64(own.cacheSharedResult().id), "the engine made the entry")
+}
+
+// The file of an engine image's bundle says its version, and one of another version is
+// refused for that, whatever else of it can't be read.
+func TestAnImageBundleOfAnotherVersionIsRefused(t *testing.T) {
+	t.Parallel()
+	ctx, c, srv := transferTestCache(t)
+	bundle := exportTestBundle(t, ctx, c, persistedListTestResult(t, ctx, c, srv, "shipped", String("shipped")))
+	file, err := EncodeImageBundle(bundle)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(file, fmt.Appendf(nil, `{"version":%d,`, ValueBundleVersion)))
+	got, err := DecodeImageBundle(file)
+	require.NoError(t, err)
+	require.Equal(t, mustTransferJSON(t, bundle), mustTransferJSON(t, got))
+
+	for _, other := range []string{`{"version":18,"roots":[],"values":[]}`, `{"version":18,"values":{"of":"another kind"}}`} {
+		_, err = DecodeImageBundle([]byte(other))
+		require.EqualError(t, err, "unsupported value bundle version 18")
+	}
+	_, err = DecodeImageBundle([]byte(`{"roots":[]}`))
+	require.EqualError(t, err, "unsupported value bundle version 0")
+	_, err = DecodeImageBundle([]byte(`{`))
+	require.ErrorContains(t, err, "JSON")
 }

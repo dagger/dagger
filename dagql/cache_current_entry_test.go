@@ -18,6 +18,7 @@ import (
 	"gotest.tools/v3/assert"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 )
 
@@ -564,7 +565,7 @@ func TestCachePublicationReplacementClearsImportAndOffers(t *testing.T) {
 	bundle := exportTestBundle(t, actx, a, exported)
 
 	bctx, b, bsrv := transferTestCache(t)
-	mappingReply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	mappingReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	mapping := mappingReply.Imported()
 	require.NoError(t, err)
 	require.Len(t, mapping, 1)
@@ -654,7 +655,7 @@ func TestCachePublicationRetiresAnExpiredEntryWithADependent(t *testing.T) {
 			bundle := exportTestBundle(t, actx, a, list)
 
 			bctx, b, bsrv := transferTestCache(t)
-			mappingReply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+			mappingReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 			mapping := mappingReply.Imported()
 			require.NoError(t, err)
 			require.Len(t, mapping, 1)

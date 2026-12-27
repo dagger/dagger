@@ -59,7 +59,7 @@ func inputTestStored(t *testing.T, store *testStore, ctx context.Context, produc
 	_, err := producer.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: test.frame, IsPersistable: true},
 		func(context.Context) (AnyResult, error) { return test.inner, nil })
 	require.NoError(t, err)
-	store.merge(exportTestBundle(t, ctx, producer, append([]AnyResult{test.inner}, also...)...))
+	store.merge(uploadTestBundle(t, ctx, producer, append([]AnyResult{test.inner}, also...)...))
 	return store.observe(test.span(t, true, 0)).number
 }
 
@@ -76,7 +76,7 @@ func TestInputListsNameTheResultTheRecipientHolds(t *testing.T) {
 	mid := inputTestChain(t, ctx, fresh, srv, "b")
 	// The store learns from the engine's mid that the two are one value: the same
 	// call on receivers of one content.
-	store.merge(exportTestBundle(t, ctx, fresh, mid))
+	store.merge(uploadTestBundle(t, ctx, fresh, mid))
 	store.join(foldedTestRecipe(t, producer, theirs), foldedTestRecipe(t, fresh, mid))
 
 	_, err := fresh.MergeValues(ctx, CloudCacheID, store.bundle(wanted))
@@ -95,7 +95,7 @@ func TestInputListsNameTheResultALaterRootCarries(t *testing.T) {
 	outer := inputTestStored(t, store, ctxA, a, srvA, "outer", midA, midA)
 	ctxB, b, srvB := transferTestCache(t)
 	midB := inputTestChain(t, ctxB, b, srvB, "b")
-	stored := store.merge(exportTestBundle(t, ctxB, b, midB))[0]
+	stored := store.merge(uploadTestBundle(t, ctxB, b, midB))[0]
 	store.join(foldedTestRecipe(t, a, midA), foldedTestRecipe(t, b, midB))
 
 	for _, roots := range [][]uint64{{stored, outer}, {outer, stored}} {

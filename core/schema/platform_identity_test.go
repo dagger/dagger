@@ -9,6 +9,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 )
 
 var declaredSourceContent = digest.FromString("declared-source-content")
@@ -68,7 +69,7 @@ func TestDeclaredPlatformResultHitsAfterItsInputLearnsContent(t *testing.T) {
 
 	bundle := a.export(t, actx, declared)
 	bctx := b.session(t, "b1")
-	reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, bundle)
+	reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Len(t, reply.Imported(), 1, "the declared result lands on the other engine")
 

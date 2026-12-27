@@ -38,7 +38,7 @@
       "SenderNumber": 2,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 2,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""

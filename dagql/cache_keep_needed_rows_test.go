@@ -5,16 +5,12 @@ import "slices"
 // A test decides the rows of a built bundle as an export's capture decides its
 // own (keepRows), to check the one against the other.
 
-// KeepNeededBundleRows leaves out of bundle the known rows nothing in it
-// stands on, as an export's capture does of its rows (keepRows), linking past
-// them and renumbering what it keeps and every ordinal bundle and chains
-// name. It is for a producer of bundles other than a capture, such as a tool
-// that rebuilds an engine's exports from a saved store, so that its bundles
-// carry what an engine's would. It returns how many held rows it left out,
-// and, when it sends the bundle as it is, why (ExportedValues.KeptEveryRow).
+// KeepNeededBundleRows is keepNeededRows for a bundle with no capture: it
+// returns how many held rows it left out, and, when it sends the bundle as it
+// is, why.
 func KeepNeededBundleRows(bundle *ValueBundle, chains *SelectedChains) (leftOut int, keptEveryRow string) {
-	order := make([]*capturedTransferRow, len(bundle.Values))
-	for i, v := range bundle.Values {
+	order := make([]*capturedTransferRow, len(bundle.Rows))
+	for i, v := range bundle.Rows {
 		order[i] = &capturedTransferRow{ordinal: v.Ordinal}
 	}
 	_, leftOut, keptEveryRow = keepNeededRows(bundle, chains, order)
@@ -25,24 +21,8 @@ func KeepNeededBundleRows(bundle *ValueBundle, chains *SelectedChains) (leftOut 
 // stands on, and returns the captured rows it keeps, in order, renumbered to
 // their new ordinals, how many held rows it left out, and, when it sends the
 // bundle as it is for a reason, the reason. An export's capture decides the
-// same of its rows before it builds their values (keepRows), with the same
-// code over a graph of its rows.
-//
-// A row is needed when it is a root, a row the bundle carries in full, a
-// row an output sits on, or one named by an output's owner or services, or
-// by a full row's dependencies or its offers' owners and services. The
-// bundle carries the needed rows only. A held row that isn't needed goes,
-// with nothing needed below it or as a link on the way down to a part or a
-// new row: a needed held row above links past it to the needed rows below
-// (heldRowLinks), so that the bundle stays a closure of its roots, each
-// root reaching every needed row it reached. A held row with nothing needed
-// below it goes with no links, standing for its closure, as a held row does
-// in an export that selects no parts. A held row's links name no
-// dependencies of the recipient's entry: the recipient keeps its own, and
-// checks each held row the bundle carries against its own copy. The rows a
-// held row stands for this way, and those a link went past, aren't checked
-// there, so a copy of one that has expired on the recipient stays so until
-// a bundle carries the row as needed or in full.
+// same of its rows before it builds their values, with the same code over a
+// graph of its rows (keepRows, which says which rows are needed).
 //
 // Ordinals are dense, so the rows kept are renumbered, with every ordinal
 // the bundle and chains name: dependencies, roots, outputs, their owners,
@@ -53,18 +33,16 @@ func KeepNeededBundleRows(bundle *ValueBundle, chains *SelectedChains) (leftOut 
 // aren't its captured rows, one each at its ordinal (keptAllRows,
 // keptAllOrdinals), or when a needed row isn't reached through the kept
 // links (keptAllUnreached). A capture can only come to the last: settle
-// renumbers the kept roots' rows densely in its order, and a bundle the merge
-// would accept reaches every row it carries from its roots, every needed row
-// through links that keep it. A reason on an export is a bug.
+// renumbers the kept roots' rows densely in its order.
 func keepNeededRows(bundle *ValueBundle, chains *SelectedChains, order []*capturedTransferRow) ([]*capturedTransferRow, int, string) {
-	n := len(bundle.Values)
+	n := len(bundle.Rows)
 	if n == 0 {
 		return order, 0, ""
 	}
 	if len(order) != n {
 		return order, 0, keptAllRows
 	}
-	for i, v := range bundle.Values {
+	for i, v := range bundle.Rows {
 		if uint64(v.Ordinal) != uint64(i+1) || order[i].ordinal != v.Ordinal {
 			return order, 0, keptAllOrdinals
 		}
@@ -106,7 +84,7 @@ func bundleRowIndex(n int, o uint64) int {
 // outputs' owners name, which the bundle's check walks with its
 // dependencies.
 func neededBundleRows(bundle ValueBundle) ([]bool, map[int][]uint64) {
-	n := len(bundle.Values)
+	n := len(bundle.Rows)
 	needed := make([]bool, n)
 	need := func(ordinals ...uint64) {
 		for _, o := range ordinals {
@@ -118,12 +96,14 @@ func neededBundleRows(bundle ValueBundle) ([]bool, map[int][]uint64) {
 	for _, root := range bundle.Roots {
 		need(uint64(root.Ordinal))
 	}
-	for _, v := range bundle.Values {
+	for _, v := range bundle.Rows {
 		if v.Held != "" {
 			continue
 		}
 		need(uint64(v.Ordinal))
-		need(v.DependencyIDs...)
+		for _, dep := range v.Deps {
+			need(uint64(dep))
+		}
 		for _, offer := range v.Record.Envelope.PendingOffers {
 			need(offer.Owner.DependencyIDs...)
 			need(serviceOrdinals(offer.Value.Services)...)
@@ -142,7 +122,7 @@ func neededBundleRows(bundle ValueBundle) ([]bool, map[int][]uint64) {
 			}
 		}
 		if out.Value != nil {
-			need(serviceOrdinals(out.Value.Services)...)
+			need(out.Value.Services...)
 		}
 	}
 	return needed, outputDeps
@@ -160,27 +140,31 @@ func serviceOrdinals(services []TransferredServiceBinding) []uint64 {
 // bundleRowGraph is the graph of bundle's rows, given the rows its outputs'
 // owners name, by the output's row (neededBundleRows).
 func bundleRowGraph(bundle ValueBundle, outputOwners map[int][]uint64) rowGraph {
-	n := len(bundle.Values)
+	n := len(bundle.Rows)
 	graph := rowGraph{held: make([]bool, n), deps: make([][]int, n), owners: make([][]int, n)}
-	add := func(rows *[]int, ordinals []uint64) {
-		for _, o := range ordinals {
-			if j := bundleRowIndex(n, o); j >= 0 {
-				*rows = append(*rows, j)
+	add := func(rows *[]int, ordinal uint64) {
+		if j := bundleRowIndex(n, ordinal); j >= 0 {
+			*rows = append(*rows, j)
+		}
+	}
+	for i, v := range bundle.Rows {
+		graph.held[i] = v.Held != ""
+		for _, dep := range v.Deps {
+			add(&graph.deps[i], uint64(dep))
+		}
+		for _, offer := range v.Record.Envelope.PendingOffers {
+			for _, id := range offer.Owner.DependencyIDs {
+				add(&graph.owners[i], id)
 			}
 		}
 	}
-	for i, v := range bundle.Values {
-		graph.held[i] = v.Held != ""
-		add(&graph.deps[i], v.DependencyIDs)
-		for _, offer := range v.Record.Envelope.PendingOffers {
-			add(&graph.owners[i], offer.Owner.DependencyIDs)
+	for i, ordinals := range outputOwners {
+		for _, id := range ordinals {
+			add(&graph.owners[i], id)
 		}
 	}
-	for i, ordinals := range outputOwners {
-		add(&graph.owners[i], ordinals)
-	}
 	for _, root := range bundle.Roots {
-		add(&graph.roots, []uint64{uint64(root.Ordinal)})
+		add(&graph.roots, uint64(root.Ordinal))
 	}
 	return graph
 }
@@ -191,12 +175,12 @@ func bundleRowGraph(bundle ValueBundle, outputOwners map[int][]uint64) rowGraph 
 // captured rows kept, renumbered, and how many held rows it left out; with
 // none left out, it changes nothing.
 func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capturedTransferRow, kept []bool, links [][]int) ([]*capturedTransferRow, int) {
-	n := len(bundle.Values)
+	n := len(bundle.Rows)
 	renumber := make([]uint64, n)
 	keptRows := make([]*capturedTransferRow, 0, n)
 	values := make([]TransferredValue, 0, n)
 	leftOut := 0
-	for i, v := range bundle.Values {
+	for i, v := range bundle.Rows {
 		if !kept[i] {
 			if v.Held != "" {
 				leftOut++
@@ -205,7 +189,7 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 		}
 		renumber[i] = uint64(len(values) + 1)
 		if v.Held != "" {
-			v.DependencyIDs = linkOrdinals(links[i])
+			v.Deps = linkOrdinals(links[i])
 		}
 		values = append(values, v)
 		keptRows = append(keptRows, order[i])
@@ -225,7 +209,7 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 	for _, row := range keptRows {
 		row.ordinal = TransferOrdinal(to(uint64(row.ordinal)))
 	}
-	bundle.Values = values
+	bundle.Rows = values
 	for i := range bundle.Roots {
 		bundle.Roots[i].Ordinal = TransferOrdinal(to(uint64(bundle.Roots[i].Ordinal)))
 	}
@@ -244,13 +228,13 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 }
 
 // linkOrdinals are the ordinals of the rows at indexes, nil for none.
-func linkOrdinals(indexes []int) []uint64 {
+func linkOrdinals(indexes []int) []TransferOrdinal {
 	if len(indexes) == 0 {
 		return nil
 	}
-	ordinals := make([]uint64, len(indexes))
+	ordinals := make([]TransferOrdinal, len(indexes))
 	for i, j := range indexes {
-		ordinals[i] = uint64(j + 1)
+		ordinals[i] = TransferOrdinal(j + 1)
 	}
 	return ordinals
 }
@@ -259,7 +243,7 @@ func linkOrdinals(indexes []int) []uint64 {
 // owners and services by to, copying what it changes.
 func renumberValue(v *TransferredValue, to func(uint64) uint64) {
 	v.Ordinal = TransferOrdinal(to(uint64(v.Ordinal)))
-	v.DependencyIDs = mapOrdinals(v.DependencyIDs, to)
+	v.Deps = mapOrdinals(v.Deps, to)
 	if len(v.Record.Envelope.PendingOffers) == 0 {
 		return
 	}
@@ -287,19 +271,19 @@ func renumberOutput(out *TransferredOutput, to func(uint64) uint64) {
 	}
 	if out.Value != nil {
 		value := *out.Value
-		value.Services = mapServices(value.Services, to)
+		value.Services = mapOrdinals(value.Services, to)
 		out.Value = &value
 	}
 }
 
 // mapOrdinals returns ordinals renumbered by to, in a new slice.
-func mapOrdinals(ordinals []uint64, to func(uint64) uint64) []uint64 {
+func mapOrdinals[O ~uint64](ordinals []O, to func(uint64) uint64) []O {
 	if ordinals == nil {
 		return nil
 	}
-	out := make([]uint64, len(ordinals))
+	out := make([]O, len(ordinals))
 	for i, o := range ordinals {
-		out[i] = to(o)
+		out[i] = O(to(uint64(o)))
 	}
 	return out
 }

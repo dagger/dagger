@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -67,7 +68,7 @@ func TestModDepsForCallInstalledPreference(t *testing.T) {
 			query.Server = facade
 			var mapping []dagql.ImportedValue
 			if before {
-				merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, bundle)
+				merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 				require.NoError(t, err)
 				mapping = merged.Imported()
 			}
@@ -75,7 +76,7 @@ func TestModDepsForCallInstalledPreference(t *testing.T) {
 			installed := preferenceModule(t, b, ctx, cache, srv, "consumer", "probe", dep)
 			facade.served = NewSchemaBuilder(query, []Mod{NewUserMod(installed), NewUserMod(dep)})
 			if !before {
-				merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, bundle)
+				merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 				require.NoError(t, err)
 				mapping = merged.Imported()
 			}

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dagger/dagger/dagql/call/callpbv1"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -69,23 +70,15 @@ const (
 	idModeHandle
 )
 
+// The remote cache sends extra digests, so its protocol package declares them
+// and their labels.
 const (
-	ExtraDigestLabelContent = "content"
-	// ExtraDigestLabelReplacedContent keeps a content digest that a later
-	// one replaced: it still names the result.
-	ExtraDigestLabelReplacedContent = "replaced-content"
-	// ExtraDigestLabelManifest names a result by the list of files a call
-	// reads, with the mode and object ID of each, which its field knows before
-	// it runs. Two calls that read the same list read the same files, so one
-	// finds the other's result by this digest whatever their receivers are. A
-	// content digest, by contrast, is known only after the call has run.
-	ExtraDigestLabelManifest = "manifest"
+	ExtraDigestLabelContent         = protocol.ExtraDigestLabelContent
+	ExtraDigestLabelReplacedContent = protocol.ExtraDigestLabelReplacedContent
+	ExtraDigestLabelManifest        = protocol.ExtraDigestLabelManifest
 )
 
-type ExtraDigest struct {
-	Digest digest.Digest
-	Label  string
-}
+type ExtraDigest = protocol.ExtraDigest
 
 type View string
 

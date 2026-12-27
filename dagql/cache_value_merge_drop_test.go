@@ -8,6 +8,7 @@ import (
 	"testing"
 	"weak"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,7 +25,7 @@ func mergeTestDropStreams(t *testing.T) map[string][]ValueBundle {
 	offered := persistedListTestResult(t, ctx, source, srv, "drop-offered-root", &transferTestValue{Text: "offered"})
 	mergeTestOfferOn(t, ctx, source, offered, "/offered", owner)
 	withOffer := cloudTestBundle(t, ctx, source, offered)
-	require.Len(t, withOffer.Values, 2, "the offered root and its offer's owner")
+	require.Len(t, withOffer.Rows, 2, "the offered root and its offer's owner")
 	require.Len(t, withOffer.Outputs, 1, "the offered root goes with its offer")
 	return map[string][]ValueBundle{
 		"moved":   {child, root},
@@ -43,7 +44,7 @@ func mergeTestHeldStream(t *testing.T) (child, root ValueBundle) {
 	transferTestDependency(engine, ctx, r, c)
 	child = exportTestBundle(t, ctx, engine, c)
 	root = engineHeldTestBundle(t, engine, exportTestBundle(t, ctx, engine, r), c)
-	require.Len(t, root.Values, 2, "the root and its held child")
+	require.Len(t, root.Rows, 2, "the root and its held child")
 	return child, root
 }
 
@@ -72,10 +73,10 @@ func TestPreparedMergeHoldsNoCopyOfItsRecords(t *testing.T) {
 			t.Parallel()
 			ctx, c, _ := transferTestCache(t)
 			for _, bundle := range bundles {
-				p, err := c.PrepareValueMerge(ctx, cloudCacheID, bundle)
+				p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 				require.NoError(t, err)
-				require.NotEmpty(t, p.prep.bundle.Values)
-				for _, row := range p.prep.bundle.Values {
+				require.NotEmpty(t, p.prep.bundle.Rows)
+				for _, row := range p.prep.bundle.Rows {
 					require.Equal(t, PersistedRecord{Envelope: PersistedResultEnvelope{PendingOffers: row.Record.Envelope.PendingOffers}}, row.Record,
 						"row %d holds no copy of its record", row.Ordinal)
 					require.Equal(t, mergeTestSentOffers(bundle, row.Ordinal), len(row.Record.Envelope.PendingOffers),
@@ -113,7 +114,7 @@ func TestPreparedMergeHoldsNoPrivateCache(t *testing.T) {
 						private = append(private, weak.Make(res))
 					}
 				}
-				p, err := c.PrepareValueMerge(ctx, cloudCacheID, bundle)
+				p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 				require.NoError(t, err)
 				require.NotEmpty(t, private)
 				require.Nil(t, p.prep.early, "the early decision of the rows is the preparation's")
@@ -135,7 +136,7 @@ func TestPreparedMergeHoldsNoPrivateCache(t *testing.T) {
 }
 
 func mergeTestBundleRow(bundle ValueBundle, ordinal TransferOrdinal) TransferredValue {
-	for _, row := range bundle.Values {
+	for _, row := range bundle.Rows {
 		if row.Ordinal == ordinal {
 			return row
 		}
@@ -156,7 +157,7 @@ func TestPreparedMergeCommitsTheSameWithoutItsRecordCopies(t *testing.T) {
 				c.testKeepRecordCopies = keep
 				var replies []MergeReply
 				for _, bundle := range bundles {
-					p, err := c.PrepareValueMerge(ctx, cloudCacheID, bundle)
+					p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 					require.NoError(t, err)
 					reply, err := c.CommitValueMerge(ctx, p)
 					require.NoError(t, err)
@@ -193,13 +194,13 @@ func TestPreparedMergeCommitsTheSameWithItsInputLetGo(t *testing.T) {
 				for _, bundle := range bundles {
 					input, err := cloneValueBundle(bundle)
 					require.NoError(t, err)
-					p, err := c.PrepareValueMerge(ctx, cloudCacheID, input)
+					p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(input))
 					require.NoError(t, err)
-					require.Nil(t, p.input.Values, "no light record keeps the input")
+					require.Nil(t, p.input.Rows, "no light record keeps the input")
 					if letGo {
-						for i := range input.Values {
-							mergeTestOverwritePayloads(&input.Values[i].Record.Envelope)
-							input.Values[i].Record = PersistedRecord{}
+						for i := range input.Rows {
+							mergeTestOverwritePayloads(&input.Rows[i].Record.Envelope)
+							input.Rows[i].Record = PersistedRecord{}
 						}
 					}
 					reply, err := c.CommitValueMerge(ctx, p)
@@ -252,5 +253,28 @@ func mergeTestWholeState(t *testing.T, c *Cache) []string {
 		out = append(out, fmt.Sprintf("%d deps=%v call=%s envelope=%s", id, deps, call, envelope))
 	}
 	slices.Sort(out)
+	return out
+}
+
+// engineHeldTestBundle is bundle with the row of each of held sent as a held
+// row: its recipe and sending facts, with no record and no dependencies.
+func engineHeldTestBundle(t *testing.T, c *Cache, bundle ValueBundle, held ...AnyResult) ValueBundle {
+	t.Helper()
+	out := bundle
+	out.Rows = append([]TransferredValue(nil), bundle.Rows...)
+	for _, res := range held {
+		shared := res.cacheSharedResult()
+		recipe, err := shared.loadResultCall().deriveRecipeDigest(c)
+		require.NoError(t, err)
+		found := false
+		for i, row := range out.Rows {
+			if row.Number != uint64(shared.id) {
+				continue
+			}
+			out.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}
+			found = true
+		}
+		require.True(t, found, "the bundle carries entry %d", shared.id)
+	}
 	return out
 }

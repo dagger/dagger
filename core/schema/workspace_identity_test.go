@@ -13,6 +13,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -180,8 +181,8 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		movedNumber, ok := dagql.CacheResultNumber(moved)
 		require.True(t, ok)
 		var readRow, movedRow dagql.TransferOrdinal
-		for _, v := range bundle.Values {
-			switch v.SenderNumber {
+		for _, v := range bundle.Rows {
+			switch v.Number {
 			case readNumber:
 				readRow = v.Ordinal
 			case movedNumber:
@@ -195,13 +196,12 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 			Value:  readRow,
 			Recipe: recipe,
 			Self:   self,
-			Field:  pb.Field,
 			Inputs: []int{len(bundle.InputDigests)},
 		})
 		require.Len(t, exported.Chains.Entries, 1, "the read's content is offered")
 		b.cache.SetPartContentSource(fileContentsTestSource{&testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}})
 		b1 := b.session(t, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 
 		// B makes the same workspace another way, its working directory

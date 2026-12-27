@@ -14,6 +14,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -72,7 +73,7 @@ func newImportedBacking(t *testing.T, kind string) *importedBacking {
 	path := filepath.Join(t.TempDir(), "b.db")
 	bCtx, b, bSrv := transferCache(t, bStore, path, "first")
 	installBackingClasses(bSrv)
-	importedReply, err := b.MergeValues(bCtx, dagql.CloudCacheID, bundle)
+	importedReply, err := b.MergeValues(bCtx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	imported := importedReply.Imported()
 	require.NoError(t, err)
 	return &importedBacking{kind: kind, store: bStore, path: path, rowID: imported[len(imported)-1].ResultID, bundle: bundle, ctx: bCtx, cache: b, srv: bSrv}
@@ -194,7 +195,7 @@ func TestMergeCommitsWhileGitMirrorIsInUse(t *testing.T) {
 	merged := make(chan struct{})
 	go func() {
 		defer close(merged)
-		reply, mergeErr = ib.cache.MergeValues(ib.ctx, dagql.CloudCacheID, ib.bundle)
+		reply, mergeErr = ib.cache.MergeValues(ib.ctx, dagql.CloudCacheID, protocoltest.Download(ib.bundle))
 	}()
 	// The merge ends before the cache closes, whatever the test finds.
 	defer func() {

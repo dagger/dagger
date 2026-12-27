@@ -16,6 +16,8 @@ func linkTestCapture(t *testing.T, ctx context.Context, c *Cache, known *KnownRo
 		Roots:   roots,
 		Outputs: []SelectedValueOutput{{Result: output, Address: PersistedPartAddress{Part: "snapshot"}}},
 		Known:   known,
+
+		ForStore: true,
 	}
 	var values *ExportedValues
 	require.NoError(t, c.WithExportedValues(ctx, selection, config.RefConfig{}, func(_ context.Context, v *ExportedValues) error {
@@ -71,10 +73,10 @@ func TestContentExportLinksPastHeldRowsToANewRow(t *testing.T) {
 	require.Equal(t, map[uint64]bool{n(rows["deep"]): true}, full, "the changed row goes in full")
 	require.Equal(t, map[uint64]bool{n(rows["root"]): true, n(rows["core"]): true}, held, "nothing stands on a or b")
 	require.Equal(t, 2, values.LeftOutHeld)
-	deep := uint64(bundleRow(t, values.Bundle, rows["deep"]).Ordinal)
-	require.Equal(t, []uint64{deep}, bundleRow(t, values.Bundle, rows["root"]).DependencyIDs, "the root links straight to the new row")
-	require.Equal(t, []uint64{uint64(bundleRow(t, values.Bundle, rows["core"]).Ordinal)}, bundleRow(t, values.Bundle, rows["deep"]).DependencyIDs, "a row in full keeps its dependencies")
-	_, err := validateValueBundle(values.Bundle)
+	deep := bundleRow(t, values.Bundle, rows["deep"]).Ordinal
+	require.Equal(t, []TransferOrdinal{deep}, bundleRow(t, values.Bundle, rows["root"]).Deps, "the root links straight to the new row")
+	require.Equal(t, []TransferOrdinal{bundleRow(t, values.Bundle, rows["core"]).Ordinal}, bundleRow(t, values.Bundle, rows["deep"]).Deps, "a row in full keeps its dependencies")
+	err := validateValueBundle(values.Bundle)
 	require.NoError(t, err)
 
 	store := newTestStore(t)
@@ -116,10 +118,10 @@ func TestContentExportLinksARowFromEveryRootThatReachedIt(t *testing.T) {
 	require.Empty(t, full)
 	require.Equal(t, map[uint64]bool{n(root1): true, n(root2): true, n(out): true}, held, "nothing stands on l1, l2 or l3")
 	require.Equal(t, 3, values.LeftOutHeld)
-	o := uint64(bundleRow(t, values.Bundle, out).Ordinal)
-	require.Equal(t, []uint64{o}, bundleRow(t, values.Bundle, root1).DependencyIDs, "root1 links to out once, for both of its ways down")
-	require.Equal(t, []uint64{o}, bundleRow(t, values.Bundle, root2).DependencyIDs, "root2 links to out too")
-	_, err := validateValueBundle(values.Bundle)
+	o := bundleRow(t, values.Bundle, out).Ordinal
+	require.Equal(t, []TransferOrdinal{o}, bundleRow(t, values.Bundle, root1).Deps, "root1 links to out once, for both of its ways down")
+	require.Equal(t, []TransferOrdinal{o}, bundleRow(t, values.Bundle, root2).Deps, "root2 links to out too")
+	err := validateValueBundle(values.Bundle)
 	require.NoError(t, err)
 }
 
@@ -136,7 +138,7 @@ func TestContentExportWithoutLinkRowsMergesAsTheWholeBundleDoes(t *testing.T) {
 	whole := linkTestCapture(t, ctx, c, known, rows["deep"], rows["root"])
 	c.testKeepEveryKnownRow = false
 	require.Zero(t, whole.LeftOutHeld)
-	require.Greater(t, len(whole.Bundle.Values), len(kept.Bundle.Values))
+	require.Greater(t, len(whole.Bundle.Rows), len(kept.Bundle.Rows))
 
 	requireLandsAs(t, []ValueBundle{first}, kept.Bundle, whole.Bundle)
 }

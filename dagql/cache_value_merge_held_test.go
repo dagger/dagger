@@ -11,8 +11,8 @@ import (
 // heldTestRow returns the bundle's row sent for the Cloud entry number.
 func heldTestRow(t *testing.T, bundle ValueBundle, number uint64) TransferredValue {
 	t.Helper()
-	for _, value := range bundle.Values {
-		if value.SenderNumber == number {
+	for _, value := range bundle.Rows {
+		if value.Number == number {
 			return value
 		}
 	}
@@ -50,8 +50,8 @@ func heldTestChainedStore(t *testing.T) (store *testStore, r, p uint64) {
 		return NewResultForCall(&transferTestValue{Text: "chained"}, frame)
 	})
 	require.NoError(t, err)
-	bundle := exportTestBundle(t, ctx, a, root)
-	require.Len(t, bundle.Values, 2, "R and its receiver")
+	bundle := uploadTestBundle(t, ctx, a, root)
+	require.Len(t, bundle.Rows, 2, "R and its receiver")
 	store = newTestStore(t)
 	store.merge(bundle)
 	return store, store.numberOf(a, root), store.numberOf(a, dep)
@@ -99,7 +99,7 @@ func TestMergeHeldRowLandsOnTheEnginesEntry(t *testing.T) {
 	rMerged := heldTestMerged(t, reply, heldTestRow(t, got, r).Ordinal)
 	require.Equal(t, []uint64{pb}, rMerged.Deps, "R depends on the engine's P")
 	require.Equal(t, []ImportedValue{{Ordinal: heldTestRow(t, got, r).Ordinal, ResultID: rMerged.Number}}, reply.Imported())
-	recipe := store.entry(r).identity.Recipe
+	recipe := store.entry(r).about.Recipe
 	b.egraphMu.RLock()
 	require.Equal(t, sharedResultID(rMerged.Number), b.entriesByRecipe[recipe], "R is indexed under the store's recipe")
 	b.egraphMu.RUnlock()
@@ -190,8 +190,8 @@ func TestMergeHeldRootRenewsRetention(t *testing.T) {
 	store, _, p := storeTestPair(t, "root")
 	bctx, b, pb := heldTestEngineWithP(t, store, p)
 	got := store.bundleFor([]uint64{p}, p)
-	require.Len(t, got.Values, 1)
-	require.NotEmpty(t, got.Values[0].Held)
+	require.Len(t, got.Rows, 1)
+	require.NotEmpty(t, got.Rows[0].Held)
 
 	entries := heldTestEntries(b)
 	reply, err := b.MergeValues(bctx, cloudCacheID, got)
@@ -213,17 +213,16 @@ func TestMergeHeldRowsOfOneEntryKeepTheLastRowsNumber(t *testing.T) {
 	bctx, b, pb := heldTestEngineWithP(t, store, p)
 	got := store.bundleFor([]uint64{p}, p)
 	bundle := got
-	require.Len(t, bundle.Values, 1)
+	require.Len(t, bundle.Rows, 1)
 	require.Len(t, bundle.Roots, 1)
-	first := bundle.Values[0]
+	first := bundle.Rows[0]
 	require.NotEmpty(t, first.Held)
 	// A second held row of the recipe, with a number of its own, that the
 	// bundle's roots name before the first.
 	second := first
 	second.Ordinal = first.Ordinal + 1
-	second.SenderNumber = first.SenderNumber + 1<<20
-	second.Record.ResultID = second.SenderNumber
-	bundle.Values = append(slices.Clone(bundle.Values), second)
+	second.Number = first.Number + 1<<20
+	bundle.Rows = append(slices.Clone(bundle.Rows), second)
 	firstRoot, secondRoot := bundle.Roots[0], bundle.Roots[0]
 	secondRoot.Ordinal = second.Ordinal
 	bundle.Roots = []TransferredRoot{secondRoot, firstRoot}
@@ -241,7 +240,7 @@ func TestMergeHeldRowsOfOneEntryKeepTheLastRowsNumber(t *testing.T) {
 	defer b.egraphMu.RUnlock()
 	holding := b.resultsByID[sharedResultID(pb)].cloudHoldingLocked()
 	require.NotNil(t, holding)
-	require.Equal(t, first.SenderNumber, holding.number, "the entry's holding names the row noted last")
+	require.Equal(t, first.Number, holding.number, "the entry's holding names the row noted last")
 }
 
 // A held row carries no record: a merge refuses one that does.
@@ -251,9 +250,9 @@ func TestMergeHeldRowRefusesARecordOfItsOwn(t *testing.T) {
 	got := store.bundleFor([]uint64{p}, r)
 
 	bad := got
-	for i := range bad.Values {
-		if bad.Values[i].Held != "" {
-			bad.Values[i].Record.Envelope = heldTestRow(t, bad, r).Record.Envelope
+	for i := range bad.Rows {
+		if bad.Rows[i].Held != "" {
+			bad.Rows[i].Record.Envelope = heldTestRow(t, bad, r).Record.Envelope
 		}
 	}
 	bctx, b, _ := transferTestCache(t)
@@ -269,12 +268,12 @@ func TestMergeHeldRowRefusesARecordOfTheSameRecipe(t *testing.T) {
 	store, r, p := storeTestPair(t, "root")
 	bctx, b, _ := heldTestEngineWithP(t, store, p)
 	full := store.bundle(r)
-	recipe := store.entry(p).identity.Recipe
-	ordinal := TransferOrdinal(len(full.Values) + 1)
+	recipe := store.entry(p).about.Recipe
+	ordinal := TransferOrdinal(len(full.Rows) + 1)
 	bundle := full
 	// A number of its own: a sender names each of its entries once.
 	number := p + 1<<20
-	bundle.Values = append(bundle.Values, TransferredValue{Ordinal: ordinal, SenderNumber: number, Record: PersistedRecord{ResultID: number}, Held: recipe})
+	bundle.Rows = append(bundle.Rows, TransferredValue{Ordinal: ordinal, Number: number, Held: recipe})
 	bundle.Roots = append(bundle.Roots, TransferredRoot{Ordinal: ordinal})
 
 	entries := heldTestEntries(b)

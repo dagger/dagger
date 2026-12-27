@@ -51,7 +51,7 @@ func TestRestoredOffersHoldSharedLayersOnce(t *testing.T) {
 			field := fmt.Sprintf("layers-%d", i)
 			results = append(results, persistedListTestResult(t, actx, a, asrv, field, &transferTestValue{Text: field}))
 		}
-		roots := store.merge(exportTestBundle(t, actx, a, results...))
+		roots := store.merge(uploadTestBundle(t, actx, a, results...))
 		for i, root := range roots {
 			store.setPart(root, storedLayersTestPart("snapshot", chains[i], packs[i]))
 		}

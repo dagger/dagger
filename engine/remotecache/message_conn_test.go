@@ -44,7 +44,7 @@ func TestConnectionReadsAndWritesCompressedMessages(t *testing.T) {
 		_ = service.CloseNow()
 	})
 
-	large := protocol.Merge{Bundle: mergeTestBundle(400)}
+	large := protocol.Merge[dagql.PersistedRecord]{Bundle: mergeTestBundle(400)}
 	for name, c := range map[string]struct {
 		typ        protocol.Type
 		body       any
@@ -82,11 +82,11 @@ func TestConnectionReadsAndWritesCompressedMessages(t *testing.T) {
 // and its call, over the record before it.
 func mergeTestBundle(records int) dagql.ValueBundle {
 	object := json.RawMessage(`{"rootfs":{"id":"` + strings.Repeat("a", 64) + `"},"config":{"workdir":"/src","entrypoint":["/bin/sh","-c"]},"platform":"linux/arm64"}`)
-	bundle := dagql.ValueBundle{Version: dagql.ValueBundleVersion, Roots: []dagql.TransferredRoot{{Ordinal: dagql.TransferOrdinal(records)}}}
+	bundle := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: dagql.TransferOrdinal(records)}}}
 	for i := range records {
 		v := dagql.TransferredValue{
-			Ordinal:      dagql.TransferOrdinal(i + 1),
-			SenderNumber: uint64(1000 + i),
+			Ordinal: dagql.TransferOrdinal(i + 1),
+			Number:  uint64(1000 + i),
 			Record: dagql.PersistedRecord{
 				ResultID: uint64(1000 + i),
 				Envelope: dagql.PersistedResultEnvelope{Version: 1, Kind: "object", TypeName: "Container", ObjectCodec: "core", ResultID: uint64(1000 + i), ObjectJSON: object},
@@ -94,9 +94,9 @@ func mergeTestBundle(records int) dagql.ValueBundle {
 			},
 		}
 		if i > 0 {
-			v.DependencyIDs = []uint64{uint64(i)}
+			v.Deps = []protocol.Ordinal{protocol.Ordinal(i)}
 		}
-		bundle.Values = append(bundle.Values, v)
+		bundle.Rows = append(bundle.Rows, v)
 	}
 	return bundle
 }

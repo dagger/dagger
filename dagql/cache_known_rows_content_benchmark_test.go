@@ -73,7 +73,7 @@ func BenchmarkContentExportHeldSubtrees(b *testing.B) {
 				capture += time.Since(start)
 				raw, err := json.Marshal(bundle)
 				require.NoError(b, err)
-				rows, bytes = len(bundle.Values), len(raw)
+				rows, bytes = len(bundle.Rows), len(raw)
 			}
 			per := func(d time.Duration) float64 { return float64(d) / float64(b.N) }
 			b.ReportMetric(float64(rows), "rows")

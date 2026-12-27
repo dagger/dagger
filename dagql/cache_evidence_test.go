@@ -16,6 +16,7 @@ import (
 	"gotest.tools/v3/assert"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 )
 
 func cacheTestArmedRequest(frame *ResultCall) *CallRequest {
@@ -495,7 +496,7 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		before := time.Now().UnixNano()
-		_, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		after := time.Now().UnixNano()
 		ev := hit(t, ctx, c, srv)
@@ -510,7 +511,7 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		local := persistedListTestResult(t, ctx, c, srv, "root", &transferTestValue{Text: "local"})
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		assert.Equal(t, uint64(local.cacheSharedResult().id), reply.Imported()[0].ResultID, "the merge kept the local value")
 		c.egraphMu.RLock()
@@ -526,7 +527,7 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 		t.Parallel()
 		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		merged, err := c.LoadResultByResultID(ctx, "", srv, reply.Imported()[0].ResultID)
 		assert.NilError(t, err)

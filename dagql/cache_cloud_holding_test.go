@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,7 +30,7 @@ func (res *sharedResult) testPartOffers() map[string]*partOffer {
 func (c *Cache) testOfferParts(ctx context.Context, receiver AnyResult, offers []PersistedPartOffer) ([]OfferDisposition, error) {
 	items := make([]CloudPartOffer, len(offers))
 	for i, offer := range offers {
-		items[i] = CloudPartOffer{Offer: offer, CloudNumber: testCloudNumber}
+		items[i] = CloudPartOffer{Offer: WirePartOffer(offer), CloudNumber: testCloudNumber}
 	}
 	return c.OfferParts(ctx, receiver, items)
 }
@@ -125,7 +126,7 @@ func TestCloudHoldingOwnsNothing(t *testing.T) {
 	})
 	require.NoError(t, err)
 	id := receiver.cacheSharedResult().id
-	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 11}})
+	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 11}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	c.egraphMu.RLock()
@@ -160,7 +161,7 @@ func TestOfferRekeysTheCloudHolding(t *testing.T) {
 		return cloud.number, cloud.expiresAtUnix, len(row.testPartOffers())
 	}
 
-	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 10, CloudStored: true, CloudExpiresAtUnix: first}})
+	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 10, CloudStored: true, CloudExpiresAtUnix: first}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	number, expires, offers := holding()
@@ -168,7 +169,7 @@ func TestOfferRekeysTheCloudHolding(t *testing.T) {
 	require.Equal(t, first, expires)
 	require.Equal(t, 1, offers)
 
-	out, err = c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 12, CloudStored: true, CloudExpiresAtUnix: second}})
+	out, err = c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 12, CloudStored: true, CloudExpiresAtUnix: second}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	number, expires, offers = holding()
@@ -182,7 +183,7 @@ func TestOfferPartsRefusesAnOfferWithNoCloudEntry(t *testing.T) {
 	t.Parallel()
 	ctx, c, srv := transferTestCache(t)
 	receiver := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
-	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer()}})
+	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer())}})
 	require.Error(t, err)
 	require.Equal(t, OfferInvalid, out[0].Outcome)
 	c.egraphMu.RLock()
@@ -205,7 +206,7 @@ func TestCloudHoldingSurvivesRestart(t *testing.T) {
 			receiver := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 			id := receiver.cacheSharedResult().id
 			expires := time.Now().Add(time.Hour).Unix()
-			out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 42, CloudStored: stored, CloudExpiresAtUnix: expires}})
+			out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 42, CloudStored: stored, CloudExpiresAtUnix: expires}})
 			require.NoError(t, err)
 			require.Equal(t, OfferAccepted, out[0].Outcome)
 			require.NoError(t, c.ReleaseSession(ctx, "test-session"))
@@ -243,11 +244,11 @@ func TestImportValuesKeepsTheSendersNumber(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	bundle := cloudTestBundle(t, actx, a, receiver)
-	require.Len(t, bundle.Values, 1)
-	require.Equal(t, uint64(receiver.cacheSharedResult().id), bundle.Values[0].SenderNumber)
+	require.Len(t, bundle.Rows, 1)
+	require.Equal(t, uint64(receiver.cacheSharedResult().id), bundle.Rows[0].Number)
 
 	bctx, b, _ := transferTestCache(t)
-	mappingReply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	mappingReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	mapping := mappingReply.Imported()
 	require.NoError(t, err)
 	b.egraphMu.RLock()
@@ -255,13 +256,14 @@ func TestImportValuesKeepsTheSendersNumber(t *testing.T) {
 	cloud := row.cloudHoldingLocked()
 	offers := row.testPartOffers()
 	b.egraphMu.RUnlock()
-	require.Equal(t, bundle.Values[0].SenderNumber, cloud.number)
+	require.Equal(t, protocoltest.Number(bundle.Rows[0].Number), cloud.number)
 	require.False(t, cloud.unstored, "a merged record is stored")
-	require.Equal(t, bundle.Values[0].ExpiresAtUnix, cloud.expiresAtUnix)
+	require.Equal(t, bundle.Rows[0].ExpiresAtUnix, cloud.expiresAtUnix)
 	require.Len(t, offers, 1)
 
-	bundle.Values[0].SenderNumber = 0
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	unnumbered := protocoltest.Download(bundle)
+	unnumbered.Rows[0].Number = 0
+	_, err = b.MergeValues(bctx, cloudCacheID, unnumbered)
 	require.ErrorContains(t, err, "no sender number")
 }
 
@@ -291,7 +293,7 @@ func TestOfferAlreadyCompleteRecordsTheCloudCounterpart(t *testing.T) {
 				stored bool
 			}{{10, true}, {12, false}, {14, true}} {
 				expires := time.Now().Add(time.Duration(counterpart.number) * time.Hour).Unix()
-				out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: counterpart.number, CloudStored: counterpart.stored, CloudExpiresAtUnix: expires}})
+				out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: counterpart.number, CloudStored: counterpart.stored, CloudExpiresAtUnix: expires}})
 				require.NoError(t, err)
 				require.Equal(t, OfferAlreadyComplete, out[0].Outcome)
 				c.egraphMu.RLock()
@@ -350,7 +352,7 @@ func TestCloudStoredDecidesTheClassTerms(t *testing.T) {
 		{"stored and expired", true, now - 60, false},
 		{"stored and unexpired", true, now + 3600, true},
 	} {
-		out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 21, CloudStored: step.stored, CloudExpiresAtUnix: step.expires}})
+		out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 21, CloudStored: step.stored, CloudExpiresAtUnix: step.expires}})
 		require.NoError(t, err)
 		require.Equal(t, OfferAccepted, out[0].Outcome, step.name)
 		require.Equal(t, step.kept, testClassTermsKept(t, c, row), step.name)
@@ -366,7 +368,7 @@ func TestBorrowedOfferRenewsByItsOwnKey(t *testing.T) {
 	chain := newChainFixture(t, "borrowed")
 	f := newExhaustionFixture(t, chain)
 	taken := renewalConsumer(t, attachTestBridge(t, f.cache.PartContentSource()), renewChain(chain))
-	out, err := f.cache.OfferParts(f.ctx, f.receiver, []CloudPartOffer{{Offer: exhaustionOffer(chain, "cloud-entry-99", false), CloudNumber: 21}})
+	out, err := f.cache.OfferParts(f.ctx, f.receiver, []CloudPartOffer{{Offer: WirePartOffer(exhaustionOffer(chain, "cloud-entry-99", false)), CloudNumber: 21}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	row := f.receiver.cacheSharedResult()
@@ -422,7 +424,7 @@ func TestOfferAlreadyCompleteOnAReferencedRowRecordsItsCounterpart(t *testing.T)
 	offer := testLiveOffer()
 	offer.Address.OutputPath = PersistedRefPath{}.Field("items").Index(0)
 	expires := time.Now().Add(2 * time.Hour).Unix()
-	out, err := c.OfferParts(ctx, list, []CloudPartOffer{{Offer: offer, CloudNumber: 42, CloudStored: true, CloudExpiresAtUnix: expires}})
+	out, err := c.OfferParts(ctx, list, []CloudPartOffer{{Offer: WirePartOffer(offer), CloudNumber: 42, CloudStored: true, CloudExpiresAtUnix: expires}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAlreadyComplete, out[0].Outcome)
 

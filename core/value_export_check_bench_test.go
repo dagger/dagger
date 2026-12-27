@@ -61,7 +61,7 @@ func BenchmarkExportRecordChecks(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		require.NoError(b, cache.WithExportedValues(ctx, selection, config.RefConfig{}, func(_ context.Context, ex *dagql.ExportedValues) error {
-			records = len(ex.Bundle.Values)
+			records = len(ex.Bundle.Rows)
 			check += ex.Phases.BundleCheck
 			return nil
 		}))

@@ -25,8 +25,8 @@ func TestAHeldRootTeachesItsKeptCall(t *testing.T) {
 
 	test.store.observe(test.span(t, true, 0))
 	again := test.store.bundleFor([]uint64{test.number}, test.number)
-	require.Len(t, again.Values, 1)
-	require.NotEmpty(t, again.Values[0].Held, "the root goes as a held row")
+	require.Len(t, again.Rows, 1)
+	require.NotEmpty(t, again.Rows[0].Held, "the root goes as a held row")
 	require.Len(t, again.Calls, 1, "with the call kept on it")
 
 	reply, err = engine.RestoreValues(engineCtx, again, []TransferOrdinal{again.Roots[0].Ordinal}, "again")
@@ -64,7 +64,7 @@ func TestAHeldRootIsRetainedOnlyIfNotLeftUnretained(t *testing.T) {
 	restore := func(roots []uint64, leave bool) {
 		t.Helper()
 		b := store.bundleFor([]uint64{r, p}, roots...)
-		for _, v := range b.Values {
+		for _, v := range b.Rows {
 			require.NotEmpty(t, v.Held)
 		}
 		var unretained []TransferOrdinal
@@ -92,8 +92,8 @@ func TestAHeldRootIsRetainedOnlyIfNotLeftUnretained(t *testing.T) {
 // number on.
 func heldRootTestEntry(t *testing.T, engine *Cache, bundle ValueBundle, reply MergeReply, number uint64) *sharedResult {
 	t.Helper()
-	for _, sent := range bundle.Values {
-		if sent.SenderNumber != number {
+	for _, sent := range bundle.Rows {
+		if sent.Number != number {
 			continue
 		}
 		for _, v := range reply.Values {

@@ -202,8 +202,8 @@ type captureReadsLeftOut struct {
 func captureReadsCanonical(t *testing.T, got *captureReadsExport, bundle ValueBundle, chains *SelectedChains) {
 	t.Helper()
 	entry := func(o uint64) uint64 {
-		require.True(t, o >= 1 && o <= uint64(len(bundle.Values)), "ordinal %d outside the bundle", o)
-		return bundle.Values[o-1].SenderNumber
+		require.True(t, o >= 1 && o <= uint64(len(bundle.Rows)), "ordinal %d outside the bundle", o)
+		return bundle.Rows[o-1].Number
 	}
 	entries := func(ordinals []uint64) []uint64 {
 		var out []uint64
@@ -223,15 +223,15 @@ func captureReadsCanonical(t *testing.T, got *captureReadsExport, bundle ValueBu
 	for _, root := range bundle.Roots {
 		got.Roots = append(got.Roots, entry(uint64(root.Ordinal)))
 	}
-	for _, v := range bundle.Values {
-		got.Values = append(got.Values, captureReadsValue{SenderNumber: v.SenderNumber, SenderReplacements: v.SenderReplacements, Record: v.Record, Dependencies: entries(v.DependencyIDs), Expires: v.ExpiresAtUnix != 0, Held: v.Held.String()})
+	for _, v := range bundle.Rows {
+		got.Values = append(got.Values, captureReadsValue{SenderNumber: v.Number, SenderReplacements: v.Replacements, Record: v.Record, Dependencies: entries(plainOrdinals(v.Deps)), Expires: v.ExpiresAtUnix != 0, Held: v.Held.String()})
 	}
 	slices.SortFunc(got.Values, func(a, b captureReadsValue) int { return int(a.SenderNumber) - int(b.SenderNumber) })
 	for _, out := range bundle.Outputs {
 		o := captureReadsOutput{Row: entry(uint64(out.Ordinal)), Address: out.Address, State: out.State}
 		if out.Value != nil {
-			value := *out.Value
-			value.Services = slices.Clone(value.Services)
+			value, err := snapshotValueOf(*out.Value)
+			require.NoError(t, err)
 			for i := range value.Services {
 				value.Services[i].ServiceResultID = entry(value.Services[i].ServiceResultID)
 			}

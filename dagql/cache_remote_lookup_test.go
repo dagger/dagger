@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -166,7 +167,7 @@ func TestRemoteLookupOnlyReportedCalls(t *testing.T) {
 	misses := queuedMisses(t, bridge)
 	require.Len(t, misses, 1, "a reported call's miss is asked")
 	require.Equal(t, cacheTestCallDigest(cacheTestIntCall("reported")), misses[0].Recipe)
-	require.Equal(t, RemoteLookupQueued, reported.CacheEvidence.MissRemoteLookup)
+	require.Equal(t, telemetryattrs.CacheMissRemoteLookupQueued, reported.CacheEvidence.MissRemoteLookup)
 
 	miss("reported-unarmed", true, nil)
 	require.Len(t, queuedMisses(t, bridge), 1, "whether this engine's span records doesn't matter: another engine's may have")
@@ -223,7 +224,7 @@ func TestRemoteLookupSkipsSessionBoundCalls(t *testing.T) {
 		keyed("perSchema", "cachePerSchema", "schema"),
 		onKeyed,
 	} {
-		require.Equal(t, RemoteLookupQueued, miss(frame), frame.Field)
+		require.Equal(t, telemetryattrs.CacheMissRemoteLookupQueued, miss(frame), frame.Field)
 		want = append(want, frame.Field)
 	}
 	var queued []string
@@ -353,12 +354,12 @@ func TestRemoteLookupMissFact(t *testing.T) {
 	}
 	require.Empty(t, miss("off"))
 	bridge.StartRemoteLookups()
-	require.Equal(t, RemoteLookupQueued, miss("queued"))
-	require.Equal(t, RemoteLookupAsked, bridge.noteRemoteMiss(RemoteMiss{Recipe: cacheTestCallDigest(cacheTestIntCall("queued"))}))
+	require.Equal(t, telemetryattrs.CacheMissRemoteLookupQueued, miss("queued"))
+	require.Equal(t, telemetryattrs.CacheMissRemoteLookupAsked, bridge.noteRemoteMiss(RemoteMiss{Recipe: cacheTestCallDigest(cacheTestIntCall("queued"))}))
 	for i := range remoteLookupQueueCapacity {
 		bridge.noteRemoteMiss(RemoteMiss{Recipe: digest.FromString(fmt.Sprint("filler", i))})
 	}
-	require.Equal(t, RemoteLookupDropped, miss("dropped"))
+	require.Equal(t, telemetryattrs.CacheMissRemoteLookupDropped, miss("dropped"))
 }
 
 // A miss queued before a merge is late for it when its lookup now finds an
@@ -469,7 +470,7 @@ func TestLateRemoteMissesFindByEveryDigestAndByTerm(t *testing.T) {
 	noted := func(miss RemoteMiss) RemoteMiss {
 		t.Helper()
 		miss.At = time.Now()
-		require.Equal(t, RemoteLookupQueued, bridge.noteRemoteMiss(miss))
+		require.Equal(t, telemetryattrs.CacheMissRemoteLookupQueued, bridge.noteRemoteMiss(miss))
 		return miss
 	}
 	extra := noted(RemoteMiss{Recipe: digest.FromString("a recipe the content is the same as"), Extra: []digest.Digest{content.Digest}})

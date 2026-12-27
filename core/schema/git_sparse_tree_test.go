@@ -22,6 +22,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -342,7 +343,7 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 		require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 			serving := serveSparseTree(t, b, exported)
 			b1 := b.session(t, "b1")
-			_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+			_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 			require.NoError(t, err)
 			sparse, full := sparseTreeTestTrees(t, b, b1)
 			use(b, b1, serving, sparse, full)
@@ -688,7 +689,7 @@ func TestModuleLoadingOnAnEngineServedAnothersAnswers(t *testing.T) {
 	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		serving := serveSparseTree(t, b, exported)
 		b1 := b.session(t, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 
 		probe(t, sparseTreeTestModuleFS(sparseTreeTestWorkspace(t, b, b1, "b1", nil)), b1)
@@ -789,7 +790,7 @@ func TestAFreshEngineNamesAWorkspacesReadsByItsListsAlone(t *testing.T) {
 	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		serving := serveSparseTree(t, b, exported)
 		b1 := b.session(t, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 
 		// The session loads the workspace: its trees are the record's, and the

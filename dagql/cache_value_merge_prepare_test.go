@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,8 +19,8 @@ import (
 // refuses, in an envelope that is well formed.
 func mergeTestBadPayload(t *testing.T, bundle ValueBundle) {
 	t.Helper()
-	require.Len(t, bundle.Values, 1)
-	bundle.Values[0].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":5}`)
+	require.Len(t, bundle.Rows, 1)
+	bundle.Rows[0].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":5}`)
 }
 
 // A record whose recipe's entry holds a value merge keeps is prepared from
@@ -36,7 +37,7 @@ func TestMergeValuesKeptRecordSkipsItsPayload(t *testing.T) {
 	b.egraphMu.RLock()
 	payloadBytes := local.cacheSharedResult().payloadBytes.Load()
 	b.egraphMu.RUnlock()
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 	require.Equal(t, uint64(local.cacheSharedResult().id), reply.Imported()[0].ResultID)
@@ -49,7 +50,7 @@ func TestMergeValuesKeptRecordSkipsItsPayload(t *testing.T) {
 	require.Equal(t, sum, total)
 
 	ectx, empty, _ := transferTestCache(t)
-	_, err = empty.MergeValues(ectx, cloudCacheID, bundle)
+	_, err = empty.MergeValues(ectx, cloudCacheID, protocoltest.Download(bundle))
 	require.ErrorContains(t, err, "codec dagql_test.Transfer")
 	empty.egraphMu.RLock()
 	defer empty.egraphMu.RUnlock()
@@ -63,9 +64,9 @@ func TestMergeValuesKeptRecordChecksItsShape(t *testing.T) {
 	bundle := mergeTestSource(t, "root", "sent")
 	bctx, b, bsrv := transferTestCache(t)
 	persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "local"})
-	row := &bundle.Values[0]
-	row.Record.Call.Receiver = &ResultCallRef{ResultID: row.SenderNumber}
-	_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	row := &bundle.Rows[0]
+	row.Record.Call.Receiver = &ResultCallRef{ResultID: row.Number}
+	_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.ErrorContains(t, err, "not a direct dependency")
 }
 
@@ -96,7 +97,7 @@ func TestMergeValuesInstallingAKeptRecordPreparesInFull(t *testing.T) {
 				return nil
 			}
 			b.testBeforeTransferCommit = func() { mergeTestExpire(b, local.cacheSharedResult()) }
-			reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+			reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 			require.Equal(t, 2, prepared, "prepared light, then in full")
 			if bad {
 				require.ErrorContains(t, err, "codec dagql_test.Transfer")
@@ -124,11 +125,11 @@ func TestMergeValuesInstallingAKeptRecordPreparesInFull(t *testing.T) {
 func TestMergeValuesRefusesUndeclaredCallReferenceBeforeIdentity(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestSource(t, "self-call", "value")
-	require.Len(t, bundle.Values, 1)
-	row := &bundle.Values[0]
-	row.Record.Call.Receiver = &ResultCallRef{ResultID: row.SenderNumber}
+	require.Len(t, bundle.Rows, 1)
+	row := &bundle.Rows[0]
+	row.Record.Call.Receiver = &ResultCallRef{ResultID: row.Number}
 	ctx, cache, _ := transferTestCache(t)
-	_, err := cache.MergeValues(ctx, cloudCacheID, bundle)
+	_, err := cache.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.ErrorContains(t, err, "not a direct dependency")
 }
 
@@ -141,17 +142,17 @@ func TestMergeValuesFullPreparationBeforeOfferGraph(t *testing.T) {
 	t.Parallel()
 	initial := mergeTestSource(t, "fallback-x", "ready")
 	ctx, c, _ := transferTestCache(t)
-	reply, err := c.MergeValues(ctx, cloudCacheID, initial)
+	reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(initial))
 	require.NoError(t, err)
 	target := c.resultsByID[sharedResultID(reply.Values[0].Number)]
-	x := initial.Values[0]
+	x := initial.Rows[0]
 	x.Ordinal = 1
-	x.SenderNumber = 1
+	x.Number = 1
 	x.Record.ResultID = 1
 	x.Record.Envelope.ResultID = 1
 	x2 := x
 	x2.Ordinal = 2
-	x2.SenderNumber = 2
+	x2.Number = 2
 	x2.Record.ResultID = 2
 	x2.Record.Envelope.ResultID = 2
 	x2.Record.Envelope.ObjectJSON = json.RawMessage(`{"text":"pending"}`)
@@ -159,12 +160,12 @@ func TestMergeValuesFullPreparationBeforeOfferGraph(t *testing.T) {
 	offer.Owner.DependencyIDs = []uint64{3}
 	x2.Record.Envelope.PendingOffers = []PersistedPartOffer{offer}
 	frame := &ResultCall{Kind: ResultCallKindField, Field: "fallback-y", Type: NewResultCallType(String("").Type())}
-	y := TransferredValue{Ordinal: 3, SenderNumber: 3, DependencyIDs: []uint64{1}, Record: PersistedRecord{ResultID: 3, Call: frame, Envelope: PersistedResultEnvelope{Version: persistedResultEnvelopeVersion, Kind: persistedResultKindScalar, ResultID: 3, TypeName: "String", ScalarJSON: json.RawMessage(`"y"`)}}}
-	bundle := ValueBundle{Version: ValueBundleVersion, Roots: []TransferredRoot{{Ordinal: 2}}, Values: []TransferredValue{x, x2, y}}
-	_, err = validateValueBundle(bundle)
+	y := TransferredValue{Ordinal: 3, Number: 3, Deps: []TransferOrdinal{1}, Record: PersistedRecord{ResultID: 3, Call: frame, Envelope: PersistedResultEnvelope{Version: persistedResultEnvelopeVersion, Kind: persistedResultKindScalar, ResultID: 3, TypeName: "String", ScalarJSON: json.RawMessage(`"y"`)}}}
+	bundle := ValueBundle{Roots: []TransferredRoot{{Ordinal: 2}}, Rows: []TransferredValue{x, x2, y}}
+	err = validateValueBundle(bundle)
 	require.NoError(t, err)
 	c.testBeforeTransferCommit = func() { mergeTestExpire(c, target) }
-	reply, err = c.MergeValues(ctx, cloudCacheID, bundle)
+	reply, err = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 }
@@ -178,7 +179,7 @@ func mergeTestManyRoots(t *testing.T, n int) ValueBundle {
 		roots[i] = persistedListTestResult(t, ctx, c, srv, fmt.Sprintf("root%d", i), &transferTestValue{Text: fmt.Sprintf("value%d", i)})
 	}
 	bundle := exportTestBundle(t, ctx, c, roots...)
-	require.Len(t, bundle.Values, n)
+	require.Len(t, bundle.Rows, n)
 	return bundle
 }
 
@@ -209,7 +210,7 @@ func TestMergeValuesPreparesPayloadsInParallel(t *testing.T) {
 			return errors.New("records were prepared one at a time")
 		}
 	}
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 	require.Len(t, reply.Imported(), 8)
@@ -221,8 +222,8 @@ func TestMergeValuesPreparesPayloadsInParallel(t *testing.T) {
 func TestMergeValuesReportsTheFirstRefusedRecordInOrder(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestManyRoots(t, 8)
-	for i := range bundle.Values {
-		bundle.Values[i].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":5}`)
+	for i := range bundle.Rows {
+		bundle.Rows[i].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":5}`)
 	}
 	order, err := validateValueBundleShape(bundle)
 	require.NoError(t, err)
@@ -245,7 +246,7 @@ func TestMergeValuesReportsTheFirstRefusedRecordInOrder(t *testing.T) {
 		}
 		return nil
 	}
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.ErrorContains(t, err, fmt.Sprintf("row %d:", first))
 	require.ErrorContains(t, err, "codec dagql_test.Transfer")
 }
@@ -262,9 +263,9 @@ func TestMergeValuesCancelledBeforeAFailingRecordReportsTheCancellation(t *testi
 	order, err := validateValueBundleShape(bundle)
 	require.NoError(t, err)
 	first := order[0]
-	for i := range bundle.Values {
-		if uint64(bundle.Values[i].Ordinal) != first {
-			bundle.Values[i].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":5}`)
+	for i := range bundle.Rows {
+		if uint64(bundle.Rows[i].Ordinal) != first {
+			bundle.Rows[i].Record.Envelope.ObjectJSON = json.RawMessage(`{"text":5}`)
 		}
 	}
 
@@ -288,7 +289,7 @@ func TestMergeValuesCancelledBeforeAFailingRecordReportsTheCancellation(t *testi
 		cancel(stopped)
 		return nil
 	}
-	_, err = b.MergeValues(ctx, cloudCacheID, bundle)
+	_, err = b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.ErrorIs(t, err, stopped)
 }
 
@@ -319,7 +320,7 @@ func TestMergeReplyTimesItsWaitForTheLock(t *testing.T) {
 			b.egraphMu.Unlock()
 		}()
 	}
-	reply, err := b.MergeValues(ctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 	require.GreaterOrEqual(t, reply.LockWait, held)

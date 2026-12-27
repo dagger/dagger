@@ -6,14 +6,12 @@ import (
 	"encoding/json"
 
 	"github.com/klauspost/compress/zstd"
-
-	"github.com/dagger/dagger/dagql"
 )
 
-// decodeBundle decodes the JSON of the zstd frame part into bundle. Before
+// decodeBundle decodes the JSON of the zstd frame part into bundle, a *Bundle. Before
 // Go 1.27, or without json v2, the frame is decompressed whole and then
 // unmarshaled.
-func decodeBundle(dec *zstd.Decoder, part []byte, bundle *dagql.ValueBundle) error {
+func decodeBundle(dec *zstd.Decoder, part []byte, bundle any) error {
 	raw, err := dec.DecodeAll(part, nil)
 	if err != nil {
 		return err

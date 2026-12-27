@@ -1,6 +1,5 @@
 {
   "Bundle": {
-    "version": 18,
     "roots": [
       {
         "ordinal": 5
@@ -401,7 +400,8 @@
         },
         "state": "completed",
         "value": {
-          "kind": "directory"
+          "kind": "directory",
+          "record": {}
         },
         "chain": {
           "layers": [
@@ -460,7 +460,8 @@
         },
         "state": "completed",
         "value": {
-          "kind": "directory"
+          "kind": "directory",
+          "record": {}
         },
         "chain": {
           "layers": [
@@ -560,7 +561,9 @@
         "state": "completed",
         "value": {
           "kind": "file",
-          "path": "/pkg.test"
+          "record": {
+            "path": "/pkg.test"
+          }
         },
         "chain": {
           "layers": [
@@ -590,7 +593,9 @@
         "state": "completed",
         "value": {
           "kind": "file",
-          "path": "/pkg.test"
+          "record": {
+            "path": "/pkg.test"
+          }
         },
         "chain": {
           "layers": [
@@ -616,7 +621,9 @@
         "state": "completed",
         "value": {
           "kind": "file",
-          "path": "/pkg.test"
+          "record": {
+            "path": "/pkg.test"
+          }
         },
         "chain": {
           "layers": [
@@ -642,7 +649,9 @@
         "state": "completed",
         "value": {
           "kind": "file",
-          "path": "/cli"
+          "record": {
+            "path": "/cli"
+          }
         },
         "chain": {
           "layers": [
@@ -667,7 +676,8 @@
         },
         "state": "completed",
         "value": {
-          "kind": "directory"
+          "kind": "directory",
+          "record": {}
         },
         "prefix": {
           "ordinal": 5,
@@ -689,7 +699,8 @@
         },
         "state": "completed",
         "value": {
-          "kind": "directory"
+          "kind": "directory",
+          "record": {}
         },
         "prefix": {
           "ordinal": 5,
@@ -711,7 +722,8 @@
         },
         "state": "completed",
         "value": {
-          "kind": "directory"
+          "kind": "directory",
+          "record": {}
         },
         "prefix": {
           "ordinal": 9,
@@ -733,7 +745,8 @@
         },
         "state": "completed",
         "value": {
-          "kind": "directory"
+          "kind": "directory",
+          "record": {}
         },
         "prefix": {
           "ordinal": 9,

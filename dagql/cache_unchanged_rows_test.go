@@ -44,7 +44,7 @@ func TestAnEngineDoesNotTeachAgainARecordItMergedUnchanged(t *testing.T) {
 	require.Equal(t, 2, again.Rows.Unchanged, "the same records at the same stamps teach nothing again")
 
 	other := bundle
-	other.SenderCache = bundle.SenderCache + "1"
+	other.Store = bundle.Store + "1"
 	restarted := unchangedRowsTestLand(t, engineCtx, engine, other)
 	require.Equal(t, 2, restarted.Rows.Kept)
 	require.Zero(t, restarted.Rows.Unchanged, "another store's stamps compare with none of these")
@@ -52,7 +52,7 @@ func TestAnEngineDoesNotTeachAgainARecordItMergedUnchanged(t *testing.T) {
 	// again, and noted once more.
 	unchangedRowsTestLand(t, engineCtx, engine, bundle)
 	nameless := bundle
-	nameless.SenderCache = ""
+	nameless.Store = ""
 	require.Zero(t, unchangedRowsTestLand(t, engineCtx, engine, nameless).Rows.Unchanged, "stamps of a store with no name compare with none")
 	require.Zero(t, unchangedRowsTestLand(t, engineCtx, engine, bundle).Rows.Unchanged, "nor are they noted")
 
@@ -63,8 +63,8 @@ func TestAnEngineDoesNotTeachAgainARecordItMergedUnchanged(t *testing.T) {
 
 	var rEngine uint64
 	for _, value := range changed.Values {
-		for _, sent := range bundle.Values {
-			if sent.Ordinal == value.Ordinal && sent.SenderNumber == r {
+		for _, sent := range bundle.Rows {
+			if sent.Ordinal == value.Ordinal && sent.Number == r {
 				rEngine = value.Number
 			}
 		}
@@ -88,7 +88,7 @@ func TestAnUnchangedRecordStillTeachesTheCallsItComesWith(t *testing.T) {
 	fileA, fileB := a.store.bundle(a.number), a.store.bundle(a.number)
 	require.Len(t, fileA.Calls, 2, "both calls return the one entry")
 	fileA.Calls, fileB.Calls = fileA.Calls[:1], fileB.Calls[1:]
-	require.Len(t, fileA.Values, 1)
+	require.Len(t, fileA.Rows, 1)
 
 	engineCtx, engine, srv := transferTestCache(t)
 	unchangedRowsTestLand(t, engineCtx, engine, fileA)

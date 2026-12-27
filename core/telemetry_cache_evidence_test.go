@@ -718,11 +718,11 @@ func TestRecordCacheEvidenceMappingRemoteLookup(t *testing.T) {
 		lookup  string
 		want    map[string]string
 	}{
-		{outcome: dagql.CacheOutcomeExecuted, lookup: dagql.RemoteLookupQueued, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "queued"}},
-		{outcome: dagql.CacheOutcomeExecuted, lookup: dagql.RemoteLookupAsked, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "asked"}},
-		{outcome: dagql.CacheOutcomeExecuted, lookup: dagql.RemoteLookupDropped, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "dropped"}},
+		{outcome: dagql.CacheOutcomeExecuted, lookup: telemetryattrs.CacheMissRemoteLookupQueued, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "queued"}},
+		{outcome: dagql.CacheOutcomeExecuted, lookup: telemetryattrs.CacheMissRemoteLookupAsked, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "asked"}},
+		{outcome: dagql.CacheOutcomeExecuted, lookup: telemetryattrs.CacheMissRemoteLookupDropped, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "dropped"}},
 		{outcome: dagql.CacheOutcomeExecuted, want: map[string]string{}},
-		{outcome: dagql.CacheOutcomeJoined, lookup: dagql.RemoteLookupQueued, want: map[string]string{}},
+		{outcome: dagql.CacheOutcomeJoined, lookup: telemetryattrs.CacheMissRemoteLookupQueued, want: map[string]string{}},
 	} {
 		t.Run(string(tc.outcome)+"/"+tc.lookup, func(t *testing.T) {
 			t.Parallel()

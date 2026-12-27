@@ -7,13 +7,14 @@ import (
 	"strings"
 	"unique"
 
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/opencontainers/go-digest"
 )
 
-// validateValueBundle checks a bundle and every record's payload, and returns
-// its ordinals in dependency order.
-func validateValueBundle(bundle ValueBundle) ([]uint64, error) {
-	return checkValueBundle(bundle, false, nil)
+// validateValueBundle checks a bundle and every record's payload.
+func validateValueBundle(bundle ValueBundle) error {
+	_, err := checkValueBundle("", bundle, false, nil)
+	return err
 }
 
 // validateValueBundleShape checks a bundle as validateValueBundle does, except
@@ -21,79 +22,24 @@ func validateValueBundle(bundle ValueBundle) ([]uint64, error) {
 // and a payload is decoded only to find the parts the record's offers and
 // outputs name. The caller checks the payloads it uses.
 func validateValueBundleShape(bundle ValueBundle) ([]uint64, error) {
-	return checkValueBundle(bundle, true, nil)
+	checked, err := checkValueBundle("", bundle, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	return checked.order, nil
 }
 
-// ResolveChainPrefixes gives each of the bundle's outputs that names a chain
-// prefix its chain, in place: the first layers of the chain of the output it
-// names, which the two share, with that chain's addresses, packs and renewal
-// key for them. It refuses a prefix that names no output of the
-// bundle carrying a chain, takes more layers than that chain has or none, or
-// sits on an output that carries a chain too. First, each output that names
-// its chain's layers in the bundle's list gets them (resolveSharedLayers).
-func ResolveChainPrefixes(bundle *ValueBundle) error {
-	if err := resolveSharedLayers(bundle); err != nil {
-		return err
-	}
-	chains := map[string]*OfferedChain{}
-	for _, output := range bundle.Outputs {
-		if output.Chain == nil {
-			continue
-		}
-		key, err := partAddressKey(output.Address)
-		if err != nil {
-			return err
-		}
-		chains[fmt.Sprintf("%d:%s", output.Ordinal, key)] = output.Chain
-	}
-	for i := range bundle.Outputs {
-		output := &bundle.Outputs[i]
-		prefix := output.Prefix
-		if prefix == nil {
-			continue
-		}
-		if output.Chain != nil {
-			return fmt.Errorf("output %d has both a chain and a prefix", output.Ordinal)
-		}
-		key, err := partAddressKey(prefix.Address)
-		if err != nil {
-			return err
-		}
-		chain := chains[fmt.Sprintf("%d:%s", prefix.Ordinal, key)]
-		if chain == nil {
-			return fmt.Errorf("output %d's prefix names no output %d:%s with a chain", output.Ordinal, prefix.Ordinal, key)
-		}
-		if prefix.Layers < 1 || prefix.Layers > len(chain.Layers) {
-			return fmt.Errorf("output %d's prefix takes %d of a chain of %d layers", output.Ordinal, prefix.Layers, len(chain.Layers))
-		}
-		// The full slice expression caps the prefix's layers at its own, so
-		// an append to them can't write over the chain's. The layers are the
-		// chain's blobs, so the prefix reads them as the chain does: at the
-		// chain's addresses and packs, renewed by its key.
-		resolved := &OfferedChain{Layers: chain.Layers[:prefix.Layers:prefix.Layers], RenewalKey: chain.RenewalKey}
-		for _, layer := range resolved.Layers {
-			blob := layer.Descriptor.Digest
-			if address, ok := chain.Addresses[blob]; ok {
-				if resolved.Addresses == nil {
-					resolved.Addresses = map[digest.Digest]BlobAddress{}
-				}
-				resolved.Addresses[blob] = address
-			}
-			if pack, ok := chain.Packs[blob]; ok {
-				if resolved.Packs == nil {
-					resolved.Packs = map[digest.Digest]digest.Digest{}
-				}
-				resolved.Packs[blob] = pack
-			}
-		}
-		output.Chain = resolved
-		output.Prefix = nil
-	}
-	return nil
+// checkedBundle is what the check of a bundle found: its ordinals in dependency
+// order, and the values of its outputs, each at its output's place, the zero value
+// for an output that has none.
+type checkedBundle struct {
+	order  []uint64
+	values []SnapshotValue
 }
 
 // checkValueBundle checks a bundle as validateValueBundle does, or, with
-// shapeOnly, as validateValueBundleShape does. declared has,
+// shapeOnly, as validateValueBundleShape does. from is the cache that sent it,
+// which decides the numbers its records have (recordDependencies). declared has,
 // for each row whose record carries its parts (TransferredValue.Parts), the
 // parts it declares: its outputs are checked against those parts, without
 // mapping them from its payload. Only an engine has a declared, and with
@@ -101,10 +47,7 @@ func ResolveChainPrefixes(bundle *ValueBundle) error {
 // without its payloads' JSON (validateUnpreparedRecordShape).
 //
 //nolint:gocyclo // one check per bundle field and record kind; splitting hides the order of the checks
-func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]declaredPart) ([]uint64, error) {
-	if bundle.Version != ValueBundleVersion {
-		return nil, fmt.Errorf("unsupported value bundle version %d", bundle.Version)
-	}
+func checkValueBundle(from CacheID, bundle ValueBundle, shapeOnly bool, declared map[uint64][]declaredPart) (*checkedBundle, error) {
 	// An output that names its chain's layers by place in the bundle's list,
 	// as an output of a bundle the Cloud builds does, is checked by
 	// its places, each layer they name once (checkListedLayers). A prefix
@@ -113,7 +56,7 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]
 	// bundle as it was.
 	if slices.ContainsFunc(bundle.Outputs, func(output TransferredOutput) bool { return output.Prefix != nil }) {
 		bundle.Outputs = slices.Clone(bundle.Outputs)
-		if err := ResolveChainPrefixes(&bundle); err != nil {
+		if err := protocol.ResolveChainPrefixes(&bundle); err != nil {
 			return nil, err
 		}
 	} else if err := checkListedLayers(bundle); err != nil {
@@ -122,29 +65,25 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]
 	if len(bundle.Roots) == 0 {
 		return nil, fmt.Errorf("bundle has no roots")
 	}
-	rows := make(bundleRows, len(bundle.Values)+1)
+	rows := make(bundleRows, len(bundle.Rows)+1)
 	senders := transferSenders(bundle)
-	sent := make(map[uint64]bool, len(bundle.Values))
-	for i := range bundle.Values {
-		row := &bundle.Values[i]
+	sent := make(map[uint64]bool, len(bundle.Rows))
+	for i := range bundle.Rows {
+		row := &bundle.Rows[i]
 		id := uint64(row.Ordinal)
-		if id == 0 || id > uint64(len(bundle.Values)) {
+		if id == 0 || id > uint64(len(bundle.Rows)) {
 			return nil, fmt.Errorf("invalid ordinal %d", id)
 		}
 		if rows[id] != nil {
 			return nil, fmt.Errorf("duplicate ordinal %d", id)
 		}
-		if row.SenderNumber == 0 {
+		if row.Number == 0 {
 			return nil, fmt.Errorf("row %d: no sender number", id)
 		}
-		if sent[row.SenderNumber] {
-			return nil, fmt.Errorf("row %d: duplicate sender number %d", id, row.SenderNumber)
+		if sent[row.Number] {
+			return nil, fmt.Errorf("row %d: duplicate sender number %d", id, row.Number)
 		}
-		sent[row.SenderNumber] = true
-		// A record names itself and its references by the sender's numbers.
-		if row.Record.ResultID != row.SenderNumber {
-			return nil, fmt.Errorf("row %d: record %d is not its sender number %d", id, row.Record.ResultID, row.SenderNumber)
-		}
+		sent[row.Number] = true
 		if row.Held != "" {
 			if err := validateHeldRow(*row); err != nil {
 				return nil, fmt.Errorf("row %d: %w", id, err)
@@ -162,7 +101,14 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]
 				validate = validateUnpreparedRecordShape
 			}
 		}
-		if err := validate(row.Record, senders.dependencies(row.DependencyIDs)); err != nil {
+		if slices.Contains(row.Contents, "") {
+			return nil, fmt.Errorf("row %d: empty content digest", id)
+		}
+		deps, err := recordDependencies(from, row, senders)
+		if err == nil {
+			err = validate(row.Record, deps)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("row %d: %w", id, err)
 		}
 		rows[id] = row
@@ -185,7 +131,7 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]
 		}
 	}
 	for i, list := range bundle.InputDigests {
-		if err := checkTransferredClass(list); err != nil {
+		if err := protocol.CheckClass(list); err != nil {
 			return nil, fmt.Errorf("input list %d: %w", i+1, err)
 		}
 	}
@@ -274,7 +220,8 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]
 	}
 	outputDeps := map[uint64][]uint64{}
 	described := map[string]bool{}
-	for _, output := range bundle.Outputs {
+	values, records := make([]SnapshotValue, len(bundle.Outputs)), partValueRecords{}
+	for i, output := range bundle.Outputs {
 		id := uint64(output.Ordinal)
 		row, ok := rows.get(id)
 		if !ok {
@@ -305,18 +252,23 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]
 		if slots[composite] {
 			return nil, fmt.Errorf("duplicate offer description %s", composite)
 		}
+		if output.Value != nil {
+			if values[i], err = records.snapshotValue(*output.Value); err != nil {
+				return nil, fmt.Errorf("%s: %w", composite, err)
+			}
+		}
 		if !held {
-			if err := checkListedOutputPart(output, part, bundle.Layers); err != nil {
+			if err := checkOutputPart(output, values[i], part, bundle.Layers); err != nil {
 				return nil, fmt.Errorf("%s: %w", composite, err)
 			}
 		}
 		if output.Value != nil {
-			if err := validateSnapshotValue(*output.Value); err != nil {
+			if err := validateSnapshotValue(values[i]); err != nil {
 				return nil, err
 			}
 			for _, service := range output.Value.Services {
-				if _, ok := rows.get(service.ServiceResultID); !ok {
-					return nil, fmt.Errorf("output refers to missing service %d", service.ServiceResultID)
+				if _, ok := rows.get(service); !ok {
+					return nil, fmt.Errorf("output refers to missing service %d", service)
 				}
 			}
 		}
@@ -347,13 +299,17 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]
 		}
 		outputDeps[id] = append(outputDeps[id], output.Owner.DependencyIDs...)
 	}
-	return bundleClosure(bundle, rows, func(id uint64, row *TransferredValue) []uint64 {
+	order, err := bundleClosure(bundle, rows, func(id uint64, row *TransferredValue) []uint64 {
 		var deps []uint64
 		for _, offer := range row.Record.Envelope.PendingOffers {
 			deps = append(deps, offer.Owner.DependencyIDs...)
 		}
 		return append(deps, outputDeps[id]...)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &checkedBundle{order: order, values: values}, nil
 }
 
 // bundleClosure returns the ordinals of the roots' closure in dependency
@@ -377,13 +333,16 @@ func bundleClosure(bundle ValueBundle, rows bundleRows, edges func(id uint64, ro
 			return nil
 		}
 		seen[id] = 1
-		deps := row.DependencyIDs
-		if edges != nil {
-			deps = append(slices.Clone(deps), edges(id, row)...)
-		}
-		for _, id := range deps {
-			if err := walk(id); err != nil {
+		for _, dep := range row.Deps {
+			if err := walk(uint64(dep)); err != nil {
 				return err
+			}
+		}
+		if edges != nil {
+			for _, dep := range edges(id, row) {
+				if err := walk(dep); err != nil {
+					return err
+				}
 			}
 		}
 		seen[id] = 2
@@ -401,22 +360,28 @@ func bundleClosure(bundle ValueBundle, rows bundleRows, edges func(id uint64, ro
 			return nil, err
 		}
 	}
-	if len(seen) != len(bundle.Values) {
+	if len(seen) != len(bundle.Rows) {
 		return nil, fmt.Errorf("bundle contains rows outside its root closure")
 	}
 	return order, nil
 }
 
 // validateHeldRow checks a held row: a recipe digest, in its algorithm:encoded
-// form (recipes are xxh3, which go-digest doesn't validate), and nothing a
-// record would carry but its ordinal. Its dependencies are checked as any
-// row's are.
+// form (recipes are xxh3, which go-digest doesn't validate), and neither a
+// record nor anything that says more of one. Its dependencies are checked as
+// any row's are.
 func validateHeldRow(row TransferredValue) error {
 	if algorithm, encoded, ok := strings.Cut(string(row.Held), ":"); !ok || algorithm == "" || encoded == "" {
 		return fmt.Errorf("held recipe %q is not a digest", row.Held)
 	}
-	if row.Record.Call != nil || len(row.Record.SnapshotLinks) > 0 || !reflect.ValueOf(row.Record.Envelope).IsZero() {
+	if !reflect.ValueOf(row.Record).IsZero() {
 		return fmt.Errorf("held row carries a record")
+	}
+	if len(row.DepNumbers) > 0 {
+		return fmt.Errorf("held row carries a record's numbers")
+	}
+	if len(row.Contents) > 0 {
+		return fmt.Errorf("held row carries content digests")
 	}
 	if len(row.Reads) > 0 {
 		return fmt.Errorf("held row carries reads")
@@ -424,19 +389,14 @@ func validateHeldRow(row TransferredValue) error {
 	return nil
 }
 
-// checkOutputPart checks an output against the part its row's record has at
-// the output's address: the same state, or a completed output of a part the
-// record has pending; and an output with a chain, which becomes an offer,
-// only of a pending part, and as an offer the part takes.
-func checkOutputPart(output TransferredOutput, part CapturedCodecOutput) error {
-	return checkListedOutputPart(output, part, nil)
-}
-
-// checkListedOutputPart is checkOutputPart for an output of a bundle whose
-// list of layers is listed: an output that names its chain's layers by
-// place there is checked by those places (validateListedOffer), whose
-// layers checkListedLayers checked.
-func checkListedOutputPart(output TransferredOutput, part CapturedCodecOutput, listed []BundleLayer) error {
+// checkOutputPart checks an output, whose value is value, against the part its
+// row's record has at the output's address: the same state, or a completed output
+// of a part the record has pending; and an output with a chain, which becomes an
+// offer, only of a pending part, and as an offer the part takes. An output that
+// names its chain's layers by place in its bundle's list, which is listed, is
+// checked by those places (validateListedOffer), whose layers checkListedLayers
+// checked.
+func checkOutputPart(output TransferredOutput, value SnapshotValue, part CapturedCodecOutput, listed []BundleLayer) error {
 	if output.State != part.State && (part.State != "pending" || output.State != "completed") {
 		return fmt.Errorf("output state differs from recorded part: %s against %s", output.State, part.State)
 	}
@@ -446,7 +406,7 @@ func checkListedOutputPart(output TransferredOutput, part CapturedCodecOutput, l
 	if part.State != "pending" {
 		return fmt.Errorf("offer at final output")
 	}
-	offer := PersistedPartOffer{Address: output.Address, Value: *output.Value, Chain: *output.Chain, Owner: *output.Owner}
+	offer := PersistedPartOffer{Address: output.Address, Value: value, Chain: *output.Chain, Owner: *output.Owner}
 	if output.Layers != nil {
 		return validateListedOffer(offer, part, output.Layers, listed)
 	}
@@ -481,7 +441,7 @@ func checkListedLayers(bundle ValueBundle) error {
 		if named == nil || !named[place] {
 			continue
 		}
-		if err := validateExportLayer(listed.Layer); err != nil {
+		if err := protocol.ValidateExportLayer(listed.Layer); err != nil {
 			return err
 		}
 		if listed.Pack != "" {
@@ -491,22 +451,6 @@ func checkListedLayers(bundle ValueBundle) error {
 		}
 	}
 	return nil
-}
-
-// checkHeldPart checks a part an export puts on a held row against the
-// Cloud's own copy of that part, the row's recipe's current entry's
-// (CheckHeldOutputs). The row's recipe is the copy's, so the two are
-// interchangeable: a part the row says is pending is held by a copy that has
-// it completed, which holds everything still to come of it, as long as the
-// row puts nothing on it to store. Every other part is checked as a bundle
-// checks an output against its own record (checkOutputPart): an upload onto
-// a completed part, and a part in any other state than the copy's, don't
-// hold.
-func checkHeldPart(output TransferredOutput, part CapturedCodecOutput) error {
-	if output.State == "pending" && part.State == "completed" && output.Chain == nil && output.Value == nil && output.Owner == nil {
-		return nil
-	}
-	return checkOutputPart(output, part)
 }
 
 // transferIdentityPlan is a merged row's identity, as its merge's private
@@ -523,17 +467,17 @@ type transferIdentityPlan struct {
 }
 
 // transferSenderNumbers maps a bundle's ordinals to its rows' sender numbers.
-// A transferred record names itself and every row it references by the
-// sender's entry numbers, as the sender stores it: everything else in the
+// A record that its own cache sends names itself and every row it references by
+// that cache's entry numbers, as the cache stores it: everything else in the
 // bundle, the rows' dependencies, roots, outputs and calls, names rows by
 // ordinal.
 type transferSenderNumbers map[uint64]uint64
 
 // transferSenders returns the bundle's ordinals' sender numbers.
 func transferSenders(bundle ValueBundle) transferSenderNumbers {
-	senders := make(transferSenderNumbers, len(bundle.Values))
-	for _, row := range bundle.Values {
-		senders[uint64(row.Ordinal)] = row.SenderNumber
+	senders := make(transferSenderNumbers, len(bundle.Rows))
+	for _, row := range bundle.Rows {
+		senders[uint64(row.Ordinal)] = row.Number
 	}
 	return senders
 }
@@ -541,12 +485,89 @@ func transferSenders(bundle ValueBundle) transferSenderNumbers {
 // dependencies returns a row's dependencies, ordinals, as the sender numbers
 // its record's references name them by; one no row has becomes 0, which
 // validation refuses.
-func (s transferSenderNumbers) dependencies(deps []uint64) []uint64 {
+func (s transferSenderNumbers) dependencies(deps []TransferOrdinal) []uint64 {
 	out := make([]uint64, len(deps))
 	for i, dep := range deps {
-		out[i] = s[dep]
+		out[i] = s[uint64(dep)]
 	}
 	return out
+}
+
+// recordDependencies returns the numbers that a row's record has for the rows
+// it can refer to, all of which are dependencies of the row. An engine's records
+// have the engine's own numbers, its rows'. The Cloud doesn't read a record: it
+// sends it as it got it, under a number of its own, and says in DepNumbers what
+// the record calls each of the row's dependencies, or 0 for one that the record
+// doesn't refer to.
+func recordDependencies(from CacheID, row *TransferredValue, senders transferSenderNumbers) ([]uint64, error) {
+	if from != cloudCacheID {
+		if row.Record.ResultID != row.Number {
+			return nil, fmt.Errorf("record %d is not its sender number %d", row.Record.ResultID, row.Number)
+		}
+		if len(row.DepNumbers) > 0 {
+			return nil, fmt.Errorf("numbers of dependencies, which only the Cloud sends")
+		}
+		if len(row.Contents) > 0 {
+			return nil, fmt.Errorf("content digests beside the record, which only the Cloud sends")
+		}
+		return senders.dependencies(row.Deps), nil
+	}
+	if len(row.DepNumbers) != len(row.Deps) {
+		return nil, fmt.Errorf("%d numbers for %d dependencies", len(row.DepNumbers), len(row.Deps))
+	}
+	if slices.Contains(row.DepNumbers, row.Record.ResultID) {
+		return nil, fmt.Errorf("a dependency has the record's own number %d", row.Record.ResultID)
+	}
+	return namedDependencies(row.DepNumbers), nil
+}
+
+// namedDependencies returns those of a row's DepNumbers that are numbers: the
+// others are of dependencies that the record doesn't refer to.
+func namedDependencies(numbers []uint64) []uint64 {
+	if !slices.Contains(numbers, 0) {
+		return numbers
+	}
+	return slices.DeleteFunc(slices.Clone(numbers), func(number uint64) bool { return number == 0 })
+}
+
+// recordReferencesScan is up to how many dependencies recordReferences looks a
+// number up among without a map.
+const recordReferencesScan = 32
+
+// recordReferences returns a visitor of the references of a row's record, which
+// has each name its row by ordinal, not by the number that the record has for it,
+// and passes it to visit. Each of the row's DepNumbers is set.
+func recordReferences(row *TransferredValue, visit PersistedRefVisitor) PersistedRefVisitor {
+	place := func(number uint64) (int, bool) {
+		i := slices.Index(row.DepNumbers, number)
+		return i, i >= 0
+	}
+	if len(row.DepNumbers) > recordReferencesScan {
+		places := make(map[uint64]int, len(row.DepNumbers))
+		for i, number := range row.DepNumbers {
+			places[number] = i
+		}
+		place = func(number uint64) (int, bool) {
+			i, ok := places[number]
+			return i, ok
+		}
+	}
+	self, ordinal := row.Record.ResultID, uint64(row.Ordinal)
+	return func(ref *PersistedRef) error {
+		if ref.RecipeID != nil || ref.ResultID == 0 {
+			return nil
+		}
+		if ref.ResultID == self {
+			ref.ResultID = ordinal
+			return visit(ref)
+		}
+		i, ok := place(ref.ResultID)
+		if !ok {
+			return fmt.Errorf("transfer reference %d names no row", ref.ResultID)
+		}
+		ref.ResultID = uint64(row.Deps[i])
+		return visit(ref)
+	}
 }
 
 // bundleRows are a bundle's rows by ordinal, as checkValueBundle checks

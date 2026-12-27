@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,7 +33,7 @@ func TestRestoreValuesHoldsWhatAPartLandsUntilReleased(t *testing.T) {
 			}
 
 			bctx, b, _ := transferTestCache(t)
-			reply, err := b.RestoreValues(bctx, bundle, leave, "")
+			reply, err := b.RestoreValues(bctx, protocoltest.Download(bundle), leave, "")
 			require.NoError(t, err)
 			require.NotNil(t, reply.Release, "a restore's merge holds what it lands")
 			require.Len(t, reply.Roots, 1)
@@ -56,20 +57,20 @@ func TestRestoreValuesHoldsTheEntryOfAHeldRowItKeeps(t *testing.T) {
 	actx, a, asrv := transferTestCache(t)
 	p := persistedListTestResult(t, actx, a, asrv, "held-dep", &transferTestValue{Text: "dep"})
 	full := exportTestBundle(t, actx, a, p)
-	require.Len(t, full.Values, 1)
-	row := full.Values[0]
+	require.Len(t, full.Rows, 1)
+	row := full.Rows[0]
 	recipe, err := p.cacheSharedResult().loadResultCall().deriveRecipeDigest(a)
 	require.NoError(t, err)
 	held := full
-	held.Values = []TransferredValue{{Ordinal: row.Ordinal, SenderNumber: row.SenderNumber, SenderReplacements: row.SenderReplacements, Record: PersistedRecord{ResultID: row.SenderNumber}, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}}
+	held.Rows = []TransferredValue{{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}}
 	leave := []TransferOrdinal{row.Ordinal}
 
 	bctx, b, _ := transferTestCache(t)
-	first, err := b.RestoreValues(bctx, full, leave, "")
+	first, err := b.RestoreValues(bctx, protocoltest.Download(full), leave, "")
 	require.NoError(t, err)
 	require.Len(t, first.Roots, 1)
 	number := first.Roots[0].Number
-	second, err := b.RestoreValues(bctx, held, leave, "")
+	second, err := b.RestoreValues(bctx, protocoltest.Download(held), leave, "")
 	require.NoError(t, err)
 	require.True(t, second.Committed)
 	require.Equal(t, 1, second.Rows.Held, "the part's row is a held row that merge keeps")
@@ -89,7 +90,7 @@ func TestMergeValuesHoldsNothing(t *testing.T) {
 	r := persistedListTestResult(t, actx, a, asrv, "plain-root", &transferTestValue{Text: "root"})
 	bundle := exportTestBundle(t, actx, a, r)
 	bctx, b, _ := transferTestCache(t)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Nil(t, reply.Release)
 }

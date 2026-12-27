@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/stretchr/testify/require"
 )
@@ -18,7 +19,7 @@ func TestValueTransferPersistence(t *testing.T) {
 	bundle := cloudTestBundle(t, ctx, a, root)
 	path := filepath.Join(t.TempDir(), "b.db")
 	bctx, b, _ := persistedListTestCache(t, path)
-	mappingReply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	mappingReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	mapping := mappingReply.Imported()
 	require.NoError(t, err)
 	require.NoError(t, b.Close(bctx))
@@ -41,7 +42,7 @@ func TestValueTransferPersistence(t *testing.T) {
 	require.NotContains(t, string(raw), "owner_id")
 	require.NotContains(t, string(raw), "origin_result_id")
 	cctx, c, _ := transferTestCache(t)
-	thirdReply, err := c.MergeValues(cctx, cloudCacheID, forwarded)
+	thirdReply, err := c.MergeValues(cctx, cloudCacheID, protocoltest.Download(forwarded))
 	third := thirdReply.Imported()
 	require.NoError(t, err)
 	require.Len(t, third, 1)

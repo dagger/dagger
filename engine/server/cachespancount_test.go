@@ -22,6 +22,12 @@ import (
 	"github.com/dagger/dagger/engine/telemetryattrs"
 )
 
+// reportedID is cache's ID as the engine tells it to others, "<id>@<pool>",
+// the pool being "<engine version>+r<bundle version>".
+func reportedID(cache *dagql.Cache) string {
+	return fmt.Sprintf("%s@%s+r%d", cache.Identity().ID, engine.Version, dagql.ValueBundleVersion)
+}
+
 // A session's spans and logs name the engine instance, the session and the
 // engine's cache with its generation.
 func TestSessionResourcesNameSessionAndCache(t *testing.T) {
@@ -40,14 +46,14 @@ func TestSessionResourcesNameSessionAndCache(t *testing.T) {
 		require.NoError(t, err)
 		requireResourceAttr(t, res.Set(), string(semconv.ServiceInstanceIDKey), "instance-1")
 		requireResourceAttr(t, res.Set(), telemetryattrs.EngineSessionAttr, "session-1")
-		requireResourceAttr(t, res.Set(), telemetryattrs.EngineCacheAttr, identity.ID+"/1")
+		requireResourceAttr(t, res.Set(), telemetryattrs.EngineCacheAttr, reportedID(cache)+"/1")
 		_, isCloud := res.Set().Value(attribute.Key(telemetryattrs.CloudEngineAttr))
 		require.Equal(t, cloudEngine, isCloud)
 	}
 	res, err := withSessionResource(telemetry.Resource, attrs)
 	require.NoError(t, err)
 	requireResourceAttr(t, res.Set(), telemetryattrs.EngineSessionAttr, "session-1")
-	requireResourceAttr(t, res.Set(), telemetryattrs.EngineCacheAttr, identity.ID+"/1")
+	requireResourceAttr(t, res.Set(), telemetryattrs.EngineCacheAttr, reportedID(cache)+"/1")
 
 	// A cache without persistence has no identity to name.
 	memory, err := dagql.NewCache(t.Context(), "", nil, nil)
@@ -69,7 +75,6 @@ func TestSessionResourcesNameRemoteCache(t *testing.T) {
 	cache, err := dagql.NewCache(t.Context(), filepath.Join(t.TempDir(), "cache.db"), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
-	identity := cache.Identity()
 
 	for _, tc := range []struct {
 		name    string
@@ -85,7 +90,7 @@ func TestSessionResourcesNameRemoteCache(t *testing.T) {
 		logs, err := withSessionResource(telemetry.Resource, attrs)
 		require.NoError(t, err)
 		for kind, res := range map[string]*resource.Resource{"spans": spans, "logs": logs} {
-			requireResourceAttr(t, res.Set(), telemetryattrs.EngineCacheAttr, identity.ID+"/1")
+			requireResourceAttr(t, res.Set(), telemetryattrs.EngineCacheAttr, reportedID(cache)+"/1")
 			// The name a reader of the telemetry selects on.
 			value, named := res.Set().Value(attribute.Key("dagger.io/engine.remote_cache"))
 			if tc.adapter == nil {

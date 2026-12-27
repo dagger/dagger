@@ -3,11 +3,11 @@ package dagql
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -88,7 +88,7 @@ func (h *readTransferTest) merge(bundle ValueBundle) (*Cache, uint64) {
 	var sent ValueBundle
 	require.NoError(h.t, json.Unmarshal(raw, &sent))
 	ctx, b, _ := transferTestCache(h.t)
-	reply, err := b.MergeValues(ctx, cloudCacheID, sent)
+	reply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(sent))
 	require.NoError(h.t, err)
 	merged := reply.Imported()
 	require.Len(h.t, merged, 1)
@@ -108,8 +108,8 @@ func TestReadsTravelWithTheEntryTheirCallsMade(t *testing.T) {
 	h.index(false, "another call's")
 
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-	require.Len(t, bundle.Values, 1)
-	require.Len(t, bundle.Values[0].Reads, 2, "the entry carries the reads of the calls that made it, not of a call it answered")
+	require.Len(t, bundle.Rows, 1)
+	require.Len(t, bundle.Rows[0].Reads, 2, "the entry carries the reads of the calls that made it, not of a call it answered")
 
 	b, number := h.merge(bundle)
 	for answer, own := range map[string]bool{"one": true, "two": true, "another call's": false} {
@@ -144,20 +144,17 @@ func TestTheReadsOfCallsThatReturnedAnEntryTravelWithIt(t *testing.T) {
 	_, err := h.a.GetOrInitCall(h.ctx, "test-session", h.srv, &CallRequest{ResultCall: frame, IsPersistable: true},
 		func(context.Context) (AnyResult, error) { return h.value, nil })
 	require.NoError(t, err)
-	pb, err := frame.callPB(h.a)
-	require.NoError(t, err)
-	id, err := callIdentityFromPB(pb)
-	require.NoError(t, err)
+	returned := testStoreRowOf(t, h.a, "", frame).Call
 	h.index(true, "own")
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	steps, err := encodeReadPlan(h.plan)
 	require.NoError(t, err)
-	sent := TransferredCall{Value: bundle.Values[0].Ordinal, Self: id.self, Recipe: id.recipe, Extras: id.extras, Field: id.field}
-	for _, in := range id.inputs {
+	sent := TransferredCall{Value: bundle.Rows[0].Ordinal, Self: returned.Self, Recipe: returned.Recipe, Extras: returned.Extras}
+	for _, in := range returned.Inputs {
 		bundle.InputDigests = append(bundle.InputDigests, []string{in.String()})
 		sent.Inputs = append(sent.Inputs, len(bundle.InputDigests))
 	}
-	bundle.Values[0].ReturnedReads = []TransferredRead{{
+	bundle.Rows[0].ReturnedReads = []TransferredRead{{
 		Base:    h.base,
 		Plan:    h.plan.Digest,
 		Steps:   steps,
@@ -210,15 +207,15 @@ func TestAMergeLeavesOutReadsItCannotMake(t *testing.T) {
 			h.index(true, "bad")
 			h.index(true, "good")
 			bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-			require.Len(t, bundle.Values[0].Reads, 2)
+			require.Len(t, bundle.Rows[0].Reads, 2)
 			// the record of "bad" is the one the fault is given to
 			bad := 0
-			for i, read := range bundle.Values[0].Reads {
+			for i, read := range bundle.Rows[0].Reads {
 				if read.Answers[0][0] == readTransferAnswer("bad") {
 					bad = i
 				}
 			}
-			fault(&bundle.Values[0].Reads[bad])
+			fault(&bundle.Rows[0].Reads[bad])
 
 			b, _ := h.merge(bundle)
 			require.Len(t, h.find(b, "good"), 1, "the record that is whole is indexed")
@@ -247,13 +244,13 @@ func TestAnExpiredRowBringsNoReads(t *testing.T) {
 			transferTestDependency(h.a, h.ctx, root, h.value)
 			bundle := exportTestBundle(t, h.ctx, h.a, root)
 			carried := 0
-			for i := range bundle.Values {
-				if bundle.Values[i].SenderNumber != uint64(h.target().id) {
+			for i := range bundle.Rows {
+				if bundle.Rows[i].Number != uint64(h.target().id) {
 					continue
 				}
-				carried = len(bundle.Values[i].Reads)
+				carried = len(bundle.Rows[i].Reads)
 				if expired {
-					bundle.Values[i].ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
+					bundle.Rows[i].ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
 				}
 			}
 			require.Equal(t, 1, carried, "the dependency carries its reads whether or not it has expired")
@@ -279,7 +276,7 @@ func TestAnEntrysReadsAreSentInOneOrder(t *testing.T) {
 		}
 		bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 		var answers [][][]string
-		for _, read := range bundle.Values[0].Reads {
+		for _, read := range bundle.Rows[0].Reads {
 			answers = append(answers, read.Answers)
 		}
 		return answers
@@ -299,8 +296,8 @@ func TestAnEntryMergedWithItsReadsIsUnchangedAtTheNextMerge(t *testing.T) {
 	h.index(true, "one")
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	// The Cloud sends a record at a stamp of its cache.
-	bundle.SenderCache = "cache-a"
-	bundle.Values[0].SenderStamp = 1
+	bundle.Store = "cache-a"
+	bundle.Rows[0].Stamp = 1
 
 	ctx, b, _ := transferTestCache(t)
 	first := unchangedRowsTestLand(t, ctx, b, bundle)
@@ -335,7 +332,7 @@ func TestAnEntryReplacedInPlaceKeepsNoReadsOfTheValueItReplaced(t *testing.T) {
 		bundle := exportTestBundle(t, sender.ctx, sender.a, sender.value)
 
 		h := expired(t)
-		reply, err := h.a.MergeValues(h.ctx, cloudCacheID, bundle)
+		reply, err := h.a.MergeValues(h.ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.Equal(t, 1, reply.Rows.Replaced)
 		require.Len(t, h.find(h.a, "new"), 1, "the records the merge brings")
@@ -365,21 +362,6 @@ func TestAnEntryReplacedInPlaceKeepsNoReadsOfTheValueItReplaced(t *testing.T) {
 		defer h.a.egraphMu.RUnlock()
 		require.Empty(t, h.a.readIndexErrorsLocked())
 	})
-}
-
-// An engine merges only the bundles of its own version: a bundle that is the
-// version before, which has no reads, is refused.
-func TestAVersionOfAnotherBundleIsRefused(t *testing.T) {
-	t.Parallel()
-	h := newReadTransferTest(t)
-	h.index(true, "one")
-	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-	require.Equal(t, ValueBundleVersion, bundle.Version)
-
-	ctx, b, _ := transferTestCache(t)
-	bundle.Version = ValueBundleVersion - 1
-	_, err := b.MergeValues(ctx, cloudCacheID, bundle)
-	require.ErrorContains(t, err, fmt.Sprintf("unsupported value bundle version %d", bundle.Version))
 }
 
 // An entry's reads are part of what an export carries of it, so that a
@@ -425,16 +407,16 @@ func TestAnEntryKnownBeforeItsReadsIsSentThemInFull(t *testing.T) {
 		return out
 	}
 	first := export()
-	require.Empty(t, first.Bundle.Values[0].Held)
-	require.Empty(t, first.Bundle.Values[0].Reads)
+	require.Empty(t, first.Bundle.Rows[0].Held)
+	require.Empty(t, first.Bundle.Rows[0].Reads)
 	known.Merged(first.Rows)
 
-	require.NotEmpty(t, export().Bundle.Values[0].Held, "an entry the recipient merged, unchanged, is sent held")
+	require.NotEmpty(t, export().Bundle.Rows[0].Held, "an entry the recipient merged, unchanged, is sent held")
 
 	h.index(true, "one")
 	again := export()
-	require.Empty(t, again.Bundle.Values[0].Held, "an entry whose reads came after is sent in full")
-	require.Len(t, again.Bundle.Values[0].Reads, 1)
+	require.Empty(t, again.Bundle.Rows[0].Held, "an entry whose reads came after is sent in full")
+	require.Len(t, again.Bundle.Rows[0].Reads, 1)
 }
 
 // A class travels as the digests of the answer's entry, in the order a call
@@ -524,9 +506,9 @@ func TestTheManifestDigestOfAnAnswerWithNoContentDigestTravelsWithTheRecord(t *t
 	})
 
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-	require.Len(t, bundle.Values[0].Reads, 1)
-	require.Len(t, bundle.Values[0].Reads[0].Answers, 1)
-	require.Equal(t, []string{recipe.String(), manifest.String()}, bundle.Values[0].Reads[0].Answers[0], "the recipe digest of the entry, then the manifest digest")
+	require.Len(t, bundle.Rows[0].Reads, 1)
+	require.Len(t, bundle.Rows[0].Reads[0].Answers, 1)
+	require.Equal(t, []string{recipe.String(), manifest.String()}, bundle.Rows[0].Reads[0].Answers[0], "the recipe digest of the entry, then the manifest digest")
 
 	b, number := h.merge(bundle)
 	b.egraphMu.RLock()

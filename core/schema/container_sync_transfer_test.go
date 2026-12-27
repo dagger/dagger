@@ -8,6 +8,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -70,7 +71,7 @@ func TestContainerSyncOfACompletedRecordComputesNothing(t *testing.T) {
 	recordsOnly := a.export(t, a1, ctrA)
 
 	b1 := dagql.ContextWithServer(b.session(t, "b1"), b.dag)
-	_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, recordsOnly)
+	_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(recordsOnly))
 	require.NoError(t, err)
 	ctrB := containerSyncTestCtr(t, b, b1, contents)
 	require.True(t, ctrB.HitCache(), "the other engine hits the merged container")
@@ -81,7 +82,7 @@ func TestContainerSyncOfACompletedRecordComputesNothing(t *testing.T) {
 	// computed, still says the operation completed.
 	c := newTransferTestEngine(t, salt)
 	c1 := dagql.ContextWithServer(c.session(t, "c1"), c.dag)
-	_, err = c.cache.MergeValues(c1, dagql.CloudCacheID, b.export(t, b1, ctrB))
+	_, err = c.cache.MergeValues(c1, dagql.CloudCacheID, protocoltest.Download(b.export(t, b1, ctrB)))
 	require.NoError(t, err)
 	ctrC := containerSyncTestCtr(t, c, c1, contents)
 	require.True(t, ctrC.HitCache(), "the third engine hits the second engine's record")
@@ -116,7 +117,7 @@ func TestContainerSyncLeavesOfferedPartsToTheirReader(t *testing.T) {
 		require.NotEmpty(t, exported.Chains.Entries, "the container's filesystem is offered")
 		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 		b.cache.SetPartContentSource(directoryExistsTestSource{provider})
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 
 		ctrB := containerSyncTestCtr(t, b, b1, contents)
@@ -127,7 +128,7 @@ func TestContainerSyncLeavesOfferedPartsToTheirReader(t *testing.T) {
 
 		c := newTransferTestEngine(t, salt)
 		c1 := dagql.ContextWithServer(c.session(t, "c1"), c.dag)
-		_, err = c.cache.MergeValues(c1, dagql.CloudCacheID, b.export(t, b1, ctrB))
+		_, err = c.cache.MergeValues(c1, dagql.CloudCacheID, protocoltest.Download(b.export(t, b1, ctrB)))
 		require.NoError(t, err)
 		ctrC := containerSyncTestCtr(t, c, c1, contents)
 		require.True(t, ctrC.HitCache(), "the third engine hits the second engine's record")
@@ -155,7 +156,7 @@ func TestContainerSyncOfAPendingRecordComputesIt(t *testing.T) {
 	pending := a.export(t, a1, ctrA)
 
 	b1 := dagql.ContextWithServer(b.session(t, "b1"), b.dag)
-	_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, pending)
+	_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(pending))
 	require.NoError(t, err)
 	ctrB := containerSyncTestCtr(t, b, b1, contents)
 	require.True(t, ctrB.HitCache(), "the other engine hits the merged container")

@@ -30,7 +30,7 @@ func firstUseTestSent(t *testing.T) firstUseTestSet {
 	badRes := persistedListTestResult(t, actx, a, asrv, "fu-bad", &transferTestValue{Text: "bad", Child: uint64(depRes.cacheSharedResult().id)})
 	transferTestDependency(a, actx, badRes, depRes)
 	store := newTestStore(t)
-	store.merge(exportTestBundle(t, actx, a, goodRes, badRes))
+	store.merge(uploadTestBundle(t, actx, a, goodRes, badRes))
 	set := firstUseTestSet{good: store.numberOf(a, goodRes), bad: store.numberOf(a, badRes), dep: store.numberOf(a, depRes)}
 	set.bundle = store.bundle(set.good, set.bad)
 	return set
@@ -40,11 +40,18 @@ func firstUseTestSent(t *testing.T) firstUseTestSet {
 // good record, and returns the set.
 func (set firstUseTestSet) spoil(t *testing.T) firstUseTestSet {
 	t.Helper()
+	return set.spoilNaming(t, set.good)
+}
+
+// spoilNaming has the bad record's payload name the record of the store's
+// entry number, instead of its dependency, and returns the set.
+func (set firstUseTestSet) spoilNaming(t *testing.T, number uint64) firstUseTestSet {
+	t.Helper()
 	bad := firstUseTestValue(t, set.bundle, set.bad)
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal(bad.Record.Envelope.ObjectJSON, &payload))
-	require.EqualValues(t, set.dep, payload["child"])
-	payload["child"] = set.good
+	require.EqualValues(t, firstUseTestValue(t, set.bundle, set.dep).Record.ResultID, payload["child"])
+	payload["child"] = firstUseTestValue(t, set.bundle, number).Record.ResultID
 	raw, err := json.Marshal(payload)
 	require.NoError(t, err)
 	bad.Record.Envelope.ObjectJSON = raw
@@ -65,9 +72,9 @@ func (set firstUseTestSet) spoilJSON(t *testing.T) firstUseTestSet {
 // firstUseTestValue returns the bundle's value of the store's entry number.
 func firstUseTestValue(t *testing.T, bundle ValueBundle, number uint64) *TransferredValue {
 	t.Helper()
-	for i := range bundle.Values {
-		if bundle.Values[i].SenderNumber == number {
-			return &bundle.Values[i]
+	for i := range bundle.Rows {
+		if bundle.Rows[i].Number == number {
+			return &bundle.Rows[i]
 		}
 	}
 	t.Fatalf("the bundle carries no value of entry %d", number)
@@ -167,6 +174,30 @@ func TestMergedSetWithOneBadPayloadMissesOnlyThatRecord(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnknownEntry, "the bad record's entry is gone for an export that names it")
 }
 
+// A payload that names its own record is a bad one, which is refused where the
+// record is prepared: at its first use, or as it lands if the value doesn't carry
+// its parts.
+func TestAMergedPayloadThatNamesItsOwnRecordIsRefused(t *testing.T) {
+	t.Parallel()
+	set := firstUseTestSent(t)
+	set = set.spoilNaming(t, set.bad)
+
+	ctx, engine, srv := transferTestCache(t)
+	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
+	require.NoError(t, err, "the set lands")
+	require.True(t, reply.Committed)
+	hit, _ := firstUseTestLookup(t, ctx, engine, srv, "fu-bad")
+	require.False(t, hit, "the bad record misses at its first use")
+	require.Equal(t, int64(1), engine.FirstUse().Refused)
+
+	for i := range set.bundle.Rows {
+		set.bundle.Rows[i].Parts = nil
+	}
+	ctx, engine, _ = transferTestCache(t)
+	_, err = engine.MergeValues(ctx, cloudCacheID, set.bundle)
+	require.ErrorContains(t, err, "is not a direct dependency")
+}
+
 // A record from the Cloud whose payload isn't JSON is a bad payload like any
 // other: its set lands, and only that record, refused at its first use,
 // misses.
@@ -195,9 +226,9 @@ func TestMergedSetRepliesAsPreparedSetDoes(t *testing.T) {
 	t.Parallel()
 	bundle := firstUseTestSent(t).bundle
 	prepared := bundle
-	prepared.Values = append([]TransferredValue(nil), bundle.Values...)
-	for i := range prepared.Values {
-		prepared.Values[i].Parts = nil
+	prepared.Rows = append([]TransferredValue(nil), bundle.Rows...)
+	for i := range prepared.Rows {
+		prepared.Rows[i].Parts = nil
 	}
 	merge := func(bundle ValueBundle) (MergeReply, map[string]string) {
 		ctx, engine, srv := transferTestCache(t)

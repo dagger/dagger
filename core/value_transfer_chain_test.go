@@ -16,6 +16,8 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -77,7 +79,7 @@ func TestValueTransferPartsSelectedChain(t *testing.T) {
 	require.Len(t, bundle.Outputs, 1)
 	require.NotNil(t, bundle.Outputs[0].Owner)
 	bctx, b, bsrv := transferCache(t, consumer, filepath.Join(t.TempDir(), "b.db"), "b")
-	importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, bundle)
+	importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	imported := importedReply.Imported()
 	require.NoError(t, err)
 	loaded, err := b.LoadResultByResultID(bctx, "b", bsrv, imported[0].ResultID)
@@ -90,7 +92,7 @@ func TestValueTransferPartsSelectedChain(t *testing.T) {
 	require.NoError(t, b.WithExportedValues(bctx, dagql.ValueSelection{Roots: []dagql.AnyResult{pending}}, config.RefConfig{}, func(_ context.Context, forward *dagql.ExportedValues) error {
 		require.Empty(t, forward.Chains.Entries)
 		require.Empty(t, forward.Bundle.Outputs)
-		require.Empty(t, forward.Bundle.Values[len(forward.Bundle.Values)-1].Record.Envelope.PendingOffers)
+		require.Empty(t, forward.Bundle.Rows[len(forward.Bundle.Rows)-1].Record.Envelope.PendingOffers)
 		return nil
 	}))
 }
@@ -165,7 +167,7 @@ func TestValueTransferFileLooksPastItselfTheSame(t *testing.T) {
 		return nil
 	}))
 	bctx, b, bsrv := transferCache(t, consumer, filepath.Join(t.TempDir(), "b.db"), "b")
-	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	loaded, err := b.LoadResultByResultID(bctx, "b", bsrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
@@ -446,7 +448,7 @@ func TestValueMergeChainSecondBundleLandsOnTheParent(t *testing.T) {
 			var parent dagql.AnyResult
 			leafSelection := dagql.ValueSelection{Roots: []dagql.AnyResult{p2}, Outputs: []dagql.SelectedValueOutput{{Result: p2, Address: dagql.PersistedPartAddress{Part: "fs"}}}}
 			require.NoError(t, a.WithExportedValues(actx, leafSelection, uncompressed, func(_ context.Context, ex *dagql.ExportedValues) error {
-				require.Len(t, ex.Bundle.Values, 3, "the records of the whole chain travel")
+				require.Len(t, ex.Bundle.Rows, 3, "the records of the whole chain travel")
 				require.Len(t, ex.Chains.Entries, 1, "one selected part, one chain")
 				require.Len(t, ex.Chains.Entries[0].Layers, 3, "the leaf's chain is whole")
 				require.Equal(t, []string{s2.SnapshotID()}, observed.opens, "only the leaf's snapshot is opened")
@@ -454,7 +456,7 @@ func TestValueMergeChainSecondBundleLandsOnTheParent(t *testing.T) {
 
 				leafProvider := &testutil.Provider{InfoReaderProvider: ex.Chains.Entries[0].Provider}
 				b.SetPartContentSource(partTestContentSource{leafProvider})
-				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, ex.Bundle)
+				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(ex.Bundle))
 				require.NoError(t, err)
 				leafID := reply.Imported()[0].ResultID
 				leafFrame, err := b.ResultCallByResultID(bctx, "", leafID)
@@ -496,7 +498,7 @@ func TestValueMergeChainSecondBundleLandsOnTheParent(t *testing.T) {
 			parentSelection := dagql.ValueSelection{Roots: []dagql.AnyResult{p1}, Outputs: []dagql.SelectedValueOutput{{Result: p1, Address: dagql.PersistedPartAddress{Part: "fs"}}}}
 			require.NoError(t, a.WithExportedValues(actx, parentSelection, uncompressed, func(_ context.Context, ex *dagql.ExportedValues) error {
 				require.Equal(t, []string{s1.SnapshotID()}, observed.opens)
-				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, ex.Bundle)
+				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(ex.Bundle))
 				require.NoError(t, err)
 				require.Equal(t, parentID, reply.Imported()[0].ResultID, "the second bundle lands on the same parent entry")
 				last := reply.Values[len(reply.Values)-1]
@@ -538,7 +540,7 @@ func transferOutputOrdinals(bundle dagql.ValueBundle) map[dagql.TransferOrdinal]
 // resolved to the layers of the chain it names, leaving the bundle as it was.
 func resolvedTransferOutputs(bundle dagql.ValueBundle) []dagql.TransferredOutput {
 	bundle.Outputs = slices.Clone(bundle.Outputs)
-	if err := dagql.ResolveChainPrefixes(&bundle); err != nil {
+	if err := protocol.ResolveChainPrefixes(&bundle); err != nil {
 		panic(err)
 	}
 	return bundle.Outputs
@@ -549,8 +551,8 @@ func transferOrdinalOf(t *testing.T, cache *dagql.Cache, bundle dagql.ValueBundl
 	t.Helper()
 	id, err := cache.PersistedResultID(res)
 	require.NoError(t, err)
-	for _, value := range bundle.Values {
-		if value.SenderNumber == id {
+	for _, value := range bundle.Rows {
+		if value.Number == id {
 			return value.Ordinal
 		}
 	}
@@ -582,7 +584,7 @@ func TestValueExportPrefixesOfAChainOfTen(t *testing.T) {
 	observed.opens = nil
 	selection := dagql.ValueSelection{Roots: []dagql.AnyResult{step}, Outputs: []dagql.SelectedValueOutput{{Result: step, Address: dagql.PersistedPartAddress{Part: "fs"}}}}
 	require.NoError(t, cache.WithExportedValues(ctx, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, ex *dagql.ExportedValues) error {
-		require.Len(t, ex.Bundle.Values, 10)
+		require.Len(t, ex.Bundle.Rows, 10)
 		require.Len(t, ex.Chains.Entries, 1, "only the selected part is a chain to upload")
 		require.Equal(t, []string{snapshot.SnapshotID()}, observed.opens, "only the tenth step's snapshot is opened")
 		require.Positive(t, ex.ChainTime, "the time opening the chain took")
@@ -698,23 +700,22 @@ func TestAnAbsentPartOfASentRecordIsAbsent(t *testing.T) {
 	child.Config.WorkingDir = "/child"
 	root := attachDelegationChild(t, ctx, a, srv, "a", "withWorkdir", ctr, child)
 	var bundle dagql.ValueBundle
-	require.NoError(t, a.WithExportedValues(ctx, dagql.ValueSelection{Roots: []dagql.AnyResult{root}}, config.RefConfig{}, func(_ context.Context, ex *dagql.ExportedValues) error {
+	require.NoError(t, a.WithExportedValues(ctx, dagql.ValueSelection{Roots: []dagql.AnyResult{root}, ForStore: true}, config.RefConfig{}, func(_ context.Context, ex *dagql.ExportedValues) error {
 		bundle = ex.Bundle
 		return nil
 	}))
 
-	sent, err := dagql.ReadSentValues(bundle)
-	require.NoError(t, err)
-	record, err := sent.Record(sent.Place(transferOrdinalOf(t, a, bundle, ctr)), func(ordinal dagql.TransferOrdinal) uint64 { return uint64(ordinal) })
-	require.NoError(t, err)
+	ordinal := transferOrdinalOf(t, a, bundle, ctr)
+	parts := bundle.Rows[slices.IndexFunc(bundle.Rows, func(row dagql.TransferredValue) bool { return row.Ordinal == ordinal })].Parts
+	require.NotNil(t, parts)
 	stateOf := func(part dagql.PartKey) string {
 		address := dagql.PersistedPartAddress{Part: part}
-		for _, declared := range record.Parts.Declared {
+		for _, declared := range parts.Declared {
 			if declared.Address.Part == part && len(declared.Address.OutputPath) == 0 {
 				return declared.State
 			}
 		}
-		require.Contains(t, record.Parts.Complete, address)
+		require.Contains(t, parts.Complete, address)
 		return "completed"
 	}
 	require.Equal(t, "absent", stateOf(ContainerPartExecMeta))

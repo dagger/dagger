@@ -50,10 +50,11 @@ func (c *Cache) takeBackRefused(ctx context.Context, hit *sharedResult, err erro
 // (TransferredValue.Parts), so a merge installs such a record from its call
 // and offers, relocated to the cache's numbers, without decoding its payload,
 // as a restart imports a saved row: the payload stays as the Cloud sent it,
-// naming the rows it references by the Cloud's numbers.
+// naming the rows it references by the numbers of the engine that made it
+// (TransferredValue.DepNumbers).
 type mergedFirstUse struct {
-	// numbers are the entries the payload's references name, by the Cloud's
-	// number: the record's direct dependencies.
+	// numbers are the entries the payload's references name, by the number
+	// that the payload has for each: the record's direct dependencies.
 	numbers map[uint64]sharedResultID
 	// deps are the entry's direct dependencies, which every reference of the
 	// prepared record must be among.
@@ -201,8 +202,8 @@ func (c *Cache) prepareMergedPayloadsForSave(ctx context.Context) {
 // prepareFirstUseRecord returns rec, a record merged unprepared, with its
 // payload's references relocated to the cache's numbers and checked by its
 // codecs. rec's identity, call and offers are already the cache's; only its
-// payload names rows by the Cloud's numbers, each of which must be one of
-// its direct dependencies.
+// payload names rows by the numbers of the engine that made it, each of which
+// must be of one of its direct dependencies.
 func prepareFirstUseRecord(rec PersistedRecord, use *mergedFirstUse) (PersistedRecord, error) {
 	bare := rec
 	bare.Envelope.PendingOffers = nil

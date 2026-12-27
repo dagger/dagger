@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/opencontainers/go-digest"
-	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,11 +23,7 @@ func TestMergeCopyOfABundleLeavesItsOutputsUntouched(t *testing.T) {
 			Ordinal: 1,
 			Address: PersistedPartAddress{OutputPath: PersistedRefPath{{Field: "rootfs"}}, Part: "snapshot"},
 			State:   "complete",
-			Value: &SnapshotValue{
-				Kind:     "directory",
-				Platform: &ocispecs.Platform{OS: "linux", OSFeatures: []string{"feature"}},
-				Services: []TransferredServiceBinding{{ServiceResultID: 2, Hostname: "db", Aliases: []string{"alias"}}},
-			},
+			Value:   &protocol.PartValue{Kind: "directory", Services: []uint64{2}, Record: json.RawMessage(`{"path":"/a"}`)},
 			Chain: &OfferedChain{
 				Layers:     []snapshots.ExportLayer{{Description: "layer", CreatedAt: created}},
 				Addresses:  map[digest.Digest]BlobAddress{"sha256:aa": {URL: "https://example.invalid/aa"}},
@@ -42,7 +38,7 @@ func TestMergeCopyOfABundleLeavesItsOutputsUntouched(t *testing.T) {
 
 	t.Run("a change to the copy leaves the input as it was", func(t *testing.T) {
 		t.Parallel()
-		in := ValueBundle{Version: ValueBundleVersion, Outputs: []TransferredOutput{output(&created)}}
+		in := ValueBundle{Outputs: []TransferredOutput{output(&created)}}
 		before, err := json.Marshal(in.Outputs)
 		require.NoError(t, err)
 
@@ -53,10 +49,8 @@ func TestMergeCopyOfABundleLeavesItsOutputsUntouched(t *testing.T) {
 		got := &out.Outputs[0]
 		got.Address.OutputPath[0].Field = "changed"
 		got.Value.Kind = "changed"
-		got.Value.Platform.OS = "changed"
-		got.Value.Platform.OSFeatures[0] = "changed"
-		got.Value.Services[0].ServiceResultID = 9
-		got.Value.Services[0].Aliases[0] = "changed"
+		got.Value.Services[0] = 9
+		copy(got.Value.Record, `{"PATH":"/a"}`)
 		got.Chain.RenewalKey = "changed"
 		got.Chain.Addresses["sha256:aa"] = BlobAddress{URL: "https://example.invalid/changed"}
 		got.Chain.Packs["sha256:aa"] = "sha256:changed"
@@ -75,7 +69,7 @@ func TestMergeCopyOfABundleLeavesItsOutputsUntouched(t *testing.T) {
 	t.Run("an output whose layer time can't be encoded is refused", func(t *testing.T) {
 		t.Parallel()
 		unencodable := time.Date(10_000, 1, 1, 0, 0, 0, 0, time.UTC)
-		_, err := cloneValueBundle(ValueBundle{Version: ValueBundleVersion, Outputs: []TransferredOutput{output(&unencodable)}})
+		_, err := cloneValueBundle(ValueBundle{Outputs: []TransferredOutput{output(&unencodable)}})
 		require.Error(t, err)
 	})
 }

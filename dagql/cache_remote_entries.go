@@ -1,8 +1,7 @@
 package dagql
 
 import (
-	"github.com/dagger/dagger/dagql/call"
-	"github.com/dagger/dagger/dagql/egraph"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -13,7 +12,7 @@ import (
 
 // CacheID is an engine cache's identity: the random ID its persistence
 // database keeps across the engine's restarts.
-type CacheID string
+type CacheID = protocol.CacheID
 
 // CloudCacheID is the sending cache an engine's merges name: the Cloud, whose
 // copy of an entry is the entry's Cloud holding (cache_cloud_holding.go).
@@ -30,19 +29,6 @@ const (
 	cloudCacheID CacheID = "cloud"
 	imageCacheID CacheID = "image"
 )
-
-// HolderKey names one entry of one engine cache: the cache's identity and the
-// entry's result number there.
-type HolderKey struct {
-	Cache  CacheID
-	Number uint64
-}
-
-// RemoteTerm is an operation's self digest over its ordered structural inputs.
-type RemoteTerm struct {
-	Self   digest.Digest
-	Inputs []digest.Digest
-}
 
 // indexRecipeLocked makes res the entry of recipe. Requires egraphMu for
 // writing.
@@ -65,29 +51,6 @@ func (c *Cache) unindexRecipesLocked(res *sharedResult) {
 	}
 	res.recipeKeys = nil
 	c.noteSavedEntryLocked(res.id)
-}
-
-// RemoteGraphCall is a call that another cache reports, as an e-graph is told it:
-// its recipe, its request and its content are digests of the value it gave, and
-// find it. It reports false for one that says nothing. The spans carry no input
-// provenance; only persistence and debugging read it.
-//
-// Whoever keeps an e-graph of the calls of many caches (egraph.Group) teaches it
-// by this, as a Cache does its own.
-func RemoteGraphCall(recipe, request, content digest.Digest, term *RemoteTerm) (*egraph.Call, bool) {
-	var extras []call.ExtraDigest
-	if request != "" && request != recipe {
-		extras = append(extras, call.ExtraDigest{Digest: request})
-	}
-	if content != "" {
-		extras = append(extras, call.ExtraDigest{Digest: content, Label: call.ExtraDigestLabelContent})
-	}
-	var self digest.Digest
-	var inputs []digest.Digest
-	if term != nil {
-		self, inputs = term.Self, term.Inputs
-	}
-	return graphCall(recipe, extras, self, inputs, nil), recipe != "" || len(extras) > 0
 }
 
 // EntryRecipe returns a recipe that names the entry numbered number in the

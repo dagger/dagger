@@ -8,6 +8,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -35,7 +36,7 @@ func TestValueTransferPersistenceFinalOfferRestart(t *testing.T) {
 	}))
 	path := filepath.Join(t.TempDir(), "b.db")
 	bCtx, b, bServer := transferCache(t, bStore, path, "b")
-	valuesReply, err := b.MergeValues(bCtx, dagql.CloudCacheID, bundle)
+	valuesReply, err := b.MergeValues(bCtx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	values := valuesReply.Imported()
 	require.NoError(t, err)
 	loaded, err := b.LoadResultByResultID(bCtx, "b", bServer, values[0].ResultID)

@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/wcprof"
@@ -222,7 +223,7 @@ func profExportedParts(ctx context.Context, bundle ValueBundle, sources []Import
 	}
 	// A prefix output's part is the layers of the chain it names.
 	bundle.Outputs = slices.Clone(bundle.Outputs)
-	if err := ResolveChainPrefixes(&bundle); err != nil {
+	if err := protocol.ResolveChainPrefixes(&bundle); err != nil {
 		return
 	}
 	outputs := bundle.Outputs

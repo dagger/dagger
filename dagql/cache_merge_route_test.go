@@ -14,7 +14,7 @@ func routeTestSent(t *testing.T, field string) ValueBundle {
 	ctx, a, srv := transferTestCache(t)
 	res := persistedListTestResult(t, ctx, a, srv, field, &transferTestValue{Text: field})
 	store := newTestStore(t)
-	return store.bundle(store.merge(exportTestBundle(t, ctx, a, res))...)
+	return store.bundle(store.merge(uploadTestBundle(t, ctx, a, res))...)
 }
 
 // routeTestHit looks the field up on the engine with its decision armed,

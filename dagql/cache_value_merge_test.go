@@ -15,6 +15,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/wcprof"
 )
 
@@ -40,12 +41,12 @@ func TestMergeValuesIsIdempotent(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestSource(t, "root", "value")
 	bctx, b, _ := transferTestCache(t)
-	first, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	first, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	entries := len(b.resultsByID)
 	b.egraphMu.RUnlock()
-	second, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	second, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	after := len(b.resultsByID)
@@ -65,7 +66,7 @@ func TestMergeValuesKeepsAnUnexpiredEntry(t *testing.T) {
 	bundle := mergeTestSource(t, "root", "sent")
 	bctx, b, bsrv := transferTestCache(t)
 	local := persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "local"})
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(local.cacheSharedResult().id), reply.Imported()[0].ResultID)
 	b.egraphMu.RLock()
@@ -75,7 +76,7 @@ func TestMergeValuesKeepsAnUnexpiredEntry(t *testing.T) {
 	b.egraphMu.RUnlock()
 	require.False(t, imported, "the entry keeps its own computed value")
 	require.True(t, hasValue)
-	require.Equal(t, bundle.Values[0].SenderNumber, cloud.number, "and learns the Cloud's copy")
+	require.Equal(t, protocoltest.Number(bundle.Rows[0].Number), cloud.number, "and learns the Cloud's copy")
 	require.False(t, cloud.unstored)
 }
 
@@ -95,7 +96,7 @@ func TestMergeValuesReplacesAnExpiredEntryNothingUses(t *testing.T) {
 	require.True(t, retained, "a persistable result keeps its retention edge")
 	mergeTestExpire(b, row)
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(row.id), reply.Imported()[0].ResultID, "the same number")
 	require.Equal(t, uint64(1), reply.Values[0].Replacements)
@@ -126,7 +127,7 @@ func TestMergeValuesRetiresAnExpiredEntryInUse(t *testing.T) {
 	row := local.cacheSharedResult()
 	mergeTestExpire(b, row)
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	number := reply.Imported()[0].ResultID
 	require.NotEqual(t, uint64(row.id), number, "a new entry")
@@ -153,10 +154,10 @@ func TestMergeValuesKeepsAnExpiredEntryForAnExpiredRecord(t *testing.T) {
 	bundle := exportTestBundle(t, actx, a, root)
 	past := time.Now().Add(-time.Hour).Unix()
 	depOrdinal := TransferOrdinal(0)
-	for i := range bundle.Values {
-		if bundle.Values[i].SenderNumber == uint64(dep.cacheSharedResult().id) {
-			bundle.Values[i].ExpiresAtUnix = past
-			depOrdinal = bundle.Values[i].Ordinal
+	for i := range bundle.Rows {
+		if bundle.Rows[i].Number == uint64(dep.cacheSharedResult().id) {
+			bundle.Rows[i].ExpiresAtUnix = past
+			depOrdinal = bundle.Rows[i].Ordinal
 		}
 	}
 	require.NotZero(t, depOrdinal)
@@ -164,7 +165,7 @@ func TestMergeValuesKeepsAnExpiredEntryForAnExpiredRecord(t *testing.T) {
 	bctx, b, bsrv := transferTestCache(t)
 	local := persistedListTestResult(t, bctx, b, bsrv, "dep", &transferTestValue{Text: "local dep"})
 	mergeTestExpire(b, local.cacheSharedResult())
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	for _, value := range reply.Values {
 		if value.Ordinal == depOrdinal {
@@ -188,14 +189,14 @@ func TestMergeValuesAnswersAnExpiredRoot(t *testing.T) {
 	old := persistedListTestResult(t, actx, a, asrv, "old", &transferTestValue{Text: "old"})
 	bundle := exportTestBundle(t, actx, a, live, old)
 	var oldOrdinal TransferOrdinal
-	for i := range bundle.Values {
-		if bundle.Values[i].SenderNumber == uint64(old.cacheSharedResult().id) {
-			bundle.Values[i].ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
-			oldOrdinal = bundle.Values[i].Ordinal
+	for i := range bundle.Rows {
+		if bundle.Rows[i].Number == uint64(old.cacheSharedResult().id) {
+			bundle.Rows[i].ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
+			oldOrdinal = bundle.Rows[i].Ordinal
 		}
 	}
 	bctx, b, _ := transferTestCache(t)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Len(t, reply.Roots, 2)
 	for _, root := range reply.Roots {
@@ -218,7 +219,7 @@ func TestMergeValuesReplyReadsTheCommit(t *testing.T) {
 	bundle := mergeTestSource(t, "root", "value")
 	bctx, b, _ := transferTestCache(t)
 	before := time.Now().UnixNano()
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	after := time.Now().UnixNano()
 	require.NoError(t, err)
 	require.Equal(t, b.Identity().Generation, reply.Generation)
@@ -277,7 +278,7 @@ func TestMergeValuesAdmitsOffersByTheKeptValue(t *testing.T) {
 		t.Parallel()
 		bundle := mergeTestOffered(t, "root")
 		bctx, b, _ := transferTestCache(t)
-		reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+		reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		b.egraphMu.RLock()
 		row := b.resultsByID[sharedResultID(reply.Imported()[0].ResultID)]
@@ -290,7 +291,7 @@ func TestMergeValuesAdmitsOffersByTheKeptValue(t *testing.T) {
 		bundle := mergeTestOffered(t, "root")
 		bctx, b, bsrv := transferTestCache(t)
 		local := persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "pending"})
-		_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+		_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.Equal(t, 1, mergeTestOffers(b, local.cacheSharedResult()))
 	})
@@ -303,7 +304,7 @@ func TestMergeValuesAdmitsOffersByTheKeptValue(t *testing.T) {
 		bundle = mergeTestUnderLiveRoot(t, bundle)
 		bctx, b, bsrv := transferTestCache(t)
 		local := persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "pending"})
-		_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+		_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.Zero(t, mergeTestOffers(b, local.cacheSharedResult()))
 	})
@@ -314,7 +315,7 @@ func TestMergeValuesAdmitsOffersByTheKeptValue(t *testing.T) {
 		bctx, b, bsrv := transferTestCache(t)
 		local := persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "pending"})
 		mergeTestExpire(b, local.cacheSharedResult())
-		_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+		_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.Equal(t, 1, mergeTestOffers(b, local.cacheSharedResult()), "the part it lacked")
 		require.NoError(t, b.ReleaseSession(bctx, "test-session"))
@@ -326,7 +327,7 @@ func TestMergeValuesAdmitsOffersByTheKeptValue(t *testing.T) {
 		local := persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "snapshot", links: []PersistedSnapshotRefLink{{Role: "snapshot", RefKey: "complete-snapshot"}}})
 		row := local.cacheSharedResult()
 		b.completePartKeys(bctx, row)
-		reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+		reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.Zero(t, mergeTestOffers(b, row), "a complete part takes no offer")
 		require.Len(t, reply.Values[0].Parts, 1, "the reply reports it complete")
@@ -338,20 +339,20 @@ func TestMergeValuesAdmitsOffersByTheKeptValue(t *testing.T) {
 // dependency of a new live root, a record of another recipe.
 func mergeTestUnderLiveRoot(t *testing.T, bundle ValueBundle) ValueBundle {
 	t.Helper()
-	require.Len(t, bundle.Values, 1)
-	dep := bundle.Values[0]
+	require.Len(t, bundle.Rows, 1)
+	dep := bundle.Rows[0]
 	dep.ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
-	root := TransferredValue{Ordinal: 2, SenderNumber: dep.SenderNumber + 1000, DependencyIDs: []uint64{1}}
+	root := TransferredValue{Ordinal: 2, Number: dep.Number + 1000, Deps: []TransferOrdinal{1}}
 	root.Record = dep.Record
-	root.Record.ResultID = root.SenderNumber
+	root.Record.ResultID = root.Number
 	if root.Record.Envelope.ResultID != 0 {
-		root.Record.Envelope.ResultID = root.SenderNumber
+		root.Record.Envelope.ResultID = root.Number
 	}
 	root.Record.Envelope.PendingOffers = nil
 	call := dep.Record.Call.clone()
 	call.Field = "liveRoot"
 	root.Record.Call = call
-	bundle.Values = []TransferredValue{dep, root}
+	bundle.Rows = []TransferredValue{dep, root}
 	bundle.Roots = []TransferredRoot{{Ordinal: 2}}
 	return bundle
 }
@@ -367,7 +368,7 @@ func TestMergeValuesLandingOnANilResultKeepsIt(t *testing.T) {
 	nothing := func(context.Context) (AnyResult, error) { calls++; return nil, nil }
 	first, err := b.GetOrInitCall(bctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, nothing)
 	require.NoError(t, err)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(first.cacheSharedResult().id), reply.Imported()[0].ResultID, "the merge lands on the nil result")
 	second, err := b.GetOrInitCall(bctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, nothing)
@@ -418,7 +419,7 @@ func TestMergeValuesSettlesAttachmentsFirst(t *testing.T) {
 			}
 			merged := make(chan outcome, 1)
 			go func() {
-				reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+				reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 				merged <- outcome{reply, err}
 			}()
 			localID := <-waited
@@ -468,7 +469,7 @@ func TestMergeValuesReportsAKeptEntrysOwnDependencies(t *testing.T) {
 	pNew := persistedListTestResult(t, bctx, b, bsrv, "p", &transferTestValue{Text: "local p'"})
 	require.NotEqual(t, p.cacheSharedResult().id, pNew.cacheSharedResult().id)
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	for _, value := range reply.Values {
 		if value.Number == uint64(r.cacheSharedResult().id) {
@@ -513,7 +514,7 @@ func TestMergeValuesTargetsOnlyTheIndexedEntry(t *testing.T) {
 	indexedRow, unindexedRow := indexed.cacheSharedResult(), unindexed.cacheSharedResult()
 	require.NotEqual(t, indexedRow.id, unindexedRow.id, "session C lacks the requirements")
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(indexedRow.id), reply.Imported()[0].ResultID, "the record lands on the indexed entry")
 	b.egraphMu.RLock()
@@ -544,7 +545,7 @@ func TestMergeValuesRetiresAnExpiredEntryADependentUses(t *testing.T) {
 	depBundle := exportTestBundle(t, cctx, sender, newDep)
 
 	bctx, b, bsrv := transferTestCache(t)
-	listReply, err := b.MergeValues(bctx, cloudCacheID, listBundle)
+	listReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(listBundle))
 	require.NoError(t, err)
 	listID := sharedResultID(listReply.Imported()[0].ResultID)
 	b.egraphMu.RLock()
@@ -558,7 +559,7 @@ func TestMergeValuesRetiresAnExpiredEntryADependentUses(t *testing.T) {
 	require.Nil(t, depRow.loadPayloadState().self, "the dependent and its dependency are still envelopes")
 	mergeTestExpire(b, depRow)
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, depBundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(depBundle))
 	require.NoError(t, err)
 	freshID := sharedResultID(reply.Imported()[0].ResultID)
 	require.NotEqual(t, depID, freshID, "a new entry")
@@ -575,7 +576,7 @@ func TestMergeValuesRetiresAnExpiredEntryADependentUses(t *testing.T) {
 	require.Equal(t, depID, item.cacheSharedResult().id, "the dependent decodes against the retired entry")
 	require.Equal(t, String("old"), item.Unwrap())
 
-	again, err := b.MergeValues(bctx, cloudCacheID, depBundle)
+	again, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(depBundle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(freshID), again.Imported()[0].ResultID, "the next merge lands on the current entry")
 	require.NoError(t, b.ReleaseSession(bctx, "hit-session"))
@@ -603,7 +604,7 @@ func TestMergeValuesRelocatesOfferOwnersToTheTargets(t *testing.T) {
 	before := local.incomingOwnershipCount.Load()
 	b.egraphMu.RUnlock()
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	offers := b.resultsByID[sharedResultID(reply.Imported()[0].ResultID)].testPartOffers()
@@ -638,7 +639,7 @@ func TestMergeValuesThenAPublicationKeepsOneEntry(t *testing.T) {
 		published <- currentEntryTestOutcome{res, err}
 	}()
 	<-started
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	close(finish)
 	out := <-published
@@ -687,7 +688,7 @@ func TestMergeValuesThenAPublicationRetiresAnEntryInUse(t *testing.T) {
 		published <- currentEntryTestOutcome{res, err}
 	}()
 	<-started
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	var mergedChild, mergedRoot *sharedResult
 	b.egraphMu.RLock()
@@ -753,10 +754,10 @@ func TestMergeValuesNullRecordIntoAColdEngineHits(t *testing.T) {
 	sent, err := a.GetOrInitCall(actx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: frame(), IsPersistable: true}, nothing)
 	require.NoError(t, err)
 	bundle := exportTestBundle(t, actx, a, sent)
-	require.Len(t, bundle.Values, 1)
+	require.Len(t, bundle.Rows, 1)
 
 	bctx, b, bsrv := transferTestCache(t)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	hit, err := b.GetOrInitCall(bctx, "test-session", bsrv, &CallRequest{ResultCall: frame(), IsPersistable: true}, nothing)
 	require.NoError(t, err)
@@ -808,7 +809,7 @@ func mergeTestTwoValues(t *testing.T, oldOffer, freshOffer string, expireFresh b
 		roots = []AnyResult{both}
 	}
 	bundle := cloudTestBundle(t, ctx, a, roots...)
-	require.Len(t, bundle.Values, 3)
+	require.Len(t, bundle.Rows, 3)
 	t.Cleanup(func() { require.NoError(t, a.ReleaseSession(ctx, "fresh-session")) })
 	return bundle, old.cacheSharedResult(), fresh.cacheSharedResult()
 }
@@ -816,8 +817,8 @@ func mergeTestTwoValues(t *testing.T, oldOffer, freshOffer string, expireFresh b
 // mergeTestOrdinalOf returns the bundle ordinal of the sending cache's entry.
 func mergeTestOrdinalOf(t *testing.T, bundle ValueBundle, sent *sharedResult) TransferOrdinal {
 	t.Helper()
-	for _, value := range bundle.Values {
-		if value.SenderNumber == uint64(sent.id) {
+	for _, value := range bundle.Rows {
+		if value.Number == uint64(sent.id) {
 			return value.Ordinal
 		}
 	}
@@ -846,7 +847,7 @@ func TestMergeValuesDecidesARecipeByItsBestRecord(t *testing.T) {
 	t.Parallel()
 	bundle, old, fresh := mergeTestTwoValues(t, "/old", "", false)
 	ctx, b, _ := transferTestCache(t)
-	reply, err := b.MergeValues(ctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	oldValue := mergeTestValueOf(t, reply, mergeTestOrdinalOf(t, bundle, old))
 	freshValue := mergeTestValueOf(t, reply, mergeTestOrdinalOf(t, bundle, fresh))
@@ -880,7 +881,7 @@ func TestMergeValuesBestRecordReplacesAnUnusedExpiredEntry(t *testing.T) {
 	require.NoError(t, b.ReleaseSession(bctx, "test-session"))
 	mergeTestExpire(b, row)
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	value := mergeTestValueOf(t, reply, mergeTestOrdinalOf(t, bundle, fresh))
 	require.Equal(t, uint64(row.id), value.Number, "replaced in place")
@@ -904,7 +905,7 @@ func TestMergeValuesFirstOfExpiredRecordsDecides(t *testing.T) {
 			t.Parallel()
 			bundle, old, fresh := mergeTestTwoValues(t, tc.oldOffer, tc.fresh, true)
 			bctx, b, _ := transferTestCache(t)
-			reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+			reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			oldValue := mergeTestValueOf(t, reply, mergeTestOrdinalOf(t, bundle, old))
 			require.Equal(t, oldValue.Number, mergeTestValueOf(t, reply, mergeTestOrdinalOf(t, bundle, fresh)).Number)
@@ -932,7 +933,7 @@ func TestMergeValuesReplyReportsAnInstalledRecordsCompleteParts(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestSource(t, "installed-ready-record", "ready")
 	ctx, b, _ := transferTestCache(t)
-	reply, err := b.MergeValues(ctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Len(t, reply.Values, 1)
 	b.egraphMu.RLock()
@@ -971,7 +972,7 @@ func TestMergeValuesCollectsAnUnusedCreatedEntry(t *testing.T) {
 	b.egraphMu.RUnlock()
 	require.False(t, freshSurvived, "precondition: only R and its retired P remain")
 
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Len(t, reply.Values, 1, "only R: the created entry was collected")
 	require.Equal(t, uint64(r.cacheSharedResult().id), reply.Values[0].Number)
@@ -1002,13 +1003,13 @@ func TestMergeValuesRefusesADependencyCycle(t *testing.T) {
 	require.NotEqual(t, old.cacheSharedResult().id, fresh.cacheSharedResult().id)
 	require.NoError(t, a.AddExplicitDependency(ctx, fresh, r, "test"))
 	bundle := exportTestBundle(t, ctx, a, fresh)
-	require.Len(t, bundle.Values, 3)
+	require.Len(t, bundle.Rows, 3)
 
 	bctx, b, _ := transferTestCache(t)
 	b.egraphMu.RLock()
 	entries := len(b.resultsByID)
 	b.egraphMu.RUnlock()
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.ErrorContains(t, err, "cycle")
 	b.egraphMu.RLock()
 	after := len(b.resultsByID)
@@ -1035,12 +1036,12 @@ func TestMergeValuesDecidesARecipeHeldTwiceInAList(t *testing.T) {
 	require.NotEqual(t, old.cacheSharedResult().id, fresh.cacheSharedResult().id)
 	root := persistedListTestResult(t, ctx, a, srv, "both-values", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{old, fresh}})
 	bundle := exportTestBundle(t, ctx, a, root)
-	require.Len(t, bundle.Values, 3)
+	require.Len(t, bundle.Rows, 3)
 	freshOrdinal := mergeTestOrdinalOf(t, bundle, fresh.cacheSharedResult())
 	bctx, b, _ := transferTestCache(t)
 	var under []uint64
 	b.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	value := mergeTestValueOf(t, reply, freshOrdinal)
 	require.True(t, value.ExpiresAtUnix == 0 || value.ExpiresAtUnix > time.Now().Unix(), "the unexpired record decides: %+v", value)
@@ -1078,7 +1079,7 @@ func TestMergeValuesRecomputesRequirementsInFinalGraphOrder(t *testing.T) {
 	bundle := exportTestBundle(t, ctx, a, r, fresh)
 
 	bctx, b, bsrv := transferTestCache(t)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	var root uint64
 	for _, rr := range reply.Roots {
@@ -1116,10 +1117,10 @@ func TestMergeValuesChecksOnlyTheAdmittedOffers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	bundle := cloudTestBundle(t, ctx, a, root)
-	require.Len(t, bundle.Values, 3)
+	require.Len(t, bundle.Rows, 3)
 
 	bctx, b, _ := transferTestCache(t)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err, "the expired record's offer is not admitted, so it closes no cycle")
 	current := mergeTestValueOf(t, reply, mergeTestOrdinalOf(t, bundle, fresh.cacheSharedResult()))
 	require.Zero(t, current.ExpiresAtUnix)
@@ -1182,7 +1183,7 @@ func TestMergeValuesChecksNoDiscardedOffer(t *testing.T) {
 			}
 			keptY := persistedListTestResult(t, bctx, b, bsrv, "discard-y", String("y"))
 			require.NoError(t, b.AddExplicitDependency(bctx, keptY, keptX, "test"))
-			_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+			_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err, "the offer is not admitted, so X -> Y is not in the final graph")
 			require.Zero(t, mergeTestOffers(b, keptX.cacheSharedResult()))
 		})
@@ -1216,7 +1217,7 @@ func TestMergeValuesChecksTheOffersTheCommitLeaves(t *testing.T) {
 			keptX := persistedListTestResult(t, bctx, b, bsrv, "leaves-x", &transferTestValue{Text: "pending"})
 			keptY := persistedListTestResult(t, bctx, b, bsrv, "leaves-y", &transferTestValue{Text: "pending"})
 			mergeTestOfferOn(t, bctx, b, keptX, "/old", keptY)
-			_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+			_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 			if !replaces {
 				require.ErrorContains(t, err, "cycle")
 				return
@@ -1258,7 +1259,7 @@ func TestMergeValuesAppliesTheCheckedOfferGraph(t *testing.T) {
 	require.NoError(t, b.AddExplicitDependency(bctx, keptZ, keptY, "test"))
 	mergeTestOfferOn(t, bctx, b, keptY, "/old-y", keptX)
 
-	_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err, "the checked final graph is acyclic")
 	require.Equal(t, []string{"/new-x"}, mergeTestOfferPaths(b, keptX.cacheSharedResult()))
 	require.Equal(t, []string{"/new-y"}, mergeTestOfferPaths(b, keptY.cacheSharedResult()))
@@ -1282,14 +1283,14 @@ func TestMergeValuesAppliesTheCheckedOfferGraphOfABestRecord(t *testing.T) {
 	mergeTestOfferOn(t, ctx, a, y, "/sent-y", oldX)
 	mergeTestOfferOn(t, ctx, a, freshX, "/new-x")
 	bundle := cloudTestBundle(t, ctx, a, y, freshX)
-	require.Len(t, bundle.Values, 3)
+	require.Len(t, bundle.Rows, 3)
 
 	bctx, b, bsrv := transferTestCache(t)
 	keptX := persistedListTestResult(t, bctx, b, bsrv, "applied-best-x", &transferTestValue{Text: "pending"})
 	keptY := persistedListTestResult(t, bctx, b, bsrv, "applied-best-y", &transferTestValue{Text: "pending"})
 	mergeTestOfferOn(t, bctx, b, keptX, "/old-x", keptY)
 
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err, "the final graph Y -> X is acyclic")
 	require.Equal(t, []string{"/new-x"}, mergeTestOfferPaths(b, keptX.cacheSharedResult()))
 	b.egraphMu.RLock()
@@ -1354,7 +1355,7 @@ func TestMergeValuesAttachesOnlyTheFinalOfferOfAPart(t *testing.T) {
 	keptX := persistedListTestResult(t, bctx, b, bsrv, "final-offer-x", &transferTestValue{Text: "pending"})
 	keptY := persistedListTestResult(t, bctx, b, bsrv, "final-offer-y", &transferTestValue{Text: "pending"})
 	require.NoError(t, b.AddExplicitDependency(bctx, keptY, keptX, "test"))
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, []string{"/second"}, mergeTestOfferPaths(b, keptX.cacheSharedResult()), "only the final offer of the part")
 	require.NoError(t, a.ReleaseSession(aCtx, "session-a"))
@@ -1379,11 +1380,11 @@ func TestMergeValuesRelocationKeepsReferencesWithinDependencies(t *testing.T) {
 	require.NoError(t, err)
 	root := persistedListTestResult(t, ctx, a, srv, "both-relocated", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{old, fresh}})
 	bundle := exportTestBundle(t, ctx, a, root)
-	require.Len(t, bundle.Values, 3)
+	require.Len(t, bundle.Rows, 3)
 	rootOrdinal := mergeTestOrdinalOf(t, bundle, root.cacheSharedResult())
 
 	bctx, b, _ := transferTestCache(t)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	defer b.egraphMu.RUnlock()
@@ -1421,7 +1422,7 @@ func TestMergeValuesOfferOwnerNamingOneEntryTwice(t *testing.T) {
 	root := persistedListTestResult(t, ctx, a, srv, "owned-twice", &transferTestValue{Text: "pending"})
 	mergeTestOfferOn(t, ctx, a, root, "/", old, fresh)
 	bundle := cloudTestBundle(t, ctx, a, root)
-	require.Len(t, bundle.Values, 3, "the root and the owner's two records")
+	require.Len(t, bundle.Rows, 3, "the root and the owner's two records")
 	rootOrdinal := mergeTestOrdinalOf(t, bundle, root.cacheSharedResult())
 	freshOrdinal := mergeTestOrdinalOf(t, bundle, fresh.cacheSharedResult())
 
@@ -1432,7 +1433,7 @@ func TestMergeValuesOfferOwnerNamingOneEntryTwice(t *testing.T) {
 			if own {
 				mine = uint64(persistedListTestResult(t, bctx, b, bsrv, "owned-twice", &transferTestValue{Text: "pending"}).cacheSharedResult().id)
 			}
-			reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+			reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			receiver := mergeTestValueOf(t, reply, rootOrdinal).Number
 			if own {
@@ -1469,7 +1470,7 @@ func TestMergeValuesInstalledRecordNamesItsEntry(t *testing.T) {
 				}
 				mergeTestExpire(into, local.cacheSharedResult())
 			}
-			reply, err := into.MergeValues(ctx, cloudCacheID, bundle)
+			reply, err := into.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			number := reply.Imported()[0].ResultID
 			into.egraphMu.RLock()
@@ -1509,7 +1510,7 @@ func TestMergeValuesKeptListReadsItsOwnItems(t *testing.T) {
 
 	bctx, b, bsrv := transferTestCache(t)
 	local := persistedListTestResult(t, bctx, b, bsrv, "merge-kept-list", NewStringArray("c", "a", "b"))
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	imported, err := b.LoadResultByResultID(bctx, "test-session", bsrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
@@ -1533,14 +1534,14 @@ func TestMergeValuesTransferredItemOfAnotherValueIsNotRead(t *testing.T) {
 
 	bctx, b, bsrv := transferTestCache(t)
 	persistedListTestResult(t, bctx, b, bsrv, "merge-mixed-list", NewStringArray("c", "a", "b"))
-	reply, err := b.MergeValues(bctx, cloudCacheID, exportTestBundle(t, actx, a, sourceItem))
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(exportTestBundle(t, actx, a, sourceItem)))
 	require.NoError(t, err)
 	mixedItem, err := b.LoadResultByResultID(bctx, "test-session", bsrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
 	mixed := exportTestBundle(t, bctx, b, mixedItem)
 
 	cctx, c, csrv := transferTestCache(t)
-	reply, err = c.MergeValues(cctx, cloudCacheID, mixed)
+	reply, err = c.MergeValues(cctx, cloudCacheID, protocoltest.Download(mixed))
 	require.NoError(t, err)
 	item, err := c.LoadResultByResultID(cctx, "test-session", csrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
@@ -1585,7 +1586,7 @@ func TestMergeValuesReplacedItemLeavesItsList(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, b.ReleaseSession(bctx, "test-session"))
 	mergeTestExpire(b, row)
-	reply, err := b.MergeValues(reader, cloudCacheID, bundle)
+	reply, err := b.MergeValues(reader, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, uint64(row.id), reply.Imported()[0].ResultID)
 	b.egraphMu.RLock()
@@ -1609,8 +1610,8 @@ func TestMergeValuesItemThroughAStoreIsNotRead(t *testing.T) {
 	local := persistedListTestResult(t, bctx, b, bsrv, "merge-cloud-item", NewStringArray("c", "a", "b"))
 
 	store := newTestStore(t)
-	store.merge(exportTestBundle(t, bctx, b, local))
-	sent := store.merge(exportTestBundle(t, actx, a, sourceItem))
+	store.merge(uploadTestBundle(t, bctx, b, local))
+	sent := store.merge(uploadTestBundle(t, actx, a, sourceItem))
 
 	cctx, c, csrv := transferTestCache(t)
 	reply, err := c.MergeValues(cctx, cloudCacheID, store.bundle(sent...))
@@ -1668,7 +1669,7 @@ func TestMergeCommitNamesItsHolder(t *testing.T) {
 	defer mergeOp.End(wcprof.OutcomeOK)
 	merged := make(chan error, 1)
 	go func() {
-		_, err := b.MergeValues(mergeCtx, cloudCacheID, bundle)
+		_, err := b.MergeValues(mergeCtx, cloudCacheID, protocoltest.Download(bundle))
 		merged <- err
 	}()
 	<-waited
@@ -1708,7 +1709,7 @@ func TestMergeValuesSharesEachPayloadsDecode(t *testing.T) {
 	transferTestCodecSteps.Store(&steps)
 	defer transferTestCodecSteps.Store(nil)
 	bctx, b, _ := transferTestCache(t)
-	_, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	mu.Lock()
 	defer mu.Unlock()
@@ -1728,12 +1729,12 @@ func TestMergeValuesSharesEachPayloadsDecode(t *testing.T) {
 func TestMergeValuesCountsItsRowsByAction(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestSource(t, "root", "value")
-	require.Len(t, bundle.Values, 1)
+	require.Len(t, bundle.Rows, 1)
 	bctx, b, _ := transferTestCache(t)
-	first, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	first, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, MergeRowCounts{Created: 1}, first.Rows)
-	again, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	again, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, MergeRowCounts{Kept: 1}, again.Rows)
 
@@ -1741,7 +1742,7 @@ func TestMergeValuesCountsItsRowsByAction(t *testing.T) {
 	local := persistedListTestResult(t, cctx, c, csrv, "root", &transferTestValue{Text: "local"})
 	require.NoError(t, c.ReleaseSession(cctx, "test-session"))
 	mergeTestExpire(c, local.cacheSharedResult())
-	replaced, err := c.MergeValues(cctx, cloudCacheID, bundle)
+	replaced, err := c.MergeValues(cctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, MergeRowCounts{Replaced: 1}, replaced.Rows)
 }
@@ -1754,7 +1755,7 @@ func TestMergeValuesTimesItsWarming(t *testing.T) {
 	bundle := mergeTestSource(t, "root", "sent")
 	bctx, b, bsrv := transferTestCache(t)
 	persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "local"})
-	p, err := b.PrepareValueMerge(bctx, cloudCacheID, bundle)
+	p, err := b.PrepareValueMerge(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	// The prepare warmed the target: its capture goes stale, so that the
 	// commit's warming captures it again.
@@ -1803,7 +1804,7 @@ func TestMergeValuesWarmsItsTargetsInFewHolds(t *testing.T) {
 	bundle := exportTestBundle(t, ctx, c, roots...)
 	var holds int
 	b.testCaptureWriteLock = func() { holds++ }
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, targets, reply.Rows.Kept, "every record lands on a target")
 	require.Positive(t, holds, "the warming captured its targets")
@@ -1873,10 +1874,10 @@ func TestMergeWarmingTogetherIsWarmingOneByOne(t *testing.T) {
 	for _, target := range targets[0] {
 		b[0].completePartKeys(ctx[0], target)
 	}
-	one, err := b[0].MergeValues(ctx[0], cloudCacheID, bundle)
+	one, err := b[0].MergeValues(ctx[0], cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	b[1].capturePieceSize = 4
-	together, err := b[1].MergeValues(ctx[1], cloudCacheID, bundle)
+	together, err := b[1].MergeValues(ctx[1], cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	want := warmingTestOutcome(t, b[0], one, targets[0])
 	require.Contains(t, want, "snapshot", "the targets' parts are captured")
@@ -1895,10 +1896,10 @@ func TestMergeWarmingCapturesAgainWhatChangedSinceThePrepare(t *testing.T) {
 	}
 	bumpTestRevision(b[0], targets[0][1])
 	b[0].completePartKeys(ctx[0], targets[0][1])
-	one, err := b[0].MergeValues(ctx[0], cloudCacheID, bundle)
+	one, err := b[0].MergeValues(ctx[0], cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 
-	p, err := b[1].PrepareValueMerge(ctx[1], cloudCacheID, bundle)
+	p, err := b[1].PrepareValueMerge(ctx[1], cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	b[1].warmMergeTargetParts(ctx[1], p.prep)
 	changed := targets[1][1]
@@ -1939,7 +1940,7 @@ func TestMergeWarmingCapturesATargetChangedWhileHeld(t *testing.T) {
 		require.False(t, completePartsCurrent(targets[1][changed], nil), "and not yet captured")
 		bumpTestRevision(b[1], targets[1][changed])
 	}
-	together, err := b[1].MergeValues(ctx[1], cloudCacheID, bundle)
+	together, err := b[1].MergeValues(ctx[1], cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Greater(t, holds, 2, "the warming held its targets in pieces")
 
@@ -1947,7 +1948,7 @@ func TestMergeWarmingCapturesATargetChangedWhileHeld(t *testing.T) {
 	for _, target := range targets[0] {
 		b[0].completePartKeys(ctx[0], target)
 	}
-	one, err := b[0].MergeValues(ctx[0], cloudCacheID, bundle)
+	one, err := b[0].MergeValues(ctx[0], cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, warmingTestOutcome(t, b[0], one, targets[0]), warmingTestOutcome(t, b[1], together, targets[1]))
 }
@@ -1977,7 +1978,7 @@ func TestPreparedValueMergeWarmsItsTargets(t *testing.T) {
 			holds++
 		}
 	}
-	p, err := b.PrepareValueMerge(bctx, cloudCacheID, bundle)
+	p, err := b.PrepareValueMerge(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	reply, err := b.CommitValueMerge(bctx, p)
 	require.NoError(t, err)
@@ -1985,7 +1986,7 @@ func TestPreparedValueMergeWarmsItsTargets(t *testing.T) {
 	require.Zero(t, holds, "the prepare warmed every target")
 
 	// A capture that no longer describes its target is taken again.
-	again, err := b.PrepareValueMerge(bctx, cloudCacheID, bundle)
+	again, err := b.PrepareValueMerge(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	target := b.currentEntryForRecipeLocked(again.prep.plans[again.prep.order[0]].recipe)
@@ -2032,7 +2033,7 @@ func TestPreparedMergeWarmingBesideAReplacement(t *testing.T) {
 		}()
 	}
 	b.testWarmCaptured = func() { time.Sleep(2 * after) }
-	p, err := b.PrepareValueMerge(bctx, cloudCacheID, bundle)
+	p, err := b.PrepareValueMerge(bctx, cloudCacheID, protocoltest.Download(bundle))
 	replaced.Wait()
 	require.NoError(t, err)
 	require.True(t, held, "the prepare warmed the target")
@@ -2075,7 +2076,7 @@ func TestPreparedMergeWarmingBesideAReplacementsFrame(t *testing.T) {
 		time.Sleep(after)
 	}
 	b.testWarmCaptured = func() { time.Sleep(3 * after) }
-	p, err := b.PrepareValueMerge(bctx, cloudCacheID, bundle)
+	p, err := b.PrepareValueMerge(bctx, cloudCacheID, protocoltest.Download(bundle))
 	replaced.Wait()
 	require.NoError(t, err)
 	p.Release()
@@ -2099,7 +2100,7 @@ func TestPreparedMergeCancelledWhileWarmingFails(t *testing.T) {
 	defer cancel()
 	b.testWarmStarted = nil
 	b.testCaptureWriteLock = func() { cancel() }
-	p, err := b.PrepareValueMerge(pctx, cloudCacheID, bundle)
+	p, err := b.PrepareValueMerge(pctx, cloudCacheID, protocoltest.Download(bundle))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, p)
 }
@@ -2116,7 +2117,7 @@ func TestEngineMergeStillReportsItsTargetsParts(t *testing.T) {
 	bundle := exportTestBundle(t, ctx, c, root)
 	holds := 0
 	b.testCaptureWriteLock = func() { holds++ }
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, 1, reply.Rows.Kept)
 	require.Positive(t, holds, "the target was held for its capture")
@@ -2147,19 +2148,19 @@ func TestMergeReplySaysWhichRecordsItStored(t *testing.T) {
 		return got
 	}
 
-	first, err := b.MergeValues(ctx, cloudCacheID, bundle)
+	first, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, 1, first.Rows.Created)
 	number := first.Values[0].Number
 	require.Equal(t, map[uint64]bool{number: true}, stored(first))
 
-	again, err := b.MergeValues(ctx, cloudCacheID, bundle)
+	again, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, 1, again.Rows.Kept)
 	require.Equal(t, map[uint64]bool{number: false}, stored(again))
 
 	mergeTestExpire(b, entryForTest(b, number))
-	replaced, err := b.MergeValues(ctx, cloudCacheID, bundle)
+	replaced, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.Equal(t, 1, replaced.Rows.Replaced)
 	require.Equal(t, map[uint64]bool{number: true}, stored(replaced))

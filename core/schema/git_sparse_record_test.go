@@ -11,6 +11,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,7 +61,7 @@ func TestGitFilesLoaderAsksNothingForAnotherEnginesRead(t *testing.T) {
 	recordsOnly := a.export(t, a1, readA)
 
 	b := newTransferTestEngine(t, salt)
-	_, err = b.cache.MergeValues(dagql.ContextWithServer(b.session(t, "merge"), b.dag), dagql.CloudCacheID, recordsOnly)
+	_, err = b.cache.MergeValues(dagql.ContextWithServer(b.session(t, "merge"), b.dag), dagql.CloudCacheID, protocoltest.Download(recordsOnly))
 	require.NoError(t, err)
 	down.Store(true)
 	b1, repoB, readB := load(b, "b1")

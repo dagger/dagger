@@ -96,9 +96,9 @@ func TestRemoteCacheAdapterLifetime(t *testing.T) {
 		require.Error(t, takeErr)
 		require.False(t, bridgeAttached(cache), "stop detaches the adapter's bridge")
 		require.NoError(t, adapter.Stop(boundedContext(t)), "stop is idempotent")
-		_, err := adapter.OfferParts(t.Context(), protocol.Offer{Items: []protocol.OfferItem{{Number: 1, Offers: []protocol.CloudPart{{Offer: renewalOnlyOffer(), CloudNumber: 1}}}}})
+		_, err := adapter.OfferParts(t.Context(), protocol.Offer{Items: []protocol.OfferItem{{Number: 1, Offers: []protocol.CloudPart{{Offer: dagql.WirePartOffer(renewalOnlyOffer()), CloudNumber: 1}}}}})
 		require.ErrorIs(t, err, ErrRemoteCacheAdapterClosed)
-		_, err = adapter.Merge(t.Context(), 1, protocol.Merge{}, nil)
+		_, err = adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{}, nil)
 		require.ErrorIs(t, err, ErrRemoteCacheAdapterClosed)
 		err = adapter.Export(t.Context(), protocol.Export{Roots: []uint64{1}}, nil, func(context.Context, remotecache.Export) error {
 			t.Fatal("a stopped adapter exports nothing")

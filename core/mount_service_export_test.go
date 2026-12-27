@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -83,7 +84,7 @@ func TestMountedServiceBoundSourceExports(t *testing.T) {
 					t.Helper()
 					refs := config.RefConfig{Compression: compression.New(compression.Uncompressed)}
 					err := cache.WithExportedValues(ctx, dagql.ValueSelection{Roots: []dagql.AnyResult{result}}, refs, func(_ context.Context, exported *dagql.ExportedValues) error {
-						reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+						reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 						if err != nil {
 							return fmt.Errorf("import: %w", err)
 						}

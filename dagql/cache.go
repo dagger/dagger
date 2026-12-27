@@ -8117,6 +8117,11 @@ func (c *Cache) getOrInitCallInner(
 		ev.Caller = caller
 		ev.SelfDigest = requestSelf
 		ev.StructuralInputs = requestInputs
+		// The request's digests as the lookup has them: the resolver may give
+		// the frame more, which are the result's.
+		if ev.OtherSessionsMatch = !req.ResultCall.onlyItsSessionMatches(); ev.OtherSessionsMatch {
+			ev.ExtraDigests = transferExtras(req.ResultCall.ExtraDigests)
+		}
 		// Best-effort optional fact: pairing derivation shares the self-digest
 		// code path, so an error here is not realistically reachable when the
 		// derivation above succeeded; if it ever errors, the fact is dropped

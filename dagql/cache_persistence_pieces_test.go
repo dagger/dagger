@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -136,7 +137,7 @@ func TestASaveReadsWhatIsWrittenWhileItReads(t *testing.T) {
 	writes := []func(){
 		func() { call("stays", "during-new") },
 		func() {
-			_, err := c.MergeValues(ctx, cloudCacheID, bundle)
+			_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 		},
 		func() { require.NoError(t, c.addExplicitDependency(ctx, second, first, "test")) },

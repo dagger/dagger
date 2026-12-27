@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/wcprof"
 )
 
@@ -22,7 +23,7 @@ import (
 func TestMergeCommitRecordsItsSteps(t *testing.T) {
 	bundle := splitTestSource(t)
 	ctx, engine := bareTestCache(t)
-	p, err := engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
+	p, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 
 	rec := wcprof.NewRecorder(1 << 16)
@@ -50,7 +51,7 @@ func TestMergeCommitRecordsItsSteps(t *testing.T) {
 		}
 	}
 	require.NotNil(t, commit, "the commit is recorded as an op")
-	require.Equal(t, fmt.Sprintf("rows=%d installs=%d", len(bundle.Values), len(bundle.Values)), header.Strings[commit.IdentID])
+	require.Equal(t, fmt.Sprintf("rows=%d installs=%d", len(bundle.Rows), len(bundle.Rows)), header.Strings[commit.IdentID])
 
 	slices.SortFunc(steps, func(a, b wcprof.DumpEvent) int { return int(a.StartNS - b.StartNS) })
 	var names []string

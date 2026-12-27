@@ -82,12 +82,14 @@ const (
 	// sessions that share one trace stay apart. (string)
 	EngineSessionAttr = "dagger.io/engine.session"
 
-	// EngineCacheAttr names the engine's dagql cache: its identity, a random
-	// ID kept in the cache's database across the engine's restarts, and the
+	// EngineCacheAttr names the engine's dagql cache: its identity and the
 	// generation, the number of engine starts on that identity, as
-	// "<identity>/<generation>". It is a resource attribute on a session's
-	// spans and logs, and an attribute of every engine cache event. Together
-	// with dagger.io/cache.result.id it names one entry of one cache for the
+	// "<identity>/<generation>". The identity is "<id>@<pool>": a random ID
+	// kept in the cache's database across the engine's restarts, and the
+	// engine's cache pool, "<engine version>+r<dagql.ValueBundleVersion>".
+	// Neither holds a "/". It is a resource attribute on a session's spans and
+	// logs, and an attribute of every engine cache event. Together with
+	// dagger.io/cache.result.id it names one entry of one cache for the
 	// cache's lifetime. (string)
 	EngineCacheAttr = "dagger.io/engine.cache"
 
@@ -780,9 +782,11 @@ const (
 //
 // Producer condition: the attributes are stamped by core.AroundFunc's completion
 // callback from a request-only evidence carrier (dagql.CacheDecision) that
-// core allocates only when the call's span records and the call is not
-// ProfileSkip-classified — so suppressed, deduplicated, introspection and
-// profile-skipped calls record nothing, and no new spans are ever created.
+// core allocates only when the call reports (CallRequest.CacheReported) on a
+// recording span and is not ProfileSkip-classified — so suppressed,
+// deduplicated, introspection, meta and profile-skipped calls record nothing.
+// A call that shows no span of its own, hidden or without telemetry, reports on
+// a span made for that alone, which no view shows.
 const (
 	// CacheContractAttr is the producer-contract version marker. Consumers must
 	// read cache.* facts only from spans carrying this marker and treat unknown
@@ -962,8 +966,8 @@ const (
 	// CallReadsAttr (calls of module functions that returned the entry of
 	// another call, absent otherwise) is the record of what the function read
 	// that the call made or was answered by, for the remote cache to send
-	// with the call it keeps (dagger.io/dag.call) to an engine that runs the
-	// function at another commit: a JSON record (dagql.TransferredRead) that
+	// with the call it keeps to an engine that runs the function at another
+	// commit: a JSON record (dagql.TransferredRead) that
 	// names its classes by digests, compressed with zstd and base64 encoded.
 	// The record is at most 16 KiB compressed. A larger one is left out, and
 	// CacheReadOmittedBytesAttr (a decimal string, as the other cache facts
@@ -971,6 +975,16 @@ const (
 	// that started fresh ran the function.
 	CallReadsAttr             = "dagger.io/cache.call.reads"
 	CacheReadOmittedBytesAttr = "dagger.io/cache.read_omitted_bytes"
+
+	// CallExtrasAttr (calls that returned the entry of another recipe, absent
+	// otherwise) is the extra digests of the call's own request: a JSON array of
+	// {"Digest","Label"}, [] for none (protocol.EncodeCallExtras). With the
+	// request digest (dagger.io/dag.digest), CacheSelfDigestAttr and
+	// CacheStructuralInputsAttr it is the call the remote cache keeps on the
+	// entry, so that the call hits on an engine that gets the entry. Absent on
+	// an uncached call, on one that declined reuse of its result and on one
+	// that no other session can match, none of which is kept.
+	CallExtrasAttr = "dagger.io/cache.call.extras"
 
 	// Remote candidates a miss lost, each "true", executed misses only,
 	// absent otherwise. A remote candidate is a value a Cloud merge installed
@@ -1000,13 +1014,21 @@ const (
 	CacheMissFreshInputsAttr = "dagger.io/cache.miss.fresh_inputs"
 
 	// CacheMissRemoteLookupAttr (executed misses only) is what the miss did
-	// about asking the remote cache service for the call's value: "queued"
-	// when it queued a lookup, "asked" when the call's recipe was already
-	// asked for on the engine's connection, "dropped" when the lookup queue
-	// was full. Absent when the miss asked nothing: no connection serves
-	// lookups, or the call is keyed to its session, client or call and has
-	// no extra digest, so no other engine can have it.
-	CacheMissRemoteLookupAttr = "dagger.io/cache.miss.remote_lookup"
+	// about asking the remote cache service for the call's value:
+	// CacheMissRemoteLookupQueued when it queued a lookup,
+	// CacheMissRemoteLookupAsked when the call's recipe was already asked for
+	// on the engine's connection, CacheMissRemoteLookupDropped when the lookup
+	// queue was full. Absent when the miss asked nothing: no connection serves
+	// lookups, or the call is keyed to its session, client or call and has no
+	// extra digest, so no other engine can have it.
+	//
+	// A deployed service reads these values to tell whether a call asked it,
+	// and serves engines of several releases. So changing one is a change of
+	// the wire (engine/remotecache/protocol).
+	CacheMissRemoteLookupAttr    = "dagger.io/cache.miss.remote_lookup"
+	CacheMissRemoteLookupQueued  = "queued"
+	CacheMissRemoteLookupAsked   = "asked"
+	CacheMissRemoteLookupDropped = "dropped"
 
 	// CacheAdoptedAttr ("true", executed and joined calls, absent otherwise)
 	// records that the publication of the call's value adopted its recipe's
@@ -1318,9 +1340,10 @@ const (
 // traces, so it is an event: neither the CLI nor Dagger Cloud shows events.
 // The span belongs to the session, so its EngineCacheAttr resource attribute
 // names the engine cache it ran in: another identity is another cache
-// database (a new disk, or the same disk after the engine wiped its cache),
-// another generation on the same identity is another start of that cache,
-// and the same generation is the same engine process.
+// database (a new disk, or the same disk after the engine wiped its cache)
+// or an engine of another cache pool, another generation on the same
+// identity is another start of that cache, and the same generation is the
+// same engine process.
 const (
 	CacheVolumeMountEvent = "cache volume mount"
 
@@ -1388,9 +1411,9 @@ const (
 // Each record's instrumentation scope is EngineEventScope, its body is the
 // JSON encoding of the event's type below (an OTLP string), and it carries
 // EngineEventAttr (the event's kind) and EngineCacheAttr (the cache's
-// identity and generation). The record's timestamp is the engine's clock when
-// the event happened; the process resource names the engine instance
-// (service.instance.id).
+// identity, which names its pool, and its generation). The record's timestamp
+// is the engine's clock when the event happened; the process resource names the
+// engine instance (service.instance.id).
 const (
 	// EngineEventScope is the instrumentation scope of engine cache events.
 	EngineEventScope = "dagger.io/engine.cache"
@@ -1423,8 +1446,9 @@ type EngineStartEvent struct {
 	// RestoredEntries counts the entries the restore installed, not
 	// counting type definitions.
 	RestoredEntries int `json:"restoredEntries"`
-	// WipedCache is the identity of a cache database this start wiped, if
-	// any.
+	// WipedCache is the ID of a cache database this start wiped, if any: the
+	// ID alone, without a pool, because the database can have been used by an
+	// engine of another one.
 	WipedCache string `json:"wipedCache,omitempty"`
 }
 

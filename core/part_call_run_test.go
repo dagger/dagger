@@ -12,6 +12,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -157,7 +158,7 @@ func withCallRunChainOnB(t *testing.T, levels int, fileReplayable bool, check fu
 		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 		provider.BeforeRead = func(context.Context, ocispec.Descriptor) error { return errPartInjectedProvider }
 		b.SetPartContentSource(partTestContentSource{provider})
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		require.Len(t, reply.Imported(), 2, "the head and the file are merged")
 		cb := &callRunB{ctx: bctx, cache: b, runs: bRuns, provider: provider}

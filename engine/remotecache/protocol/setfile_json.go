@@ -8,11 +8,9 @@ import (
 	jsonv2 "encoding/json/v2"
 
 	"github.com/klauspost/compress/zstd"
-
-	"github.com/dagger/dagger/dagql"
 )
 
-// decodeBundle decodes the JSON of the zstd frame part into bundle as
+// decodeBundle decodes the JSON of the zstd frame part into bundle, a *Bundle, as
 // json.Unmarshal does, reading the frame as the JSON decoder asks for it: the
 // decompressed JSON is never in memory whole, only what the decoder is
 // reading, and each record's payload is the one copy the decoder makes for
@@ -26,7 +24,7 @@ import (
 // into the decoder's buffer and makes the stream pointless. An input with an
 // error is refused as before, and its bundle is partly decoded, which the
 // caller drops.
-func decodeBundle(dec *zstd.Decoder, part []byte, bundle *dagql.ValueBundle) error {
+func decodeBundle(dec *zstd.Decoder, part []byte, bundle any) error {
 	// A bytes.Reader, not a bytes.Buffer: given a bytes.Buffer of this size,
 	// dec decompresses the whole of it before it reads any.
 	if err := dec.Reset(bytes.NewReader(part)); err != nil {

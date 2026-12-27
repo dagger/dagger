@@ -5,21 +5,15 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // partReadFlushInterval is the longest a read waits to be reported.
 const partReadFlushInterval = time.Second
 
-// PartRead is a part of an entry that work read; Part is empty when it read
-// the whole entry. Session and At are set on a read that counts
-// (partReadScope): the session, and when. They are empty on the engine-wide
-// report of the entry.
-type PartRead struct {
-	ResultID uint64
-	Part     PartKey
-	Session  string
-	At       time.Time
-}
+// PartRead is a part of an entry that work read (protocol.PartRead).
+type PartRead = protocol.PartRead
 
 // WithPartReadReport makes the cache report the parts of entries that work
 // reads: those it asks Evaluate and EvaluateParts for, from when it asks,

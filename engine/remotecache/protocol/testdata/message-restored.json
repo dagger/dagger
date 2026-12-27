@@ -1,0 +1,44 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "restored",
+  "body": {
+    "generation": 4,
+    "engineTime": 1800000000000000000,
+    "files": [
+      {
+        "digest": "sha256:9f2e6d33a3717ee826353a404ba4618d1aeeb6879ad7936bce8ed5f46814924d",
+        "complete": true,
+        "already": true,
+        "parts": 2,
+        "records": 3,
+        "rows": {
+          "held": 1,
+          "kept": 2,
+          "created": 3,
+          "replaced": 4,
+          "retired": 5
+        },
+        "firstCommit": 1800000000000000001,
+        "firstPart": 1800000000000000002,
+        "error": "stopped",
+        "entries": "kgMCkwM=",
+        "partsTable": [
+          {
+            "outputPath": [
+              {
+                "field": "mounts"
+              },
+              {
+                "index": 2,
+                "isIndex": true
+              }
+            ],
+            "part": "rootfs"
+          }
+        ],
+        "completeParts": "AAEA"
+      }
+    ]
+  }
+}

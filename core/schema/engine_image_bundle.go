@@ -2,7 +2,6 @@ package schema
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -142,7 +141,7 @@ func (s *hostSchema) engineImageBundle(ctx context.Context, parent dagql.ObjectR
 type imageBundleDir struct{ root *os.Root }
 
 func (d imageBundleDir) WriteBundle(_ context.Context, bundle dagql.ValueBundle) error {
-	raw, err := json.Marshal(bundle)
+	raw, err := dagql.EncodeImageBundle(bundle)
 	if err != nil {
 		return err
 	}

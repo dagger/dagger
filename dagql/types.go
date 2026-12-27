@@ -16,6 +16,7 @@ import (
 	"golang.org/x/exp/constraints"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // Typed is any value that knows its GraphQL type.
@@ -179,7 +180,7 @@ type HasLazyEvaluation interface {
 
 // PartKey identifies one separately evaluable piece of a result's value.
 // Keys are defined by the value's package; dagql treats them as opaque.
-type PartKey string
+type PartKey = protocol.PartKey
 
 // LazyGroupKey identifies one evaluation group of a result. Every part
 // maps to exactly one group; a group's single body fills all its parts.

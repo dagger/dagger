@@ -1,0 +1,55 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "merged",
+  "body": {
+    "generation": 4,
+    "engineTime": 1800000000000000000,
+    "values": [
+      {
+        "ordinal": 1,
+        "number": 201,
+        "replacements": 1,
+        "expiresAtUnix": 1800000001,
+        "deps": [
+          202
+        ],
+        "complete": [
+          {
+            "outputPath": [
+              {
+                "field": "mounts"
+              },
+              {
+                "index": 2,
+                "isIndex": true
+              }
+            ],
+            "part": "rootfs"
+          }
+        ],
+        "offered": [
+          {
+            "part": "meta"
+          }
+        ],
+        "stored": true
+      }
+    ],
+    "retained": [
+      {
+        "ordinal": 1,
+        "expiresAtUnix": 1800000001
+      }
+    ],
+    "skipped": [
+      {
+        "ordinal": 2,
+        "reason": "expired"
+      }
+    ],
+    "stale": [
+      3
+    ]
+  }
+}

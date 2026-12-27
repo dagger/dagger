@@ -16,6 +16,8 @@ func contentCapture(t *testing.T, ctx context.Context, c *Cache, known *KnownRow
 		Roots:   []AnyResult{root},
 		Outputs: []SelectedValueOutput{{Result: output, Address: PersistedPartAddress{Part: "snapshot"}}},
 		Known:   known,
+
+		ForStore: true,
 	}
 	var values *ExportedValues
 	require.NoError(t, c.WithExportedValues(ctx, selection, config.RefConfig{}, func(_ context.Context, v *ExportedValues) error {
@@ -28,8 +30,8 @@ func contentCapture(t *testing.T, ctx context.Context, c *Cache, known *KnownRow
 // bundleRow is the bundle's row of the entry res.
 func bundleRow(t *testing.T, bundle ValueBundle, res AnyResult) TransferredValue {
 	t.Helper()
-	for _, row := range bundle.Values {
-		if row.SenderNumber == knownRowsTestNumber(res) {
+	for _, row := range bundle.Rows {
+		if row.Number == knownRowsTestNumber(res) {
 			return row
 		}
 	}
@@ -71,11 +73,11 @@ func TestContentExportHoldsTheKnownRowsSomethingStandsOn(t *testing.T) {
 	require.Equal(t, map[uint64]bool{n(root): true, n(out): true}, held, "nothing stands on mid, side, base or core")
 	require.Len(t, values.Rows.Held, 2)
 	require.Equal(t, 4, values.LeftOutHeld, "mid, side, base and core")
-	require.Equal(t, []uint64{uint64(bundleRow(t, values.Bundle, out).Ordinal)}, bundleRow(t, values.Bundle, root).DependencyIDs, "the root links straight to the part's row, past mid, and not to side")
-	require.Empty(t, bundleRow(t, values.Bundle, out).DependencyIDs, "nothing is needed below the part's row")
+	require.Equal(t, []TransferOrdinal{bundleRow(t, values.Bundle, out).Ordinal}, bundleRow(t, values.Bundle, root).Deps, "the root links straight to the part's row, past mid, and not to side")
+	require.Empty(t, bundleRow(t, values.Bundle, out).Deps, "nothing is needed below the part's row")
 	require.Len(t, values.Bundle.Outputs, 1)
 	require.Equal(t, ordinalOfNumber(t, values.Bundle, n(out)), values.Bundle.Outputs[0].Ordinal, "the selected part sits on its held row")
-	_, err := validateValueBundle(values.Bundle)
+	err := validateValueBundle(values.Bundle)
 	require.NoError(t, err)
 
 	store := newTestStore(t)
@@ -111,8 +113,8 @@ func TestContentExportCarriesNewRowsInFull(t *testing.T) {
 	n := knownRowsTestNumber
 	require.Equal(t, map[uint64]bool{n(root): true, n(layer): true}, full, "the new rows go in full")
 	require.Equal(t, map[uint64]bool{n(out): true}, held, "the new root stands on out; nothing stands on core")
-	require.Empty(t, bundleRow(t, values.Bundle, out).DependencyIDs, "nothing is needed below out")
-	_, err := validateValueBundle(values.Bundle)
+	require.Empty(t, bundleRow(t, values.Bundle, out).Deps, "nothing is needed below out")
+	err := validateValueBundle(values.Bundle)
 	require.NoError(t, err)
 }
 
@@ -140,6 +142,6 @@ func TestContentExportLeavesOutWhatOnlyAHeldRowsOfferReaches(t *testing.T) {
 	n := knownRowsTestNumber
 	require.Empty(t, full)
 	require.Equal(t, map[uint64]bool{n(root): true, n(out): true}, held, "the row only the held row's offer reaches isn't carried, nor the held row nothing stands on")
-	_, err := validateValueBundle(values.Bundle)
+	err := validateValueBundle(values.Bundle)
 	require.NoError(t, err)
 }

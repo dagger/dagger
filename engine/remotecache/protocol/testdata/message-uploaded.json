@@ -1,0 +1,17 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "uploaded",
+  "body": {
+    "done": [
+      "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+      "sha256:3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"
+    ],
+    "failed": [
+      {
+        "digest": "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2",
+        "message": "refused"
+      }
+    ]
+  }
+}

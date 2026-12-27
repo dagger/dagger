@@ -1,4 +1,4 @@
-package protocol
+package protocol_test
 
 import (
 	"encoding/json"
@@ -9,6 +9,7 @@ import (
 	"github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // stopExported is an export's reply shaped as the content exports of
@@ -17,50 +18,49 @@ import (
 // rows. A typical one sends about ten thousand rows and a few megabytes,
 // of which about a hundred rows in full and as many outputs; a large one,
 // tens of thousands of rows, a third of them in full, in tens of megabytes.
-func stopExported(rows, full, outputs int) Exported {
+func stopExported(rows, full, outputs int) protocol.Exported[dagql.PersistedRecord] {
 	payload, _ := json.Marshal(map[string]any{
 		"form":     "snapshot",
 		"platform": map[string]string{"os": "linux", "architecture": "arm64"},
 		"dir":      "/src/" + strings.Repeat("sdk/", 8),
 		"lazyJSON": map[string]any{"kind": "directory.withDirectory", "path": "/work", "include": []string{"**/*.go", "go.mod", "go.sum"}, "exclude": []string{"**/testdata"}},
 	})
-	bundle := dagql.ValueBundle{Version: dagql.ValueBundleVersion, Roots: []dagql.TransferredRoot{{Ordinal: dagql.TransferOrdinal(rows)}}}
+	bundle := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: dagql.TransferOrdinal(rows)}}}
 	for i := range rows {
-		value := dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i + 1), SenderNumber: uint64(1_000_000 + i), SenderReplacements: 1, ExpiresAtUnix: 1795300000}
+		value := dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i + 1), Number: uint64(1_000_000 + i), Replacements: 1, ExpiresAtUnix: 1795300000}
 		for d := 1; d <= 3 && i-d >= 0; d++ {
-			value.DependencyIDs = append(value.DependencyIDs, uint64(i-d+1))
+			value.Deps = append(value.Deps, dagql.TransferOrdinal(i-d+1))
 		}
 		if i < rows-full {
 			value.Held = digest.FromString(fmt.Sprint("recipe ", i))
-			value.Record = dagql.PersistedRecord{ResultID: value.SenderNumber}
 		} else {
 			value.Record = dagql.PersistedRecord{
-				ResultID: value.SenderNumber,
-				Envelope: dagql.PersistedResultEnvelope{ResultID: value.SenderNumber, TypeName: "Directory", ObjectCodec: "Directory", ObjectJSON: payload},
+				ResultID: value.Number,
+				Envelope: dagql.PersistedResultEnvelope{ResultID: value.Number, TypeName: "Directory", ObjectCodec: "Directory", ObjectJSON: payload},
 				Call: &dagql.ResultCall{
 					Type:     &dagql.ResultCallType{NamedType: "Directory"},
 					Field:    "withDirectory",
-					Receiver: &dagql.ResultCallRef{ResultID: value.SenderNumber - 1},
+					Receiver: &dagql.ResultCallRef{ResultID: value.Number - 1},
 					Args: []*dagql.ResultCallArg{
 						{Name: "path", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: "/work"}},
-						{Name: "directory", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: &dagql.ResultCallRef{ResultID: value.SenderNumber - 2}}},
+						{Name: "directory", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: &dagql.ResultCallRef{ResultID: value.Number - 2}}},
 					},
 				},
 			}
 		}
-		bundle.Values = append(bundle.Values, value)
+		bundle.Rows = append(bundle.Rows, value)
 	}
 	for i := range outputs {
 		bundle.Outputs = append(bundle.Outputs, dagql.TransferredOutput{
 			Ordinal: dagql.TransferOrdinal(rows - i),
 			Address: dagql.PersistedPartAddress{Part: "snapshot"},
 			State:   "completed",
-			Value:   &dagql.SnapshotValue{Kind: "directory", Path: "/"},
+			Value:   &protocol.PartValue{Kind: "directory", Record: json.RawMessage(`{"path":"/"}`)},
 			Prefix:  &dagql.ChainPrefix{Ordinal: dagql.TransferOrdinal(rows), Address: dagql.PersistedPartAddress{Part: "snapshot"}, Layers: 1 + i%40},
 			Owner:   &dagql.PersistedOfferOwner{},
 		})
 	}
-	return Exported{ExportID: "0123456789abcdef01234567", Bundle: &bundle}
+	return protocol.Exported[dagql.PersistedRecord]{ExportID: "0123456789abcdef01234567", Bundle: &bundle}
 }
 
 // BenchmarkExportedReply times an export's reply as the engine encodes it:
@@ -76,7 +76,7 @@ func BenchmarkExportedReply(b *testing.B) {
 		{"longest", 32_353, 9_829, 7_676},
 	} {
 		exported := stopExported(shape.rows, shape.full, shape.outputs)
-		once, err := EncodeEnvelope(1, 2, TypeExported, exported)
+		once, err := protocol.EncodeEnvelope(1, 2, protocol.TypeExported, exported)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func BenchmarkExportedReply(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(once)))
 			for b.Loop() {
-				env, err := NewEnvelope(1, 2, TypeExported, exported)
+				env, err := protocol.NewEnvelope(1, 2, protocol.TypeExported, exported)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -97,7 +97,7 @@ func BenchmarkExportedReply(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(once)))
 			for b.Loop() {
-				if _, err := EncodeEnvelope(1, 2, TypeExported, exported); err != nil {
+				if _, err := protocol.EncodeEnvelope(1, 2, protocol.TypeExported, exported); err != nil {
 					b.Fatal(err)
 				}
 			}

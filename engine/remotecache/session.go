@@ -19,6 +19,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache/pack"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/volumecopy"
 	"github.com/dagger/dagger/engine/wcprof"
 )
 
@@ -133,6 +134,7 @@ func (s *session) hello() error {
 		Generation:    generation,
 		EngineVersion: s.cfg.EngineVersion,
 		EngineName:    s.cfg.EngineName,
+		VolumeFormat:  volumecopy.FormatVersion,
 		Period:        settle.Period,
 		Settled:       settle.Settled && !settle.Live,
 		Restored:      s.cfg.restored.list(),
@@ -171,7 +173,7 @@ func (s *session) read() {
 func (s *session) readEnvelope(data []byte) (protocol.Envelope, any, error) {
 	return protocol.ReadEnvelope(data, func(env protocol.Envelope) any {
 		if env.Re == 0 && env.Type == protocol.TypeMerge {
-			return &protocol.Merge{}
+			return &protocol.Merge[dagql.PersistedRecord]{}
 		}
 		return nil
 	})
@@ -201,7 +203,7 @@ func (s *session) dispatchBody(env protocol.Envelope, body any) {
 	case protocol.TypeUpload:
 		s.handleUpload(env)
 	case protocol.TypeMerge:
-		merge, _ := body.(*protocol.Merge)
+		merge, _ := body.(*protocol.Merge[dagql.PersistedRecord])
 		s.go_(func() { s.handleMerge(env, merge) })
 	case protocol.TypeOffer:
 		s.go_(func() { s.handleOffer(env) })
@@ -528,7 +530,7 @@ func (s *session) handleExport(env protocol.Envelope) {
 		replied = true
 		if exp.Bundle == nil {
 			ended.noBundle = true
-			return s.reply(env, protocol.TypeExported, protocol.Exported{Skipped: exp.Skipped})
+			return s.reply(env, protocol.TypeExported, protocol.Exported[dagql.PersistedRecord]{Skipped: exp.Skipped})
 		}
 		exportID, err := newExportID()
 		if err != nil {
@@ -543,7 +545,7 @@ func (s *session) handleExport(env protocol.Envelope) {
 			delete(s.exports, exportID)
 			s.mu.Unlock()
 		}()
-		if err := s.reply(env, protocol.TypeExported, protocol.Exported{ExportID: exportID, Bundle: exp.Bundle, Skipped: exp.Skipped}); err != nil {
+		if err := s.reply(env, protocol.TypeExported, protocol.Exported[dagql.PersistedRecord]{ExportID: exportID, Bundle: exp.Bundle, Skipped: exp.Skipped}); err != nil {
 			return err
 		}
 		ended.export = exportID
@@ -1014,9 +1016,9 @@ func profUploadPack(ctx context.Context, up protocol.UploadPack, size int64, sta
 }
 
 // handleMerge merges a bundle and answers.
-func (s *session) handleMerge(env protocol.Envelope, req *protocol.Merge) {
+func (s *session) handleMerge(env protocol.Envelope, req *protocol.Merge[dagql.PersistedRecord]) {
 	if req == nil {
-		req = &protocol.Merge{}
+		req = &protocol.Merge[dagql.PersistedRecord]{}
 		if err := env.Decode(req); err != nil {
 			s.replyError(env, err)
 			return

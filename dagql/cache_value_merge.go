@@ -11,7 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/egraph"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 )
@@ -461,7 +463,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		c.egraphMu.Unlock()
 		c.finishMergeReply(&reply, parts)
 		sent := 0
-		for _, value := range prep.bundle.Values {
+		for _, value := range prep.bundle.Rows {
 			if value.Held == "" {
 				sent++
 			}
@@ -545,15 +547,9 @@ type MergeReply struct {
 // stays in use (retired). Of the kept records, Unchanged are those of the
 // Cloud's whose entry merged them already, unchanged since: the commit didn't
 // teach them again (unchangedCloudRowLocked).
-//
-// The remote cache service counts by it what its own merges of engines' exports
-// did, and only it has the other two: a record that an entry with no value
-// takes (Stored), and of the kept records, those that the sender was known to
-// hold (KeptWithHolding).
 type MergeRowCounts struct {
-	Held, Kept, Created, Stored, Replaced, Retired int
-	KeptWithHolding                                int
-	Unchanged                                      int
+	Held, Kept, Created, Replaced, Retired int
+	Unchanged                              int
 }
 
 // count counts one decided row.
@@ -593,8 +589,8 @@ type MergedValue struct {
 	Parts        []PersistedPartAddress
 	OfferedParts []PersistedPartAddress
 	// Stored reports that the commit stored the record's value on the
-	// target: a new entry, one with no value, or one in place of an expired
-	// value (MergeRowCounts' created, stored, replaced and retired).
+	// target: a new entry, or one in place of an expired value
+	// (MergeRowCounts' created, replaced and retired).
 	Stored bool
 }
 
@@ -654,11 +650,6 @@ type valueMergePrep struct {
 	restore bool
 	order   []uint64
 	index   map[uint64]*TransferredValue
-	// rows are the bundle's ordinals by sender number, which its records'
-	// own references name rows by, and senders the reverse
-	// (transferSenderNumbers).
-	rows    map[uint64]uint64
-	senders transferSenderNumbers
 	firstID uint64
 	plans   map[uint64]transferIdentityPlan
 	// records are the bundle's records at their provisional numbers, by
@@ -791,34 +782,44 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 		for i := range bundle.Roots {
 			bundle.Roots[i].ExpiresAtUnix = 0
 		}
-		for i := range bundle.Values {
-			bundle.Values[i].ExpiresAtUnix = 0
+		for i := range bundle.Rows {
+			bundle.Rows[i].ExpiresAtUnix = 0
 		}
 	}
 	// A prefix output becomes the offer of the chain layers it names.
-	if err := ResolveChainPrefixes(&bundle); err != nil {
+	if err := protocol.ResolveChainPrefixes(&bundle); err != nil {
 		return nil, err
 	}
 	// The bundle is validated once, before its outputs become offers: each
 	// output with a chain is checked as the offer it becomes, against the
 	// same slots, and the ownership walk takes its owner's dependencies in
 	// the same order. Each payload merge uses is validated below.
-	order, err := checkValueBundle(bundle, true, carriedDeclaredParts(bundle))
+	checked, err := checkValueBundle(from, bundle, true, carriedDeclaredParts(bundle))
 	if err != nil {
 		return nil, err
 	}
-	chains, err := c.embedMergedParts(&bundle)
+	chains, err := c.embedMergedParts(&bundle, checked.values)
 	if err != nil {
 		return nil, err
 	}
-	prep := &valueMergePrep{lockWaits: &graphLockWaits{}, payloadPreparing: c.testRecordPayloadPreparing, from: from, bundle: bundle, order: order, index: map[uint64]*TransferredValue{}, plans: map[uint64]transferIdentityPlan{}, records: map[uint64]PersistedRecord{}, refs: map[uint64][]uint64{}, completeParts: map[uint64][]string{}, held: map[uint64]bool{}, chains: chains}
-	prep.rows = make(map[uint64]uint64, len(prep.bundle.Values))
-	for i := range prep.bundle.Values {
-		row := &prep.bundle.Values[i]
+	prep := &valueMergePrep{lockWaits: &graphLockWaits{}, payloadPreparing: c.testRecordPayloadPreparing, from: from, bundle: bundle, order: checked.order, index: map[uint64]*TransferredValue{}, plans: map[uint64]transferIdentityPlan{}, records: map[uint64]PersistedRecord{}, refs: map[uint64][]uint64{}, completeParts: map[uint64][]string{}, held: map[uint64]bool{}, chains: chains}
+	senders := transferSenderNumbers(nil)
+	if from != cloudCacheID {
+		senders = transferSenders(prep.bundle)
+	}
+	for i := range prep.bundle.Rows {
+		row := &prep.bundle.Rows[i]
 		prep.index[uint64(row.Ordinal)] = row
-		prep.rows[row.SenderNumber] = uint64(row.Ordinal)
+		if senders != nil && row.Held == "" {
+			// From here on, each record's numbers are those the row says.
+			row.DepNumbers = senders.dependencies(row.Deps)
+		}
+		// What the Cloud learned of a value's content after it got the record
+		// is of the call from here on, as if the record had had it.
+		for _, content := range row.Contents {
+			row.Record.Call = frameWithContentDigest(row.Record.Call, content, nil)
+		}
 	}
-	prep.senders = transferSenders(prep.bundle)
 	prep.markUnprepared()
 	prep.calls = prepareMergedCalls(prep.bundle.Calls, prep.bundle.InputDigests)
 	prep.reads, prep.returned = c.prepareMergedReads(prep.bundle)
@@ -839,7 +840,7 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 	// The records' numbers are the merge's own from here, taken without the
 	// graph lock (takeResultIDs): no entry takes one until the commit, under
 	// egraphMu, and those it doesn't take stay gaps.
-	prep.firstID = uint64(c.takeResultIDs(uint64(len(prep.bundle.Values))))
+	prep.firstID = uint64(c.takeResultIDs(uint64(len(prep.bundle.Rows))))
 
 	relocate := func(ref *PersistedRef) error {
 		if ref.RecipeID != nil || ref.ResultID == 0 {
@@ -851,26 +852,12 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 		ref.ResultID = prep.firstID + ref.ResultID - 1
 		return nil
 	}
-	// A record names itself and the rows it references by the sender's
-	// numbers, as the sender stores it; the bundle's own offers name rows
-	// by ordinal (relocate).
-	relocateRecord := func(ref *PersistedRef) error {
-		if ref.RecipeID != nil || ref.ResultID == 0 {
-			return nil
-		}
-		ordinal, ok := prep.rows[ref.ResultID]
-		if !ok {
-			return fmt.Errorf("transfer reference %d names no row", ref.ResultID)
-		}
-		ref.ResultID = ordinal
-		return relocate(ref)
-	}
 	// Every record is first relocated in its call and offers, which is all
 	// its identity and the bundle's ownership graph read. Relocation maps
 	// ordinals one to one onto nonzero numbers, so what the validation
 	// checked at ordinals holds at provisional numbers: neither the records
 	// nor the private cache's ownership are checked again.
-	private, err := c.privateMergeCache(ctx, prep, heldFrames, relocateRecord, relocate)
+	private, err := c.privateMergeCache(ctx, prep, heldFrames, relocate)
 	if err != nil {
 		return nil, err
 	}
@@ -892,7 +879,7 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 		prep.early = c.earlyMergeRows(ctx, prep)
 	}
 	// Every other record is prepared with its payload.
-	if err := prep.prepareRecordPayloads(ctx, relocateRecord, relocate); err != nil {
+	if err := prep.prepareRecordPayloads(ctx, relocate); err != nil {
 		return nil, err
 	}
 	// A preparation cancelled after its last payload, or with every record
@@ -919,8 +906,8 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 // preparation, read a row's record, its call and payload, from records,
 // never from the bundle's row.
 func (prep *valueMergePrep) dropRecordCopies() {
-	for i := range prep.bundle.Values {
-		row := &prep.bundle.Values[i]
+	for i := range prep.bundle.Rows {
+		row := &prep.bundle.Rows[i]
 		row.Record = PersistedRecord{Envelope: PersistedResultEnvelope{PendingOffers: row.Record.Envelope.PendingOffers}}
 	}
 	for _, rec := range prep.records {
@@ -941,7 +928,7 @@ func prepareMergedCalls(calls []TransferredCall, lists [][]string) []mergedCall 
 	}
 	merged := make([]mergedCall, 0, len(calls))
 	for _, transferred := range calls {
-		id := callIdentity{field: transferred.Field, recipe: transferred.Recipe, self: transferred.Self, extras: transferred.Extras, inputs: make([]digest.Digest, len(transferred.Inputs))}
+		id := callIdentity{recipe: transferred.Recipe, self: transferred.Self, extras: transferred.Extras, inputs: make([]digest.Digest, len(transferred.Inputs))}
 		for j, place := range transferred.Inputs {
 			id.inputs[j] = digest.Digest(lists[place-1][0])
 		}
@@ -955,7 +942,7 @@ func prepareMergedCalls(calls []TransferredCall, lists [][]string) []mergedCall 
 // in its call and offers, a held row standing in with its entry's own call
 // frame (heldFrames), and the bundle's ownership graph, with its offers'
 // owners. It holds no lock: the private cache is the preparation's own.
-func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, heldFrames map[uint64]*ResultCall, relocateRecord, relocate PersistedRefVisitor) (*Cache, error) {
+func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, heldFrames map[uint64]*ResultCall, relocate PersistedRefVisitor) (*Cache, error) {
 	private := &Cache{resultsByID: map[sharedResultID]*sharedResult{}, storedLayers: c.storedLayers}
 	for _, id := range prep.order {
 		row := prep.index[id]
@@ -974,7 +961,7 @@ func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, hel
 		rec.Envelope.ResultID = rec.ResultID
 		rec.Envelope.Imported = true
 		rec.Call = rec.Call.clone()
-		if err := visitResultCallReferences(rec.Call, relocateRecord); err != nil {
+		if err := visitResultCallReferences(rec.Call, recordReferences(row, relocate)); err != nil {
 			return nil, err
 		}
 		offers, err := clonePartOffers(rec.Envelope.PendingOffers)
@@ -987,16 +974,16 @@ func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, hel
 			}
 		}
 		rec.Envelope.PendingOffers = offers
-		deps := make(resultIDSet, 0, len(row.DependencyIDs))
-		for _, dep := range row.DependencyIDs {
-			deps.add(sharedResultID(prep.firstID + dep - 1))
+		deps := make(resultIDSet, 0, len(row.Deps))
+		for _, dep := range row.Deps {
+			deps.add(sharedResultID(prep.firstID + uint64(dep) - 1))
 		}
 		prep.records[id] = rec
 		res := &sharedResult{id: sharedResultID(rec.ResultID), imported: true, isObject: rec.Envelope.Kind == persistedResultKindObject, persistedEnvelope: &rec.Envelope, deps: deps, expiresAtUnix: row.ExpiresAtUnix, sessionResourceHandle: rec.Envelope.SessionResourceHandle, boundSession: rec.Envelope.BoundSession}
 		res.storeResultCall(rec.Call)
 		// The private offers attach to the sender's holding, as they will
 		// in the cache.
-		res.noteSenderCopyLocked(prep.from, row.SenderNumber, row.ExpiresAtUnix)
+		res.noteSenderCopyLocked(prep.from, row.Number, row.ExpiresAtUnix)
 		private.putResultLocked(res)
 	}
 	for _, res := range private.resultsByID {
@@ -1070,7 +1057,7 @@ func (prep *valueMergePrep) preparesPayloads() bool {
 // cancelled before the first record in dependency order that failed was
 // started, or once a record before it was prepared; otherwise that record's
 // failure.
-func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocateRecord, relocate PersistedRefVisitor) error {
+func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocate PersistedRefVisitor) error {
 	ids := make([]uint64, 0, len(prep.order))
 	for _, id := range prep.order {
 		if prep.preparesPayload(id) {
@@ -1092,7 +1079,7 @@ func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocateR
 				return err
 			}
 		}
-		if prepared[i], err = prep.prepareRecordPayload(ids[i], relocateRecord, relocate, prep.earlyNumbers(ids[i])); err != nil {
+		if prepared[i], err = prep.prepareRecordPayload(ids[i], relocate, prep.earlyNumbers(ids[i])); err != nil {
 			return err
 		}
 		cancelled[i] = context.Cause(ctx) != nil
@@ -1187,7 +1174,10 @@ func (prep *valueMergePrep) earlyNumbers(id uint64) func(uint64) (sharedResultID
 		}
 		return decided.id, true
 	}
-	named := append([]uint64{id}, prep.index[id].DependencyIDs...)
+	named := []uint64{id}
+	for _, dep := range prep.index[id].Deps {
+		named = append(named, uint64(dep))
+	}
 	for _, offer := range prep.index[id].Record.Envelope.PendingOffers {
 		named = append(named, offer.Owner.DependencyIDs...)
 		for _, service := range offer.Value.Services {
@@ -1265,7 +1255,7 @@ func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[u
 	frames := map[uint64]*ResultCall{}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	now := c.clockNow().Unix()
-	for _, row := range prep.bundle.Values {
+	for _, row := range prep.bundle.Rows {
 		if row.Held == "" {
 			continue
 		}
@@ -1341,13 +1331,13 @@ func (c *Cache) heldRowStaleWhyLocked(cur *sharedResult, expiresAtUnix, now int6
 // the result's numbers are those final numbers, by provisional number, when
 // any differs, and its offers the record's offers at provisional numbers. It
 // returns the prepared record and changes nothing in prep.
-func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relocate PersistedRefVisitor, final func(uint64) (sharedResultID, bool)) (preparedRecordPayload, error) {
+func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocate PersistedRefVisitor, final func(uint64) (sharedResultID, bool)) (preparedRecordPayload, error) {
 	row := prep.index[id]
 	// The record's payloads are decoded once for its validation, its part
 	// mapping and its part description, which all read them as sent; the
 	// visit below checks and relocates its references.
 	memos := payloadMemos{}
-	direct, err := validateMemoTransferRecordContent(row.Record, prep.senders.dependencies(row.DependencyIDs), memos)
+	direct, err := validateMemoTransferRecordContent(row.Record, namedDependencies(row.DepNumbers), memos)
 	if err != nil {
 		return preparedRecordPayload{}, fmt.Errorf("row %d: %w", id, err)
 	}
@@ -1380,10 +1370,11 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 			return nil
 		}
 	}
-	// The record's own references name rows by sender number, as do its
-	// direct dependencies here; its offers, the bundle's, by ordinal.
+	// The record's own references name rows by the numbers that it has for
+	// them, as do its direct dependencies here; its offers, the bundle's, by
+	// ordinal.
 	checkDirect := directTransferReferences(direct)
-	ownRef := collect(relocateRecord)
+	ownRef := collect(recordReferences(row, relocate))
 	bare := row.Record
 	bare.Envelope.PendingOffers = nil
 	// The visit reads each payload's decode from memos, and is their last
@@ -1458,23 +1449,24 @@ func (c *Cache) keptMergeRecords(ctx context.Context, prep *valueMergePrep) map[
 // chains become offers embedded in their records (one with none offers nothing,
 // and its part has no offer), and every offer the records carry has its chain's
 // layers taken from the cache's table (valueMergePrep.chains), by ordinal and
-// part key: the bundle's check refused a row that offers one part twice.
-func (c *Cache) embedMergedParts(bundle *ValueBundle) (map[uint64]map[string][]*storedLayer, error) {
+// part key: the bundle's check refused a row that offers one part twice. values
+// are the outputs' values, as the check read them.
+func (c *Cache) embedMergedParts(bundle *ValueBundle, values []SnapshotValue) (map[uint64]map[string][]*storedLayer, error) {
 	index := map[uint64]*TransferredValue{}
-	for i := range bundle.Values {
-		index[uint64(bundle.Values[i].Ordinal)] = &bundle.Values[i]
+	for i := range bundle.Rows {
+		index[uint64(bundle.Rows[i].Ordinal)] = &bundle.Rows[i]
 	}
-	for _, output := range bundle.Outputs {
+	for i, output := range bundle.Outputs {
 		if output.Chain == nil {
 			continue
 		}
 		row := index[uint64(output.Ordinal)]
-		row.Record.Envelope.PendingOffers = append(row.Record.Envelope.PendingOffers, PersistedPartOffer{Address: output.Address, Value: *output.Value, Chain: *output.Chain, Owner: *output.Owner})
+		row.Record.Envelope.PendingOffers = append(row.Record.Envelope.PendingOffers, PersistedPartOffer{Address: output.Address, Value: values[i], Chain: *output.Chain, Owner: *output.Owner})
 	}
 	bundle.Outputs = nil
 	var chains map[uint64]map[string][]*storedLayer
-	for i := range bundle.Values {
-		row := &bundle.Values[i]
+	for i := range bundle.Rows {
+		row := &bundle.Rows[i]
 		for _, offer := range row.Record.Envelope.PendingOffers {
 			key, err := partAddressKey(offer.Address)
 			if err != nil {
@@ -1505,32 +1497,15 @@ func cloneValueBundle(in ValueBundle) (ValueBundle, error) {
 // record's payload when payloads is true. Without it, the copy's envelopes
 // carry the input's bytes (copyPersistedEnvelope).
 func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
-	out := ValueBundle{Version: in.Version, Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), InputDigests: cloneDigestLists(in.InputDigests), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), SenderCache: in.SenderCache}
+	out := ValueBundle{Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), InputDigests: cloneDigestLists(in.InputDigests), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), Store: in.Store}
 	for i := range out.Calls {
 		call := &out.Calls[i]
 		call.Inputs, call.Extras = slices.Clone(call.Inputs), slices.Clone(call.Extras)
 	}
-	if in.Values != nil {
-		out.Values = make([]TransferredValue, len(in.Values))
+	if in.Rows != nil {
+		out.Rows = make([]TransferredValue, len(in.Rows))
 	}
-	for i, value := range in.Values {
-		if value.storedEnvelope != nil {
-			// A stored envelope is decoded as the bundle's encoding would
-			// have carried it.
-			env, err := decodeStoredEnvelope(value.storedEnvelope, value.storedEnvelopeBytes)
-			if err != nil {
-				return ValueBundle{}, err
-			}
-			value.Record.Envelope, value.storedEnvelope, value.storedEnvelopeBytes = env, nil, 0
-		}
-		if value.storedCall != nil {
-			// So is a stored call frame.
-			frame, err := decodeStoredFrame(value.storedCall, value.storedCallBytes)
-			if err != nil {
-				return ValueBundle{}, err
-			}
-			value.Record.Call, value.storedCall, value.storedCallBytes = frame, nil, 0
-		}
+	for i, value := range in.Rows {
 		env, err := copyPersistedEnvelope(value.Record.Envelope, payloads)
 		if err != nil {
 			return ValueBundle{}, err
@@ -1538,10 +1513,10 @@ func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 		value.Record.Envelope = env
 		value.Record.Call = value.Record.Call.clone()
 		value.Record.SnapshotLinks = cloneSnapshotRefLinks(value.Record.SnapshotLinks)
-		value.DependencyIDs = slices.Clone(value.DependencyIDs)
+		value.Deps, value.DepNumbers, value.Contents = slices.Clone(value.Deps), slices.Clone(value.DepNumbers), slices.Clone(value.Contents)
 		value.Reads = cloneTransferredReads(value.Reads)
 		value.ReturnedReads = cloneTransferredReads(value.ReturnedReads)
-		out.Values[i] = value
+		out.Rows[i] = value
 	}
 	if in.Outputs != nil {
 		out.Outputs = make([]TransferredOutput, len(in.Outputs))
@@ -1583,7 +1558,8 @@ func cloneDigestLists(lists [][]string) [][]string {
 func cloneTransferredOutput(output TransferredOutput) (TransferredOutput, error) {
 	output.Address = clonePartAddress(output.Address)
 	if output.Value != nil {
-		value := cloneSnapshotValue(*output.Value)
+		value := *output.Value
+		value.Services, value.Record = slices.Clone(value.Services), bytes.Clone(value.Record)
 		output.Value = &value
 	}
 	if output.Chain != nil {
@@ -1682,7 +1658,7 @@ type mergeTargets []*sharedResult
 // mergeTargetsLocked returns each of prep's rows' current entry, by
 // ordinal. Requires egraphMu, and holds only while it is held.
 func (c *Cache) mergeTargetsLocked(prep *valueMergePrep) mergeTargets {
-	targets := make(mergeTargets, len(prep.bundle.Values)+1)
+	targets := make(mergeTargets, len(prep.bundle.Rows)+1)
 	for _, id := range prep.order {
 		if id < uint64(len(targets)) {
 			targets[id] = c.currentEntryForRecipeLocked(prep.recipe(id))
@@ -1901,7 +1877,7 @@ func (c *Cache) decideMergeRowsLocked(commit *valueMergeCommit) {
 		value := prep.index[id]
 		if res := c.keptHeldEntryLocked(commit, id); res != nil {
 			if commit.heldAt == nil {
-				commit.heldAt = make([]*sharedResult, len(prep.bundle.Values)+1)
+				commit.heldAt = make([]*sharedResult, len(prep.bundle.Rows)+1)
 			}
 			commit.heldAt[id] = res
 			commit.kept++
@@ -1973,8 +1949,8 @@ func (prep *valueMergePrep) liveClosure(now int64) (map[uint64]bool, []MergedRoo
 		}
 		merged[id] = true
 		row := prep.index[id]
-		for _, dep := range row.DependencyIDs {
-			need(dep)
+		for _, dep := range row.Deps {
+			need(uint64(dep))
 		}
 		for _, offer := range row.Record.Envelope.PendingOffers {
 			for _, dep := range offer.Owner.DependencyIDs {
@@ -2269,7 +2245,7 @@ func (c *Cache) notePrerelocated(prep *valueMergePrep) {
 // to the final numbers, which number and relocate give, as
 // relocateMergeRowsLocked relocates any record, and its payload stays as the
 // Cloud sent it. The row keeps what preparing it at its first use takes
-// (mergedFirstUse): the entry of each Cloud number its payload can name, one
+// (mergedFirstUse): the entry of each number its payload can have, that of one
 // of its direct dependencies, which are the row's dependencies too, and its
 // complete parts as the bundle carried them, and the merge's origin as the
 // preparation has it, which the commit gives a record relocated before it.
@@ -2294,14 +2270,16 @@ func relocateUnpreparedRow(prep *valueMergePrep, row *mergeRow, source Persisted
 	}
 	compactOfferOwners(offers)
 	rec.Envelope.PendingOffers = offers
-	use := &mergedFirstUse{numbers: make(map[uint64]sharedResultID, len(row.value.DependencyIDs)), complete: sharedPartKeys(prep.completeParts[row.ordinal]), origin: prep.origin}
+	use := &mergedFirstUse{numbers: make(map[uint64]sharedResultID, len(row.value.Deps)), complete: sharedPartKeys(prep.completeParts[row.ordinal]), origin: prep.origin}
 	seen := map[sharedResultID]bool{}
-	for _, dep := range row.value.DependencyIDs {
-		n, err := number(dep)
+	for i, dep := range row.value.Deps {
+		n, err := number(uint64(dep))
 		if err != nil {
 			return err
 		}
-		use.numbers[prep.index[dep].SenderNumber] = n
+		if named := row.value.DepNumbers[i]; named != 0 {
+			use.numbers[named] = n
+		}
 		if !seen[n] {
 			seen[n] = true
 			row.deps = append(row.deps, n)
@@ -2410,8 +2388,8 @@ func (c *Cache) relocateMergeRowsLocked(commit *valueMergeCommit) error {
 		}
 		compactOfferOwners(rec.Envelope.PendingOffers)
 		seen := map[sharedResultID]bool{}
-		for _, dep := range row.value.DependencyIDs {
-			n, err := number(dep)
+		for _, dep := range row.value.Deps {
+			n, err := number(uint64(dep))
 			if err != nil {
 				return err
 			}
@@ -2969,7 +2947,7 @@ func (c *Cache) applyMergedIdentitiesLocked(commit *valueMergeCommit) {
 			if res := commit.keptHeldEntry(id); res != nil {
 				value := commit.prep.index[id]
 				c.takeReturnedReadsLocked(res, commit.prep.returned[id], value.ExpiresAtUnix, commit.now)
-				res.noteSenderCopyLocked(commit.from, value.SenderNumber, value.ExpiresAtUnix)
+				res.noteSenderCopyLocked(commit.from, value.Number, value.ExpiresAtUnix)
 				c.noteSavedEntryLocked(res.id)
 			}
 		}
@@ -2982,7 +2960,7 @@ func (c *Cache) applyMergedIdentitiesLocked(commit *valueMergeCommit) {
 		if commit.prep.held[row.ordinal] {
 			// A held row teaches its entry nothing else: it is the entry's own
 			// value.
-			row.res.noteSenderCopyLocked(commit.from, row.value.SenderNumber, row.value.ExpiresAtUnix)
+			row.res.noteSenderCopyLocked(commit.from, row.value.Number, row.value.ExpiresAtUnix)
 			c.noteSavedEntryLocked(row.res.id)
 			continue
 		}
@@ -3009,7 +2987,7 @@ func (c *Cache) applyMergedIdentitiesLocked(commit *valueMergeCommit) {
 		}
 		// The sender's entry stores the record: the Cloud's, with the
 		// record's expiry, or the engine image's.
-		row.res.noteSenderCopyLocked(commit.from, row.value.SenderNumber, row.value.ExpiresAtUnix)
+		row.res.noteSenderCopyLocked(commit.from, row.value.Number, row.value.ExpiresAtUnix)
 		c.noteSavedEntryLocked(row.res.id)
 		c.noteCloudMergeLocked(commit, row)
 	}
@@ -3097,11 +3075,11 @@ func (c *Cache) unchangedCloudRowLocked(commit *valueMergeCommit, row *mergeRow)
 		return false
 	}
 	h := row.res.cloudHoldingLocked()
-	if h == nil || h.merged == nil || h.number != row.value.SenderNumber || h.unstored || h.expiresAtUnix != row.value.ExpiresAtUnix {
+	if h == nil || h.merged == nil || h.number != row.value.Number || h.unstored || h.expiresAtUnix != row.value.ExpiresAtUnix {
 		return false
 	}
 	note := h.merged
-	return commit.prep.bundle.SenderCache != "" && note.cache == commit.prep.bundle.SenderCache && note.stamp == row.value.SenderStamp && note.revision == row.res.transferRevision
+	return commit.prep.bundle.Store != "" && note.cache == commit.prep.bundle.Store && note.stamp == row.value.Stamp && note.revision == row.res.transferRevision
 }
 
 // noteCloudMergeLocked records what row merged of its Cloud entry onto the
@@ -3112,15 +3090,39 @@ func (c *Cache) noteCloudMergeLocked(commit *valueMergeCommit, row *mergeRow) {
 		return
 	}
 	h := row.res.cloudHoldingLocked()
-	if h == nil || h.number != row.value.SenderNumber {
+	if h == nil || h.number != row.value.Number {
 		return
 	}
-	if commit.prep.bundle.SenderCache == "" {
+	if commit.prep.bundle.Store == "" {
 		// The bundle names no store: its stamps compare with none.
 		h.merged = nil
 		return
 	}
-	h.merged = &cloudMergeNote{cache: commit.prep.bundle.SenderCache, stamp: row.value.SenderStamp, revision: row.res.transferRevision}
+	h.merged = &cloudMergeNote{cache: commit.prep.bundle.Store, stamp: row.value.Stamp, revision: row.res.transferRevision}
+}
+
+// A call that returns an existing entry, such as a module function returning
+// a container its body built, makes no entry of its own: the cache that runs
+// it teaches the entry the call's recipe digest and term
+// (indexWaitResultInEgraphLocked). A record carries only its entry's own call,
+// so another engine that gets the entry wouldn't know the call returned it.
+//
+// The remote cache learns the call from its span, keeps it on the entry, and
+// sends it with the entry, naming the call's inputs by digests of their classes
+// (TransferredCall). The receiving engine teaches the entry the call
+// (teachCallIdentityLocked), as its own cache would have when the call
+// completed. It knows the call's inputs by their digests alone: a call brings no
+// record of an input.
+
+// callIdentity is the identity a cache gives a call that returned an
+// existing entry: the call's recipe digest, and its structural term's self
+// digest and input digests, as indexWaitResultInEgraphLocked derives them
+// from the call's frame when it completes.
+type callIdentity struct {
+	recipe digest.Digest
+	self   digest.Digest
+	inputs []digest.Digest
+	extras []call.ExtraDigest
 }
 
 // teachCallIdentityLocked teaches res a call that returned it, as
@@ -3578,8 +3580,8 @@ func appendPartAddress(addresses []PersistedPartAddress, key string) []Persisted
 // (TransferredValue.Parts) unprepared, with the complete parts it carries
 // (valueMergePrep.unprepared).
 func (prep *valueMergePrep) markUnprepared() {
-	for i := range prep.bundle.Values {
-		row := &prep.bundle.Values[i]
+	for i := range prep.bundle.Rows {
+		row := &prep.bundle.Rows[i]
 		if row.Parts == nil || row.Held != "" {
 			continue
 		}
@@ -3600,7 +3602,7 @@ func (prep *valueMergePrep) markUnprepared() {
 // none.
 func carriedDeclaredParts(bundle ValueBundle) map[uint64][]declaredPart {
 	var declared map[uint64][]declaredPart
-	for _, value := range bundle.Values {
+	for _, value := range bundle.Rows {
 		if value.Parts == nil || value.Held != "" {
 			continue
 		}

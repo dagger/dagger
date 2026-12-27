@@ -24,14 +24,14 @@ func relocateTestSentSets(t *testing.T) relocateTestSets {
 	kept := persistedListTestResult(t, actx, a, asrv, "set-kept", String("kept"))
 	shared := persistedListTestResult(t, actx, a, asrv, "set-shared", String("shared"))
 	root := persistedListTestResult(t, actx, a, asrv, "set-root", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{kept, shared}})
-	exported := exportTestBundle(t, actx, a, root)
-	require.Len(t, exported.Values, 3)
+	exported := uploadTestBundle(t, actx, a, root)
+	require.Len(t, exported.Rows, 3)
 
 	store := newTestStore(t)
 	store.merge(exported)
 	set := func(res AnyResult) ValueBundle { return store.bundle(store.numberOf(a, res)) }
 	sets := relocateTestSets{kept: set(kept), shared: set(shared), root: set(root)}
-	require.Len(t, sets.root.Values, 3)
+	require.Len(t, sets.root.Rows, 3)
 
 	// A merge of the root's set leaves every record unprepared.
 	pctx, c, _ := transferTestCache(t)

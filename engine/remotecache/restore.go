@@ -527,7 +527,7 @@ func (r *restorer) step(ctx context.Context, f *restoreFile) bool {
 
 // open reads each of a fetched file's segments' header and splits its
 // parts, the file's parts in the chain's order, and refuses a file with a
-// segment of another bundle version before decoding any part.
+// segment of another pool before decoding any part.
 func (r *restorer) open(f *restoreFile) error {
 	f.opened = true
 	f.report.FetchStarted, f.report.Fetched = f.fetchStarted, f.fetchEnded
@@ -540,8 +540,8 @@ func (r *restorer) open(f *restoreFile) error {
 		if err != nil {
 			return err
 		}
-		if header.Version != dagql.ValueBundleVersion {
-			return fmt.Errorf("unsupported value bundle version %d", header.Version)
+		if header.Pool != Pool() {
+			return fmt.Errorf("set file of cache pool %q, this engine's is %q", header.Pool, Pool())
 		}
 		role := f.file.Segments[i].Role
 		if (role == protocol.SetFileFirst || role == protocol.SetFileLead) && f.firstParts == len(parts) {
@@ -696,7 +696,7 @@ func (r *restorer) mergePart(ctx context.Context, f *restoreFile) error {
 	if err != nil {
 		return fmt.Errorf("part %d: %w", f.next, err)
 	}
-	records := len(bundle.Values)
+	records := len(bundle.Rows)
 	reply, priorityWait, err := r.s.adapter.RestorePart(ctx, bundle, next.checked, f.unretained[f.next], r.s.known, f.source())
 	f.report.Prepare += reply.Prepare
 	f.report.Commit += reply.Commit
@@ -804,12 +804,12 @@ func (f *restoreFile) noteEntries(part dagql.ValueBundle, reply dagql.MergeReply
 	for _, value := range reply.Values {
 		landed[value.Ordinal] = value
 	}
-	for _, value := range part.Values {
+	for _, value := range part.Rows {
 		if value.Held != "" {
 			continue
 		}
 		merged := landed[value.Ordinal]
-		if i, ok := f.placed[value.SenderNumber]; ok {
+		if i, ok := f.placed[value.Number]; ok {
 			// Carried again, as a later segment carries a record that
 			// changed: its place stays, and what its later copy landed as
 			// stands for it.
@@ -818,7 +818,7 @@ func (f *restoreFile) noteEntries(part dagql.ValueBundle, reply dagql.MergeReply
 			}
 			continue
 		}
-		f.placed[value.SenderNumber] = len(f.entries)
+		f.placed[value.Number] = len(f.entries)
 		f.entries = append(f.entries, merged.Number)
 		f.complete = append(f.complete, merged.Parts)
 	}
@@ -834,7 +834,7 @@ func decodePart(part []byte) (dagql.ValueBundle, error) {
 		return dagql.ValueBundle{}, err
 	}
 	defer dec.Close()
-	return protocol.DecodeSetFilePart(dec, part)
+	return protocol.DecodeSetFilePart[dagql.PersistedRecord](dec, part)
 }
 
 // lateMisses counts, for a committed part, the misses before its commit
@@ -1180,7 +1180,7 @@ func fetchError(ctx context.Context, err error) error {
 
 // fillAddresses gives a part's outputs the download addresses of their
 // layers from the file's table, where the part names them by place
-// (dagql.ShareChainLayers): a layer its chain stores in a pack, as its chain
+// (protocol.ShareChainLayers): a layer its chain stores in a pack, as its chain
 // or its listed layer says, gets the pack's address on that chain, since
 // another chain may store the same layer alone, and any other layer its
 // blob's address in the bundle's. An address the table lacks is left out,
@@ -1285,7 +1285,7 @@ func (g goneSet) names(chain *dagql.OfferedChain) bool {
 // dropping the output would break.
 //
 // An output that names a prefix of another output's chain is judged by the
-// layers it names, as a merge reads them (dagql.ResolveChainPrefixes). When
+// layers it names, as a merge reads them (protocol.ResolveChainPrefixes). When
 // none of those layers is gone, it becomes a chain of its own and keeps the
 // renewal key and the addresses of the chain it names, even when that chain
 // is gone. It runs after fillAddresses, which gives the table's addresses to
@@ -1296,7 +1296,7 @@ func leaveGoneUnoffered(bundle *dagql.ValueBundle, gone goneSet) int {
 	}
 	resolved := *bundle
 	resolved.Outputs = slices.Clone(bundle.Outputs)
-	if err := dagql.ResolveChainPrefixes(&resolved); err != nil {
+	if err := protocol.ResolveChainPrefixes(&resolved); err != nil {
 		// The part's check says what is wrong with it.
 		return 0
 	}
@@ -1327,7 +1327,6 @@ func addRows(rows *protocol.RowCounts, counts dagql.MergeRowCounts) {
 	rows.Held += counts.Held
 	rows.Kept += counts.Kept
 	rows.Created += counts.Created
-	rows.Stored += counts.Stored
 	rows.Replaced += counts.Replaced
 	rows.Retired += counts.Retired
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -94,7 +95,7 @@ func TestPartInlineAddress(t *testing.T) {
 					sources[index] = &testutil.Provider{InfoReaderProvider: entry.Provider}
 				}
 				b.SetPartContentSource(sources)
-				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 				imported := importedReply.Imported()
 				require.NoError(t, err)
 				loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
@@ -210,7 +211,7 @@ func TestPartInlineAddress(t *testing.T) {
 				require.NoError(t, b.WithExportedValues(bctx, selectedOnly, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, forward *dagql.ExportedValues) error {
 					require.Len(t, forward.Chains.Entries, 1)
 					require.Equal(t, selection.Outputs[1].Address, forward.Chains.Entries[0].Address)
-					for _, value := range forward.Bundle.Values {
+					for _, value := range forward.Bundle.Rows {
 						require.Empty(t, value.Record.SnapshotLinks)
 					}
 					return nil

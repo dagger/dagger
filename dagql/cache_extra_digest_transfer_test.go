@@ -59,8 +59,8 @@ func TestExtraDigestMetadata(t *testing.T) {
 			require.Contains(t, frame.ExtraDigests, replacedExtra, "the frame keeps the replaced digest")
 			// Both travel with the result.
 			bundle := exportTestBundle(t, ctx, cache, res)
-			require.Len(t, bundle.Values, 1)
-			require.Subset(t, bundle.Values[0].Record.Call.ExtraDigests, []call.ExtraDigest{
+			require.Len(t, bundle.Rows, 1)
+			require.Subset(t, bundle.Rows[0].Record.Call.ExtraDigests, []call.ExtraDigest{
 				{Digest: second, Label: call.ExtraDigestLabelContent},
 				replacedExtra,
 			})

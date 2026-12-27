@@ -7,7 +7,7 @@
       "SenderNumber": 1,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 1,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -22,7 +22,7 @@
       "SenderNumber": 2,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 2,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""
@@ -37,7 +37,7 @@
       "SenderNumber": 3,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 3,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""

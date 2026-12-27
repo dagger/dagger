@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
@@ -428,14 +429,14 @@ func TestModuleDefinitionImportedHit(t *testing.T) {
 		bundle = values.Bundle
 		return nil
 	}))
-	require.Len(t, bundle.Values, 10, "leaf, module, definition, typedef, object typedef, source map, source, its context directory, runtime, schema")
+	require.Len(t, bundle.Rows, 10, "leaf, module, definition, typedef, object typedef, source map, source, its context directory, runtime, schema")
 
 	stubB := &moduleDefinitionTestResolver{}
 	bctx, b, srvB := moduleDefinitionTestCache(t, filepath.Join(t.TempDir(), "b.db"), "b", stubB)
 	for i := range 7 {
 		attachDefinitionTestResult(t, bctx, b, srvB, "b", "padding", &core.Module{NameField: string(rune('p' + i))})
 	}
-	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	mapping := reply.Imported()
 	require.Len(t, mapping, 1)

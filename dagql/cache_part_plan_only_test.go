@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,15 +24,15 @@ func (f *exhaustionFixture) restoreOffers(t *testing.T, chains ...chainFixture) 
 		bySender[uint64(roots[i].cacheSharedResult().id)] = chain
 	}
 	bundle := exportTestBundle(t, sctx, source, roots...)
-	require.Len(t, bundle.Values, len(chains))
+	require.Len(t, bundle.Rows, len(chains))
 	byOrdinal := map[TransferOrdinal]chainFixture{}
-	for i, value := range bundle.Values {
-		chain, ok := bySender[value.SenderNumber]
+	for i, value := range bundle.Rows {
+		chain, ok := bySender[value.Number]
 		require.True(t, ok, "record %d is one of the roots", value.Ordinal)
 		byOrdinal[value.Ordinal] = chain
-		bundle.Values[i].Record.Envelope.PendingOffers = []PersistedPartOffer{exhaustionOffer(chain, "", true)}
+		bundle.Rows[i].Record.Envelope.PendingOffers = []PersistedPartOffer{exhaustionOffer(chain, "", true)}
 	}
-	reply, err := f.cache.RestoreValues(f.ctx, bundle, nil, "a set file")
+	reply, err := f.cache.RestoreValues(f.ctx, protocoltest.Download(bundle), nil, "a set file")
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 	t.Cleanup(func() { require.NoError(t, reply.Release(context.Background())) })

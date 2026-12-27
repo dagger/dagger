@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/wcprof"
 )
@@ -110,10 +112,19 @@ func (e *RefusedError) Error() string { return e.Err.Error() }
 
 func (e *RefusedError) Unwrap() error { return e.Err }
 
+// Pool names the cache pool of an engine of this build: engines take each
+// other's cache records only within one pool. It is the engine version and
+// the bundle version, so two builds of one unreleased series, which can have
+// one engine version, are apart once a record's meaning changes between them.
+func Pool() string {
+	return engine.Version + "+r" + strconv.Itoa(dagql.ValueBundleVersion)
+}
+
 // Adapter is the engine's side of the service's requests: its cache
 // operations by entry number, and the renewal mailbox.
 type Adapter interface {
-	// CacheIdentity returns the engine cache's identity and generation.
+	// CacheIdentity returns the engine cache's identity, "<id>@<pool>"
+	// (Pool), and its generation.
 	CacheIdentity() (cacheID string, generation uint64)
 	// ImageEntries returns the numbers of the cache's entries its engine
 	// image ships, sorted (protocol.Hello's Image).
@@ -128,7 +139,7 @@ type Adapter interface {
 	// the service's request ID, for logs. known are the rows the service
 	// merged over this connection: the rows a committed merge lands on join
 	// them, since the service holds the records it sent.
-	Merge(ctx context.Context, id uint64, req protocol.Merge, known *dagql.KnownRows) (protocol.Merged, error)
+	Merge(ctx context.Context, id uint64, req protocol.Merge[dagql.PersistedRecord], known *dagql.KnownRows) (protocol.Merged, error)
 	// OfferParts places offered parts on the cache's entries by number.
 	OfferParts(ctx context.Context, req protocol.Offer) (protocol.Offered, error)
 	// TakeRenewalRequest waits for the next read that needs fresh download

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,7 +26,7 @@ func mergeTestMovingStream(t *testing.T) (child, root ValueBundle) {
 	r := persistedListTestResult(t, ctx, a, srv, "moved-root", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{c}})
 	child = exportTestBundle(t, ctx, a, c)
 	root = exportTestBundle(t, ctx, a, r)
-	require.Len(t, root.Values, 2)
+	require.Len(t, root.Rows, 2)
 	return child, root
 }
 
@@ -40,7 +41,7 @@ func mergeTestMovingPayloadStream(t *testing.T) (child, root ValueBundle) {
 	transferTestDependency(a, ctx, r, c)
 	child = exportTestBundle(t, ctx, a, c)
 	root = exportTestBundle(t, ctx, a, r)
-	require.Len(t, root.Values, 2)
+	require.Len(t, root.Rows, 2)
 	return child, root
 }
 
@@ -85,7 +86,7 @@ func mergeTestStream(t *testing.T, setup func(*Cache), bundles ...ValueBundle) [
 		setup(c)
 	}
 	for _, bundle := range bundles {
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.True(t, reply.Committed)
 	}
@@ -160,7 +161,7 @@ func TestMergeValuesDecodesAMovedPayloadOnce(t *testing.T) {
 	// Not parallel: the codec's step hook is the package's.
 	child, root := mergeTestMovingPayloadStream(t)
 	ctx, c, _ := transferTestCache(t)
-	_, err := c.MergeValues(ctx, cloudCacheID, child)
+	_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(child))
 	require.NoError(t, err)
 	var mu sync.Mutex
 	visits := 0
@@ -180,7 +181,7 @@ func TestMergeValuesDecodesAMovedPayloadOnce(t *testing.T) {
 		}
 	}
 	c.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	reply, err := c.MergeValues(ctx, cloudCacheID, root)
+	reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(root))
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 	require.Len(t, moved, 1, "the root's reference moves")
@@ -198,7 +199,7 @@ func TestPreparedMergeRelocatesBeforeItsCommit(t *testing.T) {
 	t.Parallel()
 	child, root := mergeTestMovingStream(t)
 	ctx, c, _ := transferTestCache(t)
-	_, err := c.MergeValues(ctx, cloudCacheID, child)
+	_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(child))
 	require.NoError(t, err)
 	committing := false
 	var relocatedWhileCommitting []bool
@@ -209,7 +210,7 @@ func TestPreparedMergeRelocatesBeforeItsCommit(t *testing.T) {
 		}
 	}
 	c.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	p, err := c.PrepareValueMerge(ctx, cloudCacheID, root)
+	p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(root))
 	require.NoError(t, err)
 	committing = true
 	reply, err := c.CommitValueMerge(ctx, p)
@@ -302,7 +303,7 @@ func TestRestoreValuesOvertakenAsPreparedLandsTheSame(t *testing.T) {
 	keptBundle := exportTestBundle(t, sctx, source, kept)
 	sharedBundle := exportTestBundle(t, sctx, source, shared)
 	rootBundle := exportTestBundle(t, sctx, source, root)
-	require.Len(t, rootBundle.Values, 3)
+	require.Len(t, rootBundle.Rows, 3)
 
 	type landing struct {
 		state []string
@@ -315,7 +316,7 @@ func TestRestoreValuesOvertakenAsPreparedLandsTheSame(t *testing.T) {
 		var under atomic.Int64
 		c.testRelocatedUnderLock = func(uint64) { under.Add(1) }
 		restore := func(bundle ValueBundle) MergeReply {
-			reply, err := c.RestoreValues(ctx, bundle, nil, "")
+			reply, err := c.RestoreValues(ctx, protocoltest.Download(bundle), nil, "")
 			require.NoError(t, err)
 			require.True(t, reply.Committed)
 			t.Cleanup(func() { require.NoError(t, reply.Release(context.Background())) })
@@ -339,7 +340,7 @@ func TestRestoreValuesOvertakenAsPreparedLandsTheSame(t *testing.T) {
 			c.testRecordPayloadPreparing = nil
 			require.True(t, overtaken.Load())
 		case "overtaken before its commit":
-			p, err := c.PrepareValueMerge(ctx, cloudCacheID, rootBundle)
+			p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(rootBundle))
 			require.NoError(t, err)
 			p.restore, p.hold = true, true
 			restore(sharedBundle)

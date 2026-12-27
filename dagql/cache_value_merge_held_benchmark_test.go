@@ -172,13 +172,13 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 	var base []ValueBundle
 	addBase := func(roots []AnyResult) {
 		bundle := benchExportBundle(b, actx, a, roots...)
-		bundle.Values = slices.Clone(bundle.Values)
-		for i := range bundle.Values {
+		bundle.Rows = slices.Clone(bundle.Rows)
+		for i := range bundle.Rows {
 			parts := &TransferredRecordParts{}
-			if hot[bundle.Values[i].SenderNumber] {
+			if hot[bundle.Rows[i].Number] {
 				parts.Complete = []PersistedPartAddress{{Part: "snapshot"}}
 			}
-			bundle.Values[i].Parts = parts
+			bundle.Rows[i].Parts = parts
 		}
 		base = append(base, bundle)
 	}
@@ -226,17 +226,17 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 			}
 		}
 		bundle := benchExportBundle(b, bctx, bc, nodes[0])
-		bundle.Values = slices.Clone(bundle.Values)
+		bundle.Rows = slices.Clone(bundle.Rows)
 		held := 0
-		for i, row := range bundle.Values {
-			if recipe, ok := recipes[row.SenderNumber]; ok {
-				bundle.Values[i] = TransferredValue{Ordinal: row.Ordinal, SenderNumber: row.SenderNumber, SenderReplacements: row.SenderReplacements, Record: PersistedRecord{ResultID: row.SenderNumber}, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}
+		for i, row := range bundle.Rows {
+			if recipe, ok := recipes[row.Number]; ok {
+				bundle.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}
 				held++
 			} else {
-				bundle.Values[i].Parts = &TransferredRecordParts{}
+				bundle.Rows[i].Parts = &TransferredRecordParts{}
 			}
 		}
-		require.Equal(b, waveChain, len(bundle.Values)-held, "the new records of a merge")
+		require.Equal(b, waveChain, len(bundle.Rows)-held, "the new records of a merge")
 		heldPerMerge = held
 		wave[m] = bundle
 	}
