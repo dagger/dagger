@@ -54,7 +54,7 @@ func EntrypointModuleTypes(
 	}
 	nestedClientMetadata.SDKEntrypoint = true
 
-	contract := entrypointContract{dangVersion: src.Self().DangVersion, member: EntrypointDescriptionMember}
+	contract := newEntrypointContract(src.Self(), schemaJSONFile, moduleContext.Self())
 	var typeDefs dagql.ObjectResultArray[*core.TypeDef]
 	var description string
 	_, err = evalDangSource(
@@ -93,7 +93,11 @@ func EntrypointModuleTypes(
 				return nil, fmt.Errorf("call module entrypoint types: %w", err)
 			}
 			typeDefs, err = loadEntrypointTypeDefs(ctx, dag, result)
-			if err != nil || !contract.declaresMember {
+			if err != nil {
+				return nil, err
+			}
+			declared, err := entrypointDeclares(ctx, env, entrypointName, EntrypointDescriptionMember)
+			if err != nil || !declared {
 				return nil, err
 			}
 			value, err := callEntrypointMethod(ctx, env, entrypointName, EntrypointDescriptionMember, moduleContext, nil)
@@ -192,9 +196,7 @@ func (r *entrypointRuntime) Call(
 	}
 	nestedClientMetadata.SDKEntrypoint = true
 
-	// The call builds its prebuild file first, if the entrypoint declares
-	// one (see buildEntrypointPrebuild).
-	contract := entrypointContract{dangVersion: r.modSource.Self().DangVersion, member: EntrypointPrebuildMember}
+	contract := newEntrypointContract(r.modSource.Self(), schemaJSONFile, moduleContext.Self())
 	var resultJSON []byte
 	_, err = evalDangSource(
 		ctx,
@@ -265,7 +267,13 @@ func (r *entrypointRuntime) Call(
 					fnCall.SetProcessCallDigest(callDigest.String())
 				}
 			}
-			if contract.declaresMember {
+			// The call builds its prebuild file first, if the entrypoint declares
+			// one (see buildEntrypointPrebuild).
+			prebuilds, err := entrypointDeclares(ctx, env, entrypointName, EntrypointPrebuildMember)
+			if err != nil {
+				return nil, err
+			}
+			if prebuilds {
 				if err := buildEntrypointPrebuild(ctx, env, entrypointName, moduleContext); err != nil {
 					return nil, err
 				}
@@ -388,7 +396,7 @@ func evalEntrypointMember(
 	// build (see markMemberProcess).
 	fnCall := &core.FunctionCall{Name: member}
 
-	contract := entrypointContract{dangVersion: src.Self().DangVersion, member: member}
+	contract := newEntrypointContract(src.Self(), schemaJSONFile, mod.Self())
 	_, err = evalDangSource(
 		ctx,
 		query,
@@ -401,12 +409,12 @@ func evalEntrypointMember(
 		false, /* the member reads no object directives */
 		contract.runStaged,
 		func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
-			if !contract.declaresMember {
-				return nil, nil
-			}
-			declared = true
 			entrypointName, err := findModuleEntrypoint(env)
 			if err != nil {
+				return nil, err
+			}
+			declared, err = entrypointDeclares(ctx, env, entrypointName, member)
+			if err != nil || !declared {
 				return nil, err
 			}
 			if err := markMemberProcess(ctx, env, entrypointName, fnCall); err != nil {
@@ -550,46 +558,73 @@ const sourcesEntrypointInterface = `interface ModuleEntrypoint {
 }
 `
 
-// entrypointContract is stateful because the contract is known only once run
-// reads the entrypoint, which evalDangSource mounts.
+// entrypointContract is stateful because the contract is known only once
+// runStaged reads the entrypoint, which evalDangSource mounts.
 type entrypointContract struct {
 	// dangVersion is the Dang version the entrypoint is written in
 	// (ModuleSource.DangVersion).
 	dangVersion string
-	sources     bool
-	// member is the optional entrypoint member the evaluation calls, if any,
-	// and declaresMember whether the entrypoint declares it.
-	member         string
-	declaresMember bool
+	// engineVersion, schema and moduleKey are what the entrypoint is compiled
+	// against, besides its files: see runPreparedDangDir.
+	engineVersion string
+	schema        dagql.Result[*core.File]
+	moduleKey     string
+	// sources is whether the entrypoint declares the sources member.
+	sources bool
 }
 
-// runStaged runs the entrypoint from the directory its source is staged in
-// (see stageDangSource), a directory of regular files the engine owns.
+// newEntrypointContract returns the contract of the entrypoint of mod, whose
+// source is src, evaluated against the API in the file schema.
+func newEntrypointContract(src *core.ModuleSource, schema dagql.Result[*core.File], mod *core.Module) *entrypointContract {
+	return &entrypointContract{
+		dangVersion:   src.DangVersion,
+		engineVersion: src.EngineVersion,
+		schema:        schema,
+		moduleKey:     preparedDangKey("entrypoint", mod.Name(), mod.OriginalName),
+	}
+}
+
+// runStaged runs the entrypoint whose files are staged in source, a directory
+// of regular files the engine owns. The program is compiled once for the calls
+// of a session (see runPreparedDangDir). It queries with the client of the call
+// that runs it (see dangCallClient).
 func (c *entrypointContract) runStaged(ctx context.Context, source stagedDangSource) (dang.ValueScope, error) {
-	return c.run(ctx, source.dir)
-}
-
-func (c *entrypointContract) run(ctx context.Context, sourceDir string) (dang.ValueScope, error) {
 	// The sources check parses through the syntax cache at the version on
 	// ctx, so set the entrypoint's version before it, not only for the run.
 	ctx, err := contextWithEntrypointVersion(ctx, c.dangVersion)
 	if err != nil {
 		return nil, err
 	}
-	dir, err := copyEntrypointDir(sourceDir)
+	if c.sources, err = stagedEntrypointDeclaresSources(ctx, source.dir); err != nil {
+		return nil, err
+	}
+	program, err := stageEntrypointProgram(ctx, source.dir, c.sources)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
-	if c.sources, err = declaresEntrypointMember(ctx, dir, EntrypointSourcesMember); err != nil {
-		return nil, err
+	defer program.release()
+	env, _, err := runPreparedDangDir(withDangSyntaxCache(ctx), program, c.engineVersion, c.schema, c.moduleKey)
+	return env, err
+}
+
+// stageEntrypointProgram stages the entrypoint's files in dir with the
+// entrypoint interface beside them, which is the program the engine runs.
+func stageEntrypointProgram(ctx context.Context, dir string, sources bool) (stagedDangSource, error) {
+	files, err := readConfinedDangFiles(dir, ".")
+	if err != nil {
+		return stagedDangSource{}, fmt.Errorf("read module entrypoint source: %w", err)
 	}
-	if c.member != "" {
-		if c.declaresMember, err = declaresEntrypointMember(ctx, dir, c.member); err != nil {
-			return nil, err
+	for _, file := range files {
+		if file.name == entrypointInterfaceFile {
+			return stagedDangSource{}, fmt.Errorf("install module entrypoint interface: %s: %w", file.name, os.ErrExist)
 		}
 	}
-	return runCopiedEntrypoint(ctx, dir, c.sources)
+	iface := moduleEntrypointInterface
+	if sources {
+		iface = sourcesEntrypointInterface
+	}
+	files = append(files, dangSourceFile{name: entrypointInterfaceFile, content: []byte(iface)})
+	return stageDangFiles(ctx, files, ".", "entrypoint")
 }
 
 func (c *entrypointContract) workspaceArgs(
@@ -701,18 +736,38 @@ func findModuleEntrypoint(env dang.ValueScope) (string, error) {
 	}
 }
 
-// entrypointMemberTakes reports whether the entrypoint's member takes the
-// argument arg.
-func entrypointMemberTakes(ctx context.Context, env dang.ValueScope, entrypointName, member, arg string) (bool, error) {
+// entrypointType returns the entrypoint's type.
+func entrypointType(ctx context.Context, env dang.ValueScope, entrypointName string) (*dang.Type, error) {
 	base, found, err := env.Lookup(ctx, entrypointName)
 	if err != nil {
-		return false, fmt.Errorf("lookup module entrypoint %s: %w", entrypointName, err)
+		return nil, fmt.Errorf("lookup module entrypoint %s: %w", entrypointName, err)
 	}
 	constructor, ok := base.(*dang.ConstructorFunction)
 	if !found || !ok {
-		return false, fmt.Errorf("module entrypoint %s is not a type", entrypointName)
+		return nil, fmt.Errorf("module entrypoint %s is not a type", entrypointName)
 	}
-	scheme, found := constructor.ObjectType.SchemeOf(member)
+	return constructor.ObjectType, nil
+}
+
+// entrypointDeclares reports whether the entrypoint declares the public
+// member.
+func entrypointDeclares(ctx context.Context, env dang.ValueScope, entrypointName, member string) (bool, error) {
+	typ, err := entrypointType(ctx, env, entrypointName)
+	if err != nil {
+		return false, err
+	}
+	_, found := typ.SchemeOf(member)
+	return found && typ.Visibility(member) >= dang.PublicVisibility, nil
+}
+
+// entrypointMemberTakes reports whether the entrypoint's member takes the
+// argument arg.
+func entrypointMemberTakes(ctx context.Context, env dang.ValueScope, entrypointName, member, arg string) (bool, error) {
+	typ, err := entrypointType(ctx, env, entrypointName)
+	if err != nil {
+		return false, err
+	}
+	scheme, found := typ.SchemeOf(member)
 	if !found {
 		return false, fmt.Errorf("module entrypoint %s has no member %s", entrypointName, member)
 	}
