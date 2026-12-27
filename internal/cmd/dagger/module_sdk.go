@@ -272,17 +272,17 @@ func moduleInitSuccessMessage(name, modulePath string, plan workspace.ModuleInit
 	if plan.Main && !plan.AutomaticMain {
 		return fmt.Sprintf("Installed module %q as the workspace main.\n", name)
 	}
-	if plan.AutomaticInstall {
-		if plan.Main {
-			return fmt.Sprintf("Automatically installed module %q as the workspace main.\n", name)
-		}
-		return fmt.Sprintf("Automatically installed module %q.\nNot the workspace main: call it with dagger call %s FUNCTION.\n", name, name)
+	if plan.AutomaticInstall && plan.Main {
+		return fmt.Sprintf("Automatically installed module %q as the workspace main.\n", name)
 	}
 	message := fmt.Sprintf("Installed module %q.\n", name)
-	if plan.AutomaticMain {
-		message += fmt.Sprintf("Automatically selected module %q as the workspace main.\n", name)
+	if plan.AutomaticInstall {
+		message = fmt.Sprintf("Automatically installed module %q.\n", name)
 	}
-	return message
+	if plan.Main {
+		return message + fmt.Sprintf("Automatically selected module %q as the workspace main.\n", name)
+	}
+	return message + fmt.Sprintf("Not the workspace main: call it with dagger api call %s FUNCTION.\n", name)
 }
 
 func moduleInitCustomPathMessage(modulePath string) string {
