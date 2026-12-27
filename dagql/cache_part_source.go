@@ -207,34 +207,29 @@ func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult,
 		out = append(out, partCandidate{row: row, route: route})
 	}
 	add(receiver, CacheHitRouteRecipe)
-	exact := newSharedResultSet()
-	c.appendDigestResultsLocked(exact, l.recipe, now, nil)
-	for row := range exact.Items() {
+	for _, row := range c.foundByDigestsLocked(now, l.recipe) {
 		add(row, CacheHitRouteRecipe)
 	}
-	extra := newSharedResultSet()
-	for _, d := range l.extras {
-		c.appendDigestResultsLocked(extra, d.Digest, now, nil)
+	var extras []digest.Digest
+	for _, extra := range l.extras {
+		extras = append(extras, extra.Digest)
 	}
-	for row := range extra.Items() {
+	for _, row := range c.foundByDigestsLocked(now, extras...) {
 		add(row, CacheHitRouteDigest)
 	}
 	if l.frame != nil {
-		ids := make([]eqClassID, len(l.inputs))
-		possible := true
-		for i, d := range l.inputs {
-			ids[i] = c.findEqClassLocked(c.egraphDigestToClass[d.String()])
-			if ids[i] == 0 {
-				possible = false
-				break
+		classes, _ := c.graph.Term(l.self, l.inputs, now)
+		var structural []*sharedResult
+		for _, class := range classes {
+			for id := range c.entriesOfClassLocked(class) {
+				if row := c.servableCandidateLocked(id, now, nil); row != nil {
+					structural = append(structural, row)
+				}
 			}
 		}
-		if possible {
-			structural := newSharedResultSet()
-			c.appendTermSetResultsLocked(structural, c.egraphTermsByTermDigest.Members(calcEgraphTermDigest(l.self, ids)), now, nil)
-			for row := range structural.Items() {
-				add(row, CacheHitRouteStructural)
-			}
+		slices.SortFunc(structural, compareSharedResults)
+		for _, row := range structural {
+			add(row, CacheHitRouteStructural)
 		}
 	}
 	return out

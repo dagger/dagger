@@ -233,17 +233,17 @@ func (c *Cache) attachPartOfferLocked(res *sharedResult, from CacheID, address P
 	if err != nil {
 		return err
 	}
-	_, cloud := res.senderHoldingLocked(from)
-	if cloud == nil {
+	held := res.senderHoldingLocked(from)
+	if held == nil {
 		return fmt.Errorf("offer attachment: result %d has no holding of %q", res.id, from)
 	}
-	if cloud.partLocked(key).offer != nil {
+	if held.offerLocked(key) != nil {
 		return fmt.Errorf("offer attachment: occupied address %s", key)
 	}
 	if offer.owner.slots != 0 {
 		return fmt.Errorf("offer attachment: owner already attached")
 	}
-	cloud.setPartLocked(key, heldPart{state: heldPartComplete, offer: offer})
+	held.setOfferLocked(key, offer)
 	offer.owner.slots++
 	offer.owner.origin, offer.owner.address = res.id, address
 	res.offersStateLocked().revision++
@@ -262,8 +262,7 @@ func (c *Cache) replacePartOfferLocked(ctx context.Context, res *sharedResult, a
 	if offer.owner != old.owner && offer.owner.slots != 0 {
 		return nil, fmt.Errorf("offer replacement: owner already attached")
 	}
-	_, cloud := res.offerHoldingLocked()
-	cloud.setPartLocked(key, heldPart{state: heldPartComplete, offer: offer})
+	res.offerHoldingLocked().setOfferLocked(key, offer)
 	c.partOfferReplaced(old, offer)
 	offer.owner.slots++
 	offer.owner.origin, offer.owner.address = res.id, address
@@ -281,8 +280,7 @@ func (c *Cache) retirePartOfferLocked(ctx context.Context, res *sharedResult, ad
 	if old == nil {
 		return nil, nil
 	}
-	_, cloud := res.offerHoldingLocked()
-	cloud.deletePartLocked(key)
+	res.offerHoldingLocked().deleteOfferLocked(key)
 	c.partOfferGone(old)
 	old.owner.slots--
 	res.offersStateLocked().revision++
@@ -451,10 +449,9 @@ func offerMetadataBytes(owner *offerOwner) int64 {
 	return 128 + int64(len(owner.record.DependencyIDs))*16
 }
 
-// restoreOfferOwnersLocked attaches the offers restored entries saved, of every
-// entry or of those only names.
-func (c *Cache) restoreOfferOwnersLocked(ctx context.Context, only map[sharedResultID]struct{}) error {
-	for res := range c.restoredResultsLocked(only) {
+// restoreOfferOwnersLocked attaches the offers restored entries saved.
+func (c *Cache) restoreOfferOwnersLocked(ctx context.Context) error {
+	for _, res := range c.resultsByID {
 		env := res.persistedEnvelope
 		if env == nil {
 			continue
@@ -464,7 +461,7 @@ func (c *Cache) restoreOfferOwnersLocked(ctx context.Context, only map[sharedRes
 		// restored from its saved state has only Cloud holdings, since the
 		// image's aren't saved.
 		from := cloudCacheID
-		if _, image := res.imageHoldingLocked(); image != nil {
+		if res.imageHoldingLocked() != nil {
 			from = imageCacheID
 		}
 		for _, record := range env.PendingOffers {
@@ -507,33 +504,13 @@ func (c *Cache) debugOfferOwnersLocked() []CacheDebugOfferOwner {
 	return owners
 }
 
-// restoredResultsLocked are the entries a restore's whole-graph steps visit:
-// every entry, or those only names. Requires egraphMu.
-func (c *Cache) restoredResultsLocked(only map[sharedResultID]struct{}) iter.Seq[*sharedResult] {
-	return func(yield func(*sharedResult) bool) {
-		if only == nil {
-			for _, res := range c.resultsByID {
-				if !yield(res) {
-					return
-				}
-			}
-			return
-		}
-		for id := range only {
-			if res := c.resultsByID[id]; res != nil && !yield(res) {
-				return
-			}
-		}
-	}
-}
-
 // validateStoredOwnershipLocked scopes offer references to their own owners.
 // The ordinary envelope walker receives a copy without those separate edges.
 // Rows are checked on all cores: a check reads only its own row, and nothing
 // writes rows while the caller holds egraphMu.
-func (c *Cache) validateStoredOwnershipLocked(only map[sharedResultID]struct{}) error {
+func (c *Cache) validateStoredOwnershipLocked() error {
 	results := make([]*sharedResult, 0, len(c.resultsByID))
-	for res := range c.restoredResultsLocked(only) {
+	for _, res := range c.resultsByID {
 		if res.persistedEnvelope != nil {
 			results = append(results, res)
 		}
@@ -551,15 +528,6 @@ func validateStoredOwnership(res *sharedResult) error {
 		}
 	}
 	env.PendingOffers = nil
-	if res.stored != nil {
-		// A record held compressed names what its body says.
-		for ref := range res.stored.refs.all() {
-			if !res.deps.has(sharedResultID(ref)) {
-				return fmt.Errorf("result %d: reference to %d is not a direct dependency", res.id, ref)
-			}
-		}
-		return nil
-	}
 	_, err := VisitEncodedReferences(PersistedRecord{ResultID: uint64(res.id), Envelope: env, Call: res.loadResultCall(), SnapshotLinks: res.loadSnapshotOwnerLinks()}, func(ref *PersistedRef) error {
 		if ref.RecipeID != nil {
 			return nil

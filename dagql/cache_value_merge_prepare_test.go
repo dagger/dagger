@@ -28,7 +28,7 @@ func mergeTestBadPayload(t *testing.T, bundle ValueBundle) {
 // where merge would install it.
 func TestMergeValuesKeptRecordSkipsItsPayload(t *testing.T) {
 	t.Parallel()
-	bundle, _ := mergeTestSource(t, "root", "sent")
+	bundle := mergeTestSource(t, "root", "sent")
 	mergeTestBadPayload(t, bundle)
 
 	bctx, b, bsrv := transferTestCache(t)
@@ -60,7 +60,7 @@ func TestMergeValuesKeptRecordSkipsItsPayload(t *testing.T) {
 // depend on is refused, whatever the cache holds.
 func TestMergeValuesKeptRecordChecksItsShape(t *testing.T) {
 	t.Parallel()
-	bundle, _ := mergeTestSource(t, "root", "sent")
+	bundle := mergeTestSource(t, "root", "sent")
 	bctx, b, bsrv := transferTestCache(t)
 	persistedListTestResult(t, bctx, b, bsrv, "root", &transferTestValue{Text: "local"})
 	row := &bundle.Values[0]
@@ -82,7 +82,7 @@ func TestMergeValuesInstallingAKeptRecordPreparesInFull(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			bundle, _ := mergeTestSource(t, "root", "sent")
+			bundle := mergeTestSource(t, "root", "sent")
 			if bad {
 				mergeTestBadPayload(t, bundle)
 			}
@@ -123,7 +123,7 @@ func TestMergeValuesInstallingAKeptRecordPreparesInFull(t *testing.T) {
 // wait on its own recipe forever.
 func TestMergeValuesRefusesUndeclaredCallReferenceBeforeIdentity(t *testing.T) {
 	t.Parallel()
-	bundle, _ := mergeTestSource(t, "self-call", "value")
+	bundle := mergeTestSource(t, "self-call", "value")
 	require.Len(t, bundle.Values, 1)
 	row := &bundle.Values[0]
 	row.Record.Call.Receiver = &ResultCallRef{ResultID: row.SenderNumber}
@@ -139,7 +139,7 @@ func TestMergeValuesRefusesUndeclaredCallReferenceBeforeIdentity(t *testing.T) {
 // close a cycle, is discarded.
 func TestMergeValuesFullPreparationBeforeOfferGraph(t *testing.T) {
 	t.Parallel()
-	initial, _ := mergeTestSource(t, "fallback-x", "ready")
+	initial := mergeTestSource(t, "fallback-x", "ready")
 	ctx, c, _ := transferTestCache(t)
 	reply, err := c.MergeValues(ctx, cloudCacheID, initial)
 	require.NoError(t, err)
@@ -167,52 +167,6 @@ func TestMergeValuesFullPreparationBeforeOfferGraph(t *testing.T) {
 	reply, err = c.MergeValues(ctx, cloudCacheID, bundle)
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
-}
-
-// The Cloud drops the bundle's offers and outputs, and with them their
-// owners' edges: a row reachable only through such an edge fails the roots'
-// closure check after the drop, before anything is published. An engine,
-// which keeps the offer, accepts the same bundle.
-func TestMergeValuesCloudChecksClosureAfterDroppingParts(t *testing.T) {
-	t.Parallel()
-	for _, output := range []bool{false, true} {
-		name := "pending-offer"
-		if output {
-			name = "transferred-output"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx, source, srv := transferTestCache(t)
-			owner := persistedListTestResult(t, ctx, source, srv, "offer-owner", String("owner"))
-			root := persistedListTestResult(t, ctx, source, srv, "offered-root", &transferTestValue{Text: "pending"})
-			mergeTestOfferOn(t, ctx, source, root, "/offered", owner)
-			bundle := cloudTestBundle(t, ctx, source, root)
-			require.Len(t, bundle.Values, 2)
-			require.Len(t, bundle.Outputs, 1)
-			if !output {
-				for _, out := range bundle.Outputs {
-					for i := range bundle.Values {
-						if row := &bundle.Values[i]; row.Ordinal == out.Ordinal {
-							row.Record.Envelope.PendingOffers = append(row.Record.Envelope.PendingOffers, PersistedPartOffer{Address: out.Address, Value: *out.Value, Chain: *out.Chain, Owner: *out.Owner})
-						}
-					}
-				}
-				bundle.Outputs = nil
-			}
-			_, err := validateValueBundle(bundle)
-			require.NoError(t, err)
-
-			ectx, engine, _ := transferTestCache(t)
-			reply, err := engine.MergeValues(ectx, cloudCacheID, bundle)
-			require.NoError(t, err)
-			require.True(t, reply.Committed)
-
-			cctx, cloud := storedPartTestCache(t, WithBlobStore())
-			_, err = cloud.MergeValues(cctx, "sender", bundle)
-			require.ErrorContains(t, err, "outside its root closure")
-			require.Empty(t, cloud.resultsByID, "nothing is published")
-		})
-	}
 }
 
 // mergeTestManyRoots returns a bundle of n independent records, each a root.

@@ -270,7 +270,7 @@ const (
 )
 
 // The bits of sharedResult.atomicBits. A read mark is the bit that its
-// readMark constant is, and entryRecipeRunLogged is above them.
+// readMark constant is, and the others are above them.
 const (
 	// entryRecipeRunLogged is set once the entry's value, a record from another
 	// engine with no download address for any part, has been logged as run
@@ -1168,9 +1168,8 @@ func (c *Cache) readRefDigest(ref *ResultCallRef) (digest.Digest, error) {
 
 var errReadAnswerHoldsResult = errors.New("the value holds a result")
 
-// readResultsAgree is whether two entries are of one class of the graph: one
-// of the classes each is the output of is the same class, which the cache holds
-// as interchangeable. Two calls of one step that ran together each made an entry
+// readResultsAgree is whether two entries are of one class of the graph, which
+// the cache holds as interchangeable. Two calls of one step that ran together each made an entry
 // of their own, which the graph has joined by the time the second returned.
 func (c *Cache) readResultsAgree(a, b sharedResultID) bool {
 	if a == 0 || b == 0 {
@@ -1178,18 +1177,8 @@ func (c *Cache) readResultsAgree(a, b sharedResultID) bool {
 	}
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
-	for id := range c.resultOutputEqClasses.All(a) {
-		root := c.eqClassRootLocked(id)
-		if root == 0 {
-			continue
-		}
-		for other := range c.resultOutputEqClasses.All(b) {
-			if c.eqClassRootLocked(other) == root {
-				return true
-			}
-		}
-	}
-	return false
+	class := c.classOfEntryLocked(a)
+	return class != 0 && class == c.classOfEntryLocked(b)
 }
 
 // readNullAnswer is the answer of a call that returns no value.
@@ -2238,18 +2227,14 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	if c.resultsByID[target.id] != target {
 		return readUnrecorded{}, nil, 0
 	}
-	classes := func(digests []string) []eqClassID {
-		ids := make([]eqClassID, len(digests))
-		for i, dig := range digests {
-			ids[i] = c.ensureEqClassForDigestLocked(ctx, dig)
-		}
-		return ids
-	}
+	pin := c.pinDigestsLocked(slices.Concat(rc.nonRev, answers))
+	defer c.unpinLocked(pin)
+	classes := c.graph.Pinned(pin, nil)
 	term, evicted, err := c.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest:   rc.base,
 		Plan:             plan,
-		NonRevInputEqIDs: classes(rc.nonRev),
-		AnswerEqIDs:      classes(answers),
+		NonRevInputEqIDs: classes[:len(rc.nonRev)],
+		AnswerEqIDs:      classes[len(rc.nonRev):],
 		Return:           ret,
 		// The target is the call's own entry when its recipe is the call's: a
 		// call another call's entry answered, or one that returned an entry
@@ -2266,6 +2251,6 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	return readUnrecorded{}, &callReadReport{
 		read:    c.captureReadTermLocked(term, c.clockNow().Unix()),
 		request: rc.request,
-		entry:   target.entryFrameLocked(),
+		entry:   target.loadResultCall(),
 	}, evicted
 }

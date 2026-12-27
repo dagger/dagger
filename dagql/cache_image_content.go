@@ -260,8 +260,7 @@ func (c *Cache) FromImage(result AnyResult) bool {
 
 // fromImageLocked is FromImage for res. Requires egraphMu.
 func fromImageLocked(res *sharedResult) bool {
-	_, image := res.imageHoldingLocked()
-	return image != nil
+	return res.imageHoldingLocked() != nil
 }
 
 // ImageEntries returns the numbers of the entries the engine image ships,
@@ -295,10 +294,8 @@ func (c *Cache) ImageEntryByContent(contentDigest digest.Digest, typeName string
 	}
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
-	candidates := newSharedResultSet()
-	c.appendDigestResultsLocked(candidates, contentDigest, c.clockNow().Unix(), nil)
-	for res := range candidates.Items() {
-		if _, image := res.imageHoldingLocked(); image == nil {
+	for _, res := range c.foundByDigestsLocked(c.clockNow().Unix(), contentDigest) {
+		if res.imageHoldingLocked() == nil {
 			continue
 		}
 		frame := res.loadResultCall()

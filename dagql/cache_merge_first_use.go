@@ -169,12 +169,8 @@ func (c *Cache) prepareMerged(ctx context.Context, res *sharedResult, atSave boo
 // record merged unprepared that nothing has used, so the save writes each
 // one naming the cache's numbers; a record refused here is left out of the
 // save, with all that owns it (snapshotPersistedRootClosureLocked). The
-// preparations run in parallel: at an engine's close nothing else runs. The
-// Cloud merges no record unprepared (markUnprepared).
+// preparations run in parallel: at an engine's close nothing else runs.
 func (c *Cache) prepareMergedPayloadsForSave(ctx context.Context) {
-	if c.blobBacked {
-		return
-	}
 	step := c.readLockGraphAs(ctx, "dagql.persist.prepare", workUpkeep)
 	var pending []*sharedResult
 	for _, res := range c.resultsByID {
@@ -248,7 +244,6 @@ func (c *Cache) takeBackRefusedMerged(ctx context.Context, res *sharedResult) {
 	res.payloadRefused = true
 	queue := c.failMergedEntryLocked(ctx, res, nil)
 	releases, collectErr := c.collectUnownedResultsLocked(ctx, queue)
-	c.stampPendingLocked()
 	c.egraphMu.Unlock()
 	if err := errors.Join(collectErr, runOnReleaseFuncs(ctx, releases)); err != nil {
 		slog.WarnContext(ctx, "remote cache record taken back: collecting what it left unowned failed", "entry", uint64(res.id), "error", err)

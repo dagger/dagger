@@ -3,41 +3,33 @@ package dagql
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
 // A bundle whose root the recipient holds sends it as a held row with the
-// calls the Cloud keeps on it, and an engine that restores it learns the call
-// for the entry it already holds: a call the Cloud kept after the engine
+// calls the store keeps on it, and an engine that restores it learns the call
+// for the entry it already holds: a call the store kept after the engine
 // merged the entry, which the engine's copy never carried.
 func TestAHeldRootTeachesItsKeptCall(t *testing.T) {
 	t.Parallel()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	test := newCallRecordTest(t, ctx, cloud)
-	now := time.Now().Unix()
+	test := newCallRecordTest(t)
 
-	// The engine restores the entry before the Cloud keeps the call.
-	first, err := cloud.StoredBundle(ctx, []uint64{test.number}, now, nil)
-	require.NoError(t, err)
-	require.Empty(t, first.Bundle.Calls)
+	// The engine restores the entry before the store has the call.
+	first := test.store.bundle(test.number)
+	require.Empty(t, first.Calls)
 	engineCtx, engine, srv := transferTestCache(t)
-	reply, err := engine.RestoreValues(engineCtx, first.Bundle, nil, "first")
+	reply, err := engine.RestoreValues(engineCtx, first, nil, "first")
 	require.NoError(t, err)
 	require.NoError(t, reply.Release(engineCtx))
 
-	test.attach(t, ctx, test.span(t, true, 0))
-	again, err := cloud.StoredBundle(ctx, []uint64{test.number}, now, &HeldBy{Cache: "engine", Also: heldWhateverChanged(test.number)})
-	require.NoError(t, err)
-	require.Len(t, again.Bundle.Values, 1)
-	require.NotEmpty(t, again.Bundle.Values[0].Held, "the root goes as a held row")
-	require.Len(t, again.Bundle.Roots, 1)
-	require.Equal(t, again.Bundle.Values[0].Ordinal, again.Bundle.Roots[0].Ordinal)
-	require.Len(t, again.Bundle.Calls, 1, "with the call kept on it")
-	require.Equal(t, again.Bundle.Values[0].Ordinal, again.Bundle.Calls[0].Value)
+	test.store.observe(test.span(t, true, 0))
+	again := test.store.bundleFor([]uint64{test.number}, test.number)
+	require.Len(t, again.Values, 1)
+	require.NotEmpty(t, again.Values[0].Held, "the root goes as a held row")
+	require.Len(t, again.Calls, 1, "with the call kept on it")
 
-	reply, err = engine.RestoreValues(engineCtx, again.Bundle, []TransferOrdinal{again.Bundle.Roots[0].Ordinal}, "again")
+	reply, err = engine.RestoreValues(engineCtx, again, []TransferOrdinal{again.Roots[0].Ordinal}, "again")
 	require.NoError(t, err)
 	require.Empty(t, reply.Stale)
 	require.NoError(t, reply.Release(engineCtx))
@@ -59,33 +51,29 @@ func TestAHeldRootTeachesItsKeptCall(t *testing.T) {
 // either way.
 func TestAHeldRootIsRetainedOnlyIfNotLeftUnretained(t *testing.T) {
 	t.Parallel()
-	ctx, cloud, r, p := storedBundleTestCloud(t, "root")
-	now := time.Now().Unix()
+	store, r, p := storeTestPair(t, "root")
 	engineCtx, engine, _ := transferTestCache(t)
-	first, err := cloud.StoredBundle(ctx, []uint64{r}, now, nil)
-	require.NoError(t, err)
-	reply, err := engine.RestoreValues(engineCtx, first.Bundle, nil, "first")
+	first := store.bundle(r)
+	reply, err := engine.RestoreValues(engineCtx, first, nil, "first")
 	require.NoError(t, err)
 	require.NoError(t, reply.Release(engineCtx))
-	root, dep := heldRootTestEntry(t, engine, first.Bundle, reply, r), heldRootTestEntry(t, engine, first.Bundle, reply, p)
+	root, dep := heldRootTestEntry(t, engine, first, reply, r), heldRootTestEntry(t, engine, first, reply, p)
 	require.True(t, heldRootTestRetained(engine, root))
 	require.False(t, heldRootTestRetained(engine, dep), "the dependency is held below the root")
 
-	held := &HeldBy{Cache: "engine", Also: heldWhateverChanged(r, p)}
 	restore := func(roots []uint64, leave bool) {
 		t.Helper()
-		b, err := cloud.StoredBundle(ctx, roots, now, held)
-		require.NoError(t, err)
-		for _, v := range b.Bundle.Values {
+		b := store.bundleFor([]uint64{r, p}, roots...)
+		for _, v := range b.Values {
 			require.NotEmpty(t, v.Held)
 		}
 		var unretained []TransferOrdinal
 		if leave {
-			for _, root := range b.Bundle.Roots {
+			for _, root := range b.Roots {
 				unretained = append(unretained, root.Ordinal)
 			}
 		}
-		reply, err := engine.RestoreValues(engineCtx, b.Bundle, unretained, "held")
+		reply, err := engine.RestoreValues(engineCtx, b, unretained, "held")
 		require.NoError(t, err)
 		require.Empty(t, reply.Stale)
 		require.NoError(t, reply.Release(engineCtx))
@@ -100,7 +88,7 @@ func TestAHeldRootIsRetainedOnlyIfNotLeftUnretained(t *testing.T) {
 	require.True(t, heldRootTestRetained(engine, dep), "not left unretained, it takes one")
 }
 
-// heldRootTestEntry is the engine's entry a restore landed the Cloud's entry
+// heldRootTestEntry is the engine's entry a restore landed the store's entry
 // number on.
 func heldRootTestEntry(t *testing.T, engine *Cache, bundle ValueBundle, reply MergeReply, number uint64) *sharedResult {
 	t.Helper()

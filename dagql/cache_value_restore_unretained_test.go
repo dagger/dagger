@@ -7,13 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// alive reports whether the entry numbered number has a value in c.
-func alive(c *Cache, number uint64) bool {
-	c.egraphMu.RLock()
-	defer c.egraphMu.RUnlock()
-	res := c.resultsByID[sharedResultID(number)]
-	return res != nil && !res.noValueLocked()
-}
+// alive reports whether c has the entry of a number.
+func alive(c *Cache, number uint64) bool { return entryForTest(c, number) != nil }
 
 // A restore merges a part of a set file holding every entry the part lands
 // on, from its commit until the restore releases it, so that a part's

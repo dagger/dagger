@@ -81,27 +81,17 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 		// A decode under a load that read its graph (graphReads) finds the
 		// entries its payloads name there.
 		if row := graphReadsOf(ctx).row(resultID); row != nil {
-			if row.noValue {
-				return sharedResultLookup{}, fmt.Errorf("resolve result %d: %w", resultID, errEntryHasNoValue)
-			}
 			return sharedResultLookup{res: row.res, requiredGenAtCheck: row.res.requiredSessionResourcesGen.Load()}, nil
 		}
 		readHold := c.readLockGraphGathered(ctx, workOther)
 		res := c.resultsByID[resultID]
-		var (
-			requiredGenAtCheck uint64
-			noValue            bool
-		)
+		var requiredGenAtCheck uint64
 		if res != nil {
 			requiredGenAtCheck = res.requiredSessionResourcesGen.Load()
-			noValue = res.noValueLocked()
 		}
 		readHold.Unlock()
 		if res == nil {
 			return sharedResultLookup{}, fmt.Errorf("resolve result %d: missing shared result", resultID)
-		}
-		if noValue {
-			return sharedResultLookup{}, fmt.Errorf("resolve result %d: %w", resultID, errEntryHasNoValue)
 		}
 		return sharedResultLookup{res: res, requiredGenAtCheck: requiredGenAtCheck}, nil
 	}
@@ -116,11 +106,6 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 	res := c.resultsByID[resultID]
 	if res == nil {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: missing shared result", resultID)
-	}
-	if res.noValueLocked() {
-		// Not even as a starting point for an equivalent: an entry known only
-		// through holdings has no value of this engine.
-		return sharedResultLookup{}, fmt.Errorf("resolve result %d: %w", resultID, errEntryHasNoValue)
 	}
 	if c.testInResultIDLookup != nil {
 		c.testInResultIDLookup(res)

@@ -20,10 +20,9 @@ import (
 // base up, so a merge of a large closure otherwise lists each layer, with its
 // pack and its address, about a hundred times over. ResolveChainPrefixes
 // gives each output its chain back. An output that names its chain's
-// layers by place already, as in a bundle a blob-backed cache builds
-// (storedBundleBuild.listLayer), is left as it is, and the layers listed
-// for the others follow the bundle's. The bundle passed in is left as it
-// is.
+// layers by place already, as in a bundle the Cloud builds, is left as it is,
+// and the layers listed for the others follow the bundle's. The bundle passed in
+// is left as it is.
 func ShareChainLayers(bundle ValueBundle) (ValueBundle, error) {
 	if !slices.ContainsFunc(bundle.Outputs, func(out TransferredOutput) bool { return out.Chain != nil && out.Layers == nil }) {
 		return bundle, nil
@@ -136,21 +135,4 @@ func resolveSharedLayers(bundle *ValueBundle) error {
 	}
 	bundle.Layers, bundle.Addresses = nil, nil
 	return nil
-}
-
-// cloneExportLayer copies a layer and what its descriptor refers to.
-func cloneExportLayer(layer snapshots.ExportLayer) snapshots.ExportLayer {
-	layer.Descriptor.Annotations = maps.Clone(layer.Descriptor.Annotations)
-	layer.Descriptor.URLs = slices.Clone(layer.Descriptor.URLs)
-	layer.Descriptor.Data = slices.Clone(layer.Descriptor.Data)
-	if layer.Descriptor.Platform != nil {
-		platform := *layer.Descriptor.Platform
-		platform.OSFeatures = slices.Clone(platform.OSFeatures)
-		layer.Descriptor.Platform = &platform
-	}
-	if layer.CreatedAt != nil {
-		created := *layer.CreatedAt
-		layer.CreatedAt = &created
-	}
-	return layer
 }

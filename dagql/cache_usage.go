@@ -284,10 +284,7 @@ func (c *Cache) newSnapshotChains() snapshotChains {
 // leave the bytes of the memo that was kept last. The bytes are computed from the
 // pass's own maps first, which the pass no longer writes.
 func (c *Cache) keepSnapshotChains(chains snapshotChains) {
-	var bytes int64
-	if c.countsState() {
-		bytes = snapshotChainBytes(chains.parents, chains.chains)
-	}
+	bytes := snapshotChainBytes(chains.parents, chains.chains)
 	c.usageSnapshotChainsMu.Lock()
 	c.usageSnapshotChains = snapshotChainMemo{parents: chains.parents, chains: chains.chains}
 	c.usageChainBytes.Store(bytes)

@@ -20,8 +20,8 @@ func TestPartSourceSelectionLaterRoute(t *testing.T) {
 	frame.ExtraDigests = append(frame.ExtraDigests, call.ExtraDigest{Digest: extra})
 	receiver.cacheSharedResult().storeResultCall(frame)
 	c.egraphMu.Lock()
-	c.addResultDigestPostingLocked(first.cacheSharedResult().id, extra.String())
-	c.addResultDigestPostingLocked(second.cacheSharedResult().id, extra.String())
+	c.postForTest(first.cacheSharedResult().id, extra.String())
+	c.postForTest(second.cacheSharedResult().id, extra.String())
 	c.egraphMu.Unlock()
 	lookup, err := c.partLookupFor(receiver.cacheSharedResult())
 	require.NoError(t, err)
@@ -30,8 +30,8 @@ func TestPartSourceSelectionLaterRoute(t *testing.T) {
 	ordinary := func() (*sharedResult, CacheHitRoute) {
 		c.egraphMu.Lock()
 		defer c.egraphMu.Unlock()
-		match := c.lookupMatchForCallLocked(frame, lookup.recipe, lookup.self, lookup.inputs, time.Now().Unix())
-		return c.selectLookupCandidateForSessionLocked(session, match.candidates), match.route
+		match := c.lookupMatchForCallLocked(session, frame, lookup.recipe, lookup.self, lookup.inputs, time.Now().Unix())
+		return match.hit, match.route
 	}
 	before, route := ordinary()
 	require.Same(t, receiver.cacheSharedResult(), before)

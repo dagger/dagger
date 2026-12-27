@@ -40,7 +40,7 @@ func importStreamTestStore(t *testing.T, ctx context.Context, dbPath string, n, 
 	assert.NilError(t, c.persistCurrentState(ctx))
 	assert.NilError(t, c.Close(context.Background()))
 
-	db, q, err := prepareCacheDBs(ctx, dbPath, false)
+	db, q, err := prepareCacheDBs(ctx, dbPath)
 	assert.NilError(t, err)
 	if padBytes > 0 {
 		// hex() of a zeroblob is padBytes '0' characters, each made a space.
@@ -100,7 +100,7 @@ func TestCachePersistenceImportHoldsRawRowsOnlyUntilDecoded(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "cache.db")
 	importStreamTestStore(t, ctx, dbPath, rows, padBytes)
 
-	db, q, err := prepareCacheDBs(ctx, dbPath, false)
+	db, q, err := prepareCacheDBs(ctx, dbPath)
 	assert.NilError(t, err)
 	defer func() { assert.NilError(t, closeCacheDBs(db, q)) }()
 
@@ -129,7 +129,7 @@ func TestCachePersistenceImportHoldsRawRowsOnlyUntilDecoded(t *testing.T) {
 		lists  errgroup.Group
 		listed []importedResultRow
 	)
-	listImportedResultRows(&lists, ctx, &listed, nil, maphash.MakeSeed(), each)
+	listImportedResultRows(&lists, ctx, &listed, maphash.MakeSeed(), each)
 	assert.NilError(t, lists.Wait())
 	assert.Equal(t, rows, len(listed))
 	assert.Equal(t, rows, len(raw))
@@ -165,7 +165,7 @@ func TestCachePersistenceImportReportsFirstInvalidRow(t *testing.T) {
 	ids := importStreamTestStore(t, ctx, dbPath, 256, 0)
 	first, later := ids[96], ids[253]
 
-	db, q, err := prepareCacheDBs(ctx, dbPath, false)
+	db, q, err := prepareCacheDBs(ctx, dbPath)
 	assert.NilError(t, err)
 	for _, id := range []int64{first, later} {
 		_, err = db.ExecContext(ctx, `UPDATE result_records SET self_payload = x'7B6E6F742D6A736F6E' WHERE result_id = ?`, id)

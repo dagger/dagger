@@ -2,7 +2,6 @@ package dagql
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 )
@@ -53,21 +53,11 @@ type capturedRead struct {
 type capturedClass struct {
 	// frame is the call frame of the class's lowest-numbered member that
 	// hasn't expired, if it has one.
-	frame entryFrame
+	frame *ResultCall
 	// labeled are the class's labeled digests, manifest digests first, and
 	// others, for a class no member holds, the digests it has, in order,
 	// as many as a transferred class may have.
 	labeled, others []string
-	// has are recipes of the class's entries that the recipient of a
-	// bundle holds or gets with it, other than anchor.
-	has []string
-	// anchor is, of an input's class of a bundle's call, the recipe of its
-	// lowest-numbered unexpired entry that has one. Every list of the class
-	// has it, or that entry's frame, so that the lists of two bundles share a
-	// digest, and the recipient knows them for one class.
-	anchor string
-	// cut counts the digests others leaves out.
-	cut int
 }
 
 // rankedExtraDigests returns a class's labeled digests in the order a list of
@@ -98,7 +88,7 @@ func rankedExtraDigests(extras []call.ExtraDigest) []call.ExtraDigest {
 // from. Requires egraphMu, for reading or writing.
 func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedClass {
 	var member *sharedResult
-	for id := range c.outputEqClassResults.All(root) {
+	for id := range c.entriesOfClassLocked(root) {
 		res := c.resultsByID[id]
 		if res == nil || c.resultExpiredAtLocked(res, nowUnix) {
 			continue
@@ -109,57 +99,46 @@ func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedCl
 	}
 	var class capturedClass
 	if member != nil {
-		class.frame = member.entryFrameLocked()
+		class.frame = member.loadResultCall()
 	}
-	for _, extra := range rankedExtraDigests(c.eqClassExtraDigests[root]) {
+	for _, extra := range rankedExtraDigests(c.labeledDigestsOfClassLocked(root)) {
 		class.labeled = append(class.labeled, extra.Digest.String())
 	}
 	if member == nil {
-		class.others = slices.Sorted(c.eqClassToDigests[root].All())
+		class.others = slices.DeleteFunc(slices.Sorted(c.digestsOfClassLocked(root)), func(dig string) bool {
+			return slices.Contains(class.labeled, dig)
+		})
 		if len(class.others) > maxClassDigests {
-			class.cut = len(class.others) - maxClassDigests
 			class.others = class.others[:maxClassDigests]
 		}
 	}
 	return class
 }
 
-// digests are the digests a class travels by, in this order: first, if set,
-// the digest a call's input is named by; the recipe digest of its member; the
-// labeled digests of the class, which name a workspace read by its files
-// before its content is known, and by its content once it is; and, for a class
-// no member holds, such as a scalar's or a lock's, the digests it has. Every
-// one is a digest the class has, which the receiver puts in a class of its own
-// (classForDigestsLocked), and the digest of a read's answer is among them
-// (readAnswer). There are no more than maxClassDigests, and neither first nor
-// a manifest digest is ever one left out; left counts those that are. It reads
-// the cache, so the caller holds no lock.
-func (class capturedClass) digests(c *Cache, first string) (digests []string, left int) {
+// digests are the digests a class travels by, in this order: the recipe digest
+// of its member; the labeled digests of the class, which name a workspace read
+// by its files before its content is known, and by its content once it is; and,
+// for a class no member holds, such as a scalar's or a lock's, the digests it
+// has. Every one is a digest the class has, which the receiver puts in a class
+// of its own (pinEqualDigestsLocked), and the digest of a read's answer is among
+// them (readAnswer). There are no more than maxClassDigests, and a manifest
+// digest is never one left out. It reads the cache, so the caller holds no lock.
+func (class capturedClass) digests(c *Cache) (digests []string) {
 	add := func(dig digest.Digest, err error) {
 		if err == nil && dig != "" && !slices.Contains(digests, dig.String()) {
 			digests = append(digests, dig.String())
 		}
 	}
-	add(digest.Digest(first), nil)
-	if class.frame.ok() {
-		add(class.frame.recipeDigest(c))
+	if class.frame != nil {
+		add(class.frame.deriveRecipeDigest(c))
 	}
-	add(digest.Digest(class.anchor), nil)
-	// One of what the recipient has goes before the labels, so that it is
-	// never left out, and the rest after them.
-	one, rest := class.has, []string(nil)
-	if len(one) > 1 {
-		one, rest = one[:1], one[1:]
-	}
-	for _, dig := range slices.Concat(one, class.labeled, rest, class.others) {
+	for _, dig := range slices.Concat(class.labeled, class.others) {
 		add(digest.Digest(dig), nil)
 	}
-	left = class.cut
 	if len(digests) > maxClassDigests {
-		left += len(digests) - maxClassDigests
 		digests = digests[:maxClassDigests]
 	}
-	return digests, left
+	return digests
 }
 
 // captureReadTermLocked copies a term. Requires egraphMu, for reading or
@@ -232,7 +211,7 @@ func (c *Cache) transferredReads(reads []capturedRead, steps map[*ReadPlan]json.
 		digests := func(classes []capturedClass) [][]string {
 			out := make([][]string, len(classes))
 			for i, class := range classes {
-				out[i], _ = class.digests(c, "")
+				out[i] = class.digests(c)
 			}
 			return out
 		}
@@ -271,17 +250,6 @@ type decodedRead struct {
 	plan            *ReadPlan
 	ret             ReadReturn
 	nonRev, answers [][]string
-	// steps and retRaw are the plan's steps and the return as they were sent,
-	// which the Cloud keeps as they are (kept).
-	steps, retRaw json.RawMessage
-	// kept is the record as the Cloud keeps it, made when the merge's cache is
-	// the Cloud's.
-	kept *preparedKeptRead
-}
-
-// sent is the record as it was sent.
-func (d *decodedRead) sent() TransferredRead {
-	return TransferredRead{Base: d.base, Plan: d.plan.Digest, Steps: d.steps, Return: d.retRaw, NonRev: d.nonRev, Answers: d.answers}
 }
 
 // decodeTransferredRead makes the plan and the return of a record again, as a
@@ -300,7 +268,7 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 		}
 		plans[read.Plan] = plan
 	}
-	out := &decodedRead{base: read.Base, plan: plan, nonRev: read.NonRev, answers: read.Answers, steps: read.Steps, retRaw: read.Return}
+	out := &decodedRead{base: read.Base, plan: plan, nonRev: read.NonRev, answers: read.Answers}
 	if len(read.Return) > 0 {
 		ret, err := decodeReadReturn(read.Return, plan)
 		if err != nil {
@@ -348,25 +316,16 @@ func checkTransferredClass(class []string) error {
 // ordinal: those of the calls that made each row's entry (reads) and those of
 // the calls that returned it (returned). A record that can't be made, or has
 // an entry no merge will land, is left out with a log: what a function read is
-// a cache of what it does, and one record is no reason to refuse a bundle. The
-// Cloud takes only those of the calls that made an entry, and keeps them as
-// they were sent (decodedRead.kept): it learns the others from spans.
+// a cache of what it does, and one record is no reason to refuse a bundle.
 func (c *Cache) prepareMergedReads(bundle ValueBundle) (reads, returned map[uint64][]*decodedRead) {
 	var (
 		plans   = map[digest.Digest]*ReadPlan{}
-		packed  map[digest.Digest][]byte
 		refused int
 		cause   error
 	)
-	if c.blobBacked {
-		packed = map[digest.Digest][]byte{}
-	}
 	prepare := func(into *map[uint64][]*decodedRead, ordinal TransferOrdinal, list []TransferredRead) {
 		for _, read := range list {
 			decoded, err := c.decodeTransferredRead(read, plans)
-			if err == nil && c.blobBacked {
-				decoded.kept, err = prepareKeptRead(decoded.sent(), packed)
-			}
 			if err != nil {
 				if refused == 0 {
 					cause = err
@@ -383,9 +342,7 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle) (reads, returned map[uint
 	for i := range bundle.Values {
 		value := &bundle.Values[i]
 		prepare(&reads, value.Ordinal, value.Reads)
-		if !c.blobBacked {
-			prepare(&returned, value.Ordinal, value.ReturnedReads)
-		}
+		prepare(&returned, value.Ordinal, value.ReturnedReads)
 	}
 	if refused > 0 {
 		slog.Warn("a merge leaves out read records that can't be made again", "count", refused, "first", cause)
@@ -393,37 +350,22 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle) (reads, returned map[uint
 	return reads, returned
 }
 
-// classForDigestsLocked is the class a transferred class stands for: the
-// class of each digest, which the sender holds as one. Requires egraphMu for
-// writing.
-func (c *Cache) classForDigestsLocked(ctx context.Context, digests []string) eqClassID {
-	ids := make([]eqClassID, len(digests))
-	for i, dig := range digests {
-		ids[i] = c.ensureEqClassForDigestLocked(ctx, dig)
-	}
-	if len(ids) == 1 {
-		return ids[0]
-	}
-	return c.mergeEqClassesLocked(ctx, ids...)
-}
-
 // indexMergedReadLocked indexes a record a merge brought as a term of target,
 // the entry a call returned: of the calls that made it when own is set, as the
 // record of a value is. A record the cache refuses is left out, with a log.
 // Requires egraphMu for writing.
-func (c *Cache) indexMergedReadLocked(ctx context.Context, target *sharedResult, read *decodedRead, own bool) {
-	classes := func(list [][]string) []eqClassID {
-		ids := make([]eqClassID, len(list))
-		for i, digests := range list {
-			ids[i] = c.classForDigestsLocked(ctx, digests)
-		}
-		return ids
+func (c *Cache) indexMergedReadLocked(target *sharedResult, read *decodedRead, own bool) {
+	var pins []egraph.PinID
+	for _, digests := range slices.Concat(read.nonRev, read.answers) {
+		pins = append(pins, c.pinEqualDigestsLocked(digests))
 	}
+	defer c.unpinLocked(pins...)
+	classes := c.pinnedClassesLocked(pins)
 	if _, _, err := c.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest:   read.base,
 		Plan:             read.plan,
-		NonRevInputEqIDs: classes(read.nonRev),
-		AnswerEqIDs:      classes(read.answers),
+		NonRevInputEqIDs: classes[:len(read.nonRev)],
+		AnswerEqIDs:      classes[len(read.nonRev):],
 		Return:           read.ret,
 		OwnCall:          own,
 	}, target, time.Now().UnixNano()); err != nil {

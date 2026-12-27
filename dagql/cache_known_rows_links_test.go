@@ -3,7 +3,6 @@ package dagql
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/stretchr/testify/require"
@@ -60,10 +59,9 @@ func linkTestNewRowBelow(t *testing.T) (context.Context, *Cache, *KnownRows, Val
 
 // A held row nothing stands on, on the way down from a root to a row the
 // recipient doesn't know, doesn't go: the root links past a and b straight
-// to deep, which goes in full with its dependency, core. The Cloud, which
-// has the rows from the first export, merges the bundle, stores deep's new
-// record over its own dependency on core, and keeps every dependency its
-// other entries had.
+// to deep, which goes in full with its dependency, core. A store that has
+// the rows from the first export merges the bundle, and its entries keep
+// every dependency they had.
 func TestContentExportLinksPastHeldRowsToANewRow(t *testing.T) {
 	t.Parallel()
 	ctx, c, known, first, rows := linkTestNewRowBelow(t)
@@ -79,31 +77,11 @@ func TestContentExportLinksPastHeldRowsToANewRow(t *testing.T) {
 	_, err := validateValueBundle(values.Bundle)
 	require.NoError(t, err)
 
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(cctx, "engine", first)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	depsOf := func() map[string]int {
-		counts := map[string]int{}
-		for _, name := range []string{"root", "a", "b", "deep"} {
-			entry, deps := cloudEntryOfRecipe(t, cloud, c, rows[name])
-			require.NotNil(t, entry, name)
-			counts[name] = len(deps)
-		}
-		return counts
-	}
-	before := depsOf()
-	require.Equal(t, map[string]int{"root": 1, "a": 1, "b": 1, "deep": 1}, before)
-	reply, err = cloud.MergeValues(cctx, "engine", values.Bundle)
-	require.NoError(t, err)
-	require.True(t, reply.Committed, "the Cloud merges a bundle whose held rows link past rows it doesn't carry")
-	require.Empty(t, reply.Stale)
-	landed := map[TransferOrdinal]bool{}
-	for _, value := range reply.Values {
-		landed[value.Ordinal] = true
-	}
-	require.True(t, landed[TransferOrdinal(deep)], "the new row lands")
-	require.Equal(t, before, depsOf(), "a held row's links are no list of its entry's dependencies: every entry keeps its own")
+	store := newTestStore(t)
+	store.merge(first)
+	before := store.state()
+	store.merge(values.Bundle)
+	require.Equal(t, before, store.state(), "a held row's links are no list of its entry's dependencies: every entry keeps its own")
 }
 
 // A row that roots reach only through held rows nothing stands on is linked
@@ -146,9 +124,9 @@ func TestContentExportLinksARowFromEveryRootThatReachedIt(t *testing.T) {
 }
 
 // A content export without its held rows nothing stands on lands what the
-// same capture with every known row lands, on a Cloud that merged the
-// engine's first export: the same entries, dependencies, holdings, values
-// and stored roots, and each output on the same entry.
+// same capture with every known row lands, on a store that merged the
+// engine's first export: the same entries and dependencies, and each output
+// on the same entry.
 func TestContentExportWithoutLinkRowsMergesAsTheWholeBundleDoes(t *testing.T) {
 	t.Parallel()
 	ctx, c, known, first, rows := linkTestNewRowBelow(t)
@@ -160,66 +138,5 @@ func TestContentExportWithoutLinkRowsMergesAsTheWholeBundleDoes(t *testing.T) {
 	require.Zero(t, whole.LeftOutHeld)
 	require.Greater(t, len(whole.Bundle.Values), len(kept.Bundle.Values))
 
-	landed := func(bundle ValueBundle) (map[string]string, map[string]string) {
-		cctx, cloud := storedPartTestCache(t, WithBlobStore())
-		reply, err := cloud.MergeValues(cctx, "engine", first)
-		require.NoError(t, err)
-		require.True(t, reply.Committed)
-		storedTestCompress(cloud)
-		reply, err = cloud.MergeValues(cctx, "engine", bundle)
-		require.NoError(t, err)
-		require.True(t, reply.Committed)
-		require.Empty(t, reply.Stale)
-		number := map[TransferOrdinal]uint64{}
-		for _, v := range reply.Values {
-			number[v.Ordinal] = v.Number
-		}
-		cloud.egraphMu.RLock()
-		recipeOf := map[sharedResultID]string{}
-		for recipe, id := range cloud.entriesByRecipe {
-			recipeOf[id] = recipe.String()
-		}
-		cloud.egraphMu.RUnlock()
-		outputs := map[string]string{}
-		for _, o := range bundle.Outputs {
-			outputs[string(o.Address.Part)] = recipeOf[sharedResultID(number[o.Ordinal])]
-		}
-		return cloudStateOf(t, cloud), outputs
-	}
-	keptState, keptOutputs := landed(kept.Bundle)
-	wholeState, wholeOutputs := landed(whole.Bundle)
-	require.NotEmpty(t, keptOutputs)
-	require.Equal(t, wholeOutputs, keptOutputs, "each output lands on the same entry")
-	require.Equal(t, wholeState, keptState, "the same entries, dependencies, holdings, values and stored roots")
-}
-
-// A held row a link goes past is no row of the bundle, so the Cloud's commit
-// doesn't check its copy: a copy that has expired there no longer refuses
-// the merge, and stays as it is, expired, until an export carries the row as
-// something stands on it or in full. Here the Cloud's copy of b, below the
-// root and above the new row, expires before the export.
-func TestContentExportLeavesAnExpiredCopyOfARowALinkGoesPast(t *testing.T) {
-	t.Parallel()
-	ctx, c, known, first, rows := linkTestNewRowBelow(t)
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(cctx, "engine", first)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	entry, _ := cloudEntryOfRecipe(t, cloud, c, rows["b"])
-	require.NotNil(t, entry)
-	expired := time.Now().Unix() - 60
-	cloud.egraphMu.Lock()
-	entry.expiresAtUnix = expired
-	cloud.egraphMu.Unlock()
-
-	values := linkTestCapture(t, ctx, c, known, rows["deep"], rows["root"])
-	held, _ := heldNumbers(values.Bundle)
-	require.False(t, held[knownRowsTestNumber(rows["b"])], "the root links past b")
-	reply, err = cloud.MergeValues(cctx, "engine", values.Bundle)
-	require.NoError(t, err)
-	require.True(t, reply.Committed, "the copy of a row the bundle doesn't carry refuses nothing")
-	require.Empty(t, reply.Stale)
-	cloud.egraphMu.RLock()
-	defer cloud.egraphMu.RUnlock()
-	require.Equal(t, expired, entry.expiresAtUnix, "the Cloud's copy of b stays expired")
+	requireLandsAs(t, []ValueBundle{first}, kept.Bundle, whole.Bundle)
 }

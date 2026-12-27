@@ -160,5 +160,5 @@ func TestACallerThatJoinedACallThatARecordAnsweredReportsAHitAndItsRecord(t *tes
 	require.Zero(t, joiner.ReadPlansChecked, "the work is the caller's that did it")
 	require.Zero(t, joiner.ReadStepsChecked)
 	answeredRecord := w.foreignRecordOf(joiner.CallReads)
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{ran}), storedReadsTestJSON(t, []TransferredRead{answeredRecord}), "the record of the call at commit 1")
+	require.Equal(t, ran, answeredRecord, "the record of the call at commit 1")
 }

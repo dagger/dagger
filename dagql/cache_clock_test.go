@@ -23,7 +23,7 @@ func clockTestClock(offset *atomic.Int64) (base time.Time, clock func() time.Tim
 // replacements.
 func mergeAfterMovingTheClock(t *testing.T, expiresIn, clockAt time.Duration) (replaced bool, replacements uint64) {
 	t.Helper()
-	bundle, _ := mergeTestSource(t, "root", "sent")
+	bundle := mergeTestSource(t, "root", "sent")
 	var offset atomic.Int64
 	base, clock := clockTestClock(&offset)
 	bctx, b, bsrv := transferTestCache(t, WithClock(clock))

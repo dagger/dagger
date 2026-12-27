@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/opencontainers/go-digest"
 )
@@ -37,15 +38,15 @@ import (
 // cost it a check nor drop its own: a function called on a hundred workspaces
 // keeps the plans of each.
 //
-// A term is not a term of the e-graph (egraphTerm). Two terms with the same
+// A term is not a term of the e-graph (egraph.TermInfo). Two terms with the same
 // plan and classes are two answers to one question, not one answer: unioning
 // their targets' classes would say that two calls returned the same value
 // because they read the same, when the function's result can still differ in
 // what it did not read. So a union of classes re-keys the terms that name
-// them (joinReadTermsLocked) and unions nothing.
+// them (rekeyReadTermsLocked) and unions nothing.
 //
-// A term uses the class of each of its inputs, so that no class it names is
-// freed while it is indexed (cache_eqclass_uses.go), and it leaves with its
+// A term pins the class of each of its inputs in the e-graph, so that no class
+// it names is freed while it is indexed, and it leaves with its
 // target (removeReadTermsOfResultLocked), which is the only thing that ends
 // it but the bound on a base's plans. No operation keeps a class number across
 // a hold of the cache: a record's classes are the ones its hold took them in.
@@ -370,9 +371,11 @@ type ReadTerm struct {
 	id             readTermID
 	baseSelfDigest digest.Digest
 	slot           *readPlanSlot
-	// inputEqIDs are the roots of the classes of the non-revision inputs, of
-	// which there are nonRev, followed by those of the answers.
+	// inputEqIDs are the classes of the non-revision inputs, of which there are
+	// nonRev, followed by those of the answers. pin has them stay, and says which
+	// they are once one was joined into another (rekeyReadTermsLocked).
 	inputEqIDs []eqClassID
+	pin        egraph.PinID
 	nonRev     int
 	targetID   sharedResultID
 	// rebuild is how the target is rebuilt for a call at another commit, or nil
@@ -389,10 +392,10 @@ type readPlanSlot struct {
 	// plan is the one the index holds for its digest once the slot is held.
 	plan *ReadPlan
 	base digest.Digest
-	// nonRev are the roots of the classes of the inputs, which every term of
-	// the slot has as its own (ReadTerm.inputEqIDs), and bucket is the key of
+	// nonRev are the classes of the inputs, which every term of the slot has
+	// as its own (ReadTerm.inputEqIDs), and bucket is the key of
 	// the bucket that holds the slot (readPlansKey of base and nonRev). A
-	// union of classes changes both (joinReadTermsLocked).
+	// union of classes changes both (rekeyReadTermsLocked).
 	nonRev []eqClassID
 	bucket string
 	// lastUsedAtUnixNano is atomic so that a reader holding egraphMu for
@@ -466,9 +469,9 @@ type readIndex struct {
 	termsByResult idSetIndex[sharedResultID, readTermID]
 	// termsBySlot are the terms of each plan, as a base holds it.
 	termsBySlot idSetIndex[*readPlanSlot, readTermID]
-	// inputEqClassToTerms are the terms that name each class, for the repair
-	// that follows a union.
-	inputEqClassToTerms idSetIndex[eqClassID, readTermID]
+	// termsByPin is the term of each of the e-graph's pins, or 0: which terms
+	// name a class that was joined into another.
+	termsByPin []readTermID
 	// bytes is the estimated size of the plans and slots held and the terms
 	// indexed.
 	bytes int64
@@ -482,6 +485,22 @@ type readIndexSlack struct {
 	plansByBucket mapSlack
 	plans         mapSlack
 	terms         mapSlack
+}
+
+// termOfPin returns the term whose classes a pin has stay, or nil.
+func (r *readIndex) termOfPin(pin egraph.PinID) *ReadTerm {
+	if int(pin) >= len(r.termsByPin) {
+		return nil
+	}
+	return r.terms[r.termsByPin[pin]]
+}
+
+// pinTerm notes which term a pin has the classes of stay.
+func (r *readIndex) pinTerm(pin egraph.PinID, id readTermID) {
+	if n := int(pin) + 1 - len(r.termsByPin); n > 0 {
+		r.termsByPin = append(r.termsByPin, make([]readTermID, n)...)
+	}
+	r.termsByPin[pin] = id
 }
 
 // holdSlot counts a slot a bucket now keeps: the plan it reads by is the one
@@ -593,13 +612,11 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	case target == nil || target.id == 0 || c.resultsByID[target.id] != target:
 		return nil, 0, errors.New("read record's target is not in the cache")
 	}
-	inputs := make([]eqClassID, 0, len(rec.NonRevInputEqIDs)+len(rec.AnswerEqIDs))
-	for _, id := range slices.Concat(rec.NonRevInputEqIDs, rec.AnswerEqIDs) {
-		root := c.findEqClassLocked(id)
-		if root == 0 {
+	inputs := slices.Concat(rec.NonRevInputEqIDs, rec.AnswerEqIDs)
+	for _, id := range inputs {
+		if !c.graph.Has(id) {
 			return nil, 0, fmt.Errorf("read record names class %d, which is not a class", id)
 		}
-		inputs = append(inputs, root)
 	}
 	nonRev := len(rec.NonRevInputEqIDs)
 	base := rec.BaseSelfDigest
@@ -665,6 +682,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 		baseSelfDigest: base,
 		slot:           slot,
 		inputEqIDs:     inputs,
+		pin:            c.graph.PinClasses(inputs),
 		nonRev:         nonRev,
 		targetID:       target.id,
 		ownCall:        rec.OwnCall,
@@ -677,10 +695,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 		r.terms = make(map[readTermID]*ReadTerm)
 	}
 	r.terms[term.id] = term
-	for _, in := range inputs {
-		c.useEqClassLocked(in)
-		r.inputEqClassToTerms.Insert(in, term.id)
-	}
+	r.pinTerm(term.pin, term.id)
 	for _, key := range keys {
 		r.termsByKey.Insert(key, term.id)
 	}
@@ -737,18 +752,14 @@ func (c *Cache) removeReadTermLocked(term *ReadTerm) {
 	}
 	r.termsByResult.Remove(term.targetID, term.id)
 	r.termsBySlot.Remove(term.slot, term.id)
-	for _, in := range term.inputEqIDs {
-		r.inputEqClassToTerms.Remove(in, term.id)
-	}
+	r.termsByPin[term.pin] = 0
 	deleteCounted(r.terms, term.id, &r.slack.terms)
 	if target := c.resultsByID[term.targetID]; target != nil && term.ownCall {
 		target.transferRevision++
 	}
 	c.noteSavedReadTermLocked(term.id)
 	r.bytes -= readTermBytes(term)
-	for _, in := range term.inputEqIDs {
-		c.unuseEqClassLocked(in)
-	}
+	c.unpinLocked(term.pin)
 	if r.termsBySlot.Size(term.slot) == 0 {
 		c.releaseReadPlanLocked(term.slot)
 	}
@@ -765,59 +776,53 @@ func (c *Cache) removeReadTermsOfResultLocked(resultID sharedResultID) {
 	}
 }
 
-// joinReadTermsLocked re-keys the terms that name rb, a class a union has
-// just joined into ra, which are then the terms that name ra: their inputs
-// are the roots, and their keys are made again from them. The plans a base
-// keeps for non-revision inputs that name rb are kept for ra now
-// (rejoinReadSlotsLocked). It unions nothing. Requires egraphMu for writing.
-func (c *Cache) joinReadTermsLocked(ra, rb eqClassID) {
+// rekeyReadTermsLocked follows the classes that were joined into others since it
+// was last called: the terms that name one name the class it was joined into,
+// and their keys are made again from it. The plans a base keeps for non-revision
+// inputs that name one are kept for the classes of those inputs now
+// (rebucketReadSlotsLocked). It joins nothing. Requires egraphMu for writing.
+func (c *Cache) rekeyReadTermsLocked() {
 	r := &c.reads
-	named := r.inputEqClassToTerms.Members(rb)
-	if named.Size() == 0 {
-		return
-	}
-	var moved map[*readPlanSlot]struct{}
-	for id := range named.All() {
-		term := r.terms[id]
+	var moved map[*readPlanSlot][]eqClassID
+	for _, pin := range c.graph.TakeMovedPins() {
+		term := r.termOfPin(pin)
 		if term == nil {
 			continue
 		}
-		if slices.Contains(term.slot.nonRev, rb) {
+		classes := c.graph.Pinned(pin, nil)
+		if slices.Equal(classes, term.inputEqIDs) {
+			continue
+		}
+		if nonRev := classes[:term.nonRev]; !slices.Equal(nonRev, term.slot.nonRev) {
 			if moved == nil {
-				moved = make(map[*readPlanSlot]struct{})
+				moved = make(map[*readPlanSlot][]eqClassID)
 			}
-			moved[term.slot] = struct{}{}
+			moved[term.slot] = slices.Clone(nonRev)
 		}
 		oldKeys := term.keys()
-		for i, in := range term.inputEqIDs {
-			if in == rb {
-				term.inputEqIDs[i] = ra
-			}
-		}
-		c.noteSavedReadTermLocked(id)
+		term.inputEqIDs = classes
+		c.noteSavedReadTermLocked(term.id)
 		newKeys := term.keys()
 		for i := range oldKeys {
 			if oldKeys[i] != newKeys[i] {
-				r.termsByKey.Remove(oldKeys[i], id)
-				r.termsByKey.Insert(newKeys[i], id)
+				r.termsByKey.Remove(oldKeys[i], term.id)
+				r.termsByKey.Insert(newKeys[i], term.id)
 			}
 		}
 	}
-	r.inputEqClassToTerms.Move(rb, ra)
-	// The slots are rekept once the class's terms are moved: a plan the bound
-	// drops takes its terms out of the table that was iterated above.
-	c.rejoinReadSlotsLocked(ra, rb, moved)
+	// The slots are rekept once the terms are: a plan the bound drops takes its
+	// terms with it.
+	c.rebucketReadSlotsLocked(moved)
 }
 
-// rejoinReadSlotsLocked keeps the slots whose non-revision inputs named rb,
-// which a union joined into ra, under the classes of their inputs now. Two
+// rebucketReadSlotsLocked keeps the slots whose non-revision inputs named a
+// class that was joined into another under the classes of their inputs now. Two
 // sets of inputs that were two are one set when the same class is in the same
 // place of both: the base's plans for them are one bucket, and a plan that both
 // had is one slot with the terms of both and the later use. The rest are held
-// under the bound as a plan indexed for the set would be, so that the plans
-// used longest ago are evicted with their terms. The slots are the ones whose
-// terms joinReadTermsLocked found naming rb. Requires egraphMu for writing.
-func (c *Cache) rejoinReadSlotsLocked(ra, rb eqClassID, moved map[*readPlanSlot]struct{}) {
+// under the bound as a plan indexed for the set would be, so that the plans used
+// longest ago are evicted with their terms. Requires egraphMu for writing.
+func (c *Cache) rebucketReadSlotsLocked(moved map[*readPlanSlot][]eqClassID) {
 	if len(moved) == 0 {
 		return
 	}
@@ -827,11 +832,9 @@ func (c *Cache) rejoinReadSlotsLocked(ra, rb eqClassID, moved map[*readPlanSlot]
 	})
 	for _, slot := range slots {
 		c.leaveReadBucketLocked(slot)
-		for i, in := range slot.nonRev {
-			if in == rb {
-				slot.nonRev[i] = ra
-			}
-		}
+	}
+	for _, slot := range slots {
+		slot.nonRev = moved[slot]
 		slot.bucket = readPlansKey(slot.base, slot.nonRev)
 		members := r.plansByBucket[slot.bucket]
 		if same := slices.IndexFunc(members, func(m *readPlanSlot) bool { return m.plan.Digest == slot.plan.Digest }); same >= 0 {
@@ -873,161 +876,32 @@ func (c *Cache) mergeReadSlotsLocked(into, from *readPlanSlot) {
 }
 
 // readPlansLocked returns the plans a base keeps for the non-revision inputs
-// with these classes, which need not be roots, the one used last first. A
-// class that is not one has no plans. A reader holding egraphMu for reading
+// with these classes, the one used last first. A class that is not one has no
+// plans. A reader holding egraphMu for reading
 // may call it, and note a plan's use (touch) when the plan answers a call: a
 // plan that is only tried is not used.
 func (c *Cache) readPlansLocked(base digest.Digest, nonRev []eqClassID) []*readPlanSlot {
-	roots := make([]eqClassID, len(nonRev))
-	for i, id := range nonRev {
-		if roots[i] = c.eqClassRootLocked(id); roots[i] == 0 {
-			return nil
-		}
-	}
-	return readPlanBucket.list(c.reads.plansByBucket[readPlansKey(base, roots)], nil, nil)
+	return readPlanBucket.list(c.reads.plansByBucket[readPlansKey(base, nonRev)], nil, nil)
 }
 
 // readTermsLocked returns the terms of base and plan that have the given
 // non-revision inputs and begin with the given answers, which are some or all
-// of the plan's. The classes need not be roots. A term is the cache's own, to
-// be read while the lock is held. A reader holding egraphMu for reading may
+// of the plan's. A term is the cache's own, to be read while the lock is held. A reader holding egraphMu for reading may
 // call it.
 func (c *Cache) readTermsLocked(base, plan digest.Digest, nonRev, answers []eqClassID) []*ReadTerm {
-	roots := make([]eqClassID, 0, len(nonRev)+len(answers))
-	for _, id := range slices.Concat(nonRev, answers) {
-		root := c.eqClassRootLocked(id)
-		if root == 0 {
-			return nil
-		}
-		roots = append(roots, root)
-	}
-	key := readKeyStart(base, plan, roots[:len(nonRev)])
-	for _, answer := range roots[len(nonRev):] {
+	classes := slices.Concat(nonRev, answers)
+	key := readKeyStart(base, plan, nonRev)
+	for _, answer := range answers {
 		key = readKeyAdvance(key, answer)
 	}
 	var found []*ReadTerm
 	for id := range c.reads.termsByKey.Items(key) {
 		term := c.reads.terms[id]
 		if term != nil && term.baseSelfDigest == base && term.slot.plan.Digest == plan &&
-			term.nonRev == len(nonRev) && len(term.inputEqIDs) >= len(roots) &&
-			slices.Equal(term.inputEqIDs[:len(roots)], roots) {
+			term.nonRev == len(nonRev) && len(term.inputEqIDs) >= len(classes) &&
+			slices.Equal(term.inputEqIDs[:len(classes)], classes) {
 			found = append(found, term)
 		}
 	}
 	return found
-}
-
-// readIndexErrorsLocked checks the index against itself: every slot held is
-// held once, in the bucket of its base and inputs, within the bound, and has a
-// term; every term is in each table that names it, names only live roots, and
-// has the inputs of its slot; every plan is held for as many slots as read by
-// it; no table has more than the terms give it; and the bytes are the sum of
-// what is held. Requires egraphMu.
-//
-//nolint:gocyclo // One check for each rule of the index; splitting them would hide that together they say what the index holds.
-func (c *Cache) readIndexErrorsLocked() []error {
-	r := &c.reads
-	var errs []error
-	bad := func(format string, args ...any) {
-		if len(errs) < 10 {
-			errs = append(errs, fmt.Errorf("read index: "+format, args...))
-		}
-	}
-	var bytes int64
-	slots := 0
-	refs := map[digest.Digest]int{}
-	for key, members := range r.plansByBucket {
-		if len(members) == 0 || len(members) > maxReadPlansPerInputs {
-			bad("a bucket holds %d plans", len(members))
-		}
-		seen := map[digest.Digest]bool{}
-		for _, slot := range members {
-			slots++
-			bytes += readSlotBytes(slot)
-			refs[slot.plan.Digest]++
-			held := r.plans[slot.plan.Digest]
-			switch {
-			case !slot.held || slot.bucket != key || readPlansKey(slot.base, slot.nonRev) != key:
-				bad("a bucket of base %s holds a plan it does not claim", slot.base)
-			case seen[slot.plan.Digest]:
-				bad("a bucket of base %s holds plan %s twice", slot.base, slot.plan.Digest)
-			case r.termsBySlot.Size(slot) == 0:
-				bad("a bucket of base %s holds plan %s with no term", slot.base, slot.plan.Digest)
-			case held == nil || held.plan != slot.plan:
-				bad("a bucket of base %s holds plan %s, which is not the one the index holds", slot.base, slot.plan.Digest)
-			}
-			for _, in := range slot.nonRev {
-				if c.eqClassRootLocked(in) != in {
-					bad("a bucket of base %s names class %d, which is not a root", slot.base, in)
-				}
-			}
-			seen[slot.plan.Digest] = true
-		}
-	}
-	for dig, held := range r.plans {
-		bytes += held.plan.bytes
-		if held.plan.Digest != dig || held.refs != refs[dig] {
-			bad("plan %s is held for %d slots, %d read by it", dig, held.refs, refs[dig])
-		}
-	}
-	if r.termsBySlot.Len() != slots {
-		bad("%d plans have terms, %d are held", r.termsBySlot.Len(), slots)
-	}
-	var keyEntries, inputEntries int
-	for id, term := range r.terms {
-		bytes += readTermBytes(term)
-		if term.id != id || !term.slot.held || term.baseSelfDigest != term.slot.base || !slices.Contains(r.plansByBucket[term.slot.bucket], term.slot) {
-			bad("term %d is not under a plan its base holds", id)
-		}
-		if term.nonRev != len(term.slot.nonRev) || term.nonRev > len(term.inputEqIDs) || !slices.Equal(term.inputEqIDs[:term.nonRev], term.slot.nonRev) {
-			bad("term %d has other inputs than its plan's", id)
-		}
-		if c.resultsByID[term.targetID] == nil {
-			bad("term %d's target %d is not in the cache", id, term.targetID)
-		}
-		if !r.termsByResult.Contains(term.targetID, id) || !r.termsBySlot.Contains(term.slot, id) {
-			bad("term %d is not under its target and its plan", id)
-		}
-		for _, key := range term.keys() {
-			keyEntries++
-			if !r.termsByKey.Contains(key, id) {
-				bad("term %d is not under one of its keys", id)
-			}
-		}
-		for i, in := range term.inputEqIDs {
-			if c.eqClassRootLocked(in) != in {
-				bad("term %d names class %d, which is not a root", id, in)
-			}
-			if !r.inputEqClassToTerms.Contains(in, id) {
-				bad("term %d is not under the class it names", id)
-			}
-			if !slices.Contains(term.inputEqIDs[:i], in) {
-				inputEntries++
-			}
-		}
-	}
-	if got := indexEntries(&r.termsByKey); got != keyEntries {
-		bad("the keys table has %d entries, the terms' keys are %d", got, keyEntries)
-	}
-	if got := indexEntries(&r.termsByResult); got != len(r.terms) {
-		bad("the results table has %d entries for %d terms", got, len(r.terms))
-	}
-	if got := indexEntries(&r.termsBySlot); got != len(r.terms) {
-		bad("the plans table has %d entries for %d terms", got, len(r.terms))
-	}
-	if got := indexEntries(&r.inputEqClassToTerms); got != inputEntries {
-		bad("the classes table has %d entries, the terms' classes are %d", got, inputEntries)
-	}
-	if bytes != r.bytes {
-		bad("counted %d bytes, held %d", r.bytes, bytes)
-	}
-	return errs
-}
-
-// indexEntries is how many members the keys of table have in all.
-func indexEntries[K comparable, V cmp.Ordered](table *idSetIndex[K, V]) (n int) {
-	for _, members := range table.Entries() {
-		n += members.Size()
-	}
-	return n
 }

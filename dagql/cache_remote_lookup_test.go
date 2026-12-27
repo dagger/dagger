@@ -515,7 +515,7 @@ func TestLateRemoteMissesReadTheGraphInAFewHolds(t *testing.T) {
 	bridge.lookups.mu.Unlock()
 
 	var holds atomic.Int64
-	stop := c.ObserveGraphReadHolds(func(wcprof.LockHolder, time.Duration, time.Duration) { holds.Add(1) })
+	stop := c.egraphMu.ObserveReadHolds(func(wcprof.LockHolder, time.Duration, time.Duration) { holds.Add(1) })
 	late := c.LateRemoteMisses(time.Now(), landed)
 	stop()
 	require.Empty(t, late)

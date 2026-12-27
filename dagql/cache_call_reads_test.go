@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"math"
 	"testing"
 	"time"
 
@@ -20,9 +19,9 @@ func callReadsTestEncode(t *testing.T, read TransferredRead) string {
 	t.Helper()
 	raw, err := json.Marshal(read)
 	require.NoError(t, err)
-	enc, _, err := storedBodyCodec()
+	codecs, err := recordJSONCodec()
 	require.NoError(t, err)
-	return base64.StdEncoding.EncodeToString(enc.EncodeAll(raw, nil))
+	return base64.StdEncoding.EncodeToString(codecs.encoder.EncodeAll(raw, nil))
 }
 
 // callReadsTestReport is what a call that returned the entry of the harness
@@ -33,7 +32,7 @@ func callReadsTestReport(h *readTransferTest, term *ReadTerm) callReadReport {
 	return callReadReport{
 		read:    h.a.captureReadTermLocked(term, time.Now().Unix()),
 		request: digest.FromString("a call that returned the entry"),
-		entry:   h.target().entryFrameLocked(),
+		entry:   h.target().loadResultCall(),
 	}
 }
 
@@ -207,12 +206,12 @@ func TestACallAnsweredByARecordReportsItWhenItReturnedAnotherCallsEntry(t *testi
 	require.NotEmpty(t, w.evidence.CallReads, "the call that was answered reports it too")
 	answered, err := decodeCallReads(w.evidence.CallReads)
 	require.NoError(t, err)
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{ran}), storedReadsTestJSON(t, []TransferredRead{answered}))
+	require.Equal(t, ran, answered)
 }
 
 // A call whose request is the recipe of the entry it returned reports none: it
-// made an entry beside another entry of its recipe, the Cloud keeps no call for
-// it (newKeptCall), and the record would have none to go with.
+// made an entry beside another entry of its recipe, no store keeps a call for it
+// (callToKeep), and the record would have none to go with.
 func TestACallOfTheRecipeOfItsEntryReportsNone(t *testing.T) {
 	t.Parallel()
 	h := newReadTransferTest(t)
@@ -223,7 +222,7 @@ func TestACallOfTheRecipeOfItsEntryReportsNone(t *testing.T) {
 	require.NotEmpty(t, payload, "a call of another recipe reports")
 	require.Zero(t, omitted)
 
-	recipe, err := report.entry.recipeDigest(h.a)
+	recipe, err := report.entry.deriveRecipeDigest(h.a)
 	require.NoError(t, err)
 	report.request = recipe
 	payload, omitted = h.a.encodeCallReads(report)
@@ -231,110 +230,9 @@ func TestACallOfTheRecipeOfItsEntryReportsNone(t *testing.T) {
 	require.Zero(t, omitted)
 }
 
-// The Cloud keeps the record a call's span reports with the call, on the entry
-// the call returned, apart from the records of the calls that made the entry.
-func TestTheCloudKeepsTheRecordASpanReportsWithACall(t *testing.T) {
-	t.Parallel()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	test := newCallRecordTest(t, ctx, cloud)
-	payload, want := callReadsTestRecord(t, "answer")
-	desc := test.span(t, true, 0)
-	desc.Reads = payload
-	test.attach(t, ctx, desc)
-
-	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{want}), storedReadsTestJSON(t, built.Bundle.Values[0].ReturnedReads))
-	require.Empty(t, built.Bundle.Values[0].Reads)
-	require.NotZero(t, keptReadsTestEstimate(cloud))
-
-	// The same record, reported again, is kept once.
-	test.attach(t, ctx, desc)
-	again, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, again.Bundle.Values[0].ReturnedReads, 1)
-}
-
-// The record of a call the entry doesn't keep, because it keeps a call of its
-// term, is kept all the same.
-func TestASpansRecordIsKeptWhenItsCallIsNot(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	requestA, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	payload, want := callReadsTestRecord(t, "of b")
-	test.reads = payload
-	test.attachCallOnB(t, false, 0)
-	require.Equal(t, []digest.Digest{requestA}, keptCallRequests(test.cloud, test.number), "B's call is not kept")
-	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	returned := 0
-	for _, value := range built.Bundle.Values {
-		if len(value.ReturnedReads) > 0 {
-			returned++
-			require.Equal(t, storedReadsTestJSON(t, []TransferredRead{want}), storedReadsTestJSON(t, value.ReturnedReads), "what B's call reported")
-		}
-	}
-	require.Equal(t, 1, returned)
-}
-
-// A record that can't be kept is left out with a log, and the holding and the
-// call it came with are kept: what a function read is a cache of what it does.
-// So is the record of a call that expired, which no engine may hit.
-func TestARecordASpanReportsThatCanNotBeKeptLeavesTheHoldingAndItsCall(t *testing.T) {
-	t.Parallel()
-	_, good := callReadsTestRecord(t, "answer")
-	noBase, noSteps, noPlan := good, good, good
-	noBase.Base, noSteps.Steps, noPlan.Plan = "", nil, ""
-	emptyClass, notDigest := good, good
-	emptyClass.Answers = [][]string{{}}
-	notDigest.Answers = [][]string{{"nonsense"}}
-	enc, _, err := storedBodyCodec()
-	require.NoError(t, err)
-	for _, tc := range []struct {
-		name    string
-		payload string
-		// withCall is whether the span carries the call; expires, an expiry
-		// that has passed
-		withCall, expired bool
-		// kept is whether the call is kept
-		kept bool
-	}{
-		{name: "not base64", payload: "not base64!", withCall: true, kept: true},
-		{name: "not compressed", payload: base64.StdEncoding.EncodeToString([]byte("not compressed")), withCall: true, kept: true},
-		{name: "not a record", payload: base64.StdEncoding.EncodeToString(enc.EncodeAll([]byte("not a record"), nil)), withCall: true, kept: true},
-		{name: "no base", payload: callReadsTestEncode(t, noBase), withCall: true, kept: true},
-		{name: "no plan", payload: callReadsTestEncode(t, noPlan), withCall: true, kept: true},
-		{name: "no steps", payload: callReadsTestEncode(t, noSteps), withCall: true, kept: true},
-		{name: "a class of no digests", payload: callReadsTestEncode(t, emptyClass), withCall: true, kept: true},
-		{name: "a digest that is not one", payload: callReadsTestEncode(t, notDigest), withCall: true, kept: true},
-		{name: "an expired call", payload: callReadsTestEncode(t, good), withCall: true, expired: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ctx, cloud := storedPartTestCache(t, WithBlobStore())
-			test := newCallRecordTest(t, ctx, cloud)
-			expires := int64(0)
-			if tc.expired {
-				expires = time.Now().Add(-time.Hour).Unix()
-			}
-			desc := test.span(t, tc.withCall, expires)
-			desc.Reads = tc.payload
-			test.attach(t, ctx, desc)
-			require.Equal(t, tc.kept, len(keptCallRequests(cloud, test.number)) == 1, "the call")
-			require.Empty(t, keptReadsTestState(t, cloud), "no record")
-			require.Zero(t, keptReadsTestEstimate(cloud))
-			_, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-			require.NoError(t, err, "the holding is kept")
-		})
-	}
-}
-
 // A function that read nothing of the commit has a plan of no steps, which is a
 // record like any other: a call of it that returned another call's entry
-// reports it, the Cloud keeps it, and an engine that is sent it answers by it.
+// reports it, a store keeps it, and an engine that is sent it answers by it.
 func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	t.Parallel()
 	h := newReadTransferTest(t)
@@ -351,16 +249,13 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, "[]", string(read.Steps), "no steps is an empty list, and not null")
 
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	test := newCallRecordTest(t, ctx, cloud)
-	desc := test.span(t, true, 0)
-	desc.Reads = payload
-	test.attach(t, ctx, desc)
-	request, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	file := unchangedRowsTestBuild(t, ctx, cloud, &HeldBy{Calls: func(r digest.Digest) bool { return r == request }}, test.number)
+	test := newCallRecordTest(t)
+	row := test.span(t, true, 0)
+	row.Reads = payload
+	test.store.observe(row)
+	file := test.store.bundle(test.number)
 	require.Len(t, file.Calls, 1)
-	require.Len(t, file.Values[0].ReturnedReads, 1, "the Cloud keeps the record")
+	require.Len(t, file.Values[0].ReturnedReads, 1, "the store has the record")
 
 	engineCtx, engine, _ := transferTestCache(t)
 	unchangedRowsTestLand(t, engineCtx, engine, file)
@@ -370,123 +265,67 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	require.Empty(t, engine.readIndexErrorsLocked())
 }
 
-// A record a call reported while its entry's value was expired goes with the
-// old value when the new one arrives, and the call stays: a known limit, which
-// the next report of the record repairs.
-func TestARecordReportedForAnExpiredValueGoesWhenTheNewValueArrives(t *testing.T) {
+// A record that can't be read is left out with a log, and the call it came with is taken:
+// what a function read is a cache of what it does.
+func TestARecordASpanReportsThatCanNotBeReadLeavesItsCall(t *testing.T) {
 	t.Parallel()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	test := newCallRecordTest(t, ctx, cloud)
-	entry := storedBundleTestEntry(cloud, test.number)
-	mergeTestExpire(cloud, entry)
-	payload, _ := callReadsTestRecord(t, "answer")
-	desc := test.span(t, true, 0)
-	desc.Reads = payload
-	callReads := func() int {
-		cloud.egraphMu.RLock()
-		defer cloud.egraphMu.RUnlock()
-		n := 0
-		n += len(entry.returnedReadsLocked())
-		return n
-	}
-	test.attach(t, ctx, desc)
-	require.Equal(t, 1, callReads(), "the record of the call is kept while the value is expired")
-
-	freshCtx, fresh, freshSrv := transferTestCache(t)
-	inner := persistedListTestResult(t, freshCtx, fresh, freshSrv, "inner", &transferTestValue{Text: "inner"})
-	reply, err := cloud.MergeValues(ctx, "cache-a", exportTestBundle(t, freshCtx, fresh, inner))
-	require.NoError(t, err)
-	require.Equal(t, 1, reply.Rows.Replaced)
-	require.Len(t, keptCallRequests(cloud, test.number), 1, "the call stays")
-	require.Zero(t, callReads(), "the record goes with the value it was reported for")
-
-	test.attach(t, ctx, desc)
-	require.Equal(t, 1, callReads(), "the call's next report keeps it")
-}
-
-// The Cloud keeps a record as the engine sent it, and doesn't make its plan
-// again: an engine checks the plan when it indexes the record, and the Cloud
-// trusts the engines of its organization.
-func TestTheCloudKeepsARecordASpanReportsAsSent(t *testing.T) {
-	t.Parallel()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	test := newCallRecordTest(t, ctx, cloud)
 	_, good := callReadsTestRecord(t, "answer")
-	sent := good
+	noBase, noSteps, noPlan := good, good, good
+	noBase.Base, noSteps.Steps, noPlan.Plan = "", nil, ""
+	emptyClass, notDigest := good, good
+	emptyClass.Answers = [][]string{{}}
+	notDigest.Answers = [][]string{{"nonsense"}}
+	codecs, err := recordJSONCodec()
+	require.NoError(t, err)
+	test := newCallRecordTest(t)
+	for name, payload := range map[string]string{
+		"not base64":               "not base64!",
+		"not compressed":           base64.StdEncoding.EncodeToString([]byte("not compressed")),
+		"not a record":             base64.StdEncoding.EncodeToString(codecs.encoder.EncodeAll([]byte("not a record"), nil)),
+		"no base":                  callReadsTestEncode(t, noBase),
+		"no plan":                  callReadsTestEncode(t, noPlan),
+		"no steps":                 callReadsTestEncode(t, noSteps),
+		"a class of no digests":    callReadsTestEncode(t, emptyClass),
+		"a digest that is not one": callReadsTestEncode(t, notDigest),
+	} {
+		row := test.span(t, true, 0)
+		row.Reads = payload
+		sent, read := ReadSentCall(row)
+		require.NotNil(t, sent, name)
+		require.Nil(t, read, name)
+	}
+}
+
+// A store keeps a record as the engine sent it, and doesn't make its plan again: an engine
+// checks the plan when it indexes the record, and the store trusts the engines of its
+// organization.
+func TestARecordASpanReportsIsReadAsSent(t *testing.T) {
+	t.Parallel()
+	_, sent := callReadsTestRecord(t, "answer")
 	sent.Plan = digest.FromString("a plan its steps do not have")
-	desc := test.span(t, true, 0)
-	desc.Reads = callReadsTestEncode(t, sent)
-	test.attach(t, ctx, desc)
-
-	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{sent}), storedReadsTestJSON(t, built.Bundle.Values[0].ReturnedReads))
+	row := newCallRecordTest(t).span(t, true, 0)
+	row.Reads = callReadsTestEncode(t, sent)
+	_, read := ReadSentCall(row)
+	require.Equal(t, &sent, read)
 }
 
-// The record is made before the hold, as the call is: the hold takes both from
-// the preparation.
-func TestPreparedRemoteHoldingKeepsItsRecord(t *testing.T) {
-	t.Parallel()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	test := newCallRecordTest(t, ctx, cloud)
-	key := HolderKey{Cache: "cache-a", Number: uint64(test.inner.cacheSharedResult().id)}
-	payload, want := callReadsTestRecord(t, "answer")
-	desc := test.span(t, true, 0)
-	desc.Reads = payload
-	prepared := PrepareRemoteHolding(key, desc)
-	desc.Call, desc.Reads = "", ""
-	w := cloud.HoldRemoteWrites()
-	_, err := w.AttachPreparedRemoteHolding(ctx, key, desc, prepared)
-	require.NoError(t, err)
-	require.NoError(t, w.Release(ctx))
-	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{want}), storedReadsTestJSON(t, built.Bundle.Values[0].ReturnedReads))
-}
-
-// A record is the entry's, so a span that carries no encoding of its call, as
-// a hidden call's or a large one's, still reports it, and it is sent with the
-// entry.
-func TestARecordReportedWithoutItsCallIsKept(t *testing.T) {
-	t.Parallel()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	test := newCallRecordTest(t, ctx, cloud)
-	payload, _ := callReadsTestRecord(t, "answer")
-	desc := test.span(t, false, 0)
-	desc.Reads = payload
-	test.attach(t, ctx, desc)
-	require.Zero(t, keptCallCount(cloud, test.number))
-	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Empty(t, built.Bundle.Calls)
-	require.Len(t, built.Bundle.Values, 1)
-	require.Len(t, built.Bundle.Values[0].ReturnedReads, 1)
-}
-
-// A record reaches an engine without its call when the engine's check didn't
-// make that call. The engine's entry takes the row's expiry all the same, as it
-// does with the call, or the record would answer past it.
+// A record can reach an engine without the call that read it. The engine's entry takes
+// the row's expiry all the same, as it does with the call, or the record would answer
+// past it.
 func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 	t.Parallel()
 	for name, held := range map[string]bool{"on a held row": true, "with the record again": false} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cloud := storedPartTestCache(t, WithBlobStore())
-			test := newCallRecordTest(t, ctx, cloud)
-			now := time.Now().Unix()
+			test := newCallRecordTest(t)
 
 			// An engine has the entry, with no expiry.
-			built, err := cloud.StoredBundle(ctx, []uint64{test.number}, now, nil)
-			require.NoError(t, err)
-			bctx, b, _ := transferTestCache(t)
-			reply, err := b.MergeValues(bctx, cloudCacheID, built.Bundle)
+			ctx, b, _ := transferTestCache(t)
+			reply, err := b.MergeValues(ctx, cloudCacheID, test.store.bundle(test.number))
 			require.NoError(t, err)
 			require.Len(t, reply.Imported(), 1)
-			number := reply.Imported()[0].ResultID
+			entry := entryForTest(b, reply.Imported()[0].ResultID)
 			expiry := func() int64 {
-				entry := storedBundleTestEntry(b, number)
 				b.egraphMu.RLock()
 				defer b.egraphMu.RUnlock()
 				return entry.expiresAtUnix
@@ -494,21 +333,20 @@ func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 			require.Zero(t, expiry())
 
 			// A call returns it, with an expiry and what it read.
-			expires := now + 3600
-			test.attach(t, ctx, test.span(t, true, expires))
-			storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, test.number), true, storedReadsTestRead(t, "returned", 0))
-
-			heldBy := &HeldBy{Calls: func(digest.Digest) bool { return false }}
+			expires := time.Now().Add(time.Hour).Unix()
+			row := test.span(t, true, expires)
+			row.Reads, _ = callReadsTestRecord(t, "returned")
+			test.store.observe(row)
+			var has []uint64
 			if held {
-				heldBy.Also = func(uint64) (uint64, bool) { return math.MaxUint64, true }
+				has = []uint64{test.number}
 			}
-			later, err := cloud.StoredBundle(ctx, []uint64{test.number}, now, heldBy)
-			require.NoError(t, err)
-			require.Empty(t, later.Bundle.Calls)
-			require.Len(t, later.Bundle.Values, 1)
-			require.Equal(t, held, later.Bundle.Values[0].Held != "")
-			require.Len(t, later.Bundle.Values[0].ReturnedReads, 1)
-			reply, err = b.MergeValues(bctx, cloudCacheID, later.Bundle)
+			later := test.store.bundleFor(has, test.number)
+			later.Calls, later.InputDigests = nil, nil
+			require.Len(t, later.Values, 1)
+			require.Equal(t, held, later.Values[0].Held != "")
+			require.Len(t, later.Values[0].ReturnedReads, 1)
+			reply, err = b.MergeValues(ctx, cloudCacheID, later)
 			require.NoError(t, err)
 			require.Empty(t, reply.Stale)
 			require.Equal(t, expires, expiry())

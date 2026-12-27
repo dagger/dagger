@@ -76,10 +76,8 @@ func TestExtraDigestMetadata(t *testing.T) {
 				t.Helper()
 				c.egraphMu.RLock()
 				seen := map[call.ExtraDigest]struct{}{}
-				for eqID := range c.outputEqClassesForResultLocked(result.cacheSharedResult().id) {
-					for _, extra := range c.eqClassExtraDigests[c.findEqClassLocked(eqID)] {
-						seen[extra] = struct{}{}
-					}
+				for _, extra := range c.labeledDigestsOfClassLocked(c.classOfEntryLocked(result.cacheSharedResult().id)) {
+					seen[extra] = struct{}{}
 				}
 				c.egraphMu.RUnlock()
 				require.Contains(t, seen, call.ExtraDigest{Digest: first, Label: call.ExtraDigestLabelContent})

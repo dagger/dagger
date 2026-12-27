@@ -26,25 +26,23 @@ import (
 //
 // An entry's record is most of its row's bytes and most of what a save
 // encodes, so a save doesn't encode it to see whether it moved. A record the
-// cache holds encoded, as a blob-backed cache holds all of them, changes only
-// by being written: under the entry's payload lock, which counts each write
-// (recordLock), or by its frame or stored parts changing, which count too, or
-// by the entry's own fields its envelope takes (recordInputs), which the
-// save fingerprints. While the count and those fields are what they were when
-// the record row was last written, the row is as the save would write it. A
-// live value, as an engine holds, can change inside itself, so a save encodes
-// it and compares its bytes.
+// cache holds encoded changes only by being written: under the entry's payload
+// lock, which counts each write (recordLock), or by its frame changing, which
+// counts too, or by the entry's own fields its envelope takes (recordInputs),
+// which the save fingerprints. While the count and those fields are what they
+// were when the record row was last written, the row is as the save would write
+// it. A live value can change inside itself, so a save encodes it and compares
+// its bytes.
 //
 // The fingerprints are seeded (Cache.persistSeed), per cache and per open, and
 // never leave memory.
 
 // recordLock is an entry's payload lock (sharedResult.payloadMu). It counts
 // the writes to what the entry's saved record holds: each unlock for writing
-// counts one, as do a frame stored or dropped (storeResultCall,
-// dropResultCall) and a change of the entry's stored parts
-// (changeStoredPartsLocked), each after the write. A save reads the count
-// before what it saves of the record, so a write it misses moves the count
-// past the one it keeps, and the next save writes the record.
+// counts one, as does a frame stored or dropped (storeResultCall,
+// dropResultCall), after the write. A save reads the count before what it saves
+// of the record, so a write it misses moves the count past the one it keeps, and
+// the next save writes the record.
 type recordLock struct {
 	sync.RWMutex
 	writes atomic.Uint32
@@ -105,9 +103,6 @@ type keptEntry struct {
 	recordInputs uint64
 	deps         uint64
 	classes      uint64
-	calls        uint64
-	reads        uint64
-	taught       uint64
 	edge         uint64
 	recordWrites uint32
 }
@@ -156,7 +151,6 @@ type keptResultRow struct {
 	LastUsedAtUnixNano        int64
 	RecordType                string
 	Description               string
-	ChangeStamp               int64
 }
 
 // resultRowPrint fingerprints an entry's results row.
@@ -173,7 +167,6 @@ func resultRowPrint(seed maphash.Seed, row persistdb.MirrorResult) uint64 {
 		LastUsedAtUnixNano:        row.LastUsedAtUnixNano,
 		RecordType:                row.RecordType,
 		Description:               row.Description,
-		ChangeStamp:               row.ChangeStamp,
 	})
 }
 
@@ -193,19 +186,13 @@ func recordPrint(seed maphash.Seed, recordBytes uint64, links rowsPrint) uint64 
 // takes besides those its payload lock counts (persistResultEnvelope).
 type keptRecordInputs struct {
 	PersistDeclined bool
-	HasRun          bool
-	Run             RunName
-	RunRan          runRanBy
 	Offers          uint64
 }
 
 // recordInputsPrint fingerprints keptRecordInputs. Offers are rare, and
 // fingerprinted by their JSON when there are any.
-func recordInputsPrint(seed maphash.Seed, persistDeclined bool, run *RunName, runRan runRanBy, offers []PersistedPartOffer) (uint64, error) {
-	in := keptRecordInputs{PersistDeclined: persistDeclined, RunRan: runRan}
-	if run != nil {
-		in.HasRun, in.Run = true, *run
-	}
+func recordInputsPrint(seed maphash.Seed, persistDeclined bool, offers []PersistedPartOffer) (uint64, error) {
+	in := keptRecordInputs{PersistDeclined: persistDeclined}
 	if len(offers) > 0 {
 		raw, err := json.Marshal(offers)
 		if err != nil {
@@ -282,9 +269,6 @@ func keptFromImportedRows(
 	termInputRows []persistdb.MirrorTermInput,
 	resultOutputEqClassRows []persistdb.MirrorResultOutputEqClass,
 	persistedEdgeRows []persistdb.MirrorPersistedEdge,
-	resultCallRows []persistdb.MirrorResultCall,
-	resultReadRows []persistdb.MirrorResultRead,
-	resultTaughtRows []persistdb.MirrorResultTaught,
 	resultDepRows []persistdb.MirrorResultDep,
 	resultSnapshotRows []persistdb.MirrorResultSnapshotLink,
 	readPlanRows []persistdb.MirrorReadPlan,
@@ -296,7 +280,7 @@ func keptFromImportedRows(
 	var kept persistKept
 	kept.entries = make([]keptEntry, len(resultRows))
 	type entryPrints struct {
-		deps, classes, calls, reads, taught, edge, links rowsPrint
+		deps, classes, edge, links rowsPrint
 	}
 	prints := make([]entryPrints, len(resultRows))
 	// at returns the prints of the entry numbered id, or nil when resultRows
@@ -331,21 +315,6 @@ func keptFromImportedRows(
 			p.classes.add(rowPrint(seed, row))
 		}
 	}
-	for _, row := range resultCallRows {
-		if p := at(row.ResultID); p != nil {
-			p.calls.add(rowPrint(seed, keptCallRowOf(row)))
-		}
-	}
-	for _, row := range resultReadRows {
-		if p := at(row.ResultID); p != nil {
-			p.reads.add(rowPrint(seed, keptReadRowOf(row)))
-		}
-	}
-	for _, row := range resultTaughtRows {
-		if p := at(row.ResultID); p != nil {
-			p.taught.add(rowPrint(seed, row))
-		}
-	}
 	for _, row := range persistedEdgeRows {
 		if p := at(row.ResultID); p != nil {
 			p.edge.add(rowPrint(seed, row))
@@ -364,9 +333,6 @@ func keptFromImportedRows(
 		e.recordWrites = resultRows[i].recordWrites
 		e.deps = p.deps.value(seed)
 		e.classes = p.classes.value(seed)
-		e.calls = p.calls.value(seed)
-		e.reads = p.reads.value(seed)
-		e.taught = p.taught.value(seed)
 		e.edge = p.edge.value(seed)
 	}
 

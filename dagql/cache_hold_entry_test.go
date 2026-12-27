@@ -8,23 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// HoldEntry refuses a number the cache doesn't have, and an entry known only
-// through other caches' holdings, which has no value.
-func TestHoldEntryRefusesWhatHasNoValue(t *testing.T) {
+// HoldEntry refuses a number the cache doesn't have.
+func TestHoldEntryRefusesAnUnknownNumber(t *testing.T) {
 	t.Parallel()
 	ctx, c, _ := transferTestCache(t)
 	_, _, err := c.HoldEntry(ctx, 12345)
 	require.ErrorIs(t, err, ErrUnknownEntry)
-
-	cloud := newCloudCache(t)
-	_, err = cloud.AttachRemoteHolding(t.Context(), HolderKey{Cache: "cache-a", Number: 1}, holdingOf("known-only-through-holdings"))
-	require.NoError(t, err)
-	cloud.egraphMu.RLock()
-	number := cloud.holderEntriesForTest()[HolderKey{Cache: "cache-a", Number: 1}]
-	cloud.egraphMu.RUnlock()
-	require.NotZero(t, number)
-	_, _, err = cloud.HoldEntry(t.Context(), uint64(number))
-	require.ErrorIs(t, err, errEntryHasNoValue)
 }
 
 // A held entry outlives every session that owned it, and is collected when

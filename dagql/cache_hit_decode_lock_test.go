@@ -127,7 +127,7 @@ func hitDecodeTestChain(t testing.TB, ctx context.Context, c *Cache, srv *Server
 }
 
 // hitDecodeTestCloudChain is a chain of n results an engine computed and
-// exported to the Cloud, merged into a fresh engine that keeps snapshot
+// exported to a store, merged into a fresh engine that keeps snapshot
 // leases as every engine does: its records wait for their first use, their
 // payloads undecoded. It returns the fresh engine, its context and server,
 // the chain's last field, and the fresh engine's entries by field.
@@ -136,24 +136,8 @@ func hitDecodeTestCloudChain(t testing.TB, prefix string, n int) (context.Contex
 	actx, a, asrv := transferTestCache(t)
 	asrv.InstallObject(NewClass(asrv, ClassOpts[*decodeChainValue]{}))
 	root, field := hitDecodeTestChain(t, actx, a, asrv, prefix, n)
-	exported := exportTestBundle(t, actx, a, root)
-
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(cctx, "cache-a", exported)
-	require.NoError(t, err)
-	var rootNumber uint64
-	for _, value := range reply.Values {
-		for _, sent := range exported.Values {
-			if sent.Ordinal == value.Ordinal && sent.SenderNumber == uint64(root.cacheSharedResult().id) {
-				rootNumber = value.Number
-			}
-		}
-	}
-	require.NotZero(t, rootNumber)
-	stored, err := cloud.StoredBundle(cctx, []uint64{rootNumber}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	bundle, err := cloneValueBundle(stored.Bundle)
-	require.NoError(t, err)
+	store := newTestStore(t)
+	bundle := store.bundle(store.merge(exportTestBundle(t, actx, a, root))...)
 
 	ctx := cacheTestContext(t.Context())
 	engine, err := NewCache(ctx, "", &fakeSnapshotManager{}, nil)

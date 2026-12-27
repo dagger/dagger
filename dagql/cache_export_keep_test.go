@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/engine/snapshots"
@@ -82,51 +83,37 @@ func keepTestBoth(t *testing.T, ctx context.Context, c *Cache, known *KnownRows,
 	return kept, exact, whole
 }
 
-// keepTestLanding merges the exports that made rows known into a new Cloud,
-// and then bundle, and describes what landed: each entry of the Cloud with its
-// dependencies, holdings, value and retention, and what each output is.
-func keepTestLanding(t *testing.T, firsts []ValueBundle, bundle ValueBundle) (state, outputs map[string]string) {
+// storeTestLanding has a new store merge the exports that made rows known, and then
+// bundle, and describes what the store has after: the dependencies of each entry, and
+// what each of bundle's outputs is, by its entry's recipe and the key of its address.
+func storeTestLanding(t *testing.T, firsts []ValueBundle, bundle ValueBundle) (state map[digest.Digest][]digest.Digest, outputs map[string]string) {
 	t.Helper()
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
+	store := newTestStore(t)
 	for _, first := range firsts {
-		reply, err := cloud.MergeValues(cctx, "engine", first)
-		require.NoError(t, err)
-		require.True(t, reply.Committed)
+		store.merge(first)
 	}
-	storedTestCompress(cloud)
-	reply, err := cloud.MergeValues(cctx, "engine", bundle)
+	store.merge(bundle)
+	sent, err := ReadSentValues(bundle)
 	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.Empty(t, reply.Stale)
-	number := map[TransferOrdinal]uint64{}
-	for _, v := range reply.Values {
-		number[v.Ordinal] = v.Number
-	}
-	cloud.egraphMu.RLock()
-	recipeOf := map[sharedResultID]string{}
-	for recipe, id := range cloud.entriesByRecipe {
-		recipeOf[id] = recipe.String()
-	}
-	cloud.egraphMu.RUnlock()
 	outputs = map[string]string{}
 	for _, o := range bundle.Outputs {
 		key, err := partAddressKey(o.Address)
 		require.NoError(t, err)
-		outputs[recipeOf[sharedResultID(number[o.Ordinal])]+" "+key] = fmt.Sprintf("%s chain=%v prefix=%v", o.State, o.Chain != nil, o.Prefix != nil)
+		outputs[sent.Identities[sent.Place(o.Ordinal)].Recipe.String()+" "+key] = fmt.Sprintf("%s chain=%v prefix=%v", o.State, o.Chain != nil, o.Prefix != nil)
 	}
-	return cloudStateOf(t, cloud), outputs
+	return store.state(), outputs
 }
 
-// requireLandsAs checks that bundle, merged into a Cloud that merged firsts,
-// lands what want does: the same entries with the same dependencies,
-// holdings, values and stored roots, and each output on the same entry.
+// requireLandsAs checks that bundle, merged by a store that merged firsts, lands what
+// want does: the same entries with the same dependencies, and each output on the same
+// entry.
 func requireLandsAs(t *testing.T, firsts []ValueBundle, bundle, want ValueBundle) {
 	t.Helper()
-	state, outputs := keepTestLanding(t, firsts, bundle)
-	wantState, wantOutputs := keepTestLanding(t, firsts, want)
+	state, outputs := storeTestLanding(t, firsts, bundle)
+	wantState, wantOutputs := storeTestLanding(t, firsts, want)
 	require.NotEmpty(t, wantOutputs)
 	require.Equal(t, wantOutputs, outputs, "each output lands on the same entry")
-	require.Equal(t, wantState, state, "the same entries, dependencies, holdings, values and stored roots")
+	require.Equal(t, wantState, state, "the same entries and dependencies")
 }
 
 // heldRowOf is the bundle's held row of the entry res, or nil.

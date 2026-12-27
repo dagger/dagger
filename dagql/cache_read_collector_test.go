@@ -30,7 +30,7 @@ type collectorTest struct {
 
 func newCollectorTest(t *testing.T) *collectorTest {
 	t.Helper()
-	ctx, c := storedPartTestCache(t)
+	ctx, c := bareTestCache(t)
 	return &collectorTest{t: t, ctx: ContextWithCache(ctx, c), c: c, srv: cacheTestServer(t)}
 }
 
@@ -276,7 +276,7 @@ func (h *collectorTest) find(base digest.Digest, plan *ReadPlan, answers ...stri
 	defer h.c.egraphMu.RUnlock()
 	var classes []eqClassID
 	for _, answer := range answers {
-		classes = append(classes, h.c.egraphDigestToClass[answer])
+		classes = append(classes, h.c.classOfDigestLocked(answer))
 	}
 	var found []sharedResultID
 	for _, term := range h.c.readTermsLocked(base, plan.Digest, nil, classes) {
@@ -293,7 +293,7 @@ func (h *collectorTest) findWith(base digest.Digest, plan *ReadPlan, nonRev []st
 	classes := func(digests []string) []eqClassID {
 		var ids []eqClassID
 		for _, dig := range digests {
-			ids = append(ids, h.c.egraphDigestToClass[dig])
+			ids = append(ids, h.c.classOfDigestLocked(dig))
 		}
 		return ids
 	}

@@ -228,46 +228,12 @@ func TestKeepNeededRowsLinksAnOwnersRowThroughDependencies(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// cloudStateOf describes every entry of a Cloud by its recipe: its
-// dependencies' recipes, its holdings, whether it holds a value and is
-// retained as a stored root.
-func cloudStateOf(t *testing.T, cloud *Cache) map[string]string {
-	t.Helper()
-	cloud.egraphMu.RLock()
-	defer cloud.egraphMu.RUnlock()
-	recipeOf := map[sharedResultID]string{}
-	for recipe, id := range cloud.entriesByRecipe {
-		recipeOf[id] = recipe.String()
-	}
-	state := map[string]string{}
-	for id, recipe := range recipeOf {
-		res := cloud.resultsByID[id]
-		if res == nil {
-			continue
-		}
-		var deps []string
-		for _, dep := range res.deps {
-			deps = append(deps, recipeOf[dep])
-		}
-		sort.Strings(deps)
-		var holders []string
-		for _, ref := range res.holderRefsLocked() {
-			holders = append(holders, fmt.Sprintf("%s/%d", ref.key.Cache, ref.key.Number))
-		}
-		sort.Strings(holders)
-		_, retained := cloud.persistedEdgesByResult[id]
-		state[recipe] = fmt.Sprintf("deps=%v holders=%v value=%v retained=%v", deps, holders, !res.noValueLocked(), retained)
-	}
-	return state
-}
-
-// A content export that leaves out the known rows nothing stands on merges
-// into the Cloud as the whole bundle does: the same entries, with the same
-// dependencies, holdings, values and stored roots, and each of its outputs
-// lands on the same entry, which is where the service stores the part. Here
-// one Cloud merges the export with the rows left out and another the same
-// capture with every known row, after both merged the engine's first
-// export. The root was changed since, so it goes in full, with a new row
+// A content export that leaves out the known rows nothing stands on lands on
+// a store as the whole bundle does: the same entries, with the same
+// dependencies, and each of its outputs on the same entry, which is where the
+// service stores the part. Here one store merges the export with the rows left
+// out and another the same capture with every known row, after both merged the
+// engine's first export. The root was changed since, so it goes in full, with a new row
 // beside a known side subtree.
 func TestKeepNeededRowsMergesAsTheWholeBundleDoes(t *testing.T) {
 	t.Parallel()
@@ -297,37 +263,7 @@ func TestKeepNeededRowsMergesAsTheWholeBundleDoes(t *testing.T) {
 	require.Zero(t, whole.LeftOutHeld)
 	require.Greater(t, len(whole.Bundle.Values), len(kept.Bundle.Values))
 
-	landed := func(bundle ValueBundle) (map[string]string, map[string]string) {
-		cctx, cloud := storedPartTestCache(t, WithBlobStore())
-		reply, err := cloud.MergeValues(cctx, "engine", first)
-		require.NoError(t, err)
-		require.True(t, reply.Committed)
-		storedTestCompress(cloud)
-		reply, err = cloud.MergeValues(cctx, "engine", bundle)
-		require.NoError(t, err)
-		require.True(t, reply.Committed)
-		require.Empty(t, reply.Stale)
-		number := map[TransferOrdinal]uint64{}
-		for _, v := range reply.Values {
-			number[v.Ordinal] = v.Number
-		}
-		cloud.egraphMu.RLock()
-		recipeOf := map[sharedResultID]string{}
-		for recipe, id := range cloud.entriesByRecipe {
-			recipeOf[id] = recipe.String()
-		}
-		cloud.egraphMu.RUnlock()
-		outputs := map[string]string{}
-		for _, o := range bundle.Outputs {
-			outputs[string(o.Address.Part)] = recipeOf[sharedResultID(number[o.Ordinal])]
-		}
-		return cloudStateOf(t, cloud), outputs
-	}
-	keptState, keptOutputs := landed(kept.Bundle)
-	wholeState, wholeOutputs := landed(whole.Bundle)
-	require.NotEmpty(t, keptOutputs)
-	require.Equal(t, wholeOutputs, keptOutputs, "each output lands on the same entry")
-	require.Equal(t, wholeState, keptState, "the same entries, dependencies, holdings, values and stored roots")
+	requireLandsAs(t, []ValueBundle{first}, kept.Bundle, whole.Bundle)
 }
 
 // A bundle captured with every known row, given to KeepNeededBundleRows, is

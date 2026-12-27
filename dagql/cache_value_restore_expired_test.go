@@ -33,20 +33,16 @@ func TestRestoreValuesMergesPartsAsTheBundleTheyWereCutFrom(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cloud, r, p := storedBundleTestCloud(t, "root")
-			// The service builds the file an hour before P expires.
-			built := time.Now().Add(-2 * time.Hour).Unix()
-			mergeTestExpire(cloud, storedBundleTestEntry(cloud, p))
+			store, r, p := storeTestPair(t, "root")
+			// The service built the file before P expired, and holds P in its
+			// second part.
+			expired := time.Now().Add(-time.Hour).Unix()
+			store.entry(p).expiresAtUnix = expired
 			if tc.rootExpires {
-				mergeTestExpire(cloud, storedBundleTestEntry(cloud, r))
+				store.entry(r).expiresAtUnix = expired
 			}
-			first, err := cloud.StoredBundle(ctx, []uint64{p}, built, &HeldBy{Cache: "cache-fresh"})
-			require.NoError(t, err)
-			second, err := cloud.StoredBundle(ctx, []uint64{r}, built, &HeldBy{Cache: "cache-fresh", Also: heldWhateverChanged(p)})
-			require.NoError(t, err)
-			require.Equal(t, map[uint64]bool{p: true}, heldByAlsoTestHeld(second.Bundle), "the second part holds the first's record, unexpired when it was built")
-			whole, err := cloud.StoredBundle(ctx, []uint64{r}, built, &HeldBy{Cache: "cache-fresh"})
-			require.NoError(t, err)
+			first, second := store.bundle(p), store.bundleFor([]uint64{p}, r)
+			whole := store.bundle(r)
 
 			entriesOf := func(c *Cache) int {
 				c.egraphMu.RLock()
@@ -57,14 +53,14 @@ func TestRestoreValuesMergesPartsAsTheBundleTheyWereCutFrom(t *testing.T) {
 			// What the bundle, merged whole, leaves.
 			wctx, w, _ := transferTestCache(t)
 			wbefore := entriesOf(w)
-			_, err = w.MergeValues(wctx, cloudCacheID, whole.Bundle)
+			_, err := w.MergeValues(wctx, cloudCacheID, whole)
 			require.NoError(t, err)
 			want := entriesOf(w) - wbefore
 
 			ectx, engine, _ := transferTestCache(t)
 			before := entriesOf(engine)
 			var replies []MergeReply
-			for i, part := range []ValueBundle{first.Bundle, second.Bundle} {
+			for i, part := range []ValueBundle{first, second} {
 				reply, err := engine.RestoreValues(ectx, part, nil, "file")
 				require.NoError(t, err)
 				require.Empty(t, reply.Stale, "part %d: the held rows are stale: %v", i, reply.StaleWhy)

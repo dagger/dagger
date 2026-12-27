@@ -3,49 +3,16 @@ package dagql
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/util/hashutil"
-	set "github.com/hashicorp/go-set/v3"
 	"github.com/opencontainers/go-digest"
 )
-
-type eqClassID uint64
-type egraphTermID uint64
-
-// egraphTerm is purely symbolic: operation shape + canonicalized input/output
-// equivalence state.
-//
-// Materialized payload ownership and output-digest indexing live on sharedResult
-// and cache-level association maps.
-type egraphTerm struct {
-	// id is a unique immutable identifier for this term instance.
-	// It is never rewritten during eq-class merges/repair.
-	id egraphTermID
-
-	// selfDigest identifies the operation shape itself, excluding input IDs.
-	// Example: for withExec it includes exec args, but not input mount identities.
-	selfDigest digest.Digest
-
-	// inputEqIDs are the canonical eq-class IDs of this term's inputs.
-	// These may be rewritten as classes merge and terms are repaired.
-	inputEqIDs []eqClassID
-
-	// termDigest is the memoized digest of (selfDigest + canonical inputEqIDs).
-	// It is used for congruence checks ("same op over equivalent inputs").
-	// This may be recomputed as inputEqIDs are repaired.
-	termDigest string
-
-	// outputEqID is the canonical eq-class ID for this term's output.
-	// This may change as output classes are merged.
-	outputEqID eqClassID
-}
 
 // egraphInputProvenanceKind is whether a term's input slot was result-backed
 // or digest-only when the term was observed: one byte a slot, as a term's
@@ -84,23 +51,6 @@ func parseEgraphInputProvenanceKind(name string) (egraphInputProvenanceKind, boo
 	}
 }
 
-func sameInputProvenance(a, b []egraphInputProvenanceKind) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-type eqMergePair struct {
-	a eqClassID
-	b eqClassID
-}
-
 func touchSharedResultLastUsed(res *sharedResult, nowUnixNano int64) {
 	if res == nil {
 		return
@@ -113,6 +63,8 @@ func touchSharedResultLastUsed(res *sharedResult, nowUnixNano int64) {
 	res.payloadMu.unlockUncounted()
 }
 
+// calcEgraphTermDigest is the digest of a term: a self digest over the classes of
+// its inputs, which are equal for calls that are.
 func calcEgraphTermDigest(selfDigest digest.Digest, inputEqIDs []eqClassID) string {
 	h := hashutil.NewHasher().WithString(selfDigest.String())
 	for _, in := range inputEqIDs {
@@ -124,14 +76,6 @@ func calcEgraphTermDigest(selfDigest digest.Digest, inputEqIDs []eqClassID) stri
 
 func compareSharedResultID(a, b sharedResultID) int {
 	return cmp.Compare(a, b)
-}
-
-func (c *Cache) ensureTermInputEqIDsLocked(ctx context.Context, inputDigests []digest.Digest) []eqClassID {
-	inputEqIDs := make([]eqClassID, len(inputDigests))
-	for i, inDig := range inputDigests {
-		inputEqIDs[i] = c.findEqClassLocked(c.ensureEqClassForDigestLocked(ctx, inDig.String()))
-	}
-	return inputEqIDs
 }
 
 func (c *Cache) inputProvenanceForRefs(inputRefs []ResultCallStructuralInputRef) ([]egraphInputProvenanceKind, error) {
@@ -152,518 +96,6 @@ func (c *Cache) inputProvenanceForRefs(inputRefs []ResultCallStructuralInputRef)
 	return inputProvenance, nil
 }
 
-func newEgraphTerm(
-	id egraphTermID,
-	selfDigest digest.Digest,
-	inputEqIDs []eqClassID,
-	outputEqID eqClassID,
-) *egraphTerm {
-	return &egraphTerm{
-		id:         id,
-		selfDigest: selfDigest,
-		inputEqIDs: inputEqIDs,
-		outputEqID: outputEqID,
-		termDigest: calcEgraphTermDigest(selfDigest, inputEqIDs),
-	}
-}
-
-func (c *Cache) initEgraphLocked() {
-	if c.egraphDigestToClass == nil {
-		c.egraphDigestToClass = make(map[string]eqClassID)
-	}
-	if c.egraphParents == nil {
-		// index 0 is reserved as "unset"
-		c.egraphParents = []eqClassID{0}
-	}
-	if c.egraphRanks == nil {
-		c.egraphRanks = []uint8{0}
-	}
-	if c.egraphUses == nil {
-		c.egraphUses = []uint32{0}
-	}
-	if c.eqClassToDigests == nil {
-		c.eqClassToDigests = make(map[eqClassID]*idSet[string])
-	}
-	if c.eqClassExtraDigests == nil {
-		c.eqClassExtraDigests = make(map[eqClassID][]call.ExtraDigest)
-	}
-	if c.egraphTerms == nil {
-		c.egraphTerms = make(map[egraphTermID]*egraphTerm)
-	}
-	if c.resultIndexedDigests == nil {
-		c.resultIndexedDigests = make(map[sharedResultID][]string)
-	}
-	if c.broadlyIndexedResults == nil {
-		c.broadlyIndexedResults = make(map[sharedResultID]struct{})
-	}
-	if c.termInputProvenance == nil {
-		c.termInputProvenance = make(map[egraphTermID][]egraphInputProvenanceKind)
-	}
-	if c.resultsByID == nil {
-		c.resultsByID = make(map[sharedResultID]*sharedResult)
-	}
-	if c.nextEgraphTermID == 0 {
-		c.nextEgraphTermID = 1
-	}
-	c.nextSharedResultID.CompareAndSwap(0, 1)
-}
-
-func (c *Cache) ensureEqClassForDigestLocked(ctx context.Context, dig string) eqClassID {
-	if dig == "" {
-		return 0
-	}
-	c.initEgraphLocked()
-	if id, ok := c.egraphDigestToClass[dig]; ok {
-		return c.findEqClassLocked(id)
-	}
-	id := c.allocEqClassLocked()
-	c.egraphDigestToClass[dig] = id
-	c.forgetCallTermsLocked(dig)
-	digests := c.eqClassToDigests[id]
-	if digests == nil {
-		digests = newIDSet[string]()
-		c.eqClassToDigests[id] = digests
-	}
-	digests.Insert(dig)
-	c.traceEqClassCreated(ctx, id, dig)
-	return id
-}
-
-// allocEqClassLocked returns a number for a new class: the last a freed
-// class left (freeEndedEqClassesLocked), or the next after every slot. The
-// class is noted as ended until a term or an entry uses it: one made by an
-// operation that stops before using it is freed by the next collection.
-// Requires egraphMu for writing, and an initialized e-graph.
-func (c *Cache) allocEqClassLocked() eqClassID {
-	var id eqClassID
-	// While a save reads the store, a freed number isn't taken again: a
-	// number the save has read names one class until it ends.
-	if n := len(c.freeEqClassIDs); n > 0 && !c.savingLocked() {
-		id = c.freeEqClassIDs[n-1]
-		c.freeEqClassIDs = c.freeEqClassIDs[:n-1]
-		c.egraphParents[id] = id
-		c.egraphRanks[id] = 0
-		c.egraphUses[id] = 0
-	} else {
-		id = eqClassID(len(c.egraphParents))
-		c.egraphParents = append(c.egraphParents, id)
-		c.egraphRanks = append(c.egraphRanks, 0)
-		c.egraphUses = append(c.egraphUses, 0)
-	}
-	c.noteSavedClassLocked(id)
-	c.endedEqClasses = append(c.endedEqClasses, id)
-	return id
-}
-
-func (c *Cache) findEqClassLocked(id eqClassID) eqClassID {
-	if id == 0 || int(id) >= len(c.egraphParents) {
-		return 0
-	}
-	root := id
-	for c.egraphParents[root] != root {
-		root = c.egraphParents[root]
-	}
-	for id != root {
-		parent := c.egraphParents[id]
-		c.egraphParents[id] = root
-		id = parent
-	}
-	return root
-}
-
-// unionRootsLocked orders two roots a union joins, the survivor first: the
-// class more terms take as an input, then the one of higher rank, then ra.
-// Keeping the class with more terms moves the fewest. The survivor takes a
-// rank above the loser's when the loser's is as high as its own, which
-// keeps a rank above its tree's height, up to the most a rank holds. With
-// testRepairWholeClass, the survivor is the one of higher rank, then ra.
-func (c *Cache) unionRootsLocked(ra, rb eqClassID) (survivor, loser eqClassID) {
-	if c.testRepairWholeClass {
-		if c.egraphRanks[ra] < c.egraphRanks[rb] {
-			ra, rb = rb, ra
-		}
-	} else if na, nb := c.inputEqClassToTerms.Size(ra), c.inputEqClassToTerms.Size(rb); na < nb || (na == nb && c.egraphRanks[ra] < c.egraphRanks[rb]) {
-		ra, rb = rb, ra
-	}
-	if r := c.egraphRanks[rb]; r >= c.egraphRanks[ra] {
-		c.egraphRanks[ra] = min(r, math.MaxUint8-1) + 1
-	}
-	return ra, rb
-}
-
-// mergeEqClassesNoRepairLocked unions the classes of a and b and returns the
-// surviving root (unionRootsLocked). absorbedInputTerms reports whether the
-// union moved input terms from the losing root to the survivor, and moved,
-// unless nil, takes each live term it moved: those terms still name the
-// losing root until they are repaired. Everything else that names the losing
-// root names the survivor once the union returns: its digests, the terms it
-// was the output of, and its entries. So once the repair is done, only its
-// parent link names it, for a number an operation still holds, and it is
-// noted for the collector to free (freeEndedEqClassesLocked).
-func (c *Cache) mergeEqClassesNoRepairLocked(a, b eqClassID, moved *[]egraphTermID) (root eqClassID, absorbedInputTerms bool) {
-	ra := c.findEqClassLocked(a)
-	rb := c.findEqClassLocked(b)
-	if ra == 0 {
-		return rb, false
-	}
-	if rb == 0 {
-		return ra, false
-	}
-	if ra == rb {
-		return ra, false
-	}
-	c.egraphUnions++
-
-	ra, rb = c.unionRootsLocked(ra, rb)
-	c.egraphParents[rb] = ra
-	c.joinEqClassUsesLocked(ra, rb)
-	// Every row that named rb names ra once resolved: the classes, the terms
-	// that take or give rb and the entries of rb change for a save.
-	c.noteSavedClassLocked(ra)
-	c.noteSavedClassLocked(rb)
-
-	// merge reverse digest indexes
-	dstDigests := c.eqClassToDigests[ra]
-	srcDigests := c.eqClassToDigests[rb]
-	if srcDigests.Size() > 0 {
-		if dstDigests == nil {
-			dstDigests = newIDSet[string]()
-			c.eqClassToDigests[ra] = dstDigests
-		}
-		for dig := range srcDigests.All() {
-			dstDigests.Insert(dig)
-			c.egraphDigestToClass[dig] = ra
-			c.forgetCallTermsLocked(dig)
-		}
-		deleteCounted(c.eqClassToDigests, rb, &c.graphSlack.eqClassToDigests)
-	}
-
-	if srcExtraDigests := c.eqClassExtraDigests[rb]; len(srcExtraDigests) > 0 {
-		c.eqClassExtraDigests[ra] = withExtraDigests(c.eqClassExtraDigests[ra], srcExtraDigests...)
-		delete(c.eqClassExtraDigests, rb)
-	}
-
-	// merge reverse input-term indexes
-	if srcInputTerms := c.inputEqClassToTerms.Members(rb); srcInputTerms.Size() > 0 {
-		var gone []egraphTermID
-		for termID := range srcInputTerms.All() {
-			c.noteSavedTermLocked(termID)
-			if moved != nil {
-				// A term gone since it was indexed has nothing to repair:
-				// it leaves the index here, as a repair of the whole class
-				// drops it.
-				if c.egraphTerms[termID] == nil {
-					gone = append(gone, termID)
-					continue
-				}
-				*moved = append(*moved, termID)
-			}
-		}
-		for _, termID := range gone {
-			c.inputEqClassToTerms.Remove(rb, termID)
-		}
-		c.inputEqClassToTerms.Move(rb, ra)
-		absorbedInputTerms = true
-	}
-
-	// The read terms that name rb name ra: they are keyed again, and no output
-	// is joined (joinReadTermsLocked).
-	c.joinReadTermsLocked(ra, rb)
-
-	// merge reverse output-term indexes
-	if srcOutputTerms := c.outputEqClassToTerms.Members(rb); srcOutputTerms.Size() > 0 {
-		for termID := range srcOutputTerms.All() {
-			c.noteSavedTermLocked(termID)
-			// The term's use moved with the class's (joinEqClassUsesLocked).
-			if term := c.egraphTerms[termID]; term != nil {
-				term.outputEqID = ra
-			}
-		}
-		c.outputEqClassToTerms.Move(rb, ra)
-	}
-
-	// Merge result/output-class associations and eagerly rewrite the moved
-	// results' forward entries to the winning canonical root.
-	dstResults := c.outputEqClassResults.Members(ra)
-	srcResults := c.outputEqClassResults.Members(rb)
-	joinsEntries := dstResults.Size() > 0 && srcResults.Size() > 0
-	if joinsEntries {
-		// Every entry of both classes now answers from the other's holders
-		// and borrows the other's stored parts: the join marks, for readers
-		// and for the stamps of the bundles that borrow from the class, what
-		// that changes, walking the smaller side (markJoinLocked).
-		c.markJoinLocked(srcResults, dstResults, ra)
-	}
-	if srcResults.Size() > 0 {
-		for resID := range srcResults.All() {
-			c.noteSavedEntryLocked(resID)
-			// An entry that named both classes names one now, which it
-			// uses once.
-			if c.resultOutputEqClasses.Rename(resID, rb, ra) {
-				c.unuseEqClassLocked(ra)
-			}
-		}
-		c.outputEqClassResults.Move(rb, ra)
-	}
-	c.endedEqClasses = append(c.endedEqClasses, rb)
-
-	return ra, absorbedInputTerms
-}
-
-// mergeEqClassesLocked unions the classes of ids and repairs the terms the
-// unions moved until no two terms share a digest across classes: a term
-// whose inputs are now one class with another's is congruent to it, and
-// their outputs are unioned in turn. It returns the root of ids[0]'s class.
-//
-// Only a term that named an absorbed class can change its inputs or its
-// digest, so only such a term can come to share a digest with another: the
-// surviving class's own terms already name roots, which every union's repair
-// keeps true, as every term is made, imported and repaired naming roots.
-// So the repair walks the terms each union moved, and a union into a class
-// that many terms take as an input costs what the absorbed class had.
-func (c *Cache) mergeEqClassesLocked(ctx context.Context, ids ...eqClassID) eqClassID {
-	if len(ids) == 0 {
-		return 0
-	}
-	if len(ids) == 1 {
-		return c.findEqClassLocked(ids[0])
-	}
-	if c.testRepairWholeClass {
-		return c.mergeEqClassesRepairingWholeClassLocked(ctx, ids...)
-	}
-
-	var moved []egraphTermID
-	root := c.findEqClassLocked(ids[0])
-	for _, id := range ids[1:] {
-		root, _ = c.mergeEqClassesNoRepairLocked(root, id, &moved)
-	}
-	c.traceEqClassMerged(ctx, ids, root)
-
-	// Repair until closure. A repair's congruent terms union their outputs,
-	// which moves the absorbed class's terms in turn. Each union removes a
-	// root for good, so the loop ends.
-	for len(moved) > 0 {
-		batch := moved
-		moved = nil
-		for _, pair := range c.repairTermsLocked(ctx, batch) {
-			c.mergeEqClassesNoRepairLocked(pair.a, pair.b, &moved)
-		}
-	}
-	return c.findEqClassLocked(ids[0])
-}
-
-// mergeEqClassesRepairingWholeClassLocked is mergeEqClassesLocked as it was
-// before its repair walked only the terms its unions moved: each repair
-// walks every term of the class that survives. Tests set
-// testRepairWholeClass to compare the two.
-func (c *Cache) mergeEqClassesRepairingWholeClassLocked(ctx context.Context, ids ...eqClassID) eqClassID {
-	root := c.findEqClassLocked(ids[0])
-	for _, id := range ids[1:] {
-		root, _ = c.mergeEqClassesNoRepairLocked(root, id, nil)
-	}
-	c.traceEqClassMerged(ctx, ids, root)
-
-	// Repair until closure. A root is repaired again only after a union moves
-	// input terms into it, since those terms are still keyed by the losing
-	// root. Each such union removes a root for good, so a root is repaired at
-	// most once plus once per union that grew it, and the loop terminates.
-	toRepair := []eqClassID{root}
-	repaired := make(map[eqClassID]struct{})
-	for len(toRepair) > 0 {
-		cur := c.findEqClassLocked(toRepair[len(toRepair)-1])
-		toRepair = toRepair[:len(toRepair)-1]
-		if cur == 0 {
-			continue
-		}
-		if _, ok := repaired[cur]; ok {
-			continue
-		}
-		repaired[cur] = struct{}{}
-		for _, pair := range c.repairClassTermsLocked(ctx, cur) {
-			next, absorbedInputTerms := c.mergeEqClassesNoRepairLocked(pair.a, pair.b, nil)
-			if next == 0 {
-				continue
-			}
-			if absorbedInputTerms {
-				delete(repaired, next)
-			}
-			toRepair = append(toRepair, next)
-		}
-	}
-	return c.findEqClassLocked(ids[0])
-}
-
-// repairTermsLocked repairs the terms a union moved (repairTermLocked), and
-// returns a merge for each term that now shares a digest with another: their
-// outputs are one class. A term walked twice repairs once.
-func (c *Cache) repairTermsLocked(ctx context.Context, termIDs []egraphTermID) []eqMergePair {
-	traceEnabled := c.traceEnabled()
-	processedTermDigests := make(map[string]struct{}, len(termIDs))
-	for _, termID := range termIDs {
-		c.egraphRepairWalks++
-		term := c.egraphTerms[termID]
-		if term == nil {
-			continue
-		}
-		c.repairTermLocked(ctx, term, traceEnabled)
-		processedTermDigests[term.termDigest] = struct{}{}
-	}
-	return c.congruentTermMergesLocked(ctx, processedTermDigests, traceEnabled)
-}
-
-// repairClassTermsLocked repairs every term that takes root as an input,
-// as mergeEqClassesRepairingWholeClassLocked does.
-func (c *Cache) repairClassTermsLocked(ctx context.Context, root eqClassID) (merges []eqMergePair) {
-	inputTerms := c.inputEqClassToTerms.Members(root)
-	if inputTerms.Size() == 0 {
-		return nil
-	}
-	traceEnabled := c.traceEnabled()
-
-	termIDs := make([]egraphTermID, 0, inputTerms.Size())
-	for termID := range inputTerms.All() {
-		termIDs = append(termIDs, termID)
-	}
-	processedTermDigests := make(map[string]struct{}, len(termIDs))
-
-	for _, termID := range termIDs {
-		c.egraphRepairWalks++
-		term := c.egraphTerms[termID]
-		if term == nil {
-			c.inputEqClassToTerms.Remove(root, termID)
-			continue
-		}
-		c.repairTermLocked(ctx, term, traceEnabled)
-		processedTermDigests[term.termDigest] = struct{}{}
-	}
-	return c.congruentTermMergesLocked(ctx, processedTermDigests, traceEnabled)
-}
-
-// repairTermLocked moves each of a term's inputs that is no longer a root
-// to its root, in the input-term index and the term-digest index, with the
-// term's digest made again from its new inputs.
-func (c *Cache) repairTermLocked(ctx context.Context, term *egraphTerm, traceEnabled bool) {
-	termID := term.id
-	oldInputs := term.inputEqIDs
-	var newInputs []eqClassID
-	inputsChanged := false
-	for i, in := range oldInputs {
-		rootIn := c.findEqClassLocked(in)
-		if rootIn == in {
-			continue
-		}
-		if !inputsChanged {
-			newInputs = append([]eqClassID(nil), oldInputs...)
-			inputsChanged = true
-		}
-		newInputs[i] = rootIn
-	}
-	if !inputsChanged {
-		return
-	}
-
-	for _, in := range oldInputs {
-		c.inputEqClassToTerms.Remove(in, termID)
-	}
-	for _, in := range newInputs {
-		if in == 0 {
-			continue
-		}
-		c.inputEqClassToTerms.Insert(in, termID)
-	}
-	term.inputEqIDs = newInputs
-	c.noteSavedTermLocked(termID)
-
-	oldTermDigest := term.termDigest
-	newTermDigest := calcEgraphTermDigest(term.selfDigest, newInputs)
-	c.egraphTermsByTermDigest.Remove(term.termDigest, termID)
-	c.egraphTermsByTermDigest.Insert(newTermDigest, termID)
-	term.termDigest = newTermDigest
-
-	if traceEnabled {
-		oldInputsCopy := append([]eqClassID(nil), oldInputs...)
-		c.traceTermInputsRepaired(ctx, term.id, oldInputsCopy, newInputs)
-		c.traceTermRehomedUnderEqClasses(ctx, term.id, newInputs)
-		c.traceTermDigestRecomputed(ctx, term.id, oldTermDigest, newTermDigest)
-	}
-}
-
-// congruentTermMergesLocked returns, for each digest repaired terms now
-// have, a merge of the first live term's output with every other's.
-func (c *Cache) congruentTermMergesLocked(ctx context.Context, termDigests map[string]struct{}, traceEnabled bool) (merges []eqMergePair) {
-	for termDigest := range termDigests {
-		set := c.egraphTermsByTermDigest.Members(termDigest)
-		if set.Size() <= 1 {
-			continue
-		}
-
-		var first *egraphTerm
-		for otherID := range set.Items() {
-			other := c.egraphTerms[otherID]
-			if other == nil {
-				continue
-			}
-			if first == nil || other.id < first.id {
-				first = other
-			}
-		}
-		if first == nil {
-			continue
-		}
-		for otherID := range set.Items() {
-			other := c.egraphTerms[otherID]
-			if other == nil || other.id == first.id {
-				continue
-			}
-			if traceEnabled {
-				c.traceTermOutputsMerged(ctx, first.id, other.id, first.outputEqID, other.outputEqID)
-			}
-			merges = append(merges, eqMergePair{
-				a: first.outputEqID,
-				b: other.outputEqID,
-			})
-		}
-	}
-	return merges
-}
-
-func (c *Cache) firstLiveTermInSetLocked(termSet idMembers[egraphTermID]) *egraphTerm {
-	for termID := range termSet.Items() {
-		term := c.egraphTerms[termID]
-		if term == nil {
-			continue
-		}
-		return term
-	}
-	return nil
-}
-
-func (c *Cache) hasUnexpiredResultForOutputEqClassLocked(
-	outputEqID eqClassID,
-	nowUnix int64,
-) bool {
-	outputEqID = c.findEqClassLocked(outputEqID)
-	if outputEqID == 0 {
-		return false
-	}
-	for resID := range c.outputEqClassResults.All(outputEqID) {
-		res := c.resultsByID[resID]
-		if res == nil {
-			continue
-		}
-		if res.hasUnexpiredHoldingLocked(nowUnix) {
-			// Another cache's unexpired stored copy keeps the class's
-			// terms: the equivalence stays usable while any value in it is.
-			return true
-		}
-		if res.noValueLocked() || c.resultExpiredAtLocked(res, nowUnix) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 func (c *Cache) resultExpiredAtLocked(res *sharedResult, nowUnix int64) bool {
 	if res == nil || res.expiresAtUnix == 0 {
 		return false
@@ -671,23 +103,77 @@ func (c *Cache) resultExpiredAtLocked(res *sharedResult, nowUnix int64) bool {
 	return nowUnix >= res.expiresAtUnix
 }
 
+// lookupMatch is what a lookup found for a call.
 type lookupMatch struct {
 	selfDigest            digest.Digest
 	inputDigests          []digest.Digest
-	inputEqIDs            []eqClassID
 	primaryLookupPossible bool
 	missingInputIndex     int
-	hitRecipeDigest       bool
-	candidates            *set.TreeSet[*sharedResult]
-	termDigest            string
-	termSetSize           int
-	// route records which index produced the current candidate set — the
-	// cache-evidence hit provenance (CacheHitRouteRecipe/Digest/Structural).
-	// Purely observational: candidate gathering and selection are unchanged.
+	// hit is the result it returns, or nil, and passed are those that it found
+	// before, and that the session may not have.
+	hit    *sharedResult
+	passed []*sharedResult
+	// hitRecipeDigest says that hit is posted under the request's recipe digest,
+	// and isn't only equal to it, which the request has yet to be taught for.
+	hitRecipeDigest bool
+	// route records what found hit — the cache-evidence hit provenance
+	// (CacheHitRouteRecipe/Digest/Structural).
 	route CacheHitRoute
-	// expired records what expiry dropped during candidate accumulation
-	// (cache-evidence miss facts).
+	// expired records what expiry dropped during the lookup (cache-evidence
+	// miss facts).
 	expired expirySeen
+}
+
+// lookupPick is the choice of the result that a session is given, of those that a
+// lookup finds in one way: the first it may have, or one bound to the session
+// (BindToSession) when there is one: that value is the session's own outcome,
+// which an entry another session made doesn't stand for. A bound result the
+// session may use is bound to that session, since only it holds the handle.
+type lookupPick struct {
+	c         *Cache
+	sessionID string
+	nowUnix   int64
+	// inOrder says that the first is the one offered first, and not the one
+	// with the lowest number.
+	inOrder bool
+
+	best *sharedResult
+	// passed are the results the session may not have, as far as there was no
+	// better one before.
+	passed  []*sharedResult
+	expired expirySeen
+}
+
+// offerLocked offers a result. Requires egraphMu.
+func (p *lookupPick) offerLocked(id sharedResultID) {
+	res := p.c.servableCandidateLocked(id, p.nowUnix, &p.expired)
+	if res == nil {
+		return
+	}
+	if p.best != nil {
+		bound, had := res.boundSession != "", p.best.boundSession != ""
+		if had && !bound || had == bound && (p.inOrder || p.best.id <= res.id) {
+			return
+		}
+	}
+	if !p.c.sessionSatisfiesResourceRequirementsLocked(p.sessionID, res) || !servableLocked(res) {
+		p.passed = append(p.passed, res)
+		return
+	}
+	p.best = res
+}
+
+// takeLocked has the match return what a pick chose, and reports whether it chose
+// any.
+func (m *lookupMatch) takeLocked(p *lookupPick, route CacheHitRoute) bool {
+	m.expired.any = m.expired.any || p.expired.any
+	m.expired.remote = m.expired.remote || p.expired.remote
+	if p.best == nil {
+		m.passed = append(m.passed, p.passed...)
+		return false
+	}
+	m.hit, m.route = p.best, route
+	return true
 }
 
 // expirySeen records that expiry dropped at least one otherwise-matching
@@ -699,41 +185,23 @@ type expirySeen struct {
 	remote bool
 }
 
-func newSharedResultSet() *set.TreeSet[*sharedResult] {
-	return set.NewTreeSet(compareSharedResults)
-}
-
-// expired, when non-nil, records the results expiry drops during
-// accumulation (cache-evidence miss facts); candidate gathering itself is
-// unchanged.
-func (c *Cache) appendDigestResultsLocked(candidates *set.TreeSet[*sharedResult], dig digest.Digest, nowUnix int64, expired *expirySeen) {
-	if dig == "" {
-		return
-	}
-	for resID := range c.egraphResultsByDigest.Items(dig.String()) {
-		if res := c.servableCandidateLocked(resID, nowUnix, expired); res != nil {
-			candidates.Insert(res)
+// foundByDigestsLocked returns the results with a value to serve that digests
+// find, each once, by number: those posted under one and those equal to one.
+// Requires egraphMu.
+func (c *Cache) foundByDigestsLocked(nowUnix int64, digests ...digest.Digest) (found []*sharedResult) {
+	for _, dig := range digests {
+		for id := range c.graph.Lookup(dig, nowUnix) {
+			if res := c.servableCandidateLocked(sharedResultID(id), nowUnix, nil); res != nil {
+				found = append(found, res)
+			}
 		}
 	}
-}
-
-// appendOutputEqClassResultsLocked adds the servable results of an output
-// eq-class root, read from outputEqClassResults. It finds the same results
-// as appendDigestResultsLocked over every digest of the class: a result is
-// posted only under digests merged into one of its output classes, and every
-// output class of a result holds a digest it is posted under. It visits each
-// result once, where the digests' walk visits it once for every digest it is
-// posted under. expired is filled as in appendDigestResultsLocked.
-func (c *Cache) appendOutputEqClassResultsLocked(candidates *set.TreeSet[*sharedResult], root eqClassID, nowUnix int64, expired *expirySeen) {
-	for resID := range c.outputEqClassResults.All(root) {
-		if res := c.servableCandidateLocked(resID, nowUnix, expired); res != nil {
-			candidates.Insert(res)
-		}
-	}
+	slices.SortFunc(found, compareSharedResults)
+	return slices.Compact(found)
 }
 
 // servableCandidateLocked returns the result lookup may serve for resID, or
-// nil. expired is filled as in appendDigestResultsLocked.
+// nil. An expired one is noted in expired, if it isn't nil.
 func (c *Cache) servableCandidateLocked(resID sharedResultID, nowUnix int64, expired *expirySeen) *sharedResult {
 	if c.testServableVisited != nil {
 		c.testServableVisited(resID)
@@ -745,10 +213,6 @@ func (c *Cache) servableCandidateLocked(resID sharedResultID, nowUnix int64, exp
 	if res.attachmentState() == resultAttachmentFailed {
 		return nil
 	}
-	// An entry known only through holdings has no value to serve.
-	if res.noValueLocked() {
-		return nil
-	}
 	if c.resultExpiredAtLocked(res, nowUnix) {
 		if expired != nil {
 			expired.any = true
@@ -757,40 +221,6 @@ func (c *Cache) servableCandidateLocked(resID sharedResultID, nowUnix int64, exp
 		return nil
 	}
 	return res
-}
-
-func (c *Cache) appendTermSetResultsLocked(candidates *set.TreeSet[*sharedResult], termSet idMembers[egraphTermID], nowUnix int64, expired *expirySeen) {
-	if termSet.Size() == 0 {
-		return
-	}
-
-	for termID := range termSet.Items() {
-		for resID := range c.termResults.All(termID) {
-			if res := c.servableCandidateLocked(resID, nowUnix, expired); res != nil {
-				candidates.Insert(res)
-			}
-		}
-	}
-	if !candidates.Empty() {
-		return
-	}
-
-	seenOutputEqClasses := make(map[eqClassID]struct{}, termSet.Size())
-	for termID := range termSet.Items() {
-		term := c.egraphTerms[termID]
-		if term == nil {
-			continue
-		}
-		outputEqID := c.eqClassRootLocked(term.outputEqID)
-		if outputEqID == 0 {
-			continue
-		}
-		if _, ok := seenOutputEqClasses[outputEqID]; ok {
-			continue
-		}
-		seenOutputEqClasses[outputEqID] = struct{}{}
-		c.appendOutputEqClassResultsLocked(candidates, outputEqID, nowUnix, expired)
-	}
 }
 
 func (c *Cache) sessionSatisfiesResourceRequirementsLocked(sessionID string, res *sharedResult) bool {
@@ -823,33 +253,6 @@ func (c *Cache) sessionStillSatisfiesResourceRequirements(ctx context.Context, s
 	return c.sessionSatisfiesResourceRequirementsLocked(sessionID, res)
 }
 
-// selectLookupCandidateForSessionLocked returns the first candidate the
-// session may use, or one bound to the session (BindToSession) when there is
-// one: that value is the session's own outcome, which an entry another
-// session made doesn't stand for. A bound candidate the session may use is
-// bound to that session, since only it holds the handle.
-func (c *Cache) selectLookupCandidateForSessionLocked(sessionID string, candidates *set.TreeSet[*sharedResult]) *sharedResult {
-	if candidates == nil {
-		return nil
-	}
-	var first *sharedResult
-	for res := range candidates.Items() {
-		if first != nil && res.boundSession == "" {
-			continue
-		}
-		if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) || !servableLocked(res) {
-			continue
-		}
-		if res.boundSession != "" {
-			return res
-		}
-		if first == nil {
-			first = res
-		}
-	}
-	return first
-}
-
 // servableLocked reports whether a lookup may return res: not while a part of
 // its value that a demand found no source for is still incomplete. A local
 // entry always has its parts or the operation that makes them; this one has
@@ -867,7 +270,15 @@ func servableLocked(res *sharedResult) bool {
 	return true
 }
 
-func (c *Cache) lookupMatchForDigestsLocked(recipeDigest digest.Digest, extraDigests []call.ExtraDigest, nowUnix int64) lookupMatch {
+// lookupMatchForDigestsLocked looks a call up by its digests. It returns the
+// first that the session may have (lookupPick)
+//
+//   - of the results posted under its recipe digest, in the order they were;
+//   - of the others equal to the recipe digest, by number;
+//   - of those that its extra digests find, by number.
+//
+// Requires egraphMu.
+func (c *Cache) lookupMatchForDigestsLocked(sessionID string, recipeDigest digest.Digest, extraDigests []call.ExtraDigest, nowUnix int64) lookupMatch {
 	match := lookupMatch{
 		primaryLookupPossible: true,
 		missingInputIndex:     -1,
@@ -876,81 +287,68 @@ func (c *Cache) lookupMatchForDigestsLocked(recipeDigest digest.Digest, extraDig
 		return match
 	}
 
-	candidates := newSharedResultSet()
-	c.appendDigestResultsLocked(candidates, recipeDigest, nowUnix, &match.expired)
-	if !candidates.Empty() {
-		match.candidates = candidates
-		match.hitRecipeDigest = true
-		match.route = CacheHitRouteRecipe
+	// What is equal is read only if nothing posted will do: a class can have
+	// thousands of entries, and a digest has few posted under it.
+	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix, inOrder: true}
+	equal := false
+	for id, posted := range c.graph.Lookup(recipeDigest, nowUnix) {
+		if !posted && !equal {
+			if pick.best != nil {
+				break
+			}
+			equal, pick.inOrder = true, false
+		}
+		pick.offerLocked(sharedResultID(id))
+	}
+	if match.takeLocked(&pick, CacheHitRouteRecipe) {
+		match.hitRecipeDigest = !equal
 		return match
 	}
+	pick = lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
 	for _, extra := range extraDigests {
-		c.appendDigestResultsLocked(candidates, extra.Digest, nowUnix, &match.expired)
+		for id := range c.graph.Lookup(extra.Digest, nowUnix) {
+			pick.offerLocked(sharedResultID(id))
+		}
 	}
-	if !candidates.Empty() {
-		match.candidates = candidates
-		match.route = CacheHitRouteDigest
-	}
+	match.takeLocked(&pick, CacheHitRouteDigest)
 	return match
 }
 
-// lookupMatchForCallLocked only reads the e-graph: the caller holds egraphMu
-// for reading or writing.
-// termInputClassesLocked resolves a term's input digests to their classes'
-// roots, as the structural lookup matches them. missing is the index of the
-// first input no class has, with the classes before it resolved, or -1 when
-// every input resolves. Requires egraphMu.
-func (c *Cache) termInputClassesLocked(inputDigests []digest.Digest) (ids []eqClassID, missing int) {
-	ids = make([]eqClassID, len(inputDigests))
-	for i, inDig := range inputDigests {
-		classID, ok := c.egraphDigestToClass[inDig.String()]
-		if !ok {
-			return ids, i
-		}
-		root := c.eqClassRootLocked(classID)
-		if root == 0 {
-			return ids, i
-		}
-		ids[i] = root
-	}
-	return ids, -1
-}
-
+// lookupMatchForCallLocked looks a call up by its digests, and then by its term:
+// it returns the first that the session may have, by number, of the results equal
+// to what calls with equal inputs gave. It only reads the e-graph: the caller
+// holds egraphMu for reading or writing.
 func (c *Cache) lookupMatchForCallLocked(
+	sessionID string,
 	frame *ResultCall,
 	recipeDigest digest.Digest,
 	selfDigest digest.Digest,
 	inputDigests []digest.Digest,
 	nowUnix int64,
 ) lookupMatch {
-	match := lookupMatch{
-		primaryLookupPossible: true,
-		missingInputIndex:     -1,
-	}
 	if frame == nil {
-		return match
+		return lookupMatch{primaryLookupPossible: true, missingInputIndex: -1}
 	}
-
-	match = c.lookupMatchForDigestsLocked(recipeDigest, frame.ExtraDigests, nowUnix)
-	if match.candidates != nil && !match.candidates.Empty() {
+	match := c.lookupMatchForDigestsLocked(sessionID, recipeDigest, frame.ExtraDigests, nowUnix)
+	if match.hit != nil {
 		return match
 	}
 
 	match.selfDigest = selfDigest
 	match.inputDigests = inputDigests
-	match.inputEqIDs, match.missingInputIndex = c.termInputClassesLocked(inputDigests)
-	match.primaryLookupPossible = match.missingInputIndex < 0
-	if match.primaryLookupPossible {
-		match.termDigest = calcEgraphTermDigest(selfDigest, match.inputEqIDs)
-		termSet := c.egraphTermsByTermDigest.Members(match.termDigest)
-		match.termSetSize = termSet.Size()
-		candidates := newSharedResultSet()
-		c.appendTermSetResultsLocked(candidates, termSet, nowUnix, &match.expired)
-		if !candidates.Empty() {
-			match.candidates = candidates
-			match.route = CacheHitRouteStructural
+	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
+	classes, missing := c.graph.Term(selfDigest, inputDigests, nowUnix)
+	for _, class := range classes {
+		for id := range c.entriesOfClassLocked(class) {
+			pick.offerLocked(id)
 		}
 	}
+	if match.takeLocked(&pick, CacheHitRouteStructural) || len(match.passed) > 0 {
+		// The lookup missed for what it passed by, and not for an input.
+		return match
+	}
+	match.missingInputIndex = missing
+	match.primaryLookupPossible = missing < 0
 	return match
 }
 
@@ -960,95 +358,16 @@ func (c *Cache) lookupMatchForCallLocked(
 func (c *Cache) freshInputsLocked(inputEqIDs []eqClassID) []int {
 	var fresh []int
 	for i, id := range inputEqIDs {
-		if c.inputEqClassToTerms.Size(id) == 0 {
+		taken := false
+		for range c.graph.InputOf(id) {
+			taken = true
+			break
+		}
+		if !taken {
 			fresh = append(fresh, i)
 		}
 	}
 	return fresh
-}
-
-func (c *Cache) indexResultDigestsLocked(res *sharedResult, requestFrame, responseFrame *ResultCall) error {
-	if res == nil {
-		return nil
-	}
-	c.initEgraphLocked()
-
-	// The frames' recipe digests are derived before egraphMu is taken:
-	// deriving one resolves its inputs under egraphMu.
-	indexFrame := func(frame *ResultCall) error {
-		if frame == nil {
-			return nil
-		}
-		dig, derived, err := frame.derivedRecipeDigest()
-		if !derived {
-			return fmt.Errorf("frame %s indexed before its recipe digest was derived", frame.Field)
-		}
-		if err != nil {
-			return err
-		}
-		c.addFramePostingsLocked(res.id, dig, frame.ExtraDigests)
-		return nil
-	}
-	if err := indexFrame(requestFrame); err != nil {
-		return fmt.Errorf("index request digests: %w", err)
-	}
-	if err := indexFrame(responseFrame); err != nil {
-		return fmt.Errorf("index response digests: %w", err)
-	}
-	return nil
-}
-
-// addResultDigestPostingLocked requires egraphMu and an e-graph initialized by
-// initEgraphLocked.
-func (c *Cache) addResultDigestPostingLocked(resID sharedResultID, dig string) {
-	if resID == 0 || dig == "" {
-		return
-	}
-	if c.egraphResultsByDigest.Insert(dig, resID) {
-		c.resultIndexedDigests[resID] = append(c.resultIndexedDigests[resID], dig)
-	}
-}
-
-// markResultBroadlyIndexedLocked requires egraphMu and an e-graph initialized
-// by initEgraphLocked.
-func (c *Cache) markResultBroadlyIndexedLocked(resID sharedResultID) {
-	if resID == 0 {
-		return
-	}
-	c.broadlyIndexedResults[resID] = struct{}{}
-}
-
-func (c *Cache) removeResultDigestPostingLocked(resID sharedResultID, dig string) {
-	if resID == 0 || dig == "" {
-		return
-	}
-	c.egraphResultsByDigest.Remove(dig, resID)
-}
-
-func (c *Cache) removeResultDigestsLocked(resID sharedResultID, outputEqClasses map[eqClassID]struct{}) {
-	if resID == 0 {
-		return
-	}
-
-	for _, dig := range c.resultIndexedDigests[resID] {
-		c.removeResultDigestPostingLocked(resID, dig)
-	}
-	if groups := c.restoredDigestGroups[resID]; len(groups) != 0 {
-		c.removeImportedPostingGroupsLocked(resID, groups)
-	} else if _, broad := c.broadlyIndexedResults[resID]; broad {
-		for outputEqID := range outputEqClasses {
-			outputEqID = c.findEqClassLocked(outputEqID)
-			if outputEqID == 0 {
-				continue
-			}
-			for dig := range c.eqClassToDigests[outputEqID].All() {
-				c.removeResultDigestPostingLocked(resID, dig)
-			}
-		}
-	}
-	deleteCounted(c.resultIndexedDigests, resID, &c.graphSlack.resultIndexedDigests)
-	delete(c.restoredDigestGroups, resID)
-	delete(c.broadlyIndexedResults, resID)
 }
 
 // lookupCacheForRequestLocked checks if the given call ID has an equivalent result in the cache.
@@ -1080,12 +399,12 @@ func (c *Cache) lookupCacheForRequestLocked(
 	persistedEdgeExpiresAtUnix = candidateSharedResultExpiryUnix(nowUnix, req.TTL)
 	var match lookupMatch
 	if req.ListItem {
-		match = c.lookupMatchForListItemLocked(req, nowUnix)
+		match = c.lookupMatchForListItemLocked(sessionID, req, nowUnix)
 	} else {
-		match = c.lookupMatchForCallLocked(req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
+		match = c.lookupMatchForCallLocked(sessionID, req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
 	}
 	c.traceLookupAttempt(ctx, requestDigest.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
-	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
+	hitRes := match.hit
 
 	// Fill the request's cache-evidence carrier (when armed) with the facts
 	// that exist only at this decision point; plain field writes of values
@@ -1103,29 +422,27 @@ func (c *Cache) lookupCacheForRequestLocked(
 		} else {
 			ev.MissSawExpired = match.expired.any
 			ev.MissExpiredRemote = match.expired.remote
-			// Expiry is applied during accumulation, so each candidate a
-			// miss had failed the session-resource filter, or was passed by
-			// for a part no source could supply.
-			if match.candidates != nil {
-				for res := range match.candidates.Items() {
-					if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
-						ev.MissIncompatibleCandidates = true
-						ev.MissIncompatibleRemote = ev.MissIncompatibleRemote || res.imported
-					} else {
-						ev.MissUnavailableParts = true
-					}
+			// Each result a miss passed by failed the session-resource
+			// filter, or has a part no source could supply.
+			for _, res := range match.passed {
+				if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
+					ev.MissIncompatibleCandidates = true
+					ev.MissIncompatibleRemote = ev.MissIncompatibleRemote || res.imported
+				} else {
+					ev.MissUnavailableParts = true
 				}
 			}
 			if !match.primaryLookupPossible {
 				ev.MissUnknownInputIndex = match.missingInputIndex
-			} else {
-				ev.MissFreshInputs = c.freshInputsLocked(match.inputEqIDs)
+			} else if len(match.passed) == 0 {
+				classes, _ := c.termInputClassesLocked(match.inputDigests)
+				ev.MissFreshInputs = c.freshInputsLocked(classes)
 			}
 		}
 	}
 
 	if hitRes == nil {
-		c.traceLookupMissNoMatch(ctx, requestDigest.String(), match.primaryLookupPossible, match.missingInputIndex, match.termDigest, match.termSetSize)
+		c.traceLookupMissNoMatch(ctx, requestDigest.String(), match.primaryLookupPossible, match.missingInputIndex)
 		return nil, false, 0, false, nil
 	}
 
@@ -1136,14 +453,14 @@ func (c *Cache) lookupCacheForRequestLocked(
 			shared:   hitRes,
 			hitCache: true,
 		}
-		c.traceLookupHit(ctx, requestDigest.String(), hitRes, match.termDigest)
+		c.traceLookupHit(ctx, requestDigest.String(), hitRes)
 		return retRes, true, 0, false, nil
 	}
 	if readOnly {
 		// A repeat hit usually finds its identity already taught: then the
 		// write path below would change nothing, and the hit is answered
 		// under the read lock too.
-		if !c.hitTeachesNothingLocked(hitRes, req, requestDigest, requestSelf, requestInputs, requestInputRefs, persistedEdgeExpiresAtUnix) {
+		if !c.hitTeachesNothingLocked(hitRes, req, requestSelf, requestInputs, requestInputRefs, persistedEdgeExpiresAtUnix) {
 			return nil, false, 0, true, nil
 		}
 		touchSharedResultLastUsed(hitRes, now.UnixNano())
@@ -1151,7 +468,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 			shared:   hitRes,
 			hitCache: true,
 		}
-		c.traceLookupHit(ctx, requestDigest.String(), hitRes, match.termDigest)
+		c.traceLookupHit(ctx, requestDigest.String(), hitRes)
 		return retRes, true, persistedEdgeExpiresAtUnix, false, nil
 	}
 
@@ -1160,136 +477,45 @@ func (c *Cache) lookupCacheForRequestLocked(
 	res := hitRes
 	// A TTL-bearing call can alias an existing result on lookup; apply the same
 	// conservative expiry merge policy here so TTL remains effective on hits.
-	c.setExpiryLocked(res, mergeSharedResultExpiryUnix(
+	res.expiresAtUnix = mergeSharedResultExpiryUnix(
 		res.expiresAtUnix,
 		persistedEdgeExpiresAtUnix,
-	))
-	c.markEntryClassLocked(res.id, StampEdgeExpiry)
+	)
+	c.noteSavedEntryLocked(res.id)
 	touchSharedResultLastUsed(res, now.UnixNano())
-	if err := c.teachResultIdentityLocked(ctx, res, req.ResultCall, requestDigest, requestSelf, requestInputs, requestInputRefs); err != nil {
+	if err := c.teachResultIdentityLocked(ctx, res, req.ResultCall, requestSelf, requestInputs, requestInputRefs); err != nil {
 		return nil, false, 0, false, err
 	}
 	retRes := Result[Typed]{
 		shared:   res,
 		hitCache: true,
 	}
-	c.traceLookupHit(ctx, requestDigest.String(), res, match.termDigest)
+	c.traceLookupHit(ctx, requestDigest.String(), res)
 	return retRes, true, persistedEdgeExpiresAtUnix, false, nil
 }
 
-// hitTeachesNothingLocked reports whether the write path of a hit (the
-// expiry merge and teachResultIdentityLocked) would leave every structure
-// as it is: the request's digests already in the result's single output
-// class, the result already associated with the request's term, every term
-// with that digest already pointing at that class, and the result already
-// posted under its recipe and extra digests. It only reads, finding roots
-// without path compression, and answers false whenever any step would
-// write. The caller holds egraphMu, for reading or writing; the request's
+// hitTeachesNothingLocked reports whether the write path of a hit (the expiry
+// merge and teachResultIdentityLocked) would leave everything as it is. It only
+// reads, so the caller holds egraphMu for reading or writing; the request's
 // recipe digest is derived before the lookup, so deriving it here reads the
 // memoized value without taking the lock again.
-//
-//nolint:gocyclo // One read-only check per write the hit's write path could make; splitting them would hide that they mirror it.
 func (c *Cache) hitTeachesNothingLocked(
 	res *sharedResult,
 	req *CallRequest,
-	requestDigest digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
 	expiresAtUnix int64,
 ) bool {
-	frame := req.ResultCall
-	if res == nil || res.id == 0 || frame == nil {
+	if res == nil || res.id == 0 || req.ResultCall == nil {
 		return false
 	}
 	if mergeSharedResultExpiryUnix(res.expiresAtUnix, expiresAtUnix) != res.expiresAtUnix {
 		return false
 	}
 	// An error here fails the write path too; leave it to report it.
-	if _, err := c.inputProvenanceForRefs(requestInputRefs); err != nil {
-		return false
-	}
-	indexDigest, err := frame.deriveRecipeDigest(c)
-	if err != nil {
-		return false
-	}
-	roots := c.outputEqClassRootsLocked(res.id)
-	if len(roots) != 1 {
-		return false
-	}
-	var outputRoot eqClassID
-	for root := range roots {
-		outputRoot = root
-	}
-	inOutputClass := func(dig string) bool {
-		id, ok := c.egraphDigestToClass[dig]
-		return ok && c.eqClassRootLocked(id) == outputRoot
-	}
-	if requestDigest != "" && !inOutputClass(requestDigest.String()) {
-		return false
-	}
-	for _, extra := range frame.ExtraDigests {
-		if extra.Digest != "" && !inOutputClass(extra.Digest.String()) {
-			return false
-		}
-	}
-	inputEqIDs := make([]eqClassID, len(requestInputs))
-	for i, inDig := range requestInputs {
-		if inDig == "" {
-			continue
-		}
-		id, ok := c.egraphDigestToClass[inDig.String()]
-		if !ok {
-			return false
-		}
-		inputEqIDs[i] = c.eqClassRootLocked(id)
-	}
-	termDigest := calcEgraphTermDigest(requestSelf, inputEqIDs)
-	if c.termForResultByDigestLocked(res.id, termDigest) == nil {
-		return false
-	}
-	// mergeOutputsForTermDigestLocked stores the root on every term of the
-	// digest, so a term still holding a non-root class would be written.
-	{
-		for termID := range c.egraphTermsByTermDigest.Items(termDigest) {
-			if term := c.egraphTerms[termID]; term != nil && term.outputEqID != outputRoot {
-				return false
-			}
-		}
-	}
-	postedUnder := func(dig string) bool {
-		if dig == "" {
-			return true
-		}
-		return c.egraphResultsByDigest.Contains(dig, res.id)
-	}
-	if !postedUnder(indexDigest.String()) {
-		return false
-	}
-	for _, extra := range frame.ExtraDigests {
-		if !postedUnder(extra.Digest.String()) {
-			return false
-		}
-	}
-	for _, extra := range frame.ExtraDigests {
-		if extra.Digest == "" {
-			continue
-		}
-		for termID := range c.resultTerms.All(res.id) {
-			term := c.egraphTerms[termID]
-			if term == nil {
-				continue
-			}
-			root := c.eqClassRootLocked(term.outputEqID)
-			if root == 0 {
-				continue
-			}
-			if !slices.Contains(c.eqClassExtraDigests[root], extra) {
-				return false
-			}
-		}
-	}
-	return true
+	taught, err := c.frameGraphCall(req.ResultCall, requestSelf, requestInputs, requestInputRefs)
+	return err == nil && c.graph.Knows(egraph.EntryID(res.id), taught, c.clockNow().Unix())
 }
 
 // claimLookupHitLocked records the session's ownership of a selected hit and
@@ -1541,21 +767,9 @@ func (c *Cache) TeachCallEquivalentToResult(ctx context.Context, sessionID strin
 		return fmt.Errorf("teach call equivalence: target result missing shared result ID")
 	}
 
-	requestDigest, err := frame.deriveRecipeDigest(c)
+	term, err := c.frameTermOf(frame)
 	if err != nil {
-		return fmt.Errorf("teach call equivalence: derive request digest: %w", err)
-	}
-	requestSelf, requestInputRefs, err := frame.selfDigestAndInputRefs(c)
-	if err != nil {
-		return fmt.Errorf("teach call equivalence: derive request term digests: %w", err)
-	}
-	requestInputs := make([]digest.Digest, 0, len(requestInputRefs))
-	for _, ref := range requestInputRefs {
-		dig, err := ref.inputDigest(c)
-		if err != nil {
-			return fmt.Errorf("teach call equivalence: derive request term input digest: %w", err)
-		}
-		requestInputs = append(requestInputs, dig)
+		return fmt.Errorf("teach call equivalence: %w", err)
 	}
 
 	c.lockGraphFor(ctx, workTeach)
@@ -1566,7 +780,35 @@ func (c *Cache) TeachCallEquivalentToResult(ctx context.Context, sessionID strin
 	if _, found := c.resultsByID[shared.id]; !found {
 		return fmt.Errorf("teach call equivalence: result %d was already collected", shared.id)
 	}
-	return c.teachResultIdentityLocked(ctx, shared, frame, requestDigest, requestSelf, requestInputs, requestInputRefs)
+	return c.teachResultIdentityLocked(ctx, shared, frame, term.self, term.inputs, term.inputRefs)
+}
+
+// frameTerm is a call frame's recipe digest, and its term: its self digest and the
+// digests of its inputs.
+type frameTerm struct {
+	recipe, self digest.Digest
+	inputs       []digest.Digest
+	inputRefs    []ResultCallStructuralInputRef
+}
+
+// frameTermOf derives frame's term. Resolving the frame's inputs may take egraphMu,
+// so a caller that takes it for writing derives the term before.
+func (c *Cache) frameTermOf(frame *ResultCall) (term frameTerm, err error) {
+	if term.recipe, err = frame.deriveRecipeDigest(c); err != nil {
+		return term, fmt.Errorf("derive request digest: %w", err)
+	}
+	if term.self, term.inputRefs, err = frame.selfDigestAndInputRefs(c); err != nil {
+		return term, fmt.Errorf("derive request term digests: %w", err)
+	}
+	term.inputs = make([]digest.Digest, 0, len(term.inputRefs))
+	for _, ref := range term.inputRefs {
+		dig, err := ref.inputDigest(c)
+		if err != nil {
+			return term, fmt.Errorf("derive request term input digest: %w", err)
+		}
+		term.inputs = append(term.inputs, dig)
+	}
+	return term, nil
 }
 
 func (c *Cache) TeachContentDigest(ctx context.Context, res AnyResult, contentDigest digest.Digest, additionalLabels ...string) error {
@@ -1580,98 +822,22 @@ func (c *Cache) TeachContentDigest(ctx context.Context, res AnyResult, contentDi
 	if shared == nil || shared.id == 0 {
 		return fmt.Errorf("teach content digest: result %T is not an attached result in this cache", res)
 	}
-	_, err := c.teachContentDigest(ctx, shared, contentDigest, additionalLabels, false)
-	return err
-}
-
-// teachContentDigest is TeachContentDigest on an attached result. With
-// lacking, a frame whose content digest is already contentDigest is left as
-// it is, and reports no rewrite: the body worker gives a Cloud entry's frame
-// the content digest a span taught it only when the frame lacks it
-// (applyTaughtContent). It reports whether it replaced the frame.
-func (c *Cache) teachContentDigest(ctx context.Context, shared *sharedResult, contentDigest digest.Digest, additionalLabels []string, lacking bool) (bool, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return err
 		}
 
-		// A blob-backed cache's entry can hold its frame in its stored
-		// body: it is decoded here, and replaced with the body below.
-		base := entryFrame{call: shared.loadResultCall()}
-		if base.call == nil {
-			readHold := c.readGraphAs(workTeach)
-			base = shared.entryFrameLocked()
-			readHold.Unlock()
-		}
-		baseFrame, err := base.decode()
-		if err != nil {
-			return false, fmt.Errorf("teach content digest: %w", err)
-		}
+		baseFrame := shared.loadResultCall()
 		if baseFrame == nil {
-			return false, fmt.Errorf("teach content digest: result %d has no call frame", shared.id)
+			return fmt.Errorf("teach content digest: result %d has no call frame", shared.id)
 		}
 		oldContentDigest := baseFrame.ContentDigest()
-		if lacking && oldContentDigest == contentDigest {
-			// The frame carries it: nothing to rewrite. Its content digest is
-			// known now, as a decoded frame's is.
-			shared.resultCallMu.Lock()
-			if shared.resultCall == nil || shared.resultCall == base.call {
-				shared.frameContent, shared.frameContentKnown = oldContentDigest, true
-			}
-			shared.resultCallMu.Unlock()
-			return false, nil
-		}
 		frame := frameWithContentDigest(baseFrame, contentDigest, additionalLabels)
 		c.countFork(frame)
 
-		requestDigest, err := frame.deriveRecipeDigest(c)
+		term, err := c.frameTermOf(frame)
 		if err != nil {
-			return false, fmt.Errorf("teach content digest: derive request digest: %w", err)
-		}
-		requestSelf, requestInputRefs, err := frame.selfDigestAndInputRefs(c)
-		if err != nil {
-			return false, fmt.Errorf("teach content digest: derive request term digests: %w", err)
-		}
-		requestInputs := make([]digest.Digest, 0, len(requestInputRefs))
-		for _, ref := range requestInputRefs {
-			dig, err := ref.inputDigest(c)
-			if err != nil {
-				return false, fmt.Errorf("teach content digest: derive request term input digest: %w", err)
-			}
-			requestInputs = append(requestInputs, dig)
-		}
-		// A blob-backed cache's stored record takes the new frame with its
-		// parts worked out for it, here, outside the lock: a body is
-		// reframed, whether or not it holds the frame, so that its
-		// references are the frame's too; a record still whole is mapped
-		// with the frame. The record read here is checked under the lock.
-		var (
-			env   *PersistedResultEnvelope
-			was   *storedBody
-			body  *storedBody
-			parts *partFacts
-		)
-		if c.blobBacked {
-			readHold := c.readGraphAs(workTeach)
-			env, was = shared.persistedEnvelope, shared.stored
-			readHold.Unlock()
-			switch {
-			case was != nil:
-				if body, parts, err = was.reframe(c, shared.id, frame); err != nil {
-					return false, fmt.Errorf("teach content digest: %w", err)
-				}
-			case env != nil:
-				parts = recordPartFacts(PersistedRecord{ResultID: uint64(shared.id), Envelope: *env, Call: frame})
-			}
-		}
-		// A blob-backed cache's record is measured with its frame's JSON
-		// (storedRecordBytes), as a restore of the saved frame measures it:
-		// the new frame changes the record's size by its JSON's growth.
-		var grown int64
-		if c.blobBacked {
-			if grown, err = frameJSONGrowth(base, baseFrame, body, frame); err != nil {
-				return false, fmt.Errorf("teach content digest: %w", err)
-			}
+			return fmt.Errorf("teach content digest: %w", err)
 		}
 
 		c.lockGraphFor(ctx, workTeach)
@@ -1679,44 +845,21 @@ func (c *Cache) teachContentDigest(ctx context.Context, shared *sharedResult, co
 		// still names the caller's result across retries.
 		if _, found := c.resultsByID[shared.id]; !found {
 			c.egraphMu.Unlock()
-			return false, fmt.Errorf("teach content digest: result %d was already collected", shared.id)
+			return fmt.Errorf("teach content digest: result %d was already collected", shared.id)
 		}
-		cur := shared.entryFrameLocked()
-		if !cur.ok() {
-			c.egraphMu.Unlock()
-			return false, fmt.Errorf("teach content digest: result %d has no call frame", shared.id)
-		}
-		if cur != base || c.blobBacked && (shared.persistedEnvelope != env || shared.stored != was) {
+		if shared.loadResultCall() != baseFrame {
 			c.egraphMu.Unlock()
 			continue
 		}
-		c.traceTeachContentDigest(ctx, shared, oldContentDigest.String(), contentDigest.String(), requestDigest.String(), requestSelf.String(), requestInputs, frame)
-		if err := c.teachResultIdentityLocked(ctx, shared, frame, requestDigest, requestSelf, requestInputs, requestInputRefs); err != nil {
+		c.traceTeachContentDigest(ctx, shared, oldContentDigest.String(), contentDigest.String(), term.recipe.String(), term.self.String(), term.inputs, frame)
+		if err := c.teachResultIdentityLocked(ctx, shared, frame, term.self, term.inputs, term.inputRefs); err != nil {
 			c.egraphMu.Unlock()
-			return false, err
+			return err
 		}
 		c.storeResultCallLocked(shared, frame)
-		if body != nil {
-			// The new frame goes into a new body, held in it if it can be. The
-			// entry, whose record a body held, holds its light envelope.
-			c.installStoredBodyLocked(shared, shared.persistedEnvelope, shared.persistedEnvelope, body)
-		}
-		if parts != nil {
-			shared.payloadMu.Lock()
-			shared.partFacts = parts
-			shared.payloadMu.Unlock()
-		}
-		if shared.storedRecordBytes != 0 {
-			c.setStoredRecordBytesLocked(shared, shared.storedRecordBytes+grown)
-		}
-		// A stored bundle of the entry carries the new frame, and those of its
-		// class mates whatever the identity taught joined; this write hands
-		// back no marks.
-		c.stampEntryLocked(shared, StampFrame)
-		c.stampPendingLocked()
 		c.traceResultCallFrameUpdated(ctx, shared, "teach_content_digest", baseFrame, frame)
 		c.egraphMu.Unlock()
-		return true, nil
+		return nil
 	}
 }
 
@@ -1771,31 +914,6 @@ func frameWithContentDigest(baseFrame *ResultCall, contentDigest digest.Digest, 
 	return frame
 }
 
-// frameJSONGrowth is how much longer the JSON of frame, the frame replacing
-// baseFrame, is than baseFrame's: from the bodies' kept lengths when the
-// frames are held in them, and encoded otherwise. It reads no lock.
-func frameJSONGrowth(base entryFrame, baseFrame *ResultCall, body *storedBody, frame *ResultCall) (int64, error) {
-	length := func(held *storedBody, f *ResultCall) (int64, error) {
-		if held.holdsFrame() {
-			return int64(held.frameBytes), nil
-		}
-		raw, err := json.Marshal(f)
-		if err != nil {
-			return 0, fmt.Errorf("measure call frame: %w", err)
-		}
-		return int64(len(raw)), nil
-	}
-	was, err := length(base.body, baseFrame)
-	if err != nil {
-		return 0, err
-	}
-	now, err := length(body, frame)
-	if err != nil {
-		return 0, err
-	}
-	return now - was, nil
-}
-
 // resultIDForCall finds the attached result for frame that sessionID would be
 // served for it, as a lookup of the call by the session would choose it: a
 // call whose key doesn't name its session can have a result for each
@@ -1807,254 +925,41 @@ func (c *Cache) resultIDForCall(ctx context.Context, sessionID string, frame *Re
 		return 0, fmt.Errorf("resolve result ID for call: nil call")
 	}
 
-	requestDigest, err := frame.deriveRecipeDigest(c)
+	term, err := c.frameTermOf(frame)
 	if err != nil {
-		return 0, fmt.Errorf("resolve result ID for call: derive request digest: %w", err)
-	}
-	requestSelf, requestInputRefs, err := frame.selfDigestAndInputRefs(c)
-	if err != nil {
-		return 0, fmt.Errorf("resolve result ID for call: derive request term digests: %w", err)
-	}
-	requestInputs := make([]digest.Digest, 0, len(requestInputRefs))
-	for _, ref := range requestInputRefs {
-		dig, err := ref.inputDigest(c)
-		if err != nil {
-			return 0, fmt.Errorf("resolve result ID for call: derive request term input digest: %w", err)
-		}
-		requestInputs = append(requestInputs, dig)
+		return 0, fmt.Errorf("resolve result ID for call: %w", err)
 	}
 
 	read := c.readGraph(ctx, workLookup)
 	defer read.Unlock()
-	match := c.lookupMatchForCallLocked(frame, requestDigest, requestSelf, requestInputs, c.clockNow().Unix())
-	if res := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates); res != nil {
-		return res.id, nil
+	match := c.lookupMatchForCallLocked(sessionID, frame, term.recipe, term.self, term.inputs, c.clockNow().Unix())
+	if match.hit != nil {
+		return match.hit.id, nil
 	}
-	return 0, fmt.Errorf("resolve result ID for call: no attached result for %s", requestDigest)
+	return 0, fmt.Errorf("resolve result ID for call: no attached result for %s", term.recipe)
 }
 
-// termForResultByDigestLocked returns a live term with termDigest that the
-// result is associated with. It walks the terms with that digest, not the
-// result's terms: a long-lived result gathers a term for every recipe that
-// reached it, such as one per session for a session-scoped call.
-func (c *Cache) termForResultByDigestLocked(resID sharedResultID, termDigest string) *egraphTerm {
-	if c.resultTerms.Size(resID) == 0 {
-		return nil
+// frameGraphCall is the call of a frame as the e-graph is told it, with the
+// term it was derived to have.
+func (c *Cache) frameGraphCall(frame *ResultCall, self digest.Digest, inputs []digest.Digest, inputRefs []ResultCallStructuralInputRef) (*egraph.Call, error) {
+	provenance, err := c.inputProvenanceForRefs(inputRefs)
+	if err != nil {
+		return nil, err
 	}
-	for termID := range c.egraphTermsByTermDigest.Items(termDigest) {
-		if !c.resultTerms.Contains(resID, termID) {
-			continue
-		}
-		if term := c.egraphTerms[termID]; term != nil {
-			return term
-		}
+	recipe, err := frame.deriveRecipeDigest(c)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	return graphCall(recipe, frame.ExtraDigests, self, inputs, provenance), nil
 }
 
-// addResultExtraDigestsLocked records extra digests as facts of each of the
-// result's output eq-classes, which hold the outputs of all its terms.
-func (c *Cache) addResultExtraDigestsLocked(resID sharedResultID, frames ...*ResultCall) {
-	for outputEqID := range c.outputEqClassesForResultLocked(resID) {
-		c.noteSavedClassLocked(outputEqID)
-		extras := c.eqClassExtraDigests[outputEqID]
-		for _, frame := range frames {
-			if frame == nil {
-				continue
-			}
-			for _, extra := range frame.ExtraDigests {
-				if extra.Digest == "" {
-					continue
-				}
-				extras = withExtraDigests(extras, extra)
-			}
-		}
-		if len(extras) > 0 {
-			c.eqClassExtraDigests[outputEqID] = extras
-		}
-	}
-}
-
-// withExtraDigests returns extras with each of adds it lacks appended. A
-// class's extra digests are a short list, nearly always of one content
-// digest, where a Go map would take a header and a group of eight slots.
-func withExtraDigests(extras []call.ExtraDigest, adds ...call.ExtraDigest) []call.ExtraDigest {
-	for _, add := range adds {
-		if !slices.Contains(extras, add) {
-			extras = append(extras, add)
-		}
-	}
-	return extras
-}
-
-func (c *Cache) outputEqClassesForResultLocked(resID sharedResultID) map[eqClassID]struct{} {
-	classes := c.resultOutputEqClasses.Members(resID)
-	if classes.Size() == 0 {
-		return nil
-	}
-	out := make(map[eqClassID]struct{}, classes.Size())
-	for eqID := range classes.All() {
-		root := c.findEqClassLocked(eqID)
-		if root == 0 {
-			continue
-		}
-		out[root] = struct{}{}
-	}
-	return out
-}
-
-// addResultOutputEqClassLocked requires egraphMu and an e-graph initialized by
-// initEgraphLocked.
-func (c *Cache) addResultOutputEqClassLocked(resID sharedResultID, outputEqID eqClassID) {
-	if resID == 0 || outputEqID == 0 {
-		return
-	}
-	c.noteSavedEntryLocked(resID)
-	outputEqID = c.findEqClassLocked(outputEqID)
-	if outputEqID == 0 {
-		return
-	}
-
-	inserted := c.resultOutputEqClasses.Insert(resID, outputEqID)
-	if inserted {
-		c.useEqClassLocked(outputEqID)
-	}
-	c.outputEqClassResults.Insert(outputEqID, resID)
-	if inserted {
-		// The class's members answer from what the entry holds now, and the
-		// entry from theirs.
-		c.holderInsertedLocked(c.resultsByID[resID], outputEqID)
-	}
-}
-
-// removeResultOutputEqClassesLocked requires egraphMu and an e-graph initialized
-// by initEgraphLocked.
-func (c *Cache) removeResultOutputEqClassesLocked(resID sharedResultID) {
-	if resID == 0 {
-		return
-	}
-	c.markLeavingLocked(resID)
-	c.noteSavedEntryLocked(resID)
-	for outputEqID := range c.resultOutputEqClasses.All(resID) {
-		outputEqID = c.findEqClassLocked(outputEqID)
-		if outputEqID == 0 {
-			continue
-		}
-		c.unuseEqClassLocked(outputEqID)
-		c.outputEqClassResults.Remove(outputEqID, resID)
-	}
-	c.resultOutputEqClasses.Delete(resID)
-}
-
-func (c *Cache) termIDsForResultLocked(resID sharedResultID) map[egraphTermID]struct{} {
-	n := c.resultTerms.Size(resID)
-	if n == 0 {
-		return nil
-	}
-	out := make(map[egraphTermID]struct{}, n)
-	for termID := range c.resultTerms.All(resID) {
-		if c.egraphTerms[termID] == nil {
-			continue
-		}
-		out[termID] = struct{}{}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func (c *Cache) mergeOutputsForTermDigestLocked(ctx context.Context, termDigest string, outputEqID eqClassID) eqClassID {
-	set := c.egraphTermsByTermDigest.Members(termDigest)
-	if set.Size() == 0 {
-		return c.findEqClassLocked(outputEqID)
-	}
-
-	root := c.findEqClassLocked(outputEqID)
-	if root == 0 {
-		return 0
-	}
-
-	mergeIDs := []eqClassID{root}
-	allSameRoot := true
-	for termID := range set.Items() {
-		term := c.egraphTerms[termID]
-		if term == nil {
-			continue
-		}
-		termRoot := c.findEqClassLocked(term.outputEqID)
-		if termRoot == 0 {
-			continue
-		}
-		if termRoot != root {
-			allSameRoot = false
-		}
-		mergeIDs = append(mergeIDs, termRoot)
-	}
-	if allSameRoot {
-		for termID := range set.Items() {
-			term := c.egraphTerms[termID]
-			if term == nil {
-				continue
-			}
-			c.setTermOutputLocked(term, root)
-		}
-		return root
-	}
-	root = c.mergeEqClassesLocked(ctx, mergeIDs...)
-	// The merge's repairs may have moved terms between digests: read the
-	// digest's terms as they are now.
-	for termID := range c.egraphTermsByTermDigest.Items(termDigest) {
-		term := c.egraphTerms[termID]
-		if term == nil {
-			continue
-		}
-		c.setTermOutputLocked(term, root)
-	}
-	return root
-}
-
-func (c *Cache) associateResultWithTermLocked(
-	ctx context.Context,
-	res *sharedResult,
-	termID egraphTermID,
-	inputProvenance []egraphInputProvenanceKind,
-) {
-	if res == nil || res.id == 0 || termID == 0 {
-		return
-	}
-	term := c.egraphTerms[termID]
-	if term == nil {
-		return
-	}
-	outputEqID := c.findEqClassLocked(term.outputEqID)
-	if outputEqID == 0 {
-		return
-	}
-	c.noteSavedTermLocked(termID)
-	if existing, ok := c.termInputProvenance[termID]; ok {
-		if !sameInputProvenance(existing, inputProvenance) {
-			c.termInputProvenance[termID] = slices.Clone(inputProvenance)
-			c.traceResultTermAssocUpdated(ctx, res.id, termID, inputProvenance)
-		}
-	} else {
-		c.termInputProvenance[termID] = slices.Clone(inputProvenance)
-	}
-
-	c.addResultOutputEqClassLocked(res.id, outputEqID)
-
-	if !c.termResults.Insert(termID, res.id) {
-		return
-	}
-	c.resultTerms.Insert(res.id, termID)
-	c.traceResultTermAssocAdded(ctx, res.id, termID, inputProvenance)
-}
-
+// teachResultIdentityLocked tells the e-graph of a call that returned res. The
+// frame's recipe digest is derived before egraphMu is taken, for deriving one
+// resolves its inputs under it. Requires egraphMu for writing.
 func (c *Cache) teachResultIdentityLocked(
 	ctx context.Context,
 	res *sharedResult,
 	requestFrame *ResultCall,
-	requestDigest digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -2062,147 +967,23 @@ func (c *Cache) teachResultIdentityLocked(
 	if res == nil || res.id == 0 || requestFrame == nil {
 		return nil
 	}
-	provenance, err := c.inputProvenanceForRefs(requestInputRefs)
+	taught, err := c.frameGraphCall(requestFrame, requestSelf, requestInputs, requestInputRefs)
 	if err != nil {
 		return err
 	}
-	indexDigest, err := requestFrame.deriveRecipeDigest(c)
-	if err != nil {
-		return err
-	}
-	c.applyPreparedResultIdentityLocked(ctx, res, requestFrame, requestDigest, requestSelf, requestInputs, provenance, indexDigest)
+	c.traceTeachResultIdentity(ctx, res, requestFrame, taught)
+	c.teachGraphLocked(res, taught)
 	return nil
 }
 
-// applyPreparedResultIdentityLocked has no fallible work after its first mutation.
-func (c *Cache) applyPreparedResultIdentityLocked(ctx context.Context, res *sharedResult, requestFrame *ResultCall, requestDigest, requestSelf digest.Digest, requestInputs []digest.Digest, inputProvenance []egraphInputProvenanceKind, indexDigest digest.Digest) {
-	if res == nil || res.id == 0 || requestFrame == nil {
-		return
-	}
-	c.initEgraphLocked()
-
-	rootSet := c.outputEqClassesForResultLocked(res.id)
-	if rootSet == nil {
-		rootSet = make(map[eqClassID]struct{})
-	}
-	if requestDigest != "" {
-		if eqID := c.ensureEqClassForDigestLocked(ctx, requestDigest.String()); eqID != 0 {
-			rootSet[c.findEqClassLocked(eqID)] = struct{}{}
-		}
-	}
-	for _, extra := range requestFrame.ExtraDigests {
-		if extra.Digest == "" {
-			continue
-		}
-		if eqID := c.ensureEqClassForDigestLocked(ctx, extra.Digest.String()); eqID != 0 {
-			rootSet[c.findEqClassLocked(eqID)] = struct{}{}
-		}
-	}
-	if len(rootSet) == 0 {
-		return
-	}
-
-	mergeIDs := make([]eqClassID, 0, len(rootSet))
-	for root := range rootSet {
-		if root == 0 {
-			continue
-		}
-		mergeIDs = append(mergeIDs, root)
-	}
-	if len(mergeIDs) == 0 {
-		return
-	}
-	c.traceTeachResultIdentityRootSet(ctx, res, requestDigest.String(), requestSelf.String(), requestInputs, requestFrame, mergeIDs)
-	outputEqID := c.mergeEqClassesLocked(ctx, mergeIDs...)
-	if outputEqID == 0 {
-		return
-	}
-
-	inputEqIDs := c.ensureTermInputEqIDsLocked(ctx, requestInputs)
-	termDigest := calcEgraphTermDigest(requestSelf, inputEqIDs)
-	existingTerm := c.firstLiveTermInSetLocked(c.egraphTermsByTermDigest.Members(termDigest))
-
-	switch {
-	case c.termForResultByDigestLocked(res.id, termDigest) != nil:
-		c.mergeOutputsForTermDigestLocked(ctx, termDigest, outputEqID)
-	case existingTerm != nil:
-		c.associateResultWithTermLocked(ctx, res, existingTerm.id, inputProvenance)
-		c.mergeOutputsForTermDigestLocked(ctx, termDigest, outputEqID)
-	default:
-		mergedOutputEqID := c.mergeOutputsForTermDigestLocked(ctx, termDigest, outputEqID)
-
-		termID := c.nextEgraphTermID
-		c.nextEgraphTermID++
-
-		newTerm := newEgraphTerm(termID, requestSelf, inputEqIDs, mergedOutputEqID)
-		c.egraphTerms[termID] = newTerm
-		c.useTermLocked(newTerm)
-		c.traceTermCreated(ctx, "runtime", "", newTerm)
-
-		c.egraphTermsByTermDigest.Insert(newTerm.termDigest, termID)
-		for _, inEqID := range newTerm.inputEqIDs {
-			if inEqID == 0 {
-				continue
-			}
-			c.inputEqClassToTerms.Insert(inEqID, termID)
-		}
-		c.outputEqClassToTerms.Insert(mergedOutputEqID, termID)
-
-		c.associateResultWithTermLocked(ctx, res, termID, inputProvenance)
-	}
-
-	c.addFramePostingsLocked(res.id, indexDigest, requestFrame.ExtraDigests)
-	c.addResultExtraDigestsLocked(res.id, requestFrame)
-}
-
-// addFramePostingsLocked posts a frame's recipe digest and extra digests for
-// the result. Requires egraphMu.
-func (c *Cache) addFramePostingsLocked(resID sharedResultID, recipe digest.Digest, extras []call.ExtraDigest) {
-	c.addResultDigestPostingLocked(resID, recipe.String())
-	for _, extra := range extras {
-		c.addResultDigestPostingLocked(resID, extra.Digest.String())
-	}
-}
-
-// egraphTermToIndex is a term that indexing a result associates it with.
-type egraphTermToIndex struct {
-	selfDigest   digest.Digest
-	inputDigests []digest.Digest
-	inputRefs    []ResultCallStructuralInputRef
-}
-
-// resultTermsToIndex returns the terms a result is indexed under: the request's,
-// when it has a request frame, and its own result's when it differs. A result
-// without a request frame is indexed as its own call alone (DeclineReuse): no
-// request term points at it.
-func resultTermsToIndex(
-	hasRequest bool,
-	requestSelf digest.Digest,
-	requestInputs []digest.Digest,
-	requestInputRefs []ResultCallStructuralInputRef,
-	hasResultTerm bool,
-	resultTermSelf digest.Digest,
-	resultTermInputs []digest.Digest,
-	resultTermInputRefs []ResultCallStructuralInputRef,
-) []egraphTermToIndex {
-	var terms []egraphTermToIndex
-	if hasRequest {
-		terms = append(terms, egraphTermToIndex{requestSelf, requestInputs, requestInputRefs})
-	}
-	// Only index both input+return terms if they are actually different
-	sameAsRequest := hasRequest && requestSelf == resultTermSelf && slices.Equal(requestInputs, resultTermInputs)
-	if hasResultTerm && !sameAsRequest {
-		terms = append(terms, egraphTermToIndex{resultTermSelf, resultTermInputs, resultTermInputRefs})
-	}
-	return terms
-}
-
+// indexWaitResultInEgraphLocked registers res, the result of a call that ran,
+// and tells the e-graph what gave it: the request, and the result's own call. A
+// result without a request frame is indexed as its own call alone (DeclineReuse):
+// no request finds it. Requires egraphMu for writing.
 func (c *Cache) indexWaitResultInEgraphLocked(
 	ctx context.Context,
 	requestFrame *ResultCall,
 	responseFrame *ResultCall,
-	requestDigest digest.Digest,
-	responseDigest digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -2224,140 +1005,53 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 		}
 	}
 
-	digestSet := make(map[string]struct{}, 6)
-	addDigest := func(dig string) {
-		if dig == "" {
-			return
+	var calls []*egraph.Call
+	addCall := func(of string, frame *ResultCall, self digest.Digest, inputs []digest.Digest, inputRefs []ResultCallStructuralInputRef) error {
+		// The frames' recipe digests are derived before egraphMu is taken:
+		// deriving one resolves its inputs under egraphMu.
+		if _, derived, err := frame.derivedRecipeDigest(); !derived {
+			return fmt.Errorf("index %s: frame %s indexed before its recipe digest was derived", of, frame.Field)
+		} else if err != nil {
+			return fmt.Errorf("index %s: %w", of, err)
 		}
-		digestSet[dig] = struct{}{}
+		call, err := c.frameGraphCall(frame, self, inputs, inputRefs)
+		if err != nil {
+			return fmt.Errorf("index %s: %w", of, err)
+		}
+		calls = append(calls, call)
+		return nil
 	}
 	if requestFrame != nil {
-		addDigest(requestDigest.String())
-		for _, extra := range requestFrame.ExtraDigests {
-			addDigest(extra.Digest.String())
+		if err := addCall("request", requestFrame, requestSelf, requestInputs, requestInputRefs); err != nil {
+			return err
 		}
+	}
+	if !hasResultTerm {
+		resultTermSelf, resultTermInputs, resultTermInputRefs = "", nil, nil
 	}
 	if responseFrame != nil {
-		addDigest(responseDigest.String())
-		for _, extra := range responseFrame.ExtraDigests {
-			addDigest(extra.Digest.String())
+		if err := addCall("response", responseFrame, resultTermSelf, resultTermInputs, resultTermInputRefs); err != nil {
+			return err
 		}
 	}
-	if len(digestSet) == 0 {
+	if len(calls) == 0 {
 		return nil
 	}
 
-	// each digest associated with the request and result are all eq classes that will now
-	// be merged. Gather them and their current eq classes.
-	rootSet := make(map[eqClassID]struct{}, len(digestSet))
-	for dig := range digestSet {
-		if id := c.ensureEqClassForDigestLocked(ctx, dig); id != 0 {
-			rootSet[id] = struct{}{}
-		}
-	}
-	if len(rootSet) == 0 {
-		return nil
-	}
-
-	// merge all the eq classes for the digests into the same eq class
-	var outputEqID eqClassID
-	if len(rootSet) == 1 {
-		for root := range rootSet {
-			outputEqID = root
-		}
-	} else {
-		mergeIDs := make([]eqClassID, 0, len(rootSet))
-		for root := range rootSet {
-			mergeIDs = append(mergeIDs, root)
-		}
-		outputEqID = c.mergeEqClassesLocked(ctx, mergeIDs...)
-	}
-	if outputEqID == 0 {
-		return nil
-	}
-
-	// ensure the result has its int ID initialized, then index it by that int it
-	// and by all of its digests in our various maps
 	if res.id == 0 {
 		res.id = c.takeResultIDs(1)
 	}
 	c.putResultLocked(res)
-	// An entry with a frame keeps it, decoded or held compressed in its
-	// stored body: a call that returned it teaches it identity, not a frame.
-	if requestFrame != nil && !res.hasCallFrameLocked() {
+	// An entry with a frame keeps it: a call that returned it teaches it
+	// identity, not a frame.
+	if requestFrame != nil && res.loadResultCall() == nil {
 		c.storeResultCallLocked(res, requestFrame.cloneDetached())
 		c.traceResultCallFrameUpdated(ctx, res, "index_wait_result_request_frame", nil, res.loadResultCall())
 	}
 	c.traceResultCreated(ctx, res)
-
-	//
-	// associate the result with the relevant terms and apply any necessary eq class unions + repairs
-	//
-
-	termsToIndex := resultTermsToIndex(requestFrame != nil,
-		requestSelf, requestInputs, requestInputRefs,
-		hasResultTerm, resultTermSelf, resultTermInputs, resultTermInputRefs)
-
-	for _, term := range termsToIndex {
-		inputProvenance, err := c.inputProvenanceForRefs(term.inputRefs)
-		if err != nil {
-			return fmt.Errorf("derive input provenance for term %s: %w", term.selfDigest, err)
-		}
-		// get all the eq classes for the inputs
-		inputEqIDs := c.ensureTermInputEqIDsLocked(ctx, term.inputDigests)
-		// calculate the term digest based on the resolved input eq classes
-		termDigest := calcEgraphTermDigest(term.selfDigest, inputEqIDs)
-
-		if existingTerm := c.termForResultByDigestLocked(res.id, termDigest); existingTerm != nil {
-			// we already setup this res with this term, just ensure that the output eq class
-			// (which is the merged eq class containing all input req digests + return val digests)
-			// is associated as the output eq class for this term; doing a merge+replair if needed.
-			c.mergeOutputsForTermDigestLocked(ctx, termDigest, outputEqID)
-			continue
-		}
-		if existingTerm := c.firstLiveTermInSetLocked(c.egraphTermsByTermDigest.Members(termDigest)); existingTerm != nil {
-			// we ended up with a duplicate term that has the same digest; just associate this
-			// result with that term and merge the output eq class as needed, no need to create
-			// a new term
-			c.associateResultWithTermLocked(ctx, res, existingTerm.id, inputProvenance)
-			c.mergeOutputsForTermDigestLocked(ctx, termDigest, outputEqID)
-			continue
-		}
-
-		// no existing term with this digest, create a new one and associate it with this result; also merge the output eq class as needed
-
-		mergedOutputEqID := c.mergeOutputsForTermDigestLocked(ctx, termDigest, outputEqID)
-
-		termID := c.nextEgraphTermID
-		c.nextEgraphTermID++
-
-		newTerm := newEgraphTerm(
-			termID,
-			term.selfDigest,
-			inputEqIDs,
-			mergedOutputEqID,
-		)
-		c.egraphTerms[termID] = newTerm
-		c.useTermLocked(newTerm)
-		c.traceTermCreated(ctx, "runtime", "", newTerm)
-
-		c.egraphTermsByTermDigest.Insert(newTerm.termDigest, termID)
-		for _, inEqID := range newTerm.inputEqIDs {
-			if inEqID == 0 {
-				continue
-			}
-			c.inputEqClassToTerms.Insert(inEqID, termID)
-		}
-		c.outputEqClassToTerms.Insert(mergedOutputEqID, termID)
-
-		c.associateResultWithTermLocked(ctx, res, termID, inputProvenance)
+	for _, call := range calls {
+		c.teachGraphLocked(res, call)
 	}
-
-	if err := c.indexResultDigestsLocked(res, requestFrame, responseFrame); err != nil {
-		return err
-	}
-	c.addResultExtraDigestsLocked(res.id, requestFrame, responseFrame)
-
 	return nil
 }
 
@@ -2366,146 +1060,23 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 		return
 	}
 	c.unindexRecipesLocked(res)
-	// The calls this result answered are not answered by it any more. This is
-	// first so that the reset below finds no class in use.
+	// The calls this result answered are not answered by it any more.
 	c.removeReadTermsOfResultLocked(res.id)
-	if len(c.egraphTerms) == 0 && len(c.resultsByID) == 1 && c.resultsByID[res.id] == res {
-		// The last entry, with no term left: the reset clears everything it
-		// indexed.
-		c.deleteResultLocked(res)
-		c.maybeResetEgraphLocked()
-		return
-	}
-
-	affectedOutputEqClasses := c.detachResultFromEgraphLocked(ctx, res)
-
-	nowUnix := c.clockNow().Unix()
-	for outputEqID := range affectedOutputEqClasses {
-		if c.hasUnexpiredResultForOutputEqClassLocked(outputEqID, nowUnix) {
-			// still some results in this eq class, nothing to clean up yet
-			continue
-		}
-
-		// no more results in this eq class, get the list of terms with this output eq class and clean them up
-		// since their results were pruned
-		termIDs := make([]egraphTermID, 0, c.outputEqClassToTerms.Size(outputEqID))
-		for termID := range c.outputEqClassToTerms.All(outputEqID) {
-			termIDs = append(termIDs, termID)
-		}
-		for _, termID := range termIDs {
-			term := c.egraphTerms[termID]
-			if term == nil {
-				continue
-			}
-			c.removeTermLocked(ctx, term, outputEqID)
-		}
-		c.outputEqClassToTerms.Delete(outputEqID)
-	}
+	c.detachResultFromEgraphLocked(ctx, res, func() { c.leaveGraphLocked(res) })
 	c.maybeResetEgraphLocked()
 }
 
-// detachResultFromEgraphLocked takes res out of the indexes its classes, terms
-// and digests keep, and unregisters it, and returns the output classes it was
-// in. The terms stay, even those that only it answered
-// (removeResultFromEgraphLocked removes them). Requires egraphMu for writing.
-func (c *Cache) detachResultFromEgraphLocked(ctx context.Context, res *sharedResult) (affectedOutputEqClasses map[eqClassID]struct{}) {
-	affectedOutputEqClasses = c.outputEqClassesForResultLocked(res.id)
-	for termID := range c.resultTerms.All(res.id) {
-		c.termResults.Remove(termID, res.id)
-		c.traceResultTermAssocRemoved(ctx, res.id, termID)
-	}
-	c.resultTerms.Delete(res.id)
-	c.removeResultDigestsLocked(res.id, affectedOutputEqClasses)
-	c.removeResultOutputEqClassesLocked(res.id)
+// detachResultFromEgraphLocked unregisters res, and takes it out of the e-graph
+// with leave. Requires egraphMu for writing.
+func (c *Cache) detachResultFromEgraphLocked(ctx context.Context, res *sharedResult, leave func()) {
+	c.noteSavedEntryLocked(res.id)
+	leave()
 	oldFrame := res.loadResultCall()
-	if oldFrame == nil && c.traceEnabled() {
-		oldFrame, _ = res.entryFrameLocked().decode()
-	}
 	depCount := len(res.deps)
 	if c.resultsByID[res.id] == res {
-		c.releaseFrameLocked(res.loadResultCall())
+		c.releaseFrameLocked(oldFrame)
 	}
 	res.dropResultCall()
 	c.deleteResultLocked(res)
 	c.traceResultRemoved(ctx, res, oldFrame, depCount)
-	return affectedOutputEqClasses
-}
-
-// removeTermLocked removes term from the e-graph, whose output class is the
-// root outputEqID: its entries in the term indexes, and its uses of its
-// classes. Requires egraphMu for writing.
-func (c *Cache) removeTermLocked(ctx context.Context, term *egraphTerm, outputEqID eqClassID) {
-	termID := term.id
-	c.egraphTermsByTermDigest.Remove(term.termDigest, termID)
-	for _, in := range term.inputEqIDs {
-		c.inputEqClassToTerms.Remove(in, termID)
-	}
-	c.outputEqClassToTerms.Remove(outputEqID, termID)
-	c.unuseTermLocked(term)
-	deleteCounted(c.egraphTerms, termID, &c.graphSlack.egraphTerms)
-	c.termResults.Delete(termID)
-	deleteCounted(c.termInputProvenance, termID, &c.graphSlack.termInputProvenance)
-	c.traceTermRemoved(ctx, termID)
-}
-
-func (c *Cache) maybeResetEgraphLocked() {
-	// An entry can hold classes without terms, such as one known only through
-	// holdings, and an entry can outlive its class's last term, such as an
-	// expired entry a session still owns: nothing is reset while any entry
-	// remains. Nor while a save reads the store: a reset starts class and
-	// term numbers again.
-	if len(c.egraphTerms) != 0 || len(c.resultsByID) != 0 || c.savingLocked() {
-		return
-	}
-
-	c.egraphDigestToClass = nil
-	c.callInputEntries = nil
-	c.egraphParents = nil
-	c.egraphRanks = nil
-	c.egraphUses = nil
-	c.liveEqClasses = 0
-	c.eqClassToDigests = nil
-	c.eqClassExtraDigests = nil
-	c.inputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-	c.reads = readIndex{}
-	c.outputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-	c.resultOutputEqClasses = idSetIndex[sharedResultID, eqClassID]{}
-	c.outputEqClassResults = idSetIndex[eqClassID, sharedResultID]{}
-	c.termResults = idSetIndex[egraphTermID, sharedResultID]{}
-	c.resultTerms = idSetIndex[sharedResultID, egraphTermID]{}
-	c.egraphTerms = nil
-	c.termInputProvenance = nil
-	c.egraphTermsByTermDigest = idSetIndex[string, egraphTermID]{}
-	c.egraphResultsByDigest = digestPostings{}
-	c.resultIndexedDigests = nil
-	c.broadlyIndexedResults = nil
-	c.restoredDigestGroups = nil
-	c.resultsByID = nil
-	// persistedEdgesByResult is not released here, so it keeps its count: the
-	// edges of the results that left are deleted from it, and the map still
-	// holds the tables it grew to.
-	c.graphSlack = graphMapSlack{persistedEdgesByResult: c.graphSlack.persistedEdgesByResult}
-	c.resultPayloadBytes.Store(0)
-	c.resultFrameBytes.Store(0)
-	c.resetChargesLocked()
-	c.entriesByRecipe = nil
-	c.remoteCaches = nil
-	c.freeEqClassIDs = nil
-	c.endedEqClasses = nil
-	if c.changes != nil {
-		// The classes this hold's marks walked, or a join marked, are gone
-		// with the rest.
-		c.changes.left = nil
-		c.changes.named = nil
-		c.changes.removals = nil
-		c.changes.joined = nil
-	}
-	c.nextEgraphTermID = 0
-	// nextSharedResultID deliberately survives the reset: numeric result IDs
-	// must be engine-lifetime unique because they outlive this index (session
-	// records, dependency edges, persisted rows, results held by in-flight
-	// callers). Recycling a number could alias two different results. Class
-	// and term IDs never leave the index maps cleared above, so their
-	// counters can restart. Import seeds nextSharedResultID past the highest
-	// persisted ID at startup for the same reason.
 }

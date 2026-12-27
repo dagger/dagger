@@ -17,7 +17,7 @@ import (
 // it, and goes with them to the remote cache (TransferredValue.Reads). A call
 // that returned an entry another call made has a record of its own, which
 // the engine doesn't send with the entry. The remote cache learns the call from
-// the call's span (RemoteHolding.Call), and learns the record the same way: the
+// the call's span (Observation.Call), and learns the record the same way: the
 // span reports it as dagger.io/cache.call.reads, and the remote cache keeps it
 // on the entry the call returned, apart from the entry's own, and sends it with
 // the entry (TransferredValue.ReturnedReads).
@@ -40,7 +40,7 @@ type callReadReport struct {
 	// request is the call's request digest, and entry the call frame of the
 	// entry it returned.
 	request digest.Digest
-	entry   entryFrame
+	entry   *ResultCall
 }
 
 // encodeCallReads makes the attribute a call reports its record by: the
@@ -48,13 +48,12 @@ type callReadReport struct {
 // that it means the same to any cache), compressed and base64 encoded. A call
 // whose request is the recipe of the entry it returned reports none: the call
 // that made an entry beside another entry of its recipe is that entry's, and
-// the Cloud keeps nothing of a call whose request is its entry's recipe
-// (keepCallLocked). A record that can't be written is left out
-// with a log, and one that is larger than maxCallReadsBytes compressed is left
-// out and returns what it was. It reads the cache, so the caller holds no
-// lock.
+// the Cloud keeps nothing of a call whose request is its entry's recipe. A
+// record that can't be written is left out with a log, and one that is larger
+// than maxCallReadsBytes compressed is left out and returns what it was. It
+// reads the cache, so the caller holds no lock.
 func (c *Cache) encodeCallReads(report callReadReport) (payload string, omittedBytes int) {
-	if recipe, err := report.entry.recipeDigest(c); err == nil && recipe == report.request {
+	if recipe, err := report.entry.deriveRecipeDigest(c); err == nil && recipe == report.request {
 		return "", 0
 	}
 	sent := c.transferredReads([]capturedRead{report.read}, map[*ReadPlan]json.RawMessage{})
@@ -66,12 +65,12 @@ func (c *Cache) encodeCallReads(report callReadReport) (payload string, omittedB
 		slog.Warn("a call's read record is not reported: it can't be written", "plan", sent[0].Plan, "err", err)
 		return "", 0
 	}
-	enc, _, err := storedBodyCodec()
+	codecs, err := recordJSONCodec()
 	if err != nil {
 		slog.Warn("a call's read record is not reported: it can't be compressed", "plan", sent[0].Plan, "err", err)
 		return "", 0
 	}
-	packed := enc.EncodeAll(raw, nil)
+	packed := codecs.encoder.EncodeAll(raw, nil)
 	if len(packed) > maxCallReadsBytes {
 		return "", len(packed)
 	}
@@ -85,11 +84,11 @@ func decodeCallReads(payload string) (TransferredRead, error) {
 	if err != nil {
 		return TransferredRead{}, fmt.Errorf("call reads: %w", err)
 	}
-	_, dec, err := storedBodyCodec()
+	codecs, err := recordJSONCodec()
 	if err != nil {
 		return TransferredRead{}, err
 	}
-	raw, err := dec.DecodeAll(packed, nil)
+	raw, err := codecs.decoder.DecodeAll(packed, nil)
 	if err != nil {
 		return TransferredRead{}, fmt.Errorf("call reads: %w", err)
 	}
@@ -100,16 +99,10 @@ func decodeCallReads(payload string) (TransferredRead, error) {
 	return read, nil
 }
 
-// prepareCallReads makes the record a span reported with a call
-// (RemoteHolding.Reads) as the Cloud keeps it, before the cache's lock is
-// taken. The Cloud keeps it as the engine sent it, and does not make its plan
-// or its return again (as it doesn't when it keeps those of a bundle's
-// entries): an engine that is sent the record checks them when it indexes it.
-// What the Cloud needs of it it checks, that the record names a function, a
-// plan and its steps, and has classes of digests. A record that is not so is
-// left out with a log, and the holding and its call are kept: what a function
-// read is a cache of what it does. It returns nil when there is none to keep.
-func prepareCallReads(key HolderKey, payload string) *preparedKeptRead {
+// checkedCallReads returns the record a call reported (encodeCallReads), or nil,
+// with a log, for one that a store can't keep: its plan and its return, which only
+// an engine makes again, aren't checked.
+func checkedCallReads(key HolderKey, payload string) *TransferredRead {
 	if payload == "" {
 		return nil
 	}
@@ -124,12 +117,9 @@ func prepareCallReads(key HolderKey, payload string) *preparedKeptRead {
 			err = checkReadClasses(read)
 		}
 	}
-	if err == nil {
-		var prepared *preparedKeptRead
-		if prepared, err = prepareKeptRead(read, map[digest.Digest][]byte{}); err == nil {
-			return prepared
-		}
+	if err != nil {
+		slog.Warn("a call's read record is left out: it can't be kept", "cache", key.Cache, "number", key.Number, "err", err)
+		return nil
 	}
-	slog.Warn("a call's read record is left out: it can't be kept", "cache", key.Cache, "number", key.Number, "err", err)
-	return nil
+	return &read
 }

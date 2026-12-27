@@ -265,8 +265,8 @@ func (c *Cache) missInputDigestsLocked(inputs []digest.Digest) [][]digest.Digest
 	extras := make([][]call.ExtraDigest, len(inputs))
 	size := len(inputs)
 	for i, input := range inputs {
-		if class, ok := c.egraphDigestToClass[input.String()]; ok {
-			extras[i] = c.eqClassExtraDigests[c.eqClassRootLocked(class)]
+		if class := c.classOfDigestLocked(input.String()); class != 0 {
+			extras[i] = c.labeledDigestsOfClassLocked(class)
 			size += min(len(extras[i]), maxClassDigests-1)
 		}
 	}
@@ -466,19 +466,17 @@ func (c *Cache) LateRemoteMisses(before time.Time, entries map[uint64]struct{}) 
 func (c *Cache) lateMissCandidates(l *remoteLookups, before time.Time, generation, last uint64, entries map[uint64]struct{}) []loggedMiss {
 	read := c.readGraphAs(workRemote)
 	defer read.Unlock()
-	roots := make(map[eqClassID]struct{}, len(entries))
+	classes := make(map[eqClassID]struct{}, len(entries))
 	for number := range entries {
 		id := sharedResultID(number)
 		if c.resultsByID[id] == nil {
 			continue
 		}
-		for eqID := range c.resultOutputEqClasses.All(id) {
-			if root := c.eqClassRootLocked(eqID); root != 0 {
-				roots[root] = struct{}{}
-			}
+		if class := c.classOfEntryLocked(id); class != 0 {
+			classes[class] = struct{}{}
 		}
 	}
-	if len(roots) == 0 {
+	if len(classes) == 0 {
 		return nil
 	}
 	var late, byTerm []loggedMiss
@@ -497,28 +495,24 @@ func (c *Cache) lateMissCandidates(l *remoteLookups, before time.Time, generatio
 			}
 			return loggedMiss{}, false
 		}
-		for root := range roots {
-			for dig := range c.eqClassToDigests[root].All() {
+		for class := range classes {
+			for dig := range c.digestsOfClassLocked(class) {
 				for _, seq := range l.missedByDigest[dig] {
 					if m, ok := open(seq); ok {
 						late = append(late, m)
 					}
 				}
 			}
-			for termID := range c.outputEqClassToTerms.All(root) {
-				term := c.egraphTerms[termID]
-				if term == nil {
-					continue
-				}
-				seqs := l.missedBySelf[term.selfDigest]
+			for term := range c.termsOfClassLocked(class) {
+				seqs := l.missedBySelf[term.Self]
 				if len(seqs) == 0 {
 					continue
 				}
-				terms[term.termDigest] = struct{}{}
-				if _, ok := selves[term.selfDigest]; ok {
+				terms[termDigest(term)] = struct{}{}
+				if _, ok := selves[term.Self]; ok {
 					continue
 				}
-				selves[term.selfDigest] = struct{}{}
+				selves[term.Self] = struct{}{}
 				for _, seq := range seqs {
 					if m, ok := open(seq); ok {
 						byTerm = append(byTerm, m)

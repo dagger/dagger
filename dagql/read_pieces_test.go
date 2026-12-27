@@ -3,6 +3,7 @@ package dagql
 import (
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -17,7 +18,7 @@ func TestReadInPiecesEndedBetweenPiecesLetsGoOfNothing(t *testing.T) {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		hold := c.readInPieces(0)
+		hold := c.readInPiecesFor(0, time.Hour)
 		defer hold.done()
 		hold.step()
 	}()

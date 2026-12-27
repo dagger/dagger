@@ -342,12 +342,8 @@ func (c *Cache) capturePartRecord(ctx context.Context, shared *sharedResult, imp
 	ctx = context.WithValue(ctx, capturedOutputVersionsKey{}, versions)
 	var encoding PersistedResultEncoding
 	if payload.persistedEnvelope != nil {
-		env, err := payload.wholeEnvelope(uint64(shared.id))
-		if err != nil {
-			return PersistedRecord{}, fmt.Errorf("capture persisted record %d: %w", shared.id, err)
-		}
 		encoding = PersistedResultEncoding{
-			Envelope:      *env,
+			Envelope:      *payload.persistedEnvelope,
 			SnapshotLinks: payload.snapshotOwnerLinks,
 		}
 	} else {
@@ -391,10 +387,6 @@ func clonePersistedEnvelope(env PersistedResultEnvelope) (PersistedResultEnvelop
 func copyPersistedEnvelope(env PersistedResultEnvelope, payloads bool) (PersistedResultEnvelope, error) {
 	var err error
 	env.PendingOffers, err = clonePartOffers(env.PendingOffers)
-	if err != nil {
-		return PersistedResultEnvelope{}, err
-	}
-	env.StoredParts, err = clonePartOffers(env.StoredParts)
 	if err != nil {
 		return PersistedResultEnvelope{}, err
 	}

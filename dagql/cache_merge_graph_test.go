@@ -11,36 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A cycle that returns to an existing entry through entries the merge
-// doesn't change is still refused before anything changes. The Cloud keeps
-// A -> C -> B with B expired; a new record of B depends on A. B is replaced,
-// A is kept and C isn't in the bundle: B -> A -> C -> B.
-func TestMergeGraphRefusesACycleThroughUnchangedEntries(t *testing.T) {
-	t.Parallel()
-	ctx, a, asrv := transferTestCache(t)
-	pa := persistedListTestResult(t, ctx, a, asrv, "through-a", String("a"))
-	pc := persistedListTestResult(t, ctx, a, asrv, "through-c", String("c"))
-	pb := persistedListTestResult(t, ctx, a, asrv, "through-b", String("old-b"))
-	require.NoError(t, a.AddExplicitDependency(ctx, pa, pc, "test"))
-	require.NoError(t, a.AddExplicitDependency(ctx, pc, pb, "test"))
-	mergeTestExpire(a, pb.cacheSharedResult())
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
-	_, err := cloud.MergeValues(cctx, "cache-a", exportTestBundle(t, ctx, a, pa))
-	require.NoError(t, err)
-
-	bctx, b, bsrv := transferTestCache(t)
-	qa := persistedListTestResult(t, bctx, b, bsrv, "through-a", String("a"))
-	qb := persistedListTestResult(t, bctx, b, bsrv, "through-b", String("new-b"))
-	require.NoError(t, b.AddExplicitDependency(bctx, qb, qa, "test"))
-	second := exportTestBundle(t, bctx, b, qb)
-
-	before := mergeGraphTestState(t, cloud)
-	reply, err := cloud.MergeValues(cctx, "cache-b", second)
-	require.ErrorContains(t, err, "cycle")
-	require.False(t, reply.Committed, "refused before the commit")
-	require.Equal(t, before, mergeGraphTestState(t, cloud), "and the Cloud is unchanged")
-}
-
 // A cycle that closes through an offer a merge admits on an existing entry is
 // refused before the commit, whether the offer's owner is an entry the merge
 // creates or one the engine has. An error alone wouldn't show it: the
@@ -98,8 +68,8 @@ func TestMergeGraphRefusesACycleThroughANewOffer(t *testing.T) {
 
 // A merge whose changed entries are all new searches only them: the stored
 // closure below them can't lead back to an entry nothing stored points at.
-// The Cloud stores a chain of 50 entries, each held by three engines; a
-// fourth engine's bundle creates two entries on top of the chain's head.
+// The engine merged a chain of 50 entries; a second bundle creates two
+// entries on top of the chain's head.
 func TestMergeGraphOfNewEntriesVisitsOnlyThem(t *testing.T) {
 	t.Parallel()
 	const length = 50
@@ -115,12 +85,10 @@ func TestMergeGraphOfNewEntriesVisitsOnlyThem(t *testing.T) {
 		}
 		return ctx, c, srv, head
 	}
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
-	for _, engine := range []CacheID{"cache-a", "cache-b", "cache-c"} {
-		ctx, c, _, head := chain(t)
-		_, err := cloud.MergeValues(cctx, engine, exportTestBundle(t, ctx, c, head))
-		require.NoError(t, err)
-	}
+	ectx, engine := bareTestCache(t)
+	ctx, c, _, stored := chain(t)
+	_, err := engine.MergeValues(ectx, cloudCacheID, exportTestBundle(t, ctx, c, stored))
+	require.NoError(t, err)
 
 	dctx, d, dsrv, head := chain(t)
 	n1 := persistedListTestResult(t, dctx, d, dsrv, "on-top-1", String("1"))
@@ -134,12 +102,12 @@ func TestMergeGraphOfNewEntriesVisitsOnlyThem(t *testing.T) {
 		mu      sync.Mutex
 		visited []sharedResultID
 	)
-	cloud.testMergeGraphVisited = func(id sharedResultID) {
+	engine.testMergeGraphVisited = func(id sharedResultID) {
 		mu.Lock()
 		defer mu.Unlock()
 		visited = append(visited, id)
 	}
-	reply, err := cloud.MergeValues(cctx, "cache-d", bundle)
+	reply, err := engine.MergeValues(ectx, cloudCacheID, bundle)
 	require.NoError(t, err)
 	var created []sharedResultID
 	for _, value := range reply.Values {

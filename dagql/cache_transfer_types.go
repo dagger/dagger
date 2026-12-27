@@ -2,7 +2,6 @@ package dagql
 
 import (
 	"encoding/json"
-	"fmt"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/snapshots"
@@ -78,11 +77,10 @@ type TransferredValue struct {
 	// cache, read with the record: it orders the value state the record
 	// describes.
 	SenderReplacements uint64 `json:"senderReplacements,omitempty"`
-	// SenderStamp is, on a value a blob-backed cache sends in full, its
-	// entry's change stamp (sharedResult.changedAt): the write count of the
-	// last change to what a stored bundle carries of the entry. An engine
-	// compares it only within the start of the cache the bundle's
-	// SenderCache names. An engine that merged the value keeps it, so that a
+	// SenderStamp is, on a value the Cloud sends in full, its entry's change
+	// stamp: the Cloud's count of writes at the last change to what a bundle
+	// carries of the entry. An engine compares it only within the start of the
+	// store the bundle's SenderCache names. An engine that merged the value keeps it, so that a
 	// later value of the same entry at the same stamp, a record it holds
 	// already, isn't taught again (unchangedCloudRowLocked).
 	SenderStamp uint64 `json:"senderStamp,omitempty"`
@@ -103,12 +101,12 @@ type TransferredValue struct {
 	// but its DependencyIDs can name rows below it that the bundle carries,
 	// which then go with it, and an output can sit on it; the recipient
 	// checks such an output against its own copy of the row. The Cloud sends
-	// held rows to an engine (StoredBundle's HeldBy), with no dependencies
-	// and no outputs, and an engine sends them to the Cloud in an export.
+	// held rows to an engine, with no dependencies and no outputs, and an
+	// engine sends them to the Cloud in an export.
 	Held digest.Digest `json:"held,omitempty"`
-	// Parts are, on a value a blob-backed cache sends, the parts its record
-	// proves complete and those it declares absent or pending, as the cache
-	// worked them out when it stored the record: a receiver reads them here
+	// Parts are, on a value the Cloud sends, the parts its record proves
+	// complete and those it declares absent or pending, as the Cloud worked
+	// them out when it stored the record: a receiver reads them here
 	// instead of decoding the record's payload. Nil on a value whose sender
 	// doesn't carry them, an engine's.
 	Parts *TransferredRecordParts `json:"parts,omitempty"`
@@ -118,27 +116,27 @@ type TransferredValue struct {
 	// are beside the record, not in it, because they name classes and a
 	// record's references are only its dependencies. A held row carries none.
 	Reads []TransferredRead `json:"reads,omitempty"`
-	// ReturnedReads are, on a value a blob-backed cache sends, what calls that
+	// ReturnedReads are, on a value the Cloud sends, what calls that
 	// returned this entry without making it read (CacheDecision.CallReads). A
 	// recipient indexes them as those calls' own (ReadRecord.OwnCall unset),
 	// so it doesn't send them on as the entry's. A held row carries them too,
 	// since they change while the entry's record doesn't. An engine sends none,
-	// and a blob-backed recipient takes none, learning them from spans.
+	// and the Cloud takes none, learning them from spans.
 	ReturnedReads []TransferredRead `json:"returnedReads,omitempty"`
 
-	// storedEnvelope is, in a bundle a blob-backed cache built, the record's
-	// envelope as the cache holds it, compressed (storedBody), in place of
+	// storedEnvelope is, in a bundle of stored records (SetStored), the
+	// record's envelope as the store holds it, compressed, in place of
 	// Record.Envelope, and storedEnvelopeBytes its JSON's length: the
 	// bundle's encoding writes it out, and a merge of the bundle in the same
 	// process decodes it (cloneValueBundle).
 	storedEnvelope      []byte
 	storedEnvelopeBytes int64
-	// served is, on the Cloud, the run its stored record named when the
-	// bundle was built (StoredBundle), for the merged reply's holding of
-	// it (holding.served); nil when it named none. It is never sent.
-	served *servedRun
+	// served is the run its stored record named when the bundle was built
+	// (SetServed), for the merged reply's copy of it (SentBundle.Served); nil
+	// when it named none. It is never sent.
+	served *ServedRun
 	// storedCall is, beside a stored envelope, the record's call frame as
-	// the cache holds it in the same body, compressed, in place of
+	// the store holds it, compressed, in place of
 	// Record.Call, and storedCallBytes its JSON's length: the bundle's
 	// encoding writes it out, and cloneValueBundle decodes it.
 	storedCall      []byte
@@ -161,7 +159,7 @@ func (v TransferredValue) MarshalJSON() ([]byte, error) {
 }
 
 // storedJSON is a value with a stored envelope as its JSON writes it: the
-// envelope and call frame as the cache holds them, decompressed as they are
+// envelope and call frame as the store holds them, decompressed as they are
 // written, not decoded.
 func (v TransferredValue) storedJSON() (storedValueJSON, error) {
 	call := storedJSONBody{what: "call frame", compressed: v.storedCall}
@@ -189,19 +187,19 @@ func (v TransferredValue) storedJSON() (storedValueJSON, error) {
 
 // EncodedSize returns the length of the JSON json.Marshal gives the value,
 // counted as it is encoded and not kept. A stored envelope and call frame
-// are not decompressed: the encoding writes each out as the cache holds it,
+// are not decompressed: the encoding writes each out as the store holds it,
 // the JSON json.Marshal gave it, so each counts its JSON's length, kept
-// beside it, in place of an empty envelope's or a null call's, as a size
-// counts a body's (measureStoredValue).
+// beside it, in place of an empty envelope's or a null call's. So the size is
+// the same of a value whose record hasn't been read (SetStored).
 func (v *TransferredValue) EncodedSize() (int64, error) {
-	if v.storedEnvelope == nil {
+	if v.storedEnvelopeBytes == 0 {
 		return countJSON(v)
 	}
 	bare := *v
 	bare.storedEnvelope, bare.storedEnvelopeBytes = nil, 0
 	bare.Record.Envelope = PersistedResultEnvelope{}
 	held := v.storedEnvelopeBytes - emptyEnvelopeBytes
-	if v.storedCall != nil {
+	if v.storedCallBytes != 0 {
 		bare.Record.Call, bare.storedCall, bare.storedCallBytes = nil, nil, 0
 		held += v.storedCallBytes - nullCallBytes
 	}
@@ -256,7 +254,7 @@ type storedRecordJSON struct {
 }
 
 // storedJSONBody is JSON a stored value writes out as it is: its envelope or
-// call frame compressed as the cache holds it (storedBody), decompressed
+// call frame compressed as the store holds it, decompressed
 // only as it is written; or a call frame's JSON, raw.
 type storedJSONBody struct {
 	what       string
@@ -274,15 +272,7 @@ func (b storedJSONBody) MarshalJSON() ([]byte, error) {
 
 // decompress appends the compressed body's JSON to dst.
 func (b storedJSONBody) decompress(dst []byte) ([]byte, error) {
-	_, dec, err := storedBodyCodec()
-	if err != nil {
-		return nil, err
-	}
-	raw, err := dec.DecodeAll(b.compressed, dst)
-	if err != nil {
-		return nil, fmt.Errorf("decompress stored %s: %w", b.what, err)
-	}
-	return raw, nil
+	return decompressRecordJSON(dst, b.compressed, b.what)
 }
 
 type TransferredRoot struct {
@@ -329,20 +319,19 @@ type ValueBundle struct {
 	// addresses, each listed once (ShareChainLayers).
 	Layers    []BundleLayer                 `json:"layers,omitempty"`
 	Addresses map[digest.Digest]BlobAddress `json:"addresses,omitempty"`
-	// SenderCache is, on a bundle a blob-backed cache with an identity
-	// builds, that identity: the cache's ID and start count
-	// (CacheIdentity.String). Two bundles' stamps compare only when it is
-	// the same. A cache keeps its stamps across a restart, but one that
-	// crashed counts on from its last save, so a count written after that
-	// save can come again for another change; and a new cache counts from
-	// zero. Empty for a cache with no identity, whose stamps compare with
-	// none.
+	// SenderCache is, on a bundle the Cloud builds, the identity of its
+	// store: its ID and start count (CacheIdentity.String). Two bundles'
+	// stamps compare only when it is the same. A store keeps its stamps
+	// across a restart, but one that crashed counts on from its last save,
+	// so a count written after that save can come again for another change;
+	// and a new store counts from zero. Empty for a store with no identity,
+	// whose stamps compare with none.
 	SenderCache string `json:"senderCache,omitempty"`
 }
 
 // BundleLayer is a layer a bundle's outputs name by place (ShareChainLayers),
 // and the pack the chains that name it there store it in, if any
-// (OfferedChain.Packs), as a blob-backed cache holds a stored layer: a layer
+// (OfferedChain.Packs), as a cache holds a layer (storedLayer): a layer
 // one chain stores alone and another in a pack is two of the bundle's layers.
 type BundleLayer struct {
 	Layer snapshots.ExportLayer `json:"layer"`
@@ -407,13 +396,13 @@ type ImportedValue struct {
 // cmd/engine-image-entries compares another engine image's bundle with it, to
 // know whether an engine of this source can start from those entries.
 //
-// 9: a value a blob-backed cache sends carries its record's complete and
+// 9: a value the Cloud sends carries its record's complete and
 // declared parts (TransferredValue.Parts).
 // 10: a layer the remote cache carries is a listing, after the content blobs
 // of its larger files (snapshots.MediaTypeListing).
 // 11: a bundle's listed layers carry their packs, and an output whose chain
 // names its layers by place carries none (BundleLayer).
-// 12: a value a blob-backed cache sends in full carries its entry's change
+// 12: a value the Cloud sends in full carries its entry's change
 // stamp, and the bundle the cache's identity (TransferredValue.SenderStamp,
 // ValueBundle.SenderCache).
 // 13: a call names, for each of its inputs, the row that places it, an
@@ -438,10 +427,10 @@ const ValueBundleVersion = 18
 // NormalizeForeign gives a payload its transfer form, and ValidateForeign
 // checks that a payload is in transfer form. A payload as NormalizeForeign
 // gave it normalizes to itself again, byte for byte, and so does that
-// payload once its family's visitor has relocated its references. A
-// blob-backed cache relies on that to store a merged record as its merge
-// validated and relocated it, without normalizing it again (storedForm): an
-// engine sends each payload as NormalizeForeign gave it.
+// payload once its family's visitor has relocated its references. The remote
+// cache relies on that to store a record as it validated and relocated it,
+// without normalizing it again (SentValues.Record): an engine sends each payload
+// as NormalizeForeign gave it.
 type PersistedTransferCodec interface {
 	NormalizeForeign(PersistedPayloadVisit) (ForeignPayload, error)
 	ValidateForeign(PersistedPayloadVisit) error

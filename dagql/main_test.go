@@ -1,9 +1,7 @@
 package dagql
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -26,7 +24,7 @@ var uncheckedCaches sync.Map
 // collection that has just ended on c. The collections that it counts are the
 // ones of the caches that are not in uncheckedCaches.
 //
-// One collection in 8 is checked, and past 8,192 slots, terms and entries one
+// One collection in 8 is checked, and past 8,192 classes, terms and entries one
 // in so many more, so that the checks cost about as much per collection
 // however large the e-graph grows. That keeps a test that times a cache's
 // calls as its e-graph grows from timing a check that grows with it, but not
@@ -38,8 +36,8 @@ func checksCollection(collections *atomic.Uint64, c *Cache) bool {
 	if _, unchecked := uncheckedCaches.Load(c); unchecked {
 		return false
 	}
-	every := uint64(8)
-	if size := len(c.egraphParents) + len(c.egraphTerms) + len(c.resultsByID); size > 8192 && uint64(size/32) > every {
+	every, graph := uint64(8), c.graph.Stats()
+	if size := graph.Classes + graph.Terms + len(c.resultsByID); size > 8192 && uint64(size/32) > every {
 		every = uint64(size / 32)
 	}
 	return collections.Add(1)%every == 0
@@ -47,18 +45,13 @@ func checksCollection(collections *atomic.Uint64, c *Cache) bool {
 
 // TestMain has every merge of the package's tests decided by both the
 // narrowed cycle search and the whole one it replaced, and fails the run if
-// any merge's two decisions differ. It also checks every blob-backed cache's
-// kept measure of its pool against a walk as the cache closes
-// (VerifyPoolMeasure), and every cache's kept uses of its classes against a
-// walk (verifyEqClassUses), every collection's classes as it finishes, which
-// must hold no class it ended (verifyEqClassSlotsLocked, but not of the caches
-// in uncheckedCaches), and every save into
+// any merge's two decisions differ. It also checks every cache's e-graph
+// against its entries as it closes, and as a collection finishes (verifyGraph, but not of the collections
+// of the caches in uncheckedCaches), and every save into
 // a database that held
 // something against a full save at its hold (checkPersistFullSave), and every
 // frame a merge installed against the recipe the merge landed it by
-// (checkMergedRecipes), and every body a merge's preparation made against
-// the one the body worker would have made of the record it installed
-// (checkPreparedBody), and fails the run if any differs. It has every share
+// (checkMergedRecipes), and fails the run if any differs. It has every share
 // of a shared value, and every cache's close, check the values the caches
 // share against their keys (verifySharedValues), and fails the run if a
 // holder changed one.
@@ -70,9 +63,6 @@ func TestMain(m *testing.M) {
 		mu            sync.Mutex
 		judged        int
 		disagreements []string
-		pools         int
-		poolDrifts    []string
-		poolChecked   time.Duration
 		classes       int
 		classDrifts   []string
 		classChecked  time.Duration
@@ -82,9 +72,6 @@ func TestMain(m *testing.M) {
 		recipes       int
 		recipeDrifts  []string
 		recipeChecked time.Duration
-		bodies        int
-		bodyDrifts    []string
-		bodyChecked   time.Duration
 		sharedChecks  int
 		sharedDrifts  []string
 		slotChecks    int
@@ -103,7 +90,7 @@ func TestMain(m *testing.M) {
 				return
 			}
 			at := time.Now()
-			err := c.verifyEqClassSlotsLocked()
+			err := c.verifyGraphLocked()
 			took := time.Since(at)
 			mu.Lock()
 			defer mu.Unlock()
@@ -126,20 +113,8 @@ func TestMain(m *testing.M) {
 			unnoted = append(unnoted, err.Error())
 		}
 	}
-	testPreparedBodies = func(res *sharedResult, env *PersistedResultEnvelope, call *ResultCall, body *storedBody, light *PersistedResultEnvelope) {
-		at := time.Now()
-		drift := checkPreparedBody(res, env, call, body, light)
-		took := time.Since(at)
-		mu.Lock()
-		defer mu.Unlock()
-		bodies++
-		bodyChecked += took
-		if drift != "" {
-			bodyDrifts = append(bodyDrifts, drift)
-		}
-	}
 	testCacheClosing = func(c *Cache) {
-		sharedErr := errors.Join(lightStoredEnvelopes.verify(), sharedPlatforms.verify())
+		sharedErr := sharedPlatforms.verify()
 		mu.Lock()
 		sharedChecks++
 		if sharedErr != nil {
@@ -147,7 +122,7 @@ func TestMain(m *testing.M) {
 		}
 		mu.Unlock()
 		at := time.Now()
-		classErr := c.verifyEqClassUses()
+		classErr := c.verifyGraph()
 		classTook := time.Since(at)
 		mu.Lock()
 		classes++
@@ -156,19 +131,6 @@ func TestMain(m *testing.M) {
 			classDrifts = append(classDrifts, classErr.Error())
 		}
 		mu.Unlock()
-		if !c.blobBacked {
-			return
-		}
-		at = time.Now()
-		err := c.VerifyPoolMeasure()
-		took := time.Since(at)
-		mu.Lock()
-		defer mu.Unlock()
-		pools++
-		poolChecked += took
-		if err != nil {
-			poolDrifts = append(poolDrifts, err.Error())
-		}
 	}
 	JudgeMergeGraphs(func(_ context.Context, j MergeGraphJudgement) {
 		mu.Lock()
@@ -202,7 +164,6 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	mu.Lock()
-	code = reportPreparedBodies(code, bodies, bodyDrifts, bodyChecked)
 	if len(recipeDrifts) > 0 {
 		fmt.Fprintf(os.Stderr, "a merged frame's recipe differed from the one its merge landed it by in %d of %d installed records, checked in %s:\n", len(recipeDrifts), recipes, recipeChecked)
 		for _, d := range recipeDrifts {
@@ -239,15 +200,6 @@ func TestMain(m *testing.M) {
 	} else {
 		fmt.Fprintf(os.Stderr, "merge graph judge: %d merges, no disagreement\n", judged)
 	}
-	if len(poolDrifts) > 0 {
-		fmt.Fprintf(os.Stderr, "the kept pool measure differed from a walk in %d of %d blob-backed caches, checked in %s:\n", len(poolDrifts), pools, poolChecked)
-		for _, d := range poolDrifts {
-			fmt.Fprintln(os.Stderr, "  "+d)
-		}
-		code = 1
-	} else {
-		fmt.Fprintf(os.Stderr, "kept pool measure: %d blob-backed caches checked in %s, none differed\n", pools, poolChecked)
-	}
 	if len(classDrifts) > 0 {
 		fmt.Fprintf(os.Stderr, "the kept uses of classes differed from a walk in %d of %d caches, checked in %s:\n", len(classDrifts), classes, classChecked)
 		for _, d := range classDrifts {
@@ -279,56 +231,13 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// reportPreparedBodies reports what checkPreparedBody found over a run, and
-// returns the run's exit code: code, or a failure if any body differed.
-func reportPreparedBodies(code, bodies int, drifts []string, checked time.Duration) int {
-	if len(drifts) == 0 {
-		fmt.Fprintf(os.Stderr, "prepared bodies: %d installed records checked in %s, none differed\n", bodies, checked)
-		return code
-	}
-	fmt.Fprintf(os.Stderr, "a body a merge's preparation made differed from the body worker's in %d of %d installed records, checked in %s:\n", len(drifts), bodies, checked)
-	for _, d := range drifts {
-		fmt.Fprintln(os.Stderr, "  "+d)
-	}
-	return 1
-}
-
-// checkPreparedBody checks a body a merge's preparation made, as the commit
-// installs it on res (testPreparedBodies), against the body the body worker
-// makes of the whole envelope env and frame call it stands for
-// (newStoredBody): the same compressed envelope, of the same JSON length,
-// with the same references, and the same light envelope. It returns what
-// differs, or "".
-func checkPreparedBody(res *sharedResult, env *PersistedResultEnvelope, call *ResultCall, body *storedBody, light *PersistedResultEnvelope) string {
-	want, err := newStoredBody(res, env, call)
-	if err != nil {
-		return fmt.Sprintf("entry %d: the body worker would fail: %v", res.id, err)
-	}
-	switch {
-	case !bytes.Equal(body.envelope(), want.envelope()):
-		got, _ := storedEnvelopeJSON(body.envelope(), int64(body.envelopeBytes))
-		worker, _ := storedEnvelopeJSON(want.envelope(), int64(want.envelopeBytes))
-		return fmt.Sprintf("entry %d: envelope %s, the body worker's %s", res.id, got, worker)
-	case body.envelopeBytes != want.envelopeBytes:
-		return fmt.Sprintf("entry %d: envelope of %d bytes, the body worker's %d", res.id, body.envelopeBytes, want.envelopeBytes)
-	case body.refs != want.refs:
-		return fmt.Sprintf("entry %d: references %v, the body worker's %v", res.id, body.refs.list(), want.refs.list())
-	case lightEnvelopeKeyOf(light) != lightEnvelopeKeyOf(sharedLightStoredEnvelope(env)):
-		return fmt.Sprintf("entry %d: another light envelope than the body worker's", res.id)
-	case body.call != call || body.holdsFrame():
-		return fmt.Sprintf("entry %d: the body isn't made with the entry's frame alone", res.id)
-	}
-	return ""
-}
-
 // checkMergedRecipes checks each frame a merge installed, under the commit's
 // hold of egraphMu (testMergedRecipes): that it keeps the recipe its merge
 // landed its record by, and that deriving the frame again, from the entries
 // its references name as the commit leaves them, gives that recipe. It
 // derives without the frames' memos and without taking egraphMu, and calls
 // none of the cache's test hooks, so what other tests observe of a merge
-// stays theirs. An input held in a stored body gives the recipe the body
-// keeps, as it does to a derivation. Requires egraphMu.
+// stays theirs. Requires egraphMu.
 func checkMergedRecipes(c *Cache, landed []mergedRecipe) []string {
 	// The walk's own memo, shared across the batch: a frame's inputs form a
 	// graph, and an input reached along two paths is hashed once.
@@ -358,14 +267,11 @@ func checkMergedRecipes(c *Cache, landed []mergedRecipe) []string {
 			if res == nil {
 				return "", fmt.Errorf("missing entry %d", ref.ResultID)
 			}
-			held := res.entryFrameLocked()
-			switch {
-			case held.call != nil:
-				return derive(held.call)
-			case held.body != nil:
-				return held.body.recipe, nil
+			frame := res.loadResultCall()
+			if frame == nil {
+				return "", fmt.Errorf("entry %d has no frame", ref.ResultID)
 			}
-			return "", fmt.Errorf("entry %d has no frame", ref.ResultID)
+			return derive(frame)
 		})
 		if err != nil {
 			return "", err

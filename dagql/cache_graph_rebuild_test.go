@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -83,56 +84,6 @@ func TestIDSetIndexCountsTheKeysEachOperationDeletes(t *testing.T) {
 	assert.Equal(t, [2]int{1, 1}, counts())
 	x.Remove(1, 10) // the last member: the key goes
 	assert.Equal(t, [2]int{2, 1}, counts())
-
-	x.Insert(2, 20)
-	x.Delete(2)
-	assert.Equal(t, [2]int{3, 1}, counts())
-	x.Delete(2) // no such key
-	assert.Equal(t, [2]int{3, 1}, counts())
-	x.Insert(3, 30)
-	x.Insert(3, 31)
-	x.Delete(3)
-	assert.Equal(t, [2]int{4, 2}, counts(), "the second member took key 3 out of the single-member map, and Delete out of the map of sets")
-
-	// Move takes a key's set to another key.
-	x = idSetIndex[uint64, uint64]{}
-	x.Insert(1, 10)
-	x.Insert(1, 11)
-	assert.Equal(t, [2]int{1, 0}, counts())
-	x.Move(1, 2)
-	assert.Equal(t, [2]int{1, 1}, counts(), "the source's set left the map of sets")
-	x.Insert(5, 50)
-	x.Move(5, 2) // a single member joins a set
-	assert.Equal(t, [2]int{2, 1}, counts())
-
-	// Rename.
-	x = idSetIndex[uint64, uint64]{}
-	x.Insert(6, 60)
-	x.Rename(6, 60, 61) // in place
-	assert.Equal(t, [2]int{0, 0}, counts())
-	x.Rename(6, 99, 62) // the key keeps its member and gains one
-	assert.Equal(t, [2]int{1, 0}, counts())
-	x.Rename(6, 61, 62) // the two members become one
-	assert.Equal(t, [2]int{1, 1}, counts())
-}
-
-// The postings of a digest count the keys they delete from each map.
-func TestDigestPostingsCountTheKeysEachOperationDeletes(t *testing.T) {
-	t.Parallel()
-	var p digestPostings
-	counts := func() [2]int { return [2]int{p.oneSlack.removed, p.restSlack.removed} }
-
-	p.Insert("d", 1)
-	p.Insert("d", 2) // the digest moves to the map of postings
-	assert.Equal(t, [2]int{1, 0}, counts())
-	p.Remove("d", 1) // and back to the map of single results
-	assert.Equal(t, [2]int{1, 1}, counts())
-	p.Remove("d", 9) // not posted
-	assert.Equal(t, [2]int{1, 1}, counts())
-	p.Remove("d", 2)
-	assert.Equal(t, [2]int{2, 1}, counts())
-	p.Remove("d", 2) // no such digest
-	assert.Equal(t, [2]int{2, 1}, counts())
 }
 
 // graphMapPointers is the identity of each map the rebuild may replace, by the
@@ -142,42 +93,19 @@ func graphMapPointers(c *Cache) map[string]uintptr {
 	defer c.egraphMu.RUnlock()
 	p := func(m any) uintptr { return reflect.ValueOf(m).Pointer() }
 	return map[string]uintptr{
-		"resultsByID":                  p(c.resultsByID),
-		"resultIndexedDigests":         p(c.resultIndexedDigests),
-		"persistedEdgesByResult":       p(c.persistedEdgesByResult),
-		"entriesByRecipe":              p(c.entriesByRecipe),
-		"egraphTerms":                  p(c.egraphTerms),
-		"termInputProvenance":          p(c.termInputProvenance),
-		"eqClassToDigests":             p(c.eqClassToDigests),
-		"egraphDigestToClass":          p(c.egraphDigestToClass),
-		"egraphResultsByDigest.one":    p(c.egraphResultsByDigest.one),
-		"egraphResultsByDigest.rest":   p(c.egraphResultsByDigest.rest),
-		"egraphTermsByTermDigest.one":  p(c.egraphTermsByTermDigest.one),
-		"egraphTermsByTermDigest.many": p(c.egraphTermsByTermDigest.many),
-		"inputEqClassToTerms.one":      p(c.inputEqClassToTerms.one),
-		"inputEqClassToTerms.many":     p(c.inputEqClassToTerms.many),
-		"outputEqClassToTerms.one":     p(c.outputEqClassToTerms.one),
-		"outputEqClassToTerms.many":    p(c.outputEqClassToTerms.many),
-		"resultOutputEqClasses.one":    p(c.resultOutputEqClasses.one),
-		"resultOutputEqClasses.many":   p(c.resultOutputEqClasses.many),
-		"outputEqClassResults.one":     p(c.outputEqClassResults.one),
-		"outputEqClassResults.many":    p(c.outputEqClassResults.many),
-		"termResults.one":              p(c.termResults.one),
-		"termResults.many":             p(c.termResults.many),
-		"resultTerms.one":              p(c.resultTerms.one),
-		"resultTerms.many":             p(c.resultTerms.many),
+		"resultsByID":            p(c.resultsByID),
+		"persistedEdgesByResult": p(c.persistedEdgesByResult),
+		"entriesByRecipe":        p(c.entriesByRecipe),
 
-		"readPlansByBucket":            p(c.reads.plansByBucket),
-		"readPlans":                    p(c.reads.plans),
-		"readTerms":                    p(c.reads.terms),
-		"readTermsByKey.one":           p(c.reads.termsByKey.one),
-		"readTermsByKey.many":          p(c.reads.termsByKey.many),
-		"readTermsByResult.one":        p(c.reads.termsByResult.one),
-		"readTermsByResult.many":       p(c.reads.termsByResult.many),
-		"readTermsBySlot.one":          p(c.reads.termsBySlot.one),
-		"readTermsBySlot.many":         p(c.reads.termsBySlot.many),
-		"readInputEqClassToTerms.one":  p(c.reads.inputEqClassToTerms.one),
-		"readInputEqClassToTerms.many": p(c.reads.inputEqClassToTerms.many),
+		"readPlansByBucket":      p(c.reads.plansByBucket),
+		"readPlans":              p(c.reads.plans),
+		"readTerms":              p(c.reads.terms),
+		"readTermsByKey.one":     p(c.reads.termsByKey.one),
+		"readTermsByKey.many":    p(c.reads.termsByKey.many),
+		"readTermsByResult.one":  p(c.reads.termsByResult.one),
+		"readTermsByResult.many": p(c.reads.termsByResult.many),
+		"readTermsBySlot.one":    p(c.reads.termsBySlot.one),
+		"readTermsBySlot.many":   p(c.reads.termsBySlot.many),
 	}
 }
 
@@ -188,79 +116,39 @@ func graphMapRemoved(c *Cache) map[string]int {
 	defer c.egraphMu.RUnlock()
 	s := c.graphSlack
 	return map[string]int{
-		"resultsByID":                  s.resultsByID.removed,
-		"resultIndexedDigests":         s.resultIndexedDigests.removed,
-		"persistedEdgesByResult":       s.persistedEdgesByResult.removed,
-		"entriesByRecipe":              s.entriesByRecipe.removed,
-		"egraphTerms":                  s.egraphTerms.removed,
-		"termInputProvenance":          s.termInputProvenance.removed,
-		"eqClassToDigests":             s.eqClassToDigests.removed,
-		"egraphDigestToClass":          s.egraphDigestToClass.removed,
-		"egraphResultsByDigest.one":    c.egraphResultsByDigest.oneSlack.removed,
-		"egraphResultsByDigest.rest":   c.egraphResultsByDigest.restSlack.removed,
-		"egraphTermsByTermDigest.one":  c.egraphTermsByTermDigest.oneSlack.removed,
-		"egraphTermsByTermDigest.many": c.egraphTermsByTermDigest.manySlack.removed,
-		"inputEqClassToTerms.one":      c.inputEqClassToTerms.oneSlack.removed,
-		"inputEqClassToTerms.many":     c.inputEqClassToTerms.manySlack.removed,
-		"outputEqClassToTerms.one":     c.outputEqClassToTerms.oneSlack.removed,
-		"outputEqClassToTerms.many":    c.outputEqClassToTerms.manySlack.removed,
-		"resultOutputEqClasses.one":    c.resultOutputEqClasses.oneSlack.removed,
-		"resultOutputEqClasses.many":   c.resultOutputEqClasses.manySlack.removed,
-		"outputEqClassResults.one":     c.outputEqClassResults.oneSlack.removed,
-		"outputEqClassResults.many":    c.outputEqClassResults.manySlack.removed,
-		"termResults.one":              c.termResults.oneSlack.removed,
-		"termResults.many":             c.termResults.manySlack.removed,
-		"resultTerms.one":              c.resultTerms.oneSlack.removed,
-		"resultTerms.many":             c.resultTerms.manySlack.removed,
+		"resultsByID":            s.resultsByID.removed,
+		"persistedEdgesByResult": s.persistedEdgesByResult.removed,
+		"entriesByRecipe":        s.entriesByRecipe.removed,
 
-		"readPlansByBucket":            c.reads.slack.plansByBucket.removed,
-		"readPlans":                    c.reads.slack.plans.removed,
-		"readTerms":                    c.reads.slack.terms.removed,
-		"readTermsByKey.one":           c.reads.termsByKey.oneSlack.removed,
-		"readTermsByKey.many":          c.reads.termsByKey.manySlack.removed,
-		"readTermsByResult.one":        c.reads.termsByResult.oneSlack.removed,
-		"readTermsByResult.many":       c.reads.termsByResult.manySlack.removed,
-		"readTermsBySlot.one":          c.reads.termsBySlot.oneSlack.removed,
-		"readTermsBySlot.many":         c.reads.termsBySlot.manySlack.removed,
-		"readInputEqClassToTerms.one":  c.reads.inputEqClassToTerms.oneSlack.removed,
-		"readInputEqClassToTerms.many": c.reads.inputEqClassToTerms.manySlack.removed,
+		"readPlansByBucket":      c.reads.slack.plansByBucket.removed,
+		"readPlans":              c.reads.slack.plans.removed,
+		"readTerms":              c.reads.slack.terms.removed,
+		"readTermsByKey.one":     c.reads.termsByKey.oneSlack.removed,
+		"readTermsByKey.many":    c.reads.termsByKey.manySlack.removed,
+		"readTermsByResult.one":  c.reads.termsByResult.oneSlack.removed,
+		"readTermsByResult.many": c.reads.termsByResult.manySlack.removed,
+		"readTermsBySlot.one":    c.reads.termsBySlot.oneSlack.removed,
+		"readTermsBySlot.many":   c.reads.termsBySlot.manySlack.removed,
 	}
 }
 
-// graphContents is what each map of the graph holds, as plain values to compare:
-// each index's members by key, and each posting's results by digest.
+// graphContents is what each map holds, as plain values to compare, and what the
+// e-graph has beside them.
 func graphContents(c *Cache) map[string]any {
 	c.egraphMu.RLock()
 	defer c.egraphMu.RUnlock()
-	postings := map[string][]sharedResultID{}
-	for dig := range c.egraphResultsByDigest.Digests() {
-		postings[dig] = slices.Sorted(c.egraphResultsByDigest.Items(dig))
-	}
 	return map[string]any{
-		"resultsByID":             maps.Clone(c.resultsByID),
-		"resultIndexedDigests":    maps.Clone(c.resultIndexedDigests),
-		"persistedEdgesByResult":  maps.Clone(c.persistedEdgesByResult),
-		"entriesByRecipe":         maps.Clone(c.entriesByRecipe),
-		"egraphTerms":             maps.Clone(c.egraphTerms),
-		"termInputProvenance":     maps.Clone(c.termInputProvenance),
-		"eqClassToDigests":        maps.Clone(c.eqClassToDigests),
-		"egraphDigestToClass":     maps.Clone(c.egraphDigestToClass),
-		"egraphResultsByDigest":   postings,
-		"egraphTermsByTermDigest": idSetIndexMembers(&c.egraphTermsByTermDigest),
-		"inputEqClassToTerms":     idSetIndexMembers(&c.inputEqClassToTerms),
-		"outputEqClassToTerms":    idSetIndexMembers(&c.outputEqClassToTerms),
-		"resultOutputEqClasses":   idSetIndexMembers(&c.resultOutputEqClasses),
-		"outputEqClassResults":    idSetIndexMembers(&c.outputEqClassResults),
-		"termResults":             idSetIndexMembers(&c.termResults),
-		"resultTerms":             idSetIndexMembers(&c.resultTerms),
+		"graph":                  graphFactsForTest(c),
+		"resultsByID":            maps.Clone(c.resultsByID),
+		"persistedEdgesByResult": maps.Clone(c.persistedEdgesByResult),
+		"entriesByRecipe":        maps.Clone(c.entriesByRecipe),
 
-		"readPlansByBucket":       maps.Clone(c.reads.plansByBucket),
-		"readPlans":               maps.Clone(c.reads.plans),
-		"readTerms":               maps.Clone(c.reads.terms),
-		"readTermsByKey":          idSetIndexMembers(&c.reads.termsByKey),
-		"readTermsByResult":       idSetIndexMembers(&c.reads.termsByResult),
-		"readTermsBySlot":         idSetIndexMembers(&c.reads.termsBySlot),
-		"readInputEqClassToTerms": idSetIndexMembers(&c.reads.inputEqClassToTerms),
+		"readPlansByBucket": maps.Clone(c.reads.plansByBucket),
+		"readPlans":         maps.Clone(c.reads.plans),
+		"readTerms":         maps.Clone(c.reads.terms),
+		"readTermsByKey":    idSetIndexMembers(&c.reads.termsByKey),
+		"readTermsByResult": idSetIndexMembers(&c.reads.termsByResult),
+		"readTermsBySlot":   idSetIndexMembers(&c.reads.termsBySlot),
 	}
 }
 
@@ -341,42 +229,19 @@ func graphMapLengths(c *Cache) map[string]int {
 	c.egraphMu.RLock()
 	defer c.egraphMu.RUnlock()
 	return map[string]int{
-		"resultsByID":                  len(c.resultsByID),
-		"resultIndexedDigests":         len(c.resultIndexedDigests),
-		"persistedEdgesByResult":       len(c.persistedEdgesByResult),
-		"entriesByRecipe":              len(c.entriesByRecipe),
-		"egraphTerms":                  len(c.egraphTerms),
-		"termInputProvenance":          len(c.termInputProvenance),
-		"eqClassToDigests":             len(c.eqClassToDigests),
-		"egraphDigestToClass":          len(c.egraphDigestToClass),
-		"egraphResultsByDigest.one":    len(c.egraphResultsByDigest.one),
-		"egraphResultsByDigest.rest":   len(c.egraphResultsByDigest.rest),
-		"egraphTermsByTermDigest.one":  len(c.egraphTermsByTermDigest.one),
-		"egraphTermsByTermDigest.many": len(c.egraphTermsByTermDigest.many),
-		"inputEqClassToTerms.one":      len(c.inputEqClassToTerms.one),
-		"inputEqClassToTerms.many":     len(c.inputEqClassToTerms.many),
-		"outputEqClassToTerms.one":     len(c.outputEqClassToTerms.one),
-		"outputEqClassToTerms.many":    len(c.outputEqClassToTerms.many),
-		"resultOutputEqClasses.one":    len(c.resultOutputEqClasses.one),
-		"resultOutputEqClasses.many":   len(c.resultOutputEqClasses.many),
-		"outputEqClassResults.one":     len(c.outputEqClassResults.one),
-		"outputEqClassResults.many":    len(c.outputEqClassResults.many),
-		"termResults.one":              len(c.termResults.one),
-		"termResults.many":             len(c.termResults.many),
-		"resultTerms.one":              len(c.resultTerms.one),
-		"resultTerms.many":             len(c.resultTerms.many),
+		"resultsByID":            len(c.resultsByID),
+		"persistedEdgesByResult": len(c.persistedEdgesByResult),
+		"entriesByRecipe":        len(c.entriesByRecipe),
 
-		"readPlansByBucket":            len(c.reads.plansByBucket),
-		"readPlans":                    len(c.reads.plans),
-		"readTerms":                    len(c.reads.terms),
-		"readTermsByKey.one":           len(c.reads.termsByKey.one),
-		"readTermsByKey.many":          len(c.reads.termsByKey.many),
-		"readTermsByResult.one":        len(c.reads.termsByResult.one),
-		"readTermsByResult.many":       len(c.reads.termsByResult.many),
-		"readTermsBySlot.one":          len(c.reads.termsBySlot.one),
-		"readTermsBySlot.many":         len(c.reads.termsBySlot.many),
-		"readInputEqClassToTerms.one":  len(c.reads.inputEqClassToTerms.one),
-		"readInputEqClassToTerms.many": len(c.reads.inputEqClassToTerms.many),
+		"readPlansByBucket":      len(c.reads.plansByBucket),
+		"readPlans":              len(c.reads.plans),
+		"readTerms":              len(c.reads.terms),
+		"readTermsByKey.one":     len(c.reads.termsByKey.one),
+		"readTermsByKey.many":    len(c.reads.termsByKey.many),
+		"readTermsByResult.one":  len(c.reads.termsByResult.one),
+		"readTermsByResult.many": len(c.reads.termsByResult.many),
+		"readTermsBySlot.one":    len(c.reads.termsBySlot.one),
+		"readTermsBySlot.many":   len(c.reads.termsBySlot.many),
 	}
 }
 
@@ -427,8 +292,6 @@ func TestSessionEndCountsRemovalsAndRebuildsNothing(t *testing.T) {
 
 	removed := graphMapRemoved(c)
 	assert.Assert(t, removed["resultsByID"] >= removalsFixtureGone, "resultsByID lost %d keys", removed["resultsByID"])
-	assert.Assert(t, removed["resultTerms.one"] >= removalsFixtureGone, "resultTerms lost %d keys", removed["resultTerms.one"])
-	assert.Assert(t, removed["egraphTerms"] >= removalsFixtureGone, "egraphTerms lost %d keys", removed["egraphTerms"])
 	assert.DeepEqual(t, f.before, graphMapPointers(c))
 	assert.Equal(t, 0, len(rebuilt))
 }
@@ -456,7 +319,7 @@ func TestRebuildKeepsEveryLookupAndReplacesTheMapsThatLostKeys(t *testing.T) {
 		due[m.name] = m.due()
 	}
 	c.egraphMu.RUnlock()
-	assert.Assert(t, due["resultsByID"] && due["resultTerms.one"] && due["egraphTerms"], "the lost results leave their maps due: %v", due)
+	assert.Assert(t, due["resultsByID"], "the lost results leave their maps due: %v", due)
 
 	before := graphContents(c)
 	report := c.rebuildGraphMaps(ctx)
@@ -482,8 +345,7 @@ func TestRebuildKeepsEveryLookupAndReplacesTheMapsThatLostKeys(t *testing.T) {
 	c.egraphMu.RLock()
 	for _, id := range f.kept {
 		assert.Assert(t, c.resultsByID[id] != nil, "result %d is not found by its number", id)
-		assert.Assert(t, c.resultTerms.Size(id) > 0, "result %d has no term", id)
-		assert.Assert(t, c.resultOutputEqClasses.Size(id) > 0, "result %d has no output class", id)
+		assert.Assert(t, c.classOfEntryLocked(id) != 0, "result %d has no class", id)
 	}
 	c.egraphMu.RUnlock()
 
@@ -506,7 +368,7 @@ func TestRebuildKeepsEveryLookupAndReplacesTheMapsThatLostKeys(t *testing.T) {
 // tables of their peak, and a prune copies each that lost enough keys.
 func TestRebuildReplacesTheMapsOfTheReadIndexThatLostKeys(t *testing.T) {
 	t.Parallel()
-	ctx, c := storedPartTestCache(t)
+	ctx, c := bareTestCache(t)
 	c.egraphMu.Lock()
 	c.initEgraphLocked()
 	h := &readIndexTest{t: t, ctx: ctx, c: c}
@@ -526,7 +388,7 @@ func TestRebuildReplacesTheMapsOfTheReadIndexThatLostKeys(t *testing.T) {
 
 	lost := []string{
 		"readPlansByBucket", "readPlans", "readTerms",
-		"readTermsByKey.one", "readTermsByResult.one", "readTermsBySlot.one", "readInputEqClassToTerms.one",
+		"readTermsByKey.one", "readTermsByResult.one", "readTermsBySlot.one",
 	}
 	removed, lengths := graphMapRemoved(c), graphMapLengths(c)
 	for _, name := range lost {
@@ -598,7 +460,7 @@ func TestRebuildStopsWhenItsContextEnds(t *testing.T) {
 	report := c.rebuildGraphMaps(ctx)
 	assert.Equal(t, 1, holds)
 	assert.Equal(t, 1, report.Maps)
-	assert.Assert(t, graphMapRemoved(c)["resultsByID"] > 0 || graphMapRemoved(c)["resultTerms.one"] > 0, "the maps it did not reach keep their counts")
+	assert.Assert(t, graphMapRemoved(c)["resultsByID"] > 0 || graphMapRemoved(c)["entriesByRecipe"] > 0, "the maps it did not reach keep their counts")
 }
 
 // A metadata prune that removes roots rebuilds the maps that lost enough keys:
@@ -784,4 +646,15 @@ func TestCopyMapAtLengthReturnsWhatTheDeletedKeysLeft(t *testing.T) {
 		kept, n, grown, held, fresh, freed, time.Since(started))
 	assert.Assert(t, float64(held) < 1.2*float64(fresh), "the copy holds %d bytes and a map at its length takes %d", held, fresh)
 	assert.Assert(t, freed > (layout.Bytes(n)-fresh)/2, "the copy freed %d bytes of the %d the grown map had over its length", freed, layout.Bytes(n)-fresh)
+}
+
+func idSetIndexMembers[K comparable, V cmp.Ordered](x *idSetIndex[K, V]) map[K][]V {
+	out := make(map[K][]V, len(x.one)+len(x.many))
+	for k := range x.one {
+		out[k] = slices.Collect(x.Items(k))
+	}
+	for k := range x.many {
+		out[k] = slices.Collect(x.Items(k))
+	}
+	return out
 }

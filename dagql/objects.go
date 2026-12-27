@@ -1179,8 +1179,8 @@ type FieldSpec struct {
 	// from a clock or a random id, or from the engine's own state. Another
 	// cache's run of such a call is then the same result as this cache's own
 	// wherever their inputs are, and the next run gives the content a stored
-	// run has: a stored value over it goes out without its content
-	// (entryCanDifferLocked). A call that runs a process or a module's code
+	// run has: the remote cache sends a stored value over it without its
+	// content. A call that runs a process or a module's code
 	// doesn't follow from its inputs. It may read from outside the engine only
 	// content addressed by a hash its key holds, such as a commit, blob ids or
 	// an image digest, or select a call that does and return that call's own

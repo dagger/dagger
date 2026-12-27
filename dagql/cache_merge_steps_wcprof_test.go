@@ -21,13 +21,13 @@ import (
 // as the commit lets it go, so that a long hold can be told by its steps.
 func TestMergeCommitRecordsItsSteps(t *testing.T) {
 	bundle := splitTestSource(t)
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	p, err := cloud.PrepareValueMerge(ctx, "cache-a", bundle)
+	ctx, engine := bareTestCache(t)
+	p, err := engine.PrepareValueMerge(ctx, cloudCacheID, bundle)
 	require.NoError(t, err)
 
 	rec := wcprof.NewRecorder(1 << 16)
 	t.Cleanup(wcprof.SetActiveForTest(rec, true))
-	reply, err := cloud.CommitValueMerge(ctx, p)
+	reply, err := engine.CommitValueMerge(ctx, p)
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 

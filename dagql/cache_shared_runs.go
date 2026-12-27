@@ -400,7 +400,8 @@ func (c *Cache) confirmSharedCandidates(ctx context.Context, sessionID string, r
 // join by its self digest, because its own digests find an entry or one of its
 // inputs has no equivalence class. The caller holds the graph lock.
 func (c *Cache) callJoinClassesLocked(req *CallRequest, id requestIdentity, nowUnix int64) (classes []eqClassID, ok bool) {
-	if match := c.lookupMatchForDigestsLocked(id.recipe, req.ResultCall.ExtraDigests, nowUnix); match.candidates != nil && !match.candidates.Empty() {
+	// Whether a digest finds a result, for whichever session.
+	if match := c.lookupMatchForDigestsLocked("", id.recipe, req.ResultCall.ExtraDigests, nowUnix); match.hit != nil || len(match.passed) > 0 {
 		return nil, false
 	}
 	classes, missing := c.termInputClassesLocked(id.inputs)
@@ -416,8 +417,7 @@ func (c *Cache) termJoinHoldsLocked(classes []eqClassID, oc *ongoingCall) bool {
 		return false
 	}
 	for i, input := range oc.termInputs {
-		classID, ok := c.egraphDigestToClass[input.String()]
-		if !ok || c.eqClassRootLocked(classID) != classes[i] {
+		if c.graph.Find(input) != classes[i] {
 			return false
 		}
 	}

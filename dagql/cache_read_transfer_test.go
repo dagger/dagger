@@ -57,8 +57,8 @@ func (h *readTransferTest) index(own bool, answer string, edit ...func(*ReadReco
 	rec := ReadRecord{
 		BaseSelfDigest:   h.base,
 		Plan:             h.plan,
-		NonRevInputEqIDs: []eqClassID{h.a.ensureEqClassForDigestLocked(h.ctx, h.inputDigest)},
-		AnswerEqIDs:      []eqClassID{h.a.ensureEqClassForDigestLocked(h.ctx, readTransferAnswer(answer))},
+		NonRevInputEqIDs: []eqClassID{h.a.classForTest(h.inputDigest)},
+		AnswerEqIDs:      []eqClassID{h.a.classForTest(readTransferAnswer(answer))},
 		OwnCall:          own,
 	}
 	for _, e := range edit {
@@ -152,7 +152,7 @@ func TestTheReadsOfCallsThatReturnedAnEntryTravelWithIt(t *testing.T) {
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	steps, err := encodeReadPlan(h.plan)
 	require.NoError(t, err)
-	sent := id.transferred(bundle.Values[0].Ordinal)
+	sent := TransferredCall{Value: bundle.Values[0].Ordinal, Self: id.self, Recipe: id.recipe, Extras: id.extras, Field: id.field}
 	for _, in := range id.inputs {
 		bundle.InputDigests = append(bundle.InputDigests, []string{in.String()})
 		sent.Inputs = append(sent.Inputs, len(bundle.InputDigests))
@@ -446,6 +446,8 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	h := newReadTransferTest(t)
 	manifest := call.ExtraDigest{Digest: digest.FromString("manifest"), Label: call.ExtraDigestLabelManifest}
 	content := call.ExtraDigest{Digest: digest.FromString("content"), Label: call.ExtraDigestLabelContent}
+	entryManifest := call.ExtraDigest{Digest: digest.FromString("the entry's manifest"), Label: call.ExtraDigestLabelManifest}
+	entryContent := call.ExtraDigest{Digest: digest.FromString("the entry's content"), Label: call.ExtraDigestLabelContent}
 	now := time.Now().Unix()
 
 	// a class no entry holds has its digests, those with a label first
@@ -453,40 +455,31 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	recipe, err := recipeDigestForCachedResult(h.a, h.input.cacheSharedResult().id, map[sharedResultID]struct{}{})
 	require.NoError(t, err)
 	h.a.egraphMu.Lock()
-	scalarClass := h.a.ensureEqClassForDigestLocked(h.ctx, readTransferAnswer("scalar"))
-	scalar = h.a.captureReadClassLocked(scalarClass, now)
-	class := h.a.ensureEqClassForDigestLocked(h.ctx, digest.FromString("recipe-0").String())
-	for i := 1; i < 20; i++ {
-		h.a.mergeEqClassesLocked(h.ctx, class, h.a.ensureEqClassForDigestLocked(h.ctx, digest.FromString("recipe-"+string(rune('a'+i))).String()))
+	scalar = h.a.captureReadClassLocked(h.a.classForTest(readTransferAnswer("scalar")), now)
+	var recipes []string
+	for i := range 20 {
+		recipes = append(recipes, digest.FromString("recipe-"+string(rune('a'+i))).String())
 	}
-	root := h.a.eqClassRootLocked(class)
-	h.a.eqClassExtraDigests[root] = withExtraDigests(h.a.eqClassExtraDigests[root], content, manifest)
-	noMember = h.a.captureReadClassLocked(root, now)
+	// an entry gave the class its labeled digests, and is gone
+	h.a.classForTest(recipes...)
+	gone := &sharedResult{id: h.a.takeResultIDs(1)}
+	h.a.putResultLocked(gone)
+	h.a.teachGraphLocked(gone, graphCall(digest.Digest(recipes[0]), []call.ExtraDigest{content, manifest}, "", nil, nil))
+	h.a.removeResultFromEgraphLocked(h.ctx, gone)
+	noMember = h.a.captureReadClassLocked(h.a.classOfDigestLocked(recipes[0]), now)
 	// the class of an entry has its recipe's digest and the labeled digests
-	inputClass := h.a.eqClassRootLocked(h.a.egraphDigestToClass[recipe.String()])
-	h.a.eqClassExtraDigests[inputClass] = withExtraDigests(h.a.eqClassExtraDigests[inputClass], content, manifest)
-	member = h.a.captureReadClassLocked(inputClass, now)
+	entry := h.input.cacheSharedResult()
+	h.a.teachGraphLocked(entry, graphCall(recipe, []call.ExtraDigest{entryContent, entryManifest}, "", nil, nil))
+	member = h.a.captureReadClassLocked(h.a.classOfEntryLocked(entry.id), now)
 	h.a.egraphMu.Unlock()
 
-	digestsOf := func(class capturedClass, first string) ([]string, int) { return class.digests(h.a, first) }
-	digests, left := digestsOf(scalar, "")
-	require.Equal(t, []string{readTransferAnswer("scalar")}, digests)
-	require.Zero(t, left)
+	require.Equal(t, []string{readTransferAnswer("scalar")}, scalar.digests(h.a))
 	// The class has twenty digests and two labeled ones.
-	digests, left = digestsOf(noMember, "")
+	digests := noMember.digests(h.a)
 	require.Len(t, digests, maxClassDigests)
 	require.Equal(t, []string{manifest.Digest.String(), content.Digest.String()}, digests[:2], "the manifest digest first, then the content digest")
-	require.Equal(t, 22-maxClassDigests, left)
-	named := readTransferAnswer("the input's own")
-	digests, left = digestsOf(noMember, named)
-	require.Len(t, digests, maxClassDigests)
-	require.Equal(t, []string{named, manifest.Digest.String()}, digests[:2], "the digest a call names its input by goes first")
-	require.Equal(t, 23-maxClassDigests, left)
-
-	digests, left = digestsOf(member, "")
-	require.Equal(t, []string{recipe.String(), manifest.Digest.String(), content.Digest.String()}, digests,
+	require.Equal(t, []string{recipe.String(), entryManifest.Digest.String(), entryContent.Digest.String()}, member.digests(h.a),
 		"the recipe digest, which names the entry as an answer, then the manifest digest and the content digest")
-	require.Zero(t, left)
 }
 
 // The class of an answer that is an entry of a call with a manifest digest and
@@ -527,7 +520,7 @@ func TestTheManifestDigestOfAnAnswerWithNoContentDigestTravelsWithTheRecord(t *t
 	require.NoError(t, err)
 	require.Equal(t, recipe.String(), answer)
 	h.index(true, "unused", func(rec *ReadRecord) {
-		rec.AnswerEqIDs = []eqClassID{h.a.ensureEqClassForDigestLocked(h.ctx, answer)}
+		rec.AnswerEqIDs = []eqClassID{h.a.classForTest(answer)}
 	})
 
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)

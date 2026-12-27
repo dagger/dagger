@@ -164,13 +164,6 @@ func (transferTestCodec) ValidateForeign(v PersistedPayloadVisit) error {
 // how often the cache decodes its records, beside other tests in parallel.
 var transferTestMapped sync.Map // text → *atomic.Int64
 
-// transferTestMappedCount is how many payloads of the text the codec has
-// mapped to their parts.
-func transferTestMappedCount(text string) int64 {
-	n, _ := transferTestMapped.LoadOrStore(text, new(atomic.Int64))
-	return n.(*atomic.Int64).Load()
-}
-
 func (transferTestCodec) MapSnapshotParts(v PersistedPayloadVisit) ([]CapturedCodecOutput, error) {
 	if steps := transferTestCodecSteps.Load(); steps != nil {
 		(*steps)("map", v)
@@ -205,7 +198,7 @@ func exportTestBundle(t testing.TB, ctx context.Context, c *Cache, roots ...AnyR
 }
 
 // cloudTestBundle exports roots from c and sends each offer on a row of the
-// bundle as the Cloud sends a part it stores (StoredBundle): as that row's
+// bundle as the Cloud sends a part it stores: as that row's
 // output, with its owner, and the rows its owner and its Services name in the
 // bundle, beside the roots' closure rather than as roots. An engine's export
 // carries no offers, so a test of what an engine does with an offer it is
@@ -498,11 +491,9 @@ func TestValueTransferReferences(t *testing.T) {
 		_, err = c.MergeValues(cctx, cloudCacheID, withExtra)
 		require.NoError(t, err)
 		c.egraphMu.RLock()
-		class, known := c.egraphDigestToClass[extra.String()]
-		results := c.outputEqClassResults.Size(c.eqClassRootLocked(class))
+		results := slices.Collect(c.entriesOfClassLocked(c.classOfDigestLocked(extra.String())))
 		c.egraphMu.RUnlock()
-		require.True(t, known)
-		require.Equal(t, 1, results)
+		require.Len(t, results, 1)
 	})
 }
 
@@ -525,7 +516,7 @@ func TestValueTransferImportPublication(t *testing.T) {
 		require.ErrorIs(t, err, injected)
 		require.Empty(t, b.resultsByID)
 		require.Empty(t, b.persistedEdgesByResult)
-		require.Empty(t, b.eqClassToDigests)
+		require.Zero(t, b.graph.Stats().Classes)
 	})
 	for _, committed := range []bool{false, true} {
 		name := "before commit"

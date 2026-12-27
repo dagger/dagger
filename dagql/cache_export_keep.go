@@ -181,8 +181,8 @@ func (capture *HeldCapturedClosure) prefixParts(walkedBy func(snapshotID string)
 }
 
 // neededRows marks, by index in the capture's order, the rows its bundle
-// stands on, whatever else it carries (neededBundleRows does so of a built
-// bundle), and returns by row the rows its outputs' owners name. It does so
+// stands on, whatever else it carries, and returns by row the rows its
+// outputs' owners name. It does so
 // before the chains are built, so before it knows which parts become
 // prefixes of them: of the parts on a snapshot a chain walked (walkedBy, the
 // snapshots it names), it takes every one a prefix may stand for, and no part
@@ -288,13 +288,34 @@ func (capture *HeldCapturedClosure) rowGraph(outputOwners map[sharedResultID][]u
 	return graph
 }
 
+// keptAllUnreached is why an export left out none of the known rows though it
+// could have (ExportedValues.KeptEveryRow): a needed row isn't reached through
+// the kept links.
+const keptAllUnreached = "unreached"
+
 // keepRows leaves out of the capture the known rows nothing in its bundle
-// stands on, and renumbers the rest, as keepNeededRows does of a built bundle
-// (it decides with the same code, over the graph of the capture's rows), and
-// releases the ownership it held of the rows it left out. It returns how many
-// it left out and, when it leaves out none though it could have, why: a bug
-// (keptAllUnreached). Each held row it keeps goes with the rows it links to
-// (heldRowLinks) instead of its dependencies.
+// stands on, renumbers the rest, and releases the ownership it held of the rows
+// it left out. It returns how many it left out and, when it leaves out none
+// though it could have, why (keptAllUnreached). A reason is a bug: a bundle
+// the merge would accept reaches every row it carries from its roots, every
+// needed row through links that keep it. A test decides the same of a built
+// bundle, with the same code over the bundle's graph, and compares the two.
+//
+// A row is needed when it is a root, a row the bundle carries in full, a
+// row an output sits on, or one named by an output's owner or services, or
+// by a full row's dependencies or its offers' owners and services
+// (neededRows). The bundle carries the needed rows only. A held row that isn't
+// needed goes, with nothing needed below it or as a link on the way down to a
+// part or a new row: a needed held row above links past it to the needed rows
+// below (heldRowLinks), so that the bundle stays a closure of its roots, each
+// root reaching every needed row it reached. A held row with nothing needed
+// below it goes with no links, standing for its closure, as a held row does
+// in an export that selects no parts. A held row's links name no
+// dependencies of the recipient's entry: the recipient keeps its own, and
+// checks each held row the bundle carries against its own copy. The rows a
+// held row stands for this way, and those a link went past, aren't checked
+// there, so a copy of one that has expired on the recipient stays so until
+// a bundle carries the row as needed or in full.
 func (capture *HeldCapturedClosure) keepRows(ctx context.Context, needed []bool, outputOwners map[sharedResultID][]uint64) (int, string) {
 	graph := capture.rowGraph(outputOwners)
 	links := heldRowLinks(graph, needed)

@@ -442,9 +442,12 @@ func VisitPersistedRow(visit PersistedRefVisitor, kind PersistedRefKind, path Pe
 	if ref.ResultID == 0 {
 		return false, fmt.Errorf("persisted reference %s: replaced row %d with zero", path, *id)
 	}
-	changed := ref.ResultID != *id
+	if ref.ResultID == *id {
+		// Nothing is written then: a visitor that only checks reads what others read too.
+		return false, nil
+	}
 	*id = ref.ResultID
-	return changed, nil
+	return true, nil
 }
 
 // VisitPersistedCallID reports the row reference inside a handle-form typed
@@ -508,7 +511,9 @@ func VisitPersistedSnapshotRoles(visit PersistedRefVisitor, kind PersistedRefKin
 		if ref.RefKey == "" {
 			return fmt.Errorf("persisted snapshot role %q: replaced identity with empty key", links[i].Role)
 		}
-		links[i].RefKey = ref.RefKey
+		if ref.RefKey != links[i].RefKey {
+			links[i].RefKey = ref.RefKey
+		}
 	}
 	return nil
 }

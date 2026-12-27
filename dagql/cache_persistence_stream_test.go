@@ -145,5 +145,7 @@ func TestCachePersistenceFailedSaveKeepsPreviousSave(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, fixed, len(saved))
 	require.NotEqual(t, saved, fixed)
-	require.Equal(t, len(values), cache.PersistedWritten(), "every value's record changed")
+	read := cache.readGraphAs(workUpkeep)
+	defer read.Unlock()
+	require.Equal(t, len(values), cache.persistedWritten, "every value's record changed")
 }

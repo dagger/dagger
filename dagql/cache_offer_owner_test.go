@@ -52,10 +52,9 @@ func TestValueTransferOfferCopyFailure(t *testing.T) {
 }
 
 // A copied offer equals the original and shares its chain's layers and
-// nothing else, whatever fields its types gain: StoredBundle relocates the
-// copy of a stored part and removes its addresses and renewal key, and
-// neither may reach the part. An offered layer is never written after it's
-// built, so copies share the layers, which are most of an offer.
+// nothing else, whatever fields its types gain: a merge relocates the
+// copies, which may not reach the offers. An offered layer is never written
+// after it's built, so copies share the layers, which are most of an offer.
 func TestClonePartOffersShareOnlyLayers(t *testing.T) {
 	var offer PersistedPartOffer
 	fillCloneTestValue(reflect.ValueOf(&offer).Elem())

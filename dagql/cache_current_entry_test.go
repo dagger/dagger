@@ -1136,8 +1136,8 @@ func TestCachePublicationReplacementIsReported(t *testing.T) {
 }
 
 // A cached nil result has neither a value nor an envelope, but it is a value:
-// the Cloud holding it does not make it an entry known only through holdings.
-// Only another engine cache's holding does.
+// the Cloud holding it does not make it an entry known only through engines'
+// copies. Only a pin does.
 func TestCacheNilResultWithACloudHoldingIsStillServed(t *testing.T) {
 	t.Parallel()
 

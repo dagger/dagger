@@ -149,7 +149,7 @@ func (c *Cache) readPlansForDigestsLocked(base digest.Digest, nonRev []string) [
 func (c *Cache) classesOfDigestsLocked(digests []string) []eqClassID {
 	ids := make([]eqClassID, len(digests))
 	for i, dig := range digests {
-		ids[i] = c.egraphDigestToClass[dig]
+		ids[i] = c.classOfDigestLocked(dig)
 	}
 	return ids
 }

@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/opencontainers/go-digest"
 	"gotest.tools/v3/assert"
 	"gotest.tools/v3/assert/cmp"
 )
@@ -39,23 +41,28 @@ func TestCacheMetadataEstimateFormula(t *testing.T) {
 		1: {id: 1},
 		2: {id: 2},
 	}
-	c.egraphTerms = map[egraphTermID]*egraphTerm{
-		1: {},
-		2: {},
-		3: {},
+	// Three calls, two of which gave the first result, each over an input of
+	// its own.
+	for i, gave := range []egraph.EntryID{1, 1, 2} {
+		c.graph.PutEntry(egraph.Entry{ID: gave, Value: egraph.Never})
+		c.graph.Teach(gave, &egraph.Call{
+			Key:    digest.FromString(fmt.Sprint("result ", gave)),
+			Self:   digest.FromString("self"),
+			Inputs: []egraph.Input{{Digest: digest.FromString(fmt.Sprint("input ", i))}},
+		}, 1)
 	}
-	c.egraphParents = make([]eqClassID, 6)
 
 	want := CacheMetadataEstimate{
 		ResultCount:    2,
 		TermCount:      3,
 		ClassSlotCount: 5,
+		DigestCount:    5,
 		EstimatedBytes: 2*cacheMetadataResultEstimatedBytes +
 			3*cacheMetadataTermEstimatedBytes +
-			5*cacheMetadataClassSlotEstimatedBytes,
+			5*cacheMetadataClassSlotEstimatedBytes +
+			5*cacheMetadataDigestEstimatedBytes,
 	}
 	want.GraphMapEntries[graphMapIndexForTest(t, "resultsByID")] = 2
-	want.GraphMapEntries[graphMapIndexForTest(t, "egraphTerms")] = 3
 	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(0), want)
 
 	base := CacheMetadataEstimate{ResultCount: 2, TermCount: 3, ClassSlotCount: 5}
@@ -139,7 +146,7 @@ func TestCacheMetadataEstimateCountsTheDigestsOfTheDigestIndex(t *testing.T) {
 	}
 	estimate := c.MetadataEstimate()
 	c.egraphMu.RLock()
-	indexed := len(c.egraphDigestToClass)
+	indexed := c.graph.Stats().Digests
 	c.egraphMu.RUnlock()
 	assert.Assert(t, indexed >= 5)
 	assert.Equal(t, indexed, estimate.DigestCount)
@@ -316,7 +323,7 @@ func TestCachePruneMetadataEstimateSkipsPhysicalMeasurementAndUsesColdOrder(t *t
 		assert.Equal(t, "", res.entry.ID)
 		assert.Equal(t, "", res.entry.Description)
 		assert.Equal(t, "", res.entry.DagqlCall)
-		assert.Assert(t, !res.frame.ok())
+		assert.Assert(t, res.frame == nil)
 		assert.Equal(t, 0, len(res.usageIdentities))
 	}
 
@@ -555,56 +562,6 @@ func TestPrunePlanPrefix(t *testing.T) {
 			assert.Equal(t, tc.collected, collected)
 		})
 	}
-}
-
-// Classes that ended since the last collection hold no entry, and a metadata
-// prune frees them before its estimate counts them: freeing them alone can
-// bring the estimate to the maximum, and then nothing is evicted.
-func TestCachePruneMetadataEstimateFreesEndedClassesBeforeEvicting(t *testing.T) {
-	t.Parallel()
-
-	ctx := cacheTestContext(t.Context())
-	var snapshotGCCalls atomic.Int64
-	c, err := NewCache(ctx, "", nil, func(context.Context) error {
-		snapshotGCCalls.Add(1)
-		return nil
-	})
-	assert.NilError(t, err)
-	call := cacheTestIntCall("metadata-prune-ended-classes-only")
-	res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: call, IsPersistable: true}, func(context.Context) (AnyResult, error) {
-		return cacheTestIntResult(call, 1), nil
-	})
-	assert.NilError(t, err)
-	cacheTestReleaseSession(t, c, ctx)
-
-	c.egraphMu.Lock()
-	for i := range 3 {
-		c.ensureEqClassForDigestLocked(ctx, fmt.Sprintf("metadata-prune-dead-class-%d", i))
-	}
-	c.egraphMu.Unlock()
-
-	before := c.MetadataEstimate()
-	// Freeing an ended class frees its slot and its digest's entries. The pass
-	// stops at the estimate only when the structures that the results could still
-	// make would not put it over the maximum, so the maximum has their room.
-	c.egraphMu.RLock()
-	stateRoom := c.stateUpperBoundLocked()
-	c.egraphMu.RUnlock()
-	freed := before.EstimatedBytes - 3*(cacheMetadataClassSlotEstimatedBytes+cacheMetadataDigestEstimatedBytes)
-	maximum := freed + stateRoom
-	report, err := c.PruneMetadataEstimate(ctx, maximum, maximum-1)
-	assert.NilError(t, err)
-	assert.Equal(t, freed, report.Before.EstimatedBytes)
-	assert.Assert(t, !report.Triggered)
-	assert.Equal(t, 0, report.CandidateCount)
-	assert.Equal(t, 0, report.PlannedRootCount)
-	assert.Equal(t, 0, report.RemovedPersistedRootCount)
-	assert.Equal(t, int64(0), snapshotGCCalls.Load())
-
-	c.egraphMu.RLock()
-	_, present := c.resultsByID[res.cacheSharedResult().id]
-	c.egraphMu.RUnlock()
-	assert.Assert(t, present)
 }
 
 func TestCachePruneMetadataEstimateMarksReleaseAndSnapshotGCContext(t *testing.T) {

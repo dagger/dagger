@@ -645,8 +645,9 @@ retain reuse entries and remain reusable while present.
 A clean shutdown can preserve typed results without releasing their process-local
 refs. Leases from `newResourcePin` carry `dagger.io/snapshot-transfer=true`.
 At server startup, after `NewCache` restores durable owners and reports no reset,
-`ReleaseTransferLeasesAfterRestart` removes exactly those marked leases before
-new transfers can start. The previous process no longer owns their Go refs.
+`ReleaseLeasesAfterRestart` removes those marked leases, with the operation and
+image pull leases, before new work can start. The previous process no longer
+owns their Go refs.
 Result owner leases and unrelated temporary leases remain intact. This helper
 is specific to server startup; ordinary cache construction can occur while a
 live transfer exists and must not call it. Cleanup errors fail startup through
@@ -756,9 +757,10 @@ the save's own copy, with no lock held.
 
 What changes under `egraphMu` held for reading is not noted, and a save reads
 it at some moment of its read, as a save under one hold did: a result's record,
-whose write count marks it, and its last use. While a save reads, no freed
-eq-class number is taken again, so a number the save has read names one
-class, or none, until it ends.
+whose write count marks it, and its last use. While a save reads, no eq-class
+or term number that is freed is taken again, so a number names one class or term,
+or none, until the save ends. Those that were free before it are taken, so what
+comes and goes during one save after another takes no more memory each time.
 
 The package's tests have writers note at every write, and check at each save
 that every unit that changed since the save before was noted
@@ -803,7 +805,6 @@ For each result being flushed, persistence stores:
 - `call_frame_json` and `self_payload`, in `result_records`
 - expiration / time metadata
 - record type / description
-- on a blob-backed cache, its change stamp
 
 It also stores separately:
 

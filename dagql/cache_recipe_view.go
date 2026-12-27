@@ -43,25 +43,19 @@ func (c *Cache) ResultView(resultID uint64) (ResultView, bool) {
 		return ResultView{}, false
 	}
 	view := ResultView{Call: res.loadResultCall()}
-	noValue := res.noValueLocked()
 	stored := res.storedWithoutSnapshot()
-	for class := range c.outputEqClassRootsLocked(res.id) {
-		for _, extra := range c.eqClassExtraDigests[class] {
-			if extra.Label != call.ExtraDigestLabelContent || extra.Digest == "" {
-				continue
-			}
-			// Several classes of one result can hold different content
-			// digests. Pick one that does not depend on map order.
-			if view.Content == "" || extra.Digest < view.Content {
-				view.Content = extra.Digest
-			}
+	for _, extra := range c.labeledDigestsOfClassLocked(c.classOfEntryLocked(res.id)) {
+		// A class can have several content digests. Pick one that does not
+		// depend on their order.
+		if extra.Label == call.ExtraDigestLabelContent && (view.Content == "" || extra.Digest < view.Content) {
+			view.Content = extra.Digest
 		}
 	}
 	read.Unlock()
 	if view.Call == nil {
 		return ResultView{}, false
 	}
-	view.Pending = noValue || stored || HasPendingLazyComputation(Result[Typed]{shared: res})
+	view.Pending = stored || HasPendingLazyComputation(Result[Typed]{shared: res})
 	view.Value = res.loadSelf()
 	return view, true
 }
@@ -87,16 +81,8 @@ func (c *Cache) EquivalentResults(a, b uint64) bool {
 	}
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
-	classesA := c.outputEqClassRootsLocked(sharedResultID(a))
-	if len(classesA) == 0 {
-		return false
-	}
-	for class := range c.outputEqClassRootsLocked(sharedResultID(b)) {
-		if _, ok := classesA[class]; ok {
-			return true
-		}
-	}
-	return false
+	class := c.classOfEntryLocked(sharedResultID(a))
+	return class != 0 && class == c.classOfEntryLocked(sharedResultID(b))
 }
 
 // EquivalentCalls reports whether the cache holds the results of the two calls
@@ -131,13 +117,6 @@ func (c *Cache) EquivalentDigests(a, b digest.Digest) bool {
 	}
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
-	classA, ok := c.egraphDigestToClass[a.String()]
-	if !ok {
-		return false
-	}
-	classB, ok := c.egraphDigestToClass[b.String()]
-	if !ok {
-		return false
-	}
-	return c.eqClassRootLocked(classA) == c.eqClassRootLocked(classB)
+	class := c.classOfDigestLocked(a.String())
+	return class != 0 && class == c.classOfDigestLocked(b.String())
 }

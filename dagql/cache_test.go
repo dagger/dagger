@@ -3924,16 +3924,7 @@ func TestDirectDigestLookupHitsWithoutTermIndex(t *testing.T) {
 		assert.Assert(t, !firstRes.HitCache())
 
 		c.egraphMu.Lock()
-		c.inputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.outputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.egraphTerms = make(map[egraphTermID]*egraphTerm)
-		c.egraphTermsByTermDigest = idSetIndex[string, egraphTermID]{}
-		c.resultOutputEqClasses = idSetIndex[sharedResultID, eqClassID]{}
-		c.outputEqClassResults = idSetIndex[eqClassID, sharedResultID]{}
-		c.termInputProvenance = make(map[egraphTermID][]egraphInputProvenanceKind)
-		// The classes' uses went with the terms and the outputs.
-		clear(c.egraphUses)
-		c.liveEqClasses = 0
+		dropTermsForTest(t, c)
 		c.egraphMu.Unlock()
 
 		initCalls := 0
@@ -3975,16 +3966,7 @@ func TestDirectDigestLookupHitsWithoutTermIndex(t *testing.T) {
 		assert.Assert(t, !firstRes.HitCache())
 
 		c.egraphMu.Lock()
-		c.inputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.outputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.egraphTerms = make(map[egraphTermID]*egraphTerm)
-		c.egraphTermsByTermDigest = idSetIndex[string, egraphTermID]{}
-		c.resultOutputEqClasses = idSetIndex[sharedResultID, eqClassID]{}
-		c.outputEqClassResults = idSetIndex[eqClassID, sharedResultID]{}
-		c.termInputProvenance = make(map[egraphTermID][]egraphInputProvenanceKind)
-		// The classes' uses went with the terms and the outputs.
-		clear(c.egraphUses)
-		c.liveEqClasses = 0
+		dropTermsForTest(t, c)
 		c.egraphMu.Unlock()
 
 		initCalls := 0
@@ -4052,7 +4034,7 @@ func TestIndexResultDigestsUsesExplicitRequestAndResponseIDs(t *testing.T) {
 		responseDigest,
 		responseExtra.Digest,
 	} {
-		ok := c.egraphResultsByDigest.Contains(dig.String(), shared.id)
+		ok := c.digestFindsEntryLocked(dig.String(), shared.id)
 		assert.Assert(t, ok, "expected posting for digest %s", dig)
 	}
 
@@ -4795,8 +4777,8 @@ func TestExtraDigestLabelIsolation(t *testing.T) {
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 0, c.Size())
-	assert.Equal(t, 0, len(c.egraphTerms))
-	assert.Equal(t, 0, len(c.egraphDigestToClass))
+	assert.Equal(t, 0, c.graph.Stats().Terms)
+	assert.Equal(t, 0, c.graph.Stats().Digests)
 }
 
 func TestCacheHitReturnIDGetsContentDigestFromEqClassMetadata(t *testing.T) {
@@ -4894,7 +4876,7 @@ func TestCacheTeachContentDigestPreservesAttachment(t *testing.T) {
 	shared := res.cacheSharedResult()
 	assert.Assert(t, shared != nil)
 	c.egraphMu.RLock()
-	ok := c.egraphResultsByDigest.Contains(contentDigest.String(), shared.id)
+	ok := c.digestFindsEntryLocked(contentDigest.String(), shared.id)
 	c.egraphMu.RUnlock()
 	assert.Assert(t, ok)
 
@@ -5128,15 +5110,15 @@ func TestCacheSecondaryIndexesCleanedOnRelease(t *testing.T) {
 	storageKey := storageID.Digest().String()
 	resultOutputEq := resultContent.String()
 	assert.Assert(t, storageKey != resultOutputEq)
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
-	assert.Assert(t, len(c.egraphTerms) > 0)
+	assert.Equal(t, 1, c.graph.Stats().Entries)
+	assert.Assert(t, c.graph.Stats().Terms > 0)
 	assert.Assert(t, c.Size() > 0)
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 0, len(c.ongoingCalls))
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
-	assert.Equal(t, 0, len(c.egraphTerms))
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 0, c.graph.Stats().Entries)
+	assert.Equal(t, 0, c.graph.Stats().Terms)
+	assert.Equal(t, 0, c.graph.Stats().Entries)
 }
 
 func TestCacheReleaseRemovesRecordedDigestPostingAfterOutputClassMerge(t *testing.T) {
@@ -5172,37 +5154,20 @@ func TestCacheReleaseRemovesRecordedDigestPostingAfterOutputClassMerge(t *testin
 	assert.Assert(t, shared != nil)
 
 	c.egraphMu.Lock()
-	outputEqClasses := c.outputEqClassesForResultLocked(shared.id)
-	outputClassCount := len(outputEqClasses)
-
-	var outputEqID eqClassID
-	for eqID := range outputEqClasses {
-		outputEqID = eqID
-		break
-	}
-	initialOutputEqID := outputEqID
-
-	foreignEqID := c.ensureEqClassForDigestLocked(ctxA, foreignDigest.String())
-	outputEqID = c.mergeEqClassesLocked(ctxA, outputEqID, foreignEqID)
-	digestsPresent := c.eqClassToDigests[outputEqID] != nil
-	ok := c.eqClassToDigests[outputEqID].Contains(foreignDigest.String())
-
-	// Removal covers production-recorded exact postings and broad imported
-	// postings, not arbitrary white-box mutations that bypass bookkeeping.
-	c.addResultDigestPostingLocked(shared.id, foreignDigest.String())
+	outputEqID := c.classOfEntryLocked(shared.id)
+	posted := c.postForTest(shared.id, foreignDigest.String())
+	joined := c.classOfDigestLocked(foreignDigest.String()) == c.classOfEntryLocked(shared.id)
 	c.egraphMu.Unlock()
-	assert.Assert(t, outputClassCount > 0)
-	assert.Assert(t, initialOutputEqID != 0)
 	assert.Assert(t, outputEqID != 0)
-	assert.Assert(t, digestsPresent)
-	assert.Assert(t, ok)
+	assert.Assert(t, posted)
+	assert.Assert(t, joined)
 
 	assert.NilError(t, c.ReleaseSession(ctxA, "release-eq-class-a"))
 
 	c.egraphMu.RLock()
-	ok = postingHeldForTest(&c.egraphResultsByDigest, foreignDigest.String())
+	found := c.foundByForTest(foreignDigest.String())
 	c.egraphMu.RUnlock()
-	assert.Assert(t, !ok)
+	assert.Equal(t, 0, len(found))
 	assert.Equal(t, 1, c.Size())
 
 	assert.NilError(t, c.ReleaseSession(ctxB, "release-eq-class-b"))
@@ -6241,12 +6206,12 @@ func TestCacheTTLWithDBUsesStorageAndCallIndexes(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, 1, initCalls)
 	assert.Assert(t, res2.HitCache())
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 1, c.graph.Stats().Entries)
 
 	cacheTestReleaseSession(t, c, ctx)
 	// Persist-safe only affects DB metadata persistence; in-memory cache entries are
 	// released when refs drain.
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 0, c.graph.Stats().Entries)
 	assert.Equal(t, 0, c.Size())
 }
 
@@ -6496,11 +6461,11 @@ func TestCacheNonPersistableDropsWhenRefsDrain(t *testing.T) {
 	})
 	assert.NilError(t, err)
 	assert.Equal(t, 0, c.EntryStats().RetainedCalls)
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 1, c.graph.Stats().Entries)
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 0, c.EntryStats().RetainedCalls)
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 0, c.graph.Stats().Entries)
 	assert.Equal(t, 0, c.Size())
 }
 
@@ -6540,7 +6505,7 @@ func TestCachePersistableHitUpgradesExistingResultToRetained(t *testing.T) {
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 1, c.EntryStats().RetainedCalls)
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 1, c.graph.Stats().Entries)
 
 	initCallsAfter := 0
 	resC, err := c.GetOrInitCall(ctx, "persistable-hit-after-release", noopTypeResolver{}, &CallRequest{
@@ -7143,14 +7108,8 @@ func TestCachePruneFreesEqClassesAndPreservesLookup(t *testing.T) {
 
 	assert.NilError(t, c.ReleaseSession(ctxPrunable, "prune-compact-prunable"))
 	c.egraphMu.Lock()
-	originalSlots := c.eqClassSlotsLocked()
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-1")
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-2")
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-3")
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-4")
-	bloatedSlots := c.eqClassSlotsLocked()
+	originalSlots := c.graph.Stats().Classes
 	c.egraphMu.Unlock()
-	assert.Assert(t, bloatedSlots > originalSlots)
 
 	report, err := c.Prune(baseCtx, []CachePrunePolicy{{All: true}})
 	assert.NilError(t, err)
@@ -7158,7 +7117,7 @@ func TestCachePruneFreesEqClassesAndPreservesLookup(t *testing.T) {
 	assert.Equal(t, cacheTestSharedResultEntryID(prunableRes), report.Entries[0].ID)
 
 	c.egraphMu.Lock()
-	freedSlots, liveClasses := c.eqClassSlotsLocked(), testLiveEqClassesLocked(c)
+	freedSlots, liveClasses := c.graph.Stats().Classes, testLiveEqClassesLocked(c)
 	_, activePresent := c.resultsByID[activeShared.id]
 	_, prunablePresent := c.resultsByID[prunableShared.id]
 	c.egraphMu.Unlock()
@@ -7273,10 +7232,9 @@ func TestCachePruneDoesNotProtectTermProvenanceOnlyResultFromActiveResult(t *tes
 		provenanceOnly.id: provenanceOnly,
 	}
 
-	rootEq := c.ensureEqClassForDigestLocked(baseCtx, "prune-structural-root")
-	provenanceEq := c.ensureEqClassForDigestLocked(baseCtx, "prune-structural-provenance-only")
-	c.addResultOutputEqClassLocked(root.id, rootEq)
-	c.addResultOutputEqClassLocked(provenanceOnly.id, provenanceEq)
+	c.teachGraphLocked(provenanceOnly, graphCall("prune-structural-provenance-only", nil, "", nil, nil))
+	c.teachGraphLocked(root, graphCall("prune-structural-root", nil, digest.FromString("prune-structural-root-term"),
+		[]digest.Digest{"prune-structural-provenance-only"}, []egraphInputProvenanceKind{egraphInputProvenanceKindResult}))
 	c.persistedEdgesByResult = map[sharedResultID]persistedEdge{
 		provenanceOnly.id: {
 			resultID:          provenanceOnly.id,
@@ -7284,12 +7242,6 @@ func TestCachePruneDoesNotProtectTermProvenanceOnlyResultFromActiveResult(t *tes
 		},
 	}
 
-	termID := egraphTermID(1)
-	c.egraphTerms[termID] = newEgraphTerm(termID, digest.FromString("prune-structural-root-term"), []eqClassID{provenanceEq}, rootEq)
-	c.useTermLocked(c.egraphTerms[termID])
-	c.outputEqClassToTerms.Delete(rootEq)
-	c.outputEqClassToTerms.Insert(rootEq, termID)
-	c.termInputProvenance[termID] = []egraphInputProvenanceKind{egraphInputProvenanceKindResult}
 	c.egraphMu.Unlock()
 	c.sessionMu.Lock()
 	c.sessionResultIDsBySession = map[string]map[sharedResultID]struct{}{

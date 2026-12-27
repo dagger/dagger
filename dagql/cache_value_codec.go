@@ -409,35 +409,6 @@ func validateRecordShape(rec PersistedRecord, deps []uint64, payloads bool) erro
 	return visitResultCallReferences(rec.Call, directTransferReferences(direct))
 }
 
-// validateStoredRecordShape checks a record a blob-backed cache sends as it
-// holds it, compressed: its call, its dependencies, and its call's
-// references against them. Its envelope was checked when it was compressed
-// (newStoredBody).
-func validateStoredRecordShape(rec PersistedRecord, deps []uint64) error {
-	if rec.ResultID == 0 || rec.Call == nil || rec.Call.Type == nil || rec.Call.Type.NamedType == "Query" {
-		return fmt.Errorf("missing transferable result call")
-	}
-	direct, err := validateTransferDependencies(rec, deps)
-	if err != nil {
-		return err
-	}
-	return visitResultCallReferences(rec.Call, directTransferReferences(direct))
-}
-
-// validateStoredFrameRecordShape checks a record a blob-backed cache sends
-// with its call frame as it holds it too, compressed: its dependencies. Its
-// call was checked as validateStoredRecordShape checks it when the body took
-// it (storedBody.withFrame), and its call's references, which the body's
-// facts list, against the entry's dependencies as the bundle took the
-// record (addStoredValue).
-func validateStoredFrameRecordShape(rec PersistedRecord, deps []uint64) error {
-	if rec.ResultID == 0 {
-		return fmt.Errorf("missing transferable result call")
-	}
-	_, err := validateTransferDependencies(rec, deps)
-	return err
-}
-
 // validateTransferRecordHeader checks a transferred record's identity, call,
 // envelope and storage links, and with payloads that its payloads are JSON.
 func validateTransferRecordHeader(rec PersistedRecord, payloads bool) error {
@@ -605,7 +576,7 @@ func validateTransferOffer(offer PersistedPartOffer, part CapturedCodecOutput) e
 
 // validateListedOffer checks an offer as validateTransferOffer does, whose
 // chain names its layers by their places in a bundle's list, listed, as an
-// output of a bundle a blob-backed cache builds does: checkListedLayers
+// output of a bundle the Cloud builds does: checkListedLayers
 // checked those layers, so only the chain's addresses and packs are checked
 // against the layers it names.
 func validateListedOffer(offer PersistedPartOffer, part CapturedCodecOutput, places []int, listed []BundleLayer) error {

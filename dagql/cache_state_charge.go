@@ -167,9 +167,8 @@ var stateBitBytes, stateBitStructure = func() (bytes [stateBitCount]int64, struc
 
 // stateCode says which structures an entry had when it was charged, and which of
 // their extras: bit n is stateStructure n, and bit stateStructureCount+n is
-// stateExtra n. It is one byte because the entry has room for one
-// (TestAnEntryFitsGosSizeClassOf576Bytes), and what it stands for is a sum of
-// constants, so a code and its bytes never disagree.
+// stateExtra n. It is one byte of the entry's (sharedResult.charged), and what it
+// stands for is a sum of constants, so a code and its bytes never disagree.
 type stateCode uint8
 
 // bit is the bit of code that stateExtra e is.
@@ -291,18 +290,10 @@ func (c *Cache) chargeRowHeld(res *sharedResult, code stateCode) stateCode {
 	return code
 }
 
-// countsState is whether the cache charges its entries for their state: an
-// engine's does, and a blob-backed cache's estimate is its pool's, which has
-// no such term.
-func (c *Cache) countsState() bool { return !c.blobBacked }
-
 // chargeJoinedLocked charges res, which has just joined the cache, and takes
 // the charge of the entry it replaced at the same ID, if any, out of the total,
 // with the usage maps of each. Requires egraphMu for writing.
 func (c *Cache) chargeJoinedLocked(res, replaced *sharedResult) {
-	if !c.countsState() {
-		return
-	}
 	code := res.stateCode()
 	c.chargeMu.Lock()
 	defer c.chargeMu.Unlock()
@@ -318,9 +309,6 @@ func (c *Cache) chargeJoinedLocked(res, replaced *sharedResult) {
 // chargeLeftLocked takes the charge of res, which has just left the cache, and
 // its usage maps, out of the total. Requires egraphMu for writing.
 func (c *Cache) chargeLeftLocked(res *sharedResult) {
-	if !c.countsState() {
-		return
-	}
 	c.chargeMu.Lock()
 	defer c.chargeMu.Unlock()
 	c.state.total -= res.charged.bytes()
@@ -390,7 +378,7 @@ func (c *Cache) setUsageMapsLocked(res *sharedResult, sizes map[string]int64, re
 	before := res.usageMapsBytes()
 	res.cacheUsageSizeByIdentity = sizes
 	res.cacheUsageRecordTypeByID = recordTypes
-	if !c.countsState() || c.resultsByID[res.id] != res {
+	if c.resultsByID[res.id] != res {
 		return
 	}
 	if delta := res.usageMapsBytes() - before; delta != 0 {
@@ -445,9 +433,6 @@ func (c *Cache) publishRefresh(refresh *stateRefresh) {
 // term from the total can be short of the entries' structures by at most this
 // less the total. Requires egraphMu for reading or writing.
 func (c *Cache) stateUpperBoundLocked() int64 {
-	if !c.countsState() {
-		return 0
-	}
 	return int64(len(c.resultsByID)) * stateCodeBytes[len(stateCodeBytes)-1]
 }
 
@@ -464,9 +449,6 @@ type stateReading struct {
 // after it joined is charged for it when the next pass reaches it. Requires
 // egraphMu for reading or writing.
 func (c *Cache) readState() stateReading {
-	if !c.countsState() {
-		return stateReading{}
-	}
 	c.chargeMu.Lock()
 	defer c.chargeMu.Unlock()
 	return stateReading{bytes: c.state.total, usageBytes: c.state.usage, refreshBytes: c.state.refreshBytes, refreshedAt: c.state.refreshedAt}

@@ -32,11 +32,11 @@ func TestGraphReadHoldsAreRecordedUnderTheLocksName(t *testing.T) {
 	// Reads from the cache's own start are in the dump: only those of the
 	// test's own code count.
 	//
-	// The read with a context names the kind its context names, as it would
-	// with an observer, though only recording times it: the kind the caller
-	// gave as its fallback is workLookup.
+	// The read with a context names the work its context carries, as it
+	// would with an observer, though only recording times it: the work the
+	// caller gave as its fallback is workLookup.
 	long := 5 * time.Millisecond
-	withContext := c.readGraph(wcprof.WithLockHolder(ctx, graphHolders[workExport]), workLookup)
+	withContext := c.readGraph(withCacheWork(ctx, workExport), workLookup)
 	time.Sleep(long)
 	withContext.Unlock()
 	withoutContext := c.readGraphAs(workUpkeep)

@@ -12,13 +12,12 @@ import (
 // larger holds them in a map.
 const idSetListMax = 64
 
-// idSet is a set of the cache's numbers or digests, as the e-graph's
-// indexes keep them, most of which hold one member and few more than a
-// handful. While it holds at most idSetListMax it is a sorted list: eight
-// bytes a number, where a map takes over a hundred before its first key.
-// Past that it is a map, so that joining a small set into a large one, as
-// a union of classes does, costs the small one's size, and so does adding
-// or removing a member. A nil *idSet is empty for reading.
+// idSet is a set of the cache's numbers or digests, as an idSetIndex keeps
+// them, most of which hold one member and few more than a handful. While it
+// holds at most idSetListMax it is a sorted list: eight bytes a number, where
+// a map takes over a hundred before its first key. Past that it is a map, so
+// that adding or removing a member of a large set costs what it costs a map.
+// A nil *idSet is empty for reading.
 type idSet[K cmp.Ordered] struct {
 	list []K
 	big  map[K]struct{}
@@ -38,24 +37,6 @@ func (s *idSet[K]) Size() int {
 		return len(s.big)
 	}
 	return len(s.list)
-}
-
-// Empty reports whether s holds no member.
-func (s *idSet[K]) Empty() bool {
-	return s.Size() == 0
-}
-
-// Contains reports whether s holds k.
-func (s *idSet[K]) Contains(k K) bool {
-	if s == nil {
-		return false
-	}
-	if s.big != nil {
-		_, ok := s.big[k]
-		return ok
-	}
-	_, ok := slices.BinarySearch(s.list, k)
-	return ok
 }
 
 // Insert adds k to s, and reports whether s didn't hold it.
@@ -105,14 +86,6 @@ func (s *idSet[K]) Remove(k K) bool {
 	return true
 }
 
-// InsertAll adds every member of o to s, at the cost of o's size while s is
-// a map.
-func (s *idSet[K]) InsertAll(o *idSet[K]) {
-	for k := range o.All() {
-		s.Insert(k)
-	}
-}
-
 // All yields each member of s once, in no order a caller may rely on: in
 // ascending order while s is a list, in a map's order once it is a map.
 func (s *idSet[K]) All() iter.Seq[K] {
@@ -153,14 +126,6 @@ func (s *idSet[K]) Items() iter.Seq[K] {
 			}
 		}
 	}
-}
-
-// Clone returns a copy of s.
-func (s *idSet[K]) Clone() *idSet[K] {
-	if s == nil {
-		return newIDSet[K]()
-	}
-	return &idSet[K]{list: slices.Clone(s.list), big: maps.Clone(s.big)}
 }
 
 // String lists s's members in ascending order.

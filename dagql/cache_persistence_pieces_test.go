@@ -85,56 +85,6 @@ func TestCachePersistenceSaveLetsWritersInWhileItWalks(t *testing.T) {
 	require.Less(t, l.waited, 250*time.Millisecond)
 }
 
-// A Cloud's save that reads the store in pieces saves the store as it was at
-// its end, whatever the service wrote while it read: new roots, a stored
-// part, a prune and a collection of an engine's holdings, made while the
-// save had let the lock go, after it had read every unit. The store it
-// leaves is what a full save of the cache as the save returns would write.
-func TestCloudSaveReadsWhatIsWrittenWhileItReads(t *testing.T) {
-	t.Parallel()
-	ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
-	defer func() { require.NoError(t, cloud.Close(ctx)) }()
-	cloud.closeStoredBodies()
-	storedPersistenceTestRootAndDep(t, ctx, cloud, "before-first")
-	_, second := storedPersistenceTestRootAndDep(t, ctx, cloud, "before-second")
-	storedPersistenceTestRootAndDep(t, ctx, cloud, "before-third")
-	require.NoError(t, cloud.Checkpoint(ctx))
-
-	writes := []func(){
-		func() { storedPersistenceTestRootAndDep(t, ctx, cloud, "during-new") },
-		func() {
-			stored, _, err := cloud.SetStoredPart(ctx, second, storedPruneTestPart("snapshot", map[string]int64{"during-layer": 10}), 0)
-			require.NoError(t, err)
-			require.True(t, stored)
-		},
-		func() {
-			_, err := cloud.PruneMetadataEstimate(ctx, 2, 1)
-			require.NoError(t, err)
-		},
-		func() {
-			_, _, err := cloud.CollectRemoteHoldings(ctx, cloud.ReleaseRemoteCache(ctx, "cache-a").Candidates, nil)
-			require.NoError(t, err)
-		},
-		func() { storedPersistenceTestRootAndDep(t, ctx, cloud, "during-last") },
-	}
-	cloud.egraphMu.RLock()
-	entries := len(cloud.resultsByID)
-	cloud.egraphMu.RUnlock()
-	wrote := 0
-	cloud.readPieceSize = 1
-	cloud.testPersistWalked = func() {
-		for _, write := range writes {
-			write()
-			wrote++
-		}
-	}
-	require.NoError(t, cloud.Checkpoint(ctx))
-	cloud.readPieceSize, cloud.testPersistWalked = 0, nil
-	require.Equal(t, len(writes), wrote, "every write ran while the save read")
-	require.Greater(t, cloud.LastSaveRead().Holds, entries, "the save read in pieces")
-	require.NoError(t, checkPersistFullSave(ctx, cloud, persistTestFullSave(t, cloud)))
-}
-
 // persistTestFullSave is a full save of the cache as it is now, read under
 // one hold, as an empty database would take it.
 func persistTestFullSave(t *testing.T, c *Cache) *persistStateSnapshot {
@@ -143,80 +93,76 @@ func persistTestFullSave(t *testing.T, c *Cache) *persistStateSnapshot {
 	full := newPersistRead(&persistKept{}, c.persistSeed)
 	full.prints = nil
 	err := c.walkStoreLocked(full, nil)
-	next, writes := sharedResultID(c.nextSharedResultID.Load()), c.writes
+	next := sharedResultID(c.nextSharedResultID.Load())
 	c.egraphMu.RUnlock()
 	require.NoError(t, err)
-	snapshot, err := full.assemble(next, writes)
+	snapshot, err := full.assemble(next)
 	require.NoError(t, err)
 	return &snapshot
 }
 
-// A content digest a span teaches an entry whose class already holds that
-// digest, after a save has read the class, gives the class a content label
-// and no join. The save writes the class's label as the cache holds it at
-// its end.
-func TestCloudSaveReadsAContentLabelTaughtAfterItReadTheClass(t *testing.T) {
+// A save that reads the store in pieces saves the store as it was at its end,
+// whatever was written while it read: new entries, a merged one, a dependency, a content
+// digest that joins two classes, one that a class has already and that only gets its
+// label, and a prune, all made while the save had let the lock go, after it had read every
+// unit. The store it leaves is what a full save of the cache as the save
+// returns would write.
+func TestASaveReadsWhatIsWrittenWhileItReads(t *testing.T) {
 	t.Parallel()
-	ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
-	defer func() { require.NoError(t, cloud.Close(ctx)) }()
-	cloud.closeStoredBodies()
-	bundle, aNumber := storedContentTestRoot(t, "label-root")
-	number := storedPersistenceTestMerge(t, ctx, cloud, bundle)[0]
-	require.NoError(t, cloud.Checkpoint(ctx))
-	entry := storedBundleTestEntry(cloud, number)
-	cloud.egraphMu.RLock()
-	require.NotEmpty(t, entry.recipeKeys)
-	recipe := entry.recipeKeys[0]
-	cloud.egraphMu.RUnlock()
+	ctx := cacheTestContext(t.Context())
+	c, err := NewCache(ctx, filepath.Join(t.TempDir(), "cache.db"), nil, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close(context.Background())) }()
+	call := func(session, field string) AnyResult {
+		t.Helper()
+		frame := cacheTestIntCall(field)
+		res, err := c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, ValueFunc(cacheTestIntResult(frame, len(field))))
+		require.NoError(t, err)
+		return res
+	}
+	for i := range 5 {
+		call("goes", fmt.Sprintf("before-goes-%d", i))
+	}
+	first, second := call("stays", "before-first"), call("stays", "before-second")
+	require.NoError(t, c.TeachContentDigest(ctx, first, testDigest("content")))
+	require.NoError(t, c.ReleaseSession(ctx, "goes"))
+	require.NoError(t, c.persistCurrentState(ctx))
+	bundle := mergeTestSource(t, "during-merged", "merged")
 
-	taught := false
-	cloud.testPersistWalked = func() {
+	c.egraphMu.RLock()
+	entries := len(c.resultsByID)
+	label := second.cacheSharedResult().recipeKeys[0]
+	c.egraphMu.RUnlock()
+	writes := []func(){
+		func() { call("stays", "during-new") },
+		func() {
+			_, err := c.MergeValues(ctx, cloudCacheID, bundle)
+			require.NoError(t, err)
+		},
+		func() { require.NoError(t, c.addExplicitDependency(ctx, second, first, "test")) },
 		// The recipe is in the entry's class already: no join.
-		storedContentTestTeach(t, ctx, cloud, aNumber, recipe)
-		taught = true
+		func() { require.NoError(t, c.TeachContentDigest(ctx, second, label)) },
+		func() { require.NoError(t, c.TeachContentDigest(ctx, second, testDigest("content"))) },
+		func() {
+			report, err := c.Prune(ctx, []CachePrunePolicy{{All: true}})
+			require.NoError(t, err)
+			require.NotEmpty(t, report.Entries)
+		},
+		func() { call("stays", "during-last") },
 	}
-	require.NoError(t, cloud.Checkpoint(ctx))
-	cloud.testPersistWalked = nil
-	require.True(t, taught, "the span taught the entry while the save read")
-	require.NoError(t, checkPersistFullSave(ctx, cloud, persistTestFullSave(t, cloud)))
-}
-
-// The body worker gives an entry's frame a taught content digest, and then
-// records it given in a later hold of the lock. When that later hold comes
-// while a save reads, after the save read the entry, the save writes the
-// entry's taught digests as given.
-func TestCloudSaveReadsTheTaughtDigestsTheBodyWorkerGives(t *testing.T) {
-	t.Parallel()
-	content := testDigest("content-given-while-saving")
-	ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
-	defer func() { require.NoError(t, cloud.Close(ctx)) }()
-	bundle, aNumber := storedContentTestRoot(t, "given-root")
-	storedPersistenceTestMerge(t, ctx, cloud, bundle)
-	require.NoError(t, cloud.Checkpoint(ctx))
-
-	given, proceed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var held, freed, finished sync.Once
-	release := func() { freed.Do(func() { close(proceed) }) }
-	t.Cleanup(release)
-	cloud.testTaughtContentGiven = func() {
-		held.Do(func() {
-			close(given)
-			<-proceed
-		})
+	wrote, yielded := 0, 0
+	c.readPieceSize = 1
+	c.testReadPieceYielded = func() { yielded++ }
+	c.testPersistWalked = func() {
+		for _, write := range writes {
+			write()
+			wrote++
+		}
 	}
-	cloud.testTaughtContent = func(int) { finished.Do(func() { close(done) }) }
-	storedContentTestTeach(t, ctx, cloud, aNumber, content)
-	// The worker has given the frame the digest and not yet recorded it.
-	<-given
-
-	recorded := false
-	cloud.testPersistWalked = func() {
-		release()
-		<-done
-		recorded = true
-	}
-	require.NoError(t, cloud.Checkpoint(ctx))
-	cloud.testPersistWalked = nil
-	require.True(t, recorded, "the worker recorded the digest given while the save read")
-	require.NoError(t, checkPersistFullSave(ctx, cloud, persistTestFullSave(t, cloud)))
+	require.NoError(t, c.persistCurrentState(ctx))
+	c.readPieceSize, c.testReadPieceYielded, c.testPersistWalked = 0, nil, nil
+	require.Equal(t, len(writes), wrote, "every write ran while the save read")
+	require.Greater(t, yielded, entries, "the save read in pieces")
+	require.NoError(t, checkPersistFullSave(ctx, c, persistTestFullSave(t, c)))
+	require.NoError(t, c.ReleaseSession(ctx, "stays"))
 }

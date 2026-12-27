@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,8 @@ type readPersistTest struct {
 	c    *Cache
 	// made is whether the session has results to release.
 	made bool
+	// pins keep the classes there that classesLocked named.
+	pins []egraph.PinID
 }
 
 func newReadPersistTest(t *testing.T) *readPersistTest {
@@ -69,7 +72,7 @@ func (h *readPersistTest) reopen() {
 func (h *readPersistTest) edit(change func(exec func(query string, args ...any), db *sql.DB)) {
 	h.t.Helper()
 	h.close()
-	db, q, err := prepareCacheDBs(context.Background(), h.path, false)
+	db, q, err := prepareCacheDBs(context.Background(), h.path)
 	require.NoError(h.t, err)
 	change(func(query string, args ...any) {
 		h.t.Helper()
@@ -114,6 +117,7 @@ func (h *readPersistTest) index(base string, plan *ReadPlan, nonRev, answers []s
 	h.t.Helper()
 	h.c.egraphMu.Lock()
 	defer h.c.egraphMu.Unlock()
+	defer h.unpinLocked()
 	rec := ReadRecord{BaseSelfDigest: digest.FromString(base), Plan: plan, NonRevInputEqIDs: h.classesLocked(nonRev), AnswerEqIDs: h.classesLocked(answers)}
 	for _, e := range edit {
 		e(&rec)
@@ -124,12 +128,20 @@ func (h *readPersistTest) index(base string, plan *ReadPlan, nonRev, answers []s
 	return term
 }
 
+// classesLocked are the classes of the names, which stay until unpinLocked.
 func (h *readPersistTest) classesLocked(names []string) []eqClassID {
 	ids := make([]eqClassID, len(names))
 	for i, name := range names {
-		ids[i] = h.c.ensureEqClassForDigestLocked(h.ctx, digest.FromString(name).String())
+		dig := digest.FromString(name).String()
+		h.pins = append(h.pins, h.c.pinDigestsLocked([]string{dig}))
+		ids[i] = h.c.classOfDigestLocked(dig)
 	}
 	return ids
+}
+
+func (h *readPersistTest) unpinLocked() {
+	h.c.unpinLocked(h.pins...)
+	h.pins = nil
 }
 
 // find returns the terms of the base and plan that have these inputs and
@@ -351,15 +363,12 @@ func TestReadRowsThatAreNotWholeAreLeftOutOfARestart(t *testing.T) {
 	h.c.egraphMu.Lock()
 	require.Len(t, h.c.reads.terms, 1)
 	require.Empty(t, h.c.readIndexErrorsLocked())
-	// the classes only the records left out named have ended: the collector
-	// frees them, and keeps the class the record that is back names
-	h.c.freeEndedEqClassesLocked()
+	// the classes that only the records left out named are gone, and the class
+	// the record that is back names isn't
 	for _, name := range []string{"target", "json", "digest"} {
-		_, held := h.c.egraphDigestToClass[digest.FromString("answer-"+name).String()]
-		require.False(t, held, "the class of the answer of %s is freed", name)
+		require.Zero(t, h.c.classOfDigestLocked(digest.FromString("answer-"+name).String()), "the class of the answer of %s", name)
 	}
-	_, held := h.c.egraphDigestToClass[digest.FromString("answer-good").String()]
-	require.True(t, held)
+	require.NotZero(t, h.c.classOfDigestLocked(digest.FromString("answer-good").String()))
 	h.c.egraphMu.Unlock()
 
 	// the save that follows deletes what the restore left out
@@ -413,7 +422,7 @@ func TestAPlanThatCouldNotBeReadIsWrittenAgainByARecordThatReadsByIt(t *testing.
 // the ones its digest is of.
 func TestASavedPlanThatNamesAResultOrHasAnotherDigestIsRefused(t *testing.T) {
 	t.Parallel()
-	_, c := storedPartTestCache(t)
+	_, c := bareTestCache(t)
 	number := func(ref *ResultCallRef) (digest.Digest, error) { return digest.FromString("recipe"), nil }
 	row := func(steps ...ReadStep) persistdb.MirrorReadPlan {
 		plan, err := NewReadPlan(steps, number)
@@ -571,7 +580,7 @@ func readPlanFrames(plan *ReadPlan) int {
 // the recipe is not.
 func TestARecipeOfAPlanIsSavedOnceForEachOfItsCalls(t *testing.T) {
 	t.Parallel()
-	_, c := storedPartTestCache(t)
+	_, c := bareTestCache(t)
 	typ := Int(0).Type()
 	id := call.New().Append(typ, "base")
 	const levels = 16
@@ -597,7 +606,7 @@ func TestARecipeOfAPlanIsSavedOnceForEachOfItsCalls(t *testing.T) {
 // saved one that has more is refused, as one that names a result is.
 func TestARecipeOfMoreCallsThanAPlanMayTakeIsRefused(t *testing.T) {
 	t.Parallel()
-	_, c := storedPartTestCache(t)
+	_, c := bareTestCache(t)
 	typ := Int(0).Type()
 	chain := func(calls int) *ReadPlan {
 		id := call.New().Append(typ, "base")
@@ -625,7 +634,7 @@ func TestARecipeOfMoreCallsThanAPlanMayTakeIsRefused(t *testing.T) {
 // one whose second recipe has more is refused.
 func TestTheRecipesOfOneLiteralAreEachWithinTheLimit(t *testing.T) {
 	t.Parallel()
-	_, c := storedPartTestCache(t)
+	_, c := bareTestCache(t)
 	typ := Int(0).Type()
 	chain := func(name string, calls int) *call.ID {
 		id := call.New().Append(typ, name)
@@ -683,7 +692,8 @@ func TestASaveOfTheReadIndexFollowsTheIndex(t *testing.T) {
 
 	// a union of the classes of their answers
 	h.c.egraphMu.Lock()
-	h.c.mergeEqClassesLocked(h.ctx, h.classesLocked([]string{"a1"})[0], h.classesLocked([]string{"a2"})[0])
+	h.c.joinForTest(h.classesLocked([]string{"a1"})[0], h.classesLocked([]string{"a2"})[0])
+	h.unpinLocked()
 	h.c.egraphMu.Unlock()
 	h.save()
 	var classes int

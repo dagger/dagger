@@ -1,7 +1,6 @@
 package dagql
 
 import (
-	"cmp"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -10,20 +9,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// An idSetIndex answers as a map of sets would, through random inserts,
-// removes, deletes and moves of one key's members into another's, that move
-// keys between one member and many, across
-// the size where a key's set becomes a map. After every step each key with
-// members is in exactly one of its two maps, in the set map only with two
-// or more members.
+// An idSetIndex answers as a map of sets would, through random inserts and
+// removes that move keys between one member and many, across the size where a
+// key's set becomes a map. After every step each key with members is in
+// exactly one of its two maps, in the set map only with two or more members.
 func TestIDSetIndexActsAsAMapOfSets(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(5, 6))
 	var x idSetIndex[uint64, uint64]
 	want := map[uint64]map[uint64]struct{}{}
 	check := func(step int) {
-		require.Equal(t, len(want), x.Len(), "step %d", step)
-		require.ElementsMatch(t, slices.Collect(maps.Keys(want)), slices.Collect(x.Keys()), "step %d", step)
+		require.Equal(t, len(want), len(x.one)+len(x.many), "step %d", step)
 		for k, members := range want {
 			_, inOne := x.one[k]
 			set, inMany := x.many[k]
@@ -55,37 +51,6 @@ func TestIDSetIndexActsAsAMapOfSets(t *testing.T) {
 		members := want[k]
 		_, had := members[v]
 		switch op := rng.IntN(20); {
-		case op == 0:
-			x.Delete(k)
-			delete(want, k)
-		case op == 2:
-			// A join renames one member of a key's to another.
-			to := uint64(rng.IntN(span))
-			_, hadTo := members[to]
-			require.Equal(t, hadTo, x.Rename(k, v, to), "step %d: rename %d to %d in %d", step, v, to, k)
-			// Renaming a member to itself changes nothing.
-			if len(members) > 0 && v != to {
-				delete(members, v)
-				members[to] = struct{}{}
-			}
-		case op == 1:
-			// A join moves one key's members into another's.
-			dst := uint64(rng.IntN(24))
-			x.Move(k, dst)
-			if k != dst && len(members) > 0 {
-				if want[dst] == nil {
-					want[dst] = map[uint64]struct{}{}
-				}
-				for m := range members {
-					want[dst][m] = struct{}{}
-				}
-				delete(want, k)
-			}
-			clone := x.Clone(dst)
-			require.Equal(t, slices.Sorted(maps.Keys(want[dst])), slices.Collect(clone.Items()), "step %d: move %d into %d", step, k, dst)
-			// The clone is a set of its own: changing it leaves the index.
-			clone.Insert(1 << 40)
-			require.False(t, x.Contains(dst, 1<<40), "step %d: a clone shares its key's set", step)
 		case op < 9:
 			require.Equal(t, had, x.Remove(k, v), "step %d: remove %d from %d", step, v, k)
 			delete(members, v)
@@ -101,7 +66,7 @@ func TestIDSetIndexActsAsAMapOfSets(t *testing.T) {
 			members[v] = struct{}{}
 		}
 		_, has := want[k][v]
-		require.Equal(t, has, x.Contains(k, v), "step %d: %d has %d", step, k, v)
+		require.Equal(t, has, indexHas(&x, k, v), "step %d: %d has %d", step, k, v)
 		if step%10 == 0 {
 			check(step)
 		}
@@ -122,22 +87,13 @@ func TestIDSetIndexActsAsAMapOfSets(t *testing.T) {
 	require.Equal(t, uint64(idSetListMax), grown.one["k"], "the last member is back in its slot")
 	require.Equal(t, []uint64{idSetListMax}, slices.Collect(grown.Items("k")))
 	require.True(t, grown.Remove("k", idSetListMax))
-	require.Zero(t, grown.Len())
+	require.Empty(t, grown.one)
+	require.Empty(t, grown.many)
 
 	// A key with no members reads as empty, in an index that was never
 	// written as in one that was.
 	var empty idSetIndex[string, uint64]
 	require.Zero(t, empty.Size("none"))
-	require.False(t, empty.Contains("none", 1))
 	require.False(t, empty.Remove("none", 1))
 	require.Empty(t, slices.Collect(empty.All("none")))
-	require.Empty(t, slices.Collect(empty.Keys()))
-	empty.Delete("none")
-	require.Zero(t, empty.Len())
-}
-
-// idSetIndexResetForTest reports whether x is as a reset leaves it: holding
-// nothing, not even an empty map.
-func idSetIndexResetForTest[K comparable, V cmp.Ordered](x *idSetIndex[K, V]) bool {
-	return x.one == nil && x.many == nil
 }

@@ -472,23 +472,6 @@ func (m *RWMutex) waitedRead(ctx context.Context, ident string, kind LockHolder,
 	return m.readHold(kind, lw.Waited, flags, w), lw
 }
 
-type lockHolderKey struct{}
-
-// WithLockHolder returns ctx naming kind as the kind of work its holds of a
-// lock are for (LockHolderOf), so that a caller can tell the code it calls
-// what it reads for: the reads of a dagql cache's lock under ctx name kind,
-// in place of the cache's own kind of work.
-func WithLockHolder(ctx context.Context, kind LockHolder) context.Context {
-	return context.WithValue(ctx, lockHolderKey{}, kind)
-}
-
-// LockHolderOf is the kind of work ctx names (WithLockHolder), and whether
-// it names one.
-func LockHolderOf(ctx context.Context) (LockHolder, bool) {
-	kind, ok := ctx.Value(lockHolderKey{}).(LockHolder)
-	return kind, ok
-}
-
 // WriteLockAs acquires m for writing as kind of work, so that a waiter it
 // keeps out can tell what it waited behind, and returns how long it waited
 // and the kind of the writer that let it in, as ReadLockWaited does. While
@@ -523,7 +506,6 @@ func (m *RWMutex) writeTake(ctx context.Context, ident string, kind LockHolder, 
 	if in.r != nil || w != nil {
 		m.begin(in, w, lw)
 	}
-	m.took(lw.Waited)
 	return lw
 }
 

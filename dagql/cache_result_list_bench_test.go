@@ -3,6 +3,7 @@ package dagql
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -21,13 +22,21 @@ func resultListSingletonFixture(t testing.TB, count int, persisted bool) *cacheD
 		cacheDerivedIndexPublishPersistedResult(t, f, call, call, i)
 	}
 	assert.Equal(t, count, len(f.cache.resultsByID))
-	assert.Equal(t, count, f.cache.outputEqClassResults.Len())
-	for key := range f.cache.outputEqClassResults.Keys() {
-		results := f.cache.outputEqClassResults.Members(key)
-		assert.Equal(t, 1, results.Size())
-	}
+	assert.Equal(t, count, singletonClasses(f.cache))
 	assert.NilError(t, f.cache.ReleaseSession(f.ctx, f.setupSession))
 	return f
+}
+
+// singletonClasses is how many classes have one entry.
+func singletonClasses(c *Cache) (count int) {
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	for class := range c.graph.AllClasses() {
+		if len(slices.Collect(c.entriesOfClassLocked(class))) == 1 {
+			count++
+		}
+	}
+	return count
 }
 
 func BenchmarkResultListSingletonImport(b *testing.B) {
@@ -44,15 +53,8 @@ func BenchmarkResultListSingletonImport(b *testing.B) {
 				assert.NilError(b, err)
 				assert.Equal(b, CachePersistenceResetNone, c.PersistenceResetReason())
 				assert.Equal(b, count, len(c.resultsByID))
-				assert.Equal(b, count, c.outputEqClassResults.Len())
-				for key := range c.outputEqClassResults.Keys() {
-					results := c.outputEqClassResults.Members(key)
-					assert.Equal(b, 1, results.Size())
-				}
-				c.egraphMu.Lock()
-				indexErr := cacheDerivedIndexesErrorLocked(c)
-				c.egraphMu.Unlock()
-				assert.NilError(b, indexErr)
+				assert.Equal(b, count, singletonClasses(c))
+				assert.NilError(b, c.verifyGraph())
 				assert.NilError(b, c.Close(b.Context()))
 				b.StartTimer()
 			}

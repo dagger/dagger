@@ -98,19 +98,19 @@ func restoreKeptPoolFor(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 }
 
 // newRestoreKeptPool computes the file's records in an engine cache, merges
-// them part by part into a Cloud that stores their parts, and encodes the
-// Cloud's stored bundles as a set file's parts are encoded.
+// them part by part into a store that has their parts, and encodes the
+// store's bundles as a set file's parts are encoded.
 func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 	b.Helper()
 	ctx := cacheTestContext(context.Background())
 	a, err := NewCache(ctx, filepath.Join(b.TempDir(), "a.db"), nil, nil)
 	require.NoError(b, err)
 	srv := newDagqlServerForTest(b, &persistCodecRoot{})
-	srv.InstallObject(NewClass(srv, ClassOpts[*storedBenchValue]{}))
+	srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
 	actx := srvToContext(ContextWithCache(ctx, a), srv)
-	stored := map[uint64]bool{}
+	stored := map[AnyResult]bool{}
 	publish := func(field string, child AnyResult, store bool) AnyResult {
-		value := &storedBenchValue{Text: field, Fields: mergeBenchBody(field, s.fields)}
+		value := &transferTestValue{Text: field, Fields: mergeBenchBody(field, s.fields)}
 		if child != nil {
 			value.Child = uint64(child.cacheSharedResult().id)
 		}
@@ -122,7 +122,9 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 		if child != nil {
 			transferTestDependency(a, actx, res, child)
 		}
-		stored[uint64(res.cacheSharedResult().id)] = store
+		if store {
+			stored[res] = true
+		}
 		return res
 	}
 	var top AnyResult
@@ -130,9 +132,7 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 		top = publish(fmt.Sprintf("chain-%d", i), top, i%4 == 0)
 	}
 
-	cctx := cacheTestContext(context.Background())
-	cloud, err := NewCache(cctx, "", nil, nil, WithBlobStore())
-	require.NoError(b, err)
+	store := newTestStore(b)
 	setStored := map[uint64]bool{}
 	rootNumbers := make([][]uint64, s.parts)
 	for p := range s.parts {
@@ -144,47 +144,25 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 			}
 			roots = append(roots, publish(fmt.Sprintf("root-%d-%d", p, j), prev, true))
 		}
-		bundle := benchExportBundle(b, actx, a, roots...)
-		reply, err := cloud.MergeValues(cctx, "cache-a", bundle)
-		require.NoError(b, err)
-		require.True(b, reply.Committed)
-		numbers := map[TransferOrdinal]uint64{}
-		for _, value := range reply.Values {
-			numbers[value.Ordinal] = value.Number
-		}
-		ordinals := map[uint64]TransferOrdinal{}
-		for _, value := range bundle.Values {
-			ordinals[value.SenderNumber] = value.Ordinal
-			if stored[value.SenderNumber] && !setStored[value.SenderNumber] {
-				ok, _, err := cloud.SetStoredPart(cctx, numbers[value.Ordinal], storedBenchPart(value.SenderNumber), 0)
-				require.NoError(b, err)
-				require.True(b, ok)
-				setStored[value.SenderNumber] = true
-			}
-		}
-		for _, root := range roots {
-			rootNumbers[p] = append(rootNumbers[p], numbers[ordinals[uint64(root.cacheSharedResult().id)]])
+		rootNumbers[p] = store.merge(benchExportBundle(b, actx, a, roots...))
+	}
+	for res := range stored {
+		if number := store.numberOf(a, res); !setStored[number] {
+			setStored[number] = true
+			store.setPart(number, storeTestPart(number))
 		}
 	}
 	require.NoError(b, a.CloseDiscardingPersistence())
-	// The Cloud's records are compressed, as a busy Cloud's are by the time
-	// it builds a set file.
-	storedTestCompress(cloud)
 
 	enc, err := zstd.NewWriter(nil, zstd.WithWindowSize(1<<20), zstd.WithLowerEncoderMem(true), zstd.WithEncoderConcurrency(1))
 	require.NoError(b, err)
 	defer enc.Close()
 	pool := &restoreKeptPool{}
 	encode := func(roots []uint64) (part []byte, records, jsonLen int) {
-		got, err := cloud.StoredBundle(cctx, roots, time.Now().Unix(), nil)
+		bundle := store.built(nil, roots...)
+		raw, err := json.Marshal(bundle)
 		require.NoError(b, err)
-		require.Empty(b, got.Gone)
-		require.Empty(b, got.NoValue)
-		shared, err := ShareChainLayers(got.Bundle)
-		require.NoError(b, err)
-		raw, err := json.Marshal(shared)
-		require.NoError(b, err)
-		return enc.EncodeAll(raw, nil), len(got.Bundle.Values), len(raw)
+		return enc.EncodeAll(raw, nil), len(bundle.Values), len(raw)
 	}
 	for p := range s.parts {
 		part, records, jsonLen := encode(rootNumbers[p])
@@ -202,9 +180,8 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 		pool.held = append(pool.held, held)
 		pool.heldRecords += heldRecords
 	}
-	// The pool is the encoded parts alone: the Cloud that stored the records
-	// does not stay live under the measured restores.
-	require.NoError(b, cloud.CloseDiscardingPersistence())
+	// The pool is the encoded parts alone: the store does not stay live under
+	// the measured restores.
 	runtime.GC()
 	return pool
 }
@@ -217,7 +194,7 @@ func newRestoreKeptEngine(b *testing.B) (context.Context, *Cache, *Server) {
 	c, err := NewCache(ctx, filepath.Join(b.TempDir(), "engine.db"), nil, nil)
 	require.NoError(b, err)
 	srv := newDagqlServerForTest(b, &persistCodecRoot{})
-	srv.InstallObject(NewClass(srv, ClassOpts[*storedBenchValue]{}))
+	srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
 	return srvToContext(ContextWithCache(ctx, c), srv), c, srv
 }
 
@@ -230,7 +207,7 @@ func newRestoreKeptEngine(b *testing.B) (context.Context, *Cache, *Server) {
 func restoreKeptCompute(ctx context.Context, b *testing.B, c *Cache, srv *Server, s restoreKeptShape) {
 	b.Helper()
 	publish := func(field string, child AnyResult) AnyResult {
-		value := &storedBenchValue{Text: field, Fields: mergeBenchBody(field, s.fields)}
+		value := &transferTestValue{Text: field, Fields: mergeBenchBody(field, s.fields)}
 		if child != nil {
 			value.Child = uint64(child.cacheSharedResult().id)
 		}

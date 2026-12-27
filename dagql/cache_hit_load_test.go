@@ -20,7 +20,7 @@ import (
 // decodes nothing and waits for nothing.
 func TestHitSaysWhatItsLoadDecodedAndWaitedFor(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 
 	ctx, engine, srv := transferTestCache(t)
 	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
@@ -115,7 +115,7 @@ func TestHitSaysWhatItsLoadDecodedAndWaitedFor(t *testing.T) {
 // count of payload bytes still follows the decoded value.
 func TestHitLoadSizesItsDecodeBesideAReader(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, srv := transferTestCache(t)
 	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
 	require.NoError(t, err)

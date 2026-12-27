@@ -268,7 +268,7 @@ func TestRemovingTheLastResultReleasesItsFrameCharge(t *testing.T) {
 
 	f.c.egraphMu.Lock()
 	assert.Equal(t, 1, len(f.c.resultsByID))
-	assert.Equal(t, 0, len(f.c.egraphTerms))
+	assert.Equal(t, 0, f.c.graph.Stats().Terms)
 	f.c.removeResultFromEgraphLocked(f.ctx, res)
 	f.c.egraphMu.Unlock()
 	assert.Equal(t, int32(0), frame.holders.Load())
@@ -597,27 +597,19 @@ func TestSealBytesCountsAChangedFrameAgain(t *testing.T) {
 }
 
 // A frame a cache decodes from its saved rows is sealed as the row is decoded,
-// outside the lock that registers it, in an engine's cache, and a blob-backed
-// cache, which counts no frames, doesn't pay for the walk.
+// outside the lock that registers it.
 func TestImportedRowFramesAreSealedAsTheyAreDecoded(t *testing.T) {
 	t.Parallel()
 
 	raw, err := json.Marshal(frameForClone())
 	assert.NilError(t, err)
 
-	var engineRow importedResultRow
-	engineRow.CallFrameJSON = string(raw)
-	engineRow.decode(nil, maphash.MakeSeed())
-	assert.NilError(t, engineRow.frameErr)
-	assert.Assert(t, engineRow.frame.ownBytes.Load() > 0)
-	assert.Equal(t, measureResultCall(engineRow.frame)+frameNodesBytes, engineRow.frame.totalBytes())
-
-	var blobBacked importedResultRow
-	blobBacked.CallFrameJSON = string(raw)
-	blobBacked.decode(&storedLayers{}, maphash.MakeSeed())
-	assert.NilError(t, blobBacked.frameErr)
-	assert.Equal(t, int64(0), blobBacked.frame.ownBytes.Load())
-	assert.Assert(t, blobBacked.frame.nodes == nil)
+	var row importedResultRow
+	row.CallFrameJSON = string(raw)
+	row.decode(maphash.MakeSeed())
+	assert.NilError(t, row.frameErr)
+	assert.Assert(t, row.frame.ownBytes.Load() > 0)
+	assert.Equal(t, measureResultCall(row.frame)+frameNodesBytes, row.frame.totalBytes())
 }
 
 // Resolving a pending ref to the result it names drops the call the ref embedded,
@@ -652,9 +644,7 @@ func TestTeachingAContentDigestKeepsTheChargeForTheArguments(t *testing.T) {
 	before := f.check()
 	assert.Assert(t, before > 1<<20)
 
-	taught, err := f.c.teachContentDigest(ctx, shared, digest.FromString("content"), []string{"extra-label"}, false)
-	assert.NilError(t, err)
-	assert.Assert(t, taught)
+	assert.NilError(t, f.c.TeachContentDigest(ctx, res, digest.FromString("content"), "extra-label"))
 	frame := shared.loadResultCall()
 	assert.Assert(t, frame.ContentDigest() == digest.FromString("content"))
 
@@ -665,9 +655,7 @@ func TestTeachingAContentDigestKeepsTheChargeForTheArguments(t *testing.T) {
 	assert.Equal(t, after, shared.paidFrameBytes())
 
 	// A second teach, with a new digest, replaces the first's fork the same way.
-	taught, err = f.c.teachContentDigest(ctx, shared, digest.FromString("content-two"), nil, false)
-	assert.NilError(t, err)
-	assert.Assert(t, taught)
+	assert.NilError(t, f.c.TeachContentDigest(ctx, res, digest.FromString("content-two")))
 	again := f.check()
 	assert.Assert(t, again > 1<<20 && again > after-1024 && again < after+1024, "%d, after %d", again, after)
 }
@@ -689,8 +677,7 @@ func TestTeachingAContentDigestToAListElementKeepsItsSpineCharge(t *testing.T) {
 	listBytes := list.cacheSharedResult().paidFrameBytes()
 	total := f.check()
 
-	_, err := f.c.teachContentDigest(ctx, element.cacheSharedResult(), digest.FromString("element-content"), nil, false)
-	assert.NilError(t, err)
+	assert.NilError(t, f.c.TeachContentDigest(ctx, element, digest.FromString("element-content")))
 	grown := element.cacheSharedResult().paidFrameBytes()
 	assert.Assert(t, grown >= spine && grown-spine < 1024, "the element's charge: %d, was %d", grown, spine)
 	assert.Equal(t, listBytes, list.cacheSharedResult().paidFrameBytes())
@@ -713,9 +700,7 @@ func TestTeachingAContentDigestWhileAnotherResultHoldsTheFrameCountsTheArguments
 	before := f.check()
 	assert.Assert(t, before > 1<<20)
 
-	taught, err := f.c.teachContentDigest(ctx, first.cacheSharedResult(), digest.FromString("content"), []string{"extra-label"}, false)
-	assert.NilError(t, err)
-	assert.Assert(t, taught)
+	assert.NilError(t, f.c.TeachContentDigest(ctx, first, digest.FromString("content"), "extra-label"))
 	fork := first.cacheSharedResult().loadResultCall()
 	assert.Assert(t, fork != original)
 	assert.Equal(t, int32(1), fork.holders.Load())
@@ -743,8 +728,7 @@ func TestTheArgumentsOfASharedFrameStayCountedUntilTheLastFrameThatReachesThemGo
 			f.store(second, original)
 			record := nodesOf(t, original)
 
-			_, err := f.c.teachContentDigest(firstCtx, first.cacheSharedResult(), digest.FromString("content"), nil, false)
-			assert.NilError(t, err)
+			assert.NilError(t, f.c.TeachContentDigest(firstCtx, first, digest.FromString("content")))
 			fork := first.cacheSharedResult().loadResultCall()
 			assert.Assert(t, fork != original && fork.nodes == record, "the fork points at the original's record")
 			assert.Equal(t, int32(2), record.holders.Load(), "the original and its fork are held")
@@ -784,10 +768,8 @@ func TestTeachingBothRowsOfASharedFrameCountsItsArgumentsOnce(t *testing.T) {
 	f.store(second, original)
 	record := nodesOf(t, original)
 
-	_, err := f.c.teachContentDigest(firstCtx, first.cacheSharedResult(), digest.FromString("content-one"), nil, false)
-	assert.NilError(t, err)
-	_, err = f.c.teachContentDigest(secondCtx, second.cacheSharedResult(), digest.FromString("content-two"), nil, false)
-	assert.NilError(t, err)
+	assert.NilError(t, f.c.TeachContentDigest(firstCtx, first, digest.FromString("content-one")))
+	assert.NilError(t, f.c.TeachContentDigest(secondCtx, second, digest.FromString("content-two")))
 	forkOne, forkTwo := first.cacheSharedResult().loadResultCall(), second.cacheSharedResult().loadResultCall()
 	assert.Assert(t, forkOne != forkTwo && forkOne.nodes == record && forkTwo.nodes == record)
 	assert.Equal(t, int32(0), original.holders.Load(), "no row holds the frame they shared")
@@ -857,9 +839,7 @@ func TestRepeatedTeachesReleaseEachReplacedSpine(t *testing.T) {
 	replaced := make([]weak.Pointer[ResultCall], 0, teaches)
 	for i := range teaches {
 		replaced = append(replaced, weak.Make(shared.loadResultCall()))
-		taught, err := f.c.teachContentDigest(ctx, shared, digest.FromString(fmt.Sprintf("content-%d", i)), nil, false)
-		assert.NilError(t, err)
-		assert.Assert(t, taught)
+		assert.NilError(t, f.c.TeachContentDigest(ctx, res, digest.FromString(fmt.Sprintf("content-%d", i))))
 		frame := shared.loadResultCall()
 		assert.Assert(t, frame.nodes == record, "every fork points at the one record")
 		assert.Equal(t, int32(1), record.holders.Load())

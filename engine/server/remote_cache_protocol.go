@@ -439,7 +439,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 	attrs = append(attrs, busy.attrs()...)
 	attrs = append(attrs, execOutputAttrs()...)
 	// Why the export left out none of the known rows nothing stands on,
-	// though it could have: only ever a bug (dagql's keepNeededRows).
+	// though it could have: only ever a bug (dagql's keepRows).
 	if keptEveryRow != "" {
 		attrs = append(attrs, "held_kept_every_row", keptEveryRow)
 	}

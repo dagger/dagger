@@ -1,9 +1,5 @@
 package dagql
 
-import (
-	set "github.com/hashicorp/go-set/v3"
-)
-
 // A list whose value holds its items inline is read one position at a time
 // (Result.NthValue), and each item read is a call: the list's call with the
 // position, on the list as receiver. Its recipe names the list by the list's
@@ -12,9 +8,8 @@ import (
 // again, or a session that did not cover the first entry's session-resource
 // requirements computed its own. Neither can it tell whether a transferred
 // item was read from the list value the cache holds: merge keeps the cache's
-// own value for a recipe and moves the bundle's references to it, and the
-// Cloud replaces a value in place. Items matched by recipe can therefore
-// assemble a list that is neither value.
+// own value for a recipe and moves the bundle's references to it. Items
+// matched by recipe can therefore assemble a list that is neither value.
 //
 // So a list entry records the item read at each position of its value
 // (listLinks), and an item read (CallRequest.ListItem) is
@@ -70,8 +65,7 @@ func (c *Cache) listItemLocked(req *CallRequest, nowUnix int64) *sharedResult {
 		return nil
 	}
 	item := list.listItemAtLocked(req.Nth)
-	if item == nil || c.resultsByID[item.id] != item || item.noValueLocked() ||
-		item.attachmentState() == resultAttachmentFailed || c.resultExpiredAtLocked(item, nowUnix) {
+	if item == nil || c.resultsByID[item.id] != item || item.attachmentState() == resultAttachmentFailed || c.resultExpiredAtLocked(item, nowUnix) {
 		return nil
 	}
 	return item
@@ -80,16 +74,15 @@ func (c *Cache) listItemLocked(req *CallRequest, nowUnix int64) *sharedResult {
 // lookupMatchForListItemLocked is a list item read's lookup: the item its
 // list recorded for the position, or none. The item was published for the
 // same frame, so it is a hit on the request's own recipe. Requires egraphMu.
-func (c *Cache) lookupMatchForListItemLocked(req *CallRequest, nowUnix int64) lookupMatch {
+func (c *Cache) lookupMatchForListItemLocked(sessionID string, req *CallRequest, nowUnix int64) lookupMatch {
 	match := lookupMatch{
 		primaryLookupPossible: true,
 		missingInputIndex:     -1,
 	}
 	if item := c.listItemLocked(req, nowUnix); item != nil {
-		match.candidates = set.NewTreeSet(compareSharedResults)
-		match.candidates.Insert(item)
-		match.hitRecipeDigest = true
-		match.route = CacheHitRouteRecipe
+		pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
+		pick.offerLocked(item.id)
+		match.hitRecipeDigest = match.takeLocked(&pick, CacheHitRouteRecipe)
 	}
 	return match
 }

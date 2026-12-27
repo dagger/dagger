@@ -46,7 +46,7 @@ func factNames(facts []profiledEvent) []string {
 // The carrier it armed is gone after the call, so the call's span sees what
 // it would have.
 func TestLookupFactsProfiledRemoteHit(t *testing.T) {
-	bundle, _ := mergeTestSource(t, "root", "sent")
+	bundle := mergeTestSource(t, "root", "sent")
 	ctx, c, srv := transferTestCache(t)
 	_, err := c.MergeValues(ctx, cloudCacheID, bundle)
 	require.NoError(t, err)
@@ -69,7 +69,7 @@ func TestLookupFactsProfiledRemoteHit(t *testing.T) {
 // A miss says which candidates it lost and why: here a merged value that
 // expired.
 func TestLookupFactsProfiledExpiredRemote(t *testing.T) {
-	bundle, _ := mergeTestSource(t, "root", "sent")
+	bundle := mergeTestSource(t, "root", "sent")
 	ctx, c, srv := transferTestCache(t)
 	reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
 	require.NoError(t, err)

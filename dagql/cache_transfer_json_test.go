@@ -1,33 +1,22 @@
 package dagql
 
 import (
-	"context"
 	"encoding/json"
-	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
 // A value encodes to the same JSON whether its holder's encoder writes it in
-// place or copies MarshalJSON's bytes: a record a blob-backed cache holds
-// compressed, and one held decoded, as a held row and with its
-// dependencies, alone and inside a bundle.
+// place or copies MarshalJSON's bytes: one whose record a store has
+// compressed, one that an engine sends, and a held row, alone and inside a
+// bundle.
 func TestTransferredValueEncodesTheSameInPlace(t *testing.T) {
 	t.Parallel()
-	bundle := storedBodyTestExport(t)
-	ctx := cacheTestContext(context.Background())
-	cloud, err := NewCache(ctx, "", nil, nil, WithBlobStore())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
-	roots := storedPersistenceTestMerge(t, ctx, cloud, bundle)
-	// The Cloud compresses a record within seconds of its first use.
-	var stored ValueBundle
-	require.Eventually(t, func() bool {
-		stored = storedBodyTestUse(t, ctx, cloud, roots)
-		return slices.ContainsFunc(stored.Values, func(v TransferredValue) bool { return v.storedEnvelope != nil })
-	}, time.Minute, 100*time.Millisecond, "a record held compressed")
+	bundle := mergeTestRecords(t, 20)
+	store := newTestStore(t)
+	stored := store.built(nil, store.merge(bundle)...)
+	require.NotNil(t, stored.Values[0].storedEnvelope)
 
 	values := append([]TransferredValue{}, stored.Values...)
 	values = append(values, bundle.Values...)

@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
-	"time"
 
-	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -14,7 +12,7 @@ import (
 // land, and the reply says the same.
 func TestRestoreValuesMergesAsMergeValues(t *testing.T) {
 	t.Parallel()
-	bundle, _ := mergeTestSource(t, "root", "value")
+	bundle := mergeTestSource(t, "root", "value")
 	mctx, m, _ := transferTestCache(t)
 	merged, err := m.MergeValues(mctx, cloudCacheID, bundle)
 	require.NoError(t, err)
@@ -41,26 +39,22 @@ func TestRestoreValuesMergesAsMergeValues(t *testing.T) {
 // part merges once.
 func TestRestoreCheckedValuesMergesAsRestoreValues(t *testing.T) {
 	t.Parallel()
-	ctx, cloud, r, p := storedBundleTestCloud(t, "root")
-	now := time.Now().Unix()
-	first, err := cloud.StoredBundle(ctx, []uint64{p}, now, &HeldBy{Cache: "cache-fresh"})
-	require.NoError(t, err)
-	second, err := cloud.StoredBundle(ctx, []uint64{r}, now, &HeldBy{Cache: "cache-fresh", Also: heldWhateverChanged(p)})
-	require.NoError(t, err)
-	require.Equal(t, map[uint64]bool{p: true}, heldByAlsoTestHeld(second.Bundle), "the second part holds the first's record")
+	store, r, p := storeTestPair(t, "root")
+	// The second part holds the first's record.
+	first, second := store.bundle(p), store.bundleFor([]uint64{p}, r)
 
 	wctx, w, _ := transferTestCache(t)
-	want1, err := w.RestoreValues(wctx, first.Bundle, nil, "")
+	want1, err := w.RestoreValues(wctx, first, nil, "")
 	require.NoError(t, err)
-	want2, err := w.RestoreValues(wctx, second.Bundle, nil, "")
+	want2, err := w.RestoreValues(wctx, second, nil, "")
 	require.NoError(t, err)
 	require.True(t, want2.Committed)
 
 	gctx, g, _ := transferTestCache(t)
-	checked, err := g.CheckRestoreValues(second.Bundle)
+	checked, err := g.CheckRestoreValues(second)
 	require.NoError(t, err)
 	require.Positive(t, checked.Took())
-	got1, err := g.RestoreValues(gctx, first.Bundle, nil, "")
+	got1, err := g.RestoreValues(gctx, first, nil, "")
 	require.NoError(t, err)
 	got2, err := g.RestoreCheckedValues(gctx, checked, nil, "")
 	require.NoError(t, err)
@@ -77,7 +71,7 @@ func TestRestoreCheckedValuesMergesAsRestoreValues(t *testing.T) {
 	_, err = g.RestoreCheckedValues(gctx, checked, nil, "")
 	require.ErrorContains(t, err, "merged already")
 	octx, other, _ := transferTestCache(t)
-	again, err := g.CheckRestoreValues(second.Bundle)
+	again, err := g.CheckRestoreValues(second)
 	require.NoError(t, err)
 	_, err = other.RestoreCheckedValues(octx, again, nil, "")
 	require.ErrorContains(t, err, "another cache")
@@ -100,40 +94,12 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	rd := persistedListTestResult(t, actx, a, asrv, "closed-d", &transferTestValue{Text: "d"})
 	transferTestDependency(a, actx, rb, ra)
 	transferTestDependency(a, actx, rc, rb)
-	bundle := exportTestBundle(t, actx, a, rc, rd)
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	merged, err := cloud.MergeValues(ctx, "cache-a", bundle)
-	require.NoError(t, err)
-	numberOf := func(res AnyResult) uint64 {
-		t.Helper()
-		for _, value := range merged.Values {
-			for _, sent := range bundle.Values {
-				if sent.Ordinal == value.Ordinal && sent.SenderNumber == uint64(res.cacheSharedResult().id) {
-					return value.Number
-				}
-			}
-		}
-		t.Fatal("the Cloud has no entry for the result")
-		return 0
-	}
-	na, nb, nc, nd := numberOf(ra), numberOf(rb), numberOf(rc), numberOf(rd)
-
-	now := time.Now().Unix()
-	partB, err := cloud.StoredBundle(ctx, []uint64{nb}, now, &HeldBy{Cache: "cache-fresh", Also: heldWhateverChanged(na)})
-	require.NoError(t, err)
-	require.Equal(t, map[uint64]bool{na: true}, heldByAlsoTestHeld(partB.Bundle), "B holds A's record")
-	partD, err := cloud.StoredBundle(ctx, []uint64{nd}, now, &HeldBy{Cache: "cache-fresh"})
-	require.NoError(t, err)
-	require.Empty(t, heldByAlsoTestHeld(partD.Bundle), "D holds nothing")
-	partC, err := cloud.StoredBundle(ctx, []uint64{nc}, now, &HeldBy{Cache: "cache-fresh", Also: heldWhateverChanged(nb)})
-	require.NoError(t, err)
-	require.Equal(t, map[uint64]bool{nb: true}, heldByAlsoTestHeld(partC.Bundle), "C holds B's record")
-	var recipeB digest.Digest
-	for _, value := range partC.Bundle.Values {
-		if value.Held != "" {
-			recipeB = value.Held
-		}
-	}
+	store := newTestStore(t)
+	store.merge(exportTestBundle(t, actx, a, rc, rd))
+	na, nb, nc, nd := store.numberOf(a, ra), store.numberOf(a, rb), store.numberOf(a, rc), store.numberOf(a, rd)
+	// B holds A's record, C holds B's, and D holds nothing.
+	partB, partC, partD := store.bundleFor([]uint64{na}, nb), store.bundleFor([]uint64{nb}, nc), store.bundle(nd)
+	recipeB := store.entry(nb).identity.Recipe
 
 	ectx, engine, _ := transferTestCache(t)
 	entries := func() int {
@@ -148,32 +114,32 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	}
 	before := entries()
 
-	refused, err := engine.RestoreValues(ectx, partB.Bundle, nil, "b")
+	refused, err := engine.RestoreValues(ectx, partB, nil, "b")
 	require.NoError(t, err)
 	require.False(t, refused.Committed)
 	require.NotEmpty(t, refused.Stale, "B names a record the cache doesn't hold")
 	require.Equal(t, before, entries(), "a refused part commits nothing")
 
-	landed, err := engine.RestoreValues(ectx, partD.Bundle, nil, "d")
+	landed, err := engine.RestoreValues(ectx, partD, nil, "d")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, landed.Release(context.Background())) })
 	require.True(t, landed.Committed)
 	require.Empty(t, landed.Stale)
-	require.Equal(t, before+len(partD.Bundle.Values), entries(), "D lands its own rows, and nothing of B")
+	require.Equal(t, before+len(partD.Values), entries(), "D lands its own rows, and nothing of B")
 	require.False(t, holdsB())
 
 	octx, other, _ := transferTestCache(t)
-	alone, err := other.RestoreValues(octx, partD.Bundle, nil, "d")
+	alone, err := other.RestoreValues(octx, partD, nil, "d")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, alone.Release(context.Background())) })
 	require.Equal(t, alone.Rows, landed.Rows, "as on a cache that was never sent B")
 	require.Len(t, landed.Imported(), len(alone.Imported()))
 
-	again, err := engine.RestoreValues(ectx, partC.Bundle, nil, "c")
+	again, err := engine.RestoreValues(ectx, partC, nil, "c")
 	require.NoError(t, err)
 	require.False(t, again.Committed)
 	require.NotEmpty(t, again.Stale, "C names B's record, which the refused part would have landed")
-	require.Equal(t, before+len(partD.Bundle.Values), entries(), "and commits nothing")
+	require.Equal(t, before+len(partD.Values), entries(), "and commits nothing")
 	require.False(t, holdsB())
 }
 
@@ -199,7 +165,7 @@ func sharesBytes(a, b []byte) bool {
 	return len(a) > 0 && len(a) == len(b) && &a[0] == &b[0]
 }
 
-// restoreTestSet is a set a Cloud sends: an object, whose payload is in its
+// restoreTestSet is a set a store sends: an object, whose payload is in its
 // record's ObjectJSON, that depends on a string, whose payload is in
 // ScalarJSON. Each record carries its parts, as a restore's set files' do, so
 // a restore leaves the records unprepared.
@@ -211,22 +177,8 @@ func restoreTestSet(t *testing.T) ValueBundle {
 	exported := exportTestBundle(t, actx, a, root)
 	require.Len(t, exported.Values, 2)
 
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(ctx, "cache-a", exported)
-	require.NoError(t, err)
-	var number uint64
-	for _, value := range reply.Values {
-		for _, sent := range exported.Values {
-			if sent.Ordinal == value.Ordinal && sent.SenderNumber == uint64(root.cacheSharedResult().id) {
-				number = value.Number
-			}
-		}
-	}
-	require.NotZero(t, number)
-	got, err := cloud.StoredBundle(ctx, []uint64{number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	bundle, err := cloneValueBundle(got.Bundle)
-	require.NoError(t, err)
+	store := newTestStore(t)
+	bundle := store.bundle(store.merge(exported)...)
 	require.Len(t, bundle.Values, 2)
 	var objects, scalars int
 	for _, value := range bundle.Values {
@@ -245,7 +197,7 @@ func restoreTestSet(t *testing.T) ValueBundle {
 
 // A restore checks a part without copying the bytes of its records' payloads,
 // so that each record's JSON is in memory once: a merge's check copies them,
-// because its caller may change or reuse its input. The part is a set a Cloud
+// because its caller may change or reuse its input. The part is a set a store
 // sends (restoreTestSet), as a restore's set files are: its records, an
 // object's and a string's, carry their parts, so the entries the commit
 // creates keep the part's own bytes, unprepared until their first use. Nothing

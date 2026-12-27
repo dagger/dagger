@@ -23,7 +23,7 @@ func TestOfferDeliveredAgainIsKept(t *testing.T) {
 	ctx, c, srv := transferTestCache(t)
 	r := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 	row := r.cacheSharedResult()
-	data, err := json.Marshal(storedBenchPart(1))
+	data, err := json.Marshal(storeTestPart(1))
 	require.NoError(t, err)
 	deliver := func() OfferDisposition {
 		t.Helper()

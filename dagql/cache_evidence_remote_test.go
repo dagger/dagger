@@ -100,7 +100,7 @@ func TestCacheEvidenceExpiredRemote(t *testing.T) {
 
 	t.Run("merged", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
 		assert.NilError(t, err)
@@ -184,7 +184,7 @@ func (evidenceRemoteTestPending) LazyEvalFunc() LazyEvalFunc {
 // call's span says so, with the merge's commit time after the lookup.
 func TestCacheEvidenceAdoptedRemote(t *testing.T) {
 	t.Parallel()
-	bundle, _ := mergeTestSource(t, "root", "sent")
+	bundle := mergeTestSource(t, "root", "sent")
 	ctx, c, srv := transferTestCache(t)
 	var (
 		once     sync.Once
@@ -221,7 +221,7 @@ func TestCacheEvidenceAdoptedRemote(t *testing.T) {
 // time after the lookup.
 func TestCacheEvidenceKeptOverRemote(t *testing.T) {
 	t.Parallel()
-	bundle, _ := mergeTestSource(t, "root", "sent")
+	bundle := mergeTestSource(t, "root", "sent")
 	ctx, c, srv := transferTestCache(t)
 	leaf := persistedListTestResult(t, ctx, c, srv, "leaf", String("owned"))
 	var (
@@ -306,7 +306,7 @@ func (evidenceRemoteTestReported) LazyGroupStoredPart(LazyGroupKey) PartKey {
 func TestCacheEvidenceKeptOverRemoteByReport(t *testing.T) {
 	t.Parallel()
 	for _, pending := range []bool{false, true} {
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		var (
 			once     sync.Once
@@ -391,7 +391,7 @@ func TestLazySpanCacheStateRemote(t *testing.T) {
 	t.Parallel()
 	t.Run("merged", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		before := time.Now().UnixNano()
 		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
@@ -458,7 +458,7 @@ func TestLazyOpSpanStampsValueRemote(t *testing.T) {
 func TestCacheEvidenceRemoteFactsChangeNoDecision(t *testing.T) {
 	t.Parallel()
 	for _, armed := range []bool{false, true} {
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		var once sync.Once
 		var mergeErr error

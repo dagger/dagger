@@ -84,28 +84,6 @@ func TestReadHoldCarriesItsWait(t *testing.T) {
 	}
 }
 
-// A hold given up and taken again (Again) is two holds, each seen.
-func TestReadHoldTakenAgainIsTwoHolds(t *testing.T) {
-	withoutRecorder(t)
-	var mu RWMutex
-	seen := observeReadHolds(t, &mu)
-	h := mu.RLockAs(testReader)
-	free := false
-	h.Again(func() {
-		if mu.RWMutex.TryLock() {
-			free = true
-			mu.RWMutex.Unlock()
-		}
-	})
-	h.Unlock()
-	if !free {
-		t.Fatal("the lock was held while Again let it go")
-	}
-	if got := seen(); len(got) != 2 || got[0].kind != testReader || got[1].kind != testReader {
-		t.Fatalf("seen %+v: want two holds as %s", got, testReader)
-	}
-}
-
 // Only a hold begun while the observer was set, and ended before it was
 // stopped, is seen.
 func TestReadHoldOutsideTheObserverIsNotSeen(t *testing.T) {

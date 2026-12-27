@@ -216,11 +216,10 @@ func TestCacheEvidenceSawExpiredThroughEqClassExpansion(t *testing.T) {
 	t.Parallel()
 	ctx, c := cacheTestEvidenceEnv(t)
 
-	// Build the state where appendTermSetResultsLocked's SECOND loop — the
-	// output-eq-class digest expansion — is the only place expiry can be
-	// observed: the term survives with no directly-associated results (its
-	// observed result is collected), while the term's output eq-class still
-	// indexes an equivalent result that has expired.
+	// Build the state where the lookup by the call's term is the only place
+	// expiry can be observed: the term survives, the entry observed for it is
+	// collected, and the term's class still has an equivalent entry, which has
+	// expired.
 	contentDigest := digest.FromString("evidence-exp-content")
 	inputDigest := digest.FromString("evidence-exp-input")
 	consumerFrame := func() *ResultCall {
@@ -262,8 +261,7 @@ func TestCacheEvidenceSawExpiredThroughEqClassExpansion(t *testing.T) {
 	assert.NilError(t, err)
 
 	// 3. Collect the term's observed result: release its only owning session,
-	// then prove it is gone so the first accumulation loop (direct term
-	// results) has nothing at all — live or expired — to visit.
+	// then prove it is gone, so that the class has only the sibling.
 	assert.NilError(t, c.ReleaseSession(scratchCtx, "evidence-exp-session"))
 	c.egraphMu.Lock()
 	_, stillLive := c.resultsByID[collectedID]
@@ -277,8 +275,7 @@ func TestCacheEvidenceSawExpiredThroughEqClassExpansion(t *testing.T) {
 
 	// 5. Re-issue the consumer call: recipe index no longer holds the
 	// collected result, the request carries no extra digests, so the lookup
-	// reaches the structural term — whose only candidate route is the
-	// eq-class expansion, where the expired sibling is dropped.
+	// reaches the term, whose class's only entry is the expired sibling.
 	frameB := consumerFrame()
 	req := cacheTestArmedRequest(frameB)
 	initCalls := 0
@@ -495,7 +492,7 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 
 	t.Run("merged", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		before := time.Now().UnixNano()
 		_, err := c.MergeValues(ctx, cloudCacheID, bundle)
@@ -510,14 +507,14 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 
 	t.Run("kept local", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		local := persistedListTestResult(t, ctx, c, srv, "root", &transferTestValue{Text: "local"})
 		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
 		assert.NilError(t, err)
 		assert.Equal(t, uint64(local.cacheSharedResult().id), reply.Imported()[0].ResultID, "the merge kept the local value")
 		c.egraphMu.RLock()
-		_, cloud := local.cacheSharedResult().cloudHoldingLocked()
+		cloud := local.cacheSharedResult().cloudHoldingLocked()
 		c.egraphMu.RUnlock()
 		assert.Assert(t, cloud != nil, "and gave it a Cloud holding")
 		ev := hit(t, ctx, c, srv)
@@ -527,7 +524,7 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 
 	t.Run("replaced locally", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
 		assert.NilError(t, err)

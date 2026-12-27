@@ -93,7 +93,7 @@ func BenchmarkLateRemoteMisses(b *testing.B) {
 				require.Equal(b, n, logged)
 
 				var holds atomic.Int64
-				stopObserving := c.ObserveGraphReadHolds(func(wcprof.LockHolder, time.Duration, time.Duration) { holds.Add(1) })
+				stopObserving := c.egraphMu.ObserveReadHolds(func(wcprof.LockHolder, time.Duration, time.Duration) { holds.Add(1) })
 				require.Empty(b, c.LateRemoteMisses(time.Now(), landed))
 				stopObserving()
 
@@ -277,7 +277,7 @@ func BenchmarkRemoteMiss(b *testing.B) {
 				forget()
 
 				var held atomic.Int64
-				stopObserving := c.ObserveGraphReadHolds(func(_ wcprof.LockHolder, _, hold time.Duration) { held.Add(int64(hold)) })
+				stopObserving := c.egraphMu.ObserveReadHolds(func(_ wcprof.LockHolder, _, hold time.Duration) { held.Add(int64(hold)) })
 				defer stopObserving()
 				next := 0
 				for b.Loop() {

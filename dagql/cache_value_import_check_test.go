@@ -6,7 +6,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// checkTestBundle is a stored bundle as a blob-backed cache builds it: a
+// validateStoredBundle checks a bundle whose records are compressed, whose declared
+// parts are stored by ordinal, as a merge checks one that carries them.
+func validateStoredBundle(bundle ValueBundle, stored map[uint64][]declaredPart) error {
+	_, err := checkValueBundle(bundle, true, stored)
+	return err
+}
+
+// checkTestRecord is the record of a call at a number, whose value is null: what the
+// parts of a row are is said apart from its record.
+func checkTestRecord(number uint64, field string) PersistedRecord {
+	frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType((&transferTestValue{}).Type())}
+	frame.Type.NonNull = false
+	return PersistedRecord{
+		ResultID: number,
+		Envelope: PersistedResultEnvelope{Version: persistedResultEnvelopeVersion, Kind: persistedResultKindNull, ResultID: number},
+		Call:     frame,
+	}
+}
+
+// checkTestBundle is a bundle as the remote cache sends it: a
 // root record carried compressed, over a held row, which comes first, with
 // an output at a part the root's record declares pending; and the root's
 // declared parts.
@@ -16,13 +35,12 @@ func checkTestBundle(t *testing.T) (ValueBundle, map[uint64][]declaredPart) {
 	key, err := partAddressKey(address)
 	require.NoError(t, err)
 	value := SnapshotValue{Kind: "directory", Path: "/"}
-	frame := &ResultCall{Kind: ResultCallKindField, Field: "checked", Type: NewResultCallType((&transferTestValue{}).Type())}
 	bundle := ValueBundle{
 		Version: ValueBundleVersion,
 		Roots:   []TransferredRoot{{Ordinal: 1}},
 		Values: []TransferredValue{
 			{Ordinal: 2, SenderNumber: 8, Record: PersistedRecord{ResultID: 8}, Held: "xxh3:0123456789abcdef"},
-			{Ordinal: 1, SenderNumber: 7, Record: PersistedRecord{ResultID: 7, Call: frame}, DependencyIDs: []uint64{2}},
+			{Ordinal: 1, SenderNumber: 7, Record: checkTestRecord(7, "checked"), DependencyIDs: []uint64{2}},
 		},
 		Outputs: []TransferredOutput{{Ordinal: 1, Address: address, State: "completed", Value: &value, Chain: &OfferedChain{}, Owner: &PersistedOfferOwner{}}},
 	}
@@ -85,8 +103,7 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 			b.Values = append(b.Values, TransferredValue{Ordinal: 3, SenderNumber: 9, Record: PersistedRecord{ResultID: 9}, Held: "xxh3:fedcba9876543210"})
 		}, "outside its root closure"},
 		{"a row only a call names as its value", func(b *ValueBundle, s map[uint64][]declaredPart) {
-			frame := &ResultCall{Kind: ResultCallKindField, Field: "outside", Type: NewResultCallType((&transferTestValue{}).Type())}
-			b.Values = append(b.Values, TransferredValue{Ordinal: 3, SenderNumber: 9, Record: PersistedRecord{ResultID: 9, Call: frame}})
+			b.Values = append(b.Values, TransferredValue{Ordinal: 3, SenderNumber: 9, Record: checkTestRecord(9, "outside")})
 			s[3] = []declaredPart{}
 			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 3}}
 		}, "outside its root closure"},

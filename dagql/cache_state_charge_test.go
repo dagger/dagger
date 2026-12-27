@@ -249,21 +249,6 @@ func TestStateUpperBoundIsEveryStructureOfEveryEntry(t *testing.T) {
 		c.putResultLocked(&sharedResult{id: sharedResultID(i + 1)})
 	}
 	assert.Equal(t, 3*(snapW+lazyW+partsW+linksW+ownersW+groupsW+partsExtraW), c.stateUpperBoundLocked())
-	c.blobBacked = true
-	assert.Equal(t, int64(0), c.stateUpperBoundLocked())
-}
-
-// A blob-backed cache's estimate is its pool's: it charges no state.
-func TestBlobBackedCacheChargesNoState(t *testing.T) {
-	t.Parallel()
-
-	c := stateTestCache()
-	c.blobBacked = true
-	res := withStructures(&sharedResult{id: 1}, stateSnapshots, stateLazy, stateCompleteParts)
-	c.putResultLocked(res)
-	assert.Equal(t, int64(0), c.state.total)
-	assert.Equal(t, stateCode(0), res.charged)
-	assert.Equal(t, int64(0), c.readState().bytes)
 }
 
 // An entry stays in the size class that holds it with its charge: the charge
@@ -273,7 +258,7 @@ func TestEntryChargeFitsInTheByteTheSmallFieldsLeave(t *testing.T) {
 
 	var res sharedResult
 	assert.Equal(t, uintptr(1), unsafe.Sizeof(res.charged))
-	assert.Assert(t, unsafe.Sizeof(res) <= 576-8, "an entry of %d bytes", unsafe.Sizeof(res))
+	assert.Assert(t, unsafe.Sizeof(res) <= 480, "an entry of %d bytes", unsafe.Sizeof(res))
 }
 
 // A structure is charged the size class of its own object, which the profiles

@@ -353,11 +353,10 @@ func benchmarkMergeLargeRecords(b *testing.B, shape mergeBenchShape, existing bo
 	b.ReportMetric(float64(longestWait.Microseconds())/1000, "reader-wait-ms")
 }
 
-// BenchmarkValueMergeSplit merges an engine's export into a new Cloud cache,
-// once with MergeValues and once prepared and then committed. A caller that
-// holds a lock of its own across a merge, as the remote-cache service holds
-// its work lock, holds it for all of MergeValues; once it prepares outside
-// that lock, for the commit only. The shapes are a reply of about 2 MB, 200
+// BenchmarkValueMergeSplit merges an engine's export into a new cache, once with
+// MergeValues and once prepared and then committed. A caller that holds a lock
+// of its own across a merge holds it for all of MergeValues; once it prepares
+// outside that lock, for the commit only. The shapes are a reply of about 2 MB, 200
 // records of about 10 KB as roots with a dependency each, and a module's
 // runtime container, one root over 63 records of about 16 KB.
 //
@@ -421,8 +420,8 @@ func benchmarkValueMergeSplit(b *testing.B, shape mergeBenchShape) {
 	encoded, err := json.Marshal(bundle)
 	require.NoError(b, err)
 
-	newCloud := func() *Cache {
-		c, err := NewCache(ctx, "", nil, nil, WithBlobStore())
+	newEngine := func() *Cache {
+		c, err := NewCache(ctx, "", nil, nil)
 		require.NoError(b, err)
 		return c
 	}
@@ -438,11 +437,11 @@ func benchmarkValueMergeSplit(b *testing.B, shape mergeBenchShape) {
 	b.ResetTimer()
 	for range b.N {
 		b.StopTimer()
-		merged, split := newCloud(), newCloud()
+		merged, split := newEngine(), newEngine()
 		b.StartTimer()
 
 		start := time.Now()
-		want, err := merged.MergeValues(ctx, "cache-a", bundle)
+		want, err := merged.MergeValues(ctx, cloudCacheID, bundle)
 		add(&merge, time.Since(start))
 		require.NoError(b, err)
 
@@ -467,7 +466,7 @@ func benchmarkValueMergeSplit(b *testing.B, shape mergeBenchShape) {
 		}()
 		b.StartTimer()
 		start = time.Now()
-		p, err := split.PrepareValueMerge(ctx, "cache-a", bundle)
+		p, err := split.PrepareValueMerge(ctx, cloudCacheID, bundle)
 		add(&prepare, time.Since(start))
 		b.StopTimer()
 		close(stop)

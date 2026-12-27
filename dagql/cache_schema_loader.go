@@ -41,16 +41,12 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 	if recorded == nil {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: missing shared result", recordedID)
 	}
-	if recorded.noValueLocked() {
-		return sharedResultLookup{}, fmt.Errorf("resolve result %d: %w", recordedID, errEntryHasNoValue)
-	}
-	classes := c.outputEqClassesForResultLocked(recorded.id)
+	class := c.classOfEntryLocked(recorded.id)
 	var selected *sharedResult
 	for _, candidate := range installed {
 		operational := c.resultsByID[sharedResultID(candidate.ModuleResultID)]
 		scoped := c.resultsByID[sharedResultID(candidate.ScopedResultID)]
-		if operational == nil || scoped == nil || operational.noValueLocked() || scoped.noValueLocked() ||
-			operational.attachmentState() != resultAttachmentClean || scoped.attachmentState() != resultAttachmentClean {
+		if operational == nil || scoped == nil || operational.attachmentState() != resultAttachmentClean || scoped.attachmentState() != resultAttachmentClean {
 			continue
 		}
 		// An inaccessible installed candidate does not suppress the recorded
@@ -58,13 +54,8 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 		if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, operational) || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, scoped) {
 			continue
 		}
-		for scopedClass := range c.outputEqClassesForResultLocked(scoped.id) {
-			if _, ok := classes[c.findEqClassLocked(scopedClass)]; ok {
-				selected = operational
-				break
-			}
-		}
-		if selected != nil {
+		if class != 0 && class == c.classOfEntryLocked(scoped.id) {
+			selected = operational
 			break
 		}
 	}

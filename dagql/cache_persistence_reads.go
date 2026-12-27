@@ -32,7 +32,7 @@ import (
 // saved under, so that the save after it compares each with its row.
 //
 // What a term holds is fixed when it is indexed but its classes, which a union
-// of classes changes (joinReadTermsLocked), and what a base used last, which
+// of classes changes (rekeyReadTermsLocked), and what a base used last, which
 // a call that is answered notes under egraphMu held for reading, as an
 // entry's last use is. A save reads each term, so it finds both, and a writer
 // notes a term it changes (noteSavedReadTermLocked), not a plan's use.
@@ -176,9 +176,8 @@ func (c *Cache) readReadTermLocked(rd *persistRead, id readTermID, term *ReadTer
 	var inputsPrint rowsPrint
 	t.inAt = int32(len(rd.ids))
 	for i, in := range term.inputEqIDs {
-		root := c.eqClassRootLocked(in)
-		rd.ids = append(rd.ids, root)
-		row := persistdb.MirrorReadTermInput{ReadTermID: int64(id), Position: int64(i), InputEqClassID: int64(root)}
+		rd.ids = append(rd.ids, in)
+		row := persistdb.MirrorReadTermInput{ReadTermID: int64(id), Position: int64(i), InputEqClassID: int64(in)}
 		inputsPrint.add(rowPrint(seed, row))
 		inputs = append(inputs, row)
 	}
@@ -292,42 +291,21 @@ func (rd *persistRead) assembleReads(snapshot *persistStateSnapshot, targetKept 
 
 	// The plans the kept slots read by. The database holds a plan once it has
 	// a whole row of it, whatever it was last saved for.
-	//
-	// The Cloud keeps no read terms, so none of its plans is a slot's: they are
-	// those its records read by (keptPlans), which are written as the engine's
-	// are, and no cache has both.
-	planDigests := make([]string, len(keys), len(keys)+len(rd.keptPlans))
+	planDigests := make([]string, len(keys))
 	for i, key := range keys {
 		planDigests[i] = key.plan
-	}
-	keptPlans := make(map[string]*internedReadPlan, len(rd.keptPlans))
-	for _, plan := range rd.keptPlans {
-		keptPlans[plan.digest.String()] = plan
-		planDigests = append(planDigests, plan.digest.String())
 	}
 	slices.Sort(planDigests)
 	planDigests = slices.Compact(planDigests)
 	snapshot.next.readPlans = make([]keptReadPlan, 0, len(planDigests))
-	kept := planDigests[:0]
 	for _, planDigest := range planDigests {
 		if !rd.kept.holdsReadPlan(planDigest) {
-			row := planRows[planDigest]
-			if row == nil {
-				// A plan the Cloud keeps is held compressed.
-				raw, err := decompressKeptRead(keptPlans[planDigest].steps)
-				if err != nil {
-					slog.Warn("dagql persistence: a read plan of the Cloud is not saved, nor the read records that read by it", "plan", planDigest, "err", err)
-					continue
-				}
-				row = &persistdb.MirrorReadPlan{Digest: planDigest, PlanJSON: raw}
-			}
-			snapshot.readPlans = append(snapshot.readPlans, *row)
+			snapshot.readPlans = append(snapshot.readPlans, *planRows[planDigest])
 		}
 		snapshot.next.readPlans = append(snapshot.next.readPlans, keptReadPlan{digest: planDigest, valid: true})
-		kept = append(kept, planDigest)
 	}
 	for _, plan := range rd.kept.readPlans {
-		if _, held := slices.BinarySearch(kept, plan.digest); !held {
+		if _, held := slices.BinarySearch(planDigests, plan.digest); !held {
 			snapshot.goneReadPlans = append(snapshot.goneReadPlans, plan.digest)
 		}
 	}
@@ -658,8 +636,7 @@ func (c *Cache) restoreReadTermLocked(row persistdb.MirrorReadTerm, inputRows []
 		if in.Position != int64(i) {
 			return fmt.Errorf("it has no class at place %d", i)
 		}
-		classes[i] = c.findEqClassLocked(eqClassID(in.InputEqClassID))
-		if classes[i] == 0 {
+		if classes[i] = eqClassID(storedNumber(in.InputEqClassID)); !c.graph.Has(classes[i]) {
 			return fmt.Errorf("it names class %d, which the cache doesn't have", in.InputEqClassID)
 		}
 	}

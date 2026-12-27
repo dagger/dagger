@@ -31,6 +31,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
@@ -81,18 +82,6 @@ type CachePrunePolicy struct {
 	// evaluate MinFreeSpace. When unset, MinFreeSpace behaves as if free space
 	// were zero.
 	CurrentFreeSpace int64
-
-	// OvershootAllowance, when positive, keeps a prune from freeing far more
-	// than it needs. Candidates still go oldest first, but one whose removal
-	// would take what the prune has freed past the bytes it needs plus this
-	// allowance is passed over, and the next is tried instead: removing one
-	// result can release a closure that most of the cache shares. If passing
-	// over can't free what the policy requires (the bytes over its maximum or
-	// reserved space, or under its minimum free space), the prune runs plain
-	// oldest first, so nothing is ever left unprunable. Zero is plain oldest
-	// first. PruneMetadataEstimate takes the same allowance through
-	// WithOvershootAllowance.
-	OvershootAllowance int64
 }
 
 type CachePruneReport struct {
@@ -103,12 +92,6 @@ type CachePruneReport struct {
 	GraphRebuild GraphMapRebuild
 	// DroppedEdges are the retention edges the run dropped, in order.
 	DroppedEdges []CacheRetentionDrop
-	// DroppedValues counts the values a blob-backed cache's run dropped:
-	// those that only holdings kept once their stored roots went.
-	DroppedValues int
-	// Change is what a blob-backed cache's run changed, its holdings and
-	// entries (RemoteChange).
-	Change RemoteChange
 }
 
 // CacheRetentionDrop is one retention edge a prune run dropped: the entry's
@@ -121,23 +104,22 @@ type CacheRetentionDrop struct {
 }
 
 // The weights of the cache graph's cardinalities in the estimate. Each is the
-// heap that a unit of the structure its term counts takes at rest, read from the
-// heap-reachability profiles of engines: the bytes under each structure of the
-// graph, over the count of the term it grows with, at the same moment
+// heap that a unit of the structure its term counts takes at rest
 // (internal-docs/cache_pruning.md, "Weights And Counted Memory Against The
-// Heap"). A result's is its entry, its links to its terms and its place in the
-// cache's other indexes. A term's is the symbolic operation, with the indexes of
-// its inputs, its output class and the provenance of its inputs. A class slot's
-// is a slot of the union-find of equivalent digests. A digest's is its entries in
-// the digest-to-class index and in the digest postings. A dependency edge's is
-// the number in its parent's list of dependencies and the one in its
-// dependency's list of parents, with the lists' spare room.
+// Heap").
 //
-// Some of a structure's entries grow with something the term does not count. A
-// second result under a digest adds to the digest's posting list while the count
-// of digests stays, and a second term for a result adds to its associations, so
-// a digest's weight is an average over the postings that digests had in the
-// profiles, and a result's over their associations.
+// The e-graph (dagql/egraph) keeps rows of fixed sizes, and the weights of what
+// it counts are of those. A term takes its row, its place in an index and a row
+// for each of its inputs. A class takes its number. A digest takes its row, its
+// place in an index and a row for each entry that it finds. How many inputs a
+// term has and how many entries a digest finds are averages. No weight counts the
+// rows that a prune frees, which are there for the next ones.
+//
+// A result's weight is its entry, its row in the e-graph and its place in the
+// cache's own indexes. A dependency edge's is the number in its parent's list of
+// dependencies and the one in its dependency's list of parents, with the lists'
+// spare room. Both are from heap-reachability profiles of engines: the bytes
+// under each structure, over the count of the term it grows with.
 //
 // The weights stand for these structures only. The call frames, the values and
 // the memory outside the cache are counted by what they hold, so no weight covers
@@ -153,59 +135,11 @@ type CacheRetentionDrop struct {
 // path per object, so it does not show whether a result refers to them too (a
 // cached LLM's tools keep an *ast.Schema, for one), and the 9 MiB more that
 // allocation stacks put under schema building at that probe has no verified owner.
-//
-// The weights of the term, the class slot and the digest are fitted over two
-// profiles of an engine that rebuilds the maps of its graph after a prune
-// (rebuildGraphMaps): one of an engine that served cli/cli, after a prune that
-// removed 24,032 persisted roots (88,386 results), and one of an engine that served
-// the second workload and ran no prune (95,994 results). Each term's error is taken
-// against its profile's own memory. A unit took, in the two profiles, 506 and 415
-// bytes for a term, 28 and 20 for a class slot and 232 and 235 for a digest, and the
-// weights lie between. The second workload has more terms, so it weighs more in the
-// fit, and a term's weight (428) is nearer its bytes there than in cli/cli (506).
-// Over the terms, class slots and digests, the weights count cli/cli at 0.91 of what
-// its profile holds under their fields and the second workload at 1.02; the weights
-// before this fit counted them at 1.29 and 1.44.
-//
-// The bytes of a term in the two workloads stay apart, 506 being 22% more than 415,
-// and the layout of the maps does not explain it. The model gives each of the term
-// maps 256 tables in both workloads (cli/cli's profile shows 256 in each; the second
-// workload's does not separate them), and charging each map by heapmodel.MapLayout
-// at its length leaves 274 and 231 bytes for a term, 19% more. The sets of the
-// class-keyed indexes may: cli/cli has more keys with several members for each term
-// (inputEqClassToTerms holds 12,296 such keys for 128,252 terms, 9.6%, where the
-// second workload holds 7,803 for 175,019, 4.5%), and each takes a set. The bytes of
-// the sets were not measured.
-//
-// The maps that hold the graph hold more bytes than the model gives for their
-// length. A map keeps its tables when entries leave it, and one near the capacity
-// of its tables can grow them when its entries are replaced at a steady length.
-// The cli/cli profile holds 4.7 MiB of that slack in the maps it separates, after
-// the rebuild, and the second workload's 17.8 MiB, which no prune rebuilt (640,964
-// results left its maps as its sessions ended). The weights are fitted to bytes
-// that include it (docs, "Weights And Counted Memory Against The Heap", the map
-// slack).
-//
-// The weights of a result and an edge are not refitted, because the cli/cli profile
-// does not give their bytes: goref's typed scan of resultsByID stopped in it, and
-// 220 MiB of what the results hold sit under its $sub_objects$. A result's bytes
-// are 965 in the second workload's profile; the 958 is the fit over three earlier
-// profiles of cli/cli, which read 904 to 1,056, and a later one read 959. An edge's
-// are the deps and depParents of the results: deps holds 5.51 MiB for 954,337 edges
-// in the cli/cli profile, where one uint64 for each edge needs 7.28 MiB. An edge
-// took 27.8 bytes in the second workload's profile and 19.8 in a profile of cli/cli
-// before the rebuild, which the rebuild does not change for these slices, and the
-// fit over the two is 21.5, so 21 stays. A result's weight also stands for the
-// retention record of each result that has one (persistedEdgesByResult), which is
-// not an edge of the dependency graph, and a term's for the results of each term.
-// Three structures of the entry are in no weight: its part gates, its release
-// functions and the sub-objects of the entry itself (docs, "Weights And Counted
-// Memory Against The Heap").
 const (
-	cacheMetadataResultEstimatedBytes    int64 = 958
-	cacheMetadataTermEstimatedBytes      int64 = 428
-	cacheMetadataClassSlotEstimatedBytes int64 = 21
-	cacheMetadataDigestEstimatedBytes    int64 = 235
+	cacheMetadataResultEstimatedBytes    int64 = 764
+	cacheMetadataTermEstimatedBytes      int64 = 68
+	cacheMetadataClassSlotEstimatedBytes int64 = 4
+	cacheMetadataDigestEstimatedBytes    int64 = 85
 	cacheMetadataEdgeEstimatedBytes      int64 = 21
 
 	// The read index's (cache_reads.go): a plan, each of its steps and
@@ -241,7 +175,7 @@ type CacheMetadataEstimate struct {
 	TermCount      int
 	ClassSlotCount int
 	// DigestCount is the number of digests in the cache's digest index
-	// (egraphDigestToClass), which a result with more digests has more of.
+	// (Cache.graph), which a result with more digests has more of.
 	DigestCount int
 	// EdgeCount is the number of dependency edges between the cache's results:
 	// each is a number in the parent's list of dependencies and one in the
@@ -290,8 +224,7 @@ type CacheMetadataEstimate struct {
 	// depend on how many entries it has held, which these two bound.
 	GraphMapEntries [GraphMapCount]int64
 	GraphMapRemoved [GraphMapCount]int64
-	// ReadIndexBytes is what the read index holds (cache_reads.go), or on the
-	// Cloud what it keeps of the read records (cache_kept_reads.go).
+	// ReadIndexBytes is what the read index holds (cache_reads.go).
 	ReadIndexBytes int64
 	EstimatedBytes int64
 }
@@ -414,12 +347,6 @@ type CacheMetadataPruneReport struct {
 	GraphRebuild GraphMapRebuild
 	// DroppedEdges are the retention edges the pass dropped, in order.
 	DroppedEdges []CacheRetentionDrop
-	// DroppedValues counts the values a blob-backed cache's pass dropped:
-	// those that only holdings kept once their stored roots went.
-	DroppedValues int
-	// Change is what a blob-backed cache's pass changed, its holdings and
-	// entries (RemoteChange).
-	Change RemoteChange
 
 	SnapshotGCAttempted bool
 	SnapshotGCSucceeded bool
@@ -472,9 +399,9 @@ type persistedEdge struct {
 // old store is wiped rather than serving an old digest beside new ones.
 //
 // 27: an entry's record and call frame are saved in a row of their own
-// (result_records), apart from its results row, which holds its change stamp
-// too; a save writes only the rows that changed (persistKept). Older stores
-// keep the record in the results row, so they are wiped on import.
+// (result_records), apart from its results row; a save writes only the rows
+// that changed (persistKept). Older stores keep the record in the results row,
+// so they are wiped on import.
 //
 // 28: a module source holds its .env user defaults as a session secret's
 // handle, never the lines (core.ModuleSource.UserDefaults). Older stores
@@ -491,38 +418,9 @@ type persistedEdge struct {
 // an older version has none, and is wiped on import as any store of another
 // version is.
 //
-// 31: on the Cloud, a saved call says when a span last reported it
-// (result_calls.reported), and the records of the calls that returned an entry
-// are the entry's, with what each reads for and when it was last reported
-// (result_reads.inputs, reported). An older store has neither column, and is
-// wiped on import.
+// 31: two tables changed that an engine never wrote to, and that a store no
+// longer has.
 const cachePersistenceSchemaVersion = "31"
-
-// blobBackedStoreFormat names the format a blob-backed cache saves its stored
-// records in (encodeStoredRow), on top of the schema: it saves in a format of
-// its own, so an engine's store keeps its version when only the Cloud's
-// format changes.
-//
-// 2: a stored record's saved row carries the parts its record proves
-// complete (storedRowHeader.Complete).
-//
-// 3: a stored record's saved row names the run that made it (RunName) and
-// whether, and how, the Cloud learned that run ran its step. Older Cloud
-// stores name none, so every record would read as no run's; they are wiped
-// on import.
-//
-// 4: a kept call's saved row holds the call's identity, not its encoding
-// (savedCall).
-const blobBackedStoreFormat = "compressed-records-4"
-
-// persistenceSchemaVersion is the schema version the cache saves under, and
-// restores only from.
-func (c *Cache) persistenceSchemaVersion() string {
-	if c.blobBacked {
-		return cachePersistenceSchemaVersion + "+" + blobBackedStoreFormat
-	}
-	return cachePersistenceSchemaVersion
-}
 
 var ErrCacheRecursiveCall = fmt.Errorf("recursive call detected")
 var ErrCacheSessionReleased = errors.New("cache session released")
@@ -812,38 +710,39 @@ func NewCache(
 	snapshotGC func(context.Context) error,
 	opts ...CacheOption,
 ) (*Cache, error) {
-	c := &Cache{
-		traceBootID:       newTraceBootID(),
-		snapshotManager:   snapshotManager,
-		snapshotGC:        snapshotGC,
-		partContentSource: NewPartContentSource(nil),
-		partPrefetchRoom:  func(int64) bool { return true },
-		storedLayers:      &storedLayers{},
+	// empty is a cache that holds nothing, with the options applied.
+	empty := func() *Cache {
+		c := &Cache{
+			snapshotManager:   snapshotManager,
+			snapshotGC:        snapshotGC,
+			partContentSource: NewPartContentSource(nil),
+			partPrefetchRoom:  func(int64) bool { return true },
+			storedLayers:      &storedLayers{},
+			countsFrames:      true,
+		}
+		for _, opt := range opts {
+			opt(c)
+		}
+		c.nameLocks()
+		return c
 	}
-	for _, opt := range opts {
-		opt(c)
-	}
-	c.nameLocks()
-	c.countsFrames = !c.blobBacked
+	c := empty()
+	c.traceBootID = newTraceBootID()
 
 	if dbPath == "" {
 		if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
 			return nil, err
 		}
-		if c.blobBacked {
-			c.startStoredBodyWorker()
-		}
 		return c, nil
 	}
 
-	db, persistDB, err := prepareCacheDBs(ctx, dbPath, c.blobBacked)
+	db, persistDB, err := prepareCacheDBs(ctx, dbPath)
 	if err != nil {
 		return nil, err
 	}
 	c.sqlDB = db
 	c.pdb = persistDB
 	c.persistSeed = maphash.MakeSeed()
-	c.hasStore = true
 
 	schemaVersionVal, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeySchemaVersion)
 	if err != nil {
@@ -852,10 +751,10 @@ func NewCache(
 		}
 		return nil, fmt.Errorf("read schema_version metadata: %w", err)
 	}
-	if found && schemaVersionVal != c.persistenceSchemaVersion() {
+	if found && schemaVersionVal != cachePersistenceSchemaVersion {
 		c.persistenceResetReason = CachePersistenceResetSchemaMismatch
-		c.tracePersistStoreWipedSchemaMismatch(ctx, c.persistenceSchemaVersion(), schemaVersionVal)
-		slog.Warn("dagql persistence store schema version mismatch; wiping and cold-starting", "expected", c.persistenceSchemaVersion(), "actual", schemaVersionVal)
+		c.tracePersistStoreWipedSchemaMismatch(ctx, cachePersistenceSchemaVersion, schemaVersionVal)
+		slog.Warn("dagql persistence store schema version mismatch; wiping and cold-starting", "expected", cachePersistenceSchemaVersion, "actual", schemaVersionVal)
 		c.readWipedCacheID(ctx)
 		if err := c.reopenWiped(ctx, dbPath, "close db before schema-version wipe", "wipe schema-mismatched persistence db"); err != nil {
 			return nil, err
@@ -864,12 +763,7 @@ func NewCache(
 	}
 
 	// An engine wipes its store after a stop that was not clean, because its
-	// snapshots may no longer match it. A blob-backed cache has no snapshots,
-	// and its store is a whole, consistent save at every commit (Checkpoint),
-	// so it restores the last save however its process ended, a crash
-	// included, and never marks its store dirty. Its store is written with
-	// synchronous=NORMAL (prepareCacheDBs), so an operating-system crash or a
-	// power loss leaves it whole too, though it can lose the latest save.
+	// snapshots may no longer match it.
 	cleanShutdownVal, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyCleanShutdown)
 	if err != nil {
 		if closeErr := closeCacheDBs(db, c.pdb); closeErr != nil {
@@ -877,7 +771,7 @@ func NewCache(
 		}
 		return nil, fmt.Errorf("read clean_shutdown metadata: %w", err)
 	}
-	if c.uncleanStore(found, cleanShutdownVal) {
+	if found && cleanShutdownVal != "1" {
 		c.persistenceResetReason = CachePersistenceResetUncleanShutdown
 		c.tracePersistStoreWipedUncleanShutdown(ctx, cleanShutdownVal)
 		slog.Warn("dagql persistence store marked unclean; wiping and cold-starting", "cleanShutdown", cleanShutdownVal)
@@ -910,17 +804,17 @@ func NewCache(
 		if err := runOnReleaseFuncs(context.WithoutCancel(ctx), releases); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
-		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
-		for _, opt := range opts {
-			opt(c)
-		}
-		c.nameLocks()
+		failed := c
+		c = empty()
+		c.traceBootID, c.partContentSource = failed.traceBootID, failed.partContentSource
+		c.persistenceResetReason, c.wipedCacheID = failed.persistenceResetReason, failed.wipedCacheID
+		c.sqlDB, c.pdb = db, persistDB
 		if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
 	}
 
-	if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeySchemaVersion, c.persistenceSchemaVersion()); err != nil {
+	if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeySchemaVersion, cachePersistenceSchemaVersion); err != nil {
 		if closeErr := closeCacheDBs(db, c.pdb); closeErr != nil {
 			return nil, errors.Join(fmt.Errorf("set persistence schema version: %w", err), closeErr)
 		}
@@ -930,25 +824,16 @@ func NewCache(
 		return nil, errors.Join(err, closeCacheDBs(db, c.pdb))
 	}
 	// The store is marked in use only now, once nothing in the open can fail:
-	// an engine's next open wipes a store marked in use (uncleanStore), so an
+	// an engine's next open wipes a store marked in use, so an
 	// open that fails before this point, a cancelled one included, leaves
 	// the mark as the last close left it.
-	if err := c.markStoreDirty(ctx); err != nil {
+	if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyCleanShutdown, "0"); err != nil {
 		if closeErr := closeCacheDBs(db, c.pdb); closeErr != nil {
 			return nil, errors.Join(fmt.Errorf("mark clean_shutdown=0 at startup: %w", err), closeErr)
 		}
 		return nil, fmt.Errorf("mark clean_shutdown=0 at startup: %w", err)
 	}
 	c.countBootRestored()
-	// The import changed every entry it restored, and no reader keeps answers
-	// from before an open: nothing is handed back for it.
-	c.egraphMu.Lock()
-	c.clearChangesLocked()
-	c.egraphMu.Unlock()
-	if c.blobBacked {
-		c.startStoredBodyWorker()
-		c.queueRestoredTaughtContent()
-	}
 	return c, nil
 }
 
@@ -969,22 +854,6 @@ func keepStoreAfterImportError(ctx context.Context, err error) bool {
 		return true
 	}
 	return false
-}
-
-// uncleanStore reports whether an engine's store was left by a stop that
-// was not clean, so its snapshots may no longer match it. A blob-backed
-// cache's never is (see NewCache).
-func (c *Cache) uncleanStore(found bool, cleanShutdown string) bool {
-	return found && cleanShutdown != "1" && !c.blobBacked
-}
-
-// markStoreDirty marks an engine's store in use until a clean close. A
-// blob-backed cache never marks its store dirty (see NewCache).
-func (c *Cache) markStoreDirty(ctx context.Context) error {
-	if c.blobBacked {
-		return nil
-	}
-	return c.pdb.UpsertMeta(ctx, persistdb.MetaKeyCleanShutdown, "0")
 }
 
 // countBootRestored counts, once the restore has fully succeeded, the entries
@@ -1008,6 +877,34 @@ type CacheOption func(*Cache)
 // the cache's locks: the cache calls it before it locks.
 func WithExternalBytes(bytes func() int64) CacheOption {
 	return func(c *Cache) { c.externalBytes = bytes }
+}
+
+// WithClock sets the clock the cache judges expiry by. Whether an entry, a
+// holding or a record has expired, and the moment a new expiry counts from, are
+// all read from it, wherever the cache decides them: in a merge's planning, a
+// lookup, a capture and a prune. It is wall time unless set, as in production; a
+// test sets its own.
+//
+// Wall time stays for what is not the cache's own expiry: when an entry was
+// created and last used, durations, deadlines and telemetry timestamps, and
+// whether a blob's signed address still works, which only the object store's
+// clock can say.
+//
+// The cache calls now with or without its locks held, so now takes none the
+// cache could hold.
+func WithClock(now func() time.Time) CacheOption {
+	return func(c *Cache) {
+		c.clock = now
+	}
+}
+
+// clockNow is the moment the cache judges expiry at (WithClock). A decision
+// reads it where it makes the decision, under whichever lock that holds.
+func (c *Cache) clockNow() time.Time {
+	if c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
 }
 
 // WithEngineInstanceID names the engine instance that owns the cache. The
@@ -1039,57 +936,6 @@ func (c *Cache) PersistedResults() int {
 	read := c.readGraphAs(workUpkeep)
 	defer read.Unlock()
 	return c.persistedResults
-}
-
-// PersistedWritten returns how many of those entries the last successful
-// persistence wrote: the entries whose rows changed since the one before, or
-// that are new. A save leaves the others as the store holds them.
-func (c *Cache) PersistedWritten() int {
-	if c == nil {
-		return 0
-	}
-	read := c.readGraphAs(workUpkeep)
-	defer read.Unlock()
-	return c.persistedWritten
-}
-
-// PersistSnapshotHeld returns how long the cache's last successful
-// persistence held the cache's lock for reading in its longest single hold
-// (readStore): the longest a writer of the cache, and every reader behind
-// that writer, can have waited for it.
-func (c *Cache) PersistSnapshotHeld() time.Duration {
-	if c == nil {
-		return 0
-	}
-	read := c.readGraphAs(workUpkeep)
-	defer read.Unlock()
-	return c.persistSnapshotHeld
-}
-
-// SaveRead is how the read of the store by the cache's last successful
-// persistence went, holding the cache's lock for reading in pieces
-// (readStore).
-type SaveRead struct {
-	// LongestHold is its longest single hold of the lock, Held all its
-	// holds together, and Took its whole time, from its first hold to the
-	// end of its last.
-	LongestHold, Held, Took time.Duration
-	// Holds counts its holds; Rounds the rounds in which it read again, in
-	// pieces, what writers changed while it read; and LastHoldUnits the
-	// entries, terms and classes its last hold read again.
-	Holds, Rounds, LastHoldUnits int
-}
-
-// LastSaveRead returns how the read of the store by the cache's last
-// successful persistence went.
-func (c *Cache) LastSaveRead() SaveRead {
-	if c == nil {
-		return SaveRead{}
-	}
-	read := c.readGraphAs(workUpkeep)
-	defer read.Unlock()
-	w := c.persistWalk
-	return SaveRead{LongestHold: w.longest, Held: w.held, Took: w.took, Holds: w.pieces, Rounds: w.rounds, LastHoldUnits: w.last}
 }
 
 // CacheIdentity names a persistent cache across the engine processes that open
@@ -1145,53 +991,41 @@ func (c *Cache) readWipedCacheID(ctx context.Context) {
 // result counter past the numbers the previous process allocated, saved or
 // not, so a number names one entry for the life of the identity.
 func (c *Cache) openIdentity(ctx context.Context) error {
-	identity, existing, err := c.readIdentity(ctx, c.pdb)
+	id, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyCacheID)
 	if err != nil {
-		return err
-	}
-	c.identity = identity
-	c.openedExisting = existing
-	return nil
-}
-
-// readIdentity is openIdentity's work on the store q reads and writes: a
-// follower that takes the store over does it in the transaction that checks
-// the store (TakeOver). It reports whether the store held an identity
-// already.
-func (c *Cache) readIdentity(ctx context.Context, q *persistdb.Queries) (_ CacheIdentity, existing bool, _ error) {
-	id, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyCacheID)
-	if err != nil {
-		return CacheIdentity{}, false, fmt.Errorf("read cache_id metadata: %w", err)
+		return fmt.Errorf("read cache_id metadata: %w", err)
 	}
 	if !found {
 		id = uuid.NewString()
-		if err := q.UpsertMeta(ctx, persistdb.MetaKeyCacheID, id); err != nil {
-			return CacheIdentity{}, false, fmt.Errorf("set cache_id metadata: %w", err)
+		if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyCacheID, id); err != nil {
+			return fmt.Errorf("set cache_id metadata: %w", err)
 		}
 	}
 	var generation uint64
-	if val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyGeneration); err != nil {
-		return CacheIdentity{}, false, fmt.Errorf("read generation metadata: %w", err)
+	if val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyGeneration); err != nil {
+		return fmt.Errorf("read generation metadata: %w", err)
 	} else if found {
 		if generation, err = strconv.ParseUint(val, 10, 64); err != nil {
-			return CacheIdentity{}, false, fmt.Errorf("parse generation metadata %q: %w", val, err)
+			return fmt.Errorf("parse generation metadata %q: %w", val, err)
 		}
 	}
 	generation++
-	if err := q.UpsertMeta(ctx, persistdb.MetaKeyGeneration, strconv.FormatUint(generation, 10)); err != nil {
-		return CacheIdentity{}, false, fmt.Errorf("set generation metadata: %w", err)
+	if err := c.pdb.UpsertMeta(ctx, persistdb.MetaKeyGeneration, strconv.FormatUint(generation, 10)); err != nil {
+		return fmt.Errorf("set generation metadata: %w", err)
 	}
-	if err := c.raiseNextResultIDFromStore(ctx, q); err != nil {
-		return CacheIdentity{}, false, err
+	if err := c.raiseNextResultIDFromStore(ctx); err != nil {
+		return err
 	}
-	return CacheIdentity{ID: id, Generation: generation}, found, nil
+	c.identity = CacheIdentity{ID: id, Generation: generation}
+	c.openedExisting = found
+	return nil
 }
 
 // raiseNextResultIDFromStore moves the result counter past the numbers the
 // store's last save says were allocated, which no entry the store holds may
 // carry: a number allocated and pruned before the save is not in its rows.
-func (c *Cache) raiseNextResultIDFromStore(ctx context.Context, q *persistdb.Queries) error {
-	val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID)
+func (c *Cache) raiseNextResultIDFromStore(ctx context.Context) error {
+	val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID)
 	if err != nil {
 		return fmt.Errorf("read next_result_id metadata: %w", err)
 	}
@@ -1216,7 +1050,7 @@ func (c *Cache) reopenWiped(ctx context.Context, dbPath, closeMsg, wipeMsg strin
 	if err := wipeSQLiteFiles(dbPath); err != nil {
 		return fmt.Errorf("%s: %w", wipeMsg, err)
 	}
-	db, persistDB, err := prepareCacheDBs(ctx, dbPath, c.blobBacked)
+	db, persistDB, err := prepareCacheDBs(ctx, dbPath)
 	if err != nil {
 		return err
 	}
@@ -2534,16 +2368,13 @@ func (c *Cache) upsertPersistedEdgeLocked(ctx context.Context, res *sharedResult
 	if unpruneable {
 		edge.unpruneable = true
 		edge.expiresAtUnix = 0
-		c.setExpiryLocked(res, 0)
-		c.markEntryClassLocked(res.id, StampUnpruneable)
+		res.expiresAtUnix = 0
+		c.noteSavedEntryLocked(res.id)
 	} else if !edge.unpruneable {
 		edge.expiresAtUnix = mergeSharedResultExpiryUnix(edge.expiresAtUnix, expiresAtUnix)
 	}
 	c.persistedEdgesByResult[res.id] = edge
 	c.noteSavedEntryLocked(res.id)
-	if !found {
-		c.poolRootLocked(res, 1)
-	}
 }
 
 // resultState reads what a span reports of res: its complete parts, then,
@@ -2612,16 +2443,8 @@ func (c *Cache) MakeResultUnpruneable(ctx context.Context, res AnyResult) error 
 // lock that deleted it. The one other deletion is a failed in-place
 // replacement's, which collects its entry with the edge (cache_current_entry.go).
 func (c *Cache) removePersistedEdge(ctx context.Context, resultID sharedResultID) (droppedAt time.Time, removed bool, _ error) {
-	droppedAt, removed, _, err := c.removePrunedEdge(ctx, resultID)
-	return droppedAt, removed, err
-}
-
-// removePrunedEdge is removePersistedEdge for a prune. On a blob-backed cache
-// the cascade goes through holdings, and it also reports how many values it
-// dropped (dropPrunedValuesLocked).
-func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (droppedAt time.Time, removed bool, droppedValues int, _ error) {
 	if c == nil || resultID == 0 {
-		return time.Time{}, false, 0, nil
+		return time.Time{}, false, nil
 	}
 
 	var (
@@ -2634,29 +2457,20 @@ func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (
 	edge, found := c.persistedEdgesByResult[resultID]
 	if !found || edge.unpruneable {
 		c.unlockGraphAs(step)
-		return time.Time{}, false, 0, nil
+		return time.Time{}, false, nil
 	}
 	deleteCounted(c.persistedEdgesByResult, resultID, &c.graphSlack.persistedEdgesByResult)
 	c.noteSavedEntryLocked(resultID)
 	droppedAt = time.Now()
 	res = c.resultsByID[resultID]
 	if res != nil {
-		c.poolRootLocked(res, -1)
 		var err error
 		queue, err = c.decrementIncomingOwnershipLocked(ctx, res, queue)
 		rerr = errors.Join(rerr, err)
-		if c.blobBacked {
-			queue, droppedValues, err = c.dropPrunedValuesLocked(ctx, []*sharedResult{res})
-			rerr = errors.Join(rerr, err)
-		}
 	}
 	collectReleases, collectErr := c.collectUnownedResultsLocked(ctx, queue)
 	onReleases = append(onReleases, collectReleases...)
 	rerr = errors.Join(rerr, collectErr)
-	// A prune drops its edges each in a hold of its own and hands its marks
-	// back once it ends: this hold's stamps apply now, while the classes the
-	// drops changed still name their entries.
-	c.stampPendingLocked()
 	c.unlockGraphAs(step)
 	if c.testAfterRetentionDrop != nil {
 		c.testAfterRetentionDrop(resultID)
@@ -2664,7 +2478,7 @@ func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (
 
 	// The entry is gone, so what it held is released even if the prune is
 	// cancelled meanwhile.
-	return droppedAt, true, droppedValues, errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), onReleases))
+	return droppedAt, true, errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), onReleases))
 }
 
 func (c *Cache) incrementIncomingOwnershipLocked(ctx context.Context, res *sharedResult) {
@@ -2742,11 +2556,8 @@ func (c *Cache) decrementIncomingOwnershipLocked(ctx context.Context, res *share
 
 // collectUnownedResultsLocked removes each result of queue that nothing owns,
 // and then each dependency that its removal leaves unowned, and returns what
-// the removed results release, to run once egraphMu is released. As it
-// finishes, it frees the classes that ended since the collector last ran
-// (freeEndedEqClassesLocked): the ones its removals left with no use, and
-// any other a union joined away or an operation made and never used.
-// Requires egraphMu for writing.
+// the removed results release, to run once egraphMu is released. Requires
+// egraphMu for writing.
 func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*sharedResult) ([]OnReleaseFunc, error) {
 	if c == nil {
 		return nil, nil
@@ -2799,7 +2610,6 @@ func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*shared
 			rerr = errors.Join(rerr, err)
 		}
 	}
-	c.freeEndedEqClassesLocked()
 	if testCollected != nil {
 		testCollected(c)
 	}
@@ -2808,8 +2618,12 @@ func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*shared
 }
 
 // testCollected, set only by tests, runs as each collection finishes, under
-// its hold of egraphMu, once it has freed the classes that ended.
+// its hold of egraphMu.
 var testCollected func(*Cache)
+
+// testCacheClosing, nil but in tests, runs as a cache closes: the package's tests check
+// the cache's e-graph against its entries there.
+var testCacheClosing func(*Cache)
 
 func runOnReleaseFuncs(ctx context.Context, onReleases []OnReleaseFunc) error {
 	var rerr error
@@ -2822,17 +2636,6 @@ func runOnReleaseFuncs(ctx context.Context, onReleases []OnReleaseFunc) error {
 	return rerr
 }
 
-func resultSnapshotLeaseID(resultID sharedResultID, role string, path ...PersistedRefPath) string {
-	var scope PersistedRefPath
-	if len(path) != 0 {
-		scope = path[0]
-	}
-	canonical, err := canonicalPath(scope)
-	if err != nil {
-		panic(err)
-	} // all callers validate the map first
-	return resultSnapshotLeaseIDForKey(resultID, snapshotOwnerKey{Path: canonical, Role: role})
-}
 func resultSnapshotLeaseIDForKey(resultID sharedResultID, key snapshotOwnerKey) string {
 	data, _ := json.Marshal([2]any{json.RawMessage(key.Path), key.Role})
 	return fmt.Sprintf("dagql/result/%d/%s", resultID, url.PathEscape(string(data)))
@@ -3110,17 +2913,7 @@ func (c *Cache) SyncResultSnapshotOwnerLeases(ctx context.Context, res AnyResult
 	return c.syncResultSnapshotLeases(ctx, shared)
 }
 
-func prepareCacheDBs(ctx context.Context, dbPath string, blobBacked bool) (*sql.DB, *persistdb.Queries, error) {
-	// for now, it's okay if an engine loses its cache after a catastrophic
-	// crash (it's just a cache afterall), we'll take the better performance.
-	// A blob-backed cache's store is the Cloud's pool, which an operating
-	// system crash or a power loss must not corrupt: in WAL mode, NORMAL
-	// keeps the database whole, and syncs at checkpoints, not at every
-	// commit.
-	synchronous := "synchronous=OFF"
-	if blobBacked {
-		synchronous = "synchronous=NORMAL"
-	}
+func prepareCacheDBs(ctx context.Context, dbPath string) (*sql.DB, *persistdb.Queries, error) {
 	connURL := &url.URL{
 		Scheme: "file",
 		Path:   dbPath,
@@ -3132,8 +2925,9 @@ func prepareCacheDBs(ctx context.Context, dbPath string, blobBacked bool) (*sql.
 				// wait up to 10s when there are concurrent writers
 				"busy_timeout=10000",
 
-				// OFF for an engine, NORMAL for a blob-backed cache (above)
-				synchronous,
+				// for now, it's okay if we lose cache after a catastrophic crash
+				// (it's just a cache afterall), we'll take the better performance
+				"synchronous=OFF",
 
 				// other pragmas to possible worth consideration someday:
 				// cache_size
@@ -3180,7 +2974,7 @@ func closeCacheDBs(db *sql.DB, persistDB *persistdb.Queries) error {
 // can name the cache it wiped.
 func RemoveCachePersistenceStore(ctx context.Context, dbPath string) (wipedCacheID string, _ error) {
 	if _, err := os.Stat(dbPath); err == nil {
-		if db, q, err := prepareCacheDBs(ctx, dbPath, false); err == nil {
+		if db, q, err := prepareCacheDBs(ctx, dbPath); err == nil {
 			if id, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyCacheID); err == nil && found {
 				wipedCacheID = id
 			}
@@ -3328,17 +3122,10 @@ type Cache struct {
 	testWarmHeld, testWarmCaptured func()
 
 	// readPieceSize, when set, is how many steps a read in pieces takes in
-	// one hold of egraphMu (readPieceSteps otherwise), and
+	// one hold of egraphMu (as many as fit in its time otherwise), and
 	// testReadPieceYielded runs between two of its holds, with none held.
 	readPieceSize        int
 	testReadPieceYielded func()
-	// testBatchAnswered runs after each answer of a batch read
-	// (AvailableParts, RemoteHoldingInfos, EntriesHeld, EntriesFacts) or
-	// each part of a start batch (StartPartUploads), with
-	// egraphMu held for reading, i the answer's index; testBatchGaveWay runs
-	// as a batch read lets egraphMu go between two answers, with none held.
-	testBatchAnswered func(i int)
-	testBatchGaveWay  func()
 	// testPersistRead, nil but in tests, runs for each entry a save reads
 	// while it holds egraphMu for reading, with egraphMu held.
 	// testPersistWalked runs once a save's walk has read every unit, with
@@ -3356,18 +3143,13 @@ type Cache struct {
 	// testNoPrerelocation, when set, keeps a merge from relocating its
 	// records before its commit takes egraphMu.
 	testNoPrerelocation bool
-	// testMergesInstallWhole, when set, has a blob-backed cache's merge
-	// install each record whole, as it installs a record its commit
-	// relocates under egraphMu, though its preparation made the record's
-	// body (preparedBody): a test of the readers of a record held whole.
-	testMergesInstallWhole bool
 	// testNoUnchangedRows, when set, has a merge teach every kept record of
 	// the Cloud's again, as one whose entry never merged it would be
 	// (unchangedCloudRowLocked): a test compares the two.
 	testNoUnchangedRows bool
 	// testKeepEveryKnownRow, when set, has a content export carry every
 	// known row of its closure, as it did before it left out the ones
-	// nothing in its bundle stands on (keepNeededRows), so a test can merge
+	// nothing in its bundle stands on (keepRows), so a test can merge
 	// both and compare them.
 	testKeepEveryKnownRow bool
 	// testKeepRecordCopies, when set, keeps a prepared merge holding what
@@ -3390,89 +3172,10 @@ type Cache struct {
 	// released every lock.
 	testPartInstalled func()
 
-	// testStoredSizeMeasure runs before StoredSizes measures each value,
-	// testStoredSizesHold after each hold of egraphMu it takes, with the
-	// hold's length, and testStoredTransferNormalized after a build
-	// normalizes a record and before it keeps it.
-	testStoredSizeMeasure        func()
-	testStoredSizesHold          func(time.Duration)
-	testStoredTransferNormalized func()
 	// clock, nil unless WithClock sets it, is the clock the cache judges
 	// expiry by (time.Now when nil), wherever it decides one. Set once, as
 	// the cache is made.
-	clock func() time.Time
-	// testCallTermsBuilt runs each time an entry's kept calls are grouped
-	// by term (keptCallTermsLocked).
-	testCallTermsBuilt func()
-	// testCallTermKeyed runs each time a kept call's term key is taken
-	// (keptCallTermKeyLocked). Tests only.
-	testCallTermKeyed func()
-	// testDonorClassRead runs each time a class's entries are read for a
-	// part's donors (storedPartDonorLocked). Tests only.
-	testDonorClassRead func()
-	// testRepairWholeClass, when set, has a union keep the class of higher
-	// rank and its repair walk every term of the class that survives, as
-	// before a union kept the class more terms take as an input and its
-	// repair walked only the terms it moved (mergeEqClassesLocked), so a
-	// test can compare the two.
-	testRepairWholeClass bool
-	// testFreeEndedEqClasses, when set, frees the classes that ended in
-	// place of freeEndedEqClassesLocked, so that a test can compare it with
-	// another way of freeing them.
-	testFreeEndedEqClasses func()
-	// testStoredBodies runs after the body worker installs a batch, with the
-	// number of entries it read.
-	testStoredBodies func(int)
-	// testTaughtContent runs after the body worker gives a batch of entries'
-	// frames the content digests their spans taught (applyTaughtContent),
-	// with the number of frames it rewrote.
-	testTaughtContent func(int)
-	// testTaughtContentGiven runs after the body worker gives one entry's
-	// frame its waiting taught digests, before it records that, holding no
-	// lock.
-	testTaughtContentGiven func()
-	// restoredTaught are the entries a restore gave taught content digests
-	// their saved frame hadn't taken, until the body worker starts.
-	restoredTaught []*sharedResult
-	// testRecipeFromBody runs when a recipe is read from a stored body's
-	// kept digest, for an entry without a decoded frame
-	// (recipeDigestForCachedResult). Only a blob-backed cache's entries, and
-	// a merge's held rows standing in for them, have such bodies: an
-	// engine's test sets it to check it never runs there. A merge's private
-	// cache takes its cache's.
-	testRecipeFromBody func()
-
-	// storedBodies is a blob-backed cache's body worker, which compresses
-	// the records merges store (cache_stored_body.go).
-	storedBodies *storedBodyWorker
-
-	// storedSizeEncodes counts StoredSizes' first measurements of values.
-	storedSizeEncodes atomic.Uint64
-
-	// storedBundleBuilds counts StoredBundle's builds (StoredBundleBuilds),
-	// and storedBundlesBuiltAgain those built again in one hold
-	// (StoredBundlesBuiltAgain).
-	storedBundleBuilds      atomic.Uint64
-	storedBundlesBuiltAgain atomic.Uint64
-
-	// taughtContentQueued counts the entries queued for a frame rewrite
-	// because a span taught a content digest their frame lacked,
-	// taughtContentRewrites the frames rewritten, taughtContentCarried the
-	// taught digests found already on the frame, taughtContentNanos the
-	// time the rewrites took (applyTaughtContent), and
-	// taughtContentBundlesWaiting the bundle builds that found an entry not
-	// yet recorded as taking all its taught digests, taughtContentDropped
-	// the entries whose taught digests a drop took (dropValueLocked), and
-	// taughtContentRefilled those of them a record filled again
-	// (TaughtContentStats).
-	taughtContentQueued         atomic.Uint64
-	taughtContentRewrites       atomic.Uint64
-	taughtContentCarried        atomic.Uint64
-	taughtContentNanos          atomic.Int64
-	taughtContentBundlesWaiting atomic.Uint64
-	taughtContentDropped        atomic.Uint64
-	taughtContentRefilled       atomic.Uint64
-
+	clock            func() time.Time
 	offerOwners      map[offerOwnerID]*offerOwner
 	nextOfferOwnerID offerOwnerID
 	// callsMu protects in-flight call bookkeeping and arbitrary in-memory call maps.
@@ -3498,68 +3201,20 @@ type Cache struct {
 	// debug snapshot. bootRestoredResults counts the entries the boot restore
 	// installed that are not type definitions, persistedResults the
 	// entries the store holds after the last successful persistence,
-	// persistedWritten how many of them it wrote, persistSnapshotHeld the
-	// longest its read of the store held egraphMu for reading in one hold,
-	// and persistWalk how that read went. persistNotes are what writers
-	// changed while a save read the store. They are guarded by egraphMu.
+	// and persistedWritten how many of them it wrote. persistNotes are what
+	// writers changed while a save read the store. They are guarded by
+	// egraphMu.
 	engineInstanceID    string
 	bootRestoredResults int
 	persistedResults    int
 	persistedWritten    int
-	persistSnapshotHeld time.Duration
-	persistWalk         persistWalk
 	persistNotes        persistNotes
-	// blobBacked marks a cache that keeps parts in a blob store: only it
-	// accepts SetStoredPart (WithBlobStore).
-	blobBacked bool
-	// storedLayers holds each distinct layer of the chains of the parts the
-	// cache holds once: a blob-backed cache's stored parts', an engine's
-	// offered parts'.
+	// storedLayers holds each distinct layer of the chains of the offered
+	// parts the cache holds once.
 	storedLayers *storedLayers
-	// pool is a blob-backed cache's pool, kept as the cache changes, as
-	// its prunes' two stages measure it (cache_pool_measure.go). Guarded by
+	// entriesByRecipe maps each recipe digest to its entry. Guarded by
 	// egraphMu.
-	pool poolMeasure
-	// entriesByRecipe maps each recipe digest to its entry. remoteCaches
-	// keeps each held engine cache's own indexes, the entry of each of its
-	// holdings among them. All guarded by egraphMu. See
-	// cache_remote_entries.go.
-	entriesByRecipe map[digest.Digest]sharedResultID
-	remoteCaches    map[CacheID]*remoteCacheState
-	// changes are the holdings and entries changed since the last write
-	// handed them back, on a blob-backed cache only: nil on any other
-	// (cache_change_marks.go). Guarded by egraphMu.
-	changes *changeMarks
-	// changeHook, if set, is called with each change the writes hand back, as
-	// it is taken (WithChangeHook).
-	changeHook func(RemoteChange)
-	// unheldCandidates are the numbers the writes since the last hand-back
-	// left named by no holding (RemoteChange.UnheldCandidates), handed back
-	// with the marks. Guarded by egraphMu.
-	unheldCandidates []HolderKey
-	// uploads counts, on a blob-backed cache, the uploads of parts its
-	// reader marks in progress, by entry and part address key
-	// (StartPartUploads, EndPartUploads). Memory only, as the reader's own
-	// claims are. Guarded by uploadsMu, not egraphMu: AvailablePart reads a
-	// count under its hold of egraphMu for reading, and the reader names
-	// what a count changed itself (ClassChange, EndPartUploads). uploadsMu
-	// is a leaf: taken alone, under egraphMu in either mode, or under a lock
-	// of the reader's own, and nothing is taken while it is held.
-	uploadsMu sync.Mutex
-	uploads   map[sharedResultID]map[string]int
-	// writes counts, on a blob-backed cache, the changes to what stored
-	// bundles carry (stampEntryLocked): each entry keeps the count of the
-	// last one (sharedResult.changedAt), and a stored bundle the count it was
-	// built at (StoredBundleResult.Position). A save keeps the count and each
-	// entry's stamp, and an open takes them back (persistdb.MetaKeyBundleWrites),
-	// so a bundle's position taken before a restart compares after it.
-	// restoredWrites is the count the open took back (RestoredPosition):
-	// after a crash it is the last save's, which a bundle built since can be
-	// above, while writes moves on from it as soon as the cache runs.
-	// Guarded by egraphMu.
-	writes         uint64
-	restoredWrites uint64
-
+	entriesByRecipe        map[digest.Digest]sharedResultID
 	closing                atomic.Bool
 	activeGlobalOperations atomic.Int64
 	operationWaitMu        sync.Mutex
@@ -3593,32 +3248,11 @@ type Cache struct {
 	releaseCleanupErrMu sync.Mutex
 	releaseCleanupErr   error
 
-	// checkpointMu serializes Checkpoint's saves.
-	checkpointMu sync.Mutex
-	// followers is how many followers are attached (AttachFollower): while
-	// any is, a save writes the save log. It changes under checkpointMu.
-	followers atomic.Int32
-	// saveLogReset says the next save deletes the save log before it writes
-	// its own, if a follower is attached: one has attached since the last
-	// save, or the last has detached. It changes under checkpointMu, and a
-	// save clears it once it commits (applyPersistStateSnapshot).
-	saveLogReset bool
-	// hasStore says the cache has a persistence database. It is set when the
-	// cache opens it, and never changes.
-	hasStore bool
-	// follower says the cache is a copy of a store another process writes
-	// (OpenFollowerCache): it never writes the store, and a close of it
-	// discards it. followedSeq is the number of the save its copy holds.
-	follower    bool
-	followedSeq atomic.Int64
-	// dbPath is where a follower's store is, for the open it makes when it
-	// takes the store over (TakeOver).
-	dbPath string
 	// persistKept is what the persistence database holds, as the last
 	// committed save wrote it or the open read it, and persistSeed the seed
 	// of its fingerprints, made when the cache opens: a save writes only
-	// what differs from it (persistKept). Only the saver uses them, under
-	// checkpointMu or in Close after quiescence.
+	// what differs from it (persistKept). Only a save uses them, which Close
+	// does once the cache is quiet.
 	persistKept persistKept
 	persistSeed maphash.Seed
 	// testPersistPrints are, in tests that note always, what the last save
@@ -3662,77 +3296,11 @@ type Cache struct {
 	sharedCycleRefusals atomic.Uint64
 	waitSeq             uint64
 
-	//
-	// indexes for eq classes, which are disjoint sets of digests considered equivalent and interchangeable
-	//
-
-	// freeEqClassIDs are the numbers of the classes freed, which new classes
-	// take before a new number. A slot whose parent is 0 is free.
-	freeEqClassIDs []eqClassID
-	// endedEqClasses are the classes that may have ended since the collector
-	// last freed them: made, joined into another, or left with no use
-	// (freeEndedEqClassesLocked).
-	endedEqClasses []eqClassID
-
-	// map of eqClassID -> all digests in that class
-	eqClassToDigests map[eqClassID]*idSet[string]
-
-	// map of eqClassID -> all labeled extra digests known to belong to that class
-	eqClassExtraDigests map[eqClassID][]call.ExtraDigest
-
-	// map of digest -> eqClassID for the class that digest is in, if any
-	// due to the sets being disjoint, a digest is enforced to only be in one
-	// set at a time (any overlap results in union of the sets)
-	egraphDigestToClass map[string]eqClassID
-
-	// callInputEntries are, for each digest that is an input of a call kept
-	// on an entry (entryCalls), those entries, each with how many
-	// of its calls name it: a change to the digest's class changes the term
-	// their calls derive, and so their kept grouping and index
-	// (forgetCallTermsLocked).
-	callInputEntries map[string]map[sharedResultID]int
-
-	// keptReadPlans, keptReads and keptReadBytes are, on the Cloud, what it
-	// keeps of the read records its engines sent (cache_kept_reads.go): the
-	// plans they read by, once each, the records of the calls that made each
-	// entry, and what all of them hold. The records of a call that returned an
-	// entry are on its kept call. An engine keeps none of it (reads). Guarded
-	// by egraphMu.
-	keptReadPlans map[digest.Digest]*internedReadPlan
-	keptReads     map[sharedResultID][]*keptRead
-	keptReadBytes int64
-
-	// the parent of the given eqClassID, slice is index by eqClassID so it's
-	// conceptually a map of eqClassID->parent eqClassID
-	egraphParents []eqClassID
-
-	// the rank of the given eqClassID, slice is index by eqClassID so it's
-	// conceptually a map of eqClassID->rank
-	egraphRanks []uint8
-
-	// egraphUses counts, at each root, the uses of its class by live terms
-	// and entries, indexed like egraphParents; liveEqClasses counts the
-	// roots with any (cache_eqclass_uses.go).
-	egraphUses    []uint32
-	liveEqClasses int
-
-	//
-	// indexes for terms
-	//
-
-	nextEgraphTermID egraphTermID
-	// egraphUnions counts the unions of two classes, so that a write can
-	// tell whether it taught an entry anything (identityMarkLocked).
-	egraphUnions uint64
-	// egraphRepairWalks counts the terms the repairs after unions have
-	// walked (mergeEqClassesLocked).
-	egraphRepairWalks uint64
-
-	// term ID -> term
-	egraphTerms map[egraphTermID]*egraphTerm
-
-	// term digest -> all terms with that digest
-	egraphTermsByTermDigest idSetIndex[string, egraphTermID]
+	// graph is which digests are equal, which calls gave which class of them, and
+	// which entries a digest finds (cache_graph.go). graphLoad is set while a
+	// store's rows are put into it.
+	graph     egraph.Graph
+	graphLoad *egraph.Loader
 
 	//
 	// indexes for results
@@ -3792,55 +3360,18 @@ type Cache struct {
 	// results own (WithExternalBytes), or is nil.
 	externalBytes func() int64
 	// countsFrames is whether the cache counts its results' frames in its
-	// estimate: an engine's does. A blob-backed cache measures its pool
-	// instead, and the private cache a merge prepares in holds frames it
-	// shares with the cache the merge lands them in.
+	// estimate: an engine's does. The private cache a merge prepares in
+	// doesn't: it holds frames it shares with the cache the merge lands them
+	// in.
 	countsFrames bool
-
-	// map of eq class -> all terms that have it as an input, needed during repair to
-	// figure out all the terms that need repair after eq class union
-	inputEqClassToTerms idSetIndex[eqClassID, egraphTermID]
 
 	// reads is what the calls of module functions read, which answers a call
 	// again at another commit (cache_reads.go). Its terms are not terms of the
 	// e-graph, though they use its classes.
 	reads readIndex
 
-	// reverse index from canonical output eq class to all terms whose outputs are
-	// currently represented by that class
-	outputEqClassToTerms idSetIndex[eqClassID, egraphTermID]
-
-	// reverse index from materialized result to all output eq classes it is
-	// currently associated with
-	resultOutputEqClasses idSetIndex[sharedResultID, eqClassID]
-
-	// inverse of resultOutputEqClasses, keyed by canonical output eq-class root
-	outputEqClassResults idSetIndex[eqClassID, sharedResultID]
-
-	// explicit result<->term associations. These are distinct from output eq
-	// class membership: multiple results can share an output eq class, but
-	// cache lookup for a matched term should first prefer results that were
-	// actually observed for that term before falling back to equivalent outputs.
-	// termResults holds each term's results and resultTerms each result's terms;
-	// nearly every term has one result and every result one term.
-	termResults idSetIndex[egraphTermID, sharedResultID]
-	resultTerms idSetIndex[sharedResultID, egraphTermID]
-
-	// Reverse index from any known result-associated digest to materialized results.
-	// This includes request recipe+extra digests and result recipe+extra digests.
-	egraphResultsByDigest digestPostings
-	// Exact reverse postings recorded for ordinary runtime results. Imported
-	// class-wide postings are deliberately omitted and marked broad instead.
-	resultIndexedDigests  map[sharedResultID][]string
-	broadlyIndexedResults map[sharedResultID]struct{}
-	restoredDigestGroups  map[sharedResultID][]*importedPostingGroup
-
 	// Explicit retained-root edges for persisted results.
 	persistedEdgesByResult map[sharedResultID]persistedEdge
-
-	// per-term input provenance indicates whether each input slot was
-	// result-backed or digest-only when the term was observed
-	termInputProvenance map[egraphTermID][]egraphInputProvenanceKind
 
 	// in-progress and completed opaque in-memory calls, keyed by call key
 	ongoingArbitraryCalls   map[string]*sharedArbitraryResult
@@ -3938,9 +3469,6 @@ type Cache struct {
 	testAfterSessionOperationEnter func(string)
 	testBeforeSessionOperationExit func(string)
 	testAfterCacheClosing          func()
-	// testAfterFollowerSnapshot runs once a follower's read transaction has its
-	// snapshot, before it reads the store's tables.
-	testAfterFollowerSnapshot func()
 	// testBeforePrunePolicy runs at the start of each disk prune policy.
 	testBeforePrunePolicy func(policyIdx int)
 	// testAfterLazyAttemptReleased runs on the attempt's goroutine after its
@@ -4160,52 +3688,11 @@ type cacheUsageMayChange interface {
 // sharedResult holds cache-entry state and shared payload published to per-call Result values.
 type sharedResult struct {
 	inlineBorrow *PartHost
-	// merged is the Cloud merge that installed the entry's value, on an
-	// engine: its route and when it committed (mergeOrigin). Nil for a
+	// merged is the Cloud merge that installed the entry's value: its route
+	// and when it committed (mergeOrigin). Nil for a
 	// value the engine computed, and for one restored after a restart. It
 	// goes with the value. Guarded by egraphMu.
 	merged *mergeOrigin
-	// run is, on the Cloud, the run its stored record comes from: the engine
-	// entry that ran it, set when a merge installs the record
-	// (mergeRunLocked). runRan is how the Cloud learned that run ran its step,
-	// or runNotRan for a record that is a recipe as far as it knows
-	// (noteHoldingRanLocked, ownRunRanLocked). Both go with the value, and
-	// neither is sent to an engine: run is nil on an engine, which keeps no
-	// runs, and on a Cloud entry with no stored record. Nothing decides by
-	// them in this cache. Guarded by egraphMu.
-	run *RunName
-	// storedParts are the parts whose layer chains are in this cache's own
-	// blob store, by part address key, their layers the cache's
-	// (storedLayers). Only a blob-backed cache (the Cloud) sets them, in
-	// changeStoredPartsLocked. Guarded by egraphMu.
-	storedParts storedPartList
-	// storedRecordBytes is the size of the record a blob-backed cache stores
-	// for the entry, as persistence writes it (encodedRecordBytes), or 0.
-	// Written through setStoredRecordBytesLocked. Guarded by egraphMu.
-	storedRecordBytes int64
-	// storedTransfer is the entry's stored record normalized for transfer,
-	// which StoredBundle keeps (storedTransferRecordLocked) and dropping or
-	// replacing the value releases. Builds hold egraphMu for reading, so it is set
-	// atomically.
-	storedTransfer atomic.Pointer[storedTransferRecord]
-	// stored is, on a blob-backed cache, the entry's stored record held
-	// compressed (cache_stored_body.go), once its body is made: its
-	// persistedEnvelope is then a light envelope, which entries of its
-	// content share and nothing changes (sharedLightStoredEnvelope). Guarded
-	// by egraphMu, and set under payloadMu too.
-	stored *storedBody
-	// partFacts are, on a blob-backed cache, the parts of the entry's stored
-	// record with its frame, whole or compressed, made with the record or
-	// the frame and replaced with either (cache_stored_body.go); nil without
-	// a stored record. Guarded by egraphMu, and set under payloadMu too, for
-	// a save that reads them with the record (loadPayloadState).
-	partFacts *partFacts
-	// changedAt is, on a blob-backed cache, the write count (Cache.writes)
-	// of the last write that changed what a stored bundle carries of the
-	// entry (stampEntryLocked), saved with its stored row; and stampCause
-	// what that write was (StampCause), for diagnostics, which isn't saved.
-	// Guarded by egraphMu.
-	changedAt uint64
 	// transferRevision and dependencyOwnershipRevision move when what a
 	// transfer capture copies of the row changes: its value, payload or
 	// expiry (a replacement, a prune, a merge), or its dependencies. A
@@ -4215,8 +3702,7 @@ type sharedResult struct {
 	dependencyOwnershipRevision uint64
 	// offers are the entry's part offers' bookkeeping (entryOffers): nil
 	// until an offer is first attached to it or an offer owner holds it
-	// (offersStateLocked), as on every entry of a blob-backed cache.
-	// Guarded by egraphMu.
+	// (offersStateLocked). Guarded by egraphMu.
 	offers *entryOffers
 	// id is the stable cache-local identity for this materialized result.
 	id sharedResultID
@@ -4226,17 +3712,11 @@ type sharedResult struct {
 	// cache_current_entry.go.
 	replacements uint64
 	// holders are what the cache knows about other caches' copies of this
-	// entry, sorted by holding key, so that one engine cache's holdings are
-	// one run of them (cacheHolderRefsLocked); nil when it has none.
+	// entry (entryHolders); nil when it has none.
 	// recipeKeys are the entriesByRecipe keys that name it. Both guarded by
 	// egraphMu.
 	holders    *entryHolders
 	recipeKeys []digest.Digest
-	// calls are, on the Cloud, the calls its engines reported returning this
-	// entry other than its own (entryCalls): nil until one is kept on it
-	// (callsStateLocked), as on every entry of an engine. Guarded by
-	// egraphMu.
-	calls *entryCalls
 	// list is the entry's place among list items (listLinks), or nil on an
 	// entry that is neither a list whose items were read nor such an item.
 	// Not persisted; guarded by egraphMu. See cache_list_items.go.
@@ -4262,17 +3742,6 @@ type sharedResult struct {
 	// which frame is currently published for this shared result.
 	resultCallMu sync.RWMutex
 	resultCall   *ResultCall
-	// frameContent is the content digest of the last decoded frame stored on
-	// the result (storeResultCall), and frameContentKnown whether one was. A
-	// frame a restored body holds is known once it is decoded. Guarded by
-	// resultCallMu.
-	frameContent digest.Digest
-	// taughtContent is, on a blob-backed cache, the content digests spans
-	// taught the entry and how far its frame has taken them
-	// (taughtContent): nil until one is first taught it, or a replacement
-	// leaves it a frame's to take (taughtStateLocked), as on every entry of
-	// an engine. Requires egraphMu.
-	taughtContent *taughtContent
 	// payloadMu guards lazy payload publication for imported persisted hits and
 	// prune-accounting timestamps that can change after initial publication.
 	// It counts the writes to what the entry's saved record holds (recordLock).
@@ -4281,20 +3750,13 @@ type sharedResult struct {
 	// The entry's small fields follow payloadMu, kept together so that they
 	// share words.
 
-	// poolRefs counts what keeps the entry in a blob-backed cache's pool:
-	// one for its retention edge, and one for each entry in the pool that
-	// depends on it. inPool is whether the pool's kept measure counts it:
-	// it has a value of its own and poolRefs is above 0
-	// (cache_pool_measure.go). Both guarded by egraphMu.
-	poolRefs int32
 	// atomicBits are the entry's flags that are set once it is shared, by code
 	// that holds no lock for writing: entryRecipeRunLogged, and in the bits of
 	// entryReadMarksMask what the resolver that made the entry's value read of
 	// the commit its caller ran at from outside its inputs, when its call was
 	// keyed to its session (readMarkAmbientRevision): a later call in that
 	// session that this entry answers did the same read. The marks are set at
-	// publication. The bits share the word of an atomic flag because the
-	// entry has no byte left for them (TestAnEntryFitsGosSizeClassOf576Bytes).
+	// publication.
 	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
@@ -4304,20 +3766,8 @@ type sharedResult struct {
 	// replacement in place installs another. Guarded by egraphMu once
 	// indexed.
 	persistDeclined bool
-	// inPool is whether the pool's kept measure counts the entry (see
-	// poolRefs).
-	inPool bool
-	// runRan is how the Cloud learned that run ran its step (see run).
-	runRan runRanBy
-	// stampCause is what the write that set changedAt was (see changedAt).
-	stampCause StampCause
 	// isObject is part of the immutable payload (see self).
 	isObject bool
-	// frameContentKnown is whether frameContent is known (see frameContent).
-	frameContentKnown bool
-	// taughtDropped marks an entry whose taught digests a drop took, until a
-	// record fills it again (taughtContentRefilled). Requires egraphMu.
-	taughtDropped bool
 	// hasValue distinguishes "initialized with a nil value" from "not initialized".
 	hasValue bool
 	// payloadRefused marks an entry whose merged payload failed at its
@@ -4330,18 +3780,14 @@ type sharedResult struct {
 	// the frame of a result that isn't registered can't be behind anything a
 	// walk memoized. Guarded by resultCallMu, which putResultLocked takes to
 	// set it and storeResultCall holds to read it; id, which putResultLocked's
-	// callers write under egraphMu alone, can't be read there. A plain bool
-	// because it sits in the padding after the bools above, where the entry
-	// has room (TestAnEntryFitsGosSizeClassOf576Bytes); an atomic.Bool is four
-	// bytes and doesn't fit. See registeredFrameReplacements.
+	// callers write under egraphMu alone, can't be read there. See
+	// registeredFrameReplacements.
 	registered bool
 	// charged is what the entry was last charged for in the estimate's state
 	// term (stateCode): which of its snapshot, lazy and complete-part structures
-	// it had, and which of their optional parts. It sits in the byte that the small fields leave of the entry's
-	// last word, which a size class of 576 bytes has no other room for
-	// (TestAnEntryFitsGosSizeClassOf576Bytes). Guarded by Cache.chargeMu, which is
-	// taken with egraphMu held for reading or writing, and changes only with the
-	// ledger's total.
+	// it had, and which of their optional parts. Guarded by Cache.chargeMu,
+	// which is taken with egraphMu held for reading or writing, and changes
+	// only with the ledger's total.
 	charged stateCode
 
 	onRelease OnReleaseFunc
@@ -4446,8 +3892,7 @@ type sharedResult struct {
 
 	// partGate is the row's part state (PartGateCell), made the first time
 	// its parts are gated, hosted or scanned (partGateCell): nil on an entry
-	// whose parts nothing has touched, as on every entry a blob-backed cache
-	// restores.
+	// whose parts nothing has touched.
 	partGate atomic.Pointer[PartGateCell]
 
 	// lazy is the entry's lazy evaluation state (resultLazy): nil until its
@@ -4722,8 +4167,8 @@ type sharedResultPayloadState struct {
 	payloadRevision uint64
 	imported        bool
 	// sessionResourceHandle and boundSession are the row's, read with the
-	// rest of its value: a Cloud's replacement in place writes them under
-	// payloadMu, beside a capture that reads them outside egraphMu.
+	// rest of its value: a replacement in place writes them under payloadMu,
+	// beside a capture that reads them outside egraphMu.
 	sessionResourceHandle SessionResourceHandle
 	boundSession          SessionResourceHandle
 	snapshotLinkIntent    *snapshotLinkIntent
@@ -4732,8 +4177,6 @@ type sharedResultPayloadState struct {
 	hasValue              bool
 	objClass              objectClassRef
 	persistedEnvelope     *PersistedResultEnvelope
-	stored                *storedBody
-	partFacts             *partFacts
 	snapshotOwnerLinks    []PersistedSnapshotRefLink
 	createdAtUnixNano     int64
 	lastUsedAtUnixNano    int64
@@ -4761,9 +4204,6 @@ func (res *sharedResult) storeResultCall(frame *ResultCall) {
 		}
 	}
 	res.resultCall = frame
-	if frame != nil {
-		res.frameContent, res.frameContentKnown = frame.ContentDigest(), true
-	}
 	// The saved record holds the frame (recordLock).
 	res.payloadMu.noteWrite()
 	res.resultCallMu.Unlock()
@@ -4828,8 +4268,6 @@ func (res *sharedResult) loadPayloadState() sharedResultPayloadState {
 		hasValue:              res.hasValue,
 		objClass:              res.objClass,
 		persistedEnvelope:     res.persistedEnvelope,
-		stored:                res.stored,
-		partFacts:             res.partFacts,
 		snapshotOwnerLinks:    cloneSnapshotRefLinks(ownerLinks),
 		createdAtUnixNano:     res.createdAtUnixNano,
 		lastUsedAtUnixNano:    res.lastUsedAtUnixNano,
@@ -5430,7 +4868,7 @@ func (c *Cache) normalizePendingResultCallRefs(ctx context.Context, sessionID st
 }
 
 // canonicalEquivalentSharedResultLocked picks the canonical equivalent of res
-// from its output classes, falling back to res itself when no candidate is
+// from its class, falling back to res itself when no candidate is
 // selectable. requireCleanAttachment restricts candidates to results whose
 // dependency attachment finished cleanly: publication adoption skips the
 // attach barrier and commits persistence at the handoff without re-checking
@@ -5442,21 +4880,14 @@ func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sha
 		return nil
 	}
 
-	candidates := newSharedResultSet()
-	for outputEqID := range c.outputEqClassRootsLocked(res.id) {
-		c.appendOutputEqClassResultsLocked(candidates, outputEqID, nowUnix, nil)
-	}
-	if requireCleanAttachment {
-		clean := newSharedResultSet()
-		for cand := range candidates.Items() {
-			if cand.attachmentState() == resultAttachmentClean {
-				clean.Insert(cand)
-			}
+	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
+	for id := range c.classMembersLocked(res.id) {
+		if member := c.resultsByID[id]; member == nil || requireCleanAttachment && member.attachmentState() != resultAttachmentClean {
+			continue
 		}
-		candidates = clean
+		pick.offerLocked(id)
 	}
-
-	if canonical := c.selectLookupCandidateForSessionLocked(sessionID, candidates); canonical != nil {
+	if canonical := pick.best; canonical != nil {
 		return canonical
 	}
 	return res
@@ -5814,10 +5245,9 @@ func (c *Cache) addExplicitDependenciesLocked(
 }
 
 // rememberDependencyEdgeLocked records that parentRes depends on depRes,
-// which its deps already name: depRes's reverse edge, and its hold in the
-// pool if parentRes is there. Requires egraphMu for writing.
+// which its deps already name: depRes's reverse edge. Requires egraphMu for
+// writing.
 func (c *Cache) rememberDependencyEdgeLocked(parentRes *sharedResult, depRes *sharedResult) {
-	c.poolDependencyLocked(parentRes, depRes, 1)
 	if parentRes == nil || depRes == nil || parentRes.id == 0 || depRes.id == 0 || parentRes.id == depRes.id {
 		return
 	}
@@ -5828,11 +5258,9 @@ func (c *Cache) rememberDependencyEdgeLocked(parentRes *sharedResult, depRes *sh
 
 // forgetDependencyEdgeLocked forgets that the entry numbered parentID
 // depends on the one numbered depID, which its deps no longer name, or won't
-// once the caller has forgotten them all: the reverse edge, and the hold in
-// the pool if the parent is there. Requires egraphMu for writing.
+// once the caller has forgotten them all. Requires egraphMu for writing.
 func (c *Cache) forgetDependencyEdgeLocked(parentID sharedResultID, depID sharedResultID) {
 	depRes := c.resultsByID[depID]
-	c.poolDependencyLocked(c.resultsByID[parentID], depRes, -1)
 	if depRes == nil {
 		return
 	}
@@ -7621,10 +7049,6 @@ func (c *Cache) Close(ctx context.Context) error {
 // Close's once, as does CloseDiscardingPersistence: after either has run, it
 // returns that earlier result and makes no checkpoint attempt.
 func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
-	if c.follower {
-		// A copy of a store another process writes has nothing to save.
-		return c.CloseDiscardingPersistence()
-	}
 	c.closeOnce.Do(func() {
 		if testCacheClosing != nil {
 			testCacheClosing(c)
@@ -7642,7 +7066,6 @@ func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
 		c.closeOwedPartReports(ctx)
 		c.closeRemoteCacheBridge()
 		c.closePartPrefetch()
-		c.closeStoredBodies()
 		c.partReads.flush()
 		if err := c.waitForQuiescence(ctx); err != nil {
 			slog.Error("dagql cache close failed waiting for quiescence; persistence will remain dirty", "err", err)
@@ -7693,7 +7116,6 @@ func (c *Cache) CloseDiscardingPersistence() error {
 		}
 		c.closeRemoteCacheBridge()
 		c.closePartPrefetch()
-		c.closeStoredBodies()
 		// Nothing is reported for a cache whose state is discarded.
 		c.stopOwedPartReports()
 		slog.Info(
@@ -7726,7 +7148,7 @@ func (c *Cache) Size() int {
 	c.callsMu.Unlock()
 
 	read := c.readGraphAs(workUpkeep)
-	completedCalls := c.resultOutputEqClasses.Len()
+	completedCalls := c.graph.Stats().Entries
 	read.Unlock()
 
 	// TODO: Re-implement size accounting directly from egraph state instead of
@@ -7748,7 +7170,7 @@ func (c *Cache) EntryStats() CacheEntryStats {
 	c.callsMu.Unlock()
 
 	read := c.readGraphAs(workUpkeep)
-	stats.CompletedCalls = c.resultOutputEqClasses.Len()
+	stats.CompletedCalls = c.graph.Stats().Entries
 	stats.RetainedCalls = len(c.persistedEdgesByResult)
 	read.Unlock()
 
@@ -7780,18 +7202,18 @@ func (c *Cache) readExternalBytes() int64 {
 // cacheMetadataEstimateLocked is the estimate with external as its external
 // bytes. It requires egraphMu for reading or writing.
 func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimate {
-	classSlots := c.eqClassSlotsLocked()
+	graph := c.graph.Stats()
 	estimate := CacheMetadataEstimate{
 		ResultCount:     len(c.resultsByID),
-		TermCount:       len(c.egraphTerms),
-		ClassSlotCount:  classSlots,
-		DigestCount:     len(c.egraphDigestToClass),
+		TermCount:       graph.Terms,
+		ClassSlotCount:  graph.Classes,
+		DigestCount:     graph.Digests,
 		EdgeCount:       int(c.dependencyEdges),
 		OfferOwnerCount: len(c.offerOwners),
 		PayloadBytes:    c.resultPayloadBytes.Load(),
 		FrameBytes:      c.resultFrameBytes.Load(),
 		ExternalBytes:   external,
-		ReadIndexBytes:  c.reads.bytes + c.keptReadBytes,
+		ReadIndexBytes:  c.reads.bytes,
 	}
 	for _, owner := range c.offerOwners {
 		estimate.OfferOwnerBytes += offerMetadataBytes(owner)
@@ -7799,9 +7221,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 	state := c.readState()
 	estimate.StateBytes = state.bytes
 	estimate.UsageBytes = state.usageBytes
-	if c.countsState() {
-		estimate.UsageChainBytes = c.usageChainBytes.Load()
-	}
+	estimate.UsageChainBytes = c.usageChainBytes.Load()
 	estimate.StateByStructure = state.refreshBytes
 	for i, m := range c.graphMapList() {
 		if i >= GraphMapCount {
@@ -7839,11 +7259,9 @@ func (c *Cache) putResultLocked(res *sharedResult) {
 	c.resultPayloadBytes.Add(res.payloadBytes.Load())
 	c.chargeFrameLocked(res.loadResultCall())
 	// What the entry held is what the result it replaces held.
-	before := c.holderBeforeLocked(old)
 	c.resultsByID[res.id] = res
 	c.chargeJoinedLocked(res, old)
-	c.markEntryClassLocked(res.id, StampValue)
-	c.holderChangedLocked(res, before)
+	c.noteSavedEntryLocked(res.id)
 }
 
 // deleteResultLocked unregisters res. Requires egraphMu for writing.
@@ -7851,11 +7269,8 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	if c.resultsByID[res.id] != res {
 		return
 	}
-	c.markLeavingLocked(res.id)
 	c.noteSavedEntryLocked(res.id)
 	c.forgetListItemLocked(res)
-	c.unindexKeptCallsLocked(res)
-	c.dropKeptReadsLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
@@ -7863,9 +7278,6 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	deleteCounted(c.resultsByID, res.id, &c.graphSlack.resultsByID)
 	c.chargeLeftLocked(res)
 	c.partReads.forget(res.id)
-	// An entry that leaves the cache leaves its pool, with what it held
-	// there.
-	c.poolSettleLocked(res)
 }
 
 // storeResultCallLocked stores frame as the call of res, which is in the cache,
@@ -7996,47 +7408,31 @@ func (c *Cache) cacheUsageDagqlCallLocked(res *sharedResult) string {
 	if c == nil || res == nil {
 		return ""
 	}
-	frame, err := res.entryFrameLocked().decode()
-	if err != nil {
-		return ""
-	}
-	return c.cacheUsageDagqlCallOfLocked(frame)
+	return c.cacheUsageDagqlCallOfLocked(res.loadResultCall())
 }
 
 // cacheUsageDagqlCallOfLocked is the usage label of an entry's call frame:
 // its receiver's type and its field. Requires egraphMu.
 func (c *Cache) cacheUsageDagqlCallOfLocked(frame *ResultCall) string {
-	if frame == nil {
-		return ""
-	}
-
-	fieldName := ""
-	if identityField, err := resultCallIdentityField(frame); err == nil {
-		fieldName = identityField
-	}
-
+	field, kind, _ := debugResultCallSummary(frame)
 	receiverTypeName := ""
-	if frame.Receiver != nil {
+	if frame != nil && frame.Receiver != nil {
 		if receiverRes := c.resultsByID[sharedResultID(frame.Receiver.ResultID)]; receiverRes != nil {
-			receiverFrame, _ := receiverRes.entryFrameLocked().decode()
-			switch {
-			case receiverFrame != nil && receiverFrame.Type != nil && receiverFrame.Type.NamedType != "":
-				receiverTypeName = receiverFrame.Type.NamedType
-			default:
-				receiverState := receiverRes.loadPayloadState()
-				receiverTypeName = sharedResultObjectTypeName(receiverRes, receiverState)
+			_, _, receiverTypeName = debugResultCallSummary(receiverRes.loadResultCall())
+			if receiverTypeName == "" {
+				receiverTypeName = sharedResultObjectTypeName(receiverRes, receiverRes.loadPayloadState())
 			}
 		}
 	}
 
 	switch {
-	case receiverTypeName != "" && fieldName != "":
-		return receiverTypeName + "." + fieldName
-	case fieldName != "":
-		if frame.Kind == ResultCallKindField {
-			return "Query." + fieldName
+	case receiverTypeName != "" && field != "":
+		return receiverTypeName + "." + field
+	case field != "":
+		if ResultCallKind(kind) == ResultCallKindField {
+			return "Query." + field
 		}
-		return fieldName
+		return field
 	default:
 		return ""
 	}
@@ -8257,9 +7653,7 @@ func (c *Cache) publishUsageMeasurementsLocked(snapshot *cacheUsageSnapshot, ide
 	var refresh stateRefresh
 	var population usageMapPopulation
 	for id, res := range c.resultsByID {
-		if c.countsState() {
-			refresh.add(c.chargeRow(res))
-		}
+		refresh.add(c.chargeRow(res))
 		// An entry that owns no identity has no map, as one with no record type
 		// has no record type map.
 		var sizes map[string]int64
@@ -8299,9 +7693,7 @@ func (c *Cache) publishUsageMeasurementsLocked(snapshot *cacheUsageSnapshot, ide
 			c.noteSavedEntryLocked(res.id)
 		}
 	}
-	if c.countsState() {
-		c.publishRefresh(&refresh)
-	}
+	c.publishRefresh(&refresh)
 	population.log(len(c.resultsByID), c.readState().usageBytes)
 }
 
@@ -9347,26 +8739,26 @@ func (c *Cache) lookupCacheForDigests(
 	// by the cache's clock.
 	now := time.Now()
 	nowUnix := c.clockNow().Unix()
-	match := c.lookupMatchForDigestsLocked(recipeDigest, extraDigests, nowUnix)
+	match := c.lookupMatchForDigestsLocked(sessionID, recipeDigest, extraDigests, nowUnix)
 	c.traceLookupAttempt(ctx, recipeDigest.String(), "", nil, false)
-	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
+	hitRes := match.hit
 	if hitRes == nil {
-		c.traceLookupMissNoMatch(ctx, recipeDigest.String(), false, -1, "", 0)
+		c.traceLookupMissNoMatch(ctx, recipeDigest.String(), false, -1)
 		c.egraphMu.Unlock()
 		return nil, false, nil
 	}
 
-	c.markEntryClassLocked(hitRes.id, StampLookupHit)
-	c.setExpiryLocked(hitRes, mergeSharedResultExpiryUnix(
+	c.noteSavedEntryLocked(hitRes.id)
+	hitRes.expiresAtUnix = mergeSharedResultExpiryUnix(
 		hitRes.expiresAtUnix,
 		candidateSharedResultExpiryUnix(nowUnix, 0),
-	))
+	)
 	touchSharedResultLastUsed(hitRes, now.UnixNano())
 	retRes := Result[Typed]{
 		shared:   hitRes,
 		hitCache: true,
 	}
-	c.traceLookupHit(ctx, recipeDigest.String(), hitRes, match.termDigest)
+	c.traceLookupHit(ctx, recipeDigest.String(), hitRes)
 	hitShared := retRes.cacheSharedResult()
 	if hitShared == nil || hitShared.id == 0 {
 		c.egraphMu.Unlock()
@@ -9935,7 +9327,6 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			}
 			oc.res.hasValue = true
 			oc.res.payloadRevision++
-			c.poolSettleLocked(oc.res)
 
 			if onReleaser, ok := UnwrapAs[OnReleaser](oc.val); ok && oc.res.inlineBorrow == nil {
 				oc.res.onRelease = onReleaser.OnRelease
@@ -10178,8 +9569,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// part that a demand found no source for (servableLocked) is taken as an
 	// expired one: the new value is what makes that part. So is a Cloud
 	// merge's record when the new value's content is made: the engine keeps
-	// what it made. An entry known only through holdings has no value to
-	// adopt: the new value is stored into it, as merge stores a record.
+	// what it made.
 	var (
 		adoptedCurrent  bool
 		replacedInPlace bool
@@ -10218,7 +9608,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		if cur == nil {
 			break
 		}
-		if !cur.noValueLocked() && !c.resultExpiredAtLocked(cur, nowUnix) && servableLocked(cur) {
+		if !c.resultExpiredAtLocked(cur, nowUnix) && servableLocked(cur) {
 			// A value bound to its session is that session's own outcome,
 			// which another session's live entry doesn't stand for: it
 			// registers beside the entry, not indexed, and its session hits
@@ -10276,7 +9666,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				// The record expires at this decision, so it is an expired
 				// entry in every respect: replaced in place when nothing uses
 				// it, otherwise retired, serving its users only and no lookup.
-				c.setExpiryLocked(cur, nowUnix)
+				cur.expiresAtUnix = nowUnix
 				oc.keptOverRemote = true
 				oc.keptOverRemoteMergedAt = cur.merged.mergedAt()
 				oc.keptOverRemoteRoute = cur.merged.mergeRoute()
@@ -10338,11 +9728,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// call neither lowers its expiry nor is taught to it.
 	heldAfterDeclinedReuse := reuseDeclined && resWasCacheBacked
 	if !heldAfterDeclinedReuse {
-		c.markEntryClassLocked(oc.res.id, StampCallReturned)
-		c.setExpiryLocked(oc.res, mergeSharedResultExpiryUnix(
+		c.noteSavedEntryLocked(oc.res.id)
+		oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
 			oc.res.expiresAtUnix,
 			oc.candidateExpiryUnix(nowUnix),
-		))
+		)
 	}
 	resultCall := oc.res.loadResultCall()
 	var indexErr error
@@ -10358,8 +9748,6 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			ctx,
 			indexedRequest,
 			resultCall,
-			requestDigest,
-			responseDigest,
 			requestSelf,
 			requestInputs,
 			requestInputRefs,
@@ -10393,7 +9781,6 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			if _, retained := c.persistedEdgesByResult[oc.res.id]; retained {
 				deleteCounted(c.persistedEdgesByResult, oc.res.id, &c.graphSlack.persistedEdgesByResult)
 				c.noteSavedEntryLocked(oc.res.id)
-				c.poolRootLocked(oc.res, -1)
 			}
 			releaseQueue, replacedErr = c.releaseReplacedDependenciesLocked(cleanupCtx, replaced, releaseQueue)
 		}
@@ -10496,7 +9883,6 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			if _, retained := c.persistedEdgesByResult[oc.res.id]; retained {
 				deleteCounted(c.persistedEdgesByResult, oc.res.id, &c.graphSlack.persistedEdgesByResult)
 				c.noteSavedEntryLocked(oc.res.id)
-				c.poolRootLocked(oc.res, -1)
 				queue, decErr = c.decrementIncomingOwnershipLocked(ctx, oc.res, queue)
 			}
 		}

@@ -55,7 +55,10 @@ func TestCacheSessionScopedCallCostDoesNotGrowWithEarlierSessions(t *testing.T) 
 	used.verify()
 
 	used.cache.egraphMu.RLock()
-	terms := used.cache.resultTerms.Size(used.sharedID)
+	terms := 0
+	for range used.cache.graph.Terms(used.cache.classOfEntryLocked(used.sharedID)) {
+		terms++
+	}
 	used.cache.egraphMu.RUnlock()
 	assert.Assert(t, terms > 10_000, "the shared result should hold every session's identity, has %d", terms)
 	t.Logf("100 sessions took %s on a new cache and %s after at least %d earlier sessions", newBest, usedBest, history)
@@ -130,5 +133,5 @@ func (s *sessionScopedCalls) run(n int) time.Duration {
 func (s *sessionScopedCalls) verify() {
 	s.cache.egraphMu.RLock()
 	defer s.cache.egraphMu.RUnlock()
-	assert.NilError(s.t, s.cache.verifyEqClassSlotsLocked())
+	assert.NilError(s.t, s.cache.verifyGraphLocked())
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/opencontainers/go-digest"
@@ -71,16 +70,14 @@ func TestFreshEngineGivesAServiceTheContentPreferredDigestItsProducerUsed(t *tes
 	recipe := contentPreferredTestRecipe(t, a, service)
 	produced := contentPreferredTestDigest(t, a, service.cacheSharedResult())
 
-	cloudCtx, cloud := storedPartTestCache(t, WithBlobStore())
-	numbers := storedPersistenceTestMerge(t, cloudCtx, cloud, exportTestBundle(t, actx, a, service))
+	store := newTestStore(t)
+	numbers := store.merge(exportTestBundle(t, actx, a, service))
 	require.Len(t, numbers, 1)
-	sent, err := cloud.StoredBundle(cloudCtx, numbers, time.Now().Unix(), nil)
-	require.NoError(t, err)
 
 	bctx, b, bsrv := transferTestCache(t)
 	own := contentPreferredTestBinary(t, bctx, b, bsrv, "binary")
 	require.NoError(t, b.TeachContentDigest(bctx, own, digest.FromString("binary content")))
-	_, err = b.MergeValues(bctx, cloudCacheID, sent.Bundle)
+	_, err := b.MergeValues(bctx, cloudCacheID, store.bundle(numbers...))
 	require.NoError(t, err)
 	installed := b.EquivalentEntries(recipe.String())
 	require.Len(t, installed, 1, "b holds the Cloud's service")
@@ -190,24 +187,21 @@ func TestAServiceFromTheCloudKeepsItsNameThroughItsFirstUse(t *testing.T) {
 	recipe := contentPreferredTestRecipe(t, a, service)
 	produced := contentPreferredTestDigest(t, a, service.cacheSharedResult())
 
-	cloudCtx, cloud := storedPartTestCache(t, WithBlobStore())
-	numbers := storedPersistenceTestMerge(t, cloudCtx, cloud, exportTestBundle(t, actx, a, service))
+	store := newTestStore(t)
+	numbers := store.merge(exportTestBundle(t, actx, a, service))
 	require.Len(t, numbers, 1)
-	sent, err := cloud.StoredBundle(cloudCtx, numbers, time.Now().Unix(), nil)
-	require.NoError(t, err)
 
 	for _, arm := range []string{"unprepared", "prepared at merge"} {
 		bctx, b, bsrv := transferTestCache(t)
 		own := contentPreferredTestBinary(t, bctx, b, bsrv, "binary")
 		require.NoError(t, b.TeachContentDigest(bctx, own, digest.FromString("binary content")))
-		bundle, err := cloneValueBundle(sent.Bundle)
-		require.NoError(t, err)
+		bundle := store.bundle(numbers...)
 		if arm == "prepared at merge" {
 			for i := range bundle.Values {
 				bundle.Values[i].Parts = nil
 			}
 		}
-		_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+		_, err := b.MergeValues(bctx, cloudCacheID, bundle)
 		require.NoError(t, err)
 		installed := b.EquivalentEntries(recipe.String())
 		require.Len(t, installed, 1, "%s: b holds the Cloud's service", arm)

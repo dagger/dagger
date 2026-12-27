@@ -2,25 +2,21 @@ package dagql
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
-// An engine holds each layer of the chains the Cloud offers it once, as the
-// Cloud holds its stored parts' (TestStoredPartsHoldSharedLayersOnce): a
+// An engine holds each layer of the chains the remote cache offers it once: a
 // restore of parts that sit on one base grows the engine's live heap by far
 // less than a copy of the base, with its packs, for each part. Each restored
-// entry's offer still reads back as the Cloud stored it. A layer's copy
+// entry's offer still reads back as it was sent. A layer's copy
 // takes about 500 bytes, and a part's pointer to a held layer 8; what each
 // entry costs apart from its chain is measured on a restore of the same
 // parts with no base, and left out.
@@ -48,21 +44,22 @@ func TestRestoredOffersHoldSharedLayersOnce(t *testing.T) {
 				packs[i][layer.Descriptor.Digest] = pack
 			}
 		}
-		ctx, cloud, roots := storedLayersBundleCloud(t, chains, packs)
-		built, err := cloud.StoredBundle(ctx, roots, time.Now().Unix(), nil)
-		require.NoError(t, err)
+		actx, a, asrv := transferTestCache(t)
+		store := newTestStore(t)
+		var results []AnyResult
+		for i := range chains {
+			field := fmt.Sprintf("layers-%d", i)
+			results = append(results, persistedListTestResult(t, actx, a, asrv, field, &transferTestValue{Text: field}))
+		}
+		roots := store.merge(exportTestBundle(t, actx, a, results...))
+		for i, root := range roots {
+			store.setPart(root, storedLayersTestPart("snapshot", chains[i], packs[i]))
+		}
 		// The bundle as an engine reads it off the wire, each listed layer
 		// decoded once.
-		var bundle ValueBundle
-		require.NoError(t, json.Unmarshal([]byte(storedLayersBundleWire(t, built.Bundle)), &bundle))
+		bundle := store.bundle(roots...)
 
-		ectx := cacheTestContext(context.Background())
-		engine, err := NewCache(ectx, filepath.Join(t.TempDir(), "engine.db"), nil, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, engine.CloseDiscardingPersistence()) })
-		srv := newDagqlServerForTest(t, &persistCodecRoot{})
-		srv.InstallObject(NewClass(srv, ClassOpts[*storedBenchValue]{}))
-		ectx = srvToContext(ContextWithCache(ectx, engine), srv)
+		ectx, engine, _ := transferTestCache(t)
 
 		before := storedLayersTestLiveHeap()
 		reply, err := engine.RestoreValues(ectx, bundle, nil, "")
@@ -72,7 +69,7 @@ func TestRestoredOffersHoldSharedLayersOnce(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, reply.Release(context.Background())) })
 		require.True(t, reply.Committed)
 
-		// Each root's entry holds the offer the Cloud stored, told by its own
+		// Each root's entry holds the offer the store sent, told by its own
 		// top layer.
 		byTop := map[digest.Digest]int{}
 		for i, chain := range chains {

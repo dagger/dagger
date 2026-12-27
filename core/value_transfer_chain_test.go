@@ -682,12 +682,11 @@ func TestValueExportPrefixesAndDelegation(t *testing.T) {
 	})
 }
 
-// A part the stored record maps as absent, such as the exec metadata of a
-// container built without an exec, is absent on the Cloud and never stored,
-// and it stays absent when the record has expired: absence is part of the
-// value's structure. The expired case sets the container's record expiry in
-// the export, as the clock would, under a live root that depends on it.
-func TestAvailablePartAbsentFromAStoredRecord(t *testing.T) {
+// A part that a record maps as absent, such as the exec metadata of a container
+// built without an exec, is absent for the store that an engine sends the record
+// to: no engine is asked for it. The container's filesystem has bytes, which the
+// record says nobody has sent.
+func TestAnAbsentPartOfASentRecordIsAbsent(t *testing.T) {
 	store := testutil.NewStore(t)
 	ctx, a, srv := transferCache(t, store, "", "a")
 	s0, _ := store.Build(t, nil, "base.txt", "base bytes")
@@ -703,42 +702,21 @@ func TestAvailablePartAbsentFromAStoredRecord(t *testing.T) {
 		bundle = ex.Bundle
 		return nil
 	}))
-	ctrOrdinal := transferOrdinalOf(t, a, bundle, ctr)
 
-	for _, expired := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unexpired", true: "expired"}[expired], func(t *testing.T) {
-			sent := bundle
-			sent.Values = append([]dagql.TransferredValue(nil), bundle.Values...)
-			if expired {
-				for i := range sent.Values {
-					if sent.Values[i].Ordinal == ctrOrdinal {
-						sent.Values[i].ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
-					}
-				}
+	sent, err := dagql.ReadSentValues(bundle)
+	require.NoError(t, err)
+	record, err := sent.Record(sent.Place(transferOrdinalOf(t, a, bundle, ctr)), func(ordinal dagql.TransferOrdinal) uint64 { return uint64(ordinal) })
+	require.NoError(t, err)
+	stateOf := func(part dagql.PartKey) string {
+		address := dagql.PersistedPartAddress{Part: part}
+		for _, declared := range record.Parts.Declared {
+			if declared.Address.Part == part && len(declared.Address.OutputPath) == 0 {
+				return declared.State
 			}
-			cloud, err := dagql.NewCache(ctx, "", nil, nil, dagql.WithBlobStore())
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
-			reply, err := cloud.MergeValues(ctx, "cache-a", sent)
-			require.NoError(t, err)
-			var number uint64
-			for _, value := range reply.Values {
-				if value.Ordinal == ctrOrdinal {
-					number = value.Number
-					if expired {
-						require.Positive(t, value.ExpiresAtUnix)
-						require.Less(t, value.ExpiresAtUnix, time.Now().Unix(), "the stored record has expired")
-					}
-				}
-			}
-			require.NotZero(t, number)
-			got, err := cloud.AvailablePart(number, dagql.PersistedPartAddress{Part: ContainerPartExecMeta}, time.Now().Unix())
-			require.NoError(t, err)
-			require.Equal(t, dagql.PartAbsent, got.State)
-			require.Equal(t, number, got.Donor)
-			fs, err := cloud.AvailablePart(number, dagql.PersistedPartAddress{Part: ContainerPartFS}, time.Now().Unix())
-			require.NoError(t, err)
-			require.Equal(t, dagql.PartUnavailable, fs.State, "the fs has bytes, and none are stored")
-		})
+		}
+		require.Contains(t, record.Parts.Complete, address)
+		return "completed"
 	}
+	require.Equal(t, "absent", stateOf(ContainerPartExecMeta))
+	require.NotEqual(t, "absent", stateOf(ContainerPartFS))
 }

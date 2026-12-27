@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -41,10 +42,6 @@ import (
 //     value with computation pending adopts the record, whose content can
 //     be fetched.
 //
-// An entry known only through holdings, on a cache built from other caches'
-// telemetry, has no value to adopt or expire: the new value is stored into it
-// the same way, and its replacement count stays, since no value was replaced.
-//
 // "Nothing uses" an entry means no session, no other entry and no task holds
 // it (resultInUseLocked). An entry that another entry depends on is retired,
 // whether the dependent's value is decoded or not: a replacement reopens the
@@ -62,21 +59,15 @@ func (c *Cache) currentEntryForRecipeLocked(recipe digest.Digest) *sharedResult 
 }
 
 // resultInUseLocked reports whether anything uses res: a session that still
-// records it, or any ownership unit besides its retention edge and other
-// caches' holdings. An engine's Cloud and image holdings are no units: they own nothing.
+// records it, or any ownership unit besides its retention edge. Other caches'
+// copies of it, the Cloud and image holdings, are no units.
 // Those units are other entries' dependency edges and offer owners,
 // sessions, and the holds of tasks working on the entry: a publication's
-// handoff, a part task or demand, a capture. A lazy attempt
-// or a decode runs for a caller that holds the entry through its session or
+// handoff, a part task or demand, a capture. A lazy attempt or a decode runs for a caller that holds the entry through its session or
 // through a dependent, so it holds a unit too. Requires egraphMu; nests
 // sessionMu.
 func (c *Cache) resultInUseLocked(res *sharedResult) bool {
 	idle := int64(0)
-	for _, ref := range res.holderRefsLocked() {
-		if !senderCache(ref.key.Cache) {
-			idle++
-		}
-	}
 	if _, retained := c.persistedEdgesByResult[res.id]; retained {
 		idle++
 	}
@@ -112,39 +103,32 @@ type replacedValue struct {
 }
 
 // replaceResultValueInPlaceLocked installs fresh's value into cur, an expired
-// entry that nothing uses (D9), one with no value, or a Cloud merge's record
-// that nothing uses and a made value takes the place of. cur keeps its identity:
-// its number, its recipe index key, its retention edge, its e-graph identity
-// and other caches' holdings. It takes the new value, its call frame,
-// requirements and accounting, and whether the value came from a record: a
-// computed value clears imported, a merged record sets it with its envelope.
-// It drops its offers, which belonged to the old value, and counts the
-// replacement of a value. The new value's expiry is set by the caller, a
+// entry that nothing uses (D9), or a Cloud merge's record that nothing uses and a
+// made value takes the place of. cur keeps its identity: its number, its recipe
+// index key, its retention edge, its e-graph identity and what the cache knows of
+// other caches' copies. It takes the new value, its call frame, requirements and
+// accounting, and whether the value came from a record: a computed value clears
+// imported, a merged record sets it with its envelope. It drops its offers, which belonged to the old value, and counts
+// the replacement of a value. The new value's expiry is set by the caller, a
 // publication or a merge; the retention edge's expiry restarts from the new
 // value's, because the edge keeps the earlier of two expiries and the old one
-// has passed. Its dependency edges are forgotten here; the caller decrements them
-// after adding the new value's, so a dependency both values share is never
+// has passed. Its dependency edges are forgotten here; the caller decrements
+// them after adding the new value's, so a dependency both values share is never
 // collected in between. Requires egraphMu.
 func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh *sharedResult, retentionExpiresAtUnix int64) (replacedValue, collectionQueue, error) {
 	var (
 		queue collectionQueue
 		rerr  error
 	)
-	before := c.holderBeforeLocked(cur)
-	c.markEntryClassLocked(cur.id, StampReplaced)
+	c.noteSavedEntryLocked(cur.id)
 	// The read records of the calls that returned the old value (cache_reads.go)
 	// answer a call at another commit with it, and the entry is another value
 	// now: the calls that made or returned the new one record their own.
 	c.removeReadTermsOfResultLocked(cur.id)
-	c.replaceKeptReadsLocked(cur)
-	// The stored parts, like the offers, belonged to the old value, and so
-	// did its normalized record and its place in a list's items
-	// (cache_list_items.go).
-	c.changeStoredPartsLocked(cur, func() { cur.storedParts = nil })
-	cur.storedTransfer.Store(nil)
+	// The offers belonged to the old value, and so did its place in a list's
+	// items (cache_list_items.go).
 	cur.unavailableParts = nil
 	c.forgetListItemLocked(cur)
-	c.setStoredRecordBytesLocked(cur, fresh.storedRecordBytes)
 	for _, offer := range cur.partOffersLocked() {
 		more, err := c.retirePartOfferLocked(ctx, cur, offer.held.Address)
 		queue = append(queue, more...)
@@ -158,11 +142,11 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.deps = nil
 	cur.dependencyOwnershipRevision++
 	cur.transferRevision++
-	if !cur.noValueLocked() {
-		cur.replacements++
-	}
+	cur.replacements++
+	// The digests that found the old value find the new one after what was
+	// posted under them meanwhile, as they would had it an entry of its own.
+	c.graph.MoveLast(egraph.EntryID(cur.id))
 	cur.merged = fresh.merged
-	cur.run, cur.runRan = fresh.run, fresh.runRan
 	// A declined value never meets a retention edge here: its publication
 	// retires an entry that has one instead.
 	cur.persistDeclined = fresh.persistDeclined
@@ -175,7 +159,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 
 	cur.payloadMu.Lock()
 	// A capture reads these with the value (loadPayloadState), outside
-	// egraphMu: on the Cloud a replacement doesn't wait for one to end.
+	// egraphMu.
 	cur.imported = fresh.imported
 	cur.sessionResourceHandle = fresh.sessionResourceHandle
 	cur.boundSession = fresh.boundSession
@@ -188,8 +172,6 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	// A record merged unprepared brings what its first use prepares it
 	// with; any other value leaves none (mergedFirstUse).
 	cur.firstUse = fresh.firstUse
-	cur.stored = fresh.stored
-	cur.partFacts = fresh.partFacts
 	cur.payloadRevision++
 	c.setResultPayloadBytesLocked(cur, fresh.payloadBytes.Load())
 	// fresh was never registered, so its own lease cleanup does nothing.
@@ -198,8 +180,6 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.lastUsedAtUnixNano = fresh.lastUsedAtUnixNano
 	c.setUsageMapsLocked(cur, nil, nil)
 	cur.payloadMu.Unlock()
-	c.poolSettleLocked(cur)
-	c.holderChangedLocked(cur, before)
 
 	if edge, retained := c.persistedEdgesByResult[cur.id]; retained && !edge.unpruneable {
 		edge.expiresAtUnix = retentionExpiresAtUnix
@@ -289,11 +269,7 @@ func (c *Cache) indexRestoredEntries(indexed map[sharedResultID]struct{}) error 
 	slices.SortFunc(rows, compareSharedResults)
 	recipes := make([]digest.Digest, len(rows))
 	for i, res := range rows {
-		frame := res.loadResultCall()
-		if frame == nil {
-			return fmt.Errorf("index restored result %d: missing call frame", res.id)
-		}
-		recipe, err := frame.deriveRecipeDigest(c)
+		recipe, err := res.loadResultCall().deriveRecipeDigest(c)
 		if err != nil {
 			return fmt.Errorf("index restored result %d: %w", res.id, err)
 		}

@@ -13,7 +13,7 @@ import (
 // validateValueBundle checks a bundle and every record's payload, and returns
 // its ordinals in dependency order.
 func validateValueBundle(bundle ValueBundle) ([]uint64, error) {
-	return checkValueBundle(bundle, false, nil, nil)
+	return checkValueBundle(bundle, false, nil)
 }
 
 // validateValueBundleShape checks a bundle as validateValueBundle does, except
@@ -21,7 +21,7 @@ func validateValueBundle(bundle ValueBundle) ([]uint64, error) {
 // and a payload is decoded only to find the parts the record's offers and
 // outputs name. The caller checks the payloads it uses.
 func validateValueBundleShape(bundle ValueBundle) ([]uint64, error) {
-	return checkValueBundle(bundle, true, nil, nil)
+	return checkValueBundle(bundle, true, nil)
 }
 
 // ResolveChainPrefixes gives each of the bundle's outputs that names a chain
@@ -93,11 +93,7 @@ func ResolveChainPrefixes(bundle *ValueBundle) error {
 }
 
 // checkValueBundle checks a bundle as validateValueBundle does, or, with
-// shapeOnly, as validateValueBundleShape does. stored has, for each row whose
-// record a blob-backed cache sends as it holds it, compressed, the parts the
-// record declares (storedBody.parts): its content was checked when its body
-// was made, and its references by the build, so the row is checked by its
-// dependencies and call, and its outputs against those parts. declared has,
+// shapeOnly, as validateValueBundleShape does. declared has,
 // for each row whose record carries its parts (TransferredValue.Parts), the
 // parts it declares: its outputs are checked against those parts, without
 // mapping them from its payload. Only an engine has a declared, and with
@@ -105,12 +101,12 @@ func ResolveChainPrefixes(bundle *ValueBundle) error {
 // without its payloads' JSON (validateUnpreparedRecordShape).
 //
 //nolint:gocyclo // one check per bundle field and record kind; splitting hides the order of the checks
-func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[uint64][]declaredPart) ([]uint64, error) {
+func checkValueBundle(bundle ValueBundle, shapeOnly bool, declared map[uint64][]declaredPart) ([]uint64, error) {
 	if bundle.Version != ValueBundleVersion {
 		return nil, fmt.Errorf("unsupported value bundle version %d", bundle.Version)
 	}
 	// An output that names its chain's layers by place in the bundle's list,
-	// as an output of a bundle a blob-backed cache builds does, is checked by
+	// as an output of a bundle the Cloud builds does, is checked by
 	// its places, each layer they name once (checkListedLayers). A prefix
 	// output is checked as the chain it names: with one, every output gets
 	// its chain resolved, on a copy of the outputs, leaving the caller's
@@ -166,12 +162,6 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[u
 				validate = validateUnpreparedRecordShape
 			}
 		}
-		if _, ok := stored[id]; ok {
-			validate = validateStoredRecordShape
-			if row.storedCall != nil {
-				validate = validateStoredFrameRecordShape
-			}
-		}
 		if err := validate(row.Record, senders.dependencies(row.DependencyIDs)); err != nil {
 			return nil, fmt.Errorf("row %d: %w", id, err)
 		}
@@ -207,21 +197,15 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[u
 	// slot may replace the descriptor, but cannot change the part's existence.
 	// Checking the shape only, a payload is mapped only for a row an offer or
 	// an output names.
-	// A row carried compressed is checked against its declared parts in
-	// place (storedMapped).
+	// A row that carries its parts is checked against its declared ones in
+	// place.
 	addresses := map[uint64]map[string]CapturedCodecOutput{}
-	storedMapped := make([]bool, len(rows))
 	for i, row := range rows {
 		id := uint64(i)
 		if row == nil || row.Held != "" || shapeOnly && !named[id] && len(row.Record.Envelope.PendingOffers) == 0 {
 			continue
 		}
-		if _, ok := stored[id]; ok {
-			storedMapped[id] = true
-			continue
-		}
 		if _, ok := declared[id]; ok {
-			storedMapped[id] = true
 			continue
 		}
 		outputs, err := mapTransferredOutputs(row.Record)
@@ -239,13 +223,9 @@ func checkValueBundle(bundle ValueBundle, shapeOnly bool, stored, declared map[u
 	}
 	// partAt returns the part a row's record has at an address key, as
 	// mapped above: the last of its declared parts at the key, for a row
-	// carried compressed or carrying its parts.
+	// carrying its parts.
 	partAt := func(id uint64, key string) (CapturedCodecOutput, bool) {
-		if id < uint64(len(storedMapped)) && storedMapped[id] {
-			parts, ok := stored[id]
-			if !ok {
-				parts = declared[id]
-			}
+		if parts, ok := declared[id]; ok {
 			for i := len(parts) - 1; i >= 0; i-- {
 				if parts[i].key == key {
 					return parts[i].output(), true
@@ -515,7 +495,7 @@ func checkListedLayers(bundle ValueBundle) error {
 
 // checkHeldPart checks a part an export puts on a held row against the
 // Cloud's own copy of that part, the row's recipe's current entry's
-// (entryPartsWhyLocked). The row's recipe is the copy's, so the two are
+// (CheckHeldOutputs). The row's recipe is the copy's, so the two are
 // interchangeable: a part the row says is pending is held by a copy that has
 // it completed, which holds everything still to come of it, as long as the
 // row puts nothing on it to store. Every other part is checked as a bundle

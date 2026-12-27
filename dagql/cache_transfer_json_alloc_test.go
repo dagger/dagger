@@ -3,18 +3,15 @@
 package dagql
 
 import (
-	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"runtime"
-	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// A value a blob-backed cache holds compressed is written into its holder's
+// A value whose record a store has compressed is written into its holder's
 // encoder in place: its envelope and call frame are decompressed into the
 // encoder's spare buffer, not each into a buffer of its own. Encoding a
 // bundle of such values allocated more than the values' envelopes and
@@ -23,31 +20,15 @@ import (
 // Not parallel: it counts the process's allocation, which other tests
 // running beside it would change.
 func TestStoredValueIsWrittenInPlace(t *testing.T) {
-	bundle := storedBodyTestExportOf(t, 100)
-	ctx := cacheTestContext(context.Background())
-	cloud, err := NewCache(ctx, "", nil, nil, WithBlobStore())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
-	roots := storedPersistenceTestMerge(t, ctx, cloud, bundle)
-	// The Cloud compresses a record within seconds of its first use.
-	var stored ValueBundle
-	require.Eventually(t, func() bool {
-		stored = storedBodyTestUse(t, ctx, cloud, roots)
-		return !slices.ContainsFunc(stored.Values, func(v TransferredValue) bool { return v.storedEnvelope == nil })
-	}, time.Minute, 100*time.Millisecond, "every record held compressed")
+	store := newTestStore(t)
+	stored := store.built(nil, store.merge(mergeTestRecords(t, 100))...)
 	var bodies int
 	var largest int64
 	for _, v := range stored.Values {
-		envelope, err := storedEnvelopeJSON(v.storedEnvelope, 0)
-		require.NoError(t, err)
-		bodies += len(envelope)
-		largest = max(largest, int64(len(envelope)))
-		if v.storedCall != nil {
-			frame, err := storedFrameJSONOf(v.storedCall, v.storedCallBytes)
-			require.NoError(t, err)
-			bodies += len(frame)
-			largest = max(largest, int64(len(frame)))
-		}
+		require.NotNil(t, v.storedEnvelope)
+		require.NotNil(t, v.storedCall)
+		bodies += int(v.storedEnvelopeBytes + v.storedCallBytes)
+		largest = max(largest, max(v.storedEnvelopeBytes, v.storedCallBytes))
 	}
 
 	// What the decoder allocates of its own decompressing the same bodies,
@@ -55,16 +36,13 @@ func TestStoredValueIsWrittenInPlace(t *testing.T) {
 	// detector, which empties at random the sync.Pool the decoder keeps its
 	// tables in. The encoding decompresses each body once too, and is
 	// counted less the decoder's own.
-	_, dec, err := storedBodyCodec()
+	codecs, err := recordJSONCodec()
 	require.NoError(t, err)
 	scratch := make([]byte, 0, largest)
 	decompress := func() {
 		for _, v := range stored.Values {
 			for _, compressed := range [][]byte{v.storedEnvelope, v.storedCall} {
-				if compressed == nil {
-					continue
-				}
-				if scratch, err = dec.DecodeAll(compressed, scratch[:0]); err != nil {
+				if scratch, err = codecs.decoder.DecodeAll(compressed, scratch[:0]); err != nil {
 					t.Fatal(err)
 				}
 			}

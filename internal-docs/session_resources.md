@@ -155,7 +155,7 @@ the required resource handle propagates transitively.
 When the cache finds candidate results, it does not immediately return the first
 equivalent one.
 
-Instead, `selectLookupCandidateForSessionLocked` filters candidates by checking:
+Instead, `lookupPick.offerLocked` filters candidates by checking:
 
 - the result's `requiredSessionResources`
 - the session's available handles in `sessionHandlesBySession`
@@ -597,7 +597,7 @@ If you want to load this model into your head quickly, this order works well:
    - `recomputeRequiredSessionResourcesLocked`
 
 2. `dagql/cache_egraph.go`
-   - `selectLookupCandidateForSessionLocked`
+   - `lookupPick.offerLocked`
 
 3. `core/secret.go`
    - `SecretHandleFromCacheKey`

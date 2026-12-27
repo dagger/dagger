@@ -83,9 +83,6 @@ func entryPrintChanges(was, is persistEntryPrint) string {
 		{"record inputs", was.RecordInputs, is.RecordInputs},
 		{"deps", was.Deps, is.Deps},
 		{"classes", was.Classes, is.Classes},
-		{"calls", was.Calls, is.Calls},
-		{"reads", was.Reads, is.Reads},
-		{"taught", was.Taught, is.Taught},
 		{"edge", was.Edge, is.Edge},
 	} {
 		if k.was != k.is {
@@ -102,7 +99,7 @@ func changeKind(existed bool) string {
 	return "came"
 }
 
-func idsOf[T ~uint64](ids []T) []uint64 {
+func idsOf[T ~uint32 | ~uint64](ids []T) []uint64 {
 	out := make([]uint64, len(ids))
 	for i, id := range ids {
 		out[i] = uint64(id)

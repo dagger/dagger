@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// relocateTestSets are the sets a Cloud sends a fresh engine for three
+// relocateTestSets are the sets a store sends a fresh engine for three
 // results of one engine: "kept", "shared", and "root", a list of the two.
 // Each set's records carry their parts, as a restore's set files' do, so a
 // merge leaves them unprepared.
@@ -19,7 +18,7 @@ type relocateTestSets struct {
 	kept, shared, root ValueBundle
 }
 
-func relocateTestCloudSets(t *testing.T) relocateTestSets {
+func relocateTestSentSets(t *testing.T) relocateTestSets {
 	t.Helper()
 	actx, a, asrv := transferTestCache(t)
 	kept := persistedListTestResult(t, actx, a, asrv, "set-kept", String("kept"))
@@ -28,26 +27,9 @@ func relocateTestCloudSets(t *testing.T) relocateTestSets {
 	exported := exportTestBundle(t, actx, a, root)
 	require.Len(t, exported.Values, 3)
 
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(ctx, "cache-a", exported)
-	require.NoError(t, err)
-	numbers := map[uint64]uint64{}
-	for _, value := range reply.Values {
-		for _, sent := range exported.Values {
-			if sent.Ordinal == value.Ordinal {
-				numbers[sent.SenderNumber] = value.Number
-			}
-		}
-	}
-	set := func(res AnyResult) ValueBundle {
-		n := numbers[uint64(res.cacheSharedResult().id)]
-		require.NotZero(t, n)
-		got, err := cloud.StoredBundle(ctx, []uint64{n}, time.Now().Unix(), nil)
-		require.NoError(t, err)
-		bundle, err := cloneValueBundle(got.Bundle)
-		require.NoError(t, err)
-		return bundle
-	}
+	store := newTestStore(t)
+	store.merge(exported)
+	set := func(res AnyResult) ValueBundle { return store.bundle(store.numberOf(a, res)) }
 	sets := relocateTestSets{kept: set(kept), shared: set(shared), root: set(root)}
 	require.Len(t, sets.root.Values, 3)
 
@@ -178,7 +160,7 @@ func relocateTestRestore(t *testing.T, ctx context.Context, c *Cache, bundle Val
 // root's reference to it moves, and nothing is relocated under the lock.
 func TestRestoredSetRelocatesBeforeTheGraphLock(t *testing.T) {
 	t.Parallel()
-	sets := relocateTestCloudSets(t)
+	sets := relocateTestSentSets(t)
 	ctx, c, _ := transferTestCache(t)
 	relocateTestRestore(t, ctx, c, sets.kept)
 	var under []uint64
@@ -202,7 +184,7 @@ func TestRestoredSetRelocatesBeforeTheGraphLock(t *testing.T) {
 // reply, as relocating them under it does.
 func TestRestoredSetRelocatedBeforeTheLockLandsAsUnderIt(t *testing.T) {
 	t.Parallel()
-	sets := relocateTestCloudSets(t)
+	sets := relocateTestSentSets(t)
 	land := func(t *testing.T, before bool) relocateTestLanding {
 		ctx, c, _ := transferTestCache(t)
 		c.testNoPrerelocation = !before
@@ -229,7 +211,7 @@ func TestRestoredSetRelocatedBeforeTheLockLandsAsUnderIt(t *testing.T) {
 // the relocation used.
 func TestRestoredSetOvertakenBeforeItsCommitRelocatesUnderTheLock(t *testing.T) {
 	t.Parallel()
-	sets := relocateTestCloudSets(t)
+	sets := relocateTestSentSets(t)
 	land := func(t *testing.T, order string) relocateTestLanding {
 		ctx, c, _ := transferTestCache(t)
 		under := 0
@@ -280,7 +262,7 @@ func TestRestoredSetOvertakenBeforeItsCommitRelocatesUnderTheLock(t *testing.T) 
 // let go of the graph lock: only the entries' part keys are read under it.
 func TestRestoreRepliesWithItsPartsOutsideTheGraphLock(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, c, _ := transferTestCache(t)
 	decoded, locked := 0, 0
 	c.testMergeReplyPartsDecoding = func() {

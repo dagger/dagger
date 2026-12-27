@@ -1,85 +1,49 @@
 package dagql
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 
-	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/dagql/persistdb"
 	"github.com/opencontainers/go-digest"
 )
 
 // The installers put the units of a saved store into the graph: the restore
-// of a store calls each with every row of its table (importPersistedState),
-// and each takes the rows of the units it installs, so that a process that
-// holds the graph of a store and learns of changes to it can install the
-// units that changed. Each requires egraphMu for writing.
+// of a store calls each with every row of its table (importPersistedState).
+// Each requires egraphMu for writing.
 
-// installEqClassesLocked installs saved classes with their digests, each as
-// a root of its own that keeps the number it was saved under, growing the
-// class tables to hold the highest number. A class the graph holds already
-// keeps its uses; the digests it had are the caller's to have taken away.
-// The numbers no class holds are free for new classes
-// (rebuildFreeEqClassesLocked).
+// installEqClassesLocked installs saved classes with their digests, each under
+// the number it was saved under.
 func (c *Cache) installEqClassesLocked(classRows []persistdb.MirrorEqClass, digestRows []persistdb.MirrorEqClassDigest) error {
-	var maxEqClassID eqClassID
+	digests := digestsByClass(digestRows)
+	nowUnix := c.clockNow().Unix()
 	for _, row := range classRows {
-		eqID := eqClassID(row.ID)
-		if eqID == 0 {
-			return fmt.Errorf("import eq_class: zero ID")
+		if err := c.graphLoad.Class(eqClassID(storedNumber(row.ID)), digests[row.ID], nowUnix); err != nil {
+			return fmt.Errorf("import eq_class %d: %w", row.ID, err)
 		}
-		if eqID > maxEqClassID {
-			maxEqClassID = eqID
-		}
+		delete(digests, row.ID)
 	}
-	if need := int(maxEqClassID) + 1; need > len(c.egraphParents) {
-		// The imported terms and entries count their uses as they come.
-		c.egraphParents = append(c.egraphParents, make([]eqClassID, need-len(c.egraphParents))...)
-		c.egraphRanks = append(c.egraphRanks, make([]uint8, need-len(c.egraphRanks))...)
-		c.egraphUses = append(c.egraphUses, make([]uint32, need-len(c.egraphUses))...)
-	}
-	for _, row := range classRows {
-		eqID := eqClassID(row.ID)
-		c.egraphParents[eqID] = eqID
-		if c.eqClassToDigests[eqID] == nil {
-			c.eqClassToDigests[eqID] = newIDSet[string]()
-		}
-	}
-
-	for _, row := range digestRows {
-		eqID := eqClassID(row.EqClassID)
-		if eqID == 0 {
-			return fmt.Errorf("import eq_class_digest %q: zero eq_class_id", row.Digest)
-		}
-		if c.egraphParents[eqID] == 0 {
-			return fmt.Errorf("import eq_class_digest %q: missing eq_class %d", row.Digest, eqID)
-		}
-		if row.Digest == "" {
-			return fmt.Errorf("import eq_class_digest: empty digest for eq_class %d", eqID)
-		}
-		c.noteSavedClassLocked(eqID)
-		c.egraphDigestToClass[row.Digest] = eqID
-		digests := c.eqClassToDigests[eqID]
-		if digests == nil {
-			digests = newIDSet[string]()
-			c.eqClassToDigests[eqID] = digests
-		}
-		digests.Insert(row.Digest)
-		if row.Label != "" {
-			c.eqClassExtraDigests[eqID] = withExtraDigests(c.eqClassExtraDigests[eqID], call.ExtraDigest{
-				Digest: digest.Digest(row.Digest),
-				Label:  row.Label,
-			})
-		}
+	for id := range digests {
+		return fmt.Errorf("import eq_class_digest: missing eq_class %d", id)
 	}
 	return nil
 }
 
+// digestsByClass are the digests that rows give each class, by its number.
+func digestsByClass(rows []persistdb.MirrorEqClassDigest) map[int64][]egraph.Labeled {
+	digests := make(map[int64][]egraph.Labeled)
+	for _, row := range rows {
+		digests[row.EqClassID] = append(digests[row.EqClassID], egraph.Labeled{Digest: digest.Digest(row.Digest), Label: row.Label})
+	}
+	return digests
+}
+
 // installResultLocked installs a saved entry's own row and record, and
-// registers it. It reports whether the entry needs its value decoded, which
-// only an engine's entry does: a blob-backed cache never decodes a value.
+// registers it. It reports whether the entry needs its value decoded.
 func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row *importedResultRow) (decode bool, _ error) {
 	resultID := sharedResultID(row.ID)
 	env := row.env
@@ -110,17 +74,11 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	// sent from the restored entry carries.
 	persistDeclined := env.PersistDeclined
 	env.PersistDeclined = false
-	// The Cloud's stored record's run goes onto the entry like the
-	// decline mark. An engine's saves name none.
-	run, runRan := env.Run, runRanBy(env.RunRan)
-	env.Run, env.RunRan = nil, 0
 	res := &sharedResult{
 		id:                    resultID,
 		imported:              env.Imported,
 		persistDeclined:       persistDeclined,
 		boundSession:          env.BoundSession,
-		run:                   run,
-		runRan:                runRan,
 		isObject:              env.Kind == persistedResultKindObject,
 		sessionResourceHandle: env.SessionResourceHandle,
 		expiresAtUnix:         row.ExpiresAtUnix,
@@ -130,7 +88,6 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 		description:           internString(row.Description),
 		recordType:            internString(row.RecordType),
 		persistedEnvelope:     env,
-		changedAt:             uint64(row.ChangeStamp),
 	}
 	res.payloadBytes.Store(persistedEnvelopePayloadBytes(env))
 	res.storeResultCall(frame)
@@ -141,21 +98,7 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 		res.noteCloudCopyLocked(uint64(row.CloudHoldingNumber), row.CloudHoldingStored, row.CloudHoldingExpiresAtUnix)
 	}
 
-	if c.blobBacked {
-		// A blob-backed cache never decodes a value: it keeps every
-		// record as it was saved, which placement copies into
-		// bundles, and takes back its stored parts.
-		if err := c.restoreStoredPartsLocked(res, row); err != nil {
-			return false, fmt.Errorf("import result %d stored parts: %w", resultID, err)
-		}
-		if body := row.body; body != nil {
-			// As merge measured it: the call and the envelope
-			// encoded.
-			c.setStoredRecordBytesLocked(res, int64(row.callFrameBytes)+int64(body.envelopeBytes))
-			c.setStoredBodyLocked(res, env, body)
-			res.partFacts = row.parts
-		}
-	} else if env.Kind == persistedResultKindNull {
+	if env.Kind == persistedResultKindNull {
 		// An attached absent value keeps its row identity, recorded
 		// call, requirements and list position: its self is the
 		// invalid nullable wrapper of the declared type, never a
@@ -178,48 +121,6 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	row.recordWrites = res.payloadMu.writes.Load()
 	c.traceImportResultLoaded(ctx, importRunID, resultID, frame)
 	return decode, nil
-}
-
-// installResultCallLocked installs one of an entry's kept calls.
-func (c *Cache) installResultCallLocked(row persistdb.MirrorResultCall) error {
-	res := c.resultsByID[sharedResultID(row.ResultID)]
-	if res == nil {
-		return fmt.Errorf("import result_call %d: missing result", row.ResultID)
-	}
-	kept, err := loadKeptCall(row.Call, digest.Digest(row.RequestDigest))
-	if err != nil {
-		return fmt.Errorf("import result_call %d: %w", row.ResultID, err)
-	}
-	kept.reported = row.Reported
-	calls := res.callsStateLocked()
-	if calls.byRequest == nil {
-		calls.byRequest = make(map[digest.Digest]*keptCall)
-	}
-	calls.byRequest[kept.id.recipe] = kept
-	c.indexKeptCallLocked(res, kept)
-	return nil
-}
-
-// installResultTaughtLocked installs one of an entry's taught content
-// digests: they come back in order, with how many its saved frame had taken;
-// the body worker gives it the rest once it starts (queueRestoredTaughtContent).
-func (c *Cache) installResultTaughtLocked(row persistdb.MirrorResultTaught) error {
-	res := c.resultsByID[sharedResultID(row.ResultID)]
-	if res == nil {
-		return fmt.Errorf("import result_taught %d: missing result", row.ResultID)
-	}
-	t := res.taughtStateLocked()
-	if row.Position != int64(len(t.digests)) {
-		return fmt.Errorf("import result_taught %d: position %d after %d", row.ResultID, row.Position, len(t.digests))
-	}
-	t.digests = append(t.digests, digest.Digest(row.Digest))
-	if row.Given && t.given == len(t.digests)-1 {
-		t.given++
-	}
-	if t.given < len(t.digests) && (len(c.restoredTaught) == 0 || c.restoredTaught[len(c.restoredTaught)-1] != res) {
-		c.restoredTaught = append(c.restoredTaught, res)
-	}
-	return nil
 }
 
 // installPersistedEdgeLocked installs an entry's retention edge, which owns
@@ -252,98 +153,71 @@ func (c *Cache) installPersistedEdgeLocked(ctx context.Context, row persistdb.Mi
 }
 
 // installTermsLocked installs saved terms with their inputs, which name
-// classes that are installed, and returns the highest term number.
-func (c *Cache) installTermsLocked(ctx context.Context, importRunID string, termRows []persistdb.MirrorTerm, termInputRows []persistdb.MirrorTermInput) (maxTermID egraphTermID, _ error) {
-	type importTermInput struct {
-		position       int
-		inputEqClassID eqClassID
-		provenanceKind egraphInputProvenanceKind
-	}
-	inputsByTermID := make(map[egraphTermID][]importTermInput, len(termRows))
+// classes that are installed.
+func (c *Cache) installTermsLocked(termRows []persistdb.MirrorTerm, termInputRows []persistdb.MirrorTermInput) error {
+	inputsByTermID := make(map[int64][]persistdb.MirrorTermInput, len(termRows))
 	for _, row := range termInputRows {
-		termID := egraphTermID(row.TermID)
-		if termID == 0 {
-			return 0, fmt.Errorf("import term_input: zero term_id")
-		}
-		provenance, ok := parseEgraphInputProvenanceKind(row.ProvenanceKind)
-		if !ok {
-			return 0, fmt.Errorf("import term_input %d/%d: unsupported provenance %q", row.TermID, row.Position, row.ProvenanceKind)
-		}
-		inputsByTermID[termID] = append(inputsByTermID[termID], importTermInput{
-			position:       int(row.Position),
-			inputEqClassID: eqClassID(row.InputEqClassID),
-			provenanceKind: provenance,
-		})
+		inputsByTermID[row.TermID] = append(inputsByTermID[row.TermID], row)
 	}
-
+	nowUnix := c.clockNow().Unix()
 	for _, row := range termRows {
-		termID := egraphTermID(row.ID)
-		if termID == 0 {
-			return 0, fmt.Errorf("import term: zero ID")
+		term := egraph.TermInfo{
+			Self:   normalizeImportedDigest(row.SelfDigest),
+			Output: eqClassID(storedNumber(row.OutputEqClassID)),
 		}
-		if termID > maxTermID {
-			maxTermID = termID
-		}
-
-		inputs := inputsByTermID[termID]
-		slices.SortFunc(inputs, func(a, b importTermInput) int {
-			switch {
-			case a.position < b.position:
-				return -1
-			case a.position > b.position:
-				return 1
-			default:
-				return 0
+		inputs := inputsByTermID[row.ID]
+		slices.SortFunc(inputs, func(a, b persistdb.MirrorTermInput) int { return cmp.Compare(a.Position, b.Position) })
+		for i, input := range inputs {
+			if input.Position != int64(i) {
+				return fmt.Errorf("import term %d inputs: missing position %d", row.ID, i)
 			}
-		})
-		inputEqIDs := make([]eqClassID, 0, len(inputs))
-		inputProvenance := make([]egraphInputProvenanceKind, 0, len(inputs))
-		for idx, input := range inputs {
-			if input.position != idx {
-				return 0, fmt.Errorf("import term %d inputs: missing position %d", termID, idx)
+			provenance, ok := parseEgraphInputProvenanceKind(input.ProvenanceKind)
+			if !ok {
+				return fmt.Errorf("import term_input %d/%d: unsupported provenance %q", row.ID, i, input.ProvenanceKind)
 			}
-			inputEqIDs = append(inputEqIDs, c.findEqClassLocked(input.inputEqClassID))
-			inputProvenance = append(inputProvenance, input.provenanceKind)
+			term.Inputs = append(term.Inputs, egraph.TermInput{
+				Class:  eqClassID(storedNumber(input.InputEqClassID)),
+				Result: provenance == egraphInputProvenanceKindResult,
+			})
 		}
-
-		selfDigest := normalizeImportedDigest(row.SelfDigest)
-		outputEqID := c.findEqClassLocked(eqClassID(row.OutputEqClassID))
-		termDigest := calcEgraphTermDigest(selfDigest, inputEqIDs)
-		if row.TermDigest != "" && row.TermDigest != termDigest {
-			return 0, fmt.Errorf("import term %d digest mismatch: stored=%s rebuilt=%s", termID, row.TermDigest, termDigest)
+		if rebuilt := termDigest(term); row.TermDigest != "" && row.TermDigest != rebuilt {
+			return fmt.Errorf("import term %d digest mismatch: stored=%s rebuilt=%s", row.ID, row.TermDigest, rebuilt)
 		}
-
-		term := newEgraphTerm(termID, selfDigest, inputEqIDs, outputEqID)
-		c.egraphTerms[termID] = term
-		c.useTermLocked(term)
-		c.termInputProvenance[termID] = inputProvenance
-		c.egraphTermsByTermDigest.Insert(term.termDigest, termID)
-		for _, inputEqID := range inputEqIDs {
-			if inputEqID == 0 {
-				continue
-			}
-			c.inputEqClassToTerms.Insert(inputEqID, termID)
+		if err := c.graphLoad.Term(egraphTermID(storedNumber(row.ID)), &term, nowUnix); err != nil {
+			return fmt.Errorf("import term %d: %w", row.ID, err)
 		}
-		c.outputEqClassToTerms.Insert(outputEqID, termID)
-		c.traceTermCreated(ctx, "import", importRunID, term)
 	}
-	return maxTermID, nil
+	return nil
 }
 
-// installResultOutputEqClassLocked puts an entry in a class that its output
-// belongs to.
+// installResultOutputEqClassLocked puts an entry in the class of its output.
 func (c *Cache) installResultOutputEqClassLocked(row persistdb.MirrorResultOutputEqClass) error {
-	resultID := sharedResultID(row.ResultID)
-	res := c.resultsByID[resultID]
+	res := c.resultsByID[sharedResultID(row.ResultID)]
 	if res == nil {
 		return fmt.Errorf("import result_output_eq_class: missing result %d", row.ResultID)
 	}
-	outputEqID := c.findEqClassLocked(eqClassID(row.EqClassID))
-	if outputEqID == 0 {
-		return fmt.Errorf("import result_output_eq_class: missing eq_class %d", row.EqClassID)
+	class := eqClassID(storedNumber(row.EqClassID))
+	c.graph.PutEntry(graphEntryLocked(res, c.clockNow().Unix()))
+	// The digests of a class find its entries, so the store needn't say which
+	// of them an entry was posted under.
+	if err := c.graphLoad.Enter(egraph.EntryID(res.id), class, ""); err != nil {
+		return fmt.Errorf("import result_output_eq_class: %w", err)
 	}
-	c.addResultOutputEqClassLocked(resultID, outputEqID)
 	return nil
+}
+
+// loadGraphLocked begins to put a store's classes and terms into the e-graph,
+// and endGraphLoadLocked ends it, once they, the entries and the read index are
+// installed. What is asked of the e-graph has no answer between the two.
+func (c *Cache) loadGraphLocked() {
+	c.initEgraphLocked()
+	c.graphLoad = c.graph.Load()
+}
+
+func (c *Cache) endGraphLoadLocked() error {
+	load := c.graphLoad
+	c.graphLoad = nil
+	return load.End()
 }
 
 // installResultDepLocked installs one dependency of an entry on another,
@@ -393,15 +267,4 @@ func (c *Cache) installResultSnapshotLinkLocked(ctx context.Context, importRunID
 	res.payloadMu.Unlock()
 	c.traceImportResultSnapshotLinkLoaded(ctx, importRunID, resultID, row.RefKey, row.Role, pathKey)
 	return nil
-}
-
-// rebuildFreeEqClassesLocked makes the free class numbers the numbers below the
-// highest class that no class holds, lowest first for the next class to take.
-func (c *Cache) rebuildFreeEqClassesLocked() {
-	c.freeEqClassIDs = nil
-	for id := eqClassID(len(c.egraphParents) - 1); id >= 1; id-- {
-		if c.egraphParents[id] == 0 {
-			c.freeEqClassIDs = append(c.freeEqClassIDs, id)
-		}
-	}
 }

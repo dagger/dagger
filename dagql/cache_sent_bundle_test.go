@@ -1,7 +1,6 @@
 package dagql
 
 import (
-	"context"
 	"runtime"
 	"testing"
 
@@ -18,13 +17,8 @@ import (
 // beside it would change.
 func TestSentBundleKeepsAFractionOfTheBundle(t *testing.T) {
 	const records = 500
-	bundle := storedBodyTestExportOf(t, records)
-	ctx := cacheTestContext(context.Background())
-	cloud, err := NewCache(ctx, "", nil, nil, WithBlobStore())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
-	roots := storedPersistenceTestMerge(t, ctx, cloud, bundle)
-	storedBodyTestUse(t, ctx, cloud, roots)
+	store := newTestStore(t)
+	roots := store.merge(mergeTestRecords(t, records))
 
 	live := func() int64 {
 		runtime.GC()
@@ -34,7 +28,7 @@ func TestSentBundleKeepsAFractionOfTheBundle(t *testing.T) {
 		return int64(ms.HeapAlloc)
 	}
 	before := live()
-	built := storedBodyTestUse(t, ctx, cloud, roots)
+	built := store.bundle(roots...)
 	withBundle := live() - before
 	sent := built.Sent()
 	built = ValueBundle{}
