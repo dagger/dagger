@@ -211,6 +211,11 @@ type Server interface {
 	// true, returns ok=false for read-only workspace lock sources.
 	CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspacepkg.Lock, bool, error)
 
+	// A digest of the current workspace lockfile as the session read it, empty
+	// when there is none or it has no entries. What the session's own lookups
+	// have staged since is left out, so it stays the same for the session.
+	CurrentWorkspaceLockDigest(ctx context.Context) (string, error)
+
 	// Stage a lockfile value for the current workspace's live lock state.
 	SetCurrentWorkspaceLookup(context.Context, string, string, []any, string) error
 

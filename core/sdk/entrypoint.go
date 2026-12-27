@@ -140,6 +140,15 @@ func (sdk *entrypointSDK) RuntimeImage(
 	return dangv2.EntrypointRuntimeImage(ctx, mod, platform)
 }
 
+// RuntimeContainer returns the container of the entrypoint's runtime member,
+// built, when it declares one.
+func (sdk *entrypointSDK) RuntimeContainer(
+	ctx context.Context,
+	mod dagql.ObjectResult[*core.Module],
+) (dagql.ObjectResult[*core.Container], bool, error) {
+	return dangv2.EntrypointRuntimeContainer(ctx, mod)
+}
+
 func (sdk *entrypointSDK) ModuleTypes(
 	ctx context.Context,
 	deps *core.SchemaBuilder,

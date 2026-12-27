@@ -390,6 +390,12 @@ type ModulePrebuilder interface {
 	// none. It is the same result the module's calls start from, or, with a
 	// platform, the one the calls of an engine of that platform start from.
 	RuntimeImage(context.Context, dagql.ObjectResult[*Module], *Platform) (dagql.ObjectResult[*Container], bool, error)
+
+	// RuntimeContainer returns the container every call of the loaded module
+	// runs its process in, with the module installed, built, or false when
+	// the module declares none. Unlike the image, it is made once for the
+	// module's implementation and passed to its calls.
+	RuntimeContainer(context.Context, dagql.ObjectResult[*Module]) (dagql.ObjectResult[*Container], bool, error)
 }
 
 /*

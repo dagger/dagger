@@ -7,6 +7,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"strings"
 
@@ -550,6 +551,88 @@ clients = [%q]
 		require.Regexp(t, `^[0-9]+\s*$`, first)
 
 		require.Contains(t, stdout(ctx, t, epCaller(connect(ctx, t), false, "2")), "git authentication failed")
+	})
+
+	t.Run("an entrypoint's runtime built with credentials misses in a session without them", func(ctx context.Context, t *testctx.T) {
+		// The runtime holds a string that depends on what serving the client
+		// answered, so nothing in the container says it used the credentials.
+		const config = `[modules.shared]
+source = "shared"
+
+[modules.go]
+source = "go"
+
+[sdks.go]
+module = "go"
+
+[sdks.go.scopes."shared"]
+is-module = true
+`
+		nonce := rand.Text()
+		caller := func(base *core.Container, clients string) *core.Container {
+			return runtimeModule(base, takesRuntime(fmt.Sprintf(`container.withNewFile("/built", (if (serveModule(address: %q) == null) { "served " + Random.string } else { "" }) rescue { err: Error! => err.message })`, hello))).
+				WithNewFile("shared/nonce", nonce).
+				WithNewFile("dagger.toml", config+clients)
+		}
+		declared := fmt.Sprintf("clients = [%q]\n", hello)
+		trusted := caller(serveGitTrustBase(t, connect(ctx, t), repoURL), declared)
+
+		first, _ := callBuilt(ctx, t, trusted, "one")
+		require.Contains(t, first, "served ")
+
+		// The same call: neither the runtime nor what the call returned from it
+		// answers a session without the credentials.
+		untrusted, _ := callBuilt(ctx, t, caller(goGitBase(t, connect(ctx, t)), declared), "one")
+		require.Contains(t, untrusted, "git authentication failed")
+
+		// The declaration sits outside the module's files.
+		undeclared, _ := callBuilt(ctx, t, trusted.WithNewFile("dagger.toml", config), "one")
+		require.Contains(t, undeclared, `declare it as a client of module "shared"'s scope`)
+	})
+
+	t.Run("a call on a runtime that its module's dependency built with credentials misses in a session without them", func(ctx context.Context, t *testctx.T) {
+		// Only the dependency declares the client, so only the runtime says
+		// that credentials were used: neither the module's own declarations
+		// nor the string that the call returns do.
+		nonce := rand.Text()
+		caller := func(base *core.Container) *core.Container {
+			return runtimeModule(base, takesRuntime(`container.withNewFile("/built", helper.nonce)`)).
+				WithNewFile("shared/nonce", nonce).
+				WithNewFile("shared/dagger-module.toml", runtimeModuleManifest+`
+[[dependencies]]
+name = "helper"
+source = "../helper"
+`).
+				WithNewFile("helper/dagger-module.toml", `name = "helper"
+
+[runtime]
+source = "dang"
+`).
+				WithNewFile("helper/dang.toml", runtimeModuleDangToml("2.1", namingCut)).
+				WithNewFile("helper/main.dang", fmt.Sprintf(`type Helper {
+  pub nonce: String! {
+    (if (serveModule(address: %q) == null) { "served " + Random.string } else { "" }) rescue { err: Error! => err.message }
+  }
+}
+`, hello)).
+				WithNewFile("dagger.toml", fmt.Sprintf(`[modules.shared]
+source = "shared"
+
+[modules.go]
+source = "go"
+
+[sdks.go]
+module = "go"
+
+[sdks.go.scopes."helper"]
+is-module = true
+clients = [%q]
+`, hello))
+		}
+		first, _ := callBuilt(ctx, t, caller(serveGitTrustBase(t, connect(ctx, t), repoURL)), "one")
+		require.Contains(t, first, "served ")
+		untrusted, _ := callBuilt(ctx, t, caller(goGitBase(t, connect(ctx, t))), "one")
+		require.Contains(t, untrusted, "git authentication failed")
 	})
 
 	t.Run("a plain program keeps its own credentials", func(ctx context.Context, t *testctx.T) {

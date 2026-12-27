@@ -273,6 +273,10 @@ func (s *currentTypeDefsTestServer) CurrentWorkspaceLock(context.Context, bool) 
 	return s.workspaceLock, s.workspaceLockOK, s.workspaceLockErr
 }
 
+func (s *currentTypeDefsTestServer) CurrentWorkspaceLockDigest(context.Context) (string, error) {
+	return "", nil
+}
+
 func (s *currentTypeDefsTestServer) SetCurrentWorkspaceLookup(context.Context, string, string, []any, string) error {
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/lockfile"
 )
 
@@ -201,6 +202,15 @@ func (l *Lock) Marshal() ([]byte, error) {
 		return nil, fmt.Errorf("nil lock")
 	}
 	return l.file.Marshal()
+}
+
+// Digest digests the lock's entries. It is empty when there are none.
+func (l *Lock) Digest() (string, error) {
+	data, err := l.Marshal()
+	if err != nil || len(data) == 0 {
+		return "", err
+	}
+	return hashutil.HashStrings(string(data)).String(), nil
 }
 
 // Clone returns a deep copy of the lock. It decodes nothing: a lock's entries

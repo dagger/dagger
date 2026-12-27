@@ -248,3 +248,21 @@ func TestLockCloneDoesNotDecodeEntries(t *testing.T) {
 	require.Less(t, allocs, float64(entries))
 	require.Len(t, clone.Entries(), entries)
 }
+
+// A lock's digest is its entries': it differs by any of them, and there is
+// none without one.
+func TestLockDigest(t *testing.T) {
+	digestOf := func(entries ...string) string {
+		lock := NewLock()
+		for _, value := range entries {
+			require.NoError(t, lock.SetLookup(CoreLockNamespace, LockOperationOCISHA, []any{"alpine:" + value}, "sha256:"+value))
+		}
+		digest, err := lock.Digest()
+		require.NoError(t, err)
+		return digest
+	}
+	require.Empty(t, digestOf())
+	require.NotEmpty(t, digestOf("a"))
+	require.NotEqual(t, digestOf("a"), digestOf("b"))
+	require.Equal(t, digestOf("a", "b"), digestOf("b", "a"))
+}

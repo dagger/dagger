@@ -2575,6 +2575,13 @@ type FunctionCall struct {
 	// question (see MarkPrompted). Engine-side only; shared by copies.
 	prompted *promptedMark
 
+	// madeFor is the function call that the engine made this one for, to run it
+	// on this one's result, if any: a call of a module entrypoint, for the
+	// evaluation of the entrypoint's runtime. Its client isn't an ancestor of
+	// this call's, so marking this call marks it (MarkPrompted,
+	// MarkOwnerSecretRead). Engine-side only.
+	madeFor *FunctionCall
+
 	// parentTyped is the receiver object the function was called on, carrying its
 	// dagql ID. It is engine-side only (not persisted, not sent to the module),
 	// and backs Query.currentNode so a module can reference the object that
@@ -2857,9 +2864,14 @@ func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Cont
 // Server.AuthorizeSecret). The call's result is derived from that secret,
 // while nothing in its cache key says so: ModuleFunction.Call then keeps it
 // from being reused, so another session, agent or caller cannot get it
-// without asking.
+// without asking. The call it was made for is marked too, as it uses the
+// result.
 func (fnCall *FunctionCall) MarkOwnerSecretRead() {
-	if fnCall != nil && fnCall.ownerSecretRead != nil {
+	if fnCall == nil {
+		return
+	}
+	fnCall.madeFor.MarkOwnerSecretRead()
+	if fnCall.ownerSecretRead != nil {
 		fnCall.ownerSecretRead.Store(true)
 	}
 }
@@ -2890,9 +2902,13 @@ type promptedMark struct {
 // The call declines reuse (dagql.DeclineReuse) as it is first marked, before
 // the answer comes: the callers that joined the call while the user is asked
 // are released at once, to ask the user themselves, rather than being given the
-// answer of one.
+// answer of one. The call it was made for is marked too, as it uses the result.
 func (fnCall *FunctionCall) MarkPrompted() {
-	if fnCall == nil || fnCall.prompted == nil {
+	if fnCall == nil {
+		return
+	}
+	fnCall.madeFor.MarkPrompted()
+	if fnCall.prompted == nil {
 		return
 	}
 	if !fnCall.prompted.marked.CompareAndSwap(false, true) {
@@ -3069,7 +3085,8 @@ func (fnCall *FunctionCall) TracksBorrowing() bool {
 // resources the session lent it, if the call tracks borrowing. The call's
 // result then requires the session resources res requires
 // (dagql.RequireSessionResourcesOf). A call that doesn't track it, such as
-// an entrypoint member's, isn't a module function's cached result.
+// that of an entrypoint member other than runtime, has no result that the
+// cache gives to other sessions.
 func (fnCall *FunctionCall) BorrowSessionResourcesOf(res dagql.AnyResult) {
 	if !fnCall.TracksBorrowing() {
 		return

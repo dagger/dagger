@@ -65,3 +65,25 @@ func TestEntrypointRunsOneProgramForItsCalls(t *testing.T) {
 	other, _ := run(initializer)
 	require.NotSame(t, one, other, "an entrypoint's top-level values are its call's own")
 }
+
+// Only a public member counts: entrypoints generated before the engine knew the
+// runtime member name a private one runtime.
+func TestEntrypointDeclares(t *testing.T) {
+	run := entrypointRunner(t)
+	for _, tc := range []struct {
+		name     string
+		member   string
+		declared bool
+	}{
+		{"public", "  pub runtime: Directory! { directory }\n", true},
+		{"private", "  let runtime: Directory! { directory }\n", false},
+		{"absent", "  # runtime\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := run(entrypointSource(sourcesMember, goSDKMethods, tc.member))
+			declared, err := entrypointDeclares(t.Context(), env, "Entrypoint", EntrypointRuntimeMember)
+			require.NoError(t, err)
+			require.Equal(t, tc.declared, declared)
+		})
+	}
+}
