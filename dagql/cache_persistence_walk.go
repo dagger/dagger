@@ -428,6 +428,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 				payload.snapshotOwnerLinks = cloneSnapshotRefLinks(payload.snapshotLinkIntent.Links)
 			}
 			result.imported = res.imported
+			result.completedElsewhere = payload.completedElsewhere
 			result.persistDeclined = res.persistDeclined
 			result.boundSession = res.boundSession
 			result.pendingOffers = offers

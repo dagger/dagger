@@ -36,6 +36,7 @@ func (prov cachePersistInputProvenance) validate() error {
 // encodes it.
 type persistResultSnapshot struct {
 	imported              bool
+	completedElsewhere    bool
 	persistDeclined       bool
 	boundSession          SessionResourceHandle
 	pendingOffers         []PersistedPartOffer

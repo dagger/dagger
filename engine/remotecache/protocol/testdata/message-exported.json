@@ -87,7 +87,8 @@
                 "state": "pending",
                 "kind": "directory"
               }
-            ]
+            ],
+            "operationPending": true
           },
           "reads": [
             {

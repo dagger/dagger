@@ -113,12 +113,13 @@ type ImportedValue struct {
 // no longer on each call.
 // 19: a record keeps the numbers of the engine that made it wherever it goes.
 // The Cloud doesn't read it, and says beside it which rows those numbers are
-// (TransferredValue.DepNumbers), and the content digests it learned later
-// (TransferredValue.Contents). An engine says beside a record what the Cloud
-// has to know of it (TransferredValue.About, TransferredValue.Parts), and a
-// held row has no record. A part's value is its kind, its services and a
-// record of the rest (protocol.PartValue). A bundle doesn't say its version,
-// nor a call its field.
+// (TransferredValue.DepNumbers), the content digests it learned later
+// (TransferredValue.Contents) and whether the record's operation, pending as it
+// was made, has completed since (TransferredValue.Completed). An engine says
+// beside a record what the Cloud has to know of it (TransferredValue.About,
+// TransferredValue.Parts), and a held row has no record. A part's value is its
+// kind, its services and a record of the rest (protocol.PartValue). A bundle
+// doesn't say its version, nor a call its field.
 const ValueBundleVersion = 19
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
@@ -143,4 +144,8 @@ type CapturedCodecOutput struct {
 	Value      *SnapshotValue
 	Role       string
 	SnapshotID string
+	// OperationPending says that the payload's operation hadn't completed when
+	// the record was made. MapSnapshotParts sets it on one of the payload's
+	// outputs.
+	OperationPending bool
 }

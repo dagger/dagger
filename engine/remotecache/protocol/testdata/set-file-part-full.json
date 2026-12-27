@@ -34,6 +34,7 @@
         "sha256:1ef0ae7bbe4ce6c99ab744fe8c27582178d69c660538ef6a4b201cf5a944e17a",
         "sha256:3460ebae1c45bfd069074b365281354cfdf41b82ffb05c7eedd6775446fcd3a4"
       ],
+      "completed": true,
       "expiresAtUnix": 1800000001,
       "parts": {
         "complete": [
@@ -67,7 +68,8 @@
             "state": "pending",
             "kind": "directory"
           }
-        ]
+        ],
+        "operationPending": true
       },
       "reads": [
         {

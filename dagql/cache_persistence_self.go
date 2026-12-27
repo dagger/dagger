@@ -47,6 +47,11 @@ type PersistedResultEnvelope struct {
 	// carries it: restore takes it back onto the entry, and no record sent
 	// to another cache carries it.
 	PersistDeclined bool `json:"persistDeclined,omitempty"`
+	// CompletedElsewhere is the entry's mark that the operation of its record,
+	// pending as the record was made, has completed since where the record came
+	// from (sharedResult.completedElsewhere). Only a saved envelope carries it,
+	// as it does PersistDeclined.
+	CompletedElsewhere bool `json:"completedElsewhere,omitempty"`
 	// BoundSession is the handle of the session the entry's value is bound
 	// to (sharedResult.boundSession). Restore puts it back on the entry, and
 	// any record of the entry carries it, so that no later session is served

@@ -53,8 +53,14 @@ type Row[R any] struct {
 	// that it has learned of the value since it got the record, in that order.
 	// The recipient puts them into the record's call, as the engine did that
 	// found them out.
-	Contents      []digest.Digest `json:"contents,omitempty"`
-	ExpiresAtUnix int64           `json:"expiresAtUnix,omitempty"`
+	Contents []digest.Digest `json:"contents,omitempty"`
+	// Completed says, on a value the Cloud sends in full, that the record's
+	// operation has completed since. It was pending when an engine made the
+	// record (RecordParts.OperationPending), and some engine has had every part
+	// that it makes since. So a sync of the value on the recipient neither runs
+	// the operation nor downloads a part. An engine never sets it.
+	Completed     bool  `json:"completed,omitempty"`
+	ExpiresAtUnix int64 `json:"expiresAtUnix,omitempty"`
 	// Held, when set, makes this a held row: the recipient's own value of
 	// this recipe stands for the row, which carries no record, nor what goes
 	// with one. Number, Replacements and ExpiresAtUnix still describe the
@@ -126,6 +132,12 @@ type Input struct {
 type RecordParts struct {
 	Complete []PersistedPartAddress `json:"complete,omitempty"`
 	Declared []DeclaredPart         `json:"declared,omitempty"`
+	// OperationPending says that the record's operation hadn't completed when
+	// the record was made, and that Declared lists every part that the operation
+	// makes. So the operation has completed once an engine has all of them
+	// (Row.Completed). The record of a container whose metadata is pending
+	// doesn't say so, because the metadata is what lists the container's mounts.
+	OperationPending bool `json:"operationPending,omitempty"`
 }
 
 // Ran reports whether the record proves a part complete that only a run of the

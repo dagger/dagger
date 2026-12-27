@@ -45,8 +45,10 @@ type testStoreEntry struct {
 	// what its parts name.
 	deps []testStoreDep
 	more []uint64
-	// contents are the content digests that the store has learned since it has the record.
+	// contents are the content digests that the store has learned since it has the record,
+	// and completed says that the record's pending operation has completed since.
 	contents      []digest.Digest
+	completed     bool
 	expiresAtUnix int64
 	// offers are the parts that the store has the layers of. They name entries by
 	// the store's numbers.
@@ -275,6 +277,13 @@ func (s *testStore) teach(number uint64, content digest.Digest) {
 	s.changed(entry)
 }
 
+// complete has the store learn that the pending operation of an entry's record has completed.
+func (s *testStore) complete(number uint64) {
+	entry := s.entry(number)
+	entry.completed = true
+	s.changed(entry)
+}
+
 // coalesce has the store keep one entry for the values of two, which it has found to be the
 // same.
 func (s *testStore) coalesce(gone, kept uint64) {
@@ -331,6 +340,7 @@ func (s *testStore) built(held []uint64, roots ...uint64) protocol.Bundle[json.R
 				}
 			}
 			row.Stamp, row.Record, row.Contents, row.Parts, row.Reads = entry.stamp, entry.record, entry.contents, &entry.parts, entry.reads
+			row.Completed = entry.completed
 			for _, dep := range entry.deps {
 				row.Deps, row.DepNumbers = append(row.Deps, ordinals[dep.entry]), append(row.DepNumbers, dep.sender)
 			}

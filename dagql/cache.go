@@ -3760,6 +3760,12 @@ type sharedResult struct {
 	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
+	// completedElsewhere is set on an imported entry whose record says that its
+	// operation is pending, once the Cloud says that the operation has completed
+	// since (TransferredValue.Completed): by the merge that installs the record,
+	// or by a later one that keeps the value. It goes with the value. Guarded by
+	// payloadMu.
+	completedElsewhere bool
 	// persistDeclined records that the call that computed the entry's value
 	// declined to persist it (DeclinePersistence), so no hit persists it
 	// either. Set before the entry is indexed, and with the value when a
@@ -4163,9 +4169,10 @@ type snapshotLinkIntent struct{ Links []PersistedSnapshotRefLink }
 type sharedResultPayloadState struct {
 	// recordWrites is the count of writes to the entry's saved record
 	// (recordLock), read before the rest.
-	recordWrites    uint32
-	payloadRevision uint64
-	imported        bool
+	recordWrites       uint32
+	payloadRevision    uint64
+	imported           bool
+	completedElsewhere bool
 	// sessionResourceHandle and boundSession are the row's, read with the
 	// rest of its value: a replacement in place writes them under payloadMu,
 	// beside a capture that reads them outside egraphMu.
@@ -4260,6 +4267,7 @@ func (res *sharedResult) loadPayloadState() sharedResultPayloadState {
 		recordWrites:          res.payloadMu.writes.Load(),
 		payloadRevision:       res.payloadRevision,
 		imported:              res.imported,
+		completedElsewhere:    res.completedElsewhere,
 		sessionResourceHandle: res.sessionResourceHandle,
 		boundSession:          res.boundSession,
 		snapshotLinkIntent:    linkIntent,
@@ -6301,14 +6309,21 @@ func (c *Cache) delegatedSync(ctx context.Context, res AnyResult) (receiver AnyR
 }
 
 // CompletedElsewhere reports whether res was merged from another engine's
-// record of an operation that completed there.
+// record of an operation that completed there, before the record was made or
+// since (sharedResult.completedElsewhere).
 func CompletedElsewhere(res AnyResult) bool {
 	if res == nil {
 		return false
 	}
 	row := res.cacheSharedResult()
-	if row == nil || !row.imported {
+	if row == nil {
 		return false
+	}
+	row.payloadMu.RLock()
+	imported, since := row.imported, row.completedElsewhere
+	row.payloadMu.RUnlock()
+	if !imported || since {
+		return imported
 	}
 	done, ok := UnwrapAs[OperationCompletedElsewhere](res)
 	return ok && done.OperationCompletedElsewhere()

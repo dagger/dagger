@@ -2988,6 +2988,11 @@ func (c *Cache) applyMergedIdentitiesLocked(commit *valueMergeCommit) {
 		// The sender's entry stores the record: the Cloud's, with the
 		// record's expiry, or the engine image's.
 		row.res.noteSenderCopyLocked(commit.from, row.value.Number, row.value.ExpiresAtUnix)
+		// An expired record can be of an older run than a value that hasn't
+		// expired, so it says nothing of the value's operation.
+		if row.value.Completed && !row.action.installs() && !row.expired {
+			row.res.completeElsewhere()
+		}
 		c.noteSavedEntryLocked(row.res.id)
 		c.noteCloudMergeLocked(commit, row)
 	}
@@ -3141,6 +3146,15 @@ type mergeReplacement struct {
 	old replacedValue
 }
 
+// completeElsewhere notes that the operation of res's value has completed in the
+// cache that the value came from (completedElsewhere). It notes nothing on a
+// value that this engine computed.
+func (res *sharedResult) completeElsewhere() {
+	res.payloadMu.Lock()
+	defer res.payloadMu.Unlock()
+	res.completedElsewhere = res.imported
+}
+
 // installMergedRecordLocked gives res the row's relocated record as its
 // value: stored and not decoded, from the merge of origin. res is a new entry,
 // or the fresh value of a replacement. Requires egraphMu for writing.
@@ -3152,7 +3166,7 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	res.expiresAtUnix = row.value.ExpiresAtUnix
 	// A capture reads these with the value (loadPayloadState).
 	res.payloadMu.Lock()
-	res.imported = true
+	res.imported, res.completedElsewhere = true, row.value.Completed
 	res.sessionResourceHandle = rec.Envelope.SessionResourceHandle
 	res.boundSession = rec.Envelope.BoundSession
 	res.payloadMu.Unlock()

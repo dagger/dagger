@@ -673,6 +673,8 @@ func wireValues() []protocol.Row[json.RawMessage] {
 			Parts: &protocol.RecordParts{
 				Complete: []protocol.PersistedPartAddress{wireAddress()},
 				Declared: []protocol.DeclaredPart{{Address: wireAddress(), State: "pending", Kind: "directory"}},
+
+				OperationPending: true,
 			},
 			Reads:         []protocol.Read{wireRead("made")},
 			ReturnedReads: []protocol.Read{wireRead("returned")},
@@ -714,6 +716,7 @@ func wireCloudBundle() protocol.Bundle[json.RawMessage] {
 	bundle.Rows[0].About = nil
 	bundle.Rows[0].DepNumbers = []uint64{102, 103}
 	bundle.Rows[0].Contents = []digest.Digest{dgst("content-1"), dgst("content-2")}
+	bundle.Rows[0].Completed = true
 	bundle.Layers = []protocol.BundleLayer{{Layer: wireLayer("listed"), Pack: dgst("listed-pack")}}
 	bundle.Addresses = map[digest.Digest]protocol.BlobAddress{dgst("listed"): wireBlobAddress("listed")}
 	// An output of another row on the same base, stored alone and with an

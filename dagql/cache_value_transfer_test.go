@@ -36,10 +36,14 @@ type transferTestValue struct {
 	// Parts, when set, are the parts the codec maps the value's payload to
 	// and describes, in place of its one pending snapshot part: a record
 	// with parts in each state a part can be in.
-	Parts   []transferTestPart `json:"parts,omitempty"`
-	rev     atomic.Uint64
-	release OnReleaseFunc
-	links   []PersistedSnapshotRefLink
+	Parts []transferTestPart `json:"parts,omitempty"`
+	// Operation is the state of the operation that makes the value, as a
+	// record of a File, a Directory or a Container has it: pending, evaluated,
+	// or empty for a value with none.
+	Operation string `json:"operation,omitempty"`
+	rev       atomic.Uint64
+	release   OnReleaseFunc
+	links     []PersistedSnapshotRefLink
 	// revisionHook runs on each output revision read, in the reader's goroutine.
 	revisionHook func()
 	// unready makes the output revision read report a held persistence guard.
@@ -75,8 +79,11 @@ func transferTestParts(v PersistedPayloadVisit) ([]CapturedCodecOutput, bool) {
 	for _, part := range p.Parts {
 		outputs = append(outputs, CapturedCodecOutput{Address: PersistedPartAddress{OutputPath: v.Path, Part: PartKey(part.Part)}, State: part.State, ValueKind: part.Kind})
 	}
+	outputs[0].OperationPending = p.Operation == "pending"
 	return outputs, true
 }
+
+func (v *transferTestValue) OperationCompletedElsewhere() bool { return v.Operation == "evaluated" }
 
 type transferTestArg struct {
 	Name    string `json:"name"`

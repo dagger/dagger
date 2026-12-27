@@ -50,8 +50,24 @@ func transferredPartsOf(rec PersistedRecord, memos payloadMemos) (TransferredRec
 		return TransferredRecordParts{}, err
 	}
 	// A record with an output at an address that has no key declares none.
-	declared, _ := declaredPartsOf(outputs)
-	return transferredRecordParts(declared, memoRecordCompletePartKeys(rec, memos)), nil
+	declared, err := declaredPartsOf(outputs)
+	parts := transferredRecordParts(declared, memoRecordCompletePartKeys(rec, memos))
+	parts.OperationPending = err == nil && pendingOperationListed(outputs)
+	return parts, nil
+}
+
+// pendingOperationListed reports whether a record's operation hadn't completed
+// when the record was made, and outputs, the record's, list every part that it
+// makes (TransferredRecordParts.OperationPending). They may not while the
+// payload's metadata is pending.
+func pendingOperationListed(outputs []CapturedCodecOutput) (pending bool) {
+	for _, output := range outputs {
+		if output.Address.Part == "metadata" && output.State == "pending" {
+			return false
+		}
+		pending = pending || output.OperationPending
+	}
+	return pending
 }
 
 // transferredRecordParts are a record's parts as a bundle carries them

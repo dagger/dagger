@@ -463,6 +463,7 @@ func (c *Cache) persistResultEnvelope(ctx context.Context, snapshot *persistResu
 	defer func() {
 		if rerr == nil && snapshot != nil {
 			encoding.Envelope.Imported = snapshot.imported
+			encoding.Envelope.CompletedElsewhere = snapshot.completedElsewhere
 			encoding.Envelope.PersistDeclined = snapshot.persistDeclined
 			encoding.Envelope.BoundSession = snapshot.boundSession
 			encoding.Envelope.PendingOffers, rerr = clonePartOffers(snapshot.pendingOffers)

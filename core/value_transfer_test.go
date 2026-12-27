@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
@@ -181,6 +182,36 @@ func TestLazyOperationTransferState(t *testing.T) {
 		`{"form":"transfer_pending","operationState":"invented","lazyKind":"scratch","lazyJSON":{}}`,
 	} {
 		require.Error(t, foreignFamilyCodec("Directory").ValidateForeign(dagql.PersistedPayloadVisit{Payload: json.RawMessage(invalid)}))
+	}
+}
+
+// The parts of a record of a pending operation say that it is pending, once for each
+// payload, and those of any other record don't.
+func TestPartsSayThatTheirOperationIsPending(t *testing.T) {
+	for _, tc := range []struct{ family, pending string }{
+		{"File", `{"form":"transfer_pending","platform":"linux/amd64","operationState":"pending","lazyKind":"file.withName","lazyJSON":{"parentResultID":8,"filename":"x"}}`},
+		{"Directory", `{"form":"transfer_pending","platform":"linux/amd64","operationState":"pending","lazyKind":"scratch","lazyJSON":{}}`},
+		{"Container", `{"operationState":"pending","metadata":{"consumed":true,"value":{"platform":"linux/amd64","config":{},"defaultTerminalCmd":{}}},"parts":{"fs":{"kind":"pending"},"execMeta":{"kind":"pending"}},"lazyJSON":{"parentResultID":8}}`},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			for state, want := range map[string]int{"pending": 1, "evaluated": 0} {
+				v := dagql.PersistedPayloadVisit{
+					Payload: json.RawMessage(strings.Replace(tc.pending, `"operationState":"pending"`, `"operationState":"`+state+`"`, 1)),
+					Call:    &dagql.ResultCall{Field: "withExec"},
+				}
+				codec := foreignFamilyCodec(tc.family)
+				require.NoError(t, codec.ValidateForeign(v))
+				outputs, err := codec.MapSnapshotParts(v)
+				require.NoError(t, err)
+				said := 0
+				for _, output := range outputs {
+					if output.OperationPending {
+						said++
+					}
+				}
+				require.Equal(t, want, said, "%s", state)
+			}
+		})
 	}
 }
 

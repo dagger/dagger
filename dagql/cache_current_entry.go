@@ -161,6 +161,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	// A capture reads these with the value (loadPayloadState), outside
 	// egraphMu.
 	cur.imported = fresh.imported
+	cur.completedElsewhere = fresh.completedElsewhere
 	cur.sessionResourceHandle = fresh.sessionResourceHandle
 	cur.boundSession = fresh.boundSession
 	cur.self = fresh.self
