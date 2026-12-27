@@ -19,11 +19,11 @@ var hasPromptTTY = func() bool {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		return true
 	}
-	name := "/dev/tty"
+	name, flag := "/dev/tty", os.O_RDONLY
 	if runtime.GOOS == "windows" {
-		name = "CONIN$"
+		name, flag = "CONIN$", os.O_RDWR
 	}
-	tty, err := os.OpenFile(name, os.O_RDWR, 0)
+	tty, err := os.OpenFile(name, flag, 0)
 	if err != nil {
 		return false
 	}
