@@ -327,18 +327,20 @@ func (GeneratorsSuite) TestGenerateApplyDisposition(ctx context.Context, t *test
 		require.False(t, exists)
 	})
 
-	t.Run("report mode cannot wait for confirmation", func(ctx context.Context, t *testctx.T) {
-		failed := modGen.With(daggerExecFail("generate", "generate-files", "--progress=report"))
-		out, err := failed.CombinedOutput(ctx)
-		require.NoError(t, err, out)
-		require.Contains(t, out, "interactive prompts are unavailable in this session")
-		require.Contains(t, out, "-y/--auto-apply")
-		require.Contains(t, out, "--no-apply")
+	for _, progress := range []string{"report", "plain"} {
+		t.Run(progress+" mode cannot wait for confirmation", func(ctx context.Context, t *testctx.T) {
+			failed := modGen.With(daggerExecFail("generate", "generate-files", "--progress="+progress))
+			out, err := failed.CombinedOutput(ctx)
+			require.NoError(t, err, out)
+			require.Contains(t, out, "interactive prompts are unavailable in this session")
+			require.Contains(t, out, "-y/--auto-apply")
+			require.Contains(t, out, "--no-apply")
 
-		exists, err := failed.Exists(ctx, "foo")
-		require.NoError(t, err)
-		require.False(t, exists)
-	})
+			exists, err := failed.Exists(ctx, "foo")
+			require.NoError(t, err)
+			require.False(t, exists)
+		})
+	}
 }
 
 // A generator whose changeset evaluates lazily and whose backing exec fails must
