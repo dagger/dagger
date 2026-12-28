@@ -23,6 +23,7 @@ import (
 	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/snapshots/config"
 )
 
 // adoptTestValue is a lazy value of parts it can take from another entry, as a
@@ -756,6 +757,50 @@ func TestCacheFollowingStepPublishedDuringARenameIsNamedAgain(t *testing.T) {
 	require.Len(t, listed, 2)
 	require.ElementsMatch(t, []sharedResultID{w.id(pure), w.id(beside)}, listed[0])
 	require.Equal(t, []sharedResultID{w.id(made)}, listed[1])
+}
+
+// hookedRoot is a root of an export that runs hook as the export first reads it,
+// which is before the export takes the graph lock.
+type hookedRoot struct {
+	AnyResult
+	once *sync.Once
+	hook func()
+}
+
+func (r hookedRoot) cacheSharedResult() *sharedResult {
+	r.once.Do(r.hook)
+	return r.AnyResult.cacheSharedResult()
+}
+
+// A step above an entry that takes a run as an export starts isn't held for the
+// recipient by the V it had until then.
+func TestAnExportNamesTheStepsAboveARunTakenAsItStarts(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	w.evaluate(w.made(w.ctx, "x"))
+	u := w.made(w.ctx, "y")
+	pure := w.sel(u, "pure")
+	known := NewKnownRows()
+	export := func(root AnyResult) TransferredValue {
+		t.Helper()
+		var row TransferredValue
+		selection := ValueSelection{Roots: []AnyResult{root}, Known: known}
+		require.NoError(t, w.c.WithExportedValues(w.ctx, selection, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
+			known.Merged(values.Rows)
+			row = heldTestRow(t, values.Bundle, uint64(w.id(pure)))
+			return nil
+		}))
+		return row
+	}
+
+	export(pure)
+	was := heldRowTestV(t, w.c, pure)
+	require.Equal(t, &HeldRow{V: was, Unbound: true}, export(pure).Held)
+	row := export(hookedRoot{AnyResult: pure, once: new(sync.Once), hook: func() { w.equate() }})
+	require.Equal(t, entryAdopted, landingTestEntry(t, w.c, w.id(u)).state)
+	require.Nil(t, row.Held, "its record goes again")
+	require.NotEqual(t, was, heldRowTestV(t, w.c, pure))
 }
 
 // A step whose answer was registered while an entry took a run, under the key

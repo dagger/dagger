@@ -242,10 +242,21 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 			running[res] = blockedRow{row: res.id, kind: res.busyKind(), err: err}
 		}
 	}
-	lockStart := time.Now()
-	c.lockGraphForCtx(ctx, workExport)
-	walkStart := time.Now()
-	capture.walkWait = walkStart.Sub(lockStart)
+	var walkStart time.Time
+	for {
+		lockStart := time.Now()
+		c.lockGraphForCtx(ctx, workExport)
+		walkStart = time.Now()
+		capture.walkWait += walkStart.Sub(lockStart)
+		// The walk reads the V that names a held row. Above an entry that took
+		// a run, a step holds one that only this engine derives until it is
+		// named again, so that comes first, as before a call.
+		if !c.renamesPending.Load() {
+			break
+		}
+		c.egraphMu.Unlock()
+		c.renameAboveAdopted(ctx)
+	}
 	// seen is 1 while a row's walk is under way, 2 once it's done, and 3
 	// once it's blocked.
 	seen := map[sharedResultID]uint8{}
@@ -1406,7 +1417,6 @@ func (c *Cache) WithExportedValues(ctx context.Context, selection ValueSelection
 	if consume == nil {
 		return fmt.Errorf("nil transfer consumer")
 	}
-	c.renameAboveAdopted(ctx)
 	// A held row whose parts the bundle reads once the chains are open, and
 	// that changed since the walk, is copied in the copy of the export's
 	// next pass, as every row it reads otherwise is: a change found there
