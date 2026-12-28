@@ -158,11 +158,11 @@ func waitStarted(t *testing.T, p *passiveProvider) {
 	}
 }
 
-// TestAgentPassiveSendView gates passive sends on beta.34: older views keep
+// TestAgentPassiveSendView gates passive sends on v1.0.1: older views keep
 // the API they were released with, argument, enum and descriptions alike.
 func TestAgentPassiveSendView(t *testing.T) {
-	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34"} {
-		available := view == "v1.0.0-beta.34"
+	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34", "v1.0.0", "v1.0.1"} {
+		available := view == "v1.0.1"
 		_, srv := newNestingTestServer(t, view)
 		schema := srv.SchemaForView(view)
 		send := schema.Types["Agent"].Fields.ForName("send")
@@ -208,7 +208,7 @@ func TestAgentPassiveSendFinalStep(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, core.AgentStateIdle, state)
 	require.EqualValues(t, 1, p.requests(), "the passive message must not force an extra model step")
-	require.NotContains(t, rt.Snapshot().Self().Transcript(), "owner context")
+	require.NotContains(t, rt.Snapshot().Self().Transcript(false), "owner context")
 
 	// Idle: expires at once, never opens a turn.
 	idle := sendPassive(t, ctx, srv, agent, "owner context while idle")
@@ -225,7 +225,7 @@ func TestAgentPassiveSendFinalStep(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	require.EqualValues(t, 1, p.requests())
 	require.Equal(t, core.AgentStateStopped, rt.State())
-	require.NotContains(t, rt.Snapshot().Self().Transcript(), "owner context")
+	require.NotContains(t, rt.Snapshot().Self().Transcript(false), "owner context")
 }
 
 // TestAgentPassiveSendFailingStep holds a passive message through a model
@@ -305,6 +305,6 @@ func TestAgentPassiveSendJoinsToolStep(t *testing.T) {
 	require.NotContains(t, p.body(0), "owner context mid-turn")
 	require.Contains(t, p.body(1), "owner context mid-turn", "the passive message is in the next model call's context")
 	require.NotContains(t, p.body(1), "owner context before start")
-	transcript := rt.Snapshot().Self().Transcript()
+	transcript := rt.Snapshot().Self().Transcript(false)
 	require.Equal(t, 1, strings.Count(transcript, "owner context mid-turn"))
 }

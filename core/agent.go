@@ -301,7 +301,7 @@ var (
 
 // AgentNoWakeSendVersion is the first API view with passive (no-wake) sends:
 // the Agent.send(passive:) argument and the EXPIRED delivery only they produce.
-const AgentNoWakeSendVersion = "v1.0.0-beta.34"
+const AgentNoWakeSendVersion = "v1.0.1"
 
 // errAgentMessageExpired is the error a passive message that expired resolves
 // with: its response reports that it was never delivered.

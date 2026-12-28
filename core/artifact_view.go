@@ -523,7 +523,13 @@ func applyModuleObjectView(ctx context.Context, self dagql.ObjectResult[*ModuleO
 			copy = *subset
 		}
 	}
-	return dagql.NewResultForCurrentCall(ctx, &copy)
+	scoped, err := dagql.NewResultForCurrentCall(ctx, &copy)
+	if err != nil {
+		return nil, err
+	}
+	// The server that selects the view may not have self's type in its schema,
+	// so it could not tell that a bare result is an object.
+	return self.ObjectType().New(scoped)
 }
 
 // keptKeys returns the keys of the collection self that v keeps, and false if
