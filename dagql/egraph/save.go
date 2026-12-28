@@ -209,19 +209,20 @@ func (l *Loader) Enter(id EntryID, c Class, value digest.Digest) error {
 	return nil
 }
 
-// Post has a digest find an entry. A store has no order for the entries that a
-// digest finds, so they go by number, before any that is posted later.
-func (l *Loader) Post(id EntryID, d digest.Digest, own, current bool, now int64) error {
+// Post has a digest find an entry, as a posting that a store has says. The first
+// of a digest's stays the first. A store has no order for the others, so they go
+// by number, before any that is posted later.
+func (l *Loader) Post(id EntryID, p Posting, now int64) error {
 	g := l.g
 	e := g.entry(id)
-	if e == 0 || d == "" {
-		return fmt.Errorf("entry %d, posted under %q, isn't there", id, d)
+	if e == 0 || p.Digest == "" {
+		return fmt.Errorf("entry %d, posted under %q, isn't there", id, p.Digest)
 	}
-	row := g.posts.at(g.postRestored(e, g.ensure(d, clock(now))))
-	if own {
+	row := g.posts.at(g.postRestored(e, g.ensure(p.Digest, clock(now)), p.First))
+	if p.Own {
 		row.who |= postOwn
 	}
-	if current {
+	if p.Current {
 		row.who |= postCurrent
 	}
 	return nil

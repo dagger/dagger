@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS results (
     -- value is the entry's value digest where it isn't its recipe's.
     value TEXT NOT NULL DEFAULT '',
     -- postings are the digests that find the entry and that its class doesn't
-    -- say all of.
+    -- say all of, or that find it before any other.
     postings TEXT NOT NULL DEFAULT '',
     -- run_state is what the entry holds of a run, and run_term the term of
     -- the call that made its value: both 0 but for a call that can differ.

@@ -477,8 +477,8 @@ func TestCacheExactDigestPostingRemoval(t *testing.T) {
 }
 
 // A restored entry is found by every digest of its class, though the store keeps
-// only the postings that say more than the class does, until it leaves the cache; and with the last one the e-graph is
-// empty.
+// only the postings that say more than the class does and the first of each digest,
+// until it leaves the cache; and with the last one the e-graph is empty.
 func TestRestoredEntriesAreFoundByTheDigestsOfTheirClasses(t *testing.T) {
 	const width = 4
 	f := cacheDerivedIndexWideOutputFixture(t, width, true)
@@ -501,7 +501,7 @@ func TestRestoredEntriesAreFoundByTheDigestsOfTheirClasses(t *testing.T) {
 			assert.Equal(t, int64(1), res.incomingOwnershipCount.Load(), "result %d has one owner, its edge", id)
 			assert.Equal(t, 0, len(res.deps))
 			for posting := range c.graph.Postings(egraph.EntryID(id)) {
-				assert.Assert(t, posting.Own || posting.Current || posting.Loose, "the store kept a posting of result %d that its class says", id)
+				assert.Assert(t, posting.Own || posting.Current || posting.First || posting.Loose, "the store kept a posting of result %d that its class says", id)
 			}
 			digestsOf[id] = slices.Sorted(c.digestsOfClassLocked(c.classOfEntryLocked(id)))
 			assert.Assert(t, len(digestsOf[id]) >= width)

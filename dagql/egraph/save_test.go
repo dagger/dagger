@@ -98,7 +98,7 @@ func load(t *testing.T, from *stored) (*Graph, map[PinID]PinID) {
 			require.NoError(t, l.Enter(id, e.class, e.name))
 		}
 		for _, p := range e.posts {
-			require.NoError(t, l.Post(id, p.Digest, p.Own, p.Current, 1))
+			require.NoError(t, l.Post(id, p, 1))
 		}
 	}
 	for _, id := range terms {
@@ -134,8 +134,8 @@ func requireStored(t *testing.T, want *stored, g *Graph, pins map[PinID]PinID, m
 	require.Equal(t, want.entries, got.entries)
 }
 
-// A graph that was saved and loaded does what it did, but that the entries
-// posted under a digest go by number.
+// A graph that was saved and loaded does what it did, but that of the entries
+// posted under a digest those after the first go by number.
 func TestGraphSurvivesARestart(t *testing.T) {
 	t.Parallel()
 	eachSeed(t, 3, func(t *testing.T, seed uint64, _ int) {
@@ -154,7 +154,7 @@ func TestGraphSurvivesARestart(t *testing.T) {
 				o.m.pins[mine] = had[id]
 			}
 			for _, ids := range o.m.posts {
-				slices.Sort(ids)
+				slices.Sort(ids[1:])
 			}
 			o.m.requireSame(t, o.g, o.digests, o.now)
 		}

@@ -421,6 +421,55 @@ func TestCacheSavesAPostingGainedSinceTheLastSave(t *testing.T) {
 	require.NoError(t, c.ReleaseSession(ctx, "test-session"))
 }
 
+// A restart leaves a call its answer, though an older result is equal to it: a
+// field that gave the directory of a step which changed nothing still gives that
+// one, and not the directory that the step was of. So does the step itself.
+func TestCacheRestartLeavesACallItsAnswer(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, c, srv := persistedListTestCache(t, path)
+	frame := func(field string, of AnyResult) *ResultCall {
+		call := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type()), FollowsFromInputs: true}
+		if of != nil {
+			call.Receiver = &ResultCallRef{ResultID: uint64(of.cacheSharedResult().id)}
+		}
+		return call
+	}
+	get := func(field string, of AnyResult, answer func(*ResultCall) (AnyResult, error)) sharedResultID {
+		t.Helper()
+		call := frame(field, of)
+		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: call, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+			return answer(call)
+		})
+		require.NoError(t, err)
+		return res.cacheSharedResult().id
+	}
+	made := func(field string, of AnyResult) (res AnyResult) {
+		t.Helper()
+		id := get(field, of, func(call *ResultCall) (AnyResult, error) { return NewResultForCall(String(field), call) })
+		res, err := c.LoadResultByResultID(ctx, "test-session", srv, uint64(id))
+		require.NoError(t, err)
+		return res
+	}
+
+	dir := made("dir", nil)
+	same := made("without", dir)
+	require.NoError(t, c.TeachCallEquivalentToResult(ctx, "test-session", frame("without", dir), dir))
+	changeset := made("changeset", same)
+	sameID := same.cacheSharedResult().id
+	require.NotEqual(t, dir.cacheSharedResult().id, sameID)
+	require.Equal(t, sameID, get("before", changeset, func(*ResultCall) (AnyResult, error) { return same, nil }))
+	require.NoError(t, c.ReleaseSession(ctx, "test-session"))
+	require.NoError(t, c.Close(ctx))
+
+	ctx, c, srv = persistedListTestCache(t, path)
+	saved := func(*ResultCall) (AnyResult, error) { return nil, context.Canceled }
+	require.Equal(t, sameID, get("before", changeset, saved))
+	require.Equal(t, sameID, get("without", dir, saved))
+	require.NoError(t, c.ReleaseSession(ctx, "test-session"))
+}
+
 // A restart derives the recipe of an entry that its recipe's index doesn't
 // name, so that a load by ID can compare the entry's V: it stands in for the
 // current entry of its V, before an entry of another V in its class.

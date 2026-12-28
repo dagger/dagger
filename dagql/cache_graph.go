@@ -357,16 +357,22 @@ func (c *Cache) currentKeysLocked(id sharedResultID) (keys []digest.Digest) {
 }
 
 // What a saved posting begins with, before a "=", where the entry is the current
-// one of the call, or the call made the entry's value.
+// one of the call, where the call made the entry's value, and where the digest
+// finds the entry before any other.
 const (
 	savedPostingCurrent = "c"
 	savedPostingOwn     = "o"
+	savedPostingFirst   = "f"
 )
 
 // savedPostingsLocked are the postings of an entry as the store has them, a
 // space between each: those that its class doesn't say, since it doesn't have
 // the digest, or since the posting says more than that the digest finds the
-// entry.
+// entry. The first posting of each digest is among them, so a call is answered
+// after a restart with the result that answered it before, and not with an equal
+// one. That holds while the entry is there and the session may use it: the store
+// has no order for the others, so the next one is then the one with the lowest
+// number.
 func (c *Cache) savedPostingsLocked(id sharedResultID) string {
 	var saved []string
 	for posting := range c.graph.Postings(egraph.EntryID(id)) {
@@ -376,6 +382,9 @@ func (c *Cache) savedPostingsLocked(id sharedResultID) string {
 		}
 		if posting.Own {
 			says += savedPostingOwn
+		}
+		if posting.First {
+			says += savedPostingFirst
 		}
 		switch {
 		case says != "":
@@ -394,14 +403,19 @@ func (c *Cache) savedPostingsLocked(id sharedResultID) string {
 func (c *Cache) restorePostingsLocked(res *sharedResult, saved string) error {
 	nowUnix := c.clockNow().Unix()
 	c.graph.PutEntry(graphEntryLocked(res, nowUnix))
-	for _, posting := range strings.Fields(saved) {
-		says, dig, found := strings.Cut(posting, "=")
+	for _, text := range strings.Fields(saved) {
+		says, dig, found := strings.Cut(text, "=")
 		if !found {
-			says, dig = "", posting
+			says, dig = "", text
 		}
-		own, current := strings.Contains(says, savedPostingOwn), strings.Contains(says, savedPostingCurrent)
-		if err := c.graphLoad.Post(egraph.EntryID(res.id), digest.Digest(dig), own, current, nowUnix); err != nil {
-			return fmt.Errorf("posting %q: %w", posting, err)
+		posting := egraph.Posting{
+			Digest:  digest.Digest(dig),
+			First:   strings.Contains(says, savedPostingFirst),
+			Own:     strings.Contains(says, savedPostingOwn),
+			Current: strings.Contains(says, savedPostingCurrent),
+		}
+		if err := c.graphLoad.Post(egraph.EntryID(res.id), posting, nowUnix); err != nil {
+			return fmt.Errorf("posting %q: %w", text, err)
 		}
 	}
 	return nil

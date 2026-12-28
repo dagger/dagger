@@ -231,8 +231,9 @@ func TestAKeyKeepsItsFirstAnswer(t *testing.T) {
 	require.NoError(t, s.verify())
 }
 
-// What a store gives goes by number, in whatever order it comes, before what is
-// posted since.
+// Of what a store gives, the entry that the digest found first comes first, and
+// the others go by number, in whatever order they come, before what is posted
+// since.
 func TestRestoredAnswersGoByNumber(t *testing.T) {
 	t.Parallel()
 	for _, order := range [][]EntryID{{1, 2, 3, 4}, {4, 3, 2, 1}, {3, 1, 4, 2}} {
@@ -242,12 +243,14 @@ func TestRestoredAnswersGoByNumber(t *testing.T) {
 		l := s.Load()
 		for _, id := range order {
 			s.PutEntry(Entry{ID: id, Value: Never})
-			require.NoError(t, l.Post(id, d("k"), false, false, 1))
+			require.NoError(t, l.Post(id, Posting{Digest: d("k"), First: id == 3}, 1))
 		}
 		require.NoError(t, l.End())
-		require.Equal(t, []EntryID{1, 2, 3, 4, 9, 8}, s.found("k"))
+		require.Equal(t, []EntryID{3, 1, 2, 4, 9, 8}, s.found("k"))
 		s.MoveLast(2)
-		require.Equal(t, []EntryID{1, 3, 4, 9, 8, 2}, s.found("k"))
+		require.Equal(t, []EntryID{3, 1, 4, 9, 8, 2}, s.found("k"))
+		s.MoveLast(3)
+		require.Equal(t, []EntryID{1, 4, 9, 8, 2, 3}, s.found("k"))
 		require.NoError(t, s.verify())
 	}
 }

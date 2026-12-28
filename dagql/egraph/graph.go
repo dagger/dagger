@@ -567,8 +567,7 @@ func (g *Graph) RemoveEntry(id EntryID, now int64) bool {
 		return false
 	}
 	for i := g.entries.at(e).posts; i != 0; i = g.entries.at(e).posts {
-		g.unused = append(g.unused, g.posts.at(i).name)
-		g.unpost(e, i)
+		g.takeBack(e, i)
 	}
 	g.leave(e, clock(now))
 	g.byID.remove(mix(uint64(id)), e)
@@ -590,8 +589,7 @@ func (g *Graph) LeaveClass(id EntryID, now int64) {
 	for i := g.entries.at(e).posts; i != 0; {
 		next := g.posts.at(i).sibling
 		if g.posts.at(i).who&postCurrent == 0 {
-			g.unused = append(g.unused, g.posts.at(i).name)
-			g.unpost(e, i)
+			g.takeBack(e, i)
 		}
 		i = next
 	}
@@ -599,6 +597,21 @@ func (g *Graph) LeaveClass(id EntryID, now int64) {
 	g.moveLast(e)
 	g.forgetUnused()
 	g.note(noteEntry, uint64(id))
+}
+
+// takeBack takes an entry's posting away. Its digest can have no other use.
+func (g *Graph) takeBack(e, i uint32) {
+	g.notFirst(i)
+	g.unused = append(g.unused, g.posts.at(i).name)
+	g.unpost(e, i)
+}
+
+// notFirst notes the entry that a digest finds first from now on, where the
+// posting i, which is about to go or to come last, is the digest's first.
+func (g *Graph) notFirst(i uint32) {
+	if row := g.posts.at(i); row.next != 0 && g.names.at(row.name).posts == i {
+		g.note(noteEntry, g.posts.at(row.next).who&postID)
+	}
 }
 
 func (g *Graph) leave(e, now uint32) {
@@ -689,8 +702,9 @@ func (g *Graph) moveLast(e uint32) {
 		if g.posts.at(*head).prev == i && row.who&postRestored == 0 {
 			continue
 		}
+		g.notFirst(i)
 		listRemove(g.postLinks, head, i)
-		row.who &^= postRestored
+		row.who &^= postRestored | postFirst
 		listAdd(g.postLinks, head, i)
 		g.writes++
 	}

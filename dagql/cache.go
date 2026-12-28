@@ -423,10 +423,10 @@ type persistedEdge struct {
 //
 // 35: an entry keeps its value digest where that isn't its recipe's, what it
 // holds of a run and the term of the call that made its value, and the digests
-// that find it and that its class doesn't say all of (savedPostingsLocked); a
-// term keeps whether its call can differ (cache_runs.go). An older store has none
-// of these, and its classes join values of different runs. The versions between
-// were of builds that weren't released.
+// that find it and that its class doesn't say all of, or that find it before
+// any other (savedPostingsLocked); a term keeps whether its call can differ
+// (cache_runs.go). An older store has none of these, and its classes join values
+// of different runs. The versions between were of builds that weren't released.
 const cachePersistenceSchemaVersion = "35"
 
 var ErrCacheRecursiveCall = fmt.Errorf("recursive call detected")

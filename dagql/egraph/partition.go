@@ -166,6 +166,7 @@ type postingRow struct {
 
 const (
 	postID       = 1<<53 - 1 // who's id
+	postFirst    = 1 << 59   // it comes from a store, which had it first of its digest's
 	postCurrent  = 1 << 61   // the entry is the current one of the digest's call
 	postRestored = 1 << 62   // it comes from a store, and goes by the entry's number
 	postOwn      = 1 << 63   // the digest is of the call that made the entry
@@ -289,21 +290,25 @@ func (p *partition) post(e, r uint32) uint32 {
 	return i
 }
 
-// postRestored is post for a posting that a store gives. A store has no order
-// of its own, so those go by the entries' numbers, before any made since.
-func (p *partition) postRestored(e, r uint32) uint32 {
+// postRestored is post for a posting that a store gives. A store says which one
+// a digest had first, and has no order for the others: they go after it by the
+// entries' numbers, before any made since.
+func (p *partition) postRestored(e, r uint32, first bool) uint32 {
 	if i := p.posted(e, r); i != 0 {
 		return i
 	}
 	i := p.newPosting(e, r, postRestored)
 	head := &p.names.at(r).posts
 	before := uint32(0)
-	if *head != 0 {
+	if first {
+		p.posts.at(i).who |= postFirst
+		before = *head
+	} else if *head != 0 {
 		// A restore goes by number, so the last one is most often lower.
 		last := p.posts.at(p.posts.at(*head).prev).who
 		if id := uint64(p.entries.at(e).id); last&postRestored == 0 || last&postID > id {
 			for before = *head; before != 0; before = p.posts.at(before).next {
-				if who := p.posts.at(before).who; who&postRestored == 0 || who&postID > id {
+				if who := p.posts.at(before).who; who&postRestored == 0 || who&postFirst == 0 && who&postID > id {
 					break
 				}
 			}

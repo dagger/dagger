@@ -330,6 +330,9 @@ type Posting struct {
 	// Loose is set where the digest isn't in the entry's class, so that it says
 	// nothing of the entry's value.
 	Loose bool
+	// First is set where it comes before the digest's other postings, so that
+	// the digest finds the entry before any other.
+	First bool
 	// Own is set for the call that made the entry's value, and Current where
 	// the entry is the current one of the call.
 	Own, Current bool
@@ -351,6 +354,7 @@ func (g *Graph) Postings(id EntryID) iter.Seq[Posting] {
 			if !yield(Posting{
 				Digest:  g.digest(row.name),
 				Loose:   g.root(row.name) != root,
+				First:   g.names.at(row.name).posts == i,
 				Own:     row.who&postOwn != 0,
 				Current: row.who&postCurrent != 0,
 			}) {

@@ -34,7 +34,8 @@ type MirrorResult struct {
 	// where it is its recipe's.
 	Value string
 	// Postings are the digests that find the entry and that its class doesn't
-	// say all of (dagql's savedPostings).
+	// say all of, or that find it before any other (dagql's
+	// savedPostingsLocked).
 	Postings string
 	// RunState and RunTerm are what the entry holds of a run (dagql's
 	// sharedResult.runState), and the term of the call that made its value.
