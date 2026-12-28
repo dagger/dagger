@@ -5240,6 +5240,12 @@ type ContainerWithExecOpts struct {
 	//
 	// It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.
 	TransparentHugePages bool
+	// Promise that the command is reproducible: run again on the same inputs, it gives the same result, both the files it writes and what it prints.
+	//
+	// Dagger doesn't check the promise. It takes your word for it, and may use the results of different runs of the command together. If the promise is false, you can get a mix of them, such as the files one run wrote with the output another run printed.
+	//
+	// It is part of the exec's cache key: adding or removing it runs the command again.
+	Reproducible bool
 }
 
 // Execute a command in the container, and return a new snapshot of the container state after execution.
@@ -5297,6 +5303,10 @@ func (r *Container) WithExec(args []string, opts ...ContainerWithExecOpts) *Cont
 		// `transparentHugePages` optional argument
 		if !querybuilder.IsZeroValue(opts[i].TransparentHugePages) {
 			q = q.Arg("transparentHugePages", opts[i].TransparentHugePages)
+		}
+		// `reproducible` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Reproducible) {
+			q = q.Arg("reproducible", opts[i].Reproducible)
 		}
 	}
 	q = q.Arg("args", args)

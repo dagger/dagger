@@ -691,10 +691,14 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 	return inputArgs, frameArgs, nil
 }
 
-// noteMarkedArgs works out codeArgs, from the inputs of any view.
+// noteMarkedArgs works out declaringArgs and codeArgs, from the inputs of any
+// view.
 func (spec *FieldSpec) noteMarkedArgs() {
-	spec.codeArgs = nil
+	spec.declaringArgs, spec.codeArgs = nil, nil
 	for _, input := range spec.Args.raw {
+		if input.DeclaresFollowsFromInputs {
+			spec.declaringArgs = append(spec.declaringArgs, input.Name)
+		}
 		if input.Code {
 			spec.codeArgs = append(spec.codeArgs, input.Name)
 		}
@@ -711,6 +715,18 @@ func (spec *FieldSpec) markCodeArgs(args []*ResultCallArg) {
 		arg.Code = arg.Value != nil && arg.Value.Kind == ResultCallLiteralKindResultRef &&
 			slices.Contains(spec.codeArgs, arg.Name)
 	}
+}
+
+// followsFromInputs reports whether a call of the field with the arguments args
+// is declared to follow from its inputs: by the field, or by an argument.
+func (spec *FieldSpec) followsFromInputs(args []*ResultCallArg) bool {
+	if spec.FollowsFromInputs {
+		return true
+	}
+	return len(spec.declaringArgs) > 0 && slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+		return arg.Value != nil && arg.Value.Kind == ResultCallLiteralKindBool && arg.Value.BoolValue &&
+			slices.Contains(spec.declaringArgs, arg.Name)
+	})
 }
 
 // putVolatileInputs copies the volatile arguments' values from prepared into
@@ -800,7 +816,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			Kind:              ResultCallKindField,
 			Type:              NewResultCallType(astType),
 			Field:             sel.Field,
-			FollowsFromInputs: field.Spec.FollowsFromInputs,
+			FollowsFromInputs: field.Spec.followsFromInputs(frameArgs),
 			View:              view,
 			Receiver:          receiverRef,
 			Module:            module,
@@ -1272,9 +1288,14 @@ type FieldSpec struct {
 	// arguments alone, the call may be one of those.
 	FollowsWithdrawn func(*call.ID) bool
 
+	// declaringArgs names the arguments that can declare that a call follows
+	// from its inputs (InputSpec.DeclaresFollowsFromInputs). It is worked out
+	// when the field is installed, so a call of any other field reads none of
+	// its arguments for it.
+	declaringArgs []string
+
 	// codeArgs names the arguments that are a module whose code a call runs
-	// (InputSpec.Code). It is worked out when the field is installed, so a call of
-	// any other field reads none of its arguments for it.
+	// (InputSpec.Code). It is worked out as declaringArgs is.
 	codeArgs []string
 
 	// Trivial marks fields that only unwrap data from their receiver rather
@@ -1460,6 +1481,13 @@ type InputSpec struct {
 	// put back.
 	Volatile bool
 
+	// DeclaresFollowsFromInputs marks a Boolean argument by which a caller
+	// declares that its call follows from its inputs: a true value does what
+	// FieldSpec.FollowsFromInputs does for every call of a field. The engine
+	// takes the caller's word, on a field it couldn't declare that of itself,
+	// such as one that runs the caller's command.
+	DeclaresFollowsFromInputs bool
+
 	// Code marks an argument that is a module whose code the call runs, as a
 	// command does that is the process of a module. The module is then no value
 	// that the call reads: the call's key takes it by its implementation digest,
@@ -1503,6 +1531,9 @@ func (spec *InputSpec) merge(other *InputSpec) {
 	}
 	if other.Volatile {
 		spec.Volatile = other.Volatile
+	}
+	if other.DeclaresFollowsFromInputs {
+		spec.DeclaresFollowsFromInputs = other.DeclaresFollowsFromInputs
 	}
 	if other.Code {
 		spec.Code = other.Code
@@ -1548,6 +1579,14 @@ func (arg Argument) LazyRef() Argument {
 // InputSpec.Volatile.
 func (arg Argument) Volatile() Argument {
 	arg.Spec.Volatile = true
+	return arg
+}
+
+// DeclaresFollowsFromInputs marks a Boolean argument whose true value declares
+// that the call follows from its inputs. See
+// InputSpec.DeclaresFollowsFromInputs.
+func (arg Argument) DeclaresFollowsFromInputs() Argument {
+	arg.Spec.DeclaresFollowsFromInputs = true
 	return arg
 }
 

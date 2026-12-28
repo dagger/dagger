@@ -465,3 +465,80 @@ func TestCacheTaintedSessionsCallsReportDeclinedReuse(t *testing.T) {
 	assert.True(t, declined(second), "a hit")
 	assert.False(t, declined(w.session("third")))
 }
+
+// An argument that declares its call to follow from its inputs says nothing of
+// them. A declared step that took another's part, and then has to run, closes
+// nothing and taints no session, where the same step left undeclared closes its
+// entry. Over an input that can differ, the input's second run closes the
+// declared step with it, and taints the sessions that hold it.
+func TestTaintDeclaringArgument(t *testing.T) {
+	t.Parallel()
+
+	reproducible := NamedInput{Name: "reproducible", Value: Boolean(true)}
+	setup := func(t *testing.T) (*adoptTest, func(context.Context, AnyResult, ...NamedInput) AnyResult) {
+		t.Helper()
+		w := newAdoptTest(t, "")
+		Fields[*adoptTestValue]{
+			NodeFunc("declarable", func(ctx context.Context, _ ObjectResult[*adoptTestValue], _ struct {
+				Reproducible bool `default:"false"`
+			}) (ObjectResult[*adoptTestValue], error) {
+				return NewObjectResultForCurrentCall(ctx, w.srv, &adoptTestValue{
+					partTestValue: partTestValue{Name: "value", Parts: map[string]partTestState{"snapshot": {}}},
+					steps:         w.steps,
+				})
+			}).IsPersistable().Args(Arg("reproducible").DeclaresFollowsFromInputs()),
+		}.Install(w.srv)
+		return w, func(ctx context.Context, input AnyResult, args ...NamedInput) AnyResult {
+			t.Helper()
+			res, err := input.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "declarable", Args: args})
+			require.NoError(t, err)
+			return res
+		}
+	}
+	// open reports whether a session holding nothing of res may be given it.
+	open := func(w *adoptTest, res AnyResult) bool {
+		w.c.egraphMu.RLock()
+		defer w.c.egraphMu.RUnlock()
+		return w.c.sessionSatisfiesResourceRequirementsLocked("holds-nothing", res.cacheSharedResult())
+	}
+
+	for _, tc := range []struct {
+		name   string
+		args   []NamedInput
+		closes bool
+	}{
+		{name: "declared", args: []NamedInput{reproducible}},
+		{name: "left undeclared", closes: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w, step := setup(t)
+			other := w.session("other")
+			a := step(other, w.selectIn(other, nil, "x"), tc.args...)
+			u := step(w.ctx, w.sel(nil, "y"), tc.args...)
+			require.NotEqual(t, w.id(a), w.id(u))
+			w.snapshotIn(other, a)
+			w.equate()
+			w.lose(a)
+			require.Equal(t, "run-2", w.evaluate(u))
+			assert.Equal(t, tc.closes, w.c.sessionTainted("test-session"))
+			assert.Equal(t, !tc.closes, open(w, u))
+		})
+	}
+
+	t.Run("over an input that can differ", func(t *testing.T) {
+		t.Parallel()
+		w, step := setup(t)
+		other := w.session("other")
+		a := w.made(other, "x")
+		u := w.made(w.ctx, "y")
+		over := step(w.ctx, u, reproducible)
+		w.snapshotIn(other, a)
+		w.equate()
+		w.lose(a)
+		require.False(t, w.c.sessionTainted("test-session"))
+		require.Equal(t, "run-2", w.evaluate(u))
+		assert.True(t, w.c.sessionTainted("test-session"))
+		assert.False(t, open(w, over))
+	})
+}

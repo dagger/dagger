@@ -1344,6 +1344,15 @@ export type ContainerWithExecOpts = {
    * It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.
    */
   transparentHugePages?: boolean
+
+  /**
+   * Promise that the command is reproducible: run again on the same inputs, it gives the same result, both the files it writes and what it prints.
+   *
+   * Dagger doesn't check the promise. It takes your word for it, and may use the results of different runs of the command together. If the promise is false, you can get a mix of them, such as the files one run wrote with the output another run printed.
+   *
+   * It is part of the exec's cache key: adding or removing it runs the command again.
+   */
+  reproducible?: boolean
 }
 
 export type ContainerWithExposedPortOpts = {
@@ -8265,6 +8274,11 @@ export class Container extends BaseClient {
    * Without this, a command gets huge pages only for memory its own program asks huge pages for, as on a host set to "madvise". That only matters on hosts with Linux 6.18 or later whose transparent huge pages are set to "always" (/sys/kernel/mm/transparent_hugepage/enabled, or a size under /sys/kernel/mm/transparent_hugepage/hugepages-*). With the usual default settings, this changes nothing. On older kernels, commands get what the host's settings give them, whether they set this or not.
    *
    * It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.
+   * @param opts.reproducible Promise that the command is reproducible: run again on the same inputs, it gives the same result, both the files it writes and what it prints.
+   *
+   * Dagger doesn't check the promise. It takes your word for it, and may use the results of different runs of the command together. If the promise is false, you can get a mix of them, such as the files one run wrote with the output another run printed.
+   *
+   * It is part of the exec's cache key: adding or removing it runs the command again.
    */
   withExec = (args: string[], opts?: ContainerWithExecOpts): Container => {
     const metadata = {

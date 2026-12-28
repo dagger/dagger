@@ -917,6 +917,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?bool $expand = false,
         ?bool $noInit = false,
         ?bool $transparentHugePages = false,
+        ?bool $reproducible = false,
     ): Container {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExec');
         $innerQueryBuilder->setArgument('args', $args);
@@ -958,6 +959,9 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $transparentHugePages) {
         $innerQueryBuilder->setArgument('transparentHugePages', $transparentHugePages);
+        }
+        if (null !== $reproducible) {
+        $innerQueryBuilder->setArgument('reproducible', $reproducible);
         }
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }

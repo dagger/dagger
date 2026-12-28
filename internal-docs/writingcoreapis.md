@@ -122,7 +122,9 @@ one of these:
 - it reads from outside of the engine what no hash in its arguments names
 
 A missing declaration only costs cache hits. A wrong one can mix the results of two
-runs, so leave it out if you aren't sure.
+runs, so leave it out if you aren't sure. If only the caller can know, have an argument
+declare it (`Argument.DeclaresFollowsFromInputs`), as `reproducible` of
+`Container.withExec` does.
 
 Add a field that declares it to `followsResults` in `core/schema`. The test runs the
 field on two engines and compares the results.

@@ -48,6 +48,11 @@ it costs hits: what was computed over one run isn't found over another.
 `TestDeclaredFieldsFollowFromTheirInputs` in `core/schema` runs fields that
 declare it on two engines, and compares the results.
 
+An argument can declare it for a single call (`Argument.DeclaresFollowsFromInputs`).
+`Container.withExec(reproducible: true)` is a client's promise that the command gives
+the same result every time. The engine doesn't check the promise. If it is false, the
+cache can mix the results of two runs.
+
 A few cases are not up to the field alone:
 
 - An item of a list follows from the list, whatever the list's field declares.

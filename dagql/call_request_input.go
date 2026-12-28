@@ -196,14 +196,15 @@ func declaringSpec(srv *Server, id *call.ID) (FieldSpec, bool) {
 
 // takeDeclarations gives frame, the call of the recipe ID id, what its field and
 // arguments declare of it: that it follows from its inputs
-// (FieldSpec.FollowsFromInputs), and which arguments are code (InputSpec.Code).
+// (FieldSpec.FollowsFromInputs, InputSpec.DeclaresFollowsFromInputs), and which
+// arguments are code (InputSpec.Code).
 func (frame *ResultCall) takeDeclarations(ctx context.Context, id *call.ID) {
 	spec, ok := declaringSpec(CurrentDagqlServer(ctx), id)
 	if !ok {
 		return
 	}
 	spec.markCodeArgs(frame.Args)
-	frame.FollowsFromInputs = spec.FollowsFromInputs &&
+	frame.FollowsFromInputs = spec.followsFromInputs(frame.Args) &&
 		(spec.FollowsWithdrawn == nil || !spec.FollowsWithdrawn(id))
 }
 

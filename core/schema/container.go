@@ -745,6 +745,11 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.`,
 				),
 				dagql.Arg("moduleContext").Code(),
+				dagql.Arg("reproducible").DeclaresFollowsFromInputs().View(AfterVersion("v1.0.1-0")).Doc(
+					`Promise that the command is reproducible: run again on the same inputs, it gives the same result, both the files it writes and what it prints.`,
+					`Dagger doesn't check the promise. It takes your word for it, and may use the results of different runs of the command together. If the promise is false, you can get a mix of them, such as the files one run wrote with the output another run printed.`,
+					`It is part of the exec's cache key: adding or removing it runs the command again.`,
+				),
 			),
 
 		dagql.NodeFunc("stdout", s.stdout).FollowsFromInputs().
@@ -1915,6 +1920,11 @@ type containerExecArgs struct {
 
 	// ModuleContext carries the module whose execution context owns this exec.
 	ModuleContext dagql.Optional[core.ModuleID] `name:"moduleContext" internal:"true"`
+
+	// Reproducible is the caller's promise that the command gives the same
+	// result from the same inputs. Running it reads it nowhere: it declares
+	// that the call follows from its inputs.
+	Reproducible bool `default:"false"`
 }
 
 func (s *containerSchema) withError(ctx context.Context, parent dagql.ObjectResult[*core.Container], args struct{ Err string }) (inst dagql.ObjectResult[*core.Container], rerr error) {
