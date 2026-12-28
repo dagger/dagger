@@ -158,11 +158,11 @@ func waitStarted(t *testing.T, p *passiveProvider) {
 	}
 }
 
-// TestAgentPassiveSendView gates passive sends on beta.34: older views keep
+// TestAgentPassiveSendView gates passive sends on v1.0.1: older views keep
 // the API they were released with, argument, enum and descriptions alike.
 func TestAgentPassiveSendView(t *testing.T) {
-	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34"} {
-		available := view == "v1.0.0-beta.34"
+	for _, view := range []call.View{"v1.0.0-beta.33", "v1.0.0-beta.34", "v1.0.0", "v1.0.1"} {
+		available := view == "v1.0.1"
 		_, srv := newNestingTestServer(t, view)
 		schema := srv.SchemaForView(view)
 		send := schema.Types["Agent"].Fields.ForName("send")
