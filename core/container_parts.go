@@ -492,12 +492,36 @@ func (container *Container) runLazyGroup(ctx context.Context, op LazyContainerPa
 		}
 		_, writes := recipe.(containerSnapshotWriter)
 		run := host.RunNative
-		if !containerGroupRunsStep(writes, group) {
+		switch {
+		case !containerGroupRunsStep(writes, group):
 			run = host.RunCopy
+		case host.Admitted(ctx):
+			// Before the gate takes the step, so that the entry can still
+			// take a run while its parent runs.
+			if parent := containerStepCopiesFrom(recipe); parent != nil {
+				if err := host.SettleStepInput(ctx, parent); err != nil {
+					return err
+				}
+			}
 		}
 		return run(ctx, group, parts, func(ctx context.Context) error { return container.runLazyGroupAdmitted(ctx, op, group) })
 	}
 	return container.runLazyGroupAdmitted(ctx, op, group)
+}
+
+// containerStepCopiesFrom is the parent that op's step copies parts from
+// without evaluating it, or nil. A step that can differ has that parent run, or
+// take a run, before it runs (dagql.PartHost.SettleStepInput): a container
+// whose step has run stands on one filesystem and one environment from then
+// on. A withExec evaluates what its command runs on itself.
+func containerStepCopiesFrom(op LazyContainerParts) dagql.AnyResult {
+	if _, exec := op.(*ContainerExecLazy); exec {
+		return nil
+	}
+	if parent := op.ContainerLazyParent(); parent.Self() != nil {
+		return parent
+	}
+	return nil
 }
 
 func (container *Container) runLazyGroupAdmitted(ctx context.Context, op LazyContainerParts, group dagql.LazyGroupKey) error {

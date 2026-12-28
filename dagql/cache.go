@@ -3260,9 +3260,9 @@ type Cache struct {
 	// Guarded by egraphMu; renameMu is held by the one renaming.
 	pendingRenames []sharedResultID
 	renamesPending atomic.Bool
-	// renamedSteps are the bound steps renamed above those entries that no
-	// row has named yet (withRenamedSteps).
-	renamedSteps adoptionList
+	// unreported are the entries that took runs, and the steps renamed above
+	// them, that no span has named yet.
+	unreported unreportedAdoptions
 	// open are the Os of unbound entries, as last derived (cache_unbound.go).
 	open openNames
 	// anyClosedForMix says, without the graph lock, that an entry has been
@@ -4714,8 +4714,6 @@ type ongoingCall struct {
 	adoptedMergedAt int64
 	// adoptedRoute is the route of that merge.
 	adoptedRoute MergeRoute
-	// adoptions collects the entries that take a run under sharedWorkCtx.
-	adoptions *adoptionList
 
 	// waitCh is closed when the run ends: after its callback failed, after
 	// every waiter left, or after it published its result.
@@ -6868,7 +6866,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			clientScopeLease.Release()
 			return fmt.Errorf("start lazy evaluation: %w", err)
 		}
-		evalCtx, adoptions := withAdoptions(attemptCtx)
+		evalCtx := attemptCtx
 		lazyEval := g.eval
 		resultCall := shared.loadResultCall()
 		if resultCall != nil {
@@ -7068,7 +7066,10 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 					}
 					stateCtx, stateStep := BeginStep(lazyCallbackCtx, "lazy.cacheState")
 					cacheState = c.lazySpanCacheState(context.WithoutCancel(stateCtx), shared, frame)
-					cacheState.adoptions = c.withRenamedSteps(adoptions.taken())
+					// Only a span with an entry names them (endOTelLazyOp).
+					if shared.id != 0 {
+						cacheState.adoptions = c.unreported.take()
+					}
 					stateStep.End(nil)
 				}
 				_, endStep := BeginStep(evalCtx, "lazy.endSpan")
@@ -7185,10 +7186,16 @@ func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
 		}
 		// A nil cause leaves ordinary Close unchanged.
 		c.closeErr = errors.Join(cause)
+		// The adoptions say how many the Cloud was to hear of from spans, to
+		// count against those it applied.
+		noted, dropped, waiting := c.unreported.counts()
 		slog.Info(
 			"starting dagql cache close",
 			"hasSQLDB", c.sqlDB != nil,
 			"hasPersistDB", c.pdb != nil,
+			"adoptionsNoted", noted,
+			"adoptionsDropped", dropped,
+			"adoptionsUnnamed", waiting,
 		)
 		// First: the bridge detach sets closing, which refuses every read of
 		// a record. The engine's sessions are gone by now, so their
@@ -7880,13 +7887,10 @@ func (c *Cache) GetOrInitCall(
 		announceBoundRun(ctx)
 	}
 	reads := readStateFrom(ctx)
-	// The entries that take a run while the call is answered, by its own
-	// renames, lookup and teaching too, are named on its row.
+	// The call's row names the entries that took a run, of those no row has
+	// named yet, as it is written (CacheDecision.TakeRunAdoptions).
 	if req != nil && req.CacheEvidence != nil {
-		var adoptions *adoptionList
-		ctx, adoptions = withAdoptions(ctx)
-		ev := req.CacheEvidence
-		defer func() { ev.RunAdoptions = append(ev.RunAdoptions, c.withRenamedSteps(adoptions.taken())...) }()
+		req.CacheEvidence.unreported = &c.unreported
 	}
 	c.renameAboveAdopted(ctx)
 	op, err := c.beginSessionOperation(sessionID)
@@ -8345,8 +8349,14 @@ func (c *Cache) getOrInitCallInner(
 		// still answer it (serveFromReads).
 		return nil, readVerifyMissFor(req)
 	}
-	if lookup := c.noteRemoteMiss(ctx, req, callDigest, requestSelf, requestInputs, requestInputRefs, missInputs, profOp.ID()); ev != nil {
-		ev.MissRemoteLookup = lookup
+	// The miss is asked of the remote cache once the call has a run to wait
+	// for, one it joins or its own. Naming it takes the graph lock, which the
+	// run of the call's twin takes to index: a call that waited for the lock
+	// before it looked for that run would find the run ended, and run again.
+	askMiss := func() {
+		if lookup := c.noteRemoteMiss(ctx, req, callDigest, requestSelf, requestInputs, requestInputRefs, missInputs, profOp.ID()); ev != nil {
+			ev.MissRemoteLookup = lookup
+		}
 	}
 	// From its lookup to its check of ongoingCalls a call takes no lock that a
 	// run's indexing holds: the run that the call's twin started could otherwise
@@ -8403,6 +8413,7 @@ func (c *Cache) getOrInitCallInner(
 		}
 		foreign, err := c.joinRunLocked(ctx, oc, sessionID, req, identity)
 		c.callsMu.Unlock()
+		askMiss()
 		if err != nil {
 			return nil, err
 		}
@@ -8488,7 +8499,6 @@ func (c *Cache) getOrInitCallInner(
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
-	sharedWorkCtx, adoptions := withAdoptions(sharedWorkCtx)
 	sharedWorkCtx, resolverMarks := cachedReadContext(sharedWorkCtx, req)
 	// The run publishes its result with a copy of the producer's request, so
 	// what the producer's caller does with its own request after it leaves
@@ -8514,7 +8524,6 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
-		adoptions:               adoptions,
 		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		producerSession:         sessionID,
@@ -8553,6 +8562,7 @@ func (c *Cache) getOrInitCallInner(
 	go c.runCall(oc, callDigest, callKey, fn, execOp, execSpan)
 
 	c.callsMu.Unlock()
+	askMiss()
 	if ev != nil {
 		// The decision fact: the cache chose to execute. It stays recorded even
 		// if the resolver later errors — the span's own error/cancel status
@@ -9291,7 +9301,6 @@ func (c *Cache) wait(
 		ev.AdoptedRemote = oc.adoptedRemote
 		ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
 		ev.AdoptedMergedRoute = oc.adoptedRoute
-		ev.RunAdoptions = c.withRenamedSteps(oc.adoptions.taken())
 		c.noteReadOutcome(ev, oc)
 		if !joined {
 			// What the work cost is the caller's that did it, and a span of

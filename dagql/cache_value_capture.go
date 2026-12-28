@@ -42,8 +42,8 @@ type capturedTransferRow struct {
 	// parts are transfer's parts, if the bundle says them (ForStore).
 	parts *TransferredRecordParts
 	// held makes the row a held row: the selection's recipient knows it, so
-	// the bundle carries no record for it and nothing below it, and names it
-	// by v, the V of its value (deriveHeldValues).
+	// the bundle carries no record for it, and names it by v, the V of its
+	// value (deriveHeldValues).
 	held bool
 	v    digest.Digest
 	// unbound is whether the entry was unbound at the walk, which its held
@@ -52,6 +52,10 @@ type capturedTransferRow struct {
 	// knownHeld marks a row of an export that selects parts held after its
 	// walk (holdKnownRows), whose links to the rows below it go with it.
 	knownHeld bool
+	// overUnrun is whether the walk found an unrun step at or below the row
+	// (ExportedRows.OverUnrun), and sentOverUnrun marks a held row whose
+	// recipient last got it so (KnownRows).
+	overUnrun, sentOverUnrun bool
 	// links are, once the capture left out the rows nothing in its bundle
 	// stands on (keepRows), the rows a held row it kept links to, by number,
 	// in place of its dependencies.
@@ -87,6 +91,9 @@ type HeldCapturedClosure struct {
 	// blocked are the rows the capture can't capture now, or refuses, by
 	// row: each with the row that blocks it, itself or one below it.
 	blocked map[sharedResultID]blockedRow
+	// walkedAgain counts the known rows walked anew because a step below them
+	// hadn't run as they were sent (ExportedValues.WalkedAgain).
+	walkedAgain int
 	// dropped are the rows held for left-out roots only, released with the
 	// others.
 	dropped []*capturedTransferRow
@@ -198,9 +205,10 @@ func (capture *HeldCapturedClosure) block(id sharedResultID, kind BusyKind, err 
 // for the blocked ones are released with the rest. Only a selection that
 // isn't one (no roots, a nil, detached or repeated root) fails it. A
 // selection of no outputs holds each row its Known knows as a held row, with
-// nothing below it. A selection of outputs
-// walks and copies every row, since its parts and their owners are read
-// from the records below the rows it holds (holdKnownRows).
+// nothing below it, unless the recipient last got the row over an unrun step:
+// such a row is held over the rows below it, which the walk goes on to. A
+// selection of outputs walks and copies every row, since its parts and their
+// owners are read from the records below the rows it holds (holdKnownRows).
 //
 //nolint:gocyclo // one classification per held result kind; splitting hides the order of the checks
 func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelection) (*HeldCapturedClosure, error) {
@@ -290,7 +298,8 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 		if mixedBeyond(res, nil) {
 			return blocked(res.id, blockedRow{row: res.id, err: fmt.Errorf("transfer capture: row %d is closed for a mixed run, or computed from one that is", res.id)})
 		}
-		if known.knowsLocked(res) {
+		knows, sentOverUnrun := known.lookup(uint64(res.id), RowRevision{Replacements: res.replacements, Transfer: res.transferRevision, Dependencies: res.dependencyOwnershipRevision})
+		if knows && !sentOverUnrun {
 			c.incrementIncomingOwnershipLocked(ctx, res)
 			row := &capturedTransferRow{shared: res, held: true, v: res.storedValue(), unbound: c.unboundLocked(res, unbound), imported: res.imported, frame: frame, expiry: res.expiresAtUnix, replacements: res.replacements, transferRev: res.transferRevision, dependencyRev: res.dependencyOwnershipRevision, requiredRev: res.requiredSessionResourcesGen.Load()}
 			capture.rows[res.id] = row
@@ -300,8 +309,11 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 			return nil
 		}
 		seen[res.id] = 1
+		if sentOverUnrun {
+			capture.walkedAgain++
+		}
 		c.incrementIncomingOwnershipLocked(ctx, res)
-		row := &capturedTransferRow{shared: res, v: res.storedValue(), unbound: c.unboundLocked(res, unbound), imported: res.imported, frame: frame, expiry: res.expiresAtUnix, replacements: res.replacements, transferRev: res.transferRevision, dependencyRev: res.dependencyOwnershipRevision, requiredRev: res.requiredSessionResourcesGen.Load()}
+		row := &capturedTransferRow{shared: res, held: sentOverUnrun, sentOverUnrun: sentOverUnrun, overUnrun: res.runState == entryUnrun, v: res.storedValue(), unbound: c.unboundLocked(res, unbound), imported: res.imported, frame: frame, expiry: res.expiresAtUnix, replacements: res.replacements, transferRev: res.transferRevision, dependencyRev: res.dependencyOwnershipRevision, requiredRev: res.requiredSessionResourcesGen.Load()}
 		capture.rows[res.id] = row
 		for _, id := range res.deps {
 			row.deps = append(row.deps, uint64(id))
@@ -322,7 +334,9 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 				if cause == nil || stop.row < cause.row {
 					cause = &stop.blockedRow
 				}
+				return
 			}
+			row.overUnrun = row.overUnrun || capture.rows[id].overUnrun
 		}
 		// A row's children here are its dependencies alone: a transferred
 		// record carries no offers, so neither their owners nor what those
@@ -1015,6 +1029,10 @@ type ExportedValues struct {
 	// none though it could have: a bug, empty but for one.
 	LeftOutHeld  int
 	KeptEveryRow string
+	// WalkedAgain counts the rows the recipient knew that the walk went
+	// through all the same, a step below them not having run when they were
+	// sent (ExportedRows.OverUnrun).
+	WalkedAgain int
 	// CopiedRows counts the records the capture copied over its passes:
 	// those of the rows it carries in full, and of the held rows whose parts
 	// it reads. UnpredictedLinks counts those of them that name a snapshot
@@ -1322,10 +1340,11 @@ func (capture *HeldCapturedClosure) holdKnownRows(selection ValueSelection) {
 		if _, blocked := capture.blocked[id]; blocked {
 			continue
 		}
-		if !known.knows(uint64(id), RowRevision{Replacements: row.replacements, Transfer: row.transferRev, Dependencies: row.dependencyRev}) {
+		knows, sentOverUnrun := known.lookup(uint64(id), RowRevision{Replacements: row.replacements, Transfer: row.transferRev, Dependencies: row.dependencyRev})
+		if !knows {
 			continue
 		}
-		row.held, row.knownHeld = true, true
+		row.held, row.knownHeld, row.sentOverUnrun = true, true, sentOverUnrun
 	}
 }
 
@@ -1572,10 +1591,10 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	for _, row := range capture.order {
 		if row.held {
 			value := TransferredValue{Ordinal: row.ordinal, Number: uint64(row.shared.id), Replacements: row.replacements, ExpiresAtUnix: row.expiry, Held: &HeldRow{V: row.v, Unbound: row.unbound}}
-			// A row held at the walk has no dependencies here: it stands for
-			// its closure. One held after its copy keeps its links to the
-			// rows below it, those it links to if the capture left out
-			// the rows nothing stands on.
+			// A row the walk stopped at has no dependencies here: it stands
+			// for its closure. One it walked through, or one held after its
+			// copy, keeps its links to the rows below it, those it links to if
+			// the capture left out the rows nothing stands on.
 			deps := row.deps
 			if capture.linked {
 				deps = row.links
@@ -1736,6 +1755,12 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 	rows := ExportedRows{Full: make(map[uint64]RowRevision, len(order))}
 	for i, row := range order {
 		sources[i] = ImportedValue{Ordinal: row.ordinal, ResultID: uint64(row.shared.id)}
+		if row.overUnrun {
+			if rows.OverUnrun == nil {
+				rows.OverUnrun = map[uint64]bool{}
+			}
+			rows.OverUnrun[uint64(row.shared.id)] = true
+		}
 		if row.held {
 			rows.Held = append(rows.Held, uint64(row.shared.id))
 			continue
@@ -1743,7 +1768,7 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		rows.Full[uint64(row.shared.id)] = RowRevision{Replacements: row.replacements, Transfer: row.transferRev, Dependencies: row.dependencyRev}
 	}
 	profExportedParts(ctx, bundle, sources)
-	return nil, consume(ctx, &ExportedValues{Bundle: bundle, Chains: chains, ChainTime: passes.chainTime, Phases: *phases, CopiedRows: passes.copiedRows, UnpredictedLinks: passes.unpredicted, LateMoved: passes.lateMoved, Sources: sources, LeftOut: leftOut, Rows: rows, LeftOutHeld: leftOutHeld, KeptEveryRow: keptAll})
+	return nil, consume(ctx, &ExportedValues{Bundle: bundle, Chains: chains, ChainTime: passes.chainTime, Phases: *phases, CopiedRows: passes.copiedRows, UnpredictedLinks: passes.unpredicted, LateMoved: passes.lateMoved, Sources: sources, LeftOut: leftOut, Rows: rows, LeftOutHeld: leftOutHeld, KeptEveryRow: keptAll, WalkedAgain: capture.walkedAgain})
 }
 
 // rowGraph is the graph that decides which known rows a bundle carries

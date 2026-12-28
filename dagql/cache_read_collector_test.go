@@ -1955,9 +1955,12 @@ func TestAnObjectIsTheAnswerOfAReadByItsClass(t *testing.T) {
 
 	answer, err := cache.readAnswer(ctx, res)
 	require.NoError(t, err)
-	want, err := recipeDigestForCachedResult(cache, resultID(res), map[sharedResultID]struct{}{})
+	want, err := ValueDigest(ctx, res)
 	require.NoError(t, err)
-	require.Equal(t, want.String(), answer, "an object is named by the recipe digest of its entry")
+	require.Equal(t, want.String(), answer, "an object is named by the V of its entry")
+	recipe, err := recipeDigestForCachedResult(cache, resultID(res), map[sharedResultID]struct{}{})
+	require.NoError(t, err)
+	require.NotEqual(t, recipe.String(), answer, "which names the run, as the recipe digest doesn't")
 
 	none, err := cache.readAnswer(ctx, nil)
 	require.NoError(t, err)

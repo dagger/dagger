@@ -247,15 +247,27 @@ func attachContainerPartsTestResult(
 ) dagql.ObjectResult[*Container] {
 	t.Helper()
 	frame := &dagql.ResultCall{
-		Kind:        dagql.ResultCallKindSynthetic,
-		SyntheticOp: op,
-		Type:        dagql.NewResultCallType((&Container{}).Type()),
+		Kind:              dagql.ResultCallKindSynthetic,
+		SyntheticOp:       op,
+		Type:              dagql.NewResultCallType((&Container{}).Type()),
+		FollowsFromInputs: containerPartsTestFollows(ctr.Lazy),
 	}
 	resAny, err := cache.GetOrInitCall(ctx, sessionID, srv, &dagql.CallRequest{ResultCall: frame}, func(context.Context) (dagql.AnyResult, error) {
 		return dagql.NewObjectResultForCall(ctr, srv, frame)
 	})
 	require.NoError(t, err)
 	return resAny.(dagql.ObjectResult[*Container])
+}
+
+// containerPartsTestFollows reports whether the schema declares that the field
+// lazy stands for follows from its inputs.
+func containerPartsTestFollows(lazy Lazy[*Container]) bool {
+	switch lazy.(type) {
+	case *ContainerExecLazy, *containerExecTestRun, *ContainerVolatileExecCacheHitLazy,
+		*ContainerWithEnvFileVariablesLazy, *ContainerWithVolatileVariableLazy, *ContainerWithMountedPathDockerfileCompatLazy:
+		return false
+	}
+	return true
 }
 
 func attachContainerPartsTestObject[T dagql.Typed](

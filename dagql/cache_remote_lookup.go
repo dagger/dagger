@@ -308,8 +308,8 @@ func (c *Cache) nameMissLocked(req *CallRequest, inputs []digest.Digest, out *[]
 // inputs are the term the lookup tried, over refs, and classes the class
 // digests of the inputs, as the lookup that missed read them (nameMissLocked),
 // or nil, as for a hit that turned into a miss after its lookup. It runs after
-// the lookup, with no lock held. opID is the call's profile op, 0 when it isn't
-// recorded.
+// the call joined or started a run, with no lock held. opID is the call's
+// profile op, 0 when it isn't recorded.
 //
 // A call keyed to its session, one of its clients or itself
 // (ResultCall.SessionBound) names that key in its recipe and in its term,

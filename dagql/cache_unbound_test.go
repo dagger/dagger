@@ -92,7 +92,7 @@ func TestCacheRowNamesTheEntriesThatTookARun(t *testing.T) {
 	y := w.sel(nil, "y")
 	frame := cacheTestIntCall("row-adoptions")
 	req := cacheTestArmedRequest(frame)
-	_, err := w.c.GetOrInitCall(w.ctx, "s", noopTypeResolver{}, req, func(ctx context.Context) (AnyResult, error) {
+	made, err := w.c.GetOrInitCall(w.ctx, "s", noopTypeResolver{}, req, func(ctx context.Context) (AnyResult, error) {
 		if err := w.c.TeachContentDigest(ctx, y, content); err != nil {
 			return nil, err
 		}
@@ -106,7 +106,14 @@ func TestCacheRowNamesTheEntriesThatTookARun(t *testing.T) {
 	// u's row and its adoption also name the V it was made with.
 	require.NotEmpty(t, took.Was)
 	require.NotEqual(t, took.Value, took.Was)
-	require.Equal(t, []Adoption{{Number: uint64(w.id(u)), Value: took.Value, Was: took.Was}}, req.CacheEvidence.RunAdoptions)
+	// And the run it took.
+	run := w.c.ownRunName(a.cacheSharedResult())
+	require.Equal(t, &run, took.Run)
+	// So does a row read while u was unbound and completed after.
+	since := RowName{Unbound: true}
+	w.c.nameUnbound(w.ctx, u.cacheSharedResult(), &since)
+	require.Equal(t, took, since)
+	require.Equal(t, []Adoption{{Number: uint64(w.id(u)), Value: took.Value, Was: took.Was, Run: &run}}, req.CacheEvidence.TakeRunAdoptions(made))
 }
 
 // A call that hits teaches the entry what it was asked by, which can find two
@@ -122,7 +129,7 @@ func TestCacheHitRowNamesTheEntriesThatTookARun(t *testing.T) {
 	frame := y.cacheSharedResult().loadResultCall().clone()
 	frame.ExtraDigests = append(frame.ExtraDigests, call.ExtraDigest{Label: call.ExtraDigestLabelContent, Digest: digest.FromString("the same input")})
 	req := cacheTestArmedRequest(frame)
-	_, err := w.c.GetOrInitCall(w.ctx, "s", w.srv, req, func(context.Context) (AnyResult, error) {
+	found, err := w.c.GetOrInitCall(w.ctx, "s", w.srv, req, func(context.Context) (AnyResult, error) {
 		return nil, errors.New("the call hits")
 	})
 	require.NoError(t, err)
@@ -131,7 +138,127 @@ func TestCacheHitRowNamesTheEntriesThatTookARun(t *testing.T) {
 	took := testRowName(t, w.ctx, w.c, u.cacheSharedResult())
 	require.False(t, took.Unbound)
 	require.NotEmpty(t, took.Was)
-	require.Equal(t, []Adoption{{Number: uint64(w.id(u)), Value: took.Value, Was: took.Was}}, req.CacheEvidence.RunAdoptions)
+	run := w.c.ownRunName(a.cacheSharedResult())
+	require.Equal(t, []Adoption{{Number: uint64(w.id(u)), Value: took.Value, Was: took.Was, Run: &run}}, req.CacheEvidence.TakeRunAdoptions(found))
+}
+
+// nextRow is the row of a call that touches no entry of the test: it names the
+// entries that took runs that no row before it did.
+func (w *adoptTest) nextRow(field string) []Adoption {
+	w.t.Helper()
+	frame := cacheTestIntCall(field)
+	req := cacheTestArmedRequest(frame)
+	res, err := w.c.GetOrInitCall(w.ctx, "s", noopTypeResolver{}, req, func(context.Context) (AnyResult, error) {
+		return cacheTestIntResult(frame, 1), nil
+	})
+	require.NoError(w.t, err)
+	return req.CacheEvidence.TakeRunAdoptions(res)
+}
+
+// What a row would have named waits for one the service reads: a call whose
+// decision no span reports, one that failed, and what takes a run under no call
+// at all, leave it to the next row.
+func TestCacheAdoptionsWaitForARowThatIsWritten(t *testing.T) {
+	t.Parallel()
+
+	for name, unwritten := range map[string]func(*adoptTest, func(context.Context) error){
+		"a call whose decision is not written": func(w *adoptTest, equate func(context.Context) error) {
+			frame := cacheTestIntCall("unwritten")
+			_, err := w.c.GetOrInitCall(w.ctx, "s", noopTypeResolver{}, cacheTestArmedRequest(frame), func(ctx context.Context) (AnyResult, error) {
+				return cacheTestIntResult(frame, 1), equate(ctx)
+			})
+			require.NoError(w.t, err)
+		},
+		"a call that failed": func(w *adoptTest, equate func(context.Context) error) {
+			frame := cacheTestIntCall("failed")
+			req := cacheTestArmedRequest(frame)
+			failed := errors.New("failed")
+			res, err := w.c.GetOrInitCall(w.ctx, "s", noopTypeResolver{}, req, func(ctx context.Context) (AnyResult, error) {
+				if err := equate(ctx); err != nil {
+					return nil, err
+				}
+				return nil, failed
+			})
+			require.ErrorIs(w.t, err, failed)
+			require.Equal(w.t, CacheOutcomeExecuted, req.CacheEvidence.Outcome, "its row is written")
+			require.Empty(w.t, req.CacheEvidence.TakeRunAdoptions(res))
+		},
+		"no call": func(w *adoptTest, equate func(context.Context) error) {
+			require.NoError(w.t, equate(w.ctx))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newAdoptTest(t, "")
+			a, u := w.sel(w.sel(nil, "x"), "lazy"), w.sel(w.sel(nil, "y"), "lazy")
+			w.evaluate(a)
+			w.equate("x")
+			y := w.sel(nil, "y")
+			unwritten(w, func(ctx context.Context) error {
+				return w.c.TeachContentDigest(ctx, y, digest.FromString("the same input"))
+			})
+
+			row := w.nextRow("written")
+			require.Len(t, row, 1)
+			require.Equal(t, uint64(w.id(u)), row[0].Number)
+			require.Empty(t, w.nextRow("after"), "a row takes what it names")
+		})
+	}
+}
+
+// A step over two steps that haven't run is renamed as each takes a run. Rows
+// name every rename with the V the step gave up, marked where it still stands
+// on an unrun step, so that the service finds what was asked over any of them.
+func TestCacheRowsNameEachRenameOfAStepOverUnrunSteps(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	ranX, ranBase := w.sel(w.sel(nil, "x"), "lazy"), w.sel(w.sel(nil, "base"), "lazy")
+	overY, overZ := w.sel(w.sel(nil, "y"), "lazy"), w.sel(w.sel(nil, "z"), "lazy")
+	other, err := overZ.ID()
+	require.NoError(t, err)
+	res, err := overY.(AnyObjectResult).Select(w.ctx, w.srv, Selector{Field: "both", Args: []NamedInput{{Name: "other", Value: NewID[*adoptTestValue](other)}}})
+	require.NoError(t, err)
+	both := res.cacheSharedResult()
+	w.evaluate(ranX)
+	w.evaluate(ranBase)
+	first := namedValueDigest(both)
+
+	w.equate("x", "y")
+	earlier := w.nextRow("after the first")
+	between := namedValueDigest(both)
+	require.NotEqual(t, first, between)
+	require.Contains(t, earlier, Adoption{Number: uint64(both.id), Value: between, Was: first, Unbound: true})
+	require.Contains(t, AdoptionAttrs(earlier)[0].Value.AsStringSlice(),
+		fmt.Sprintf("%d/%d/%s/%s/unbound", both.id, both.replacements, between, first))
+
+	for _, field := range []string{"base", "z"} {
+		require.NoError(t, w.c.TeachContentDigest(w.ctx, w.sel(nil, field), digest.FromString("another input")))
+	}
+	later := w.nextRow("after the second")
+	last := namedValueDigest(both)
+	require.NotEqual(t, between, last)
+	require.Contains(t, later, Adoption{Number: uint64(both.id), Value: last, Was: between})
+}
+
+// One row names no more than maxRowAdoptions, oldest first, and an engine that
+// writes no row for long drops the older half of a full list.
+func TestCacheAdoptionsWaitingForARowAreBounded(t *testing.T) {
+	t.Parallel()
+
+	var waiting unreportedAdoptions
+	for i := range maxUnreportedAdoptions + 1 {
+		waiting.add(Adoption{Number: uint64(i)})
+	}
+	row := waiting.take()
+	require.Len(t, row, maxRowAdoptions)
+	require.Equal(t, uint64(maxUnreportedAdoptions/2), row[0].Number)
+	require.Equal(t, uint64(maxUnreportedAdoptions/2+maxRowAdoptions), waiting.take()[0].Number)
+	noted, dropped, left := waiting.counts()
+	require.Equal(t, maxUnreportedAdoptions+1, noted)
+	require.Equal(t, maxUnreportedAdoptions/2, dropped)
+	require.Equal(t, noted-dropped-2*maxRowAdoptions, left)
 }
 
 // A merge's reply names every target with its V also where the commit had an
@@ -156,13 +283,19 @@ func TestMergeReplyNamesTheStepsItsCommitRenames(t *testing.T) {
 	a.evaluate(ranY)
 	unrunX := a.sel(x, "lazy")
 	bundle := exportTestBundle(t, a.ctx, a.c, a.sel(ranY, "pure"), a.sel(unrunX, "pure"))
+	was := namedValueDigest(aboveY.cacheSharedResult())
 	reply, err := b.c.MergeValues(b.ctx, CloudCacheID, protocoltest.Download(landingTestFromCloud(t, bundle, ranY, true)))
 	require.NoError(t, err)
-	// The step above the adopter holds another V than it was made with, and
-	// gets no row of its own, so it is told of with the adoption.
-	require.Len(t, reply.Adopted, 2)
+	// The reply names the adopter, and so does the next row. That row alone names
+	// the step above it, which holds another V than it was made with and gets no
+	// row of its own.
+	require.Len(t, reply.Adopted, 1)
 	require.Equal(t, uint64(b.id(overY)), reply.Adopted[0].Number)
-	require.Equal(t, uint64(b.id(aboveY)), reply.Adopted[1].Number)
+	require.Equal(t, []Adoption{
+		reply.Adopted[0],
+		{Number: uint64(b.id(aboveY)), Value: namedValueDigest(aboveY.cacheSharedResult()), Was: was},
+	}, b.nextRow("after the merge"))
+	require.Empty(t, b.nextRow("later"))
 
 	// A target above an entry that took a run is named once it is renamed.
 	// None of the reply's is: a record lands over the run, not on the entry.

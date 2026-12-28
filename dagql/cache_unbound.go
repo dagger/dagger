@@ -139,7 +139,7 @@ func (c *Cache) nameUnbound(ctx context.Context, res *sharedResult, name *RowNam
 		read := c.readGraphAs(workOther)
 		if open == "" {
 			// Nothing it is derived from is unbound, or it has been bound since.
-			named.Unbound, named.Value, named.Was = false, res.storedValue(), res.wasName()
+			named.Unbound, named.Value, named.Was, named.Run = false, res.storedValue(), res.wasName(), savedRunLocked(res)
 			read.Unlock()
 			return nil
 		}
@@ -213,6 +213,34 @@ func (c *Cache) unboundLocked(res *sharedResult, seen map[sharedResultID]bool) b
 	return unbound
 }
 
+// SettleStepInput has input run, or take a run, before the host's value runs a
+// step that copies from input without evaluating it, where the step can differ
+// and input is unbound. Such a step's V is its own run from before it runs,
+// which names one result only over settled inputs. An input that is bound is
+// left as it is, so nothing is run or downloaded for it.
+func (host *PartHost) SettleStepInput(ctx context.Context, input AnyResult) error {
+	// An inline value's step is not followed: no entry holds its run.
+	if len(host.path) != 0 {
+		return nil
+	}
+	return host.cache.settleStepInput(ctx, host.row, input)
+}
+
+// settleStepInput is SettleStepInput for the step of row.
+func (c *Cache) settleStepInput(ctx context.Context, row *sharedResult, input AnyResult) error {
+	res := input.cacheSharedResult()
+	if res == nil || res.id == 0 {
+		return nil
+	}
+	read := c.readGraphAs(workPart)
+	unsettled := row.loadResultCall().canDiffer() && c.unboundLocked(res, map[sharedResultID]bool{})
+	read.Unlock()
+	if !unsettled {
+		return nil
+	}
+	return c.Evaluate(ctx, input)
+}
+
 // nameLocked is what res is called where the engine reports it, less an unbound
 // entry's O, which is derived with no lock held (nameUnbound). A merge reply
 // carries no O. A step above an entry that took a run is renamed before it is
@@ -225,7 +253,7 @@ func (c *Cache) nameLocked(res *sharedResult, seen map[sharedResultID]bool) RowN
 	if c.unboundLocked(res, seen) {
 		name.Unbound = true
 	} else {
-		name.Value, name.Was = res.storedValue(), res.wasName()
+		name.Value, name.Was, name.Run = res.storedValue(), res.wasName(), savedRunLocked(res)
 	}
 	return name
 }
@@ -306,6 +334,9 @@ func (name RowName) Attrs() []attribute.KeyValue {
 	}
 	if name.Was != "" {
 		attrs = append(attrs, attribute.String(telemetryattrs.CacheValueWasAttr, name.Was.String()))
+	}
+	if name.Run != nil {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheValueRunAttr, name.Run.String()))
 	}
 	if name.Unbound {
 		attrs = append(attrs, attribute.String(telemetryattrs.CacheUnboundAttr, "true"))

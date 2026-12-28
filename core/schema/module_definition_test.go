@@ -114,6 +114,11 @@ func withClient(ctx context.Context, client, session string) context.Context {
 func attachDefinitionTestResult[T dagql.Typed](t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, session, field string, value T) dagql.ObjectResult[T] {
 	t.Helper()
 	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Type: dagql.NewResultCallType(value.Type())}
+	return attachDefinitionTestCall(t, ctx, cache, srv, session, frame, value)
+}
+
+func attachDefinitionTestCall[T dagql.Typed](t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, session string, frame *dagql.ResultCall, value T) dagql.ObjectResult[T] {
+	t.Helper()
 	res, err := cache.GetOrInitCall(ctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) {
 		return dagql.NewObjectResultForCall(value, srv, frame)
 	})
@@ -132,7 +137,9 @@ type definitionTestInputs struct {
 // and schema rows named by their fields.
 func definitionTestInputsFor(t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, session, sourceField string, scoped digest.Digest, runtimeField, schemaField string) definitionTestInputs {
 	t.Helper()
-	dir := attachDefinitionTestResult(t, ctx, cache, srv, session, sourceField+"-context", &core.Directory{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, Dir: new(core.LazyAccessor[string, *core.Directory]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]), Lazy: &core.DirectoryScratchLazy{LazyState: core.NewLazyState()}})
+	// Its frame follows from its inputs, as Query.directory's does.
+	contextDir := &core.Directory{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, Dir: new(core.LazyAccessor[string, *core.Directory]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]), Lazy: &core.DirectoryScratchLazy{LazyState: core.NewLazyState()}}
+	dir := attachDefinitionTestCall(t, ctx, cache, srv, session, &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: sourceField + "-context", Type: dagql.NewResultCallType(contextDir.Type()), FollowsFromInputs: true}, contextDir)
 	src := attachDefinitionTestResult(t, ctx, cache, srv, session, sourceField, &core.ModuleSource{Kind: core.ModuleSourceKindDir, ModuleName: "demo", ModuleOriginalName: "demo", ContextDirectory: dir})
 	src, err := src.WithContentDigest(ctx, scoped)
 	require.NoError(t, err)

@@ -201,9 +201,9 @@ type CacheDecision struct {
 	// AdoptedMergedRoute is the route of that merge (MergeRoute).
 	AdoptedMergedRoute MergeRoute
 
-	// RunAdoptions are the entries that took another's run while the call this
-	// call executed or joined ran and was published (cache_run_adoption.go).
-	RunAdoptions []Adoption
+	// unreported is the cache's list of the entries that took another's run
+	// and that no row has named (TakeRunAdoptions).
+	unreported *unreportedAdoptions
 
 	// SelfDigest is the engine-derived structural self digest of the call.
 	// Empty for CacheOutcomeUncached, whose path skips identity derivation.
@@ -327,6 +327,22 @@ func (ev *CacheDecision) HitLoad() HitLoad {
 		return HitLoad{}
 	}
 	return HitLoad{Decoded: ev.hitLoad.decoded.Load(), Waits: ev.hitLoad.waits()}
+}
+
+// TakeRunAdoptions takes the entries that took another's run, and the steps
+// renamed above them, that no row has named yet, for the call's row to name
+// (cache_run_adoption.go), res being the call's result. Only what writes the
+// row calls it. The Cloud reads a row only where it names an entry
+// (dagger.io/cache.result.id), so the row of a call that failed, or whose
+// result is in no cache, takes none.
+func (ev *CacheDecision) TakeRunAdoptions(res AnyResult) []Adoption {
+	if ev == nil || ev.unreported == nil {
+		return nil
+	}
+	if _, ok := CacheResultNumber(res); !ok {
+		return nil
+	}
+	return ev.unreported.take()
 }
 
 // NewCacheDecision returns an empty carrier with its index sentinel set.

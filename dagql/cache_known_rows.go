@@ -1,6 +1,9 @@
 package dagql
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
 // KnownRows are the entries of an engine cache whose records one recipient,
 // the Cloud over one service connection, holds: an export carried them in
@@ -13,9 +16,19 @@ import "sync"
 // recipient's merge's to decide: it commits nothing unless every held row's
 // recipe has a live value there, with every part the export puts on the
 // row. KnownRows only chooses what to leave out.
+//
+// A known row that the recipient last got from this cache over an unrun step,
+// which is the row itself or any below it, doesn't end an export's walk: that
+// step may have run since, with no revision of the row moving, and the
+// recipient learns that from the rows below (holdTransferClosure). The row
+// being bound doesn't settle it: a step below can run after the row has, as a
+// service's command does when something first starts the service.
 type KnownRows struct {
 	mu   sync.Mutex
 	rows map[uint64]RowRevision
+	// overUnrun are the rows of rows that the recipient last got over an
+	// unrun step.
+	overUnrun map[uint64]struct{}
 }
 
 // RowRevision is an entry's revisions as an export captured it: its
@@ -28,24 +41,74 @@ type RowRevision struct {
 }
 
 // ExportedRows are the rows one export carried: in full, by number, with the
-// revisions it captured, and as held rows, by number.
+// revisions it captured, and as held rows, by number. OverUnrun are those of
+// either that it carried over an unrun step.
 type ExportedRows struct {
-	Full map[uint64]RowRevision
-	Held []uint64
+	Full      map[uint64]RowRevision
+	Held      []uint64
+	OverUnrun map[uint64]bool
 }
 
 func NewKnownRows() *KnownRows {
-	return &KnownRows{rows: map[uint64]RowRevision{}}
+	return &KnownRows{rows: map[uint64]RowRevision{}, overUnrun: map[uint64]struct{}{}}
 }
 
 // Merged records that the recipient merged the export that carried rows: its
 // full rows are known, at the revisions it captured. Its held rows were known
-// already, and stay as they were.
+// already, and stay at theirs. Each row of either is known as over an unrun
+// step where the export carried it so.
 func (k *KnownRows) Merged(rows ExportedRows) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for number, rev := range rows.Full {
 		k.rows[number] = rev
+		k.noteOverUnrunLocked(number, rows.OverUnrun[number])
+	}
+	for _, number := range rows.Held {
+		if _, ok := k.rows[number]; ok {
+			k.noteOverUnrunLocked(number, rows.OverUnrun[number])
+		}
+	}
+}
+
+func (k *KnownRows) noteOverUnrunLocked(number uint64, overUnrun bool) {
+	if overUnrun {
+		k.overUnrun[number] = struct{}{}
+	} else {
+		delete(k.overUnrun, number)
+	}
+}
+
+func (k *KnownRows) forgetLocked(number uint64) {
+	delete(k.rows, number)
+	delete(k.overUnrun, number)
+}
+
+// Received records that this cache merged a bundle of the recipient's. A row
+// becomes known where the reply shows that the recipient holds its record and
+// has heard of every run below it: the bundle carried the record, the reply
+// gives it as of this cache's value (MergedValue.Other), and every dependency
+// is shown so too. A held row of the bundle shows nothing by itself: that the
+// recipient holds an entry says nothing of the runs it has heard of below it.
+// It counts where this cache knows the entry and last sent it over no unrun
+// step.
+// reply.Values come dependencies first.
+func (k *KnownRows) Received(reply MergeReply) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	shown := make(map[uint64]bool, len(reply.Values))
+	for _, value := range reply.Values {
+		if value.Held {
+			rev, known := k.rows[value.Number]
+			_, overUnrun := k.overUnrun[value.Number]
+			shown[value.Number] = known && rev == value.Revision && !overUnrun
+			continue
+		}
+		if value.Name.Unbound || value.Other || slices.ContainsFunc(value.Deps, func(dep uint64) bool { return !shown[dep] }) {
+			continue
+		}
+		shown[value.Number] = true
+		k.rows[value.Number] = value.Revision
 	}
 }
 
@@ -56,7 +119,7 @@ func (k *KnownRows) NotMerged(rows ExportedRows) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for _, number := range rows.Held {
-		delete(k.rows, number)
+		k.forgetLocked(number)
 	}
 }
 
@@ -74,7 +137,7 @@ func (k *KnownRows) Stale(rows ExportedRows, stale []uint64) {
 	defer k.mu.Unlock()
 	for _, number := range rows.Held {
 		if named[number] {
-			delete(k.rows, number)
+			k.forgetLocked(number)
 		}
 	}
 }
@@ -83,26 +146,26 @@ func (k *KnownRows) Stale(rows ExportedRows, stale []uint64) {
 // export it merged carried res in full, and res's revisions haven't moved
 // since. A nil KnownRows knows nothing. Requires egraphMu.
 func (k *KnownRows) knowsLocked(res *sharedResult) bool {
-	if k == nil {
-		return false
-	}
-	k.mu.Lock()
-	rev, ok := k.rows[uint64(res.id)]
-	k.mu.Unlock()
-	return ok && rev == RowRevision{Replacements: res.replacements, Transfer: res.transferRevision, Dependencies: res.dependencyOwnershipRevision}
+	knows, _ := k.lookup(uint64(res.id), RowRevision{Replacements: res.replacements, Transfer: res.transferRevision, Dependencies: res.dependencyOwnershipRevision})
+	return knows
 }
 
-// knows reports whether the recipient merged entry number at rev: an export
-// it merged carried the entry in full with those revisions. A nil KnownRows
-// knows nothing.
-func (k *KnownRows) knows(number uint64, rev RowRevision) bool {
+// lookup reports whether the recipient merged entry number at rev: an export
+// it merged carried the entry in full with those revisions. sentOverUnrun
+// reports, of such a row, that the recipient last got it over an unrun step. It
+// reads both at once: another export's answer can forget the row between two
+// reads. A nil KnownRows knows nothing.
+func (k *KnownRows) lookup(number uint64, rev RowRevision) (knows, sentOverUnrun bool) {
 	if k == nil {
-		return false
+		return false, false
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	known, ok := k.rows[number]
-	return ok && known == rev
+	if known, ok := k.rows[number]; !ok || known != rev {
+		return false, false
+	}
+	_, sentOverUnrun = k.overUnrun[number]
+	return true, sentOverUnrun
 }
 
 // Len is the number of known rows.

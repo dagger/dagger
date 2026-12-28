@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -215,10 +216,27 @@ func init() {
 	})
 }
 
+// adoptTestMadeFrom is what a step that follows from self makes: a snapshot
+// that says which of self's it was made from, the same at every run.
+func adoptTestMadeFrom(c *Cache, self ObjectResult[*adoptTestValue]) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		if err := c.Evaluate(ctx, self); err != nil {
+			return "", err
+		}
+		for _, link := range partTestAppliedLinks(self) {
+			if link.Role == "snapshot" {
+				return "of-" + link.RefKey, nil
+			}
+		}
+		return "", errors.New("adopt test: the value has no snapshot")
+	}
+}
+
 // adoptTest is a server with x and y, two calls that can differ, the lazy step
-// made over either or over one of its own values, and step, which reads what
-// lazy made without running it. A call of lazy made before x and y are found
-// equal has an entry of its own.
+// made over either or over one of its own values, step, which reads what lazy made
+// without running it, and proj, a step that follows from its value and makes a part
+// of its own when it is evaluated. A call of lazy made before x and y are found equal
+// has an entry of its own.
 type adoptTest struct {
 	t     *testing.T
 	ctx   context.Context
@@ -316,6 +334,20 @@ func newAdoptTest(t *testing.T, path string) *adoptTest {
 		}).IsPersistable(),
 		NodeFunc("pure", func(ctx context.Context, _ ObjectResult[*adoptTestValue], _ struct{}) (ObjectResult[*adoptTestValue], error) {
 			return input(ctx)
+		}).IsPersistable().FollowsFromInputs(),
+		NodeFunc("proj", func(ctx context.Context, self ObjectResult[*adoptTestValue], _ struct{}) (ObjectResult[*adoptTestValue], error) {
+			made := value()
+			made.makes = adoptTestMadeFrom(c, self)
+			return NewObjectResultForCurrentCall(ctx, w.srv, made)
+		}).IsPersistable().FollowsFromInputs(),
+		// both is a following step over two values: self and the other named.
+		NodeFunc("both", func(ctx context.Context, _ ObjectResult[*adoptTestValue], _ struct{ Other ID[*adoptTestValue] }) (ObjectResult[*adoptTestValue], error) {
+			return input(ctx)
+		}).IsPersistable().FollowsFromInputs(),
+		// made is a value read out of the parent's snapshot.
+		NodeFunc("made", func(ctx context.Context, self ObjectResult[*adoptTestValue], _ struct{}) (String, error) {
+			made, err := adoptTestMadeFrom(c, self)(ctx)
+			return NewString(made), err
 		}).IsPersistable().FollowsFromInputs(),
 		// pass answers each call of it with a result another call made.
 		NodeFunc("pass", func(ctx context.Context, _ ObjectResult[*adoptTestValue], _ struct{}) (ObjectResult[*cacheTestObject], error) {

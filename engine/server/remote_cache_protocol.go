@@ -400,7 +400,7 @@ func countHeldUnneeded(bundle dagql.ValueBundle) int {
 }
 
 func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values *dagql.ExportedValues, capture time.Duration, local exportCapture, busy busyReport) []any {
-	var records, held, heldUnneeded, heldLeftOut, outputs, copied, unpredicted, lateMoved int
+	var records, held, heldUnneeded, heldLeftOut, walkedAgain, outputs, copied, unpredicted, lateMoved int
 	var keptEveryRow string
 	var chains time.Duration
 	var phases dagql.ExportPhases
@@ -410,6 +410,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		records, held, outputs, chains = len(values.Bundle.Rows), len(values.Rows.Held), len(values.Bundle.Outputs), values.ChainTime
 		heldUnneeded = countHeldUnneeded(values.Bundle)
 		heldLeftOut = values.LeftOutHeld
+		walkedAgain = values.WalkedAgain
 		keptEveryRow = values.KeptEveryRow
 		copied, unpredicted, lateMoved = values.CopiedRows, values.UnpredictedLinks, values.LateMoved
 		carried = countCarriedContentPreferred(values.Bundle.Rows)
@@ -448,6 +449,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		"held", held,
 		"held_unneeded", heldUnneeded,
 		"held_left_out", heldLeftOut,
+		"walked_again", walkedAgain,
 		"outputs", outputs,
 		"capture", capture,
 		"chains", chains,
@@ -677,17 +679,13 @@ func (a *RemoteCacheAdapter) merge(ctx context.Context, name, ident string, look
 	return reply, priorityWait, err
 }
 
-// knowMerged adds the rows a committed merge landed on to known: the
-// service holds the records it sent.
+// knowMerged adds to known the rows a committed merge shows the service to
+// hold (dagql.KnownRows.Received).
 func knowMerged(known *dagql.KnownRows, reply dagql.MergeReply) {
 	if known == nil {
 		return
 	}
-	rows := dagql.ExportedRows{Full: make(map[uint64]dagql.RowRevision, len(reply.Values))}
-	for _, value := range reply.Values {
-		rows.Full[value.Number] = value.Revision
-	}
-	known.Merged(rows)
+	known.Received(reply)
 }
 
 // CheckRestorePart checks a part of a set file for its merge ahead of it

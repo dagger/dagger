@@ -642,7 +642,7 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 	if state, ok := ev.ResultState(context.WithoutCancel(ctx), res); ok {
 		attrs = append(attrs, cacheStateAttrs(state)...)
 	}
-	attrs = append(attrs, dagql.AdoptionAttrs(ev.RunAdoptions)...)
+	attrs = append(attrs, dagql.AdoptionAttrs(ev.TakeRunAdoptions(res))...)
 	// After the state's read, so that its wait is among the hit's.
 	return appendHitAttrs(attrs, ev)
 }

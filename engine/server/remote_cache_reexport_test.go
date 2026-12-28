@@ -149,6 +149,8 @@ func TestRemoteCacheAdapterReexportLeavesOutTheCloudsOffers(t *testing.T) {
 	var root dagql.AnyResult
 	for i := range reexportTestRows {
 		row, _ := seed.publishFile(t, fmt.Sprint("row-", i), root)
+		// The Cloud stores a part only of a step that ran.
+		require.NoError(t, seed.cache.Evaluate(seed.ctx, row))
 		root = row
 	}
 	export := func(adapter *RemoteCacheAdapter, number uint64) *dagql.ValueBundle {

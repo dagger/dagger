@@ -762,10 +762,10 @@ type Restored struct {
 // are set when Entries is, and empty when no entry has a complete part.
 //
 // Adopted are the engine's entries that took a run as the file's parts merged.
-// They are set whether or not the file is Complete, because the service may hear
-// of them in no other way. Others are the entries of Entries that may not hold
-// the value of the record that landed on them, and are set when Entries is: every
-// other entry of Entries holds it.
+// They are set whether or not the file is Complete, and the engine's next spans
+// name them too. Others are the entries of Entries that may not hold the value of
+// the record that landed on them, and are set when Entries is: every other entry
+// of Entries holds it.
 //
 // With Already, all five are what this engine process's merge of the file
 // answered, on this connection or an earlier one.

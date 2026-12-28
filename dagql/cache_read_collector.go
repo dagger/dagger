@@ -1192,11 +1192,11 @@ var readNullAnswer = digest.FromString("dagger.read-null").String()
 
 // readAnswer is the digest of the class a result stands for as the answer of a
 // read. An object stands for the class its entry is in, named by the entry's
-// recipe digest, as a term of the cache names an input: a content digest, a
-// manifest digest or the recipe digest of another result of the class is the
-// same class, whichever of them a record names it by. A value stands for what
-// it is, as a class that every call that returns it joins. A value that is
-// neither has no answer: an error.
+// V, as a term of the cache names an input: two runs of one call have one
+// recipe digest and two values. A content digest or a manifest digest of the
+// class is the same class, whichever of them a record names it by. A value
+// stands for what it is, as a class that every call that returns it joins. A
+// value that is neither has no answer: an error.
 func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
 	if res == nil {
 		return readNullAnswer, nil
@@ -1211,6 +1211,10 @@ func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
 		if shared.id == 0 {
 			return "", errors.New("the object has no entry")
 		}
+		if value := shared.storedValue(); value != "" {
+			return value.String(), nil
+		}
+		// its V is its recipe digest
 		dig, err := recipeDigestForCachedResult(c, shared.id, map[sharedResultID]struct{}{})
 		if err != nil {
 			return "", err
@@ -1561,8 +1565,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// the cache holds as interchangeable. A frontier read agrees when its
 		// answers are equal, and a read that returned an object, or a call that
 		// derives or hands one through, agrees when the entries of the two are
-		// one class in the graph: the answer of an object is the recipe digest
-		// of its entry, and two entries of a class have two. A value that was
+		// one class in the graph: the answer of an object is the V of its
+		// entry, and two entries of a class can have two. A value that was
 		// read differently is two reads, whatever the graph says of the entries
 		// (two calls with one step key take results of one class, so their
 		// entries are of one whatever they returned), and so is an effect whose

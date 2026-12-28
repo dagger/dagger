@@ -203,6 +203,10 @@ func (capture *HeldCapturedClosure) neededRows(outputs []resolvedOutput, entries
 	}
 	for i, row := range capture.order {
 		if row.held {
+			// A row last sent over an unrun step, and bound now, goes once
+			// more: a later export's walk ends at it again once nothing
+			// below it is unrun (holdTransferClosure).
+			needed[i] = needed[i] || row.sentOverUnrun && !row.unbound
 			continue
 		}
 		needed[i] = true

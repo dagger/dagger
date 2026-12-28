@@ -206,7 +206,7 @@ func TestMergeGivesNoRunItCannotBackWithParts(t *testing.T) {
 			// the replaced value was released.
 			was := own.cacheSharedResult().wasName()
 			require.NotEmpty(t, was)
-			require.Contains(t, reply.Adopted, Adoption{Number: uint64(b.id(own)), Value: run.Value(), Was: was})
+			require.Contains(t, reply.Adopted, Adoption{Number: uint64(b.id(own)), Value: run.Value(), Was: was, Run: &run})
 		})
 	}
 }

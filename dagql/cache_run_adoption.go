@@ -22,6 +22,11 @@ import (
 // call: when its inputs are found equal to the other's (congruence), or when
 // the other's step has run.
 //
+// Only the cache that would run a step decides which run it takes. So the
+// service, which runs none, keeps its record of a step that hasn't run under the
+// V that the sending engine gives it, until that engine names the run that it
+// took (Adoption.Run).
+//
 // The entry keeps the V it was made with as its own name, and so do the
 // following steps above it (entryName). A digest finds an entry only if a call
 // with that key was answered with the entry, so what was asked over the entry
@@ -165,7 +170,7 @@ func (c *Cache) adoptRunLocked(ctx context.Context, res, source *sharedResult) b
 	c.noteSavedEntryLocked(res.id)
 	c.pendingRenames = append(c.pendingRenames, res.id)
 	c.renamesPending.Store(true)
-	noteAdoption(ctx, Adoption{Number: uint64(res.id), Replacements: res.replacements, Value: value, Was: was})
+	c.noteAdoption(ctx, Adoption{Number: uint64(res.id), Replacements: res.replacements, Value: value, Was: was, Run: savedRunLocked(res)})
 	slog.DebugContext(ctx, "cache entry adopted a run", "entry", uint64(res.id), "from", uint64(source.id))
 	c.graph.Join(value, had, c.clockNow().Unix())
 	return true
@@ -311,9 +316,9 @@ func (res *sharedResult) followsLocked() bool {
 }
 
 // renameEntry derives the K of res, a following step, anew, and gives res that
-// V. Where res is bound it is noted with those that took a run
-// (Cache.renamedSteps): it may have no row of its own after this to say what
-// it holds, and was made with.
+// V. It is noted with those that took a run (Cache.unreported), bound or not:
+// it may have no row of its own after this to say what it holds, and what was
+// asked over the V it held until now is found by nothing else.
 func (c *Cache) renameEntry(ctx context.Context, res *sharedResult) error {
 	frame := res.loadResultCall()
 	if frame == nil {
@@ -347,16 +352,17 @@ func (c *Cache) renameEntry(ctx context.Context, res *sharedResult) error {
 	if len(c.currentKeysLocked(res.id)) > 0 && c.currentEntryForRecipeLocked(key) == nil {
 		c.indexRecipeLocked(key, res)
 	}
-	if res.wasName() != "" && !c.unboundLocked(res, map[sharedResultID]bool{}) {
-		c.renamedSteps.add(Adoption{Number: uint64(res.id), Replacements: res.replacements, Value: key, Was: was})
-	}
+	c.unreported.add(Adoption{
+		Number: uint64(res.id), Replacements: res.replacements, Value: key, Was: was,
+		Unbound: c.unboundLocked(res, map[sharedResultID]bool{}),
+	})
 	return nil
 }
 
 // Adoption is an entry that took another's run, or follows from one that did.
-// The row of the call or lazy evaluation that caused it names it
-// (CacheDecision.RunAdoptions), since an entry that takes a run and is never
-// evaluated has no row of its own to say so.
+// The span of a call or of a lazy evaluation names it (CacheDecision.TakeRunAdoptions),
+// since an entry that takes a run and is never evaluated has no span of its own to
+// say so.
 type Adoption = protocol.Adoption
 
 // AdoptionAttrs are the span attributes that name the entries that took runs
@@ -372,7 +378,7 @@ func AdoptionAttrs(adoptions []Adoption) []attribute.KeyValue {
 	return []attribute.KeyValue{attribute.StringSlice(telemetryattrs.CacheRunAdoptersAttr, named)}
 }
 
-// adoptionList collects the entries that take runs under one context.
+// adoptionList is a list of adoptions, oldest first.
 type adoptionList struct {
 	// mu guards list. It is a leaf.
 	mu   sync.Mutex
@@ -388,13 +394,13 @@ func withAdoptions(ctx context.Context) (context.Context, *adoptionList) {
 	return context.WithValue(ctx, adoptionListKey{}, list), list
 }
 
-// noteAdoption adds adoption to the list ctx collects on, if it has one.
-func noteAdoption(ctx context.Context, adoption Adoption) {
-	list, _ := ctx.Value(adoptionListKey{}).(*adoptionList)
-	if list == nil {
-		return
+// noteAdoption adds adoption to those no row has named yet, and to the list ctx
+// collects on, where it has one: a merge's reply names its commit's too.
+func (c *Cache) noteAdoption(ctx context.Context, adoption Adoption) {
+	c.unreported.add(adoption)
+	if list, _ := ctx.Value(adoptionListKey{}).(*adoptionList); list != nil {
+		list.add(adoption)
 	}
-	list.add(adoption)
 }
 
 func (l *adoptionList) add(adoption Adoption) {
@@ -403,14 +409,54 @@ func (l *adoptionList) add(adoption Adoption) {
 	l.list = append(l.list, adoption)
 }
 
-// withRenamedSteps is taken with the steps renamed above entries that took
-// runs that no row has named yet (renameEntry), for a row or a reply to name
-// with them. It empties the cache's list of them.
-func (c *Cache) withRenamedSteps(taken []Adoption) []Adoption {
-	c.renamedSteps.mu.Lock()
-	defer c.renamedSteps.mu.Unlock()
-	taken = append(taken, c.renamedSteps.list...)
-	c.renamedSteps.list = nil
+const (
+	// maxRowAdoptions bounds what one row names; the rest wait for the next.
+	maxRowAdoptions = 512
+	// maxUnreportedAdoptions bounds what waits for a row, on an engine that
+	// writes none for long.
+	maxUnreportedAdoptions = 16384
+)
+
+// unreportedAdoptions are the adoptions no row has named yet: the entries that
+// took runs, and the steps renamed above them. One that is dropped costs hits.
+// Only an engine has any.
+type unreportedAdoptions struct {
+	adoptionList
+	// noted counts all that were added and dropped those a full list lost,
+	// both under mu.
+	noted, dropped int
+}
+
+// counts is how many adoptions were noted, how many of them a full list
+// dropped, and how many wait for a row: the rest have been named on one.
+func (u *unreportedAdoptions) counts() (noted, dropped, waiting int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.noted, u.dropped, len(u.list)
+}
+
+// add adds adoption, dropping the older half of a full list.
+func (u *unreportedAdoptions) add(adoption Adoption) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.list) >= maxUnreportedAdoptions {
+		u.list = slices.Delete(u.list, 0, maxUnreportedAdoptions/2)
+		u.dropped += maxUnreportedAdoptions / 2
+	}
+	u.list = append(u.list, adoption)
+	u.noted++
+}
+
+// take removes and returns the oldest of the list that one row may name.
+func (u *unreportedAdoptions) take() []Adoption {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	n := min(len(u.list), maxRowAdoptions)
+	if n == 0 {
+		return nil
+	}
+	taken := slices.Clone(u.list[:n])
+	u.list = slices.Delete(u.list, 0, n)
 	return taken
 }
 

@@ -1332,6 +1332,7 @@ func TestRestoreOfAFileMergedWholeOnAnEarlierConnectionAnswersItsEntries(t *test
 		// The second part's record lands on an entry of another run.
 		if part.Rows[0].Number == 2 {
 			reply.Values[0].Other, reply.Values[0].V = true, "xxh3:4567"
+			reply.Values[0].Name.Was = "xxh3:89ab"
 		}
 		// Each part's merge has an entry of the engine's take a run.
 		reply.Adopted = []dagql.Adoption{{Number: 100 + part.Rows[0].Number, Value: "xxh3:0123"}}
@@ -1346,7 +1347,7 @@ func TestRestoreOfAFileMergedWholeOnAnEarlierConnectionAnswersItsEntries(t *test
 	require.Equal(t, protocol.EntryNumbers{10, 20}, first.Entries)
 	adopted := []dagql.Adoption{{Number: 101, Value: "xxh3:0123"}, {Number: 102, Value: "xxh3:0123"}}
 	require.Equal(t, adopted, first.Adopted)
-	others := []protocol.OtherValue{{Number: 20, EntryName: protocol.EntryName{Value: "xxh3:4567"}}}
+	others := []protocol.OtherValue{{Number: 20, EntryName: protocol.EntryName{Value: "xxh3:4567", Was: "xxh3:89ab"}}}
 	require.Equal(t, others, first.Others)
 	nextReport(t, adapter)
 
@@ -1945,12 +1946,16 @@ func TestRestoreFileNamesAnEarlierPartsRecordByItsEntry(t *testing.T) {
 	// A record carried again stands as its later copy landed.
 	f.noteEntries(
 		dagql.ValueBundle{Rows: []dagql.TransferredValue{{Ordinal: 1, Number: 14}}},
-		dagql.MergeReply{Values: []dagql.MergedValue{{Ordinal: 1, Number: 43, Replacements: 1, Other: true, V: "xxh3:4567"}}},
+		// The entry took a run before this merge, which adopts nothing, and
+		// has restarted since, which keeps no Was: its count and the run's
+		// name are all that say which record the run is for.
+		dagql.MergeReply{Values: []dagql.MergedValue{{Ordinal: 1, Number: 43, Replacements: 1, Other: true, V: "xxh3:4567",
+			Name: dagql.RowName{EntryName: protocol.EntryName{Value: "xxh3:4567", Run: &dagql.RunName{Cache: "c", Number: 7, Replacements: 3}}}}}},
 	)
 	held, ok = f.heldAs(14)
 	require.True(t, ok)
 	require.Equal(t, dagql.PlacedRow{Number: 43, Replacements: 1, Other: true}, held)
-	require.Equal(t, []protocol.OtherValue{{Number: 43, Replacements: 1, EntryName: protocol.EntryName{Value: "xxh3:4567"}}}, f.others())
+	require.Equal(t, []protocol.OtherValue{{Number: 43, Replacements: 1, EntryName: protocol.EntryName{Value: "xxh3:4567", Run: &dagql.RunName{Cache: "c", Number: 7, Replacements: 3}}}}, f.others())
 	_, ok = f.heldAs(15)
 	require.False(t, ok, "its record landed nowhere")
 	_, ok = f.heldAs(16)

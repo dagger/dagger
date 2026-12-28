@@ -654,7 +654,8 @@ func TestTwoRunsOfAStepNeverMix(t *testing.T) {
 	// It is sent what a made of its file, but for a's look. Its step takes a's run, and the
 	// copy is a's too. What it was asked before is answered by the same entries.
 	reply := c.merge(store, store.numberOf(a.c, ofA.text))
-	require.Contains(t, reply.Adopted, Adoption{Number: rowNumber(step), Value: heldRowTestV(t, a.c, ofA.step), Was: c.ownRun(step).Value()})
+	run := a.ownRun(ofA.step)
+	require.Contains(t, reply.Adopted, Adoption{Number: rowNumber(step), Value: run.Value(), Was: c.ownRun(step).Value(), Run: &run})
 	require.Equal(t, heldRowTestV(t, a.c, ofA.copied), heldRowTestV(t, c.c, copied))
 	require.Equal(t, c.id(step), c.id(c.selectIn(early, c.selectIn(early, nil, "source"), "step")))
 	require.Equal(t, c.id(copied), c.id(c.selectIn(early, step, "copy")))

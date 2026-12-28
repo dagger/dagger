@@ -520,12 +520,13 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		// an op of the merge's, and the steps of the commit as ops of its own.
 		steps.record(ctx, locked, reply.CommitHold, commit.rows, commit.kept)
 		// Releasing a replaced value can let its entry, and so others of
-		// its call, take a run: the reply reports those too.
+		// its call, take a run: the reply reports those too. The steps renamed
+		// above them wait for a span: a reply names no join that only what was
+		// asked here could use.
 		err = finish(commitCtx)
 		if reply.Adopted = adoptions.taken(); len(reply.Adopted) > 0 {
 			c.nameAdopted(commitCtx, &reply)
 		}
-		reply.Adopted = c.withRenamedSteps(reply.Adopted)
 		if c.testAfterTransferCommit != nil {
 			c.testAfterTransferCommit()
 		}
@@ -557,8 +558,9 @@ type MergeReply struct {
 	// observations.
 	Generation         uint64
 	EngineTimeUnixNano int64
-	// Adopted are the entries that took a run during the commit, which the
-	// Cloud may hear of no other way.
+	// Adopted are the entries that took a run during the commit. The spans that
+	// follow name them too (CacheDecision.TakeRunAdoptions), and name the steps
+	// renamed above them, which this doesn't.
 	Adopted []Adoption
 	// Committed reports that the merge changed the cache. A committed merge
 	// can still return an error, from releasing a replaced value after the
@@ -659,6 +661,8 @@ type MergedValue struct {
 	// (protocol.RestoredFile.Others).
 	Other bool
 	V     digest.Digest
+	// Held reports that the record was a held row (KnownRows.Received).
+	Held bool
 }
 
 // MergedRoot is one root of the bundle: its target and retention, or expired.
@@ -877,6 +881,7 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 	if err != nil {
 		return nil, err
 	}
+	dropDigestsOverUnbound(bundle)
 	chains, err := c.embedMergedParts(&bundle, checked.values)
 	if err != nil {
 		return nil, err
@@ -903,6 +908,73 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 	prep.calls = prepareMergedCalls(prep.bundle.Calls, prep.bundle.InputDigests)
 	prep.reads, prep.returned = c.prepareMergedReads(prep.bundle)
 	return prep, nil
+}
+
+// dropDigestsOverUnbound takes the digests of what a result holds, which join it
+// with others (withoutContentJoins), from each record, and each call, of a result
+// that had an unbound entry among its dependencies where the record was made. Such
+// a digest may count that dependency by the V of a run that hadn't happened, which
+// only the cache that made the record knows. This cache can give the dependency
+// another run, and the digest would then join this result with what that cache
+// later makes over that V.
+func dropDigestsOverUnbound(bundle ValueBundle) {
+	rows := make(map[TransferOrdinal]*TransferredValue, len(bundle.Rows))
+	for i := range bundle.Rows {
+		rows[bundle.Rows[i].Ordinal] = &bundle.Rows[i]
+	}
+	unbound := make(map[TransferOrdinal]bool, len(bundle.Rows))
+	var isUnbound func(TransferOrdinal) bool
+	isUnbound = func(ordinal TransferOrdinal) bool {
+		if answer, asked := unbound[ordinal]; asked {
+			return answer
+		}
+		unbound[ordinal] = false
+		answer := false
+		switch row := rows[ordinal]; {
+		case row == nil:
+		case row.Held != nil:
+			answer = row.Held.Unbound
+		case row.Record.Call.canDiffer():
+			answer = row.Run == nil
+		default:
+			answer = slices.ContainsFunc(row.Deps, isUnbound)
+		}
+		unbound[ordinal] = answer
+		return answer
+	}
+	overUnbound := func(ordinal TransferOrdinal) bool {
+		row := rows[ordinal]
+		return row != nil && slices.ContainsFunc(row.Deps, isUnbound)
+	}
+	for i := range bundle.Rows {
+		row := &bundle.Rows[i]
+		if row.Record.Call == nil || !overUnbound(row.Ordinal) {
+			continue
+		}
+		extras := row.Record.Call.ExtraDigests
+		// Those that the service learned later are of the same kind.
+		row.Contents = slices.DeleteFunc(row.Contents, func(content digest.Digest) bool { return !findsOnly(extras, content) })
+		row.Record.Call.ExtraDigests = withoutContentJoins(extras)
+	}
+	for i := range bundle.Calls {
+		if kept := &bundle.Calls[i]; overUnbound(kept.Value) {
+			kept.Extras = withoutContentJoins(kept.Extras)
+		}
+	}
+}
+
+// withoutContentJoins returns extras less the digests of what a result holds
+// that join it with others. One that only finds the result (findsOnly), as a
+// module's implementation-scoped digest does, joins nothing and is kept.
+func withoutContentJoins(extras []call.ExtraDigest) []call.ExtraDigest {
+	all := slices.Clone(extras)
+	return slices.DeleteFunc(extras, func(extra call.ExtraDigest) bool {
+		switch extra.Label {
+		case call.ExtraDigestLabelContent, call.ExtraDigestLabelReplacedContent:
+			return !findsOnly(all, extra.Digest)
+		}
+		return false
+	})
 }
 
 // prepareCheckedValueMerge is the rest of a merge's preparation
@@ -3739,6 +3811,7 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 		// Where the commit had an entry take a run, the steps above it are named
 		// again once renamed (nameAdopted).
 		value.Name = c.nameLocked(res, unbound)
+		value.Held = row.Held != nil
 		if commit.otherValue(row, value.Name, others) {
 			others[uint64(row.Ordinal)] = true
 			value.setOtherLocked(res)

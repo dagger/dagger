@@ -1760,3 +1760,79 @@ func TestCacheCrossSessionOwnRetryJoinsARunOfItsSessionThatStartedMeanwhile(t *t
 	assert.Equal(t, int32(2), f.callbacks.Load(), "the failed run, and one run of the session")
 	f.releaseSessions("a", "b")
 }
+
+// A call over another run of its input is another call, though both have one
+// recipe: it joins no run of a call over this one.
+func TestACallJoinsNoRunOfACallOverAnotherRunOfItsInput(t *testing.T) {
+	t.Parallel()
+
+	baseCtx := cacheTestContext(t.Context())
+	c, err := NewCache(baseCtx, "", nil, nil)
+	assert.NilError(t, err)
+	srv := cacheTestServer(t)
+	var steps, uses atomic.Int32
+	using, finish := make(chan struct{}), make(chan struct{})
+	Fields[cacheTestQuery]{
+		NodeFunc("step", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (ObjectResult[*cacheTestObject], error) {
+			return NewObjectResultForCurrentCall(ctx, srv, &cacheTestObject{Value: int(steps.Add(1))})
+		}),
+	}.Install(srv)
+	Fields[*cacheTestObject]{
+		// The first use is still running when the second is called.
+		NodeFunc("use", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			if uses.Add(1) == 1 {
+				close(using)
+				<-finish
+			}
+			return NewInt(self.Self().Value), nil
+		}),
+	}.Install(srv)
+
+	sessions := []context.Context{
+		ContextWithCache(cacheTestSessionContext(baseCtx, "session-1"), c),
+		ContextWithCache(cacheTestSessionContext(baseCtx, "session-2"), c),
+	}
+	// Each session holds a run of the step of its own: the first's result has
+	// expired by the time the second runs it.
+	stepped := make([]ObjectResult[*cacheTestObject], len(sessions))
+	for i, ctx := range sessions {
+		assert.NilError(t, srv.Select(ctx, srv.Root(), &stepped[i], Selector{Field: "step"}))
+		stepped[i].cacheSharedResult().expiresAtUnix = time.Now().Add(-time.Hour).Unix()
+	}
+	assert.Equal(t, int32(2), steps.Load())
+
+	use := func(i int) (int, error) {
+		var got Int
+		err := srv.Select(sessions[i], stepped[i], &got, Selector{Field: "use"})
+		return int(got), err
+	}
+	type outcome struct {
+		value int
+		err   error
+	}
+	first := make(chan outcome, 1)
+	go func() {
+		value, err := use(0)
+		first <- outcome{value, err}
+	}()
+	<-using
+	second := make(chan outcome, 1)
+	go func() {
+		value, err := use(1)
+		second <- outcome{value, err}
+	}()
+	// A second use that joined the first's run would end only with it.
+	var got outcome
+	select {
+	case got = <-second:
+	case <-time.After(30 * time.Second):
+		close(finish)
+		t.Fatal("the second use waits for the first's run")
+	}
+	close(finish)
+	assert.NilError(t, got.err)
+	assert.Equal(t, stepped[1].Self().Value, got.value)
+	out := <-first
+	assert.NilError(t, out.err)
+	assert.Equal(t, stepped[0].Self().Value, out.value)
+}

@@ -1459,3 +1459,23 @@ func TestOfferOutcomeOf(t *testing.T) {
 	_, err := offerOutcomeOf(dagql.OfferOutcome(200))
 	require.Error(t, err)
 }
+
+// A merge can land on an entry that took a run before it, of which the service
+// may not have heard: the reply adopts nothing, and the entry's name says which
+// run it took.
+func TestRemoteCacheAdapterNamesTheRunAMergeTargetTookBefore(t *testing.T) {
+	t.Parallel()
+	adapter := newTestRemoteCacheAdapter(t, newGCTestCache(t))
+	run := dagql.RunName{Cache: "c", Number: 7, Replacements: 1}
+	adapter.mergeValues = func(context.Context, dagql.ValueBundle, dagql.MergeSource) (dagql.MergeReply, error) {
+		return dagql.MergeReply{Generation: 4, Committed: true, Values: []dagql.MergedValue{{Ordinal: 1, Number: 3,
+			Name: dagql.RowName{EntryName: protocol.EntryName{Value: "xxh3:4567", Was: "xxh3:89ab", Run: &run}}}}}, nil
+	}
+	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{}, nil)
+	require.NoError(t, err)
+	require.Empty(t, merged.Adopted)
+	require.Len(t, merged.Values, 1)
+	require.Equal(t, digest.Digest("xxh3:4567"), merged.Values[0].Value)
+	require.Equal(t, digest.Digest("xxh3:89ab"), merged.Values[0].Was)
+	require.Equal(t, &run, merged.Values[0].Run)
+}

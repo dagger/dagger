@@ -31,6 +31,12 @@ type LazyOperationInvocation interface {
 	Release(context.Context) error
 }
 
+// LazyOperationStepInput is a saved operation that knows the input its step
+// copies from without evaluating it, or nil where its step copies from none.
+// The operation runs on a value of its own, with no PartHost, so the cache
+// settles that input before it runs the step (PartHost.SettleStepInput).
+type LazyOperationStepInput interface{ StepCopiesFrom() AnyResult }
+
 func (c *Cache) partDecodeContext(ctx context.Context, row *sharedResult, record PersistedRecord) *PersistDecodeContext {
 	return NewPersistDecodeContext(CurrentDagqlServer(ctx), uint64(row.id), record.Call).WithSnapshotRoles(record.SnapshotLinks)
 }
@@ -714,6 +720,9 @@ func (c *Cache) runLazyOperationDecision(ctx context.Context, res AnyResult, add
 			// No source could supply the part: it is computed here.
 			wcprof.Fact(ctx, 0, "part.no_source", uint64(row.id))
 			c.logPartWithoutSource(ctx, row, address, route, record, scan.NoSource)
+			if err := c.settleSavedStepInput(ctx, row, invocation, original); err != nil {
+				return err
+			}
 			if err := invocation.Run(ctx); err != nil {
 				return err
 			}
@@ -735,6 +744,22 @@ func (c *Cache) runLazyOperationDecision(ctx context.Context, res AnyResult, add
 		}
 		return partRefused("decision: both scans refused")
 	}})
+}
+
+// settleSavedStepInput settles, before a saved operation runs row's step, the
+// input the step copies from (LazyOperationStepInput), as a step run on the
+// attached value does (PartHost.SettleStepInput). A copy, and a group below an
+// output, run no step of row's own.
+func (c *Cache) settleSavedStepInput(ctx context.Context, row *sharedResult, invocation LazyOperationInvocation, original *OriginalPermit) error {
+	step, ok := invocation.(LazyOperationStepInput)
+	if !ok || original.copies || len(original.group.OutputPath) != 0 {
+		return nil
+	}
+	input := step.StepCopiesFrom()
+	if input == nil {
+		return nil
+	}
+	return c.settleStepInput(ctx, row, input)
 }
 
 // noteOperationRan records that res ran some of its step by its saved

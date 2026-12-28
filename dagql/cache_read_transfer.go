@@ -28,8 +28,8 @@ import (
 // A term names its classes by number, which no other cache's numbers stand
 // for. A class travels as digests, which the recipient puts in a class of its
 // own: a call is found by the digests of its answers (readTermsForDigestsLocked),
-// and the digest of an answer, the recipe digest of its entry (readAnswer), is
-// in the class from the first of them. What a class holds
+// and the digest of an answer that is an object, the V of its entry
+// (readAnswer), is in the class from the first of them. What a class holds
 // besides digests, its entries, is not a part of what a record means: a
 // record whose entries have gone is found as one whose entries are there
 // (restoreReadIndexLocked keeps the classes that no entry holds).
