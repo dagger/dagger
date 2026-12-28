@@ -1,0 +1,95 @@
+"""
+Dagger release targets.
+"""
+type Dagger {
+  """
+  Operating systems for which we publish the CLI.
+  """
+  pub operatingSystems: OperatingSystems! {
+    let platforms = cliDev.releasePlatforms
+    OperatingSystems(names: platforms.map { p => p.split("/")[0]! }.uniq, platforms: platforms)
+  }
+
+  """
+  Check that the CLI matrix covers exactly the published platforms.
+  """
+  pub cliPlatforms: Void @check {
+    let systems = operatingSystems
+    let actual = systems.names.flatMap { os =>
+      let arches = systems.get(os).architectures
+      arches.names.map { arch => `${arches.get(arch).cli.platform}` }
+    }
+    let expected = cliDev.releasePlatforms
+    if (actual.sort != expected.sort) {
+      raise "CLI matrix has ${actual.join(", ")}, expected ${expected.join(", ")}"
+    }
+    null
+  }
+}
+
+type OperatingSystems @collection {
+  pub names: [String!]! @keys
+  let platforms: [String!]!
+
+  get(os: String!): OS! @get {
+    # Keep the variant in the architecture key, for example arm/v7.
+    let prefix = os + "/"
+    let arches = platforms.filter { p => p.hasPrefix(prefix) }.map { p => p.trimPrefix(prefix) }
+    OS(name: os, arches: arches)
+  }
+}
+
+type OS {
+  pub name: String!
+  let arches: [String!]!
+
+  """
+  Architectures available for this operating system.
+  """
+  pub architectures: Architectures! {
+    Architectures(os: name, names: arches)
+  }
+}
+
+type Architectures @collection {
+  let os: String!
+  pub names: [String!]! @keys
+
+  get(arch: String!): Arch! @get {
+    Arch(platform: (os + "/" + arch) :: Platform!)
+  }
+}
+
+type Arch {
+  pub platform: Platform!
+
+  """
+  Run dagger list dagger-clis -a to see all CLI targets.
+  Use dagger api call --dagger-os darwin --dagger-arch arm64 cli binary -o ./dagger
+  to export one executable. Use archive in place of binary for the release archive.
+  """
+  pub cli: CLI! {
+    CLI(platform: platform)
+  }
+}
+
+"""
+Dagger CLI binaries and archives by operating system and architecture.
+"""
+type CLI {
+  pub platform: Platform!
+
+  """
+  Build the Dagger CLI executable.
+  """
+  pub binary: File! {
+    cliDev.binary(platform: platform)
+  }
+
+  """
+  Package the executable and license as .zip for Windows or .tar.gz for other systems.
+  """
+  pub archive: File! {
+    cliDev.archive(platform: platform)
+  }
+}

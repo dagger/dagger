@@ -9,6 +9,9 @@ source = ".dagger/modules/cli-dev"
 # registries.
 check.skip = ["release-dry-run"]
 
+[modules.dagger]
+source = ".dagger/modules/dagger"
+
 [modules.dev]
 source = ".dagger/modules/dev"
 
@@ -227,6 +230,10 @@ source = "github.com/vito/agents/committer"
 module = "dang-sdk"
 
 [sdks.dang.scopes.".dagger/modules/changie"]
+is-module = true
+
+[sdks.dang.scopes.".dagger/modules/dagger"]
+clients = ["./.dagger/modules/cli-dev"]
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/dotnet-client-dev"]

@@ -32,6 +32,12 @@ type Entrypoint implements ModuleEntrypoint {
     [
       typeDef.withObject("CliDev", description: "Develop the Dagger CLI", sourceMap: sourceMap("main.go", 104, 6))
         .withFunction(
+          function("Archive", typeDef.withObject("File"))
+            .withDescription("Package one CLI binary and its license in the release archive format.")
+            .withSourceMap(sourceMap("release_artifacts.go", 162, 1))
+            .withArg("platform", typeDef.withScalar("Platform"), sourceMap: sourceMap("release_artifacts.go", 162, 28))
+        )
+        .withFunction(
           function("Binary", typeDef.withObject("File"))
             .withDescription("Build the dagger CLI binary for a single platform")
             .withSourceMap(sourceMap("main.go", 116, 1))
@@ -78,6 +84,11 @@ type Entrypoint implements ModuleEntrypoint {
             .withDescription("Verify that the CLI builds without actually publishing anything")
             .withSourceMap(sourceMap("publish.go", 181, 1))
             .withCheck
+        )
+        .withFunction(
+          function("ReleasePlatforms", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)))
+            .withDescription("Platforms for which we publish the CLI.")
+            .withSourceMap(sourceMap("release_artifacts.go", 153, 1))
         )
         .withField("Version", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 105, 2))
         .withField("Tag", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 106, 2))

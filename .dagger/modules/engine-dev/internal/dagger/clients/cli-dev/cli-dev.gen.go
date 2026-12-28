@@ -32,6 +32,14 @@ func (r *CLIDev) WithGraphQLQuery(q *querybuilder.Selection) *CLIDev {
 	}
 }
 
+// Package one CLI binary and its license in the release archive format.
+func (r *CLIDev) Archive(platform Platform) *File { // cli-dev (../../release_artifacts.go:162:1)
+	q := r.query.Select("archive")
+	q = q.Arg("platform", platform)
+
+	return new(File).WithGraphQLQuery(q)
+}
+
 // CLIDevBinaryOpts contains options for CLIDev.Binary
 type CLIDevBinaryOpts struct {
 	Platform Platform // cli-dev (../../main.go:118:2)
@@ -231,6 +239,16 @@ func (r *CLIDev) ReleaseDryRun() *Check { // cli-dev (../../publish.go:181:1)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)
+}
+
+// Platforms for which we publish the CLI.
+func (r *CLIDev) ReleasePlatforms(ctx context.Context) ([]string, error) { // cli-dev (../../release_artifacts.go:153:1)
+	q := r.query.Select("releasePlatforms")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 func (r *CLIDev) Tag(ctx context.Context) (string, error) { // cli-dev (../../main.go:106:2)
