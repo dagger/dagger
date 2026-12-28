@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -447,11 +448,6 @@ type Dump struct {
 }
 
 func (d *Dump) DumpID(out *termenv.Output, id *call.ID) error {
-	if id.Receiver() != nil {
-		if err := d.DumpID(out, id.Receiver()); err != nil {
-			return err
-		}
-	}
 	dag, err := id.ToProto()
 	if err != nil {
 		return err
@@ -461,13 +457,35 @@ func (d *Dump) DumpID(out *termenv.Output, id *call.ID) error {
 	if recipe := dag.GetRecipe(); recipe != nil {
 		maps.Copy(db.Calls, recipe.CallsByDigest)
 	}
-	r := newRenderer(db, -1, dagui.FrontendOpts{}, true)
-	if d.Newline != "" {
-		r.newline = d.Newline
+
+	// One line per selector of the receiver chain, root first. An element of
+	// a list is one selector with the list call, .items[2], so the chain
+	// skips the list call it indexes.
+	var chain []*callpbv1.Call
+	seen := map[string]bool{}
+	for frame := id.Call(); frame != nil && !seen[frame.Digest]; {
+		seen[frame.Digest] = true
+		chain = append(chain, frame)
+		recv := db.SelectorOf(frame).Receiver
+		if recv == "" {
+			break
+		}
+		frame = db.Calls[recv]
 	}
-	err = r.renderCall(out, nil, id.Call(), d.Prefix, true, 0, false, nil, false)
-	fmt.Fprint(out, r.newline)
-	return err
+	slices.Reverse(chain)
+
+	for _, frame := range chain {
+		r := newRenderer(db, -1, dagui.FrontendOpts{}, true)
+		if d.Newline != "" {
+			r.newline = d.Newline
+		}
+		err := r.renderCall(out, nil, frame, d.Prefix, true, 0, false, nil, false)
+		fmt.Fprint(out, r.newline)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type renderer struct {
@@ -690,8 +708,8 @@ func (r *renderer) renderIDBase(out TermOutput, call *callpbv1.Call) {
 		parent = parent.Foreground(moduleColor)
 	}
 	fmt.Fprint(out, parent.String())
-	if r.Verbosity > dagui.ShowDigestsVerbosity && call.ReceiverDigest != "" {
-		fmt.Fprint(out, out.String(fmt.Sprintf("@%s", call.ReceiverDigest)).Foreground(faintColor))
+	if r.Verbosity > dagui.ShowDigestsVerbosity && call.Digest != "" {
+		fmt.Fprint(out, out.String(fmt.Sprintf("@%s", call.Digest)).Foreground(faintColor))
 	}
 }
 
@@ -738,9 +756,20 @@ func (r *renderer) renderCall( //nolint: gocyclo
 	r.rendering[call.Digest] = true
 	defer func() { delete(r.rendering, call.Digest) }()
 
+	// An nth frame, an element of a list, renders as an index on the list
+	// call's selector, on what the list call is on: Artifacts.items[2], not
+	// Artifact.items. It carries the list call's field and arguments itself,
+	// so those still come from call (frontendPlain strips a finished step's).
+	sel := r.db.SelectorOf(call)
+	// Compact arguments and plain steps don't pass a span. Look up the
+	// element's span for the name fallback on incomplete traces.
+	if sel.Indexed() && span == nil && !chained && sel.Receiver != "" && r.db.Call(sel.Receiver).GetType() == nil {
+		span = r.db.MostInterestingSpan(call.Digest)
+	}
+
 	var specialTitle bool
 	var elideArgs map[string]struct{}
-	if r.Verbosity < dagui.ShowDigestsVerbosity {
+	if r.Verbosity < dagui.ShowDigestsVerbosity && !sel.Indexed() {
 		// Use the DSL to render field calls
 		if title, elidedArgs, isSpecial := r.renderFieldCall(call, out); isSpecial {
 			fmt.Fprint(out, title)
@@ -750,16 +779,15 @@ func (r *renderer) renderCall( //nolint: gocyclo
 	}
 
 	if !specialTitle {
-		if call.ReceiverDigest != "" {
+		if sel.Receiver != "" {
 			if !chained {
-				if span != nil {
-					if base := span.Base(); base != nil {
-						r.renderIDBase(out, base)
-					} else {
-						r.renderIDBase(out, r.db.MustCall(call.ReceiverDigest))
-					}
-				} else {
-					r.renderIDBase(out, r.db.MustCall(call.ReceiverDigest))
+				switch {
+				case sel.Call != call:
+					r.renderIDBase(out, r.db.ListBase(sel.Call, span))
+				case span != nil && span.Base() != nil:
+					r.renderIDBase(out, span.Base())
+				default:
+					r.renderIDBase(out, r.db.MustCall(sel.Receiver))
 				}
 			}
 			fmt.Fprint(out, out.String("."))
@@ -874,6 +902,10 @@ func (r *renderer) renderCall( //nolint: gocyclo
 			}
 		}
 		fmt.Fprint(out, out.String(")"))
+	}
+
+	if sel.Indexed() {
+		fmt.Fprint(out, out.String(sel.Index()).Faint())
 	}
 
 	if call.Type != nil && !specialTitle && !abridged {

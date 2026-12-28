@@ -59,6 +59,13 @@ func TestCallWidthMatchesInline(t *testing.T) {
 	)
 	generic.ReceiverDigest = base.Digest
 	custom := widthTestCall(db, "custom", "withWorkdir", widthTestString("path", "界/e\u0301/👩‍💻"))
+	// an element of a list renders as an index on the list call's selector
+	list := widthTestCall(db, "list", "entries界", widthTestString("path", "界"))
+	list.ReceiverDigest = base.Digest
+	list.Type = &callpbv1.Type{Elem: &callpbv1.Type{NamedType: "Directory"}}
+	nth := widthTestCall(db, "nth", "entries界", widthTestString("path", "界"))
+	nth.ReceiverDigest = list.Digest
+	nth.Nth = 12
 	for _, verbosity := range []int{0, dagui.ShowDigestsVerbosity, dagui.ShowDigestsVerbosity + 1} {
 		for _, omitNulls := range []bool{false, true} {
 			for _, limit := range []int{1, 40, 10000} {
@@ -68,7 +75,7 @@ func TestCallWidthMatchesInline(t *testing.T) {
 					// Reuse the same probe across all key variants and revisit them:
 					// span, chained, and abridged must not alias in the memo table.
 					for range 2 {
-						for _, call := range []*callpbv1.Call{generic, custom} {
+						for _, call := range []*callpbv1.Call{generic, custom, nth} {
 							for _, span := range []*dagui.Span{nil, {}, span} {
 								for _, chained := range []bool{false, true} {
 									for _, abridged := range []bool{false, true} {

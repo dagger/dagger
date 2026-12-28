@@ -227,6 +227,14 @@ func (span *Span) CallID() (*call.ID, error) {
 	return span.db.CallIDForDigest(span.CallDigest)
 }
 
+func (span *Span) baseFromName(call *callpbv1.Call) *callpbv1.Call {
+	name, ok := strings.CutSuffix(span.Name, "."+call.Field)
+	if !ok || name == "" {
+		return nil
+	}
+	return &callpbv1.Call{Digest: call.ReceiverDigest, Type: &callpbv1.Type{NamedType: name}}
+}
+
 func (span *Span) Base() *callpbv1.Call {
 	if cached := span.cachedCalls().base; cached != nil {
 		return cached
@@ -242,22 +250,12 @@ func (span *Span) Base() *callpbv1.Call {
 	if call.ReceiverDigest != "" {
 		parentCall := span.db.Call(call.ReceiverDigest)
 		if parentCall == nil {
-			suffix := "." + call.Field
-			if span.Name != "" && strings.HasSuffix(span.Name, suffix) {
-				baseName := strings.TrimSuffix(span.Name, suffix)
-				if baseName != "" {
-					base := &callpbv1.Call{
-						Digest: call.ReceiverDigest,
-						Type: &callpbv1.Type{
-							NamedType: baseName,
-						},
-					}
-					if span.db.fold == nil {
-						// a folding DB may read the receiver's creator back later
-						span.cacheCalls(func(calls *spanCalls) { calls.base = base })
-					}
-					return base
+			if base := span.baseFromName(call); base != nil {
+				if span.db.fold == nil {
+					// a folding DB may read the receiver's creator back later
+					span.cacheCalls(func(calls *spanCalls) { calls.base = base })
 				}
+				return base
 			}
 		}
 		parentCall = span.db.MustCall(call.ReceiverDigest)

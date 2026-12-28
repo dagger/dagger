@@ -665,10 +665,12 @@ func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 	r.indent(fe.output, depth)
 	if spanCall := span.Call(); spanCall != nil {
 		call := &callpbv1.Call{
+			Digest:         spanCall.Digest,
 			Field:          spanCall.Field,
 			Args:           spanCall.Args,
 			Type:           spanCall.Type,
 			ReceiverDigest: spanCall.ReceiverDigest,
+			Nth:            spanCall.Nth,
 		}
 		if done {
 			call.Args = nil

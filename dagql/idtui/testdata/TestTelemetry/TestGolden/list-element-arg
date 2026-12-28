@@ -1,0 +1,31 @@
+Expected stdout:
+
+{"picked":"second"}
+
+Expected stderr:
+
+✔ connect X.Xs
+├╴✔ starting engine X.Xs
+├╴✔ connecting to engine X.Xs
+│ ┃ XX:XX:XX INF connected name=xxxxxxxxxxxxx.xxxxxxxxxxxxx.dagger.local client-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx server-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx
+╰╴✔ starting session X.Xs
+
+✔ load workspace: . X.Xs
+✔ parsing command line arguments X.Xs
+
+$ viztest: Viztest! X.Xs CACHED
+✔ .listElementArg: String! X.Xs
+┃ {"picked":"second"}
+├╴✔ json: JSONValue! X.Xs
+├╴✔ .withContents(contents: "[\"first\",\"second\"]"): JSONValue! X.Xs
+├╴✔ .asArray: [JSONValue!]! X.Xs
+│
+├╴✔ JSONValue.withField(
+│   ┆ path: ["picked"]
+│   ┆ value: JSONValue.asArray[2]: JSONValue!
+│   ): JSONValue! X.Xs
+╰╴✔ .contents: JSON! X.Xs
+  ┃ "{\"picked\":\"second\"}"
+
+
+Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1
