@@ -461,6 +461,52 @@ func TestCacheCrossSessionCallJoinsARunByItsTerm(t *testing.T) {
 	f.releaseSessions("a", "b")
 }
 
+// Two clients that each load a module ask for a function of it with one key and
+// two recipes. A client of another session joins the run. One of the same session
+// runs the call itself, because nothing would show it what the run printed. They all
+// end with one value.
+func TestCacheCallJoinsARunOfItsSessionOnlyIfAskedAlike(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xalike")
+	through := func(session, loaded string) *CallRequest {
+		req := f.request(session)
+		mod := f.receiverNamed(session, loaded, "xalike-implementation")
+		req.ResultCall.Module = &ResultCallModule{Name: "mod", ResultRef: &ResultCallRef{ResultID: uint64(mod.cacheSharedResult().id)}}
+		return req
+	}
+	first, second, foreign := through("a", "first"), through("a", "second"), through("b", "foreign")
+	alike := &CallRequest{ResultCall: first.ResultCall.clone(), ConcurrencyKey: "a", CrossSessionJoin: true}
+	key, recipes := requestIdentityOf(t, f.cache, first).key, map[digest.Digest]bool{}
+	for _, req := range []*CallRequest{first, second, foreign} {
+		assert.Equal(t, key, requestIdentityOf(t, f.cache, req).key)
+		recipe, err := req.deriveRecipeDigest(f.cache)
+		assert.NilError(t, err)
+		recipes[recipe] = true
+	}
+	assert.Equal(t, 3, len(recipes), "each client loaded the module itself")
+
+	gate := newCacheTestGate(t)
+	firstDone := f.call(f.ctx("a"), "a", first, f.gated(gate, first, 1, nil))
+	gate.awaitStarted(t)
+	alikeDone := f.call(f.ctx("a"), "a", alike, f.mustNotRun)
+	foreignDone := f.call(f.ctx("b"), "b", foreign, f.mustNotRun)
+	require.Eventually(t, func() bool { return f.waitersOf("a") == 3 }, 5*time.Second, time.Millisecond, "both calls joined the run")
+
+	secondDone := f.call(f.ctx("a"), "a", second, f.immediate(second, 2))
+	own := f.receive(secondDone, "the session's second call, which must not wait for the parked run")
+	assert.NilError(t, own.err)
+	gate.release()
+	for what, done := range map[string]<-chan cacheTestCallOutcome{"the first call": firstDone, "the call alike": alikeDone, "the other session's call": foreignDone} {
+		got := f.receive(done, what)
+		assert.NilError(t, got.err, what)
+		assert.Equal(t, 2, cacheTestShareInt(t, got.res), what)
+		assert.Equal(t, own.res.cacheSharedResult(), got.res.cacheSharedResult(), what)
+	}
+	assert.Equal(t, int32(2), f.callbacks.Load())
+	f.releaseSessions("a", "b")
+}
+
 // classOf is the equivalence class of the call's first input, as the call's term
 // takes it.
 func (f *cacheTestShare) classOf(req *CallRequest) eqClassID {
@@ -1762,9 +1808,25 @@ func TestCacheCrossSessionOwnRetryJoinsARunOfItsSessionThatStartedMeanwhile(t *t
 }
 
 // A call over another run of its input is another call, though both have one
-// recipe: it joins no run of a call over this one.
+// recipe: it joins no run of a call over this one, of its session or of another.
 func TestACallJoinsNoRunOfACallOverAnotherRunOfItsInput(t *testing.T) {
 	t.Parallel()
+
+	for name, sessions := range map[string][]string{
+		"two sessions": {"session-1", "session-2"},
+		"one session":  {"session-1", "session-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testCallsOverTwoRunsStayApart(t, sessions)
+		})
+	}
+}
+
+// testCallsOverTwoRunsStayApart has each session run a step, and then use what its
+// run gave while the one before does.
+func testCallsOverTwoRunsStayApart(t *testing.T, sessionIDs []string) {
+	t.Helper()
 
 	baseCtx := cacheTestContext(t.Context())
 	c, err := NewCache(baseCtx, "", nil, nil)
@@ -1788,12 +1850,12 @@ func TestACallJoinsNoRunOfACallOverAnotherRunOfItsInput(t *testing.T) {
 		}),
 	}.Install(srv)
 
-	sessions := []context.Context{
-		ContextWithCache(cacheTestSessionContext(baseCtx, "session-1"), c),
-		ContextWithCache(cacheTestSessionContext(baseCtx, "session-2"), c),
+	sessions := make([]context.Context, len(sessionIDs))
+	for i, id := range sessionIDs {
+		sessions[i] = ContextWithCache(cacheTestSessionContext(baseCtx, id), c)
 	}
-	// Each session holds a run of the step of its own: the first's result has
-	// expired by the time the second runs it.
+	// Each holds a run of the step of its own: the first's result has expired by
+	// the time the second runs it.
 	stepped := make([]ObjectResult[*cacheTestObject], len(sessions))
 	for i, ctx := range sessions {
 		assert.NilError(t, srv.Select(ctx, srv.Root(), &stepped[i], Selector{Field: "step"}))

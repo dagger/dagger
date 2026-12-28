@@ -14,7 +14,9 @@ import (
 //     read records go by it.
 //   - K, the call's key, is the call hashed as its recipe is, with each result
 //     it refers to replaced by that result's V. The cache looks a call up,
-//     joins the calls that run together and keeps one current entry by K.
+//     joins the calls that run together and keeps one current entry by K. The
+//     calls of one session join only if their recipes are equal too
+//     (callConcurrencyKeys).
 //   - V, an entry's value digest, names what the entry holds. It is the K of
 //     the call that made it, for a step that follows from its inputs
 //     (FieldSpec.FollowsFromInputs), and names the run that made the value

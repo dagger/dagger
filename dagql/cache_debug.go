@@ -1491,6 +1491,10 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 					return -1
 				case a.callKey > b.callKey:
 					return 1
+				case a.recipe < b.recipe:
+					return -1
+				case a.recipe > b.recipe:
+					return 1
 				case a.concurrencyKey < b.concurrencyKey:
 					return -1
 				case a.concurrencyKey > b.concurrencyKey:
