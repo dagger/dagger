@@ -1499,10 +1499,10 @@ at its length (`rebuildGraphMaps`, `dagql/cache_graph_rebuild.go`):
   for each prune. It can also leave a map whose copy would free a table, when the
   model's tables for the length plus the deletions fall short of twice those for the
   length.
-- **Which maps.** `resultsByID`, `persistedEdgesByResult` and `entriesByRecipe`
-  (`graphMaps`), and the read index's maps (`plansByBucket`, `plans` and `terms`,
-  and the `termsByKey`, `termsByResult` and `termsBySlot` indexes). The sets inside
-  the indexes are left as they are.
+- **Which maps.** `resultsByID` and `persistedEdgesByResult`, and the read index's
+  maps (`plansByBucket`, `plans` and `terms`, and the `termsByKey`, `termsByResult`
+  and `termsBySlot` indexes). `graphMaps` lists them. The sets inside the indexes
+  are left as they are.
 - **When it runs.** At the end of a metadata prune that removed roots and of a disk
   prune that removed entries, before the metadata prune measures what it freed.
   A prune that removes nothing rebuilds nothing, nor does one whose removal loop
@@ -1665,13 +1665,15 @@ fields that holds it, so it gives the bytes under each field of the cache, which
 profile of allocation sites cannot (it names who allocated, not who holds).
 
 - **Result: 764 bytes.** It stands for the entry (`sharedResult`) and its small
-  fields, its row in the e-graph, and its place in `resultsByID`, `entriesByRecipe`
-  and `persistedEdgesByResult`. The profiles are of engines before the e-graph kept
-  rows: three of an engine that served `cli/cli` read 904 to 1,056 bytes, a later
-  one 959, and one of an engine that served the second workload 965. In the last,
-  about 148 of the 965 bytes were three maps that the cache no longer has: from
-  results to their terms, from results to their classes, and from classes to
-  results. The row that took their place is 50 bytes, so 958, the fit over the
+  fields, its row in the e-graph, and its place in `resultsByID` and
+  `persistedEdgesByResult`. It also still counts a place in `entriesByRecipe`, the
+  map from a call to its current entry, which the cache no longer has: the e-graph
+  marks that entry among its own rows. The profiles are of engines before the
+  e-graph kept rows: three of an engine that served `cli/cli` read 904 to 1,056
+  bytes, a later one 959, and one of an engine that served the second workload 965.
+  In the last, about 148 of the 965 bytes were three maps that the cache no longer
+  has: from results to their terms, from results to their classes, and from classes
+  to results. The row that took their place is 50 bytes, so 958, the fit over the
   first three, became 860. The entry then lost the fields that only the remote
   cache's store used, and takes 480 bytes of the heap and not 576: 764. **No
   profile has been read since,** so this weight is worked out and not measured.
@@ -1726,9 +1728,10 @@ A Go map keeps its tables when entries leave it, and one near the capacity of it
 tables can grow them when its entries are replaced at a steady length. So the maps
 beside the e-graph can hold more bytes than their length needs, and the profiles
 that gave a result's weight include that room. In the profile of the second
-workload, whose engine never pruned, `entriesByRecipe` held 3.33 MiB more than
-`heapmodel.MapLayout.Bytes` gives for its length, and `resultsByID` 2.26 MiB: 256
-tables where the model gives 128. Its sessions had ended 640,964 results.
+workload, whose engine never pruned, `entriesByRecipe`, which the cache no longer
+has, held 3.33 MiB more than `heapmodel.MapLayout.Bytes` gives for its length, and
+`resultsByID` 2.26 MiB: 256 tables where the model gives 128. Its sessions had
+ended 640,964 results.
 
 Two measurements of a map of results to pointers show how a map can hold more
 tables than its length needs:

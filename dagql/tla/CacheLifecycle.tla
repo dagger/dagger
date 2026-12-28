@@ -800,7 +800,7 @@ LookupEligibleInClass(k) ==
 (***************************************************************************)
 (* ONE CURRENT ENTRY PER RECIPE (D1, D9).                                  *)
 (*                                                                         *)
-(* The recipe index (Cache.entriesByRecipe) names each call's current      *)
+(* The recipe index (egraph.Graph.Current) names each call's current       *)
 (* entry: a registered entry of the call that the index names (indexed)    *)
 (* and whose attachment has not failed. A failed publication               *)
 (* leaves the index in the critical section that drops its handoff hold    *)
