@@ -33,7 +33,7 @@ import (
 // A module whose top level only declares is also evaluated once for the
 // session's calls, which then share the objects built in that evaluation, also
 // returned; any other module is evaluated for each call.
-func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVersion string, schema dagql.Result[*core.File], module dagql.ObjectResult[*core.Module]) (dang.ValueScope, *builtObjects, error) {
+func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVersion string, schema dagql.Result[*core.File], moduleKey string) (dang.ValueScope, *builtObjects, error) {
 	dir := staged.dir
 	run := func() (dang.ValueScope, *builtObjects, error) {
 		env, err := dang.RunDir(ctx, dir, false)
@@ -52,11 +52,7 @@ func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVers
 	if err != nil {
 		return nil, nil, err
 	}
-	self := module.Self()
-	if self == nil {
-		return run()
-	}
-	modKey := preparedDangKey(metadata.SessionID, self.Name(), self.OriginalName)
+	modKey := preparedDangKey(metadata.SessionID, moduleKey)
 	key := preparedDangCompilationKey(staged, engineVersion, schemaKey)
 	build, err := cachedPreparedDangBuild(ctx, modKey, key, func(ctx context.Context) (*dang.PreparedDirectory, error) {
 		program, err := dang.PrepareDir(ctx, dir)

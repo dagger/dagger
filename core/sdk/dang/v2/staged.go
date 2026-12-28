@@ -55,6 +55,13 @@ func stageDangSource(ctx context.Context, root, subpath, moduleName string) (sta
 	if err != nil {
 		return stagedDangSource{}, err
 	}
+	return stageDangFiles(ctx, files, subpath, moduleName)
+}
+
+// stageDangFiles stages already confined files, including any interface the
+// engine supplies. All files must be present before computing the identity:
+// the staged directory is shared and must never be modified in place.
+func stageDangFiles(ctx context.Context, files []dangSourceFile, subpath, moduleName string) (stagedDangSource, error) {
 	subpath = filepath.Clean(subpath)
 	if !filepath.IsLocal(subpath) {
 		subpath = "."

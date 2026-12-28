@@ -139,6 +139,26 @@ func requireNoGitMetadata(t *testctx.T, files []string) {
 	}
 }
 
+// A session can reuse the entrypoint program, but not the workspace it
+// was first called with. The edited file isn't even in the module directory.
+func (ModuleSuite) TestModuleEntrypointSourcesInSession(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	read := func(root *core.Directory) string {
+		value, err := root.AsWorkspace().ModuleSource("m").ContextDirectory().File("shared/value.txt").Contents(ctx)
+		require.NoError(t, err)
+		return value
+	}
+	root := sourcesModuleFixture(c, sharedSourcesMember).WithNewFile("other/value.txt", "other")
+	require.Equal(t, "from the shared sibling\n", read(root))
+	root = root.WithNewFile("shared/value.txt", "changed")
+	require.Equal(t, "changed", read(root))
+
+	// Changing only the entrypoint must change what gets selected, too.
+	other := strings.Replace(sharedSourcesMember, `"/shared"`, `"/other"`, 1)
+	root = root.WithNewFile("m/entrypoint/main.dang", fmt.Sprintf(sourcesProbeEntrypoint, other))
+	require.Equal(t, "other", read(root))
+}
+
 func (ModuleSuite) TestModuleEntrypointSources(ctx context.Context, t *testctx.T) {
 	local := func(t *testctx.T, c *dagger.Client, member string) *core.Container {
 		return goGitBase(t, c).WithDirectory(".", sourcesModuleFixture(c, member))
