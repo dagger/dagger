@@ -24,7 +24,8 @@ func (s *installedPreferenceServer) CurrentServedDeps(context.Context) (*SchemaB
 }
 
 // installPreferenceScope installs _implementationScoped as the schema has it: the
-// implementation digest finds the module and joins no two loads of it.
+// implementation digest finds the module, whatever name it is installed as, and
+// joins no two loads of it.
 func installPreferenceScope(t *testing.T, srv *dagql.Server) {
 	t.Helper()
 	dagql.Fields[*Module]{dagql.NodeFunc("_implementationScoped", func(ctx context.Context, self dagql.ObjectResult[*Module], _ struct{}) (dagql.ObjectResult[*Module], error) {
@@ -32,7 +33,7 @@ func installPreferenceScope(t *testing.T, srv *dagql.Server) {
 		if err != nil {
 			return value, err
 		}
-		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().Name()), call.ExtraDigestLabelLookupOnly)
+		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().OriginalName), call.ExtraDigestLabelLookupOnly)
 	})}.Install(srv)
 }
 func preferenceModule(t *testing.T, env *persistedFamiliesTestEnv, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, field, name string, dependencies ...dagql.ObjectResult[*Module]) dagql.ObjectResult[*Module] {
@@ -85,7 +86,7 @@ func TestModDepsForCallInstalledPreference(t *testing.T) {
 				mapping = merged.Imported()
 			}
 			recorded := mapping[0].ResultID
-			candidates, err := query.installedSchemaModuleCandidates(ctx, cache)
+			candidates, err := query.installedSchemaModuleCandidates(ctx, cache, "")
 			require.NoError(t, err)
 			require.Len(t, candidates, 2, "direct modules and their transitive duplicates appear only once")
 			installedID, err := cache.PersistedResultID(installed)
@@ -142,6 +143,59 @@ func TestModDepsForCallInstalledPreference(t *testing.T) {
 	}
 }
 
+// One module is installed under two names, which have one implementation digest. A
+// process runs as the one that it was made over, and as the one of that name where
+// it was made over another session's copy.
+func TestProcessModuleContextKeepsTheNameOfTheModule(t *testing.T) {
+	alias := func(t *testing.T, env *persistedFamiliesTestEnv, ctx context.Context, cache *dagql.Cache, srv *dagql.Server) dagql.ObjectResult[*Module] {
+		module := preferenceModule(t, env, ctx, cache, srv, "source-of-alias", "probe").Self().Clone()
+		module.NameField = "alias"
+		return env.attach(t, ctx, cache, srv, "alias", module).(dagql.ObjectResult[*Module])
+	}
+	a := newPersistedFamiliesTestEnv(t, "a")
+	actx, ac, asrv := a.open(t)
+	installPreferenceScope(t, asrv)
+	theirs, err := ImplementationScopedModule(actx, alias(t, a, actx, ac, asrv))
+	require.NoError(t, err)
+	var bundle dagql.ValueBundle
+	require.NoError(t, ac.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{theirs}}, config.RefConfig{}, func(_ context.Context, v *dagql.ExportedValues) error { bundle = v.Bundle; return nil }))
+
+	b := newPersistedFamiliesTestEnv(t, "b")
+	ctx, cache, srv := b.open(t)
+	installPreferenceScope(t, srv)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	original, renamed := preferenceModule(t, b, ctx, cache, srv, "original", "probe"), alias(t, b, ctx, cache, srv)
+	query.Server = &installedPreferenceServer{
+		persistedFamiliesTestQueryServer: query.Server.(*persistedFamiliesTestQueryServer),
+		served:                           NewSchemaBuilder(query, []Mod{NewUserMod(original), NewUserMod(renamed)}),
+	}
+	merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, protocoltest.Download(bundle))
+	require.NoError(t, err)
+	imported, err := cache.LoadResultByResultID(ctx, b.session, srv, merged.Imported()[0].ResultID)
+	require.NoError(t, err)
+	scopedOriginal, err := ImplementationScopedModule(ctx, original)
+	require.NoError(t, err)
+	scopedRenamed, err := ImplementationScopedModule(ctx, renamed)
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct{ recorded, want dagql.ObjectResult[*Module] }{
+		"the first":                {scopedOriginal, original},
+		"the second":               {scopedRenamed, renamed},
+		"another session's second": {imported.(dagql.ObjectResult[*Module]), renamed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := query.ProcessModuleContext(ctx, tc.recorded)
+			require.NoError(t, err)
+			gotID, err := cache.PersistedResultID(got)
+			require.NoError(t, err)
+			wantID, err := cache.PersistedResultID(tc.want)
+			require.NoError(t, err)
+			require.Equal(t, wantID, gotID, "it runs as %q", got.Self().Name())
+		})
+	}
+}
+
 func TestModDepsForCallInstalledPreferenceTraversal(t *testing.T) {
 	env := newPersistedFamiliesTestEnv(t, "traversal")
 	ctx, cache, srv := env.open(t)
@@ -153,7 +207,7 @@ func TestModDepsForCallInstalledPreferenceTraversal(t *testing.T) {
 	second := preferenceModule(t, env, ctx, cache, srv, "second", "second", dependency)
 	facade := &installedPreferenceServer{persistedFamiliesTestQueryServer: query.Server.(*persistedFamiliesTestQueryServer), served: NewSchemaBuilder(query, []Mod{NewUserMod(first), NewUserMod(second), NewUserMod(first)})}
 	query.Server = facade
-	candidates, err := query.installedSchemaModuleCandidates(ctx, cache)
+	candidates, err := query.installedSchemaModuleCandidates(ctx, cache, "")
 	require.NoError(t, err)
 	require.Len(t, candidates, 3)
 	for i, module := range []dagql.ObjectResult[*Module]{first, second, dependency} {
@@ -218,7 +272,7 @@ func TestRecoveringTheSchemaOfAHandleIsNoReadOfTheCommit(t *testing.T) {
 		if err != nil {
 			return value, err
 		}
-		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().Name()), call.ExtraDigestLabelLookupOnly)
+		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().OriginalName), call.ExtraDigestLabelLookupOnly)
 	})}.Install(srv)
 	query, err := CurrentQuery(ctx)
 	require.NoError(t, err)

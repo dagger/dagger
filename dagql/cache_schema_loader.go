@@ -28,19 +28,18 @@ func (c *Cache) LoadResultByResultIDForSchema(ctx context.Context, sessionID str
 	return result, err
 }
 
-// sameImplementationLocked reports whether two module rows are one module's
-// code: they are of one class, or have one implementation digest. Two loads of a
-// module are two runs, whose classes that digest doesn't join
-// (call.ExtraDigestLabelLookupOnly), and a call that takes the module as its code
-// answers for both (keyDerivation.codeOfRef). Requires egraphMu.
-func (c *Cache) sameImplementationLocked(a, b *sharedResult) bool {
-	if c.sharesClassLocked(a.id, b.id) {
-		return true
-	}
+// sameImplementation reports whether two module rows have one implementation
+// digest. Two loads of a module do, and are still two runs, whose classes that
+// digest doesn't join (call.ExtraDigestLabelLookupOnly). A call that takes the
+// module as its code answers for both (keyDerivation.codeOfRef).
+func sameImplementation(a, b *sharedResult) bool {
 	implementation := a.loadResultCall().ContentDigest()
 	return implementation != "" && implementation == b.loadResultCall().ContentDigest()
 }
 
+// schemaModuleLookup selects what the session uses for the recorded module: the
+// installed module that it is a scoped copy of, or else the first installed one of
+// its implementation, or else the recorded one itself.
 func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, recordedID uint64, installed []SchemaModuleCandidate) (sharedResultLookup, error) {
 	if recordedID == 0 {
 		return sharedResultLookup{}, fmt.Errorf("resolve result: zero result ID")
@@ -54,7 +53,7 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 	if recorded == nil {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: missing shared result", recordedID)
 	}
-	var selected *sharedResult
+	var selected, sameCode *sharedResult
 	for _, candidate := range installed {
 		operational := c.resultsByID[sharedResultID(candidate.ModuleResultID)]
 		scoped := c.resultsByID[sharedResultID(candidate.ScopedResultID)]
@@ -66,10 +65,16 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 		if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, operational) || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, scoped) {
 			continue
 		}
-		if c.sameImplementationLocked(recorded, scoped) {
+		if c.sharesClassLocked(recorded.id, scoped.id) {
 			selected = operational
 			break
 		}
+		if sameCode == nil && sameImplementation(recorded, scoped) {
+			sameCode = operational
+		}
+	}
+	if selected == nil {
+		selected = sameCode
 	}
 	if selected == nil {
 		now := c.clockNow().Unix()
