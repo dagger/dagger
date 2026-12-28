@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"github.com/vektah/gqlparser/v2/ast"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/egraph"
@@ -801,6 +804,182 @@ func TestAnExportNamesTheStepsAboveARunTakenAsItStarts(t *testing.T) {
 	require.Equal(t, entryAdopted, landingTestEntry(t, w.c, w.id(u)).state)
 	require.Nil(t, row.Held, "its record goes again")
 	require.NotEqual(t, was, heldRowTestV(t, w.c, pure))
+}
+
+// Entries take runs while sessions publish following steps above them, read
+// their rows and export them. What a row or an export names as bound keeps that
+// V, and every following step ends with the V its call derives.
+func TestCacheStepsPublishedAmidAdoptionsAreNamedOnce(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rounds   = 75
+		pairs    = 2
+		sessions = 4
+	)
+	w := newAdoptTest(t, "")
+	// A while in which the others go on.
+	pause := func() { time.Sleep(rand.N(100 * time.Microsecond)) }
+	w.c.testRenamesListed = func([]*sharedResult) { pause() }
+	input := func(ctx context.Context) (ObjectResult[*adoptTestValue], error) {
+		made := &adoptTestValue{partTestValue: partTestValue{Name: "value", Parts: map[string]partTestState{"snapshot": {}}}, steps: &adoptTestSteps{name: "input"}}
+		made.run("snapshot")
+		return NewObjectResultForCurrentCall(ctx, w.srv, made)
+	}
+	Fields[cacheTestQuery]{
+		NodeFunc("in", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{ N Int }) (ObjectResult[*adoptTestValue], error) {
+			return input(ctx)
+		}).IsPersistable(),
+	}.Install(w.srv)
+	Fields[*adoptTestValue]{
+		NodeFunc("over", func(ctx context.Context, _ ObjectResult[*adoptTestValue], _ struct{ N Int }) (ObjectResult[*adoptTestValue], error) {
+			pause()
+			return input(ctx)
+		}).IsPersistable().FollowsFromInputs(),
+	}.Install(w.srv)
+	sel := func(ctx context.Context, self AnyObjectResult, field string, args ...NamedInput) (AnyObjectResult, error) {
+		made, err := self.Select(ctx, w.srv, Selector{Field: field, Args: args})
+		if err != nil {
+			return nil, err
+		}
+		return made.(AnyObjectResult), nil
+	}
+	n := func(n int) NamedInput { return NamedInput{Name: "n", Value: NewInt(n)} }
+
+	// bound are the Vs that entries were named by as bound, and by what.
+	var mu sync.Mutex
+	bound := map[sharedResultID]map[digest.Digest]string{}
+	names := func(number uint64, value digest.Digest, by string) {
+		mu.Lock()
+		defer mu.Unlock()
+		id := sharedResultID(number)
+		if bound[id] == nil {
+			bound[id] = map[digest.Digest]string{}
+		}
+		bound[id][value] = by
+	}
+	// report names step as its row does, with the adoptions that the row takes,
+	// and as an export to a recipient that has known.
+	report := func(ctx context.Context, step AnyObjectResult, known *KnownRows) error {
+		state, ok := w.c.resultState(ctx, step.cacheSharedResult(), nil)
+		if !ok {
+			return errors.New("the step has no entry")
+		}
+		if !state.Name.Unbound {
+			names(uint64(w.id(step)), state.Name.Value, "a row")
+		}
+		for _, adoption := range w.c.unreported.take() {
+			if !adoption.Unbound {
+				names(adoption.Number, adoption.Value, "an adoption")
+			}
+		}
+		err := w.c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{step}, Known: known}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
+			known.Merged(values.Rows)
+			for _, row := range values.Bundle.Rows {
+				if row.Held != nil && !row.Held.Unbound {
+					names(row.Number, row.Held.V, "a held row")
+				}
+			}
+			return nil
+		})
+		var leftOut *RootsLeftOutError
+		if errors.As(err, &leftOut) {
+			return nil
+		}
+		return err
+	}
+	for round := range rounds {
+		var group errgroup.Group
+		start := make(chan struct{})
+		var unrun [pairs]AnyObjectResult
+		for pair := range pairs {
+			var in [2]AnyObjectResult
+			for i := range in {
+				var err error
+				in[i], err = sel(w.ctx, w.srv.Root(), "in", n(2*(pairs*round+pair)+i))
+				require.NoError(t, err)
+				unrun[pair], err = sel(w.ctx, in[i], "lazy")
+				require.NoError(t, err)
+				if i == 0 {
+					w.evaluate(unrun[pair])
+				}
+			}
+			content := digest.FromString(fmt.Sprint("the same input ", round, pair))
+			require.NoError(t, w.c.TeachContentDigest(w.ctx, in[0], content))
+			group.Go(func() error {
+				<-start
+				for range rand.N(10) {
+					pause()
+				}
+				return w.c.TeachContentDigest(w.ctx, in[1], content)
+			})
+		}
+		for session := range sessions {
+			ctx, known := w.session(fmt.Sprint("session ", session)), NewKnownRows()
+			group.Go(func() error {
+				<-start
+				// Two sessions make each step.
+				who := n(session / 2)
+				var over [pairs]AnyObjectResult
+				for pair := range over {
+					var err error
+					if over[pair], err = sel(ctx, unrun[pair], "over", who); err != nil {
+						return err
+					}
+					if err := report(ctx, over[pair], known); err != nil {
+						return err
+					}
+				}
+				other, err := over[1].ID()
+				if err != nil {
+					return err
+				}
+				both, err := sel(ctx, over[0], "both", NamedInput{Name: "other", Value: NewID[*adoptTestValue](other)})
+				if err != nil {
+					return err
+				}
+				if err := report(ctx, both, known); err != nil {
+					return err
+				}
+				top, err := sel(ctx, both, "over", who)
+				if err != nil {
+					return err
+				}
+				return report(ctx, top, known)
+			})
+		}
+		close(start)
+		require.NoError(t, group.Wait())
+		w.c.renameAboveAdopted(w.ctx)
+		require.NoError(t, report(w.ctx, unrun[0], NewKnownRows()))
+	}
+
+	w.c.egraphMu.RLock()
+	entries := slices.Collect(maps.Values(w.c.resultsByID))
+	w.c.egraphMu.RUnlock()
+	adopted, wrong := 0, 0
+	for _, res := range entries {
+		if res.runState == entryAdopted {
+			adopted++
+		}
+		if !res.followsLocked() {
+			continue
+		}
+		want, err := w.c.callKey(res.loadResultCall())
+		require.NoError(t, err)
+		got, err := w.c.entryValue(res, res.loadResultCall())
+		require.NoError(t, err)
+		if want != got {
+			wrong++
+		}
+		for value, by := range bound[res.id] {
+			if value != got {
+				t.Errorf("%s named entry %d by a V it no longer has", by, res.id)
+			}
+		}
+	}
+	require.Equal(t, rounds*pairs, adopted)
+	require.Zero(t, wrong, "steps that hold another V than their call derives")
 }
 
 // A step whose answer was registered while an entry took a run, under the key

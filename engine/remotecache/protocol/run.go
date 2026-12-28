@@ -111,8 +111,10 @@ type Adoption struct {
 	// Run is the run that it took. It is nil for an entry that follows from one
 	// that took a run.
 	Run *RunName `json:"run,omitempty"`
-	// Unbound says that the entry still stands on a step that hasn't run: Value
-	// then names nothing that it holds, but calls were asked over it.
+	// Unbound says that Value names nothing that the entry holds, though calls
+	// were asked over it: the entry still stands on a step that hasn't run, or it
+	// had Value only until a step below it was named again, or it has gone or
+	// been replaced since.
 	Unbound bool `json:"unbound,omitempty"`
 }
 

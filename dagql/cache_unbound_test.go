@@ -242,6 +242,50 @@ func TestCacheRowsNameEachRenameOfAStepOverUnrunSteps(t *testing.T) {
 	require.Contains(t, later, Adoption{Number: uint64(both.id), Value: last, Was: between})
 }
 
+// A step above two steps is named again as the second takes a run, while it is
+// being named for the first. What it held in between, over the V that a step
+// below it was about to give up, isn't named as that of a bound entry.
+func TestCacheRowsNameAStepRenamedTwiceAtOnce(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	w.evaluate(w.made(w.ctx, "x"))
+	w.evaluate(w.made(w.ctx, "base"))
+	overY, overZ := w.made(w.ctx, "y"), w.made(w.ctx, "z")
+	pure := w.sel(overZ, "pure")
+	other, err := pure.ID()
+	require.NoError(t, err)
+	both, err := overY.(AnyObjectResult).Select(w.ctx, w.srv, Selector{Field: "both", Args: []NamedInput{{Name: "other", Value: NewID[*adoptTestValue](other)}}})
+	require.NoError(t, err)
+	z, another := w.sel(nil, "z"), digest.FromString("another input")
+	require.NoError(t, w.c.TeachContentDigest(w.ctx, w.sel(nil, "base"), another))
+	first, pureFirst := heldRowTestV(t, w.c, both), heldRowTestV(t, w.c, pure)
+
+	var listed [][]sharedResultID
+	w.c.testRenamesListed = func(steps []*sharedResult) {
+		var ids []sharedResultID
+		for _, step := range steps {
+			ids = append(ids, step.id)
+		}
+		if listed = append(listed, ids); len(listed) == 1 {
+			require.NoError(t, w.c.TeachContentDigest(w.ctx, z, another))
+		}
+	}
+	w.equate("x", "y")
+	adoptions := slices.DeleteFunc(w.nextRow("after both"), func(a Adoption) bool { return a.Run != nil })
+	require.Equal(t, [][]sharedResultID{{w.id(both)}, {w.id(pure), w.id(both)}}, listed)
+
+	last := heldRowTestV(t, w.c, both)
+	require.Len(t, adoptions, 3)
+	between := adoptions[0].Value
+	require.NotContains(t, []digest.Digest{first, last}, between)
+	require.Equal(t, []Adoption{
+		{Number: uint64(w.id(both)), Value: between, Was: first, Unbound: true},
+		{Number: uint64(w.id(pure)), Value: heldRowTestV(t, w.c, pure), Was: pureFirst},
+		{Number: uint64(w.id(both)), Value: last, Was: between},
+	}, adoptions)
+}
+
 // One row names no more than maxRowAdoptions, oldest first, and an engine that
 // writes no row for long drops the older half of a full list.
 func TestCacheAdoptionsWaitingForARowAreBounded(t *testing.T) {

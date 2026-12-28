@@ -254,11 +254,13 @@ func (c *Cache) renameAboveAdopted(ctx context.Context) {
 	// to change.
 	c.renameMu.Lock()
 	defer c.renameMu.Unlock()
+	var renames []stepRename
 	for {
 		c.lockGraphForCtx(ctx, workDependency)
 		renamed := c.pendingRenames
 		c.pendingRenames = nil
 		if len(renamed) == 0 {
+			c.noteRenamesLocked(renames)
 			c.renamesPending.Store(false)
 			c.egraphMu.Unlock()
 			return
@@ -269,9 +271,13 @@ func (c *Cache) renameAboveAdopted(ctx context.Context) {
 			c.testRenamesListed(above)
 		}
 		for _, res := range above {
-			if err := c.renameEntry(ctx, res); err != nil {
+			rename, err := c.renameEntry(ctx, res)
+			if err != nil {
 				// The entry keeps its V: another cache derives another.
 				slog.WarnContext(ctx, "name a cache entry over an adopted run", "entry", uint64(res.id), "error", err)
+			}
+			if rename != nil {
+				renames = append(renames, *rename)
 			}
 		}
 	}
@@ -317,28 +323,58 @@ func (res *sharedResult) followsLocked() bool {
 	return frame != nil && !frame.canDiffer()
 }
 
+// stepRename is another V that renameEntry gave a step. noteRenamesLocked says
+// whether the adoption is Unbound.
+type stepRename struct {
+	step     *sharedResult
+	adoption Adoption
+}
+
+// noteRenamesLocked notes the renames of renameAboveAdopted, in their order,
+// with the entries that took a run (Cache.unreported), bound or not: a step may
+// have no row of its own after this to say what it holds, and what was asked
+// over the V it held before is found by nothing else. It is called once no step
+// waits to be named again. Until then a step that no unrun step is below can
+// hold a V over one that a step below it is about to give up. That V names
+// nothing that the step holds, as an unbound step's doesn't, so each rename of a
+// step but the last is noted as unbound. Requires egraphMu.
+func (c *Cache) noteRenamesLocked(renames []stepRename) {
+	if len(renames) == 0 {
+		return
+	}
+	last := make(map[*sharedResult]int, len(renames))
+	for i, rename := range renames {
+		last[rename.step] = i
+	}
+	seen := map[sharedResultID]bool{}
+	for i, rename := range renames {
+		step, adoption := rename.step, rename.adoption
+		holds := i == last[step] && c.resultsByID[step.id] == step && step.replacements == adoption.Replacements
+		adoption.Unbound = !holds || c.unboundLocked(step, seen)
+		c.unreported.add(adoption)
+	}
+}
+
 // renameEntry derives the K of res, a following step, anew, and gives res that
-// V. It is noted with those that took a run (Cache.unreported), bound or not:
-// it may have no row of its own after this to say what it holds, and what was
-// asked over the V it held until now is found by nothing else.
-func (c *Cache) renameEntry(ctx context.Context, res *sharedResult) error {
+// V. It returns the rename, or nil where res has that V already.
+func (c *Cache) renameEntry(ctx context.Context, res *sharedResult) (*stepRename, error) {
 	frame := res.loadResultCall()
 	if frame == nil {
-		return nil
+		return nil, nil
 	}
 	key, err := c.callKey(frame)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	recipe, err := frame.deriveRecipeDigest(c)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c.lockGraphForCtx(ctx, workDependency)
 	defer c.egraphMu.Unlock()
 	was := namedValueDigest(res)
 	if c.resultsByID[res.id] != res || key == was {
-		return nil
+		return nil, nil
 	}
 	value := key
 	if value == recipe {
@@ -354,11 +390,7 @@ func (c *Cache) renameEntry(ctx context.Context, res *sharedResult) error {
 	if len(c.currentKeysLocked(res.id)) > 0 && c.currentEntryForRecipeLocked(key) == nil {
 		c.indexRecipeLocked(key, res)
 	}
-	c.unreported.add(Adoption{
-		Number: uint64(res.id), Replacements: res.replacements, Value: key, Was: was,
-		Unbound: c.unboundLocked(res, map[sharedResultID]bool{}),
-	})
-	return nil
+	return &stepRename{res, Adoption{Number: uint64(res.id), Replacements: res.replacements, Value: key, Was: was}}, nil
 }
 
 // Adoption is an entry that took another's run, or follows from one that did.
