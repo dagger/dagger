@@ -1,0 +1,4 @@
+Expected stderr:
+
+GENERATORS  ✔ 1 passed
+✔ ViztestDang.generateFile X.Xs OK

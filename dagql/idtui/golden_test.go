@@ -440,7 +440,7 @@ main = true
 				require.True(t, depCalled)
 			},
 		},
-	}, slices.Concat(sdkExamples(), sdkCheckExamples())...) {
+	}, slices.Concat(sdkExamples(), sdkCheckExamples(), sdkCommandExamples())...) {
 		testName := ex.Name
 		goldFile := ex.Name
 		if ex.Golden != "" {
@@ -575,6 +575,9 @@ type Example struct {
 	FuzzyTest func(*testctx.T, string)
 	// Runs before the example, e.g. to write a fixture it needs.
 	Setup func(*testctx.T)
+	// Runs after the warm-ups, before the run the golden records, e.g. to
+	// undo what a warm-up wrote to the workspace.
+	AfterWarmup func(*testctx.T)
 	// Normalize output that renders an SDK's internals, such as its build for
 	// the default platform; see normalizeSDKOutput.
 	NormalizeSDK bool
@@ -663,6 +666,9 @@ func (ex Example) Run(ctx context.Context, t *testctx.T, s TelemetrySuite) (stri
 			t.Fatalf("dagger.lock still changed after %d warm-ups", maxWarmups)
 		}
 		t.Log("warm-up changed dagger.lock; warming up again")
+	}
+	if ex.AfterWarmup != nil {
+		ex.AfterWarmup(t)
 	}
 
 	cmd := exec.Command(daggerBin, daggerArgs...)
@@ -755,12 +761,12 @@ func readWorkspaceLocks(paths []string) string {
 }
 
 // removeFixtureWorkspaceLocks removes the lockfiles of viztest's fixture
-// workspaces. The suite keeps them until it ends, so the examples of one
-// workspace share its pins.
+// workspaces and any generated file left behind by an interrupted run.
+// The suite keeps the lockfiles until it ends so the examples share pins.
 func removeFixtureWorkspaceLocks() {
 	locks, _ := filepath.Glob("viztest/sdks/checks/*/dagger.lock")
-	for _, lock := range locks {
-		os.Remove(lock)
+	for _, path := range append(locks, "viztest/sdks/checks/dang/generated.txt") {
+		os.Remove(path)
 	}
 }
 
