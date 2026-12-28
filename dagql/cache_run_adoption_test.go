@@ -681,6 +681,25 @@ func TestCacheChainThroughAFollowingStepKeepsItsAnswer(t *testing.T) {
 	})
 }
 
+// The value digest of a step above an entry that took a run is the one over that
+// run, before any call has named the step again.
+func TestValueDigestIsOverTheRunTakenBelow(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	a := w.sel(w.sel(nil, "x"), "lazy")
+	w.evaluate(a)
+	overA, overU := w.sel(a, "pure"), w.sel(w.sel(w.sel(nil, "y"), "lazy"), "pure")
+	want, err := ValueDigest(w.ctx, overA)
+	require.NoError(t, err)
+
+	w.equate()
+	require.True(t, w.c.renamesPending.Load(), "the step above waits to be named again")
+	got, err := ValueDigest(w.ctx, overU)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 // A following step published while its receiver takes a run is named over that
 // run too.
 func TestCacheFollowingStepPublishedAcrossAnAdoptionIsNamedAgain(t *testing.T) {

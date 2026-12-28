@@ -145,6 +145,13 @@ func followsResults(t *testing.T, e *followsTestEngine) map[string]string {
 	out["Directory.glob"] = e.value(base, "glob", followsArg("pattern", dagql.NewString("**")))
 	out["Directory.digest"] = e.digest(base)
 	out["Directory.name"] = e.value(base, "name")
+	configured := e.dir(e.dir(base, "withNewFile", followsArg("path", dagql.NewString("dagger.toml")), followsArg("contents", dagql.NewString(""))),
+		"withNewFile", followsArg("path", dagql.NewString("d/dagger.lock")), followsArg("contents", dagql.NewString("")))
+	var ws dagql.ObjectResult[*core.Workspace]
+	require.NoError(t, e.srv.Select(e.ctx, configured, &ws, dagql.Selector{Field: "asWorkspace", Args: []dagql.NamedInput{followsArg("cwd", dagql.NewString("d"))}}))
+	require.Equal(t, "dagger.toml", ws.Self().ConfigFile)
+	require.Equal(t, "d/dagger.lock", ws.Self().LockFile)
+	out["Directory.asWorkspace"] = strings.Join([]string{ws.Self().Address, ws.Self().Cwd, ws.Self().ConfigFile, ws.Self().LockFile}, " ")
 	made := e.file(root, "file", followsArg("name", dagql.NewString("q.txt")), followsArg("contents", dagql.NewString("Q")))
 	out["Query.file"] = e.digest(made)
 	out["Query.blob"] = e.digest(e.file(root, "blob", followsArg("name", dagql.NewString("q.bin")), followsArg("contents", dagql.Bytes("Q"))))
@@ -297,6 +304,11 @@ func TestFieldsThatFollowFromInputsDeclareIt(t *testing.T) {
 		{"Query", "_httpState", true},
 		{"Query", "_remoteGitMirror", true},
 		{"Query", "__gitRepository", true},
+		{"GitRepository", "__resolvedRef", true},
+		{"Directory", "asWorkspace", true},
+		// Looks a ref up by name, or HEAD, in the checkout of the client that asks.
+		{"GitRef", "asWorkspace", false},
+		{"GitRepository", "asWorkspace", false},
 		// Read out of the refs that the remote has when a session lists them.
 		{"GitRepository", "head", false},
 		{"GitRepository", "ref", false},

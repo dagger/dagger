@@ -347,8 +347,13 @@ func (c *Cache) entryValue(res *sharedResult, frame *ResultCall) (digest.Digest,
 // ValueDigest is the V of res, which names the value it holds: two runs of one
 // call hold two values where they can differ, and have two. It is what tells
 // apart what a result holds, where its recipe digest names only how it was
-// asked for.
+// asked for. A step above an entry that took a run is named over that run
+// first, as before a call (renameAboveAdopted). The caller holds no lock of the
+// cache.
 func ValueDigest(ctx context.Context, res AnyResult) (digest.Digest, error) {
+	if c, err := EngineCache(ctx); err == nil {
+		c.renameAboveAdopted(ctx)
+	}
 	frame, err := res.ResultCall()
 	if err != nil {
 		return "", fmt.Errorf("result call: %w", err)

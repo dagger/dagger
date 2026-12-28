@@ -748,7 +748,12 @@ func syntheticWorkspaceFromDirectory(
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
 
-	rootDigest, err := dagql.HeldDigest(ctx, root)
+	// The address names the directory by its value. A digest of its content is
+	// known or not by when this runs, so two engines would store two workspaces
+	// of one directory. It is taken after the files are detected: where that
+	// runs the directory's steps, the directory is named by their runs from then
+	// on.
+	rootValue, err := dagql.ValueDigest(ctx, root)
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
@@ -756,7 +761,7 @@ func syntheticWorkspaceFromDirectory(
 		Cwd:        detected.Cwd,
 		ConfigFile: detected.ConfigFile,
 		LockFile:   detected.LockFile,
-		Address:    addressScheme + rootDigest.String(),
+		Address:    addressScheme + rootValue.String(),
 	}
 	ws.SetRootfs(root)
 	ws.SetSource(core.NewWorkspaceSourceDirectory(root))

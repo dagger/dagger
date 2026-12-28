@@ -116,7 +116,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("files").Doc(`Each file as "mode oid path".`),
 				dagql.Arg("dirs").Doc("Directories to write, even when empty."),
 			),
-		dagql.NodeFunc("__resolvedRef", s.resolvedRef).
+		dagql.NodeFunc("__resolvedRef", s.resolvedRef).FollowsFromInputs().
 			View(AllVersion).
 			IsPersistable().
 			Doc(`(Internal-only) Returns a Git ref identified by its resolved name and commit.`),

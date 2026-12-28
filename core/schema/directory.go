@@ -305,7 +305,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			NotReplayable("Reads uncommitted changes from the originating client").
 			WithInput(dagql.PerClientInput).
 			Doc(`(Internal-only) Apply the calling client checkout's uncommitted changes (including untracked files) to this directory, which must be a checkout of the same HEAD.`),
-		dagql.NodeFunc("asWorkspace", s.asWorkspace).
+		dagql.NodeFunc("asWorkspace", s.asWorkspace).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Creates a synthetic workspace from this directory.").
 			Args(
@@ -2245,7 +2245,7 @@ func (s *directorySchema) asWorkspace(
 	dir dagql.ObjectResult[*core.Directory],
 	args workspaceArgs,
 ) (dagql.ObjectResult[*core.Workspace], error) {
-	return syntheticWorkspaceFromRootfs(ctx, dir, args.Cwd, "directory://")
+	return syntheticWorkspaceFromRootfs(ctx, dir, args.Cwd, core.DirectoryWorkspaceAddressScheme)
 }
 
 type directoryWithSymlinkArgs struct {

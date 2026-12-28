@@ -226,6 +226,69 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	}))
 }
 
+// directoryTestWorkspace is the workspace of the directory that has files, whose
+// content digest e has learned where content isn't "".
+func directoryTestWorkspace(t *testing.T, e *transferTestEngine, ctx context.Context, content digest.Digest, files ...dagql.Selector) dagql.ObjectResult[*core.Workspace] {
+	t.Helper()
+	var dir dagql.ObjectResult[*core.Directory]
+	require.NoError(t, e.dag.Select(ctx, e.dag.Root(), &dir, append([]dagql.Selector{{Field: "directory"}}, files...)...))
+	if content != "" {
+		require.NoError(t, e.cache.TeachContentDigest(ctx, dir, content))
+	}
+	var ws dagql.ObjectResult[*core.Workspace]
+	require.NoError(t, e.dag.Select(ctx, dir, &ws, dagql.Selector{Field: "asWorkspace"}))
+	return ws
+}
+
+func withTestFile(path string) dagql.Selector {
+	return dagql.Selector{Field: "withNewFile", Args: []dagql.NamedInput{
+		{Name: "path", Value: dagql.NewString(path)},
+		{Name: "contents", Value: dagql.NewString(path)},
+	}}
+}
+
+// Two engines make a workspace of one directory, and only one of them knows the
+// directory's content digest by then. The two are one value, down to the
+// address: the functions that take it share their results.
+func TestWorkspaceOfADirectoryIsOneValueWhateverIsKnownOfItsContent(t *testing.T) {
+	t.Parallel()
+	salt := transferTestSalt(t)
+	made := func(session string, content digest.Digest) (value digest.Digest, address string) {
+		e := newTransferTestEngine(t, salt)
+		ctx := e.session(t, session)
+		ws := directoryTestWorkspace(t, e, ctx, content, withTestFile("a.txt"))
+		value, err := dagql.ValueDigest(ctx, ws)
+		require.NoError(t, err)
+		return value, ws.Self().Address
+	}
+	value, address := made("early", "")
+	laterValue, laterAddress := made("later", digest.FromString("a directory with a.txt"))
+	require.Equal(t, value, laterValue)
+	require.Equal(t, address, laterAddress)
+}
+
+// Two directories made in two ways are two values, and so their workspaces have
+// two addresses. The workspaces of two that hold the same content still have one
+// content identity, as when an edit leaves a directory's files as they were.
+func TestWorkspacesOfEqualDirectoriesHaveOneContentIdentity(t *testing.T) {
+	t.Parallel()
+	salt, content := transferTestSalt(t), digest.FromString("a directory with a.txt")
+	made := func(session string, files ...dagql.Selector) (identity, address string) {
+		e := newTransferTestEngine(t, salt)
+		ctx := e.session(t, session)
+		ws := directoryTestWorkspace(t, e, ctx, content, files...)
+		frame, err := ws.ResultCall()
+		require.NoError(t, err)
+		require.NotEmpty(t, frame.ContentDigest())
+		return frame.ContentDigest().String(), ws.Self().Address
+	}
+	identity, address := made("one-way", withTestFile("a.txt"))
+	other, otherAddress := made("another-way", withTestFile("a.txt"), withTestFile("b.txt"),
+		dagql.Selector{Field: "withoutFile", Args: []dagql.NamedInput{{Name: "path", Value: dagql.NewString("b.txt")}}})
+	require.NotEqual(t, address, otherAddress)
+	require.Equal(t, identity, other)
+}
+
 // A workspace without a content identity, read from a client's host, keeps
 // its result as it is: its files can change between calls.
 func TestHostWorkspaceResultCarriesNoIdentity(t *testing.T) {
