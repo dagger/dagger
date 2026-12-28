@@ -67,6 +67,12 @@ var restoreKeptShapes = map[string]restoreKeptShape{
 	"file=75k": {parts: 15, roots: 1_200, own: 3, chain: 64, fields: 44},
 }
 
+// restoreKeptNoFile are the parts of a record whose step made no file: the
+// records whose files the store doesn't have declare that.
+func restoreKeptNoFile() []transferTestPart {
+	return []transferTestPart{{Part: "snapshot", State: "absent"}}
+}
+
 // restoreKeptPool is a set file as a Cloud publishes it.
 type restoreKeptPool struct {
 	// full are the file's parts, each the zstd frame of its bundle's JSON,
@@ -79,28 +85,43 @@ type restoreKeptPool struct {
 	jsonBytes, encodedBytes  int
 }
 
+// restoreKeptDeclared says whether the calls of a cache that starts as into
+// are declared to follow from their inputs (ResultCall.FollowsFromInputs).
+// local80's are, so that a record of the file lands on the engine's own entry
+// of the call. Without the declaration, a build that keeps the runs of a call
+// apart would keep both entries, which is another restore than the one into
+// local80 times.
+func restoreKeptDeclared(into string) bool { return into == "local80" }
+
+// restoreKeptPoolKey is what a file is built from.
+type restoreKeptPoolKey struct {
+	shape    restoreKeptShape
+	declared bool
+}
+
 var (
 	restoreKeptPoolsMu sync.Mutex
-	restoreKeptPools   = map[restoreKeptShape]*restoreKeptPool{}
+	restoreKeptPools   = map[restoreKeptPoolKey]*restoreKeptPool{}
 )
 
 // restoreKeptPoolFor returns the file of a shape, built once.
-func restoreKeptPoolFor(b *testing.B, s restoreKeptShape) *restoreKeptPool {
+func restoreKeptPoolFor(b *testing.B, s restoreKeptShape, declared bool) *restoreKeptPool {
 	b.Helper()
 	restoreKeptPoolsMu.Lock()
 	defer restoreKeptPoolsMu.Unlock()
-	if pool := restoreKeptPools[s]; pool != nil {
+	key := restoreKeptPoolKey{shape: s, declared: declared}
+	if pool := restoreKeptPools[key]; pool != nil {
 		return pool
 	}
-	pool := newRestoreKeptPool(b, s)
-	restoreKeptPools[s] = pool
+	pool := newRestoreKeptPool(b, s, declared)
+	restoreKeptPools[key] = pool
 	return pool
 }
 
 // newRestoreKeptPool computes the file's records in an engine cache, merges
 // them part by part into a store that has their parts, and encodes the
 // store's bundles as a set file's parts are encoded.
-func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
+func newRestoreKeptPool(b *testing.B, s restoreKeptShape, declared bool) *restoreKeptPool {
 	b.Helper()
 	ctx := cacheTestContext(context.Background())
 	a, err := NewCache(ctx, filepath.Join(b.TempDir(), "a.db"), nil, nil)
@@ -111,10 +132,13 @@ func newRestoreKeptPool(b *testing.B, s restoreKeptShape) *restoreKeptPool {
 	var stored []AnyResult
 	publish := func(field string, child AnyResult, store bool) AnyResult {
 		value := &transferTestValue{Text: field, Fields: mergeBenchBody(field, s.fields)}
+		if !store {
+			value.Parts = restoreKeptNoFile()
+		}
 		if child != nil {
 			value.Child = uint64(child.cacheSharedResult().id)
 		}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: declared}
 		res, err := a.GetOrInitCall(actx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})
@@ -201,17 +225,21 @@ func newRestoreKeptEngine(b *testing.B) (context.Context, *Cache, *Server) {
 // restoreKeptCompute is an engine that ran the calls of 80% of the file's
 // roots itself, as an engine does that runs its checks before a restore's files
 // come: each root with the records below it, and the chain, the same calls as
-// the file's records, so that their recipes are the file's. The entries have
-// never had their parts captured, which a restore that lands on them does
-// (the merge's warming, warmMergeTargetParts).
+// the file's records, declared as the file's are (restoreKeptDeclared), so that
+// their recipes are the file's. The entries have never had their parts
+// captured, which a restore that lands on them does (the merge's warming,
+// warmMergeTargetParts).
 func restoreKeptCompute(ctx context.Context, b *testing.B, c *Cache, srv *Server, s restoreKeptShape) {
 	b.Helper()
-	publish := func(field string, child AnyResult) AnyResult {
+	publish := func(field string, child AnyResult, store bool) AnyResult {
 		value := &transferTestValue{Text: field, Fields: mergeBenchBody(field, s.fields)}
+		if !store {
+			value.Parts = restoreKeptNoFile()
+		}
 		if child != nil {
 			value.Child = uint64(child.cacheSharedResult().id)
 		}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: restoreKeptDeclared("local80")}
 		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})
@@ -223,7 +251,7 @@ func restoreKeptCompute(ctx context.Context, b *testing.B, c *Cache, srv *Server
 	}
 	var top AnyResult
 	for i := range s.chain {
-		top = publish(fmt.Sprintf("chain-%d", i), top)
+		top = publish(fmt.Sprintf("chain-%d", i), top, i%4 == 0)
 	}
 	for p := range s.parts {
 		for j := range s.roots {
@@ -232,9 +260,9 @@ func restoreKeptCompute(ctx context.Context, b *testing.B, c *Cache, srv *Server
 			}
 			prev := top
 			for k := range s.own {
-				prev = publish(fmt.Sprintf("own-%d-%d-%d", p, j, k), prev)
+				prev = publish(fmt.Sprintf("own-%d-%d-%d", p, j, k), prev, false)
 			}
-			publish(fmt.Sprintf("root-%d-%d", p, j), prev)
+			publish(fmt.Sprintf("root-%d-%d", p, j), prev, true)
 		}
 	}
 }
@@ -264,7 +292,7 @@ func (s *restoreStage) run(f func()) {
 }
 
 // restoreRun is one restore of a file, with what it measured and what the
-// restorer keeps of it (restoreFile).
+// restorer keeps of it (restorerFile).
 type restoreRun struct {
 	records, parts int
 	// decode is DecodeSetFilePart's work, check CheckRestoreValues,
@@ -286,38 +314,10 @@ type restoreRun struct {
 	// cycles the collections that completed in it.
 	goal, cycles uint64
 
-	// entries, complete and placed are the restorer's (restoreFile), and
-	// releases release the holds its parts took.
-	entries  []uint64
-	complete [][]PersistedPartAddress
-	placed   map[uint64]int
+	// restorerFile is what the restorer keeps of the file, and releases
+	// release the holds its parts took.
+	restorerFile
 	releases []func(context.Context) error
-}
-
-// noteEntries is restoreFile.noteEntries (engine/remotecache/restore.go).
-func (r *restoreRun) noteEntries(part ValueBundle, reply MergeReply) {
-	if r.placed == nil {
-		r.placed = map[uint64]int{}
-	}
-	landed := make(map[TransferOrdinal]MergedValue, len(reply.Values))
-	for _, value := range reply.Values {
-		landed[value.Ordinal] = value
-	}
-	for _, value := range part.Rows {
-		if value.Held != nil {
-			continue
-		}
-		merged := landed[value.Ordinal]
-		if i, ok := r.placed[value.Number]; ok {
-			if merged.Number != 0 {
-				r.entries[i], r.complete[i] = merged.Number, merged.Parts
-			}
-			continue
-		}
-		r.placed[value.Number] = len(r.entries)
-		r.entries = append(r.entries, merged.Number)
-		r.complete = append(r.complete, merged.Parts)
-	}
 }
 
 // packCompleteParts is a copy of protocol.PackCompleteParts
@@ -375,6 +375,7 @@ func restoreKeptFile(ctx context.Context, b *testing.B, c *Cache, parts [][]byte
 		var reply MergeReply
 		run.restore.run(func() {
 			var err error
+			run.beforeMerge(checked)
 			reply, err = c.RestoreCheckedValues(ctx, checked, nil, "bench")
 			require.NoError(b, err)
 		})
@@ -396,7 +397,7 @@ func restoreKeptFile(ctx context.Context, b *testing.B, c *Cache, parts [][]byte
 			run.releases = append(run.releases, reply.Release)
 		}
 	}
-	run.pack.run(func() { packCompleteParts(run.complete) })
+	run.pack.run(func() { run.finish() })
 }
 
 // release releases the holds the restore took, and drops what the restorer
@@ -406,7 +407,7 @@ func (r *restoreRun) release(ctx context.Context, b *testing.B) {
 	for _, release := range r.releases {
 		require.NoError(b, release(ctx))
 	}
-	r.releases, r.entries, r.complete, r.placed = nil, nil, nil, nil
+	r.releases, r.restorerFile = nil, restorerFile{}
 }
 
 // processCPU is the process's CPU time so far, user and system.
@@ -629,7 +630,7 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 	if *restoreKeptProfile != "" {
 		runtime.MemProfileRate = 4096
 	}
-	pool := restoreKeptPoolFor(b, s)
+	pool := restoreKeptPoolFor(b, s, restoreKeptDeclared(into))
 	var ballast [][]restoreKeptBallastNode
 	if ballastBytes > 0 {
 		started := time.Now()
@@ -757,6 +758,9 @@ func benchmarkRestoreKept(b *testing.B, s restoreKeptShape, into string, ballast
 	b.ReportMetric(perRecord(sum.cpu), "cpu-us/record")
 	b.ReportMetric(bytesPerRecord(total), "alloc-B/record")
 	b.ReportMetric(float64(mallocs)/n, "allocs/record")
+	// A record's size in the file, which a build's records set.
+	b.ReportMetric(float64(pool.jsonBytes)/float64(pool.fullRecords), "json-B/record")
+	b.ReportMetric(float64(pool.encodedBytes)/float64(pool.fullRecords), "encoded-B/record")
 	for _, stage := range []struct {
 		name string
 		s    restoreStage
@@ -796,7 +800,7 @@ func BenchmarkRestoreKeptPartLive(b *testing.B) {
 	s := restoreKeptShapes["file=20k"]
 	for _, into := range []string{"empty", "kept80", "local80"} {
 		b.Run("into="+into, func(b *testing.B) {
-			pool := restoreKeptPoolFor(b, s)
+			pool := restoreKeptPoolFor(b, s, restoreKeptDeclared(into))
 			// live are the figures of every restore: the records, the part's
 			// encoded bytes a record, and the heap above the baseline after
 			// each stage, in MB.
