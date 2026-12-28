@@ -182,9 +182,10 @@
   <div class="items" id="items"></div>
   <div class="cache-note">
     Token counts are calibrated against the provider-reported usage of each API
-    call, so blocks add up to the measured context; a leading ~ marks blocks
-    newer than the last call, sized by the chars/4 heuristic until the next
-    call measures them.
+    call, so blocks add up to the measured context. A leading ~ marks an
+    estimate, text and media included, for blocks no call has measured in the
+    current context yet: ones newer than the last call, and after a compaction
+    everything it kept, until the next call.
   </div>
 </div>
 

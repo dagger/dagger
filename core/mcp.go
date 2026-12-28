@@ -3438,8 +3438,8 @@ func (m *MCP) loadBuiltins(srv *dagql.Server, allTools *LLMToolSet) {
 				},
 				"role": map[string]any{
 					"type":        "string",
-					"enum":        []string{"", "user", "assistant", "tool", "system", "gap"},
-					"description": "transcript view only: keep only prompts (user), replies (assistant), tool results (tool), system prompts, or gaps where the checkpoint could not be decoded. Empty keeps all but system prompts.",
+					"enum":        traceTranscriptRoles(),
+					"description": "transcript view only: keep only prompts (user), replies (assistant), tool results (tool), system prompts, compaction handoffs (summary), or gaps where the checkpoint could not be decoded. Empty keeps all but system prompts.",
 				},
 				"tool": map[string]any{
 					"type":        "string",

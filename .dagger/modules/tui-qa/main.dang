@@ -464,8 +464,8 @@ type TuiQa {
     """
     agent: String!,
     """
-    user, assistant, tool (tool results), system, or gap. Empty includes all
-    non-system messages.
+    user, assistant, tool (tool results), system, summary (compaction
+    handoffs), or gap. Empty includes all non-system messages.
     """
     role: String! = "",
     """

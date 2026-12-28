@@ -1201,6 +1201,28 @@ func (rt *AgentRuntime) queueEventLocked(subscriberKey string, state AgentState)
 	}
 }
 
+// Capture the terminal response before a boundary edit can archive it. An
+// empty response is itself a result, not permission to reuse an older turn.
+func (rt *AgentRuntime) captureStepReplyLocked() {
+	messages := rt.last.Self().Messages
+	text := ""
+	if n := len(messages); n > 0 && messages[n-1].Role == LLMMessageRoleAssistant {
+		text = messages[n-1].TextContent()
+	}
+	rt.stepReply = &text
+}
+
+func (rt *AgentRuntime) turnReplyLocked() (string, bool) {
+	if rt.stepReply == nil {
+		// An inert seed or reseed has no live step to report.
+		return rt.last.Self().LastReply()
+	}
+	if *rt.stepReply == "" {
+		return "(no reply)", false
+	}
+	return *rt.stepReply, true
+}
+
 // eventTextLocked renders the message body for a lifecycle event. IDLE
 // carries the turn's final reply — the payload a supervisor's collect
 // exists to fetch — and FAILED carries the loop error. Must be called with
@@ -1209,8 +1231,8 @@ func (rt *AgentRuntime) eventTextLocked(state AgentState) string {
 	switch state {
 	case AgentStateIdle:
 		text := fmt.Sprintf("Agent %q is now idle.", rt.name)
-		if last := rt.last.Self(); last != nil {
-			if reply, found := last.LastReply(); found {
+		if rt.last.Self() != nil {
+			if reply, found := rt.turnReplyLocked(); found {
 				text += "\n\nIts final reply:\n\n" + reply
 			}
 		}
@@ -1425,6 +1447,7 @@ type AgentRuntime struct {
 	started       bool                     // the loop goroutine was launched
 	stepping      bool                     // a Step is in flight
 	turnOpen      bool                     // a turn has consumed input and not yet resolved
+	stepReply     *string                  // terminal step text (possibly empty), preserved across boundary edits
 	draining      bool                     // a popped message is being recorded into the turn
 	held          bool                     // last's pending input was reseeded in to wait for the next turn, not to be stepped now
 	paused        bool                     // pause requested: park without draining or stepping
@@ -2220,6 +2243,7 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			// correlated native lifecycle evidence arrives.
 			rt.finalizeDeliveryLocked(rec, rec.deliveryHint, nil)
 			rt.commitLast(ctx, next)
+			rt.stepReply = nil
 			rec.consumed = true
 			rt.consumed = append(rt.consumed, rec)
 			rt.draining = false
@@ -2514,7 +2538,7 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 			// context (preserved by WithoutCancel above), so every committed
 			// snapshot is an honest ID chain — the same mechanism LLM.Loop
 			// uses.
-			next, err := inst.Self().Step(stepCtx, inst, 0)
+			next, err := inst.Self().step(stepCtx, inst, llmStepOpts{agent: rt.self})
 			// Read the cause before the cleanup cancel below overwrites it:
 			// errAgentInterrupted means Interrupt preempted this step while
 			// the loop context stayed alive.
@@ -2532,6 +2556,9 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 				// error, so committing unconditionally preserves the
 				// completed prefix (mirrors LLM.Loop).
 				rt.commitLast(ctx, next)
+				if err == nil && !next.Self().HasPending() {
+					rt.captureStepReplyLocked()
+				}
 			})
 			rt.mu.Unlock()
 			if err != nil {
@@ -2613,7 +2640,7 @@ func (rt *AgentRuntime) continueTurnOrSettle(ctx context.Context) bool {
 	}
 	if rt.turnOpen && !rt.paused {
 		// Reply correlation follows every message through its complete turn.
-		reply, _ := rt.last.Self().LastReply()
+		reply, _ := rt.turnReplyLocked()
 		rt.transitionLocked(func() {
 			for _, rec := range rt.consumed {
 				rt.resolveLocked(rec, reply, nil)
@@ -3042,6 +3069,7 @@ func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM
 			rt.turnOpen = false
 		}
 		rt.publishRewindLocked(ctx, next)
+		rt.stepReply = nil
 		rt.commitLast(ctx, next)
 		// Pending input on the new conversation is HELD: it leads the next
 		// turn instead of being answered on its own.

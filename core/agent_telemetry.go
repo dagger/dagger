@@ -66,12 +66,25 @@ func genAIAgentAttrs(id, name string) []attribute.KeyValue {
 // an asynchronous agent. Synchronous LLM conversations have no agent identity
 // and intentionally receive no agent attributes.
 func genAIAgentAttrsFromContext(ctx context.Context) []attribute.KeyValue {
-	agent, ok := AgentFromContext(ctx)
+	agent, ok := ctx.Value(telemetryAgentKey{}).(dagql.ObjectResult[*Agent])
 	if !ok {
-		return nil
+		agent, _ = AgentFromContext(ctx)
 	}
 	self := agent.Self()
+	if self == nil {
+		return nil
+	}
 	return genAIAgentAttrs(self.Handle, self.Name)
+}
+
+type telemetryAgentKey struct{}
+
+// withTelemetryAgent attributes the spans of an operation to the agent whose
+// conversation it works on, or to none if agent is empty. That can differ from
+// the agent running the operation (AgentToContext), whose identity and
+// permissions are unaffected.
+func withTelemetryAgent(ctx context.Context, agent dagql.ObjectResult[*Agent]) context.Context {
+	return context.WithValue(ctx, telemetryAgentKey{}, agent)
 }
 
 // emitAgentFailure publishes a failed loop's terminal error as a permanent
