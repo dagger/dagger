@@ -17,6 +17,38 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 )
 
+func TestIdleNotificationAfterCompaction(t *testing.T) {
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	llm, err := (&Query{}).NewLLM(t.Context(), "test", "")
+	require.NoError(t, err)
+	answer := func(llm *LLM, text string) *LLM {
+		return llm.WithPrompt("request").WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: text}}, LLMTokenUsage{})
+	}
+	rt := &AgentRuntime{}
+	notice := func(llm *LLM, step bool) string {
+		last, err := dagql.NewObjectResultForCall(llm, srv, testResultCall("llm", &LLM{}, nil))
+		require.NoError(t, err)
+		rt.last = last
+		if step {
+			rt.captureStepReplyLocked()
+		}
+		return rt.eventTextLocked(AgentStateIdle)
+	}
+	llm = answer(llm, "original answer")
+	before := notice(llm, true)
+	require.Contains(t, before, "original answer")
+	for range 2 {
+		llm, err = llm.WithCompactionSummary("not an answer", LLMTokenUsage{})
+		require.NoError(t, err)
+		require.Equal(t, before, notice(llm, false))
+	}
+	require.NotContains(t, notice(answer(llm, ""), true), "final reply")
+	llm = answer(llm, "new answer")
+	require.Contains(t, notice(llm, true), "new answer")
+	require.NotContains(t, notice(answer(llm, ""), true), "final reply", "even a retained answer is not this turn's result")
+}
+
 func TestControlPublishesComposedSeed(t *testing.T) {
 	_, ctx := stateRecorderCtx(t)
 	cache, err := dagql.NewCache(ctx, "", nil, nil)

@@ -576,7 +576,17 @@ func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tool
 	for _, part := range userMessage.Parts {
 		parts = append(parts, *part)
 	}
-	stream := chat.SendMessageStream(ctx, parts...)
+	finished := false
+	stream := func(yield func(*genai.GenerateContentResponse, error) bool) {
+		for res, err := range chat.SendMessageStream(ctx, parts...) {
+			if res != nil && len(res.Candidates) > 0 && res.Candidates[0].FinishReason != "" {
+				finished = true
+			}
+			if !yield(res, err) {
+				return
+			}
+		}
+	}
 
 	// records token usage metrics and updates the final summary struct based on metadata from the stream.
 	tokenHandler := func(usageMeta *genai.GenerateContentResponseUsageMetadata) (usageSummary LLMTokenUsage) {
@@ -610,7 +620,14 @@ func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tool
 		dp,
 		tokenHandler,
 	)
+	if err == nil && opts.RequireFinish && !finished {
+		// The SDK logs an error reading the stream instead of returning it.
+		if err = ctx.Err(); err == nil {
+			err = &ModelFinishedError{Reason: unfinishedResponse, TokenUsage: tokenUsage}
+		}
+	}
 	if err != nil {
+		opts.reportPartialUsage(ctx, tokenUsage)
 		return nil, err
 	}
 

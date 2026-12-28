@@ -174,9 +174,9 @@ func TestLLMContentRoundTrip(t *testing.T) {
 	blocks[0].Text = "mutated"
 	require.Equal(t, "describe", llm.Messages[0].Content[0].Text)
 	require.Equal(t, "first\ndescribe\n[image: image/png]", llm.Messages[1].ToolResultContent())
-	require.Contains(t, llm.Transcript(), "[image: image/png]")
-	require.NotContains(t, llm.Transcript(), "hello")
-	require.NotContains(t, llm.Transcript(), "aGVsbG8=")
+	require.Contains(t, llm.Transcript(false), "[image: image/png]")
+	require.NotContains(t, llm.Transcript(false), "hello")
+	require.NotContains(t, llm.Transcript(false), "aGVsbG8=")
 
 	clone := llm.Messages[1].Clone()
 	clone.Content[0].Content[0].Text = "clone mutation"
