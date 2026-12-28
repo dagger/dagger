@@ -1228,9 +1228,12 @@ const (
 	// belong to that value. Absent while the count is 0.
 	CacheReplacementsAttr = "dagger.io/cache.replacements"
 	// CacheValueAttr is the V of the entry, the digest that names what it
-	// holds, read with the state beside it. Absent where it is the recipe
-	// digest of the entry's call (dag.output), and on an unbound entry, whose V
-	// names a run that hasn't happened.
+	// holds, read with the state beside it. A lazy-evaluation span of a bound
+	// entry has it, also where it is the recipe digest of the entry's call. A
+	// call's span leaves it out there, since the span gives that digest as
+	// dag.output, or as dagger.io/cache.recipe on a call hidden from the
+	// session's view. Absent from every span of an unbound entry, whose V names
+	// a run that hasn't happened, and where the engine can't derive the digest.
 	CacheValueAttr = "dagger.io/cache.value"
 	// CacheValueWasAttr is the V the entry was made with, where it holds
 	// another since it took a run or follows from an entry that did. No run

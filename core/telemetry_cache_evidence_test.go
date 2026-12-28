@@ -1466,7 +1466,8 @@ var evidenceRunKeys = []string{
 
 // evidenceEngine is an engine whose call and lazy evaluation spans are recorded.
 // It has the fields of installCallRunChain, whose Directory.callRunCopy is a
-// lazy step that can differ.
+// lazy step that can differ, and Directory.followingCopy, the same step where
+// it follows from its inputs.
 type evidenceEngine struct {
 	ctx   context.Context
 	cache *dagql.Cache
@@ -1487,6 +1488,11 @@ func newEvidenceEngine(t *testing.T, name string) evidenceEngine {
 			return dagql.NewObjectResultForCurrentCall(ctx, srv, partTestDirectory(ref, "/missing"))
 		},
 	}}.Install(srv)
+	dagql.Fields[*Directory]{
+		dagql.NodeFunc("followingCopy", func(ctx context.Context, parent dagql.ObjectResult[*Directory], args callRunCopyArgs) (dagql.ObjectResult[*Directory], error) {
+			return lazyCopy(ctx, srv, parent, args)
+		}).IsPersistable().FollowsFromInputs(),
+	}.Install(srv)
 	srv.Around(AroundFunc)
 
 	spans := tracetest.NewSpanRecorder()
@@ -1508,25 +1514,50 @@ func (e evidenceEngine) query(t *testing.T, field string) dagql.ObjectResult[*Di
 
 func (e evidenceEngine) copyOf(t *testing.T, parent, source dagql.ObjectResult[*Directory]) dagql.ObjectResult[*Directory] {
 	t.Helper()
+	return e.copyBy(t, "callRunCopy", parent, source)
+}
+
+func (e evidenceEngine) copyBy(t *testing.T, field string, parent, source dagql.ObjectResult[*Directory]) dagql.ObjectResult[*Directory] {
+	t.Helper()
 	id, err := source.ID()
 	assert.NilError(t, err)
 	var res dagql.ObjectResult[*Directory]
-	assert.NilError(t, e.srv.Select(e.ctx, parent, &res, dagql.Selector{Field: "callRunCopy", Args: []dagql.NamedInput{
+	assert.NilError(t, e.srv.Select(e.ctx, parent, &res, dagql.Selector{Field: field, Args: []dagql.NamedInput{
 		{Name: "source", Value: dagql.NewID[*Directory](id)},
 	}}))
 	return res
 }
 
-// named returns the evidenceRunKeys of each span that do ends for the entry of
-// the result it returns, in the order they ended: the spans of its calls, or
-// with lazy those of its lazy evaluation. A value is a string or a []string, as
-// its attribute is.
+// named returns the evidenceRunKeys of each span that ended returns. A value is
+// a string or a []string, as its attribute is.
 func (e evidenceEngine) named(t *testing.T, lazy bool, do func() dagql.AnyResult) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, attrs := range e.ended(t, lazy, do) {
+		found = append(found, runKeys(attrs))
+	}
+	return found
+}
+
+func runKeys(attrs map[attribute.Key]attribute.Value) map[string]any {
+	named := map[string]any{}
+	for _, key := range evidenceRunKeys {
+		if value, ok := attrs[attribute.Key(key)]; ok {
+			named[key] = value.AsInterface()
+		}
+	}
+	return named
+}
+
+// ended returns the attributes of each span that do ends for the entry of the
+// result it returns, in the order they ended: the spans of its calls, or with
+// lazy those of its lazy evaluation.
+func (e evidenceEngine) ended(t *testing.T, lazy bool, do func() dagql.AnyResult) []map[attribute.Key]attribute.Value {
 	t.Helper()
 	before := len(e.spans.Ended())
 	number, ok := dagql.CacheResultNumber(do())
 	assert.Assert(t, ok)
-	var found []map[string]any
+	var found []map[attribute.Key]attribute.Value
 	for _, span := range e.spans.Ended()[before:] {
 		attrs := map[attribute.Key]attribute.Value{}
 		for _, kv := range span.Attributes() {
@@ -1536,13 +1567,7 @@ func (e evidenceEngine) named(t *testing.T, lazy bool, do func() dagql.AnyResult
 		if isLazy != lazy || attrs[attribute.Key(telemetryattrs.CacheResultIDAttr)].AsString() != strconv.FormatUint(number, 10) {
 			continue
 		}
-		named := map[string]any{}
-		for _, key := range evidenceRunKeys {
-			if value, ok := attrs[attribute.Key(key)]; ok {
-				named[key] = value.AsInterface()
-			}
-		}
-		found = append(found, named)
+		found = append(found, attrs)
 	}
 	return found
 }
@@ -1676,6 +1701,28 @@ func withEvidenceRun(t *testing.T, check func(*testing.T, *evidenceRun)) {
 // cache reads it, and leave out what doesn't apply to it.
 func TestCacheEvidenceNamesRuns(t *testing.T) {
 	t.Parallel()
+
+	t.Run("a lazy evaluation names a recipe", func(t *testing.T) {
+		t.Parallel()
+		e := newEvidenceEngine(t, "recipe")
+		head := e.query(t, "callRunDirectory")
+		var res dagql.ObjectResult[*Directory]
+		calls := e.ended(t, false, func() dagql.AnyResult {
+			res = e.copyBy(t, "followingCopy", head, head)
+			return res
+		})
+		assert.Equal(t, 1, len(calls))
+		// The call's span leaves out the V that is the output it gives. A lazy
+		// span gives no output, so it names that V.
+		assert.DeepEqual(t, map[string]any{}, runKeys(calls[0]))
+		output := calls[0][attribute.Key(telemetry.DagOutputAttr)].AsString()
+		assert.Assert(t, output != "")
+		spans, adopted := e.evaluate(t, res, false)
+		for _, span := range spans {
+			assert.DeepEqual(t, map[string]any{telemetryattrs.CacheValueAttr: output}, span)
+		}
+		assert.Equal(t, 0, len(adopted))
+	})
 
 	t.Run("a call names the adoption", func(t *testing.T) {
 		t.Parallel()
