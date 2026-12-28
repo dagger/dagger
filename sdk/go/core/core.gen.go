@@ -23274,17 +23274,23 @@ func (r *Workspace) Address(ctx context.Context) (string, error) {
 type WorkspaceArtifactsOpts struct {
 	// Include whole matrix addresses or path patterns. A path selects itself and its children.
 	Include []string
+	// Return only artifacts excluded by workspace skip settings.
+	Skipped bool
 }
 
 // Discover static object artifacts from workspace modules without evaluating their values.
 //
-// Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip.
+// Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip unless skipped is true.
 func (r *Workspace) Artifacts(opts ...WorkspaceArtifactsOpts) *Artifacts {
 	q := r.query.Select("artifacts")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `include` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Include) {
 			q = q.Arg("include", opts[i].Include)
+		}
+		// `skipped` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Skipped) {
+			q = q.Arg("skipped", opts[i].Skipped)
 		}
 	}
 

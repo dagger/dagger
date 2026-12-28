@@ -116,7 +116,7 @@ func hasModuleRefScope(address *core.Address) bool {
 // the modules that can supply it (core.MatrixSuppliers).
 func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include, matrices []string) (*core.Artifact, *core.Artifacts, error) {
 	// Share discovery across calls that resolve an address in this session.
-	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include, matrices)
+	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include, matrices, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}
