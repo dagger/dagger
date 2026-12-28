@@ -2428,19 +2428,8 @@ func (s *gitSchema) commit(ctx context.Context, parent dagql.ObjectResult[*core.
 		}
 		return s.selectCommit(ctx, parent, sha)
 	}
-	// A scoped repository lists its refs under remoteMu (see loadRefListing),
-	// and its Remote is not read here, where a concurrent selection may be
-	// loading it.
-	var remote *gitutil.Remote
-	if local, ok := parent.Self().Backend.(*core.LocalGitRepository); ok && local.Scoped {
-		var err error
-		if remote, err = loadRefListing(ctx, parent.Self(), args.ID); err != nil {
-			return inst, err
-		}
-	} else {
-		remote = parent.Self().Remote
-	}
-	ref, err := remote.Lookup(args.ID)
+	// The ID is a full SHA here, which names its commit without a listing.
+	ref, err := parent.Self().Remote.Lookup(args.ID)
 	if err != nil {
 		return inst, err
 	}

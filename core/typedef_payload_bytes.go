@@ -182,18 +182,17 @@ func (sourceMap *SourceMap) CachePayloadBytes() int64 {
 }
 
 // CachePayloadBytes reports what the repository holds: its struct, its URL and the
-// refs of its remote listing, which it holds alone: a ref that a git ref or a git
-// commit has from the listing is one of these, and counts with them. The listing
-// is replaced when a session lists the repository's refs again, under the
-// repository's lock, and not changed in place. That lock is held across the
-// listing (LoadRemote runs ls-remote under it), and a sizer does not wait for it:
-// a repository that is listing counts without its listing.
+// refs of its listings, which it holds alone: a ref that a git ref or a git commit
+// has from a listing is one of these, and counts with them. What a session lists
+// of a repository (LoadRemote) is replaced under the repository's lock when the
+// refs are listed again, and not changed in place. That lock is held across the
+// listing, and a sizer does not wait for it: a repository that is listing counts
+// without the refs that were listed before.
 //
 // A local repository loads its listing before it is returned, and counts it. A
-// remote repository is returned with an empty listing, which LoadRemote fills in
-// when a resolver first needs it, after the repository is published. Nothing
-// measures a repository again, so those refs count only when the repository is
-// decoded. The profile of a second workload's engine at rest holds 2.94 MiB under
+// remote repository's refs are listed when a resolver first needs them, after the
+// repository is published. Nothing measures a repository again, so those refs do
+// not count. The profile of a second workload's engine at rest holds 2.94 MiB under
 // its repositories' listings, whether they were loaded before publication, when
 // decoded or afterwards, so that is the most this gap leaves out there, under 0.5%
 // of its heap.
@@ -201,10 +200,10 @@ func (repo *GitRepository) CachePayloadBytes() int64 {
 	if repo == nil {
 		return 0
 	}
-	var remote, completeRemote *gitutil.Remote
+	var listed, completeRemote *gitutil.Remote
 	var session string
 	if repo.remoteMu.TryLock() {
-		remote, completeRemote, session = repo.Remote, repo.completeRemote, repo.remoteSession
+		listed, completeRemote, session = repo.listed, repo.completeRemote, repo.remoteSession
 		repo.remoteMu.Unlock()
 	}
 	n := structBytes[GitRepository]() + stringBytes(string(repo.URL.Value), session) + arrayBytes(repo.Remotes)
@@ -212,11 +211,10 @@ func (repo *GitRepository) CachePayloadBytes() int64 {
 		n += stringBytes(registered.Name, registered.URL, registered.PushURL)
 	}
 	n += stringPointerBytes(repo.UpstreamRemote)
-	if remote != nil {
-		n += gitRemoteBytes(remote)
-	}
-	if completeRemote != nil {
-		n += gitRemoteBytes(completeRemote)
+	for _, remote := range []*gitutil.Remote{repo.Remote, listed, completeRemote} {
+		if remote != nil {
+			n += gitRemoteBytes(remote)
+		}
 	}
 	return n
 }

@@ -126,7 +126,8 @@ func (repo *RemoteGitRepository) Remote(ctx context.Context) (result *gitutil.Re
 // in the session see the newer refs.
 //
 // The listing is kept as JSON so that each read decodes its own copy: later
-// tweaks (e.g. setting GitRepository.Remote.Head) stay scoped to that caller.
+// tweaks (e.g. LoadStorageRemote setting the pinned HEAD) stay scoped to that
+// caller.
 type gitRemoteListing struct {
 	mu      sync.Mutex
 	payload string
