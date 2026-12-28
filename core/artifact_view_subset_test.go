@@ -188,7 +188,8 @@ func TestArtifactViewBoundRootLearnsContent(t *testing.T) {
 		return &dagql.ResultCallRef{ResultID: id.EngineResultID()}
 	}
 
-	tree := attach(dagql.String("tree"), &dagql.ResultCall{Field: "tree"})
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Directory]{Typed: &Directory{}}))
+	tree := attach(&Directory{}, &dagql.ResultCall{Field: "tree"})
 	object := func(frame *dagql.ResultCall) dagql.ObjectResult[*ModuleObject] {
 		t.Helper()
 		copy := *base.Self()

@@ -462,6 +462,116 @@ type Case {
 	}
 }
 
+// A filter finds the collection a function gets from a helper.
+func (ArtifactsSuite) TestFilteredViewOfAHelpersCollection(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, `type View {
+  direct(ws: Workspace!): Packages! { Packages(names: ["left", "right"], of: "direct") }
+  plain: Packages! { let me = self; me.make(of: "plain") }
+  given(ws: Workspace!): Packages! { let me = self; me.make(of: "given") }
+  make(of: String!): Packages! { Packages(names: ["left", "right"], of: of) }
+}
+type Packages @collection {
+  pub names: [String!]! @keys
+  pub of: String!
+  lookup(name: String!): Package! @get { Package(name: name) }
+}
+type Package {
+  pub name: String!
+  verify: Void @check { null }
+}
+`)
+	// One after the other: sessions that start together share an equal View.
+	for _, route := range []string{"given", "direct", "plain"} {
+		out := checkCachingRun(ctx, t, base, core.ReturnTypeSuccess,
+			"check", "--generated=false", "--view-package="+route+".right")
+		require.Contains(t, out, "1 passed", route)
+	}
+}
+
+// The filtered checks of a helper's collection are reused by the next session,
+// before and after an edit. Each collection here comes from a helper in a way of
+// its own: one is given a directory of the workspace, one that and null for a
+// workspace, one another function's object, and one is a helper of an object
+// made from the keys that a filtered collection kept.
+func (ArtifactsSuite) TestFilteredViewHelperChecksAcrossSessions(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	mod := artifactViewWorkspace(t, c, strings.ReplaceAll(`type View {
+  given(ws: Workspace!): Packages! { let me = self; me.make(dir: ws.directory("suites")) }
+  listed(ws: Workspace!): Packages! { let me = self; me.list(dir: ws.directory("suites"), ws: null) }
+  taken(ws: Workspace!): Packages! { let me = self; me.take(info: me.info(ws)) }
+  info(ws: Workspace!): Info! { Info(route: "info", suites: ws.directory("suites"), siblings: []) }
+  groups(ws: Workspace!): Groups! { Groups(names: ["a", "b"]) }
+  make(dir: Directory!): Packages! { Packages(names: dir.entries, route: "given", suites: dir) }
+  list(dir: Directory!, ws: Workspace): Packages! { Packages(names: dir.entries, route: "listed", suites: dir) }
+  take(info: Info!): Packages! { Packages(names: info.suites.entries, route: "taken", suites: info.suites) }
+  runs: String! @cache(policy: FunctionCachePolicy.NEVER) {
+    container.from("alpine:3").withMountedCache("/runs", cacheVolume("NONCE")).
+      withEnvVariable("RUN", UUID.v7).
+      withExec(["sh", "-c", "sort /runs/log | uniq -c | awk '{print $2, $1}'"]).stdout
+  }
+}
+type Groups @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Group! @get { Group(name: name, parent: self) }
+}
+type Group {
+  pub name: String!
+  parent: Groups!
+  info(ws: Workspace!): Info! { Info(route: "helped", suites: ws.directory("suites"), siblings: parent.names) }
+}
+type Info {
+  route: String!
+  pub suites: Directory!
+  siblings: [String!]!
+  helped(ws: Workspace!): Packages! { let me = self; me.make }
+  make: Packages! { Packages(names: suites.entries, route: route, suites: suites) }
+}
+type Packages @collection {
+  pub names: [String!]! @keys
+  route: String!
+  suites: Directory!
+  lookup(name: String!): Package! @get { Package(label: route + "/" + name, file: suites.file(name)) }
+}
+type Package {
+  label: String!
+  file: File!
+  verify: Void @check {
+    container.from("alpine:3").withMountedCache("/runs", cacheVolume("NONCE")).
+      withMountedFile("/case", file).
+      withEnvVariable("RUN", UUID.v7).
+      withExec(["sh", "-c", "echo " + label + " >> /runs/log; grep -q pass /case"]).sync
+    null
+  }
+}
+`, "NONCE", "view-runs-"+rand.Text())).
+		WithNewFile("suites/left", "pass\n").
+		WithNewFile("suites/right", "pass\n")
+	check := func(mod *core.Container) {
+		for _, filters := range [][]string{
+			{"--view-package=given.left", "--view-package=listed.right", "--view-package=taken.right"},
+			{"--view-group=a", "--view-package=info.helped.right"},
+		} {
+			out := checkCachingRun(ctx, t, mod, core.ReturnTypeSuccess,
+				append([]string{"check", "--generated=false"}, filters...)...)
+			require.Contains(t, out, "passed")
+		}
+	}
+
+	ran := "given/left 1\nhelped/right 1\nlisted/right 1\ntaken/right 1"
+	check(mod)
+	require.Equal(t, ran, checkCachingRuns(ctx, t, mod))
+	check(mod)
+	require.Equal(t, ran, checkCachingRuns(ctx, t, mod), "an unchanged session must reuse the checks")
+
+	edited := mod.WithNewFile("suites/left", "pass again\n")
+	check(edited)
+	ran = checkCachingRuns(ctx, t, edited)
+	require.Contains(t, ran, "given/left 2", "a changed case must run again")
+	check(edited)
+	require.Equal(t, ran, checkCachingRuns(ctx, t, edited), "an unchanged session must reuse the checks")
+}
+
 func (ArtifactsSuite) TestFilteredViewPrivateCollection(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, `type View {

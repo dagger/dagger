@@ -69,21 +69,27 @@ type artifactViewState struct {
 	Selections map[string][]string
 }
 
-// An origin says who produced a result. It is the recipe of the result's call
-// with view wrappers removed, so that selections survive scoped calls. Where a
-// call declares its result's content, the content stands for what the call's
-// arguments and cache scope led to, which can differ in every session for equal
-// content: the currentWorkspace argument of a module function does. The receiver
-// still says where the result was made, and the module what code made it.
+// An origin says who produced a result, so that discovery and every later
+// lookup, in this session or another, compute the same one. It is the recipe of
+// the result's call with view wrappers and implicit inputs removed, and the
+// module identified by its content. Implicit inputs scope a call's cache, so
+// they can differ in every session and under a view.
+//
+// A core object with a content digest, such as a Directory given to a function,
+// is identified by that content in place of the calls that made it, which can
+// name the commit or the path of a checkout. A module object and a Workspace are
+// identified by their calls: a module object's content can follow what a view
+// kept, and can be learned after the view recorded it, and a Workspace's content
+// can be its commit.
 //
 // A result can learn its content after a view has recorded it, so a bound root
-// is compared byRecipe, which that does not change.
+// is compared byRecipe, which keeps implicit inputs and leaves content out.
 //
 // artifactViewOrigins computes origins for one discovery or lookup, whose
 // results share most of their calls. The zero value is ready.
 type artifactViewOrigins struct {
-	// byRecipe leaves content out: an origin is then the recipe digest of the
-	// call without view wrappers.
+	// byRecipe makes an origin the recipe digest of the call without view
+	// wrappers.
 	byRecipe bool
 	results  sync.Map // result ID -> origin digest.Digest
 }
@@ -115,32 +121,33 @@ func (o *artifactViewOrigins) ofCall(ctx context.Context, frame *dagql.ResultCal
 	} else {
 		var content digest.Digest
 		if !o.byRecipe {
-			content = frame.ContentDigest()
-		}
-		producer := &dagql.ResultCall{
-			Kind: frame.Kind, SyntheticOp: frame.SyntheticOp, Field: frame.Field, Type: frame.Type,
-			View: frame.View, Nth: frame.Nth, Receiver: frame.Receiver, Module: frame.Module, Args: frame.Args,
-		}
-		if content == "" {
-			producer.ImplicitInputs = frame.ImplicitInputs
-		}
-		origin, err = producer.DigestWithInputs(func(ref *dagql.ResultCallRef) (digest.Digest, error) {
-			// A module is what it implements, not how this session loaded it:
-			// loading a local module is scoped to the client.
-			if !o.byRecipe && frame.Module != nil && ref == frame.Module.ResultRef {
-				module, err := artifactViewRefCall(ctx, ref)
-				if err != nil {
-					return "", err
-				}
-				return module.ContentPreferredDigest(ctx)
+			content, err = artifactViewContent(ctx, frame)
+			if err != nil {
+				return "", err
 			}
-			if content != "" && ref != frame.Receiver {
-				return "", nil
-			}
-			return o.ofRef(ctx, ref, seen)
-		})
+		}
 		if content != "" {
-			origin = hashutil.HashStrings(origin.String(), content.String())
+			origin = hashutil.HashStrings(frame.Type.NamedType, content.String())
+		} else {
+			producer := &dagql.ResultCall{
+				Kind: frame.Kind, SyntheticOp: frame.SyntheticOp, Field: frame.Field, Type: frame.Type,
+				View: frame.View, Nth: frame.Nth, Receiver: frame.Receiver, Module: frame.Module, Args: frame.Args,
+			}
+			if o.byRecipe {
+				producer.ImplicitInputs = frame.ImplicitInputs
+			}
+			origin, err = producer.DigestWithInputs(func(ref *dagql.ResultCallRef) (digest.Digest, error) {
+				// A module is what it implements, not how this session loaded it:
+				// loading a local module is scoped to the client.
+				if !o.byRecipe && frame.Module != nil && ref == frame.Module.ResultRef {
+					module, err := artifactViewRefCall(ctx, ref)
+					if err != nil {
+						return "", err
+					}
+					return module.ContentPreferredDigest(ctx)
+				}
+				return o.ofRef(ctx, ref, seen)
+			})
 		}
 	}
 	if err != nil {
@@ -148,6 +155,30 @@ func (o *artifactViewOrigins) ofCall(ctx context.Context, frame *dagql.ResultCal
 	}
 	seen[frame] = origin
 	return origin, nil
+}
+
+// artifactViewContent returns the content digest that identifies what frame
+// made, or "" if frame has to be identified by the call.
+func artifactViewContent(ctx context.Context, frame *dagql.ResultCall) (digest.Digest, error) {
+	content := frame.ContentDigest()
+	if content == "" || frame.Type == nil {
+		return "", nil
+	}
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	// The types of other modules' objects need not be installed here, so only
+	// a type known to be a core one counts.
+	objectType, ok := srv.ObjectType(frame.Type.NamedType)
+	if !ok {
+		return "", nil
+	}
+	switch objectType.Typed().(type) {
+	case *ModuleObject, *Workspace:
+		return "", nil
+	}
+	return content, nil
 }
 
 func (o *artifactViewOrigins) ofRef(ctx context.Context, ref *dagql.ResultCallRef, seen map[*dagql.ResultCall]digest.Digest) (digest.Digest, error) {
