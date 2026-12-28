@@ -258,6 +258,47 @@ func TestRestoredSetOvertakenBeforeItsCommitRelocatesUnderTheLock(t *testing.T) 
 	}
 }
 
+// A restore relocates a set's records by the decision it made before it
+// warmed its targets. Here the engine made the kept record's entry itself, so
+// the root set's restore warms it, and meanwhile another restore lands the
+// shared record, at another number than the one decided for it. The root's
+// record was relocated to the number that no longer holds, so the commit
+// relocates it again under the lock, and the cache and the reply end as when
+// the sets land one after the other.
+func TestRestoredSetOvertakenAfterItsDecisionRelocatesUnderTheLock(t *testing.T) {
+	t.Parallel()
+	sets := relocateTestSentSets(t)
+	land := func(t *testing.T, overtaken bool) relocateTestLanding {
+		ctx, c, srv := transferTestCache(t)
+		kept := persistedListTestResult(t, ctx, c, srv, "set-kept", String("kept"))
+		// Its parts aren't captured yet: the restore warms it.
+		kept.cacheSharedResult().completeParts.Store(nil)
+		under := 0
+		c.testRelocatedUnderLock = func(uint64) { under++ }
+		landShared := func() { relocateTestRestore(t, ctx, c, sets.shared) }
+		if overtaken {
+			warmed := false
+			c.testWarmHeld = func() {
+				c.testWarmHeld = nil
+				warmed = true
+				landShared()
+			}
+			defer func() { require.True(t, warmed, "the restore warmed the kept entry") }()
+		} else {
+			landShared()
+		}
+		reply := relocateTestRestore(t, ctx, c, sets.root)
+		return relocateTestLand(t, c, reply, under)
+	}
+	want := land(t, false)
+	require.Len(t, want.reply, 4, "three records and the root")
+	require.Zero(t, want.under, "nothing relocated under the lock")
+	got := land(t, true)
+	require.Equal(t, 1, got.under, "the root's record, whose numbers no longer hold, is relocated under the lock")
+	got.under = 0
+	require.Equal(t, want, got)
+}
+
 // A restore's reply decodes its values' part addresses after its commit has
 // let go of the graph lock: only the entries' part keys are read under it.
 func TestRestoreRepliesWithItsPartsOutsideTheGraphLock(t *testing.T) {

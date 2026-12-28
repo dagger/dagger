@@ -775,7 +775,9 @@ type valueMergePrep struct {
 	// early is the decision of the rows made as the records were prepared
 	// (earlyMergeRows), or nil: each record that installs is
 	// relocated to its final numbers as it is prepared, where it can be
-	// (earlyNumbers), and only the others are relocated after.
+	// (earlyNumbers), and only the others are relocated after. A restore
+	// that prepares no record with its payload relocates them all after, by
+	// this decision (prerelocationDecision).
 	early *valueMergeCommit
 	// calls are the bundle's calls, each with its identity, for the rows of
 	// the entries they returned.
@@ -1033,10 +1035,11 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 			if skipKept {
 				prep.light = decided.keptRows()
 			}
-			// A merge that prepares no record with its payload, as a restore
-			// of a set file, whose every record carries its parts, has
-			// nothing to relocate so.
-			if !c.testNoPrerelocation && prep.preparesPayloads() && !decided.installsLight() {
+			// A merge that prepares no record with its payload has nothing
+			// to relocate so. A restore of a set file, whose every record
+			// carries its parts, keeps the decision all the same, to
+			// relocate its records by once its targets are warm.
+			if !c.testNoPrerelocation && (prep.restore || prep.preparesPayloads()) && !decided.installsLight() {
 				prep.early = decided
 			}
 		}
@@ -2277,7 +2280,7 @@ func (p *prerelocatedRecord) holds(final func(uint64) (sharedResultID, error)) b
 // unprepared relocates nothing here, and doesn't decide its rows before its
 // commit.
 func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) {
-	if c.testNoPrerelocation || len(prep.stale) > 0 || !prep.preparesPayloads() && len(prep.unprepared) == 0 {
+	if c.testNoPrerelocation || len(prep.stale) > 0 || len(prep.unprepared) == 0 && !prep.preparesPayloads() {
 		return
 	}
 	commit := c.prerelocationDecision(ctx, prep)
@@ -2388,7 +2391,15 @@ func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) 
 // prerelocationDecision is the decision prerelocateMergeRows relocates by, made
 // now under the read lock, as the commit would decide, or nil when that installs
 // a light record, which the commit prepares in full again first.
+//
+// A restore that prepared no record with its payload doesn't decide again
+// here: its decision is the one its preparation made (early), since only the
+// warming of its targets came between the two. A merge that commits meanwhile
+// can cost it a relocation under the lock, and nothing else.
 func (c *Cache) prerelocationDecision(ctx context.Context, prep *valueMergePrep) *valueMergeCommit {
+	if prep.early != nil && !prep.preparesPayloads() {
+		return prep.early
+	}
 	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	err := c.decideMergeRowsLocked(commit)
