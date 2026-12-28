@@ -168,9 +168,12 @@ func (mod *ResultCallModule) cloneWith(memo *resultCallCloneMemo) *ResultCallMod
 }
 
 type ResultCallArg struct {
-	Name        string             `json:"name,omitempty"`
-	IsSensitive bool               `json:"isSensitive,omitempty"`
-	Value       *ResultCallLiteral `json:"value,omitempty"`
+	Name        string `json:"name,omitempty"`
+	IsSensitive bool   `json:"isSensitive,omitempty"`
+	// Code is set where Value refers to a module whose code the call runs
+	// (InputSpec.Code). The call takes it as it takes its Module.
+	Code  bool               `json:"code,omitempty"`
+	Value *ResultCallLiteral `json:"value,omitempty"`
 }
 
 func (arg *ResultCallArg) cloneWith(memo *resultCallCloneMemo) *ResultCallArg {
@@ -180,6 +183,7 @@ func (arg *ResultCallArg) cloneWith(memo *resultCallCloneMemo) *ResultCallArg {
 	cp := &ResultCallArg{
 		Name:        memo.name(arg.Name),
 		IsSensitive: arg.IsSensitive,
+		Code:        arg.Code,
 		Value:       arg.Value.cloneWith(memo),
 	}
 	memo.bytes += cp.nodeBytes()
@@ -1149,7 +1153,8 @@ func (frame *ResultCall) DigestWithInputs(refDigest func(*ResultCallRef) (digest
 }
 
 // digestWithInputsAndModule is DigestWithInputs with the module the call runs
-// taken by moduleDigestOf.
+// taken by moduleDigestOf, whether it is the call's Module or an argument
+// (ResultCallArg.Code).
 func (frame *ResultCall) digestWithInputsAndModule(refDigest, moduleDigestOf func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
@@ -1184,7 +1189,7 @@ func (frame *ResultCall) digestWithInputsAndModule(refDigest, moduleDigestOf fun
 		if arg == nil {
 			continue
 		}
-		nextH, err := appendResultCallArgBytes(arg, h, refDigest)
+		nextH, err := appendResultCallArgBytes(arg, h, refDigest, moduleDigestOf)
 		if err != nil {
 			if h != nil {
 				h.Close()
@@ -1201,7 +1206,7 @@ func (frame *ResultCall) digestWithInputsAndModule(refDigest, moduleDigestOf fun
 		if input == nil {
 			continue
 		}
-		nextH, err := appendResultCallArgBytes(input, h, refDigest)
+		nextH, err := appendResultCallArgBytes(input, h, refDigest, moduleDigestOf)
 		if err != nil {
 			if h != nil {
 				h.Close()
@@ -1714,9 +1719,12 @@ func redactedCallArgForDigest(arg *ResultCallArg) *ResultCallArg {
 func appendResultCallArgBytes(
 	arg *ResultCallArg,
 	h *hashutil.Hasher,
-	refDigest func(*ResultCallRef) (digest.Digest, error),
+	refDigest, moduleDigestOf func(*ResultCallRef) (digest.Digest, error),
 ) (*hashutil.Hasher, error) {
 	h = h.WithString(arg.Name)
+	if arg.Code {
+		refDigest = moduleDigestOf
+	}
 	nextH, err := appendResultCallLiteralBytes(arg.Value, h, refDigest)
 	if err != nil {
 		return h, fmt.Errorf("failed to write argument %q to hash: %w", arg.Name, err)
@@ -1748,6 +1756,9 @@ func appendResultCallArgSelfRefs(
 	nextH, nextInputs, err := appendResultCallLiteralSelfRefs(c, arg.Value, h, inputs)
 	if err != nil {
 		return h, inputs, fmt.Errorf("failed to write argument %q to hash: %w", arg.Name, err)
+	}
+	if arg.Code {
+		nextInputs[len(nextInputs)-1].Code = true
 	}
 	return nextH, nextInputs, nil
 }
@@ -1805,7 +1816,7 @@ func appendResultCallLiteralBytes(
 		const prefix = '8'
 		h = h.WithByte(prefix)
 		for _, field := range lit.ObjectFields {
-			h, err = appendResultCallArgBytes(field, h, refDigest)
+			h, err = appendResultCallArgBytes(field, h, refDigest, refDigest)
 			if err != nil {
 				return nil, err
 			}

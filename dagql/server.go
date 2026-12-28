@@ -1769,6 +1769,10 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load %s: build result call: %w", idInputDebugString(id), err)
 	}
+	if spec, ok := declaringSpec(srv, id); ok {
+		// The lookup below is by the key that the call had when it was made.
+		spec.markCodeArgs(frame.Args)
+	}
 	callCtx = ContextWithCall(callCtx, frame)
 	sel, err := selectorFromLoadedCall(callCtx, frame, baseObj, id, lazyRefs)
 	if err != nil {

@@ -183,17 +183,28 @@ func heldRefFromIDInput(ctx context.Context, id *call.ID) (*ResultCallRef, error
 	return cache.resultCallRefByResultID(ctx, sessionID, uint64(resultID))
 }
 
-// declaredToFollow reports whether the field of the recipe ID id is declared to
-// follow from its inputs (FieldSpec.FollowsFromInputs). One that the schema
-// here doesn't have is not, and nor is a module's: its field is the one in its
-// module's schema, which a field of the same name here says nothing of.
-func declaredToFollow(ctx context.Context, id *call.ID) bool {
-	srv := CurrentDagqlServer(ctx)
+// declaringSpec is the field of the recipe ID id, whose declarations hold for the
+// ID's call. A field that the schema of srv doesn't have declares nothing, and
+// nor does a module's: its field is the one in its module's schema, which a field
+// of the same name here says nothing of.
+func declaringSpec(srv *Server, id *call.ID) (FieldSpec, bool) {
 	if srv == nil || id.Module() != nil {
-		return false
+		return FieldSpec{}, false
 	}
-	spec, ok := srv.recipeFieldSpec(id)
-	return ok && spec.FollowsFromInputs && (spec.FollowsWithdrawn == nil || !spec.FollowsWithdrawn(id))
+	return srv.recipeFieldSpec(id)
+}
+
+// takeDeclarations gives frame, the call of the recipe ID id, what its field and
+// arguments declare of it: that it follows from its inputs
+// (FieldSpec.FollowsFromInputs), and which arguments are code (InputSpec.Code).
+func (frame *ResultCall) takeDeclarations(ctx context.Context, id *call.ID) {
+	spec, ok := declaringSpec(CurrentDagqlServer(ctx), id)
+	if !ok {
+		return
+	}
+	spec.markCodeArgs(frame.Args)
+	frame.FollowsFromInputs = spec.FollowsFromInputs &&
+		(spec.FollowsWithdrawn == nil || !spec.FollowsWithdrawn(id))
 }
 
 func resultCallFromRecipeIDInput(ctx context.Context, id *call.ID, memo recipeCallMemo) (*ResultCall, error) {
@@ -217,8 +228,7 @@ func resultCallFromRecipeIDInput(ctx context.Context, id *call.ID, memo recipeCa
 		EffectIDs: id.EffectIDs(),
 		// A value the ID names that the cache holds is a result, referred
 		// to as one (heldRefFromIDInput). One written inline names none here.
-		ExtraDigests:      withoutValueDigests(id.ExtraDigests()),
-		FollowsFromInputs: declaredToFollow(ctx, id),
+		ExtraDigests: withoutValueDigests(id.ExtraDigests()),
 	}
 
 	if receiver := id.Receiver(); receiver != nil {
@@ -262,6 +272,7 @@ func resultCallFromRecipeIDInput(ctx context.Context, id *call.ID, memo recipeCa
 		}
 		frame.ImplicitInputs = append(frame.ImplicitInputs, converted)
 	}
+	frame.takeDeclarations(ctx, id)
 	frame.clearDeclarationOverOpenInputs()
 	return frame, nil
 }

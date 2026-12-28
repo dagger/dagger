@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -872,7 +871,8 @@ func TestMergedCallsJoinNoValuesTheyReturned(t *testing.T) {
 }
 
 // A call of module code takes the module by its implementation digest, or its
-// V, which the encoded call doesn't name. A merged one is taught over it, so
+// V, which the encoded call doesn't name. So does the process of a module, which
+// has the module as an argument. A merged one is taught over it, so
 // that a fresh engine answers the call.
 func TestMergedCallsOfModuleCodeAreAnswered(t *testing.T) {
 	t.Parallel()
@@ -881,9 +881,23 @@ func TestMergedCallsOfModuleCodeAreAnswered(t *testing.T) {
 		return &ResultCall{Kind: ResultCallKindField, Field: "fn", Type: NewResultCallType((&adoptTestValue{}).Type()),
 			Module: &ResultCallModule{Name: "mod", ResultRef: &ResultCallRef{ResultID: uint64(module)}}}
 	}
-	for _, declared := range []bool{true, false} {
-		t.Run(fmt.Sprintf("implementation digest=%t", declared), func(t *testing.T) {
+	process := func(module sharedResultID) *ResultCall {
+		return &ResultCall{Kind: ResultCallKindField, Field: "process", Type: NewResultCallType((&adoptTestValue{}).Type()),
+			Args: []*ResultCallArg{{Name: "moduleContext", Code: true, Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(module)}}}}}
+	}
+	for _, tc := range []struct {
+		name     string
+		fn       func(sharedResultID) *ResultCall
+		declared bool
+	}{
+		{"a function, implementation digest", fn, true},
+		{"a function, no implementation digest", fn, false},
+		{"a process, implementation digest", process, true},
+		{"a process, no implementation digest", process, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			fn, declared := tc.fn, tc.declared
 			a, engine := landingTestEngine(t, "a"), landingTestEngine(t, "engine")
 			module := a.sel(a.sel(nil, "x"), "lazy")
 			a.evaluate(module)

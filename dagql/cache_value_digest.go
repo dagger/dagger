@@ -21,7 +21,8 @@ import (
 //     for any other (cache_runs.go).
 //
 // The module a call runs is the call's code, not a value the call reads, so K
-// takes it by its implementation digest where it has one (moduleCodeDigest).
+// takes it by its implementation digest where it has one (codeOfRef). It is the
+// call's Module, or an argument declared to be one (InputSpec.Code).
 //
 // Where no entry at or below a call names a value apart from its recipe, the
 // call's recipe digest, K and V are one digest. An entry stores its V only
@@ -259,6 +260,12 @@ func (d *keyDerivation) frameApart(frame *ResultCall) (bool, error) {
 	for _, args := range [...][]*ResultCallArg{frame.Args, frame.ImplicitInputs} {
 		for _, arg := range args {
 			if arg == nil {
+				continue
+			}
+			if arg.Code {
+				if apart, err := d.codeApart(arg.Value.ResultRef); err != nil || apart {
+					return apart, err
+				}
 				continue
 			}
 			if apart, err := d.literalApart(arg.Value); err != nil || apart {

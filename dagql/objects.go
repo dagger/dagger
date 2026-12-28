@@ -301,6 +301,7 @@ func (class Class[T]) Install(fields ...Field[T]) {
 			field.Spec.FollowsFromInputs = oldSpec.FollowsFromInputs
 			field.Spec.FollowsWithdrawn = oldSpec.FollowsWithdrawn
 		}
+		field.Spec.noteMarkedArgs()
 
 		for _, other := range class.fields[field.Spec.Name] {
 			if field.Spec.ViewFilter == nil && other.Spec.ViewFilter != nil {
@@ -355,6 +356,7 @@ func (class Class[T]) Interfaces() []*Interface {
 }
 
 func (class Class[T]) Extend(spec FieldSpec, fun FieldFunc) {
+	spec.noteMarkedArgs()
 	class.fieldsL.Lock()
 	f := &Field[T]{
 		Spec: &spec,
@@ -689,6 +691,28 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 	return inputArgs, frameArgs, nil
 }
 
+// noteMarkedArgs works out codeArgs, from the inputs of any view.
+func (spec *FieldSpec) noteMarkedArgs() {
+	spec.codeArgs = nil
+	for _, input := range spec.Args.raw {
+		if input.Code {
+			spec.codeArgs = append(spec.codeArgs, input.Name)
+		}
+	}
+}
+
+// markCodeArgs marks those of a call's arguments that refer to a module whose
+// code the call runs.
+func (spec *FieldSpec) markCodeArgs(args []*ResultCallArg) {
+	if len(spec.codeArgs) == 0 {
+		return
+	}
+	for _, arg := range args {
+		arg.Code = arg.Value != nil && arg.Value.Kind == ResultCallLiteralKindResultRef &&
+			slices.Contains(spec.codeArgs, arg.Name)
+	}
+}
+
 // putVolatileInputs copies the volatile arguments' values from prepared into
 // inputs, which were rebuilt from a call that doesn't hold them.
 func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[string]Input) {
@@ -868,6 +892,9 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		})
 		req.ImplicitInputs = implicitInputs
 	}
+
+	// The hook and the scoping can have set any of them.
+	field.Spec.markCodeArgs(req.Args)
 
 	if sel.ReadVerifyManifest && slices.ContainsFunc(req.ExtraDigests, func(extra call.ExtraDigest) bool {
 		return extra.Label == call.ExtraDigestLabelManifest && extra.Digest != ""
@@ -1245,6 +1272,11 @@ type FieldSpec struct {
 	// arguments alone, the call may be one of those.
 	FollowsWithdrawn func(*call.ID) bool
 
+	// codeArgs names the arguments that are a module whose code a call runs
+	// (InputSpec.Code). It is worked out when the field is installed, so a call of
+	// any other field reads none of its arguments for it.
+	codeArgs []string
+
 	// Trivial marks fields that only unwrap data from their receiver rather
 	// than performing meaningful work. Their telemetry spans are internal, and
 	// they skip install-span capture so they don't claim ownership of values
@@ -1427,6 +1459,14 @@ type InputSpec struct {
 	// call fills its arguments from the call before the volatile values are
 	// put back.
 	Volatile bool
+
+	// Code marks an argument that is a module whose code the call runs, as a
+	// command does that is the process of a module. The module is then no value
+	// that the call reads: the call's key takes it by its implementation digest,
+	// as the key of a call to one of the module's functions does. So two loads of
+	// one module, which can hold two builds of it, make one call. Whatever the
+	// call reads of a build has to be an input of its own.
+	Code bool
 }
 
 func (spec *InputSpec) merge(other *InputSpec) {
@@ -1463,6 +1503,9 @@ func (spec *InputSpec) merge(other *InputSpec) {
 	}
 	if other.Volatile {
 		spec.Volatile = other.Volatile
+	}
+	if other.Code {
+		spec.Code = other.Code
 	}
 }
 
@@ -1505,6 +1548,13 @@ func (arg Argument) LazyRef() Argument {
 // InputSpec.Volatile.
 func (arg Argument) Volatile() Argument {
 	arg.Spec.Volatile = true
+	return arg
+}
+
+// Code marks an argument that is a module whose code the call runs. See
+// InputSpec.Code.
+func (arg Argument) Code() Argument {
+	arg.Spec.Code = true
 	return arg
 }
 

@@ -1199,6 +1199,11 @@ func (c *Cache) notePlanRefs(plan *transferIdentityPlan, firstID uint64) error {
 		if frame.Module != nil && frame.Module.ResultRef != nil {
 			module(frame.Module.ResultRef)
 		}
+		for _, arg := range frame.Args {
+			if arg != nil && arg.Code {
+				module(arg.Value.ResultRef)
+			}
+		}
 		return nil
 	}, func(ref *ResultCallRef) error {
 		if ref.Call == nil && ref.ResultID != 0 {
