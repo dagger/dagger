@@ -8,7 +8,6 @@ import (
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
-	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
@@ -63,9 +62,10 @@ func resultCallRefFromResult(ctx context.Context, res AnyResult) (*ResultCallRef
 }
 
 // recipeCallMemo deduplicates recipe-ID expansion within a single top-level
-// decode. Call IDs are content-addressed and acyclic, and a given digest always
-// denotes the exact same recipe, so the expanded *ResultCall for a digest can be
-// shared across every reference to it within one build: frames are treated as
+// decode. Call IDs are content-addressed and acyclic, and a given digest and
+// value (call.ID.RecipeValueKey) always denote the exact same call, so the
+// expanded *ResultCall for them can be shared across every reference to it
+// within one build: frames are treated as
 // frozen provenance (cloned/forked before any mutation), so sharing is safe and
 // collapses a heavily-shared ID DAG back into a DAG instead of unrolling it into
 // an exponentially larger tree. Without it, resuming a long agent/LLM session —
@@ -74,7 +74,7 @@ func resultCallRefFromResult(ctx context.Context, res AnyResult) (*ResultCallRef
 // is created fresh per top-level decode and used single-threaded down the
 // synchronous expansion, matching the plain visiting maps already threaded
 // through the digest helpers (e.g. recipeDigestWithVisiting).
-type recipeCallMemo map[digest.Digest]*ResultCall
+type recipeCallMemo map[string]*ResultCall
 
 func resultCallRefFromIDInput(ctx context.Context, id *call.ID, memo recipeCallMemo) (*ResultCallRef, error) {
 	if id == nil {
@@ -84,12 +84,20 @@ func resultCallRefFromIDInput(ctx context.Context, id *call.ID, memo recipeCallM
 		memo = recipeCallMemo{}
 	}
 	if !id.IsHandle() {
+		if ref, err := heldRefFromIDInput(ctx, id); err != nil || ref != nil {
+			return ref, err
+		}
 		// A recipe (inline) ID inlines its entire sub-DAG. Without memoization a
 		// shared node (a base object reached via a long receiver chain and many
 		// args) is re-expanded once per path, unrolling the DAG into a tree. Expand
 		// each distinct recipe digest once and share the resulting frame.
-		dig := id.Digest()
-		if frame, ok := memo[dig]; ok {
+		key := id.RecipeValueKey()
+		if ctx.Value(lazyRefArgKey{}) != nil {
+			// Writing this one loads nothing, so it doesn't stand for the one a
+			// use outside a lazy-ref argument writes.
+			key = "lazy " + key
+		}
+		if frame, ok := memo[key]; ok {
 			if frame == nil {
 				return nil, nil
 			}
@@ -99,7 +107,7 @@ func resultCallRefFromIDInput(ctx context.Context, id *call.ID, memo recipeCallM
 		if err != nil {
 			return nil, err
 		}
-		memo[dig] = frame
+		memo[key] = frame
 		if frame == nil {
 			return nil, nil
 		}
@@ -123,6 +131,71 @@ func resultCallRefFromIDInput(ctx context.Context, id *call.ID, memo recipeCallM
 	return ref, nil
 }
 
+type lazyRefArgKey struct{}
+
+// withLazyRefArg is for writing a lazy-ref argument (InputSpec.LazyRef), of the
+// call being made or of one written inline in it. The resolver gets its recipe
+// and never a handle, so a result the argument refers to is held and its value
+// is not loaded (heldRefFromIDInput): loading it would decode its object and its
+// dependencies, which the call doesn't need.
+func withLazyRefArg(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lazyRefArgKey{}, true)
+}
+
+// heldRefFromIDInput is a reference to the result the cache takes the recipe ID
+// id for, which the session then holds: where the cache holds the value id
+// names of its call (takesByValue), the call is taken as a result is, so that
+// what is keyed by it and what loads it mean one result. It returns none
+// otherwise, and the call is written inline.
+//
+// A value named below a call written inline is keyed here and loaded by recipe
+// ID later: should its entry stop being servable to the session in between, the
+// load takes another run under this one's name. A load by handle can't.
+func heldRefFromIDInput(ctx context.Context, id *call.ID) (*ResultCallRef, error) {
+	values := id.ValueDigests()
+	if len(values) == 0 {
+		return nil, nil
+	}
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("take the values of %s: %w", idInputDebugString(id), err)
+	}
+	var sessionID string
+	if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil {
+		sessionID = clientMetadata.SessionID
+	}
+	byValue, err := cache.takesByValue(sessionID, values)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", idInputDebugString(id), err)
+	}
+	srv := CurrentDagqlServer(ctx)
+	if !byValue || sessionID == "" || srv == nil {
+		return nil, nil
+	}
+	var loadWith TypeResolver
+	if ctx.Value(lazyRefArgKey{}) == nil {
+		loadWith = srv
+	}
+	resultID, err := cache.holdValue(ctx, sessionID, loadWith, values[0])
+	if err != nil || resultID == 0 {
+		return nil, err
+	}
+	return cache.resultCallRefByResultID(ctx, sessionID, uint64(resultID))
+}
+
+// declaredToFollow reports whether the field of the recipe ID id is declared to
+// follow from its inputs (FieldSpec.FollowsFromInputs). One that the schema
+// here doesn't have is not, and nor is a module's: its field is the one in its
+// module's schema, which a field of the same name here says nothing of.
+func declaredToFollow(ctx context.Context, id *call.ID) bool {
+	srv := CurrentDagqlServer(ctx)
+	if srv == nil || id.Module() != nil {
+		return false
+	}
+	spec, ok := srv.recipeFieldSpec(id)
+	return ok && spec.FollowsFromInputs && (spec.FollowsWithdrawn == nil || !spec.FollowsWithdrawn(id))
+}
+
 func resultCallFromRecipeIDInput(ctx context.Context, id *call.ID, memo recipeCallMemo) (*ResultCall, error) {
 	if id == nil {
 		return nil, nil
@@ -136,13 +209,16 @@ func resultCallFromRecipeIDInput(ctx context.Context, id *call.ID, memo recipeCa
 		callType = NewResultCallType(id.Type().ToAST())
 	}
 	frame := &ResultCall{
-		Kind:         ResultCallKindField,
-		Type:         callType,
-		Field:        id.Field(),
-		View:         id.View(),
-		Nth:          id.Nth(),
-		EffectIDs:    id.EffectIDs(),
-		ExtraDigests: id.ExtraDigests(),
+		Kind:      ResultCallKindField,
+		Type:      callType,
+		Field:     id.Field(),
+		View:      id.View(),
+		Nth:       id.Nth(),
+		EffectIDs: id.EffectIDs(),
+		// A value the ID names that the cache holds is a result, referred
+		// to as one (heldRefFromIDInput). One written inline names none here.
+		ExtraDigests:      withoutValueDigests(id.ExtraDigests()),
+		FollowsFromInputs: declaredToFollow(ctx, id),
 	}
 
 	if receiver := id.Receiver(); receiver != nil {
@@ -164,8 +240,16 @@ func resultCallFromRecipeIDInput(ctx context.Context, id *call.ID, memo recipeCa
 			Pin:       mod.Pin(),
 		}
 	}
+	var lazyRefs map[string]bool
+	if srv := CurrentDagqlServer(ctx); srv != nil {
+		lazyRefs = srv.lazyRefArgNames(id)
+	}
 	for _, arg := range id.Args() {
-		converted, err := resultCallArgFromRecipeArgument(ctx, arg, memo)
+		argCtx := ctx
+		if lazyRefs[arg.Name()] {
+			argCtx = withLazyRefArg(ctx)
+		}
+		converted, err := resultCallArgFromRecipeArgument(argCtx, arg, memo)
 		if err != nil {
 			return nil, fmt.Errorf("arg %q: %w", arg.Name(), err)
 		}
@@ -178,6 +262,7 @@ func resultCallFromRecipeIDInput(ctx context.Context, id *call.ID, memo recipeCa
 		}
 		frame.ImplicitInputs = append(frame.ImplicitInputs, converted)
 	}
+	frame.clearDeclarationOverOpenInputs()
 	return frame, nil
 }
 
@@ -411,6 +496,51 @@ func resultCallLiteralFromCallLiteral(ctx context.Context, lit call.Literal) (*R
 	default:
 		return nil, fmt.Errorf("unsupported input literal %T", lit)
 	}
+}
+
+// boundInput is input as the field takes it, where arg, written from it, refers
+// to a result for a value input names (heldRefFromIDInput): the field then gets
+// that result's handle in the ID's place, and loads the one the call is keyed
+// by. A lazy-ref argument is carried by its recipe, not loaded, and stays.
+func boundInput(ctx context.Context, argSpec InputSpec, input Input, arg *ResultCallArg) (Input, error) {
+	if argSpec.LazyRef || !namesValues(input) {
+		return input, nil
+	}
+	val, err := inputValueFromResultCallLiteralWithIDs(ctx, arg.Value, lazyIDFromResultCallRef)
+	if err != nil {
+		return nil, fmt.Errorf("arg %q: %w", argSpec.Name, err)
+	}
+	bound, err := argSpec.Type.Decoder().DecodeInput(val)
+	if err != nil {
+		return nil, fmt.Errorf("arg %q value using %T: %w", argSpec.Name, argSpec.Type.Decoder(), err)
+	}
+	return bound, nil
+}
+
+// namesValues reports whether input holds a recipe ID that names a value of its
+// call. It walks input as resultCallLiteralFromInput does: the literal of an
+// input can't be read where it holds a handle ID.
+func namesValues(input Input) bool {
+	if input == nil {
+		return false
+	}
+	if idable, ok := UnwrapAs[IDable](input); ok {
+		id, err := idable.ID()
+		return err == nil && id != nil && !id.IsHandle() && len(id.ValueDigests()) > 0
+	}
+	if opt, ok := input.(resultCallOptionalInput); ok {
+		val, valid := opt.resultCallOptionalValue()
+		return valid && namesValues(val)
+	}
+	if arr, ok := input.(resultCallArrayInput); ok {
+		return slices.ContainsFunc(arr.resultCallArrayValues(), namesValues)
+	}
+	if obj, ok := input.(resultCallInputObject); ok {
+		return slices.ContainsFunc(obj.resultCallInputObjectFields(), func(field inputObjectField) bool {
+			return namesValues(field.value)
+		})
+	}
+	return false
 }
 
 func handleIDFromResultCallRef(ctx context.Context, ref *ResultCallRef) (*call.ID, error) {

@@ -1033,11 +1033,11 @@ func loadGitSparseList[T any](ctx context.Context, root dagql.ObjectResult[*Dire
 	if err != nil || metadata.SessionID == "" {
 		return read(ctx)
 	}
-	recipe, err := root.RecipeDigest(ctx)
+	value, err := dagql.ValueDigest(ctx, root)
 	if err != nil {
 		return read(ctx)
 	}
-	res, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, "git sparse tree "+string(kind)+" "+recipe.String(), func(ctx context.Context) (any, error) {
+	res, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, "git sparse tree "+string(kind)+" "+value.String(), func(ctx context.Context) (any, error) {
 		return read(ctx)
 	})
 	if err != nil {

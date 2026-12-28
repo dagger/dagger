@@ -132,7 +132,7 @@ func TestASaveReadsWhatIsWrittenWhileItReads(t *testing.T) {
 
 	c.egraphMu.RLock()
 	entries := len(c.resultsByID)
-	label := second.cacheSharedResult().recipeKeys[0]
+	label := c.currentKeysLocked(second.cacheSharedResult().id)[0]
 	c.egraphMu.RUnlock()
 	writes := []func(){
 		func() { call("stays", "during-new") },

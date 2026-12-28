@@ -751,7 +751,7 @@ func TestCacheCrossSessionCallWithNoRunToJoinStartsItsRunWithoutTheGraphLock(t *
 // requestIdentityOf derives what a lookup derives from the request.
 func requestIdentityOf(t *testing.T, c *Cache, req *CallRequest) requestIdentity {
 	t.Helper()
-	key, err := c.callKey(req.ResultCall)
+	key, ownKey, err := c.callKeys(req.ResultCall)
 	assert.NilError(t, err)
 	self, refs, err := req.selfDigestAndInputRefs(c)
 	assert.NilError(t, err)
@@ -761,7 +761,7 @@ func requestIdentityOf(t *testing.T, c *Cache, req *CallRequest) requestIdentity
 		assert.NilError(t, err)
 		inputs = append(inputs, dig)
 	}
-	return requestIdentity{key: key, self: self, inputs: inputs, inputRefs: refs}
+	return requestIdentity{key: key, ownKey: ownKey, self: self, inputs: inputs, inputRefs: refs}
 }
 
 // A call whose session lacks a session resource that a run's input needs does

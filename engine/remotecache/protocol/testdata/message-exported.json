@@ -33,8 +33,15 @@
             3
           ],
           "expiresAtUnix": 1800000001,
+          "run": {
+            "cache": "0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0+r20",
+            "number": 101,
+            "replacements": 2
+          },
+          "runOfImage": true,
           "about": {
             "recipe": "sha256:1b865ed3a3f854605d3dff260ca9332e4b74131e9ee946ed3eaae9e5628f43e4",
+            "key": "sha256:652d0ee9badc4e431dbb72075e2a4c2b92e12b26b8f0832d3805889a07b09a1d",
             "self": "sha256:a4f243afa10010ae4a2d09d18eb535669c402da5fe8682a12ed9d627849f3dfc",
             "inputs": [
               {
@@ -49,6 +56,14 @@
               {
                 "Digest": "sha256:05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
                 "Label": "manifest"
+              },
+              {
+                "Digest": "sha256:41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d",
+                "Label": "content"
+              },
+              {
+                "Digest": "sha256:41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d",
+                "Label": "lookup-only"
               }
             ],
             "field": "withFile",
@@ -57,6 +72,9 @@
           },
           "parts": {
             "complete": [
+              {
+                "part": "rootfs"
+              },
               {
                 "outputPath": [
                   {
@@ -86,6 +104,20 @@
                 },
                 "state": "pending",
                 "kind": "directory"
+              }
+            ],
+            "copied": [
+              {
+                "outputPath": [
+                  {
+                    "field": "mounts"
+                  },
+                  {
+                    "index": 2,
+                    "isIndex": true
+                  }
+                ],
+                "part": "rootfs"
               }
             ],
             "operationPending": true
@@ -150,7 +182,10 @@
         {
           "ordinal": 2,
           "senderNumber": 102,
-          "held": "sha256:c20dea4d876b5b8fb0a1814b43017030cea6d4ac30b2d9ae71b404d2faba49b5"
+          "held": {
+            "v": "sha256:c20dea4d876b5b8fb0a1814b43017030cea6d4ac30b2d9ae71b404d2faba49b5",
+            "unbound": true
+          }
         },
         {
           "ordinal": 3,
@@ -165,6 +200,19 @@
               ]
             },
             "html": "\u003ca\u0026b\u003e"
+          },
+          "about": {
+            "recipe": "sha256:7a6130ff1bff6a7cc77356f5a53dca6a7387acf6d5b0380b991147f16049e602",
+            "followsFromInputs": true,
+            "holdsNoValue": true
+          }
+        },
+        {
+          "ordinal": 4,
+          "senderNumber": 104,
+          "held": {
+            "number": 204,
+            "replacements": 1
           }
         }
       ],

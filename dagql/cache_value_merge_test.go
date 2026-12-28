@@ -240,9 +240,8 @@ func TestMergeValuesReplyReadsTheCommit(t *testing.T) {
 
 // recipeForTest returns the recipe of the entry the merged value names.
 // Requires egraphMu.
-func (v MergedValue) recipeForTest(c *Cache) digest.Digest {
-	res := c.resultsByID[sharedResultID(v.Number)]
-	return res.recipeKeys[0]
+func (value MergedValue) recipeForTest(c *Cache) digest.Digest {
+	return c.currentKeysLocked(sharedResultID(value.Number))[0]
 }
 
 // mergeTestOffered publishes a root in a sending cache with the Cloud's offer
@@ -363,7 +362,7 @@ func TestMergeValuesLandingOnANilResultKeepsIt(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestSource(t, "root", "value")
 	bctx, b, _ := transferTestCache(t)
-	frame := &ResultCall{Kind: ResultCallKindField, Field: "root", Type: NewResultCallType((&transferTestValue{}).Type())}
+	frame := &ResultCall{Kind: ResultCallKindField, Field: "root", Type: NewResultCallType((&transferTestValue{}).Type()), FollowsFromInputs: true}
 	calls := 0
 	nothing := func(context.Context) (AnyResult, error) { calls++; return nil, nil }
 	first, err := b.GetOrInitCall(bctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, nothing)
@@ -382,6 +381,9 @@ func TestMergeValuesLandingOnANilResultKeepsIt(t *testing.T) {
 // entry is kept. A failed one rolls its entry back and out of the recipe
 // index, so the merge creates a fresh entry, and nothing of the merge holds
 // the failed one.
+//
+// The two values differ, which a step that follows from its inputs can't
+// give: the test tells them apart to see which one the entry serves.
 func TestMergeValuesSettlesAttachmentsFirst(t *testing.T) {
 	t.Parallel()
 	for _, fail := range []bool{false, true} {
@@ -392,7 +394,7 @@ func TestMergeValuesSettlesAttachmentsFirst(t *testing.T) {
 			bundle := exportTestBundle(t, actx, a, sent)
 
 			bctx, b := bareTestCache(t)
-			frame := &ResultCall{Kind: ResultCallKindField, Field: "settle-first", Type: NewResultCallType((&captureTestValue{}).Type())}
+			frame := &ResultCall{Kind: ResultCallKindField, Field: "settle-first", Type: NewResultCallType((&captureTestValue{}).Type()), FollowsFromInputs: true}
 			attachStarted, attachRelease := make(chan struct{}), make(chan struct{})
 			var attachErr error
 			if fail {
@@ -492,7 +494,7 @@ func TestMergeValuesTargetsOnlyTheIndexedEntry(t *testing.T) {
 		t.Helper()
 		value := &transferTestValue{Text: text}
 		frame := func() *ResultCall {
-			return &ResultCall{Kind: ResultCallKindField, Field: "root", Type: NewResultCallType(value.Type())}
+			return &ResultCall{Kind: ResultCallKindField, Field: "root", Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
 		}
 		res, err := b.GetOrInitCall(ctx, session, bsrv, &CallRequest{ResultCall: frame(), IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame())
@@ -503,14 +505,14 @@ func TestMergeValuesTargetsOnlyTheIndexedEntry(t *testing.T) {
 	handle := cacheTestVolatileSessionResourceHandle("MERGE_TARGET_LATE_DEP")
 	aCtx := currentEntryTestSession(bctx, b, "session-a")
 	require.NoError(t, b.BindSessionResource(aCtx, "session-a", "session-a-client", handle, "a"))
-	indexed := publish(aCtx, "session-a", "indexed")
+	indexed := publish(aCtx, "session-a", "sent")
 	leaf, err := cacheTestSessionResourceLeaf(aCtx, handle)
 	require.NoError(t, err)
 	dep, err := b.AttachResult(aCtx, "session-a", bsrv, leaf)
 	require.NoError(t, err)
 	require.NoError(t, b.AddExplicitDependency(aCtx, indexed, dep, "test_late_dep"))
 	cCtx := currentEntryTestSession(bctx, b, "session-c")
-	unindexed := publish(cCtx, "session-c", "unindexed")
+	unindexed := publish(cCtx, "session-c", "sent")
 	indexedRow, unindexedRow := indexed.cacheSharedResult(), unindexed.cacheSharedResult()
 	require.NotEqual(t, indexedRow.id, unindexedRow.id, "session C lacks the requirements")
 
@@ -564,9 +566,9 @@ func TestMergeValuesRetiresAnExpiredEntryADependentUses(t *testing.T) {
 	freshID := sharedResultID(reply.Imported()[0].ResultID)
 	require.NotEqual(t, depID, freshID, "a new entry")
 	b.egraphMu.RLock()
-	require.Empty(t, depRow.recipeKeys, "the dependency is retired")
+	require.Empty(t, b.currentKeysLocked(depID), "the dependency is retired")
 	require.Zero(t, depRow.replacements)
-	require.Equal(t, freshID, b.entriesByRecipe[depRow.recipeKeysForTest(t, b)])
+	require.Equal(t, freshID, sharedResultID(b.graph.Current(depRow.recipeKeysForTest(t, b))))
 	b.egraphMu.RUnlock()
 
 	res, err := b.LoadResultByResultID(bctx, "hit-session", bsrv, uint64(listID))
@@ -618,15 +620,18 @@ func TestMergeValuesRelocatesOfferOwnersToTheTargets(t *testing.T) {
 }
 
 // A publication racing a merge of the same recipe ends with one entry: the
-// merge commits while the publication computes, and the publication, whose
-// value is made, keeps it in the merged entry, which nothing else uses.
+// merge commits while the publication computes, so its record landed first,
+// and the publication takes it over its own value.
+//
+// The two values differ, which a step that follows from its inputs can't
+// give: the test tells them apart to see which one the entry serves.
 func TestMergeValuesThenAPublicationKeepsOneEntry(t *testing.T) {
 	t.Parallel()
 	bundle := mergeTestSource(t, "root", "sent")
 	bctx, b, bsrv := transferTestCache(t)
 	value := &transferTestValue{Text: "local"}
 	frame := func() *ResultCall {
-		return &ResultCall{Kind: ResultCallKindField, Field: "root", Type: NewResultCallType(value.Type())}
+		return &ResultCall{Kind: ResultCallKindField, Field: "root", Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
 	}
 	started, finish := make(chan struct{}), make(chan struct{})
 	published := make(chan currentEntryTestOutcome, 1)
@@ -645,7 +650,7 @@ func TestMergeValuesThenAPublicationKeepsOneEntry(t *testing.T) {
 	out := <-published
 	require.NoError(t, out.err)
 	require.Equal(t, reply.Imported()[0].ResultID, uint64(out.res.cacheSharedResult().id), "the publication lands on the merged entry")
-	require.Equal(t, "local", out.res.Unwrap().(*transferTestValue).Text, "with the value it made")
+	require.Equal(t, "sent", out.res.Unwrap().(*transferTestValue).Text, "with the record that landed first")
 	b.egraphMu.RLock()
 	recipe := reply.Values[0].recipeForTest(b)
 	entries := 0
@@ -658,13 +663,50 @@ func TestMergeValuesThenAPublicationKeepsOneEntry(t *testing.T) {
 	require.Equal(t, 1, entries, "one entry of the recipe")
 }
 
-// A publication whose value is made, racing a merge of the same recipe whose
-// entry another merged entry depends on, keeps its value as the recipe's
-// current entry and retires the merged one. The merged entry keeps serving
-// what depends on it, whose demand for its content takes the publication's
-// value as a ready source of the same recipe, and a later lookup of the
-// recipe hits the publication's value.
-func TestMergeValuesThenAPublicationRetiresAnEntryInUse(t *testing.T) {
+// A publication racing a merge of the same recipe, whose record is refused at
+// its first load, keeps its own value: the record is taken back before the
+// publication gives anything up for it.
+func TestMergeValuesThenAPublicationKeepsItsValueOverARefusedRecord(t *testing.T) {
+	t.Parallel()
+	set := firstUseTestSent(t).spoil(t)
+	ctx, engine, srv := transferTestCache(t)
+	frame := func() *ResultCall {
+		return &ResultCall{Kind: ResultCallKindField, Field: "fu-bad", Type: NewResultCallType((&transferTestValue{}).Type())}
+	}
+	started, finish := make(chan struct{}), make(chan struct{})
+	published := make(chan currentEntryTestOutcome, 1)
+	go func() {
+		res, err := engine.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame(), IsPersistable: true}, func(context.Context) (AnyResult, error) {
+			close(started)
+			<-finish
+			return NewResultForCall(&transferTestValue{Text: "local"}, frame())
+		})
+		published <- currentEntryTestOutcome{res, err}
+	}()
+	<-started
+	reply, mergeErr := engine.MergeValues(ctx, cloudCacheID, set.bundle)
+	close(finish)
+	out := <-published
+	require.NoError(t, mergeErr)
+	require.NoError(t, out.err)
+	require.Equal(t, "local", out.res.Unwrap().(*transferTestValue).Text)
+	require.NotEqual(t, firstUseTestEntry(t, set.bundle, reply, set.bad), uint64(out.res.cacheSharedResult().id))
+	require.Equal(t, int64(1), engine.FirstUse().Refused)
+	hit, text := firstUseTestLookup(t, ctx, engine, srv, "fu-bad")
+	require.True(t, hit)
+	require.Equal(t, "local", text)
+}
+
+// A publication racing a merge of the same recipe whose entry has expired by
+// the time it lands, and which another merged entry depends on, keeps its value
+// as the recipe's current entry and retires the merged one. The merged entry
+// keeps serving what depends on it, whose demand for its content takes the
+// publication's value as a ready source of the same recipe, and a later lookup
+// of the recipe hits the publication's value.
+//
+// The two values differ, which a step that follows from its inputs can't
+// give: the test tells them apart to see which one the entry serves.
+func TestMergeValuesThenAPublicationRetiresAnExpiredEntryInUse(t *testing.T) {
 	t.Parallel()
 	actx, a, asrv := transferTestCache(t)
 	sentChild := persistedListTestResult(t, actx, a, asrv, "child", &transferTestValue{Text: "sent"})
@@ -675,7 +717,7 @@ func TestMergeValuesThenAPublicationRetiresAnEntryInUse(t *testing.T) {
 	bctx, b, bsrv := transferTestCache(t)
 	value := &transferTestValue{Text: "ready"}
 	frame := func() *ResultCall {
-		return &ResultCall{Kind: ResultCallKindField, Field: "child", Type: NewResultCallType(value.Type())}
+		return &ResultCall{Kind: ResultCallKindField, Field: "child", Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
 	}
 	started, finish := make(chan struct{}), make(chan struct{})
 	published := make(chan currentEntryTestOutcome, 1)
@@ -704,6 +746,9 @@ func TestMergeValuesThenAPublicationRetiresAnEntryInUse(t *testing.T) {
 	b.egraphMu.RUnlock()
 	require.NotNil(t, mergedChild)
 	require.NotNil(t, mergedRoot)
+	b.egraphMu.Lock()
+	mergedChild.expiresAtUnix = 1
+	b.egraphMu.Unlock()
 	close(finish)
 	out := <-published
 	require.NoError(t, out.err)
@@ -714,7 +759,7 @@ func TestMergeValuesThenAPublicationRetiresAnEntryInUse(t *testing.T) {
 	recipe, err := frame().deriveRecipeDigest(b)
 	require.NoError(t, err)
 	b.egraphMu.RLock()
-	current := b.entriesByRecipe[recipe]
+	current := sharedResultID(b.graph.Current(recipe))
 	registered := b.resultsByID[mergedChild.id] == mergedChild
 	stillDepends := mergedRoot.deps.has(mergedChild.id)
 	b.egraphMu.RUnlock()
@@ -979,7 +1024,7 @@ func TestMergeValuesCollectsAnUnusedCreatedEntry(t *testing.T) {
 	require.Equal(t, []uint64{uint64(old.cacheSharedResult().id)}, reply.Values[0].Deps)
 	b.egraphMu.RLock()
 	after := len(b.resultsByID)
-	_, indexed := b.entriesByRecipe[old.cacheSharedResult().recipeKeysForTest(t, b)]
+	indexed := b.graph.Current(old.cacheSharedResult().recipeKeysForTest(t, b)) != 0
 	b.egraphMu.RUnlock()
 	require.Equal(t, entries, after, "nothing new stays")
 	require.False(t, indexed, "and the recipe index names no collected entry")
@@ -1323,12 +1368,12 @@ func TestMergeValuesAttachesOnlyTheFinalOfferOfAPart(t *testing.T) {
 	t.Parallel()
 	ctx, a, srv := transferTestCache(t)
 	frame := func() *ResultCall {
-		return &ResultCall{Kind: ResultCallKindField, Field: "final-offer-x", Type: NewResultCallType((&transferTestValue{}).Type())}
+		return &ResultCall{Kind: ResultCallKindField, Field: "final-offer-x", Type: NewResultCallType((&transferTestValue{}).Type()), FollowsFromInputs: true}
 	}
-	publish := func(ctx context.Context, session, text string) AnyResult {
+	publish := func(ctx context.Context, session string) AnyResult {
 		t.Helper()
 		res, err := a.GetOrInitCall(ctx, session, srv, &CallRequest{ResultCall: frame(), IsPersistable: true}, func(context.Context) (AnyResult, error) {
-			return NewResultForCall(&transferTestValue{Text: text}, frame())
+			return NewResultForCall(&transferTestValue{Text: "value"}, frame())
 		})
 		require.NoError(t, err)
 		return res
@@ -1336,14 +1381,14 @@ func TestMergeValuesAttachesOnlyTheFinalOfferOfAPart(t *testing.T) {
 	handle := cacheTestVolatileSessionResourceHandle("final-offer")
 	aCtx := currentEntryTestSession(ctx, a, "session-a")
 	require.NoError(t, a.BindSessionResource(aCtx, "session-a", "session-a-client", handle, "a"))
-	first := publish(aCtx, "session-a", "first")
+	first := publish(aCtx, "session-a")
 	leaf, err := cacheTestSessionResourceLeaf(aCtx, handle)
 	require.NoError(t, err)
 	dep, err := a.AttachResult(aCtx, "session-a", srv, leaf)
 	require.NoError(t, err)
 	require.NoError(t, a.AddExplicitDependency(aCtx, first, dep, "test"))
 	cCtx := currentEntryTestSession(ctx, a, "session-c")
-	second := publish(cCtx, "session-c", "second")
+	second := publish(cCtx, "session-c")
 	require.NotEqual(t, first.cacheSharedResult().id, second.cacheSharedResult().id, "both unexpired")
 	y := persistedListTestResult(t, ctx, a, srv, "final-offer-y", &transferTestValue{Text: "pending"})
 	mergeTestOfferOn(t, ctx, a, first, "/first", y)
@@ -1496,118 +1541,91 @@ func mergeTestReadList(t *testing.T, ctx context.Context, list AnyResult) []stri
 	return got
 }
 
-// A merge keeps the cache's own value for a list recipe and moves the
-// bundle's references to it, so an item read from the bundle's list value
-// comes to name the cache's list. Reads of that list must still return its
-// own items, and the imported item still loads as the value it was.
+// mergeTestRanList is persistedListTestResult with a list whose step can
+// differ from one run to the next, so that two caches' runs of one call hold
+// two values.
+func mergeTestRanList(t *testing.T, ctx context.Context, cache *Cache, srv *Server, field string, value Typed) AnyResult {
+	t.Helper()
+	frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+	res, err := cache.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+		return NewResultForCall(value, frame)
+	})
+	require.NoError(t, err)
+	return res
+}
+
+// mergeTestItemList loads the list item was read from.
+func mergeTestItemList(t *testing.T, ctx context.Context, c *Cache, srv *Server, item AnyResult) AnyResult {
+	t.Helper()
+	frame, err := item.ResultCall()
+	require.NoError(t, err)
+	list, err := c.LoadResultByResultID(ctx, "test-session", srv, frame.Receiver.ResultID)
+	require.NoError(t, err)
+	return list
+}
+
+// An item read from another cache's run of a list's step lands with that run's
+// list, beside the cache's own: each list reads its own items.
 func TestMergeValuesKeptListReadsItsOwnItems(t *testing.T) {
 	t.Parallel()
 	actx, a, asrv := transferTestCache(t)
-	source := persistedListTestResult(t, actx, a, asrv, "merge-kept-list", NewStringArray("a", "b", "c"))
+	source := mergeTestRanList(t, actx, a, asrv, "merge-kept-list", NewStringArray("a", "b", "c"))
 	sourceItem, err := source.NthValue(actx, 1)
 	require.NoError(t, err)
 	bundle := exportTestBundle(t, actx, a, sourceItem)
 
 	bctx, b, bsrv := transferTestCache(t)
-	local := persistedListTestResult(t, bctx, b, bsrv, "merge-kept-list", NewStringArray("c", "a", "b"))
+	local := mergeTestRanList(t, bctx, b, bsrv, "merge-kept-list", NewStringArray("c", "a", "b"))
 	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	imported, err := b.LoadResultByResultID(bctx, "test-session", bsrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
-	frame, err := imported.ResultCall()
-	require.NoError(t, err)
-	require.Equal(t, uint64(local.cacheSharedResult().id), frame.Receiver.ResultID)
 	require.Equal(t, "a", imported.Unwrap().(String).String())
+	list := mergeTestItemList(t, bctx, b, bsrv, imported)
+	require.NotEqual(t, local.cacheSharedResult().id, list.cacheSharedResult().id)
 
 	require.Equal(t, []string{"c", "a", "b"}, mergeTestReadList(t, bctx, local))
+	require.Equal(t, []string{"a", "b", "c"}, mergeTestReadList(t, bctx, list))
 }
 
-// A bundle can carry a list and an item read from another value of the list's
-// recipe: the cache that exported it had merged the item beside its own
-// list, as above. A cache that takes both reads the list's own items.
-func TestMergeValuesTransferredItemOfAnotherValueIsNotRead(t *testing.T) {
+// The item goes with its list's run through a second cache too, which holds
+// that run beside its own.
+func TestMergeValuesTransferredItemGoesWithItsList(t *testing.T) {
 	t.Parallel()
 	actx, a, asrv := transferTestCache(t)
-	source := persistedListTestResult(t, actx, a, asrv, "merge-mixed-list", NewStringArray("a", "b", "c"))
+	source := mergeTestRanList(t, actx, a, asrv, "merge-mixed-list", NewStringArray("a", "b", "c"))
 	sourceItem, err := source.NthValue(actx, 1)
 	require.NoError(t, err)
 
 	bctx, b, bsrv := transferTestCache(t)
-	persistedListTestResult(t, bctx, b, bsrv, "merge-mixed-list", NewStringArray("c", "a", "b"))
+	mergeTestRanList(t, bctx, b, bsrv, "merge-mixed-list", NewStringArray("c", "a", "b"))
 	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(exportTestBundle(t, actx, a, sourceItem)))
 	require.NoError(t, err)
-	mixedItem, err := b.LoadResultByResultID(bctx, "test-session", bsrv, reply.Imported()[0].ResultID)
+	beside, err := b.LoadResultByResultID(bctx, "test-session", bsrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
-	mixed := exportTestBundle(t, bctx, b, mixedItem)
+	sent := exportTestBundle(t, bctx, b, beside)
 
 	cctx, c, csrv := transferTestCache(t)
-	reply, err = c.MergeValues(cctx, cloudCacheID, protocoltest.Download(mixed))
+	mergeTestRanList(t, cctx, c, csrv, "merge-mixed-list", NewStringArray("b", "c", "a"))
+	reply, err = c.MergeValues(cctx, cloudCacheID, protocoltest.Download(sent))
 	require.NoError(t, err)
 	item, err := c.LoadResultByResultID(cctx, "test-session", csrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
-	frame, err := item.ResultCall()
-	require.NoError(t, err)
-	list, err := c.LoadResultByResultID(cctx, "test-session", csrv, frame.Receiver.ResultID)
-	require.NoError(t, err)
 	require.Equal(t, "a", item.Unwrap().(String).String())
 
-	require.Equal(t, []string{"c", "a", "b"}, mergeTestReadList(t, cctx, list))
+	require.Equal(t, []string{"a", "b", "c"}, mergeTestReadList(t, cctx, mergeTestItemList(t, cctx, c, csrv, item)))
 }
 
-// A recorded item can be retained past its reading session by a field that
-// returns it, and gain that field's expiry. Once it has expired and nothing
-// uses it, a merge replaces its value in place with an item of another value
-// of the list's recipe. The list it was read from must not read that value.
-func TestMergeValuesReplacedItemLeavesItsList(t *testing.T) {
+// The Cloud holds both engines' runs of a list's step, and sends an item with
+// the list it was read from.
+func TestMergeValuesItemThroughTheCloudGoesWithItsList(t *testing.T) {
 	t.Parallel()
 	actx, a, asrv := transferTestCache(t)
-	source := persistedListTestResult(t, actx, a, asrv, "merge-replaced-item", NewStringArray("a", "b", "c"))
-	sourceItem, err := source.NthValue(actx, 1)
-	require.NoError(t, err)
-	bundle := exportTestBundle(t, actx, a, sourceItem)
-
-	bctx, b, bsrv := transferTestCache(t)
-	local := persistedListTestResult(t, bctx, b, bsrv, "merge-replaced-item", NewStringArray("c", "a", "b"))
-	item, err := local.NthValue(bctx, 1)
-	require.NoError(t, err)
-	retain := NodeFunc("mergeReplacedItem", func(context.Context, ObjectResult[*persistCodecRoot], struct{}) (Result[String], error) {
-		return Result[String]{shared: item.cacheSharedResult()}, nil
-	})
-	retain.Spec.TTL = 3600
-	retain.Spec.IsPersistable = true
-	Fields[*persistCodecRoot]{retain}.Install(bsrv)
-	retained, err := bsrv.Root().Select(bctx, bsrv, Selector{Field: "mergeReplacedItem"})
-	require.NoError(t, err)
-	row := item.cacheSharedResult()
-	require.Same(t, row, retained.cacheSharedResult())
-
-	reader := srvToContext(currentEntryTestSession(bctx, b, "reader"), bsrv)
-	local, err = b.LoadResultByResultID(reader, "reader", bsrv, uint64(local.cacheSharedResult().id))
-	require.NoError(t, err)
-	require.NoError(t, b.ReleaseSession(bctx, "test-session"))
-	mergeTestExpire(b, row)
-	reply, err := b.MergeValues(reader, cloudCacheID, protocoltest.Download(bundle))
-	require.NoError(t, err)
-	require.Equal(t, uint64(row.id), reply.Imported()[0].ResultID)
-	b.egraphMu.RLock()
-	replacements := row.replacements
-	b.egraphMu.RUnlock()
-	require.Equal(t, uint64(1), replacements)
-
-	require.Equal(t, []string{"c", "a", "b"}, mergeTestReadList(t, reader, local))
-}
-
-// A store keeps its own value for a list recipe when an engine's export of an
-// item of another value arrives, so the item comes to name the store's list.
-// An engine that takes both from the store reads the list's own items.
-func TestMergeValuesItemThroughAStoreIsNotRead(t *testing.T) {
-	t.Parallel()
-	actx, a, asrv := transferTestCache(t)
-	source := persistedListTestResult(t, actx, a, asrv, "merge-cloud-item", NewStringArray("a", "b", "c"))
+	source := mergeTestRanList(t, actx, a, asrv, "merge-cloud-item", NewStringArray("a", "b", "c"))
 	sourceItem, err := source.NthValue(actx, 1)
 	require.NoError(t, err)
 	bctx, b, bsrv := transferTestCache(t)
-	local := persistedListTestResult(t, bctx, b, bsrv, "merge-cloud-item", NewStringArray("c", "a", "b"))
+	local := mergeTestRanList(t, bctx, b, bsrv, "merge-cloud-item", NewStringArray("c", "a", "b"))
 
 	store := newTestStore(t)
 	store.merge(uploadTestBundle(t, bctx, b, local))
@@ -1618,13 +1636,9 @@ func TestMergeValuesItemThroughAStoreIsNotRead(t *testing.T) {
 	require.NoError(t, err)
 	item, err := c.LoadResultByResultID(cctx, "test-session", csrv, reply.Imported()[0].ResultID)
 	require.NoError(t, err)
-	frame, err := item.ResultCall()
-	require.NoError(t, err)
-	list, err := c.LoadResultByResultID(cctx, "test-session", csrv, frame.Receiver.ResultID)
-	require.NoError(t, err)
 	require.Equal(t, "a", item.Unwrap().(String).String())
 
-	require.Equal(t, []string{"c", "a", "b"}, mergeTestReadList(t, cctx, list))
+	require.Equal(t, []string{"a", "b", "c"}, mergeTestReadList(t, cctx, mergeTestItemList(t, cctx, c, csrv, item)))
 }
 
 // TestMergeCommitNamesItsHolder: a merge's commit takes the graph lock as
@@ -1638,7 +1652,7 @@ func TestMergeCommitNamesItsHolder(t *testing.T) {
 	bundle := exportTestBundle(t, actx, a, sent)
 
 	bctx, b := bareTestCache(t)
-	frame := &ResultCall{Kind: ResultCallKindField, Field: "merge-holder", Type: NewResultCallType((&captureTestValue{}).Type())}
+	frame := &ResultCall{Kind: ResultCallKindField, Field: "merge-holder", Type: NewResultCallType((&captureTestValue{}).Type()), FollowsFromInputs: true}
 	attachStarted, attachRelease := make(chan struct{}), make(chan struct{})
 	local := &captureTestValue{text: "local", attach: func(context.Context) error {
 		close(attachStarted)

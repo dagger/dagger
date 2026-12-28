@@ -140,10 +140,10 @@ func rowPrint[T comparable](seed maphash.Seed, row T) uint64 {
 // keptResultRow is the columns of an entry's results row, all but its
 // record's.
 type keptResultRow struct {
-	OutputEffectIDs           string
-	ExpiresAtUnix             int64
-	Replacements              int64
-	Indexed                   bool
+	OutputEffectIDs string
+	ExpiresAtUnix   int64
+	Replacements    int64
+
 	CloudHoldingNumber        int64
 	CloudHoldingStored        bool
 	CloudHoldingExpiresAtUnix int64
@@ -151,15 +151,20 @@ type keptResultRow struct {
 	LastUsedAtUnixNano        int64
 	RecordType                string
 	Description               string
+
+	Value    string
+	Postings string
+	RunState int64
+	RunTerm  int64
 }
 
 // resultRowPrint fingerprints an entry's results row.
 func resultRowPrint(seed maphash.Seed, row persistdb.MirrorResult) uint64 {
 	return rowPrint(seed, keptResultRow{
-		OutputEffectIDs:           row.OutputEffectIDs,
-		ExpiresAtUnix:             row.ExpiresAtUnix,
-		Replacements:              row.Replacements,
-		Indexed:                   row.Indexed,
+		OutputEffectIDs: row.OutputEffectIDs,
+		ExpiresAtUnix:   row.ExpiresAtUnix,
+		Replacements:    row.Replacements,
+
 		CloudHoldingNumber:        row.CloudHoldingNumber,
 		CloudHoldingStored:        row.CloudHoldingStored,
 		CloudHoldingExpiresAtUnix: row.CloudHoldingExpiresAtUnix,
@@ -167,6 +172,11 @@ func resultRowPrint(seed maphash.Seed, row persistdb.MirrorResult) uint64 {
 		LastUsedAtUnixNano:        row.LastUsedAtUnixNano,
 		RecordType:                row.RecordType,
 		Description:               row.Description,
+
+		Value:    row.Value,
+		Postings: row.Postings,
+		RunState: row.RunState,
+		RunTerm:  row.RunTerm,
 	})
 }
 
@@ -186,13 +196,19 @@ func recordPrint(seed maphash.Seed, recordBytes uint64, links rowsPrint) uint64 
 // takes besides those its payload lock counts (persistResultEnvelope).
 type keptRecordInputs struct {
 	PersistDeclined bool
+	BoundSession    SessionResourceHandle
+	HasRun          bool
+	Run             RunName
 	Offers          uint64
 }
 
 // recordInputsPrint fingerprints keptRecordInputs. Offers are rare, and
 // fingerprinted by their JSON when there are any.
-func recordInputsPrint(seed maphash.Seed, persistDeclined bool, offers []PersistedPartOffer) (uint64, error) {
-	in := keptRecordInputs{PersistDeclined: persistDeclined}
+func recordInputsPrint(seed maphash.Seed, persistDeclined bool, boundSession SessionResourceHandle, run *RunName, offers []PersistedPartOffer) (uint64, error) {
+	in := keptRecordInputs{PersistDeclined: persistDeclined, BoundSession: boundSession}
+	if run != nil {
+		in.HasRun, in.Run = true, *run
+	}
 	if len(offers) > 0 {
 		raw, err := json.Marshal(offers)
 		if err != nil {
@@ -208,11 +224,12 @@ func recordInputsPrint(seed maphash.Seed, persistDeclined bool, offers []Persist
 type keptTermRow struct {
 	SelfDigest      string
 	OutputEqClassID int64
+	CanDiffer       bool
 }
 
 // termPrint fingerprints a term's rows: its row and its inputs.
-func termPrint(seed maphash.Seed, selfDigest string, outputEqClassID int64, inputs rowsPrint) uint64 {
-	return maphash.Comparable(seed, [2]uint64{rowPrint(seed, keptTermRow{SelfDigest: selfDigest, OutputEqClassID: outputEqClassID}), inputs.value(seed)})
+func termPrint(seed maphash.Seed, row keptTermRow, inputs rowsPrint) uint64 {
+	return maphash.Comparable(seed, [2]uint64{rowPrint(seed, row), inputs.value(seed)})
 }
 
 // persistKeptCursor walks a sorted kept list beside the save's own walk in
@@ -356,7 +373,7 @@ func keptFromImportedRows(
 	}
 	for _, row := range termRows {
 		i := termAt(row.ID)
-		kept.terms[i].fp = termPrint(seed, row.SelfDigest, row.OutputEqClassID, termInputs[i])
+		kept.terms[i].fp = termPrint(seed, keptTermRow{SelfDigest: row.SelfDigest, OutputEqClassID: row.OutputEqClassID, CanDiffer: row.CanDiffer}, termInputs[i])
 	}
 
 	kept.classes = make([]keptUnit, len(eqClassRows))

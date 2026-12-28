@@ -53,5 +53,5 @@ func ResultFrameFacts(res AnyResult) (content digest.Digest, typeName string, ok
 	if frame.Type != nil {
 		typeName = frame.Type.NamedType
 	}
-	return frame.ContentDigest(), typeName, true
+	return frame.JoinableContentDigest(), typeName, true
 }

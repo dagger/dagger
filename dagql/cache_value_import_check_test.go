@@ -41,7 +41,7 @@ func checkTestBundle(t *testing.T) (ValueBundle, map[uint64][]declaredPart) {
 	bundle := ValueBundle{
 		Roots: []TransferredRoot{{Ordinal: 1}},
 		Rows: []TransferredValue{
-			{Ordinal: 2, Number: 1002, Held: "xxh3:0123456789abcdef"},
+			{Ordinal: 2, Number: 1002, Held: &HeldRow{V: "xxh3:0123456789abcdef"}},
 			{Ordinal: 1, Number: 1001, Record: checkTestRecord(7, "checked"), Deps: []TransferOrdinal{2}, DepNumbers: []uint64{8}},
 		},
 		Outputs: []TransferredOutput{{Ordinal: 1, Address: address, State: "completed", Value: &value, Chain: &OfferedChain{}, Owner: &PersistedOfferOwner{}}},
@@ -68,13 +68,13 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 		{"an ordinal past the rows", func(b *ValueBundle, _ map[uint64][]declaredPart) { b.Rows[1].Ordinal = 3 }, "invalid ordinal 3"},
 		{"two rows of one ordinal", func(b *ValueBundle, _ map[uint64][]declaredPart) { b.Rows[1].Ordinal = 2 }, "duplicate ordinal 2"},
 		{"a call with no self digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Recipe: "call", Value: 1}}
+			b.Calls = []TransferredCall{{Key: "call", Value: 1}}
 		}, "call 0: no self digest"},
 		{"a call on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 5}}
+			b.Calls = []TransferredCall{{Self: "self", Key: "call", Value: 5}}
 		}, "call 0: value 5 is no row"},
 		{"a call's input in no list", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 1, Inputs: []int{5}}}
+			b.Calls = []TransferredCall{{Self: "self", Key: "call", Value: 1, Inputs: []int{5}}}
 		}, "call 0: input 0's list 5 is no list"},
 		{"a list with no digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			b.InputDigests = [][]string{{}}
@@ -140,12 +140,12 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 			s[1] = []declaredPart{s[1][0], absent}
 		}, "output state differs from recorded part"},
 		{"a row outside the roots' closure", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Rows = append(b.Rows, TransferredValue{Ordinal: 3, Number: 9, Held: "xxh3:fedcba9876543210"})
+			b.Rows = append(b.Rows, TransferredValue{Ordinal: 3, Number: 9, Held: &HeldRow{V: "xxh3:fedcba9876543210"}})
 		}, "outside its root closure"},
 		{"a row only a call names as its value", func(b *ValueBundle, s map[uint64][]declaredPart) {
 			b.Rows = append(b.Rows, TransferredValue{Ordinal: 3, Number: 9, Record: checkTestRecord(9, "outside")})
 			s[3] = []declaredPart{}
-			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 3}}
+			b.Calls = []TransferredCall{{Self: "self", Key: "call", Value: 3}}
 		}, "outside its root closure"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,7 +217,7 @@ func TestAPendingOutputWithoutAChainMayKeepItsOwner(t *testing.T) {
 	build := func(t *testing.T) (ValueBundle, map[uint64][]declaredPart) {
 		t.Helper()
 		bundle, stored := checkTestBundle(t)
-		bundle.Rows = append(bundle.Rows, TransferredValue{Ordinal: 3, Number: 9, Held: "xxh3:fedcba9876543210"})
+		bundle.Rows = append(bundle.Rows, TransferredValue{Ordinal: 3, Number: 9, Held: &HeldRow{V: "xxh3:fedcba9876543210"}})
 		bundle.Outputs = []TransferredOutput{{Ordinal: 1, Address: bundle.Outputs[0].Address, State: "pending", Owner: &PersistedOfferOwner{DependencyIDs: []uint64{3}}}}
 		return bundle, stored
 	}

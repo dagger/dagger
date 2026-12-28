@@ -225,9 +225,9 @@ func TestPreparedMergeRelocatesBeforeItsCommit(t *testing.T) {
 // Requires egraphMu.
 func mergeTestEntryNames(c *Cache) map[uint64]string {
 	names := make(map[uint64]string, len(c.resultsByID))
-	for id, res := range c.resultsByID {
-		keys := make([]string, 0, len(res.recipeKeys))
-		for _, key := range res.recipeKeys {
+	for id := range c.resultsByID {
+		var keys []string
+		for _, key := range c.currentKeysLocked(id) {
 			keys = append(keys, key.String())
 		}
 		slices.Sort(keys)

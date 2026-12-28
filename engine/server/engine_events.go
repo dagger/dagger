@@ -171,7 +171,7 @@ func (srv *Server) startEngineEvents() {
 	if srv.engineEvents == nil || srv.engineCache == nil {
 		return
 	}
-	srv.engineEvents.Emit(telemetryattrs.EngineEventStart, reportedCacheIdentity(srv.engineCache), time.Now(), telemetryattrs.EngineStartEvent{
+	srv.engineEvents.Emit(telemetryattrs.EngineEventStart, srv.engineCache.ReportedIdentity(), time.Now(), telemetryattrs.EngineStartEvent{
 		EngineVersion:   engine.Version,
 		EngineName:      srv.engineName,
 		Restored:        srv.engineCache.OpenedExisting(),
@@ -190,7 +190,7 @@ func (srv *Server) emitPruneEvent(drops []dagql.CacheRetentionDrop) {
 	for i, drop := range drops {
 		event.Drops[i] = telemetryattrs.EngineRetentionDrop{ResultID: drop.ResultID, DroppedAtUnixNano: drop.DroppedAt.UnixNano()}
 	}
-	srv.engineEvents.Emit(telemetryattrs.EngineEventPrune, reportedCacheIdentity(srv.engineCache), drops[len(drops)-1].DroppedAt, event)
+	srv.engineEvents.Emit(telemetryattrs.EngineEventPrune, srv.engineCache.ReportedIdentity(), drops[len(drops)-1].DroppedAt, event)
 }
 
 // emitPartsEvent reports the complete parts entries' spans left out. The
@@ -203,7 +203,7 @@ func (srv *Server) emitPartsEvent(parts []dagql.OwedPart) {
 	for i, part := range parts {
 		event.Parts[i] = telemetryattrs.EnginePart{ResultID: part.ResultID, Part: part.Part, Deps: part.Deps, Replacements: part.Replacements, RawSize: part.RawSize}
 	}
-	srv.engineEvents.Emit(telemetryattrs.EngineEventParts, reportedCacheIdentity(srv.engineCache), time.Now(), event)
+	srv.engineEvents.Emit(telemetryattrs.EngineEventParts, srv.engineCache.ReportedIdentity(), time.Now(), event)
 }
 
 // emitReadEvent reports the parts of entries work read. The cache calls it
@@ -219,7 +219,7 @@ func (srv *Server) emitReadEvent(reads []dagql.PartRead) {
 			event.Reads[i].At = read.At.UnixNano()
 		}
 	}
-	srv.engineEvents.Emit(telemetryattrs.EngineEventRead, reportedCacheIdentity(srv.engineCache), time.Now(), event)
+	srv.engineEvents.Emit(telemetryattrs.EngineEventRead, srv.engineCache.ReportedIdentity(), time.Now(), event)
 }
 
 // stopEngineEvents runs after the cache closed: it reports engine.stop with
@@ -231,7 +231,7 @@ func (srv *Server) stopEngineEvents(ctx context.Context, clean bool) {
 		return
 	}
 	if srv.engineCache != nil {
-		srv.engineEvents.Emit(telemetryattrs.EngineEventStop, reportedCacheIdentity(srv.engineCache), time.Now(), telemetryattrs.EngineStopEvent{
+		srv.engineEvents.Emit(telemetryattrs.EngineEventStop, srv.engineCache.ReportedIdentity(), time.Now(), telemetryattrs.EngineStopEvent{
 			Clean:                clean,
 			SavedEntries:         srv.engineCache.PersistedResults(),
 			PeakResident:         remotecache.PeakResident(),

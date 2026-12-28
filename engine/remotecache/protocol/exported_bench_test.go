@@ -32,7 +32,7 @@ func stopExported(rows, full, outputs int) protocol.Exported[dagql.PersistedReco
 			value.Deps = append(value.Deps, dagql.TransferOrdinal(i-d+1))
 		}
 		if i < rows-full {
-			value.Held = digest.FromString(fmt.Sprint("recipe ", i))
+			value.Held = &dagql.HeldRow{V: digest.FromString(fmt.Sprint("value ", i))}
 		} else {
 			value.Record = dagql.PersistedRecord{
 				ResultID: value.Number,

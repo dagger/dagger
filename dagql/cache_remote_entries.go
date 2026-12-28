@@ -30,29 +30,6 @@ const (
 	imageCacheID CacheID = "image"
 )
 
-// indexRecipeLocked makes res the entry of recipe. Requires egraphMu for
-// writing.
-func (c *Cache) indexRecipeLocked(recipe digest.Digest, res *sharedResult) {
-	if c.entriesByRecipe == nil {
-		c.entriesByRecipe = make(map[digest.Digest]sharedResultID)
-	}
-	c.entriesByRecipe[recipe] = res.id
-	res.recipeKeys = append(res.recipeKeys, recipe)
-	c.noteSavedEntryLocked(res.id)
-}
-
-// unindexRecipesLocked removes the recipe keys that still name res. Requires
-// egraphMu for writing.
-func (c *Cache) unindexRecipesLocked(res *sharedResult) {
-	for _, recipe := range res.recipeKeys {
-		if c.entriesByRecipe[recipe] == res.id {
-			deleteCounted(c.entriesByRecipe, recipe, &c.graphSlack.entriesByRecipe)
-		}
-	}
-	res.recipeKeys = nil
-	c.noteSavedEntryLocked(res.id)
-}
-
 // EntryRecipe returns a recipe that names the entry numbered number in the
 // cache's recipe index. It reports false when the cache has no such entry, or no
 // recipe names it.
@@ -64,9 +41,9 @@ func (c *Cache) EntryRecipe(number uint64) (digest.Digest, bool) {
 
 // entryRecipeLocked is EntryRecipe's answer. Requires egraphMu.
 func (c *Cache) entryRecipeLocked(number uint64) (digest.Digest, bool) {
-	entry := c.resultsByID[sharedResultID(number)]
-	if entry == nil || len(entry.recipeKeys) == 0 {
+	keys := c.currentKeysLocked(sharedResultID(number))
+	if len(keys) == 0 {
 		return "", false
 	}
-	return entry.recipeKeys[0], true
+	return keys[0], true
 }

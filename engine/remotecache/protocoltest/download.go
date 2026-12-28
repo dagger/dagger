@@ -25,7 +25,7 @@ func Download[R any](sent protocol.Bundle[R]) protocol.Bundle[R] {
 	for i := range sent.Rows {
 		row := &sent.Rows[i]
 		row.Number, row.About = Number(row.Number), nil
-		if row.Held != "" {
+		if row.Held != nil {
 			continue
 		}
 		row.DepNumbers = make([]uint64, len(row.Deps))

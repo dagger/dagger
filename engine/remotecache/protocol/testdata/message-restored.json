@@ -37,7 +37,45 @@
             "part": "rootfs"
           }
         ],
-        "completeParts": "AAEA"
+        "completeParts": "AAEA",
+        "adopted": [
+          {
+            "number": 201,
+            "replacements": 1,
+            "value": "sha256:93e920328ad57bfc91d05116ddc665be68546e21d86d6e3826a24f1d81e7f08f",
+            "was": "sha256:811a86e2c137397542fb56643597be95aeaff50eee0d8256a9571f70cdcd8900",
+            "run": {
+              "cache": "0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0+r20",
+              "number": 101,
+              "replacements": 2
+            }
+          },
+          {
+            "number": 202,
+            "replacements": 0,
+            "value": "sha256:bb03207ee903477ef6677474a97896cf11dee632022765d25245d538b622458a",
+            "was": "sha256:3e503f125ccaf22965edb17adc95c2e954275c6301fb1a339410ce532b947280",
+            "unbound": true
+          }
+        ],
+        "others": [
+          {
+            "number": 202,
+            "replacements": 1,
+            "value": "sha256:decb3cf18a4129605ec3466977f657d45576098cbdbcce6f3bb19056ee05cf2d",
+            "was": "sha256:aab76855244ce34e26f75b1c71ece20b7190cefbf71f15899bf2fb6e46d2aba6",
+            "run": {
+              "cache": "0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0+r20",
+              "number": 101,
+              "replacements": 2
+            }
+          },
+          {
+            "number": 201,
+            "unbound": true,
+            "mixed": true
+          }
+        ]
       }
     ]
   }

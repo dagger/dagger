@@ -1,14 +1,17 @@
 package dagql
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/dagql/egraph"
 )
 
-// heldTestRow returns the bundle's row sent for the Cloud entry number.
+// heldTestRow returns the bundle's row of its sender's entry number.
 func heldTestRow(t *testing.T, bundle ValueBundle, number uint64) TransferredValue {
 	t.Helper()
 	for _, value := range bundle.Rows {
@@ -61,7 +64,7 @@ func heldTestChainedStore(t *testing.T) (store *testStore, r, p uint64) {
 // "test-session", not persistable: only the session holds it.
 func heldTestSessionValue(t *testing.T, ctx context.Context, c *Cache, srv *Server) uint64 {
 	t.Helper()
-	frame := &ResultCall{Kind: ResultCallKindField, Field: "bundle-dep", Type: NewResultCallType((&transferTestValue{}).Type())}
+	frame := &ResultCall{Kind: ResultCallKindField, Field: "bundle-dep", Type: NewResultCallType((&transferTestValue{}).Type()), FollowsFromInputs: true}
 	res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) {
 		return NewResultForCall(&transferTestValue{Text: "dep"}, frame)
 	})
@@ -99,9 +102,10 @@ func TestMergeHeldRowLandsOnTheEnginesEntry(t *testing.T) {
 	rMerged := heldTestMerged(t, reply, heldTestRow(t, got, r).Ordinal)
 	require.Equal(t, []uint64{pb}, rMerged.Deps, "R depends on the engine's P")
 	require.Equal(t, []ImportedValue{{Ordinal: heldTestRow(t, got, r).Ordinal, ResultID: rMerged.Number}}, reply.Imported())
-	recipe := store.entry(r).about.Recipe
+	about := store.entry(r).about
+	key := cmp.Or(about.Key, about.Recipe)
 	b.egraphMu.RLock()
-	require.Equal(t, sharedResultID(rMerged.Number), b.entriesByRecipe[recipe], "R is indexed under the store's recipe")
+	require.Equal(t, egraph.EntryID(rMerged.Number), b.graph.Current(key), "R is the current entry of the store's key")
 	b.egraphMu.RUnlock()
 
 	entries := heldTestEntries(b)
@@ -203,12 +207,24 @@ func TestMergeHeldRootRenewsRetention(t *testing.T) {
 	require.True(t, reply.Roots[0].Retained)
 }
 
-// Held rows of one recipe land on one entry, which has one holding of the
-// remote cache's: the number of the row the merge notes last, in the order of the
-// bundle's closure, whatever the rows' ordinals. The reply is in that order
+// Held rows and records of one value land on one entry, which has one holding of
+// the remote cache's: the number of the row the merge notes last, in the order of
+// the bundle's closure, whatever the rows' ordinals. The reply is in that order
 // too.
 func TestMergeHeldRowsOfOneEntryKeepTheLastRowsNumber(t *testing.T) {
 	t.Parallel()
+	for name, record := range map[string]bool{"a held row first": false, "a record first": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testMergeKeepsTheLastRowsNumber(t, record)
+		})
+	}
+}
+
+// testMergeKeepsTheLastRowsNumber merges a held row of P beside another row
+// of it that the closure has first: a second held row, or, with record, P's
+// record.
+func testMergeKeepsTheLastRowsNumber(t *testing.T, record bool) {
 	store, _, p := storeTestPair(t, "root")
 	bctx, b, pb := heldTestEngineWithP(t, store, p)
 	got := store.bundleFor([]uint64{p}, p)
@@ -217,9 +233,13 @@ func TestMergeHeldRowsOfOneEntryKeepTheLastRowsNumber(t *testing.T) {
 	require.Len(t, bundle.Roots, 1)
 	first := bundle.Rows[0]
 	require.NotEmpty(t, first.Held)
-	// A second held row of the recipe, with a number of its own, that the
-	// bundle's roots name before the first.
+	// A second row of the value, with a number of its own, that the bundle's
+	// roots name before the first.
 	second := first
+	if record {
+		second = heldTestRow(t, store.bundle(p), p)
+		require.Nil(t, second.Held)
+	}
 	second.Ordinal = first.Ordinal + 1
 	second.Number = first.Number + 1<<20
 	bundle.Rows = append(slices.Clone(bundle.Rows), second)
@@ -251,7 +271,7 @@ func TestMergeHeldRowRefusesARecordOfItsOwn(t *testing.T) {
 
 	bad := got
 	for i := range bad.Rows {
-		if bad.Rows[i].Held != "" {
+		if bad.Rows[i].Held != nil {
 			bad.Rows[i].Record.Envelope = heldTestRow(t, bad, r).Record.Envelope
 		}
 	}
@@ -260,27 +280,60 @@ func TestMergeHeldRowRefusesARecordOfItsOwn(t *testing.T) {
 	require.ErrorContains(t, err, "held row carries a record")
 }
 
-// A bundle that carries a held row and a record of the same recipe is
-// malformed, and the merge refuses it, committing nothing: the record could
-// replace the entry the held row was checked against.
-func TestMergeHeldRowRefusesARecordOfTheSameRecipe(t *testing.T) {
+// A held row and a record of one value in a bundle both land on the entry
+// that holds it.
+func TestMergeHeldRowBesideARecordOfItsValue(t *testing.T) {
 	t.Parallel()
 	store, r, p := storeTestPair(t, "root")
-	bctx, b, _ := heldTestEngineWithP(t, store, p)
+	bctx, b, pb := heldTestEngineWithP(t, store, p)
 	full := store.bundle(r)
-	recipe := store.entry(p).about.Recipe
 	ordinal := TransferOrdinal(len(full.Rows) + 1)
 	bundle := full
 	// A number of its own: a sender names each of its entries once.
 	number := p + 1<<20
-	bundle.Rows = append(bundle.Rows, TransferredValue{Ordinal: ordinal, Number: number, Held: recipe})
+	bundle.Rows = append(bundle.Rows, TransferredValue{Ordinal: ordinal, Number: number, Held: &HeldRow{V: store.entry(p).v}})
 	bundle.Roots = append(bundle.Roots, TransferredRoot{Ordinal: ordinal})
 
-	entries := heldTestEntries(b)
 	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
-	require.ErrorContains(t, err, "same recipe")
+	require.NoError(t, err)
+	require.True(t, reply.Committed)
+	require.Equal(t, MergeRowCounts{Held: 1, Kept: 1, Created: 1}, reply.Rows)
+	landed := map[TransferOrdinal]uint64{}
+	for _, value := range reply.Values {
+		landed[value.Ordinal] = value.Number
+	}
+	require.Equal(t, pb, landed[ordinal])
+	require.Equal(t, pb, landed[heldTestRow(t, bundle, p).Ordinal])
+}
+
+// A restore names a held row by the entry that the record an earlier part
+// carried landed as, which the engine may hold under another V than the
+// part's.
+func TestRestoreNamesAHeldRowByItsPlace(t *testing.T) {
+	t.Parallel()
+	store, r, p := heldTestChainedStore(t)
+	bctx, b, pb := heldTestEngineWithP(t, store, p)
+	got := store.bundleOver(map[uint64]HeldRow{p: {V: "xxh3:ffffffffffffffff"}}, r)
+
+	checked, err := b.CheckRestoreValues(got)
+	require.NoError(t, err)
+	reply, err := b.RestoreCheckedValues(bctx, checked, nil, "test")
+	require.NoError(t, err)
 	require.False(t, reply.Committed)
-	require.Equal(t, entries, heldTestEntries(b), "nothing committed")
+	require.Len(t, reply.Stale, 1)
+
+	checked, err = b.CheckRestoreValues(got)
+	require.NoError(t, err)
+	checked.NameHeldRows(func(sender uint64) (PlacedRow, bool) {
+		return PlacedRow{Number: pb}, sender == p
+	})
+	reply, err = b.RestoreCheckedValues(bctx, checked, nil, "test")
+	require.NoError(t, err)
+	require.True(t, reply.Committed)
+	require.Empty(t, reply.Stale)
+	if reply.Release != nil {
+		require.NoError(t, reply.Release(bctx))
+	}
 }
 
 // A merge's reply counts a held row as held, apart from the records it

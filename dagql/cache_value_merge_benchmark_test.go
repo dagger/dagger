@@ -17,7 +17,9 @@ import (
 // of 10,000 entries (design 11.1): 1,000 roots, each with a dependency of its
 // own. B already has the recipes of half the roots and their dependencies, so
 // 1,000 records land on B's entries and 1,000 create new ones. Each operation
-// merges into a new B. It reports records merged per second, and the longest
+// merges into a new B. The steps follow from their inputs: two caches that ran
+// a step that can differ hold two values, and neither lands on the other's. It
+// reports records merged per second, and the longest
 // time a reader looping on B's egraphMu waited during a merge: the longest
 // graph-lock hold another operation sees.
 func BenchmarkMergeValues(b *testing.B) {
@@ -32,7 +34,7 @@ func BenchmarkMergeValues(b *testing.B) {
 	}
 	publish := func(ctx context.Context, c *Cache, srv *Server, field string) AnyResult {
 		value := &transferTestValue{Text: field}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
 		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})
@@ -199,7 +201,9 @@ type mergeBenchShape struct {
 
 // BenchmarkMergeValuesLargeRecords merges bundles of records of 10 KB or more
 // into an engine cache that is empty, so every record creates an entry, and
-// into one that already has every entry, so every record lands on one. Each
+// into one that already has every entry, so every record lands on one: there
+// the steps follow from their inputs, and in the empty cache they can differ,
+// so its records name the runs that made them. Each
 // record references its dependency in its payload, and about half carry the
 // Cloud's offer of their part, as in the end-to-end run's merges. The shapes:
 //   - roots of their own, 100 to 2,000 records of about 10 KB;
@@ -243,7 +247,7 @@ func benchmarkMergeLargeRecords(b *testing.B, shape mergeBenchShape, existing bo
 		if child != nil {
 			value.Child = uint64(child.cacheSharedResult().id)
 		}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: existing}
 		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})

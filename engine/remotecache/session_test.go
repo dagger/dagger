@@ -215,9 +215,11 @@ func newFakeAdapter() *fakeAdapter {
 
 func (a *fakeAdapter) CheckRestorePart(part dagql.ValueBundle) (*dagql.CheckedValues, error) {
 	if a.check != nil {
-		return nil, a.check(part)
+		if err := a.check(part); err != nil {
+			return nil, err
+		}
 	}
-	return nil, nil
+	return &dagql.CheckedValues{}, nil
 }
 
 func (a *fakeAdapter) RestorePart(ctx context.Context, part dagql.ValueBundle, _ *dagql.CheckedValues, unretained []dagql.TransferOrdinal, known *dagql.KnownRows, source string) (dagql.MergeReply, time.Duration, error) {
@@ -2027,8 +2029,8 @@ func TestLookup(t *testing.T) {
 	}})
 	require.Equal(t, int64(protocol.LookupMisses), adapter.takeLimit.Load())
 	require.Len(t, sent.Misses, 6)
-	require.Equal(t, protocol.LookupMiss{Recipe: misses[0].Recipe, Extra: misses[0].Extra, Field: "withExec"}, sent.Misses[0])
-	require.Equal(t, misses[5].Recipe, sent.Misses[5].Recipe)
+	require.Equal(t, protocol.LookupMiss{Key: misses[0].Recipe, Extra: misses[0].Extra, Field: "withExec"}, sent.Misses[0])
+	require.Equal(t, misses[5].Recipe, sent.Misses[5].Key)
 
 	s.close()
 	require.False(t, within(t, adapter.lookups), "the session stops lookups when it ends")

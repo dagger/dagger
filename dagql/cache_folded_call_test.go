@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -105,7 +106,7 @@ func TestAFreshEngineHitsAFoldedCall(t *testing.T) {
 	content := digest.FromString("file content")
 	store, roots := foldedTestStored(t, content)
 	engine, file := foldedTestEngine(t, "t", content)
-	store.keep(roots[0], testStoreRowOf(t, engine, foldedTestRecipe(t, engine, file), foldedTestFileFrame("t")))
+	store.keep(roots[0], testStoreRowOf(t, engine, file, foldedTestFileFrame("t")))
 	require.Len(t, store.entry(roots[0]).calls, 1)
 
 	ctx, fresh, srv := foldedTestFresh(t, store, roots)
@@ -114,28 +115,43 @@ func TestAFreshEngineHitsAFoldedCall(t *testing.T) {
 	require.False(t, foldedTestRuns(t, ctx, fresh, srv, foldedTestFileFrame("t"), ""), "the folded call hits")
 }
 
-// A kept call names its inputs by their recipes, which two runs of one step
-// share though their results can differ. So a folded call kept from runs over
-// one file also answers on an engine whose run of the receiver gave another,
-// where it ran before the store kept it. A call that returned another entry is
-// answered the same way.
-func TestAKeptFoldedCallAnswersOverAnotherRunOfItsReceiver(t *testing.T) {
+// A kept call names its inputs by their Vs. So a folded call kept from over one run of a
+// step that can differ answers an engine that has that run, and not one whose own run of
+// the step gave something else.
+func TestAKeptFoldedCallAnswersOnlyOverItsRunOfTheReceiver(t *testing.T) {
 	t.Parallel()
 	content := digest.FromString("file content")
+	runFrame := foldedTestTreeFrame("r")
+	runFrame.FollowsFromInputs = false
+	overRun := func(run AnyResult) *ResultCall {
+		frame := foldedTestFileFrame("r")
+		frame.Receiver = &ResultCallRef{ResultID: rowNumber(run)}
+		return frame
+	}
 	store, roots := foldedTestStored(t, content)
-	engine, file := foldedTestEngine(t, "r", content)
-	store.keep(roots[0], testStoreRowOf(t, engine, foldedTestRecipe(t, engine, file), foldedTestFileFrame("r")))
+	ctx, producer, srv := transferTestCache(t)
+	run := foldedTestRun(t, ctx, producer, srv, "test-session", true, runFrame, "tree r", "")
+	file := foldedTestRun(t, ctx, producer, srv, "test-session", true, overRun(run), "file", content)
+	store.keep(roots[0], testStoreRowOf(t, producer, file, overRun(run)))
+	runs := store.merge(uploadTestBundle(t, ctx, producer, run))
 
-	ctx, fresh, srv := foldedTestFresh(t, store, roots)
-	foldedTestRun(t, ctx, fresh, srv, "test-session", true, foldedTestTreeFrame("r"), "another tree r", "")
-	got, err := fresh.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: foldedTestFileFrame("r"), IsPersistable: true},
-		func(context.Context) (AnyResult, error) {
-			return NewResultForCall(&transferTestValue{Text: "another file"}, foldedTestFileFrame("r"))
+	for _, sent := range []bool{true, false} {
+		t.Run(map[bool]string{true: "the engine has that run", false: "the engine has a run of its own"}[sent], func(t *testing.T) {
+			t.Parallel()
+			ctx, fresh, srv := transferTestCache(t)
+			got := roots
+			if sent {
+				got = append(slices.Clone(roots), runs...)
+			}
+			_, err := fresh.MergeValues(ctx, CloudCacheID, store.bundle(got...))
+			require.NoError(t, err)
+			tree := foldedTestRun(t, ctx, fresh, srv, "test-session", true, runFrame, "another tree r", "")
+			answer := foldedTestRun(t, ctx, fresh, srv, "test-session", true, overRun(tree), "another file", "")
+			value, ok := UnwrapAs[*transferTestValue](answer)
+			require.True(t, ok)
+			require.Equal(t, map[bool]string{true: "file", false: "another file"}[sent], value.Text)
 		})
-	require.NoError(t, err)
-	value, ok := UnwrapAs[*transferTestValue](got)
-	require.True(t, ok)
-	require.Equal(t, "file", value.Text, "the engine is answered with the other run's file")
+	}
 }
 
 // A fresh engine hits a folded call already after its first run, of which the
@@ -168,7 +184,7 @@ func TestAFreshEngineHitsAFoldedCallThatAKeptCallNames(t *testing.T) {
 	// The store learns that t's file is a's, by their content, and keeps the
 	// copy's call, which hit. It doesn't keep the file's, which ran once.
 	store.join(foldedTestRecipe(t, second, fileT), content)
-	store.observe(testStoreRowOf(t, second, recipeCopy, copyFrame("t")))
+	store.observe(testStoreRowOf(t, second, copyT, copyFrame("t")))
 	require.Empty(t, store.entry(roots[1]).calls)
 	require.Len(t, store.entry(roots[0]).calls, 1)
 

@@ -29,6 +29,8 @@ type moduleOwnershipRuntime struct {
 	// runtime was called with. It stands for a function that takes as long as
 	// its caller lets it.
 	during func(ctx context.Context) error
+	// newResult, if set, is what the constructor returns.
+	newResult JSON
 
 	mu               sync.Mutex
 	constructorCalls int
@@ -68,6 +70,9 @@ func (sdk *moduleOwnershipRuntime) Call(ctx context.Context, _ *engineutil.Execu
 	sdk.mu.Unlock()
 	switch fnCall.Name {
 	case "", "copy":
+		if fnCall.Name == "" && sdk.newResult != nil {
+			return fnCall.ReturnValue(ctx, sdk.newResult)
+		}
 		return fnCall.ReturnValue(ctx, JSON(`{"message":"from runtime"}`))
 	case "Get":
 		if sdk.getResult != nil {
@@ -253,6 +258,9 @@ type moduleOwnershipModuleOpts struct {
 	git         bool
 	deps        []Mod
 	includeSelf bool
+	// sourceAlone leaves the module's source without its context directory,
+	// which has no snapshot, so that the module can be exported.
+	sourceAlone bool
 }
 
 // module builds and attaches an operational module in the given session. Its
@@ -278,8 +286,10 @@ func (f *moduleOwnershipTest) module(ctx context.Context, name string, opts modu
 		srcOp += "-" + opts.revision
 		contextRevision = opts.revision
 	}
-	src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+contextRevision,
-		&Directory{filesDigest: digest.FromString(contextRevision)})
+	if !opts.sourceAlone {
+		src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+contextRevision,
+			&Directory{filesDigest: digest.FromString(contextRevision)})
+	}
 	srcRes := newTypeDefDetachedResult(f.t, f.dag, srcOp, src)
 	installed := name
 	if opts.installedAs != "" {

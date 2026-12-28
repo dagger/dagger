@@ -95,7 +95,6 @@ func graphMapPointers(c *Cache) map[string]uintptr {
 	return map[string]uintptr{
 		"resultsByID":            p(c.resultsByID),
 		"persistedEdgesByResult": p(c.persistedEdgesByResult),
-		"entriesByRecipe":        p(c.entriesByRecipe),
 
 		"readPlansByBucket":      p(c.reads.plansByBucket),
 		"readPlans":              p(c.reads.plans),
@@ -118,7 +117,6 @@ func graphMapRemoved(c *Cache) map[string]int {
 	return map[string]int{
 		"resultsByID":            s.resultsByID.removed,
 		"persistedEdgesByResult": s.persistedEdgesByResult.removed,
-		"entriesByRecipe":        s.entriesByRecipe.removed,
 
 		"readPlansByBucket":      c.reads.slack.plansByBucket.removed,
 		"readPlans":              c.reads.slack.plans.removed,
@@ -141,7 +139,6 @@ func graphContents(c *Cache) map[string]any {
 		"graph":                  graphFactsForTest(c),
 		"resultsByID":            maps.Clone(c.resultsByID),
 		"persistedEdgesByResult": maps.Clone(c.persistedEdgesByResult),
-		"entriesByRecipe":        maps.Clone(c.entriesByRecipe),
 
 		"readPlansByBucket": maps.Clone(c.reads.plansByBucket),
 		"readPlans":         maps.Clone(c.reads.plans),
@@ -194,6 +191,23 @@ func newRemovalsFixture(t *testing.T) *removalsFixture {
 	return f
 }
 
+// dropEdges has a second map of the cache lose most of its keys: the retention edges
+// of results that are gone.
+func (f *removalsFixture) dropEdges() {
+	f.c.egraphMu.Lock()
+	defer f.c.egraphMu.Unlock()
+	const first = sharedResultID(1 << 40)
+	if f.c.persistedEdgesByResult == nil {
+		f.c.persistedEdgesByResult = map[sharedResultID]persistedEdge{}
+	}
+	for id := first; id < first+removalsFixtureGone; id++ {
+		f.c.persistedEdgesByResult[id] = persistedEdge{}
+	}
+	for id := first; id < first+removalsFixtureGone; id++ {
+		deleteCounted(f.c.persistedEdgesByResult, id, &f.c.graphSlack.persistedEdgesByResult)
+	}
+}
+
 // graphMapIndexForTest is the place of a map in the estimate's GraphMapEntries
 // and GraphMapRemoved.
 func graphMapIndexForTest(t *testing.T, name string) int {
@@ -231,7 +245,6 @@ func graphMapLengths(c *Cache) map[string]int {
 	return map[string]int{
 		"resultsByID":            len(c.resultsByID),
 		"persistedEdgesByResult": len(c.persistedEdgesByResult),
-		"entriesByRecipe":        len(c.entriesByRecipe),
 
 		"readPlansByBucket":      len(c.reads.plansByBucket),
 		"readPlans":              len(c.reads.plans),
@@ -419,6 +432,7 @@ func TestRebuildReplacesTheMapsOfTheReadIndexThatLostKeys(t *testing.T) {
 func TestRebuildHoldsTheGraphLockForOneMapAtATime(t *testing.T) {
 	t.Parallel()
 	f := newRemovalsFixture(t)
+	f.dropEdges()
 	c := f.c
 
 	var (
@@ -450,6 +464,7 @@ func TestRebuildHoldsTheGraphLockForOneMapAtATime(t *testing.T) {
 func TestRebuildStopsWhenItsContextEnds(t *testing.T) {
 	t.Parallel()
 	f := newRemovalsFixture(t)
+	f.dropEdges()
 	c := f.c
 	ctx, cancel := context.WithCancel(t.Context())
 	var holds int
@@ -460,7 +475,7 @@ func TestRebuildStopsWhenItsContextEnds(t *testing.T) {
 	report := c.rebuildGraphMaps(ctx)
 	assert.Equal(t, 1, holds)
 	assert.Equal(t, 1, report.Maps)
-	assert.Assert(t, graphMapRemoved(c)["resultsByID"] > 0 || graphMapRemoved(c)["entriesByRecipe"] > 0, "the maps it did not reach keep their counts")
+	assert.Assert(t, graphMapRemoved(c)["persistedEdgesByResult"] > 0, "the map it did not reach keeps its count")
 }
 
 // A metadata prune that removes roots rebuilds the maps that lost enough keys:

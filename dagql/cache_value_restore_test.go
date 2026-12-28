@@ -100,7 +100,7 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	na, nb, nc, nd := store.numberOf(a, ra), store.numberOf(a, rb), store.numberOf(a, rc), store.numberOf(a, rd)
 	// B holds A's record, C holds B's, and D holds nothing.
 	partB, partC, partD := store.bundleFor([]uint64{na}, nb), store.bundleFor([]uint64{nb}, nc), store.bundle(nd)
-	recipeB := store.entry(nb).about.Recipe
+	keyB := store.entry(nb).v
 
 	ectx, engine, _ := transferTestCache(t)
 	entries := func() int {
@@ -111,7 +111,7 @@ func TestRestoreValuesMergesAPartAfterARefusedPart(t *testing.T) {
 	holdsB := func() bool {
 		engine.egraphMu.RLock()
 		defer engine.egraphMu.RUnlock()
-		return engine.currentEntryForRecipeLocked(recipeB) != nil
+		return engine.currentEntryForRecipeLocked(keyB) != nil
 	}
 	before := entries()
 

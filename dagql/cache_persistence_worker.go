@@ -19,6 +19,8 @@ func (c *Cache) persistCurrentState(ctx context.Context) error {
 		return nil
 	}
 
+	// A save holds what is found by the V an adopted entry now has.
+	c.renameAboveAdopted(ctx)
 	c.prepareMergedPayloadsForSave(ctx)
 	snapshot, err := c.snapshotPersistState(ctx)
 	if err != nil {
@@ -466,6 +468,7 @@ func (c *Cache) persistResultEnvelope(ctx context.Context, snapshot *persistResu
 			encoding.Envelope.CompletedElsewhere = snapshot.completedElsewhere
 			encoding.Envelope.PersistDeclined = snapshot.persistDeclined
 			encoding.Envelope.BoundSession = snapshot.boundSession
+			encoding.Envelope.Run = snapshot.run
 			encoding.Envelope.PendingOffers, rerr = clonePartOffers(snapshot.pendingOffers)
 		}
 	}()

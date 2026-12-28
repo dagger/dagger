@@ -393,11 +393,7 @@ func (v *ArtifactView) ApplyToID(ctx context.Context, srv *dagql.Server, id *cal
 		}
 		// The handle's own call: a session's lookup can pick another route's
 		// result with equal content. The caller holds the handle's result.
-		frame, err := cache.ResultCallByResultID(ctx, "", id.EngineResultID())
-		if err != nil {
-			return nil, err
-		}
-		id, err = frame.RecipeID(ctx)
+		id, err = cache.RecipeIDByResultID(ctx, "", id.EngineResultID())
 		if err != nil {
 			return nil, err
 		}

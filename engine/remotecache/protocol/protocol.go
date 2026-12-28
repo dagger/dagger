@@ -32,10 +32,10 @@ const (
 	// two unreleased builds can have one engine version: raising Version alone
 	// would leave them in one pool, where the service could give an engine of
 	// the new version a set file saved in the old form.
-	Version = 2
+	Version = 3
 
 	// EnginePath is the service endpoint an engine dials. It names Version.
-	EnginePath = "/v2/engine"
+	EnginePath = "/v3/engine"
 
 	// MaxMessageBytes is the largest message either side accepts, set as
 	// each side's read limit. A reader closes the connection on a larger
@@ -340,8 +340,8 @@ type Settled struct{}
 // over this connection, and that hasn't changed since, as a held row
 // (Upload.Merged). In an export that selects parts, a held row keeps its
 // links to the rows below it, and a part can sit on it. The Cloud's merge
-// refuses the whole bundle as stale if any held row's recipe has no live
-// entry there, or that entry lacks a part the export puts on the held row,
+// refuses the whole bundle as stale if it finds no live entry for any held
+// row, or that entry lacks a part the export puts on the held row,
 // and commits nothing; the service then sends Upload without Merged, and
 // asks for the roots again.
 type Export struct {
@@ -439,10 +439,9 @@ type UploadFailure struct {
 
 // Merge gives the engine a bundle of the Cloud's values. Its rows' Numbers
 // are the Cloud's numbers, and its outputs carry GET addresses. A held row
-// names, by recipe, a value the engine is expected to hold; the engine
-// resolves it as it would keep a record of that recipe. The rows a committed
-// merge lands on are the Cloud's records, so the engine's later exports over
-// the connection send them as held rows, as they do the rows of an export
+// names an entry that the engine is expected to hold (HeldRow). The rows a
+// committed merge lands on are the Cloud's records, so the engine's later exports
+// over the connection send them as held rows, as they do the rows of an export
 // the service merged (Upload.Merged).
 type Merge[R any] struct {
 	Bundle Bundle[R] `json:"bundle"`
@@ -477,10 +476,12 @@ type Merged struct {
 	Retained   []RetainedRoot `json:"retained"`
 	Skipped    []SkippedValue `json:"skipped,omitempty"`
 	// Stale are the bundle's held rows the engine didn't hold when the
-	// merge decided: no current entry for the recipe, one with no value of
+	// merge decided: no entry that the row names, one with no value of
 	// its own, or an expired one the row hasn't outlived. A reply with Stale
 	// committed nothing, and its Values, Retained and Skipped are empty.
 	Stale []Ordinal `json:"stale"`
+	// Adopted are the engine's entries that took a run as the merge committed.
+	Adopted []Adoption `json:"adopted,omitempty"`
 }
 
 // MergedValue is the engine entry a bundle record landed on, and its value
@@ -497,6 +498,10 @@ type MergedValue struct {
 	// bundle (dagql.MergedValue.Stored), not that it kept a value it had:
 	// only then is the engine's copy the record the service sent it.
 	Stored bool `json:"stored,omitempty"`
+	// EntryName is what the entry is called. Its Value is left out only where the
+	// entry holds the value of the row that landed on it, or is Unbound. It can be
+	// there for one that holds the row's value too.
+	EntryName
 }
 
 // RetainedRoot is a merged root the engine retains, until ExpiresAtUnix
@@ -605,19 +610,25 @@ type Lookup struct {
 	Misses []LookupMiss `json:"misses"`
 }
 
-// LookupMiss is one call the engine's cache missed: its recipe digest, its
-// extra digests, which the engine's own lookup tries after the recipe, and
-// its term, which that lookup tries last: the call's self digest over its
-// input digests, matched by the inputs' classes. Each input is named by
-// digests of its class, at most LookupInputDigests: the one the term takes
-// first, then others the engine knows the class by, such as a content digest.
-// Field names the call, for logs.
+// LookupMiss is one call the engine's cache missed: its key, its extra digests,
+// which the engine's own lookup tries after the key, and its term, which that
+// lookup tries last: the call's self digest over its inputs, matched by their
+// classes. Field names the call, for logs.
 type LookupMiss struct {
-	Recipe digest.Digest     `json:"recipe"`
-	Extra  []digest.Digest   `json:"extra,omitempty"`
-	Field  string            `json:"field,omitempty"`
-	Self   digest.Digest     `json:"self,omitempty"`
-	Inputs [][]digest.Digest `json:"inputs,omitempty"`
+	// Key is the call's K, or its O if it takes an unbound input.
+	Key    digest.Digest   `json:"key"`
+	Extra  []digest.Digest `json:"extra,omitempty"`
+	Field  string          `json:"field,omitempty"`
+	Self   digest.Digest   `json:"self,omitempty"`
+	Inputs []LookupInput   `json:"inputs,omitempty"`
+}
+
+// LookupInput is one input of a missed call: at most LookupInputDigests digests
+// that name it. The first is its V, or its O if it is unbound. The others are
+// those that the engine knows its class by, such as a content digest.
+type LookupInput struct {
+	Digests []digest.Digest `json:"digests"`
+	Unbound bool            `json:"unbound,omitempty"`
 }
 
 // LookedUp answers Lookup, one item per miss, in order, as soon as the
@@ -749,7 +760,14 @@ type Restored struct {
 // landed left it (PackCompleteParts): the engine's own parts for a record
 // it kept. Both
 // are set when Entries is, and empty when no entry has a complete part.
-// With Already, all three are what this engine process's merge of the file
+//
+// Adopted are the engine's entries that took a run as the file's parts merged.
+// They are set whether or not the file is Complete, because the service may hear
+// of them in no other way. Others are the entries of Entries that may not hold
+// the value of the record that landed on them, and are set when Entries is: every
+// other entry of Entries holds it.
+//
+// With Already, all five are what this engine process's merge of the file
 // answered, on this connection or an earlier one.
 type RestoredFile struct {
 	Digest      digest.Digest `json:"digest"`
@@ -765,6 +783,18 @@ type RestoredFile struct {
 
 	PartsTable    []PersistedPartAddress `json:"partsTable,omitempty"`
 	CompleteParts []byte                 `json:"completeParts,omitempty"`
+
+	Adopted []Adoption   `json:"adopted,omitempty"`
+	Others  []OtherValue `json:"others,omitempty"`
+}
+
+// OtherValue is an engine's entry that a file's record landed on and that may
+// not hold the record's value, at its replacement count. It always has a Value,
+// unless it is Unbound.
+type OtherValue struct {
+	Number       uint64 `json:"number"`
+	Replacements uint64 `json:"replacements,omitempty"`
+	EntryName
 }
 
 // RowCounts counts merged records by what their merge did with each

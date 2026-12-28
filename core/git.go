@@ -2087,9 +2087,9 @@ func mountRefs(ctx context.Context, refs []*GitRef, fn func(ctx context.Context,
 		shas[i] = ref.Ref.SHA
 		backends[i] = ref.Backend
 
-		dgst, err := ref.Repo.RecipeDigest(ctx)
+		dgst, err := dagql.ValueDigest(ctx, ref.Repo)
 		if err != nil {
-			return fmt.Errorf("mount refs: ref %d repo ID: %w", i+1, err)
+			return fmt.Errorf("mount refs: ref %d repo value: %w", i+1, err)
 		}
 		if i == 0 {
 			repoDgst = dgst

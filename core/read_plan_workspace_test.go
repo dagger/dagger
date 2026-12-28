@@ -9,6 +9,8 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
+	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -212,6 +214,72 @@ func TestAReturnedObjectIsNamedByItsContentAndItsCall(t *testing.T) {
 	// a reference to a result the cache doesn't hold can't be collected
 	gone := call.NewEngineResultID(1<<40, call.NewType((&ModuleObject{Module: mod, TypeDef: def}).Type()))
 	require.Empty(t, named("make", map[string]any{"name": "one", "held": gone}))
+}
+
+// Two engines call one constructor under two recipes: the module rows differ,
+// and their implementation and arguments don't. The object each made is named
+// by the call both are, so a call over either finds what was computed over the
+// other, where the content is the same.
+func TestAReturnedObjectIsNamedAlikeThroughModulesOfOneImplementation(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		second JSON
+		runs   int
+	}{
+		"the same content":  {runs: 1},
+		"different content": {second: JSON(`{"message":"another"}`), runs: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// construct calls the constructor on an engine of its own, under a
+			// recipe of its own.
+			construct := func(session string, returns JSON) (*moduleOwnershipTest, context.Context, dagql.ObjectResult[*ModuleObject]) {
+				f := newModuleOwnershipTest(t)
+				f.runtime.newResult = returns
+				ctx := f.session(session)
+				mod := f.module(ctx, "example", moduleOwnershipModuleOpts{explicitConstructor: true, sourceAlone: true})
+				f.install(ctx, f.dag, mod)
+				var obj dagql.ObjectResult[*ModuleObject]
+				require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &obj, dagql.Selector{Field: "example"}))
+				require.Equal(t, 1, f.runtime.constructed())
+				return f, ctx, obj
+			}
+			check := func(f *moduleOwnershipTest, ctx context.Context, obj dagql.ObjectResult[*ModuleObject]) dagql.AnyResult {
+				var out dagql.AnyResult
+				require.NoError(t, f.dag.Select(ctx, obj, &out, dagql.Selector{
+					Field: "check",
+					Args:  []dagql.NamedInput{{Name: "label", Value: dagql.String("x")}},
+				}))
+				return out
+			}
+
+			first, firstCtx, firstObj := construct("first", nil)
+			out := check(first, firstCtx, firstObj)
+			var bundle dagql.ValueBundle
+			require.NoError(t, first.cache.WithExportedValues(firstCtx, dagql.ValueSelection{Roots: []dagql.AnyResult{out}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
+				bundle = exported.Bundle
+				return nil
+			}))
+
+			second, secondCtx, secondObj := construct("second", tc.second)
+			firstCall, err := firstObj.ResultCall()
+			require.NoError(t, err)
+			secondCall, err := secondObj.ResultCall()
+			require.NoError(t, err)
+			firstRecipe, err := firstCall.RecipeDigest(firstCtx)
+			require.NoError(t, err)
+			secondRecipe, err := secondCall.RecipeDigest(secondCtx)
+			require.NoError(t, err)
+			require.NotEqual(t, firstRecipe, secondRecipe)
+
+			_, err = second.cache.MergeValues(secondCtx, dagql.CloudCacheID, protocoltest.Download(bundle))
+			require.NoError(t, err)
+			check(second, secondCtx, secondObj)
+			require.Len(t, second.runtime.executed(), tc.runs, "the constructor, and check where it ran")
+		})
+	}
 }
 
 // A function given a workspace names what it returns by its content alone, and

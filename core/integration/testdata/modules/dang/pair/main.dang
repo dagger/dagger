@@ -1,0 +1,22 @@
+# Fixture for two commands whose inputs the cache learns are equal only after
+# both commands are named. x and y hold the same files when remove names a
+# file that x lacks: removing it is a no-op, and the cache learns that when y
+# is evaluated, which is after a and b are named. a and b run the same
+# command, which writes a new random value to its stdout and to /id. Each
+# container's /id is read by a command of its own, and then each container is
+# asked for its stdout.
+type Pair {
+  pub checkPair(seed: String!, remove: String!): String! {
+    let x = directory.withNewFile("marker", seed)
+    let y = x.withoutFile(remove)
+    let base = container.from("alpine:3.21")
+    let cmd = ["sh", "-c", "head -c 12 /dev/urandom | base64 | tee /id"]
+    let a = base.withMountedDirectory("/src", x).withExec(cmd)
+    let b = base.withMountedDirectory("/src", y).withExec(cmd)
+    let fa = a.withExec(["cat", "/id"]).stdout
+    let fb = b.withExec(["sh", "-c", "cat /id"]).stdout
+    let sb = b.stdout
+    let sa = a.stdout
+    "A file " + fa + "B file " + fb + "A stdout " + sa + "B stdout " + sb
+  }
+}

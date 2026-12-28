@@ -257,21 +257,19 @@ func mergeTestWholeState(t *testing.T, c *Cache) []string {
 }
 
 // engineHeldTestBundle is bundle with the row of each of held sent as a held
-// row: its recipe and sending facts, with no record and no dependencies.
+// row: its V and sending facts, with no record and no dependencies.
 func engineHeldTestBundle(t *testing.T, c *Cache, bundle ValueBundle, held ...AnyResult) ValueBundle {
 	t.Helper()
 	out := bundle
 	out.Rows = append([]TransferredValue(nil), bundle.Rows...)
 	for _, res := range held {
 		shared := res.cacheSharedResult()
-		recipe, err := shared.loadResultCall().deriveRecipeDigest(c)
-		require.NoError(t, err)
 		found := false
 		for i, row := range out.Rows {
 			if row.Number != uint64(shared.id) {
 				continue
 			}
-			out.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}
+			out.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: &HeldRow{V: heldRowTestV(t, c, res)}}
 			found = true
 		}
 		require.True(t, found, "the bundle carries entry %d", shared.id)

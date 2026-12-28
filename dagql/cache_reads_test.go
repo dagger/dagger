@@ -39,7 +39,7 @@ func newReadIndexTest(t *testing.T) *readIndexTest {
 
 func (h *readIndexTest) class(name string) eqClassID {
 	dig := digest.FromString(name).String()
-	h.pins = append(h.pins, h.c.pinDigestsLocked([]string{dig}))
+	h.pins = append(h.pins, h.c.pinDigestsLocked(h.ctx, []string{dig}))
 	return h.c.classOfDigestLocked(dig)
 }
 

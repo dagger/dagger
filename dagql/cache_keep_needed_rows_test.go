@@ -97,7 +97,7 @@ func neededBundleRows(bundle ValueBundle) ([]bool, map[int][]uint64) {
 		need(uint64(root.Ordinal))
 	}
 	for _, v := range bundle.Rows {
-		if v.Held != "" {
+		if v.Held != nil {
 			continue
 		}
 		need(uint64(v.Ordinal))
@@ -148,7 +148,7 @@ func bundleRowGraph(bundle ValueBundle, outputOwners map[int][]uint64) rowGraph 
 		}
 	}
 	for i, v := range bundle.Rows {
-		graph.held[i] = v.Held != ""
+		graph.held[i] = v.Held != nil
 		for _, dep := range v.Deps {
 			add(&graph.deps[i], uint64(dep))
 		}
@@ -182,13 +182,13 @@ func renumberKeptRows(bundle *ValueBundle, chains *SelectedChains, order []*capt
 	leftOut := 0
 	for i, v := range bundle.Rows {
 		if !kept[i] {
-			if v.Held != "" {
+			if v.Held != nil {
 				leftOut++
 			}
 			continue
 		}
 		renumber[i] = uint64(len(values) + 1)
-		if v.Held != "" {
+		if v.Held != nil {
 			v.Deps = linkOrdinals(links[i])
 		}
 		values = append(values, v)

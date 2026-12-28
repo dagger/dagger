@@ -3,6 +3,8 @@ package dagql
 import (
 	"context"
 	"fmt"
+
+	"github.com/dagger/dagger/dagql/call"
 )
 
 type sharedResultLookupMode uint8
@@ -17,7 +19,7 @@ const (
 	// omitting the resource checks that request and digest lookups enforce.
 	sharedResultLookupCanonicalEquivalentForSession
 	// sharedResultLookupExactForSession returns the result of that number
-	// itself, not the class's pick, and only if the session has bound the
+	// itself, never one standing in for it, and only if the session has bound the
 	// session resources the result requires, as
 	// sharedResultLookupCanonicalEquivalentForSession checks.
 	sharedResultLookupExactForSession
@@ -112,11 +114,10 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 	}
 	if mode == sharedResultLookupCanonicalEquivalent || mode == sharedResultLookupCanonicalEquivalentForSession {
 		// Require clean attachment, as publication adoption does: without it
-		// the canonicalization can redirect an ID load onto a sibling whose
-		// attachment is still open or has failed, and the load then inherits
-		// that sibling's barrier wait or attachment error even though the
-		// exact result it asked for is settled and healthy.
-		res = c.canonicalEquivalentSharedResultLocked(sessionID, res, c.clockNow().Unix(), true)
+		// an entry standing in could be one whose attachment is still open or
+		// has failed, and the load would inherit its barrier wait or
+		// attachment error.
+		res = c.canonicalEquivalentSharedResultLocked(sessionID, res, c.clockNow().Unix(), true, true)
 	}
 	if (mode == sharedResultLookupCanonicalEquivalentForSession || mode == sharedResultLookupExactForSession) &&
 		!c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
@@ -204,6 +205,37 @@ func (c *Cache) ResultCallByResultID(ctx context.Context, sessionID string, resu
 		return nil, fmt.Errorf("resolve result %d call frame: %w: %q", resultID, ErrCacheSessionReleased, sessionID)
 	}
 	return frame, callErr
+}
+
+// RecipeIDByResultID is Result.RecipeID of the result a handle names, without
+// loading its value.
+func (c *Cache) RecipeIDByResultID(ctx context.Context, sessionID string, resultID uint64) (*call.ID, error) {
+	op, err := c.beginSessionOperation(sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve result %d recipe ID: %w", resultID, err)
+	}
+	id, idErr := c.loadRecipeIDByResultID(ctx, sessionID, resultID)
+	if op.finish(idErr == nil && id != nil) {
+		return nil, fmt.Errorf("resolve result %d recipe ID: %w: %q", resultID, ErrCacheSessionReleased, sessionID)
+	}
+	return id, idErr
+}
+
+func (c *Cache) loadRecipeIDByResultID(ctx context.Context, sessionID string, resultID uint64) (*call.ID, error) {
+	mode := sharedResultLookupExact
+	if sessionID != "" {
+		mode = sharedResultLookupCanonicalEquivalent
+	}
+
+	lookup, err := c.sharedResultByResultID(ctx, sessionID, sharedResultID(resultID), mode)
+	if err != nil {
+		return nil, err
+	}
+	frame := lookup.res.loadResultCall()
+	if frame == nil {
+		return nil, fmt.Errorf("resolve result %d recipe ID: missing result call frame", resultID)
+	}
+	return lookup.res.recipeID(ctx, c, frame)
 }
 
 func (c *Cache) loadResultCallByResultID(ctx context.Context, sessionID string, resultID uint64) (*ResultCall, error) {

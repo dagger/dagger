@@ -51,7 +51,7 @@ func contentPreferredTestRecipe(t *testing.T, c *Cache, res AnyResult) digest.Di
 	t.Helper()
 	c.egraphMu.RLock()
 	defer c.egraphMu.RUnlock()
-	return res.cacheSharedResult().recipeKeys[0]
+	return c.currentKeysLocked(res.cacheSharedResult().id)[0]
 }
 
 // A fresh engine that takes a service's record from the Cloud gives the

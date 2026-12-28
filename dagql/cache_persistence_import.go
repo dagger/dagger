@@ -81,7 +81,6 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// saved under, which takes no lock of the cache's.
 	readPlans := c.decodeReadPlans(readPlanRows)
 	var eagerDecodeResultIDs []sharedResultID
-	indexed := make(map[sharedResultID]struct{})
 
 	c.egraphMu.Lock()
 	importErr := func() error {
@@ -100,9 +99,6 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 			if resultID > maxResultID {
 				maxResultID = resultID
-			}
-			if row.Indexed {
-				indexed[resultID] = struct{}{}
 			}
 
 			decode, err := c.installResultLocked(ctx, importRunID, row)
@@ -126,6 +122,12 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 
 		for _, row := range resultOutputEqClassRows {
 			if err := c.installResultOutputEqClassLocked(row); err != nil {
+				return err
+			}
+		}
+
+		for i := range resultRows {
+			if err := c.installRunTermLocked(&resultRows[i].MirrorResult); err != nil {
 				return err
 			}
 		}
@@ -178,9 +180,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	kept := keptFromImportedRows(c.persistSeed, resultRows, eqClassRows, eqClassDigestRows, termRows, termInputRows,
 		resultOutputEqClassRows, persistedEdgeRows, resultDepRows, resultSnapshotRows,
 		readPlanRows, readPlanSlotRows, readTermRows, readTermInputRows, readPlans)
-	if err := c.indexRestoredEntries(indexed); err != nil {
-		return err
-	}
+	c.deriveRestoredRecipes()
 	for _, resultID := range eagerDecodeResultIDs {
 		res := c.resultsByID[resultID]
 		state := res.loadPayloadState()
@@ -472,7 +472,7 @@ func (row *importedResultRow) decode(seed maphash.Seed) {
 		// The fields as the saved envelope carries them, before the import
 		// moves any onto the entry. Offers that can't be fingerprinted keep
 		// 0, so the save compares the record.
-		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.PendingOffers)
+		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.BoundSession, row.env.Run, row.env.PendingOffers)
 	}
 	row.SelfPayload = nil
 	row.CallFrameJSON = ""

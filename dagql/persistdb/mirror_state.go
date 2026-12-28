@@ -18,7 +18,7 @@ type MirrorResult struct {
 	OutputEffectIDs string
 	ExpiresAtUnix   int64
 	Replacements    int64
-	Indexed         bool
+
 	// CloudHoldingNumber, CloudHoldingStored and CloudHoldingExpiresAtUnix
 	// are the entry's Cloud holding: the counterpart the latest message
 	// named, whether it stores a record, and that record's expiry. A number
@@ -30,6 +30,16 @@ type MirrorResult struct {
 	LastUsedAtUnixNano        int64
 	RecordType                string
 	Description               string
+	// Value is the entry's value digest (dagql's sharedResult.value), empty
+	// where it is its recipe's.
+	Value string
+	// Postings are the digests that find the entry and that its class doesn't
+	// say all of (dagql's savedPostings).
+	Postings string
+	// RunState and RunTerm are what the entry holds of a run (dagql's
+	// sharedResult.runState), and the term of the call that made its value.
+	RunState int64
+	RunTerm  int64
 }
 
 type MirrorEqClass struct {
@@ -47,6 +57,8 @@ type MirrorTerm struct {
 	SelfDigest      string
 	TermDigest      string
 	OutputEqClassID int64
+	// CanDiffer marks the term of a call that can differ.
+	CanDiffer bool
 }
 
 type MirrorTermInput struct {
@@ -323,22 +335,28 @@ func (q *Queries) DeleteMirrorResultSnapshotLinks(ctx context.Context, resultID 
 const upsertMirrorResult = `
 INSERT INTO results (
 	id, output_effect_ids_json,
-	expires_at_unix, replacements, indexed, cloud_holding_number,
+	expires_at_unix, replacements, cloud_holding_number,
 	cloud_holding_stored, cloud_holding_expires_at_unix,
-	created_at_unix_nano, last_used_at_unix_nano, record_type, description
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	created_at_unix_nano, last_used_at_unix_nano, record_type, description,
+	value, postings, run_state, run_term
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
 	output_effect_ids_json = excluded.output_effect_ids_json,
 	expires_at_unix = excluded.expires_at_unix,
 	replacements = excluded.replacements,
-	indexed = excluded.indexed,
+
 	cloud_holding_number = excluded.cloud_holding_number,
 	cloud_holding_stored = excluded.cloud_holding_stored,
 	cloud_holding_expires_at_unix = excluded.cloud_holding_expires_at_unix,
 	created_at_unix_nano = excluded.created_at_unix_nano,
 	last_used_at_unix_nano = excluded.last_used_at_unix_nano,
 	record_type = excluded.record_type,
-	description = excluded.description
+	description = excluded.description,
+
+	value = excluded.value,
+	postings = excluded.postings,
+	run_state = excluded.run_state,
+	run_term = excluded.run_term
 `
 
 // UpsertMirrorResult writes an entry's results row, all but its record
@@ -348,10 +366,10 @@ ON CONFLICT (id) DO UPDATE SET
 func (q *Queries) UpsertMirrorResult(ctx context.Context, arg MirrorResult) error {
 	return q.execWrite(ctx, mirrorUpsertResult,
 		arg.ID, arg.OutputEffectIDs,
-		arg.ExpiresAtUnix, arg.Replacements, arg.Indexed, arg.CloudHoldingNumber,
+		arg.ExpiresAtUnix, arg.Replacements, arg.CloudHoldingNumber,
 		arg.CloudHoldingStored, arg.CloudHoldingExpiresAtUnix,
 		arg.CreatedAtUnixNano, arg.LastUsedAtUnixNano, arg.RecordType,
-		arg.Description,
+		arg.Description, arg.Value, arg.Postings, arg.RunState, arg.RunTerm,
 	)
 }
 
@@ -383,15 +401,16 @@ func (q *Queries) InsertMirrorEqClassDigest(ctx context.Context, arg MirrorEqCla
 }
 
 const upsertMirrorTerm = `
-INSERT INTO terms (id, self_digest, term_digest, output_eq_class_id) VALUES (?, ?, ?, ?)
+INSERT INTO terms (id, self_digest, term_digest, output_eq_class_id, can_differ) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
 	self_digest = excluded.self_digest,
 	term_digest = excluded.term_digest,
-	output_eq_class_id = excluded.output_eq_class_id
+	output_eq_class_id = excluded.output_eq_class_id,
+	can_differ = excluded.can_differ
 `
 
 func (q *Queries) UpsertMirrorTerm(ctx context.Context, arg MirrorTerm) error {
-	return q.execWrite(ctx, mirrorUpsertTerm, arg.ID, arg.SelfDigest, arg.TermDigest, arg.OutputEqClassID)
+	return q.execWrite(ctx, mirrorUpsertTerm, arg.ID, arg.SelfDigest, arg.TermDigest, arg.OutputEqClassID, arg.CanDiffer)
 }
 
 const insertMirrorTermInput = `
@@ -523,9 +542,10 @@ func (q *Queries) InsertMirrorImportedLayerDiffIndex(ctx context.Context, arg Mi
 const listMirrorResults = `
 SELECT
 	r.id, COALESCE(rr.call_frame_json, ''), COALESCE(rr.self_payload, X''), r.output_effect_ids_json,
-	r.expires_at_unix, r.replacements, r.indexed, r.cloud_holding_number,
+	r.expires_at_unix, r.replacements, r.cloud_holding_number,
 	r.cloud_holding_stored, r.cloud_holding_expires_at_unix,
-	r.created_at_unix_nano, r.last_used_at_unix_nano, r.record_type, r.description
+	r.created_at_unix_nano, r.last_used_at_unix_nano, r.record_type, r.description,
+	r.value, r.postings, r.run_state, r.run_term
 FROM results r LEFT JOIN result_records rr ON rr.result_id = r.id
 ORDER BY r.id
 `
@@ -563,7 +583,7 @@ func (q *Queries) eachMirrorResult(ctx context.Context, query string, fn func(Mi
 			&row.OutputEffectIDs,
 			&row.ExpiresAtUnix,
 			&row.Replacements,
-			&row.Indexed,
+
 			&row.CloudHoldingNumber,
 			&row.CloudHoldingStored,
 			&row.CloudHoldingExpiresAtUnix,
@@ -571,6 +591,11 @@ func (q *Queries) eachMirrorResult(ctx context.Context, query string, fn func(Mi
 			&row.LastUsedAtUnixNano,
 			&row.RecordType,
 			&row.Description,
+
+			&row.Value,
+			&row.Postings,
+			&row.RunState,
+			&row.RunTerm,
 		); err != nil {
 			return err
 		}
@@ -640,7 +665,7 @@ func (q *Queries) ListMirrorEqClassDigests(ctx context.Context) ([]MirrorEqClass
 	return out, rows.Err()
 }
 
-const listMirrorTerms = `SELECT id, self_digest, term_digest, output_eq_class_id FROM terms`
+const listMirrorTerms = `SELECT id, self_digest, term_digest, output_eq_class_id, can_differ FROM terms`
 
 func (q *Queries) ListMirrorTerms(ctx context.Context) ([]MirrorTerm, error) {
 	rows, err := q.db.QueryContext(ctx, listMirrorTerms)
@@ -651,7 +676,7 @@ func (q *Queries) ListMirrorTerms(ctx context.Context) ([]MirrorTerm, error) {
 	var out []MirrorTerm
 	for rows.Next() {
 		var row MirrorTerm
-		if err := rows.Scan(&row.ID, &row.SelfDigest, &row.TermDigest, &row.OutputEqClassID); err != nil {
+		if err := rows.Scan(&row.ID, &row.SelfDigest, &row.TermDigest, &row.OutputEqClassID, &row.CanDiffer); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

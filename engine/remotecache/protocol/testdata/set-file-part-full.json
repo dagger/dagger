@@ -36,8 +36,17 @@
       ],
       "completed": true,
       "expiresAtUnix": 1800000001,
+      "run": {
+        "cache": "0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0+r20",
+        "number": 101,
+        "replacements": 2
+      },
+      "runOfImage": true,
       "parts": {
         "complete": [
+          {
+            "part": "rootfs"
+          },
           {
             "outputPath": [
               {
@@ -67,6 +76,20 @@
             },
             "state": "pending",
             "kind": "directory"
+          }
+        ],
+        "copied": [
+          {
+            "outputPath": [
+              {
+                "field": "mounts"
+              },
+              {
+                "index": 2,
+                "isIndex": true
+              }
+            ],
+            "part": "rootfs"
           }
         ],
         "operationPending": true
@@ -131,7 +154,9 @@
     {
       "ordinal": 2,
       "senderNumber": 102,
-      "held": "sha256:c20dea4d876b5b8fb0a1814b43017030cea6d4ac30b2d9ae71b404d2faba49b5"
+      "held": {
+        "v": "sha256:c20dea4d876b5b8fb0a1814b43017030cea6d4ac30b2d9ae71b404d2faba49b5"
+      }
     },
     {
       "ordinal": 3,
@@ -146,6 +171,14 @@
           ]
         },
         "html": "\u003ca\u0026b\u003e"
+      }
+    },
+    {
+      "ordinal": 4,
+      "senderNumber": 104,
+      "held": {
+        "number": 204,
+        "replacements": 1
       }
     }
   ],
@@ -269,7 +302,7 @@
         1
       ],
       "self": "sha256:06c604b332b386b6cce8355ccf27fffd3a98b7a7a5b9b3a550c039c6ebae38e4",
-      "recipe": "sha256:e1d8e552330911f9f779f85b6f2c00a15e790dcc3fbb3b28f5da1d660a30c5b8",
+      "key": "sha256:2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683",
       "extras": [
         {
           "Digest": "sha256:ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73",

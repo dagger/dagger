@@ -376,6 +376,7 @@ func TestGitTreeFollowsFromItsInputsUnlessItKeepsTags(t *testing.T) {
 		spec, ok := class.FieldSpec("tree", "")
 		require.True(t, ok, typ)
 		require.True(t, spec.FollowsFromInputs, typ+".tree")
+		require.NotNil(t, spec.FollowsWithdrawn, typ+".tree")
 	}
 	refClass, ok := e.srv.ObjectType("GitRef")
 	require.True(t, ok)
@@ -440,6 +441,14 @@ func TestGitTreeFollowsFromItsInputsUnlessItKeepsTags(t *testing.T) {
 			frame, err := tree.ResultCall()
 			require.NoError(t, err, name)
 			require.Equal(t, tc.follows, frame.FollowsFromInputs, name)
+			// Written from the tree's ID, the call says the same. A full
+			// history that keeps .git is another field's entry, which
+			// declares nothing.
+			id, err := tree.RecipeID(ctx)
+			require.NoError(t, err, name)
+			if id.Field() == "tree" {
+				require.Equal(t, !tc.follows, gitTreeIDMayDiffer(id), name)
+			}
 		}
 	}
 }

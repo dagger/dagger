@@ -1126,11 +1126,11 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 
 // ContentIdentity is the source's identity by content: everything it
 // persists, its plain fields as its persisted encoding holds them and each
-// result it holds by its content (ContentPreferredDigest). Two sources with
+// result it holds by its content (dagql.HeldDigest). Two sources with
 // the same identity are interchangeable, so loading a module is keyed by it
 // (ModuleSource.asModule). It needs no file's bytes: a result is named by its
-// content digest when it has one, and by its recipe otherwise, so a source
-// holding a result made for one client alone has an identity no other
+// content digest when it has one, and by its run or its recipe otherwise, so a
+// source holding a result made for one client alone has an identity no other
 // client's source shares. A source loaded from a local path has none: its
 // files are the caller's.
 //
@@ -1152,11 +1152,7 @@ func (src *ModuleSource) ContentIdentity(ctx context.Context) (digest.Digest, bo
 	}
 	var refs []string
 	payload, err := src.persistedPayload(func(res dagql.AnyResult, label string) (uint64, error) {
-		frame, err := res.ResultCall()
-		if err != nil {
-			return 0, fmt.Errorf("%s call: %w", label, err)
-		}
-		dgst, err := frame.ContentPreferredDigest(ctx)
+		dgst, err := dagql.HeldDigest(ctx, res)
 		if err != nil {
 			return 0, fmt.Errorf("%s content: %w", label, err)
 		}
@@ -1168,11 +1164,7 @@ func (src *ModuleSource) ContentIdentity(ctx context.Context) (digest.Digest, bo
 	}
 	if src.SDK != nil && src.SDKImpl != nil {
 		if sdkMod, ok := src.SDKImpl.AsModule(); ok && sdkMod.Self() != nil {
-			frame, err := sdkMod.ResultCall()
-			if err != nil {
-				return "", false, fmt.Errorf("module source sdk module call: %w", err)
-			}
-			dgst, err := frame.ContentPreferredDigest(ctx)
+			dgst, err := sdkMod.ContentPreferredDigest(ctx)
 			if err != nil {
 				return "", false, fmt.Errorf("module source sdk module content: %w", err)
 			}
@@ -2081,7 +2073,7 @@ func (src *ModuleSource) contextDigest(ctx context.Context, dag *dagql.Server) (
 		if err != nil {
 			return "", fmt.Errorf("module source git checkout call: %w", err)
 		}
-		checkoutDigest = checkoutCall.ContentDigest()
+		checkoutDigest = checkoutCall.JoinableContentDigest()
 	}
 	var hasGitDir dagql.Boolean
 	if checkoutDigest != "" {

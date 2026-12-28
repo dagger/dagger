@@ -1338,8 +1338,8 @@ func sameDirectoryResult(ctx context.Context, a, b dagql.ObjectResult[*Directory
 	if a.Self() == nil || b.Self() == nil {
 		return false
 	}
-	if aDig, err := a.ContentPreferredDigest(ctx); err == nil {
-		if bDig, err := b.ContentPreferredDigest(ctx); err == nil {
+	if aDig, err := dagql.HeldDigest(ctx, a); err == nil {
+		if bDig, err := dagql.HeldDigest(ctx, b); err == nil {
 			return aDig == bDig
 		}
 	}

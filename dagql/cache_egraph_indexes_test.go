@@ -165,16 +165,23 @@ func TestCacheCanonicalEquivalentReadsOutputEqClassResults(t *testing.T) {
 				return ids
 			}
 			for i, id := range canonicalIDs() {
-				assert.Equal(t, members[0], id, "result %d did not resolve to the lowest-ID equivalent", members[i])
+				assert.Equal(t, members[i], id, "result %d did not resolve to itself", members[i])
 			}
 
 			c.egraphMu.Lock()
 			c.resultsByID[members[0]].expiresAtUnix = nowUnix - 1
 			c.egraphMu.Unlock()
 			assertCacheDerivedIndexesConsistent(t, c)
-			for i, id := range canonicalIDs()[1:] {
-				assert.Equal(t, members[1], id, "result %d resolved to an expired equivalent", members[i+1])
+			for i, id := range canonicalIDs() {
+				assert.Equal(t, members[i], id, "result %d did not resolve to itself: no other has its value's digest", members[i])
 			}
+
+			// one the session can't be served takes an equal value of its
+			// class, and never an expired one
+			requireSessionResource(c, c.resultsByID[members[1]], "a resource the session lacks")
+			lookup, err := c.sharedResultByResultID(loadCtx, loadSession, members[1], sharedResultLookupCanonicalEquivalent)
+			assert.NilError(t, err)
+			assert.Equal(t, members[2], lookup.res.id)
 		})
 	}
 }
@@ -470,7 +477,7 @@ func TestCacheExactDigestPostingRemoval(t *testing.T) {
 }
 
 // A restored entry is found by every digest of its class, though the store keeps
-// no postings, until it leaves the cache; and with the last one the e-graph is
+// only the postings that say more than the class does, until it leaves the cache; and with the last one the e-graph is
 // empty.
 func TestRestoredEntriesAreFoundByTheDigestsOfTheirClasses(t *testing.T) {
 	const width = 4
@@ -478,27 +485,35 @@ func TestRestoredEntriesAreFoundByTheDigestsOfTheirClasses(t *testing.T) {
 	defer f.close(t)
 	c := f.cache
 
-	c.egraphMu.Lock()
 	digestsOf := make(map[sharedResultID][]string, len(f.allResultIDs))
-	for _, id := range f.allResultIDs {
-		res := c.resultsByID[id]
-		assert.Assert(t, res != nil, "result %d is missing after the import", id)
-		_, persisted := c.persistedEdgesByResult[id]
-		assert.Assert(t, persisted, "result %d has no persisted edge", id)
-		assert.Equal(t, int64(1), res.incomingOwnershipCount.Load(), "result %d has one owner, its edge", id)
-		assert.Equal(t, 0, len(res.deps))
-		assert.Equal(t, 0, len(c.digestsFindingEntryLocked(id)), "the store keeps no postings")
-		digestsOf[id] = slices.Sorted(c.digestsOfClassLocked(c.classOfEntryLocked(id)))
-		assert.Assert(t, len(digestsOf[id]) >= width)
-		for _, dig := range digestsOf[id] {
-			assert.Assert(t, slices.Contains(c.foundByForTest(dig), id), "%s doesn't find result %d", dig, id)
-		}
+	// The lock is let go where a check fails too: the fixture's close takes it.
+	locked := func(check func()) {
+		c.egraphMu.Lock()
+		defer c.egraphMu.Unlock()
+		check()
 	}
-	// What is taught of one since is posted for it.
-	assert.Assert(t, c.postForTest(f.allResultIDs[0], digest.FromString("restored-later").String()))
-	assert.DeepEqual(t, []string{digest.FromString("restored-later").String()}, c.digestsFindingEntryLocked(f.allResultIDs[0]))
-	digestsOf[f.allResultIDs[0]] = append(digestsOf[f.allResultIDs[0]], digest.FromString("restored-later").String())
-	c.egraphMu.Unlock()
+	locked(func() {
+		for _, id := range f.allResultIDs {
+			res := c.resultsByID[id]
+			assert.Assert(t, res != nil, "result %d is missing after the import", id)
+			_, persisted := c.persistedEdgesByResult[id]
+			assert.Assert(t, persisted, "result %d has no persisted edge", id)
+			assert.Equal(t, int64(1), res.incomingOwnershipCount.Load(), "result %d has one owner, its edge", id)
+			assert.Equal(t, 0, len(res.deps))
+			for posting := range c.graph.Postings(egraph.EntryID(id)) {
+				assert.Assert(t, posting.Own || posting.Current || posting.Loose, "the store kept a posting of result %d that its class says", id)
+			}
+			digestsOf[id] = slices.Sorted(c.digestsOfClassLocked(c.classOfEntryLocked(id)))
+			assert.Assert(t, len(digestsOf[id]) >= width)
+			for _, dig := range digestsOf[id] {
+				assert.Assert(t, slices.Contains(c.foundByForTest(dig), id), "%s doesn't find result %d", dig, id)
+			}
+		}
+		// What is taught of one since is posted for it.
+		assert.Assert(t, c.postForTest(f.allResultIDs[0], digest.FromString("restored-later").String()))
+		assert.Assert(t, c.digestFindsEntryLocked(digest.FromString("restored-later").String(), f.allResultIDs[0]))
+		digestsOf[f.allResultIDs[0]] = append(digestsOf[f.allResultIDs[0]], digest.FromString("restored-later").String())
+	})
 	assertCacheDerivedIndexesConsistent(t, c)
 
 	pruneCtx := withMetadataPruneContext(f.ctx)
@@ -506,13 +521,13 @@ func TestRestoredEntriesAreFoundByTheDigestsOfTheirClasses(t *testing.T) {
 		_, removed, err := c.removePersistedEdge(pruneCtx, id)
 		assert.NilError(t, err)
 		assert.Assert(t, removed, "the persisted edge of result %d was not removed", id)
-		c.egraphMu.Lock()
-		assert.Assert(t, c.resultsByID[id] == nil, "result %d survived removal of its only owner", id)
-		assert.Equal(t, len(f.allResultIDs)-i-1, len(c.resultsByID))
-		for _, dig := range digestsOf[id] {
-			assert.Assert(t, !slices.Contains(c.foundByForTest(dig), id), "%s finds result %d, which left", dig, id)
-		}
-		c.egraphMu.Unlock()
+		locked(func() {
+			assert.Assert(t, c.resultsByID[id] == nil, "result %d survived removal of its only owner", id)
+			assert.Equal(t, len(f.allResultIDs)-i-1, len(c.resultsByID))
+			for _, dig := range digestsOf[id] {
+				assert.Assert(t, !slices.Contains(c.foundByForTest(dig), id), "%s finds result %d, which left", dig, id)
+			}
+		})
 		assertCacheDerivedIndexesConsistent(t, c)
 	}
 	assertGraphReset(t, c)

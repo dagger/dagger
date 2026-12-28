@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -51,7 +52,8 @@ func transferredPartsOf(rec PersistedRecord, memos payloadMemos) (TransferredRec
 	}
 	// A record with an output at an address that has no key declares none.
 	declared, err := declaredPartsOf(outputs)
-	parts := transferredRecordParts(declared, memoRecordCompletePartKeys(rec, memos))
+	complete, copied := memoRecordPartKeys(rec, memos)
+	parts := transferredRecordParts(declared, complete, copied)
 	parts.OperationPending = err == nil && pendingOperationListed(outputs)
 	return parts, nil
 }
@@ -72,11 +74,15 @@ func pendingOperationListed(outputs []CapturedCodecOutput) (pending bool) {
 
 // transferredRecordParts are a record's parts as a bundle carries them
 // (TransferredValue.Parts): those whose keys are complete, which it proves
-// complete, and those it declares absent or pending, each sorted by its key.
-func transferredRecordParts(declared []declaredPart, complete []string) TransferredRecordParts {
+// complete, those it declares absent or pending, and those its step only
+// copies, each sorted by its key.
+func transferredRecordParts(declared []declaredPart, complete []string, copied map[string]bool) TransferredRecordParts {
 	var parts TransferredRecordParts
 	for _, key := range complete {
 		parts.Complete = appendPartAddress(parts.Complete, key)
+	}
+	for _, key := range slices.Sorted(maps.Keys(copied)) {
+		parts.Copied = appendPartAddress(parts.Copied, key)
 	}
 	sorted := slices.Clone(declared)
 	slices.SortStableFunc(sorted, func(a, b declaredPart) int { return strings.Compare(a.key, b.key) })
@@ -84,6 +90,39 @@ func transferredRecordParts(declared []declaredPart, complete []string) Transfer
 		parts.Declared = append(parts.Declared, TransferredDeclaredPart{Address: part.address, State: part.state, Kind: part.kind})
 	}
 	return parts
+}
+
+// holdsNoValue reports whether a record of an envelope of kind, with parts,
+// holds nothing that a run computed (protocol.About.HoldsNoValue). A record of
+// an object that is still lazy holds none: it has a part its step makes that is
+// pending, and none such that is complete, so whoever gets it makes the object
+// again. Complete metadata counts as a value also where the step only copies it:
+// it carries what a step below computed, such as from its inputs' files, and the
+// record doesn't show which did. Every other record holds a value: a scalar, a
+// list, a reference, or an object with nothing left to make.
+func holdsNoValue(kind string, parts TransferredRecordParts) bool {
+	if kind != persistedResultKindObject {
+		return false
+	}
+	copied, absent, lazy := map[string]bool{}, map[string]bool{}, false
+	for _, key := range partAddressKeys(parts.Copied) {
+		copied[key] = true
+	}
+	for _, part := range parts.Declared {
+		key, err := partAddressKey(part.Address)
+		switch {
+		case err != nil:
+		case part.State == "absent":
+			// It is complete, and holds nothing.
+			absent[key] = true
+		case !copied[key]:
+			lazy = true
+		}
+	}
+	return lazy && !slices.ContainsFunc(parts.Complete, func(address PersistedPartAddress) bool {
+		key, err := partAddressKey(address)
+		return err != nil || !absent[key] && (!copied[key] || address.Part == "metadata")
+	})
 }
 
 // partKeySet is a sorted set of part keys, of which every holder of the same

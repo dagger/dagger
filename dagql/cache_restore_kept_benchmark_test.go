@@ -304,7 +304,7 @@ func (r *restoreRun) noteEntries(part ValueBundle, reply MergeReply) {
 		landed[value.Ordinal] = value
 	}
 	for _, value := range part.Rows {
-		if value.Held != "" {
+		if value.Held != nil {
 			continue
 		}
 		merged := landed[value.Ordinal]

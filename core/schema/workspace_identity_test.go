@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 )
 
@@ -135,18 +137,27 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	readA := read(t, a, traced, moved)
 	require.NoError(t, a.cache.Evaluate(traced, readA))
 	span.End()
-	var call string
+	// The span names the call's inputs too, as the Cloud keeps them: each by
+	// its V.
+	var call, key string
+	var inputValues []string
 	for _, ended := range recorder.Ended() {
 		if ended.Name() != "Workspace.directory" {
 			continue
 		}
 		for _, kv := range ended.Attributes() {
-			if string(kv.Key) == "dagger.io/dag.call" && kv.Value.AsString() != "" {
+			switch {
+			case string(kv.Key) == "dagger.io/dag.call" && kv.Value.AsString() != "":
 				call = kv.Value.AsString()
+			case string(kv.Key) == telemetryattrs.CacheCallKeyAttr:
+				key = kv.Value.AsString()
+			case string(kv.Key) == telemetryattrs.CacheStructuralInputsAttr:
+				inputValues = kv.Value.AsStringSlice()
 			}
 		}
 	}
 	require.NotEmpty(t, call, "A's read span carries its call")
+	require.Len(t, inputValues, 1, "the read's one input is its receiver")
 	var pb callpbv1.Call
 	require.NoError(t, pb.Decode(call))
 	// The read's entry is a directory another call made first, so the call's
@@ -177,7 +188,7 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		bundle := exported.Bundle
 		// The read's call, as the Cloud sends one with the receiver it stores:
-		// its identity, the receiver named by its digest.
+		// its identity, the receiver named by its V.
 		movedNumber, ok := dagql.CacheResultNumber(moved)
 		require.True(t, ok)
 		var readRow, movedRow dagql.TransferOrdinal
@@ -191,10 +202,11 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		}
 		require.NotZero(t, readRow, "the read's entry is in the bundle")
 		require.NotZero(t, movedRow, "its receiver is in the bundle")
-		bundle.InputDigests = append(bundle.InputDigests, []string{pb.ReceiverDigest})
+		bundle.InputDigests = append(bundle.InputDigests, inputValues)
 		bundle.Calls = append(bundle.Calls, dagql.TransferredCall{
-			Value:  readRow,
-			Recipe: recipe,
+			Value: readRow,
+			// A span names the call's K where it isn't the recipe digest.
+			Key:    cmp.Or(digest.Digest(key), recipe),
 			Self:   self,
 			Inputs: []int{len(bundle.InputDigests)},
 		})

@@ -88,11 +88,25 @@ func (host *PartHost) Admitted(ctx context.Context) bool {
 // RunNative enters the gate before the body takes any core latch. The raw
 // callback remains the only owner of native completion and consumption.
 func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts []PartKey, body func(context.Context) error) error {
+	return host.runBody(ctx, group, parts, body, false)
+}
+
+// RunCopy is RunNative for a body that runs none of the value's step: it
+// copies parts the value has from elsewhere, such as a parent's, or opens its
+// saved ones. What it copies says nothing of whether the step has run
+// (entryRun).
+func (host *PartHost) RunCopy(ctx context.Context, group LazyGroupKey, parts []PartKey, body func(context.Context) error) error {
+	return host.runBody(ctx, group, parts, body, true)
+}
+
+func (host *PartHost) runBody(ctx context.Context, group LazyGroupKey, parts []PartKey, body func(context.Context) error, copies bool) error {
 	if !host.Admitted(ctx) {
 		return host.Evaluate(ctx, parts...)
 	}
 	token := PartTaskFromContext(ctx)
 	c := host.cache
+	// A run with no session closes a run-again entry all the same.
+	sessionID, _ := partSession(ctx)
 	c.lockGraphForCtx(ctx, workPart)
 	gate := host.row.partGateCell().loadOrCreate()
 	gate.mu.Lock()
@@ -114,12 +128,24 @@ func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts [
 			return ErrLazyTaskBusy
 		}
 	}
-	gate.groups.set(key, &partLazyEvaluationState{phase: LazyEvaluationRunning, task: token, writeSet: writes})
+	gate.groups.set(key, &partLazyEvaluationState{phase: LazyEvaluationRunning, task: token, writeSet: writes, copies: copies})
 	gate.revision++
 	gate.mu.Unlock()
+	// Running the step again is a second execution beside what was answered
+	// under the entry's V (cache_mixed_run.go). The body publishes straight
+	// into the value, so the entry closes before it runs, whether or not it
+	// succeeds. An inline value's step is not followed: no entry holds its run.
+	var closed closedForMix
+	if !copies && len(host.path) == 0 && rerunsStepLocked(host.row) {
+		closed = c.closeMixedLocked(host.row, sessionID, mixedByRerun)
+	}
 	c.egraphMu.Unlock()
+	c.finishClosing(ctx, closed)
 	err := body(ctx)
-	// Native core callbacks have released their latches before this publication.
+	// Native core callbacks have released their latches before this publication,
+	// and the value can be asked whether it has run all of its step.
+	ran := err == nil && len(host.path) == 0 && !copies
+	completed := ran && !pendingOwnRun(Result[Typed]{shared: host.row})
 	c.lockGraphForCtx(ctx, workPart)
 	gate.mu.Lock()
 	current := gate.groups.get(key)
@@ -139,6 +165,9 @@ func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts [
 		gate.revision++
 	}
 	gate.mu.Unlock()
+	if ran {
+		c.ranPartsLocked(ctx, host.row, completed)
+	}
 	c.egraphMu.Unlock()
 	return err
 }

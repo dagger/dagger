@@ -43,7 +43,7 @@ func currentEntryTestIndexed(t *testing.T, c *Cache, frame *ResultCall) sharedRe
 	assert.NilError(t, err)
 	c.egraphMu.RLock()
 	defer c.egraphMu.RUnlock()
-	return c.entriesByRecipe[recipe]
+	return sharedResultID(c.graph.Current(recipe))
 }
 
 // A session that cannot use the recipe's current entry, because a late
@@ -347,7 +347,7 @@ func TestCachePublicationDecidesAgainAfterTheCurrentEntryExpiresDuringItsWait(t 
 	assert.Assert(t, !releasedA.Load(), "A's value is published, not released")
 	assert.Equal(t, aID, currentEntryTestIndexed(t, c, frame))
 	c.egraphMu.RLock()
-	assert.Assert(t, len(c.resultsByID[bID].recipeKeys) == 0, "B's entry is retired")
+	assert.Assert(t, len(c.currentKeysLocked(bID)) == 0, "B's entry is retired")
 	c.egraphMu.RUnlock()
 	assert.NilError(t, c.ReleaseSession(ctx, "session-a"))
 	assert.NilError(t, c.ReleaseSession(ctx, "session-b"))
@@ -468,6 +468,7 @@ func TestCachePublicationReplacesAnUnusedExpiredEntryInPlace(t *testing.T) {
 	c, err := NewCache(ctx, "", nil, nil)
 	assert.NilError(t, err)
 	key := cacheTestIntCall("current-entry-replace")
+	key.FollowsFromInputs = false // each run gives another value
 
 	var releasedOld atomic.Bool
 	old, err := c.GetOrInitCall(ctx, "session-a", noopTypeResolver{}, &CallRequest{ResultCall: key, IsPersistable: true}, func(context.Context) (AnyResult, error) {
@@ -511,6 +512,62 @@ func TestCachePublicationReplacesAnUnusedExpiredEntryInPlace(t *testing.T) {
 	assert.Assert(t, kept, "the replaced value survives the next prune")
 }
 
+// An entry that takes a new value in place is a new answer: a session keeps the
+// one it was given beside the old value.
+func TestCacheReplacedEntryComesAfterTheAnswersBesideIt(t *testing.T) {
+	t.Parallel()
+
+	for name, follows := range map[string]bool{"a step": false, "a following step": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := cacheTestContext(t.Context())
+			c, err := NewCache(ctx, "", nil, nil)
+			assert.NilError(t, err)
+			key := cacheTestIntCall("current-entry-replace-beside")
+			key.FollowsFromInputs = follows
+
+			// A step that follows its inputs gives the same value every time.
+			gives := func(value int) int {
+				if follows {
+					return 1
+				}
+				return value
+			}
+			call := func(session string, value int) AnyResult {
+				t.Helper()
+				res, err := c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: key, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+					return cacheTestIntResult(key, gives(value)), nil
+				})
+				assert.NilError(t, err)
+				return res
+			}
+			restrict := func(res AnyResult, session string, handle SessionResourceHandle) {
+				t.Helper()
+				res.cacheSharedResult().sessionResourceHandle = handle
+				requireSessionResource(c, res, handle)
+				assert.NilError(t, c.BindSessionResource(ctx, session, session, handle, "value"))
+			}
+
+			first := call("session-a", 1)
+			restrict(first, "session-a", "r")
+			beside := call("session-b", 2)
+			restrict(beside, "session-b", "s")
+			assert.Assert(t, beside.cacheSharedResult().id != first.cacheSharedResult().id)
+			assert.NilError(t, c.ReleaseSession(ctx, "session-a"))
+			currentEntryTestExpire(c, first)
+
+			replaced := call("session-c", 3)
+			assert.Equal(t, first.cacheSharedResult().id, replaced.cacheSharedResult().id)
+			assert.Equal(t, gives(3), cacheTestUnwrapInt(t, replaced))
+
+			again := call("session-b", 4)
+			assert.Equal(t, beside.cacheSharedResult().id, again.cacheSharedResult().id)
+			assert.Equal(t, gives(2), cacheTestUnwrapInt(t, again))
+		})
+	}
+}
+
 // A call answered with nothing replaces an expired entry like any value: the
 // entry is left as a fresh nil publication leaves one, with no value, and is
 // served as a nil hit.
@@ -521,6 +578,7 @@ func TestCachePublicationReplacesAnExpiredEntryWithNothing(t *testing.T) {
 	c, err := NewCache(ctx, "", nil, nil)
 	assert.NilError(t, err)
 	key := cacheTestIntCall("current-entry-replace-nil")
+	key.FollowsFromInputs = false // each run gives another value
 
 	old, err := c.GetOrInitCall(ctx, "session-a", noopTypeResolver{}, &CallRequest{ResultCall: key, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 		return cacheTestIntResult(key, 1), nil
@@ -622,7 +680,7 @@ func TestCachePublicationRetiresAnExpiredEntryASessionHolds(t *testing.T) {
 	c.egraphMu.RLock()
 	retired := c.resultsByID[heldID]
 	assert.Assert(t, retired != nil, "the retired entry keeps serving its session")
-	assert.Equal(t, 0, len(retired.recipeKeys))
+	assert.Equal(t, 0, len(c.currentKeysLocked(heldID)))
 	assert.Equal(t, uint64(0), retired.replacements)
 	c.egraphMu.RUnlock()
 	assert.Equal(t, 1, cacheTestUnwrapInt(t, held))
@@ -691,9 +749,9 @@ func TestCachePublicationRetiresAnExpiredEntryWithADependent(t *testing.T) {
 			freshID := fresh.cacheSharedResult().id
 			require.NotEqual(t, depID, freshID)
 			b.egraphMu.RLock()
-			require.Empty(t, depRow.recipeKeys, "the dependency is retired")
+			require.Empty(t, b.currentKeysLocked(depID), "the dependency is retired")
 			require.Equal(t, uint64(0), depRow.replacements)
-			require.Equal(t, freshID, b.entriesByRecipe[depRow.recipeKeysForTest(t, b)])
+			require.Equal(t, freshID, sharedResultID(b.graph.Current(depRow.recipeKeysForTest(t, b))))
 			b.egraphMu.RUnlock()
 
 			var hit currentEntryTestOutcome
@@ -933,7 +991,7 @@ func TestCacheRestartKeepsTheRecipeIndexState(t *testing.T) {
 	require.NotNil(t, restoredUnindexed, "the unindexed entry is restored")
 	require.Equal(t, currentID, currentEntryTestIndexedField(t, c, "current-entry-restart-filter", String("")))
 	c.egraphMu.RLock()
-	require.Empty(t, restoredUnindexed.recipeKeys, "only the current entry is indexed after boot")
+	require.Empty(t, c.currentKeysLocked(restoredUnindexed.id), "only the current entry is indexed after boot")
 	c.egraphMu.RUnlock()
 }
 
@@ -996,7 +1054,7 @@ func TestCachePublicationAfterTheCurrentEntryIsCollected(t *testing.T) {
 	assert.Assert(t, !currentLive, "the current entry is collected")
 	assert.Assert(t, besideRow != nil, "the entry beside it stays live")
 	c.egraphMu.RLock()
-	assert.Equal(t, 0, len(besideRow.recipeKeys), "and unindexed")
+	assert.Equal(t, 0, len(c.currentKeysLocked(besideRow.id)), "and unindexed")
 	c.egraphMu.RUnlock()
 	assert.Equal(t, sharedResultID(0), currentEntryTestIndexed(t, c, frame))
 
@@ -1042,7 +1100,7 @@ func TestCacheRestartWithARetiredDependency(t *testing.T) {
 	require.Equal(t, pNextID, currentEntryTestIndexedField(t, c, "current-entry-restart-p", String("")))
 	c.egraphMu.RLock()
 	require.NotNil(t, c.resultsByID[pID], "the retired entry is restored for its dependent")
-	require.Empty(t, c.resultsByID[pID].recipeKeys)
+	require.Empty(t, c.currentKeysLocked(pID))
 	require.Equal(t, uint64(1), c.resultsByID[xID].replacements, "the replacement count survives the restart")
 	c.egraphMu.RUnlock()
 

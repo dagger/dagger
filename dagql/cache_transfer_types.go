@@ -16,6 +16,7 @@ type (
 	TransferOrdinal         = protocol.Ordinal
 	ValueBundle             = protocol.Bundle[PersistedRecord]
 	TransferredValue        = protocol.Row[PersistedRecord]
+	HeldRow                 = protocol.HeldRow
 	TransferredRoot         = protocol.Root
 	TransferredOutput       = protocol.Output
 	TransferredCall         = protocol.Call
@@ -80,7 +81,7 @@ type ImportedValue struct {
 // cmd/engine-image-entries compares another engine image's bundle with it, to
 // know whether an engine of this source can start from those entries.
 //
-// It is also part of the engine's cache pool (remotecache.Pool), within which
+// It is also part of the engine's cache pool (Pool), within which
 // engines take each other's records, so it is raised when what a persisted
 // record means changes. Two such changes are easy to miss:
 //   - a commit that raises protocol.Version raises it too, so that the engines
@@ -120,7 +121,11 @@ type ImportedValue struct {
 // TransferredValue.Parts), and a held row has no record. A part's value is its
 // kind, its services and a record of the rest (protocol.PartValue). A bundle
 // doesn't say its version, nor a call its field.
-const ValueBundleVersion = 19
+// 20: the record of a step that can differ names the run that made its value,
+// once it has one (TransferredValue.Run), a held row and a call name what an
+// entry holds (HeldRow, TransferredCall.Key), and an item of a list has no
+// content digest of the list's.
+const ValueBundleVersion = 20
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.

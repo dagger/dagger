@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -18,7 +19,7 @@ import (
 // classForTest returns the class of digests, which it makes equal. The class
 // stays for as long as the cache. Requires egraphMu for writing.
 func (c *Cache) classForTest(digests ...string) eqClassID {
-	c.pinEqualDigestsLocked(digests)
+	c.pinEqualDigestsLocked(context.Background(), digests)
 	return c.classOfDigestLocked(digests[0])
 }
 
@@ -82,13 +83,13 @@ func (c *Cache) enterForTest(id sharedResultID, class eqClassID) {
 	for dig := range c.graph.Digests(class) {
 		equal = append(equal, egraph.Labeled{Digest: dig})
 	}
-	c.teachGraphLocked(c.resultsByID[id], &egraph.Call{Equal: equal[:1]})
+	c.teachGraphLocked(context.Background(), c.resultsByID[id], &egraph.Call{Equal: equal[:1]})
 }
 
 // postForTest has a digest find an entry, as one of its value. Requires egraphMu
 // for writing.
 func (c *Cache) postForTest(id sharedResultID, dig string) bool {
-	return c.teachGraphLocked(c.resultsByID[id], graphCall("", []call.ExtraDigest{{Digest: digest.Digest(dig)}}, "", nil, nil))
+	return c.teachGraphLocked(context.Background(), c.resultsByID[id], graphCall("", []call.ExtraDigest{{Digest: digest.Digest(dig)}}, "", nil, nil, false))
 }
 
 // digestFindsEntryLocked reports whether an entry is posted under a digest.
@@ -129,8 +130,9 @@ func (c *Cache) verifyGraph() error {
 // verifyGraphLocked is verifyGraph for a caller that holds egraphMu: every
 // class's digests find that class, and its entries are in the cache and in it
 // alone; something uses every class; every term's classes are classes, one with
-// a term has an entry, and no two terms with the same inputs gave two classes;
-// and the read index holds together (readIndexErrorsLocked).
+// a term has an entry, and no two terms with the same inputs gave two classes,
+// unless the call can differ; and the read index holds together
+// (readIndexErrorsLocked).
 func (c *Cache) verifyGraphLocked() error {
 	errs := c.readIndexErrorsLocked()
 	bad := func(format string, args ...any) {
@@ -163,6 +165,10 @@ func (c *Cache) verifyGraphLocked() error {
 		}
 		if !c.graph.Has(term.Output) {
 			bad("term %d gave class %d, which isn't there", id, term.Output)
+		}
+		if term.Differs {
+			// Each run of the call gave a value of its own.
+			continue
 		}
 		if key := termDigest(term); gave[key] == 0 {
 			gave[key] = term.Output

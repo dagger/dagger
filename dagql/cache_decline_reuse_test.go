@@ -83,7 +83,7 @@ func (s *declineReuseTest) recipe(res AnyResult) digest.Digest {
 func (s *declineReuseTest) indexedUnder(recipe digest.Digest) sharedResultID {
 	s.c.egraphMu.RLock()
 	defer s.c.egraphMu.RUnlock()
-	return s.c.entriesByRecipe[recipe]
+	return sharedResultID(s.c.graph.Current(recipe))
 }
 
 func (s *declineReuseTest) expiresAt(res AnyResult) int64 {
@@ -465,37 +465,35 @@ func TestDeclineReuseJoinsNoResultByContentOrNull(t *testing.T) {
 	})
 }
 
-// An item read of a list is recorded under the list's position for the others
-// to find, unless its call declined reuse.
-func TestDeclineReuseItemIsNotRecordedUnderItsListPosition(t *testing.T) {
+// An item read of a list is found by the next read of the position, unless its
+// call declined reuse.
+func TestDeclineReuseItemReadIsNotFoundByTheNext(t *testing.T) {
 	s := newDeclineReuseTest(t)
 	child := persistedListTestResult(t, s.ctx, s.c, s.srv, "scalar", String("saved"))
 	list := persistedListTestResult(t, s.ctx, s.c, s.srv, "list", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{child}})
 	listShared := list.cacheSharedResult()
 
-	read := func(nth int64, decline bool) *CallRequest {
+	runs := 0
+	read := func(nth int64, decline bool) sharedResultID {
 		t.Helper()
 		itemFrame := listShared.loadResultCall().fork()
 		itemFrame.Type = itemFrame.Type.Elem.clone()
 		itemFrame.Receiver = &ResultCallRef{ResultID: uint64(listShared.id), shared: listShared}
 		itemFrame.Nth = nth
 		req := &CallRequest{ResultCall: itemFrame, ListItem: true}
-		s.get(s.ctx, "test-session", req, func(ctx context.Context) (AnyResult, error) {
+		return s.get(s.ctx, "test-session", req, func(ctx context.Context) (AnyResult, error) {
+			runs++
 			if decline {
 				DeclineReuse(ctx)
 			}
 			return NewResultForCall(String(fmt.Sprintf("item %d", nth)), itemFrame)
-		})
-		return req
-	}
-	recorded := func(req *CallRequest) bool {
-		s.c.egraphMu.RLock()
-		defer s.c.egraphMu.RUnlock()
-		return s.c.listItemLocked(req, 0) != nil
+		}).cacheSharedResult().id
 	}
 
-	require.True(t, recorded(read(1, false)), "an item read is recorded under its list position")
-	require.False(t, recorded(read(2, true)), "an item whose call declined reuse is not")
+	require.Equal(t, read(1, false), read(1, false), "an item read is found by the next")
+	require.Equal(t, 1, runs)
+	require.NotEqual(t, read(2, true), read(2, false), "an item whose call declined reuse is not")
+	require.Equal(t, 3, runs)
 }
 
 // A call that declined reuse and then failed, as a prompt that was cancelled

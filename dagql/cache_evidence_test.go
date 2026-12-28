@@ -7,6 +7,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -776,4 +777,36 @@ func TestCacheEvidenceCallerSkipsAnUnreportedCall(t *testing.T) {
 	outerRecipe, err := outer.deriveRecipeDigest(c)
 	assert.NilError(t, err)
 	assert.Equal(t, outerRecipe, below.CacheEvidence.Caller, "past a cached call that isn't reported, the reported one above it")
+}
+
+// A call over a run keys on another digest than its recipe, which calls over
+// every run of the receiver share: its row reports that K.
+func TestCacheEvidenceNamesTheKOfACallOverARun(t *testing.T) {
+	t.Parallel()
+	w := newAdoptTest(t, "")
+	ran := w.sel(w.sel(nil, "x"), "lazy")
+	w.evaluate(ran)
+	for _, tc := range []struct {
+		res     AnyResult
+		overRun bool
+	}{{res: w.sel(w.sel(nil, "base"), "pure")}, {res: w.sel(ran, "pure"), overRun: true}} {
+		frame, err := tc.res.ResultCall()
+		assert.NilError(t, err)
+		recipe, err := frame.deriveRecipeDigest(w.c)
+		assert.NilError(t, err)
+		key, err := w.c.callKey(frame)
+		assert.NilError(t, err)
+		req := cacheTestArmedRequest(frame)
+		_, err = w.c.GetOrInitCall(w.ctx, "test-session", w.srv, req, func(context.Context) (AnyResult, error) {
+			return nil, errors.New("the call is held")
+		})
+		assert.NilError(t, err)
+		if !tc.overRun {
+			assert.Equal(t, recipe, key)
+			assert.Equal(t, "", req.CacheEvidence.CallKey.String())
+			continue
+		}
+		assert.Assert(t, recipe != key)
+		assert.Equal(t, key, req.CacheEvidence.CallKey)
+	}
 }

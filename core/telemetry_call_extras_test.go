@@ -92,12 +92,21 @@ func TestACallThatReturnedAnotherEntryReportsItsExtraDigests(t *testing.T) {
 		}).WithInput(dagql.PerSessionInput),
 	}.Install(srv)
 
+	// values are the Vs of the results so far, by their recipe digests.
+	values := map[string]string{}
 	// selects makes one call and returns what its span reports.
 	selects := func(ctx context.Context, parent dagql.AnyObjectResult, field string, args ...dagql.NamedInput) (object, map[attribute.Key]attribute.Value) {
 		t.Helper()
 		before := len(sr.Ended())
 		var res object
 		require.NoError(t, srv.Select(ctx, parent, &res, dagql.Selector{Field: field, Args: args}))
+		frame, err := res.ResultCall()
+		require.NoError(t, err)
+		recipe, err := frame.RecipeDigest(ctx)
+		require.NoError(t, err)
+		value, err := dagql.ValueDigest(ctx, res)
+		require.NoError(t, err)
+		values[recipe.String()] = value.String()
 		// The call's own span is the one that reports its cache decision. The
 		// others that the cache makes under it time its work.
 		var reports []map[attribute.Key]attribute.Value
@@ -131,14 +140,15 @@ func TestACallThatReturnedAnotherEntryReportsItsExtraDigests(t *testing.T) {
 		require.Equal(t, encoded.Digest, attrs[telemetry.DagDigestAttr].AsString())
 		require.NotEmpty(t, attrs[telemetryattrs.CacheSelfDigestAttr].AsString())
 		// In order: a call's term hashes its inputs in the order it has them, the
-		// receiver and then the arguments.
+		// receiver and then the arguments. The encoded call has their recipe
+		// digests, and the term has their Vs.
 		inputs := []string{}
 		if encoded.ReceiverDigest != "" {
-			inputs = append(inputs, encoded.ReceiverDigest)
+			inputs = append(inputs, values[encoded.ReceiverDigest])
 		}
 		for _, arg := range encoded.Args {
 			if dig := arg.Value.GetCallDigest(); dig != "" {
-				inputs = append(inputs, dig)
+				inputs = append(inputs, values[dig])
 			}
 		}
 		require.Equal(t, inputs, append([]string{}, attrs[telemetryattrs.CacheStructuralInputsAttr].AsStringSlice()...))
@@ -173,6 +183,7 @@ func TestACallThatReturnedAnotherEntryReportsItsExtraDigests(t *testing.T) {
 	inputs := attrs[telemetryattrs.CacheStructuralInputsAttr].AsStringSlice()
 	require.Len(t, inputs, 2)
 	require.NotEqual(t, inputs[0], inputs[1])
+	require.NotContains(t, values, inputs[0], "each is a run, which its recipe digest doesn't name")
 	keptAsEncoded(attrs)
 
 	// Another session can match a session's call by its content digest.

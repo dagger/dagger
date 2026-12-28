@@ -299,6 +299,7 @@ func (class Class[T]) Install(fields ...Field[T]) {
 			// The declaration is of the resolver, and an extension brings
 			// its own.
 			field.Spec.FollowsFromInputs = oldSpec.FollowsFromInputs
+			field.Spec.FollowsWithdrawn = oldSpec.FollowsWithdrawn
 		}
 
 		for _, other := range class.fields[field.Spec.Name] {
@@ -598,6 +599,15 @@ func (r ObjectResult[T]) sortCallArgsToSchema(fieldSpec *FieldSpec, view call.Vi
 	})
 }
 
+// argWriteContext is the context to write argSpec's argument into a call in.
+func argWriteContext(ctx context.Context, srv *Server, argSpec InputSpec) context.Context {
+	ctx = srvToContext(ctx, srv)
+	if argSpec.LazyRef {
+		ctx = withLazyRefArg(ctx)
+	}
+	return ctx
+}
+
 // scopeDynamicInputs scopes the arguments the dynamic input hook set or
 // replaced, and defaults. The selector inputs still in scoped were scoped
 // already: scoping loads every object argument again.
@@ -617,8 +627,13 @@ func scopeDynamicInputs(ctx context.Context, srv *Server, scope ResultScope, spe
 		if !changed {
 			continue
 		}
-		inputArgs[argSpec.Name] = updated
-		if err := req.SetArgInput(ctx, argSpec.Name, updated, argSpec.Sensitive); err != nil {
+		frameArg, err := resultCallArgFromInput(argWriteContext(ctx, srv, argSpec), argSpec.Name, updated, argSpec.Sensitive)
+		if err != nil {
+			return err
+		}
+		req.SetArg(frameArg)
+		inputArgs[argSpec.Name], err = boundInput(ctx, argSpec, updated, frameArg)
+		if err != nil {
 			return err
 		}
 	}
@@ -652,12 +667,15 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 				}
 				namedInput.Value = updated
 			}
-			inputArgs[argSpec.Name] = namedInput.Value
-			frameArg, err := resultCallArgFromInput(ctx, argSpec.Name, namedInput.Value, argSpec.Sensitive)
+			frameArg, err := resultCallArgFromInput(argWriteContext(ctx, srv, argSpec), argSpec.Name, namedInput.Value, argSpec.Sensitive)
 			if err != nil {
 				return nil, nil, err
 			}
 			frameArgs = append(frameArgs, frameArg)
+			inputArgs[argSpec.Name], err = boundInput(ctx, argSpec, namedInput.Value, frameArg)
+			if err != nil {
+				return nil, nil, err
+			}
 
 		case argSpec.Default != nil:
 			inputArgs[argSpec.Name] = argSpec.Default
@@ -676,6 +694,20 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[string]Input) {
 	for _, argSpec := range spec.Args.inputs(view) {
 		if input, ok := prepared[argSpec.Name]; ok && argSpec.Volatile {
+			inputs[argSpec.Name] = input
+		}
+	}
+}
+
+// putLazyRefInputs keeps a lazy-ref argument the field's hook left in place as
+// the caller gave it. Its frame can refer to the result a recipe ID names
+// (heldRefFromIDInput), and the resolver still gets the recipe.
+func putLazyRefInputs(spec *FieldSpec, view call.View, prepared, inputs map[string]Input, authored, args []*ResultCallArg) {
+	for _, argSpec := range spec.Args.inputs(view) {
+		input, ok := prepared[argSpec.Name]
+		if ok && argSpec.LazyRef && slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+			return arg.Name == argSpec.Name && slices.Contains(authored, arg)
+		}) {
 			inputs[argSpec.Name] = input
 		}
 	}
@@ -803,6 +835,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			return r, nil, err
 		}
 		putVolatileInputs(field.Spec, view, volatileInputs, inputArgs)
+		putLazyRefInputs(field.Spec, view, volatileInputs, inputArgs, req.AuthoredArgs, req.Args)
 	}
 
 	if scope := CurrentResultScope(ctx); scope != nil {
@@ -1205,6 +1238,12 @@ type FieldSpec struct {
 	// An item of a list follows from its list, whatever the list's call
 	// declares: it is read out of the list's value.
 	FollowsFromInputs bool
+
+	// FollowsWithdrawn is set where the field's dynamic input hook withdraws
+	// FollowsFromInputs from some calls. No hook runs over a call written from
+	// an ID, so this is asked of it instead: it reports whether, by the ID's
+	// arguments alone, the call may be one of those.
+	FollowsWithdrawn func(*call.ID) bool
 
 	// Trivial marks fields that only unwrap data from their receiver rather
 	// than performing meaningful work. Their telemetry spans are internal, and
@@ -1888,6 +1927,16 @@ func (field Field[T]) FollowsFromInputs() Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.FollowsFromInputs = true
+	return field
+}
+
+// FollowsWithdrawnWhen goes with FollowsFromInputs on a field whose dynamic
+// input hook withdraws it. See FieldSpec.FollowsWithdrawn.
+func (field Field[T]) FollowsWithdrawnWhen(withdrawn func(*call.ID) bool) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.FollowsWithdrawn = withdrawn
 	return field
 }
 

@@ -285,7 +285,7 @@ func TestPreparedValueMergeCancellation(t *testing.T) {
 		bundle := exportTestBundle(t, actx, a, captureTestPublish(t, actx, a, "a", "split-attach", &captureTestValue{text: "sent"}))
 
 		bctx, b := bareTestCache(t)
-		frame := &ResultCall{Kind: ResultCallKindField, Field: "split-attach", Type: NewResultCallType((&captureTestValue{}).Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: "split-attach", Type: NewResultCallType((&captureTestValue{}).Type()), FollowsFromInputs: true}
 		attachStarted, attachRelease := make(chan struct{}), make(chan struct{})
 		local := &captureTestValue{text: "local", attach: func(context.Context) error {
 			close(attachStarted)

@@ -75,6 +75,9 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	// carries.
 	persistDeclined, completedElsewhere := env.PersistDeclined, env.CompletedElsewhere
 	env.PersistDeclined, env.CompletedElsewhere = false, false
+	// The run the entry names goes onto it like the decline mark.
+	run := env.Run
+	env.Run = nil
 	res := &sharedResult{
 		id:                    resultID,
 		imported:              env.Imported,
@@ -90,7 +93,10 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 		description:           internString(row.Description),
 		recordType:            internString(row.RecordType),
 		persistedEnvelope:     env,
+		run:                   run,
+		runState:              entryRun(row.RunState),
 	}
+	res.setValue(digest.Digest(row.Value))
 	res.payloadBytes.Store(persistedEnvelopePayloadBytes(env))
 	res.storeResultCall(frame)
 	c.traceResultCallFrameUpdated(ctx, res, "import_persisted_result", nil, frame)
@@ -116,6 +122,9 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 		decode = true
 	}
 	c.putResultLocked(res)
+	if err := c.restorePostingsLocked(res, row.Postings); err != nil {
+		return false, fmt.Errorf("import result %d postings: %w", resultID, err)
+	}
 	// What the database holds of the record is the record as it is
 	// installed now: anything the restore changes of it from here
 	// on moves the count, and the next save compares the record with
@@ -164,8 +173,9 @@ func (c *Cache) installTermsLocked(termRows []persistdb.MirrorTerm, termInputRow
 	nowUnix := c.clockNow().Unix()
 	for _, row := range termRows {
 		term := egraph.TermInfo{
-			Self:   normalizeImportedDigest(row.SelfDigest),
-			Output: eqClassID(storedNumber(row.OutputEqClassID)),
+			Self:    normalizeImportedDigest(row.SelfDigest),
+			Output:  eqClassID(storedNumber(row.OutputEqClassID)),
+			Differs: row.CanDiffer,
 		}
 		inputs := inputsByTermID[row.ID]
 		slices.SortFunc(inputs, func(a, b persistdb.MirrorTermInput) int { return cmp.Compare(a.Position, b.Position) })
@@ -199,11 +209,22 @@ func (c *Cache) installResultOutputEqClassLocked(row persistdb.MirrorResultOutpu
 		return fmt.Errorf("import result_output_eq_class: missing result %d", row.ResultID)
 	}
 	class := eqClassID(storedNumber(row.EqClassID))
+	// Its edge can have changed when it expires.
 	c.graph.PutEntry(graphEntryLocked(res, c.clockNow().Unix()))
-	// The digests of a class find its entries, so the store needn't say which
-	// of them an entry was posted under.
-	if err := c.graphLoad.Enter(egraph.EntryID(res.id), class, ""); err != nil {
+	if err := c.graphLoad.Enter(egraph.EntryID(res.id), class, res.storedValue()); err != nil {
 		return fmt.Errorf("import result_output_eq_class: %w", err)
+	}
+	return nil
+}
+
+// installRunTermLocked says which term is of the call that made an entry's
+// value, once both are installed.
+func (c *Cache) installRunTermLocked(row *persistdb.MirrorResult) error {
+	if row.RunTerm == 0 {
+		return nil
+	}
+	if err := c.graphLoad.Made(egraph.EntryID(row.ID), egraphTermID(storedNumber(row.RunTerm))); err != nil {
+		return fmt.Errorf("import result %d run_term: %w", row.ID, err)
 	}
 	return nil
 }

@@ -58,8 +58,13 @@ type PersistedResultEnvelope struct {
 	// the value, after a restart or in a cache a record reaches. A transfer
 	// leaves bound values out (holdTransferClosure).
 	BoundSession SessionResourceHandle `json:"boundSession,omitempty"`
-	Version      int                   `json:"version"`
-	Kind         string                `json:"kind"`
+	// Run is, in a saved record, the run the entry holds that isn't its own
+	// (sharedResult.run): restore takes it back onto the entry. No record sent to
+	// another cache carries it here, since a bundle names a run beside the record
+	// (protocol.Row.Run).
+	Run     *RunName `json:"run,omitempty"`
+	Version int      `json:"version"`
+	Kind    string   `json:"kind"`
 	// TypeName identifies the GraphQL value type of object and scalar
 	// envelopes.
 	TypeName string `json:"typeName,omitempty"`
@@ -408,9 +413,7 @@ func encodePersistedAbsentValue(enc *PersistEncodeContext, resultID uint64, hand
 // persistedListItemCall derives the recorded call of the i-th (1-based) item
 // of a list from its parent's recorded call.
 func persistedListItemCall(parentCall *ResultCall, nth int) *ResultCall {
-	itemCall := parentCall.fork()
-	itemCall.Nth = int64(nth)
-	itemCall.FollowsFromInputs = true
+	itemCall := parentCall.forkItem(nth)
 	if itemCall.Type != nil {
 		itemCall.Type = itemCall.Type.Elem
 	}

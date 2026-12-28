@@ -909,9 +909,9 @@ func testValueTransferImportConcurrent(t *testing.T) {
 
 // A capture splits its bundle phase into its steps, summed over its passes:
 // holding the known rows, checking the copied records, settling the roots,
-// deriving the held rows' recipes, and building the bundle's values. A known
-// row whose recipe another row of the closure shares goes in full, which
-// takes a second pass.
+// deriving the values that name the held rows, and building the bundle's
+// values. A known row goes held beside a row of its value in full, in the one
+// pass.
 func TestValueTransferCaptureBundlePhases(t *testing.T) {
 	t.Parallel()
 	steps := func(p ExportPhases) time.Duration {
@@ -932,7 +932,7 @@ func TestValueTransferCaptureBundlePhases(t *testing.T) {
 		require.Positive(t, phases.BundleValues)
 		require.LessOrEqual(t, steps(phases), phases.Bundle)
 	})
-	t.Run("a held row carried in full", func(t *testing.T) {
+	t.Run("a held row beside a record of its value", func(t *testing.T) {
 		t.Parallel()
 		ctx, c, srv := transferTestCache(t)
 		old := persistedListTestResult(t, ctx, c, srv, "phases-recipe", String("old"))
@@ -950,8 +950,8 @@ func TestValueTransferCaptureBundlePhases(t *testing.T) {
 			phases = values.Phases
 			return nil
 		}))
-		require.Equal(t, 2, phases.BundlePasses, "the old entry goes in full in a second pass")
-		require.Positive(t, phases.BundleRecipes, "the held row's recipe is derived")
+		require.Equal(t, 1, phases.BundlePasses)
+		require.Positive(t, phases.BundleRecipes, "the held row's value is derived")
 		require.LessOrEqual(t, steps(phases), phases.Bundle)
 	})
 }

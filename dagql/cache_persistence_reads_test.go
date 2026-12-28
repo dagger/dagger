@@ -133,7 +133,7 @@ func (h *readPersistTest) classesLocked(names []string) []eqClassID {
 	ids := make([]eqClassID, len(names))
 	for i, name := range names {
 		dig := digest.FromString(name).String()
-		h.pins = append(h.pins, h.c.pinDigestsLocked([]string{dig}))
+		h.pins = append(h.pins, h.c.pinDigestsLocked(h.ctx, []string{dig}))
 		ids[i] = h.c.classOfDigestLocked(dig)
 	}
 	return ids

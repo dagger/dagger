@@ -42,6 +42,26 @@ func queuedMisses(t *testing.T, bridge *RemoteCacheBridge) []RemoteMiss {
 	return misses
 }
 
+// namedMiss names a miss of the call frame names as its lookup would.
+func namedMiss(t *testing.T, c *Cache, frame *ResultCall) RemoteMiss {
+	t.Helper()
+	recipe, err := frame.deriveRecipeDigest(c)
+	require.NoError(t, err)
+	_, refs, err := frame.selfDigestAndInputRefs(c)
+	require.NoError(t, err)
+	inputs := make([]digest.Digest, len(refs))
+	for i, ref := range refs {
+		inputs[i], err = ref.inputValue(c)
+		require.NoError(t, err)
+	}
+	read := c.readGraphAs(workOther)
+	classes := c.missInputDigestsLocked(inputs)
+	read.Unlock()
+	miss := RemoteMiss{Recipe: recipe, Inputs: inputs}
+	require.NoError(t, c.nameRemoteMiss(t.Context(), frame, refs, classes, &miss))
+	return miss
+}
+
 // A call the cache misses is queued for the service by its recipe, its extra
 // digests, its term and its field, once per connection, and only while a
 // connection serves lookups. A hit, and a call that isn't cached, queue
@@ -79,7 +99,7 @@ func TestRemoteLookupQueuesMisses(t *testing.T) {
 		Extra:  []digest.Digest{extra.Digest},
 		Field:  "missed",
 		Self:   req.CacheEvidence.SelfDigest,
-		Inputs: ownInputDigests(req.CacheEvidence.StructuralInputs),
+		Inputs: req.CacheEvidence.StructuralInputs,
 	}}, missed, "the miss names its recipe, extras and the term its lookup tried")
 
 	run(frame, false)
@@ -97,16 +117,6 @@ func TestRemoteLookupQueuesMisses(t *testing.T) {
 	bridge.StartRemoteLookups()
 	bridge.noteRemoteMiss(RemoteMiss{Recipe: cacheTestCallDigest(frame)})
 	require.Len(t, queuedMisses(t, bridge), 1)
-}
-
-// ownInputDigests names each of inputs by its own digest alone, as a miss
-// does an input whose class has no other the miss would name it by.
-func ownInputDigests(inputs []digest.Digest) [][]digest.Digest {
-	names := make([][]digest.Digest, len(inputs))
-	for i, input := range inputs {
-		names[i] = []digest.Digest{input}
-	}
-	return names
 }
 
 // A miss names each input of its term by digests of the input's class, its own
@@ -137,7 +147,9 @@ func TestRemoteLookupNamesInputsByTheirClass(t *testing.T) {
 
 	misses := queuedMisses(t, bridge)
 	require.Len(t, misses, 1)
-	require.Equal(t, [][]digest.Digest{{cacheTestCallDigest(receiver), content}}, misses[0].Inputs)
+	value, err := ValueDigest(ctx, res)
+	require.NoError(t, err)
+	require.Equal(t, []LookupInput{{Digests: []digest.Digest{value, content}}}, misses[0].Named)
 }
 
 // The service learns a call only from the cache decision telemetry reports
@@ -475,7 +487,7 @@ func TestLateRemoteMissesFindByEveryDigestAndByTerm(t *testing.T) {
 	}
 	extra := noted(RemoteMiss{Recipe: digest.FromString("a recipe the content is the same as"), Extra: []digest.Digest{content.Digest}})
 	termOnly := noted(RemoteMiss{Recipe: digest.FromString("a recipe the term is the same as"), Self: term.Self, Inputs: term.Inputs})
-	noted(RemoteMiss{Recipe: digest.FromString("an input with no class"), Self: term.Self, Inputs: [][]digest.Digest{{digest.FromString("unknown input")}}})
+	noted(RemoteMiss{Recipe: digest.FromString("an input with no class"), Self: term.Self, Inputs: []digest.Digest{digest.FromString("unknown input")}})
 	noted(RemoteMiss{Recipe: digest.FromString("unrelated"), Extra: []digest.Digest{digest.FromString("unrelated content")}})
 
 	require.Equal(t, []RemoteMiss{extra}, c.LateRemoteMisses(time.Now(), map[uint64]struct{}{byContent: {}}))
@@ -543,5 +555,5 @@ func lateMissTestTermEntry(t *testing.T, ctx context.Context, c *Cache, srv *Ser
 	require.NoError(t, err)
 	require.NotEmpty(t, req.CacheEvidence.SelfDigest)
 	require.Len(t, req.CacheEvidence.StructuralInputs, 1)
-	return uint64(res.cacheSharedResult().id), RemoteMiss{Self: req.CacheEvidence.SelfDigest, Inputs: ownInputDigests(req.CacheEvidence.StructuralInputs)}
+	return uint64(res.cacheSharedResult().id), RemoteMiss{Self: req.CacheEvidence.SelfDigest, Inputs: req.CacheEvidence.StructuralInputs}
 }

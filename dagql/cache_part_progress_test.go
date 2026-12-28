@@ -178,7 +178,7 @@ func publishLoopFixture(t *testing.T, c *Cache, srv *Server, ctx context.Context
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err := c.RunLazyTask(ctx, receiver, "lazy:progress", LazyTaskSpec{Body: func(ctx context.Context) error {
-		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 		if err != nil {
 			return err
 		}

@@ -224,7 +224,7 @@ func captureReadsCanonical(t *testing.T, got *captureReadsExport, bundle ValueBu
 		got.Roots = append(got.Roots, entry(uint64(root.Ordinal)))
 	}
 	for _, v := range bundle.Rows {
-		got.Values = append(got.Values, captureReadsValue{SenderNumber: v.Number, SenderReplacements: v.Replacements, Record: v.Record, Dependencies: entries(plainOrdinals(v.Deps)), Expires: v.ExpiresAtUnix != 0, Held: v.Held.String()})
+		got.Values = append(got.Values, captureReadsValue{SenderNumber: v.Number, SenderReplacements: v.Replacements, Record: v.Record, Dependencies: entries(plainOrdinals(v.Deps)), Expires: v.ExpiresAtUnix != 0, Held: heldRowText(v.Held)})
 	}
 	slices.SortFunc(got.Values, func(a, b captureReadsValue) int { return int(a.SenderNumber) - int(b.SenderNumber) })
 	for _, out := range bundle.Outputs {
@@ -421,27 +421,6 @@ func TestContentExportReadsHeldRowsOnlyForTheirParts(t *testing.T) {
 		require.Equal(t, numbers(root, list, items[1]), got.copied, "the list and the item on the way down; not the other item")
 	})
 
-	t.Run("a held row carried in full", func(t *testing.T) {
-		t.Parallel()
-		// The old entry, known, is retired when its recipe gets a new value
-		// under the same root: it goes in full, in a second pass.
-		ctx, c, srv := captureReadsCache(t, map[string]*snapshots.ExportChain{"r": captureReadsChain("o", "r")})
-		old := persistedListTestResult(t, ctx, c, srv, "reads-recipe", &heldPartTestValue{SnapshotID: "o"})
-		below := persistedListTestResult(t, ctx, c, srv, "reads-recipe-below", &heldPartTestValue{SnapshotID: "b"})
-		transferTestDependency(c, ctx, old, below)
-		known := knownAll(t, ctx, c, old)
-		root := persistedListTestResult(t, ctx, c, srv, "reads-recipe-root", &heldPartTestValue{SnapshotID: "r"})
-		transferTestDependency(c, ctx, root, old)
-		currentEntryTestExpire(c, old)
-		fresh := persistedListTestResult(t, ctx, c, srv, "reads-recipe", &heldPartTestValue{SnapshotID: "n"})
-		transferTestDependency(c, ctx, root, fresh)
-
-		got := captureReadsRun(t, ctx, c, known, []AnyResult{root}, []SelectedValueOutput{{Result: root, Address: snapshot}})
-		assertCaptureReadsGolden(t, got, "carried")
-		require.Equal(t, 2, got.Passes, "the old entry goes in full in a second pass")
-		require.False(t, got.copied[knownRowsTestNumber(below)], "the row below the old entry is held and no chain walks its snapshot")
-	})
-
 	t.Run("a busy held row", func(t *testing.T) {
 		t.Parallel()
 		// Root a reaches a known row whose evaluation is in flight, which no
@@ -494,4 +473,16 @@ func TestContentExportReadsHeldRowsOnlyForTheirParts(t *testing.T) {
 		assertCaptureReadsGolden(t, got, "files")
 		require.False(t, got.copied[knownRowsTestNumber(dir)], "a File's chain is its own content: it walks no snapshot, so no prefix is read")
 	})
+}
+
+// heldRowText is what a held row names its entry by, or "" for a record.
+func heldRowText(held *HeldRow) string {
+	switch {
+	case held == nil:
+		return ""
+	case held.Number != 0:
+		return fmt.Sprintf("entry %d after %d replacements", held.Number, held.Replacements)
+	default:
+		return held.V.String()
+	}
 }

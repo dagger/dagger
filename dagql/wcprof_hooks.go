@@ -256,8 +256,8 @@ func cacheFact(attr string) string {
 // profLookupFacts links the facts of a call's cache decision from its op, as
 // its span's cache attributes say them: whether a hit was remote, why a miss
 // found nothing it could use (its lost candidates, remote or not, and its new
-// inputs), and whether its publication adopted a merged entry or kept its
-// made value over one. A fact about a result names it.
+// inputs), and whether its publication adopted a merged entry. A fact about
+// a result names it.
 func profLookupFacts(ctx context.Context, op *wcprof.Op, ev *CacheDecision, res AnyResult) {
 	if op == nil || ev == nil {
 		return
@@ -304,14 +304,10 @@ func profLookupFacts(ctx context.Context, op *wcprof.Op, ev *CacheDecision, res 
 			wcprof.Fact(ctx, op.ID(), mergedRecordFact(telemetryattrs.CacheAdoptedRemoteAttr, ev.AdoptedMergedAtUnixNano, ev.LookupAtUnixNano, ev.AdoptedMergedRoute), 0)
 		}
 	}
-	if (ev.Outcome == CacheOutcomeExecuted || ev.Outcome == CacheOutcomeJoined) && ev.KeptOverRemote {
-		fact(telemetryattrs.CacheKeptOverRemoteAttr, profResultID(res))
-		wcprof.Fact(ctx, op.ID(), mergedRecordFact(telemetryattrs.CacheKeptOverRemoteAttr, ev.KeptOverRemoteMergedAtUnixNano, ev.LookupAtUnixNano, ev.KeptOverRemoteMergedRoute), 0)
-	}
 }
 
 // mergedRecordFact is the fact that tells, of the Cloud merge whose record a
-// call adopted or kept its value over, whether the merge committed before the
+// call adopted, whether the merge committed before the
 // call's lookup, and by which route: attr's fact, then merged_before_lookup or
 // merged_after_lookup, or merged_unknown when either time is unknown (0), then
 // the route. A record that committed before the lookup was there to be found

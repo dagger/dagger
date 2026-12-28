@@ -550,7 +550,7 @@ func installedWorkspaceModules(ctx context.Context, served *SchemaBuilder, ws da
 	if !ws.Self().IsValueWorkspace() {
 		return load()
 	}
-	key, err := ws.RecipeDigest(ctx)
+	key, err := dagql.ValueDigest(ctx, ws)
 	if err != nil {
 		return load()
 	}
@@ -2801,7 +2801,9 @@ func (m *MCP) syncMCPServerWorkspace(ctx context.Context, serverName string, run
 }
 
 // stableIDDigest returns a stable identity digest for an ID in either form.
-// Recipe IDs use their recipe digest (unchanged behavior); handle-form IDs
+// Recipe IDs use their recipe digest, or, where one names values at or below
+// its call, a digest that takes those too: two runs of one call have one recipe
+// and aren't one object (call.ID.RecipeValueKey). Handle-form IDs
 // (post-evaluation cache handles) have no recipe digest, so derive one from
 // their engine result ID — the same identity the engine uses to compare handle
 // objects. Both the store (WithObject) and the lookup (Binding.Digest) use this,
@@ -2813,7 +2815,7 @@ func stableIDDigest(id *call.ID) digest.Digest {
 	if id.IsHandle() {
 		return digest.FromString(fmt.Sprintf("engine-result:%d", id.EngineResultID()))
 	}
-	return id.Digest()
+	return digest.Digest(id.RecipeValueKey())
 }
 
 const llmLogsMaxLineLen = 2000

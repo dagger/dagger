@@ -64,7 +64,8 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 		if (recorded.expiresAtUnix == 0 || recorded.expiresAtUnix > now) && c.sessionSatisfiesResourceRequirementsLocked(sessionID, recorded) {
 			selected = recorded
 		} else {
-			selected = c.canonicalEquivalentSharedResultLocked(sessionID, recorded, now, true)
+			// The module is taken as code, which every entry of its class is.
+			selected = c.canonicalEquivalentSharedResultLocked(sessionID, recorded, now, true, false)
 		}
 	}
 	if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, selected) {

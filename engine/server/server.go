@@ -882,6 +882,7 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 		// A call that waits on the run of another session shows the run's own
 		// spans and logs beneath it.
 		dagql.WithRunTelemetry(runTelemetry{srv: srv}),
+		dagql.WithOverMixedRunHook(core.NoteCallOverMixedRun),
 	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))

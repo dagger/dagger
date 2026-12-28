@@ -8,6 +8,7 @@ import (
 	"github.com/opencontainers/go-digest"
 
 	workspacepkg "github.com/dagger/dagger/core/workspace"
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -32,14 +33,12 @@ func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok b
 	}
 
 	parts := []string{"workspace-content-identity/v1"}
-	addResult := func(label string, res interface {
-		ContentPreferredDigest(context.Context) (digest.Digest, error)
-	}, present bool) error {
+	addResult := func(label string, res dagql.AnyResult, present bool) error {
 		if !present {
 			parts = append(parts, label, "")
 			return nil
 		}
-		dgst, err := res.ContentPreferredDigest(ctx)
+		dgst, err := dagql.HeldDigest(ctx, res)
 		if err != nil {
 			return fmt.Errorf("workspace content identity: %s: %w", label, err)
 		}

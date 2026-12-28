@@ -139,8 +139,8 @@ func GitCommitChangeset(
 // GitCommitChangesetNativeBase proves same-base provenance without evaluating or
 // hashing either directory. Only a Before carrying GitRef.tree's own lazy state
 // (DirectoryGitTreeLazy) qualifies: subdirectory selection, filters and
-// arbitrary equal-looking directories must use the merge path. Repository
-// recipe identity deliberately retains authorization scope.
+// arbitrary equal-looking directories must use the merge path. The
+// repositories are compared by value, which takes their authorization scope in.
 func GitCommitChangesetNativeBase(ctx context.Context, parent dagql.ObjectResult[*GitRef], changes *Changeset) (bool, error) {
 	reason, err := gitCommitChangesetNativeBaseReason(ctx, parent, changes)
 	return reason == "", err
@@ -182,11 +182,11 @@ func gitCommitChangesetNativeBaseReason(ctx context.Context, parent dagql.Object
 	if base.Ref.SHA != ref.Ref.SHA {
 		return "before-commit-mismatch", nil
 	}
-	baseRepo, err := base.Repo.RecipeDigest(ctx)
+	baseRepo, err := dagql.ValueDigest(ctx, base.Repo)
 	if err != nil {
 		return "", err
 	}
-	parentRepo, err := ref.Repo.RecipeDigest(ctx)
+	parentRepo, err := dagql.ValueDigest(ctx, ref.Repo)
 	if err != nil {
 		return "", err
 	}

@@ -70,7 +70,6 @@ func copyMapAtLength[K comparable, V any](m map[K]V) map[K]V {
 type graphMapSlack struct {
 	resultsByID            mapSlack
 	persistedEdgesByResult mapSlack
-	entriesByRecipe        mapSlack
 }
 
 // graphMap is one map of the cache's graph that a prune may rebuild.
@@ -109,7 +108,7 @@ func idSetIndexMaps[K comparable, V cmp.Ordered](name string, x *idSetIndex[K, V
 
 // GraphMapCount is how many maps of the graph a prune may rebuild, which the
 // estimate reports the length and the count of deleted keys of (graphMaps).
-const GraphMapCount = 12
+const GraphMapCount = 11
 
 // graphMapNames are the names of the graph's maps, in the order the estimate
 // reports them. A test checks that they are GraphMapCount of them, which no check
@@ -145,7 +144,6 @@ func (c *Cache) graphMaps() []graphMap {
 	out := []graphMap{
 		graphMapOf("resultsByID", &c.resultsByID, &s.resultsByID),
 		graphMapOf("persistedEdgesByResult", &c.persistedEdgesByResult, &s.persistedEdgesByResult),
-		graphMapOf("entriesByRecipe", &c.entriesByRecipe, &s.entriesByRecipe),
 	}
 	// The read index's (cache_reads.go): the plans of the module functions that
 	// were recorded and the terms that find them again. They grow with the

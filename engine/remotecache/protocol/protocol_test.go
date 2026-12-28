@@ -127,7 +127,7 @@ func TestMessagesRoundTrip(t *testing.T) {
 		{protocol.TypeRenewed, protocol.Renewed{Addresses: map[digest.Digest]dagql.BlobAddress{layer.Descriptor.Digest: {URL: "https://blobs/get2", ExpiresAtUnix: 1790007200}}}, func() any { return &protocol.Renewed{} }},
 		{protocol.TypeRenewed, protocol.Renewed{Unavailable: true}, func() any { return &protocol.Renewed{} }},
 		{protocol.TypeLookup, protocol.Lookup{
-			Misses: []protocol.LookupMiss{{Recipe: digest.FromString("recipe"), Extra: []digest.Digest{digest.FromString("extra")}, Field: "withExec", Self: digest.FromString("self"), Inputs: [][]digest.Digest{{digest.FromString("input"), digest.FromString("content")}}}, {Recipe: digest.FromString("other")}},
+			Misses: []protocol.LookupMiss{{Key: digest.FromString("key"), Extra: []digest.Digest{digest.FromString("extra")}, Field: "withExec", Self: digest.FromString("self"), Inputs: []protocol.LookupInput{{Digests: []digest.Digest{digest.FromString("input"), digest.FromString("content")}, Unbound: true}}}, {Key: digest.FromString("other")}},
 		}, func() any { return &protocol.Lookup{} }},
 		{protocol.TypeLookedUp, protocol.LookedUp{Misses: []protocol.LookedUpMiss{
 			{Status: protocol.LookupUnknown},
@@ -281,9 +281,9 @@ func TestReplyType(t *testing.T) {
 // always carries its lookup, 0 for a merge of the service's own placement,
 // and a merge's reply always carries its stale rows.
 func TestLookupShape(t *testing.T) {
-	raw, err := json.Marshal(protocol.Lookup{Misses: []protocol.LookupMiss{{Recipe: "xxh3:1", Extra: []digest.Digest{"xxh3:2"}, Field: "withExec", Self: "xxh3:3", Inputs: [][]digest.Digest{{"xxh3:4", "xxh3:5"}}}}})
+	raw, err := json.Marshal(protocol.Lookup{Misses: []protocol.LookupMiss{{Key: "xxh3:1", Extra: []digest.Digest{"xxh3:2"}, Field: "withExec", Self: "xxh3:3", Inputs: []protocol.LookupInput{{Digests: []digest.Digest{"xxh3:4", "xxh3:5"}, Unbound: true}}}}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"misses": [{"recipe": "xxh3:1", "extra": ["xxh3:2"], "field": "withExec", "self": "xxh3:3", "inputs": [["xxh3:4", "xxh3:5"]]}]}`, string(raw))
+	require.JSONEq(t, `{"misses": [{"key": "xxh3:1", "extra": ["xxh3:2"], "field": "withExec", "self": "xxh3:3", "inputs": [{"digests": ["xxh3:4", "xxh3:5"], "unbound": true}]}]}`, string(raw))
 
 	raw, err = json.Marshal(protocol.LookedUp{Misses: []protocol.LookedUpMiss{{Status: protocol.LookupDeferred}, {Status: protocol.LookupUnknown}}})
 	require.NoError(t, err)

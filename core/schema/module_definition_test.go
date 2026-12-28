@@ -276,6 +276,33 @@ func TestModuleDefinitionScopeCoversInputs(t *testing.T) {
 	require.NotEqual(t, first.operation, viaOtherSchema.operation, "a different schema file is a different operation scope")
 	require.NotEqual(t, first.currentModule, viaOtherSchema.currentModule)
 
+	// Two runs of one runtime call hold two runtimes, under one recipe.
+	const handle = dagql.SessionResourceHandle("module-definition-runtime")
+	require.NoError(t, cache.BindSessionResource(ctx, "s1", "s1", handle, "s1"))
+	runOf := func(session string, guarded bool) dagql.ObjectResult[*core.Container] {
+		t.Helper()
+		sctx := withClient(ctx, session, session)
+		frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "runtime-run", Type: dagql.NewResultCallType((&core.Container{}).Type())}
+		res, err := cache.GetOrInitCall(sctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (dagql.AnyResult, error) {
+			res, err := dagql.NewObjectResultForCall(&core.Container{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, FS: new(core.LazyAccessor[*core.Directory, *core.Container]), MetaSnapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Container])}, srv, frame)
+			if err != nil || !guarded {
+				return res, err
+			}
+			return res.WithSessionResourceHandle(ctx, handle)
+		})
+		require.NoError(t, err)
+		return res.(dagql.ObjectResult[*core.Container])
+	}
+	ran, ranAgain := base, base
+	ran.runtime = runOf("s1", true)
+	ranAgain.runtime = runOf("s2", false)
+	require.NotEqual(t, persistedID(t, cache, ran.runtime), persistedID(t, cache, ranAgain.runtime), "a session without the handle runs its own")
+	viaRun, viaRunAgain := scope(ran, "demo"), scope(ranAgain, "demo")
+	require.NotEqual(t, viaRun.operation, viaRunAgain.operation, "another run of the runtime is a different operation scope")
+	require.NotEqual(t, viaRun.currentModule, viaRunAgain.currentModule)
+	require.Equal(t, persistedID(t, cache, ran.runtime), viaRun.runtime)
+	require.Equal(t, persistedID(t, cache, ranAgain.runtime), viaRunAgain.runtime, "the current module carries its own run's runtime")
+
 	// The behavior an SDK sees: the same source loaded under two names
 	// answers currentModule.name with each name, in one session, and the
 	// first selection is unchanged after the second.
@@ -297,7 +324,7 @@ func TestModuleDefinitionScopeCoversInputs(t *testing.T) {
 	require.Equal(t, persistedID(t, cache, base.runtime), runtime)
 	require.NotEqual(t, persistedID(t, cache, otherSchemaOperation), persistedID(t, cache, demoOperation))
 
-	// The identity is portable: it is made of recipe digests, so a result
+	// The identity is portable: it is made of value digests, so a result
 	// referenced by a handle names the same definition.
 	runtimeID, err := base.runtime.ID()
 	require.NoError(t, err)

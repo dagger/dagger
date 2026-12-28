@@ -95,6 +95,31 @@ func TestRemoteCacheAdapterSaysTheCachesPool(t *testing.T) {
 	require.Zero(t, generation)
 }
 
+// The reply to a merge gives the V of an entry that may not hold the value of the row that
+// landed on it, also where the V is only the recipe digest of the entry's call, which the
+// engine leaves out elsewhere. An entry that is unbound has none, and one that holds the
+// row's value needs none.
+func TestMergedReplyNamesWhatEachRowLandedOn(t *testing.T) {
+	t.Parallel()
+	v, was := digest.FromString("v"), digest.FromString("was")
+	adopted := []dagql.Adoption{{Number: 4, Value: v, Was: was}}
+	reply := mergedReply(dagql.MergeReply{
+		Values: []dagql.MergedValue{
+			{Ordinal: 1, Number: 1},
+			{Ordinal: 2, Number: 2, Other: true, V: v},
+			{Ordinal: 3, Number: 3, Other: true, Name: dagql.RowName{EntryName: protocol.EntryName{Unbound: true}}},
+			{Ordinal: 4, Number: 4, Other: true, V: v, Name: dagql.RowName{EntryName: protocol.EntryName{Value: v, Was: was}}},
+		},
+		Adopted: adopted,
+	})
+	names := map[uint64]protocol.EntryName{}
+	for _, value := range reply.Values {
+		names[value.Number] = value.EntryName
+	}
+	require.Equal(t, map[uint64]protocol.EntryName{1: {}, 2: {Value: v}, 3: {Unbound: true}, 4: {Value: v, Was: was}}, names)
+	require.Equal(t, adopted, reply.Adopted)
+}
+
 // The rows a committed merge from the service lands on become known to the
 // connection, at their revisions as merged: the service holds the records it
 // sent, so a later export sends them as held rows. A merge given no known set
@@ -392,7 +417,7 @@ func TestRemoteCacheAdapterRestoreNamesAStaleRow(t *testing.T) {
 	require.Equal(t, []uint64{entryNumber(t, shared)}, part.Rows.Held, "the part holds the row its known set knows")
 	var held dagql.TransferredValue
 	for _, value := range part.Bundle.Rows {
-		if value.Held != "" {
+		if value.Held != nil {
 			held = value
 		}
 	}
@@ -410,7 +435,7 @@ func TestRemoteCacheAdapterRestoreNamesAStaleRow(t *testing.T) {
 	require.Positive(t, reply.Prepare, "the refused part's preparation took time, which its file's total counts")
 	require.Positive(t, reply.Commit, "and so did the commit that found its row stale")
 	require.ErrorContains(t, err, "1 held rows are stale")
-	require.ErrorContains(t, err, fmt.Sprintf("row %d, recipe %s: no entry", held.Ordinal, held.Held))
+	require.ErrorContains(t, err, fmt.Sprintf("row %d, value %s: no entry", held.Ordinal, held.Held.V))
 }
 
 // A restore's part refused for stale held rows names the first few and counts
@@ -421,7 +446,7 @@ func TestRemoteCacheAdapterRestoreBoundsTheStaleRowsItNames(t *testing.T) {
 	reply := dagql.MergeReply{}
 	for i := range 5 {
 		ordinal := dagql.TransferOrdinal(10 + i)
-		part.Rows = append(part.Rows, dagql.TransferredValue{Ordinal: ordinal, Held: digest.FromString(fmt.Sprintf("recipe-%d", i))})
+		part.Rows = append(part.Rows, dagql.TransferredValue{Ordinal: ordinal, Held: &dagql.HeldRow{V: digest.FromString(fmt.Sprintf("value-%d", i))}})
 		reply.Stale = append(reply.Stale, ordinal)
 		reply.StaleWhy = append(reply.StaleWhy, fmt.Sprintf("why-%d", i))
 	}
@@ -429,8 +454,8 @@ func TestRemoteCacheAdapterRestoreBoundsTheStaleRowsItNames(t *testing.T) {
 		return reply, nil
 	}
 	_, _, err := adapter.RestorePart(t.Context(), part, nil, nil, nil, "")
-	require.EqualError(t, err, fmt.Sprintf("5 held rows are stale: row 10, recipe %s: why-0; row 11, recipe %s: why-1; row 12, recipe %s: why-2; and 2 more",
-		part.Rows[0].Held, part.Rows[1].Held, part.Rows[2].Held))
+	require.EqualError(t, err, fmt.Sprintf("5 held rows are stale: row 10, value %s: why-0; row 11, value %s: why-1; row 12, value %s: why-2; and 2 more",
+		part.Rows[0].Held.V, part.Rows[1].Held.V, part.Rows[2].Held.V))
 }
 
 // A restore's part waits behind a merge that answers a lookup, as a
@@ -569,7 +594,7 @@ func (e *adapterTestEngine) publishLazyFile(t *testing.T, name string, receiver 
 	t.Helper()
 	file := &core.File{File: new(core.LazyAccessor[string, *core.File]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.File]), Platform: adapterTestPlatform, Lazy: lazy}
 	file.SetPath("/pending")
-	call := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: name, Type: dagql.NewResultCallType(file.Type())}
+	call := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: name, Type: dagql.NewResultCallType(file.Type()), FollowsFromInputs: true}
 	if receiver != nil {
 		call.Receiver = &dagql.ResultCallRef{ResultID: entryNumber(t, receiver)}
 	}
@@ -720,7 +745,7 @@ func TestRemoteCacheAdapterExportHoldsKnownRows(t *testing.T) {
 	require.Equal(t, []uint64{entryNumber(t, core)}, exp.Rows.Held)
 	var held []uint64
 	for _, value := range exp.Bundle.Rows {
-		if value.Held != "" {
+		if value.Held != nil {
 			held = append(held, value.Number)
 		}
 	}
@@ -1128,7 +1153,7 @@ func requireBusySkip(t *testing.T, root uint64, skip protocol.SkippedRoot) {
 // one of them: the held row above it stands for its closure.
 func TestExportLogCountsHeldRowsNothingStandsOn(t *testing.T) {
 	held := func(ordinal dagql.TransferOrdinal, deps ...dagql.TransferOrdinal) dagql.TransferredValue {
-		return dagql.TransferredValue{Ordinal: ordinal, Number: uint64(ordinal), Held: digest.FromString(fmt.Sprint(ordinal)), Deps: deps}
+		return dagql.TransferredValue{Ordinal: ordinal, Number: uint64(ordinal), Held: &dagql.HeldRow{V: digest.FromString(fmt.Sprint(ordinal))}, Deps: deps}
 	}
 	values := &dagql.ExportedValues{
 		Bundle: dagql.ValueBundle{
@@ -1189,7 +1214,7 @@ func BenchmarkCountHeldUnneeded(b *testing.B) {
 			value.Record.Call = &dagql.ResultCall{Field: "root", Type: &dagql.ResultCallType{NamedType: "Directory"}}
 			value.Deps = []dagql.TransferOrdinal{2}
 		default:
-			value.Held = digest.FromString(fmt.Sprint(i))
+			value.Held = &dagql.HeldRow{V: digest.FromString(fmt.Sprint(i))}
 			if i < n {
 				value.Deps = []dagql.TransferOrdinal{dagql.TransferOrdinal(i + 1)}
 			}
@@ -1355,7 +1380,7 @@ func TestRemoteCacheAdapterMergeReturnsWhenCancelled(t *testing.T) {
 	published := make(chan error, 1)
 	go func() {
 		ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{ClientID: "target", SessionID: "target"})
-		frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType(value.Type()), Field: "merged"}
+		frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType(value.Type()), Field: "merged", FollowsFromInputs: true}
 		_, err := target.GetOrInitCall(ctx, "target", gcTestTypeResolver{}, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) {
 			return dagql.NewResultForCall(value, frame)
 		})

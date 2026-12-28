@@ -81,10 +81,12 @@ func addGCTestPersistableResult(t *testing.T, cache *dagql.Cache, sessionID, nam
 		ClientID:  sessionID,
 		SessionID: sessionID,
 	})
+	// The value is a constant of its field.
 	frame := &dagql.ResultCall{
-		Kind:  dagql.ResultCallKindField,
-		Type:  dagql.NewResultCallType(value.Type()),
-		Field: name,
+		Kind:              dagql.ResultCallKindField,
+		Type:              dagql.NewResultCallType(value.Type()),
+		Field:             name,
+		FollowsFromInputs: true,
 	}
 	res, err := cache.GetOrInitCall(ctx, sessionID, gcTestTypeResolver{}, &dagql.CallRequest{
 		ResultCall:    frame,

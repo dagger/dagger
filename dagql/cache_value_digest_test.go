@@ -33,7 +33,7 @@ func TestACallIsKeyedByTheValuesItRefersTo(t *testing.T) {
 	assert.Equal(t, child(), "1")
 
 	value := digest.FromString("a value of the parent's own")
-	parent.cacheSharedResult().value.Store(&value)
+	parent.cacheSharedResult().setValue(value)
 	assert.Equal(t, child(), "2")
 	assert.Equal(t, child(), "2")
 }
@@ -68,7 +68,7 @@ func TestAKeyIsDerivedOncePerInlineCall(t *testing.T) {
 	assert.Equal(t, key, recipe)
 
 	value := digest.FromString("a value of the parent's own")
-	parent.cacheSharedResult().value.Store(&value)
+	parent.cacheSharedResult().setValue(value)
 	key, err = e.c.callKey(frame)
 	assert.NilError(t, err)
 	assert.Assert(t, key != recipe, "the key follows the value at the bottom")
@@ -90,7 +90,7 @@ func TestAStructuralInputIsNamedByItsRecipe(t *testing.T) {
 	assert.NilError(t, err)
 
 	value := digest.FromString("a value of the parent's own")
-	res.value.Store(&value)
+	res.setValue(value)
 	named, err := ref.InputDigest(ContextWithCache(ctx, e.c))
 	assert.NilError(t, err)
 	assert.Equal(t, named, recipe)
@@ -107,7 +107,7 @@ func TestACallOverAValueNamedApartKeepsItsReadRecord(t *testing.T) {
 	h := newCollectorTest(t)
 	ws := h.published("ws", 1)
 	value := digest.FromString("a value of the workspace's own")
-	ws.cacheSharedResult().value.Store(&value)
+	ws.cacheSharedResult().setValue(value)
 	hook := newReadHook("fn", ws)
 	made := h.function(hook, "fn", func(ctx context.Context) AnyResult {
 		h.call(ctx, h.request("contents", ws, strArg("path", "ok")), 7)

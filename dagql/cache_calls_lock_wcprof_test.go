@@ -89,24 +89,24 @@ func TestDebugSnapshotHoldRecordedWcprof(t *testing.T) {
 	require.LessOrEqual(t, held.EndNS, snapshot.EndNS)
 }
 
-// Whether a Cloud record a call adopted or kept its value over had committed
+// Whether a Cloud record a call adopted had committed
 // before the call's lookup is a fact of the call, with the route of the
 // merge: a record that was there to be found and wasn't usable differs from
 // one that was not there yet.
 func TestMergedRecordFact(t *testing.T) {
 	t.Parallel()
-	const attr = telemetryattrs.CacheKeptOverRemoteAttr
+	const attr = telemetryattrs.CacheAdoptedRemoteAttr
 	for _, tc := range []struct {
 		name               string
 		mergedAt, lookupAt int64
 		route              MergeRoute
 		want               string
 	}{
-		{"before the lookup", 100, 200, MergeRouteSetFile, "kept_over_remote.merged_before_lookup.set_file"},
-		{"at the lookup", 200, 200, MergeRouteDeferred, "kept_over_remote.merged_before_lookup.deferred"},
-		{"after the lookup", 300, 200, MergeRouteLookup, "kept_over_remote.merged_after_lookup.lookup"},
-		{"no merge time", 0, 200, MergeRouteUnnamed, "kept_over_remote.merged_unknown.unnamed"},
-		{"no lookup time", 100, 0, MergeRouteLookup, "kept_over_remote.merged_unknown.lookup"},
+		{"before the lookup", 100, 200, MergeRouteSetFile, "adopted.remote.merged_before_lookup.set_file"},
+		{"at the lookup", 200, 200, MergeRouteDeferred, "adopted.remote.merged_before_lookup.deferred"},
+		{"after the lookup", 300, 200, MergeRouteLookup, "adopted.remote.merged_after_lookup.lookup"},
+		{"no merge time", 0, 200, MergeRouteUnnamed, "adopted.remote.merged_unknown.unnamed"},
+		{"no lookup time", 100, 0, MergeRouteLookup, "adopted.remote.merged_unknown.lookup"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, mergedRecordFact(attr, tc.mergedAt, tc.lookupAt, tc.route))

@@ -594,8 +594,9 @@ func (s *directorySchema) withDirectory(ctx context.Context, parent dagql.Object
 // from content-keyed parts stays content-keyed, and what is read from it
 // afterwards, such as a subdirectory, is keyed by what it holds rather than by
 // every part it was made from. The digest comes from the inputs' digests, so
-// the copy stays lazy. Either side without a content digest leaves the copy
-// keyed by its recipe.
+// the copy stays lazy. Either side without a content digest that says what it
+// holds (dagql.ResultCall.JoinableContentDigest) leaves the copy keyed by its
+// recipe.
 func withDirectoryContentDigest(
 	ctx context.Context,
 	res dagql.ObjectResult[*core.Directory],
@@ -619,7 +620,7 @@ func withDirectoryContentDigest(
 	if err != nil {
 		return res, err
 	}
-	parentDgst := parentCall.ContentDigest()
+	parentDgst := parentCall.JoinableContentDigest()
 	if parentDgst == "" || srcDgst == "" {
 		return res, nil
 	}
@@ -665,7 +666,7 @@ func copySourceDigest(ctx context.Context, src dagql.ObjectResult[*core.Director
 	if err != nil {
 		return "", err
 	}
-	contentDgst := srcCall.ContentDigest()
+	contentDgst := srcCall.JoinableContentDigest()
 	if contentDgst == "" {
 		return "", nil
 	}
@@ -793,7 +794,7 @@ func (s *directorySchema) withDirectoryDockerfileCompatContentHashed(
 	// A taught content digest is a global alias for the result's cache
 	// identity, so it covers every argument but the source, whose copied
 	// content srcHash stands for.
-	parentDgst, err := parent.ContentPreferredDigest(ctx)
+	parentDgst, err := dagql.HeldDigest(ctx, parent)
 	if err != nil {
 		return dagql.ObjectResult[*core.Directory]{}, fmt.Errorf("failed to content hash dockerfile copy: parent digest: %w", err)
 	}
@@ -2160,7 +2161,7 @@ func (s *directorySchema) terminal(
 		ctr = inst
 	}
 
-	dirDig, err := dir.ContentPreferredDigest(ctx)
+	dirDig, err := dagql.HeldDigest(ctx, dir)
 	if err != nil {
 		return res, err
 	}

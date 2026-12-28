@@ -65,7 +65,7 @@ func TestMergeCommitRecordsItsSteps(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{
-		"targets", "attachments", "plan.stale", "plan.decide", "plan.maps", "plan.relocate", "plan.offers", "plan.check",
+		"decide", "attachments", "plan.stale", "plan.maps", "plan.relocate", "plan.offers", "plan.check",
 		"values", "dependencies", "requirements",
 		"identities", "retention", "parts", "hold", "collect", "reply", "after",
 	}, names)

@@ -290,7 +290,7 @@ func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 			later := test.store.bundleFor(has, test.number)
 			later.Calls, later.InputDigests = nil, nil
 			require.Len(t, later.Rows, 1)
-			require.Equal(t, held, later.Rows[0].Held != "")
+			require.Equal(t, held, later.Rows[0].Held != nil)
 			require.Len(t, later.Rows[0].ReturnedReads, 1)
 			reply, err = b.MergeValues(ctx, cloudCacheID, later)
 			require.NoError(t, err)

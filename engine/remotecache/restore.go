@@ -97,7 +97,7 @@ func (r *restoredFiles) answer(dgst digest.Digest) (protocol.RestoredFile, bool)
 	answer := protocol.RestoredFile{Digest: dgst, Complete: true, Already: true}
 	var noted protocol.RestoredFile
 	if err := json.Unmarshal(r.answers[dgst], &noted); err == nil {
-		answer.Entries, answer.PartsTable, answer.CompleteParts = noted.Entries, noted.PartsTable, noted.CompleteParts
+		answer.Entries, answer.PartsTable, answer.CompleteParts, answer.Adopted, answer.Others = noted.Entries, noted.PartsTable, noted.CompleteParts, noted.Adopted, noted.Others
 	}
 	return answer, true
 }
@@ -105,7 +105,7 @@ func (r *restoredFiles) answer(dgst digest.Digest) (protocol.RestoredFile, bool)
 // add records a file this process merged whole, with its merge's answer,
 // and returns how many bytes it keeps of that answer.
 func (r *restoredFiles) add(answer protocol.RestoredFile) int {
-	kept, err := json.Marshal(protocol.RestoredFile{Entries: answer.Entries, PartsTable: answer.PartsTable, CompleteParts: answer.CompleteParts})
+	kept, err := json.Marshal(protocol.RestoredFile{Entries: answer.Entries, PartsTable: answer.PartsTable, CompleteParts: answer.CompleteParts, Adopted: answer.Adopted, Others: answer.Others})
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !slices.Contains(r.done, answer.Digest) {
@@ -267,7 +267,13 @@ type restoreFile struct {
 	releases   []func(context.Context) error
 	entries    protocol.EntryNumbers
 	complete   [][]dagql.PersistedPartAddress
-	placed     map[uint64]int
+	// replacements are, by place, the replacement count of each entry of
+	// entries, with which a held row of a later part names it (heldAs).
+	replacements []uint64
+	placed       map[uint64]int
+	// other are, by place, the records whose entry may not hold their value
+	// (dagql.MergedValue.Other).
+	other map[int]protocol.OtherValue
 	// fetch are each part's parts to fetch ahead once it commits.
 	fetch [][]protocol.SetFileFetch
 	// kept is how many bytes of its answer the process keeps, for a later
@@ -540,8 +546,8 @@ func (r *restorer) open(f *restoreFile) error {
 		if err != nil {
 			return err
 		}
-		if header.Pool != Pool() {
-			return fmt.Errorf("set file of cache pool %q, this engine's is %q", header.Pool, Pool())
+		if header.Pool != dagql.Pool() {
+			return fmt.Errorf("set file of cache pool %q, this engine's is %q", header.Pool, dagql.Pool())
 		}
 		role := f.file.Segments[i].Role
 		if (role == protocol.SetFileFirst || role == protocol.SetFileLead) && f.firstParts == len(parts) {
@@ -697,9 +703,13 @@ func (r *restorer) mergePart(ctx context.Context, f *restoreFile) error {
 		return fmt.Errorf("part %d: %w", f.next, err)
 	}
 	records := len(bundle.Rows)
+	next.checked.NameHeldRows(f.heldAs)
 	reply, priorityWait, err := r.s.adapter.RestorePart(ctx, bundle, next.checked, f.unretained[f.next], r.s.known, f.source())
 	f.report.Prepare += reply.Prepare
 	f.report.Commit += reply.Commit
+	// A merge that failed after it committed had entries take runs all
+	// the same.
+	f.result.Adopted = append(f.result.Adopted, reply.Adopted...)
 	if reply.Release != nil {
 		f.releases = append(f.releases, reply.Release)
 	}
@@ -805,7 +815,7 @@ func (f *restoreFile) noteEntries(part dagql.ValueBundle, reply dagql.MergeReply
 		landed[value.Ordinal] = value
 	}
 	for _, value := range part.Rows {
-		if value.Held != "" {
+		if value.Held != nil {
 			continue
 		}
 		merged := landed[value.Ordinal]
@@ -814,14 +824,52 @@ func (f *restoreFile) noteEntries(part dagql.ValueBundle, reply dagql.MergeReply
 			// changed: its place stays, and what its later copy landed as
 			// stands for it.
 			if merged.Number != 0 {
-				f.entries[i], f.complete[i] = merged.Number, merged.Parts
+				f.entries[i], f.complete[i], f.replacements[i] = merged.Number, merged.Parts, merged.Replacements
+				f.noteOther(i, merged)
 			}
 			continue
 		}
 		f.placed[value.Number] = len(f.entries)
 		f.entries = append(f.entries, merged.Number)
 		f.complete = append(f.complete, merged.Parts)
+		f.replacements = append(f.replacements, merged.Replacements)
+		f.noteOther(len(f.entries)-1, merged)
 	}
+}
+
+// noteOther records what the record at place i landed on, where that may not
+// hold the record's value.
+func (f *restoreFile) noteOther(i int, merged dagql.MergedValue) {
+	if !merged.Other || merged.Number == 0 {
+		delete(f.other, i)
+		return
+	}
+	if f.other == nil {
+		f.other = map[int]protocol.OtherValue{}
+	}
+	name := merged.Name.EntryName
+	name.Value = merged.V
+	f.other[i] = protocol.OtherValue{Number: merged.Number, Replacements: merged.Replacements, EntryName: name}
+}
+
+// others are what noteOther recorded, in the order of their places.
+func (f *restoreFile) others() []protocol.OtherValue {
+	var others []protocol.OtherValue
+	for _, i := range slices.Sorted(maps.Keys(f.other)) {
+		others = append(others, f.other[i])
+	}
+	return others
+}
+
+// heldAs is the entry that the record of the Cloud's entry sender landed on,
+// as an earlier part of the file carried it, if one did.
+func (f *restoreFile) heldAs(sender uint64) (dagql.PlacedRow, bool) {
+	i, ok := f.placed[sender]
+	if !ok || f.entries[i] == 0 {
+		return dagql.PlacedRow{}, false
+	}
+	_, other := f.other[i]
+	return dagql.PlacedRow{Number: f.entries[i], Replacements: f.replacements[i], Other: other}, true
 }
 
 // decodePart decodes one part of a set file with a decoder of its own,
@@ -880,7 +928,7 @@ func (r *restorer) finish(f *restoreFile, err error) {
 	r.mu.Unlock()
 	if err == nil && f.next == len(f.parts) {
 		f.result.Complete = true
-		f.result.Entries = f.entries
+		f.result.Entries, f.result.Others = f.entries, f.others()
 		f.result.PartsTable, f.result.CompleteParts = protocol.PackCompleteParts(f.complete)
 		f.kept = r.s.cfg.restored.add(f.result)
 	}
@@ -891,7 +939,7 @@ func (r *restorer) finish(f *restoreFile, err error) {
 		f.report.PeakAfter = r.s.cfg.peakRSS()
 	}
 	f.report.Complete, f.report.Error = f.result.Complete, f.result.Error
-	f.segments, f.parts, f.placed, f.complete = nil, nil, nil, nil
+	f.segments, f.parts, f.placed, f.complete, f.replacements = nil, nil, nil, nil, nil
 	r.release(f)
 	f.report.Ended = ended
 	reported <- f.report

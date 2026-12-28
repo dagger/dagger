@@ -1,0 +1,337 @@
+package dagql
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
+
+	set "github.com/hashicorp/go-set/v3"
+)
+
+// A mixed run is a cached answer computed from one execution of a step, served
+// beside files from another execution of that step. Two things would make one of
+// an entry, beside what else it holds and what was computed from it. A part is
+// installed from outside its class: its call ran again (runCallForPart), and the
+// new run's part stands in for the lost one. Or its own step runs again for a
+// part no source of its value has (rerunsStepLocked).
+//
+// The sessions that hold the receiver, or anything computed from it, already
+// have its answers, so they go on. No other session is served any of them: each
+// requires a handle that only those sessions hold, as it requires a session
+// resource, and none is kept, exported, or lends a part to another.
+//
+// What a session computes over one of them after that is its own. A call's run
+// computes over one when it is an input of the call, when its result depends on
+// it or holds it, when its resolver borrowed through it
+// (RequireSessionResourcesOf), or when a call its resolver made computed over
+// one. A new result of such a run is bound to the session, by a handle that is
+// itself a mixed handle (bindOverMixed). A result the cache already held, which
+// such a run returned or adopted, stays as it was for its own calls, and
+// nothing says that it answers this one: no term or key, no retention edge and
+// no read record.
+//
+// That a call computed over a mixed run is a fact about the call, whatever it
+// returned, and what made the call learns it (noteOverMixedCaller): the
+// resolver it was made in and, through the hook the engine sets
+// (WithOverMixedRunHook), the module function whose code made it.
+//
+// One run is not covered. The process of a withExec that calls the engine as a
+// nested client runs after withExec was published, so when one of its calls
+// computes over a mixed run, the exec's own entry does not learn it, and
+// another session that hits the exec is given its files. To cover it, the
+// exec's entry would close, by closeMixedLocked, when its run reports the fact.
+
+const mixedHandlePrefix = "dagql.mixed:"
+
+// mixedSessionHandlePrefix starts the handle of the results one session
+// computed over a mixed run, which only that session holds. It is a mixed
+// handle, so what is computed over such a result, or is answered with it, is
+// known to be computed over a mixed run.
+const mixedSessionHandlePrefix = mixedHandlePrefix + "session:"
+
+// mixedHandle is the handle the entry numbered id requires once it has been
+// closed, and so does everything computed from it.
+func mixedHandle(id sharedResultID) SessionResourceHandle {
+	return SessionResourceHandle(mixedHandlePrefix + strconv.FormatUint(uint64(id), 10))
+}
+
+// ownMixedHandle is res's mixed handle once res has been closed, and ""
+// before. An entry closed that way requires its own handle,
+// and that is the whole mark: the entry has no byte left for a flag
+// (TestAnEntryFitsGosSizeClassOf576Bytes). Requires egraphMu.
+func (res *sharedResult) ownMixedHandle() SessionResourceHandle {
+	if res.requiredSessionResources == nil {
+		return ""
+	}
+	handle := mixedHandle(res.id)
+	if !res.requiredSessionResources.Contains(handle) {
+		return ""
+	}
+	return handle
+}
+
+// mixedBeyond reports whether row requires a mixed handle that receiver doesn't
+// (none, for a nil receiver): row holds, or was computed from, another
+// execution's files than what receiver already stands beside. Requires
+// egraphMu.
+func mixedBeyond(row, receiver *sharedResult) bool {
+	if row.requiredSessionResources == nil {
+		return false
+	}
+	for handle := range row.requiredSessionResources.Items() {
+		if !strings.HasPrefix(string(handle), mixedHandlePrefix) {
+			continue
+		}
+		if receiver == nil || receiver.requiredSessionResources == nil || !receiver.requiredSessionResources.Contains(handle) {
+			return true
+		}
+	}
+	return false
+}
+
+// closedOrAboveLocked reports whether the entry numbered id is closed for a
+// mixed run, or was computed from one that is. Requires egraphMu.
+func (c *Cache) closedOrAboveLocked(id sharedResultID) bool {
+	row := c.resultsByID[id]
+	return row != nil && mixedBeyond(row, nil)
+}
+
+// computedOverMixedLocked reports whether a run of a call over inputs, whose
+// result depends on deps and whose resolver borrowed through borrowed, computed
+// over an entry closed for a mixed run, or over one computed from such an
+// entry. Requires egraphMu.
+func (c *Cache) computedOverMixedLocked(inputs []ResultCallStructuralInputRef, deps []resultCallDep, borrowed []*sharedResult) bool {
+	overDep := func(dep resultCallDep) bool { return c.closedOrAboveLocked(dep.resultID) }
+	for _, input := range inputs {
+		switch ref := input.Result; {
+		case ref == nil:
+		case ref.Call != nil:
+			if slices.ContainsFunc(frameResultRefs(ref.Call, 0), overDep) {
+				return true
+			}
+		case c.closedOrAboveLocked(sharedResultID(ref.ResultID)):
+			return true
+		}
+	}
+	return slices.ContainsFunc(deps, overDep) ||
+		slices.ContainsFunc(borrowed, func(res *sharedResult) bool { return mixedBeyond(res, nil) })
+}
+
+// bindOverMixed binds a new entry to the session that made it where its run
+// computed over an entry closed for a mixed run: where it requires a mixed
+// handle, now that what it depends on, borrowed through and holds is attached,
+// or where an input of its call does (oc.overMixed). It runs before the entry's
+// attachment barrier opens, until which no lookup is served the entry: one that
+// found it sees afterwards that it requires more. It takes the graph lock.
+func (c *Cache) bindOverMixed(ctx context.Context, oc *ongoingCall, sessionID string) error {
+	res := oc.res
+	read := c.readGraph(ctx, workPublication)
+	over := oc.overMixed || mixedBeyond(res, nil)
+	read.Unlock()
+	if !over {
+		return nil
+	}
+
+	oc.overMixed, oc.resDeclined = true, true
+	// A result that can't be bound, as when its session was released while it
+	// attached, is nobody's: the publication fails, and a session waiting on
+	// the barrier makes its own.
+	handle, err := c.holdOwnHandle(mixedSessionHandlePrefix, sessionID)
+	if err != nil {
+		return fmt.Errorf("bind a result over a mixed run to its session: %w", err)
+	}
+	c.lockGraphFor(ctx, workPublication)
+	res.payloadMu.Lock()
+	res.boundSession = handle
+	res.payloadMu.Unlock()
+	c.noteSavedEntryLocked(res.id)
+	err = c.recomputeRequiredUpwardLocked(res)
+	// An entry replaced in place keeps the retention edge of the value before.
+	_, retained := c.persistedEdgesByResult[res.id]
+	c.egraphMu.Unlock()
+	if retained {
+		if _, _, removeErr := c.removePersistedEdge(context.WithoutCancel(ctx), res.id); removeErr != nil {
+			slog.WarnContext(ctx, "dropping the retention edge of a session's own entry failed", "entry", uint64(res.id), "error", removeErr)
+		}
+	}
+	return err
+}
+
+// NoteOverMixedRun tells the call whose resolver runs under ctx that it
+// computed over a mixed run, as a call it makes would: a resolver calls it for
+// work that did so where the cache can't see it, as a module function's code
+// does. It does nothing outside a resolver the cache runs.
+func NoteOverMixedRun(ctx context.Context) {
+	if b, _ := ctx.Value(borrowedResultsKey{}).(*borrowedResults); b != nil {
+		b.overMixed.Store(true)
+	}
+}
+
+// WithOverMixedRunHook sets what is told of each call that computed over a
+// mixed run, under the context the call was made in. The engine notes it on the
+// module function call whose work made the call: the requests of a function's
+// code carry nothing of the resolver that runs it. An error fails the call.
+func WithOverMixedRunHook(hook func(context.Context) error) CacheOption {
+	return func(c *Cache) { c.overMixedRunHook = hook }
+}
+
+// callOverMixed reports whether a call, as one caller made it, computed over an
+// entry closed for a mixed run: its run did (ran), its result is such an entry
+// or was computed from one, or one of its inputs is. It takes the graph lock.
+func (c *Cache) callOverMixed(ctx context.Context, req *CallRequest, res AnyResult, ran bool) bool {
+	if ran {
+		return true
+	}
+	var inputs []resultCallDep
+	if req != nil && req.ResultCall != nil {
+		inputs = frameResultRefs(req.ResultCall, 0)
+	}
+	read := c.readGraph(ctx, workLookup)
+	defer read.Unlock()
+	if res != nil {
+		if shared := res.cacheSharedResult(); shared != nil && mixedBeyond(shared, nil) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(inputs, func(input resultCallDep) bool { return c.closedOrAboveLocked(input.resultID) })
+}
+
+// noteOverMixedCaller tells what made a call under ctx that the call computed
+// over a mixed run.
+func (c *Cache) noteOverMixedCaller(ctx context.Context) error {
+	NoteOverMixedRun(ctx)
+	if c.overMixedRunHook == nil {
+		return nil
+	}
+	return c.overMixedRunHook(ctx)
+}
+
+// mayRetainLocked reports whether res may take a retention edge for a call: its
+// call didn't decline persistence, it is not one session's own, and it requires
+// no mixed handle, which no later session holds. An entry can come to require
+// one, or be bound, after its call asked, so this is asked as an edge is
+// written. Requires egraphMu.
+func mayRetainLocked(res *sharedResult) bool {
+	return !res.persistDeclined && res.boundSession == "" && !mixedBeyond(res, nil)
+}
+
+// savedBoundSession is the handle a save binds res to: its own session's, or
+// for an entry closed for a mixed run its mixed handle, which no session of a
+// later engine holds. Requires egraphMu.
+func savedBoundSession(res *sharedResult) SessionResourceHandle {
+	return cmp.Or(res.boundSession, res.ownMixedHandle())
+}
+
+// rerunsStepLocked reports whether running res's own step now runs it again:
+// res's V names a run that has happened, its own or the one it took
+// (cache_run_adoption.go), and what was answered under that V came from it. An
+// entry that hasn't completed its step runs the rest of it for the first time.
+// Requires egraphMu.
+func rerunsStepLocked(res *sharedResult) bool {
+	return res.runState == entryRan || res.runState == entryAdopted
+}
+
+// mixedCause is what made a mixed run of a closed entry, as its log line says.
+type mixedCause string
+
+const (
+	mixedByPart  mixedCause = "part_from_another_run"
+	mixedByRerun mixedCause = "step_run_again"
+)
+
+// closedForMix is what was closed at once for a mixed run.
+type closedForMix struct {
+	cause mixedCause
+	// entry is the entry whose parts mix, and source the one its part came
+	// from, when it came from another.
+	entry, source uint64
+	// count is how many entries it closed, and retained those of them with a
+	// retention edge.
+	count    int
+	retained []sharedResultID
+}
+
+// finishClosing drops the retention edges of the entries closed: no session
+// without their handle is ever served them again. It takes the graph lock.
+func (c *Cache) finishClosing(ctx context.Context, closed closedForMix) {
+	if closed.count == 0 {
+		return
+	}
+	slog.InfoContext(ctx, "remote cache entry closed to new sessions for a mixed run",
+		"cache", c.ReportedIdentity().ID,
+		"cause", string(closed.cause),
+		"entry", closed.entry,
+		"source", closed.source,
+		"closed", closed.count)
+	for _, id := range closed.retained {
+		if _, _, err := c.removePersistedEdge(context.WithoutCancel(ctx), id); err != nil {
+			slog.WarnContext(ctx, "dropping the retention edge of a closed entry failed", "entry", uint64(id), "error", err)
+		}
+	}
+}
+
+// closeMixedLocked closes row, whose parts come of more than one run for cause,
+// and everything computed from it, to the sessions that don't hold any of them.
+// sessionID is the session whose demand made it so. The caller finishes with
+// finishClosing once it has unlocked. Requires egraphMu for writing; nests
+// sessionMu.
+func (c *Cache) closeMixedLocked(row *sharedResult, sessionID string, cause mixedCause) closedForMix {
+	if row.ownMixedHandle() != "" {
+		return closedForMix{}
+	}
+	c.anyClosedForMix.Store(true)
+	// Every entry here is taken as already read. One that nothing has read
+	// could instead take the new run whole, which needs a record of what was
+	// read.
+	handle := mixedHandle(row.id)
+	closed := map[sharedResultID]struct{}{}
+	out := closedForMix{cause: cause, entry: uint64(row.id)}
+	queue := []*sharedResult{row}
+	for len(queue) > 0 {
+		res := queue[0]
+		queue = queue[1:]
+		if _, seen := closed[res.id]; seen {
+			continue
+		}
+		closed[res.id] = struct{}{}
+		// A published set is never modified.
+		requirements := set.NewTreeSet(compareSessionResourceHandles)
+		if res.requiredSessionResources != nil {
+			requirements = res.requiredSessionResources.Copy()
+		}
+		requirements.Insert(handle)
+		res.requiredSessionResources = requirements
+		res.requiredSessionResourcesGen.Add(1)
+		// It stops being its calls' current entry, so that the next run of
+		// one takes the place. This notes the entry for the next save.
+		c.retireResultLocked(res)
+		if _, found := c.persistedEdgesByResult[res.id]; found {
+			out.retained = append(out.retained, res.id)
+		}
+		for _, id := range res.depParents {
+			if parent := c.resultsByID[id]; parent != nil {
+				queue = append(queue, parent)
+			}
+		}
+	}
+
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if state := c.sessionLifecycle(sessionID); state != nil && state.lifecycle.Load()&cacheSessionReleasedBit == 0 {
+		c.addSessionHandleLocked(sessionID, handle)
+	}
+	for session, held := range c.sessionResultIDsBySession {
+		for id := range closed {
+			if _, found := held[id]; found {
+				c.addSessionHandleLocked(session, handle)
+				break
+			}
+		}
+	}
+	out.count = len(closed)
+	return out
+}

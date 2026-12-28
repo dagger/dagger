@@ -83,7 +83,7 @@ func TestOfferPartsInvalidatesSourceCheck(t *testing.T) {
 	r := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 	address := testLiveOffer().Address
 	require.NoError(t, c.RunLazyTask(ctx, r, "lazy:offer", LazyTaskSpec{Body: func(ctx context.Context) error {
-		drain, outcome, err := c.PrepareOriginal(ctx, r, LazyGroupAddress{Group: "exec"}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+		drain, outcome, err := c.PrepareOriginal(ctx, r, LazyOperationRoute{Group: LazyGroupAddress{Group: "exec"}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 		require.NoError(t, err)
 		require.Equal(t, GateGranted, outcome)
 		require.NoError(t, drain.Wait(ctx))

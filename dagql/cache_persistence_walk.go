@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dagger/dagger/dagql/egraph"
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 )
 
@@ -85,6 +86,11 @@ func (n *persistNotes) add(o persistNotes) {
 // writing.
 func (c *Cache) noteSavedEntryLocked(id sharedResultID) {
 	if id == 0 || !c.persistNotes.taking() {
+		return
+	}
+	// A write that changes an entry in several places in a row, as one that
+	// posts it under each of its digests does, notes it once.
+	if n := len(c.persistNotes.entries); n > 0 && c.persistNotes.entries[n-1] == id {
 		return
 	}
 	c.persistNotes.entries = append(c.persistNotes.entries, id)
@@ -363,10 +369,10 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		cloud = *held
 	}
 	row := persistdb.MirrorResult{
-		ID:                        int64(id),
-		ExpiresAtUnix:             res.expiresAtUnix,
-		Replacements:              int64(res.replacements),
-		Indexed:                   len(res.recipeKeys) > 0,
+		ID:            int64(id),
+		ExpiresAtUnix: res.expiresAtUnix,
+		Replacements:  int64(res.replacements),
+
 		CloudHoldingNumber:        int64(cloud.number),
 		CloudHoldingStored:        !cloud.unstored,
 		CloudHoldingExpiresAtUnix: cloud.expiresAtUnix,
@@ -374,9 +380,17 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		LastUsedAtUnixNano:        payload.lastUsedAtUnixNano,
 		RecordType:                handleString(res.recordType),
 		Description:               handleString(res.description),
+		Postings:                  c.savedPostingsLocked(id),
+		RunState:                  int64(res.runState),
+		RunTerm:                   int64(c.graph.Made(egraph.EntryID(id))),
 	}
+	if value := res.storedValue(); value != "" {
+		row.Value = value.String()
+	}
+
 	next.row = resultRowPrint(seed, row)
-	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, offers); err != nil {
+	run := savedRunLocked(res)
+	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, savedBoundSession(res), run, offers); err != nil {
 		return fmt.Errorf("persist result %d: %w", id, err)
 	}
 	next.recordWrites = payload.recordWrites
@@ -430,7 +444,8 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			result.imported = res.imported
 			result.completedElsewhere = payload.completedElsewhere
 			result.persistDeclined = res.persistDeclined
-			result.boundSession = res.boundSession
+			result.boundSession = savedBoundSession(res)
+			result.run = run
 			result.pendingOffers = offers
 			result.frame = res.loadResultCall().clone()
 			result.self = payload.self
@@ -477,7 +492,7 @@ func (c *Cache) readTermLocked(rd *persistRead, id egraphTermID) {
 	t.inN = int32(len(rd.ids)) - t.inAt
 	rd.inputs = inputs
 	selfDigest := term.Self.String()
-	t.fp = termPrint(seed, selfDigest, int64(t.output), inputsPrint)
+	t.fp = termPrint(seed, keptTermRow{SelfDigest: selfDigest, OutputEqClassID: int64(t.output), CanDiffer: term.Differs}, inputsPrint)
 	if rd.prints != nil {
 		rd.prints.terms[id] = t.fp
 	}
@@ -488,6 +503,7 @@ func (c *Cache) readTermLocked(rd *persistRead, id egraphTermID) {
 				SelfDigest:      selfDigest,
 				TermDigest:      termDigest(term),
 				OutputEqClassID: int64(t.output),
+				CanDiffer:       term.Differs,
 			},
 			inputs: slices.Clone(inputs),
 			held:   held,

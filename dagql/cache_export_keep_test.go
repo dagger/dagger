@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -85,7 +86,7 @@ func keepTestBoth(t *testing.T, ctx context.Context, c *Cache, known *KnownRows,
 
 // storeTestLanding has a new store merge the exports that made rows known, and then
 // bundle, and describes what the store has after: the dependencies of each entry, and
-// what each of bundle's outputs is, by its entry's recipe and the key of its address.
+// what each of bundle's outputs is, by its entry's V and the key of its address.
 func storeTestLanding(t *testing.T, firsts []ValueBundle, bundle ValueBundle) (state map[digest.Digest][]digest.Digest, outputs map[string]string) {
 	t.Helper()
 	store := newTestStore(t)
@@ -93,17 +94,22 @@ func storeTestLanding(t *testing.T, firsts []ValueBundle, bundle ValueBundle) (s
 		store.merge(first)
 	}
 	store.merge(bundle)
-	recipes := map[TransferOrdinal]digest.Digest{}
+	values := map[TransferOrdinal]digest.Digest{}
 	for _, row := range bundle.Rows {
-		if recipes[row.Ordinal] = row.Held; row.Held == "" {
-			recipes[row.Ordinal] = row.About.Recipe
+		switch {
+		case row.Held != nil:
+			values[row.Ordinal] = row.Held.V
+		case row.Run != nil:
+			values[row.Ordinal] = row.Run.Value()
+		default:
+			values[row.Ordinal] = cmp.Or(row.About.Key, row.About.Recipe)
 		}
 	}
 	outputs = map[string]string{}
 	for _, o := range bundle.Outputs {
 		key, err := partAddressKey(o.Address)
 		require.NoError(t, err)
-		outputs[recipes[o.Ordinal].String()+" "+key] = fmt.Sprintf("%s chain=%v prefix=%v", o.State, o.Chain != nil, o.Prefix != nil)
+		outputs[values[o.Ordinal].String()+" "+key] = fmt.Sprintf("%s chain=%v prefix=%v", o.State, o.Chain != nil, o.Prefix != nil)
 	}
 	return store.state(), outputs
 }
@@ -123,7 +129,7 @@ func requireLandsAs(t *testing.T, firsts []ValueBundle, bundle, want ValueBundle
 // heldRowOf is the bundle's held row of the entry res, or nil.
 func heldRowOf(bundle ValueBundle, res AnyResult) *TransferredValue {
 	for i, v := range bundle.Rows {
-		if v.Number == knownRowsTestNumber(res) && v.Held != "" {
+		if v.Number == knownRowsTestNumber(res) && v.Held != nil {
 			return &bundle.Rows[i]
 		}
 	}

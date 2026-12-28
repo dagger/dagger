@@ -815,7 +815,7 @@ const (
 	CacheOutcomeUncached = "uncached"
 
 	// CacheHitRouteAttr (hits only) is how the hit was found:
-	// CacheHitRouteRecipe (exact recipe-digest match), CacheHitRouteDigest
+	// CacheHitRouteRecipe (exact match of the call's key), CacheHitRouteDigest
 	// (extra-digest equivalence, e.g. a content digest carried by the request),
 	// or CacheHitRouteStructural (structural term over the call's self digest
 	// and its inputs' equivalence classes), or CacheHitRouteReadRecord (a
@@ -827,6 +827,12 @@ const (
 	CacheHitRouteDigest     = "digest"
 	CacheHitRouteStructural = "structural"
 	CacheHitRouteReadRecord = "read-record"
+
+	// CacheHitFoundOnlyAttr ("true", hits only, absent otherwise) records that
+	// only a digest that only finds results reached the entry, so the engine
+	// learned nothing of the call from the hit: the call's digests and term
+	// name nothing about the value it returned.
+	CacheHitFoundOnlyAttr = "dagger.io/cache.hit.found_only"
 
 	// CacheHitRemoteAttr ("true", hits only, absent otherwise) records that
 	// the value the hit served came from the remote cache: a Cloud merge
@@ -979,7 +985,7 @@ const (
 	// CallExtrasAttr (calls that returned the entry of another recipe, absent
 	// otherwise) is the extra digests of the call's own request: a JSON array of
 	// {"Digest","Label"}, [] for none (protocol.EncodeCallExtras). With the
-	// request digest (dagger.io/dag.digest), CacheSelfDigestAttr and
+	// call's key (CacheCallKeyAttr), CacheSelfDigestAttr and
 	// CacheStructuralInputsAttr it is the call the remote cache keeps on the
 	// entry, so that the call hits on an engine that gets the entry. Absent on
 	// an uncached call, on one that declined reuse of its result and on one
@@ -1009,8 +1015,8 @@ const (
 	// cache. Like CacheMissUnknownInputAttr, it reads current cache state, not
 	// history. It is recorded only when every input was known (no
 	// CacheMissUnknownInputAttr), and absent when there are none. A
-	// receiver's structural input is its recipe digest, the dagger.io/dag.digest
-	// of the call span that produced it.
+	// receiver's structural input is its V: the dagger.io/dag.digest of the
+	// call span that produced it, unless a run is apart in or below it.
 	CacheMissFreshInputsAttr = "dagger.io/cache.miss.fresh_inputs"
 
 	// CacheMissRemoteLookupAttr (executed misses only) is what the miss did
@@ -1045,18 +1051,6 @@ const (
 	CacheAdoptedRemoteAttr   = "dagger.io/cache.adopted.remote"
 	CacheAdoptedMergedAtAttr = "dagger.io/cache.adopted.merged_at_unix_ns"
 
-	// CacheKeptOverRemoteAttr ("true", executed and joined calls, absent
-	// otherwise) records that the publication of the call's value found its
-	// recipe's current entry holding a Cloud merge's record, and kept the
-	// call's value, whose content was made, in its place: the call ran, its
-	// value stands, and CacheResultIDAttr names the entry holding it (the
-	// merged entry, its value replaced, or a new current entry beside it).
-	// CacheKeptOverRemoteMergedAtAttr is when that merge committed, in
-	// decimal-string absolute Unix nanoseconds (in memory only), on the clock
-	// of CacheLookupAtAttr.
-	CacheKeptOverRemoteAttr         = "dagger.io/cache.kept_over_remote"
-	CacheKeptOverRemoteMergedAtAttr = "dagger.io/cache.kept_over_remote.merged_at_unix_ns"
-
 	// CacheValueRemoteAttr ("true", on a lazy-evaluation span, absent
 	// otherwise) records that the value of the entry the attempt evaluated
 	// came from a Cloud merge, as the attempt left it. With CacheOfferPartAttr
@@ -1086,7 +1080,9 @@ const (
 	// list the engine's equivalence lookup keys on — receiver, reference-valued
 	// arguments in argument order, digest-witnessed strings, then the module
 	// reference — emitted as a native OTLP string ARRAY (StringSliceValue),
-	// the one non-STRING value in this contract. Order is semantic:
+	// the one non-STRING value in this contract. An input that is a result is
+	// there by its V, which is a call's digest only where no run is apart in or
+	// below it. Order is semantic:
 	// CacheMissUnknownInputAttr indexes into this list. An empty-but-present
 	// array means "structural identity stamped, no structural inputs";
 	// absence means no structural identity was stamped at all. It is a
@@ -1112,6 +1108,12 @@ const (
 	// sends an engine by it: an engine asks for its run's calls from the
 	// top down, and never for those below a call it is served.
 	CacheCallerAttr = "dagger.io/cache.caller"
+
+	// CacheCallKeyAttr is the call's K, the call hashed with each input's V,
+	// which names what it computes. Absent where it is the recipe digest of
+	// the call (dagger.io/dag.digest). Calls over two runs of one receiver
+	// share that digest and differ in their K.
+	CacheCallKeyAttr = "dagger.io/cache.call.key"
 
 	// CacheOutputContentDigestAttr is the completed result's RECORDED content
 	// digest — the last content-labeled extra digest on the result's
@@ -1219,6 +1221,43 @@ const (
 	// with the state beside it: the parts, dependencies and expiry it names
 	// belong to that value. Absent while the count is 0.
 	CacheReplacementsAttr = "dagger.io/cache.replacements"
+	// CacheValueAttr is the V of the entry, the digest that names what it
+	// holds, read with the state beside it. Absent where it is the recipe
+	// digest of the entry's call (dag.output), and on an unbound entry, whose V
+	// names a run that hasn't happened.
+	CacheValueAttr = "dagger.io/cache.value"
+	// CacheValueWasAttr is the V the entry was made with, where it holds
+	// another since it took a run or follows from an entry that did. No run
+	// has the one it was made with: what was asked over the entry before is
+	// asked over its value. Absent otherwise.
+	CacheValueWasAttr = "dagger.io/cache.value.was"
+	// CacheValueRunAttr names the run whose value the entry holds, where it
+	// took one, as "cache/number/replacements" (protocol.ParseRunName): the
+	// engine cache that made the run, by the ID that cache reports, its entry's
+	// number there and that entry's replacement count. Absent on an entry that
+	// holds no other entry's run.
+	CacheValueRunAttr = "dagger.io/cache.value.run"
+	// CacheUnboundAttr is "true" on an unbound entry: one whose step can differ
+	// and hasn't run, or that follows from such an entry, so that no run of it
+	// is named yet. Absent once it is bound.
+	CacheUnboundAttr = "dagger.io/cache.unbound"
+	// CacheUnboundCallAttr is an unbound entry's O: its call hashed with each
+	// bound input's V and each unbound input's O. Absent where it is the recipe
+	// digest of the call, and on a bound entry.
+	CacheUnboundCallAttr = "dagger.io/cache.unbound.call"
+	// CacheMixedAttr is "true" on an entry closed to new sessions for holding
+	// parts of more than one run, and on one computed from such an entry. It is
+	// no copy of the run its V names.
+	CacheMixedAttr = "dagger.io/cache.mixed"
+	// CacheRunAdoptersAttr (a native string array, read by
+	// protocol.ParseAdoption) names entries that took another's run, and the
+	// steps renamed above them, that no span had named: those of the call or
+	// lazy evaluation, or of one before it. Each is "number/replacements/V", then
+	// "/Was", the V it gave up for V, where that is another. An entry that took
+	// a run adds it as CacheValueRunAttr names it, after Was, whose place stays,
+	// empty, where it is unknown. A step that still stands on one that hasn't
+	// run adds "/unbound" after Was: V is then only what was asked over.
+	CacheRunAdoptersAttr = "dagger.io/cache.run_adopters"
 
 	// CacheStoredPartAttr is, on a lazy-evaluation span whose attempt opened
 	// a part this engine saved before (as a value restored from the engine's

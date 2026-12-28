@@ -179,6 +179,27 @@ func TestRecordCacheEvidenceMappingHit(t *testing.T) {
 	assert.DeepEqual(t, inputs, []string{inputA.String(), inputB.String()})
 }
 
+// A call span names its K where that isn't its recipe digest.
+func TestRecordCacheEvidenceMappingCallKey(t *testing.T) {
+	t.Parallel()
+	key := digest.FromString("evidence-map-call-key")
+	for _, named := range []bool{true, false} {
+		sr, span := evidenceTestRecordingSpan(t)
+		ev := &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, MissUnknownInputIndex: -1}
+		if named {
+			ev.CallKey = key
+		}
+		span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, ev, nil)...)
+		got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+		if named {
+			assert.Equal(t, key.String(), got[telemetryattrs.CacheCallKeyAttr])
+		} else {
+			_, present := got[telemetryattrs.CacheCallKeyAttr]
+			assert.Assert(t, !present)
+		}
+	}
+}
+
 // A call span names its caller's recipe digest when the call has one, and
 // carries no caller attribute when it has none.
 func TestRecordCacheEvidenceMappingCaller(t *testing.T) {
@@ -264,7 +285,8 @@ func TestRecordCacheEvidenceMappingJoinedStampsNoMissFacts(t *testing.T) {
 
 // A hit on a value from the remote cache says so, with the merge's commit
 // time, route and number, and that it was the record's first use, beside
-// the lookup's own time.
+// the lookup's own time. A hit that only a digest that only finds results
+// reached says that too.
 func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 	t.Parallel()
 	sr, span := evidenceTestRecordingSpan(t)
@@ -272,7 +294,8 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 	selfDig := digest.FromString("evidence-remote-self")
 	span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
 		Outcome:               dagql.CacheOutcomeHit,
-		HitRoute:              dagql.CacheHitRouteRecipe,
+		HitRoute:              dagql.CacheHitRouteDigest,
+		HitFoundOnly:          true,
 		HitRemote:             true,
 		HitMergedAtUnixNano:   1760000000123456789,
 		HitMergedRoute:        dagql.MergeRouteDeferred,
@@ -288,7 +311,8 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 	assert.DeepEqual(t, got, map[string]string{
 		telemetryattrs.CacheContractAttr:       telemetryattrs.CacheContractV1,
 		telemetryattrs.CacheOutcomeAttr:        "hit",
-		telemetryattrs.CacheHitRouteAttr:       "recipe",
+		telemetryattrs.CacheHitRouteAttr:       "digest",
+		telemetryattrs.CacheHitFoundOnlyAttr:   "true",
 		telemetryattrs.CacheHitRemoteAttr:      "true",
 		telemetryattrs.CacheHitMergedAtAttr:    "1760000000123456789",
 		telemetryattrs.CacheHitMergedRouteAttr: "deferred",
@@ -738,9 +762,8 @@ func TestRecordCacheEvidenceMappingRemoteLookup(t *testing.T) {
 	}
 }
 
-// Adoption, and keeping a made value over a merged record, are facts of the
-// publication, so the executed call and the calls that joined it stamp them,
-// with the merge's origin when the entry was remote.
+// Adoption is a fact of the publication, so the executed call and the calls
+// that joined it stamp it, with the merge's origin when the entry was remote.
 func TestRecordCacheEvidenceMappingAdopted(t *testing.T) {
 	t.Parallel()
 	selfDig := digest.FromString("evidence-adopted-self")
@@ -779,28 +802,6 @@ func TestRecordCacheEvidenceMappingAdopted(t *testing.T) {
 		{
 			name: "hit",
 			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeHit, Adopted: true, AdoptedRemote: true},
-			want: map[string]string{telemetryattrs.CacheOutcomeAttr: "hit"},
-		},
-		{
-			name: "executed, kept over a merged record",
-			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, KeptOverRemote: true, KeptOverRemoteMergedAtUnixNano: 1760000000123456789},
-			want: map[string]string{
-				telemetryattrs.CacheOutcomeAttr:                "executed",
-				telemetryattrs.CacheKeptOverRemoteAttr:         "true",
-				telemetryattrs.CacheKeptOverRemoteMergedAtAttr: "1760000000123456789",
-			},
-		},
-		{
-			name: "joined, kept over a merged record after a restart",
-			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeJoined, KeptOverRemote: true},
-			want: map[string]string{
-				telemetryattrs.CacheOutcomeAttr:        "joined",
-				telemetryattrs.CacheKeptOverRemoteAttr: "true",
-			},
-		},
-		{
-			name: "hit, kept",
-			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeHit, KeptOverRemote: true},
 			want: map[string]string{telemetryattrs.CacheOutcomeAttr: "hit"},
 		},
 	} {

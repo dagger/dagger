@@ -382,6 +382,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("cwd").Doc("The workspace directory, from the repository's root."),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().
+			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			View(AllVersion).
@@ -541,6 +542,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().
+			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`The filesystem tree at this commit.`).
@@ -1772,15 +1774,15 @@ func (s *gitSchema) bundleFile(
 		if err != nil {
 			return inst, fmt.Errorf("load git bundle base: %w", err)
 		}
-		parentDigest, err := parent.RecipeDigest(ctx)
+		parentValue, err := dagql.ValueDigest(ctx, parent)
 		if err != nil {
 			return inst, fmt.Errorf("read git bundle repository identity: %w", err)
 		}
-		baseDigest, err := loaded.Self().Repo.RecipeDigest(ctx)
+		baseValue, err := dagql.ValueDigest(ctx, loaded.Self().Repo)
 		if err != nil {
 			return inst, fmt.Errorf("read git bundle base repository identity: %w", err)
 		}
-		if parentDigest != baseDigest {
+		if parentValue != baseValue {
 			return inst, fmt.Errorf("git bundle base must belong to the bundled repository")
 		}
 		base = loaded.Self()
@@ -2364,7 +2366,7 @@ func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, 
 		}
 		return inputs, nil
 	}
-	dirDgst, err := local.Directory.ContentPreferredDigest(ctx)
+	dirDgst, err := dagql.HeldDigest(ctx, local.Directory)
 	if err != nil {
 		return nil, err
 	}
@@ -3041,6 +3043,31 @@ func (s *gitSchema) commitTreeCacheKey(ctx context.Context, parent dagql.ObjectR
 // cache counts it as the same, and so does this.
 func gitTreeFollowsFromInputs(keepsGitDir bool, depth int, includeTags bool) bool {
 	return !keepsGitDir || (depth > 0 && !includeTags)
+}
+
+// gitTreeIDMayDiffer reports whether a tree call written from id may be one
+// canonicalGitTreeArgs withdraws the declaration from
+// (dagql.FieldSpec.FollowsWithdrawn). The ID doesn't say whether the repository
+// keeps .git, so it is taken to: a call over one that doesn't has neither depth
+// nor includeTags left in its ID.
+func gitTreeIDMayDiffer(id *call.ID) bool {
+	discardGitDir, depth, includeTags := false, int64(1), false
+	for _, arg := range id.Args() {
+		switch value := arg.Value().(type) {
+		case *call.LiteralBool:
+			switch arg.Name() {
+			case "discardGitDir":
+				discardGitDir = value.Value()
+			case "includeTags":
+				includeTags = value.Value()
+			}
+		case *call.LiteralInt:
+			if arg.Name() == "depth" {
+				depth = value.Value()
+			}
+		}
+	}
+	return !gitTreeFollowsFromInputs(!discardGitDir, int(depth), includeTags)
 }
 
 func canonicalGitTreeArgs(req *dagql.CallRequest, repoDiscardsGitDir, discardGitDir bool, depth int, includeTags bool) {

@@ -5,15 +5,17 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // borrowedResultsKey carries the borrowedResults of the call whose resolver
 // runs under a context.
 type borrowedResultsKey struct{}
 
-// borrowedResults are the results through which a call's resolver borrowed
-// session resources that its call's inputs don't name
-// (RequireSessionResourcesOf).
+// borrowedResults is what a call's resolver reports of its run that the call's
+// inputs don't name: the results through which it borrowed session resources
+// (RequireSessionResourcesOf), and whether it computed over a mixed run
+// (NoteOverMixedRun).
 type borrowedResults struct {
 	mu      sync.Mutex
 	results []*sharedResult
@@ -21,6 +23,12 @@ type borrowedResults struct {
 	// resolver borrows learns what its result now requires while it goes on. Set
 	// before the resolver runs.
 	onBorrow func()
+	// overMixed is read once the resolver has returned.
+	overMixed atomic.Bool
+}
+
+func (b *borrowedResults) sawMixed() bool {
+	return b != nil && b.overMixed.Load()
 }
 
 func (b *borrowedResults) load() []*sharedResult {

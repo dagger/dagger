@@ -404,6 +404,9 @@ type callReads struct {
 	// returned. A call that joined the call never ran it: if it is released, it
 	// makes the call itself, into the same callReads.
 	reuseDeclined bool
+	// overMixed is whether the run of the call computed over a mixed run
+	// (cache_mixed_run.go), which every call that took its outcome learns.
+	overMixed bool
 }
 
 // callMarks are what the call's planning, and its resolver when it is not
@@ -669,9 +672,9 @@ func resultCallRefIDs(ref *ResultCallRef) [2]sharedResultID {
 // ResultOfRef is the result of the cache that a reference of a call request
 // names, such as its receiver or an argument, loaded for the session of ctx
 // on srv. A hook uses it to give the inputs of a call that are results
-// (ReadPlanCall). It is the result of the reference itself, and not of the
-// class's pick for its number: the collector finds a slot by the number the
-// call's reference resolved to (nameAs), and a second pick can differ.
+// (ReadPlanCall). It is the result of the reference itself, and never one
+// standing in for its number: the collector finds a slot by the number the
+// call's reference resolved to (nameAs), and a second load can differ.
 func ResultOfRef(ctx context.Context, srv *Server, ref *ResultCallRef) (AnyResult, error) {
 	id := resultCallRefID(ref)
 	if id == 0 {
@@ -996,7 +999,7 @@ func (c *Cache) standaloneReadRef(ctx context.Context, rc *ReadCollector, ref *R
 	if err := c.checkReachesNoPlace(rc, frame); err != nil {
 		return nil, err
 	}
-	recipe, err := frame.recipeID(ctx, c)
+	recipe, err := frame.recipeIDAlone(ctx, c)
 	if err != nil {
 		return nil, err
 	}
@@ -1699,11 +1702,10 @@ func (rc *ReadCollector) setStandingLocked(id sharedResultID, st readStanding) {
 
 // handThrough gives the result a call that hands a handle through returned the
 // standing of the result its ID named. A function loads a result from an ID it
-// was given, and is handed the result of the ID's class that the cache picks,
-// which is the one the ID named only when no older result of the class
-// can be served: what it reads through that result is a read through the one
-// it named. A result the plan holds in another way already is two things, and
-// the function has no record.
+// was given, and where that one can't be served is handed one that stands in
+// for it (canonicalEquivalentSharedResultLocked): what it reads through that
+// result is a read through the one it named. A result the plan holds in
+// another way already is two things, and the function has no record.
 func (rc *ReadCollector) handThrough(req *CallRequest, to *sharedResult) {
 	var from readStanding
 	rc.mu.Lock()
@@ -2141,6 +2143,16 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	rc := oc.readCollector
 	switch {
 	case rc == nil:
+	case oc.overMixed:
+		// What the function computed over a mixed run is its session's own,
+		// which no call of another session is given.
+		slog.Debug("a module function's call leaves no read record: it computed over a mixed run", "field", rc.field)
+		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedBoundToSession}
+	case oc.adopted:
+		// The function that ran lost the race for the entry, which holds
+		// another run's value: what this one read says nothing of that value.
+		// The records the entry has stay.
+		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedAdopted}
 	case oc.readServed != nil:
 		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
 	case oc.persistDecline.isReuseDeclined():
@@ -2233,7 +2245,7 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	if c.resultsByID[target.id] != target {
 		return readUnrecorded{}, nil, 0
 	}
-	pin := c.pinDigestsLocked(slices.Concat(rc.nonRev, answers))
+	pin := c.pinDigestsLocked(ctx, slices.Concat(rc.nonRev, answers))
 	defer c.unpinLocked(pin)
 	classes := c.graph.Pinned(pin, nil)
 	term, evicted, err := c.indexReadRecordLocked(ReadRecord{
@@ -2245,7 +2257,7 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		// The target is the call's own entry when its key is the call's: a
 		// call another call's entry answered, or one that returned an entry
 		// of another call, has a key of its own.
-		OwnCall: slices.Contains(target.recipeKeys, rc.key),
+		OwnCall: c.currentEntryForRecipeLocked(rc.key) == target,
 	}, target, time.Now().UnixNano())
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)

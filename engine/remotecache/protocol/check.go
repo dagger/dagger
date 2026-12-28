@@ -31,8 +31,8 @@ func CheckHeldOutputs(outputs []Output, parts RecordParts) string {
 }
 
 // checkHeldPart checks a part an export puts on a held row against the
-// store's own copy of that part, the row's recipe's current entry's. The row's
-// recipe is the copy's, so the two are interchangeable: a part the row says is
+// store's own copy of that part, that of the entry the row names. The row's
+// value is the copy's, so the two are interchangeable: a part the row says is
 // pending is held by a copy that has it completed, which holds everything still
 // to come of it, as long as the row puts nothing on it to store. Every other
 // part is checked as an engine checks a bundle's output against its own record:

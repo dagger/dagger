@@ -74,7 +74,7 @@ func attachDirectoryChild(t *testing.T, ctx context.Context, cache *dagql.Cache,
 	t.Helper()
 	id, err := cache.PersistedResultID(parent)
 	require.NoError(t, err)
-	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Receiver: &dagql.ResultCallRef{ResultID: id}, Type: dagql.NewResultCallType(value.Type())}
+	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Receiver: &dagql.ResultCallRef{ResultID: id}, Type: dagql.NewResultCallType(value.Type()), FollowsFromInputs: true}
 	result, err := cache.GetOrInitCall(ctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) { return dagql.NewObjectResultForCall(value, srv, frame) })
 	require.NoError(t, err)
 	return result.(dagql.ObjectResult[*Directory])

@@ -3,7 +3,8 @@ package dagql
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log/slog"
+	"maps"
 	"slices"
 
 	"github.com/dagger/dagger/dagql/egraph"
@@ -11,19 +12,16 @@ import (
 )
 
 // A cache has at most one current entry per call key (K, cache_value_digest.go):
-// the entry that entriesByRecipe names. A computed entry is indexed under the
-// key of its stored call frame when it registers, and boot restore indexes the
-// restored entries that were indexed when they were saved. When a computation
-// finishes and its key already has a current entry, publication does not
+// the entry that the e-graph says is (egraph.Graph.Current). A computed entry is
+// indexed under the key of its stored call frame when it registers, and boot
+// restore indexes the restored entries as they were when they were saved. When a
+// computation finishes and its key already has a current entry, publication does not
 // register a second one (initCompletedResult):
 //   - a live entry is adopted, and the new value is released (D1), when the
 //     publishing session covers the entry's session-resource requirements. A
 //     late explicit dependency can raise those without changing the recipe;
 //     a session that does not cover them registers its value beside the
 //     current entry, not indexed, and its lookups hit that value afterwards;
-//   - a list item read adopts only the item its list recorded for the
-//     position, and otherwise registers beside the current entry, not
-//     indexed (cache_list_items.go);
 //   - an entry whose dependency attachment is still open is waited on, then
 //     decided again;
 //   - an expired entry that nothing uses takes the new value in place: it
@@ -31,16 +29,7 @@ import (
 //     goes up by one (D9);
 //   - any other expired entry is retired: it leaves the index and keeps
 //     serving its existing users only, and the new value registers as the
-//     recipe's current entry;
-//   - a live entry whose value is a Cloud merge's record expires and is
-//     taken as an expired one when the new value's content is made
-//     (freshValueMade):
-//     the engine keeps what it made, as a merge keeps an engine's value over
-//     a record of its recipe, so the order the two land in doesn't decide
-//     what the engine holds. A retired record's users that demand its
-//     content find the new value as a source of the same recipe. A new
-//     value with computation pending adopts the record, whose content can
-//     be fetched.
+//     recipe's current entry.
 //
 // "Nothing uses" an entry means no session, no other entry and no task holds
 // it (resultInUseLocked). An entry that another entry depends on is retired,
@@ -51,11 +40,23 @@ import (
 // currentEntryForRecipeLocked returns the call key's current entry, or nil.
 // Requires egraphMu.
 func (c *Cache) currentEntryForRecipeLocked(recipe digest.Digest) *sharedResult {
-	id, ok := c.entriesByRecipe[recipe]
-	if !ok {
-		return nil
-	}
-	return c.resultsByID[id]
+	return c.resultsByID[sharedResultID(c.graph.Current(recipe))]
+}
+
+// indexRecipeLocked makes res the current entry of the call with a key. Requires
+// egraphMu for writing.
+func (c *Cache) indexRecipeLocked(recipe digest.Digest, res *sharedResult) {
+	id, nowUnix := egraph.EntryID(res.id), c.clockNow().Unix()
+	c.graph.PutEntry(graphEntryLocked(res, nowUnix))
+	c.graph.SetCurrent(recipe, id, nowUnix)
+	c.noteSavedEntryLocked(res.id)
+}
+
+// unindexRecipesLocked has res be the current entry of no call. Requires egraphMu
+// for writing.
+func (c *Cache) unindexRecipesLocked(res *sharedResult) {
+	c.graph.ClearCurrent(egraph.EntryID(res.id))
+	c.noteSavedEntryLocked(res.id)
 }
 
 // resultInUseLocked reports whether anything uses res: a session that still
@@ -103,13 +104,14 @@ type replacedValue struct {
 }
 
 // replaceResultValueInPlaceLocked installs fresh's value into cur, an expired
-// entry that nothing uses (D9), or a Cloud merge's record that nothing uses and a
-// made value takes the place of. cur keeps its identity: its number, its recipe
-// index key, its retention edge, its e-graph identity and what the cache knows of
-// other caches' copies. It takes the new value, its call frame, requirements and
+// entry that nothing uses (D9). cur keeps its identity: its number, its recipe
+// index key, its retention edge, what the cache knows of other caches' copies,
+// and, if its step follows from its inputs, its e-graph identity. Any other step
+// made another value, which leaves the old one's class. It takes the new value, its call frame, requirements and
 // accounting, and whether the value came from a record: a computed value clears
-// imported, a merged record sets it with its envelope. It drops its offers, which belonged to the old value, and counts
-// the replacement of a value. The new value's expiry is set by the caller, a
+// imported, a merged record sets it with its envelope. It drops its offers, which
+// belonged to the old value, and counts the replacement of a value. The new value's
+// expiry is set by the caller, a
 // publication or a merge; the retention edge's expiry restarts from the new
 // value's, because the edge keeps the earlier of two expiries and the old one
 // has passed. Its dependency edges are forgotten here; the caller decrements
@@ -125,10 +127,8 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	// answer a call at another commit with it, and the entry is another value
 	// now: the calls that made or returned the new one record their own.
 	c.removeReadTermsOfResultLocked(cur.id)
-	// The offers belonged to the old value, and so did its place in a list's
-	// items (cache_list_items.go).
+	// The offers belonged to the old value.
 	cur.unavailableParts = nil
-	c.forgetListItemLocked(cur)
 	for _, offer := range cur.partOffersLocked() {
 		more, err := c.retirePartOfferLocked(ctx, cur, offer.held.Address)
 		queue = append(queue, more...)
@@ -143,10 +143,21 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.dependencyOwnershipRevision++
 	cur.transferRevision++
 	cur.replacements++
-	// The digests that found the old value find the new one after what was
-	// posted under them meanwhile, as they would had it an entry of its own.
-	c.graph.MoveLast(egraph.EntryID(cur.id))
+	if fresh.loadResultCall().canDiffer() || !cur.followsLocked() {
+		// Another run of a step that can differ made another value, with
+		// another V (cache_runs.go).
+		c.leaveClassLocked(cur)
+	} else {
+		// The digests that found the old value find the new one after what was
+		// posted under them meanwhile, as they would had it an entry of its own.
+		c.graph.MoveLast(egraph.EntryID(cur.id))
+	}
 	cur.merged = fresh.merged
+	cur.run = fresh.run
+	// Indexing the new value says what run it is (indexWaitResultInEgraphLocked).
+	cur.runState = entryRunNone
+	c.open.changes.Add(1)
+	delete(c.lackingParts, cur.id)
 	cur.value.Store(fresh.value.Load())
 	// A declined value never meets a retention edge here: its publication
 	// retires an entry that has one instead.
@@ -252,35 +263,20 @@ func (c *Cache) releaseReplacedDependenciesLocked(ctx context.Context, replaced 
 	return queue, rerr
 }
 
-// indexRestoredEntries indexes, under the recipe of its stored frame, every
-// restored entry that its recipe's index named when it was saved, before any
-// caller is admitted. The others are restored with their numbers and edges
-// and keep serving: a retired entry, for what depends on it, and an entry a
-// session published beside its recipe's current entry, for that session's
-// lookups. Deriving a recipe reads other entries' frames under egraphMu, so
-// the digests are derived first and indexed in one critical section.
-func (c *Cache) indexRestoredEntries(indexed map[sharedResultID]struct{}) error {
+// deriveRestoredRecipes derives the recipe digests of the restored entries' frames.
+// A load by ID compares an entry's V with another's while it holds egraphMu, where
+// none is derived (namedValueDigest). Without its recipe digest an entry only
+// stands in for no other.
+//
+// What finds an entry, and which calls it is the current entry of, came back with
+// its row (restorePostingsLocked).
+func (c *Cache) deriveRestoredRecipes() {
 	read := c.readGraphAs(workUpkeep)
-	rows := make([]*sharedResult, 0, len(indexed))
-	for id := range indexed {
-		if res := c.resultsByID[id]; res != nil {
-			rows = append(rows, res)
-		}
-	}
+	rows := slices.Collect(maps.Values(c.resultsByID))
 	read.Unlock()
-	slices.SortFunc(rows, compareSharedResults)
-	keys := make([]digest.Digest, len(rows))
-	for i, res := range rows {
-		key, err := c.nameEntry(res, res.loadResultCall())
-		if err != nil {
-			return fmt.Errorf("index restored result %d: %w", res.id, err)
+	for _, res := range rows {
+		if _, err := res.loadResultCall().deriveRecipeDigest(c); err != nil {
+			slog.Warn("cache: restored result has no recipe digest", "resultID", res.id, "error", err)
 		}
-		keys[i] = key
 	}
-	c.egraphMu.Lock()
-	defer c.egraphMu.Unlock()
-	for i, res := range rows {
-		c.indexRecipeLocked(keys[i], res)
-	}
-	return nil
 }

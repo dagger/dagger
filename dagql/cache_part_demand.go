@@ -126,7 +126,8 @@ func (res *sharedResult) lazyComplete() bool {
 //   - another result is recorded as equivalent to it, which only a row decoded
 //     from another engine's record, with its lazy evaluation not complete, no
 //     part offered and no shell, looks for (hasEquivalentLocked);
-//   - it restored a delegation of its parts, or has a part offered.
+//   - it restored a delegation of its parts, or has a part offered;
+//   - it took another entry's run.
 //
 // Without part state the answer is false. Whatever the part state, a gate that
 // is already managed answers true, and one with a group evaluating answers
@@ -145,7 +146,9 @@ func (c *Cache) partAcquisitionLocked(res AnyResult, row *sharedResult, complete
 	shell := transferShellLocked(res, row)
 	offered := row.hasPartOffersLocked()
 	equivalent := !shell && row.imported && !complete && !offered && (!write || scan())
-	noPartState := !shell && !equivalent && !offered && !row.partDelegationRestored()
+	// An entry that took another's run (cache_run_adoption.go) has its parts
+	// from that value's entries, after a restart too.
+	noPartState := !shell && !equivalent && !offered && !row.partDelegationRestored() && row.runState != entryAdopted
 	gate := row.writerGate()
 	if gate == nil {
 		if noPartState {
@@ -334,12 +337,26 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 				key, _ := partAddressKey(address)
 				gate.mu.Lock()
 				state := gate.outputs.get(key)
+				copier, copied := gate.runningCopyLocked(address.OutputPath)
 				gate.mu.Unlock()
 				if state.phase == PartOutputInstalled {
 					joinCtx, endJoin := profDemandStep(ctx, "join")
 					err := c.joinPartInstallation(joinCtx, res, state.task)
 					endJoin(err)
 					if err != nil {
+						return err
+					}
+					continue
+				}
+				if copier != nil {
+					// Nothing can be installed on a value while a body runs
+					// on it, and a copy that began before the gate was managed
+					// can still be running: wait for it, whichever part it
+					// copies. Another part's failed copy isn't this demand's.
+					joinCtx, endJoin := profDemandStep(ctx, "join")
+					err := c.joinPartInstallation(joinCtx, res, copier)
+					endJoin(err)
+					if err != nil && (context.Cause(ctx) != nil || containsPart(copied, address)) {
 						return err
 					}
 					continue
@@ -461,6 +478,12 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 					// makes it: its call runs again, once, as a miss runs it,
 					// and the value it makes is then a ready source.
 					if !ranCall {
+						if demand.waitsForDonor() {
+							if stuck := retry(partRefused("demand: a donor is busy")); stuck != nil {
+								return stuck
+							}
+							continue
+						}
 						ranCall = true
 						c.partsWithoutSource.count("call_run")
 						callCtx, endCall := profDemandStep(ctx, "call")
@@ -599,7 +622,7 @@ func (c *Cache) sourceCheckCurrentLocked(check *SourceCheck) bool {
 func (c *Cache) runLazyOperationDecision(ctx context.Context, res AnyResult, address PersistedPartAddress, route LazyOperationRoute, demand *PartDemandState) error {
 	return c.RunLazyTask(ctx, res, lazyEvaluationTaskKey(route.Group), LazyTaskSpec{Body: func(ctx context.Context) (rerr error) {
 		task := PartTaskFromContext(ctx)
-		drain, outcome, err := c.PrepareOriginal(ctx, res, route.Group, route.WriteSet, task)
+		drain, outcome, err := c.PrepareOriginal(ctx, res, route, task)
 		if err != nil {
 			return err
 		}
@@ -678,6 +701,9 @@ func (c *Cache) runLazyOperationDecision(ctx context.Context, res AnyResult, add
 				}
 				return err
 			}
+			if demand.waitsForDonor() {
+				return partRefused("decision: a donor is busy")
+			}
 			original, outcome, err := c.BeginOriginal(ctx, scan.NoSource)
 			if err != nil {
 				return err
@@ -701,10 +727,28 @@ func (c *Cache) runLazyOperationDecision(ctx context.Context, res AnyResult, add
 			if err != nil {
 				return err
 			}
-			return c.publishEvaluatedParts(ctx, res, address, produced, original, cleanup, demand)
+			if err := c.publishEvaluatedParts(ctx, res, address, produced, original, cleanup, demand); err != nil {
+				return err
+			}
+			c.noteOperationRan(ctx, res, original)
+			return nil
 		}
 		return partRefused("decision: both scans refused")
 	}})
+}
+
+// noteOperationRan records that res ran some of its step by its saved
+// operation, as ranPartsLocked records a run of its own body: an entry that
+// hadn't run holds a run from here, which the unrun entries of its call take,
+// and which running the step again would mix with (rerunsStepLocked).
+func (c *Cache) noteOperationRan(ctx context.Context, res AnyResult, original *OriginalPermit) {
+	if original.copies || len(original.group.OutputPath) != 0 {
+		return
+	}
+	completed := !pendingOwnRun(res)
+	c.lockGraphForCtx(ctx, workPart)
+	defer c.egraphMu.Unlock()
+	c.ranPartsLocked(ctx, res.cacheSharedResult(), completed)
 }
 
 // logPartWithoutSource records a part that no source could supply, which the

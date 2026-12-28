@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,8 +51,10 @@ type capturedRead struct {
 
 // capturedClass is a class of a captured term: what its digests are made from.
 type capturedClass struct {
-	// frame is the call frame of the class's lowest-numbered member that
-	// hasn't expired, if it has one.
+	// value is the V of the class's lowest-numbered member that hasn't
+	// expired, or frame its call frame where its V is the recipe digest of
+	// that.
+	value digest.Digest
 	frame *ResultCall
 	// labeled are the class's labeled digests, manifest digests first, and
 	// others, for a class no member holds, the digests it has, in order,
@@ -98,7 +101,12 @@ func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedCl
 	}
 	var class capturedClass
 	if member != nil {
-		class.frame = member.loadResultCall()
+		// The member goes by its V, which is its recipe digest where it
+		// stores none. The recipe digest of a member that stores one can be
+		// every run's of its step, which no run's class holds.
+		if class.value = member.storedValue(); class.value == "" {
+			class.frame = member.loadResultCall()
+		}
 	}
 	for _, extra := range rankedExtraDigests(c.labeledDigestsOfClassLocked(root)) {
 		class.labeled = append(class.labeled, extra.Digest.String())
@@ -114,8 +122,8 @@ func (c *Cache) captureReadClassLocked(root eqClassID, nowUnix int64) capturedCl
 	return class
 }
 
-// digests are the digests a class travels by, in this order: the recipe digest
-// of its member; the labeled digests of the class, which name a workspace read
+// digests are the digests a class travels by, in this order: the V of its
+// member; the labeled digests of the class, which name a workspace read
 // by its files before its content is known, and by its content once it is; and,
 // for a class no member holds, such as a scalar's or a lock's, the digests it
 // has. Every one is a digest the class has, which the receiver puts in a class
@@ -128,6 +136,7 @@ func (class capturedClass) digests(c *Cache) (digests []string) {
 			digests = append(digests, dig.String())
 		}
 	}
+	add(class.value, nil)
 	if class.frame != nil {
 		add(class.frame.deriveRecipeDigest(c))
 	}
@@ -326,10 +335,10 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle) (reads, returned map[uint
 // the entry a call returned: of the calls that made it when own is set, as the
 // record of a value is. A record the cache refuses is left out, with a log.
 // Requires egraphMu for writing.
-func (c *Cache) indexMergedReadLocked(target *sharedResult, read *decodedRead, own bool) {
+func (c *Cache) indexMergedReadLocked(ctx context.Context, target *sharedResult, read *decodedRead, own bool) {
 	var pins []egraph.PinID
 	for _, digests := range slices.Concat(read.nonRev, read.answers) {
-		pins = append(pins, c.pinEqualDigestsLocked(digests))
+		pins = append(pins, c.pinEqualDigestsLocked(ctx, digests))
 	}
 	defer c.unpinLocked(pins...)
 	classes := c.pinnedClassesLocked(pins)

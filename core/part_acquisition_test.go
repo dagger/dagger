@@ -392,13 +392,18 @@ func (l *partSourceLogs) into(ctx context.Context) context.Context {
 	return slog.WithLogger(ctx, slog.New(slog.NewJSONHandler(l, nil)))
 }
 
+// text is every line captured so far.
+func (l *partSourceLogs) text() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
 // computed returns the entry and part of each part computed for want of a
 // source, in log order.
 func (l *partSourceLogs) computed(t *testing.T) []string {
 	t.Helper()
-	l.mu.Lock()
-	text := l.buf.String()
-	l.mu.Unlock()
+	text := l.text()
 	var out []string
 	for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
 		if line == "" {

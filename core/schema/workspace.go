@@ -748,7 +748,7 @@ func syntheticWorkspaceFromDirectory(
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
 
-	rootDigest, err := root.ContentPreferredDigest(ctx)
+	rootDigest, err := dagql.HeldDigest(ctx, root)
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
@@ -1411,7 +1411,7 @@ func contentKeyedFilteredRead(
 	if err != nil {
 		return dir, err
 	}
-	if call.ContentDigest() != "" {
+	if call.JoinableContentDigest() != "" {
 		return dir, nil
 	}
 	if dir.Self() == nil {
@@ -1952,7 +1952,9 @@ func repositoryReadDigest(ctx context.Context, ws *core.Workspace, files digest.
 }
 
 // repositoryWithoutHeadDigest identifies the repository a read's objects are
-// fetched from (gitRepositoryWithoutHead).
+// fetched from (gitRepositoryWithoutHead), as its call names it: which
+// repository that is, and not which run of the call. Every engine runs it
+// itself, and a read one engine made is found by another.
 func repositoryWithoutHeadDigest(ctx context.Context, repo dagql.ObjectResult[*core.GitRepository]) (digest.Digest, error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -1962,7 +1964,11 @@ func repositoryWithoutHeadDigest(ctx context.Context, repo dagql.ObjectResult[*c
 	if err != nil {
 		return "", err
 	}
-	return headless.ContentPreferredDigest(ctx)
+	call, err := headless.ResultCall()
+	if err != nil {
+		return "", err
+	}
+	return call.ContentPreferredDigest(ctx)
 }
 
 // workspaceDirectoryReadCacheKey keys a read of a directory like

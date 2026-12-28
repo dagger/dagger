@@ -380,6 +380,9 @@ func (frame *ResultCall) carriedContentPreferred() *ResultCallContentPreferred {
 type ResultCallStructuralInputRef struct {
 	Result *ResultCallRef
 	Digest digest.Digest
+	// Code marks the module the call runs, which the cache takes as code
+	// (cache_value_digest.go).
+	Code bool
 }
 
 // clone returns a deep copy of frame, with the bytes it holds recorded on it.
@@ -409,6 +412,9 @@ func (frame *ResultCall) cloneElement(nth int) *ResultCall {
 	cp.Nth = int64(nth)
 	// An item is read out of the list's value (FieldSpec.FollowsFromInputs).
 	cp.FollowsFromInputs = true
+	// The list's extra digests name the list. The walk counted them.
+	memo.bytes -= int64(cap(cp.ExtraDigests))*extraDigestBytes + extraDigestStringBytes(cp.ExtraDigests)
+	cp.ExtraDigests = nil
 	if cp.Type != nil {
 		// The walk counted the list's type, which the element's frame has no
 		// node for.
@@ -503,6 +509,20 @@ func (frame *ResultCall) fork() *ResultCall {
 	fork.nodes = frame.nodes
 	fork.ownBytes.Store(fork.forkBytes())
 	return fork
+}
+
+// forkItem is fork for the call of the nth (1-based) item of the list frame
+// records, with the list's type and receiver for the caller to set. The list's
+// extra digests name the list: an item found or posted by one would be taken
+// for it.
+func (frame *ResultCall) forkItem(nth int) *ResultCall {
+	item := frame.fork()
+	item.Nth = int64(nth)
+	// An item is read out of the list's value (FieldSpec.FollowsFromInputs).
+	item.FollowsFromInputs = true
+	item.ExtraDigests = nil
+	item.ownBytes.Store(item.forkBytes())
+	return item
 }
 
 func (frame *ResultCall) RecipeDigest(ctx context.Context) (digest.Digest, error) {
@@ -654,6 +674,9 @@ func (frame *ResultCall) RecipeID(ctx context.Context) (*call.ID, error) {
 type recipeIDMemo struct {
 	byResult map[sharedResultID]*call.ID
 	byFrame  map[*ResultCall]*call.ID
+	// byRecipeAlone makes IDs that name no value (call.ExtraDigestLabelValue),
+	// for what goes by the recipe: how a call was asked, whatever answered it.
+	byRecipeAlone bool
 }
 
 func newRecipeIDMemo() *recipeIDMemo {
@@ -665,6 +688,13 @@ func newRecipeIDMemo() *recipeIDMemo {
 
 func (frame *ResultCall) recipeID(ctx context.Context, c *Cache) (*call.ID, error) {
 	return frame.recipeIDWithVisiting(ctx, c, map[sharedResultID]struct{}{}, newRecipeIDMemo())
+}
+
+// recipeIDAlone is recipeID without the values its calls were taken over.
+func (frame *ResultCall) recipeIDAlone(ctx context.Context, c *Cache) (*call.ID, error) {
+	memo := newRecipeIDMemo()
+	memo.byRecipeAlone = true
+	return frame.recipeIDWithVisiting(ctx, c, map[sharedResultID]struct{}{}, memo)
 }
 
 func (frame *ResultCall) CallPB(ctx context.Context) (*callpbv1.Call, error) {
@@ -718,15 +748,7 @@ func (frame *ResultCall) callPB(c *Cache) (*callpbv1.Call, error) {
 			Pin:        frame.Module.Pin,
 		}
 	}
-	for _, extra := range frame.ExtraDigests {
-		if extra.Digest == "" {
-			continue
-		}
-		pbCall.ExtraDigests = append(pbCall.ExtraDigests, &callpbv1.ExtraDigest{
-			Digest: extra.Digest.String(),
-			Label:  extra.Label,
-		})
-	}
+	pbCall.ExtraDigests = append(pbCall.ExtraDigests, resultCallExtraDigestsPB(frame.ExtraDigests)...)
 	for _, arg := range frame.Args {
 		if arg == nil {
 			continue
@@ -752,8 +774,10 @@ func (frame *ResultCall) callPB(c *Cache) (*callpbv1.Call, error) {
 
 // RecipeCalls returns the calls of the frame's recipe DAG, root first, as
 // ToProto gathers them from the frame's RecipeID: one call per recipe digest,
-// with the effect IDs and extra digests of every occurrence merged. skip is
-// asked about every digest but the root's; a skipped digest is left out, and
+// with the effect IDs and extra digests of every occurrence merged, but
+// without the values that ID names (call.ExtraDigestLabelValue), since these
+// calls are telemetry, which goes by recipe. skip is asked about every digest
+// but the root's; a skipped digest is left out, and
 // so is whatever part of the DAG is reachable only through it. Skipped
 // subtrees are never visited, so a walk that skips what an earlier walk
 // covered costs only the frames that are new.
@@ -906,10 +930,12 @@ func (walk *recipeCallsWalk) visitLiteral(frame *ResultCall, lit *ResultCallLite
 	return nil
 }
 
+// resultCallExtraDigestsPB is a call's extra digests as telemetry sends them,
+// which goes by recipe: not the value an inline call names.
 func resultCallExtraDigestsPB(extras []call.ExtraDigest) []*callpbv1.ExtraDigest {
 	var out []*callpbv1.ExtraDigest
 	for _, extra := range extras {
-		if extra.Digest == "" {
+		if extra.Digest == "" || extra.Label == call.ExtraDigestLabelValue {
 			continue
 		}
 		out = append(out, &callpbv1.ExtraDigest{
@@ -1116,6 +1142,12 @@ func (frame *ResultCall) derivedRecipeDigest() (digest.Digest, bool, error) {
 // digest over refDigest's own rules exactly recipe identity where they agree
 // with the recipe's.
 func (frame *ResultCall) DigestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
+	return frame.digestWithInputsAndModule(refDigest, refDigest)
+}
+
+// digestWithInputsAndModule is DigestWithInputs with the module the call runs
+// taken by moduleDigestOf.
+func (frame *ResultCall) digestWithInputsAndModule(refDigest, moduleDigestOf func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return "", err
@@ -1179,7 +1211,7 @@ func (frame *ResultCall) DigestWithInputs(refDigest func(*ResultCallRef) (digest
 	h = h.WithDelim()
 
 	if frame.Module != nil && frame.Module.ResultRef != nil {
-		moduleDigest, err := refDigest(frame.Module.ResultRef)
+		moduleDigest, err := moduleDigestOf(frame.Module.ResultRef)
 		if err != nil {
 			if h != nil {
 				h.Close()
@@ -1285,7 +1317,7 @@ func (frame *ResultCall) contentPreferredDigestWithVisiting(c *Cache, visiting m
 		}
 
 		if frame.Module != nil && frame.Module.ResultRef != nil {
-			moduleDigest, err := contentPreferredDigestForResultCallRef(c, frame.Module.ResultRef, visiting)
+			moduleDigest, err := contentPreferredDigestForModuleRef(c, frame.Module.ResultRef, visiting)
 			if err != nil {
 				if h != nil {
 					h.Close()
@@ -1408,6 +1440,7 @@ func (frame *ResultCall) structuralSelfDigestAndInputRefs(c *Cache, includeImpli
 		}
 		inputRefs = append(inputRefs, ResultCallStructuralInputRef{
 			Result: frame.Module.ResultRef,
+			Code:   true,
 		})
 	}
 	h = h.WithDelim()
@@ -1463,9 +1496,13 @@ func (ref ResultCallStructuralInputRef) InputDigest(ctx context.Context) (digest
 	})
 }
 
-// inputValue is the digest the cache takes the input by: the V of a result
-// (cache_value_digest.go), or the digest itself.
+// inputValue is the digest the cache takes the input by: the V of a result,
+// the code digest of the module the call runs (cache_value_digest.go), or the
+// digest itself.
 func (ref ResultCallStructuralInputRef) inputValue(c *Cache) (digest.Digest, error) {
+	if ref.Code {
+		return ref.digestBy((&keyDerivation{c: c}).codeOfRef)
+	}
 	return ref.digestBy(c.valueDigestOfRef)
 }
 
@@ -1578,6 +1615,10 @@ func recipeDigestForResultCallRef(c *Cache, ref *ResultCallRef, visiting map[sha
 }
 
 func contentPreferredDigestForCachedResult(c *Cache, resultID sharedResultID, visiting map[sharedResultID]struct{}) (digest.Digest, error) {
+	return preferredDigestOfCachedResult(c, resultID, visiting, false)
+}
+
+func preferredDigestOfCachedResult(c *Cache, resultID sharedResultID, visiting map[sharedResultID]struct{}, asCode bool) (digest.Digest, error) {
 	if resultID == 0 {
 		return "", fmt.Errorf("missing result ref")
 	}
@@ -1600,6 +1641,9 @@ func contentPreferredDigestForCachedResult(c *Cache, resultID sharedResultID, vi
 	if frame == nil {
 		return "", fmt.Errorf("missing result call frame for shared result %d", resultID)
 	}
+	if value, ok, err := refValueApart(c, res, frame, asCode); ok || err != nil {
+		return value, err
+	}
 
 	visiting[resultID] = struct{}{}
 	defer delete(visiting, resultID)
@@ -1607,17 +1651,35 @@ func contentPreferredDigestForCachedResult(c *Cache, resultID sharedResultID, vi
 	return frame.contentPreferredDigestWithVisiting(c, visiting)
 }
 
+// contentPreferredDigestForResultCallRef is what a frame counts a receiver or
+// an argument by.
 func contentPreferredDigestForResultCallRef(c *Cache, ref *ResultCallRef, visiting map[sharedResultID]struct{}) (digest.Digest, error) {
+	return preferredDigestOfRef(c, ref, visiting, false)
+}
+
+// contentPreferredDigestForModuleRef is what a frame counts the module whose
+// code its call runs by.
+func contentPreferredDigestForModuleRef(c *Cache, ref *ResultCallRef, visiting map[sharedResultID]struct{}) (digest.Digest, error) {
+	return preferredDigestOfRef(c, ref, visiting, true)
+}
+
+func preferredDigestOfRef(c *Cache, ref *ResultCallRef, visiting map[sharedResultID]struct{}, asCode bool) (digest.Digest, error) {
 	if err := ref.Validate(); err != nil {
 		return "", err
 	}
 	if ref.Call != nil {
+		if !asCode && ref.Call.findsOnlyContent() {
+			return c.callKey(ref.Call)
+		}
 		return ref.Call.contentPreferredDigestWithVisiting(c, visiting)
 	}
 	if frame := ref.loadSharedCall(); frame != nil {
+		if value, ok, err := refValueApart(c, ref.shared, frame, asCode); ok || err != nil {
+			return value, err
+		}
 		return frame.contentPreferredDigestWithVisiting(c, visiting)
 	}
-	return contentPreferredDigestForCachedResult(c, sharedResultID(ref.ResultID), visiting)
+	return preferredDigestOfCachedResult(c, sharedResultID(ref.ResultID), visiting, asCode)
 }
 
 func appendResultCallTypeBytes(h *hashutil.Hasher, typ *ResultCallType) *hashutil.Hasher {
@@ -1995,11 +2057,30 @@ func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, vis
 	if rebuilt == nil {
 		return nil, fmt.Errorf("rebuild recipe ID: append returned nil")
 	}
+	byRecipeAlone := memo != nil && memo.byRecipeAlone
 	for _, extra := range frame.ExtraDigests {
-		if extra.Digest == "" {
+		if extra.Digest == "" || byRecipeAlone && extra.Label == call.ExtraDigestLabelValue {
 			continue
 		}
 		rebuilt = rebuilt.With(call.WithExtraDigest(extra))
+	}
+	// An ID keeps one call for a recipe digest, so a call over values apart
+	// from their recipes names its K, which tells them apart, unless it was
+	// written inline with the value it names. An entry's own V takes its place
+	// (resolveRefRecipeID, Result.RecipeID). Without a cache, every call
+	// referred to is inline, and nothing is apart.
+	if c != nil && !byRecipeAlone && valueOfExtras(frame.ExtraDigests) == "" {
+		recipe, err := frame.deriveRecipeDigest(c)
+		if err != nil {
+			return nil, fmt.Errorf("rebuild recipe ID: %w", err)
+		}
+		key, err := c.callKey(frame)
+		if err != nil {
+			return nil, fmt.Errorf("rebuild recipe ID: %w", err)
+		}
+		if key != recipe {
+			rebuilt = rebuilt.With(call.WithValueDigest(key))
+		}
 	}
 	if memo != nil {
 		memo.byFrame[frame] = rebuilt
@@ -2039,6 +2120,11 @@ func (frame *ResultCall) resolveRefRecipeID(ctx context.Context, c *Cache, ref *
 	id, err := refFrame.recipeIDWithVisiting(ctx, c, visiting, memo)
 	if err != nil {
 		return nil, err
+	}
+	if memo == nil || !memo.byRecipeAlone {
+		if name := c.nameOfRef(ref); name != nil && name.v != "" {
+			id = id.With(call.WithValueDigest(name.v))
+		}
 	}
 	if memo != nil {
 		memo.byResult[refID] = id

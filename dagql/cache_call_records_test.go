@@ -25,7 +25,7 @@ type callRecordTest struct {
 // callRecordTestFrame is a call of field returning a transferred test value,
 // which has a part that a store can have the layers of.
 func callRecordTestFrame(field string) *ResultCall {
-	return &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType((&transferTestValue{}).Type())}
+	return &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType((&transferTestValue{}).Type()), FollowsFromInputs: true}
 }
 
 func newCallRecordTest(t *testing.T) *callRecordTest {
@@ -54,9 +54,7 @@ func newCallRecordTestOf(t *testing.T, frame *ResultCall) *callRecordTest {
 // if the span has it for a store to keep, and with expiry.
 func (test *callRecordTest) span(t *testing.T, withCall bool, expiresAtUnix int64) testStoreRow {
 	t.Helper()
-	recipe, err := test.inner.cacheSharedResult().loadResultCall().deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	row := testStoreRowOf(t, test.producer, recipe, test.frame)
+	row := testStoreRowOf(t, test.producer, test.inner, test.frame)
 	row.ExpiresAtUnix = expiresAtUnix
 	if !withCall {
 		row.Call = nil
@@ -365,7 +363,7 @@ func TestCallRecordExpiresOnAnEntryTheEngineHad(t *testing.T) {
 				bundle = test.store.bundleFor([]uint64{test.number}, test.number)
 			}
 			require.Len(t, bundle.Calls, 1)
-			require.Equal(t, held, bundle.Rows[0].Held != "")
+			require.Equal(t, held, bundle.Rows[0].Held != nil)
 			_, err = fresh.MergeValues(freshCtx, CloudCacheID, bundle)
 			require.NoError(t, err)
 			before, err := fresh.GetOrInitCall(freshCtx, "test-session", srv,
@@ -493,7 +491,7 @@ func TestAPreparedMergeKeepsNoListOfItsInput(t *testing.T) {
 	bundle.Calls = []TransferredCall{{
 		Value:  bundle.Rows[0].Ordinal,
 		Self:   name("self"),
-		Recipe: name("recipe"),
+		Key:    name("recipe"),
 		Inputs: []int{1},
 		Extras: []call.ExtraDigest{{Digest: name("extra"), Label: call.ExtraDigestLabelContent}},
 	}}

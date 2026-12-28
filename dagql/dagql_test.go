@@ -1143,19 +1143,19 @@ func TestIDsDoNotContainSensitiveValues(t *testing.T) {
 			Password string `sensitive:"true"`
 		}) (*points.Point, error) {
 			return self, nil
-		}),
+		}).FollowsFromInputs(),
 		dagql.Func("loginTagFalse", func(ctx context.Context, self *points.Point, _ struct {
 			Password string `sensitive:"false"`
 		}) (*points.Point, error) {
 			return self, nil
-		}),
+		}).FollowsFromInputs(),
 		dagql.Func("loginChain", func(ctx context.Context, self *points.Point, _ struct {
 			Password string
 		}) (*points.Point, error) {
 			return self, nil
 		}).Args(
 			dagql.Arg("password").Sensitive(),
-		),
+		).FollowsFromInputs(),
 	}.Install(srv)
 
 	var point dagql.ObjectResult[*points.Point]

@@ -302,6 +302,18 @@ func (h *serveHook) Rebind(context.Context, *ReadPlanCall, ReadReturn, AnyResult
 	return nil, errors.New("the hook rebuilds nothing")
 }
 
+// serveFields declares that the fields standing for the engine's own follow
+// from their inputs. Those standing for a module's, which have a plan hook,
+// can differ.
+func serveFields[T Typed](fields Fields[T]) Fields[T] {
+	for i := range fields {
+		if fields[i].Spec.ReadMetadata.PlanHook == nil {
+			fields[i].Spec.FollowsFromInputs = true
+		}
+	}
+	return fields
+}
+
 func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture that sets up one step after another
 	t.Helper()
 	w := &serveWorld{
@@ -535,12 +547,10 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		return asked.Unwrap().(Int), nil
 	}).WithInput(PerSessionInput)
 
-	Fields[cacheTestQuery]{
+	serveFields(Fields[cacheTestQuery]{
 		current,
 		workspace,
 		pin,
-		asksPlain,
-		viaSession,
 		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
 			return commitOf(ctx, int(args.N))
 		}),
@@ -560,7 +570,10 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			}
 			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1, dependencyResults: []AnyResult{leaf}})
 		}),
-	}.Install(w.srv)
+	}).Install(w.srv)
+	// Every run of these gives another answer, so neither follows from its
+	// inputs.
+	Fields[cacheTestQuery]{asksPlain, viaSession}.Install(w.srv)
 
 	sub := NodeFunc("sub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ pathed) (Result[*cacheTestObject], error) {
 		w.hold("sub")
@@ -705,7 +718,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 	})
 	gridKids.Spec.Type = DynamicResultArrayOutput{Elem: DynamicResultArrayOutput{Elem: &cacheTestObject{}}}
 
-	Fields[*cacheTestObject]{
+	serveFields(Fields[*cacheTestObject]{
 		manifested,
 		manifestedObj,
 		// functions that return a list of strings, a list of them, and a
@@ -1307,7 +1320,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			}
 			return NewInt(run*1000000 + p*10000 + int(child.Unwrap().(Int))), nil
 		})),
-	}.Install(w.srv)
+	}).Install(w.srv)
 	return w
 }
 

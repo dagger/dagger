@@ -8,6 +8,10 @@ type LazyOperationRoute struct {
 	HasLazyOperation bool
 	NeedsMetadata    bool
 	Delegation       *PartDelegation
+	// Copies marks a group that runs none of the value's step, as a body
+	// PartHost.RunCopy runs does: it copies parts the value has from
+	// elsewhere.
+	Copies bool
 }
 
 // PartDelegation authorizes one unchanged part from the exact recorded parent.

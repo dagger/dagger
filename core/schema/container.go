@@ -2650,7 +2650,7 @@ func (s *containerSchema) withVolatileVariable(ctx context.Context, parent dagql
 		return inst, fmt.Errorf("record volatile variable %q: %w", args.Name, err)
 	}
 
-	parentDig, err := parent.ContentPreferredDigest(ctx)
+	parentDig, err := dagql.HeldDigest(ctx, parent)
 	if err != nil {
 		return inst, err
 	}
@@ -3284,7 +3284,7 @@ func (s *containerSchema) withMountedPathDockerfileCompat(ctx context.Context, p
 	// A taught content digest is a global alias for the result's cache identity,
 	// so it must still include everything that distinguishes this container:
 	// the parent it was built from and the target/readOnly mount config.
-	parentDgst, err := parent.ContentPreferredDigest(ctx)
+	parentDgst, err := dagql.HeldDigest(ctx, parent)
 	if err != nil {
 		return inst, fmt.Errorf("failed to content hash dockerfile bind mount: parent digest: %w", err)
 	}
@@ -4231,7 +4231,7 @@ func (s *containerSchema) withDirectory(ctx context.Context, parent dagql.Object
 	if srcDgst == "" {
 		return inst, nil
 	}
-	parentDgst, err := parent.ContentPreferredDigest(ctx)
+	parentDgst, err := dagql.HeldDigest(ctx, parent)
 	if err != nil {
 		return inst, fmt.Errorf("container withDirectory: parent digest: %w", err)
 	}
@@ -5094,11 +5094,7 @@ func (s *containerSchema) layer(
 	if err := evaluateContainerImageParts(ctx, cache, parent); err != nil {
 		return inst, err
 	}
-	parentDigest, err := parent.RecipeDigest(ctx)
-	if err != nil {
-		return inst, err
-	}
-	f, err := parent.Self().Layer(ctx, parentDigest, args.ForcedCompression.Value, args.MediaTypes, args.ID)
+	f, err := core.ContainerLayer(ctx, parent, args.ForcedCompression.Value, args.MediaTypes, args.ID)
 	if err != nil {
 		return inst, err
 	}

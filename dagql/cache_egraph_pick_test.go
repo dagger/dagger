@@ -23,15 +23,16 @@ func newPickTest(t *testing.T) *pickTest {
 // gave is that a call of a field gave res, or a new result if that is nil.
 func (p *pickTest) gave(field string, res *sharedResult, extras ...call.ExtraDigest) *sharedResult {
 	p.Helper()
-	recipe := cacheTestCallDigest(cacheTestIntCall(field, extras...))
+	frame := cacheTestIntCall(field, extras...)
+	recipe := cacheTestCallDigest(frame)
 	p.c.egraphMu.Lock()
 	defer p.c.egraphMu.Unlock()
 	if res == nil {
 		p.c.initEgraphLocked()
-		res = &sharedResult{id: p.c.takeResultIDs(1), hasValue: true}
+		res = &sharedResult{id: p.c.takeResultIDs(1), hasValue: true, resultCall: frame}
 		p.c.putResultLocked(res)
 	}
-	p.c.teachGraphLocked(res, graphCall(recipe, extras, digest.FromString(field), nil, nil))
+	p.c.teachGraphLocked(p.Context(), res, graphCall(recipe, extras, digest.FromString(field), nil, nil, false))
 	return res
 }
 
@@ -90,7 +91,7 @@ func TestALookupTakesAReplacedValueLast(t *testing.T) {
 
 	p.c.egraphMu.Lock()
 	replaced.expiresAtUnix = 1
-	_, _, err := p.c.replaceResultValueInPlaceLocked(t.Context(), replaced, &sharedResult{hasValue: true}, 0)
+	_, _, err := p.c.replaceResultValueInPlaceLocked(t.Context(), replaced, &sharedResult{hasValue: true, resultCall: cacheTestIntCall("a")}, 0)
 	p.c.egraphMu.Unlock()
 	require.NoError(t, err)
 	id, _ = p.pick("k")
@@ -119,7 +120,7 @@ func TestAResultEqualToTheRecipeIsTaughtTheCall(t *testing.T) {
 		t.Helper()
 		p.c.egraphMu.Lock()
 		defer p.c.egraphMu.Unlock()
-		res, hit, _, needsWrite, err := p.c.lookupCacheForRequestLocked(t.Context(), "session", &CallRequest{ResultCall: frame}, recipe, self, nil, nil, readOnly)
+		res, hit, _, needsWrite, err := p.c.lookupCacheForRequestLocked(t.Context(), "session", &CallRequest{ResultCall: frame}, recipe, "", self, nil, nil, readOnly)
 		require.NoError(t, err)
 		require.NotEqual(t, hit, needsWrite)
 		if !hit {

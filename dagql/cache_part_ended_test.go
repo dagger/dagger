@@ -25,7 +25,7 @@ func endedGroupPublish(t *testing.T, installed bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return c.RunLazyTask(ctx, receiver, "lazy:ended", LazyTaskSpec{Body: func(ctx context.Context) error {
-		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 		if err != nil {
 			return err
 		}

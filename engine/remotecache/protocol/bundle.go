@@ -61,8 +61,8 @@ type Row[R any] struct {
 	// the operation nor downloads a part. An engine never sets it.
 	Completed     bool  `json:"completed,omitempty"`
 	ExpiresAtUnix int64 `json:"expiresAtUnix,omitempty"`
-	// Held, when set, makes this a held row: the recipient's own value of
-	// this recipe stands for the row, which carries no record, nor what goes
+	// Held, when set, makes this a held row: the recipient's own entry that
+	// Held names stands for the row, which carries no record, nor what goes
 	// with one. Number, Replacements and ExpiresAtUnix still describe the
 	// sending entry, and other rows name it as they name any other. A held
 	// row stands for its closure, but its Deps can name rows below it
@@ -70,7 +70,26 @@ type Row[R any] struct {
 	// on it; the recipient checks such an output against its own copy of the
 	// row. The Cloud sends held rows to an engine, with no dependencies and
 	// no outputs, and an engine sends them to the Cloud in an export.
-	Held digest.Digest `json:"held,omitempty"`
+	Held *HeldRow `json:"held,omitempty"`
+	// Run names the run that made the value, on the record of a step that can
+	// differ, once any of the step has run: its own, or the one that the entry
+	// took. Records that name one run are of one execution. A held row names
+	// none, nor does the record of a step that follows from its inputs.
+	//
+	// What a missing name says of such a step depends on who sends the row:
+	//
+	//   - An engine: the step hasn't run there. Its entry still has a V, and
+	//     About.Key and Adoption.Was of the rows above are taken over it:
+	//     RunName{Hello.CacheID, Number, Replacements}.Value(). It stands for the
+	//     sender's own entry alone, so no two engines' records share it.
+	//   - The Cloud: it has no run of the step, or it knows one and withholds it,
+	//     as when it can't send all of the run's files. Either way the recipient
+	//     takes the row as one of a step that hasn't run.
+	Run *RunName `json:"run,omitempty"`
+	// RunOfImage says that Run is an engine image's: the image of the engine
+	// that first exported it shipped the result, so no export carries the run's
+	// files. The mark stays with the run in every cache that the record reaches.
+	RunOfImage bool `json:"runOfImage,omitempty"`
 	// About is, on a value an engine sends the Cloud, what the Cloud reads of
 	// the value's call. The Cloud sends none, since an engine learns it from
 	// the record. A held row has none.
@@ -99,16 +118,36 @@ type Row[R any] struct {
 	ReturnedReads []Read `json:"returnedReads,omitempty"`
 }
 
+// HeldRow names the recipient's entry that stands for a held row. A sender that
+// knows the recipient's own entry names it by Number and Replacements, its
+// replacement count there. Otherwise it names, by V, the value of its own entry,
+// and the recipient finds one that holds it.
+type HeldRow struct {
+	V            digest.Digest `json:"v,omitempty"`
+	Number       uint64        `json:"number,omitempty"`
+	Replacements uint64        `json:"replacements,omitempty"`
+	// Unbound says that the sending engine's entry is unbound, which V doesn't
+	// tell. Only an engine's export sets it: an engine knows the state of an
+	// entry of its own that the Cloud names.
+	Unbound bool `json:"unbound,omitempty"`
+}
+
 // About is what a cache that doesn't read records has to know of a value's
 // call: which call it is, as a cache that merges the record learns it.
 type About struct {
 	// Recipe is the call's recipe digest.
 	Recipe digest.Digest `json:"recipe"`
+	// Key is the call's K, if it isn't Recipe.
+	Key digest.Digest `json:"key,omitempty"`
+	// FollowsFromInputs says that every run of the call's step gives the same
+	// value. A step that doesn't say so can differ.
+	FollowsFromInputs bool `json:"followsFromInputs,omitempty"`
 	// Self and Inputs are the call's term: its self digest, and its inputs in
 	// order.
 	Self   digest.Digest `json:"self,omitempty"`
 	Inputs []Input       `json:"inputs,omitempty"`
-	// Extras are the value's other digests.
+	// Extras are the value's other digests, and those that only find it
+	// (FindsOnly).
 	Extras []ExtraDigest `json:"extras,omitempty"`
 	// Field and Type name the call and the type it returns, for a report of the
 	// cache to show.
@@ -117,21 +156,33 @@ type About struct {
 	// Imported says that the engine didn't compute the value: it got the
 	// record from another cache.
 	Imported bool `json:"imported,omitempty"`
+	// HoldsNoValue says that the record holds nothing that a run computed: it is
+	// of an object that is still to be made, and an engine that gets it makes the
+	// object from the entries it has below it. So the record can go to an engine
+	// without the run that is below it here. Any other record holds a value, and
+	// stands beside the files of that run alone. A record that doesn't say so
+	// holds one.
+	HoldsNoValue bool `json:"holdsNoValue,omitempty"`
 }
 
 // Input is an input of a call: its digest, and whether it is a result, not only
-// a digest.
+// a digest. The digest of a result is its V.
 type Input struct {
 	Digest digest.Digest `json:"digest"`
 	Result bool          `json:"result,omitempty"`
 }
 
 // RecordParts are a record's parts as its sender worked them out (Row.Parts):
-// those it proves complete and those it declares absent or pending, each
-// sorted by its key (PartAddressKey).
+// those it proves complete, those it declares absent or pending, and those of
+// either that the value's step only copies, each sorted by its key
+// (PartAddressKey).
 type RecordParts struct {
 	Complete []PersistedPartAddress `json:"complete,omitempty"`
 	Declared []DeclaredPart         `json:"declared,omitempty"`
+	// Copied are the parts that the step doesn't make, but takes from an entry
+	// below it, as it does its parent's mounts. That one of them is complete
+	// says nothing of whether the step ran.
+	Copied []PersistedPartAddress `json:"copied,omitempty"`
 	// OperationPending says that the record's operation hadn't completed when
 	// the record was made, and that Declared lists every part that the operation
 	// makes. So the operation has completed once an engine has all of them
@@ -141,9 +192,13 @@ type RecordParts struct {
 }
 
 // Ran reports whether the record proves a part complete that only a run of the
-// value's step makes, any but its metadata.
+// value's step makes: any but its metadata, and those the step only copies.
 func (p RecordParts) Ran() bool {
-	return slices.ContainsFunc(p.Complete, func(a PersistedPartAddress) bool { return a.Part != "metadata" })
+	return slices.ContainsFunc(p.Complete, func(a PersistedPartAddress) bool {
+		return a.Part != "metadata" && !slices.ContainsFunc(p.Copied, func(b PersistedPartAddress) bool {
+			return a.Part == b.Part && slices.Equal(a.OutputPath, b.OutputPath)
+		})
+	})
 }
 
 // at returns the part at an address, whose key is key: a declared one, the last
@@ -244,7 +299,7 @@ type BundleLayer struct {
 }
 
 // Call is a call that returned an existing entry, as its identity: the row of
-// the entry it returned, the call's recipe digest, its term (its self digest
+// the entry it returned, the call's K, its term (its self digest
 // and, for each of its inputs in order, the digests the input is named by)
 // and its extra digests. An input is named by the place, counted
 // from 1, of its list in the bundle's InputDigests. A list begins with the
@@ -259,7 +314,8 @@ type Call struct {
 	Value  Ordinal       `json:"value"`
 	Inputs []int         `json:"inputs,omitempty"`
 	Self   digest.Digest `json:"self,omitempty"`
-	Recipe digest.Digest `json:"recipe,omitempty"`
+	// Key is the call's K.
+	Key    digest.Digest `json:"key,omitempty"`
 	Extras []ExtraDigest `json:"extras,omitempty"`
 }
 
@@ -283,7 +339,7 @@ type Read struct {
 	// NonRev are the classes of the call's inputs that are results and do not
 	// carry the revision, and Answers those of what each of the plan's
 	// frontier steps returned, in order. Each class has the digests of a
-	// member of it: its recipe first, then its labeled digests.
+	// member of it: its V first, then its labeled digests.
 	NonRev  [][]string `json:"nonRev,omitempty"`
 	Answers [][]string `json:"answers,omitempty"`
 }

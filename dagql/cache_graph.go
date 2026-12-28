@@ -1,8 +1,12 @@
 package dagql
 
 import (
+	"context"
+	"fmt"
 	"iter"
 	"math"
+	"slices"
+	"strings"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/egraph"
@@ -36,14 +40,19 @@ func graphEntryLocked(res *sharedResult, nowUnix int64) egraph.Entry {
 	return entry
 }
 
-// graphCall is a call as the e-graph is told it. Its extra digests are of the
-// value it gave, as its recipe digest is, and they find the value too.
-func graphCall(recipe digest.Digest, extras []call.ExtraDigest, self digest.Digest, inputs []digest.Digest, provenance []egraphInputProvenanceKind) *egraph.Call {
-	out := &egraph.Call{Key: recipe, Self: self}
+// graphCall is a call as the e-graph is told it. Its extra digests find the
+// value it gave, and are of that value but for those that only find it
+// (findsOnly). So is its key, unless the call differs: unless it, or the step
+// that made the value, can give another (callCanDifferLocked).
+func graphCall(key digest.Digest, extras []call.ExtraDigest, self digest.Digest, inputs []digest.Digest, provenance []egraphInputProvenanceKind, differs bool) *egraph.Call {
+	out := &egraph.Call{Key: key, Self: self, Differs: differs}
 	for _, extra := range extras {
-		if extra.Digest != "" {
+		if extra.Digest == "" {
+			continue
+		}
+		out.Finds = append(out.Finds, extra.Digest)
+		if !findsOnly(extras, extra.Digest) {
 			out.Equal = append(out.Equal, egraph.Labeled{Digest: extra.Digest, Label: extra.Label})
-			out.Finds = append(out.Finds, extra.Digest)
 		}
 	}
 	for i, input := range inputs {
@@ -55,38 +64,74 @@ func graphCall(recipe digest.Digest, extras []call.ExtraDigest, self digest.Dige
 
 // teachGraphLocked tells the e-graph of a call that gave res, and reports
 // whether it knew less than that. Requires egraphMu for writing.
-func (c *Cache) teachGraphLocked(res *sharedResult, call *egraph.Call) bool {
+func (c *Cache) teachGraphLocked(ctx context.Context, res *sharedResult, call *egraph.Call) bool {
 	c.initEgraphLocked()
 	id, nowUnix := egraph.EntryID(res.id), c.clockNow().Unix()
 	c.graph.PutEntry(graphEntryLocked(res, nowUnix))
 	learned := c.graph.Teach(id, call, nowUnix)
-	c.rekeyReadTermsLocked()
+	c.settleGraphLocked(ctx)
 	return learned
+}
+
+// settleGraphLocked does what follows from classes that were joined: the calls
+// that are now of equal inputs, and can differ, take the run of one of them
+// (cache_run_adoption.go), which joins the classes of what they gave, until
+// there are none, and the read index follows the classes. Whatever can join
+// classes ends with it. Requires egraphMu for writing.
+func (c *Cache) settleGraphLocked(ctx context.Context) {
+	c.settleRunsLocked(ctx, c.graph.TakeCollided())
+}
+
+// settleRunsLocked is settleGraphLocked with the terms of the calls that may
+// take a run to begin with.
+func (c *Cache) settleRunsLocked(ctx context.Context, terms []egraphTermID) {
+	var adopted []*sharedResult
+	for len(terms) > 0 {
+		// Only Join writes to the graph here, so what TakeCollided returned
+		// still names terms.
+		for _, term := range terms {
+			adopted = append(adopted, c.adoptRunsLocked(ctx, term)...)
+		}
+		terms = c.graph.TakeCollided()
+	}
+	nowUnix := c.clockNow().Unix()
+	for _, res := range adopted {
+		c.graph.Teach(egraph.EntryID(res.id), &egraph.Call{Own: true, Value: res.storedValue()}, nowUnix)
+	}
+	c.rekeyReadTermsLocked()
+}
+
+// postKeyLocked has the digest of a call that res answers find it, after every
+// answer that it found before. Requires egraphMu for writing.
+func (c *Cache) postKeyLocked(ctx context.Context, res *sharedResult, key digest.Digest) {
+	if key != "" {
+		c.teachGraphLocked(ctx, res, &egraph.Call{Finds: []digest.Digest{key}})
+	}
 }
 
 // pinDigestsLocked has the classes of digests stay until they are unpinned
 // (unpinLocked), so that something can be told that uses them. Requires egraphMu
 // for writing.
-func (c *Cache) pinDigestsLocked(digests []string) egraph.PinID {
+func (c *Cache) pinDigestsLocked(ctx context.Context, digests []string) egraph.PinID {
 	c.initEgraphLocked()
 	names := make([]digest.Digest, len(digests))
 	for i, dig := range digests {
 		names[i] = digest.Digest(dig)
 	}
 	pin := c.graph.Pin(names, c.clockNow().Unix())
-	c.rekeyReadTermsLocked()
+	c.settleGraphLocked(ctx)
 	return pin
 }
 
 // pinEqualDigestsLocked is pinDigestsLocked for digests that another cache has
 // in one class, which are in one here from then on. pinnedClassesLocked has its
 // number, once all that is to be equal is. Requires egraphMu for writing.
-func (c *Cache) pinEqualDigestsLocked(digests []string) egraph.PinID {
-	pin, nowUnix := c.pinDigestsLocked(digests), c.clockNow().Unix()
+func (c *Cache) pinEqualDigestsLocked(ctx context.Context, digests []string) egraph.PinID {
+	pin, nowUnix := c.pinDigestsLocked(ctx, digests), c.clockNow().Unix()
 	for i := 1; i < len(digests); i++ {
 		c.graph.Join(digest.Digest(digests[0]), digest.Digest(digests[i]), nowUnix)
 	}
-	c.rekeyReadTermsLocked()
+	c.settleGraphLocked(ctx)
 	return pin
 }
 
@@ -114,9 +159,25 @@ func (c *Cache) unpinLocked(pins ...egraph.PinID) {
 // with no entry that can be used, the terms that gave the class go, and with
 // them the classes that nothing uses then. Requires egraphMu for writing.
 func (c *Cache) leaveGraphLocked(res *sharedResult) {
-	id, nowUnix := egraph.EntryID(res.id), c.clockNow().Unix()
-	// The others are told again, until one can be used, since the graph was
-	// told of them last.
+	nowUnix := c.clockNow().Unix()
+	c.tellClassLocked(res, nowUnix)
+	c.graph.RemoveEntry(egraph.EntryID(res.id), nowUnix)
+}
+
+// leaveClassLocked takes an entry whose value another run's is replacing out of
+// the class of the old one, and drops what found it but the calls it is the
+// current entry of. Requires egraphMu for writing.
+func (c *Cache) leaveClassLocked(res *sharedResult) {
+	nowUnix := c.clockNow().Unix()
+	c.tellClassLocked(res, nowUnix)
+	c.graph.LeaveClass(egraph.EntryID(res.id), nowUnix)
+}
+
+// tellClassLocked tells the e-graph again of the entries in the class of res,
+// which is about to leave it, until one of them can be used: the graph asks then,
+// and has what it was told last. Requires egraphMu for writing.
+func (c *Cache) tellClassLocked(res *sharedResult, nowUnix int64) {
+	id := egraph.EntryID(res.id)
 	for member := range c.graph.Entries(c.graph.ClassOf(id)) {
 		other := c.resultsByID[sharedResultID(member)]
 		if member == id || other == nil {
@@ -128,7 +189,6 @@ func (c *Cache) leaveGraphLocked(res *sharedResult) {
 			break
 		}
 	}
-	c.graph.RemoveEntry(id, nowUnix)
 }
 
 // maybeResetEgraphLocked begins the e-graph and its indexes anew once they are
@@ -151,7 +211,6 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.resultPayloadBytes.Store(0)
 	c.resultFrameBytes.Store(0)
 	c.resetChargesLocked()
-	c.entriesByRecipe = nil
 	// nextSharedResultID deliberately survives the reset: numeric result IDs
 	// must be engine-lifetime unique because they outlive this index (session
 	// records, dependency edges, persisted rows, results held by in-flight
@@ -181,6 +240,13 @@ func (c *Cache) classOfDigestLocked(dig string) eqClassID {
 // was told of.
 func (c *Cache) classOfEntryLocked(id sharedResultID) eqClassID {
 	return c.graph.ClassOf(egraph.EntryID(id))
+}
+
+// sharesClassLocked reports whether two entries are in one class, and so hold one
+// value.
+func (c *Cache) sharesClassLocked(a, b sharedResultID) bool {
+	class := c.classOfEntryLocked(a)
+	return class != 0 && class == c.classOfEntryLocked(b)
 }
 
 // classMembersLocked yields the entries of the class of an entry, itself
@@ -259,6 +325,84 @@ func (c *Cache) digestsFindingEntryLocked(id sharedResultID) (digests []string) 
 		digests = append(digests, posting.Digest.String())
 	}
 	return digests
+}
+
+// digestFindsLocked reports whether a digest finds an entry.
+func (c *Cache) digestFindsLocked(dig digest.Digest, id sharedResultID, nowUnix int64) bool {
+	if class := c.graph.Find(dig); class != 0 && class == c.classOfEntryLocked(id) {
+		return true
+	}
+	for found, posted := range c.graph.Lookup(dig, nowUnix) {
+		if !posted {
+			break
+		}
+		if sharedResultID(found) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// currentKeysLocked returns the keys of the calls an entry is the current one of
+// (cache_current_entry.go), in no order.
+func (c *Cache) currentKeysLocked(id sharedResultID) (keys []digest.Digest) {
+	for posting := range c.graph.Postings(egraph.EntryID(id)) {
+		if posting.Current {
+			keys = append(keys, posting.Digest)
+		}
+	}
+	return keys
+}
+
+// What a saved posting begins with, before a "=", where the entry is the current
+// one of the call, or the call made the entry's value.
+const (
+	savedPostingCurrent = "c"
+	savedPostingOwn     = "o"
+)
+
+// savedPostingsLocked are the postings of an entry as the store has them, a
+// space between each: those that its class doesn't say, since it doesn't have
+// the digest, or since the posting says more than that the digest finds the
+// entry.
+func (c *Cache) savedPostingsLocked(id sharedResultID) string {
+	var saved []string
+	for posting := range c.graph.Postings(egraph.EntryID(id)) {
+		says := ""
+		if posting.Current {
+			says += savedPostingCurrent
+		}
+		if posting.Own {
+			says += savedPostingOwn
+		}
+		switch {
+		case says != "":
+			saved = append(saved, says+"="+posting.Digest.String())
+		case posting.Loose:
+			saved = append(saved, posting.Digest.String())
+		}
+	}
+	// The graph has them in no order, and a save compares the text.
+	slices.Sort(saved)
+	return strings.Join(saved, " ")
+}
+
+// restorePostingsLocked gives an entry the postings that savedPostingsLocked
+// wrote.
+func (c *Cache) restorePostingsLocked(res *sharedResult, saved string) error {
+	nowUnix := c.clockNow().Unix()
+	c.graph.PutEntry(graphEntryLocked(res, nowUnix))
+	for _, posting := range strings.Fields(saved) {
+		says, dig, found := strings.Cut(posting, "=")
+		if !found {
+			says, dig = "", posting
+		}
+		own, current := strings.Contains(says, savedPostingOwn), strings.Contains(says, savedPostingCurrent)
+		if err := c.graphLoad.Post(egraph.EntryID(res.id), digest.Digest(dig), own, current, nowUnix); err != nil {
+			return fmt.Errorf("posting %q: %w", posting, err)
+		}
+	}
+	return nil
 }
 
 // termDigest is a term's digest: of its self digest and its inputs' classes.

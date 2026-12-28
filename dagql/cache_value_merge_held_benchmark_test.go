@@ -141,9 +141,12 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 		srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
 		return srvToContext(ContextWithCache(ctx, c), srv), c, srv
 	}
+	// The senders publish the same leaves, and a held row names a value by
+	// its V, so the calls follow from their inputs: each cache's V of a leaf is
+	// its recipe.
 	publish := func(ctx context.Context, c *Cache, srv *Server, field string, body []transferTestField) AnyResult {
 		value := &transferTestValue{Text: field, Fields: body}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
 		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})
@@ -230,7 +233,7 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 		held := 0
 		for i, row := range bundle.Rows {
 			if recipe, ok := recipes[row.Number]; ok {
-				bundle.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}
+				bundle.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: &HeldRow{V: recipe}}
 				held++
 			} else {
 				bundle.Rows[i].Parts = &TransferredRecordParts{}

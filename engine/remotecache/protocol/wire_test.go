@@ -417,6 +417,49 @@ func TestWireCallExtras(t *testing.T) {
 	}
 }
 
+// A span names a run, and an entry that took one, as text. A run's name is also
+// what its V is derived from, by the engine that made the run, by engines of
+// later releases and by the service, so the samples have each run's V.
+func TestWireRunNames(t *testing.T) {
+	t.Parallel()
+	var lines strings.Builder
+	for _, run := range []protocol.RunName{*wireRun(), {Cache: wireSlashedCache, Number: 7}} {
+		lines.WriteString(run.String() + " " + run.Value().String() + "\n")
+	}
+	golden.Assert(t, lines.String(), "run-names.txt", wireChanged)
+
+	for _, line := range strings.Split(strings.TrimSuffix(string(golden.Get(t, "run-names.txt")), "\n"), "\n") {
+		name, value, ok := strings.Cut(line, " ")
+		require.True(t, ok, wireChanged)
+		run, err := protocol.ParseRunName(name)
+		require.NoError(t, err, wireChanged)
+		require.Equal(t, name, run.String(), "the name read and written again\n%s", wireChanged)
+		require.Equal(t, value, run.Value().String(), "the V of %s\n%s", name, wireChanged)
+	}
+}
+
+// Each form of an adoption's text: with and without each of what it was, the
+// run it took, and that it is unbound.
+func TestWireAdoptions(t *testing.T) {
+	t.Parallel()
+	var lines strings.Builder
+	for _, was := range []digest.Digest{"", dgst("made-value")} {
+		for _, run := range []*protocol.RunName{nil, {Cache: wireSlashedCache, Number: 7}} {
+			for _, unbound := range []bool{false, true} {
+				adoption := protocol.Adoption{Number: 201, Replacements: 1, Value: dgst("taken-value"), Was: was, Run: run, Unbound: unbound}
+				lines.WriteString(adoption.String() + "\n")
+			}
+		}
+	}
+	golden.Assert(t, lines.String(), "adoptions.txt", wireChanged)
+
+	for _, line := range strings.Fields(string(golden.Get(t, "adoptions.txt"))) {
+		adoption, err := protocol.ParseAdoption(line)
+		require.NoError(t, err, wireChanged)
+		require.Equal(t, line, adoption.String(), "the adoption read and written again\n%s", wireChanged)
+	}
+}
+
 // The body of each engine event is the JSON of its type, as the engine writes
 // it, and the event's kind names its sample.
 func TestWireEngineEvents(t *testing.T) {
@@ -522,6 +565,17 @@ func TestWireTelemetryNames(t *testing.T) {
 		telemetryattrs.CacheCallerAttr,
 		telemetryattrs.CacheFollowsFromInputsAttr,
 		telemetryattrs.CacheReuseDeclinedAttr,
+		telemetryattrs.CacheCallKeyAttr,
+		telemetryattrs.CacheHitFoundOnlyAttr,
+
+		// Which run the entry's value is of.
+		telemetryattrs.CacheValueAttr,
+		telemetryattrs.CacheValueWasAttr,
+		telemetryattrs.CacheValueRunAttr,
+		telemetryattrs.CacheUnboundAttr,
+		telemetryattrs.CacheUnboundCallAttr,
+		telemetryattrs.CacheMixedAttr,
+		telemetryattrs.CacheRunAdoptersAttr,
 
 		// The entry and its parts.
 		telemetryattrs.CacheDepsAttr,
@@ -568,6 +622,26 @@ func indented(t *testing.T, data []byte) string {
 func dgst(name string) digest.Digest { return digest.FromString(name) }
 
 var wireTime = time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+
+// A cache's ID, as Hello.CacheID has it, and one whose release has slashes in
+// its name.
+const (
+	wireCache        = protocol.CacheID("0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0+r20")
+	wireSlashedCache = protocol.CacheID("0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0/my/release+r20")
+)
+
+func wireRun() *protocol.RunName {
+	return &protocol.RunName{Cache: wireCache, Number: 101, Replacements: 2}
+}
+
+// wireAdoptions are an entry that took a run, and one that follows from it and
+// still stands on a step that hasn't run.
+func wireAdoptions() []protocol.Adoption {
+	return []protocol.Adoption{
+		{Number: 201, Replacements: 1, Value: dgst("taken-value"), Was: dgst("made-value"), Run: wireRun()},
+		{Number: 202, Value: dgst("renamed-value"), Was: dgst("asked-value"), Unbound: true},
+	}
+}
 
 func wireAddress() protocol.PersistedPartAddress {
 	return protocol.PersistedPartAddress{
@@ -650,7 +724,8 @@ func wireRecord(id uint64) json.RawMessage {
 	return json.RawMessage(fmt.Sprintf(`{"any":{"json":[%d,2.5,null,true]},"html":"<a&b>"}`, id))
 }
 
-// wireValues are a row in full, a held row and a leaf.
+// wireValues are a row in full, a held row in each of its two forms, and a
+// leaf.
 func wireValues() []protocol.Row[json.RawMessage] {
 	return []protocol.Row[json.RawMessage]{
 		{
@@ -661,26 +736,35 @@ func wireValues() []protocol.Row[json.RawMessage] {
 			Record:        wireRecord(101),
 			Deps:          []protocol.Ordinal{2, 3},
 			ExpiresAtUnix: 1800000001,
+			Run:           wireRun(),
+			RunOfImage:    true,
 			About: &protocol.About{
-				Recipe:   dgst("made-recipe"),
-				Self:     dgst("made-self"),
-				Inputs:   []protocol.Input{{Digest: dgst("held"), Result: true}, {Digest: dgst("argument")}},
-				Extras:   []protocol.ExtraDigest{{Digest: dgst("manifest"), Label: protocol.ExtraDigestLabelManifest}},
+				Recipe: dgst("made-recipe"),
+				Key:    dgst("made-key"),
+				Self:   dgst("made-self"),
+				Inputs: []protocol.Input{{Digest: dgst("held"), Result: true}, {Digest: dgst("argument")}},
+				Extras: []protocol.ExtraDigest{
+					{Digest: dgst("manifest"), Label: protocol.ExtraDigestLabelManifest},
+					{Digest: dgst("source"), Label: protocol.ExtraDigestLabelContent},
+					{Digest: dgst("source"), Label: protocol.ExtraDigestLabelLookupOnly},
+				},
 				Field:    "withFile",
 				Type:     "Directory",
 				Imported: true,
 			},
 			Parts: &protocol.RecordParts{
-				Complete: []protocol.PersistedPartAddress{wireAddress()},
+				Complete: []protocol.PersistedPartAddress{{Part: "rootfs"}, wireAddress()},
 				Declared: []protocol.DeclaredPart{{Address: wireAddress(), State: "pending", Kind: "directory"}},
+				Copied:   []protocol.PersistedPartAddress{wireAddress()},
 
 				OperationPending: true,
 			},
 			Reads:         []protocol.Read{wireRead("made")},
 			ReturnedReads: []protocol.Read{wireRead("returned")},
 		},
-		{Ordinal: 2, Number: 102, Held: dgst("held")},
-		{Ordinal: 3, Number: 103, Record: wireRecord(103)},
+		{Ordinal: 2, Number: 102, Held: &protocol.HeldRow{V: dgst("held"), Unbound: true}},
+		{Ordinal: 3, Number: 103, Record: wireRecord(103), About: &protocol.About{Recipe: dgst("leaf-recipe"), FollowsFromInputs: true, HoldsNoValue: true}},
+		{Ordinal: 4, Number: 104, Held: &protocol.HeldRow{Number: 204, Replacements: 1}},
 	}
 }
 
@@ -689,7 +773,7 @@ func wireCalls() []protocol.Call {
 		Value:  1,
 		Inputs: []int{1},
 		Self:   dgst("self"),
-		Recipe: dgst("recipe"),
+		Key:    dgst("key"),
 		Extras: []protocol.ExtraDigest{{Digest: dgst("content"), Label: protocol.ExtraDigestLabelContent}},
 	}}
 }
@@ -716,6 +800,10 @@ func wireCloudBundle() protocol.Bundle[json.RawMessage] {
 	bundle.Rows[0].About = nil
 	bundle.Rows[0].DepNumbers = []uint64{102, 103}
 	bundle.Rows[0].Contents = []digest.Digest{dgst("content-1"), dgst("content-2")}
+	// Only an engine says that a held row's entry is unbound, and what it reads
+	// of a value's call.
+	bundle.Rows[1].Held = &protocol.HeldRow{V: dgst("held")}
+	bundle.Rows[2].About = nil
 	bundle.Rows[0].Completed = true
 	bundle.Layers = []protocol.BundleLayer{{Layer: wireLayer("listed"), Pack: dgst("listed-pack")}}
 	bundle.Addresses = map[digest.Digest]protocol.BlobAddress{dgst("listed"): wireBlobAddress("listed")}
@@ -738,7 +826,7 @@ func wireEmptyBundle() protocol.Bundle[json.RawMessage] { return protocol.Bundle
 
 func wireSetFileHeader() protocol.SetFileHeader {
 	return protocol.SetFileHeader{
-		Pool: "v1.0.0+r18",
+		Pool: "v1.0.0+r20",
 		Parts: []protocol.SetFilePart{
 			{Bytes: 100, Records: 3, Unretained: []protocol.Ordinal{2}, Fetch: []protocol.SetFileFetch{{Ordinal: 1, Part: "rootfs"}}},
 			{Bytes: 7},
@@ -779,7 +867,7 @@ func wireMessages() []wireSample {
 	digests := []digest.Digest{dgst("one"), dgst("two")}
 	exported := wireEngineBundle()
 	return []wireSample{
-		{protocol.TypeHello, protocol.Hello{CacheID: "engine-cache@v1.0.0+r18", Generation: 4, EngineVersion: "v1.0.0", EngineName: "engine-1", VolumeFormat: 1, Period: 2, Settled: true, Restored: digests, Image: protocol.EntryNumbers{5, 6, 2}}},
+		{protocol.TypeHello, protocol.Hello{CacheID: string(wireCache), Generation: 4, EngineVersion: "v1.0.0", EngineName: "engine-1", VolumeFormat: 1, Period: 2, Settled: true, Restored: digests, Image: protocol.EntryNumbers{5, 6, 2}}},
 		{protocol.TypeWelcome, protocol.Welcome{}},
 		{protocol.TypeProbe, protocol.Probe{}},
 		{protocol.TypeProbed, protocol.Probed{}},
@@ -805,13 +893,18 @@ func wireMessages() []wireSample {
 		{protocol.TypeMerged, protocol.Merged{
 			Generation: 4,
 			EngineTime: 1800000000000000000,
-			Values: []protocol.MergedValue{{
-				Ordinal: 1, Number: 201, Replacements: 1, ExpiresAtUnix: 1800000001, Deps: []uint64{202},
-				Complete: []protocol.PersistedPartAddress{wireAddress()}, Offered: []protocol.PersistedPartAddress{{Part: "meta"}}, Stored: true,
-			}},
+			Values: []protocol.MergedValue{
+				{
+					Ordinal: 1, Number: 201, Replacements: 1, ExpiresAtUnix: 1800000001, Deps: []uint64{202},
+					Complete: []protocol.PersistedPartAddress{wireAddress()}, Offered: []protocol.PersistedPartAddress{{Part: "meta"}}, Stored: true,
+					EntryName: protocol.EntryName{Value: dgst("taken-value"), Was: dgst("made-value"), Run: wireRun()},
+				},
+				{Ordinal: 3, Number: 203, EntryName: protocol.EntryName{Unbound: true, Mixed: true}},
+			},
 			Retained: []protocol.RetainedRoot{{Ordinal: 1, ExpiresAtUnix: 1800000001}},
 			Skipped:  []protocol.SkippedValue{{Ordinal: 2, Reason: protocol.SkipExpired}},
 			Stale:    []protocol.Ordinal{3},
+			Adopted:  wireAdoptions(),
 		}},
 		{protocol.TypeOffer, protocol.Offer{Items: []protocol.OfferItem{{Number: 201, Offers: []protocol.CloudPart{{Offer: wirePartOffer(), CloudNumber: 101, CloudExpiresAtUnix: 1800000000, CloudStored: true}}}}}},
 		{protocol.TypeOffered, protocol.Offered{Items: []protocol.OfferedItem{
@@ -820,7 +913,10 @@ func wireMessages() []wireSample {
 		}}},
 		{protocol.TypeRenew, protocol.Renew{RenewalKey: "renew-base", Layers: []protocol.ExportLayer{wireLayer("base")}, NeededBlob: dgst("base"), Packs: map[digest.Digest]digest.Digest{dgst("base"): dgst("pack")}}},
 		{protocol.TypeRenewed, protocol.Renewed{Addresses: map[digest.Digest]protocol.BlobAddress{dgst("base"): wireBlobAddress("base")}, Unavailable: true}},
-		{protocol.TypeLookup, protocol.Lookup{Misses: []protocol.LookupMiss{{Recipe: dgst("recipe"), Extra: digests, Field: "withFile", Self: dgst("self"), Inputs: [][]digest.Digest{digests}}}}},
+		{protocol.TypeLookup, protocol.Lookup{Misses: []protocol.LookupMiss{{
+			Key: dgst("key"), Extra: digests, Field: "withFile", Self: dgst("self"),
+			Inputs: []protocol.LookupInput{{Digests: digests}, {Digests: []digest.Digest{dgst("open")}, Unbound: true}},
+		}}}},
 		{protocol.TypeLookedUp, protocol.LookedUp{Misses: []protocol.LookedUpMiss{{Status: protocol.LookupDeferred}}}},
 		{protocol.TypeRestore, protocol.Restore{Sets: []protocol.RestoreSet{{Check: "test-base", Head: wireSetFile("head"), Whole: wireSetFile("whole")}}}},
 		{protocol.TypeRestored, protocol.Restored{
@@ -831,6 +927,11 @@ func wireMessages() []wireSample {
 				Rows:        protocol.RowCounts{Held: 1, Kept: 2, Created: 3, Replaced: 4, Retired: 5},
 				FirstCommit: 1800000000000000001, FirstPart: 1800000000000000002, Error: "stopped",
 				Entries: protocol.EntryNumbers{201, 202, 0}, PartsTable: []protocol.PersistedPartAddress{wireAddress()}, CompleteParts: []byte{0, 1, 0},
+				Adopted: wireAdoptions(),
+				Others: []protocol.OtherValue{
+					{Number: 202, Replacements: 1, EntryName: protocol.EntryName{Value: dgst("other-value"), Was: dgst("other-made-value"), Run: wireRun()}},
+					{Number: 201, EntryName: protocol.EntryName{Unbound: true, Mixed: true}},
+				},
 			}},
 		}},
 		{protocol.TypeError, protocol.Error{Message: protocol.StaleSettle}},
@@ -850,7 +951,8 @@ func wireEmptyElements() []wireSample {
 	bundle.Roots = []protocol.Root{{}}
 	bundle.Rows = []protocol.Row[json.RawMessage]{
 		{},
-		{Parts: &protocol.RecordParts{Complete: []protocol.PersistedPartAddress{{}}, Declared: []protocol.DeclaredPart{{}}}, Reads: []protocol.Read{{}}},
+		{Parts: &protocol.RecordParts{Complete: []protocol.PersistedPartAddress{{}}, Declared: []protocol.DeclaredPart{{}}, Copied: []protocol.PersistedPartAddress{{}}}, Reads: []protocol.Read{{}}},
+		{Held: &protocol.HeldRow{}, Run: &protocol.RunName{}, About: &protocol.About{Inputs: []protocol.Input{{}}, Extras: []protocol.ExtraDigest{{}}}},
 	}
 	bundle.Outputs = []protocol.Output{
 		{},
@@ -863,11 +965,16 @@ func wireEmptyElements() []wireSample {
 		{protocol.TypeExport, protocol.Export{Outputs: []protocol.ExportOutput{{Address: protocol.PersistedPartAddress{OutputPath: protocol.PersistedRefPath{{}}}}}}},
 		{protocol.TypeUpload, protocol.Upload{Packs: []protocol.UploadPack{{Members: []pack.Member{{}}}}}},
 		{protocol.TypeUploaded, protocol.Uploaded{Failed: []protocol.UploadFailure{{}}}},
-		{protocol.TypeMerged, protocol.Merged{Values: []protocol.MergedValue{{}}, Retained: []protocol.RetainedRoot{{}}, Skipped: []protocol.SkippedValue{{}}}},
+		{protocol.TypeMerged, protocol.Merged{
+			Values:   []protocol.MergedValue{{}, {EntryName: protocol.EntryName{Run: &protocol.RunName{}}}},
+			Retained: []protocol.RetainedRoot{{}}, Skipped: []protocol.SkippedValue{{}},
+			Adopted: []protocol.Adoption{{}, {Run: &protocol.RunName{}}},
+		}},
 		{protocol.TypeOffer, protocol.Offer{Items: []protocol.OfferItem{{Offers: []protocol.CloudPart{{}}}}}},
 		{protocol.TypeOffered, protocol.Offered{Items: []protocol.OfferedItem{{Parts: []protocol.OfferedPart{{}}}}}},
 		{protocol.TypeRestore, protocol.Restore{Sets: []protocol.RestoreSet{{Head: &protocol.SetFile{Segments: []protocol.SetFileSegment{{}}}}}}},
-		{protocol.TypeRestored, protocol.Restored{Files: []protocol.RestoredFile{{PartsTable: []protocol.PersistedPartAddress{{}}}}}},
+		{protocol.TypeRestored, protocol.Restored{Files: []protocol.RestoredFile{{PartsTable: []protocol.PersistedPartAddress{{}}, Adopted: []protocol.Adoption{{}}, Others: []protocol.OtherValue{{}}}}}},
+		{protocol.TypeLookup, protocol.Lookup{Misses: []protocol.LookupMiss{{Inputs: []protocol.LookupInput{{}}}}}},
 		{protocol.TypeFillVolumes, protocol.FillVolumes{Copies: []protocol.VolumeCopy{{Objects: []protocol.VolumeObject{{}}}}}},
 	}
 }
@@ -878,6 +985,11 @@ func wireExtras() []protocol.ExtraDigest {
 		{Digest: dgst("replaced"), Label: protocol.ExtraDigestLabelReplacedContent},
 		{Digest: dgst("manifest"), Label: protocol.ExtraDigestLabelManifest},
 		{Digest: dgst("unlabeled")},
+		// A digest of what a call was given has both of these labels.
+		{Digest: dgst("source"), Label: protocol.ExtraDigestLabelContent},
+		{Digest: dgst("source"), Label: protocol.ExtraDigestLabelLookupOnly},
+		{Digest: dgst("value"), Label: protocol.ExtraDigestLabelValue},
+		{Digest: dgst("platform"), Label: protocol.ExtraDigestLabelPlatform},
 	}
 }
 

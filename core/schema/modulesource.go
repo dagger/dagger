@@ -4353,19 +4353,20 @@ func (s *moduleSourceSchema) moduleDefViaRuntime(
 	return def.Self(), nil
 }
 
-// moduleDefinitionIdentity names one definition by its inputs: the recipe
+// moduleDefinitionIdentity names one definition by its inputs: the value
 // digests of the runtime and of the introspection file, and the module
-// name. Recipe digests are portable: an imported row keeps them, and a
-// result referenced by a handle derives them from its stored call frame.
-// Engine-local numbers would not do: a scope that carries them can reach
+// name. A recipe digest would not do: two runs of one recipe can hold two
+// runtimes, and a scope they shared would run the first one's for both.
+// Value digests are portable: a saved row keeps them, and a result
+// referenced by a handle is that row's. Engine-local numbers would not do: a scope that carries them can reach
 // an exported closure through CurrentModule, and on the importing engine
 // the same numbers can name different results.
 func moduleDefinitionIdentity(ctx context.Context, runtime dagql.ObjectResult[*core.Container], schema dagql.ObjectResult[*core.File], moduleName string) (digest.Digest, error) {
-	runtimeDigest, err := runtime.RecipeDigest(ctx)
+	runtimeDigest, err := dagql.ValueDigest(ctx, runtime)
 	if err != nil {
 		return "", fmt.Errorf("module definition identity: runtime: %w", err)
 	}
-	schemaDigest, err := schema.RecipeDigest(ctx)
+	schemaDigest, err := dagql.ValueDigest(ctx, schema)
 	if err != nil {
 		return "", fmt.Errorf("module definition identity: introspection json: %w", err)
 	}
@@ -4564,7 +4565,7 @@ func (s *moduleSourceSchema) moduleSourceModuleTypesDefinition(
 	if err != nil {
 		return inst, fmt.Errorf("failed to load schema introspection json for module types definition: %w", err)
 	}
-	schemaDigest, err := schema.RecipeDigest(ctx)
+	schemaDigest, err := dagql.ValueDigest(ctx, schema)
 	if err != nil {
 		return inst, fmt.Errorf("module types definition identity: introspection json: %w", err)
 	}
@@ -4715,7 +4716,7 @@ func (s *moduleSourceSchema) moduleSourceImplementationScoped(
 	if err != nil {
 		return inst, err
 	}
-	return inst.WithContentDigest(ctx, scopedDigest)
+	return inst.WithContentDigest(ctx, scopedDigest, call.ExtraDigestLabelLookupOnly)
 }
 
 // resolveDefaultPathContextSource selects the context for legacy default paths

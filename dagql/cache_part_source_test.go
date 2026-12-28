@@ -202,7 +202,7 @@ func TestPartDecisionFinalSource(t *testing.T) {
 	address := PersistedPartAddress{Part: "snapshot"}
 	require.NoError(t, c.RunLazyTask(ctx, receiver, "lazy:whole", LazyTaskSpec{Body: func(ctx context.Context) error {
 		task := PartTaskFromContext(ctx)
-		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, task)
+		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, task)
 		require.NoError(t, err)
 		require.Equal(t, GateGranted, outcome)
 		require.NoError(t, drain.Wait(ctx))

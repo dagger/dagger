@@ -3,12 +3,14 @@ package dagql
 import (
 	"cmp"
 	"context"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/opencontainers/go-digest"
 )
@@ -24,7 +26,7 @@ const (
 	// remoteLookupQueueCapacity bounds the misses waiting to be taken;
 	// past it a miss is dropped and counted.
 	remoteLookupQueueCapacity = 4096
-	// remoteLookupAskedCapacity bounds the recipes a connection remembers
+	// remoteLookupAskedCapacity bounds the calls a connection remembers
 	// asking for; past it the memory starts afresh.
 	remoteLookupAskedCapacity = 1 << 16
 	// remoteLookupMaxExtras bounds the extra digests a miss names.
@@ -36,17 +38,22 @@ const (
 	remoteLookupLogCapacity = 1 << 14
 )
 
-// RemoteMiss is a call the cache missed, as a remote lookup names it: its
-// recipe digest, then the extra digests the cache's own lookup tries, then
-// its term, the self digest and input digests its structural lookup tries.
-// Each input is named by digests of its class, its own first
-// (missInputDigestsLocked).
+// RemoteMiss is a call the cache missed, as a remote lookup names it: its K,
+// then the extra digests the cache's own lookup tries, then its term, the self
+// digest and input digests its structural lookup tries.
 type RemoteMiss struct {
 	Recipe digest.Digest
-	Extra  []digest.Digest
-	Field  string
-	Self   digest.Digest
-	Inputs [][]digest.Digest
+	// Key is what the service is asked by where that isn't Recipe: the call's
+	// K, or its O where it takes an unbound input (cache_unbound.go).
+	Key   digest.Digest
+	Extra []digest.Digest
+	Field string
+	Self  digest.Digest
+	// Inputs are the input digests of the term as this cache's own lookup
+	// tried them.
+	Inputs []digest.Digest
+	// Named are the inputs as the service is asked by them.
+	Named []LookupInput
 	// At is when the lookup missed.
 	At time.Time
 	// OpID is the profile op of the call that missed, or 0 when the call isn't
@@ -54,6 +61,15 @@ type RemoteMiss struct {
 	// (RecordRemoteLookupAnswer).
 	OpID uint64
 }
+
+// Asked is what the service is asked the call by.
+func (m RemoteMiss) Asked() digest.Digest {
+	return cmp.Or(m.Key, m.Recipe)
+}
+
+// LookupInput is one input of a missed call, as the service matches it
+// (deriveRemoteMiss).
+type LookupInput = protocol.LookupInput
 
 // remoteLookups is one bridge's lookup state. Its mutex is a leaf: it is
 // never held while taking another lock.
@@ -64,8 +80,8 @@ type remoteLookups struct {
 
 	mu     sync.Mutex
 	closed bool
-	// asked are the recipes queued on this connection, so a call is asked
-	// for once.
+	// asked are the calls queued on this connection, by what they are asked
+	// by (RemoteMiss.Asked), so a call is asked for once.
 	asked   map[digest.Digest]struct{}
 	queue   []RemoteMiss
 	dropped uint64
@@ -124,10 +140,10 @@ func (b *RemoteCacheBridge) StopRemoteLookups() {
 	l.generation++
 }
 
-// noteRemoteMiss queues a miss, unless its recipe was asked for already on
-// this connection. A full queue drops it, and counts it. It returns what it
-// did (telemetryattrs.CacheMissRemoteLookupAttr), or "" when no connection
-// serves lookups.
+// noteRemoteMiss queues a miss, unless its call was asked for already on this
+// connection. A full queue drops it, and counts it. It returns what it did
+// (telemetryattrs.CacheMissRemoteLookupAttr), or "" when no connection serves
+// lookups.
 func (b *RemoteCacheBridge) noteRemoteMiss(miss RemoteMiss) string {
 	l := &b.lookups
 	l.mu.Lock()
@@ -135,7 +151,8 @@ func (b *RemoteCacheBridge) noteRemoteMiss(miss RemoteMiss) string {
 	if l.closed || !l.on.Load() {
 		return ""
 	}
-	if _, ok := l.asked[miss.Recipe]; ok {
+	asked := miss.Asked()
+	if _, ok := l.asked[asked]; ok {
 		return telemetryattrs.CacheMissRemoteLookupAsked
 	}
 	if len(l.queue) >= remoteLookupQueueCapacity {
@@ -145,7 +162,7 @@ func (b *RemoteCacheBridge) noteRemoteMiss(miss RemoteMiss) string {
 	if len(l.asked) >= remoteLookupAskedCapacity {
 		clear(l.asked)
 	}
-	l.asked[miss.Recipe] = struct{}{}
+	l.asked[asked] = struct{}{}
 	l.queue = append(l.queue, miss)
 	if len(l.missed) >= remoteLookupLogCapacity {
 		l.trimMissedLocked()
@@ -241,12 +258,12 @@ func (c *Cache) remoteMissBridge(req *CallRequest) *RemoteCacheBridge {
 	return b
 }
 
-// missInputDigestsLocked names each input of a missed call's term by digests of
-// its class, as a lookup sends it: the input's own first, then the labeled
-// digests of the class, such as a content digest, at most maxClassDigests. A
-// call made over a value whose recipe no other engine has, such as a directory
-// of a changed tree, is still found by the content the value shares with
-// theirs. Requires egraphMu.
+// missInputDigestsLocked returns digests of the class of each input of a missed
+// call's term: the input's own first, then the labeled digests of the class,
+// such as a content digest, at most maxClassDigests. A call made over a
+// value whose recipe no other engine has, such as a directory of a changed
+// tree, is still found by the content the value shares with theirs. Requires
+// egraphMu.
 func (c *Cache) missInputDigestsLocked(inputs []digest.Digest) [][]digest.Digest {
 	out := make([][]digest.Digest, len(inputs))
 	// The inputs' names share one array, sized for all of them before it is
@@ -277,9 +294,9 @@ func (c *Cache) missInputDigestsLocked(inputs []digest.Digest) [][]digest.Digest
 	return out
 }
 
-// nameMissLocked names into out the inputs of a missed call's term
-// (missInputDigestsLocked), when out isn't nil and the miss is asked of the
-// service (remoteMissBridge). Requires egraphMu.
+// nameMissLocked puts into out the class digests of the inputs of a missed
+// call's term (missInputDigestsLocked), when out isn't nil and the miss is asked
+// of the service (remoteMissBridge). Requires egraphMu.
 func (c *Cache) nameMissLocked(req *CallRequest, inputs []digest.Digest, out *[][]digest.Digest) {
 	if out != nil && c.remoteMissBridge(req) != nil {
 		*out = c.missInputDigestsLocked(inputs)
@@ -288,10 +305,10 @@ func (c *Cache) nameMissLocked(req *CallRequest, inputs []digest.Digest, out *[]
 
 // noteRemoteMiss queues a call's lookup miss for the remote cache service
 // (remoteMissBridge). It returns what it did (RemoteLookup*), or "". self and
-// inputs are the term the lookup tried, and named the inputs as the lookup that
-// missed named them (nameMissLocked). With none, as for a hit that turned into
-// a miss after its lookup, each input goes by its own digest. It runs after the
-// lookup, with no lock held. opID is the call's profile op, 0 when it isn't
+// inputs are the term the lookup tried, over refs, and classes the class
+// digests of the inputs, as the lookup that missed read them (nameMissLocked),
+// or nil, as for a hit that turned into a miss after its lookup. It runs after
+// the lookup, with no lock held. opID is the call's profile op, 0 when it isn't
 // recorded.
 //
 // A call keyed to its session, one of its clients or itself
@@ -300,7 +317,7 @@ func (c *Cache) nameMissLocked(req *CallRequest, inputs []digest.Digest, out *[]
 // extra digest, such as the content digest of a call loaded from its ID,
 // can find another engine's value of it: without one, nothing is asked
 // (ResultCall.onlyItsSessionMatches).
-func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, named [][]digest.Digest, opID uint64) string {
+func (c *Cache) noteRemoteMiss(ctx context.Context, req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, refs []ResultCallStructuralInputRef, classes [][]digest.Digest, opID uint64) string {
 	b := c.remoteMissBridge(req)
 	if b == nil || recipe == "" {
 		return ""
@@ -308,13 +325,7 @@ func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inp
 	if req.ResultCall.onlyItsSessionMatches() {
 		return ""
 	}
-	if named == nil {
-		named = make([][]digest.Digest, len(inputs))
-		for i, input := range inputs {
-			named[i] = []digest.Digest{input}
-		}
-	}
-	miss := RemoteMiss{Recipe: recipe, Field: req.ResultCall.Field, Self: self, Inputs: named, At: time.Now(), OpID: opID}
+	miss := RemoteMiss{Recipe: recipe, Field: req.ResultCall.Field, Self: self, Inputs: inputs, At: time.Now(), OpID: opID}
 	for _, extra := range req.ResultCall.ExtraDigests {
 		if len(miss.Extra) == remoteLookupMaxExtras {
 			break
@@ -323,16 +334,65 @@ func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inp
 			miss.Extra = append(miss.Extra, extra.Digest)
 		}
 	}
+	// A call that can't be named so is still asked for, by its recipe and
+	// extra digests. Its term goes with its inputs or not at all.
+	if err := c.nameRemoteMiss(ctx, req.ResultCall, refs, classes, &miss); err != nil {
+		slog.WarnContext(ctx, "name a missed call for the remote cache", "field", miss.Field, "error", err)
+		miss.Key, miss.Named, miss.Self = "", nil, ""
+	}
 	return b.noteRemoteMiss(miss)
 }
 
-// inputDigests are the input digests of the miss's term, each the input's own.
-func (m RemoteMiss) inputDigests() []digest.Digest {
-	inputs := make([]digest.Digest, len(m.Inputs))
-	for i, names := range m.Inputs {
-		inputs[i] = names[0]
+// nameRemoteMiss names miss as the service is asked by it: the call frame by
+// its K, or by its O where it takes an unbound input, and each of its inputs,
+// refs, by its V or O and then the other digests of its class, from
+// classes. All are derived in one walk, so that they name the same runs, and
+// over renamed steps (whileRenamed): an entry can have taken a run since the
+// lookup derived its key.
+func (c *Cache) nameRemoteMiss(ctx context.Context, frame *ResultCall, refs []ResultCallStructuralInputRef, classes [][]digest.Digest, miss *RemoteMiss) error {
+	return c.whileRenamed(ctx, func() error {
+		return c.deriveRemoteMiss(frame, refs, classes, miss)
+	})
+}
+
+// deriveRemoteMiss is one naming of miss (nameRemoteMiss).
+func (c *Cache) deriveRemoteMiss(frame *ResultCall, refs []ResultCallStructuralInputRef, classes [][]digest.Digest, miss *RemoteMiss) error {
+	walk := openWalk{}
+	miss.Key, miss.Named = "", nil
+	call := &keyDerivation{c: c, open: true, walk: walk}
+	named, err := call.of(frame)
+	if err != nil {
+		return err
 	}
-	return inputs
+	if named != miss.Recipe {
+		miss.Key = named
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	miss.Named = make([]LookupInput, len(refs))
+	for i, ref := range refs {
+		derivation := &keyDerivation{c: c, open: true, walk: walk}
+		resolve := derivation.ofRef
+		if ref.Code {
+			resolve = derivation.codeOfRef
+		}
+		name, err := ref.digestBy(resolve)
+		if err != nil {
+			return err
+		}
+		digests := []digest.Digest{name}
+		if i < len(classes) {
+			// The class's own digest of the input, first, is this cache's.
+			for _, other := range classes[i][1:] {
+				if other != name {
+					digests = append(digests, other)
+				}
+			}
+		}
+		miss.Named[i] = LookupInput{Digests: digests, Unbound: derivation.unbound}
+	}
+	return nil
 }
 
 // loggedMiss is a miss kept for LateRemoteMisses: its number on the
@@ -513,7 +573,7 @@ func (c *Cache) lateMissCandidates(l *remoteLookups, before time.Time, generatio
 	}
 	l.mu.Unlock()
 	for _, m := range byTerm {
-		ids, missing := c.termInputClassesLocked(m.miss.inputDigests())
+		ids, missing := c.termInputClassesLocked(m.miss.Inputs)
 		if missing >= 0 {
 			continue
 		}

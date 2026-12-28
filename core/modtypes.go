@@ -162,13 +162,9 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			return nil
 		}
 	}
-	call, err := res.ResultCall()
+	dgst, err := dagql.HeldDigest(ctx, res)
 	if err != nil {
-		return fmt.Errorf("result call: %w", err)
-	}
-	dgst, err := call.ContentPreferredDigest(ctx)
-	if err != nil {
-		return fmt.Errorf("content preferred digest: %w", err)
+		return fmt.Errorf("held digest: %w", err)
 	}
 	content.hasher.WithString(string(dgst))
 	return nil

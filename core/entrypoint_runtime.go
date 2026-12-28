@@ -122,6 +122,9 @@ func SetEntrypointRuntimeInputs(ctx context.Context, mod *Module, req *dagql.Cal
 //     rather than running on while other sessions wait for it.
 //   - The container requires what the evaluation borrowed of the session's
 //     resources.
+//   - It answers no other session when it computed over a mixed run
+//     (dagql.NoteOverMixedRun), and neither does the function call that the
+//     container was made for.
 //   - The container isn't reused when the evaluation asked the user something
 //     or read its owner's secret, and neither is the result of the function
 //     call that it was made for. A function that returns a container and read
@@ -147,5 +150,6 @@ func EvalEntrypointRuntime(
 	if borrowErr := fnCall.requireBorrowed(ctx); borrowErr != nil {
 		return ctr, false, borrowErr
 	}
+	fnCall.noteOverMixedRun(ctx)
 	return ctr, declared && err == nil, err
 }

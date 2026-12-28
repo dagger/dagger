@@ -62,7 +62,7 @@ func TestRestoreValuesHoldsTheEntryOfAHeldRowItKeeps(t *testing.T) {
 	recipe, err := p.cacheSharedResult().loadResultCall().deriveRecipeDigest(a)
 	require.NoError(t, err)
 	held := full
-	held.Rows = []TransferredValue{{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}}
+	held.Rows = []TransferredValue{{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: &HeldRow{V: recipe}}}
 	leave := []TransferOrdinal{row.Ordinal}
 
 	bctx, b, _ := transferTestCache(t)

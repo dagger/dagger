@@ -169,9 +169,11 @@ func (dir *Directory) LazyEvalFunc() dagql.LazyEvalFunc {
 		if lazy == nil {
 			return dir.transferPending != nil, nil
 		}
+		_, opens := lazy.(*DirectoryRestoreLazy)
 		return dir.transferPending != nil, &lazyEvalBody{
 			evaluated: lazy.IsEvaluated,
 			evaluate:  func(ctx context.Context) error { return lazy.Evaluate(ctx, dir) },
+			opens:     opens,
 		}
 	})
 }

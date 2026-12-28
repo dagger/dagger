@@ -12,14 +12,24 @@ CREATE TABLE IF NOT EXISTS results (
     output_effect_ids_json TEXT NOT NULL DEFAULT '[]',
     expires_at_unix INTEGER NOT NULL DEFAULT 0,
     replacements INTEGER NOT NULL DEFAULT 0,
-    indexed INTEGER NOT NULL DEFAULT 0,
+
     cloud_holding_number INTEGER NOT NULL DEFAULT 0,
     cloud_holding_stored INTEGER NOT NULL DEFAULT 0,
     cloud_holding_expires_at_unix INTEGER NOT NULL DEFAULT 0,
     created_at_unix_nano INTEGER NOT NULL,
     last_used_at_unix_nano INTEGER NOT NULL,
     record_type TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT ''
+    description TEXT NOT NULL DEFAULT '',
+
+    -- value is the entry's value digest where it isn't its recipe's.
+    value TEXT NOT NULL DEFAULT '',
+    -- postings are the digests that find the entry and that its class doesn't
+    -- say all of.
+    postings TEXT NOT NULL DEFAULT '',
+    -- run_state is what the entry holds of a run, and run_term the term of
+    -- the call that made its value: both 0 but for a call that can differ.
+    run_state INTEGER NOT NULL DEFAULT 0,
+    run_term INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS result_records (
@@ -46,6 +56,9 @@ CREATE TABLE IF NOT EXISTS terms (
     self_digest TEXT NOT NULL,
     term_digest TEXT NOT NULL,
     output_eq_class_id INTEGER NOT NULL,
+    -- can_differ marks the term of a call that can differ, whose output equal
+    -- inputs don't join to another's.
+    can_differ INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(output_eq_class_id) REFERENCES eq_classes(id) ON DELETE CASCADE
 ) STRICT;
 

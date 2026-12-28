@@ -8,6 +8,7 @@ import (
 	"github.com/dagger/dagger/core/modules"
 	"github.com/dagger/dagger/core/sdk/sdkmeta"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/hashutil"
 )
@@ -86,7 +87,7 @@ func ScopeModuleForSDKOperation(
 	if err != nil {
 		return inst, fmt.Errorf("scope module for sdk operation %q: engine cache: %w", op, err)
 	}
-	scopedModInst, err = scopedModInst.WithContentDigest(ctx, scopedDigest)
+	scopedModInst, err = scopedModInst.WithContentDigest(ctx, scopedDigest, call.ExtraDigestLabelLookupOnly)
 	if err != nil {
 		return inst, fmt.Errorf("scope module for sdk operation %q: set content digest: %w", op, err)
 	}

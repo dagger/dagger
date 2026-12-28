@@ -1310,6 +1310,8 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	if borrowErr := fnCall.requireBorrowed(ctx); borrowErr != nil {
 		return nil, borrowErr
 	}
+	// What its code read of a mixed run, its result is computed from.
+	fnCall.noteOverMixedRun(ctx)
 	returned, returnedSet, returnStateErr := fnCall.returnResult()
 	if returnStateErr != nil {
 		return nil, returnStateErr
@@ -1393,7 +1395,9 @@ func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnV
 }
 
 // withContentName gives value the content digest of what it holds, and of the
-// call that made it unless it is named by its content alone.
+// call that made it unless it is named by its content alone. The call goes by
+// its key K, so that calls of two recipes that the cache takes for one, such as
+// through two module rows of one implementation, name one content alike.
 func (fn *ModuleFunction) withContentName(ctx context.Context, value dagql.AnyResult, contentAlone bool) (dagql.AnyResult, error) {
 	dgst, err := fn.collectReturnedContent(ctx, value)
 	if err != nil {
@@ -1404,11 +1408,11 @@ func (fn *ModuleFunction) withContentName(ctx context.Context, value dagql.AnyRe
 		if err != nil {
 			return nil, fmt.Errorf("result call: %w", err)
 		}
-		recipe, err := call.RecipeDigest(ctx)
+		key, err := call.CallKey(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("recipe digest: %w", err)
+			return nil, fmt.Errorf("call key: %w", err)
 		}
-		dgst = hashutil.HashStrings("returnedContent", recipe.String(), dgst.String())
+		dgst = hashutil.HashStrings("returnedContent", key.String(), dgst.String())
 	}
 	return value.WithContentDigestAny(ctx, dgst)
 }

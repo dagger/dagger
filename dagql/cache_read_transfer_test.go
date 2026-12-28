@@ -144,12 +144,12 @@ func TestTheReadsOfCallsThatReturnedAnEntryTravelWithIt(t *testing.T) {
 	_, err := h.a.GetOrInitCall(h.ctx, "test-session", h.srv, &CallRequest{ResultCall: frame, IsPersistable: true},
 		func(context.Context) (AnyResult, error) { return h.value, nil })
 	require.NoError(t, err)
-	returned := testStoreRowOf(t, h.a, "", frame).Call
+	returned := testStoreCallOf(t, h.a, frame)
 	h.index(true, "own")
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	steps, err := encodeReadPlan(h.plan)
 	require.NoError(t, err)
-	sent := TransferredCall{Value: bundle.Rows[0].Ordinal, Self: returned.Self, Recipe: returned.Recipe, Extras: returned.Extras}
+	sent := TransferredCall{Value: bundle.Rows[0].Ordinal, Self: returned.Self, Key: returned.Key, Extras: returned.Extras}
 	for _, in := range returned.Inputs {
 		bundle.InputDigests = append(bundle.InputDigests, []string{in.String()})
 		sent.Inputs = append(sent.Inputs, len(bundle.InputDigests))
@@ -446,12 +446,12 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	h.a.classForTest(recipes...)
 	gone := &sharedResult{id: h.a.takeResultIDs(1)}
 	h.a.putResultLocked(gone)
-	h.a.teachGraphLocked(gone, graphCall(digest.Digest(recipes[0]), []call.ExtraDigest{content, manifest}, "", nil, nil))
+	h.a.teachGraphLocked(h.ctx, gone, graphCall(digest.Digest(recipes[0]), []call.ExtraDigest{content, manifest}, "", nil, nil, false))
 	h.a.removeResultFromEgraphLocked(h.ctx, gone)
 	noMember = h.a.captureReadClassLocked(h.a.classOfDigestLocked(recipes[0]), now)
 	// the class of an entry has its recipe's digest and the labeled digests
 	entry := h.input.cacheSharedResult()
-	h.a.teachGraphLocked(entry, graphCall(recipe, []call.ExtraDigest{entryContent, entryManifest}, "", nil, nil))
+	h.a.teachGraphLocked(h.ctx, entry, graphCall(recipe, []call.ExtraDigest{entryContent, entryManifest}, "", nil, nil, false))
 	member = h.a.captureReadClassLocked(h.a.classOfEntryLocked(entry.id), now)
 	h.a.egraphMu.Unlock()
 

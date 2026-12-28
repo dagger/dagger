@@ -78,6 +78,14 @@ func TestCacheIdentityNamesWipedDatabase(t *testing.T) {
 			},
 		},
 		{
+			// Its entries say nothing of the runs that made them.
+			name:   "the layout before runs were named",
+			reason: CachePersistenceResetSchemaMismatch,
+			spoil: func(t *testing.T, ctx context.Context, path string) {
+				setCacheTestMeta(t, ctx, path, persistdb.MetaKeySchemaVersion, "34")
+			},
+		},
+		{
 			name:   "import failure",
 			reason: CachePersistenceResetImportFailure,
 			spoil: func(t *testing.T, ctx context.Context, path string) {

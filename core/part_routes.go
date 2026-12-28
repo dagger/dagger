@@ -248,6 +248,11 @@ func (router *partRouter) route(demand dagql.PartKey, withWriteSet bool) (dagql.
 			return route, fmt.Errorf("Container lazy: part maps to %d groups", len(demanded.groups))
 		}
 		route.Group.Group = demanded.groups[0]
+		recipe, err := router.containerRecipeRoute()
+		if err != nil {
+			return route, err
+		}
+		route.Copies = !containerGroupRunsStep(containerRecipeWritesSnapshots(field, recipe), route.Group.Group)
 		if demand == ContainerPartMetadata {
 			add(demand)
 			return route, nil
@@ -404,6 +409,22 @@ func decodeContainerRecipeRoute(field string, raw json.RawMessage) (containerRec
 		route.path = p.LinkPath
 	}
 	return route, nil
+}
+
+// containerRecipeWritesSnapshots reports whether the recorded operation's step
+// writes snapshot parts (containerSnapshotWriter): it is one of the fields
+// containerRecipeGroups doesn't map as a change of metadata alone.
+func containerRecipeWritesSnapshots(field string, route containerRecipeRoute) bool {
+	switch field {
+	case "withExec":
+		return !route.volatileCacheHit
+	case "from", "withRootfs",
+		"withMountedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat",
+		"withDirectory", "withFile", "withNewFile", "withoutDirectory", "withoutFile", "withoutFiles", "withSymlink":
+		return true
+	default:
+		return false
+	}
 }
 
 func containerRecipeGroups(field string, route containerRecipeRoute, ctr *Container, parts []dagql.PartKey) ([]dagql.LazyGroupKey, error) {

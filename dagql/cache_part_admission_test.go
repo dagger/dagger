@@ -113,7 +113,7 @@ func TestPartLazyOperationMissingOutputStopsOnce(t *testing.T) {
 	address := PersistedPartAddress{Part: "snapshot"}
 	calls := 0
 	err := c.RunLazyTask(ctx, receiver, "lazy:missing-output", LazyTaskSpec{Body: func(ctx context.Context) error {
-		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 		if err != nil {
 			return err
 		}
@@ -174,7 +174,7 @@ func TestPartLazyOperationPublishesOverObservedRepresentation(t *testing.T) {
 			defer cancel()
 			var published sharedResultPayloadState
 			err := c.RunLazyTask(ctx, receiver, "lazy:publishes", LazyTaskSpec{Body: func(ctx context.Context) error {
-				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 				if err != nil {
 					return err
 				}
@@ -248,7 +248,7 @@ func TestCommitReadyPartRejectsBrokenPreparation(t *testing.T) {
 			defer cancel()
 			var outcome PartInstallOutcome
 			err := c.RunLazyTask(ctx, receiver, "lazy:broken", LazyTaskSpec{Body: func(ctx context.Context) error {
-				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 				if err != nil {
 					return err
 				}

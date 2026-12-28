@@ -84,23 +84,10 @@ func (a *RemoteCacheAdapter) exportConfig() config.RefConfig {
 	return exportRefConfig
 }
 
-// reportedCacheIdentity is cache's identity as the engine tells it to others:
-// in hello, on a session's spans and logs, and on each engine event. Its ID is
-// "<id>@<pool>" (remotecache.Pool), so each of them names the pool by itself.
-// The cache itself keeps and uses the ID alone. A cache without an ID has none
-// here either.
-func reportedCacheIdentity(cache *dagql.Cache) dagql.CacheIdentity {
-	identity := cache.Identity()
-	if identity.ID != "" {
-		identity.ID += "@" + remotecache.Pool()
-	}
-	return identity
-}
-
 // CacheIdentity returns the engine cache's identity and generation, which the
 // remote cache integration says in hello.
 func (a *RemoteCacheAdapter) CacheIdentity() (string, uint64) {
-	identity := reportedCacheIdentity(a.cache)
+	identity := a.cache.ReportedIdentity()
 	return identity.ID, identity.Generation
 }
 
@@ -396,7 +383,7 @@ func countHeldUnneeded(bundle dagql.ValueBundle) int {
 		}
 	}
 	for _, value := range bundle.Rows {
-		if value.Held != "" {
+		if value.Held != nil {
 			continue
 		}
 		for _, dep := range value.Deps {
@@ -405,7 +392,7 @@ func countHeldUnneeded(bundle dagql.ValueBundle) int {
 	}
 	unneeded := 0
 	for _, value := range bundle.Rows {
-		if value.Held != "" && (uint64(value.Ordinal) >= uint64(len(stood)) || !stood[value.Ordinal]) {
+		if value.Held != nil && (uint64(value.Ordinal) >= uint64(len(stood)) || !stood[value.Ordinal]) {
 			unneeded++
 		}
 	}
@@ -631,7 +618,7 @@ func (a *RemoteCacheAdapter) Merge(ctx context.Context, id uint64, req protocol.
 	})
 	held := 0
 	for _, value := range req.Bundle.Rows {
-		if value.Held != "" {
+		if value.Held != nil {
 			held++
 		}
 	}
@@ -765,14 +752,14 @@ const staleRowsNamed = 3
 
 // staleRowsError is the error of a restore's part refused for stale held
 // rows. It says how many rows are stale, and names the first few by their
-// ordinal in the part and the recipe the part holds them for, with the check
+// ordinal in the part and what the part names them by (heldRowName), with the check
 // that found each stale (dagql.MergeReply.StaleWhy): the count alone doesn't
 // say which of the engine's entries a row stands for, or what it lacks.
 func staleRowsError(part dagql.ValueBundle, reply dagql.MergeReply) error {
-	recipes := map[dagql.TransferOrdinal]digest.Digest{}
+	names := map[dagql.TransferOrdinal]string{}
 	for _, value := range part.Rows {
-		if value.Held != "" {
-			recipes[value.Ordinal] = value.Held
+		if value.Held != nil {
+			names[value.Ordinal] = heldRowName(*value.Held)
 		}
 	}
 	named := min(len(reply.Stale), staleRowsNamed)
@@ -782,13 +769,22 @@ func staleRowsError(part dagql.ValueBundle, reply dagql.MergeReply) error {
 		if i < len(reply.StaleWhy) {
 			why = reply.StaleWhy[i]
 		}
-		rows[i] = fmt.Sprintf("row %d, recipe %s: %s", ordinal, recipes[ordinal], why)
+		rows[i] = fmt.Sprintf("row %d, %s: %s", ordinal, names[ordinal], why)
 	}
 	msg := fmt.Sprintf("%d held rows are stale: %s", len(reply.Stale), strings.Join(rows, "; "))
 	if more := len(reply.Stale) - named; more > 0 {
 		msg += fmt.Sprintf("; and %d more", more)
 	}
 	return errors.New(msg)
+}
+
+// heldRowName says which entry a held row names: by the engine's number for
+// it, or by its value.
+func heldRowName(held dagql.HeldRow) string {
+	if held.Number != 0 {
+		return fmt.Sprintf("entry %d", held.Number)
+	}
+	return "value " + held.V.String()
 }
 
 // Landing marks a whole set landing on the cache (dagql.Cache.Landing).
@@ -857,8 +853,15 @@ func mergedReply(reply dagql.MergeReply) protocol.Merged {
 		EngineTime: reply.EngineTimeUnixNano,
 		Values:     make([]protocol.MergedValue, 0, len(reply.Values)),
 		Retained:   []protocol.RetainedRoot{},
+		Adopted:    reply.Adopted,
 	}
 	for _, value := range reply.Values {
+		name := value.Name.EntryName
+		if value.Other {
+			// The service isn't left to take the entry for one that holds the
+			// row's value.
+			name.Value = value.V
+		}
 		merged.Values = append(merged.Values, protocol.MergedValue{
 			Ordinal:       value.Ordinal,
 			Number:        value.Number,
@@ -868,6 +871,7 @@ func mergedReply(reply dagql.MergeReply) protocol.Merged {
 			Complete:      nonNilAddresses(value.Parts),
 			Offered:       nonNilAddresses(value.OfferedParts),
 			Stored:        value.Stored,
+			EntryName:     name,
 		})
 	}
 	for _, root := range reply.Roots {

@@ -84,7 +84,7 @@ func checkValueBundle(from CacheID, bundle ValueBundle, shapeOnly bool, declared
 			return nil, fmt.Errorf("row %d: duplicate sender number %d", id, row.Number)
 		}
 		sent[row.Number] = true
-		if row.Held != "" {
+		if row.Held != nil {
 			if err := validateHeldRow(*row); err != nil {
 				return nil, fmt.Errorf("row %d: %w", id, err)
 			}
@@ -123,8 +123,8 @@ func checkValueBundle(from CacheID, bundle ValueBundle, shapeOnly bool, declared
 				return nil, fmt.Errorf("call %d: input %d's list %d is no list", i, j, place)
 			}
 		}
-		if transferred.Recipe == "" {
-			return nil, fmt.Errorf("call %d: no recipe", i)
+		if transferred.Key == "" {
+			return nil, fmt.Errorf("call %d: no key", i)
 		}
 		if _, ok := rows.get(uint64(transferred.Value)); !ok {
 			return nil, fmt.Errorf("call %d: value %d is no row", i, transferred.Value)
@@ -148,7 +148,7 @@ func checkValueBundle(from CacheID, bundle ValueBundle, shapeOnly bool, declared
 	addresses := map[uint64]map[string]CapturedCodecOutput{}
 	for i, row := range rows {
 		id := uint64(i)
-		if row == nil || row.Held != "" || shapeOnly && !named[id] && len(row.Record.Envelope.PendingOffers) == 0 {
+		if row == nil || row.Held != nil || shapeOnly && !named[id] && len(row.Record.Envelope.PendingOffers) == 0 {
 			continue
 		}
 		if _, ok := declared[id]; ok {
@@ -230,7 +230,7 @@ func checkValueBundle(from CacheID, bundle ValueBundle, shapeOnly bool, declared
 		// An output on a held row is checked against the recipient's own
 		// copy of the row, which the bundle doesn't carry
 		// (checkOutputPart).
-		held := row.Held != ""
+		held := row.Held != nil
 		key, err := partAddressKey(output.Address)
 		if err != nil {
 			return nil, err
@@ -366,13 +366,18 @@ func bundleClosure(bundle ValueBundle, rows bundleRows, edges func(id uint64, ro
 	return order, nil
 }
 
-// validateHeldRow checks a held row: a recipe digest, in its algorithm:encoded
-// form (recipes are xxh3, which go-digest doesn't validate), and neither a
-// record nor anything that says more of one. Its dependencies are checked as
-// any row's are.
+// validateHeldRow checks a held row: that it names its entry one way, a V in
+// its algorithm:encoded form (Vs are xxh3, which go-digest doesn't validate)
+// or a number, and carries neither a record nor anything that says more of one.
+// Its dependencies are checked as any row's are.
 func validateHeldRow(row TransferredValue) error {
-	if algorithm, encoded, ok := strings.Cut(string(row.Held), ":"); !ok || algorithm == "" || encoded == "" {
-		return fmt.Errorf("held recipe %q is not a digest", row.Held)
+	switch held := row.Held; {
+	case held.Number != 0 && held.V != "":
+		return fmt.Errorf("held row names its entry twice")
+	case held.Number == 0:
+		if algorithm, encoded, ok := strings.Cut(string(held.V), ":"); !ok || algorithm == "" || encoded == "" {
+			return fmt.Errorf("held value %q is not a digest", held.V)
+		}
 	}
 	if !reflect.ValueOf(row.Record).IsZero() {
 		return fmt.Errorf("held row carries a record")
@@ -385,6 +390,9 @@ func validateHeldRow(row TransferredValue) error {
 	}
 	if len(row.Reads) > 0 {
 		return fmt.Errorf("held row carries reads")
+	}
+	if row.Run != nil {
+		return fmt.Errorf("held row names a run")
 	}
 	return nil
 }
@@ -457,13 +465,26 @@ func checkListedLayers(bundle ValueBundle) error {
 // cache derived it (transferIdentityPlanOf), and what the commit reads of
 // the row's private entry: its call frame, description and record type. A
 // held row's is its recipe alone. It holds no private entry, so the private
-// cache goes with the preparation (dropRecordCopies).
+// cache goes with the preparation (dropRecordCopies). The commit names a
+// record's K and term inputs anew over the entries the rows below it land on
+// (cache_merge_landing.go), by inputRefs, over and codes.
 type transferIdentityPlan struct {
 	frame                   *ResultCall
 	description, recordType unique.Handle[string]
 	recipe, self            digest.Digest
 	inputs                  []digest.Digest
 	provenance              []egraphInputProvenanceKind
+	// inputRefs are what the term's inputs are of.
+	inputRefs []ResultCallStructuralInputRef
+	// over are the rows the frame refers to, inline calls included, by
+	// ordinal.
+	over []uint64
+	// codes are the content digests of the rows the frame names as modules,
+	// by ordinal, where they have one, and codeApart is whether any module
+	// the frame names has one, a call written inline included: a call takes
+	// its module by it (keyDerivation.codeOfRef).
+	codes     map[uint64]digest.Digest
+	codeApart bool
 }
 
 // transferSenderNumbers maps a bundle's ordinals to its rows' sender numbers.

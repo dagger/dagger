@@ -587,7 +587,7 @@ func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[
 // then reads the same checkout as the sessions before it, and finds what they
 // computed from it.
 func gitUncommittedDigest(ctx context.Context, tree dagql.ObjectResult[*Directory], pack *engineutil.GitUncommittedPack) (_ digest.Digest, rerr error) {
-	treeDigest, err := tree.ContentPreferredDigest(ctx)
+	treeDigest, err := dagql.HeldDigest(ctx, tree)
 	if err != nil {
 		return "", fmt.Errorf("canonical checkout digest: %w", err)
 	}

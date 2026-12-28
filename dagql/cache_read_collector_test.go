@@ -187,8 +187,8 @@ func (h *collectorTest) callObjectClassed(ctx context.Context, req *CallRequest,
 }
 
 // byID is a reference to the result as a function's process names it: by an
-// ID, which the cache resolves to the result of the class it picks, that can be
-// another than the one the ID names.
+// ID, which the cache resolves to the result it names, or, where that one
+// can't be served, to one standing in for it.
 func (h *collectorTest) byID(res AnyResult) *ResultCallRef {
 	h.t.Helper()
 	ref, err := h.c.resultCallRefByResultID(h.ctx, "test-session", uint64(resultID(res)))
@@ -369,6 +369,36 @@ func TestAFunctionThatReadsNothingOfTheCommitHasAnEmptyRecord(t *testing.T) {
 	plan := h.onlyPlan(hook)
 	require.Empty(t, plan.Steps)
 	require.Equal(t, []sharedResultID{resultID(res)}, h.find(hook.base, plan))
+}
+
+// A function whose run lost the race for its entry leaves no record: what it
+// read says nothing of the value the entry holds, which another run made.
+func TestAFunctionThatLosesTheRaceForItsEntryLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	hook := newReadHook("fn", h.published("ws", 1))
+
+	sctx, source, ssrv := transferTestCache(t)
+	frame := cacheTestIntCall("fn")
+	sent, err := source.GetOrInitCall(sctx, "test-session", ssrv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+		return cacheTestIntResult(frame, 2), nil
+	})
+	require.NoError(t, err)
+	bundle := exportTestBundle(t, sctx, source, sent)
+
+	var mergeErr error
+	res, ev := h.functionDecided(hook, "fn", func(context.Context) AnyResult {
+		// The other run's record lands while this one runs, reading nothing.
+		_, mergeErr = h.c.MergeValues(h.ctx, cloudCacheID, bundle)
+		return nil
+	})
+
+	require.NoError(t, mergeErr)
+	require.True(t, ev.Adopted)
+	require.Equal(t, Int(2), res.Unwrap())
+	require.Equal(t, ReadUnrecordedAdopted, ev.ReadUnrecorded)
+	plans, _ := h.plans(hook.base)
+	require.Empty(t, plans, "no record says the other run's value takes no read")
 }
 
 // A plan is what the function read, and not what it was read at or what it
@@ -2389,8 +2419,8 @@ func TestTheIDOfAnObjectIsAHandleThroughWhichItsRecipeIsNone(t *testing.T) {
 }
 
 // A result of a frontier read that the function names by an ID is taken from
-// the step that returned it, though the ID resolves to an older result of its
-// class that no step returned.
+// the step that returned it, though the cache has an older result of its class
+// that no step returned.
 func TestAResultNamedByIDIsTakenFromTheStepThatReturnedIt(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
@@ -2403,7 +2433,7 @@ func TestAResultNamedByIDIsTakenFromTheStepThatReturnedIt(t *testing.T) {
 		dir := h.callClassed(ctx, h.request("directory", ws, strArg("path", "src")), 11, "src")
 		require.NotEqual(t, resultID(older), resultID(dir), "the read made a result of its own")
 		ref := h.byID(dir)
-		require.Equal(t, resultID(older), resultCallRefID(ref), "its ID is resolved to the older result of its class")
+		require.Equal(t, resultID(dir), resultCallRefID(ref), "its ID is resolved to it, not to the older result of its class")
 		req := h.request("lint", nil, refLiteralArg("dir", ref))
 		req.ReadMetadata.PlanHook = child
 		h.call(ctx, req, 9)
@@ -2518,10 +2548,9 @@ func TestCallsWhoseInputsAreOneEntryLeaveNoRecord(t *testing.T) {
 
 // A function is given each input of its call by the ID the caller wrote, which
 // the cache resolved to a result when the call was made and may resolve to
-// another when the function passes the ID back, as the lowest result of the
-// class that can be served changes. The number the ID named stands for the
-// slot the call's reference resolved to, so the function's reads are found by
-// it either way.
+// another when the function passes the ID back, as what can be served changes.
+// The number the ID named stands for the slot the call's reference resolved
+// to, so the function's reads are found by it either way.
 func TestTheNumberAnIDNamedStandsForTheSlotOfTheCallItWasResolvedTo(t *testing.T) {
 	t.Parallel()
 	// again is a result of the class of the one the ID resolved to, which an
@@ -2539,7 +2568,9 @@ func TestTheNumberAnIDNamedStandsForTheSlotOfTheCallItWasResolvedTo(t *testing.T
 		require.NotEqual(t, resultID(older), resultID(ws))
 
 		hook := newReadHook("fn", older)
-		// the call's own reference resolved the ID of ws to older
+		// the session can't be served ws, so the call's own reference resolved
+		// its ID to older
+		requireSessionResource(h.c, ws, "a resource the session lacks")
 		h.function(hook, "fn", func(ctx context.Context) AnyResult {
 			req := h.request("contents", again, strArg("path", "a"))
 			req.Receiver = passedBack(ws, again)
@@ -2568,7 +2599,7 @@ func TestTheNumberAnIDNamedStandsForTheSlotOfTheCallItWasResolvedTo(t *testing.T
 }
 
 // A hook that gives the inputs of a call as slots and inputs takes the result
-// each reference names, and not the cache's pick for its number: a later pick
+// each reference names, and never one standing in for its number: a later load
 // can differ from the one the reference was made with, and the collector finds
 // a slot by the number of that reference.
 func TestAHookTakesTheResultAReferenceNamesAndNotThePickOfItsClass(t *testing.T) {
@@ -2577,13 +2608,20 @@ func TestAHookTakesTheResultAReferenceNamesAndNotThePickOfItsClass(t *testing.T)
 	older := h.callObjectClassed(h.ctx, h.request("seeded", nil), 3, "one class")
 	newer := h.callObjectClassed(h.ctx, h.request("newer", nil), 3, "one class")
 	require.NotEqual(t, resultID(older), resultID(newer))
-	require.Equal(t, resultID(older), resultCallRefID(h.byID(newer)), "an ID of the newer result resolves to the older")
+	require.Equal(t, resultID(newer), resultCallRefID(h.byID(newer)), "an ID of a result resolves to it")
 
 	ref, err := resultCallRefFromResult(h.ctx, newer)
 	require.NoError(t, err)
 	got, err := ResultOfRef(cacheTestContext(h.ctx), h.srv, ref)
 	require.NoError(t, err)
 	require.Equal(t, resultID(newer), resultID(got), "the result the reference names")
+
+	// Where the session can't be served the named result, a load takes one of
+	// its class, and the hook's takes none.
+	requireSessionResource(h.c, newer, "a resource the session lacks")
+	require.Equal(t, resultID(older), resultCallRefID(h.byID(newer)))
+	_, err = ResultOfRef(cacheTestContext(h.ctx), h.srv, ref)
+	require.ErrorContains(t, err, "has not bound the session resources")
 
 	_, err = ResultOfRef(cacheTestContext(h.ctx), h.srv, &ResultCallRef{Call: cacheTestIntCall("inline")})
 	require.Error(t, err, "a reference that names no result of the cache")

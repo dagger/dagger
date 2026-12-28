@@ -35,7 +35,7 @@ import (
 // with a call on 11 and chains on 5 and 11.
 func keepTestBundle() (ValueBundle, *SelectedChains, []*capturedTransferRow) {
 	held := func(o uint64, deps ...TransferOrdinal) TransferredValue {
-		return TransferredValue{Ordinal: TransferOrdinal(o), Number: 100 + o, Held: digest.FromString(fmt.Sprint("held ", o)), Deps: deps}
+		return TransferredValue{Ordinal: TransferOrdinal(o), Number: 100 + o, Held: &HeldRow{V: digest.FromString(fmt.Sprint("held ", o))}, Deps: deps}
 	}
 	full := TransferredValue{Ordinal: 6, Number: 106, Deps: []TransferOrdinal{7}}
 	full.Record.Envelope.PendingOffers = []PersistedPartOffer{{
@@ -64,7 +64,7 @@ func keepTestBundle() (ValueBundle, *SelectedChains, []*capturedTransferRow) {
 				Prefix:  &ChainPrefix{Ordinal: 5, Address: PersistedPartAddress{Part: "snapshot"}, Layers: 1},
 			},
 		},
-		Calls: []TransferredCall{{Recipe: "call", Value: 11}},
+		Calls: []TransferredCall{{Key: "call", Value: 11}},
 	}
 	chains := &SelectedChains{Entries: []SelectedChain{{Ordinal: 5}, {Ordinal: 11}}}
 	order := make([]*capturedTransferRow, len(bundle.Rows))
@@ -199,7 +199,7 @@ func TestKeepNeededRowsSaysWhyItKeepsEveryRow(t *testing.T) {
 func TestKeepNeededRowsLinksAnOwnersRowThroughDependencies(t *testing.T) {
 	t.Parallel()
 	held := func(o uint64, deps ...TransferOrdinal) TransferredValue {
-		return TransferredValue{Ordinal: TransferOrdinal(o), Number: 100 + o, Held: digest.FromString(fmt.Sprint("owner ", o)), Deps: deps}
+		return TransferredValue{Ordinal: TransferOrdinal(o), Number: 100 + o, Held: &HeldRow{V: digest.FromString(fmt.Sprint("owner ", o))}, Deps: deps}
 	}
 	bundle := ValueBundle{
 		Roots: []TransferredRoot{{Ordinal: 1}},

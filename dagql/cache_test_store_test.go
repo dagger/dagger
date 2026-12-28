@@ -1,9 +1,11 @@
 package dagql
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -20,13 +22,14 @@ import (
 // for the tests of what an engine sends to it and merges from it. It has the JSON of
 // bundles, and to it a record is bytes: what it knows of a value is what the value's row
 // says beside the record (protocol.Row). It numbers its entries itself, unlike any engine,
-// and decides nothing that the tests are about: it keeps the first record of a recipe until
-// that expires, and each part and each call that it is given.
+// and decides nothing that the tests are about: it has one entry for each V, keeps the first
+// record of one until that expires, and has each part and each call that it is given. The
+// record of an entry that hasn't run makes way for one of the entry's run.
 type testStore struct {
 	t       testing.TB
 	id      string
 	entries map[uint64]*testStoreEntry
-	// numbers has the entry of each recipe.
+	// numbers has the entry of each V.
 	numbers map[digest.Digest]uint64
 	// same has, of each digest, the digests that are known to be of the same value,
 	// itself among them.
@@ -36,11 +39,16 @@ type testStore struct {
 
 type testStoreEntry struct {
 	number, replacements uint64
+	// v is the V of the entry, which for one that hasn't run is what the engine that sent
+	// it calls it.
+	v digest.Digest
 	// stamp counts the store's writes at the entry's last change.
 	stamp  uint64
 	about  protocol.About
 	record json.RawMessage
 	parts  protocol.RecordParts
+	// run names the run that made the value, if the record does.
+	run *RunName
 	// deps are the record's dependencies, and more are those that the entry has besides:
 	// what its parts name.
 	deps []testStoreDep
@@ -64,8 +72,8 @@ type testStoreDep struct{ entry, sender uint64 }
 // testStoreRow is what a store learns from the span of an engine's call that returned an
 // entry.
 type testStoreRow struct {
-	// Recipe is the recipe of the entry, and Request that of the call.
-	Recipe, Request digest.Digest
+	// Value is the V of the entry.
+	Value digest.Digest
 	// Call is the call, or nil if the span has none for a store to keep.
 	Call *testStoreCall
 	// Reads is what the call read, as the span has it (protocol.EncodeCallReads).
@@ -75,27 +83,33 @@ type testStoreRow struct {
 }
 
 // testStoreCall is a call that returned the entry of another, as a store keeps it on the
-// entry: its recipe, its term and the extra digests of its request.
+// entry: its K, its term and the extra digests of its request.
 type testStoreCall struct {
-	Recipe, Self digest.Digest
-	Inputs       []digest.Digest
-	Extras       []call.ExtraDigest
+	Key, Self digest.Digest
+	Inputs    []digest.Digest
+	Extras    []call.ExtraDigest
 }
 
-// testStoreRowOf is the row of the call of frame on c, which returned the entry of recipe.
-func testStoreRowOf(t testing.TB, c *Cache, recipe digest.Digest, frame *ResultCall) testStoreRow {
+// testStoreCallOf is the call of frame on c.
+func testStoreCallOf(t testing.TB, c *Cache, frame *ResultCall) *testStoreCall {
 	t.Helper()
-	request, err := frame.deriveRecipeDigest(c)
+	key, err := c.callKey(frame)
 	require.NoError(t, err)
 	self, refs, err := frame.selfDigestAndInputRefs(c)
 	require.NoError(t, err)
-	kept := &testStoreCall{Recipe: request, Self: self, Extras: frame.ExtraDigests}
+	kept := &testStoreCall{Key: key, Self: self, Extras: frame.ExtraDigests}
 	for _, ref := range refs {
 		input, err := ref.inputValue(c)
 		require.NoError(t, err)
 		kept.Inputs = append(kept.Inputs, input)
 	}
-	return testStoreRow{Recipe: recipe, Request: request, Call: kept}
+	return kept
+}
+
+// testStoreRowOf is the row of the call of frame on c, which returned res.
+func testStoreRowOf(t testing.TB, c *Cache, res AnyResult, frame *ResultCall) testStoreRow {
+	t.Helper()
+	return testStoreRow{Value: heldRowTestV(t, c, res), Call: testStoreCallOf(t, c, frame)}
 }
 
 func newTestStore(t testing.TB) *testStore {
@@ -105,9 +119,32 @@ func newTestStore(t testing.TB) *testStore {
 	}
 }
 
-// merge keeps the values of a bundle that an engine sent, and returns the store's
-// numbers of its roots.
+// merge keeps the values of a bundle that an engine sent, all of which have run, and
+// returns the store's numbers of its roots.
 func (s *testStore) merge(bundle ValueBundle) []uint64 {
+	s.t.Helper()
+	return s.mergeFrom("", bundle)
+}
+
+// rowValue is the V of a row that an engine whose cache is from sent.
+func (s *testStore) rowValue(from CacheID, row protocol.Row[json.RawMessage]) digest.Digest {
+	s.t.Helper()
+	switch {
+	case row.Held != nil:
+		return row.Held.V
+	case row.Run != nil:
+		require.False(s.t, row.About.FollowsFromInputs, "row %d follows from its inputs, and names a run", row.Ordinal)
+		return row.Run.Value()
+	case row.About.FollowsFromInputs:
+		return cmp.Or(row.About.Key, row.About.Recipe)
+	}
+	require.NotEmpty(s.t, from, "row %d hasn't run, and is known by the engine that sent it", row.Ordinal)
+	return RunName{Cache: from, Number: row.Number, Replacements: row.Replacements}.Value()
+}
+
+// mergeFrom is merge for the engine whose cache is from, some of whose values may not have
+// run.
+func (s *testStore) mergeFrom(from CacheID, bundle ValueBundle) []uint64 {
 	s.t.Helper()
 	// As it goes over the network.
 	raw, err := json.Marshal(bundle)
@@ -124,32 +161,41 @@ func (s *testStore) merge(bundle ValueBundle) []uint64 {
 	for _, row := range sent.Rows {
 		senders[row.Ordinal] = row.Number
 		require.Empty(s.t, row.DepNumbers, "row %d has numbers that only the store gives", row.Ordinal)
-		if row.Held != "" {
-			had := s.entries[s.numbers[row.Held]]
+		if row.Held != nil {
+			require.Zero(s.t, row.Held.Number, "an engine names held row %d by its own V", row.Ordinal)
+			had := s.entries[s.numbers[row.Held.V]]
 			require.NotNil(s.t, had, "the store has the value of held row %d", row.Ordinal)
 			require.Empty(s.t, protocol.CheckHeldOutputs(outputs[row.Ordinal], had.parts), "the outputs on held row %d", row.Ordinal)
 			require.Empty(s.t, row.Record, "held row %d", row.Ordinal)
 			require.Nil(s.t, row.About, "held row %d", row.Ordinal)
 			require.Nil(s.t, row.Parts, "held row %d", row.Ordinal)
+			require.Nil(s.t, row.Run, "held row %d", row.Ordinal)
 			entries[row.Ordinal] = had.number
 			continue
 		}
 		require.NotNil(s.t, row.About, "row %d", row.Ordinal)
 		require.NotNil(s.t, row.Parts, "row %d", row.Ordinal)
-		recipe := row.About.Recipe
-		s.join(append([]digest.Digest{recipe}, extraDigestsOf(row.About.Extras)...)...)
-		had := s.entries[s.numbers[recipe]]
-		if had != nil && (had.expiresAtUnix == 0 || had.expiresAtUnix > now) {
+		v := s.rowValue(from, row)
+		s.join(append([]digest.Digest{v}, equalDigestsOf(row.About.Extras)...)...)
+		had := s.entries[s.numbers[v]]
+		live := had != nil && (had.expiresAtUnix == 0 || had.expiresAtUnix > now)
+		ran := had != nil && had.run == nil && row.Run != nil
+		if live && !ran {
 			entries[row.Ordinal] = had.number
 			continue
 		}
 		entry := &testStoreEntry{number: 1_000_001 + uint64(len(s.entries))}
 		if had != nil {
-			entry.number, entry.replacements, entry.offers, entry.more = had.number, had.replacements+1, had.offers, had.more
+			entry.number, entry.replacements, entry.offers, entry.more = had.number, had.replacements, had.offers, had.more
+			if !live {
+				entry.replacements++
+			}
+			entry.calls, entry.returned = had.calls, had.returned
 		}
+		entry.v, entry.run = v, row.Run
 		entry.about, entry.record, entry.parts = *row.About, row.Record, *row.Parts
 		entry.reads, entry.expiresAtUnix = row.Reads, row.ExpiresAtUnix
-		s.numbers[recipe], s.entries[entry.number] = entry.number, entry
+		s.numbers[v], s.entries[entry.number] = entry.number, entry
 		entries[row.Ordinal], kept[row.Ordinal] = entry.number, entry
 		s.changed(entry)
 	}
@@ -168,10 +214,14 @@ func (s *testStore) merge(bundle ValueBundle) []uint64 {
 	return roots
 }
 
-func extraDigestsOf(extras []call.ExtraDigest) []digest.Digest {
+// equalDigestsOf are the digests that name the value of an entry with the extras, and
+// not those that only find it.
+func equalDigestsOf(extras []call.ExtraDigest) []digest.Digest {
 	var out []digest.Digest
 	for _, extra := range extras {
-		out = append(out, extra.Digest)
+		if !protocol.FindsOnly(extras, extra.Digest) {
+			out = append(out, extra.Digest)
+		}
 	}
 	return out
 }
@@ -204,26 +254,26 @@ func (s *testStore) entry(number uint64) *testStoreEntry {
 // numberOf returns the number of the entry of res, which is c's.
 func (s *testStore) numberOf(c *Cache, res AnyResult) uint64 {
 	s.t.Helper()
-	recipe, err := res.cacheSharedResult().loadResultCall().deriveRecipeDigest(c)
-	require.NoError(s.t, err)
-	require.Contains(s.t, s.numbers, recipe)
-	return s.numbers[recipe]
+	v := heldRowTestV(s.t, c, res)
+	require.Contains(s.t, s.numbers, v)
+	return s.numbers[v]
 }
 
-// observe keeps what the row of an engine's call says of the entry of its recipe: the
+// observe keeps what the row of an engine's call says of the entry of its V: the
 // call, if it was another entry's own, what that read, and when the value expires.
 func (s *testStore) observe(row testStoreRow) *testStoreEntry {
 	s.t.Helper()
-	require.Contains(s.t, s.numbers, row.Recipe)
-	return s.keep(s.numbers[row.Recipe], row)
+	require.Contains(s.t, s.numbers, row.Value)
+	return s.keep(s.numbers[row.Value], row)
 }
 
 // keep is observe for a call whose value is kept by another entry than that of its
-// recipe, as is a call that made an equal value of its own.
+// V, as is a call that made an equal value of its own. The call finds the entry, and its
+// K names no value: nothing says whether the call can give another each time it runs.
 func (s *testStore) keep(number uint64, row testStoreRow) *testStoreEntry {
 	s.t.Helper()
 	entry := s.entry(number)
-	s.join(entry.about.Recipe, row.Recipe, row.Request)
+	s.join(entry.v, row.Value)
 	if row.Call != nil {
 		entry.calls = append(entry.calls, *row.Call)
 	}
@@ -237,18 +287,56 @@ func (s *testStore) keep(number uint64, row testStoreRow) *testStoreEntry {
 	return entry
 }
 
-// state says what the store has: the dependencies of each entry, all by their recipes.
+// state says what the store has: the dependencies of each entry, all by their Vs.
 func (s *testStore) state() map[digest.Digest][]digest.Digest {
 	state := map[digest.Digest][]digest.Digest{}
 	for _, entry := range s.entries {
 		deps := []digest.Digest{}
 		for _, dep := range entry.below() {
-			deps = append(deps, s.entries[dep].about.Recipe)
+			deps = append(deps, s.entries[dep].v)
 		}
 		slices.Sort(deps)
-		state[entry.about.Recipe] = slices.Compact(deps)
+		state[entry.v] = slices.Compact(deps)
 	}
 	return state
+}
+
+// fields counts the entries by the fields of their calls.
+func (s *testStore) fields() map[string]int {
+	counts := map[string]int{}
+	for _, entry := range s.entries {
+		counts[entry.about.Field]++
+	}
+	return counts
+}
+
+// answers are the entries that a call of a K is answered with, the oldest first.
+func (s *testStore) answers(key digest.Digest) []uint64 {
+	var found []uint64
+	for number, entry := range s.entries {
+		if cmp.Or(entry.about.Key, entry.about.Recipe) == key {
+			found = append(found, number)
+		}
+	}
+	slices.Sort(found)
+	return found
+}
+
+// whole are the entries that can go to any engine: those whose files the store has, or
+// that are still to be made, and that stand on no others.
+func (s *testStore) whole() []uint64 {
+	var is func(number uint64) bool
+	is = func(number uint64) bool {
+		entry := s.entries[number]
+		unmade := entry.run == nil && entry.about.HoldsNoValue
+		for _, part := range entry.parts.Declared {
+			if !unmade && part.State == "pending" && !slices.ContainsFunc(entry.offers, func(offer protocol.PartOffer) bool { return offer.Address.Part == part.Address.Part }) {
+				return false
+			}
+		}
+		return !slices.ContainsFunc(entry.below(), func(below uint64) bool { return !is(below) })
+	}
+	return slices.DeleteFunc(slices.Sorted(maps.Keys(s.entries)), func(number uint64) bool { return !is(number) })
 }
 
 // setPart gives an entry the layers of one of its parts. The part names entries by the
@@ -273,7 +361,7 @@ func (s *testStore) dependOn(number, dep uint64) {
 func (s *testStore) teach(number uint64, content digest.Digest) {
 	entry := s.entry(number)
 	entry.contents = append(entry.contents, content)
-	s.join(entry.about.Recipe, content)
+	s.join(entry.v, content)
 	s.changed(entry)
 }
 
@@ -287,7 +375,7 @@ func (s *testStore) complete(number uint64) {
 // coalesce has the store keep one entry for the values of two, which it has found to be the
 // same.
 func (s *testStore) coalesce(gone, kept uint64) {
-	s.numbers[s.entry(gone).about.Recipe] = kept
+	s.numbers[s.entry(gone).v] = kept
 	delete(s.entries, gone)
 	for _, entry := range s.entries {
 		for i := range entry.deps {
@@ -306,8 +394,22 @@ func (s *testStore) bundle(roots ...uint64) ValueBundle {
 }
 
 // bundleFor is bundle for an engine that has the entries held, each of which goes as a
-// held row.
+// held row that names it by its V.
 func (s *testStore) bundleFor(held []uint64, roots ...uint64) ValueBundle {
+	s.t.Helper()
+	return s.bundleOver(s.byValue(held), roots...)
+}
+
+func (s *testStore) byValue(held []uint64) map[uint64]HeldRow {
+	as := make(map[uint64]HeldRow, len(held))
+	for _, number := range held {
+		as[number] = HeldRow{V: s.entry(number).v}
+	}
+	return as
+}
+
+// bundleOver is bundleFor with what each held row names its entry by.
+func (s *testStore) bundleOver(held map[uint64]HeldRow, roots ...uint64) ValueBundle {
 	s.t.Helper()
 	raw, err := json.Marshal(s.built(held, roots...))
 	require.NoError(s.t, err)
@@ -316,8 +418,30 @@ func (s *testStore) bundleFor(held []uint64, roots ...uint64) ValueBundle {
 	return got
 }
 
-// built is the bundle of bundleFor before it is encoded.
-func (s *testStore) built(held []uint64, roots ...uint64) protocol.Bundle[json.RawMessage] {
+// checkReply checks what the engine of c replies to a bundle: it names what each row landed
+// on where that isn't the row's value, and a store takes an entry that the reply says nothing
+// of to hold the V of its row (protocol.MergedValue).
+func (s *testStore) checkReply(c *Cache, bundle ValueBundle, reply MergeReply) {
+	s.t.Helper()
+	rows := map[TransferOrdinal]TransferredValue{}
+	for _, row := range bundle.Rows {
+		rows[row.Ordinal] = row
+	}
+	for _, value := range reply.Values {
+		row := rows[value.Ordinal]
+		held := heldRowTestV(s.t, c, Result[Typed]{shared: entryForTest(c, value.Number)})
+		switch {
+		case !value.Other:
+			require.False(s.t, value.Name.Unbound, "entry %d has no value, and the reply doesn't say so", value.Number)
+			require.Equal(s.t, s.entry(row.Number).v, held, "entry %d has the value of row %d", value.Number, row.Ordinal)
+		case !value.Name.Unbound:
+			require.Equal(s.t, held, value.V, "entry %d has another value than row %d", value.Number, row.Ordinal)
+		}
+	}
+}
+
+// built is the bundle of bundleOver before it is encoded.
+func (s *testStore) built(held map[uint64]HeldRow, roots ...uint64) protocol.Bundle[json.RawMessage] {
 	s.t.Helper()
 	b := protocol.Bundle[json.RawMessage]{Store: s.id}
 	ordinals := map[uint64]protocol.Ordinal{}
@@ -328,8 +452,8 @@ func (s *testStore) built(held []uint64, roots ...uint64) protocol.Bundle[json.R
 		}
 		entry := s.entry(number)
 		row := protocol.Row[json.RawMessage]{Number: number, Replacements: entry.replacements, ExpiresAtUnix: entry.expiresAtUnix, ReturnedReads: entry.returned}
-		if slices.Contains(held, number) {
-			row.Held = entry.about.Recipe
+		if as, ok := held[number]; ok {
+			row.Held = &as
 		} else {
 			for _, below := range entry.below() {
 				visit(below)
@@ -340,6 +464,7 @@ func (s *testStore) built(held []uint64, roots ...uint64) protocol.Bundle[json.R
 				}
 			}
 			row.Stamp, row.Record, row.Contents, row.Parts, row.Reads = entry.stamp, entry.record, entry.contents, &entry.parts, entry.reads
+			row.Run = entry.run
 			row.Completed = entry.completed
 			for _, dep := range entry.deps {
 				row.Deps, row.DepNumbers = append(row.Deps, ordinals[dep.entry]), append(row.DepNumbers, dep.sender)
@@ -365,10 +490,10 @@ func (s *testStore) built(held []uint64, roots ...uint64) protocol.Bundle[json.R
 		for _, sent := range entry.calls {
 			b.Calls = append(b.Calls, protocol.Call{
 				Value: b.Rows[i].Ordinal, Inputs: s.inputLists(&b, lists, sent.Inputs),
-				Self: sent.Self, Recipe: sent.Recipe, Extras: sent.Extras,
+				Self: sent.Self, Key: sent.Key, Extras: sent.Extras,
 			})
 		}
-		if b.Rows[i].Held != "" {
+		if b.Rows[i].Held != nil {
 			continue
 		}
 		for _, offer := range entry.offers {
@@ -436,12 +561,21 @@ func bareTestCache(t testing.TB) (context.Context, *Cache) {
 // captureTestPublish runs a call of field in session on c, whose result is value.
 func captureTestPublish(t *testing.T, ctx context.Context, c *Cache, session, field string, value *captureTestValue) AnyResult {
 	t.Helper()
-	frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType((&captureTestValue{}).Type())}
+	frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType((&captureTestValue{}).Type()), FollowsFromInputs: true}
 	res, err := c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 		return NewResultForCall(value, frame.clone())
 	})
 	require.NoError(t, err)
 	return res
+}
+
+// heldRowTestV is the V of res's entry, by which an engine names a held row of it.
+func heldRowTestV(t testing.TB, c *Cache, res AnyResult) digest.Digest {
+	t.Helper()
+	shared := res.cacheSharedResult()
+	v, err := c.entryValue(shared, shared.loadResultCall())
+	require.NoError(t, err)
+	return v
 }
 
 // entryForTest returns c's entry of a number, or nil.

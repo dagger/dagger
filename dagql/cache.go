@@ -420,7 +420,14 @@ type persistedEdge struct {
 //
 // 31: two tables changed that an engine never wrote to, and that a store no
 // longer has.
-const cachePersistenceSchemaVersion = "31"
+//
+// 35: an entry keeps its value digest where that isn't its recipe's, what it
+// holds of a run and the term of the call that made its value, and the digests
+// that find it and that its class doesn't say all of (savedPostingsLocked); a
+// term keeps whether its call can differ (cache_runs.go). An older store has none
+// of these, and its classes join values of different runs. The versions between
+// were of builds that weren't released.
+const cachePersistenceSchemaVersion = "35"
 
 var ErrCacheRecursiveCall = fmt.Errorf("recursive call detected")
 var ErrCacheSessionReleased = errors.New("cache session released")
@@ -951,6 +958,31 @@ func (id CacheIdentity) String() string {
 	return id.ID + "/" + strconv.FormatUint(id.Generation, 10)
 }
 
+// Pool names the cache pool of an engine of this build: engines take each
+// other's cache records only within one pool. It is the engine version and
+// the bundle version, so two builds of one unreleased series, which can have
+// one engine version, are apart once a record's meaning changes between them.
+func Pool() string {
+	return engine.Version + "+r" + strconv.Itoa(ValueBundleVersion)
+}
+
+// ReportedIdentity is the cache's identity as the engine tells it to others: in
+// hello, on a session's spans and logs, on each engine event, and in the name of
+// each run (ownRunName). Its ID is "<id>@<pool>" (Pool), so each of them names
+// the pool by itself. The cache keeps the ID alone (Identity). A cache without an
+// ID has none here either.
+func (c *Cache) ReportedIdentity() CacheIdentity {
+	identity := c.Identity()
+	if identity.ID != "" {
+		pool := c.pool
+		if pool == "" {
+			pool = Pool()
+		}
+		identity.ID += "@" + pool
+	}
+	return identity
+}
+
 // Identity returns the cache's identity, zero for a cache without a
 // persistence database.
 func (c *Cache) Identity() CacheIdentity {
@@ -1244,7 +1276,7 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 	}
 
 	var reqs *set.TreeSet[SessionResourceHandle]
-	for _, handle := range []SessionResourceHandle{res.sessionResourceHandle, res.boundSession} {
+	for _, handle := range []SessionResourceHandle{res.sessionResourceHandle, res.boundSession, res.ownMixedHandle()} {
 		if handle == "" {
 			continue
 		}
@@ -1361,10 +1393,16 @@ func (c *Cache) ReleaseSessionResource(sessionID, clientID string, handle Sessio
 // the session holds it. Session release drops it with the session's other
 // handles, so no lookup is served the session's bound results after that.
 func (c *Cache) boundSessionHandle(sessionID string) (SessionResourceHandle, error) {
+	return c.holdOwnHandle("dagql.session:", sessionID)
+}
+
+// holdOwnHandle returns the handle prefix names for sessionID alone, and
+// records that the session holds it.
+func (c *Cache) holdOwnHandle(prefix, sessionID string) (SessionResourceHandle, error) {
 	if sessionID == "" {
 		return "", errors.New("empty session ID")
 	}
-	handle := SessionResourceHandle("dagql.session:" + sessionID)
+	handle := SessionResourceHandle(prefix + sessionID)
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
@@ -2385,12 +2423,13 @@ func (c *Cache) upsertPersistedEdgeLocked(ctx context.Context, res *sharedResult
 // left the cache.
 func (c *Cache) resultState(ctx context.Context, res *sharedResult, pendingEdge *pendingRetention) (CacheResultState, bool) {
 	parts, sizes := c.spanPartKeysAndSizes(ctx, res)
-	read := c.readLockGraphGathered(ctx, workOther)
-	defer read.Unlock()
+	read := c.readRenamed(ctx, c.readLockGraphGathered)
 	if c.resultsByID[res.id] != res {
+		read.Unlock()
 		return CacheResultState{}, false
 	}
 	state := CacheResultState{
+		Name:          c.nameLocked(res, map[sharedResultID]bool{}),
 		Deps:          sortedResultIDs(res.deps),
 		ExpiresAtUnix: res.expiresAtUnix,
 		Parts:         parts,
@@ -2412,6 +2451,8 @@ func (c *Cache) resultState(ctx context.Context, res *sharedResult, pendingEdge 
 		state.Retained = true
 		state.RetentionExpiresAtUnix = pendingEdge.expiresAtUnix
 	}
+	read.Unlock()
+	c.nameUnbound(ctx, res, &state.Name)
 	return state, true
 }
 
@@ -3212,10 +3253,34 @@ type Cache struct {
 	// storedLayers holds each distinct layer of the chains of the offered
 	// parts the cache holds once.
 	storedLayers *storedLayers
-	// entriesByRecipe maps each call key (cache_value_digest.go), its recipe
-	// digest where nothing below the call names a value apart, to its entry.
-	// Guarded by egraphMu.
-	entriesByRecipe        map[digest.Digest]sharedResultID
+	// pendingRenames are the entries that have the following steps above them
+	// to name again (renameAboveAdopted): those that took another's run, and
+	// the inputs of a step published while one of them was named anew.
+	// renamesPending says, without the graph lock, that there are some.
+	// Guarded by egraphMu; renameMu is held by the one renaming.
+	pendingRenames []sharedResultID
+	renamesPending atomic.Bool
+	// renamedSteps are the bound steps renamed above those entries that no
+	// row has named yet (withRenamedSteps).
+	renamedSteps adoptionList
+	// open are the Os of unbound entries, as last derived (cache_unbound.go).
+	open openNames
+	// anyClosedForMix says, without the graph lock, that an entry has been
+	// closed for a mixed run, before which no call computes over one.
+	// overMixedRunHook is told of the calls that do (WithOverMixedRunHook).
+	anyClosedForMix  atomic.Bool
+	overMixedRunHook func(context.Context) error
+	// renames counts the V's given to entries that held another.
+	renames  atomic.Uint64
+	renameMu sync.Mutex
+	// lackingParts are the parts of each entry that a merged record installed
+	// with a run's name but no offer for them: the entry gives the run to no
+	// other until they are all offered (completeLandedRunLocked). It isn't
+	// saved, so after a restart such an entry stays as it is. Guarded by
+	// egraphMu.
+	lackingParts map[sharedResultID][]string
+	// pool is Pool(), but in a test that opens a store as another release does.
+	pool                   string
 	closing                atomic.Bool
 	activeGlobalOperations atomic.Int64
 	operationWaitMu        sync.Mutex
@@ -3694,10 +3759,16 @@ type sharedResult struct {
 	// value the engine computed, and for one restored after a restart. It
 	// goes with the value. Guarded by egraphMu.
 	merged *mergeOrigin
-	// value is the entry's V (cache_value_digest.go) where it is not the
-	// recipe digest of its frame, and nil where it is. It is stored before the
-	// entry can be looked up.
-	value atomic.Pointer[digest.Digest]
+	// run is the run of another entry that this entry's value is of: the one it
+	// adopted (adoptRunLocked), or the one that a merged record names. It is nil
+	// for an entry whose run is its own (ownRunName), and goes with the value.
+	// Guarded by egraphMu.
+	run *RunName
+	// value holds the entry's V (cache_value_digest.go), and the V it was
+	// made with where that is another (entryName). It is nil where V is the
+	// recipe digest of its frame and was from the start. It is stored before
+	// the entry can be looked up.
+	value atomic.Pointer[entryName]
 	// transferRevision and dependencyOwnershipRevision move when what a
 	// transfer capture copies of the row changes: its value, payload or
 	// expiry (a replacement, a prune, a merge), or its dependencies. A
@@ -3717,15 +3788,8 @@ type sharedResult struct {
 	// cache_current_entry.go.
 	replacements uint64
 	// holders are what the cache knows about other caches' copies of this
-	// entry (entryHolders); nil when it has none.
-	// recipeKeys are the entriesByRecipe keys that name it. Both guarded by
-	// egraphMu.
-	holders    *entryHolders
-	recipeKeys []digest.Digest
-	// list is the entry's place among list items (listLinks), or nil on an
-	// entry that is neither a list whose items were read nor such an item.
-	// Not persisted; guarded by egraphMu. See cache_list_items.go.
-	list *listLinks
+	// entry (entryHolders); nil when it has none. Guarded by egraphMu.
+	holders *entryHolders
 
 	// Immutable payload shared by all per-call Result values, with isObject.
 	self Typed
@@ -3777,6 +3841,9 @@ type sharedResult struct {
 	// replacement in place installs another. Guarded by egraphMu once
 	// indexed.
 	persistDeclined bool
+	// runState is whether this entry, of a call that can differ, holds a run
+	// (cache_run_adoption.go). Guarded by egraphMu once indexed.
+	runState entryRun
 	// isObject is part of the immutable payload (see self).
 	isObject bool
 	// hasValue distinguishes "initialized with a nil value" from "not initialized".
@@ -4600,6 +4667,10 @@ type ongoingCall struct {
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
 	borrowed *borrowedResults
+	// overMixed is set when the call computed over an entry closed for a
+	// mixed run, which makes its outcome its session's own. Publication sets
+	// it, under initCompletedResultOnce.
+	overMixed bool
 	// readCollector collects what the calls of the module function this call
 	// runs read, and is nil for any other call. resolverMarks are what the
 	// resolver of a call keyed to its session read of the commit it ran at
@@ -4643,14 +4714,8 @@ type ongoingCall struct {
 	adoptedMergedAt int64
 	// adoptedRoute is the route of that merge.
 	adoptedRoute MergeRoute
-	// keptOverRemote records that publication found the recipe's current
-	// entry holding a Cloud merge's record and kept the new value, whose
-	// content was made, in its place, and keptOverRemoteMergedAt when that
-	// merge committed (cache evidence). Set and read as adopted is.
-	keptOverRemote         bool
-	keptOverRemoteMergedAt int64
-	// keptOverRemoteRoute is the route of that merge.
-	keptOverRemoteRoute MergeRoute
+	// adoptions collects the entries that take a run under sharedWorkCtx.
+	adoptions *adoptionList
 
 	// waitCh is closed when the run ends: after its callback failed, after
 	// every waiter left, or after it published its result.
@@ -4880,25 +4945,55 @@ func (c *Cache) normalizePendingResultCallRefs(ctx context.Context, sessionID st
 	return nil
 }
 
-// canonicalEquivalentSharedResultLocked picks the canonical equivalent of res
-// from its class, falling back to res itself when no candidate is
-// selectable. requireCleanAttachment restricts candidates to results whose
+// canonicalEquivalentSharedResultLocked returns the entry that res, one a
+// call returned or an ID named, is served as.
+//
+// With keepValue that is res itself while sessionID can be served it. Where it
+// can't, another entry of res's V stands in: V names what an entry holds.
+// Where there is none, and res would fail the call, because the session lacks
+// a resource it requires or its attachment failed, an entry of its class does:
+// an equal value is better than a failed call. Otherwise res is returned, as
+// an expired one is, for what already names it. An entry of another V is
+// never picked while res serves: a call is named by the V of what it takes,
+// and a call that can differ, made again over another name, is answered by
+// another run than the one that answered it first.
+//
+// Without keepValue any entry of res's class stands for it, the first the
+// session can be served, as where res is taken as code.
+//
+// requireCleanAttachment restricts the entries that stand in to those whose
 // dependency attachment finished cleanly: publication adoption skips the
 // attach barrier and commits persistence at the handoff without re-checking
 // attachment, so adoption must never swap to a result whose attachment could
 // still fail. It only reads the e-graph: the caller holds egraphMu for
 // reading or writing.
-func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sharedResult, nowUnix int64, requireCleanAttachment bool) *sharedResult {
+func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sharedResult, nowUnix int64, requireCleanAttachment, keepValue bool) *sharedResult {
 	if res == nil || res.id == 0 {
 		return nil
 	}
+	failsTheCall := !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) ||
+		res.attachmentState() == resultAttachmentFailed
+	if keepValue && !failsTheCall && servableLocked(res) && !c.resultExpiredAtLocked(res, nowUnix) {
+		return res
+	}
 
 	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
+	same, named := pick, namedValueDigest(res)
 	for id := range c.classMembersLocked(res.id) {
-		if member := c.resultsByID[id]; member == nil || requireCleanAttachment && member.attachmentState() != resultAttachmentClean {
+		member := c.resultsByID[id]
+		if member == nil || requireCleanAttachment && member.attachmentState() != resultAttachmentClean {
 			continue
 		}
 		pick.offerLocked(id)
+		if named != "" && namedValueDigest(member) == named {
+			same.offerLocked(id)
+		}
+	}
+	if keepValue && same.best != nil {
+		return same.best
+	}
+	if keepValue && !failsTheCall {
+		return res
 	}
 	if canonical := pick.best; canonical != nil {
 		return canonical
@@ -5056,13 +5151,16 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 	req := &CallRequest{
 		ResultCall: frame.clone(),
 	}
+	// While the calls written inline are still there to say so.
+	req.ResultCall.clearDeclarationOverOpenInputs()
 	if err := c.normalizePendingResultCallRefs(ctx, sessionID, req.ResultCall); err != nil {
 		return nil, fmt.Errorf("attach dependency result: normalize pending result call refs: %w", err)
 	}
 	shared.storeResultCall(req.ResultCall)
 	c.traceResultCallFrameUpdated(ctx, shared, "attach_result_normalized", frame, req.ResultCall)
 
-	requestKey, err := c.callKey(req.ResultCall)
+	c.renameAboveAdopted(ctx)
+	requestKey, ownKey, err := c.callKeys(req.ResultCall)
 	if err != nil {
 		return nil, fmt.Errorf("attach dependency result: derive request key: %w", err)
 	}
@@ -5079,7 +5177,7 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, requestSelf, requestInputs, requestInputRefs, nil)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, fmt.Errorf("attach dependency result: %w", err)
 	}
@@ -5224,19 +5322,23 @@ func (c *Cache) addExplicitDependenciesLocked(
 		return nil
 	}
 
-	// The new deps can extend the parent's stored required set, and every
-	// result already depending on the parent derives its own stored set from
-	// it, so a change must cascade upward through depParents until the sets
-	// stop changing. At publication time the parent is fresh and has no
-	// depParents; the cascade matters for a retention edge added to an
-	// already-published result. The cascade runs inside the same egraphMu
-	// critical section as the edge insertion and terminates because a
-	// re-enqueue requires a strict change and the sets are bounded. Running
-	// it once after all the edges keeps a result with many deps linear in
-	// them. Each change bumps that result's requirement generation, which is
-	// what serve-time re-validation compares against its selection-time
-	// capture.
-	queue := []*sharedResult{parentRes}
+	// Running the cascade once after all the edges keeps a result with many
+	// deps linear in them.
+	return c.recomputeRequiredUpwardLocked(parentRes)
+}
+
+// recomputeRequiredUpwardLocked rebuilds the stored required set of res, and of
+// what depends on it. Every result already depending on res derives its own
+// stored set from it, so a change must cascade upward through depParents until
+// the sets stop changing. At publication time res is fresh and has no
+// depParents; the cascade matters for a retention edge added to an
+// already-published result. It runs inside the same egraphMu critical section
+// as the change, and terminates because a re-enqueue requires a strict change
+// and the sets are bounded. Each change bumps that result's requirement
+// generation, which is what serve-time re-validation compares against its
+// selection-time capture. Requires egraphMu for writing.
+func (c *Cache) recomputeRequiredUpwardLocked(from *sharedResult) error {
+	queue := []*sharedResult{from}
 	for len(queue) > 0 {
 		res := queue[0]
 		queue = queue[1:]
@@ -5347,15 +5449,30 @@ func (r Result[T]) ID() (*call.ID, error) {
 }
 
 func (r Result[T]) RecipeID(ctx context.Context) (*call.ID, error) {
-	call := r.shared.loadResultCall()
-	if r.shared == nil || call == nil {
+	frame := r.shared.loadResultCall()
+	if r.shared == nil || frame == nil {
 		return nil, fmt.Errorf("result %T has no call frame", r.Self())
 	}
 	c, err := EngineCache(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return call.recipeID(ctx, c)
+	return r.shared.recipeID(ctx, c, frame)
+}
+
+// recipeID is the recipe ID of res, which holds frame, naming res's value
+// where the recipe alone doesn't (call.ExtraDigestLabelValue). The ID names the
+// value and not the entry: a load by the ID of an entry that took a run gets
+// the entry that made the run (selectValueCandidateLocked).
+func (res *sharedResult) recipeID(ctx context.Context, c *Cache, frame *ResultCall) (*call.ID, error) {
+	id, err := frame.recipeID(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	if value := res.storedValue(); value != "" {
+		id = id.With(call.WithValueDigest(value))
+	}
+	return id, nil
 }
 
 func (r Result[T]) RecipeDigest(ctx context.Context) (digest.Digest, error) {
@@ -5378,6 +5495,13 @@ func (r Result[T]) ContentPreferredDigest(ctx context.Context) (digest.Digest, e
 	c, err := EngineCache(ctx)
 	if err != nil {
 		return "", err
+	}
+	// Another run's result has this one's recipe. With no content digest, only
+	// V tells the two apart.
+	if call.ContentDigest() == "" {
+		if value, ok := runValueApart(r.shared, call, false); ok {
+			return value, nil
+		}
 	}
 	return call.deriveContentPreferredDigest(c)
 }
@@ -5523,13 +5647,11 @@ func (r Result[T]) NthValue(ctx context.Context, nth int) (ret AnyResult, rerr e
 		return nil, fmt.Errorf("cannot get %dth value from %T without element type", nth, self)
 	}
 	req := &CallRequest{
-		ResultCall: parentCall.fork(),
+		ResultCall: parentCall.forkItem(nth),
 		ListItem:   true,
 	}
 	req.Type = req.Type.Elem.clone()
 	req.Receiver = &ResultCallRef{ResultID: uint64(r.shared.id), shared: r.shared}
-	req.Nth = int64(nth)
-	req.FollowsFromInputs = true
 	if shared := detached.cacheSharedResult(); shared != nil && shared.id == 0 {
 		shared.storeResultCall(req.ResultCall.clone())
 	}
@@ -6022,20 +6144,6 @@ type lazyEvalStackNode struct {
 	// (result, group) is still refused.
 	group  LazyGroupKey
 	parent *lazyEvalStackNode
-}
-
-// freshValueMade reports whether a value fresh from its resolver has its
-// content made: a value that reports its laziness has no computation pending
-// (HasLazyEvaluationReporting), and one that doesn't has no lazy evaluation.
-// A value with no content to make, such as a scalar, is made.
-func freshValueMade(val AnyResult) bool {
-	if val == nil {
-		return true
-	}
-	if reporting, ok := UnwrapAs[HasLazyEvaluationReporting](val); ok {
-		return !reporting.HasPendingLazyComputation()
-	}
-	return lazyEvalFuncOfResult(val) == nil
 }
 
 func lazyEvalFuncOfResult(val AnyResult) LazyEvalFunc {
@@ -6760,7 +6868,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			clientScopeLease.Release()
 			return fmt.Errorf("start lazy evaluation: %w", err)
 		}
-		evalCtx := attemptCtx
+		evalCtx, adoptions := withAdoptions(attemptCtx)
 		lazyEval := g.eval
 		resultCall := shared.loadResultCall()
 		if resultCall != nil {
@@ -6960,6 +7068,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 					}
 					stateCtx, stateStep := BeginStep(lazyCallbackCtx, "lazy.cacheState")
 					cacheState = c.lazySpanCacheState(context.WithoutCancel(stateCtx), shared, frame)
+					cacheState.adoptions = c.withRenamedSteps(adoptions.taken())
 					stateStep.End(nil)
 				}
 				_, endStep := BeginStep(evalCtx, "lazy.endSpan")
@@ -7291,7 +7400,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 		return
 	}
 	c.noteSavedEntryLocked(res.id)
-	c.forgetListItemLocked(res)
+	delete(c.lackingParts, res.id)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
@@ -7771,6 +7880,15 @@ func (c *Cache) GetOrInitCall(
 		announceBoundRun(ctx)
 	}
 	reads := readStateFrom(ctx)
+	// The entries that take a run while the call is answered, by its own
+	// renames, lookup and teaching too, are named on its row.
+	if req != nil && req.CacheEvidence != nil {
+		var adoptions *adoptionList
+		ctx, adoptions = withAdoptions(ctx)
+		ev := req.CacheEvidence
+		defer func() { ev.RunAdoptions = append(ev.RunAdoptions, c.withRenamedSteps(adoptions.taken())...) }()
+	}
+	c.renameAboveAdopted(ctx)
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("get or init call: %w", err)
@@ -7793,6 +7911,13 @@ func (c *Cache) GetOrInitCall(
 	scopes.recordCallReuseDeclined(req, cr.reuseDeclined)
 	if op.finish(callErr == nil && res != nil) {
 		res, callErr = nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
+	}
+	// What made a call that computed over a mixed run learns that it did,
+	// whatever the call returned (cache_mixed_run.go).
+	if c.anyClosedForMix.Load() && c.callOverMixed(ctx, req, res, cr.overMixed) {
+		if err := c.noteOverMixedCaller(ctx); err != nil && callErr == nil {
+			res, callErr = nil, fmt.Errorf("get or init call: %w", err)
+		}
 	}
 	switch {
 	case reads.collector != nil:
@@ -8022,6 +8147,8 @@ func (c *Cache) getOrInitCallInner(
 	if req == nil || req.ResultCall == nil {
 		return nil, fmt.Errorf("call request is nil")
 	}
+	// Before the call's result is named or indexed.
+	req.ResultCall.clearDeclarationOverOpenInputs()
 	ctx = ContextWithCall(ctx, req.ResultCall)
 	// Cache-evidence carrier for this invocation (nil unless core armed it);
 	// all writes below are plain field writes on the invoking goroutine.
@@ -8103,7 +8230,7 @@ func (c *Cache) getOrInitCallInner(
 	if err != nil {
 		return nil, fmt.Errorf("derive request digest: %w", err)
 	}
-	requestKey, err := c.callKey(req.ResultCall)
+	requestKey, ownKey, err := c.callKeys(req.ResultCall)
 	if err != nil {
 		return nil, fmt.Errorf("derive request key: %w", err)
 	}
@@ -8140,6 +8267,9 @@ func (c *Cache) getOrInitCallInner(
 	}
 	if ev != nil {
 		ev.Caller = caller
+		if requestKey != callDigest {
+			ev.CallKey = requestKey
+		}
 		ev.SelfDigest = requestSelf
 		ev.StructuralInputs = requestInputs
 		// The request's digests as the lookup has them: the resolver may give
@@ -8181,7 +8311,7 @@ func (c *Cache) getOrInitCallInner(
 	if ownRun {
 		callConcKeys = ownKeys
 	}
-	identity := requestIdentity{key: requestKey, self: requestSelf, inputs: requestInputs, inputRefs: requestInputRefs}
+	identity := requestIdentity{key: requestKey, ownKey: ownKey, self: requestSelf, inputs: requestInputs, inputRefs: requestInputRefs}
 
 	// A call joins a run of another session only if it takes callers of other
 	// sessions itself: its request allows it, and its concurrency key is its
@@ -8193,7 +8323,7 @@ func (c *Cache) getOrInitCallInner(
 	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
 		req.ConcurrencyKey == sessionID && !req.ListItem && !req.ReadVerifyNoExec
 	var missInputs [][]digest.Digest
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, requestSelf, requestInputs, requestInputRefs, &missInputs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, &missInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -8215,7 +8345,7 @@ func (c *Cache) getOrInitCallInner(
 		// still answer it (serveFromReads).
 		return nil, readVerifyMissFor(req)
 	}
-	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs, missInputs, profOp.ID()); ev != nil {
+	if lookup := c.noteRemoteMiss(ctx, req, callDigest, requestSelf, requestInputs, requestInputRefs, missInputs, profOp.ID()); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
 	// From its lookup to its check of ongoingCalls a call takes no lock that a
@@ -8358,6 +8488,7 @@ func (c *Cache) getOrInitCallInner(
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
+	sharedWorkCtx, adoptions := withAdoptions(sharedWorkCtx)
 	sharedWorkCtx, resolverMarks := cachedReadContext(sharedWorkCtx, req)
 	// The run publishes its result with a copy of the producer's request, so
 	// what the producer's caller does with its own request after it leaves
@@ -8383,6 +8514,7 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
+		adoptions:               adoptions,
 		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		producerSession:         sessionID,
@@ -8722,7 +8854,8 @@ func (c *Cache) lookupCallRequest(
 		return nil, false, fmt.Errorf("call request is nil")
 	}
 
-	requestKey, err := c.callKey(req.ResultCall)
+	c.renameAboveAdopted(ctx)
+	requestKey, ownKey, err := c.callKeys(req.ResultCall)
 	if err != nil {
 		return nil, false, fmt.Errorf("derive request key: %w", err)
 	}
@@ -8739,7 +8872,7 @@ func (c *Cache) lookupCallRequest(
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, requestSelf, requestInputs, requestInputRefs, nil)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -8766,14 +8899,27 @@ func (c *Cache) lookupCacheForDigests(
 		return nil, false, nil
 	}
 
+	// An ID's digest that only finds a result (findsOnly) doesn't say which
+	// value the ID names: a call may be answered by it, an ID is not loaded
+	// by it. The value the ID was taken over, where it names one, is looked
+	// up first, since its recipe is also that of every other run.
+	var names []call.ExtraDigest
+	for _, extra := range extraDigests {
+		if !findsOnly(extraDigests, extra.Digest) {
+			names = append(names, extra)
+		}
+	}
+
 	c.lookupLockGraph(ctx)
 	// The hit's use is stamped in wall time; its expiry is judged and counted
 	// by the cache's clock.
 	now := time.Now()
 	nowUnix := c.clockNow().Unix()
-	match := c.lookupMatchForDigestsLocked(sessionID, recipeDigest, extraDigests, nowUnix)
 	c.traceLookupAttempt(ctx, recipeDigest.String(), "", nil, false)
-	hitRes := match.hit
+	hitRes := c.selectValueCandidateLocked(sessionID, valueOfExtras(extraDigests), nowUnix)
+	if hitRes == nil {
+		hitRes = c.lookupMatchForDigestsLocked(sessionID, recipeDigest, names, nowUnix).hit
+	}
 	if hitRes == nil {
 		c.traceLookupMissNoMatch(ctx, recipeDigest.String(), false, -1)
 		c.egraphMu.Unlock()
@@ -8930,6 +9076,11 @@ func (c *Cache) wait(
 	defer func() {
 		if !joined || completed {
 			cr.resolver |= oc.resolverMarks.load()
+		}
+		// A call that failed or was published has its resolver's own report
+		// and what publication found.
+		if completed {
+			cr.overMixed = oc.overMixed || oc.borrowed.sawMixed()
 		}
 	}()
 
@@ -9140,9 +9291,7 @@ func (c *Cache) wait(
 		ev.AdoptedRemote = oc.adoptedRemote
 		ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
 		ev.AdoptedMergedRoute = oc.adoptedRoute
-		ev.KeptOverRemote = oc.keptOverRemote
-		ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
-		ev.KeptOverRemoteMergedRoute = oc.keptOverRemoteRoute
+		ev.RunAdoptions = c.withRenamedSteps(oc.adoptions.taken())
 		c.noteReadOutcome(ev, oc)
 		if !joined {
 			// What the work cost is the caller's that did it, and a span of
@@ -9200,7 +9349,8 @@ func (c *Cache) releaseOngoingCallHandoff(ctx context.Context, oc *ongoingCall) 
 	}
 
 	c.lockGraphFor(ctx, workPublication)
-	if oc.needsPersistedEdge {
+	// The entry can have been closed for a mixed run since it was published.
+	if oc.needsPersistedEdge && mayRetainLocked(oc.res) {
 		c.upsertPersistedEdgeLocked(ctx, oc.res, oc.persistedEdgeExpiresAtUnix, false)
 		oc.pendingEdge.created = true
 	}
@@ -9259,6 +9409,109 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	return collectReleases, rerr
 }
 
+// A resultCallDep is a result a call frame refers to, and the first place in the
+// frame that does.
+type resultCallDep struct {
+	resultID sharedResultID
+	path     string
+}
+
+// frameResultRefs lists the results that frame, and the calls written inline in
+// it, refer to by ID, each once, leaving out self. A nil frame refers to none.
+func frameResultRefs(frame *ResultCall, self sharedResultID) []resultCallDep {
+	var deps []resultCallDep
+	seenResults := map[sharedResultID]struct{}{}
+	seenCalls := map[*ResultCall]struct{}{}
+
+	var walkFrame func(string, *ResultCall)
+	var walkRef func(string, *ResultCallRef)
+	var walkLiteral func(string, *ResultCallLiteral)
+
+	joinPath := func(prefix string, segment string) string {
+		switch {
+		case prefix == "":
+			return segment
+		case segment == "":
+			return prefix
+		default:
+			return prefix + "." + segment
+		}
+	}
+
+	walkRef = func(path string, ref *ResultCallRef) {
+		if ref == nil {
+			return
+		}
+		if ref.Call != nil {
+			walkFrame(path, ref.Call)
+			return
+		}
+		resultID := sharedResultID(ref.ResultID)
+		if resultID == 0 || resultID == self {
+			return
+		}
+		if _, seen := seenResults[resultID]; seen {
+			return
+		}
+		seenResults[resultID] = struct{}{}
+		deps = append(deps, resultCallDep{
+			resultID: resultID,
+			path:     path,
+		})
+	}
+
+	walkLiteral = func(path string, lit *ResultCallLiteral) {
+		if lit == nil {
+			return
+		}
+		switch lit.Kind {
+		case ResultCallLiteralKindResultRef:
+			walkRef(path, lit.ResultRef)
+		case ResultCallLiteralKindList:
+			for i, item := range lit.ListItems {
+				walkLiteral(fmt.Sprintf("%s[%d]", path, i), item)
+			}
+		case ResultCallLiteralKindObject:
+			for _, field := range lit.ObjectFields {
+				if field == nil {
+					continue
+				}
+				walkLiteral(joinPath(path, field.Name), field.Value)
+			}
+		}
+	}
+
+	walkFrame = func(path string, frame *ResultCall) {
+		if frame == nil {
+			return
+		}
+		if _, seen := seenCalls[frame]; seen {
+			return
+		}
+		seenCalls[frame] = struct{}{}
+
+		walkRef(joinPath(path, "receiver"), frame.Receiver)
+		if frame.Module != nil {
+			walkRef(joinPath(path, "module"), frame.Module.ResultRef)
+		}
+		for _, arg := range frame.Args {
+			if arg == nil {
+				continue
+			}
+			walkLiteral(joinPath(path, "arg:"+arg.Name), arg.Value)
+		}
+		for _, input := range frame.ImplicitInputs {
+			if input == nil {
+				continue
+			}
+			walkLiteral(joinPath(path, "implicit_input:"+input.Name), input.Value)
+		}
+	}
+
+	walkFrame("", frame)
+	return deps
+}
+
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, oc *ongoingCall, req *CallRequest, sessionID string) error {
 	resWasCacheBacked := false
@@ -9276,6 +9529,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		resultTermRefs   []ResultCallStructuralInputRef
 		hasResultTerm    bool
 	)
+	// Every key below is derived over the names the inputs have from here.
+	renames := c.renames.Load()
 	if req == nil || req.ResultCall == nil {
 		return fmt.Errorf("call request is nil")
 	}
@@ -9294,7 +9549,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if oc.val != nil {
 		if existingRes := oc.val.cacheSharedResult(); existingRes != nil && existingRes.id != 0 {
 			c.lockGraphFor(ctx, workPublication)
-			oc.res = c.canonicalEquivalentSharedResultLocked(sessionID, existingRes, c.clockNow().Unix(), true)
+			oc.res = c.canonicalEquivalentSharedResultLocked(sessionID, existingRes, c.clockNow().Unix(), true, true)
 			// Take the publication handoff hold inside the same critical
 			// section as the canonical pick: the adopted result may be owned
 			// only by another session, and a concurrent session release must
@@ -9434,7 +9689,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		}
 	}
 
-	requestDigest, err := c.callKey(requestForIndex.ResultCall)
+	requestDigest, requestOwn, err := c.callKeys(requestForIndex.ResultCall)
 	if err != nil {
 		return fmt.Errorf("derive request key: %w", err)
 	}
@@ -9452,22 +9707,20 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	// The result's V. An entry this publication makes is named here; one the
 	// cache already held keeps its name.
-	var responseDigest digest.Digest
+	// A new entry has a second key where its frame's inputs hold other names
+	// than they were made with (callKeys).
+	var responseDigest, entryOwn digest.Digest
 	switch resultCall := oc.res.loadResultCall(); {
 	case resultCall != nil && resWasCacheBacked:
 		responseDigest, err = c.entryValue(oc.res, resultCall)
 	case resultCall != nil:
-		responseDigest, err = c.nameEntry(oc.res, resultCall)
+		responseDigest, entryOwn, err = c.nameEntry(oc.res, resultCall)
 	case !resWasCacheBacked && requestForIndex.ResultCall != nil:
 		// Answered with nothing: indexing gives the row the request's frame.
-		_, err = c.nameEntry(oc.res, requestForIndex.ResultCall)
+		_, entryOwn, err = c.nameEntry(oc.res, requestForIndex.ResultCall)
 	}
 	if err != nil {
 		return fmt.Errorf("derive result digest: %w", err)
-	}
-	type resultCallDep struct {
-		resultID sharedResultID
-		path     string
 	}
 	var resultCallDeps []resultCallDep
 	if !resWasCacheBacked {
@@ -9480,136 +9733,31 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		if resultCall == nil {
 			resultCall = req.ResultCall
 		}
-		if resultCall != nil {
-			seenResults := map[sharedResultID]struct{}{}
-			seenCalls := map[*ResultCall]struct{}{}
-
-			var joinPath func(string, string) string
-			var walkFrame func(string, *ResultCall) error
-			var walkRef func(string, *ResultCallRef) error
-			var walkLiteral func(string, *ResultCallLiteral) error
-
-			joinPath = func(prefix string, segment string) string {
-				switch {
-				case prefix == "":
-					return segment
-				case segment == "":
-					return prefix
-				default:
-					return prefix + "." + segment
-				}
-			}
-
-			walkRef = func(path string, ref *ResultCallRef) error {
-				if ref == nil {
-					return nil
-				}
-				if ref.Call != nil {
-					return walkFrame(path, ref.Call)
-				}
-				if ref.ResultID == 0 {
-					return nil
-				}
-				resultID := sharedResultID(ref.ResultID)
-				if resultID == oc.res.id {
-					return nil
-				}
-				if _, seen := seenResults[resultID]; seen {
-					return nil
-				}
-				seenResults[resultID] = struct{}{}
-				resultCallDeps = append(resultCallDeps, resultCallDep{
-					resultID: resultID,
-					path:     path,
-				})
-				return nil
-			}
-
-			walkLiteral = func(path string, lit *ResultCallLiteral) error {
-				if lit == nil {
-					return nil
-				}
-				switch lit.Kind {
-				case ResultCallLiteralKindResultRef:
-					return walkRef(path, lit.ResultRef)
-				case ResultCallLiteralKindList:
-					for i, item := range lit.ListItems {
-						if err := walkLiteral(fmt.Sprintf("%s[%d]", path, i), item); err != nil {
-							return err
-						}
-					}
-				case ResultCallLiteralKindObject:
-					for _, field := range lit.ObjectFields {
-						if field == nil {
-							continue
-						}
-						if err := walkLiteral(joinPath(path, field.Name), field.Value); err != nil {
-							return err
-						}
-					}
-				}
-				return nil
-			}
-
-			walkFrame = func(path string, frame *ResultCall) error {
-				if frame == nil {
-					return nil
-				}
-				if _, seen := seenCalls[frame]; seen {
-					return nil
-				}
-				seenCalls[frame] = struct{}{}
-
-				if err := walkRef(joinPath(path, "receiver"), frame.Receiver); err != nil {
-					return fmt.Errorf("receiver: %w", err)
-				}
-				if frame.Module != nil {
-					if err := walkRef(joinPath(path, "module"), frame.Module.ResultRef); err != nil {
-						return fmt.Errorf("module: %w", err)
-					}
-				}
-				for _, arg := range frame.Args {
-					if arg == nil {
-						continue
-					}
-					if err := walkLiteral(joinPath(path, "arg:"+arg.Name), arg.Value); err != nil {
-						return fmt.Errorf("arg %q: %w", arg.Name, err)
-					}
-				}
-				for _, input := range frame.ImplicitInputs {
-					if input == nil {
-						continue
-					}
-					if err := walkLiteral(joinPath(path, "implicit_input:"+input.Name), input.Value); err != nil {
-						return fmt.Errorf("implicit input %q: %w", input.Name, err)
-					}
-				}
-				return nil
-			}
-
-			if err := walkFrame("", resultCall); err != nil {
-				return fmt.Errorf("collect result call dependencies: %w", err)
-			}
-		}
+		resultCallDeps = frameResultRefs(resultCall, oc.res.id)
 	}
+	borrowed := oc.borrowed.load()
 
-	// Whether the new value's content is made is read before the lock: the
-	// value is still this publication's alone, so it can't change meanwhile,
-	// and reading it may take the value's own locks.
-	made := !resWasCacheBacked && freshValueMade(oc.val)
+	// Whether a fresh value has run its step is read from the value, outside
+	// the graph lock.
+	var freshRun entryRun
+	if !resWasCacheBacked {
+		freshRun = runOfNewValue(Result[Typed]{shared: oc.res})
+	}
 	if c.testBeforePublicationIndex != nil {
 		c.testBeforePublicationIndex(oc)
 	}
 	c.lockGraphFor(ctx, workPublication)
+	// What a call computes over an entry closed for a mixed run is this
+	// session's own (cache_mixed_run.go).
+	oc.overMixed = oc.borrowed.sawMixed() || c.computedOverMixedLocked(requestInputRefs, resultCallDeps, borrowed)
 	// One current entry per call key (cache_current_entry.go). A fresh value is
 	// indexed under the key of its stored frame, unless that key already has a
 	// current entry: then it adopts a live one (D1), waits for
 	// one still attaching, replaces an expired one that nothing uses in place,
 	// or retires an expired one that something uses (D9). An entry with a
 	// part that a demand found no source for (servableLocked) is taken as an
-	// expired one: the new value is what makes that part. So is a Cloud
-	// merge's record when the new value's content is made: the engine keeps
-	// what it made.
+	// expired one: the new value is what makes that part. A Cloud merge's
+	// record is a current entry like any other: whichever lands first is kept.
 	var (
 		adoptedCurrent  bool
 		replacedInPlace bool
@@ -9618,6 +9766,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		discardedValue  OnReleaseFunc
 		releaseQueue    collectionQueue
 		replaceErr      error
+		// loaded is the entry whose value this publication loaded before
+		// deciding whether to adopt it, and loadedReplacements the count of
+		// the value it held then.
+		loaded             *sharedResult
+		loadedReplacements uint64
 	)
 	// The key is the stored frame's: the value's own frame, or, for a call
 	// answered with nothing, the request frame indexing stores on the row.
@@ -9625,6 +9778,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if entryKey == "" {
 		entryKey = requestDigest
 	}
+	// The current entry under the key over own names comes first, as it does
+	// in a lookup.
+	adoptedByOwn := false
 	for !resWasCacheBacked {
 		// Each decision reads the clock under the lock that makes it: an
 		// entry can expire while this publication waits for the lock or for
@@ -9632,18 +9788,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		// decision.
 		nowUnix = c.clockNow().Unix()
 		oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
-		cur := c.currentEntryForRecipeLocked(entryKey)
-		if req.ListItem {
-			// A list item read adopts only the item its list recorded for
-			// the position (cache_list_items.go). Another entry of the
-			// item's recipe stays as it is, and the new item registers
-			// beside it.
-			item := c.listItemLocked(req, nowUnix)
-			if item == nil {
-				unindexed = cur != nil
-				break
-			}
-			cur = item
+		cur := c.currentEntryForRecipeLocked(entryOwn)
+		byOwn := cur != nil
+		if cur == nil {
+			cur = c.currentEntryForRecipeLocked(entryKey)
 		}
 		if cur == nil {
 			break
@@ -9695,53 +9843,60 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				unindexed = true
 				break
 			}
-			// A Cloud merge's record is adopted only while the new value has
-			// made nothing yet: the record's content can be fetched, and the
-			// new value's would have to be made. A new value whose content is
-			// made stays, as a merge keeps an engine's value over a record of
-			// its recipe (mergeKeep), so which of the two lands first doesn't
-			// decide what the engine holds: the record is taken as an expired
-			// entry is, below, replaced in place or retired.
-			if cur.imported && made {
-				// The record expires at this decision, so it is an expired
-				// entry in every respect: replaced in place when nothing uses
-				// it, otherwise retired, serving its users only and no lookup.
-				cur.expiresAtUnix = nowUnix
-				oc.keptOverRemote = true
-				oc.keptOverRemoteMergedAt = cur.merged.mergedAt()
-				oc.keptOverRemoteRoute = cur.merged.mergeRoute()
-			} else {
-				// Indexing reads the adopted entry's frame's recipe digest under
-				// egraphMu. A frame stored by another path, such as the copy of
-				// the request frame a null row gets, may not have it yet:
-				// deriving it resolves inputs under egraphMu, so it is derived
-				// with the lock released, and the decision is made again.
-				if frame := cur.loadResultCall(); frame != nil {
-					if _, derived, _ := frame.derivedRecipeDigest(); !derived {
-						c.egraphMu.Unlock()
-						_, _ = frame.deriveRecipeDigest(c) // a failure is kept on the frame, and indexing returns it
-						c.lockGraphFor(ctx, workPublication)
-						continue
-					}
+			// Indexing reads the adopted entry's frame's recipe digest under
+			// egraphMu. A frame stored by another path, such as the copy of
+			// the request frame a null row gets, may not have it yet:
+			// deriving it resolves inputs under egraphMu, so it is derived
+			// with the lock released, and the decision is made again.
+			if frame := cur.loadResultCall(); frame != nil {
+				if _, derived, _ := frame.derivedRecipeDigest(); !derived {
+					c.egraphMu.Unlock()
+					_, _ = frame.deriveRecipeDigest(c) // a failure is kept on the frame, and indexing returns it
+					c.lockGraphFor(ctx, workPublication)
+					continue
 				}
-				// The adopted entry's handoff hold is taken in this critical
-				// section, as the cache-backed adoption above does.
-				discardedValue = oc.res.onRelease
-				resultCallDeps = nil
-				oc.res = cur
-				c.incrementIncomingOwnershipLocked(ctx, oc.res)
-				oc.handoffHoldActive = true
-				if c.testAfterHandoffHoldAcquired != nil {
-					c.testAfterHandoffHoldAcquired(oc)
-				}
-				resWasCacheBacked = true
-				adoptedCurrent = true
-				oc.adopted = true
-				oc.adoptedRemote = cur.imported
-				oc.adoptedMergedAt = cur.merged.mergedAt()
-				oc.adoptedRoute = cur.merged.mergeRoute()
-				break
 			}
+			// A value that no call has loaded yet may turn out unusable: a
+			// record merged from the Cloud is checked at its first load, and
+			// so is each record it depends on. So it is loaded before the new
+			// value is given up for it. A refused record is taken back, as a
+			// lookup that chose it takes it back, and the decision is made
+			// again. Any other failure to load is left to the callers' loads
+			// to report.
+			state := cur.loadPayloadState()
+			tried := loaded == cur && loadedReplacements == cur.replacements
+			if !tried && !state.hasValue && state.persistedEnvelope != nil {
+				loaded, loadedReplacements = cur, cur.replacements
+				c.incrementIncomingOwnershipLocked(ctx, cur)
+				c.egraphMu.Unlock()
+				_, loadErr := c.ensurePersistedHitValueLoaded(ctx, resolver, Result[Typed]{shared: cur})
+				if errors.Is(loadErr, errMergedPayloadRefused) {
+					c.takeBackRefused(ctx, cur, loadErr)
+				}
+				if err := c.releaseHeld([]*sharedResult{cur})(ctx); err != nil {
+					slog.WarnContext(ctx, "releasing the hold on an entry loaded for adoption failed", "entry", uint64(cur.id), "error", err)
+				}
+				c.lockGraphFor(ctx, workPublication)
+				continue
+			}
+			// The adopted entry's handoff hold is taken in this critical
+			// section, as the cache-backed adoption above does.
+			discardedValue = oc.res.onRelease
+			resultCallDeps = nil
+			oc.res = cur
+			c.incrementIncomingOwnershipLocked(ctx, oc.res)
+			oc.handoffHoldActive = true
+			if c.testAfterHandoffHoldAcquired != nil {
+				c.testAfterHandoffHoldAcquired(oc)
+			}
+			resWasCacheBacked = true
+			adoptedCurrent = true
+			adoptedByOwn = byOwn
+			oc.adopted = true
+			oc.adoptedRemote = cur.imported
+			oc.adoptedMergedAt = cur.merged.mergedAt()
+			oc.adoptedRoute = cur.merged.mergeRoute()
+			break
 		}
 		// A declined value doesn't take over the entry's retention edge, as
 		// a replacement in place would: it registers beside the entry, as a
@@ -9756,7 +9911,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		replacedInPlace = true
 		break
 	}
-	oc.resDeclined = oc.res.persistDeclined
+	// Whether the call's result is one the cache held before it, which the
+	// call returned or adopted, and computed over a mixed run for.
+	heldOverMixed := resWasCacheBacked && oc.overMixed
+	oc.resDeclined = oc.res.persistDeclined || heldOverMixed
 	// A returned cache-backed result can already be visible to lookups.
 	// TTL merge policy for shared results:
 	// - 0 means "no TTL for this writer", not necessarily "never expire globally".
@@ -9765,9 +9923,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	//
 	// A result the cache already held, returned by a call that declined reuse,
 	// is left as it is: it is shared with every call that reaches it, so the
-	// call neither lowers its expiry nor is taught to it.
-	heldAfterDeclinedReuse := reuseDeclined && resWasCacheBacked
-	if !heldAfterDeclinedReuse {
+	// call neither lowers its expiry nor is taught to it. So is one returned
+	// or adopted by a call that computed over a mixed run.
+	leftAsHeld := (reuseDeclined && resWasCacheBacked) || heldOverMixed
+	if !leftAsHeld {
 		c.noteSavedEntryLocked(oc.res.id)
 		oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
 			oc.res.expiresAtUnix,
@@ -9776,7 +9935,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	resultCall := oc.res.loadResultCall()
 	var indexErr error
-	if !heldAfterDeclinedReuse {
+	if !leftAsHeld {
 		// A new result that declined reuse is indexed under its own recipe
 		// alone: the request's recipe and term, which another call at the same
 		// request would find it by, are left out (requestFrame nil).
@@ -9784,21 +9943,45 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		if reuseDeclined {
 			indexedRequest = nil
 		}
+		if !resWasCacheBacked {
+			oc.res.runState = freshRun
+		}
+		// A new answer is posted under both of the request's keys, and so is
+		// one found by K. One found by the key over own names is not posted
+		// under K: a digest finds an entry only if a call with that key was
+		// answered with it.
+		taughtRequest, alsoRequest := requestDigest, requestOwn
+		if adoptedByOwn && requestOwn != "" {
+			taughtRequest, alsoRequest = requestOwn, ""
+		}
 		indexErr = c.indexWaitResultInEgraphLocked(
 			ctx,
 			indexedRequest,
 			resultCall,
-			requestDigest,
+			taughtRequest,
 			requestSelf,
 			requestInputs,
 			requestInputRefs,
 			resultTermSelf,
 			resultTermInputs,
 			resultTermRefs,
-			hasResultTerm,
+			// The term of a discarded run's value says nothing of the
+			// value an adopted entry holds.
+			hasResultTerm && !adoptedCurrent,
 			oc.res,
+			entryKey,
+			!resWasCacheBacked,
 		)
+		if indexErr == nil {
+			if indexedRequest != nil {
+				c.postKeyLocked(ctx, oc.res, alsoRequest)
+			}
+			if !resWasCacheBacked {
+				c.postKeyLocked(ctx, oc.res, entryOwn)
+			}
+		}
 	}
+	ofRun := !resWasCacheBacked && c.graph.Made(egraph.EntryID(oc.res.id)) != 0
 	// Indexing registers the fresh result and makes it lookup-visible, but
 	// nothing owns it until the handoff hold below, so a failure anywhere in
 	// this critical section must roll the partial publication back before
@@ -9840,14 +10023,13 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if indexErr != nil {
 		return failPartialPublication(indexErr)
 	}
-	if !resWasCacheBacked && !replacedInPlace && !unindexed {
-		c.indexRecipeLocked(entryKey, oc.res)
-	}
-	// A session that does not cover the recorded item's requirements keeps
-	// its new item beside it, unrecorded, and so does an item whose call
-	// declined reuse: no other read of the position may find it.
-	if req.ListItem && !resWasCacheBacked && !reuseDeclined && c.listItemLocked(req, nowUnix) == nil {
-		c.recordListItemLocked(req, oc.res)
+	// A new entry takes each of its two places that is free.
+	if !resWasCacheBacked && !unindexed {
+		for _, key := range [...]digest.Digest{entryKey, entryOwn} {
+			if key != "" && c.currentEntryForRecipeLocked(key) == nil {
+				c.indexRecipeLocked(key, oc.res)
+			}
+		}
 	}
 	for _, dep := range resultCallDeps {
 		depID := dep.resultID
@@ -9865,7 +10047,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	// In the critical section that indexes the call's key, so no lookup by
 	// it is served the result before it requires what the resolver borrowed.
-	if borrowed := oc.borrowed.load(); len(borrowed) > 0 {
+	// An adopted entry holds another run's value, which was not computed with
+	// what this call's resolver borrowed.
+	if len(borrowed) > 0 && !adoptedCurrent {
 		if err := c.requireBorrowedSessionResourcesLocked(ctx, oc.res, borrowed); err != nil {
 			return failPartialPublication(err)
 		}
@@ -9894,6 +10078,13 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			c.egraphMu.Unlock()
 			return errors.Join(err, runOnReleaseFuncs(context.WithoutCancel(ctx), replacedReleases))
 		}
+	}
+	// A step that follows from its inputs, whose keys were derived before one
+	// of them was named anew, holds a V no other cache derives. It is named
+	// again with what else is above them (renameAboveAdopted).
+	if !resWasCacheBacked && c.renames.Load() != renames && !oc.res.loadResultCall().canDiffer() {
+		c.pendingRenames = append(c.pendingRenames, oc.res.deps...)
+		c.renamesPending.Store(true)
 	}
 	if !resWasCacheBacked {
 		oc.res.openAttachment(newAttachHolder(wcprof.CurrentOpID(ctx), oc.pubSpan))
@@ -9997,7 +10188,19 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		// so the row's size is read again.
 		c.remeasurePayloadAfterPublication(oc.res)
 	}
+	if !resWasCacheBacked {
+		if err := c.bindOverMixed(ctx, oc, sessionID); err != nil {
+			return failAttachment(err, errors.Is(err, ErrCacheSessionReleased))
+		}
+	}
 	finishAttachDeps(nil)
+	if ofRun {
+		// With its dependencies attached, the entry takes a run of its call,
+		// or gives its own (cache_run_adoption.go).
+		c.lockGraphFor(ctx, workPublication)
+		c.joinRunsOfLocked(ctx, oc.res)
+		c.egraphMu.Unlock()
+	}
 
 	return nil
 }
