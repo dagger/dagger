@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	telemetry "github.com/dagger/otel-go"
+	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
@@ -2480,14 +2481,12 @@ func mergedLegacyCallerEnvSource(
 	if err != nil {
 		return src, fmt.Errorf("legacy caller env: module source result: %w", err)
 	}
-	identity, ok, err := merged.ContentIdentity(ctx)
+	inst, err = inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		identity, _, err := merged.ContentIdentity(ctx, digests)
+		return identity, err
+	})
 	if err != nil {
 		return src, fmt.Errorf("legacy caller env: module source identity: %w", err)
-	}
-	if ok {
-		if inst, err = inst.WithContentDigest(ctx, identity); err != nil {
-			return src, fmt.Errorf("legacy caller env: module source content digest: %w", err)
-		}
 	}
 	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {

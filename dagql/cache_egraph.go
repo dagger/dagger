@@ -1024,6 +1024,12 @@ func (c *Cache) frameTermOf(frame *ResultCall) (term frameTerm, err error) {
 }
 
 func (c *Cache) TeachContentDigest(ctx context.Context, res AnyResult, contentDigest digest.Digest, additionalLabels ...string) error {
+	return c.teachContentDigest(ctx, res, contentDigest, nil, additionalLabels)
+}
+
+// teachContentDigest is TeachContentDigest for a digest that has a content name
+// (ResultCall.contentName), or none where name is nil.
+func (c *Cache) teachContentDigest(ctx context.Context, res AnyResult, contentDigest digest.Digest, name *ResultCallContentPreferred, additionalLabels []string) error {
 	if res == nil {
 		return fmt.Errorf("teach content digest: nil result")
 	}
@@ -1048,7 +1054,7 @@ func (c *Cache) TeachContentDigest(ctx context.Context, res AnyResult, contentDi
 			return fmt.Errorf("teach content digest: result %d has no call frame", shared.id)
 		}
 		oldContentDigest := baseFrame.ContentDigest()
-		frame := frameWithContentDigest(baseFrame, contentDigest, additionalLabels)
+		frame := frameWithContentDigest(baseFrame, contentDigest, name, additionalLabels)
 		c.countFork(frame)
 
 		term, err := c.frameTermOf(frame)
@@ -1096,10 +1102,10 @@ func (c *Cache) countFork(frame *ResultCall) {
 }
 
 // frameWithContentDigest returns a fork of baseFrame whose content digest is
-// contentDigest, with each additional label for it: a content digest it
-// replaces still names the result, so it stays on the frame as
+// contentDigest, with its content name, if any, and each additional label for it: a
+// content digest it replaces still names the result, so it stays on the frame as
 // replaced-content and travels with the result to other engines.
-func frameWithContentDigest(baseFrame *ResultCall, contentDigest digest.Digest, additionalLabels []string) *ResultCall {
+func frameWithContentDigest(baseFrame *ResultCall, contentDigest digest.Digest, name *ResultCallContentPreferred, additionalLabels []string) *ResultCall {
 	frame := baseFrame.fork()
 
 	replaced := false
@@ -1121,6 +1127,7 @@ func frameWithContentDigest(baseFrame *ResultCall, contentDigest digest.Digest, 
 			Digest: contentDigest,
 		})
 	}
+	frame.ContentPreferred = cmp.Or(name, frame.contentName())
 	if replacedDigest != "" {
 		kept := call.ExtraDigest{Digest: replacedDigest, Label: call.ExtraDigestLabelReplacedContent}
 		if !slices.Contains(frame.ExtraDigests, kept) {

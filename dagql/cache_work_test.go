@@ -196,7 +196,7 @@ func TestCacheWritersNameTheirKind(t *testing.T) {
 	require.Empty(t, byKind["other"], "takes that named no kind (all: %v)", byKind)
 	for kind, taker := range map[string]string{
 		"publication": "initCompletedResult",
-		"teach":       "TeachContentDigest",
+		"teach":       "teachContentDigest",
 		"dependency":  "addExplicitDependencies",
 		"hold":        "HoldEntry",
 		"upkeep":      "lockGraphAs",

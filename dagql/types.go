@@ -127,6 +127,9 @@ type AnyResult interface {
 
 	// WithContentDigest returns a new AnyResult with the given content digest.
 	WithContentDigestAny(context.Context, digest.Digest, ...string) (AnyResult, error)
+	// WithDigestOverAny returns a new AnyResult with a content digest made from the
+	// digests of other results (Result.WithDigestOver).
+	WithDigestOverAny(context.Context, func(InputDigests) (digest.Digest, error)) (AnyResult, error)
 	// WithSessionResourceHandle returns a new AnyResult with the given session resource handle.
 	WithSessionResourceHandleAny(context.Context, SessionResourceHandle) (AnyResult, error)
 

@@ -22,7 +22,7 @@ func AppendContentPreferredDigestAttr(ctx context.Context, attrs []attribute.Key
 	if res != nil {
 		// Read the immutable frame directly; ResultCall would clone its DAG.
 		if output := res.cacheSharedResult().loadResultCall(); output != nil {
-			if content := output.ContentDigest(); content != "" {
+			if content := output.preferredContent(); content != "" {
 				return append(attrs, attribute.String(telemetryattrs.DagContentPreferredDigestAttr, content.String()))
 			}
 		}

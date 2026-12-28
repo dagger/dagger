@@ -358,7 +358,7 @@ func TestArtifactViewSelectionSkipsUnloadableContent(t *testing.T) {
 	})
 	require.NoError(t, err)
 	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
-	require.Error(t, typ.CollectContent(ctx, value, NewCollectedContent()))
+	require.Error(t, typ.CollectContent(ctx, value, NewCollectedContent(new(dagql.HeldDigests))))
 
 	frame, err := value.ResultCall()
 	require.NoError(t, err)

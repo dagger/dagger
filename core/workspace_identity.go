@@ -36,7 +36,10 @@ const DirectoryWorkspaceAddressScheme = "directory://"
 // workspaces with one identity can have two such addresses, and a call that
 // returns one's address can answer for the other. Live remote reads, such as a
 // Git remote's current tags, are not part of the workspace and are not covered.
-func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok bool, _ error) {
+//
+// It is a digest that is made of the results the workspace holds, each counted by
+// digests (dagql.Result.WithDigestOver).
+func (ws *Workspace) ContentIdentity(ctx context.Context, digests dagql.InputDigests) (_ digest.Digest, ok bool, _ error) {
 	if ws == nil || !contentIdentifiableSource(ws.source) {
 		return "", false, nil
 	}
@@ -47,7 +50,7 @@ func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok b
 			parts = append(parts, label, "")
 			return nil
 		}
-		dgst, err := dagql.HeldDigest(ctx, res)
+		dgst, err := digests.Of(ctx, res)
 		if err != nil {
 			return fmt.Errorf("workspace content identity: %s: %w", label, err)
 		}

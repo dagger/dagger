@@ -43,7 +43,7 @@ func TestCollectedContentCollectUnknownAnyResult(t *testing.T) {
 	assert.NilError(t, err)
 	res, err := sc.AttachResult(ctx, "test-session", dag, detached)
 	assert.NilError(t, err)
-	content := NewCollectedContent()
+	content := NewCollectedContent(new(dagql.HeldDigests))
 	assert.NilError(t, content.CollectUnknown(ctx, res))
 	assert.Assert(t, content.Digest() != "")
 }
@@ -84,7 +84,7 @@ func TestCollectContentIdentifiesObjects(t *testing.T) {
 		}
 		res, err := dagql.NewResultForCall(obj, moduleObjectTestSyntheticCall("make-"+typ.typeDef.Name, obj))
 		assert.NilError(t, err)
-		content := NewCollectedContent()
+		content := NewCollectedContent(new(dagql.HeldDigests))
 		assert.NilError(t, typ.CollectContent(dagql.ContextWithCall(ctx, moduleObjectTestSyntheticCall("parent", obj)), res, content))
 		return content.Digest().String()
 	}
@@ -207,7 +207,7 @@ func TestCollectContentTellsRunsApart(t *testing.T) {
 		obj := &ModuleObject{Module: mod, TypeDef: typ.typeDef, Fields: map[string]any{"subnet": 89, "held": held}}
 		res, err := dagql.NewResultForCall(obj, moduleObjectTestSyntheticCall("make-built", obj))
 		assert.NilError(t, err)
-		content := NewCollectedContent()
+		content := NewCollectedContent(new(dagql.HeldDigests))
 		assert.NilError(t, typ.CollectContent(dagql.ContextWithCall(a, moduleObjectTestSyntheticCall("parent", obj)), res, content))
 		return content.Digest().String()
 	}

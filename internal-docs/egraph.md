@@ -233,18 +233,47 @@ That distinction is why structural equivalence works: the cache can say
 one undifferentiated digest.
 
 Content-preferred identity is related but separate. If a `ResultCall` has an
-explicit content digest, `ContentPreferredDigest` returns it; otherwise, it
-hashes the call shape while recursively preferring content identity for
-referenced results. It does not replace the authoritative recipe digest.
+explicit content digest, `ContentPreferredDigest` returns it, or the content name
+beside it (see below); otherwise, it hashes the call shape while recursively
+preferring content identity for referenced results. It does not replace the
+authoritative recipe digest.
 
-A content-preferred digest is derived once, and a record takes it to other engines,
-so that a service has the same hostname on all of them. It can count an input by a
-run that hadn't happened when it was derived, so it doesn't say what a result holds.
+A content-preferred digest is derived once, and a record takes it to other engines. It
+counts an input by its content digest or else by its recipe, whichever run of the
+input's call this is. So a service has the same hostname on every engine, and keeps it
+when its commands run again. Callers need that, because they put the hostname into
+strings that the cache holds on to. But such a digest doesn't say what a result holds.
+Services over two runs of one command have the same digest, so a session that uses both
+gets one process for them, over the run of the one that started first.
+
 A digest of a value that holds results, such as an object of a module, counts each of
 them by its held digest instead (`HeldDigest`). That is its content digest, or the
 value digest (V) of a result whose step can give another one each time it runs, or else
 a hash of the call with each input counted the same way. The cache derives a held digest
 anew each time.
+
+Such a digest can become the content digest of the value (`Result.WithDigestOver`). For
+example, the content digest of a copy is made of the held digests of the container and
+the directory. It tells the runs below the copy apart, so a content-preferred digest
+can't count the copy by it. Where it counts a run, the engine therefore also derives it
+from content-preferred digests and records that as the copy's content name, in
+`ResultCall.ContentPreferred`. Content-preferred digests count the copy by its content
+name. A saved or sent record keeps the content name, and a result that gets another
+content digest loses it. The cache finds and joins nothing by a content name.
+
+So choose the digest by what has to follow from it:
+
+- Where two values with one digest are taken for each other, count results by their
+  held digests. That is so for a content digest, for the handle of a module's secret or
+  host socket, and for a key that shares an answer outside of the cache, such as what a
+  session lists of a Git remote with a provider's credentials.
+- What has to stay the same when a command runs again takes the content-preferred
+  digest. That is so for a service's hostname and for the network domain of a module's
+  services.
+
+An object of a module still gets another content name when what its own fields hold
+changes, such as a string that its function read from a command's output. A service
+behind a socket or an endpoint of the object then gets another hostname too.
 
 ## Content-preferred telemetry identity
 
@@ -255,7 +284,7 @@ recorded content.
 
 `ResultCall.ContentPreferredDigestForTelemetry` implements this identity:
 
-- Use the operation's recorded content digest when available.
+- Use the operation's recorded content digest when available, or its content name.
 - Otherwise use the exact recipe byte encoding, substituting each result input's
   recursively computed content-preferred digest. This includes the receiver,
   explicit arguments (including refs inside lists and objects), implicit inputs,

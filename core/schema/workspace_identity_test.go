@@ -53,7 +53,7 @@ func TestWorkspaceMadeAnotherWayMeetsEarlierReads(t *testing.T) {
 	}
 	identity := func(t *testing.T, ctx context.Context, ws dagql.ObjectResult[*core.Workspace]) string {
 		t.Helper()
-		id, ok, err := ws.Self().ContentIdentity(ctx)
+		id, ok, err := ws.Self().ContentIdentity(ctx, new(dagql.HeldDigests))
 		require.NoError(t, err)
 		require.True(t, ok)
 		return id.String()

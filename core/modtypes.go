@@ -28,8 +28,9 @@ type CollectedContent struct {
 	// object types were collected, so that each is scoped once.
 	moduleDigests map[*Module]digest.Digest
 
-	// digests derives what the core objects that the value holds are counted by.
-	digests *dagql.HeldDigests
+	// digests derives what the core objects that the value holds, and the modules
+	// of its module objects, are counted by.
+	digests dagql.InputDigests
 
 	// held, when set, takes the objects of other modules served from a revision
 	// that the collected value holds (collectHeld).
@@ -50,11 +51,12 @@ type collectedObject struct {
 	typeName string
 }
 
-func NewCollectedContent() *CollectedContent {
+// NewCollectedContent collects content that counts each result it holds by digests.
+func NewCollectedContent(digests dagql.InputDigests) *CollectedContent {
 	return &CollectedContent{
 		hasher:        hashutil.NewHasher(),
 		moduleDigests: map[*Module]digest.Digest{},
-		digests:       &dagql.HeldDigests{},
+		digests:       digests,
 		objects:       map[collectedObject]digest.Digest{},
 	}
 }
@@ -87,11 +89,8 @@ func (content *CollectedContent) Digest() digest.Digest {
 func (content *CollectedContent) CollectObjectType(ctx context.Context, mod dagql.ObjectResult[*Module], typeName string) error {
 	dgst, ok := content.moduleDigests[mod.Self()]
 	if !ok {
-		scoped, err := ImplementationScopedModule(ctx, mod)
-		if err != nil {
-			return fmt.Errorf("collect object type %q: %w", typeName, err)
-		}
-		dgst, err = scoped.ContentPreferredDigest(ctx)
+		var err error
+		dgst, err = ModuleCodeDigest(ctx, content.digests, mod)
 		if err != nil {
 			return fmt.Errorf("collect object type %q: module digest: %w", typeName, err)
 		}
@@ -169,7 +168,7 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 	}
 	dgst, err := content.digests.Of(ctx, res)
 	if err != nil {
-		return fmt.Errorf("held digest: %w", err)
+		return fmt.Errorf("collect ID: %w", err)
 	}
 	content.hasher.WithString(string(dgst))
 	return nil

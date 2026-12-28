@@ -612,39 +612,48 @@ func withDirectoryContentDigest(
 	if err != nil {
 		return res, err
 	}
+	src, err = keyedSparseRead(ctx, src)
+	if err != nil {
+		return res, err
+	}
 	parentCall, err := parent.ResultCall()
 	if err != nil {
 		return res, err
 	}
-	srcDgst, err := copySourceDigest(ctx, src, args.Gitignore)
-	if err != nil {
-		return res, err
-	}
-	parentDgst := parentCall.JoinableContentDigest()
-	if parentDgst == "" || srcDgst == "" {
+	if parentCall.JoinableContentDigest() == "" {
 		return res, nil
 	}
 	permissions := "unset"
 	if perms != nil {
 		permissions = strconv.Itoa(*perms)
 	}
-	in := []string{
-		"__withDirectory",
-		string(parentDgst),
-		args.Path,
-		args.Owner,
-		permissions,
-		strconv.FormatBool(args.Gitignore),
-		strconv.Itoa(len(args.Include)),
-	}
-	in = append(in, args.Include...)
-	in = append(in, strconv.Itoa(len(args.Exclude)))
-	in = append(in, args.Exclude...)
-	in = append(in, string(srcDgst))
-	if sourcePath != "" {
-		in = append(in, "sourcePath", sourcePath)
-	}
-	return res.WithContentDigest(ctx, hashutil.HashStrings(in...))
+	return res.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		srcDgst, err := copySourceDigest(ctx, digests, src, args.Gitignore)
+		if err != nil || srcDgst == "" {
+			return "", err
+		}
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", err
+		}
+		in := []string{
+			"__withDirectory",
+			string(parentDgst),
+			args.Path,
+			args.Owner,
+			permissions,
+			strconv.FormatBool(args.Gitignore),
+			strconv.Itoa(len(args.Include)),
+		}
+		in = append(in, args.Include...)
+		in = append(in, strconv.Itoa(len(args.Exclude)))
+		in = append(in, args.Exclude...)
+		in = append(in, string(srcDgst))
+		if sourcePath != "" {
+			in = append(in, "sourcePath", sourcePath)
+		}
+		return hashutil.HashStrings(in...), nil
+	})
 }
 
 // copySourceDigest is what a copy of src, into a directory or a container, is
@@ -656,24 +665,20 @@ func withDirectoryContentDigest(
 // applies .gitignore rules reads them only from src's root down, so the files
 // are all it needs. It is still keyed by src's content digest, which also says
 // where src is rooted: a stricter key than the copy needs, kept as it was. It
-// is "" when src has no content digest.
-func copySourceDigest(ctx context.Context, src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
-	src, err := keyedSparseRead(ctx, src)
-	if err != nil {
-		return "", err
-	}
+// is "" when src has no content digest. A src that is a read of a tree of its own
+// has none until it is read (keyedSparseRead).
+func copySourceDigest(ctx context.Context, digests dagql.InputDigests, src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
 	srcCall, err := src.ResultCall()
 	if err != nil {
 		return "", err
 	}
-	contentDgst := srcCall.JoinableContentDigest()
-	if contentDgst == "" {
+	if srcCall.JoinableContentDigest() == "" {
 		return "", nil
 	}
 	if filesDgst := src.Self().FilesDigest(); filesDgst != "" && !gitignore {
 		return filesDgst, nil
 	}
-	return contentDgst, nil
+	return digests.Of(ctx, src)
 }
 
 type WithDirectoryDockerfileCompatArgs struct {
@@ -794,10 +799,6 @@ func (s *directorySchema) withDirectoryDockerfileCompatContentHashed(
 	// A taught content digest is a global alias for the result's cache
 	// identity, so it covers every argument but the source, whose copied
 	// content srcHash stands for.
-	parentDgst, err := dagql.HeldDigest(ctx, parent)
-	if err != nil {
-		return dagql.ObjectResult[*core.Directory]{}, fmt.Errorf("failed to content hash dockerfile copy: parent digest: %w", err)
-	}
 	permissions := "unset"
 	if args.Permissions.Valid {
 		permissions = strconv.Itoa(int(args.Permissions.Value))
@@ -807,22 +808,28 @@ func (s *directorySchema) withDirectoryDockerfileCompatContentHashed(
 	if err != nil {
 		return res, err
 	}
-	return res.WithContentDigest(ctx, hashutil.HashStrings(
-		"__withDirectoryDockerfileCompat",
-		string(parentDgst),
-		args.Path,
-		args.Owner,
-		permissions,
-		args.SrcPath,
-		strconv.FormatBool(args.FollowSymlink),
-		strconv.FormatBool(args.DirCopyContents),
-		strconv.FormatBool(args.AttemptUnpackDockerCompatibility),
-		strconv.FormatBool(args.CreateDestPath),
-		strconv.FormatBool(args.AllowWildcard),
-		strconv.FormatBool(args.AllowEmptyWildcard),
-		strconv.FormatBool(args.AlwaysReplaceExistingDestPaths),
-		srcHash,
-	))
+	return res.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", fmt.Errorf("failed to content hash dockerfile copy: parent digest: %w", err)
+		}
+		return hashutil.HashStrings(
+			"__withDirectoryDockerfileCompat",
+			string(parentDgst),
+			args.Path,
+			args.Owner,
+			permissions,
+			args.SrcPath,
+			strconv.FormatBool(args.FollowSymlink),
+			strconv.FormatBool(args.DirCopyContents),
+			strconv.FormatBool(args.AttemptUnpackDockerCompatibility),
+			strconv.FormatBool(args.CreateDestPath),
+			strconv.FormatBool(args.AllowWildcard),
+			strconv.FormatBool(args.AllowEmptyWildcard),
+			strconv.FormatBool(args.AlwaysReplaceExistingDestPaths),
+			srcHash,
+		), nil
+	})
 }
 
 // withDirectoryDockerfileCompatResultHashed performs the copy and content

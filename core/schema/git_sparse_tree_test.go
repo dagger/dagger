@@ -526,7 +526,7 @@ func sparseTreeTestWorkspaceOf(
 		ws = edit(ws)
 	}
 	res := objectResult(t, e.dag, "sparse-tree-workspace-"+session, ws)
-	identity, ok, err := ws.ContentIdentity(ctx)
+	identity, ok, err := ws.ContentIdentity(ctx, new(dagql.HeldDigests))
 	require.NoError(t, err)
 	require.True(t, ok, "a Git workspace is identified by its content")
 	res, err = res.WithContentDigest(ctx, identity)

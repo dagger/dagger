@@ -27,7 +27,13 @@ func ContextWithNonModuleClientResource(ctx context.Context) context.Context {
 	return context.WithValue(ctx, nonModuleClientResourceKey{}, struct{}{})
 }
 
-func GetClientResourceAccessor(ctx context.Context, parent *Query, externalName string) (string, error) {
+// GetClientResourceAccessor derives the accessor of a resource that the current
+// client calls externalName. Where the client is a module's, the accessor is
+// scoped to the module's code, which digests says what to count by. The accessor
+// goes into the resource's handle, and the cache takes results with one handle for
+// each other. So the handle is made from held digests, or two modules that hold
+// different code could share a resource.
+func GetClientResourceAccessor(ctx context.Context, digests dagql.InputDigests, parent *Query, externalName string) (string, error) {
 	var m dagql.ObjectResult[*Module]
 	if ctx.Value(nonModuleClientResourceKey{}) == nil {
 		var err error
@@ -39,11 +45,8 @@ func GetClientResourceAccessor(ctx context.Context, parent *Query, externalName 
 
 	var scopeDigest digest.Digest
 	if m.Self() != nil {
-		scopedMod, err := ImplementationScopedModule(ctx, m)
-		if err != nil {
-			return "", err
-		}
-		scopeDigest, err = scopedMod.ContentPreferredDigest(ctx)
+		var err error
+		scopeDigest, err = ModuleCodeDigest(ctx, digests, m)
 		if err != nil {
 			return "", err
 		}
@@ -57,7 +60,9 @@ func GetClientResourceAccessor(ctx context.Context, parent *Query, externalName 
 	return hex.EncodeToString(dt), nil
 }
 
-// CachePerCallerModule scopes a call ID per caller module (using the module's source content digest). If the caller is not in a module, the input is just an empty string.
+// CachePerCallerModule scopes a call to the module that makes it, by the held
+// digest of the module's code. For a client that isn't a module's, the input is
+// "mainClient".
 var CachePerCallerModule = dagql.ImplicitInput{
 	Name: "cachePerCallerModule",
 	Resolver: func(ctx context.Context, _ map[string]dagql.Input) (dagql.Input, error) {
@@ -76,11 +81,7 @@ var CachePerCallerModule = dagql.ImplicitInput{
 			return dagql.NewString("mainClient"), nil
 		}
 
-		scopedMod, err := ImplementationScopedModule(ctx, m)
-		if err != nil {
-			return nil, err
-		}
-		scopeDigest, err := scopedMod.ContentPreferredDigest(ctx)
+		scopeDigest, err := ModuleCodeDigest(ctx, new(dagql.HeldDigests), m)
 		if err != nil {
 			return nil, err
 		}

@@ -2273,37 +2273,13 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 	if repo.UpstreamRemote != nil {
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
-	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		backendInputs, err := repositoryBackendDigestInputs(ctx, digests, repo)
 		if err != nil {
-			return inst, err
+			return "", err
 		}
-		dgstInputs = append(dgstInputs, localInputs...)
-	}
-	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
-		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)
-		if remoteRepo.SSHAuthSocket.Self() != nil {
-			dgstInputs = append(dgstInputs, "sshAuthSock", string(remoteRepo.SSHAuthSocket.Self().Handle))
-		}
-		if remoteRepo.AuthToken.Self() != nil {
-			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
-		}
-		if remoteRepo.AuthProvider.Self() != nil {
-			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "authProvider", scope.String())
-		}
-		if remoteRepo.AuthHeader.Self() != nil {
-			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))
-		}
-	}
-	inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(dgstInputs...))
-	if err != nil {
-		return inst, err
-	}
-	return inst, nil
+		return hashutil.HashStrings(slices.Concat(dgstInputs, backendInputs)...), nil
+	})
 }
 
 // loadRefListing returns the listing that a ref name is resolved in. A scoped
@@ -2327,12 +2303,46 @@ func loadRefListing(ctx context.Context, repo *core.GitRepository, name string) 
 	return repo.LoadRemote(ctx)
 }
 
+// repositoryBackendDigestInputs is what a ref or commit of a repository is
+// identified by besides its URL, SHA and remotes: a local repository's state, or
+// the credentials that a remote one is read with.
+func repositoryBackendDigestInputs(ctx context.Context, digests dagql.InputDigests, repo *core.GitRepository) ([]string, error) {
+	if local, ok := repo.Backend.(*core.LocalGitRepository); ok {
+		return localRepositoryDigestInputs(ctx, digests, repo, local)
+	}
+	remote, ok := repo.Backend.(*core.RemoteGitRepository)
+	if !ok {
+		return nil, nil
+	}
+	inputs := []string{"authUsername", remote.AuthUsername}
+	for _, credential := range []struct {
+		name string
+		set  bool
+		res  dagql.AnyResult
+	}{
+		{"sshAuthSock", remote.SSHAuthSocket.Self() != nil, remote.SSHAuthSocket},
+		{"authToken", remote.AuthToken.Self() != nil, remote.AuthToken},
+		{"authProvider", remote.AuthProvider.Self() != nil, remote.AuthProvider},
+		{"authHeader", remote.AuthHeader.Self() != nil, remote.AuthHeader},
+	} {
+		if !credential.set {
+			continue
+		}
+		dgst, err := digests.Of(ctx, credential.res)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", credential.name, err)
+		}
+		inputs = append(inputs, credential.name, dgst.String())
+	}
+	return inputs, nil
+}
+
 // localRepositoryDigestInputs is what a ref or commit of a local repository is
 // identified by besides its SHA and remotes. The URL is empty there, and a SHA
 // alone doesn't identify the repository state it was resolved in: two checkouts
 // at the same commit can differ in tags and remotes, which refs, releaseTag and
 // ancestorReleaseTag depend on.
-func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
+func localRepositoryDigestInputs(ctx context.Context, digests dagql.InputDigests, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
 	if local.CommittedCheckout {
 		// Its directory also differs with the checked-out branch and where
 		// HEAD is, which say nothing about another commit: take its tags alone.
@@ -2371,19 +2381,24 @@ func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, 
 		}
 		return inputs, nil
 	}
-	dirDgst, err := dagql.HeldDigest(ctx, local.Directory)
+	dirDgst, err := digests.Of(ctx, local.Directory)
 	if err != nil {
 		return nil, err
 	}
 	inputs := []string{"localRepo", dirDgst.String()}
 	if local.Upstream.Self() != nil {
 		// The same storage can carry different authority to complete its
-		// history or reopen its remote. Keep the exact source recipe.
-		upstreamDigest, err := local.Upstream.RecipeDigest(ctx)
+		// history or reopen its remote. Keep the exact source recipe, and what
+		// it holds: its provider of credentials can differ from run to run.
+		recipe, err := local.Upstream.RecipeDigest(ctx)
 		if err != nil {
 			return nil, err
 		}
-		inputs = append(inputs, "upstreamCapability", upstreamDigest.String())
+		upstream, err := digests.Of(ctx, local.Upstream)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, "upstreamCapability", recipe.String(), upstream.String())
 	}
 	return inputs, nil
 }
@@ -3206,37 +3221,13 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 	if repo.UpstreamRemote != nil {
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
-	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		backendInputs, err := repositoryBackendDigestInputs(ctx, digests, repo)
 		if err != nil {
-			return inst, err
+			return "", err
 		}
-		dgstInputs = append(dgstInputs, localInputs...)
-	}
-	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
-		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)
-		if remoteRepo.SSHAuthSocket.Self() != nil {
-			dgstInputs = append(dgstInputs, "sshAuthSock", string(remoteRepo.SSHAuthSocket.Self().Handle))
-		}
-		if remoteRepo.AuthToken.Self() != nil {
-			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
-		}
-		if remoteRepo.AuthProvider.Self() != nil {
-			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "authProvider", scope.String())
-		}
-		if remoteRepo.AuthHeader.Self() != nil {
-			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))
-		}
-	}
-	inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(dgstInputs...))
-	if err != nil {
-		return inst, err
-	}
-	return inst, nil
+		return hashutil.HashStrings(slices.Concat(dgstInputs, backendInputs)...), nil
+	})
 }
 
 type commitTreeArgs struct {

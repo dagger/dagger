@@ -14,6 +14,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/session/secrets"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
@@ -532,6 +533,38 @@ func TestContainerStepStandsOnASettledParent(t *testing.T) {
 		starts, err := received.Service.Self().Hostname(a.ctx, dig)
 		require.NoError(t, err)
 		require.Equal(t, host, starts, "what a starts the service as")
+	})
+
+	// Each engine runs the command below the service itself. A string that a caller
+	// has put the hostname into has to name the service over either run. An object
+	// of a module that holds the run names a socket or an endpoint in the same way.
+	t.Run("a service has one hostname over every run of its command", func(t *testing.T) {
+		t.Parallel()
+		// over returns the held digests of e's run and of the object that holds it,
+		// the hostname of the service over the run, and the object's name.
+		over := func(e settleEngine) (run, object digest.Digest, host string, name digest.Digest) {
+			x, _ := e.x(t)
+			require.NoError(t, e.cache.EvaluateParts(e.ctx, x, ContainerPartFS, ContainerPartExecMeta))
+			run, err := dagql.HeldDigest(e.ctx, x)
+			require.NoError(t, err)
+			svc := e.asService(t, x, "")
+			dig, err := svc.ContentPreferredDigest(e.ctx)
+			require.NoError(t, err)
+			host, err = svc.Self().Hostname(e.ctx, dig)
+			require.NoError(t, err)
+			returned := e.returned(t, e.base, x)
+			object, err = dagql.HeldDigest(e.ctx, returned)
+			require.NoError(t, err)
+			name, err = returned.ContentPreferredDigest(e.ctx)
+			require.NoError(t, err)
+			return run, object, host, name
+		}
+		aRun, aObject, aHost, aName := over(newSettleEngine(t, "a"))
+		dRun, dObject, dHost, dName := over(newSettleEngine(t, "d"))
+		require.NotEqual(t, aRun, dRun)
+		require.NotEqual(t, aObject, dObject)
+		require.Equal(t, aHost, dHost)
+		require.Equal(t, aName, dName)
 	})
 
 	// Nothing runs or is downloaded over a parent that is bound, and a step that

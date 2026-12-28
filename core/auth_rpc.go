@@ -89,7 +89,10 @@ func WithRegistryAuth(ctx context.Context, transport serverresolver.RegistryTran
 	if err != nil {
 		return transport, err
 	}
-	scope, err := provider.ContentPreferredDigest(ctx)
+	// Two resolves of one image share a request in flight where their scopes are
+	// equal (RegistryTransport.CacheKey), and the registry can answer a provider that
+	// gives other credentials differently.
+	scope, err := dagql.HeldDigest(ctx, provider)
 	if err != nil {
 		return transport, err
 	}

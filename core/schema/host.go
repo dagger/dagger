@@ -542,19 +542,26 @@ func (s *hostSchema) socket(ctx context.Context, host dagql.ObjectResult[*core.H
 		SourceClientID: source,
 	}
 
-	handle, err := core.HostUnixSocketHandle(ctx, query, args.Path)
+	handleOver := func(digests dagql.InputDigests) (dagql.SessionResourceHandle, error) {
+		handle, err := core.HostUnixSocketHandle(ctx, digests, query, args.Path)
+		if err != nil {
+			return "", fmt.Errorf("failed to derive unix socket handle: %w", err)
+		}
+		if handle == "" {
+			return "", fmt.Errorf("failed to derive unix socket handle")
+		}
+		if owner != nil {
+			// An approval lends the owner's socket now, to this client: not the
+			// owner's results cached under its own handle, from this or any
+			// other session, which the owner was not asked about. The approved
+			// socket gets a handle of its own, unguessable and per client.
+			handle = dagql.SessionResourceHandle(hashutil.HashStrings(string(handle), "owner-approved", clientMetadata.ClientID))
+		}
+		return handle, nil
+	}
+	handle, err := handleOver(new(dagql.HeldDigests))
 	if err != nil {
-		return inst, fmt.Errorf("failed to derive unix socket handle: %w", err)
-	}
-	if handle == "" {
-		return inst, fmt.Errorf("failed to derive unix socket handle")
-	}
-	if owner != nil {
-		// An approval lends the owner's socket now, to this client: not the
-		// owner's results cached under its own handle, from this or any
-		// other session, which the owner was not asked about. The approved
-		// socket gets a handle of its own, unguessable and per client.
-		handle = dagql.SessionResourceHandle(hashutil.HashStrings(string(handle), "owner-approved", clientMetadata.ClientID))
+		return inst, err
 	}
 
 	handleVal := &core.Socket{
@@ -565,7 +572,10 @@ func (s *hostSchema) socket(ctx context.Context, host dagql.ObjectResult[*core.H
 	if err != nil {
 		return inst, fmt.Errorf("failed to create unix socket handle result: %w", err)
 	}
-	inst, err = inst.WithContentDigest(ctx, digest.Digest(handle))
+	inst, err = inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		handle, err := handleOver(digests)
+		return digest.Digest(handle), err
+	})
 	if err != nil {
 		return inst, err
 	}

@@ -73,7 +73,7 @@ func (walk *contentPreferredDigestTraversal) digest(frame *ResultCall) (digest.D
 	if frame == nil {
 		return "", nil
 	}
-	if content := frame.ContentDigest(); content != "" {
+	if content := frame.preferredContent(); content != "" {
 		return content, nil
 	}
 	if m := frame.contentPreferredTelemetryDigest.Load(); !walk.noMemos && m != nil && m.gen == walk.gen {

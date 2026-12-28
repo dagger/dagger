@@ -383,7 +383,7 @@ func TestCollectContentWalksASharedObjectOnce(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		content := NewCollectedContent()
+		content := NewCollectedContent(new(dagql.HeldDigests))
 		done <- (&ModuleObjectType{mod: mod, typeDef: def}).CollectContent(r.ctx, held, content)
 	}()
 	select {

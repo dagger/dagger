@@ -2651,15 +2651,16 @@ func (s *containerSchema) withVolatileVariable(ctx context.Context, parent dagql
 		return inst, fmt.Errorf("record volatile variable %q: %w", args.Name, err)
 	}
 
-	parentDig, err := dagql.HeldDigest(ctx, parent)
-	if err != nil {
-		return inst, err
-	}
-
-	return inst.WithContentDigest(ctx, hashutil.HashStrings(
-		string(parentDig),
-		fmt.Sprintf("with-volatile-variable-name-only:%s", args.Name),
-	))
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		parentDig, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", err
+		}
+		return hashutil.HashStrings(
+			string(parentDig),
+			fmt.Sprintf("with-volatile-variable-name-only:%s", args.Name),
+		), nil
+	})
 }
 
 type containerWithImageConfigMetadataArgs struct {
@@ -3285,10 +3286,6 @@ func (s *containerSchema) withMountedPathDockerfileCompat(ctx context.Context, p
 	// A taught content digest is a global alias for the result's cache identity,
 	// so it must still include everything that distinguishes this container:
 	// the parent it was built from and the target/readOnly mount config.
-	parentDgst, err := dagql.HeldDigest(ctx, parent)
-	if err != nil {
-		return inst, fmt.Errorf("failed to content hash dockerfile bind mount: parent digest: %w", err)
-	}
 	srcSnapshot, err := dir.Self().Snapshot.GetOrEval(ctx, dir.Result)
 	if err != nil {
 		return inst, fmt.Errorf("failed to content hash dockerfile bind mount: source snapshot: %w", err)
@@ -3309,13 +3306,19 @@ func (s *containerSchema) withMountedPathDockerfileCompat(ctx context.Context, p
 		}
 		srcHash = string(dgst)
 	}
-	return inst.WithContentDigest(ctx, hashutil.HashStrings(
-		"__withMountedPathDockerfileCompat",
-		string(parentDgst),
-		target,
-		strconv.FormatBool(args.ReadOnly),
-		srcHash,
-	))
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", fmt.Errorf("failed to content hash dockerfile bind mount: parent digest: %w", err)
+		}
+		return hashutil.HashStrings(
+			"__withMountedPathDockerfileCompat",
+			string(parentDgst),
+			target,
+			strconv.FormatBool(args.ReadOnly),
+			srcHash,
+		), nil
+	})
 }
 
 type containerWithMountedCacheArgs struct {
@@ -4225,37 +4228,40 @@ func (s *containerSchema) withDirectory(ctx context.Context, parent dagql.Object
 	// the parent and every argument but the source, whose copied files
 	// srcDgst stands for. A source without a content digest leaves the copy
 	// keyed by its recipe.
-	srcDgst, err := copySourceDigest(ctx, dir, args.Gitignore)
+	dir, err = keyedSparseRead(ctx, dir)
 	if err != nil {
 		return inst, err
-	}
-	if srcDgst == "" {
-		return inst, nil
-	}
-	parentDgst, err := dagql.HeldDigest(ctx, parent)
-	if err != nil {
-		return inst, fmt.Errorf("container withDirectory: parent digest: %w", err)
 	}
 	permissions := "unset"
 	if args.Permissions.Valid {
 		permissions = strconv.Itoa(int(args.Permissions.Value))
 	}
-	in := []string{
-		"__containerWithDirectory",
-		string(parentDgst),
-		args.Path,
-		strconv.FormatBool(args.Expand),
-		args.Owner,
-		strconv.FormatBool(args.InheritOwner),
-		permissions,
-		strconv.FormatBool(args.Gitignore),
-		strconv.Itoa(len(args.Include)),
-	}
-	in = append(in, args.Include...)
-	in = append(in, strconv.Itoa(len(args.Exclude)))
-	in = append(in, args.Exclude...)
-	in = append(in, string(srcDgst))
-	return inst.WithContentDigest(ctx, hashutil.HashStrings(in...))
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		srcDgst, err := copySourceDigest(ctx, digests, dir, args.Gitignore)
+		if err != nil || srcDgst == "" {
+			return "", err
+		}
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", fmt.Errorf("container withDirectory: parent digest: %w", err)
+		}
+		in := []string{
+			"__containerWithDirectory",
+			string(parentDgst),
+			args.Path,
+			strconv.FormatBool(args.Expand),
+			args.Owner,
+			strconv.FormatBool(args.InheritOwner),
+			permissions,
+			strconv.FormatBool(args.Gitignore),
+			strconv.Itoa(len(args.Include)),
+		}
+		in = append(in, args.Include...)
+		in = append(in, strconv.Itoa(len(args.Exclude)))
+		in = append(in, args.Exclude...)
+		in = append(in, string(srcDgst))
+		return hashutil.HashStrings(in...), nil
+	})
 }
 
 type containerWithFileArgs struct {

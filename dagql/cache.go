@@ -5532,13 +5532,6 @@ func (r Result[T]) ContentPreferredDigest(ctx context.Context) (digest.Digest, e
 	if err != nil {
 		return "", err
 	}
-	// Another run's result has this one's recipe. With no content digest, only
-	// V tells the two apart.
-	if call.ContentDigest() == "" {
-		if value, ok := runValueApart(r.shared, call, false); ok {
-			return value, nil
-		}
-	}
 	return call.deriveContentPreferredDigest(c)
 }
 
@@ -5790,7 +5783,14 @@ func derefTyped(val Typed) (Typed, bool) {
 
 // WithContentDigest sets the content identity and optionally attaches the same
 // digest under additional informational labels. Existing labelled entries remain.
+// WithDigestOver sets one that is made of other results' digests.
 func (r Result[T]) WithContentDigest(ctx context.Context, contentDigest digest.Digest, additionalLabels ...string) (Result[T], error) {
+	return r.withNamedContentDigest(ctx, contentDigest, nil, additionalLabels)
+}
+
+// withNamedContentDigest is WithContentDigest for a digest that has a content name
+// (ResultCall.contentName), or none where name is nil.
+func (r Result[T]) withNamedContentDigest(ctx context.Context, contentDigest digest.Digest, name *ResultCallContentPreferred, additionalLabels []string) (Result[T], error) {
 	if contentDigest == "" {
 		return r, fmt.Errorf("set content digest on %T: empty digest", r.Self())
 	}
@@ -5802,7 +5802,7 @@ func (r Result[T]) WithContentDigest(ctx context.Context, contentDigest digest.D
 		if err != nil {
 			return r, fmt.Errorf("set content digest on %T: current dagql cache: %w", r.Self(), err)
 		}
-		if err := cache.TeachContentDigest(ctx, r, contentDigest, additionalLabels...); err != nil {
+		if err := cache.teachContentDigest(ctx, r, contentDigest, name, additionalLabels); err != nil {
 			return r, err
 		}
 		return r, nil
@@ -5873,6 +5873,7 @@ func (r Result[T]) WithContentDigest(ctx context.Context, contentDigest digest.D
 			Digest: contentDigest,
 		})
 	}
+	frame.ContentPreferred = cmp.Or(name, frame.contentName())
 	for _, label := range additionalLabels {
 		extra := call.ExtraDigest{Digest: contentDigest, Label: label}
 		if !slices.Contains(frame.ExtraDigests, extra) {

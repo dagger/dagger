@@ -1132,22 +1132,15 @@ func (inputs *artifactDiscoveryInputs) profiledDigest(ctx context.Context) (stri
 // which is the same wherever the same module is loaded, as a workspace
 // records its client's modules (see Server.CurrentClientModules).
 func (inputs *artifactDiscoveryInputs) digest(ctx context.Context) (string, error) {
-	dag, err := core.CurrentDagqlServer(ctx)
-	if err != nil {
-		return "", err
-	}
 	cfg, err := json.Marshal(inputs.cfg)
 	if err != nil {
 		return "", err
 	}
 	parts := []string{artifactDiscoveryInput + "/v11", "config", string(cfg)}
 	mods := make([]string, 0, len(inputs.mods))
+	digests := new(dagql.HeldDigests)
 	for _, mod := range inputs.mods {
-		var scoped dagql.ObjectResult[*core.Module]
-		if err := dag.Select(ctx, mod, &scoped, dagql.Selector{Field: "_implementationScoped"}); err != nil {
-			return "", fmt.Errorf("module %s: %w", mod.Self().Name(), err)
-		}
-		dgst, err := scoped.ContentPreferredDigest(ctx)
+		dgst, err := core.ModuleCodeDigest(ctx, digests, mod)
 		if err != nil {
 			return "", fmt.Errorf("module %s: %w", mod.Self().Name(), err)
 		}

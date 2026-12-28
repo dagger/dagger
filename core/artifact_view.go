@@ -650,7 +650,7 @@ func artifactViewHeld(ctx context.Context, result dagql.AnyResult) (string, erro
 	if !ok {
 		return "", nil
 	}
-	held := NewCollectedContent()
+	held := NewCollectedContent(new(dagql.HeldDigests))
 	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 	if err := typ.CollectContent(dagql.WithResultScope(ctx, nil), result, held); err != nil {
 		if ctx.Err() != nil {

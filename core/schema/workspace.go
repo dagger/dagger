@@ -887,11 +887,10 @@ func markUncheckableWorkspace(ctx context.Context, ws *core.Workspace) {
 // content (a Git ref or an in-engine directory) by that content: functions that
 // take it then hit across calls, sessions and engines.
 func withWorkspaceContentIdentity(ctx context.Context, inst dagql.ObjectResult[*core.Workspace]) (dagql.ObjectResult[*core.Workspace], error) {
-	identity, ok, err := inst.Self().ContentIdentity(ctx)
-	if err != nil || !ok {
-		return inst, err
-	}
-	return inst.WithContentDigest(ctx, identity)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		identity, _, err := inst.Self().ContentIdentity(ctx, digests)
+		return identity, err
+	})
 }
 
 func (s *workspaceSchema) cwd(

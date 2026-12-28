@@ -488,10 +488,6 @@ func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[
 	if pack.PatchPath == "" && len(pack.NestedRepositories) == 0 {
 		return tree, nil
 	}
-	contentDigest, err := gitUncommittedDigest(ctx, tree, pack)
-	if err != nil {
-		return inst, err
-	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -574,11 +570,16 @@ func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[
 	dir.SetPath(treePath)
 	dir.SetSnapshot(snap)
 	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
+	if err == nil {
+		inst, err = inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+			return gitUncommittedDigest(ctx, digests, tree, pack)
+		})
+	}
 	if err != nil {
 		_ = dir.OnRelease(context.WithoutCancel(ctx))
 		return inst, err
 	}
-	return inst.WithContentDigest(ctx, contentDigest)
+	return inst, nil
 }
 
 // gitUncommittedDigest identifies a checkout with uncommitted changes by what
@@ -586,8 +587,8 @@ func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[
 // its files. Each session reads the changes again; reading the same ones, it
 // then reads the same checkout as the sessions before it, and finds what they
 // computed from it.
-func gitUncommittedDigest(ctx context.Context, tree dagql.ObjectResult[*Directory], pack *engineutil.GitUncommittedPack) (_ digest.Digest, rerr error) {
-	treeDigest, err := dagql.HeldDigest(ctx, tree)
+func gitUncommittedDigest(ctx context.Context, digests dagql.InputDigests, tree dagql.ObjectResult[*Directory], pack *engineutil.GitUncommittedPack) (_ digest.Digest, rerr error) {
+	treeDigest, err := digests.Of(ctx, tree)
 	if err != nil {
 		return "", fmt.Errorf("canonical checkout digest: %w", err)
 	}

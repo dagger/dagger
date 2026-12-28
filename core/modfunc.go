@@ -17,6 +17,7 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
+	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
@@ -1402,34 +1403,26 @@ func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnV
 // key K would tell the latter apart, because it counts an input by the run that
 // made it.
 func (fn *ModuleFunction) withContentName(ctx context.Context, value dagql.AnyResult, contentAlone bool) (dagql.AnyResult, error) {
-	content, err := fn.collectReturnedContent(ctx, value)
-	if err != nil {
-		return nil, err
-	}
-	dgst := content.Digest()
-	if !contentAlone {
+	return value.WithDigestOverAny(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		// A digest of part of a value would take it for another that differs in
+		// the rest, so it fails if any of the content can't be collected.
+		content := NewCollectedContent(digests)
+		if err := fn.returnType.CollectContent(ctx, value, content); err != nil {
+			return "", fmt.Errorf("collect content: %w", err)
+		}
+		if contentAlone {
+			return content.Digest(), nil
+		}
 		call, err := value.ResultCall()
 		if err != nil {
-			return nil, fmt.Errorf("result call: %w", err)
+			return "", fmt.Errorf("result call: %w", err)
 		}
-		callDigest, err := content.digests.OfCall(ctx, call)
+		callDigest, err := digests.OfCall(ctx, call)
 		if err != nil {
-			return nil, fmt.Errorf("call digest: %w", err)
+			return "", fmt.Errorf("call digest: %w", err)
 		}
-		dgst = hashutil.HashStrings("returnedContent", callDigest.String(), dgst.String())
-	}
-	return value.WithContentDigestAny(ctx, dgst)
-}
-
-// collectReturnedContent collects all the content value holds, or fails if any
-// of it can't be collected: a digest of part of a value would take it for
-// another that differs in the rest.
-func (fn *ModuleFunction) collectReturnedContent(ctx context.Context, value dagql.AnyResult) (*CollectedContent, error) {
-	content := NewCollectedContent()
-	if err := fn.returnType.CollectContent(ctx, value, content); err != nil {
-		return nil, fmt.Errorf("collect content: %w", err)
-	}
-	return content, nil
+		return hashutil.HashStrings("returnedContent", callDigest.String(), content.Digest().String()), nil
+	})
 }
 
 // functionCallReturnError is the error a function call fails with when its

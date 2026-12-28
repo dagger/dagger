@@ -725,6 +725,9 @@ func (ss *Services) startResultWithOpts(
 	if svc.Self() == nil {
 		return nil, nil, fmt.Errorf("service result is nil")
 	}
+	// The digest gives the service its hostname too, so it stays the same when the
+	// service's commands run again. Services over two runs of one command therefore
+	// share the process of the one that this session starts first.
 	serviceDig, err := svc.ContentPreferredDigest(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("service digest: %w", err)

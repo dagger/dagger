@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -65,17 +67,12 @@ func identifiedModuleSourceResult(ctx context.Context, res dagql.AnyResult) dagq
 	if frame, err := res.ResultCall(); err == nil && frame != nil && frame.ContentDigest() != "" {
 		return res
 	}
-	identity, ok, err := src.ContentIdentity(ctx)
+	identified, err := res.WithDigestOverAny(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		identity, _, err := src.ContentIdentity(ctx, digests)
+		return identity, err
+	})
 	if err != nil {
 		slog.Warn("module source content identity failed; its result carries no content digest", "error", err)
-		return res
-	}
-	if !ok {
-		return res
-	}
-	identified, err := res.WithContentDigestAny(ctx, identity)
-	if err != nil {
-		slog.Warn("setting a module source's content identity as its content digest failed", "error", err)
 		return res
 	}
 	return identified
@@ -99,17 +96,12 @@ func identifiedWorkspaceResult(ctx context.Context, res dagql.AnyResult) dagql.A
 	if frame, err := res.ResultCall(); err == nil && frame != nil && frame.ContentDigest() != "" {
 		return res
 	}
-	identity, ok, err := ws.ContentIdentity(ctx)
+	identified, err := res.WithDigestOverAny(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		identity, _, err := ws.ContentIdentity(ctx, digests)
+		return identity, err
+	})
 	if err != nil {
 		slog.Warn("workspace content identity failed; its result carries no content digest", "error", err)
-		return res
-	}
-	if !ok {
-		return res
-	}
-	identified, err := res.WithContentDigestAny(ctx, identity)
-	if err != nil {
-		slog.Warn("setting a workspace's content identity as its content digest failed", "error", err)
 		return res
 	}
 	return identified

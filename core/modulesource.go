@@ -1146,13 +1146,13 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 // It isn't SourceImplementationDigest, which says whether two sources' code
 // is the same: it leaves out the name withName sets, the kind, the ref and
 // workspace the source was loaded from, and it reads the context's bytes.
-func (src *ModuleSource) ContentIdentity(ctx context.Context) (digest.Digest, bool, error) {
+func (src *ModuleSource) ContentIdentity(ctx context.Context, digests dagql.InputDigests) (digest.Digest, bool, error) {
 	if src == nil || src.Kind == ModuleSourceKindLocal {
 		return "", false, nil
 	}
 	var refs []string
 	payload, err := src.persistedPayload(func(res dagql.AnyResult, label string) (uint64, error) {
-		dgst, err := dagql.HeldDigest(ctx, res)
+		dgst, err := digests.Of(ctx, res)
 		if err != nil {
 			return 0, fmt.Errorf("%s content: %w", label, err)
 		}
@@ -1164,7 +1164,7 @@ func (src *ModuleSource) ContentIdentity(ctx context.Context) (digest.Digest, bo
 	}
 	if src.SDK != nil && src.SDKImpl != nil {
 		if sdkMod, ok := src.SDKImpl.AsModule(); ok && sdkMod.Self() != nil {
-			dgst, err := sdkMod.ContentPreferredDigest(ctx)
+			dgst, err := digests.Of(ctx, sdkMod)
 			if err != nil {
 				return "", false, fmt.Errorf("module source sdk module content: %w", err)
 			}

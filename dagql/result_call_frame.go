@@ -312,6 +312,10 @@ type ResultCall struct {
 	// it, such as a service's hostname. A clone that changes the frame's
 	// recipe leaves it unused; a fork, which derives a new frame, drops it.
 	// It enters no digest.
+	//
+	// Where the frame's content digest counts a run, WithDigestOver sets this to
+	// the frame's content name (contentName). That stays with the content digest,
+	// also in a fork.
 	ContentPreferred *ResultCallContentPreferred `json:"contentPreferred,omitempty"`
 
 	// recipeDigest is memoized once the frame has reached its finalized
@@ -370,6 +374,9 @@ type ResultCall struct {
 type ResultCallContentPreferred struct {
 	Recipe digest.Digest `json:"recipe"`
 	Digest digest.Digest `json:"digest"`
+	// Content is the content digest that Digest is the content name of
+	// (contentName). It is empty where Digest was derived from the frame.
+	Content digest.Digest `json:"content,omitempty"`
 }
 
 // carriedContentPreferred is what a clone of the frame carries: the value
@@ -379,6 +386,28 @@ func (frame *ResultCall) carriedContentPreferred() *ResultCallContentPreferred {
 		return computed
 	}
 	return frame.ContentPreferred
+}
+
+// contentName is the frame's content name: what a content-preferred digest counts
+// the frame by instead of its content digest, because that digest counts a run
+// (WithDigestOver). It is nil for a frame that has none, or that has got another
+// content digest since.
+func (frame *ResultCall) contentName() *ResultCallContentPreferred {
+	name := frame.ContentPreferred
+	if name == nil || name.Content == "" || name.Content != frame.ContentDigest() {
+		return nil
+	}
+	return name
+}
+
+// preferredContent is what a content-preferred digest counts a frame with a
+// content digest by: its content name, or else that digest. It is "" for a frame
+// with no content digest.
+func (frame *ResultCall) preferredContent() digest.Digest {
+	if name := frame.contentName(); name != nil {
+		return name.Digest
+	}
+	return frame.ContentDigest()
 }
 
 type ResultCallStructuralInputRef struct {
@@ -506,6 +535,8 @@ func (frame *ResultCall) fork() *ResultCall {
 		// wrongly profile a reflection-list walk — inheritance is the correct rule.
 		ProfileSkip:       frame.ProfileSkip,
 		FollowsFromInputs: frame.FollowsFromInputs,
+		// Immutable, and the fork has the content digest that it belongs to.
+		ContentPreferred: frame.contentName(),
 	}
 	// What the fork allocated is its spine and four slices. The rest of it is
 	// the nodes it shares with the source, which the record of them counts for
@@ -525,6 +556,7 @@ func (frame *ResultCall) forkItem(nth int) *ResultCall {
 	// An item is read out of the list's value (FieldSpec.FollowsFromInputs).
 	item.FollowsFromInputs = true
 	item.ExtraDigests = nil
+	item.ContentPreferred = nil
 	item.ownBytes.Store(item.forkBytes())
 	return item
 }
@@ -558,9 +590,11 @@ func (frame *ResultCall) ContentDigest() digest.Digest {
 // ContentPreferredDigest is the historical runtime identity used by services
 // and other core objects. Telemetry uses ContentPreferredDigestForTelemetry,
 // which matches recipe encoding and observes content learned by inputs later.
-// It is derived once and goes with the frame's record to other engines, so it
-// can count an input by a run that hadn't happened yet. A digest that says two
-// values are equal counts what they hold by HeldDigest instead.
+// It counts an input by its content name, its content digest or its recipe,
+// whichever run of the input's call this is, so that a service has one hostname
+// wherever it is started and whenever its commands have run. So it doesn't say
+// that two values are equal: a digest that does counts what they hold by
+// HeldDigest.
 func (frame *ResultCall) ContentPreferredDigest(ctx context.Context) (digest.Digest, error) {
 	c, err := EngineCache(ctx)
 	if err != nil {
@@ -1245,7 +1279,7 @@ func (frame *ResultCall) contentPreferredDigestWithVisiting(c *Cache, visiting m
 	}
 
 	frame.contentPreferredDigestOnce.Do(func() {
-		if content := frame.ContentDigest(); content != "" {
+		if content := frame.preferredContent(); content != "" {
 			frame.contentPreferredDigest = content
 			return
 		}
@@ -1325,7 +1359,7 @@ func (frame *ResultCall) contentPreferredDigestWithVisiting(c *Cache, visiting m
 		}
 
 		if frame.Module != nil && frame.Module.ResultRef != nil {
-			moduleDigest, err := contentPreferredDigestForModuleRef(c, frame.Module.ResultRef, visiting)
+			moduleDigest, err := contentPreferredDigestForResultCallRef(c, frame.Module.ResultRef, visiting)
 			if err != nil {
 				if h != nil {
 					h.Close()
@@ -1623,10 +1657,6 @@ func recipeDigestForResultCallRef(c *Cache, ref *ResultCallRef, visiting map[sha
 }
 
 func contentPreferredDigestForCachedResult(c *Cache, resultID sharedResultID, visiting map[sharedResultID]struct{}) (digest.Digest, error) {
-	return preferredDigestOfCachedResult(c, resultID, visiting, false)
-}
-
-func preferredDigestOfCachedResult(c *Cache, resultID sharedResultID, visiting map[sharedResultID]struct{}, asCode bool) (digest.Digest, error) {
 	if resultID == 0 {
 		return "", fmt.Errorf("missing result ref")
 	}
@@ -1649,9 +1679,6 @@ func preferredDigestOfCachedResult(c *Cache, resultID sharedResultID, visiting m
 	if frame == nil {
 		return "", fmt.Errorf("missing result call frame for shared result %d", resultID)
 	}
-	if value, ok, err := refValueApart(c, res, frame, asCode); ok || err != nil {
-		return value, err
-	}
 
 	visiting[resultID] = struct{}{}
 	defer delete(visiting, resultID)
@@ -1659,35 +1686,17 @@ func preferredDigestOfCachedResult(c *Cache, resultID sharedResultID, visiting m
 	return frame.contentPreferredDigestWithVisiting(c, visiting)
 }
 
-// contentPreferredDigestForResultCallRef is what a frame counts a receiver or
-// an argument by.
 func contentPreferredDigestForResultCallRef(c *Cache, ref *ResultCallRef, visiting map[sharedResultID]struct{}) (digest.Digest, error) {
-	return preferredDigestOfRef(c, ref, visiting, false)
-}
-
-// contentPreferredDigestForModuleRef is what a frame counts the module whose
-// code its call runs by.
-func contentPreferredDigestForModuleRef(c *Cache, ref *ResultCallRef, visiting map[sharedResultID]struct{}) (digest.Digest, error) {
-	return preferredDigestOfRef(c, ref, visiting, true)
-}
-
-func preferredDigestOfRef(c *Cache, ref *ResultCallRef, visiting map[sharedResultID]struct{}, asCode bool) (digest.Digest, error) {
 	if err := ref.Validate(); err != nil {
 		return "", err
 	}
 	if ref.Call != nil {
-		if !asCode && ref.Call.findsOnlyContent() {
-			return c.callKey(ref.Call)
-		}
 		return ref.Call.contentPreferredDigestWithVisiting(c, visiting)
 	}
 	if frame := ref.loadSharedCall(); frame != nil {
-		if value, ok, err := refValueApart(c, ref.shared, frame, asCode); ok || err != nil {
-			return value, err
-		}
 		return frame.contentPreferredDigestWithVisiting(c, visiting)
 	}
-	return preferredDigestOfCachedResult(c, sharedResultID(ref.ResultID), visiting, asCode)
+	return contentPreferredDigestForCachedResult(c, sharedResultID(ref.ResultID), visiting)
 }
 
 func appendResultCallTypeBytes(h *hashutil.Hasher, typ *ResultCallType) *hashutil.Hasher {

@@ -903,7 +903,7 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 		// What the Cloud learned of a value's content after it got the record
 		// is of the call from here on, as if the record had had it.
 		for _, content := range row.Contents {
-			row.Record.Call = frameWithContentDigest(row.Record.Call, content, nil)
+			row.Record.Call = frameWithContentDigest(row.Record.Call, content, nil, nil)
 		}
 	}
 	prep.markUnprepared()

@@ -17,6 +17,7 @@ import (
 	dagqlintrospection "github.com/dagger/dagger/dagql/introspection"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
@@ -3670,6 +3671,7 @@ func (s *moduleSchema) moduleImplementationScoped(
 	scopedDigestInputs := append([]string{"Module._implementationScoped"}, implementationInputs...)
 	// A git module's code can serve modules beside it in its repository, which
 	// its own files do not cover; its commit covers the whole tree.
+	var changedWorkspace *core.Workspace
 	if src.Kind == core.ModuleSourceKindGit && src.Git != nil {
 		scopedDigestInputs = append(scopedDigestInputs, "gitCommit:"+src.Git.Commit)
 		// Loaded through a workspace, it serves from the workspace's tree, which
@@ -3679,13 +3681,7 @@ func (s *moduleSchema) moduleImplementationScoped(
 		if ws := src.Workspace.Self(); ws != nil {
 			_, edited := ws.OverlayChanges()
 			if _, mounted := ws.MountsDir(); edited || mounted {
-				identity, ok, err := ws.ContentIdentity(ctx)
-				if err != nil {
-					return inst, fmt.Errorf("failed to get git module workspace identity: %w", err)
-				}
-				if ok {
-					scopedDigestInputs = append(scopedDigestInputs, "workspace:"+identity.String())
-				}
+				changedWorkspace = ws
 			}
 		}
 	}
@@ -3699,7 +3695,6 @@ func (s *moduleSchema) moduleImplementationScoped(
 	if origin := parentMod.Self().OriginInput(); origin != "" {
 		scopedDigestInputs = append(scopedDigestInputs, origin)
 	}
-	scopedDigest := hashutil.HashStrings(scopedDigestInputs...)
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, fmt.Errorf("failed to get dag server: %w", err)
@@ -3708,5 +3703,15 @@ func (s *moduleSchema) moduleImplementationScoped(
 	if err != nil {
 		return inst, err
 	}
-	return inst.WithContentDigest(ctx, scopedDigest, call.ExtraDigestLabelLookupOnly)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		identity, ok, err := changedWorkspace.ContentIdentity(ctx, digests)
+		if err != nil {
+			return "", fmt.Errorf("failed to get git module workspace identity: %w", err)
+		}
+		inputs := slices.Clone(scopedDigestInputs)
+		if ok {
+			inputs = append(inputs, "workspace:"+identity.String())
+		}
+		return hashutil.HashStrings(inputs...), nil
+	}, call.ExtraDigestLabelLookupOnly)
 }

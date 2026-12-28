@@ -154,7 +154,7 @@ func moduleSourceWithCallerDotEnv(t *testing.T, e *transferTestEngine, ctx conte
 		},
 	})
 	require.NoError(t, err)
-	identity, ok, err := withDefaults.ContentIdentity(ctx)
+	identity, ok, err := withDefaults.ContentIdentity(ctx, new(dagql.HeldDigests))
 	require.NoError(t, err)
 	require.True(t, ok)
 	inst, err = inst.WithContentDigest(ctx, identity)
