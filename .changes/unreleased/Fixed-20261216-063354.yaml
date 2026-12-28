@@ -3,4 +3,4 @@ body: The Windows CLI skips the terminal background color query at startup when 
 time: 2026-12-16T06:33:54.367968967Z
 custom:
     Author: Jiayze
-    PR: "0"
+    PR: "15547"
