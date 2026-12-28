@@ -3260,8 +3260,9 @@ type Cache struct {
 	// parts the cache holds once.
 	storedLayers *storedLayers
 	// pendingRenames are the entries that have the following steps above them
-	// to name again (renameAboveAdopted): those that took another's run, and
-	// the inputs of a step published while one of them was named anew.
+	// to name again (renameAboveAdopted), and are named again themselves where
+	// they are such steps: those that took another's run, and the steps
+	// published while an entry was named anew, or waited to be.
 	// renamesPending says, without the graph lock, that there are some.
 	// Guarded by egraphMu; renameMu is held by the one renaming.
 	pendingRenames []sharedResultID
@@ -3580,6 +3581,9 @@ type Cache struct {
 	// structural ref's target can be collected out from under the
 	// publication.
 	testBeforePublicationIndex func(*ongoingCall)
+	// testRenamesListed runs in a rename each time it has listed the steps it
+	// will name anew, before it names the first (renameAboveAdopted).
+	testRenamesListed func(steps []*sharedResult)
 	// testAfterLookupMiss runs in a call whose lookup missed, before it looks
 	// for a run to join: the window in which the run of an identical call can
 	// end (getOrInitCallInner).
@@ -10133,10 +10137,12 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		}
 	}
 	// A step that follows from its inputs, whose keys were derived before one
-	// of them was named anew, holds a V no other cache derives. It is named
-	// again with what else is above them (renameAboveAdopted).
-	if !resWasCacheBacked && c.renames.Load() != renames && !oc.res.loadResultCall().canDiffer() {
-		c.pendingRenames = append(c.pendingRenames, oc.res.deps...)
+	// of them was named anew, holds a V no other cache derives. So may one
+	// published while a rename is pending: that rename can have listed the
+	// steps to name before this one was there, and not have named its input
+	// yet. It is named again (renameAboveAdopted).
+	if !resWasCacheBacked && (c.renamesPending.Load() || c.renames.Load() != renames) && !oc.res.loadResultCall().canDiffer() {
+		c.pendingRenames = append(c.pendingRenames, oc.res.id)
 		c.renamesPending.Store(true)
 	}
 	if !resWasCacheBacked {

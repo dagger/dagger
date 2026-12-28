@@ -22,6 +22,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // adoptTestValue is a lazy value of parts it can take from another entry, as a
@@ -699,6 +700,62 @@ func TestCacheFollowingStepPublishedAcrossAnAdoptionIsNamedAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.Equal(t, w.id(pure), w.id(w.sel(u, "pure")))
+}
+
+// So is one published once a rename has listed the steps above the entry, and
+// before it has named the one that this is over. No other step is named again
+// for it, and no row names it by the V it was made with.
+func TestCacheFollowingStepPublishedDuringARenameIsNamedAgain(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	w.evaluate(w.made(w.ctx, "x"))
+	u := w.made(w.ctx, "y")
+	pure, beside := w.sel(u, "pure"), w.sel(u, "proj")
+	frame := cacheTestIntCall("over-pure")
+	frame.Receiver = w.arg(pure)
+
+	var listed [][]sharedResultID
+	started, published, renamed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	w.c.testRenamesListed = func(steps []*sharedResult) {
+		var ids []sharedResultID
+		for _, step := range steps {
+			ids = append(ids, step.id)
+		}
+		listed = append(listed, ids)
+		if len(listed) == 1 {
+			close(started)
+			<-published
+		}
+	}
+	w.c.testBeforePublicationIndex = func(*ongoingCall) {
+		w.c.testBeforePublicationIndex = nil
+		go func() {
+			defer close(renamed)
+			w.c.renameAboveAdopted(w.ctx)
+		}()
+		<-started
+	}
+	var was digest.Digest
+	made, err := w.c.GetOrInitCall(w.ctx, "test-session", w.srv, &CallRequest{ResultCall: frame.clone()}, func(context.Context) (AnyResult, error) {
+		w.equate()
+		return NewResultForCall(&attachHookValue{Int: NewInt(1), hook: func(self AnyResult) {
+			was = heldRowTestV(t, w.c, self)
+			close(published)
+			<-renamed
+		}}, frame.clone())
+	})
+	require.NoError(t, err)
+	require.Equal(t, entryAdopted, landingTestEntry(t, w.c, w.id(u)).state)
+
+	want, err := w.c.callKey(made.cacheSharedResult().loadResultCall())
+	require.NoError(t, err)
+	require.NotEqual(t, was, want)
+	require.Equal(t, want, heldRowTestV(t, w.c, made))
+	require.Equal(t, RowName{EntryName: protocol.EntryName{Value: want, Was: was}}, testRowName(t, w.ctx, w.c, made.cacheSharedResult()))
+	require.Len(t, listed, 2)
+	require.ElementsMatch(t, []sharedResultID{w.id(pure), w.id(beside)}, listed[0])
+	require.Equal(t, []sharedResultID{w.id(made)}, listed[1])
 }
 
 // A step whose answer was registered while an entry took a run, under the key

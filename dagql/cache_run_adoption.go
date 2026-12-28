@@ -265,6 +265,9 @@ func (c *Cache) renameAboveAdopted(ctx context.Context) {
 		}
 		above := c.followingAboveLocked(renamed)
 		c.egraphMu.Unlock()
+		if c.testRenamesListed != nil {
+			c.testRenamesListed(above)
+		}
 		for _, res := range above {
 			if err := c.renameEntry(ctx, res); err != nil {
 				// The entry keeps its V: another cache derives another.
@@ -274,9 +277,9 @@ func (c *Cache) renameAboveAdopted(ctx context.Context) {
 	}
 }
 
-// followingAboveLocked returns the following steps that depend on the roots,
-// with no step that can differ between, each after every one of them it
-// depends on.
+// followingAboveLocked returns the following steps among the roots, and those
+// that depend on the roots with no step that can differ between, each after
+// every one of them it depends on.
 func (c *Cache) followingAboveLocked(roots []sharedResultID) []*sharedResult {
 	seen := make(map[sharedResultID]struct{})
 	var above []*sharedResult
@@ -294,8 +297,14 @@ func (c *Cache) followingAboveLocked(roots []sharedResultID) []*sharedResult {
 		}
 	}
 	for _, id := range roots {
-		if res := c.resultsByID[id]; res != nil {
-			walk(res)
+		res := c.resultsByID[id]
+		if res == nil {
+			continue
+		}
+		walk(res)
+		if _, ok := seen[id]; !ok && res.followsLocked() {
+			seen[id] = struct{}{}
+			above = append(above, res)
 		}
 	}
 	slices.Reverse(above)
