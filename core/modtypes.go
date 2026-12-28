@@ -28,6 +28,9 @@ type CollectedContent struct {
 	// object types were collected, so that each is scoped once.
 	moduleDigests map[*Module]digest.Digest
 
+	// digests derives what the core objects that the value holds are counted by.
+	digests *dagql.HeldDigests
+
 	// held, when set, takes the objects of other modules served from a revision
 	// that the collected value holds (collectHeld).
 	held *heldObjects
@@ -51,6 +54,7 @@ func NewCollectedContent() *CollectedContent {
 	return &CollectedContent{
 		hasher:        hashutil.NewHasher(),
 		moduleDigests: map[*Module]digest.Digest{},
+		digests:       &dagql.HeldDigests{},
 		objects:       map[collectedObject]digest.Digest{},
 	}
 }
@@ -61,6 +65,7 @@ func (content *CollectedContent) part() *CollectedContent {
 	return &CollectedContent{
 		hasher:        hashutil.NewHasher(),
 		moduleDigests: content.moduleDigests,
+		digests:       content.digests,
 		held:          content.held,
 		objects:       content.objects,
 	}
@@ -162,7 +167,7 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			return nil
 		}
 	}
-	dgst, err := dagql.HeldDigest(ctx, res)
+	dgst, err := content.digests.Of(ctx, res)
 	if err != nil {
 		return fmt.Errorf("held digest: %w", err)
 	}

@@ -1,8 +1,6 @@
 package dagql
 
 import (
-	"context"
-	"fmt"
 	"slices"
 
 	"github.com/opencontainers/go-digest"
@@ -172,33 +170,4 @@ func refValueApart(c *Cache, res *sharedResult, frame *ResultCall, asCode bool) 
 	}
 	recipe, err := frame.deriveRecipeDigest(c)
 	return recipe, true, err
-}
-
-// HeldDigest is what a digest of a value that holds res counts res by: its
-// content digest, the V of the run that made it where its call can differ, or
-// else its content-preferred digest. A digest that only finds res says nothing
-// of what it holds, and neither does its recipe where another run could give
-// another result.
-func HeldDigest(ctx context.Context, res AnyResult) (digest.Digest, error) {
-	frame, err := res.ResultCall()
-	if err != nil {
-		return "", fmt.Errorf("result call: %w", err)
-	}
-	shared := res.cacheSharedResult()
-	if shared != nil {
-		if value, ok := runValueApart(shared, shared.loadResultCall(), false); ok {
-			return value, nil
-		}
-	}
-	// Its content-preferred digest would be one that only finds it, so it
-	// counts by its V, which where it stores none is its recipe.
-	if frame.findsOnlyContent() {
-		if shared != nil {
-			if value := shared.storedValue(); value != "" {
-				return value, nil
-			}
-		}
-		return frame.RecipeDigest(ctx)
-	}
-	return frame.ContentPreferredDigest(ctx)
 }

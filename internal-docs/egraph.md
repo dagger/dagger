@@ -237,6 +237,15 @@ explicit content digest, `ContentPreferredDigest` returns it; otherwise, it
 hashes the call shape while recursively preferring content identity for
 referenced results. It does not replace the authoritative recipe digest.
 
+A content-preferred digest is derived once, and a record takes it to other engines,
+so that a service has the same hostname on all of them. It can count an input by a
+run that hadn't happened when it was derived, so it doesn't say what a result holds.
+A digest of a value that holds results, such as an object of a module, counts each of
+them by its held digest instead (`HeldDigest`). That is its content digest, or the
+value digest (V) of a result whose step can give another one each time it runs, or else
+a hash of the call with each input counted the same way. The cache derives a held digest
+anew each time.
+
 ## Content-preferred telemetry identity
 
 Completed API spans carry `dagger.io/dag.content_preferred_digest` alongside

@@ -55,6 +55,7 @@ func newSettleEngine(t *testing.T, name string) settleEngine {
 	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Directory]{}))
 	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*File]{}))
 	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*EnvFile]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Service]{}))
 	ctx = dagql.ContextWithServer(ctx, srv)
 	e := settleEngine{name: name, ctx: ctx, cache: cache, srv: srv, store: store, known: dagql.NewKnownRows()}
 	e.base = attachTransferObject(t, ctx, cache, srv, name, "container", NewContainer(Platform{OS: "linux", Architecture: "amd64"}))
@@ -124,11 +125,11 @@ func (e settleEngine) withEnv(t *testing.T, parent dagql.ObjectResult[*Container
 	return e.call(t, "withEnvVariable", parent, true, ctr)
 }
 
-// asService is ctr.asService(), which runs none of ctr.
-func (e settleEngine) asService(t *testing.T, ctr dagql.ObjectResult[*Container]) dagql.ObjectResult[*Service] {
+// asService is ctr.asService() with a hostname, or with the one that the service
+// gets of itself for "". It runs none of ctr.
+func (e settleEngine) asService(t *testing.T, ctr dagql.ObjectResult[*Container], hostname string) dagql.ObjectResult[*Service] {
 	t.Helper()
-	e.srv.InstallObject(dagql.NewClass(e.srv, dagql.ClassOpts[*Service]{}))
-	svc := &Service{Container: ctr, Args: []string{"serve"}, CustomHostname: "db"}
+	svc := &Service{Container: ctr, Args: []string{"serve"}, CustomHostname: hostname}
 	frame := e.frame(t, "asService", ctr, true)
 	frame.Type = dagql.NewResultCallType(svc.Type())
 	res, err := e.cache.GetOrInitCall(e.ctx, e.name, e.srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) {
@@ -166,6 +167,40 @@ func (e settleEngine) execOver(t *testing.T, parent dagql.ObjectResult[*Containe
 	meta, _ := e.store.Build(t, nil, "stdout", "over")
 	child.Lazy = &containerExecTestRun{ContainerExecLazy: child.Lazy.(*ContainerExecLazy), fs: fs, meta: meta}
 	return e.call(t, "withExec", parent, false, child)
+}
+
+// holdingType is the type of an object that holds one result.
+type holdingType struct {
+	ModType
+	held dagql.AnyResult
+}
+
+func (typ holdingType) CollectContent(ctx context.Context, _ dagql.AnyResult, content *CollectedContent) error {
+	id, err := typ.held.ID()
+	if err != nil {
+		return err
+	}
+	return content.CollectID(ctx, id, false)
+}
+
+// returned is an object that a function of a module, called on receiver, makes
+// and returns: it holds ctr, and is named as such an object is
+// (ModuleFunction.withContentName).
+func (e settleEngine) returned(t *testing.T, receiver dagql.AnyResult, ctr dagql.ObjectResult[*Container]) dagql.ObjectResult[*Service] {
+	t.Helper()
+	fn := &ModuleFunction{returnType: holdingType{held: ctr}}
+	obj := &Service{Container: ctr}
+	frame := e.frame(t, "function", receiver, false)
+	frame.Type = dagql.NewResultCallType(obj.Type())
+	res, err := e.cache.GetOrInitCall(e.ctx, e.name, e.srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (dagql.AnyResult, error) {
+		res, err := dagql.NewObjectResultForCall(obj, e.srv, frame)
+		if err != nil {
+			return nil, err
+		}
+		return fn.withContentName(ctx, res, false)
+	})
+	require.NoError(t, err)
+	return res.(dagql.ObjectResult[*Service])
 }
 
 // env reads ctr's environment.
@@ -402,6 +437,38 @@ func TestContainerStepStandsOnASettledParent(t *testing.T) {
 		require.False(t, answered, "what a made over the first y isn't over d's run of x")
 	})
 
+	// On d a function returns an object over z before x runs. z follows from y,
+	// and y from x. a takes d's records of them. Each engine then runs x itself,
+	// and a's function returns an object over a's z. What a makes over its object
+	// answers nothing over d's.
+	for name, object := range map[string]func(t *testing.T, e settleEngine, z dagql.ObjectResult[*Container]) dagql.ObjectResult[*Service]{
+		"an object that holds what its function was given": func(t *testing.T, e settleEngine, z dagql.ObjectResult[*Container]) dagql.ObjectResult[*Service] {
+			return e.returned(t, z, z)
+		},
+		"an object that holds what its function made": func(t *testing.T, e settleEngine, z dagql.ObjectResult[*Container]) dagql.ObjectResult[*Service] {
+			return e.returned(t, e.base, z)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			a, d := newSettleEngine(t, "a"), newSettleEngine(t, "d")
+			dx, dRun := d.x(t)
+			dz := d.withEnv(t, d.withEnv(t, dx))
+			dObject := object(t, d, dz)
+			ax, aRun := a.x(t)
+			az := a.receive(t, d, dz)
+
+			require.NoError(t, d.cache.EvaluateParts(d.ctx, dx, ContainerPartFS, ContainerPartExecMeta))
+			require.NoError(t, a.cache.EvaluateParts(a.ctx, ax, ContainerPartFS, ContainerPartExecMeta))
+			require.EqualValues(t, 1, dRun.runs.Load())
+			require.EqualValues(t, 1, aRun.runs.Load())
+			over := a.call(t, "container", object(t, a, az), true, NewContainer(a.base.Self().Platform))
+			d.receive(t, a, over)
+			_, answered := d.held(t, "container", dObject, true)
+			require.False(t, answered, "a's object is of a's run of x, and d's of d's")
+		})
+	}
+
 	// d uploads y, bound, over a service whose command hasn't run, and then
 	// runs something that starts the service. The store has y at the next upload,
 	// which still says that the service's command ran.
@@ -409,7 +476,7 @@ func TestContainerStepStandsOnASettledParent(t *testing.T) {
 		t.Parallel()
 		d := newSettleEngine(t, "d")
 		dExec, dRun := d.x(t)
-		dy := d.withEnvFile(t, d.withService(t, d.asService(t, dExec)))
+		dy := d.withEnvFile(t, d.withService(t, d.asService(t, dExec, "db")))
 		require.Contains(t, d.env(t, dy), "VAR=d")
 		require.Zero(t, dRun.runs.Load(), "reading y starts no service")
 		require.False(t, namesRun(d.upload(t, dy), d.run(t, dExec)))
@@ -434,8 +501,34 @@ func TestContainerStepStandsOnASettledParent(t *testing.T) {
 	// doesn't hold: the upload has only y to reach them through.
 	t.Run("a service that runs for a service made of an uploaded step", func(t *testing.T) {
 		serviceRunsAfterAnUpload(t, func(t *testing.T, d settleEngine, dy dagql.ObjectResult[*Container]) dagql.ObjectResult[*Container] {
-			return d.execOver(t, d.withService(t, d.asService(t, dy)))
+			return d.execOver(t, d.withService(t, d.asService(t, dy, "db")))
 		})
+	})
+
+	// d binds a service whose command hasn't run, and passes the service's
+	// hostname on in a variable. a takes the record before the command has run,
+	// and starts the service itself. The variable has to name what a starts.
+	t.Run("a service keeps its hostname", func(t *testing.T) {
+		t.Parallel()
+		a, d := newSettleEngine(t, "a"), newSettleEngine(t, "d")
+		dx, _ := d.x(t)
+		svc := d.asService(t, dx, "")
+		dig, err := svc.ContentPreferredDigest(d.ctx)
+		require.NoError(t, err)
+		host, err := svc.Self().Hostname(d.ctx, dig)
+		require.NoError(t, err)
+
+		a.x(t)
+		bound := a.receive(t, d, d.withService(t, svc))
+		a.env(t, bound)
+		require.Len(t, bound.Self().Services, 1)
+		received := bound.Self().Services[0]
+		require.Equal(t, host, received.Hostname, "what the container's record says")
+		dig, err = received.Service.ContentPreferredDigest(a.ctx)
+		require.NoError(t, err)
+		starts, err := received.Service.Self().Hostname(a.ctx, dig)
+		require.NoError(t, err)
+		require.Equal(t, host, starts, "what a starts the service as")
 	})
 
 	// Nothing runs or is downloaded over a parent that is bound, and a step that

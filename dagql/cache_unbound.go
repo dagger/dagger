@@ -110,12 +110,7 @@ func (c *Cache) openName(res *sharedResult, walk openWalk) (digest.Digest, error
 
 // openNameOfRef is openName of the entry ref names by ID.
 func (c *Cache) openNameOfRef(ref *ResultCallRef, walk openWalk) (digest.Digest, error) {
-	res := ref.shared
-	if res == nil {
-		read := c.readGraphAs(workOther)
-		res = c.resultsByID[sharedResultID(ref.ResultID)]
-		read.Unlock()
-	}
+	res := c.resultOfRef(ref)
 	if res == nil {
 		return "", nil
 	}

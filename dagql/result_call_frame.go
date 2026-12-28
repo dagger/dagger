@@ -554,6 +554,9 @@ func (frame *ResultCall) ContentDigest() digest.Digest {
 // ContentPreferredDigest is the historical runtime identity used by services
 // and other core objects. Telemetry uses ContentPreferredDigestForTelemetry,
 // which matches recipe encoding and observes content learned by inputs later.
+// It is derived once and goes with the frame's record to other engines, so it
+// can count an input by a run that hadn't happened yet. A digest that says two
+// values are equal counts what they hold by HeldDigest instead.
 func (frame *ResultCall) ContentPreferredDigest(ctx context.Context) (digest.Digest, error) {
 	c, err := EngineCache(ctx)
 	if err != nil {

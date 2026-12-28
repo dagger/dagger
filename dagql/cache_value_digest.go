@@ -170,19 +170,18 @@ func (c *Cache) contentOfRef(ref *ResultCallRef) digest.Digest {
 	if ref.Call != nil {
 		return ref.Call.ContentDigest()
 	}
-	res := ref.shared
-	if res == nil {
-		if c == nil {
-			return ""
-		}
-		read := c.readGraphAs(workOther)
-		res = c.resultsByID[sharedResultID(ref.ResultID)]
-		read.Unlock()
+	return c.resultOfRef(ref).loadResultCall().ContentDigest()
+}
+
+// resultOfRef is the entry that ref names by ID, or nil where the cache has
+// none. It can take egraphMu, so the caller doesn't hold it.
+func (c *Cache) resultOfRef(ref *ResultCallRef) *sharedResult {
+	if ref.shared != nil || c == nil {
+		return ref.shared
 	}
-	if res == nil {
-		return ""
-	}
-	return res.loadResultCall().ContentDigest()
+	read := c.readGraphAs(workOther)
+	defer read.Unlock()
+	return c.resultsByID[sharedResultID(ref.ResultID)]
 }
 
 // namedValueDigest is the V of res, or "" where res's frame has not had its
@@ -391,15 +390,7 @@ func (c *Cache) valueDigestOfRef(ref *ResultCallRef) (digest.Digest, error) {
 // nameOfRef is what the entry ref names by ID stores of its V, or nil where its
 // V is its recipe digest and was from the start.
 func (c *Cache) nameOfRef(ref *ResultCallRef) *entryName {
-	res := ref.shared
-	if res == nil {
-		if c == nil {
-			return nil
-		}
-		read := c.readGraphAs(workOther)
-		res = c.resultsByID[sharedResultID(ref.ResultID)]
-		read.Unlock()
-	}
+	res := c.resultOfRef(ref)
 	if res == nil {
 		return nil
 	}
