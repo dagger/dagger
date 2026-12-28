@@ -5785,12 +5785,11 @@ func derefTyped(val Typed) (Typed, bool) {
 // digest under additional informational labels. Existing labelled entries remain.
 // WithDigestOver sets one that is made of other results' digests.
 func (r Result[T]) WithContentDigest(ctx context.Context, contentDigest digest.Digest, additionalLabels ...string) (Result[T], error) {
-	return r.withNamedContentDigest(ctx, contentDigest, nil, additionalLabels)
+	return r.withMarkedContentDigest(ctx, contentDigest, contentDigestMarks{labels: additionalLabels})
 }
 
-// withNamedContentDigest is WithContentDigest for a digest that has a content name
-// (ResultCall.contentName), or none where name is nil.
-func (r Result[T]) withNamedContentDigest(ctx context.Context, contentDigest digest.Digest, name *ResultCallContentPreferred, additionalLabels []string) (Result[T], error) {
+// withMarkedContentDigest is WithContentDigest for a digest with marks.
+func (r Result[T]) withMarkedContentDigest(ctx context.Context, contentDigest digest.Digest, marks contentDigestMarks) (Result[T], error) {
 	if contentDigest == "" {
 		return r, fmt.Errorf("set content digest on %T: empty digest", r.Self())
 	}
@@ -5802,7 +5801,7 @@ func (r Result[T]) withNamedContentDigest(ctx context.Context, contentDigest dig
 		if err != nil {
 			return r, fmt.Errorf("set content digest on %T: current dagql cache: %w", r.Self(), err)
 		}
-		if err := cache.teachContentDigest(ctx, r, contentDigest, name, additionalLabels); err != nil {
+		if err := cache.teachContentDigest(ctx, r, contentDigest, marks); err != nil {
 			return r, err
 		}
 		return r, nil
@@ -5858,6 +5857,7 @@ func (r Result[T]) withNamedContentDigest(ctx context.Context, contentDigest dig
 		r.shared.snapshotState().ownerLinks = state.snapshotOwnerLinks
 	}
 	frame = r.shared.loadResultCall()
+	frame.ContentAlone = marks.alone || frame.ContentAlone && frame.ContentDigest() == contentDigest
 	replaced := false
 	for i, extra := range frame.ExtraDigests {
 		if extra.Label != call.ExtraDigestLabelContent {
@@ -5873,8 +5873,8 @@ func (r Result[T]) withNamedContentDigest(ctx context.Context, contentDigest dig
 			Digest: contentDigest,
 		})
 	}
-	frame.ContentPreferred = cmp.Or(name, frame.contentName())
-	for _, label := range additionalLabels {
+	frame.ContentPreferred = cmp.Or(marks.name, frame.contentName())
+	for _, label := range marks.labels {
 		extra := call.ExtraDigest{Digest: contentDigest, Label: label}
 		if !slices.Contains(frame.ExtraDigests, extra) {
 			frame.ExtraDigests = append(frame.ExtraDigests, extra)

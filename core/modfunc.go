@@ -1403,7 +1403,7 @@ func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnV
 // key K would tell the latter apart, because it counts an input by the run that
 // made it.
 func (fn *ModuleFunction) withContentName(ctx context.Context, value dagql.AnyResult, contentAlone bool) (dagql.AnyResult, error) {
-	return value.WithDigestOverAny(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+	derive := func(digests dagql.InputDigests) (digest.Digest, error) {
 		// A digest of part of a value would take it for another that differs in
 		// the rest, so it fails if any of the content can't be collected.
 		content := NewCollectedContent(digests)
@@ -1422,7 +1422,11 @@ func (fn *ModuleFunction) withContentName(ctx context.Context, value dagql.AnyRe
 			return "", fmt.Errorf("call digest: %w", err)
 		}
 		return hashutil.HashStrings("returnedContent", callDigest.String(), content.Digest().String()), nil
-	})
+	}
+	if contentAlone {
+		return value.WithContentAloneAny(ctx, derive)
+	}
+	return value.WithDigestOverAny(ctx, derive)
 }
 
 // functionCallReturnError is the error a function call fails with when its

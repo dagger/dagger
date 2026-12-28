@@ -271,6 +271,13 @@ So choose the digest by what has to follow from it:
   digest. That is so for a service's hostname and for the network domain of a module's
   services.
 
+The content digest of an object of a module counts two things: what the object holds,
+and the call that made it. If a function that takes a workspace returned the object, the
+digest counts only what the object holds (`ModuleFunction.withReturnedContentDigest`),
+and `ResultCall.ContentAlone` says so. The walk that explains why two recipes differ
+(`dagql/recipediff`) reads that flag. It compares two such objects by their fields, and
+all others by the calls that made them.
+
 An object of a module still gets another content name when what its own fields hold
 changes, such as a string that its function read from a command's output. A service
 behind a socket or an endpoint of the object then gets another hostname too.

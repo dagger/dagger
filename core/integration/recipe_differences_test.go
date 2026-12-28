@@ -283,6 +283,94 @@ source = "dang"
 	require.ElementsMatch(t, []string{"src/a.txt", "docs/readme.md"}, changed)
 }
 
+// An object can hold what its constructor computed from an input. The input says
+// why two such objects differ, and what they hold does not.
+func (RecipeDifferencesSuite) TestObjectComputedFromAnInput(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	before := core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", "[modules.app]\nsource = \"./app\"\n").
+		WithNewFile("src/a.txt", "a").
+		WithNewFile("app/dagger-module.toml", `name = "app"
+engineVersion = "v1.0.0-beta.20"
+[runtime]
+source = "dang"
+`).
+		WithNewFile("app/main.dang", `type App {
+  pub names: String!
+
+  new(source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!src"])) {
+    self.names = source.directory("src").entries.join(",")
+    self
+  }
+
+  pub verify: Void @check { names; null }
+}`).AsWorkspace()
+	after := before.WithNewFile("src/b.txt", "b")
+
+	pairs, raw := recipeDifferences(t, c,
+		[]string{recipeChecks(ctx, t, c, before)["app"]},
+		[]string{recipeChecks(ctx, t, c, after)["app"]})
+	t.Logf("an edit to a directory whose names app keeps:\n%s", raw)
+	require.Len(t, pairs, 1)
+	require.Len(t, pairs[0].Differences, 1)
+	d := pairs[0].Differences[0]
+	require.Equal(t, recipediff.Objects, d.Kind)
+	require.Contains(t, changedPaths(t, c, d.A, d.B), "src/b.txt")
+}
+
+// An object that a function returned from a workspace is identified by what it
+// holds alone, whichever call made it. What else that call was given is no reason
+// for two of them to differ.
+func (RecipeDifferencesSuite) TestObjectReturnedFromAWorkspace(ctx context.Context, t *testctx.T) {
+	for _, tc := range []struct{ name, functions string }{
+		{"by a call of the module", `
+  pub checks(ws: Workspace!): Checks! {
+    let me = self
+    me.make(source: ws.directory("/", include: ["src/*"]), unused: ws.directory("/", include: ["docs/*"]))
+  }
+  pub make(source: Directory!, unused: Directory!): Checks! { Checks(source: source) }`},
+		{"that was left out", `
+  let source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!src"])
+  let unused: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!docs"])
+  pub checks: Checks! {
+    let me = self
+    me.make(source: source, unused: unused, ws: null)
+  }
+  pub make(source: Directory!, unused: Directory!, ws: Workspace): Checks! { Checks(source: source) }`},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			before := core.NewQuery(c).Directory().
+				WithNewFile("dagger.toml", "[modules.app]\nsource = \"./app\"\n").
+				WithNewFile("src/a.txt", "a").
+				WithNewFile("docs/readme.md", "docs").
+				WithNewFile("app/dagger-module.toml", `name = "app"
+engineVersion = "v1.0.0-beta.20"
+[runtime]
+source = "dang"
+`).
+				WithNewFile("app/main.dang", `type App {`+tc.functions+`
+}
+
+type Checks {
+  pub source: Directory!
+  pub verify: Void @check { source.file("src/a.txt").contents; null }
+}`).AsWorkspace()
+			after := before.WithNewFile("src/a.txt", "changed").WithNewFile("docs/readme.md", "changed")
+
+			pairs, raw := recipeDifferences(t, c,
+				[]string{recipeChecks(ctx, t, c, before)["app"]},
+				[]string{recipeChecks(ctx, t, c, after)["app"]})
+			t.Logf("an edit to what the object keeps, and to what it doesn't:\n%s", raw)
+			require.Len(t, pairs, 1)
+			require.Len(t, pairs[0].Differences, 1)
+			d := pairs[0].Differences[0]
+			require.Equal(t, recipediff.Objects, d.Kind)
+			require.Equal(t, []string{"src/a.txt"}, changedPaths(t, c, d.A, d.B))
+		})
+	}
+}
+
 // A module object that a check's object keeps in a field is shared by two
 // workspaces that give it the same inputs, and is read by its fields only on
 // the side of the load of the module that made it. That says nothing about

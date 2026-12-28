@@ -34,10 +34,11 @@ type Result struct {
 	// make it.
 	Lazy bool
 	// Stored reads what the result holds, for an object of a module's own type
-	// that the cache holds decoded: the walk compares such objects by it, as
-	// their content digest is made of it. It returns nil where the cache does
-	// not hold the value, or holds a shape of it that the walk does not read.
-	// It never loads, decodes or evaluates anything.
+	// that the cache holds decoded. It is nil unless the object's content digest
+	// is made of that alone (dagql.ResultCall.IdentifiedByContentAlone): the walk compares
+	// such objects by it. It returns nil where the cache does not hold the value,
+	// or holds a shape of it that the walk does not read. It never loads, decodes
+	// or evaluates anything.
 	Stored func() *Stored
 }
 
@@ -302,9 +303,9 @@ func (w *Walker) compare(a, b node) (*outcome, error) {
 	case a.id != 0 && b.id != 0 && stops(a.res, b.res):
 		out.diffs.add(w.objects(a, b, ""))
 	default:
-		// An object of a module's own type is identified by what it holds, so
-		// that is where two of them differ. Its call is walked only when what
-		// it holds says nothing: its inputs are the same, or are not read here.
+		// Where objects of a module's own type are identified by what they hold
+		// alone, that is where two of them differ. Their calls are walked only
+		// when that says nothing: it is the same, or is not read here.
 		if stored := w.compareStored(a, b); stored != nil {
 			out = stored
 			break

@@ -130,6 +130,9 @@ type AnyResult interface {
 	// WithDigestOverAny returns a new AnyResult with a content digest made from the
 	// digests of other results (Result.WithDigestOver).
 	WithDigestOverAny(context.Context, func(InputDigests) (digest.Digest, error)) (AnyResult, error)
+	// WithContentAloneAny is WithDigestOverAny for an object of a module whose
+	// digest is made of what the object holds alone (ResultCall.ContentAlone).
+	WithContentAloneAny(context.Context, func(InputDigests) (digest.Digest, error)) (AnyResult, error)
 	// WithSessionResourceHandle returns a new AnyResult with the given session resource handle.
 	WithSessionResourceHandleAny(context.Context, SessionResourceHandle) (AnyResult, error)
 

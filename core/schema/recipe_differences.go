@@ -128,7 +128,10 @@ func (s *recipeSource) Result(id uint64) (recipediff.Result, bool) {
 		// reading what is still lazy runs the calls that make it.
 		Lazy: view.Pending && (typeName == "Directory" || typeName == "File"),
 	}
-	if obj, ok := dagql.UnwrapAs[*core.ModuleObject](view.Value); ok && res.Module && res.Content {
+	// The content digest of most objects that a call made counts the call as
+	// well, so the call's inputs say why two of them differ. What an object holds
+	// can be computed from an input, and then says less than the input does.
+	if obj, ok := dagql.UnwrapAs[*core.ModuleObject](view.Value); ok && res.Module && view.Call.IdentifiedByContentAlone() {
 		res.Stored = func() *recipediff.Stored { return s.storedOf(id, obj) }
 	}
 	return res, true

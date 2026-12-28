@@ -853,7 +853,7 @@ func (d *artifactViewDiscovery) identity(ctx context.Context, result dagql.AnyOb
 	if err != nil {
 		return identity, err
 	}
-	if frame.ContentDigest() == "" {
+	if !frame.IdentifiedByContentAlone() {
 		return identity, nil
 	}
 	onPath, err := path.matches(ctx, &artifactViewOrigins{byRecipe: true}, frame)

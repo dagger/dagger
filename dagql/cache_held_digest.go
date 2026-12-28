@@ -183,12 +183,16 @@ func (preferredDigests) OfCall(ctx context.Context, call *ResultCall) (digest.Di
 // the result by it (ResultCall.contentName). The cache finds and joins nothing by a
 // content name.
 func (r Result[T]) WithDigestOver(ctx context.Context, derive func(InputDigests) (digest.Digest, error), additionalLabels ...string) (Result[T], error) {
+	return r.withDigestOver(ctx, derive, contentDigestMarks{labels: additionalLabels})
+}
+
+// withDigestOver is WithDigestOver for a digest with marks. It adds the content name.
+func (r Result[T]) withDigestOver(ctx context.Context, derive func(InputDigests) (digest.Digest, error), marks contentDigestMarks) (Result[T], error) {
 	held := new(HeldDigests)
 	content, err := derive(held)
 	if err != nil || content == "" {
 		return r, err
 	}
-	var name *ResultCallContentPreferred
 	if held.run {
 		recipe, err := r.RecipeDigest(ctx)
 		if err != nil {
@@ -198,9 +202,9 @@ func (r Result[T]) WithDigestOver(ctx context.Context, derive func(InputDigests)
 		if err != nil {
 			return r, err
 		}
-		name = &ResultCallContentPreferred{Recipe: recipe, Digest: preferred, Content: content}
+		marks.name = &ResultCallContentPreferred{Recipe: recipe, Digest: preferred, Content: content}
 	}
-	return r.withNamedContentDigest(ctx, content, name, additionalLabels)
+	return r.withMarkedContentDigest(ctx, content, marks)
 }
 
 func (r ObjectResult[T]) WithDigestOver(ctx context.Context, derive func(InputDigests) (digest.Digest, error), additionalLabels ...string) (ObjectResult[T], error) {
@@ -218,4 +222,19 @@ func (r Result[T]) WithDigestOverAny(ctx context.Context, derive func(InputDiges
 
 func (r ObjectResult[T]) WithDigestOverAny(ctx context.Context, derive func(InputDigests) (digest.Digest, error)) (AnyResult, error) {
 	return r.WithDigestOver(ctx, derive)
+}
+
+// WithContentAloneAny is WithDigestOverAny for an object of a module whose digest
+// derive makes of what the object holds alone, and not also of the call that made it
+// (ResultCall.ContentAlone).
+func (r Result[T]) WithContentAloneAny(ctx context.Context, derive func(InputDigests) (digest.Digest, error)) (AnyResult, error) {
+	return r.withDigestOver(ctx, derive, contentDigestMarks{alone: true})
+}
+
+func (r ObjectResult[T]) WithContentAloneAny(ctx context.Context, derive func(InputDigests) (digest.Digest, error)) (AnyResult, error) {
+	res, err := r.Result.withDigestOver(ctx, derive, contentDigestMarks{alone: true})
+	if err != nil {
+		return nil, err
+	}
+	return ObjectResult[T]{Result: res, class: r.class}, nil
 }

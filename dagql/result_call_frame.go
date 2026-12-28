@@ -299,6 +299,14 @@ type ResultCall struct {
 	// Cloud, reads it without the schema.
 	FollowsFromInputs bool `json:"followsFromInputs,omitempty"`
 
+	// ContentAlone records of an object of a module that its content digest is
+	// made of what the object holds alone. That of any other object that a call
+	// made counts the call as well (core.ModuleFunction.withReturnedContentDigest).
+	// It belongs to the content digest in ExtraDigests, so read it through
+	// IdentifiedByContentAlone. It enters no digest, and the cache finds and joins
+	// nothing by it.
+	ContentAlone bool `json:"contentAlone,omitempty"`
+
 	// ContentPreferred is the content-preferred digest an engine computed
 	// for this frame, with the recipe digest of the frame it computed it for.
 	// A clone writes it (cloneWith): from the frame's own memo once it has
@@ -400,6 +408,14 @@ func (frame *ResultCall) contentName() *ResultCallContentPreferred {
 	return name
 }
 
+// IdentifiedByContentAlone reports whether the frame is of an object of a module
+// that has a content digest made of what it holds alone. The recipes of two such
+// objects differ by what the objects hold, and those of any other two by the calls
+// that made them (Query.__recipeDifferences).
+func (frame *ResultCall) IdentifiedByContentAlone() bool {
+	return frame != nil && frame.ContentAlone && frame.ContentDigest() != ""
+}
+
 // preferredContent is what a content-preferred digest counts a frame with a
 // content digest by: its content name, or else that digest. It is "" for a frame
 // with no content digest.
@@ -488,6 +504,7 @@ func (frame *ResultCall) cloneWith(memo *resultCallCloneMemo) *ResultCall {
 		ProfileSkip:  frame.ProfileSkip,
 		// A pure function of the recipe, as ProfileSkip is.
 		FollowsFromInputs: frame.FollowsFromInputs,
+		ContentAlone:      frame.ContentAlone,
 		// Immutable once set, so the clone shares it.
 		ContentPreferred: frame.carriedContentPreferred(),
 	}
@@ -535,7 +552,9 @@ func (frame *ResultCall) fork() *ResultCall {
 		// wrongly profile a reflection-list walk — inheritance is the correct rule.
 		ProfileSkip:       frame.ProfileSkip,
 		FollowsFromInputs: frame.FollowsFromInputs,
-		// Immutable, and the fork has the content digest that it belongs to.
+		// The fork has the content digest that these two belong to. The name is
+		// immutable.
+		ContentAlone:     frame.ContentAlone,
 		ContentPreferred: frame.contentName(),
 	}
 	// What the fork allocated is its spine and four slices. The rest of it is
@@ -556,6 +575,7 @@ func (frame *ResultCall) forkItem(nth int) *ResultCall {
 	// An item is read out of the list's value (FieldSpec.FollowsFromInputs).
 	item.FollowsFromInputs = true
 	item.ExtraDigests = nil
+	item.ContentAlone = false
 	item.ContentPreferred = nil
 	item.ownBytes.Store(item.forkBytes())
 	return item

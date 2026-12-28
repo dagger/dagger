@@ -210,3 +210,44 @@ func TestANameIsSavedWithItsResult(t *testing.T) {
 	require.Equal(t, service, e.name(e.service(restored)))
 	require.NoError(t, e.c.ReleaseSession(e.ctx, "test-session"))
 }
+
+// Whether a content digest is made of what an object holds alone is known for as
+// long as the object has that digest, also of an object that the cache holds
+// already, and on another engine.
+func TestContentAloneStaysWithItsContentDigest(t *testing.T) {
+	t.Parallel()
+
+	e, other := newDigestOverTest(t), newDigestOverTest(t)
+	of := func(content string) func(InputDigests) (digest.Digest, error) {
+		return func(InputDigests) (digest.Digest, error) { return digest.FromString(content), nil }
+	}
+	frameOf := func(res AnyResult) *ResultCall { return res.cacheSharedResult().loadResultCall() }
+
+	made := e.step("make", nil, true, of("content and call"))
+	require.False(t, frameOf(made).IdentifiedByContentAlone())
+	recipe, err := frameOf(made).deriveRecipeDigest(e.c)
+	require.NoError(t, err)
+	_, err = made.WithContentAloneAny(e.ctx, of("content"))
+	require.NoError(t, err)
+	require.True(t, frameOf(made).IdentifiedByContentAlone())
+	require.NoError(t, e.c.TeachContentDigest(e.ctx, made, digest.FromString("content"), "label"))
+	require.True(t, frameOf(made).IdentifiedByContentAlone())
+	after, err := frameOf(made).deriveRecipeDigest(e.c)
+	require.NoError(t, err)
+	require.Equal(t, recipe, after)
+
+	landed := landingTestMerge(t, other.ctx, other.c, uploadTestBundle(t, e.ctx, e.c, made))
+	require.True(t, frameOf(other.loadID(landed[made.cacheSharedResult().id])).IdentifiedByContentAlone())
+
+	detached := newResultWithFrame(frameOf(made).clone(), made.Unwrap())
+	require.True(t, frameOf(detached).IdentifiedByContentAlone())
+	require.False(t, frameOf(detached).forkItem(1).IdentifiedByContentAlone(), "an item of a list isn't the list")
+	replaced, err := detached.WithContentDigest(e.ctx, digest.FromString("another"))
+	require.NoError(t, err)
+	require.False(t, frameOf(replaced).IdentifiedByContentAlone())
+	alone, err := replaced.WithContentAloneAny(e.ctx, of("content"))
+	require.NoError(t, err)
+	require.True(t, frameOf(alone).IdentifiedByContentAlone())
+	require.NoError(t, e.c.TeachContentDigest(e.ctx, made, digest.FromString("another")))
+	require.False(t, frameOf(made).IdentifiedByContentAlone())
+}

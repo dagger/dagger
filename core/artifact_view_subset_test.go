@@ -221,7 +221,8 @@ func TestArtifactViewRecordsWhatHelpersCollectionsHold(t *testing.T) {
 		t.Helper()
 		frame.Receiver = ref(bound)
 		value := object(frame)
-		require.NoError(t, cache.TeachContentDigest(ctx, value, digest.FromString(frame.Field)))
+		_, err := value.WithContentAloneAny(ctx, func(dagql.InputDigests) (digest.Digest, error) { return digest.FromString(frame.Field), nil })
+		require.NoError(t, err)
 		return value
 	}
 	direct := declared(&dagql.ResultCall{Field: "direct"})
