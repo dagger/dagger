@@ -17,12 +17,13 @@ import (
 // work of the writer that let it in, apart while a set of the Cloud's
 // records lands; a lookup that takes the lock at once counts nothing.
 func TestLookupLockWaitsNameTheirHolder(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	lookupBehind := func(work cacheWork, field string) {
 		t.Helper()
 		c.lockGraphFor(ctx, work)
 		done := lockWaitTestCall(ctx, c, cacheTestIntCall(field), nil)
-		waitBlockedIn(t, "lookupReadLockGraph(")
+		waitBlockedIn(t, "lookupReadLockGraph")
 		time.Sleep(time.Millisecond)
 		c.egraphMu.Unlock()
 		require.NoError(t, <-done)
@@ -57,6 +58,7 @@ func TestLookupLockWaitsNameTheirHolder(t *testing.T) {
 // restore.
 func TestLookupBehindARestoreCommitNamesTheRestore(t *testing.T) {
 	t.Parallel()
+	ownGoroutines(t)
 	set := firstUseTestSent(t)
 	ctx, engine, srv := transferTestCache(t)
 	inCommit, release := make(chan struct{}), make(chan struct{})
@@ -84,7 +86,7 @@ func TestLookupBehindARestoreCommitNamesTheRestore(t *testing.T) {
 		})
 		looked <- err
 	}()
-	waitBlockedIn(t, "lookupReadLockGraph(")
+	waitBlockedIn(t, "lookupReadLockGraph")
 	close(release)
 	require.NoError(t, <-restored)
 	require.NoError(t, <-looked)
@@ -96,6 +98,7 @@ func TestLookupBehindARestoreCommitNamesTheRestore(t *testing.T) {
 // the kind of writer that let it in, beside its time.
 func TestMergePreparationReportsItsLockWaits(t *testing.T) {
 	t.Parallel()
+	ownGoroutines(t)
 	set := firstUseTestSent(t)
 	ctx, engine, _ := transferTestCache(t)
 	engine.lockGraphFor(ctx, workOffer)
@@ -108,7 +111,7 @@ func TestMergePreparationReportsItsLockWaits(t *testing.T) {
 		reply, err := engine.RestoreValues(ctx, set.bundle, nil, "test")
 		done <- restored{reply, err}
 	}()
-	waitBlockedIn(t, "prepareCheckedValueMerge(")
+	waitBlockedIn(t, "prepareCheckedValueMerge")
 	time.Sleep(time.Millisecond)
 	engine.egraphMu.Unlock()
 	got := <-done

@@ -76,6 +76,7 @@ func requireStepsNest(t *testing.T, events []profiledEvent, parent uint64) {
 // Ending a task's body updates its row's part gate under the graph lock. A
 // wait for the lock there is recorded under the step that ends the body.
 func TestEndPartTaskBodyWaitsForGraphLockWcprof(t *testing.T) {
+	ownGoroutines(t)
 	wcprof.EnsureRecorder()
 	row := &sharedResult{id: 12}
 	row.partGateCell().loadOrCreate()
@@ -91,7 +92,7 @@ func TestEndPartTaskBodyWaitsForGraphLockWcprof(t *testing.T) {
 		defer close(done)
 		c.endPartTaskBody(stepCtx, token, true)
 	}()
-	waitBlockedIn(t, "wcprof.WriteLockAsFrom(")
+	waitBlockedIn(t, "wcprof.WriteLockAsFrom")
 	c.egraphMu.Unlock()
 	<-done
 	step.End(nil)
@@ -106,6 +107,7 @@ func TestEndPartTaskBodyWaitsForGraphLockWcprof(t *testing.T) {
 // recorded under the evaluation's op, as the part machinery's other
 // graph-lock waits are.
 func TestLazySpanCacheStateWaitsForGraphLockWcprof(t *testing.T) {
+	ownGoroutines(t)
 	wcprof.EnsureRecorder()
 	_, rootCtx, root := newLazyRecordingRoot("POST /query")
 	defer root.End()
@@ -119,7 +121,7 @@ func TestLazySpanCacheStateWaitsForGraphLockWcprof(t *testing.T) {
 		defer close(done)
 		c.lazySpanCacheState(evalCtx, row, nil)
 	}()
-	waitBlockedIn(t, "wcprof.ReadLockAs(")
+	waitBlockedIn(t, "wcprof.ReadLockAs")
 	c.egraphMu.Unlock()
 	<-done
 	lazyOp.End(wcprof.OutcomeOK)
