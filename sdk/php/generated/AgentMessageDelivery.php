@@ -23,4 +23,7 @@ enum AgentMessageDelivery: string
 
     /** The message is queued: the agent is paused or failed, and a resume will drain it. */
     case QUEUED = 'QUEUED';
+
+    /** The passive message was not delivered: the agent had no turn in flight, or the turn ended before its next model step. */
+    case EXPIRED = 'EXPIRED';
 }

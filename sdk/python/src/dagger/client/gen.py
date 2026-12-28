@@ -46,6 +46,9 @@ class AgentMessageDelivery(Enum):
     """EXPERIMENTAL: Agent APIs are likely to change.  How a message
     landed in an agent's evaluation."""
 
+    EXPIRED = "EXPIRED"
+    """The passive message was not delivered: the agent had no turn in flight, or the turn ended before its next model step."""
+
     QUEUED = "QUEUED"
     """The message is queued: the agent is paused or failed, and a resume will drain it."""
 
@@ -1479,6 +1482,7 @@ class Agent(Type):
         *,
         reply_to: str | None = "",
         content: list[LLMContentBlockInput] | None = None,
+        passive: bool | None = False,
     ) -> "AgentMessage":
         """Enqueue a message, on the record: it is consumed at a step boundary,
         appends to the agent's history, and steers the running turn or opens a
@@ -1513,6 +1517,22 @@ class Agent(Type):
             Ordered TEXT, IMAGE, AUDIO, or DOCUMENT user content blocks. File
             inputs are resolved and all content is validated before
             enqueueing. Pass an empty message for media-only sends.
+        passive:
+            Deliver only into a model step the agent takes anyway, never
+            waking it: none of the starting, restarting, or queueing above
+            applies.
+            A passive message never starts, restarts, resumes, or prolongs a
+            turn. If the agent has no turn in flight (it is idle, never
+            started, paused, failed, or stopped), the message expires at once
+            and the agent is untouched. Mid-turn it waits without interrupting
+            the in-flight step or tool call, and joins the turn's next model
+            step when there is one (pending tool results, or another message
+            to answer): delivery then reports STEERED.
+            If the turn instead settles with no further model step, or is
+            paused, interrupted, or stopped first, the message expires:
+            delivery reports EXPIRED and response fails. The check and the
+            enqueue are atomic with the turn's completion, so a passive send
+            racing a settling turn can never open a new one.
 
         Raises
         ------
@@ -1525,6 +1545,7 @@ class Agent(Type):
             Arg("message", message),
             Arg("replyTo", reply_to, ""),
             Arg("content", [] if content is None else content, []),
+            Arg("passive", passive, False),
         ]
         return await self._ctx.execute_sync(self, "send", _args, AgentMessage)
 
@@ -1668,8 +1689,9 @@ class AgentMessage(Type):
 
     async def delivery(self) -> AgentMessageDelivery:
         """How the message conclusively landed: opened a new turn (STARTED), was
-        absorbed into the running turn at a step boundary (STEERED), or queued
-        behind it (QUEUED).
+        absorbed into the running turn at a step boundary (STEERED), queued
+        behind it (QUEUED), or, for a passive send, expired without entering
+        the model's context (EXPIRED).
 
         Blocks until provider or native lifecycle evidence is conclusive. Once
         recorded, the result or cancellation error is immutable.

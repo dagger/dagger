@@ -827,6 +827,12 @@ type AgentSendOpts struct {
 	ReplyTo string
 	// Ordered TEXT, IMAGE, AUDIO, or DOCUMENT user content blocks. File inputs are resolved and all content is validated before enqueueing. Pass an empty message for media-only sends.
 	Content []LLMContentBlockInput
+	// Deliver only into a model step the agent takes anyway, never waking it: none of the starting, restarting, or queueing above applies.
+	//
+	// A passive message never starts, restarts, resumes, or prolongs a turn. If the agent has no turn in flight (it is idle, never started, paused, failed, or stopped), the message expires at once and the agent is untouched. Mid-turn it waits without interrupting the in-flight step or tool call, and joins the turn's next model step when there is one (pending tool results, or another message to answer): delivery then reports STEERED.
+	//
+	// If the turn instead settles with no further model step, or is paused, interrupted, or stopped first, the message expires: delivery reports EXPIRED and response fails. The check and the enqueue are atomic with the turn's completion, so a passive send racing a settling turn can never open a new one.
+	Passive bool
 }
 
 // Enqueue a message, on the record: it is consumed at a step boundary, appends to the agent's history, and steers the running turn or opens a new one.
@@ -848,6 +854,10 @@ func (r *Agent) Send(ctx context.Context, message string, opts ...AgentSendOpts)
 		// `content` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Content) {
 			q = q.Arg("content", opts[i].Content)
+		}
+		// `passive` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Passive) {
+			q = q.Arg("passive", opts[i].Passive)
 		}
 	}
 	q = q.Arg("message", message)
@@ -1015,7 +1025,7 @@ func (r *AgentMessage) withLoadedID(q *querybuilder.Selection, id ID) *AgentMess
 	return &AgentMessage{query: q, id: &id}
 }
 
-// How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), or queued behind it (QUEUED).
+// How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), queued behind it (QUEUED), or, for a passive send, expired without entering the model's context (EXPIRED).
 //
 // Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.
 //
@@ -26466,6 +26476,8 @@ func (v AgentMessageDelivery) Name() string {
 		return "STEERED"
 	case AgentMessageDeliveryQueued:
 		return "QUEUED"
+	case AgentMessageDeliveryExpired:
+		return "EXPIRED"
 	default:
 		return ""
 	}
@@ -26494,6 +26506,8 @@ func (v *AgentMessageDelivery) UnmarshalJSON(dt []byte) error {
 	switch s {
 	case "":
 		*v = ""
+	case "EXPIRED":
+		*v = AgentMessageDeliveryExpired
 	case "QUEUED":
 		*v = AgentMessageDeliveryQueued
 	case "STARTED":
@@ -26515,6 +26529,9 @@ const (
 
 	// The message is queued: the agent is paused or failed, and a resume will drain it.
 	AgentMessageDeliveryQueued AgentMessageDelivery = "QUEUED"
+
+	// The passive message was not delivered: the agent had no turn in flight, or the turn ended before its next model step.
+	AgentMessageDeliveryExpired AgentMessageDelivery = "EXPIRED"
 )
 
 // EXPERIMENTAL: Agent APIs are likely to change.

@@ -205,6 +205,10 @@ func (s agentSchema) Install(srv *dagql.Server) {
 				dagql.Arg("message").Doc(`The message text, appended to the agent's history as a prompt when a turn consumes it. When content is supplied, nonempty text precedes those blocks in the same user message.`),
 				dagql.Arg("replyTo").Doc(`The ref of a message in the SENDER's own mailbox this send answers (e.g. "#3", from its attribution header). The recipient sees the two paired, and awaiters of the replied-to message resolve with this reply immediately instead of at the sender's turn end.`),
 				dagql.Arg("content").Doc(`Ordered TEXT, IMAGE, AUDIO, or DOCUMENT user content blocks. File inputs are resolved and all content is validated before enqueueing. Pass an empty message for media-only sends.`),
+				dagql.Arg("passive").View(AfterVersion(core.AgentNoWakeSendVersion)).Doc(
+					`Deliver only into a model step the agent takes anyway, never waking it: none of the starting, restarting, or queueing above applies.`,
+					`A passive message never starts, restarts, resumes, or prolongs a turn. If the agent has no turn in flight (it is idle, never started, paused, failed, or stopped), the message expires at once and the agent is untouched. Mid-turn it waits without interrupting the in-flight step or tool call, and joins the turn's next model step when there is one (pending tool results, or another message to answer): delivery then reports STEERED.`,
+					`If the turn instead settles with no further model step, or is paused, interrupted, or stopped first, the message expires: delivery reports EXPIRED and response fails. The check and the enqueue are atomic with the turn's completion, so a passive send racing a settling turn can never open a new one.`),
 			),
 
 		// message is deliberately cached (no DoNotCache): the ref argument
@@ -284,10 +288,19 @@ func (s agentSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.AgentMessage]{
+		// Views before passive sends retain the original description.
 		dagql.Func("delivery", s.messageDelivery).
+			View(BeforeVersion(core.AgentNoWakeSendVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Blocks on pending delivery evidence in live runtime state.").
 			Doc(`How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), or queued behind it (QUEUED).`,
+				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
+
+		dagql.Func("delivery", s.messageDelivery).
+			View(AfterVersion(core.AgentNoWakeSendVersion)).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Blocks on pending delivery evidence in live runtime state.").
+			Doc(`How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), queued behind it (QUEUED), or, for a passive send, expired without entering the model's context (EXPIRED).`,
 				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
 
 		dagql.Func("edit", s.messageEdit).
@@ -604,6 +617,7 @@ func (s agentSchema) send(ctx context.Context, parent dagql.ObjectResult[*core.A
 	Message string
 	ReplyTo string                                         `name:"replyTo" default:""`
 	Content []dagql.InputObject[core.LLMContentBlockInput] `default:"[]"`
+	Passive bool                                           `default:"false"`
 }) (res dagql.Result[core.AgentMessageID], _ error) {
 	blocks, err := resolveLLMContent(ctx, args.Content)
 	if err != nil {
@@ -615,7 +629,11 @@ func (s agentSchema) send(ctx context.Context, parent dagql.ObjectResult[*core.A
 	}
 	// Signal-with-start plus delivery-evidence computation both live in the
 	// registry's central enqueue path.
-	msg, err := agents.Send(ctx, parent, args.Message, args.ReplyTo, blocks...)
+	send := agents.Send
+	if args.Passive {
+		send = agents.SendPassive
+	}
+	msg, err := send(ctx, parent, args.Message, args.ReplyTo, blocks...)
 	if err != nil {
 		return res, err
 	}

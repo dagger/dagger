@@ -1386,6 +1386,171 @@ func (AgentRuntimeSuite) TestSendContentMidTurn(ctx context.Context, t *testctx.
 	require.Equal(t, mediaHistory(t, c, expected)[3], history[3])
 }
 
+const passiveContext = "owner context, passively"
+
+// passiveToolAgent spawns an agent whose turn dwells in a gated tool call:
+// the tool runs until the test touches /sync/release on the volume. The
+// recording expects the passive message to join the step after the tool
+// result, then closes the turn with slowToolReply.
+func passiveToolAgent(ctx context.Context, t *testctx.T, c *dagger.Client) (*agentHandle, *sdkcore.Container, *sdkcore.CacheVolume) {
+	t.Helper()
+	vol := sdkcore.NewQuery(c).CacheVolume("agent-passive-gate-" + rand.Text())
+	gate := sdkcore.NewQuery(c).Container().From(alpineImage).
+		WithMountedCache("/sync", vol).
+		WithEnvVariable("CACHEBUSTER", rand.Text())
+	tool := gate.WithExec([]string{"sh", "-c", "touch /sync/started; for i in $(seq 1 600); do [ -f /sync/release ] && { echo TOOL-DONE; exit 0; }; sleep 0.1; done; exit 1"})
+	toolID, err := tool.ID(ctx)
+	require.NoError(t, err)
+	expected := sdkcore.NewQuery(c).LLM().WithPrompt(slowToolPrompt).
+		WithResponse([]sdkcore.LLMContentBlockInput{{Kind: sdkcore.LLMContentBlockKindToolCall, CallID: "call_1", ToolName: "stdout"}}).
+		WithToolResult("call_1", "", false).
+		WithPrompt(passiveContext).
+		WithResponse([]sdkcore.LLMContentBlockInput{{Kind: sdkcore.LLMContentBlockKindText, Text: slowToolReply}})
+	h := spawnAgent(ctx, t, c, spawnOpts{model: cannedRecordingModel(ctx, t, c, expected), name: "passive", toolIDs: []sdkcore.ID{toolID}})
+	return h, gate, vol
+}
+
+// requireStaysIn is a bounded observation, not synchronization: the agent's
+// recording has nothing left to answer, so any model call a passive send
+// caused would fail the loop within milliseconds and project FAILED.
+func requireStaysIn(ctx context.Context, t *testctx.T, h *agentHandle, state string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		require.Equal(t, state, h.state(ctx, t))
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestPassiveSend covers Agent.send(passive: true) end to end. Mid tool call,
+// the message waits without interrupting the tool and joins the model step the
+// tool result takes anyway, reporting STEERED. With no turn in flight — idle,
+// paused, stopped, failed, or never started — it expires at once and the agent
+// is untouched: no wake, no relaunch, no resume.
+func (AgentRuntimeSuite) TestPassiveSend(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	expiredSend := func(t *testctx.T, h *agentHandle) {
+		t.Helper()
+		agent := sdkcore.Ref[*sdkcore.Agent](sdkcore.NewQuery(c), sdkcore.ID(h.agentID))
+		msg, err := agent.Send(ctx, passiveContext, sdkcore.AgentSendOpts{Passive: true})
+		require.NoError(t, err)
+		delivery, err := msg.Delivery(ctx)
+		require.NoError(t, err)
+		require.Equal(t, sdkcore.AgentMessageDeliveryExpired, delivery)
+		_, err = msg.Response(ctx)
+		require.ErrorContains(t, err, "passive message expired undelivered")
+	}
+
+	t.Run("mid tool call", func(ctx context.Context, t *testctx.T) {
+		h, gate, vol := passiveToolAgent(ctx, t, c)
+		agent := sdkcore.Ref[*sdkcore.Agent](sdkcore.NewQuery(c), sdkcore.ID(h.agentID))
+		first, err := agent.Send(ctx, slowToolPrompt)
+		require.NoError(t, err)
+		waitForSlowTool(ctx, t, c, vol)
+		passive, err := agent.Send(ctx, passiveContext, sdkcore.AgentSendOpts{Passive: true})
+		require.NoError(t, err)
+		require.Equal(t, "RUNNING", h.state(ctx, t))
+		_, err = gate.WithExec([]string{"touch", "/sync/release"}).Sync(ctx)
+		require.NoError(t, err)
+
+		delivery, err := passive.Delivery(ctx)
+		require.NoError(t, err)
+		require.Equal(t, sdkcore.AgentMessageDeliverySteered, delivery)
+		for _, msg := range []*sdkcore.AgentMessage{first, passive} {
+			reply, err := msg.Response(ctx)
+			require.NoError(t, err)
+			require.Equal(t, slowToolReply, reply)
+		}
+		state, err := h.waitFor(ctx, t, "IDLE")
+		require.NoError(t, err)
+		require.Equal(t, "IDLE", state)
+		transcript, _ := h.snapshot(ctx, t)
+		require.Contains(t, transcript, "TOOL-DONE", "the tool call ran to completion")
+		require.Equal(t, 1, strings.Count(transcript, passiveContext))
+
+		// Idle: expires, and opens no turn.
+		expiredSend(t, h)
+		requireStaysIn(ctx, t, h, "IDLE")
+
+		// Paused: expires, and does not resume.
+		require.Equal(t, "PAUSED", h.mustVerb(ctx, t, "pause"))
+		expiredSend(t, h)
+		requireStaysIn(ctx, t, h, "PAUSED")
+
+		// Stopped: expires, and does not relaunch.
+		require.Equal(t, "STOPPED", h.mustVerb(ctx, t, "stop"))
+		expiredSend(t, h)
+		requireStaysIn(ctx, t, h, "STOPPED")
+		transcript, _ = h.snapshot(ctx, t)
+		require.Equal(t, 1, strings.Count(transcript, passiveContext), "no expired message entered the conversation")
+	})
+
+	t.Run("never started", func(ctx context.Context, t *testctx.T) {
+		// The seed's pending prompt would be stepped — and fail against the
+		// empty recording — if anything started the loop.
+		agent, err := sdkcore.NewQuery(c).LLM(sdkcore.LLMOpts{Model: emptyReplayModel}).
+			WithPrompt("pending on the seed").
+			Spawn(ctx, sdkcore.LLMSpawnOpts{Name: "unstarted"})
+		require.NoError(t, err)
+		id, err := agent.ID(ctx)
+		require.NoError(t, err)
+		h := ownedAgent(ctx, t, c, string(id))
+		expiredSend(t, h)
+		requireStaysIn(ctx, t, h, "IDLE")
+	})
+
+	t.Run("failed", func(ctx context.Context, t *testctx.T) {
+		h := spawnAgent(ctx, t, c, spawnOpts{model: emptyReplayModel, name: "failing"})
+		_, _, err := h.sendAndWait(ctx, t, "the recording has no answer")
+		require.Error(t, err)
+		state, err := h.waitFor(ctx, t, "FAILED")
+		require.NoError(t, err)
+		require.Equal(t, "FAILED", state)
+		expiredSend(t, h)
+		requireStaysIn(ctx, t, h, "FAILED")
+	})
+}
+
+// TestPassiveSendCrossSession sends passively through Query.agent(handle:)
+// from another session while the owner's agent is mid tool call: the message
+// joins the owner's next model step like a local one.
+func (AgentRuntimeSuite) TestPassiveSendCrossSession(ctx context.Context, t *testctx.T) {
+	if _, nested := os.LookupEnv("DAGGER_SESSION_PORT"); nested {
+		t.Skip("needs two independent engine sessions")
+	}
+	owner := connect(ctx, t)
+	caller := connect(ctx, t)
+	h, gate, vol := passiveToolAgent(ctx, t, owner)
+	handle := h.mustRun(ctx, t, `handle`).Get("handle").String()
+	remote := sdkcore.NewQuery(caller).Agent(handle)
+
+	// No turn in flight yet: expires, and starts nothing.
+	early, err := remote.Send(ctx, "too early", sdkcore.AgentSendOpts{Passive: true})
+	require.NoError(t, err)
+	delivery, err := early.Delivery(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sdkcore.AgentMessageDeliveryExpired, delivery)
+	require.Equal(t, "IDLE", h.state(ctx, t))
+
+	_, err = h.sendID(ctx, t, slowToolPrompt)
+	require.NoError(t, err)
+	waitForSlowTool(ctx, t, owner, vol)
+	msg, err := remote.Send(ctx, passiveContext, sdkcore.AgentSendOpts{Passive: true})
+	require.NoError(t, err)
+	_, err = gate.WithExec([]string{"touch", "/sync/release"}).Sync(ctx)
+	require.NoError(t, err)
+
+	delivery, err = msg.Delivery(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sdkcore.AgentMessageDeliverySteered, delivery)
+	reply, err := msg.Response(ctx)
+	require.NoError(t, err)
+	require.Equal(t, slowToolReply, reply)
+	transcript, _ := h.snapshot(ctx, t)
+	require.Equal(t, 1, strings.Count(transcript, passiveContext))
+	require.NotContains(t, transcript, "too early")
+}
+
 func (AgentRuntimeSuite) TestEditPendingMessage(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	q := sdkcore.NewQuery(c)

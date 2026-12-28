@@ -290,7 +290,22 @@ var (
 	// retry), so nothing consumes the message until a resume.
 	AgentMessageQueued = AgentMessageDeliveries.Register("QUEUED",
 		"The message is queued: the agent is paused or failed, and a resume will drain it.")
+	// AgentMessageExpired is the conclusive negative evidence of a passive
+	// send: the message never entered the model's context, because the
+	// agent was not mid-turn when it arrived, or because the turn ended
+	// (settled, paused, was interrupted, stopped, or failed) before taking
+	// another model step.
+	AgentMessageExpired = AgentMessageDeliveries.RegisterView("EXPIRED", AfterVersion(AgentNoWakeSendVersion),
+		"The passive message was not delivered: the agent had no turn in flight, or the turn ended before its next model step.")
 )
+
+// AgentNoWakeSendVersion is the first API view with passive (no-wake) sends:
+// the Agent.send(passive:) argument and the EXPIRED delivery only they produce.
+const AgentNoWakeSendVersion = "v1.0.0-beta.34"
+
+// errAgentMessageExpired is the error a passive message that expired resolves
+// with: its response reports that it was never delivered.
+var errAgentMessageExpired = errors.New("passive message expired undelivered")
 
 func (delivery AgentMessageDelivery) Type() *ast.Type {
 	return &ast.Type{
@@ -342,6 +357,11 @@ type agentMessageRecord struct {
 	// classification until its existing drain boundary conclusively confirms
 	// that the message joined the promised turn. It is not exposed as evidence.
 	deliveryHint AgentMessageDelivery
+	// passive marks a no-wake send: it never opens, resumes, or extends a
+	// turn. It is drained only into a model step the loop takes anyway
+	// (pending tool results, or a wake-bearing message beside it), and
+	// expires undelivered when the turn ends without another step.
+	passive bool
 	// delivery and deliveryErr are immutable once deliveryReady is closed.
 	// A zero delivery with an error means the message conclusively failed or
 	// was canceled before consumption; neither STARTED nor STEERED is fabricated.
@@ -890,6 +910,30 @@ func newAgentRuntime(ars *AgentRuntimes, key string, agent dagql.ObjectResult[*A
 // this reply immediately instead of at the sender's turn end
 // (hack/designs/agent-messaging.md §4.2).
 func (ars *AgentRuntimes) Send(ctx context.Context, agent dagql.ObjectResult[*Agent], text, replyTo string, content ...*LLMContentBlock) (*AgentMessage, error) {
+	return ars.send(ctx, agent, text, replyTo, false, content)
+}
+
+// SendPassive is Send without waking: the message joins the agent's
+// in-flight turn at its next model step, or expires undelivered. It never
+// starts, relaunches, resumes, or extends a turn, whatever state the agent is
+// in, and the eligibility check and enqueue are one critical section on the
+// entry mutex, so it cannot race a turn's completion into opening a new one.
+//
+//   - An agent that is not mid-turn (idle, never started, paused, failed,
+//     stopped, or stopping) gets nothing: the record is created already
+//     EXPIRED, and the agent's state is untouched.
+//   - Mid-turn, the message waits in the mailbox without preempting the
+//     in-flight step or tool call. If the loop goes on to take another model
+//     step anyway — pending tool results, or another wake-bearing message —
+//     the message is committed into that step's context and reports STEERED.
+//   - If instead the turn settles (the last step returned no tool calls), or
+//     is paused, interrupted, stopped, or fails first, the message expires
+//     and reports EXPIRED: it never forces an extra model step.
+func (ars *AgentRuntimes) SendPassive(ctx context.Context, agent dagql.ObjectResult[*Agent], text, replyTo string, content ...*LLMContentBlock) (*AgentMessage, error) {
+	return ars.send(ctx, agent, text, replyTo, true, content)
+}
+
+func (ars *AgentRuntimes) send(ctx context.Context, agent dagql.ObjectResult[*Agent], text, replyTo string, passive bool, content []*LLMContentBlock) (*AgentMessage, error) {
 	// Validate and freeze content before any reply resolution or mailbox mutation.
 	blocks, err := agentMessageContent(content)
 	if err != nil {
@@ -917,7 +961,7 @@ func (ars *AgentRuntimes) Send(ctx context.Context, agent dagql.ObjectResult[*Ag
 		}
 		origin.ReplyTo = normalized
 	}
-	ref, err := rt.enqueueMessage(text, blocks, origin, senderKey)
+	ref, err := rt.enqueueMessage(text, blocks, origin, senderKey, passive)
 	if err != nil {
 		return nil, err
 	}
@@ -925,9 +969,12 @@ func (ars *AgentRuntimes) Send(ctx context.Context, agent dagql.ObjectResult[*Ag
 	// than the reverse) guarantees the loop's very first mailbox check
 	// sees the message; in the running case the enqueue's wake poke covers
 	// delivery. A loop started on behalf of another session's caller runs
-	// in its owning session (launchContext).
-	if err := rt.start(ars.launchContext(ctx, rt)); err != nil {
-		return nil, err
+	// in its owning session (launchContext). A passive send never starts
+	// anything: it was only accepted into a loop that is already running.
+	if !passive {
+		if err := rt.start(ars.launchContext(ctx, rt)); err != nil {
+			return nil, err
+		}
 	}
 	return &AgentMessage{
 		AgentHandle: rt.key,
@@ -1704,7 +1751,71 @@ func prependMessageText(text string, blocks []*LLMContentBlock) []*LLMContentBlo
 
 // enqueue appends a legacy text message through the common mailbox path.
 func (rt *AgentRuntime) enqueue(text string, origin *LLMMessageOrigin, senderKey string) (string, error) {
-	return rt.enqueueMessage(text, nil, origin, senderKey)
+	return rt.enqueueMessage(text, nil, origin, senderKey, false)
+}
+
+// passiveEligibleLocked reports whether a passive message can still join a
+// model step: the loop is running and has a turn in flight, or is about to
+// open one on wake-bearing input it already holds. A paused, stopping,
+// failed, stopped, idle, or never-started agent is not eligible. Must be
+// called with rt.mu held.
+func (rt *AgentRuntime) passiveEligibleLocked() bool {
+	if !rt.started || rt.done || rt.paused || rt.stopRequested || rt.closing {
+		return false
+	}
+	return rt.turnOpen || rt.stepping || rt.draining || rt.willStepLocked()
+}
+
+// hasWakingMailLocked reports whether the mailbox holds any wake-bearing
+// (non-passive) message: one that justifies a model step of its own. Must be
+// called with rt.mu held.
+func (rt *AgentRuntime) hasWakingMailLocked() bool {
+	for _, messageHandle := range rt.mailbox {
+		if rec := rt.messages[messageHandle]; rec == nil || !rec.passive {
+			return true
+		}
+	}
+	return false
+}
+
+// willStepLocked reports whether the loop is going to take another model step
+// regardless of any passive mail: input is pending on the committed snapshot
+// (tool results, a drained prompt), or wake-bearing mail is queued. Only then
+// may the drain commit a passive message. Must be called with rt.mu held.
+func (rt *AgentRuntime) willStepLocked() bool {
+	pending := !rt.held && rt.last.Self() != nil && rt.last.Self().HasPending()
+	return pending || rt.hasWakingMailLocked()
+}
+
+// expireLocked conclusively records that a passive message was never
+// delivered, and resolves it so its response fails rather than hangs. Must be
+// called with rt.mu held, inside a transition when awaiters may be watching.
+func (rt *AgentRuntime) expireLocked(rec *agentMessageRecord, why string) {
+	rt.finalizeDeliveryLocked(rec, AgentMessageExpired, nil)
+	rt.resolveLocked(rec, "", fmt.Errorf("agent %q did not take this passive message into a model step (%s): %w", rt.name, why, errAgentMessageExpired))
+}
+
+// expirePassiveLocked removes every passive message still in the mailbox and
+// expires it: the turn it was waiting to join will take no further model
+// step. Wake-bearing mail is left in place. Must be called with rt.mu held,
+// inside a transition.
+func (rt *AgentRuntime) expirePassiveLocked(why string) {
+	if len(rt.mailbox) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(rt.mailbox))
+	for _, messageHandle := range rt.mailbox {
+		rec := rt.messages[messageHandle]
+		if rec == nil || !rec.passive {
+			kept = append(kept, messageHandle)
+			continue
+		}
+		rt.expireLocked(rec, why)
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	rt.mailbox = kept
 }
 
 // enqueueMessage accepts only resolved, validated, owned blocks from Send.
@@ -1713,11 +1824,18 @@ func (rt *AgentRuntime) enqueue(text string, origin *LLMMessageOrigin, senderKey
 // QUEUED evidence, since they cannot drain until explicitly resumed.
 // A STOPPED tombstone reopens from its snapshot unless this is an EVENT:
 // lifecycle notifications must never relaunch a stopped subscriber.
-func (rt *AgentRuntime) enqueueMessage(text string, content []*LLMContentBlock, origin *LLMMessageOrigin, senderKey string) (string, error) {
+//
+// A passive message touches no lifecycle fact: if the agent is not mid-turn it
+// is recorded already EXPIRED, and otherwise it queues without poking the loop
+// (see SendPassive).
+func (rt *AgentRuntime) enqueueMessage(text string, content []*LLMContentBlock, origin *LLMMessageOrigin, senderKey string, passive bool) (string, error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.closing {
 		return "", errors.New("agent is closing")
+	}
+	if passive {
+		return rt.enqueuePassiveLocked(text, content, origin, senderKey), nil
 	}
 	rt.activated = true
 	stopped := rt.stateLocked() == AgentStateStopped
@@ -1756,6 +1874,70 @@ func (rt *AgentRuntime) enqueueMessage(text string, content []*LLMContentBlock, 
 		// confirmed when the provider-backed loop drains it.
 		deliveryHint = AgentMessageStarted
 	}
+	rec, messageHandle := rt.newMessageRecordLocked(text, content, origin, senderKey, deliveryHint)
+	if deliveryHint == AgentMessageQueued {
+		rt.finalizeDeliveryLocked(rec, deliveryHint, nil)
+	}
+	rt.transitionLocked(func() {
+		if stopped {
+			rt.resetForRelaunchLocked()
+		}
+		rt.messages[messageHandle] = rec
+		rt.mailbox = append(rt.mailbox, messageHandle)
+	})
+	// Poke the idle receive; drop the poke if one is already pending (the
+	// loop drains the whole mailbox per wake).
+	select {
+	case rt.wake <- struct{}{}:
+	default:
+	}
+	return messageHandle, nil
+}
+
+// enqueuePassiveLocked is enqueueMessage for a passive send. The eligibility
+// check and the enqueue share this critical section with the loop's
+// settlement (continueTurnOrSettle), so a message either lands while the turn
+// can still take a step — and settlement then expires it if none comes — or
+// finds the turn already over and expires here. It never wakes the loop,
+// reopens a tombstone, or marks a restored entry activated. Must be called
+// with rt.mu held.
+func (rt *AgentRuntime) enqueuePassiveLocked(text string, content []*LLMContentBlock, origin *LLMMessageOrigin, senderKey string) string {
+	// Delivered passive mail joins a step of the turn in flight: STEERED.
+	rec, messageHandle := rt.newMessageRecordLocked(text, content, origin, senderKey, AgentMessageSteered)
+	rec.passive = true
+	if !rt.passiveEligibleLocked() {
+		// Nothing changes but the permanent record table: no fact moves, so
+		// no transition fires.
+		rt.messages[messageHandle] = rec
+		rt.expireLocked(rec, fmt.Sprintf("it arrived while the agent was %s, with no turn in flight", rt.passiveStateLocked()))
+		return messageHandle
+	}
+	rt.transitionLocked(func() {
+		rt.messages[messageHandle] = rec
+		rt.mailbox = append(rt.mailbox, messageHandle)
+	})
+	// No wake poke: a running loop reaches the drain at its next step
+	// boundary on its own, and a passive message must never be what
+	// prompts it to step.
+	return messageHandle
+}
+
+// passiveStateLocked names the state a passive message found the agent in,
+// for its expiry reason. Must be called with rt.mu held.
+func (rt *AgentRuntime) passiveStateLocked() string {
+	switch {
+	case !rt.done && rt.stopRequested:
+		return "stopping"
+	case !rt.done && !rt.started && !rt.paused:
+		return "never started"
+	default:
+		return strings.ToLower(string(rt.stateLocked()))
+	}
+}
+
+// newMessageRecordLocked mints the next message record and its ref. The
+// caller files it in rt.messages. Must be called with rt.mu held.
+func (rt *AgentRuntime) newMessageRecordLocked(text string, content []*LLMContentBlock, origin *LLMMessageOrigin, senderKey string, deliveryHint AgentMessageDelivery) (*agentMessageRecord, string) {
 	rec := &agentMessageRecord{
 		text:          text,
 		content:       content,
@@ -1775,23 +1957,7 @@ func (rt *AgentRuntime) enqueueMessage(text string, content []*LLMContentBlock, 
 	if origin != nil {
 		origin.Ref = messageHandle
 	}
-	if deliveryHint == AgentMessageQueued {
-		rt.finalizeDeliveryLocked(rec, deliveryHint, nil)
-	}
-	rt.transitionLocked(func() {
-		if stopped {
-			rt.resetForRelaunchLocked()
-		}
-		rt.messages[messageHandle] = rec
-		rt.mailbox = append(rt.mailbox, messageHandle)
-	})
-	// Poke the idle receive; drop the poke if one is already pending (the
-	// loop drains the whole mailbox per wake).
-	select {
-	case rt.wake <- struct{}{}:
-	default:
-	}
-	return messageHandle, nil
+	return rec, messageHandle
 }
 
 // finalizeDeliveryLocked records conclusive delivery evidence and wakes every
@@ -1976,6 +2142,13 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			rt.mu.Unlock()
 			return nil
 		}
+		if rec := rt.messages[rt.mailbox[0]]; rec != nil && rec.passive && !rt.willStepLocked() {
+			// Passive mail only joins a step the loop takes anyway. With no
+			// pending input and no wake-bearing mail behind it, committing it
+			// would itself force a step: leave it for settlement to expire.
+			rt.mu.Unlock()
+			return nil
+		}
 		messageHandle := rt.mailbox[0]
 		rt.mailbox = rt.mailbox[1:]
 		// The pop empties the mailbox before the turn opens; draining keeps
@@ -2015,7 +2188,27 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			// rest of the discarded queue, not survive invisibly on the snapshot.
 			rt.transitionLocked(func() {
 				rt.draining = false
-				rt.resolveLocked(rec, "", rt.interruptedMessageError())
+				if rec.passive {
+					rt.expireLocked(rec, "the agent was interrupted")
+				} else {
+					rt.resolveLocked(rec, "", rt.interruptedMessageError())
+				}
+			})
+			rt.mu.Unlock()
+			continue
+		}
+		if rec.passive && (rt.paused || rt.stopRequested || ctx.Err() != nil) {
+			// A pause or stop raced in after this passive record left the
+			// mailbox: the turn will take no further step for it to join, so
+			// it expires like the passive mail still queued, rather than
+			// sitting on a suspended snapshot as if delivered.
+			rt.transitionLocked(func() {
+				rt.draining = false
+				if rt.paused && !rt.stopRequested && ctx.Err() == nil {
+					rt.expireLocked(rec, "the agent paused")
+				} else {
+					rt.expireLocked(rec, "the agent stopped")
+				}
 			})
 			rt.mu.Unlock()
 			continue
@@ -2211,8 +2404,10 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 		rt.transitionLocked(func() {
 			// Settle the mailbox in the same transition that makes the
 			// tombstone observable, so no awaiter sees a terminal state
-			// with records still apparently in flight.
+			// with records still apparently in flight. Passive mail never
+			// queues for a retry or relaunch: it expires either way.
 			if loopErr != nil {
+				rt.expirePassiveLocked("the agent failed")
 				// FAILED: messages consumed by the failed turn resolve with its
 				// error. Unconsumed mail stays queued for a resume to pick up;
 				// failure is conclusive QUEUED evidence because this loop can no
@@ -2231,6 +2426,7 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 				// STOPPED: no turn will ever consume anything again, so
 				// consumed and queued messages alike resolve with a stop
 				// error.
+				rt.expirePassiveLocked("the agent stopped")
 				for _, rec := range rt.consumed {
 					rt.resolveLocked(rec, "", fmt.Errorf("agent %q stopped before completing the turn that consumed this message", rt.name))
 				}
@@ -2395,11 +2591,27 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 func (rt *AgentRuntime) continueTurnOrSettle(ctx context.Context) bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	pending := !rt.held && rt.last.Self() != nil && rt.last.Self().HasPending()
-	if !rt.paused && rt.edit == nil && (len(rt.mailbox) > 0 || pending) && !rt.stopRequested && ctx.Err() == nil {
+	// Only wake-bearing mail keeps a turn going: passive mail joins a step
+	// the turn takes anyway, and never extends one that is settling.
+	if !rt.paused && rt.edit == nil && rt.willStepLocked() && !rt.stopRequested && ctx.Err() == nil {
 		return true
 	}
-	if rt.turnOpen && !rt.paused && rt.edit == nil {
+	if rt.edit != nil {
+		// A boundary edit holds the turn open; it continues (and passive
+		// mail may still join it) once the editor releases the barrier.
+		return false
+	}
+	// Whatever ends the turn's stepping here, no further model step will
+	// take passive mail: expire it in the same transition, so it is never
+	// observably pending on a settled, paused, or stopping agent.
+	why := "the turn settled without another model step"
+	switch {
+	case rt.stopRequested || ctx.Err() != nil:
+		why = "the agent stopped"
+	case rt.paused:
+		why = "the agent paused"
+	}
+	if rt.turnOpen && !rt.paused {
 		// Reply correlation follows every message through its complete turn.
 		reply, _ := rt.last.Self().LastReply()
 		rt.transitionLocked(func() {
@@ -2408,7 +2620,23 @@ func (rt *AgentRuntime) continueTurnOrSettle(ctx context.Context) bool {
 			}
 			rt.consumed = nil
 			rt.turnOpen = false
+			rt.expirePassiveLocked(why)
 		})
+	} else if rt.hasPassiveMailLocked() {
+		rt.transitionLocked(func() {
+			rt.expirePassiveLocked(why)
+		})
+	}
+	return false
+}
+
+// hasPassiveMailLocked reports whether any passive message is still queued.
+// Must be called with rt.mu held.
+func (rt *AgentRuntime) hasPassiveMailLocked() bool {
+	for _, messageHandle := range rt.mailbox {
+		if rec := rt.messages[messageHandle]; rec != nil && rec.passive {
+			return true
+		}
 	}
 	return false
 }
@@ -2604,6 +2832,9 @@ func (rt *AgentRuntime) Pause() error {
 	}
 	rt.transitionLocked(func() {
 		rt.paused = true
+		// Passive mail never waits behind a pause: a paused turn takes no
+		// further model step until an explicit resume.
+		rt.expirePassiveLocked("the agent paused")
 	})
 	return nil
 }
@@ -2630,6 +2861,7 @@ func (rt *AgentRuntime) Interrupt() error {
 	rt.transitionLocked(func() {
 		rt.paused = true
 		rt.interruptSeq++
+		rt.expirePassiveLocked("the agent was interrupted")
 		for _, messageHandle := range rt.mailbox {
 			rec := rt.messages[messageHandle]
 			rt.resolveLocked(rec, "", rt.interruptedMessageError())
@@ -2918,6 +3150,9 @@ func (rt *AgentRuntime) Stop(ctx context.Context, kill bool, cause error, reason
 		// Recorded before the loop winds down, so the tombstone transition
 		// the loop's own defer performs already carries the reason.
 		rt.stopReason = reason
+		// A stopping loop drains nothing more: passive mail is conclusively
+		// undelivered now, not only once an in-flight step winds down.
+		rt.expirePassiveLocked("the agent stopped")
 	})
 	cancel := rt.cancel
 	rt.mu.Unlock()
