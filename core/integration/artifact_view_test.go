@@ -224,6 +224,39 @@ type Case {
 }`, out)
 }
 
+// Two functions that give one collection are two routes to it. The collection
+// keeps what either of them selects, also when the view has them run again.
+func (ArtifactsSuite) TestFilteredViewCollectionOnTwoRoutes(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, `type View {
+  pub shared: Cases! = Cases(names: ["a", "b", "c"])
+  first: Cases! { shared }
+  second: Cases! { shared }
+}
+type Cases @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Case! @get { Case(name: name, parent: self) }
+}
+type Case {
+  pub name: String!
+  pub parent: Cases!
+}
+`)
+	out, err := base.With(daggerQuery(`{
+ currentWorkspace { artifacts { filterTypes(types: ["ViewCase"]) {
+  filterUri(uri: "?ViewCases=first.a&ViewCases=second.b") {
+   items { value { ... on ViewCase { name parent { keys } } } }
+  }
+ } } }
+ first { keys }
+}`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"filterUri":{"items":[
+ {"value":{"name":"a","parent":{"keys":["a","b"]}}},
+ {"value":{"name":"b","parent":{"keys":["a","b"]}}}
+ ]}}}},"first":{"keys":["a","b","c"]}}`, out)
+}
+
 func (ArtifactsSuite) TestCollectionRouteListing(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, `type View {
