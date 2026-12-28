@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/recipediff"
 )
 
@@ -175,6 +177,127 @@ func TestOwnDifferencesAreKeptWithThoseBelow(t *testing.T) {
 		"call Query.run[0] -> Query.run[2]",
 		`call Query.run (view "") -> Query.run (view "other")`,
 	}, kinds)
+}
+
+// loadCode is one load of a module of the implementation, from a source of its
+// own. The cache keeps it apart from every other load.
+func loadCode(c *cache, source, implementation string) uint64 {
+	loaded := c.add(field("Module", "load", nil, str("source", source)))
+	scoped := field("Module", "scoped", ref(loaded))
+	scoped.ExtraDigests = []call.ExtraDigest{
+		{Label: call.ExtraDigestLabelContent, Digest: digest.FromString(implementation)},
+		{Label: call.ExtraDigestLabelLookupOnly, Digest: digest.FromString(implementation)},
+	}
+	return c.add(scoped)
+}
+
+// A module whose code a call runs is compared as the call's key takes it, by its
+// implementation: two loads of one module are no difference, though the cache
+// keeps them apart, and a changed module is the difference, whatever changed it.
+// A module that a call takes as any other input is walked into.
+func TestCodeIsComparedByItsImplementation(t *testing.T) {
+	// Both sides differ in the path that they give the call, too.
+	type run func(module uint64, path string) *dagql.ResultCall
+	argument := func(code bool) run {
+		return func(module uint64, path string) *dagql.ResultCall {
+			context := obj("moduleContext", module)
+			context.Code = code
+			return field("Container", "withExec", nil, str("path", path), context)
+		}
+	}
+	for name, tc := range map[string]struct {
+		run run
+		via string
+		// walked is set where the module is an input like any other.
+		walked bool
+	}{
+		"the module of the call": {run: func(module uint64, path string) *dagql.ResultCall {
+			frame := field("Container", "build", nil, str("path", path))
+			frame.Module = &dagql.ResultCallModule{Name: "app", ResultRef: ref(module)}
+			return frame
+		}, via: "module"},
+		"an argument that is code": {run: argument(true), via: `argument "moduleContext"`},
+		"another argument":         {run: argument(false), via: `argument "moduleContext"`, walked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// differences are those of the module, after the one of the path.
+			differences := func(implementationA, implementationB string) (uint64, uint64, []recipediff.Difference) {
+				c := newCache()
+				a, b := loadCode(c, "a", implementationA), loadCode(c, "b", implementationB)
+				diff := compare(t, c, c.add(tc.run(a, "a")), c.add(tc.run(b, "b")))
+				require.False(t, diff.Same)
+				paths := 0
+				var ofModule []recipediff.Difference
+				for _, d := range diff.Differences {
+					if d.Arg == "path" {
+						paths++
+					} else {
+						ofModule = append(ofModule, d)
+					}
+				}
+				require.Equal(t, 1, paths)
+				return a, b, ofModule
+			}
+
+			_, _, found := differences("one", "one")
+			if tc.walked {
+				require.Len(t, found, 1)
+				require.Equal(t, "source", found[0].Arg)
+			} else {
+				require.Empty(t, found, "two loads of one module")
+			}
+
+			a, b, found := differences("one", "two")
+			require.Len(t, found, 1)
+			if tc.walked {
+				require.Equal(t, "source", found[0].Arg)
+				return
+			}
+			require.Equal(t, recipediff.Objects, found[0].Kind)
+			require.Equal(t, "Module!", found[0].Type)
+			require.Equal(t, "Module.scoped <"+tc.via+">", calls(found[0])[1])
+			require.Len(t, found[0].Path, 2)
+			for handle, want := range map[string]uint64{found[0].A: a, found[0].B: b} {
+				var id call.ID
+				require.NoError(t, id.Decode(handle))
+				require.Equal(t, want, id.EngineResultID())
+			}
+		})
+	}
+}
+
+// A check's recipe can name two loads of its module: the one that made the
+// check's receiver, and the check's own. The module that changed is one
+// difference, not one for each load. Modules that changed in different ways are
+// each a difference.
+func TestTwoLoadsOfAChangedModuleAreOneDifference(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		receiver, own string
+		want          int
+	}{
+		{name: "both loads are of one module", receiver: "changed", own: "changed", want: 1},
+		{name: "the loads are of two modules", receiver: "changed", own: "changed again", want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCache()
+			check := func(ofReceiver, own uint64) uint64 {
+				receiver := field("App", "app", nil)
+				receiver.Module = &dagql.ResultCallModule{Name: "app", ResultRef: ref(ofReceiver)}
+				verify := field("App", "verify", ref(c.add(receiver)))
+				verify.Module = &dagql.ResultCallModule{Name: "app", ResultRef: ref(own)}
+				return c.add(verify)
+			}
+			before := check(loadCode(c, "a", "app"), loadCode(c, "b", "app"))
+			after := check(loadCode(c, "c", tc.receiver), loadCode(c, "d", tc.own))
+			diffs := compare(t, c, before, after).Differences
+			require.Len(t, diffs, tc.want)
+			for _, d := range diffs {
+				require.Equal(t, recipediff.Objects, d.Kind)
+				require.Equal(t, "Module!", d.Type)
+			}
+		})
+	}
 }
 
 // A module a call was made in is a difference when one side's was loaded and
