@@ -58,7 +58,7 @@ var historyFile = filepath.Join(xdg.DataHome, "dagger", "histfile")
 var (
 	ErrShellExited    = errors.New("shell exited")
 	ErrInterrupted    = errors.New("interrupted")
-	ErrNonInteractive = errors.New("interactive prompts are unavailable in report mode")
+	ErrNonInteractive = errors.New("interactive prompts are unavailable in this session")
 )
 
 // windowSize replaces tea.WindowSizeMsg for terminal dimensions.
