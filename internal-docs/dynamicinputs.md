@@ -49,6 +49,8 @@ This runs before cache lookup and before the field resolver body executes. It ca
 
 So dynamic inputs are not limited to "rewrite an arg." They can also adjust request policy such as concurrency grouping, TTL, or do-not-cache behavior.
 
+They can also set `ResultCall.FollowsFromInputs`, which says that every run of the call gives the same result (`runs.md`). The hook of `Workspace.file` sets it only for a Git workspace without edits and mounts. A hook can also clear it for some calls of a field that declares it. Then the field needs `FollowsWithdrawnWhen` too, because no hook runs over a call that is written from an ID.
+
 One important distinction:
 
 - rewritten args and implicit inputs affect recipe identity

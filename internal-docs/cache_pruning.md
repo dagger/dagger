@@ -54,6 +54,7 @@ Retention comes from explicit ownership edges:
 - session ownership
 - persisted edges
 - exact dependency edges between results
+- holds of a result on another one that it takes parts from
 
 This distinction matters a lot.
 
@@ -163,6 +164,16 @@ The cache adds exact dependency edges from a few important sources:
 
 The important thing is not how they were discovered. The important thing is that
 once they exist, they participate in real retention and prune simulation.
+
+## Holds On A Source Of Parts
+
+A result that takes another result's run has none of the files of that run at first
+(`runs.md`). It takes them from the other result when something reads them. So it
+owns that one for as long as it holds the run (`dagql/cache_row_holds.go`).
+
+This edge is not a dependency. The result wasn't computed from its source, so no
+record names the edge, and nothing that walks dependencies follows it. It only saves
+work. If a new dependency would close a circle of owners through it, the edge goes.
 
 ## Session Release Is The First Pruning Pass
 
@@ -1675,8 +1686,10 @@ profile of allocation sites cannot (it names who allocated, not who holds).
   has: from results to their terms, from results to their classes, and from classes
   to results. The row that took their place is 50 bytes, so 958, the fit over the
   first three, became 860. The entry then lost the fields that only the remote
-  cache's store used, and takes 480 bytes of the heap and not 576: 764. **No
-  profile has been read since,** so this weight is worked out and not measured.
+  cache's store used, and takes 480 bytes of the heap and not 576: 764. An entry
+  whose V is not its recipe digest (`runs.md`) takes 80 bytes more, for its name,
+  which the weight doesn't count. **No profile has been read since,** so this weight
+  is worked out and not measured.
 - **Edge: 21 bytes.** The entry's `deps` and `depParents`. An edge took 27.8
   bytes in the profile of the second workload and 19.8 in one of `cli/cli`, and
   the fit over the two is 21.5.

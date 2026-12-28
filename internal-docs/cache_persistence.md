@@ -299,6 +299,9 @@ On graceful shutdown, the cache snapshots and writes:
   records; a read record names the classes of its answers, which no result or
   term need name (a scalar, a lock)
 - result-to-output-eq-class associations
+- for each result, its V where that isn't its recipe digest, whether its step has
+  run, and the digests that find it and that its class doesn't say (`value`,
+  `run_state`, `run_term` and `postings` in `results`; see `runs.md`)
 - exact result dependency edges
 - persisted root edges
 - result snapshot ownership links
@@ -339,24 +342,21 @@ Important omissions:
 - per-session tracking state
 - per-session lazy span state
 - arbitrary in-memory cache entries from `cache_arbitrary.go`
-- exact runtime result-to-digest posting membership
+- the postings of a result that its class already says
+- the V that a result was made with, if it has taken another run since (`runs.md`)
 
 Those are runtime-only.
 
 The persisted store is about retained dagql call-cache state and snapshot
 metadata, not every transient runtime structure.
 
-The result-to-output-eq-class rows and eq-class digest rows are sufficient to
-reconstruct safe digest lookup candidates, but not the smaller exact set of
-postings originally created for each result. Import therefore rebuilds
-class-wide digest postings for each result's output classes and marks those
-results as broadly indexed. Lifecycle removal scans those classes only for
-broad imported results; ordinary runtime and persisted-fresh results use their
-in-memory exact reverse posting lists.
-
-This is intentionally schema-compatible. Persisting exact result-to-digest
-membership would require a separate schema/version change and migration and is
-not part of the current format.
+A result's class says that each digest of the class finds the result. So the save
+writes a posting only if it says more (`savedPostingsLocked`): the digest isn't in
+the class, it finds this result before any other, the result is the current entry of
+the call with that key, or that call made the result. After a restart, the same
+digests find a result as before, and each finds the same one first. Only the order of
+the others can change: they go by number, those that are posted under the digest
+before those that it finds through their class.
 
 ## Persistable Roots
 
@@ -681,14 +681,15 @@ than accidental ownership loss.
 
 1. read all mirrored rows from SQLite
 2. rebuild eq-classes
-3. rebuild results
+3. rebuild results and their saved postings
 4. rebuild persisted edges and increment ownership
 5. rebuild terms and term inputs
-6. rebuild result-output-eq-class membership
-7. rebuild exact dependency edges and increment ownership
-8. load result snapshot links
-9. recompute required session resources
-10. rebuild conservative class-wide digest indexes and mark their results broad
+6. rebuild result-output-eq-class membership, and which term is of the call that
+   made a result (`run_term`)
+7. rebuild read records
+8. rebuild exact dependency edges and increment ownership
+9. load result snapshot links
+10. recompute required session resources
 11. opportunistically decode some persisted payloads eagerly
 12. load snapshot-manager metadata and restore owner leases
 
@@ -805,6 +806,7 @@ For each result being flushed, persistence stores:
 - `call_frame_json` and `self_payload`, in `result_records`
 - expiration / time metadata
 - record type / description
+- its V, its postings, and what it holds of a run (`runs.md`)
 
 It also stores separately:
 

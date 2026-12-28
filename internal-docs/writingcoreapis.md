@@ -7,6 +7,7 @@ Almost everything here is covered in more depth elsewhere:
 
 - `cachebasics.md`
 - `egraph.md`
+- `runs.md`
 - `cache_persistence.md`
 - `cache_pruning.md`
 - `session_resources.md`
@@ -38,14 +39,15 @@ more.
 When writing a core API, these are the cache questions to walk through:
 
 1. Is this field actually cacheable, or does it need scoped identity?
-2. What result do I construct: detached, attached, lazy, snapshot-backed?
-3. Do I need to change identity beyond the default recipe?
-4. Does the returned object embed other results that the cache must know about?
-5. Does the object own snapshots or other resources that need lifecycle hooks?
-6. Should the field be persistable across engine restarts?
-7. Am I in one of the rare advanced cases that needs explicit equivalence
+2. Does every run of this field over the same inputs give the same result?
+3. What result do I construct: detached, attached, lazy, snapshot-backed?
+4. Do I need to change identity beyond the default recipe?
+5. Does the returned object embed other results that the cache must know about?
+6. Does the object own snapshots or other resources that need lifecycle hooks?
+7. Should the field be persistable across engine restarts?
+8. Am I in one of the rare advanced cases that needs explicit equivalence
    teaching or other specialist APIs?
-8. Which module schema views should see this public API?
+9. Which module schema views should see this public API?
 
 If you consciously answer those questions, you usually end up in a good place.
 
@@ -98,6 +100,32 @@ There are also hard implementation limits:
 
 So if the result needs cache-managed lifecycle or deferred materialization, it
 is already a bad candidate for `DoNotCache`.
+
+### Declare `FollowsFromInputs` if every run gives the same result
+
+The cache assumes that another run of a field over the same inputs can give another
+result. So it keeps the runs apart: what was computed over one run isn't found over
+another (`runs.md`).
+
+If every run gives the same bytes, declare that on the field:
+
+```go
+dagql.NodeFunc("withFile", s.withFile).FollowsFromInputs()
+```
+
+`FieldSpec.FollowsFromInputs` has the exact rule. A field doesn't meet it if it does
+one of these:
+
+- it runs a process or code of a module
+- it writes something in the order of a map or in the order that goroutines finish
+- it writes the time, a random value, or something of the engine's own state
+- it reads from outside of the engine what no hash in its arguments names
+
+A missing declaration only costs cache hits. A wrong one can mix the results of two
+runs, so leave it out if you aren't sure.
+
+Add a field that declares it to `followsResults` in `core/schema`. The test runs the
+field on two engines and compares the results.
 
 ## Step 2: Start Detached By Default
 
@@ -514,6 +542,7 @@ When in doubt, copy one of those shapes rather than inventing a new pattern.
 ## Practical Warnings
 
 - Prefer scoped identity over `DoNotCache`.
+- Declare `FollowsFromInputs` only if two runs give the same bytes.
 - Start detached and attach only when you actually need it.
 - Store cached child objects as result wrappers, not just raw pointers.
 - If your object embeds child results, implement `HasDependencyResults`.
@@ -534,6 +563,7 @@ When you need more detail, jump out from here like this:
 - persistence: `cache_persistence.md`
 - pruning and retention: `cache_pruning.md`
 - session-resource conditional hits: `session_resources.md`
+- steps that can give another result each time: `runs.md`
 - advanced equivalence/e-graph model: `egraph.md`
 
 ## Final Mental Model

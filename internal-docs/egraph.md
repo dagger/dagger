@@ -23,8 +23,8 @@ In practice, the important pieces are:
 
 The useful mental model is:
 
-1. A call has a recipe identity.
-2. Some different recipes can still be known equivalent because they produce the
+1. A call is named by its recipe, and what an entry holds by a digest of its own.
+2. Some different calls can still be known equivalent because they produce the
    same output.
 3. The cache stores those equivalences as digest eq-classes.
 4. Structural lookup uses a term:
@@ -38,25 +38,40 @@ lives around it.
 
 ## Identity Layers
 
-There are four distinct identity layers worth keeping separate in your head:
+There are six distinct identity layers worth keeping separate in your head:
 
 1. **Recipe digest**
    - The authoritative identity of a specific call recipe.
    - Derived from `ResultCall` / `call.ID`.
+   - It names what was asked, and not what came back. Telemetry and recipe IDs go
+     by it.
+
+2. **Call key (K)**
+   - The call, hashed as its recipe is, with each result that it takes replaced by
+     the V of that result (`Cache.callKey`).
    - Used for exact request lookup first.
 
-2. **Extra digests**
+3. **Value digest (V)**
+   - Names what an entry holds (`dagql.ValueDigest`).
+   - It is K if the step follows from its inputs. If another run of the step can
+     give another result, V names the run.
+   - `runs.md` describes K, V and runs. If no step at or below a call can give
+     another result, its recipe digest, K and V are one digest.
+
+4. **Extra digests**
    - Additional equivalence evidence attached to a result or request.
    - The most important one is content digest.
    - They do not replace recipe identity; they enlarge equivalence.
+   - Some only find a result and say nothing of what it holds, such as one made
+     from what the call was given (`findsOnly`). Those join nothing.
 
-3. **Structural term**
+5. **Structural term**
    - A symbolic cache lookup key made from:
      - self digest
      - canonicalized input eq-classes
    - This is the real "e-graph lookup" key.
 
-4. **Shared result ID**
+6. **Shared result ID**
    - A local cache identity for one materialized result payload.
    - This is not semantic identity. It is ownership/lifecycle identity inside the
      current cache instance.
@@ -66,8 +81,10 @@ There are four distinct identity layers worth keeping separate in your head:
 The most important invariant is:
 
 - recipe digests identify specific calls
+- value digests identify what entries hold
 - eq-classes identify interchangeable outputs
-- terms express congruence over equivalent inputs
+- terms express congruence over equivalent inputs, for the calls that follow from
+  their inputs
 - `sharedResult`s hold real payloads and lifecycle state
 
 That separation is why the implementation works as well as it does:
@@ -121,6 +138,7 @@ The rest of the cache asks and tells it through the methods of
 
 - `teachGraphLocked`: a call gave this result
 - `leaveGraphLocked`: a result leaves
+- `settleGraphLocked`: what follows from classes that were joined
 - `classOfDigestLocked`, `classOfEntryLocked`, `entriesOfClassLocked`,
   `digestsOfClassLocked`, `labeledDigestsOfClassLocked`, `termsOfClassLocked`:
   what is in a class
@@ -142,9 +160,9 @@ A class also has the labeled digests that calls gave with a label, such as a
 content digest. They are facts of the class, and not what a lookup reads first:
 that is what results are posted under.
 
-What the cache keeps by class number follows the classes: the graph tells it
-before a class is joined into another and as one goes (`graphWatcher`), and the
-read index has the classes it names stay with pins.
+What the cache keeps by class number follows the classes: the read index has the
+classes it names stay with pins, and asks the graph after each join which pins
+had a class that was joined into another (`TakeMovedPins`).
 
 ### Terms
 
@@ -160,6 +178,9 @@ Important detail: terms are symbolic only. They do **not** hold payloads.
 A term is found by a key over its self digest and its inputs' classes. That means
 if input eq-classes are joined later, the term has another key. That is what
 congruence repair does.
+
+If a call can give another result each time it runs, each run of it has a term
+with an output of its own (`TermInfo.Differs`), so several terms can have one key.
 
 ### Materialized Results
 
@@ -184,19 +205,31 @@ This is a major design point: the e-graph decides equivalence, but the
 ### Results In The Graph
 
 An entry of the graph is in one class at most, the class of the digest that names
-its value. What a later call says of it joins the classes of what the call names.
+its value (V). A later call that gave it says that more digests are of that value,
+and their classes are joined:
+
+- its extra digests, but for those that only find a result (`findsOnly`)
+- its key, if both the call and the step that made the value follow from their
+  inputs (`callCanDifferLocked`)
 
 Two things find an entry by a digest:
 
-- **Postings.** A result is posted under the recipe digest and the extra digests
-  of each call that gave it, in the order the cache learned of them
-  (`digestsFindingEntryLocked`).
+- **Postings.** A result is posted under the key and the extra digests of each
+  call that gave it, in the order the cache learned of them
+  (`digestsFindingEntryLocked`). A posting says that the digest finds the entry,
+  and nothing of what the entry holds.
 - **Its class.** Every digest of the class finds all of its entries
   (`entriesOfClassLocked`).
 
-A lookup reads the postings of the recipe digest first (see "Lookup In Detail").
-The persistence schema has no postings, so a result from a restore is found by
-the digests of its class alone, until a call is answered with it.
+A lookup reads the postings of the call's key first (see "Lookup In Detail"). One
+posting of a key can also mark the current entry of the call. When a run of the call
+ends, its publication then takes that entry, or puts the new value in it if it has
+expired, instead of adding a second entry. `dagql/cache_current_entry.go` has the
+rules and the exceptions.
+
+A save writes the postings that an entry's class doesn't say, and the first posting
+of each digest, so that a call keeps its answer across a restart
+(`savedPostingsLocked`).
 
 ## Why Terms And Results Are Separate
 
@@ -216,9 +249,11 @@ that the session may have.
 
 The e-graph consumes structural identity produced upstream by `ResultCall`.
 
-The relevant derivations are in `dagql/result_call_frame.go`:
+The relevant derivations are in `dagql/result_call_frame.go` and
+`dagql/cache_value_digest.go`:
 
 - `ResultCall.SelfDigestAndInputRefs` derives structural identity.
+- `Cache.callKeys` derives the call's key.
 - `ResultCall.ContentPreferredDigest` derives content-preferred identity.
 
 The shape is:
@@ -227,6 +262,12 @@ The shape is:
 - ID-valued literals contribute as structural inputs, not self bytes
 - implicit inputs contribute to self digest
 - module contributes as an input, not self
+
+Each input that is a result is named by its V, both in the term and in the key. The
+module is the exception, because it is the code that the call runs and not a value
+that the call reads. It is named by its implementation digest where it has one
+(`codeOfRef`). So is an argument that is declared to be such a module
+(`Argument.Code`).
 
 That distinction is why structural equivalence works: the cache can say
 "same operation over equivalent inputs" without flattening the whole call into
@@ -247,10 +288,15 @@ Services over two runs of one command have the same digest, so a session that us
 gets one process for them, over the run of the one that started first.
 
 A digest of a value that holds results, such as an object of a module, counts each of
-them by its held digest instead (`HeldDigest`). That is its content digest, or the
-value digest (V) of a result whose step can give another one each time it runs, or else
-a hash of the call with each input counted the same way. The cache derives a held digest
-anew each time.
+them by its held digest instead (`HeldDigest`). That is the first of these that the
+result has:
+
+- its content digest, unless that only finds the result (`JoinableContentDigest`)
+- its V, if its step can give another result each time it runs
+- a hash of its call, with each input counted in the same way, and the module that the
+  call runs counted by its implementation digest where it has one
+
+Held digests are derived anew for each value that gets a digest.
 
 Such a digest can become the content digest of the value (`Result.WithDigestOver`). For
 example, the content digest of a copy is made of the held digests of the container and
@@ -311,11 +357,11 @@ of what was known when it ended. Existing recipe attributes, span relationships,
 cache decisions, and metric attributes are unchanged. The digest does not force
 evaluation, compute file checksums, or traverse e-graph equivalence classes.
 
-The historical `ContentPreferredDigest` helper remains unchanged because core
-uses it for runtime identities such as service hostnames. Its byte layout lacks
-one recipe delimiter, and its permanent frame memo can retain an observation
-made before an input learned content. The telemetry method deliberately shares
-the recipe encoder and uses a fresh traversal memo instead. It reads each shared
+The historical `ContentPreferredDigest` helper is kept because core uses it for
+runtime identities such as service hostnames. Its byte layout lacks one recipe
+delimiter, and its permanent frame memo can retain an observation made before an
+input learned content. The telemetry method deliberately shares the recipe
+encoder and uses a fresh traversal memo instead. It reads each shared
 result's frame once per observation and hashes each distinct visited frame once;
 content digests stop recursion. Cost is proportional to the visited graph and
 literal bytes, not constant across arbitrarily large operations.
@@ -343,11 +389,12 @@ This is the normal lookup path for a new call.
 
 High-level flow:
 
-1. Derive recipe digest.
+1. Derive the call's keys (`callKeys`).
 2. Derive structural self digest and structural input refs.
 3. Try exact digest lookup first.
 4. If that misses, do structural term lookup.
-5. Filter candidates by session resource requirements.
+5. Filter candidates by session resource requirements, and by whether they have all
+   that a hit may need (`servableLocked`).
 6. Bind session ownership before returning.
 7. Normalize imported payloads before the hit escapes.
 
@@ -355,12 +402,13 @@ The actual structural lookup is in `lookupMatchForCallLocked`.
 
 ### 2. `lookupCacheForDigests`
 
-This is a digest-only lookup path.
+This is a digest-only lookup path. Loading a recipe ID uses it.
 
 It does not compute a structural term. It looks up by:
 
-- recipe digest
-- then extra digests
+- the V that the ID names, if it names one (`selectValueCandidateLocked`)
+- then recipe digest
+- then the extra digests, but for those that only find a result
 
 This is useful when the caller already has digest evidence and does not need the
 full request-term path.
@@ -373,11 +421,18 @@ It:
 
 - gathers request and response digests
 - ensures the result has a `sharedResultID`
+- gives a new result its V. If the step can give another result each time, V names
+  the run by that number (`runValue`)
 - tells the graph of the request and, when there is one, of the result's own
-  call: each gave this result, so their digests are equal, they find it, and
-  their terms have its class as output
+  call: each gave this result, so they find it, and their terms have its class as
+  output. The key of a call is in that class too if both the call and the step
+  that made the result follow from their inputs (`callCanDifferLocked`)
 
 This is the main place where fresh execution results become lookup-visible.
+
+What the calls of a new result say of other entries waits until the result has
+attached what it holds, because only then is it known whether it was computed over
+a mixed run (`runs.md`).
 
 ### 4. `teachResultIdentityLocked`
 
@@ -392,6 +447,13 @@ Typical uses:
 - a structurally equivalent hit should become addressable by the new request
   digest too
 - new extra digests learned later should merge into the same equivalence set
+
+Some hits teach nothing:
+
+- one that was found only by a digest that says nothing of what the result holds
+  (`foundOnlyLocked`)
+- one on a result that is still attaching what it holds
+- one of a session that is tainted by a mixed run
 
 ### 5. `TeachCallEquivalentToResult`
 
@@ -432,10 +494,10 @@ This reconstructs:
 - results
 - terms
 - the class of each result
+- the postings of each result that its class doesn't say, and the first of each
+  digest
 - persisted edges
 - snapshot ownership links
-
-Postings are not persisted: an imported result is found through its class.
 
 This is how the in-memory e-graph is restored after restart.
 
@@ -445,6 +507,7 @@ This removes a materialized result from the graph when ownership drains to zero.
 
 It:
 
+- takes the result out of the current entries of calls (`unindexRecipesLocked`)
 - removes the read terms the result is the target of (see "Read Index")
 - takes the entry out of the graph with its postings (`leaveGraphLocked`)
 - if no result of its class can be used any more, takes out the terms that have
@@ -467,25 +530,31 @@ names a class.
 
 `lookupMatchForDigestsLocked` does:
 
-1. the results posted under the recipe digest, in the order they were: one whose
-   value was replaced in place comes last then, and after a restart the order is by
-   number
-2. the others equal to the recipe digest, by number
+1. the results posted under the call's key, in the order they were: one whose
+   value was replaced in place comes last then, and after a restart those behind the
+   first go by number
+2. the others equal to the key, by number
 3. the results that the extra digests find, by number
 
-If the request is a simple pure recipe hit, on a result posted under the recipe:
+If the request is a simple pure key hit, on a result posted under the key:
 
 - no extra digests
 - no TTL
 - not persistable
+- no key over own names that the result isn't posted under yet (see below)
 
 then `lookupCacheForRequestLocked` takes a fast path and skips teaching the graph
 anything new. This keeps exact-hit overhead down.
 
 Each step takes the first result that the session may have (see "Session Resource
 Filtering"), and goes on to the next step only if there is none. What is equal to
-the recipe is read only if nothing posted will do, because a class can have
-thousands of results.
+the key is read only if nothing posted will do, because a class can have thousands
+of results.
+
+An input can have taken a run since it was made, and has another V then (`runs.md`).
+So a call over it has a second key, over the names that its inputs were made with.
+The lookup tries that one before all else (`lookupMatchByOwnKeyLocked`), so that
+what was asked before the input took the run is answered the same after.
 
 ### Structural Term Hits Are The Fallback
 
@@ -493,8 +562,14 @@ If exact digest lookup misses, `lookupMatchForCallLocked`:
 
 1. resolves each input digest to its eq-class
 2. misses if any input digest is still unknown
-3. finds the terms with this self digest over these classes
-4. takes the first result, by number, of the classes the terms gave
+3. finds the terms with this self digest over these classes. There are several only
+   if the call can give another result each time it runs
+4. takes the first result of the classes the terms gave: by class, the one that the
+   call gave first before the others, and then by number
+
+A class is left out if the lookup by digests already passed by one of its results
+for a lost part (`lostClassesLocked`). The other results of the class don't have
+that part either, so the call runs, and its new run is whole.
 
 ### Session Resource Filtering
 
@@ -509,20 +584,34 @@ Each step of a lookup picks one (`lookupPick`), using:
 A result that is bound to the session (`BindToSession`) comes before the others of
 its step.
 
+This filter also keeps a mixed run with the sessions that already have some of it,
+because the run requires a handle that only those sessions hold (`runs.md`).
+
+A result that the session may have is still passed by if a part of it is lost, or if
+it awaits files of its run from the remote cache (`servableLocked`).
+
 So the e-graph gives you semantic candidates, then session/resource filtering
 chooses a result that is actually usable.
 
 ### Canonical Equivalent Selection
 
 Some paths do not start from a fresh request lookup. They start from an already
-attached result or a specific result ID and need the best reusable equivalent
-for the current session.
+attached result or a specific result ID and need a result that the current session
+can be served.
 
-That is what `canonicalEquivalentSharedResultLocked` does.
+That is what `canonicalEquivalentSharedResultLocked` does. It returns:
 
-This matters because one output eq-class can have multiple materialized results.
-The cache can legitimately canonicalize from one `sharedResult` onto another
-session-compatible sibling in the same equivalence region.
+1. the result itself, if the session can be served it
+2. otherwise another result with the same V
+3. otherwise an equal result, but only if the first one would fail the call: the
+   session lacks a resource that it requires, or its attachment failed
+4. otherwise the result itself
+
+An equal result with another V comes so late because calls are named by the V of
+what they take. A call that is made again over another V can be answered with another
+run than the first time.
+
+A module that a call runs is code, so any result of its class stands for it.
 
 ## Publication In Detail
 
@@ -543,8 +632,10 @@ Important work done here:
 
 - materialize a `sharedResult`
 - preserve existing attached result when the returned value is already cache-backed
-- derive request and response structural terms
+- derive request and response structural terms, and their keys
 - collect result-call dependency refs embedded in the authoritative `ResultCall`
+- take the current entry of the call instead of the new value, if there is one that
+  can be served (`dagql/cache_current_entry.go`)
 - index the result into the e-graph
 - add exact dependency ownership edges
 - recompute required session resources
@@ -554,6 +645,12 @@ Important work done here:
 - run `attachDependencyResults`
 - sync snapshot owner leases
 - register lazy evaluation
+- bind the result to the session if it was computed over a mixed run
+  (`bindOverMixed`)
+- take a run that another entry of the call has, or give this one to entries that
+  have none (`joinRunsOfLocked`)
+
+`runs.md` describes the last two.
 
 That temporary handoff hold is important. It prevents publication races where a
 freshly published result becomes unowned before the producing waiters or direct
@@ -592,6 +689,12 @@ said to be equal:
 
 That last step is the actual congruence-closure behavior, and is what propagates
 "equivalent inputs imply equivalent outputs."
+
+That holds only for calls that follow from their inputs. If one of the two calls can
+give another result each time it runs, both terms stay, each with its own output.
+The graph says which keys came to have such terms (`TakeCollided`). An entry of
+theirs whose step hasn't run can then take the run of another (`settleGraphLocked`,
+`runs.md`).
 
 ## Read Index
 
@@ -663,10 +766,10 @@ collector only decides whether they leave the function a record
   `PassthroughHandle` (the plan reads through the result and keeps no
   answer), and otherwise a frontier read, with the answer a call at another
   commit must return. An object's answer is the class of its entry, named by
-  the entry's recipe digest, as a term names an input (a content digest or a
-  manifest digest that the entry has is a digest of the same class, so a
-  result of the class has the same answer whichever of them names it), and a
-  value's is the class named by a digest of its type and literal.
+  the entry's V, as a term names an input (a content digest or a manifest digest
+  that the entry has is a digest of the same class, so a result of the class has
+  the same answer whichever of them names it), and a value's is the class named
+  by a digest of its type and literal.
 - A call that takes a result that has a place in the plan, one a frontier read
   returned or an input of the call, and returns an object, derives a value
   from it: a step with no answer, since the plan checks what it takes, whose
@@ -687,11 +790,12 @@ collector only decides whether they leave the function a record
   the frame of the call that made it first, which names the results of that
   call.
 - A function's process names a result by the number an ID gave it, and an ID
-  is resolved to the lowest-numbered usable result of its output class, which
-  can be an older one. The reference the cache makes of such an ID keeps the
-  number it named (`ResultCallRef.named`, runtime only), and the collector looks
-  a reference up by that number first and by the resolved one second. A call that
-  hands a handle through (`HandleIdentity`, as loading a result from its ID does)
+  is resolved to another result if the session can't be served that one (see
+  [Canonical Equivalent Selection](#canonical-equivalent-selection)). The
+  reference the cache makes of such an ID keeps the number it named
+  (`ResultCallRef.named`, runtime only), and the collector looks a reference up
+  by that number first and by the resolved one second. A call that hands a handle
+  through (`HandleIdentity`, as loading a result from its ID does)
   gives the result it returns the place of the result its ID named
   (`handThrough`), and pins the function when the plan holds that result in
   another way. A slot is found by the number its ID named as well as by the
@@ -705,8 +809,8 @@ collector only decides whether they leave the function a record
   are one result are compared by what they are, so they are no hazard.
 - A call the function makes twice, with the same results taken from the same
   places, is one step. Calls that run together on a cold cache each make an
-  entry, because the cache keeps one current entry per recipe and a read made
-  through two results of one class has two recipes, so a step seen again can
+  entry, because the cache keeps one current entry per call key and a read made
+  through two results of one class can have two keys, so a step seen again can
   return another result. The step is the same when the two agree. A frontier
   read agrees when its answers are equal. A read that returned an object, a
   derivation and a handle agree when the entries are of one class of the graph
@@ -716,7 +820,7 @@ collector only decides whether they leave the function a record
   step's outputs and a handle's among the places it carries the commit, so a
   call that takes either takes it from the step. An entry that has the step's
   place already, which the cache returns for a later call (the same call made
-  again hits by its own recipe, and a call through another handle of the class
+  again hits by its own key, and a call through another handle of the class
   hits by the lowest entry of the class, which need not be the first recorded),
   is the step's. A value read twice with two answers pins the function
   (`read_differs_when_repeated`), whatever the graph says of the entries: two
@@ -759,7 +863,9 @@ collector only decides whether they leave the function a record
   pin is, so a function that finds a lookup that the session already made has
   read the lock too. A declaration of a field (`readsCovered`) covers none of it.
 - A module function keyed to its session, and one whose result is bound to its
-  session, leave no record.
+  session, leave no record. Neither does one that computed over a mixed run
+  (`runs.md`), nor one whose call took the entry of another run in place of its own
+  result, since what it read says nothing of that run.
 - A field that reads the commit from outside its inputs in a way a plan can
   state says so, and its reads are covered (`ReadMetadata.readsCovered`). The
   collector and a replay use the same test, so a plan never holds a step that
@@ -813,8 +919,8 @@ another commit finds the result before anything runs. Its field's cache key
 gives the call a manifest digest (`call.ExtraDigestLabelManifest`,
 `withManifestDigest` in `core/schema/workspace.go`). The call is found by it as
 by any other digest of its class, and it is a digest of the same class as the
-call's recipe: two reads whose files are the same are one class, whichever
-commit made them.
+call's key: two reads whose files are the same are one class, whichever commit
+made them.
 
 - The digest is a function of the selected files (each one's mode and object
   ID), of the attribute and ignore files that apply to them, and of where the
@@ -920,12 +1026,12 @@ The graph lock is taken for that brief look, and never while a step runs.
   returned: `replayReadRef` refuses that, and a record that does is not served.
   A call reports how many steps a digest answered this way as
   `ReadStepsByManifest`, summed over the plans it checked.
-- A literal in a step is the result of the cache that its recipe is, found by
-  the recipe's digest (`resultIDForCall`, a read of the graph). Nothing makes
-  a recipe again: a literal the cache does not hold fails the plan, which is
+- A literal in a step is the result of the cache that its recipe is, found as a
+  lookup of that call finds it (`resultIDForCall`, a read of the graph). Nothing
+  makes a recipe again: a literal the cache does not hold fails the plan, which is
   dropped.
 - A term answers the call when its target can be given to the call: it has
-  not expired, none of its parts is missing with no source to make it
+  not expired, no part of it is lost and it awaits no files of its run
   (`servableLocked`), the call's session has the resources it requires, and its
   value can be given. The terms of a plan are tried newest first, and a target
   that cannot be given leaves the next. An object, and a value made of results
@@ -969,7 +1075,8 @@ The remote cache moves a record between engines as digests, since the classes a
 record names mean nothing to a cache that doesn't hold them
 (`TransferredRead`: the base, the plan's digest and steps, how a call at
 another commit is given the entry, and for the call's other inputs and for each
-answer the digests of a member of its class, recipe first).
+answer the digests of its class: the V of a member first, and then the labeled
+ones).
 
 - An entry carries the records of the calls that made it
   (`TransferredValue.Reads`), so a cache that merges the entry indexes them
@@ -1057,6 +1164,7 @@ A lot of the implementation is deliberately deterministic.
 Important examples:
 
 - a digest's results come in the order that they were posted under it
+- of the classes that calls over equal inputs gave, the one given first comes first
 - of the results that are only equal to what a call names, the lowest
   `sharedResultID` comes first
 - freed eq-class numbers are taken back last freed first
@@ -1073,7 +1181,7 @@ This is not just nice-to-have polish. It makes:
 
 ### Exact Hits Are Kept Cheap
 
-The fast path for pure recipe hits avoids extra teaching work.
+The fast path for pure key hits avoids extra teaching work.
 
 ### Structural Lookup Only Happens When Inputs Are Known
 
@@ -1154,6 +1262,12 @@ That is valid. It is why `ensurePersistedHitValueLoaded` exists.
 Two results can be semantically equivalent and still not both be valid hits for
 the same session.
 
+### 6. One Recipe Can Have Several Results
+
+If a step can give another result each time it runs, results of different runs have
+the same recipe digest and different contents. To tell what a result holds, compare
+its V (`dagql.ValueDigest`) and not its recipe digest.
+
 ## Recommended Reading Order In Code
 
 If you are trying to load this implementation into your head, this order works
@@ -1175,18 +1289,22 @@ well:
    - `indexWaitResultInEgraphLocked`
    - `removeResultFromEgraphLocked`
 
-3. `dagql/cache_graph.go`
+3. `dagql/cache_value_digest.go`, and then the files that `runs.md` names
+   - call keys and value digests
+   - the runs of a step
+
+4. `dagql/cache_graph.go`
    - what the cache asks of the graph and tells it
 
-4. package `dagql/egraph`
+5. package `dagql/egraph`
    - `doc.go`
    - `graph.go`: `Teach`, `join`, `rekey`, `RemoveEntry`
 
-5. `dagql/cache_persistence_import.go`
+6. `dagql/cache_persistence_import.go`
    - `importPersistedState`
    - `ensurePersistedHitValueLoaded`
 
-6. `dagql/result_call_frame.go`
+7. `dagql/result_call_frame.go`
    - structural identity
    - content-preferred digest
 

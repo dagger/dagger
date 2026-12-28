@@ -150,6 +150,10 @@ Later, as results depend on other results, the cache recomputes transitive
 So if a container depends on a secret, and an exec depends on that container,
 the required resource handle propagates transitively.
 
+The cache also uses such handles for itself. A result that holds parts of two runs of
+one step requires a handle that starts with `dagql.mixed:`, which only the sessions
+that already have some of the result hold. `runs.md` describes these mixed runs.
+
 ## How Hits Are Filtered
 
 When the cache finds candidate results, it does not immediately return the first
