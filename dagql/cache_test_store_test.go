@@ -322,6 +322,9 @@ func (s *testStore) answers(key digest.Digest) []uint64 {
 	return found
 }
 
+// all are the store's entries.
+func (s *testStore) all() []uint64 { return slices.Sorted(maps.Keys(s.entries)) }
+
 // whole are the entries that can go to any engine: those whose files the store has, or
 // that are still to be made, and that stand on no others.
 func (s *testStore) whole() []uint64 {
@@ -336,7 +339,7 @@ func (s *testStore) whole() []uint64 {
 		}
 		return !slices.ContainsFunc(entry.below(), func(below uint64) bool { return !is(below) })
 	}
-	return slices.DeleteFunc(slices.Sorted(maps.Keys(s.entries)), func(number uint64) bool { return !is(number) })
+	return slices.DeleteFunc(s.all(), func(number uint64) bool { return !is(number) })
 }
 
 // setPart gives an entry the layers of one of its parts. The part names entries by the

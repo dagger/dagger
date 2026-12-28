@@ -469,6 +469,7 @@ func (c *Cache) persistResultEnvelope(ctx context.Context, snapshot *persistResu
 			encoding.Envelope.PersistDeclined = snapshot.persistDeclined
 			encoding.Envelope.BoundSession = snapshot.boundSession
 			encoding.Envelope.Run = snapshot.run
+			encoding.Envelope.RunOfImage = snapshot.runOfImage
 			encoding.Envelope.PendingOffers, rerr = clonePartOffers(snapshot.pendingOffers)
 		}
 	}()

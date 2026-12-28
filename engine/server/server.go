@@ -1242,6 +1242,14 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 		}
 	})
 
+	// Sessions are gone, so no call adopts another run from here. Said here
+	// and not at the cache's close, which an engine that discards its state
+	// skips.
+	if srv.engineCache != nil {
+		noted, dropped, unnamed := srv.engineCache.AdoptionCounts()
+		slog.Info("dagql cache adoptions", "adoptionsNoted", noted, "adoptionsDropped", dropped, "adoptionsUnnamed", unnamed)
+	}
+
 	// Sessions are gone, and their stores' ends final: forwarders still
 	// publishing to Cloud get one Cloud bound to finish, then stop,
 	// releasing their stores.

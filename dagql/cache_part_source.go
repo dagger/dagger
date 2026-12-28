@@ -194,10 +194,17 @@ func (c *Cache) partFactsLocked(row *sharedResult) partSourceFacts {
 // This collector deliberately does not call or change ordinary early-return
 // lookup helpers. Every route is collected before availability is ranked.
 func (c *Cache) collectPartCandidatesLocked(receiver *sharedResult, l partLookup, sessionID string) []partCandidate {
-	return c.collectPartCandidatesWithAdmissionLocked(receiver, l, func(row *sharedResult) bool { return c.sessionSatisfiesResourceRequirementsLocked(sessionID, row) })
+	// The rows the receiver keeps (cache_row_holds.go) stay its sources past
+	// their expiry.
+	return c.collectPartCandidatesWithAdmissionLocked(receiver, l, func(row *sharedResult) bool {
+		return c.sessionSatisfiesResourceRequirementsLocked(sessionID, row)
+	}, receiver.keepsLocked()...)
 }
 
-func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult, l partLookup, allowed func(*sharedResult) bool) []partCandidate {
+// collectPartCandidatesWithAdmissionLocked returns the rows that may supply
+// receiver's parts, of those allowed. kept are sources whose expiry doesn't
+// count.
+func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult, l partLookup, allowed func(*sharedResult) bool, kept ...*sharedResult) []partCandidate {
 	now := c.clockNow().Unix()
 	seen := map[sharedResultID]bool{}
 	out := []partCandidate{}
@@ -215,7 +222,7 @@ func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult,
 		if row != receiver && sameValueOnly && !c.sharesClassLocked(receiver.id, row.id) {
 			return
 		}
-		if row != receiver && row.expiresAtUnix != 0 && row.expiresAtUnix <= now {
+		if row != receiver && !slices.Contains(kept, row) && row.expiresAtUnix != 0 && row.expiresAtUnix <= now {
 			return
 		}
 		if row != receiver && mixedBeyond(row, receiver) {
@@ -228,6 +235,9 @@ func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult,
 		out = append(out, partCandidate{row: row, route: route})
 	}
 	add(receiver, CacheHitRouteRecipe)
+	for _, row := range kept {
+		add(row, CacheHitRouteDigest)
+	}
 	// An entry that took a run (cache_run_adoption.go) has its parts from the
 	// entries of that value, which no digest or term of its own call need
 	// reach.

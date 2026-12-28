@@ -9,7 +9,6 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
-	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/session/secrets"
@@ -197,12 +196,12 @@ func (e settleEngine) upload(t *testing.T, roots ...dagql.AnyResult) dagql.Value
 	return bundle
 }
 
-// receive has e merge what a store holds of roots, all of which from sent it, and
-// returns e's entry of the first.
+// receive has e merge what a store holds of roots, all of which from sent it, with what
+// its execs made, and returns e's entry of the first.
 func (e settleEngine) receive(t *testing.T, from settleEngine, roots ...dagql.AnyResult) dagql.ObjectResult[*Container] {
 	t.Helper()
 	bundle, _ := from.export(t, nil, roots...)
-	return e.merge(t, protocoltest.Download(bundle))
+	return e.merge(t, downloadWithExecs(bundle))
 }
 
 // merge has e merge a store's bundle, and returns e's entry of its first root.
@@ -451,7 +450,7 @@ func TestContainerStepStandsOnASettledParent(t *testing.T) {
 		require.NoError(t, d.cache.EvaluateParts(d.ctx, dx, ContainerPartFS, ContainerPartExecMeta))
 		a.receive(t, d, dx)
 		ax, answered := a.held(t, "withExec", a.base, false)
-		require.True(t, answered, "a holds d's run of x, with none of its bytes")
+		require.True(t, answered, "a holds d's run of x, and has downloaded none of it")
 		require.Contains(t, a.env(t, a.withEnvFile(t, ax)), "VAR=a")
 		require.True(t, dagql.HasPendingLazyEvaluation(ax), "x's parts stay where they are")
 	})

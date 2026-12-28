@@ -199,13 +199,14 @@ type keptRecordInputs struct {
 	BoundSession    SessionResourceHandle
 	HasRun          bool
 	Run             RunName
+	RunOfImage      bool
 	Offers          uint64
 }
 
 // recordInputsPrint fingerprints keptRecordInputs. Offers are rare, and
 // fingerprinted by their JSON when there are any.
-func recordInputsPrint(seed maphash.Seed, persistDeclined bool, boundSession SessionResourceHandle, run *RunName, offers []PersistedPartOffer) (uint64, error) {
-	in := keptRecordInputs{PersistDeclined: persistDeclined, BoundSession: boundSession}
+func recordInputsPrint(seed maphash.Seed, persistDeclined bool, boundSession SessionResourceHandle, run *RunName, runOfImage bool, offers []PersistedPartOffer) (uint64, error) {
+	in := keptRecordInputs{PersistDeclined: persistDeclined, BoundSession: boundSession, RunOfImage: runOfImage}
 	if run != nil {
 		in.HasRun, in.Run = true, *run
 	}

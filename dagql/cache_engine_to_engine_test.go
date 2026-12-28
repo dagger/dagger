@@ -36,6 +36,9 @@ import (
 // as it lands, as it is for a record that comes without its parts. And it goes with steps
 // that follow from their inputs, whose Vs are their keys, and with steps that can differ,
 // whose Vs name their runs.
+//
+// A run whose file no store offers is the exception: the engine has its record, but its call
+// misses, and the engine doesn't save it.
 func TestEngineToEngine(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -91,6 +94,9 @@ type relayed struct {
 	opened func(*testing.T, *relayEngine)
 	// looked, if set, checks more of an engine that looked the calls up.
 	looked func(*testing.T, *relayEngine)
+	// file says that the root is of a run that made a file. The store then answers its call
+	// only while it offers the file.
+	file bool
 	// known, if set, are roots that a receiving engine gets first. The bundle after it
 	// has held rows for them and what is below them.
 	known []uint64
@@ -119,13 +125,23 @@ func (sent *relayed) receive(t *testing.T, deferred bool) {
 		}
 		return e, results
 	}
-	lookUp := func(t *testing.T, e *relayEngine) (results []AnyResult) {
+	// answers reports whether an engine that got the roots from store answers their calls.
+	answers := func(store *testStore, roots []uint64) bool {
+		return !sent.file || len(store.entry(roots[0]).offers) > 0
+	}
+	// check makes the calls on e, and checks that they hit, with the rows wanted, or that
+	// they miss.
+	check := func(t *testing.T, e *relayEngine, want relayRows, hits bool) {
+		t.Helper()
+		var results []AnyResult
 		for _, call := range sent.calls {
 			res, hit := e.lookUp(t, "test-session", call)
-			require.True(t, hit, "%s hits", call.res.cacheSharedResult().loadResultCall().Field)
+			require.Equal(t, hits, hit, "%s hits", call.res.cacheSharedResult().loadResultCall().Field)
 			results = append(results, res)
 		}
-		return results
+		if hits {
+			require.Equal(t, want, e.rows(t, results...))
+		}
 	}
 	// An engine doesn't send the parts that it was offered.
 	bare := relayRows{}
@@ -136,8 +152,9 @@ func (sent *relayed) receive(t *testing.T, deferred bool) {
 
 	t.Run("looked up", func(t *testing.T) {
 		t.Parallel()
-		e, _ := merged(t, sent.store, sent.known, sent.roots)
-		require.Equal(t, sent.want, e.rows(t, lookUp(t, e)...))
+		e, results := merged(t, sent.store, sent.known, sent.roots)
+		require.Equal(t, sent.want, e.rows(t, results...))
+		check(t, e, sent.want, answers(sent.store, sent.roots))
 		if sent.looked != nil {
 			sent.looked(t, e)
 		}
@@ -150,9 +167,11 @@ func (sent *relayed) receive(t *testing.T, deferred bool) {
 			require.True(t, row.About.Imported, "row %d is of an engine before this one", row.Ordinal)
 		}
 		store := newTestStore(t)
-		next, _ := merged(t, store, nil, store.merge(bundle))
-		require.Equal(t, bare, next.rows(t, lookUp(t, next)...))
-		require.Equal(t, sent.want, e.rows(t, lookUp(t, e)...))
+		roots := store.merge(bundle)
+		next, sentOn := merged(t, store, nil, roots)
+		require.Equal(t, bare, next.rows(t, sentOn...))
+		check(t, next, bare, answers(store, roots))
+		check(t, e, sent.want, answers(sent.store, sent.roots))
 	})
 	t.Run("saved", func(t *testing.T) {
 		t.Parallel()
@@ -163,7 +182,9 @@ func (sent *relayed) receive(t *testing.T, deferred bool) {
 		if sent.opened != nil {
 			sent.opened(t, e)
 		}
-		require.Equal(t, sent.want, e.rows(t, lookUp(t, e)...))
+		saved := answers(sent.store, sent.roots)
+		require.Equal(t, saved, e.holding(t, sent.store.entry(sent.roots[0]).v) != nil)
+		check(t, e, sent.want, saved)
 	})
 }
 
@@ -199,9 +220,18 @@ func (e *relayEngine) frame(field string, typ Typed, receiver *sharedResult) *Re
 	return frame
 }
 
-// compute runs a call of field, which returns value.
+// relayNoFile are the parts of a value whose step makes no file.
+func relayNoFile() []transferTestPart {
+	return []transferTestPart{{Part: "snapshot", State: "absent"}}
+}
+
+// compute runs a call of field, which returns value. A value that doesn't say what its parts
+// are has none: the run made no file.
 func (e *relayEngine) compute(t *testing.T, field string, receiver AnyResult, value Typed) AnyResult {
 	t.Helper()
+	if value, ok := value.(*transferTestValue); ok && value.Parts == nil {
+		value.Parts = relayNoFile()
+	}
 	var on *sharedResult
 	if receiver != nil {
 		on = receiver.cacheSharedResult()
@@ -467,7 +497,7 @@ func relayList(t *testing.T, follows bool) *relayed {
 	child := a.compute(t, "child", nil, String("child"))
 	frame := a.frame("list", DynamicResultArrayOutput{Elem: &transferTestValue{}}, nil)
 	frame.Nth, frame.Type = 2, frame.Type.Elem
-	inline, err := NewObjectResultForCall(&transferTestValue{Text: "inline", Child: rowNumber(child)}, a.srv, frame)
+	inline, err := NewObjectResultForCall(&transferTestValue{Text: "inline", Child: rowNumber(child), Parts: relayNoFile()}, a.srv, frame)
 	require.NoError(t, err)
 	list := a.compute(t, "list", nil, DynamicResultArrayOutput{Elem: &transferTestValue{}, Values: []AnyResult{item, inline}})
 	transferTestDependency(a.c, a.ctx, list, child)
@@ -535,9 +565,12 @@ func relayHeldBundle(t *testing.T, follows bool) *relayed {
 // root's record doesn't refer to the service.
 func relayOffered(t *testing.T, follows bool) (sent *relayed, a *relayEngine, root, service AnyResult) {
 	a = newRelayEngine(t, follows)
-	root = a.over(t, "root", a.compute(t, "child", nil, String("child")))
+	child := a.compute(t, "child", nil, String("child"))
+	root = a.compute(t, "root", nil, &transferTestValue{Text: "root", Child: rowNumber(child), Parts: []transferTestPart{{Part: "snapshot", State: "pending"}}})
+	transferTestDependency(a.c, a.ctx, root, child)
 	service = a.compute(t, "service", nil, String("service"))
 	sent = relay(t, a, root)
+	sent.file = !follows
 	sent.store.merge(a.upload(t, service))
 	number := sent.store.numberOf(a.c, service)
 	part := storeTestPart(1)
@@ -584,7 +617,7 @@ func relayPart(t *testing.T, follows bool) *relayed {
 	return sent
 }
 
-// The dependencies stay when the store has lost the part.
+// The dependencies stay when the store has lost the part. A run doesn't answer without it.
 func relayLostPart(t *testing.T, follows bool) *relayed {
 	sent, a, root, service := relayOffered(t, follows)
 	other := a.compute(t, "other", nil, String("other"))
@@ -690,6 +723,7 @@ func TestTwoRunsOfAStepNeverMix(t *testing.T) {
 	holder := c.session("holder")
 	require.Equal(t, "b-1", c.file(holder, held.step))
 	require.True(t, testRowName(t, holder, c.c, held.step.cacheSharedResult()).Mixed)
+	require.True(t, c.c.sessionTainted("holder"))
 	again := c.ask("holder")
 	require.Equal(t, c.id(held.step), c.id(again.step))
 	require.Equal(t, c.id(held.copied), c.id(again.copied))
@@ -697,16 +731,24 @@ func TestTwoRunsOfAStepNeverMix(t *testing.T) {
 	// Another session gets one run, whole, and nothing of what is closed leaves the engine.
 	fresh := c.read("new")
 	require.Equal(t, "b-1", fresh.run)
+	require.False(t, c.c.sessionTainted("new"))
 	for _, res := range held.results[1:] {
 		err := c.c.WithExportedValues(c.ctx, ValueSelection{Roots: []AnyResult{res}, ForStore: true}, config.RefConfig{}, func(context.Context, *ExportedValues) error { return nil })
 		require.ErrorContains(t, err, "is closed for a mixed run")
 	}
 	c.upload(store, fresh.results...)
 
-	// A new engine gets all that the store has the files of, and the step that hasn't run.
+	// A new engine gets all that the store has, with the run whose file is lost and what
+	// stands on it. None of that answers, before the engine starts again or after.
+	all := store.all()
+	require.Subset(t, all, store.whole())
+	require.Contains(t, all, store.numberOf(a.c, ofA.step))
+	require.NotContains(t, store.whole(), store.numberOf(a.c, ofA.step))
 	d := newRunsTest(t, "d", files)
-	d.merge(store, store.whole()...)
+	d.merge(store, all...)
 	require.Equal(t, "b-1", d.read("first").run)
+	d.restart("first")
+	require.Equal(t, "b-1", d.read("second").run)
 	require.Zero(t, d.steps.runs.Load())
 
 	// One that gets that step alone runs it.

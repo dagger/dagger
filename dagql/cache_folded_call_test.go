@@ -134,6 +134,8 @@ func TestAKeptFoldedCallAnswersOnlyOverItsRunOfTheReceiver(t *testing.T) {
 	file := foldedTestRun(t, ctx, producer, srv, "test-session", true, overRun(run), "file", content)
 	store.keep(roots[0], testStoreRowOf(t, producer, file, overRun(run)))
 	runs := store.merge(uploadTestBundle(t, ctx, producer, run))
+	// An engine takes a run with its files.
+	store.setPart(runs[0], storeTestPart(runs[0]))
 
 	for _, sent := range []bool{true, false} {
 		t.Run(map[bool]string{true: "the engine has that run", false: "the engine has a run of its own"}[sent], func(t *testing.T) {

@@ -39,6 +39,8 @@ type resultOwnershipChild struct {
 	result   *sharedResult
 	resultID sharedResultID
 	owner    *offerOwner
+	// kept says that res only keeps result (cache_row_holds.go).
+	kept bool
 }
 
 func (c *Cache) resultOwnershipChildrenLocked(res *sharedResult) iter.Seq[resultOwnershipChild] {
@@ -50,6 +52,11 @@ func (c *Cache) resultOwnershipChildrenLocked(res *sharedResult) iter.Seq[result
 		}
 		for _, offer := range res.partOffersLocked() {
 			if !yield(resultOwnershipChild{owner: offer.owner}) {
+				return
+			}
+		}
+		for _, kept := range res.keepsLocked() {
+			if !yield(resultOwnershipChild{result: kept, resultID: kept.id, kept: true}) {
 				return
 			}
 		}
@@ -190,6 +197,10 @@ func (c *Cache) validateOfferAttachmentLocked(res *sharedResult, address Persist
 		}
 		seen[row.id] = true
 		for child := range c.resultOwnershipChildrenLocked(row) {
+			if child.kept {
+				// It gives way (giveWayLocked).
+				continue
+			}
 			if child.owner != nil {
 				for dep := range offerOwnershipChildrenLocked(child.owner) {
 					if err := walk(dep); err != nil {
@@ -213,28 +224,29 @@ func (c *Cache) validateOfferAttachmentLocked(res *sharedResult, address Persist
 // Slot publication transfers the preparation hold. The offer goes into the
 // holding of the cache it came from, from: res's image or Cloud holding
 // (senderHoldingLocked), which the caller has noted. Callers release a refused
-// preparation and run any collection callbacks after leaving egraphMu.
-func (c *Cache) attachPartOfferLocked(res *sharedResult, from CacheID, address PersistedPartAddress, offer *partOffer) error {
+// preparation, collect what is returned and run any collection callbacks after
+// leaving egraphMu.
+func (c *Cache) attachPartOfferLocked(ctx context.Context, res *sharedResult, from CacheID, address PersistedPartAddress, offer *partOffer) (collectionQueue, error) {
 	key, err := c.validateOfferAttachmentLocked(res, address, offer)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	held := res.senderHoldingLocked(from)
 	if held == nil {
-		return fmt.Errorf("offer attachment: result %d has no holding of %q", res.id, from)
+		return nil, fmt.Errorf("offer attachment: result %d has no holding of %q", res.id, from)
 	}
 	if held.offerLocked(key) != nil {
-		return fmt.Errorf("offer attachment: occupied address %s", key)
+		return nil, fmt.Errorf("offer attachment: occupied address %s", key)
 	}
 	if offer.owner.slots != 0 {
-		return fmt.Errorf("offer attachment: owner already attached")
+		return nil, fmt.Errorf("offer attachment: owner already attached")
 	}
 	held.setOfferLocked(key, offer)
 	offer.owner.slots++
 	offer.owner.origin, offer.owner.address = res.id, address
 	res.offersStateLocked().revision++
 	c.noteSavedEntryLocked(res.id)
-	return nil
+	return c.giveWayLocked(ctx, res, offer.owner.deps)
 }
 func (c *Cache) replacePartOfferLocked(ctx context.Context, res *sharedResult, address PersistedPartAddress, offer *partOffer) (collectionQueue, error) {
 	key, err := c.validateOfferAttachmentLocked(res, address, offer)
@@ -243,7 +255,7 @@ func (c *Cache) replacePartOfferLocked(ctx context.Context, res *sharedResult, a
 	}
 	old := res.partOfferLocked(key)
 	if old == nil {
-		return nil, c.attachPartOfferLocked(res, cloudCacheID, address, offer)
+		return c.attachPartOfferLocked(ctx, res, cloudCacheID, address, offer)
 	}
 	if offer.owner != old.owner && offer.owner.slots != 0 {
 		return nil, fmt.Errorf("offer replacement: owner already attached")
@@ -255,7 +267,9 @@ func (c *Cache) replacePartOfferLocked(ctx context.Context, res *sharedResult, a
 	old.owner.slots--
 	res.offersStateLocked().revision++
 	c.noteSavedEntryLocked(res.id)
-	return c.releaseOfferOwnerLocked(ctx, old.owner)
+	queue, err := c.releaseOfferOwnerLocked(ctx, old.owner)
+	freed, giveErr := c.giveWayLocked(ctx, res, offer.owner.deps)
+	return append(queue, freed...), errors.Join(err, giveErr)
 }
 func (c *Cache) retirePartOfferLocked(ctx context.Context, res *sharedResult, address PersistedPartAddress) (collectionQueue, error) {
 	key, err := partAddressKey(address)
@@ -414,19 +428,23 @@ func IsImportedResult(result AnyResult) bool {
 	return result != nil && result.cacheSharedResult() != nil && result.cacheSharedResult().imported
 }
 
-// ownedResultIDsLocked projects ownership paths for closure-only walks. It
-// deliberately preserves duplicates; it is never a direct dependency set.
-func (c *Cache) ownedResultIDsLocked(res *sharedResult) iter.Seq[sharedResultID] {
+// savedResultIDsLocked projects the ownership a restore makes again, for the
+// save's closure: dependencies, and what offer owners own. What a row holds
+// only while the engine runs (cache_row_holds.go) is left out: a row saved
+// through it would be restored with nothing owning it. It deliberately
+// preserves duplicates; it is never a direct dependency set.
+func (c *Cache) savedResultIDsLocked(res *sharedResult) iter.Seq[sharedResultID] {
 	return func(yield func(sharedResultID) bool) {
-		for child := range c.resultOwnershipChildrenLocked(res) {
-			if child.owner != nil {
-				for dep := range offerOwnershipChildrenLocked(child.owner) {
-					if !yield(dep.id) {
-						return
-					}
-				}
-			} else if !yield(child.resultID) {
+		for _, id := range res.deps {
+			if !yield(id) {
 				return
+			}
+		}
+		for _, offer := range res.partOffersLocked() {
+			for dep := range offerOwnershipChildrenLocked(offer.owner) {
+				if !yield(dep.id) {
+					return
+				}
 			}
 		}
 	}
@@ -456,7 +474,8 @@ func (c *Cache) restoreOfferOwnersLocked(ctx context.Context) error {
 				return err
 			}
 			record.Owner = owner.record
-			if err := c.attachPartOfferLocked(res, from, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner}); err != nil {
+			// Nothing is kept yet, so nothing gives way.
+			if _, err := c.attachPartOfferLocked(ctx, res, from, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner}); err != nil {
 				return err
 			}
 		}

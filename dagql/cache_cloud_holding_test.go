@@ -41,7 +41,8 @@ func (c *Cache) testAttachPartOfferLocked(res *sharedResult, address PersistedPa
 	if res != nil {
 		res.noteCloudCopyLocked(testCloudNumber, false, 0)
 	}
-	return c.attachPartOfferLocked(res, cloudCacheID, address, offer)
+	_, err := c.attachPartOfferLocked(context.Background(), res, cloudCacheID, address, offer)
+	return err
 }
 
 // testReplacePartOfferLocked replaces res's offer at address as an offer from
@@ -62,7 +63,8 @@ func testOfferPartLocked(t *testing.T, ctx context.Context, c *Cache, res *share
 	record := PersistedPartOffer{Address: PersistedPartAddress{Part: "snapshot"}, Value: SnapshotValue{Kind: "directory"}, Owner: PersistedOfferOwner{DependencyIDs: []uint64{uint64(dependency.id)}}}
 	owner, err := c.newOfferOwnerLocked(ctx, record.Owner)
 	require.NoError(t, err)
-	require.NoError(t, c.attachPartOfferLocked(res, cloudCacheID, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner}))
+	_, err = c.attachPartOfferLocked(ctx, res, cloudCacheID, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner})
+	require.NoError(t, err)
 }
 
 // An engine's Cloud holding owns nothing. An entry the Cloud holds a copy

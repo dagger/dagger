@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	set "github.com/hashicorp/go-set/v3"
+	"github.com/opencontainers/go-digest"
 )
 
 // A mixed run is a cached answer computed from one execution of a step, served
@@ -32,18 +33,41 @@ import (
 // itself a mixed handle (bindOverMixed). A result the cache already held, which
 // such a run returned or adopted, stays as it was for its own calls, and
 // nothing says that it answers this one: no term or key, no retention edge and
-// no read record.
+// no read record. Nor does the content digest of such a run's new result, or of
+// an entry closed for a mixed run, say that another entry answers its call: the
+// digest stays in the frame. And a call whose run gave a new result of another
+// call finds that one entry, and no other of the same value (callAlone). Any new
+// result says these things only once it has attached what it holds, which can
+// show that its run computed over a mixed one.
 //
 // That a call computed over a mixed run is a fact about the call, whatever it
 // returned, and what made the call learns it (noteOverMixedCaller): the
 // resolver it was made in and, through the hook the engine sets
 // (WithOverMixedRunHook), the module function whose code made it.
 //
-// One run is not covered. The process of a withExec that calls the engine as a
-// nested client runs after withExec was published, so when one of its calls
-// computes over a mixed run, the exec's own entry does not learn it, and
-// another session that hits the exec is given its files. To cover it, the
+// A session can hold an answer over an entry whose files are not on the engine,
+// which are fetched when something reads them. So when an entry closes for a
+// mixed run, what a session given its handle did with the files can't be told,
+// and the session is tainted: everything it computes from then on is bound to
+// it, nothing it says of an entry is taught, and its calls are reported as
+// declining reuse. A step it runs for an entry that others can be served closes
+// that entry. Cache volumes it writes are saved as any session's are.
+//
+// A download that fails for good is remembered only by the demand that met it
+// (PartDemandState.exhausted), with or without any of this: a later session that
+// needs the same file tries the download again, and can fail, run the step and
+// be tainted in its turn.
+//
+// Two runs are not covered, both of a withExec that calls the engine as a
+// nested client. Its process runs after withExec was published, so when one of
+// its calls computes over a mixed run, the exec's own entry does not learn it,
+// and another session that hits the exec is given its files. To cover it, the
 // exec's entry would close, by closeMixedLocked, when its run reports the fact.
+// And where a tainted session runs the step of an entry that other sessions
+// already hold, they read the files its run made. The step's inputs are the
+// entry's own, and none of them stands on a closed entry, or its holders would
+// be tainted too, so only a nested client's calls take what that session alone
+// has into the files.
 
 const mixedHandlePrefix = "dagql.mixed:"
 
@@ -62,7 +86,7 @@ func mixedHandle(id sharedResultID) SessionResourceHandle {
 // ownMixedHandle is res's mixed handle once res has been closed, and ""
 // before. An entry closed that way requires its own handle,
 // and that is the whole mark: the entry has no byte left for a flag
-// (TestAnEntryFitsGosSizeClassOf576Bytes). Requires egraphMu.
+// (TestAnEntryFitsGosSizeClassOf480Bytes). Requires egraphMu.
 func (res *sharedResult) ownMixedHandle() SessionResourceHandle {
 	if res.requiredSessionResources == nil {
 		return ""
@@ -130,7 +154,8 @@ func (c *Cache) computedOverMixedLocked(inputs []ResultCallStructuralInputRef, d
 func (c *Cache) bindOverMixed(ctx context.Context, oc *ongoingCall, sessionID string) error {
 	res := oc.res
 	read := c.readGraph(ctx, workPublication)
-	over := oc.overMixed || mixedBeyond(res, nil)
+	// The session can have been tainted while the entry attached.
+	over := oc.overMixed || c.sessionTainted(sessionID) || mixedBeyond(res, nil)
 	read.Unlock()
 	if !over {
 		return nil
@@ -241,6 +266,9 @@ type mixedCause string
 const (
 	mixedByPart  mixedCause = "part_from_another_run"
 	mixedByRerun mixedCause = "step_run_again"
+	// mixedByTaint is a tainted session running a step for an entry others can
+	// be served (sessionTainted).
+	mixedByTaint mixedCause = "tainted_session"
 )
 
 // closedForMix is what was closed at once for a mixed run.
@@ -253,6 +281,11 @@ type closedForMix struct {
 	// retention edge.
 	count    int
 	retained []sharedResultID
+	// row and field name the entry whose parts mix, and tainted is the sessions
+	// this closing tainted (sessionTainted).
+	tainted []string
+	row     *sharedResult
+	field   string
 }
 
 // finishClosing drops the retention edges of the entries closed: no session
@@ -265,8 +298,24 @@ func (c *Cache) finishClosing(ctx context.Context, closed closedForMix) {
 		"cache", c.ReportedIdentity().ID,
 		"cause", string(closed.cause),
 		"entry", closed.entry,
+		"field", closed.field,
 		"source", closed.source,
 		"closed", closed.count)
+	if len(closed.tainted) > 0 {
+		var recipe digest.Digest
+		if frame := closed.row.loadResultCall(); frame != nil {
+			recipe, _ = frame.deriveRecipeDigest(c)
+		}
+		for _, session := range closed.tainted {
+			slog.InfoContext(ctx, "remote cache session tainted by a mixed run",
+				"cache", c.ReportedIdentity().ID,
+				"cause", string(closed.cause),
+				"entry", closed.entry,
+				"field", closed.field,
+				"recipe", recipe.String(),
+				"session", session)
+		}
+	}
 	for _, id := range closed.retained {
 		if _, _, err := c.removePersistedEdge(context.WithoutCancel(ctx), id); err != nil {
 			slog.WarnContext(ctx, "dropping the retention edge of a closed entry failed", "entry", uint64(id), "error", err)
@@ -276,9 +325,9 @@ func (c *Cache) finishClosing(ctx context.Context, closed closedForMix) {
 
 // closeMixedLocked closes row, whose parts come of more than one run for cause,
 // and everything computed from it, to the sessions that don't hold any of them.
-// sessionID is the session whose demand made it so. The caller finishes with
-// finishClosing once it has unlocked. Requires egraphMu for writing; nests
-// sessionMu.
+// sessionID is the session whose demand made it so. Where row's files mix, each
+// session given its handle is tainted. The caller finishes with finishClosing
+// once it has unlocked. Requires egraphMu for writing; nests sessionMu.
 func (c *Cache) closeMixedLocked(row *sharedResult, sessionID string, cause mixedCause) closedForMix {
 	if row.ownMixedHandle() != "" {
 		return closedForMix{}
@@ -319,19 +368,49 @@ func (c *Cache) closeMixedLocked(row *sharedResult, sessionID string, cause mixe
 		}
 	}
 
+	// A tainted session's first run of a step mixes nothing: the entry closes so
+	// that no other session is served what such a session made.
+	taints := cause != mixedByTaint
+	out.row = row
+	if frame := row.loadResultCall(); frame != nil {
+		out.field = frame.Field
+	}
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
+	give := func(session string) {
+		c.addSessionHandleLocked(session, handle)
+		if state := c.sessionLifecycle(session); taints && state != nil && state.tainted.CompareAndSwap(false, true) {
+			out.tainted = append(out.tainted, session)
+		}
+	}
 	if state := c.sessionLifecycle(sessionID); state != nil && state.lifecycle.Load()&cacheSessionReleasedBit == 0 {
-		c.addSessionHandleLocked(sessionID, handle)
+		give(sessionID)
 	}
 	for session, held := range c.sessionResultIDsBySession {
 		for id := range closed {
 			if _, found := held[id]; found {
-				c.addSessionHandleLocked(session, handle)
+				give(session)
 				break
 			}
 		}
 	}
 	out.count = len(closed)
 	return out
+}
+
+// sessionTainted reports whether sessionID was given the handle of an entry that
+// closed for a mixed run (closeMixedLocked).
+func (c *Cache) sessionTainted(sessionID string) bool {
+	if sessionID == "" || !c.anyClosedForMix.Load() {
+		return false
+	}
+	state, found := c.sessionLifecycles.Load(sessionID)
+	return found && state.(*cacheSessionLifecycle).tainted.Load()
+}
+
+// taintClosesLocked reports whether a run of row's own step by sessionID has to
+// close row first: the session is tainted, and others can be served row.
+// Requires egraphMu.
+func (c *Cache) taintClosesLocked(row *sharedResult, sessionID string) bool {
+	return c.sessionTainted(sessionID) && row.boundSession == "" && !mixedBeyond(row, nil)
 }

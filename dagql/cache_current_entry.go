@@ -134,6 +134,9 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 		queue = append(queue, more...)
 		rerr = errors.Join(rerr, err)
 	}
+	var holdsErr error
+	queue, holdsErr = c.dropRowHoldsLocked(ctx, cur, queue)
+	rerr = errors.Join(rerr, holdsErr)
 	old := replacedValue{release: cur.onRelease}
 	for _, depID := range cur.deps {
 		c.forgetDependencyEdgeLocked(cur.id, depID)
@@ -153,11 +156,13 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 		c.graph.MoveLast(egraph.EntryID(cur.id))
 	}
 	cur.merged = fresh.merged
+	// One run can have two names, which differ in the pool (RunName.Value).
+	cur.runOfImage = fresh.runOfImage || cur.runOfImage && cur.run != nil && fresh.run != nil && cur.run.Value() == fresh.run.Value()
 	cur.run = fresh.run
 	// Indexing the new value says what run it is (indexWaitResultInEgraphLocked).
 	cur.runState = entryRunNone
 	c.open.changes.Add(1)
-	delete(c.lackingParts, cur.id)
+	c.forgetLackingLocked(cur)
 	cur.value.Store(fresh.value.Load())
 	// A declined value never meets a retention edge here: its publication
 	// retires an entry that has one instead.

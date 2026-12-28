@@ -62,9 +62,11 @@ type PersistedResultEnvelope struct {
 	// (sharedResult.run): restore takes it back onto the entry. No record sent to
 	// another cache carries it here, since a bundle names a run beside the record
 	// (protocol.Row.Run).
-	Run     *RunName `json:"run,omitempty"`
-	Version int      `json:"version"`
-	Kind    string   `json:"kind"`
+	Run *RunName `json:"run,omitempty"`
+	// RunOfImage is sharedResult.runOfImage, saved beside Run.
+	RunOfImage bool   `json:"runOfImage,omitempty"`
+	Version    int    `json:"version"`
+	Kind       string `json:"kind"`
 	// TypeName identifies the GraphQL value type of object and scalar
 	// envelopes.
 	TypeName string `json:"typeName,omitempty"`

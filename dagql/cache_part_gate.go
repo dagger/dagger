@@ -30,6 +30,11 @@ type PartGateCell struct {
 	// changes; concurrent scans of one row's parts would each be refused by
 	// the others' installations and scan again, about n² scans for n parts.
 	scanMu sync.Mutex
+	// keeps is the rows the row takes parts from, which it keeps
+	// (cache_row_holds.go), and kept is how many rows keep it. Guarded by
+	// egraphMu.
+	keeps []*sharedResult
+	kept  int
 }
 
 // partGateCell returns res's part state, making it if res has none.

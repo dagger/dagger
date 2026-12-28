@@ -124,6 +124,8 @@ type CacheDebugResult struct {
 	// own: one it took from another entry, or was given by a merge
 	// (sharedResult.run).
 	Run *RunName `json:"run,omitempty"`
+	// RunOfImage says that Run is an engine image's (sharedResult.runOfImage).
+	RunOfImage bool `json:"run_of_image,omitempty"`
 }
 
 // CacheDebugCloudHolding is an engine entry's Cloud holding: the Cloud entry
@@ -1407,6 +1409,7 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 				OfferedParts:              offeredParts,
 				CloudHolding:              cloudHolding,
 				Run:                       res.run,
+				RunOfImage:                res.runOfImage,
 			}); err != nil {
 				return err
 			}

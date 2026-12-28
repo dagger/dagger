@@ -376,9 +376,26 @@ func exportExec(t *testing.T, ctx context.Context, cache *dagql.Cache, res dagql
 // in place exec sends of the bundle.
 func downloadWithOffers(bundle dagql.ValueBundle, exec int, offers ...dagql.PersistedPartOffer) dagql.ValueBundle {
 	sent := protocoltest.Download(bundle)
+	offerParts(&sent, exec, offers...)
+	return sent
+}
+
+// offerParts has a bundle offer parts of its row in place exec.
+func offerParts(sent *dagql.ValueBundle, exec int, offers ...dagql.PersistedPartOffer) {
 	for _, offer := range offers {
 		wire := dagql.WirePartOffer(offer)
 		sent.Outputs = append(sent.Outputs, dagql.TransferredOutput{Ordinal: sent.Rows[exec].Ordinal, Address: wire.Address, State: "completed", Value: &wire.Value, Chain: &wire.Chain, Owner: &wire.Owner})
+	}
+}
+
+// downloadWithExecs is what a store sends of a bundle once it has what each withExec
+// in it made that has run, as an engine uploads that after the records.
+func downloadWithExecs(bundle dagql.ValueBundle) dagql.ValueBundle {
+	sent := protocoltest.Download(bundle)
+	for i, row := range sent.Rows {
+		if row.Run != nil && row.Record.Call != nil && row.Record.Call.Field == "withExec" {
+			offerParts(&sent, i, containerTestOffer(ContainerPartFS, containerPartDirectory), containerTestOffer(ContainerPartExecMeta, containerPartSnapshot))
+		}
 	}
 	return sent
 }
@@ -483,6 +500,30 @@ func TestContainerExecRunCrossesWithAMountPending(t *testing.T) {
 	}
 }
 
+// An exec sent before its metadata ran has a record that holds its parent's
+// mounts. It copies the read-only one, and the record says so, for a store names
+// a run once it has all that the run made.
+func TestContainerExecRecordBeforeItsMetadataNamesItsCopies(t *testing.T) {
+	t.Parallel()
+	pair := newContainerExecPair(t)
+	// An export needs a saved form of the parent's operation.
+	pair.aOp.State.Parent.Self().Lazy = containerPartsTestSavedBaseOp{pair.xOp}
+
+	exported, exec := exportExec(t, pair.ctx, pair.cache, pair.a)
+	row := exported.Rows[exec]
+	var payload persistedContainerPayload
+	require.NoError(t, json.Unmarshal(row.Record.Envelope.ObjectJSON, &payload))
+	require.False(t, payload.Metadata.Consumed, "the exec's metadata hasn't run")
+	require.ElementsMatch(t, []dagql.PersistedPartAddress{{Part: ContainerPartMetadata}, {Part: ContainerPartMount("/ro")}}, row.Parts.Copied)
+	pending := map[dagql.PartKey]bool{}
+	for _, part := range row.Parts.Declared {
+		pending[part.Address.Part] = part.State == "pending"
+	}
+	for _, made := range []dagql.PartKey{ContainerPartFS, ContainerPartExecMeta} {
+		require.True(t, pending[made], "%s is still to be made", made)
+	}
+}
+
 // containerEnvTestOp is a withEnvVariable whose metadata, its whole step, can
 // be held where it is.
 type containerEnvTestOp struct {
@@ -584,19 +625,34 @@ func TestContainerMetadataStepRun(t *testing.T) {
 		require.NotEqual(t, ofA, ofB)
 	})
 
-	t.Run("computed by the saved operation once the giver is gone", func(t *testing.T) {
-		t.Parallel()
-		pair := newContainerEnvPair(t)
-		require.NoError(t, pair.cache.EvaluateParts(pair.giver, pair.a, ContainerPartMetadata))
-		ofA, ofB := pair.valueDigests(t)
-		require.Equal(t, ofA, ofB)
-		require.NoError(t, pair.cache.ReleaseSession(pair.giver, "giver"))
-		requireServedAnew(t, pair.ctx, pair.cache, pair.b)
+	// The taker keeps the entry it took the run from past that one's session.
+	// Where that entry comes to depend on the taker, the taker keeps it no
+	// longer, and it goes with its session.
+	for name, giverGone := range map[string]bool{
+		"taken from the giver's entry once its session is gone":  false,
+		"computed by the saved operation once the giver is gone": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pair := newContainerEnvPair(t)
+			require.NoError(t, pair.cache.EvaluateParts(pair.giver, pair.a, ContainerPartMetadata))
+			ofA, ofB := pair.valueDigests(t)
+			require.Equal(t, ofA, ofB)
+			if giverGone {
+				require.NoError(t, pair.cache.AddExplicitDependency(pair.ctx, pair.a, pair.b, "the giver's entry depends on the taker"))
+			}
+			require.NoError(t, pair.cache.ReleaseSession(pair.giver, "giver"))
+			requireServedAnew(t, pair.ctx, pair.cache, pair.b)
 
-		require.NoError(t, pair.cache.EvaluateParts(pair.ctx, pair.b, ContainerPartMetadata))
-		_, err := callAnew(t, pair.ctx, pair.cache, pair.b)
-		require.ErrorIs(t, err, errNotServed)
-	})
+			require.NoError(t, pair.cache.EvaluateParts(pair.ctx, pair.b, ContainerPartMetadata))
+			if giverGone {
+				_, err := callAnew(t, pair.ctx, pair.cache, pair.b)
+				require.ErrorIs(t, err, errNotServed)
+				return
+			}
+			requireServedAnew(t, pair.ctx, pair.cache, pair.b)
+		})
+	}
 }
 
 // A copy under way, which can last as long as its parent's steps, keeps

@@ -9,9 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/snapshots/config"
 )
@@ -57,7 +59,8 @@ func (w *adoptTest) keeps(res AnyResult) bool {
 }
 
 // newClosedTest is an adoptTest whose entry u, made over the input y, has been
-// closed for a mixed run. The sessions of w.ctx and second hold it.
+// closed for a mixed run. The sessions of w.ctx and second hold it, and so are
+// tainted.
 func newClosedTest(t *testing.T) (w *adoptTest, second context.Context, u AnyResult) {
 	t.Helper()
 	w = newAdoptTest(t, "")
@@ -154,6 +157,17 @@ func TestCachePartFromAnotherRunStaysOutOfTheClass(t *testing.T) {
 	_, removed, err := w.c.removePersistedEdge(w.ctx, aID)
 	require.NoError(t, err)
 	require.True(t, removed)
+	require.NotNil(t, w.c.resultsByID[aID], "those that took its run keep it")
+	// A restart restores neither keep, and nothing else holds the entry.
+	w.c.egraphMu.Lock()
+	queue, err := w.c.dropRowHoldsLocked(w.ctx, u.cacheSharedResult(), nil)
+	require.NoError(t, err)
+	queue, err = w.c.dropRowHoldsLocked(w.ctx, v.cacheSharedResult(), queue)
+	require.NoError(t, err)
+	releases, err := w.c.collectUnownedResultsLocked(w.ctx, queue)
+	w.c.egraphMu.Unlock()
+	require.NoError(t, err)
+	require.NoError(t, runOnReleaseFuncs(w.ctx, releases))
 	require.Nil(t, w.c.resultsByID[aID], "the entry that ran is gone")
 
 	require.Equal(t, "run-2", w.evaluate(u))
@@ -221,6 +235,54 @@ func TestCacheReturnedResultOverAClosedEntryIsNotTaught(t *testing.T) {
 	require.False(t, w.keeps(mine))
 }
 
+// The content digest of a result over a mixed run says of no other entry that
+// it answers the result's call, whether it comes with the result or is taught
+// later: once the session is gone, another runs the call.
+func TestCacheContentOfAResultOverAMixedRunNamesNoOtherEntry(t *testing.T) {
+	t.Parallel()
+
+	for _, later := range []bool{false, true} {
+		t.Run(fmt.Sprintf("taught later=%t", later), func(t *testing.T) {
+			t.Parallel()
+
+			w := newAdoptTest(t, "")
+			second, early := w.session("second"), w.session("early")
+			content := digest.FromString("what both hold")
+			kept := cacheTestIntCall("kept")
+			shared, err := w.c.GetOrInitCall(early, "early", w.srv, &CallRequest{ResultCall: kept.clone()}, func(context.Context) (AnyResult, error) {
+				return NewResultForCall(NewInt(1), kept.clone())
+			})
+			require.NoError(t, err)
+			require.NoError(t, w.c.TeachContentDigest(early, shared, content))
+
+			frame := cacheTestIntCall("over")
+			made := frame.clone()
+			if !later {
+				made.ExtraDigests = []call.ExtraDigest{{Label: call.ExtraDigestLabelContent, Digest: content}}
+			}
+			mine, err := w.c.GetOrInitCall(second, "second", w.srv, &CallRequest{ResultCall: frame.clone()}, func(ctx context.Context) (AnyResult, error) {
+				NoteOverMixedRun(ctx)
+				return NewResultForCall(NewInt(1), made)
+			})
+			require.NoError(t, err)
+			if later {
+				require.NoError(t, w.c.TeachContentDigest(second, mine, content))
+			}
+			id := w.id(mine)
+			cacheTestReleaseSession(t, w.c, second)
+			require.Nil(t, w.c.resultsByID[id], "the session's result is gone")
+
+			ran := false
+			_, err = w.c.GetOrInitCall(w.session("third"), "third", w.srv, &CallRequest{ResultCall: frame.clone()}, func(context.Context) (AnyResult, error) {
+				ran = true
+				return NewResultForCall(NewInt(2), frame.clone())
+			})
+			require.NoError(t, err)
+			assert.True(t, ran, "the call is not answered with the other entry")
+		})
+	}
+}
+
 // What a resolver borrowed through is read by its run: a new result of the run
 // is its session's own, and one the cache already held is left to its calls.
 func TestCacheResultBorrowedThroughAClosedEntryIsTheSessionsOwn(t *testing.T) {
@@ -276,6 +338,59 @@ func TestCacheResultHoldingAClosedEntryIsTheSessionsOwn(t *testing.T) {
 	mine := w.selectIn(w.ctx, nil, "holds")
 	require.False(t, w.keeps(mine))
 	require.NotEqual(t, w.id(mine), w.id(w.selectIn(second, nil, "holds")))
+}
+
+// The content digest that a new result comes with says that other entries answer
+// its call, but not where attaching the result shows that it holds a closed entry.
+func TestCacheContentOfAResultHoldingAClosedEntryNamesNoOtherEntry(t *testing.T) {
+	t.Parallel()
+
+	for _, holds := range []bool{false, true} {
+		t.Run(fmt.Sprintf("holds=%t", holds), func(t *testing.T) {
+			t.Parallel()
+
+			w, second, u := newClosedTest(t)
+			early, maker := w.session("early"), w.session("maker")
+			content := digest.FromString("what both hold")
+			frameOf := func(field string) *ResultCall {
+				return &ResultCall{Kind: ResultCallKindField, Type: NewResultCallType((&cacheTestObject{}).Type()), Field: field, FollowsFromInputs: true}
+			}
+			withContent := func(frame *ResultCall) *ResultCall {
+				frame.ExtraDigests = []call.ExtraDigest{{Label: call.ExtraDigestLabelContent, Digest: content}}
+				return frame
+			}
+			_, err := w.c.GetOrInitCall(early, "early", w.srv, &CallRequest{ResultCall: frameOf("kept")}, func(context.Context) (AnyResult, error) {
+				return NewResultForCall(&cacheTestObject{Value: 1}, withContent(frameOf("kept")))
+			})
+			require.NoError(t, err)
+
+			value := &cacheTestObject{Value: 1}
+			by, session := maker, "maker"
+			if holds {
+				value.dependencyResults, by, session = []AnyResult{u}, second, "second"
+				// This session was tainted by the closing. What the result
+				// holds has to bind it without that.
+				state, found := w.c.sessionLifecycles.Load("second")
+				require.True(t, found)
+				state.(*cacheSessionLifecycle).tainted.Store(false)
+			}
+			made, err := w.c.GetOrInitCall(by, session, w.srv, &CallRequest{ResultCall: frameOf("made")}, func(context.Context) (AnyResult, error) {
+				return NewResultForCall(value, withContent(frameOf("made")))
+			})
+			require.NoError(t, err)
+			id := w.id(made)
+			cacheTestReleaseSession(t, w.c, by)
+			require.False(t, w.cached(id))
+
+			ran := false
+			_, err = w.c.GetOrInitCall(w.session("third"), "third", w.srv, &CallRequest{ResultCall: frameOf("made")}, func(context.Context) (AnyResult, error) {
+				ran = true
+				return NewResultForCall(&cacheTestObject{Value: 2}, frameOf("made"))
+			})
+			require.NoError(t, err)
+			assert.Equal(t, holds, ran)
+		})
+	}
 }
 
 // An entry closed while a call over it is still being answered isn't kept when

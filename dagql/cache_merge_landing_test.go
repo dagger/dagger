@@ -3,11 +3,13 @@ package dagql
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -224,7 +226,7 @@ func landingTestExpire(c *Cache, id sharedResultID) {
 func TestMergeBacksNoReplacementWithTheOldValuesParts(t *testing.T) {
 	t.Parallel()
 	a := landingTestEngine(t, "a")
-	a.extra = true
+	a.extra = "extra"
 	ran := a.sel(a.sel(nil, "x"), "lazy")
 	a.evaluate(ran)
 	bundle := exportTestBundle(t, a.ctx, a.c, ran)
@@ -236,6 +238,52 @@ func TestMergeBacksNoReplacementWithTheOldValuesParts(t *testing.T) {
 	landed := landingTestMerge(t, a.ctx, a.c, landingTestFromCloud(t, bundle, ran, true))
 	require.Equal(t, number, landed[number])
 	require.Equal(t, entryAdopted, landingTestEntry(t, a.c, number).state)
+}
+
+// While a replacement releases the old value, the entry still has that value's
+// settled parts, and they back nothing of the record's: what was read out of
+// the run answers no call in that time either.
+func TestAReplacementWithoutItsFilesAnswersNoCallWhileTheOldValueIsReleased(t *testing.T) {
+	t.Parallel()
+	a := landingTestEngine(t, "a")
+	ran := a.sel(a.sel(nil, "x"), "lazy")
+	a.evaluate(ran)
+	read := a.sel(ran, "made")
+	bundle := landingTestFromCloud(t, exportTestBundle(t, a.ctx, a.c, read), ran, false)
+	number, readNumber := a.id(ran), a.id(read)
+	frame, err := read.ResultCall()
+	require.NoError(t, err)
+	cacheTestReleaseSession(t, a.c, a.ctx)
+	// The record brings what was read out of the run, so nothing on the engine
+	// uses the entry it replaces.
+	_, removed, err := a.c.removePersistedEdge(a.ctx, readNumber)
+	require.NoError(t, err)
+	require.True(t, removed)
+	landingTestExpire(a.c, number)
+
+	releasing, release := make(chan struct{}), make(chan struct{})
+	a.c.egraphMu.Lock()
+	a.c.resultsByID[number].onRelease = func(context.Context) error {
+		close(releasing)
+		<-release
+		return nil
+	}
+	a.c.egraphMu.Unlock()
+	merged := make(chan error, 1)
+	go func() {
+		_, err := a.c.MergeValues(a.ctx, CloudCacheID, protocoltest.Download(bundle))
+		merged <- err
+	}()
+	<-releasing
+
+	ctx, cancel := context.WithTimeout(a.session("meanwhile"), 10*time.Second)
+	defer cancel()
+	missed := errors.New("the call missed")
+	_, err = a.c.GetOrInitCall(ctx, "meanwhile", a.srv, &CallRequest{ResultCall: frame},
+		func(context.Context) (AnyResult, error) { return nil, missed })
+	close(release)
+	require.ErrorIs(t, err, missed)
+	require.NoError(t, <-merged)
 }
 
 // A record of another run is installed over no run, expired as it may be: in

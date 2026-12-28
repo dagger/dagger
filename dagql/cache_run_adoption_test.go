@@ -19,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vektah/gqlparser/v2/ast"
 
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine"
 )
 
@@ -249,12 +251,14 @@ type adoptTest struct {
 	// in the next call of step or pass.
 	during     func()
 	duringStep func()
-	// extra gives the values of lazy a second part.
-	extra bool
+	// extra, if set, names a second part of the values of lazy.
+	extra string
 	// saved gives the values of lazy a saved operation.
 	saved  bool
 	reads  atomic.Int64
 	passes atomic.Int64
+	// calls counts the calls of lazy that ran.
+	calls atomic.Int32
 }
 
 func newAdoptTest(t *testing.T, path string) *adoptTest {
@@ -273,6 +277,7 @@ func newAdoptTest(t *testing.T, path string) *adoptTest {
 		return &adoptTestValue{partTestValue: partTestValue{Name: "value", Parts: map[string]partTestState{"snapshot": {}}}, steps: w.steps}
 	}
 	lazy := func(ctx context.Context) (ObjectResult[*adoptTestValue], error) {
+		w.calls.Add(1)
 		if during := w.during; during != nil {
 			w.during = nil
 			during()
@@ -283,8 +288,8 @@ func newAdoptTest(t *testing.T, path string) *adoptTest {
 			adoptTestSaved.Store(made.Name, w.steps)
 			w.t.Cleanup(func() { adoptTestSaved.Delete(made.Name) })
 		}
-		if w.extra {
-			made.Parts["extra"] = partTestState{}
+		if w.extra != "" {
+			made.Parts[w.extra] = partTestState{}
 		}
 		if w.ran {
 			made.run(made.pending()...)
@@ -897,6 +902,7 @@ func TestCacheEntryTakesARunItMayHold(t *testing.T) {
 
 	w.equate()
 	w.equate("y", "z")
+	require.EqualValues(t, w.id(b), landingTestEntry(t, w.c, w.id(u)).run.Number)
 	require.Equal(t, "run-2", w.evaluate(u))
 	require.EqualValues(t, 2, w.steps.runs.Load())
 }
@@ -1041,6 +1047,74 @@ func TestCacheRunsKeepTheirValuesAcrossAnUpgrade(t *testing.T) {
 	}
 }
 
+// An entry that is named anew while it attaches keeps that name in the graph,
+// though what its calls say of other entries is taught only after.
+func TestCacheEntryRenamedAsItAttachesKeepsItsName(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	w.evaluate(w.made(w.ctx, "x"))
+	u := w.made(w.ctx, "y")
+	frame := cacheTestIntCall("over-u", call.ExtraDigest{Label: call.ExtraDigestLabelContent, Digest: digest.FromString("what it gave")})
+	frame.Receiver = w.arg(u)
+	var was digest.Digest
+	made, err := w.c.GetOrInitCall(w.ctx, "test-session", w.srv, &CallRequest{ResultCall: frame.clone()}, func(context.Context) (AnyResult, error) {
+		return NewResultForCall(&attachHookValue{Int: NewInt(1), hook: func(self AnyResult) {
+			was = heldRowTestV(t, w.c, self)
+			w.equate()
+			// The next call names what is above u anew.
+			w.sel(nil, "x")
+		}}, frame.clone())
+	})
+	require.NoError(t, err)
+	require.Equal(t, entryAdopted, landingTestEntry(t, w.c, w.id(u)).state)
+
+	named := heldRowTestV(t, w.c, made)
+	require.NotEqual(t, was, named)
+	w.c.egraphMu.RLock()
+	defer w.c.egraphMu.RUnlock()
+	require.Equal(t, named, w.c.graph.Value(egraph.EntryID(w.id(made))))
+}
+
+// So does an entry that takes a run once the first of its calls has said what is
+// equal to it.
+func TestCacheEntryThatTakesARunByWhatItsCallSaysKeepsItsName(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	ran := w.made(w.ctx, "x")
+	w.evaluate(ran)
+	x, y := w.sel(nil, "x"), w.sel(nil, "y")
+	// The call over y names a digest of x's content and one of y's, neither of
+	// which the cache knows as the call misses.
+	ofX, ofY := digest.FromString("what x holds"), digest.FromString("what y holds")
+	made, err := ran.ResultCall()
+	require.NoError(t, err)
+	frame := made.clone()
+	frame.Receiver = w.arg(y)
+	frame.ExtraDigests = []call.ExtraDigest{
+		{Label: call.ExtraDigestLabelContent, Digest: ofX},
+		{Label: call.ExtraDigestLabelReplacedContent, Digest: ofY},
+	}
+	u, err := w.c.GetOrInitCall(w.ctx, "test-session", w.srv, &CallRequest{ResultCall: frame.clone()}, func(ctx context.Context) (AnyResult, error) {
+		require.NoError(t, w.c.TeachContentDigest(ctx, x, ofX))
+		require.NoError(t, w.c.TeachContentDigest(ctx, y, ofY))
+		return NewObjectResultForCall(&adoptTestValue{
+			partTestValue: partTestValue{Name: "value", Parts: map[string]partTestState{"snapshot": {}}},
+			steps:         w.steps,
+		}, w.srv, frame.clone())
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, w.id(ran), w.id(u))
+	require.Equal(t, entryAdopted, landingTestEntry(t, w.c, w.id(u)).state)
+
+	named := heldRowTestV(t, w.c, u)
+	require.Equal(t, heldRowTestV(t, w.c, ran), named)
+	w.c.egraphMu.RLock()
+	defer w.c.egraphMu.RUnlock()
+	require.Equal(t, named, w.c.graph.Value(egraph.EntryID(w.id(u))))
+}
+
 // An entry that ran part of its step holds a run of its own, which it keeps
 // after a restart: the rest of its parts aren't another run's.
 func TestCacheEntryThatRanPartOfItsStepTakesNoRun(t *testing.T) {
@@ -1048,7 +1122,7 @@ func TestCacheEntryThatRanPartOfItsStepTakesNoRun(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "cache.db")
 	w := newAdoptTest(t, path)
-	w.extra = true
+	w.extra = "extra"
 	a, u := w.sel(w.sel(nil, "x"), "lazy"), w.sel(w.sel(nil, "y"), "lazy")
 	require.Equal(t, "run-1", w.evaluate(a))
 	part, ok := UnwrapAs[*adoptTestValue](u)

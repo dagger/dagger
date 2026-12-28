@@ -472,7 +472,7 @@ func (row *importedResultRow) decode(seed maphash.Seed) {
 		// The fields as the saved envelope carries them, before the import
 		// moves any onto the entry. Offers that can't be fingerprinted keep
 		// 0, so the save compares the record.
-		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.BoundSession, row.env.Run, row.env.PendingOffers)
+		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.BoundSession, row.env.Run, row.env.RunOfImage, row.env.PendingOffers)
 	}
 	row.SelfPayload = nil
 	row.CallFrameJSON = ""

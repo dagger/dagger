@@ -146,8 +146,9 @@ type CacheDecision struct {
 
 	// MissUnavailableParts records that the lookup passed by a candidate
 	// because a part of its value that a demand found no source for is still
-	// incomplete: the call runs again to make it. Meaningful only for misses
-	// (Outcome executed).
+	// incomplete, or because the candidate awaits the files of a run
+	// (Cache.awaitingFiles): the call runs again to make them. Meaningful only
+	// for misses (Outcome executed).
 	MissUnavailableParts bool
 
 	// MissSawExpired records that TTL expiry eliminated at least one

@@ -899,10 +899,16 @@ const (
 	CacheMissIncompatibleCandidatesAttr = "dagger.io/cache.miss.incompatible_candidates"
 
 	// CacheMissUnavailablePartsAttr ("true", executed misses only, absent
-	// otherwise) records that a candidate result existed but was passed by
-	// because a part of its value that a demand found no source for is still
-	// incomplete: a value another engine sent without that part, whose offer
-	// of it is gone or failed. The call runs again to make the part.
+	// otherwise) records that a candidate result existed but was passed by for
+	// want of a file, which the call runs again to make. Either
+	//
+	//   - a part of the value that a demand found no source for is still
+	//     incomplete: another engine sent the value without that part, and the
+	//     offer of it is gone or failed; or
+	//   - a merged record named the run that made the value, or one below it,
+	//     and not all of the run's files have been offered. A service that keeps
+	//     the rule of protocol.Row.Run causes this only by losing a file later:
+	//     a set file's table then lists it as gone.
 	CacheMissUnavailablePartsAttr = "dagger.io/cache.miss.unavailable_parts"
 
 	// CacheMissSawExpiredAttr ("true", executed misses only, absent otherwise)

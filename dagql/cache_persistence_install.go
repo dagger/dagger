@@ -76,8 +76,8 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	persistDeclined, completedElsewhere := env.PersistDeclined, env.CompletedElsewhere
 	env.PersistDeclined, env.CompletedElsewhere = false, false
 	// The run the entry names goes onto it like the decline mark.
-	run := env.Run
-	env.Run = nil
+	run, runOfImage := env.Run, env.RunOfImage
+	env.Run, env.RunOfImage = nil, false
 	res := &sharedResult{
 		id:                    resultID,
 		imported:              env.Imported,
@@ -94,6 +94,7 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 		recordType:            internString(row.RecordType),
 		persistedEnvelope:     env,
 		run:                   run,
+		runOfImage:            runOfImage,
 		runState:              entryRun(row.RunState),
 	}
 	res.setValue(digest.Digest(row.Value))

@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -134,10 +135,21 @@ func (host *PartHost) runBody(ctx context.Context, group LazyGroupKey, parts []P
 	// Running the step again is a second execution beside what was answered
 	// under the entry's V (cache_mixed_run.go). The body publishes straight
 	// into the value, so the entry closes before it runs, whether or not it
-	// succeeds. An inline value's step is not followed: no entry holds its run.
+	// succeeds. So does it before a tainted session runs the step.
+	//
+	// An inline value's step is not followed. A value with a path is a list item
+	// that has no entry of its own (attachInlineHosts), and none has a step:
+	// only Directory, File and Container do, and no field returns a list of
+	// those without an entry for each. The types don't enforce that.
+	ownStep := !copies && len(host.path) == 0
 	var closed closedForMix
-	if !copies && len(host.path) == 0 && rerunsStepLocked(host.row) {
-		closed = c.closeMixedLocked(host.row, sessionID, mixedByRerun)
+	if ownStep {
+		switch {
+		case rerunsStepLocked(host.row):
+			closed = c.closeMixedLocked(host.row, sessionID, mixedByRerun)
+		case c.taintClosesLocked(host.row, sessionID):
+			closed = c.closeMixedLocked(host.row, sessionID, mixedByTaint)
+		}
 	}
 	c.egraphMu.Unlock()
 	c.finishClosing(ctx, closed)
@@ -147,6 +159,11 @@ func (host *PartHost) runBody(ctx context.Context, group LazyGroupKey, parts []P
 	ran := err == nil && len(host.path) == 0 && !copies
 	completed := ran && !pendingOwnRun(Result[Typed]{shared: host.row})
 	c.lockGraphForCtx(ctx, workPart)
+	// The session can have been tainted while the body ran.
+	closed = closedForMix{}
+	if ownStep && c.taintClosesLocked(host.row, sessionID) {
+		closed = c.closeMixedLocked(host.row, sessionID, mixedByTaint)
+	}
 	gate.mu.Lock()
 	current := gate.groups.get(key)
 	if current.task == token {
@@ -169,6 +186,7 @@ func (host *PartHost) runBody(ctx context.Context, group LazyGroupKey, parts []P
 		c.ranPartsLocked(ctx, host.row, completed)
 	}
 	c.egraphMu.Unlock()
+	c.finishClosing(ctx, closed)
 	return err
 }
 
@@ -178,11 +196,13 @@ func (host *PartHost) runBody(ctx context.Context, group LazyGroupKey, parts []P
 // acquired from a source gets them from its descriptor instead. Core calls it
 // from an evaluation body, before the body's output can be persisted, so its
 // lock order is the body's latch, then egraphMu.
-func (host *PartHost) AddDependencies(ctx context.Context, deps []AnyResult) error {
+func (host *PartHost) AddDependencies(ctx context.Context, deps []AnyResult) (rerr error) {
 	if host == nil || len(deps) == 0 {
 		return nil
 	}
 	c := host.cache
+	var releases []OnReleaseFunc
+	defer func() { rerr = errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), releases)) }()
 	c.lockGraphForCtx(ctx, workPart)
 	defer c.egraphMu.Unlock()
 	if _, found := c.resultsByID[host.row.id]; !found {
@@ -199,7 +219,13 @@ func (host *PartHost) AddDependencies(ctx context.Context, deps []AnyResult) err
 		}
 		depShareds = append(depShareds, depShared)
 	}
-	return c.addExplicitDependenciesLocked(ctx, host.row, depShareds, "part_dependency")
+	queue, err := c.addExplicitDependenciesLocked(ctx, host.row, depShareds, "part_dependency")
+	if len(queue) > 0 {
+		var collectErr error
+		releases, collectErr = c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
+		err = errors.Join(err, collectErr)
+	}
+	return err
 }
 
 // SetContentDigestAfterEvaluation defers output equivalence until this native

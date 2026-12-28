@@ -70,8 +70,10 @@ type capturedTransferRow struct {
 	reads []capturedRead
 	// run is the run the row's record names (capturedRunLocked), as of the
 	// same check, which is after the record's copy: a run the copy shows any
-	// of is named. A held row has none.
-	run *RunName
+	// of is named. A held row has none. runOfImage says that it is an engine
+	// image's (sharedResult.runOfImage).
+	run        *RunName
+	runOfImage bool
 }
 
 // HeldCapturedClosure protects every exact source row while storage opens and
@@ -580,6 +582,7 @@ func (capture *HeldCapturedClosure) checkCopied(copied []bool, blockRow func(*ca
 		if !row.held {
 			row.reads = c.captureOwnReadsLocked(row.shared.id, now)
 			row.run = c.capturedRunLocked(row.shared)
+			row.runOfImage = row.run != nil && row.shared.runOfImage
 		}
 	}
 	for i := range capture.selected {
@@ -1610,7 +1613,7 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		// the receiver maps (transferSenderNumbers); its references were
 		// checked against its dependencies when it was normalized
 		// (checkRecords), and every dependency is a row of the bundle.
-		value := TransferredValue{Ordinal: row.ordinal, Number: uint64(row.shared.id), Replacements: row.replacements, Record: row.transfer, ExpiresAtUnix: row.expiry, Run: row.run, Parts: row.parts, Reads: c.transferredReads(row.reads, readSteps)}
+		value := TransferredValue{Ordinal: row.ordinal, Number: uint64(row.shared.id), Replacements: row.replacements, Record: row.transfer, ExpiresAtUnix: row.expiry, Run: row.run, RunOfImage: row.runOfImage, Parts: row.parts, Reads: c.transferredReads(row.reads, readSteps)}
 		if selection.ForStore {
 			identity, err := ids.plan(row, value)
 			if err != nil {

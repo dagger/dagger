@@ -94,15 +94,15 @@ func (c *Cache) servesRunLocked(res *sharedResult) bool {
 		res.attachmentState() == resultAttachmentClean &&
 		!res.refusedPayloadLocked() &&
 		!c.resultExpiredAtLocked(res, c.clockNow().Unix()) &&
-		servableLocked(res)
+		c.servableLocked(res)
 }
 
 // adoptRunsLocked has each unrun entry of the calls like that of a term, which
 // can differ, take a run: that of the lowest-numbered of their entries that has
-// one to give and holds nothing res may not. None takes one once a part of one of
-// them has been lost: its call was run again for it (runCallForPart), and the
-// run made for that has to be its own. It returns those that took one, and only
-// joins classes. Requires egraphMu for writing.
+// one to give and holds nothing res may not, which res then keeps. None takes one
+// once a part of one of them has been lost: its call was run again for it
+// (runCallForPart), and the run made for that has to be its own. It returns those
+// that took one, and only joins classes. Requires egraphMu for writing.
 func (c *Cache) adoptRunsLocked(ctx context.Context, term egraphTermID) (adopted []*sharedResult) {
 	var sources, unrun []*sharedResult
 	// An entry is of the call that made it: the rest of the term's class are
@@ -127,8 +127,10 @@ func (c *Cache) adoptRunsLocked(ctx context.Context, term egraphTermID) (adopted
 	}
 	slices.SortFunc(sources, compareSharedResults)
 	for _, res := range unrun {
-		i := slices.IndexFunc(sources, func(source *sharedResult) bool { return requiresAll(res, source) })
+		// res keeps the entry it takes the run from.
+		i := slices.IndexFunc(sources, func(source *sharedResult) bool { return c.mayKeepLocked(res, source) })
 		if i >= 0 && c.adoptRunLocked(ctx, res, sources[i]) {
+			c.keepRowLocked(ctx, res, sources[i])
 			adopted = append(adopted, res)
 		}
 	}
@@ -166,6 +168,7 @@ func (c *Cache) adoptRunLocked(ctx context.Context, res, source *sharedResult) b
 	// sent it again.
 	res.transferRevision++
 	res.run = c.capturedRunLocked(source)
+	res.runOfImage = source.runOfImage
 	res.runState = entryAdopted
 	c.noteSavedEntryLocked(res.id)
 	c.pendingRenames = append(c.pendingRenames, res.id)
@@ -415,6 +418,13 @@ type unreportedAdoptions struct {
 	// noted counts all that were added and dropped those a full list lost,
 	// both under mu.
 	noted, dropped int
+}
+
+// AdoptionCounts is how many adoptions the cache noted for the service to hear
+// of from spans, to count against those the service applied: noted in all,
+// dropped by a full list, and unnamed, which no row has named.
+func (c *Cache) AdoptionCounts() (noted, dropped, unnamed int) {
+	return c.unreported.counts()
 }
 
 // counts is how many adoptions were noted, how many of them a full list

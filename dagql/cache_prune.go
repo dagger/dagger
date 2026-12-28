@@ -894,6 +894,11 @@ func (c *Cache) snapshotPruneStateLocked(
 			}
 			deps = append(deps, depID)
 		}
+		// A kept row is held as a dependency is, so a prune that frees this one
+		// gives it up too.
+		for _, kept := range res.keepsLocked() {
+			deps = append(deps, kept.id)
+		}
 		if len(deps) > 1 {
 			if err := sortPruneResultIDsCancelable(deps, checker); err != nil {
 				return pruneSnapshot{}, err

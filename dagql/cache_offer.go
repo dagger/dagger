@@ -360,7 +360,7 @@ func (c *Cache) offerPart(ctx context.Context, root *sharedResult, item CloudPar
 				// Both primitives validate the owner graph before any mutation.
 				next := &partOffer{layeredOffer: held, owner: owner}
 				if current == nil {
-					out.Err = c.attachPartOfferLocked(row, cloudCacheID, address, next)
+					queue, out.Err = c.attachPartOfferLocked(ctx, row, cloudCacheID, address, next)
 				} else {
 					queue, out.Err = c.replacePartOfferLocked(ctx, row, address, next)
 				}

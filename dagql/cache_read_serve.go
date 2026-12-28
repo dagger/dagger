@@ -596,7 +596,7 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 	// what a lookup passes by is not an answer: not an entry the session may
 	// not use, nor one with a part that no source can supply
 	candidate := c.servableCandidateLocked(id, c.clockNow().Unix(), nil)
-	if candidate == nil || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !servableLocked(candidate) {
+	if candidate == nil || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
 		hold.Unlock()
 		return nil, hitOrigin{}, false
 	}

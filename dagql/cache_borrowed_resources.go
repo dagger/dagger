@@ -96,9 +96,9 @@ func RequireSessionResourcesOf(ctx context.Context, results ...AnyResult) error 
 
 // requireBorrowedSessionResourcesLocked gives res a dependency on every
 // session-resource result in the closures of the results its call's
-// resolver borrowed through, so res requires what they require. Callers hold
-// the egraphMu write lock.
-func (c *Cache) requireBorrowedSessionResourcesLocked(ctx context.Context, res *sharedResult, borrowed []*sharedResult) error {
+// resolver borrowed through, so res requires what they require. Requires
+// egraphMu for writing; the caller collects what it returns.
+func (c *Cache) requireBorrowedSessionResourcesLocked(ctx context.Context, res *sharedResult, borrowed []*sharedResult) (collectionQueue, error) {
 	var resources []*sharedResult
 	seen := map[sharedResultID]bool{}
 	var walk func(*sharedResult)
@@ -123,7 +123,7 @@ func (c *Cache) requireBorrowedSessionResourcesLocked(ctx context.Context, res *
 		// A borrowed result the cache no longer holds can't say what it
 		// required: fail rather than publish a result without it.
 		if c.resultsByID[b.id] != b {
-			return fmt.Errorf("require borrowed session resources: result %d was already collected", b.id)
+			return nil, fmt.Errorf("require borrowed session resources: result %d was already collected", b.id)
 		}
 		walk(b)
 	}

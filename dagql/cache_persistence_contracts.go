@@ -40,6 +40,7 @@ type persistResultSnapshot struct {
 	persistDeclined       bool
 	boundSession          SessionResourceHandle
 	run                   *RunName
+	runOfImage            bool
 	pendingOffers         []PersistedPartOffer
 	resultID              sharedResultID
 	frame                 *ResultCall

@@ -204,6 +204,8 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.graph = egraph.Graph{}
 	c.reads = readIndex{}
 	c.resultsByID = nil
+	c.lackingParts = nil
+	c.awaitingFiles = nil
 	// persistedEdgesByResult is not released here, so it keeps its count: the
 	// edges of the results that left are deleted from it, and the map still
 	// holds the tables it grew to.

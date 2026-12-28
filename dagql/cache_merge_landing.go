@@ -535,6 +535,9 @@ func (c *Cache) decideMergeGroupLocked(names *mergeLanding, row *mergeRow, claim
 type landedParts struct {
 	pending, bytes bool
 	lacking        []string
+	// files are those of lacking that are files of the run: the record declares
+	// them pending, and they are not metadata.
+	files []string
 }
 
 // landedPartsOf reads the parts of a record from its outputs, the offers it
@@ -567,6 +570,9 @@ func landedPartsOf(outputs []CapturedCodecOutput, offers []PersistedPartOffer, c
 		}
 		if !offered[key] {
 			parts.lacking = append(parts.lacking, key)
+			if output.State == "pending" && output.Address.Part != "metadata" {
+				parts.files = append(parts.files, key)
+			}
 		}
 	}
 	return parts, nil
@@ -627,6 +633,8 @@ func carriedParts(carried *TransferredRecordParts, offers []PersistedPartOffer, 
 // offer each. Requires egraphMu for writing.
 func (c *Cache) landRunLocked(prep *valueMergePrep, row *mergeRow) {
 	res := row.res
+	// The merge notes what the entry answers once it has its dependencies and
+	// its offers (noteAwaitingLocked).
 	delete(c.lackingParts, res.id)
 	// The record may bind an entry that was here unbound.
 	c.open.changes.Add(1)
@@ -639,9 +647,9 @@ func (c *Cache) landRunLocked(prep *valueMergePrep, row *mergeRow) {
 		if len(parts.lacking) > 0 {
 			res.runState = entryAdopted
 			if c.lackingParts == nil {
-				c.lackingParts = map[sharedResultID][]string{}
+				c.lackingParts = map[sharedResultID]landedParts{}
 			}
-			c.lackingParts[res.id] = parts.lacking
+			c.lackingParts[res.id] = parts
 		} else {
 			res.runState = entryRan
 		}
@@ -655,11 +663,11 @@ func (c *Cache) landRunLocked(prep *valueMergePrep, row *mergeRow) {
 	}
 }
 
-// completeLandedRunLocked has an entry that a record installed
-// with a part of its run missing (lackingParts) give that run once offers
-// back every such part: the Cloud can send a record before it stores its
-// parts, and offer them later, with the record again or on a held row. The
-// unrun entries of its call take it then. Requires egraphMu for writing.
+// completeLandedRunLocked has an entry that a record installed with a part of
+// its run missing (lackingParts) give that run, and answer its call, once offers
+// back every such part: the service can send a record before it stores its parts,
+// and offer them later, with the record again or on a held row. The unrun entries
+// of its call take the run then. Requires egraphMu for writing.
 func (c *Cache) completeLandedRunLocked(ctx context.Context, res *sharedResult) {
 	lacking, ok := c.lackingParts[res.id]
 	// Until a replacement is finished, the entry still has the old value's
@@ -667,18 +675,87 @@ func (c *Cache) completeLandedRunLocked(ctx context.Context, res *sharedResult) 
 	if !ok || res.runState != entryAdopted || c.resultsByID[res.id] != res || res.attachmentState() == resultAttachmentOpen {
 		return
 	}
+	if unbackedPartsLocked(res, lacking.lacking) {
+		return
+	}
+	res.runState = entryRan
+	c.forgetLackingLocked(res)
+	c.noteSavedEntryLocked(res.id)
+	c.joinRunsOfLocked(ctx, res)
+}
+
+// unbackedPartsLocked reports whether one of the parts keys of res is neither
+// offered to it nor complete. Requires egraphMu.
+func unbackedPartsLocked(res *sharedResult, keys []string) bool {
 	offered := map[string]bool{}
 	for key := range res.partOffersLocked() {
 		offered[key] = true
 	}
-	complete := completePartKeysLocked(res)
-	if slices.ContainsFunc(lacking, func(key string) bool { return !offered[key] && !slices.Contains(complete, key) }) {
+	var complete []string
+	// Until a replacement is finished, the entry still has the old value's
+	// settled parts, which back nothing of the new one's.
+	if res.attachmentState() != resultAttachmentOpen {
+		complete = completePartKeysLocked(res)
+	}
+	return slices.ContainsFunc(keys, func(key string) bool { return !offered[key] && !slices.Contains(complete, key) })
+}
+
+// forgetLackingLocked records that res lacks no part of its run. Requires
+// egraphMu for writing.
+func (c *Cache) forgetLackingLocked(res *sharedResult) {
+	delete(c.lackingParts, res.id)
+	c.noteAwaitingLocked(res)
+}
+
+// noteAwaitingLocked brings awaitingFiles up to date for res, and for what
+// depends on it, after what res lacks, what it depends on or whether the image
+// holds it may have changed. A lookup passes an awaiting entry by, and what was
+// computed over it: a session that took what was read out of a run with a file
+// that isn't there to take would hold a second run of the step as soon as it
+// needed that file. So the call runs again, as on an engine that was sent no
+// record. An image has the files of its own entries at hand. Requires egraphMu
+// for writing.
+func (c *Cache) noteAwaitingLocked(res *sharedResult) {
+	if len(c.lackingParts) == 0 && len(c.awaitingFiles) == 0 {
 		return
 	}
-	delete(c.lackingParts, res.id)
-	res.runState = entryRan
-	c.noteSavedEntryLocked(res.id)
-	c.joinRunsOfLocked(ctx, res)
+	queue := []*sharedResult{res}
+	for len(queue) > 0 {
+		res, queue = queue[0], queue[1:]
+		_, was := c.awaitingFiles[res.id]
+		if was == c.awaitsFilesLocked(res) {
+			continue
+		}
+		if was {
+			delete(c.awaitingFiles, res.id)
+		} else {
+			if c.awaitingFiles == nil {
+				c.awaitingFiles = map[sharedResultID]struct{}{}
+			}
+			c.awaitingFiles[res.id] = struct{}{}
+		}
+		// A save leaves an awaiting entry out.
+		c.noteSavedEntryLocked(res.id)
+		for _, id := range res.depParents {
+			if parent := c.resultsByID[id]; parent != nil {
+				queue = append(queue, parent)
+			}
+		}
+	}
+}
+
+// awaitsFilesLocked reports whether res is one of awaitingFiles, by what it
+// lacks itself or by what its dependencies await. Requires egraphMu.
+func (c *Cache) awaitsFilesLocked(res *sharedResult) bool {
+	if parts := c.lackingParts[res.id]; len(parts.files) > 0 {
+		if res.imageHoldingLocked() == nil && unbackedPartsLocked(res, parts.files) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(res.deps, func(dep sharedResultID) bool {
+		_, awaiting := c.awaitingFiles[dep]
+		return awaiting
+	})
 }
 
 // indexLandedLocked makes the entry row installs on the current entry of its K

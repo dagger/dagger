@@ -460,6 +460,9 @@ const cacheSessionReleasedBit uint64 = 1 << 63
 // by compare-and-swap on this word.
 type cacheSessionLifecycle struct {
 	lifecycle atomic.Uint64
+	// tainted is set for good once a mixed run taints the session
+	// (sessionTainted).
+	tainted atomic.Bool
 
 	releaseMu      sync.Mutex
 	releasePlan    *cacheSessionReleasePlan
@@ -2625,6 +2628,9 @@ func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*shared
 			queue = append(queue, more...)
 			rerr = errors.Join(rerr, err)
 		}
+		var holdsErr error
+		queue, holdsErr = c.dropRowHoldsLocked(ctx, res, queue)
+		rerr = errors.Join(rerr, holdsErr)
 
 		depIDs := make([]sharedResultID, 0, len(res.deps))
 		for _, depID := range res.deps {
@@ -3274,11 +3280,21 @@ type Cache struct {
 	renames  atomic.Uint64
 	renameMu sync.Mutex
 	// lackingParts are the parts of each entry that a merged record installed
-	// with a run's name but no offer for them: the entry gives the run to no
-	// other until they are all offered (completeLandedRunLocked). It isn't
-	// saved, so after a restart such an entry stays as it is. Guarded by
-	// egraphMu.
-	lackingParts map[sharedResultID][]string
+	// with a run's name but no offer for them: until they are all offered
+	// (completeLandedRunLocked), the entry gives the run to no other. While a
+	// file of the run is among them (landedParts.files), it answers no call
+	// either, unless the engine's image holds it (awaitingFiles). It isn't
+	// saved, and nor is an entry in awaitingFiles, so a restart doesn't have
+	// that one answer. Guarded by egraphMu.
+	lackingParts map[sharedResultID]landedParts
+	// awaitingFiles are the entries a lookup passes by for want of the files
+	// of a run: each in lackingParts that lacks one and holds no image to take
+	// it from, and each that depends on one of those (noteAwaitingLocked).
+	// Guarded by egraphMu.
+	awaitingFiles map[sharedResultID]struct{}
+	// keepEdges is how many rows the cache's rows keep, all told
+	// (cache_row_holds.go). Guarded by egraphMu.
+	keepEdges int
 	// pool is Pool(), but in a test that opens a store as another release does.
 	pool                   string
 	closing                atomic.Bool
@@ -3845,6 +3861,11 @@ type sharedResult struct {
 	// runState is whether this entry, of a call that can differ, holds a run
 	// (cache_run_adoption.go). Guarded by egraphMu once indexed.
 	runState entryRun
+	// runOfImage says that run is an engine image's: an image shipped the
+	// record of a result with it, so every engine built from that image has
+	// the run's files, and no export carries them. It goes with run: a write
+	// that keeps the run keeps it (see run). Guarded by egraphMu.
+	runOfImage bool
 	// isObject is part of the immutable payload (see self).
 	isObject bool
 	// hasValue distinguishes "initialized with a nil value" from "not initialized".
@@ -4972,7 +4993,7 @@ func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sha
 	}
 	failsTheCall := !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) ||
 		res.attachmentState() == resultAttachmentFailed
-	if keepValue && !failsTheCall && servableLocked(res) && !c.resultExpiredAtLocked(res, nowUnix) {
+	if keepValue && !failsTheCall && c.servableLocked(res) && !c.resultExpiredAtLocked(res, nowUnix) {
 		return res
 	}
 
@@ -5242,7 +5263,7 @@ func (c *Cache) addExplicitDependency(ctx context.Context, parent AnyResult, dep
 // addExplicitDependencies records a retention edge from parent to each dep in
 // one egraphMu critical section, recomputing the required sets once for all
 // of them rather than once per edge.
-func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, deps []AnyResult, reason string) error {
+func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, deps []AnyResult, reason string) (rerr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -5268,6 +5289,8 @@ func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, d
 	if parentShared == nil || parentShared.id == 0 {
 		return fmt.Errorf("add explicit dependency: parent %T is not an attached result in this cache", parent)
 	}
+	var releases []OnReleaseFunc
+	defer func() { rerr = errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), releases)) }()
 	c.lockGraphFor(ctx, workDependency)
 	defer c.egraphMu.Unlock()
 
@@ -5281,7 +5304,13 @@ func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, d
 			return fmt.Errorf("add explicit dependency: dep result %d was already collected", depShared.id)
 		}
 	}
-	return c.addExplicitDependenciesLocked(ctx, parentShared, depShareds, reason)
+	queue, err := c.addExplicitDependenciesLocked(ctx, parentShared, depShareds, reason)
+	if len(queue) > 0 {
+		var collectErr error
+		releases, collectErr = c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
+		err = errors.Join(err, collectErr)
+	}
+	return err
 }
 
 func (c *Cache) addExplicitDependencyLocked(
@@ -5290,20 +5319,23 @@ func (c *Cache) addExplicitDependencyLocked(
 	depRes *sharedResult,
 	reason string,
 ) error {
-	return c.addExplicitDependenciesLocked(ctx, parentRes, []*sharedResult{depRes}, reason)
+	_, err := c.addExplicitDependenciesLocked(ctx, parentRes, []*sharedResult{depRes}, reason)
+	return err
 }
 
+// addExplicitDependenciesLocked makes each of deps a dependency of parentRes.
+// Requires egraphMu for writing; the caller collects what it returns.
 func (c *Cache) addExplicitDependenciesLocked(
 	ctx context.Context,
 	parentRes *sharedResult,
 	deps []*sharedResult,
 	reason string,
-) error {
+) (collectionQueue, error) {
 	if parentRes == nil {
-		return nil
+		return nil, nil
 	}
 	c.noteSavedEntryLocked(parentRes.id)
-	added := false
+	var added []*sharedResult
 	for _, depRes := range deps {
 		if depRes == nil || depRes.id == parentRes.id {
 			continue
@@ -5315,15 +5347,16 @@ func (c *Cache) addExplicitDependenciesLocked(
 		c.rememberDependencyEdgeLocked(parentRes, depRes)
 		c.incrementIncomingOwnershipLocked(ctx, depRes)
 		c.traceExplicitDepAdded(ctx, parentRes.id, depRes.id, reason)
-		added = true
+		added = append(added, depRes)
 	}
-	if !added {
-		return nil
+	if len(added) == 0 {
+		return nil, nil
 	}
+	queue, err := c.giveWayLocked(ctx, parentRes, added)
 
 	// Running the cascade once after all the edges keeps a result with many
 	// deps linear in them.
-	return c.recomputeRequiredUpwardLocked(parentRes)
+	return queue, errors.Join(err, c.recomputeRequiredUpwardLocked(parentRes))
 }
 
 // recomputeRequiredUpwardLocked rebuilds the stored required set of res, and of
@@ -7187,16 +7220,10 @@ func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
 		}
 		// A nil cause leaves ordinary Close unchanged.
 		c.closeErr = errors.Join(cause)
-		// The adoptions say how many the Cloud was to hear of from spans, to
-		// count against those it applied.
-		noted, dropped, waiting := c.unreported.counts()
 		slog.Info(
 			"starting dagql cache close",
 			"hasSQLDB", c.sqlDB != nil,
 			"hasPersistDB", c.pdb != nil,
-			"adoptionsNoted", noted,
-			"adoptionsDropped", dropped,
-			"adoptionsUnnamed", waiting,
 		)
 		// First: the bridge detach sets closing, which refuses every read of
 		// a record. The engine's sessions are gone by now, so their
@@ -7409,6 +7436,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	}
 	c.noteSavedEntryLocked(res.id)
 	delete(c.lackingParts, res.id)
+	delete(c.awaitingFiles, res.id)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
@@ -7901,7 +7929,9 @@ func (c *Cache) GetOrInitCall(
 	var cr callReads
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
 	if report != nil {
-		report.reuseDeclined.Store(cr.reuseDeclined)
+		// So does every call of a tainted session (cache_mixed_run.go), so that
+		// the service keeps nothing of it.
+		report.reuseDeclined.Store(cr.reuseDeclined || c.sessionTainted(sessionID))
 	}
 	var hit *CacheDecision
 	if callErr == nil {
@@ -8508,8 +8538,11 @@ func (c *Cache) getOrInitCallInner(
 	// per-invocation evidence.
 	producerReq := *req
 	producerReq.CacheEvidence = nil
+	// No other session waits on a tainted session's run, whose result is that
+	// session's own (cache_mixed_run.go).
+	shared := shareable && !c.sessionTainted(sessionID)
 	var runTelemetry RunTelemetrySource
-	if shareable {
+	if shared {
 		runTelemetry = c.beginRunTelemetry(ctx, req)
 	}
 	oc := &ongoingCall{
@@ -8556,7 +8589,7 @@ func (c *Cache) getOrInitCallInner(
 	if req.ConcurrencyKey != "" {
 		c.ongoingCalls[callConcKeys] = oc
 	}
-	if shareable {
+	if shared {
 		c.indexSharedRunLocked(oc, identity)
 	}
 
@@ -9392,15 +9425,13 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	for _, depID := range res.deps {
 		depIDs = append(depIDs, depID)
 	}
+	// Indexing can have had the row take a run and keep its donor.
+	queue, rerr := c.dropRowHoldsLocked(ctx, res, nil)
 	c.removeResultFromEgraphLocked(ctx, res)
 	res.deps = nil
 	c.dependencyEdges -= int64(len(res.depParents))
 	res.depParents = nil
 
-	var (
-		queue []*sharedResult
-		rerr  error
-	)
 	for _, depID := range depIDs {
 		c.forgetDependencyEdgeLocked(res.id, depID)
 		depRes := c.resultsByID[depID]
@@ -9806,7 +9837,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		if cur == nil {
 			break
 		}
-		if !c.resultExpiredAtLocked(cur, nowUnix) && servableLocked(cur) {
+		if !c.resultExpiredAtLocked(cur, nowUnix) && c.servableLocked(cur) {
 			// A value bound to its session is that session's own outcome,
 			// which another session's live entry doesn't stand for: it
 			// registers beside the entry, not indexed, and its session hits
@@ -9921,6 +9952,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		replacedInPlace = true
 		break
 	}
+	// A tainted session computes everything over a mixed run.
+	oc.overMixed = oc.overMixed || c.sessionTainted(sessionID)
 	// Whether the call's result is one the cache held before it, which the
 	// call returned or adopted, and computed over a mixed run for.
 	heldOverMixed := resWasCacheBacked && oc.overMixed
@@ -9944,7 +9977,12 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		)
 	}
 	resultCall := oc.res.loadResultCall()
-	var indexErr error
+	var (
+		// withheld is what the calls of a new value say of other entries
+		// (indexWaitResultInEgraphLocked).
+		withheld []*egraph.Call
+		indexErr error
+	)
 	if !leftAsHeld {
 		// A new result that declined reuse is indexed under its own recipe
 		// alone: the request's recipe and term, which another call at the same
@@ -9964,7 +10002,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		if adoptedByOwn && requestOwn != "" {
 			taughtRequest, alsoRequest = requestOwn, ""
 		}
-		indexErr = c.indexWaitResultInEgraphLocked(
+		withheld, indexErr = c.indexWaitResultInEgraphLocked(
 			ctx,
 			indexedRequest,
 			resultCall,
@@ -9999,14 +10037,15 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// (resWasCacheBacked) are owned by others and pinned by the handoff hold
 	// taken at adoption, so they are never rolled back.
 	failPartialPublication := func(cause error) error {
+		cleanupCtx := context.WithoutCancel(ctx)
 		if resWasCacheBacked {
+			releases, collectErr := c.collectUnownedResultsLocked(cleanupCtx, releaseQueue)
 			c.egraphMu.Unlock()
 			if adoptedCurrent {
-				cause = errors.Join(cause, runOnReleaseFuncs(context.WithoutCancel(ctx), []OnReleaseFunc{discardedValue}))
+				releases = append(releases, discardedValue)
 			}
-			return cause
+			return errors.Join(cause, collectErr, runOnReleaseFuncs(cleanupCtx, releases))
 		}
-		cleanupCtx := context.WithoutCancel(ctx)
 		var replacedErr error
 		if replacedInPlace {
 			// A replaced entry is rolled back like a fresh one: its retention
@@ -10060,7 +10099,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// An adopted entry holds another run's value, which was not computed with
 	// what this call's resolver borrowed.
 	if len(borrowed) > 0 && !adoptedCurrent {
-		if err := c.requireBorrowedSessionResourcesLocked(ctx, oc.res, borrowed); err != nil {
+		unkept, err := c.requireBorrowedSessionResourcesLocked(ctx, oc.res, borrowed)
+		releaseQueue = append(releaseQueue, unkept...)
+		if err != nil {
 			return failPartialPublication(err)
 		}
 	}
@@ -10076,17 +10117,19 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			c.testAfterHandoffHoldAcquired(oc)
 		}
 	}
-	var replacedReleases []OnReleaseFunc
-	if replacedInPlace {
-		// The new value's dependency edges and the handoff hold are in place:
-		// the old value's edges can go now without collecting a dependency
-		// both values share, or the entry itself.
+	var collected []OnReleaseFunc
+	if replacedInPlace || len(releaseQueue) > 0 {
 		var depErr, collectErr error
-		releaseQueue, depErr = c.releaseReplacedDependenciesLocked(ctx, replaced, releaseQueue)
-		replacedReleases, collectErr = c.collectUnownedResultsLocked(context.WithoutCancel(ctx), releaseQueue)
+		if replacedInPlace {
+			// The new value's dependency edges and the handoff hold are in
+			// place: the old value's edges can go now without collecting a
+			// dependency both values share, or the entry itself.
+			releaseQueue, depErr = c.releaseReplacedDependenciesLocked(ctx, replaced, releaseQueue)
+		}
+		collected, collectErr = c.collectUnownedResultsLocked(context.WithoutCancel(ctx), releaseQueue)
 		if err := errors.Join(depErr, collectErr); err != nil {
 			c.egraphMu.Unlock()
-			return errors.Join(err, runOnReleaseFuncs(context.WithoutCancel(ctx), replacedReleases))
+			return errors.Join(err, runOnReleaseFuncs(context.WithoutCancel(ctx), collected))
 		}
 	}
 	// A step that follows from its inputs, whose keys were derived before one
@@ -10153,12 +10196,14 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	if replacedInPlace {
 		err := errors.Join(
-			runOnReleaseFuncs(context.WithoutCancel(ctx), replacedReleases),
+			runOnReleaseFuncs(context.WithoutCancel(ctx), collected),
 			c.finishValueReplacement(context.WithoutCancel(ctx), oc.res, replaced.release),
 		)
 		if err != nil {
 			return failAttachment(err, false)
 		}
+	} else if err := runOnReleaseFuncs(context.WithoutCancel(ctx), collected); err != nil {
+		slog.WarnContext(ctx, "releasing an entry that nothing keeps any longer failed", "keeper", uint64(oc.res.id), "error", err)
 	}
 
 	// Adoption reuses the existing dependency graph. Reattaching would mutate
@@ -10201,6 +10246,16 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if !resWasCacheBacked {
 		if err := c.bindOverMixed(ctx, oc, sessionID); err != nil {
 			return failAttachment(err, errors.Is(err, ErrCacheSessionReleased))
+		}
+		if len(withheld) > 0 && !oc.overMixed {
+			c.lockGraphFor(ctx, workPublication)
+			for _, call := range withheld {
+				// The entry can have been given another V while it attached, or
+				// by the call before.
+				call.Value = cmp.Or(namedValueDigest(oc.res), call.Value)
+				c.teachGraphLocked(ctx, oc.res, call)
+			}
+			c.egraphMu.Unlock()
 		}
 	}
 	finishAttachDeps(nil)

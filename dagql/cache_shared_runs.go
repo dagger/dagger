@@ -250,9 +250,9 @@ func (c *Cache) sessionHoldsAll(sessionID string, required *set.TreeSet[SessionR
 // indexSharedRunLocked makes oc, the run of a call that takes callers of other
 // sessions, findable by its key and by its self digest. The first run to take a
 // key keeps it while it takes joins, and a run that finds its key taken stays
-// findable by its self digest alone. A run takes over the key of a run whose
-// producer's session is closing. The runs of a self digest are in the order they
-// started. callsMu must be held.
+// findable by its self digest alone. A run takes over the key of a run that is
+// its session's alone (sessionsAloneLocked). The runs of a self digest are in the
+// order they started. callsMu must be held.
 func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity) {
 	oc.sharedKey = id.key
 	oc.termSelf = id.self
@@ -263,7 +263,7 @@ func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity) {
 	if c.sharedRunsBySelf == nil {
 		c.sharedRunsBySelf = make(map[digest.Digest][]*ongoingCall)
 	}
-	if holder, taken := c.sharedRunsByKey[id.key]; !taken || holder.clientScopeLease.SessionClosing() {
+	if holder, taken := c.sharedRunsByKey[id.key]; !taken || c.sessionsAloneLocked(holder) {
 		c.sharedRunsByKey[id.key] = oc
 	}
 	c.sharedRunsBySelf[id.self] = append(c.sharedRunsBySelf[id.self], oc)
@@ -290,52 +290,58 @@ func (c *Cache) unindexSharedRunLocked(oc *ongoingCall) {
 	}
 }
 
+// sessionsAloneLocked reports whether oc, a run of a call that takes callers of
+// other sessions, takes no more of them. Its producer's session is closing: the
+// work that needs that session stops, so a call that joined the run would wait
+// for one that is likely to end in a failure. Or the session was tainted since
+// the run started, and what it makes is its own (cache_mixed_run.go). Callers
+// that joined before keep waiting. callsMu must be held.
+func (c *Cache) sessionsAloneLocked(oc *ongoingCall) bool {
+	return oc.clientScopeLease.SessionClosing() || c.sessionTainted(oc.producerSession)
+}
+
 // sharedRunIndexedLocked reports whether oc is findable in the indexes of
-// shared runs, and takes joins: a run whose producer's session is closing stays
-// in them until a live run takes its key or it ends, but takes none.
-// callsMu must be held.
+// shared runs, and takes joins: a run that is its session's alone stays in them
+// until another run takes its key or it ends, but takes none. callsMu must be
+// held.
 func (c *Cache) sharedRunIndexedLocked(oc *ongoingCall) bool {
-	return oc.sharedKey != "" && !oc.clientScopeLease.SessionClosing() &&
+	return oc.sharedKey != "" && !c.sessionsAloneLocked(oc) &&
 		slices.Contains(c.sharedRunsBySelf[oc.termSelf], oc)
 }
 
 // sharedCandidatesLocked returns the shared runs of other sessions that a call
 // of the session may join: the one with its key first, then the runs with its
-// self digest, oldest first. A run whose producer's session is closing takes no
-// more joins: the work that needs that session stops, so a call that joined it
-// would wait for a run that is likely to end in a failure. Callers that joined
-// before keep waiting. A call with no run of its self digest finds none and
-// takes no lock but callsMu. callsMu must be held.
+// self digest, oldest first. A call with no run of its self digest finds none
+// and takes no lock but callsMu. callsMu must be held.
 func (c *Cache) sharedCandidatesLocked(sessionID string, key, self digest.Digest) []sharedCandidate {
 	var cands []sharedCandidate
 	byKey := c.sharedRunsByKey[key]
-	if byKey.takesJoinFrom(sessionID) {
+	if c.takesJoinLocked(byKey, sessionID) {
 		cands = append(cands, sharedCandidate{oc: byKey})
 	}
 	// Joins by the self digest are only across sessions: within one session, such
 	// a join could make a call wait on itself where today it can't.
 	for _, oc := range c.sharedRunsBySelf[self] {
-		if oc != byKey && oc.takesJoinFrom(sessionID) {
+		if oc != byKey && c.takesJoinLocked(oc, sessionID) {
 			cands = append(cands, sharedCandidate{oc: oc, bySelf: true})
 		}
 	}
 	return cands
 }
 
-// takesJoinFrom reports whether the run takes a join from a call of the session:
-// it has not stopped taking joins, it is another session's, and its producer's
-// session is not closing. A nil run takes none. callsMu must be held.
-func (oc *ongoingCall) takesJoinFrom(sessionID string) bool {
-	return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
+// takesJoinLocked reports whether oc takes a join from a call of the session: it
+// has not stopped taking joins, it is another session's, and it is not that
+// session's alone. A nil run takes none. callsMu must be held.
+func (c *Cache) takesJoinLocked(oc *ongoingCall, sessionID string) bool {
+	return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !c.sessionsAloneLocked(oc)
 }
 
 // sharedCandidateUsableLocked reports whether a candidate that was checked is
 // still one the call may join: the run still takes joins, which it does not once
-// its producer's session began closing, and it is still indexed. callsMu must be
-// held.
+// it is its session's alone, and it is still indexed. callsMu must be held.
 func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandidate, key, self digest.Digest) bool {
 	oc := cand.oc
-	if !oc.takesJoinFrom(sessionID) {
+	if !c.takesJoinLocked(oc, sessionID) {
 		return false
 	}
 	if cand.bySelf {
@@ -818,7 +824,7 @@ func (c *Cache) SharedCallStats() SharedCallStats {
 	c.callsMu.Lock()
 	for _, runs := range c.sharedRunsBySelf {
 		for _, oc := range runs {
-			if !oc.clientScopeLease.SessionClosing() {
+			if !c.sessionsAloneLocked(oc) {
 				stats.Running++
 			}
 		}

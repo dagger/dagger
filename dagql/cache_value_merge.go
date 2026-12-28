@@ -1955,6 +1955,9 @@ type mergeRow struct {
 	// already at the same change stamp, unchanged here since: its identity
 	// and the Cloud's copy aren't taught again (unchangedCloudRowLocked).
 	unchanged bool
+	// runOfImage says that the run the row's record names is an engine
+	// image's.
+	runOfImage bool
 	// rec and deps are the record relocated to the final numbers, for an
 	// action that installs it. firstUse is set for a record installed with
 	// its payload unprepared (relocateUnpreparedRow).
@@ -2099,6 +2102,9 @@ func (c *Cache) decideMergeRowsLocked(commit *valueMergeCommit) error {
 			continue
 		}
 		row := &mergeRow{ordinal: id, value: value, plan: prep.planOf(id)}
+		// A run that the image's own bundle names is the image's, as is one a
+		// record says is (TransferredValue.RunOfImage).
+		row.runOfImage = value.Run != nil && (prep.from == imageCacheID || value.RunOfImage)
 		row.expired = value.ExpiresAtUnix != 0 && value.ExpiresAtUnix <= now
 		commit.rows = append(commit.rows, row)
 		commit.byOrdinal[id] = row
@@ -2702,7 +2708,8 @@ func compactOfferOwners(offers []PersistedPartOffer) {
 // graph is each entry's dependencies, the installed record's new ones for an
 // entry that takes one, and the owners of each entry's offers as the commit
 // leaves them (selectMergedOffersLocked): an offer admission discards, or one
-// an admitted offer replaces, adds no edge. Each bundle's own graph is
+// an admitted offer replaces, adds no edge. Nor does what a row keeps
+// (cache_row_holds.go), which gives way to an offer (giveWayLocked). Each bundle's own graph is
 // acyclic, but a kept entry's edges and a new record's can close a cycle when
 // two caches' values of the same recipes depend on each other differently
 // through explicit dependencies. A bundle that would close one is refused,
@@ -3097,6 +3104,9 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 		if len(commit.newOffers[row.res]) > 0 {
 			c.completeLandedRunLocked(ctx, row.res)
 		}
+		// The row may have installed a run whose files aren't offered, a
+		// dependency on one, or the image's holding.
+		c.noteAwaitingLocked(row.res)
 	}
 	commit.steps.done("parts")
 	var held []*sharedResult
@@ -3421,10 +3431,10 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	rec := row.rec
 	// The entry keeps the run a record of a step that can differ names, which
 	// its own records name in turn.
-	res.run = nil
+	res.run, res.runOfImage = nil, false
 	if row.canDiffer && row.value.Run != nil {
 		run := *row.value.Run
-		res.run = &run
+		res.run, res.runOfImage = &run, row.runOfImage
 	}
 	// The entry's V is what the merge landed it by (cache_merge_landing.go).
 	if row.v == row.recipe {
@@ -3630,7 +3640,9 @@ func (c *Cache) applyMergedOffersLocked(ctx context.Context, commit *valueMergeC
 				continue
 			}
 			offer.held.Owner = owner.record
-			if err := c.attachPartOfferLocked(res, commit.from, offer.held.Address, &partOffer{layeredOffer: offer, owner: owner}); err != nil {
+			freed, err := c.attachPartOfferLocked(ctx, res, commit.from, offer.held.Address, &partOffer{layeredOffer: offer, owner: owner})
+			queue = append(queue, freed...)
+			if err != nil {
 				more, releaseErr := c.releaseOfferOwnerLocked(ctx, owner)
 				queue = append(queue, more...)
 				errs = errors.Join(errs, err, releaseErr)

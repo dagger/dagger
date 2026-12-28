@@ -269,6 +269,10 @@ func (c *Cache) preparePartDependenciesLocked(receiver *sharedResult, deps []*sh
 		}
 		seen[row.id] = true
 		for child := range c.resultOwnershipChildrenLocked(row) {
+			if child.kept {
+				// It gives way (giveWayLocked).
+				continue
+			}
 			if child.owner != nil {
 				for _, dep := range child.owner.deps {
 					if err := walk(dep); err != nil {
@@ -408,9 +412,11 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 	// What an install closed for a mixed run, for once the graph lock is
 	// dropped.
 	var closed closedForMix
+	// What was kept until the receiver's new dependencies came, likewise.
+	var releases []OnReleaseFunc
 	defer func() {
 		c.finishClosing(ctx, closed)
-		rerr = errors.Join(rerr, p.release(ctx, outcome == PartInstalled))
+		rerr = errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), releases), p.release(ctx, outcome == PartInstalled))
 		if outcome == PartInstalled && c.testPartInstalled != nil {
 			c.testPartInstalled()
 		}
@@ -460,6 +466,15 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 		if mixes != "" {
 			closed = c.closeMixedLocked(row, source.sessionID, mixes)
 			closed.source = source.sourceID
+		}
+		if outcome == PartInstalled {
+			queue, err := c.giveWayLocked(ctx, row, p.deps)
+			if len(queue) > 0 {
+				var collectErr error
+				releases, collectErr = c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
+				err = errors.Join(err, collectErr)
+			}
+			rerr = errors.Join(rerr, err)
 		}
 	}()
 	if c.resultsByID[row.id] != row || !p.permit.task.active.Load() {
@@ -603,6 +618,8 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 		mixes = mixedByPart
 	case p.original != nil && p.original.again:
 		mixes = mixedByRerun
+	case p.original != nil && !p.original.copies && len(p.original.group.OutputPath) == 0 && c.taintClosesLocked(row, source.sessionID):
+		mixes = mixedByTaint
 	}
 	return &ReadyPartReceipt{cache: c, receiver: row, task: token}, PartInstalled, nil
 }

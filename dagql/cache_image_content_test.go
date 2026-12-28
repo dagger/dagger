@@ -48,7 +48,7 @@ func (f *exhaustionFixture) attachImage(t *testing.T, row AnyResult, offer Persi
 	row.cacheSharedResult().noteImageCopyLocked(1)
 	owner, err := f.cache.newOfferOwnerLocked(f.ctx, offer.Owner)
 	if err == nil {
-		err = f.cache.attachPartOfferLocked(row.cacheSharedResult(), imageCacheID, offer.Address, &partOffer{layeredOffer: f.cache.storedLayers.hold(offer), owner: owner})
+		_, err = f.cache.attachPartOfferLocked(f.ctx, row.cacheSharedResult(), imageCacheID, offer.Address, &partOffer{layeredOffer: f.cache.storedLayers.hold(offer), owner: owner})
 	}
 	f.cache.egraphMu.Unlock()
 	require.NoError(t, err)

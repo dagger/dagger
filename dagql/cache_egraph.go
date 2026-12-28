@@ -162,7 +162,7 @@ func (p *lookupPick) offerLocked(id sharedResultID) {
 			return
 		}
 	}
-	if !p.c.sessionSatisfiesResourceRequirementsLocked(p.sessionID, res) || !servableLocked(res) {
+	if !p.c.sessionSatisfiesResourceRequirementsLocked(p.sessionID, res) || !p.c.servableLocked(res) {
 		p.passed = append(p.passed, res)
 		return
 	}
@@ -367,21 +367,28 @@ func (c *Cache) takesByValue(sessionID string, values []digest.Digest) (bool, er
 	return false, fmt.Errorf("the ID holds %d values of this call, and can't say which each of its uses takes", len(values))
 }
 
-// servableLocked reports whether a lookup may return res: not while a part of
-// its value that a demand found no source for is still incomplete. A local
-// entry always has its parts or the operation that makes them; this one has
-// neither until its call runs again. Requires egraphMu.
-func servableLocked(res *sharedResult) bool {
+// servableLocked reports whether a lookup may return res: not while it awaits
+// the files of a run (awaitingFiles), nor while a part of it is lost. Requires
+// egraphMu.
+func (c *Cache) servableLocked(res *sharedResult) bool {
+	_, awaiting := c.awaitingFiles[res.id]
+	return !awaiting && !lostPartLocked(res)
+}
+
+// lostPartLocked reports whether a part of res that a demand found no source for
+// is still incomplete. A local entry always has its parts or the operation that
+// makes them; this one has neither until its call runs again. Requires egraphMu.
+func lostPartLocked(res *sharedResult) bool {
 	if len(res.unavailableParts) == 0 {
-		return true
+		return false
 	}
 	complete := completePartKeysLocked(res)
 	for key := range res.unavailableParts {
 		if !slices.Contains(complete, key) {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // lookupMatchForDigestsLocked looks a call up by its digests. It returns the
@@ -488,13 +495,13 @@ func (c *Cache) lookupMatchForCallLocked(
 }
 
 // lostClassesLocked are the classes of the results that a lookup passed by for a
-// part that no source supplies (servableLocked). An entry that holds such a
+// part that no source supplies (lostPartLocked). An entry that holds such a
 // result's value has no file of the part either, or it would have been a source,
 // so a call over equal inputs isn't answered with one: the call runs, and the
 // run that it makes is whole. Requires egraphMu.
 func (c *Cache) lostClassesLocked(passed []*sharedResult) (lost []eqClassID) {
 	for _, res := range passed {
-		if !servableLocked(res) {
+		if lostPartLocked(res) {
 			lost = append(lost, c.classOfEntryLocked(res.id))
 		}
 	}
@@ -571,7 +578,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 			ev.MissSawExpired = match.expired.any
 			ev.MissExpiredRemote = match.expired.remote
 			// Each result a miss passed by failed the session-resource
-			// filter, or has a part no source could supply.
+			// filter, or isn't servable for want of a part.
 			for _, res := range match.passed {
 				if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
 					ev.MissIncompatibleCandidates = true
@@ -620,12 +627,16 @@ func (c *Cache) lookupCacheForRequestLocked(
 	if ev := req.CacheEvidence; ev != nil {
 		ev.HitFoundOnly = foundOnly
 	}
+	// Nor does a tainted session's hit (cache_mixed_run.go), or a hit on an
+	// entry still attaching: until it has attached, it can turn out to be over a
+	// mixed run, and what is taught of it stays.
+	teachesNoIdentity := foundOnly || c.sessionTainted(sessionID) || hitRes.attachmentState() != resultAttachmentClean
 	if readOnly {
 		// A repeat hit usually finds its identity already taught: then the
 		// write path below would change nothing, and the hit is answered
 		// under the read lock too.
 		var changesNothing bool
-		if foundOnly {
+		if teachesNoIdentity {
 			changesNothing = mergeSharedResultExpiryUnix(hitRes.expiresAtUnix, persistedEdgeExpiresAtUnix) == hitRes.expiresAtUnix
 		} else {
 			changesNothing = unposted == "" &&
@@ -654,7 +665,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 	)
 	c.noteSavedEntryLocked(res.id)
 	touchSharedResultLastUsed(res, now.UnixNano())
-	if !foundOnly {
+	if !teachesNoIdentity {
 		if err := c.teachResultIdentityLocked(ctx, res, req.ResultCall, taughtKey, requestSelf, requestInputs, requestInputRefs); err != nil {
 			return nil, false, 0, false, err
 		}
@@ -973,7 +984,7 @@ func (c *Cache) TeachCallEquivalentToResult(ctx context.Context, sessionID strin
 	// What a resolver found by computing over a mixed run answers no one
 	// else's call (cache_mixed_run.go).
 	resolver, _ := ctx.Value(borrowedResultsKey{}).(*borrowedResults)
-	if resolver.sawMixed() || c.computedOverMixedLocked(term.inputRefs, nil, nil) {
+	if resolver.sawMixed() || c.sessionTainted(sessionID) || c.computedOverMixedLocked(term.inputRefs, nil, nil) {
 		return nil
 	}
 	if err := c.teachResultIdentityLocked(ctx, shared, frame, term.key, term.self, term.inputs, term.inputRefs); err != nil {
@@ -1023,6 +1034,10 @@ func (c *Cache) TeachContentDigest(ctx context.Context, res AnyResult, contentDi
 	if shared == nil || shared.id == 0 {
 		return fmt.Errorf("teach content digest: result %T is not an attached result in this cache", res)
 	}
+	// Nothing a tainted session says of an entry is taught (cache_mixed_run.go).
+	if sessionID, err := partSession(ctx); err == nil && c.sessionTainted(sessionID) {
+		return nil
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1056,9 +1071,13 @@ func (c *Cache) TeachContentDigest(ctx context.Context, res AnyResult, contentDi
 			continue
 		}
 		c.traceTeachContentDigest(ctx, shared, oldContentDigest.String(), contentDigest.String(), key.String(), term.self.String(), term.inputs, frame)
-		if err := c.teachResultIdentityLocked(ctx, shared, frame, key, term.self, term.inputs, term.inputRefs); err != nil {
-			c.egraphMu.Unlock()
-			return err
+		// The content of an entry over a mixed run names no other entry
+		// (cache_mixed_run.go): it keeps the digest in its frame alone.
+		if !mixedBeyond(shared, nil) {
+			if err := c.teachResultIdentityLocked(ctx, shared, frame, key, term.self, term.inputs, term.inputRefs); err != nil {
+				c.egraphMu.Unlock()
+				return err
+			}
 		}
 		c.storeResultCallLocked(shared, frame)
 		c.traceResultCallFrameUpdated(ctx, shared, "teach_content_digest", baseFrame, frame)
@@ -1185,8 +1204,10 @@ func (c *Cache) teachResultIdentityLocked(
 // result without a request frame is indexed as its own call alone (DeclineReuse):
 // no request finds it. entryKey is the K of the frame that res holds, or takes
 // here for a call answered with nothing, and newValue says that res has the value
-// that the call made, and didn't have one the cache held. Requires egraphMu for
-// writing.
+// that the call made, and didn't have one the cache held. Of a new value the calls
+// say here that they find res, and no more (callAlone): what they say of other
+// entries is returned, to be taught once the value has attached and is known to
+// come of no mixed run (cache_mixed_run.go). Requires egraphMu for writing.
 func (c *Cache) indexWaitResultInEgraphLocked(
 	ctx context.Context,
 	requestFrame *ResultCall,
@@ -1202,7 +1223,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	res *sharedResult,
 	entryKey digest.Digest,
 	newValue bool,
-) error {
+) (withheld []*egraph.Call, _ error) {
 	c.initEgraphLocked()
 
 	// A result that carries an ID but is no longer registered was collected
@@ -1211,7 +1232,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	// than re-publish a dead payload into the cache.
 	if res.id != 0 {
 		if _, found := c.resultsByID[res.id]; !found {
-			return fmt.Errorf("index result %d: result was already collected", res.id)
+			return nil, fmt.Errorf("index result %d: result was already collected", res.id)
 		}
 	}
 
@@ -1221,13 +1242,13 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 		own = requestFrame
 	}
 	if own == nil {
-		return nil
+		return nil, nil
 	}
 	var calls []*egraph.Call
 	if requestFrame != nil {
 		call, err := c.frameGraphCall(requestFrame, requestKey, requestSelf, requestInputs, requestInputRefs, callCanDifferLocked(requestFrame, res, own))
 		if err != nil {
-			return fmt.Errorf("index request: %w", err)
+			return nil, fmt.Errorf("index request: %w", err)
 		}
 		calls = append(calls, call)
 	}
@@ -1242,7 +1263,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 		}
 		call, err := c.frameGraphCall(responseFrame, "", resultTermSelf, resultTermInputs, resultTermInputRefs, differs)
 		if err != nil {
-			return fmt.Errorf("index response: %w", err)
+			return nil, fmt.Errorf("index response: %w", err)
 		}
 		calls = append(calls, call)
 	}
@@ -1259,7 +1280,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	if newValue {
 		value, err := indexedValue(res, own)
 		if err != nil {
-			return fmt.Errorf("index response: %w", err)
+			return nil, fmt.Errorf("index response: %w", err)
 		}
 		// Every call is of the value, and the last made it: the response's,
 		// where it isn't the request's.
@@ -1276,7 +1297,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 		// which is its K.
 		value, err := indexedValue(res, responseFrame)
 		if err != nil {
-			return fmt.Errorf("index response: %w", err)
+			return nil, fmt.Errorf("index response: %w", err)
 		}
 		calls[len(calls)-1].Key = value
 	}
@@ -1293,12 +1314,37 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 		// (cache_run_adoption.go).
 		res.runState = entryRunNone
 		c.open.changes.Add(1)
-		delete(c.lackingParts, res.id)
+		c.forgetLackingLocked(res)
 	}
 	for _, call := range calls {
+		if newValue {
+			if taught := callAlone(call, calls[len(calls)-1]); taught != nil {
+				withheld = append(withheld, call)
+				call = taught
+			}
+		}
 		c.teachGraphLocked(ctx, res, call)
 	}
-	return nil
+	return withheld, nil
+}
+
+// callAlone is what call says of the entry it gave alone, whose value the call
+// made is of: that it finds that entry. It is nil where call says no more. A
+// content digest finds other entries of equal content too, and a call that
+// returned another call's value is answered with any entry of that value.
+func callAlone(call, made *egraph.Call) *egraph.Call {
+	other := call != made && call.Key != made.Key
+	if !other && len(call.Equal) == 0 && len(call.Finds) == 0 {
+		return nil
+	}
+	alone := *call
+	alone.Equal, alone.Finds = nil, nil
+	if other {
+		// Posted under its key alone, as a call that can differ is, with no
+		// term.
+		alone.Differs, alone.Self, alone.Inputs = true, "", nil
+	}
+	return &alone
 }
 
 // indexedValue is the V of res, which holds frame. The frame's recipe digest is
