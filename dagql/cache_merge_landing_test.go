@@ -77,7 +77,7 @@ func landingTestEntry(t *testing.T, c *Cache, id sharedResultID) landedEntry {
 	defer c.egraphMu.RUnlock()
 	res := c.resultsByID[id]
 	require.NotNil(t, res, "entry %d", id)
-	return landedEntry{state: res.runState, run: savedRunLocked(res), v: namedValueDigest(res).String()}
+	return landedEntry{state: res.runState, run: res.run, v: namedValueDigest(res).String()}
 }
 
 // landingTestRunOf is the run res's own step made on w.

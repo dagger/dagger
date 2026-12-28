@@ -170,16 +170,10 @@ func (h *Hasher) Close() {
 }
 
 func (h *Hasher) DigestAndClose() string {
-	// format as a hex string; do it the efficient way rather than fmt.Sprintf
 	h.flush()
-	var hashBuf [8]byte
-	binary.BigEndian.PutUint64(hashBuf[:], h.xxh3.Sum64())
-	var hexStr [5 + 16]byte // 5 for "xxh3:" + 16 for the hex
-	hexStr[0], hexStr[1], hexStr[2], hexStr[3], hexStr[4] = 'x', 'x', 'h', '3', ':'
-	hex.Encode(hexStr[5:], hashBuf[:])
-
+	sum := h.xxh3.Sum64()
 	h.Close()
-	return string(hexStr[:])
+	return formatXXH3(sum)
 }
 
 // HashStrings returns the xxh3 digest of the concatenation of the input
@@ -191,9 +185,19 @@ func HashStrings(ins ...string) digest.Digest {
 		h.WriteString(in)
 		h.Write([]byte{0})
 	}
-
-	dgst := digest.NewDigest(XXH3, h)
+	sum := h.Sum64()
 	h.Reset()
 	hasherPool.Put(h)
-	return dgst
+	return digest.Digest(formatXXH3(sum))
+}
+
+// formatXXH3 writes sum as the XXH3 digest digest.NewDigest makes of it,
+// allocating only the string.
+func formatXXH3(sum uint64) string {
+	var hashBuf [8]byte
+	binary.BigEndian.PutUint64(hashBuf[:], sum)
+	var hexStr [5 + 16]byte // 5 for "xxh3:" + 16 for the hex
+	hexStr[0], hexStr[1], hexStr[2], hexStr[3], hexStr[4] = 'x', 'x', 'h', '3', ':'
+	hex.Encode(hexStr[5:], hashBuf[:])
+	return string(hexStr[:])
 }

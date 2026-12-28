@@ -485,6 +485,10 @@ type transferIdentityPlan struct {
 	// its module by it (keyDerivation.codeOfRef).
 	codes     map[uint64]digest.Digest
 	codeApart bool
+	// runValue is the V of the run that the row, of a step that can differ,
+	// names, and empty for any other row. It is hashed here, outside the graph
+	// lock.
+	runValue digest.Digest
 }
 
 // transferSenderNumbers maps a bundle's ordinals to its rows' sender numbers.

@@ -41,11 +41,18 @@ func (n mergeNaming) unrun() bool { return n.canDiffer && n.run == nil }
 
 // mergeIdentity is what the records of a merge that land on one entry share:
 // for a step that can differ and has run, the V of its run; else its K. A held
-// row names its own entry, and shares it with no record: held is its ordinal.
+// row names its own entry, and shares it with no record.
 type mergeIdentity struct {
-	held           uint64
 	canDiffer, ran bool
 	name           digest.Digest
+}
+
+// mergeGroup is the records of a merge that are of one value (mergeIdentity):
+// best decides where all of them land, and members are all of them where there
+// are two or more.
+type mergeGroup struct {
+	best    *mergeRow
+	members []*mergeRow
 }
 
 // mergeLanding names the rows of one decision of a merge, by ordinal.
@@ -53,14 +60,14 @@ type mergeLanding struct {
 	c      *Cache
 	commit *valueMergeCommit
 	// v is the V of each row named so far that isn't its recipe digest.
-	v map[uint64]digest.Digest
+	v []digest.Digest
 	// recipes are the recipe digests of the frames of the entries the rows
 	// land on, as far as they are read (recipeOf).
-	recipes map[uint64]digest.Digest
+	recipes []digest.Digest
 }
 
 func (l *mergeLanding) value(id uint64) digest.Digest {
-	if v, ok := l.v[id]; ok {
+	if v := l.v[id]; v != "" {
 		return v
 	}
 	if v := l.keptHeldValue(id); v != "" {
@@ -84,9 +91,8 @@ func (l *mergeLanding) keptHeldValue(id uint64) digest.Digest {
 }
 
 func (l *mergeLanding) setValue(id uint64, v digest.Digest) {
-	if v == "" || v == l.commit.prep.recipe(id) {
-		delete(l.v, id)
-		return
+	if v == l.commit.prep.recipe(id) {
+		v = ""
 	}
 	l.v[id] = v
 }
@@ -99,8 +105,7 @@ func (l *mergeLanding) apart(row *mergeRow) bool {
 		return true
 	}
 	return slices.ContainsFunc(row.plan.over, func(dep uint64) bool {
-		_, renamed := l.v[dep]
-		return renamed || l.keptHeldValue(dep) != ""
+		return l.v[dep] != "" || l.keptHeldValue(dep) != ""
 	})
 }
 
@@ -169,7 +174,7 @@ func (l *mergeLanding) inputs(row *mergeRow) ([]digest.Digest, error) {
 // land on, and one of them can hold another frame than the sender's, of the
 // same value. Requires egraphMu.
 func (l *mergeLanding) recipeOf(id uint64) (digest.Digest, error) {
-	if recipe, ok := l.recipes[id]; ok {
+	if recipe := l.recipes[id]; recipe != "" {
 		return recipe, nil
 	}
 	row := l.commit.byOrdinal[id]
@@ -245,7 +250,7 @@ func (l *mergeLanding) identity(row *mergeRow) (mergeIdentity, error) {
 		if cur := l.c.preparedHeldEntryLocked(l.commit.prep, row.ordinal); cur != nil {
 			l.setValue(row.ordinal, cur.storedValue())
 		}
-		return mergeIdentity{held: row.ordinal}, nil
+		return mergeIdentity{}, nil
 	}
 	key, err := l.key(row)
 	if err != nil {
@@ -255,7 +260,7 @@ func (l *mergeLanding) identity(row *mergeRow) (mergeIdentity, error) {
 	id := mergeIdentity{canDiffer: n.canDiffer, ran: n.run != nil, name: key}
 	switch {
 	case n.run != nil:
-		id.name = n.run.Value()
+		id.name = row.plan.runValue
 		l.setValue(row.ordinal, id.name)
 	case n.canDiffer:
 		l.setValue(row.ordinal, hashutil.HashStrings("unrun", key.String()))
@@ -312,7 +317,7 @@ func (c *Cache) mergeTargetLocked(n mergeNaming, row *mergeRow, now int64) *shar
 		}
 		return c.entryOfValueLocked(row.key, now)
 	case n.run != nil:
-		if held := c.entryOfValueLocked(n.run.Value(), now); held != nil {
+		if held := c.entryOfValueLocked(row.plan.runValue, now); held != nil {
 			return held
 		}
 		// The call's current entry gives way to an unexpired record where it
@@ -330,38 +335,27 @@ func (c *Cache) mergeTargetLocked(n mergeNaming, row *mergeRow, now int64) *shar
 // entry it lands on, what it does there, and the names it takes. It changes
 // nothing. Requires egraphMu.
 func (c *Cache) landMergeRowsLocked(commit *valueMergeCommit) error {
-	names := &mergeLanding{c: c, commit: commit, v: map[uint64]digest.Digest{}, recipes: map[uint64]digest.Digest{}}
-
-	// The records that are of one value are decided once, by their best: the
-	// first unexpired one in dependency order, or the first if all have
-	// expired. The others land on the same entry.
-	groups := make(map[uint64]mergeIdentity, len(commit.rows))
-	best := make(map[mergeIdentity]*mergeRow, len(commit.rows))
-	members := make(map[mergeIdentity][]uint64, len(commit.rows))
-	for _, row := range commit.rows {
-		id, err := names.identity(row)
-		if err != nil {
-			return err
-		}
-		groups[row.ordinal] = id
-		members[id] = append(members[id], row.ordinal)
-		if b := best[id]; b == nil || b.expired && !row.expired {
-			best[id] = row
-		}
+	// Ordinals are 1 to the count of the bundle's rows (checkValueBundle).
+	ordinals := len(commit.prep.bundle.Rows) + 1
+	names := &mergeLanding{c: c, commit: commit, v: make([]digest.Digest, ordinals), recipes: make([]digest.Digest, ordinals)}
+	if err := names.groupRecords(); err != nil {
+		return err
 	}
 
 	claimed := map[*sharedResult]*mergeRow{}
-	decided := make(map[mergeIdentity]bool, len(best))
 	var decide func(*mergeRow) error
 	decide = func(row *mergeRow) error {
-		group := groups[row.ordinal]
-		if decided[group] {
+		// A held row is in no group: it is decided alone.
+		if row.group != nil {
+			row = row.group.best
+		}
+		if row.decided {
 			return nil
 		}
-		decided[group] = true
+		row.decided = true
 		for _, dep := range row.value.Deps {
 			if below := commit.byOrdinal[uint64(dep)]; below != nil {
-				if err := decide(best[groups[uint64(dep)]]); err != nil {
+				if err := decide(below); err != nil {
 					return err
 				}
 			}
@@ -371,22 +365,26 @@ func (c *Cache) landMergeRowsLocked(commit *valueMergeCommit) error {
 		}
 		// A row above any of the group's records is keyed over the V their
 		// entry holds.
-		for _, member := range members[group] {
-			names.setValue(member, row.v)
+		if row.group == nil || row.group.members == nil {
+			names.setValue(row.ordinal, row.v)
+			return nil
+		}
+		for _, member := range row.group.members {
+			names.setValue(member.ordinal, row.v)
 		}
 		return nil
 	}
 	for _, row := range commit.rows {
-		if err := decide(best[groups[row.ordinal]]); err != nil {
+		if err := decide(row); err != nil {
 			return err
 		}
 	}
 
 	for _, row := range commit.rows {
-		b := best[groups[row.ordinal]]
-		if b == row {
+		if row.group == nil || row.group.best == row {
 			continue
 		}
+		b := row.group.best
 		// Its parts are admitted against the value the entry holds after
 		// the merge: the best record's, or the one the entry keeps.
 		row.action, row.target, row.res, row.lands = mergeKeep, b.res, b.res, b
@@ -396,7 +394,7 @@ func (c *Cache) landMergeRowsLocked(commit *valueMergeCommit) error {
 	// A record kept beside the best one is taught as its own call, over the
 	// same names as any other.
 	for _, row := range commit.rows {
-		if best[groups[row.ordinal]] == row || commit.prep.held[row.ordinal] {
+		if row.group == nil || row.group.best == row {
 			continue
 		}
 		var err error
@@ -415,6 +413,48 @@ func (c *Cache) landMergeRowsLocked(commit *valueMergeCommit) error {
 		if row.recipe, err = names.recipeOf(row.ordinal); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// groupRecords reads each row's identity and puts the records that are of one
+// value in one group (mergeRow.group). They are decided once, by their best:
+// the first unexpired one in dependency order, or the first if all have
+// expired. The others land on the same entry.
+func (l *mergeLanding) groupRecords() error {
+	commit := l.commit
+	records := 0
+	for _, row := range commit.rows {
+		if !commit.prep.held[row.ordinal] {
+			records++
+		}
+	}
+	// groups has room for every record, so that a pointer into it stays good.
+	groups := make([]mergeGroup, 0, records)
+	byIdentity := make(map[mergeIdentity]*mergeGroup, records)
+	for _, row := range commit.rows {
+		id, err := l.identity(row)
+		if err != nil {
+			return err
+		}
+		if commit.prep.held[row.ordinal] {
+			continue
+		}
+		group := byIdentity[id]
+		if group == nil {
+			groups = append(groups, mergeGroup{best: row})
+			group = &groups[len(groups)-1]
+			byIdentity[id] = group
+		} else {
+			if group.members == nil {
+				group.members = []*mergeRow{group.best}
+			}
+			group.members = append(group.members, row)
+			if group.best.expired && !row.expired {
+				group.best = row
+			}
+		}
+		row.group = group
 	}
 	return nil
 }
@@ -453,11 +493,8 @@ func (c *Cache) decideMergeGroupLocked(names *mergeLanding, row *mergeRow, claim
 	}
 	// The record's V: none for a step that hasn't run.
 	v := row.key
-	switch {
-	case n.run != nil:
-		v = n.run.Value()
-	case n.unrun():
-		v = ""
+	if n.canDiffer {
+		v = row.plan.runValue
 	}
 	var other bool
 	if cur != nil {
@@ -471,7 +508,7 @@ func (c *Cache) decideMergeGroupLocked(names *mergeLanding, row *mergeRow, claim
 		// An entry that stores no V holds the value of its call's key.
 		row.v = cmp.Or(row.res.storedValue(), row.key)
 	case n.run != nil:
-		row.v = n.run.Value()
+		row.v = row.plan.runValue
 	case !n.canDiffer:
 		row.v = row.key
 	default:

@@ -389,7 +389,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	}
 
 	next.row = resultRowPrint(seed, row)
-	run := savedRunLocked(res)
+	run := res.run
 	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, savedBoundSession(res), run, offers); err != nil {
 		return fmt.Errorf("persist result %d: %w", id, err)
 	}

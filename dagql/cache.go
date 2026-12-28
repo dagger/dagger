@@ -3761,8 +3761,9 @@ type sharedResult struct {
 	merged *mergeOrigin
 	// run is the run of another entry that this entry's value is of: the one it
 	// adopted (adoptRunLocked), or the one that a merged record names. It is nil
-	// for an entry whose run is its own (ownRunName), and goes with the value.
-	// Guarded by egraphMu.
+	// for an entry whose run is its own (ownRunName), and goes with the value. The
+	// name it points at is replaced, never changed, so that it can be read past the
+	// lock. Guarded by egraphMu.
 	run *RunName
 	// value holds the entry's V (cache_value_digest.go), and the V it was
 	// made with where that is another (entryName). It is nil where V is the

@@ -1218,6 +1218,9 @@ func (c *Cache) planMergeIdentities(prep *valueMergePrep, private *Cache) error 
 			if err := private.notePlanRefs(&plan, prep.firstID); err != nil {
 				return err
 			}
+			if run := prep.index[id].Run; run != nil && plan.frame.canDiffer() {
+				plan.runValue = run.Value()
+			}
 			prep.plans[id] = plan
 		}
 		if c.testTransferPlanPrepared != nil {
@@ -1934,6 +1937,11 @@ type mergeRow struct {
 	// lands is the row whose entry this one lands on, when another row
 	// decided it.
 	lands *mergeRow
+	// group is the records of the row's value, nil for a held row, and
+	// decided marks the row that has been decided for them
+	// (landMergeRowsLocked).
+	group   *mergeGroup
+	decided bool
 	// target is the recipe's entry before the merge, if any.
 	target *sharedResult
 	// res is the entry that holds the record's value after the merge: the
@@ -3874,7 +3882,7 @@ func (commit *valueMergeCommit) otherValue(row *TransferredValue, name RowName, 
 		return true
 	}
 	if merged := commit.byOrdinal[uint64(row.Ordinal)]; merged != nil && merged.canDiffer {
-		return row.Run == nil || name.Value != row.Run.Value()
+		return row.Run == nil || name.Value != merged.plan.runValue
 	}
 	return slices.ContainsFunc(row.Deps, func(dep TransferOrdinal) bool {
 		return others[uint64(dep)] || commit.prep.heldOther[uint64(dep)]

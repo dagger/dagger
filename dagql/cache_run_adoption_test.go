@@ -800,6 +800,24 @@ func TestCacheCallTaughtEqualToItsReceiverKeepsItsAnswer(t *testing.T) {
 	require.Equal(t, w.id(over), w.id(w.sel(w.sel(x, "pure"), "step")))
 }
 
+// A call taught equal to its receiver, which was made first, keeps answering as
+// it did over another input of the same content, and so does what stands on its
+// answer.
+func TestCacheCallTaughtEqualToItsReceiverKeepsItsAnswerOverEqualContent(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	x, y := w.sel(nil, "x"), w.sel(nil, "y")
+	noop := w.sel(x, "pure")
+	over := w.sel(noop, "step")
+	require.NoError(t, w.c.TeachCallEquivalentToResult(w.ctx, "", noop.cacheSharedResult().loadResultCall(), x))
+	w.equate()
+
+	require.NotEqual(t, w.id(x), w.id(y))
+	require.Equal(t, w.id(noop), w.id(w.sel(y, "pure")))
+	require.Equal(t, w.id(over), w.id(w.sel(w.sel(y, "pure"), "step")))
+}
+
 // Each session keeps the answer a call gave it first, however many sessions
 // with other resources were given their own after it.
 func TestCacheAnswerForAnotherSessionLeavesTheKeyItsEntry(t *testing.T) {
@@ -951,6 +969,10 @@ func TestCacheRecordNamesTheRunItsEntryHolds(t *testing.T) {
 	w.equate()
 	require.Equal(t, ofA, named(u))
 	number := uint64(w.id(u))
+	// The debug snapshot shows the run an entry took, and none for an entry
+	// that ran its own.
+	require.Equal(t, ofA, debugSnapshotEntry(t, w.c, number).Run)
+	require.Nil(t, debugSnapshotEntry(t, w.c, uint64(w.id(a))).Run)
 	cacheTestReleaseSession(t, w.c, w.ctx)
 	require.NoError(t, w.c.Close(context.Background()))
 

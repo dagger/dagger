@@ -351,6 +351,17 @@ func (m *model) requireSame(t *testing.T, g *Graph, digests []digest.Digest, now
 		out, missing := g.Term(term.self, inputs, now)
 		require.Equal(t, -1, missing)
 		require.ElementsMatch(t, slices.Collect(maps.Keys(want)), out, "what %s gives", term.self)
+		if len(out) > 1 {
+			// They go by the lowest numbered of the terms that gave each, which a
+			// restart keeps.
+			of := make([]TermID, len(out))
+			for i, c := range out {
+				of[i] = lowestTerm(g, c, func(info *TermInfo) bool {
+					return info.Self == term.self && slices.EqualFunc(info.Inputs, inputs, func(in TermInput, d digest.Digest) bool { return in.Class == g.Find(d) })
+				})
+			}
+			require.IsIncreasing(t, of, "the order of what %s gives", term.self)
+		}
 	}
 	// Which inputs were results is a term's, for all calls that share it.
 	results := func(terms map[string][]bool, info *TermInfo) {
@@ -623,4 +634,14 @@ func TestGraphFollowsItsRules(t *testing.T) {
 		require.NoError(t, o.g.verify())
 		require.Zero(t, o.g.Stats().Digests)
 	})
+}
+
+// lowestTerm is the lowest number of the terms that gave c and that are.
+func lowestTerm(g *Graph, c Class, are func(*TermInfo) bool) (lowest TermID) {
+	for id := range g.Terms(c) {
+		if info, _ := g.ReadTerm(id); (lowest == 0 || id < lowest) && are(&info) {
+			lowest = id
+		}
+	}
+	return lowest
 }

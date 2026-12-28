@@ -136,18 +136,21 @@ type lookupPick struct {
 	c         *Cache
 	sessionID string
 	nowUnix   int64
-	// inOrder says that the first is the one offered first, and not the one
-	// with the lowest number.
-	inOrder bool
+	// place is the place in the order of what is offered next. Of the results
+	// in one place, the one with the lowest number is the first.
+	place int
 
 	best *sharedResult
+	// bestPlace is the place that best was offered in.
+	bestPlace int
 	// passed are the results the session may not have, as far as there was no
 	// better one before.
 	passed  []*sharedResult
 	expired expirySeen
 }
 
-// offerLocked offers a result. Requires egraphMu.
+// offerLocked offers a result, in the place of the last one or in a later one.
+// Requires egraphMu.
 func (p *lookupPick) offerLocked(id sharedResultID) {
 	res := p.c.servableCandidateLocked(id, p.nowUnix, &p.expired)
 	if res == nil {
@@ -155,7 +158,7 @@ func (p *lookupPick) offerLocked(id sharedResultID) {
 	}
 	if p.best != nil {
 		bound, had := res.boundSession != "", p.best.boundSession != ""
-		if had && !bound || had == bound && (p.inOrder || p.best.id <= res.id) {
+		if had && !bound || had == bound && (p.place != p.bestPlace || p.best.id <= res.id) {
 			return
 		}
 	}
@@ -163,7 +166,7 @@ func (p *lookupPick) offerLocked(id sharedResultID) {
 		p.passed = append(p.passed, res)
 		return
 	}
-	p.best = res
+	p.best, p.bestPlace = res, p.place
 }
 
 // takeLocked has the match return what a pick chose, and reports whether it chose
@@ -400,14 +403,17 @@ func (c *Cache) lookupMatchForDigestsLocked(sessionID string, recipeDigest diges
 
 	// What is equal is read only if nothing posted will do: a class can have
 	// thousands of entries, and a digest has few posted under it.
-	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix, inOrder: true}
+	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
 	equal := false
 	for id, posted := range c.graph.Lookup(recipeDigest, nowUnix) {
 		if !posted && !equal {
 			if pick.best != nil {
 				break
 			}
-			equal, pick.inOrder = true, false
+			equal = true
+		}
+		if posted {
+			pick.place++
 		}
 		pick.offerLocked(sharedResultID(id))
 	}
@@ -460,10 +466,14 @@ func (c *Cache) lookupMatchForCallLocked(
 	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
 	classes, missing := c.graph.Term(selfDigest, inputDigests, nowUnix)
 	lost := c.lostClassesLocked(match.passed)
-	for _, class := range classes {
+	for i, class := range classes {
 		if slices.Contains(lost, class) {
 			continue
 		}
+		// The class that the call gave first answers first: a call that returned a
+		// result is answered with it again, and not with an older one that the call
+		// was taught equal to since.
+		pick.place = i
 		for id := range c.entriesOfClassLocked(class) {
 			pick.offerLocked(id)
 		}

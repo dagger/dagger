@@ -184,6 +184,26 @@ func TestRunsOfACallStayApart(t *testing.T) {
 	require.Equal(t, terms, s.Stats().Terms)
 }
 
+// The first value that a call gave stays the first of those it gave, also once its
+// inputs are found equal and its terms have another key.
+func TestACallGivesItsFirstValueFirst(t *testing.T) {
+	t.Parallel()
+	s := newSmall(t)
+	var runs []EntryID
+	for i := range EntryID(20) {
+		id := 20 - i
+		runs = append(runs, id)
+		s.run(id, "k", fmt.Sprint("run ", id), "exec", []string{"a", "b"}[i%2])
+	}
+	s.Join(d("a"), d("b"), 1)
+	classes, _ := s.Term(d("exec"), []digest.Digest{d("a")}, 1)
+	var first []EntryID
+	for _, c := range classes {
+		first = slices.AppendSeq(first, s.Entries(c))
+	}
+	require.Equal(t, runs, first)
+}
+
 // The first answer posted under a key stays the first. An entry whose value is
 // replaced is a new answer.
 func TestAKeyKeepsItsFirstAnswer(t *testing.T) {

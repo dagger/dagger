@@ -289,9 +289,6 @@ func BenchmarkRemoteMiss(b *testing.B) {
 				}
 				forget()
 
-				var held atomic.Int64
-				stopObserving := c.egraphMu.ObserveReadHolds(func(_ wcprof.LockHolder, _, hold time.Duration) { held.Add(int64(hold)) })
-				defer stopObserving()
 				next := 0
 				for b.Loop() {
 					if next == len(calls) {
@@ -303,7 +300,16 @@ func BenchmarkRemoteMiss(b *testing.B) {
 					miss(next, inputs)
 					next++
 				}
-				b.ReportMetric(float64(held.Load())/float64(b.N), "lock-ns/op")
+				// The lock's hold is taken from a batch of its own, so that
+				// the loop times a miss with no observer on the lock.
+				forget()
+				var held atomic.Int64
+				stopObserving := c.egraphMu.ObserveReadHolds(func(_ wcprof.LockHolder, _, hold time.Duration) { held.Add(int64(hold)) })
+				for i := range calls {
+					miss(i, inputs)
+				}
+				stopObserving()
+				b.ReportMetric(float64(held.Load())/float64(len(calls)), "lock-ns/op")
 				b.ReportMetric(perMiss, "kept-B/miss")
 				b.ReportMetric(float64(len(wire)), "wire-B/miss")
 			})

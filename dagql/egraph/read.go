@@ -1,7 +1,9 @@
 package egraph
 
 import (
+	"cmp"
 	"iter"
+	"slices"
 
 	"github.com/opencontainers/go-digest"
 )
@@ -38,8 +40,10 @@ func (g *Graph) Lookup(d digest.Digest, now int64) iter.Seq2[EntryID, bool] {
 }
 
 // Term returns the classes that calls like this one gave, over inputs equal to
-// these: several, only where they can differ. missing is the first input whose
-// digest is in no class, or -1.
+// these: several, only where they can differ. They come in the order of the
+// numbers of the terms that gave them, so the class given first comes first,
+// unless its term has the number of one that is gone. missing is the first input
+// whose digest is in no class, or -1.
 func (g *Graph) Term(self digest.Digest, inputs []digest.Digest, now int64) (out []Class, missing int) {
 	at := clock(now)
 	rows := make([]uint32, len(inputs))
@@ -67,6 +71,19 @@ next:
 			}
 		}
 		out = append(out, c)
+	}
+	if len(out) > 1 {
+		first := make(map[Class]uint32, len(out))
+		it := g.byKey.find(keyHashOf(&n, roots))
+		for t := it.next(); t != 0; t = it.next() {
+			if !g.hasKey(t, &n, roots) {
+				continue
+			}
+			if c := g.classOf(g.terms.at(t).out); first[c] == 0 || t < first[c] {
+				first[c] = t
+			}
+		}
+		slices.SortFunc(out, func(a, b Class) int { return cmp.Compare(first[a], first[b]) })
 	}
 	if len(out) > 0 {
 		for _, r := range rows {

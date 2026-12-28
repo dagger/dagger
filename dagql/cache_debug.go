@@ -120,6 +120,10 @@ type CacheDebugResult struct {
 	// entry, and CloudHolding what the entry knows of its Cloud counterpart.
 	OfferedParts []string                `json:"offered_parts,omitempty"`
 	CloudHolding *CacheDebugCloudHolding `json:"cloud_holding,omitempty"`
+	// Run is the run the entry's value is of where that isn't a run of its
+	// own: one it took from another entry, or was given by a merge
+	// (sharedResult.run).
+	Run *RunName `json:"run,omitempty"`
 }
 
 // CacheDebugCloudHolding is an engine entry's Cloud holding: the Cloud entry
@@ -1402,6 +1406,7 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 				CompletePartsPartial:      completePartsPartial,
 				OfferedParts:              offeredParts,
 				CloudHolding:              cloudHolding,
+				Run:                       res.run,
 			}); err != nil {
 				return err
 			}

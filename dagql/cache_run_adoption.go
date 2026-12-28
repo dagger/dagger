@@ -170,7 +170,7 @@ func (c *Cache) adoptRunLocked(ctx context.Context, res, source *sharedResult) b
 	c.noteSavedEntryLocked(res.id)
 	c.pendingRenames = append(c.pendingRenames, res.id)
 	c.renamesPending.Store(true)
-	c.noteAdoption(ctx, Adoption{Number: uint64(res.id), Replacements: res.replacements, Value: value, Was: was, Run: savedRunLocked(res)})
+	c.noteAdoption(ctx, Adoption{Number: uint64(res.id), Replacements: res.replacements, Value: value, Was: was, Run: res.run})
 	slog.DebugContext(ctx, "cache entry adopted a run", "entry", uint64(res.id), "from", uint64(source.id))
 	c.graph.Join(value, had, c.clockNow().Unix())
 	return true
@@ -186,19 +186,9 @@ func (c *Cache) capturedRunLocked(res *sharedResult) *RunName {
 		return nil
 	}
 	if res.run != nil {
-		return savedRunLocked(res)
+		return res.run
 	}
 	run := c.ownRunName(res)
-	return &run
-}
-
-// savedRunLocked returns a copy of the run that res took or was given
-// (sharedResult.run), or nil. Requires egraphMu.
-func savedRunLocked(res *sharedResult) *RunName {
-	if res.run == nil {
-		return nil
-	}
-	run := *res.run
 	return &run
 }
 

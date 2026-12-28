@@ -4716,7 +4716,16 @@ func (s *moduleSourceSchema) moduleSourceImplementationScoped(
 	if err != nil {
 		return inst, err
 	}
-	return inst.WithContentDigest(ctx, scopedDigest, call.ExtraDigestLabelLookupOnly)
+	// The digest joins: scoped sources with one digest are one value, whatever
+	// runs made them, because it holds what their files and config were
+	// measured to be. A scoped module's digest only finds: a module's runtime
+	// is read through it (Module.runtime), and no digest names that runtime.
+	//
+	// The digest leaves out two things. One is the SDK module's own runtime
+	// container, which a caller can't read through the source. The other is
+	// where the source was loaded from (ref, local path, commit, name): an SDK
+	// function that reads one of those can get another client's answer.
+	return inst.WithContentDigest(ctx, scopedDigest)
 }
 
 // resolveDefaultPathContextSource selects the context for legacy default paths

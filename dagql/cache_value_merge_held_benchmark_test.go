@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
-// benchExportBundle is the bundle an export of roots carries.
+// benchExportBundle is the bundle an export of roots carries, as the service
+// sends it on.
 func benchExportBundle(b *testing.B, ctx context.Context, c *Cache, roots ...AnyResult) ValueBundle {
 	b.Helper()
 	var bundle ValueBundle
@@ -24,7 +26,7 @@ func benchExportBundle(b *testing.B, ctx context.Context, c *Cache, roots ...Any
 		bundle = values.Bundle
 		return nil
 	}))
-	return bundle
+	return protocoltest.Download(bundle)
 }
 
 const (
@@ -165,7 +167,7 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 	}
 	hot := make(map[uint64]bool, waveHot)
 	for i := range waveHot {
-		hot[uint64(entries[i].cacheSharedResult().id)] = true
+		hot[protocoltest.Number(uint64(entries[i].cacheSharedResult().id))] = true
 		for j := range waveHotDeps {
 			transferTestDependency(a, actx, entries[i], entries[waveHot+i*waveHotDeps+j])
 		}
@@ -203,7 +205,7 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 		hotEntries[i] = publish(bctx, bc, bsrv, leaf(i), nil)
 		recipe, err := hotEntries[i].cacheSharedResult().loadResultCall().deriveRecipeDigest(bc)
 		require.NoError(b, err)
-		recipes[uint64(hotEntries[i].cacheSharedResult().id)] = recipe
+		recipes[protocoltest.Number(uint64(hotEntries[i].cacheSharedResult().id))] = recipe
 	}
 	heldPerMerge := 0
 	wave := make([]ValueBundle, waveMerges)
@@ -236,6 +238,9 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 				bundle.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: &HeldRow{V: recipe}}
 				held++
 			} else {
+				// The service has one numbering for both senders' entries: a
+				// new record's number is none of a set file's.
+				bundle.Rows[i].Number = protocoltest.Number(row.Number)
 				bundle.Rows[i].Parts = &TransferredRecordParts{}
 			}
 		}

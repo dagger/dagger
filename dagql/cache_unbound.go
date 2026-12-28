@@ -139,7 +139,7 @@ func (c *Cache) nameUnbound(ctx context.Context, res *sharedResult, name *RowNam
 		read := c.readGraphAs(workOther)
 		if open == "" {
 			// Nothing it is derived from is unbound, or it has been bound since.
-			named.Unbound, named.Value, named.Was, named.Run = false, res.storedValue(), res.wasName(), savedRunLocked(res)
+			named.Unbound, named.Value, named.Was, named.Run = false, res.storedValue(), res.wasName(), res.run
 			read.Unlock()
 			return nil
 		}
@@ -253,7 +253,7 @@ func (c *Cache) nameLocked(res *sharedResult, seen map[sharedResultID]bool) RowN
 	if c.unboundLocked(res, seen) {
 		name.Unbound = true
 	} else {
-		name.Value, name.Was, name.Run = res.storedValue(), res.wasName(), savedRunLocked(res)
+		name.Value, name.Was, name.Run = res.storedValue(), res.wasName(), res.run
 	}
 	return name
 }
