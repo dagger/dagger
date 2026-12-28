@@ -148,6 +148,83 @@ func TestArtifactViewCacheSeparatesSelections(t *testing.T) {
 	require.NotEqual(t, artifactViewField, again.Receiver().Field())
 }
 
+// A module can hold an object whose type its own schema lacks, as one that a
+// dependency got from its own dependency. The view applies to it all the same.
+func TestArtifactViewAppliesToTypeOutsideSchema(t *testing.T) {
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	root := &Query{}
+	server := &moduleObjectTestServer{mockServer: &mockServer{}, cache: cache, root: root}
+	root.Server = server
+	installed := newCoreDagqlServerForTest(t, root)
+	server.dag = installed
+	installModuleObjectTestModuleClass(installed)
+	installTypeDefTestClasses(installed)
+	ctx = engine.ContextWithClientMetadata(ContextWithQuery(dagql.ContextWithCache(ctx, cache), root), &engine.ClientMetadata{ClientID: "foreign-view-client", SessionID: "foreign-view-session"})
+	source := newTypeDefAttachedResult(t, ctx, cache, installed, "foreign-view-source", &ModuleSource{Kind: ModuleSourceKindLocal, Local: &LocalModuleSource{ContextDirectoryPath: "/test"}})
+	typeDef := NewObjectTypeDef("Test", "", nil)
+	objDef := newTypeDefAttachedResult(t, ctx, cache, installed, "foreign-view-object", typeDef)
+	mod := newTypeDefAttachedResult(t, ctx, cache, installed, "foreign-view-module", &Module{
+		NameField: "Test", OriginalName: "Test", Source: dagql.NonNull(source), Deps: NewSchemaBuilder(root, nil),
+		ObjectDefs: dagql.ObjectResultArray[*TypeDef]{newTypeDefAttachedResult(t, ctx, cache, installed, "foreign-view-type", (&TypeDef{}).WithObjectTypeDef(objDef))},
+	})
+	require.NoError(t, (&ModuleObject{Module: mod, TypeDef: typeDef}).Install(ctx, installed, InstallOpts{SkipConstructor: true}))
+	object := func(op, count string) dagql.ObjectResult[*ModuleObject] {
+		return newTypeDefAttachedResult(t, ctx, cache, installed, op, &ModuleObject{Module: mod, TypeDef: typeDef, Fields: map[string]any{"count": count}})
+	}
+
+	foreign := newCoreDagqlServerForTest(t, root)
+	installModuleObjectTestModuleClass(foreign)
+	installTypeDefTestClasses(foreign)
+	_, known := foreign.ObjectType("Test")
+	require.False(t, known)
+
+	for name, srv := range map[string]*dagql.Server{"installed": installed, "foreign": foreign} {
+		t.Run(name, func(t *testing.T) {
+			view, err := newArtifactView(artifactViewState{Rules: []artifactViewRule{{Dimension: "/" + name, Type: "Cases", Keys: []string{"a"}, UniqueType: true}}})
+			require.NoError(t, err)
+			requireViewed := func(result dagql.AnyResult, count string) {
+				t.Helper()
+				obj, ok := result.(dagql.ObjectResult[*ModuleObject])
+				require.True(t, ok, "got %T", result)
+				require.Equal(t, "Test", obj.ObjectType().TypeName())
+				require.Same(t, view, obj.Self().ArtifactView)
+				require.Equal(t, count, obj.Self().Fields["count"])
+			}
+
+			viewed, err := view.Apply(ctx, srv, object(name, "0"))
+			require.NoError(t, err)
+			requireViewed(viewed, "0")
+			again, err := view.Apply(ctx, srv, viewed)
+			require.NoError(t, err)
+			id, err := viewed.ID()
+			require.NoError(t, err)
+			againID, err := again.ID()
+			require.NoError(t, err)
+			require.Equal(t, id.EngineResultID(), againID.EngineResultID(), "a second application must add no wrapper")
+
+			// The cached result is an object too: selecting the view again
+			// finds it, as does loading its ID.
+			cached, err := view.Apply(ctx, srv, object(name, "0"))
+			require.NoError(t, err)
+			require.True(t, cached.HitCache())
+			requireViewed(cached, "0")
+			loaded, err := srv.LoadType(ctx, id)
+			require.NoError(t, err)
+			requireViewed(loaded, "0")
+
+			// A tool's same-type return records its state on the viewed object,
+			// and the next return records on that.
+			for _, count := range []string{"1", "2"} {
+				viewed, err = WithModuleObjectFields(ctx, srv, viewed, object(name+"-"+count, count))
+				require.NoError(t, err)
+				requireViewed(viewed, count)
+			}
+		})
+	}
+}
+
 func TestArtifactViewLazyReferenceDefersProducerAndRetainsSelection(t *testing.T) {
 	// Both engines install the same schema, but share no cached results.
 	setup := func() (context.Context, *dagql.Server, *int, *ModuleObject) {
