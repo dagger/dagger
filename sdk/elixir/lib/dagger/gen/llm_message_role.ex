@@ -6,7 +6,7 @@ defmodule Dagger.LLMMessageRole do
 
   use Dagger.Core.Base, kind: :enum, name: "LLMMessageRole"
 
-  @type t() :: :USER | :ASSISTANT | :SYSTEM
+  @type t() :: :USER | :ASSISTANT | :SYSTEM | :SUMMARY
 
   @doc """
   A user prompt or tool response.
@@ -26,6 +26,12 @@ defmodule Dagger.LLMMessageRole do
   @spec system() :: :SYSTEM
   def system(), do: :SYSTEM
 
+  @doc """
+  A compaction boundary containing a handoff summary, not a user request.
+  """
+  @spec summary() :: :SUMMARY
+  def summary(), do: :SUMMARY
+
   @doc false
   @spec from_string(String.t()) :: t()
   def from_string(string)
@@ -33,4 +39,5 @@ defmodule Dagger.LLMMessageRole do
   def from_string("USER"), do: :USER
   def from_string("ASSISTANT"), do: :ASSISTANT
   def from_string("SYSTEM"), do: :SYSTEM
+  def from_string("SUMMARY"), do: :SUMMARY
 end

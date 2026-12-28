@@ -18,6 +18,35 @@ defmodule Dagger.Agent do
   @type t() :: %__MODULE__{}
 
   @doc """
+  Summarize the agent's conversation to free up context, like LLM.compact, but in place: waits for the next step boundary, then replaces the agent's own conversation.
+
+  Neither starts, wakes nor resumes the agent, and leaves its mailbox and an open turn as they are. Changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary, leaving the messages as they were.
+
+  Only the session that owns the agent may compact it.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec compact(t()) :: {:ok, Dagger.Agent.t()} | {:error, term()}
+  def compact(%__MODULE__{} = agent) do
+    query_builder =
+      agent.query_builder |> QB.select("compact")
+
+    with {:ok, id} <- Client.execute(agent.client, query_builder) do
+      {:ok,
+       %Dagger.Agent{
+         query_builder:
+           QB.query()
+           |> QB.select("node")
+           |> QB.put_arg("id", id)
+           |> QB.inline_fragment("Agent"),
+         client: agent.client
+       }}
+    end
+  end
+
+  @doc """
   Why the loop failed, for a FAILED agent; empty otherwise.
 
   The snapshot holds the completed prefix — send or resume retries from it.
@@ -65,7 +94,7 @@ defmodule Dagger.Agent do
   end
 
   @doc """
-  The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+  The text of the model's most recent reply as of the last committed step, even if it has been compacted since: what snapshot's lastReply would return. A compaction summary is not a reply.
 
   Readable from any session that holds the agent, like messages.
 
@@ -104,7 +133,9 @@ defmodule Dagger.Agent do
   end
 
   @doc """
-  The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+  The active conversation as of the last committed step, as structured messages in the order they are sent to the model: what snapshot's messages would return.
+
+  With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
 
   The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
 
@@ -114,10 +145,14 @@ defmodule Dagger.Agent do
   >
   > "Agent APIs are likely to change."
   """
-  @spec messages(t()) :: {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
-  def messages(%__MODULE__{} = agent) do
+  @spec messages(t(), [{:include_compacted, boolean() | nil}]) ::
+          {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
+  def messages(%__MODULE__{} = agent, optional_args \\ []) do
     query_builder =
-      agent.query_builder |> QB.select("messages") |> QB.select("id")
+      agent.query_builder
+      |> QB.select("messages")
+      |> QB.maybe_put_arg("includeCompacted", optional_args[:include_compacted])
+      |> QB.select("id")
 
     with {:ok, items} <- Client.execute(agent.client, query_builder) do
       {:ok,
@@ -443,7 +478,7 @@ defmodule Dagger.Agent do
   end
 
   @doc """
-  The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+  The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
 
   Readable from any session that holds the agent, like messages.
 
@@ -463,7 +498,9 @@ defmodule Dagger.Agent do
   end
 
   @doc """
-  The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+  The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+
+  With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
 
   Readable from any session that holds the agent, like messages.
 
@@ -471,10 +508,13 @@ defmodule Dagger.Agent do
   >
   > "Agent APIs are likely to change."
   """
-  @spec transcript(t()) :: {:ok, String.t()} | {:error, term()}
-  def transcript(%__MODULE__{} = agent) do
+  @spec transcript(t(), [{:include_compacted, boolean() | nil}]) ::
+          {:ok, String.t()} | {:error, term()}
+  def transcript(%__MODULE__{} = agent, optional_args \\ []) do
     query_builder =
-      agent.query_builder |> QB.select("transcript")
+      agent.query_builder
+      |> QB.select("transcript")
+      |> QB.maybe_put_arg("includeCompacted", optional_args[:include_compacted])
 
     Client.execute(agent.client, query_builder)
   end

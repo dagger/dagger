@@ -106,6 +106,13 @@ export type AddressGitRefOpts = {
   noLock?: boolean
 }
 
+export type AgentMessagesOpts = {
+  /**
+   * Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+   */
+  includeCompacted?: boolean
+}
+
 export type AgentNotifyOpts = {
   /**
    * The lifecycle states that fire an event. IDLE events carry the turn's final reply; FAILED events carry the loop error.
@@ -137,6 +144,13 @@ export type AgentStopOpts = {
    * Cancel the loop immediately instead of letting an in-flight step finish. Either way the completed steps are preserved in the snapshot.
    */
   kill?: boolean
+}
+
+export type AgentTranscriptOpts = {
+  /**
+   * Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+   */
+  includeCompacted?: boolean
 }
 
 /**
@@ -3049,14 +3063,23 @@ export type LLMArtifactsOpts = {
 
 export type LLMLoopOpts = {
   /**
-   * Cap the number of steps. The loop fails if the cap is reached before the model ends its turn.
+   * Cap the number of steps. The loop fails if the cap is reached before the model ends its turn. This limits conversation steps, not model requests: automatic compaction may make an additional request before a step.
    */
   maxSteps?: number
 
   /**
    * Cap the model's output tokens on each step. Defaults to the model's maximum.
+   *
+   * Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
    */
   maxTokens?: number
+}
+
+export type LLMMessagesOpts = {
+  /**
+   * Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+   */
+  includeCompacted?: boolean
 }
 
 export type LLMSpawnOpts = {
@@ -3096,8 +3119,17 @@ export type LLMSpawnOpts = {
 export type LLMStepOpts = {
   /**
    * Cap the model's output tokens for this step. Defaults to the model's maximum.
+   *
+   * Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
    */
   maxTokens?: number
+}
+
+export type LLMTranscriptOpts = {
+  /**
+   * Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
+   */
+  includeCompacted?: boolean
 }
 
 export type LLMWithContentOpts = {
@@ -3422,6 +3454,11 @@ export enum LLMMessageRole {
   Assistant = "ASSISTANT",
 
   /**
+   * A compaction boundary containing a handoff summary, not a user request.
+   */
+  Summary = "SUMMARY",
+
+  /**
    * A system prompt.
    */
   System = "SYSTEM",
@@ -3440,6 +3477,8 @@ export function LLMMessageRoleValueToName(value: LLMMessageRole): string {
   switch (value) {
     case LLMMessageRole.Assistant:
       return "ASSISTANT"
+    case LLMMessageRole.Summary:
+      return "SUMMARY"
     case LLMMessageRole.System:
       return "SYSTEM"
     case LLMMessageRole.User:
@@ -3457,6 +3496,8 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
   switch (name) {
     case "ASSISTANT":
       return LLMMessageRole.Assistant
+    case "SUMMARY":
+      return LLMMessageRole.Summary
     case "SYSTEM":
       return LLMMessageRole.System
     case "USER":
@@ -5118,6 +5159,7 @@ export class Address extends BaseClient {
  */
 export class Agent extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _compact?: ID = undefined
   private readonly _error?: string = undefined
   private readonly _handle?: string = undefined
   private readonly _lastReply?: string = undefined
@@ -5138,6 +5180,7 @@ export class Agent extends BaseClient {
   constructor(
     ctx?: Context,
     _id?: ID,
+    _compact?: ID,
     _error?: string,
     _handle?: string,
     _lastReply?: string,
@@ -5155,6 +5198,7 @@ export class Agent extends BaseClient {
     super(ctx)
 
     this._id = _id
+    this._compact = _compact
     this._error = _error
     this._handle = _handle
     this._lastReply = _lastReply
@@ -5183,6 +5227,22 @@ export class Agent extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     return response
+  }
+
+  /**
+   * Summarize the agent's conversation to free up context, like LLM.compact, but in place: waits for the next step boundary, then replaces the agent's own conversation.
+   *
+   * Neither starts, wakes nor resumes the agent, and leaves its mailbox and an open turn as they are. Changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary, leaving the messages as they were.
+   *
+   * Only the session that owns the agent may compact it.
+   * @experimental
+   */
+  compact = async (): Promise<Agent> => {
+    const ctx = this._ctx.select("compact")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return new Agent(ctx.copy().selectNode(response, "Agent"))
   }
 
   /**
@@ -5224,7 +5284,7 @@ export class Agent extends BaseClient {
   }
 
   /**
-   * The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+   * The text of the model's most recent reply as of the last committed step, even if it has been compacted since: what snapshot's lastReply would return. A compaction summary is not a reply.
    *
    * Readable from any session that holds the agent, like messages.
    * @experimental
@@ -5256,19 +5316,22 @@ export class Agent extends BaseClient {
   }
 
   /**
-   * The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+   * The active conversation as of the last committed step, as structured messages in the order they are sent to the model: what snapshot's messages would return.
+   *
+   * With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
    *
    * The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
    *
    * Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+   * @param opts.includeCompacted Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
    * @experimental
    */
-  messages = async (): Promise<LLMMessage[]> => {
+  messages = async (opts?: AgentMessagesOpts): Promise<LLMMessage[]> => {
     type messages = {
       id: ID
     }
 
-    const ctx = this._ctx.select("messages").select("id")
+    const ctx = this._ctx.select("messages", { ...opts }).select("id")
 
     const response: Awaited<messages[]> = await ctx.execute()
 
@@ -5471,7 +5534,7 @@ export class Agent extends BaseClient {
   }
 
   /**
-   * The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+   * The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
    *
    * Readable from any session that holds the agent, like messages.
    * @experimental
@@ -5482,17 +5545,20 @@ export class Agent extends BaseClient {
   }
 
   /**
-   * The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+   * The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+   *
+   * With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
    *
    * Readable from any session that holds the agent, like messages.
+   * @param opts.includeCompacted Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
    * @experimental
    */
-  transcript = async (): Promise<string> => {
+  transcript = async (opts?: AgentTranscriptOpts): Promise<string> => {
     if (this._transcript) {
       return this._transcript
     }
 
-    const ctx = this._ctx.select("transcript")
+    const ctx = this._ctx.select("transcript", { ...opts })
 
     const response: Awaited<string> = await ctx.execute()
 
@@ -14379,6 +14445,8 @@ export class JSONValue extends BaseClient {
  */
 export class LLM extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _autoCompactionEnabled?: boolean = undefined
+  private readonly _autoCompactionThreshold?: number = undefined
   private readonly _contextTokens?: number = undefined
   private readonly _contextWindow?: number = undefined
   private readonly _hasPending?: boolean = undefined
@@ -14397,6 +14465,8 @@ export class LLM extends BaseClient {
   constructor(
     ctx?: Context,
     _id?: ID,
+    _autoCompactionEnabled?: boolean,
+    _autoCompactionThreshold?: number,
     _contextTokens?: number,
     _contextWindow?: number,
     _hasPending?: boolean,
@@ -14412,6 +14482,8 @@ export class LLM extends BaseClient {
     super(ctx)
 
     this._id = _id
+    this._autoCompactionEnabled = _autoCompactionEnabled
+    this._autoCompactionThreshold = _autoCompactionThreshold
     this._contextTokens = _contextTokens
     this._contextWindow = _contextWindow
     this._hasPending = _hasPending
@@ -14470,6 +14542,48 @@ export class LLM extends BaseClient {
   }
 
   /**
+   * Whether automatic compaction is enabled.
+   */
+  autoCompactionEnabled = async (): Promise<boolean> => {
+    if (this._autoCompactionEnabled) {
+      return this._autoCompactionEnabled
+    }
+
+    const ctx = this._ctx.select("autoCompactionEnabled")
+
+    const response: Awaited<boolean> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The number of tokens in the context that calls for automatic compaction with the current model and default output limits, whether or not automatic compaction is enabled. Null if no threshold is set and the model's context window is unknown.
+   *
+   * The next compaction can happen at another size: earlier if a step's maxTokens needs more room, or later after a compaction that freed up little. See withAutoCompactionThreshold.
+   */
+  autoCompactionThreshold = async (): Promise<number> => {
+    if (this._autoCompactionThreshold) {
+      return this._autoCompactionThreshold
+    }
+
+    const ctx = this._ctx.select("autoCompactionThreshold")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.
+   *
+   * Makes no request and changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary. The model can see the conversation's tools, but calls to them are never run and make the summary unusable. Does not answer pending input.
+   */
+  compact = (): LLM => {
+    const ctx = this._ctx.select("compact")
+    return new LLM(ctx)
+  }
+
+  /**
    * Run expertise on this conversation, passing it through each function in order, and record it in expertise.
    *
    * Composing an entry that is already recorded refreshes its module: the module's contributions are cleared, all of its recorded entries run again, and compatible tool state is kept. Other contributions are untouched.
@@ -14483,7 +14597,7 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * estimated number of tokens currently occupying the context window; unlike tokenUsage this is not cumulative over the session
+   * The estimated number of tokens the active conversation occupies in the context window. Unlike tokenUsage this is not cumulative: compaction reduces it.
    */
   contextTokens = async (): Promise<number> => {
     if (this._contextTokens) {
@@ -14554,7 +14668,7 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * The text of the model's most recent reply.
+   * The text of the model's most recent reply, even if it has been compacted since. A compaction summary is not a reply.
    */
   lastReply = async (): Promise<string> => {
     if (this._lastReply) {
@@ -14570,8 +14684,12 @@ export class LLM extends BaseClient {
 
   /**
    * Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.
-   * @param opts.maxSteps Cap the number of steps. The loop fails if the cap is reached before the model ends its turn.
+   *
+   * A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
+   * @param opts.maxSteps Cap the number of steps. The loop fails if the cap is reached before the model ends its turn. This limits conversation steps, not model requests: automatic compaction may make an additional request before a step.
    * @param opts.maxTokens Cap the model's output tokens on each step. Defaults to the model's maximum.
+   *
+   * Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
    */
   loop = (opts?: LLMLoopOpts): LLM => {
     const ctx = this._ctx.select("loop", { ...opts })
@@ -14579,14 +14697,17 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * The full message history, as structured messages.
+   * The active conversation as structured messages, in the order they are sent to the model.
+   *
+   * With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
+   * @param opts.includeCompacted Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
    */
-  messages = async (): Promise<LLMMessage[]> => {
+  messages = async (opts?: LLMMessagesOpts): Promise<LLMMessage[]> => {
     type messages = {
       id: ID
     }
 
-    const ctx = this._ctx.select("messages").select("id")
+    const ctx = this._ctx.select("messages", { ...opts }).select("id")
 
     const response: Awaited<messages[]> = await ctx.execute()
 
@@ -14689,7 +14810,11 @@ export class LLM extends BaseClient {
 
   /**
    * Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.
+   *
+   * A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
    * @param opts.maxTokens Cap the model's output tokens for this step. Defaults to the model's maximum.
+   *
+   * Where the provider supports it, the cap also applies to a compaction request made before the step. It applies to each request separately, not to both together.
    */
   step = (opts?: LLMStepOpts): LLM => {
     const ctx = this._ctx.select("step", { ...opts })
@@ -14708,7 +14833,7 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * The cumulative token usage, summed across every API call in the conversation.
+   * The cumulative token usage, summed across every API call in the conversation. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
    */
   tokenUsage = (): LLMTokenUsage => {
     const ctx = this._ctx.select("tokenUsage")
@@ -14731,18 +14856,62 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).
+   * The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+   *
+   * With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
+   * @param opts.includeCompacted Return the complete history in the order it was committed, including messages replaced by compaction and, at the point each compaction happened, its summary.
    */
-  transcript = async (): Promise<string> => {
+  transcript = async (opts?: LLMTranscriptOpts): Promise<string> => {
     if (this._transcript) {
       return this._transcript
     }
 
-    const ctx = this._ctx.select("transcript")
+    const ctx = this._ctx.select("transcript", { ...opts })
 
     const response: Awaited<string> = await ctx.execute()
 
     return response
+  }
+
+  /**
+   * Compact automatically before a step, including inside loops and spawned agents, once the context reaches the threshold. Keeps the threshold: see withAutoCompactionThreshold.
+   *
+   * If the model doesn't return a usable summary, it is discarded and the step continues with the original context, as long as that still fits the model's window.
+   *
+   * The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
+   */
+  withAutoCompaction = (): LLM => {
+    const ctx = this._ctx.select("withAutoCompaction")
+    return new LLM(ctx)
+  }
+
+  /**
+   * Set how large the context may grow before automatic compaction. Doesn't change whether automatic compaction is enabled.
+   *
+   * After a compaction that leaves the context near or above the threshold, or gives no usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
+   * @param tokens Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output. Must be positive.
+   */
+  withAutoCompactionThreshold = (tokens: number): LLM => {
+    const ctx = this._ctx.select("withAutoCompactionThreshold", { tokens })
+    return new LLM(ctx)
+  }
+
+  /**
+   * Add guidance for generated summaries, manual and automatic, e.g. what to preserve. Repeatable: all of it applies, in order, in addition to the built-in handoff instructions. The model doesn't see it in ordinary requests, and it doesn't affect summaries supplied with withCompactionSummary.
+   * @param instructions The guidance to add. An empty string adds nothing.
+   */
+  withCompactionInstructions = (instructions: string): LLM => {
+    const ctx = this._ctx.select("withCompactionInstructions", { instructions })
+    return new LLM(ctx)
+  }
+
+  /**
+   * Replace older messages with the given summary, without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available with messages(includeCompacted: true).
+   * @param summary Background for the model to continue from, not a new request or system instruction.
+   */
+  withCompactionSummary = (summary: string): LLM => {
+    const ctx = this._ctx.select("withCompactionSummary", { summary })
+    return new LLM(ctx)
   }
 
   /**
@@ -14902,7 +15071,33 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * Clear the message history, keeping only the system prompts.
+   * Don't compact automatically. Keeps the threshold, for a later withAutoCompaction. The compact function still works.
+   */
+  withoutAutoCompaction = (): LLM => {
+    const ctx = this._ctx.select("withoutAutoCompaction")
+    return new LLM(ctx)
+  }
+
+  /**
+   * Restore the model's default threshold: 80% of its context window, capped at 400,000 tokens, or less if that would leave too little room for output. Doesn't change whether automatic compaction is enabled.
+   *
+   * A model whose context window is unknown has no default, so it needs withAutoCompactionThreshold to compact automatically.
+   */
+  withoutAutoCompactionThreshold = (): LLM => {
+    const ctx = this._ctx.select("withoutAutoCompactionThreshold")
+    return new LLM(ctx)
+  }
+
+  /**
+   * Remove all guidance added with withCompactionInstructions. The built-in handoff instructions still apply.
+   */
+  withoutCompactionInstructions = (): LLM => {
+    const ctx = this._ctx.select("withoutCompactionInstructions")
+    return new LLM(ctx)
+  }
+
+  /**
+   * Clear the message history, keeping only the system prompts. Unlike compaction this is destructive: the resulting conversation has no record of the messages, including those already compacted, or of their token usage.
    */
   withoutMessageHistory = (): LLM => {
     const ctx = this._ctx.select("withoutMessageHistory")
@@ -15243,15 +15438,22 @@ export class LLMContentBlock extends BaseClient {
  */
 export class LLMMessage extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _compacted?: boolean = undefined
   private readonly _role?: LLMMessageRole = undefined
 
   /**
    * Constructor is used for internal usage only, do not create object from it.
    */
-  constructor(ctx?: Context, _id?: ID, _role?: LLMMessageRole) {
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _compacted?: boolean,
+    _role?: LLMMessageRole,
+  ) {
     super(ctx)
 
     this._id = _id
+    this._compacted = _compacted
     this._role = _role
   }
 
@@ -15266,6 +15468,21 @@ export class LLMMessage extends BaseClient {
     const ctx = this._ctx.select("id")
 
     const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Whether this message has been replaced by a summary and is no longer in the active context.
+   */
+  compacted = async (): Promise<boolean> => {
+    if (this._compacted) {
+      return this._compacted
+    }
+
+    const ctx = this._ctx.select("compacted")
+
+    const response: Awaited<boolean> = await ctx.execute()
 
     return response
   }
@@ -15323,7 +15540,9 @@ export class LLMMessage extends BaseClient {
   }
 
   /**
-   * Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.
+   * Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
+   *
+   * For a summary this is what generating it cost, including the conversation sent to the model, not the length of its text. A summary supplied with withCompactionSummary cost nothing.
    */
   tokenUsage = (): LLMTokenUsage => {
     const ctx = this._ctx.select("tokenUsage")
