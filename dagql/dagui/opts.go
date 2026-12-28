@@ -91,6 +91,12 @@ type FrontendOpts struct {
 	// a cause link.
 	StrictSubtree bool
 
+	// CollapseSameShape collapses sibling call spans that make the same call
+	// (Type.field(args)) on different receivers into one expandable row, a
+	// TraceTree with a Group (see collapse.go). Off by default, so frontends
+	// that don't render groups never see one.
+	CollapseSameShape bool
+
 	// UsingCloudEngine indicates whether the connected engine is a Cloud Engine
 	UsingCloudEngine bool
 
