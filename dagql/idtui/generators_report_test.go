@@ -13,6 +13,44 @@ import (
 	"github.com/dagger/dagger/dagql/dagui"
 )
 
+func TestRerunFailedGeneratorItem(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	db := dagui.NewDB()
+	start := time.Unix(100, 0)
+	root := prettyTestSpanID(1)
+	group := prettyTestSpanID(4)
+	item := func(id byte, key string, status codes.Code) dagui.SpanSnapshot {
+		return dagui.SpanSnapshot{
+			ID: prettyTestSpanID(id), TraceID: prettyTestTraceID(), ParentID: group,
+			Name: key, GeneratorName: "dag://#Docs.generate&docs=" + key,
+			StartTime: start, EndTime: start.Add(time.Second), Final: true,
+			Status: sdktrace.Status{Code: status},
+		}
+	}
+	db.ImportSnapshots([]dagui.SpanSnapshot{
+		{ID: root, TraceID: prettyTestTraceID(), Name: "generate", StartTime: start, EndTime: start.Add(time.Second), Final: true},
+		{ID: group, TraceID: prettyTestTraceID(), ParentID: root, Name: "Docs.generate", GeneratorName: "dag://#Docs.generate",
+			StartTime: start, EndTime: start.Add(time.Second), Final: true, Status: sdktrace.Status{Code: codes.Error}},
+		item(2, "ok", codes.Ok),
+		item(3, "a%2Fb", codes.Error),
+	})
+	db.SetPrimarySpan(root)
+	fe := NewWithDB(io.Discard, db)
+	fe.recalculateViewLocked()
+	got := strings.Join(fe.renderRerunSection(nil), "\n")
+	if want := "RUN LOCALLY\n  dagger generate 'dag://#Docs.generate&docs=a%2Fb'"; got != want {
+		t.Fatalf("want %q, got %q", want, got)
+	}
+	fe.AgentStyle = true
+	if got := strings.Join(fe.renderRerunSection(nil), "\n"); got != "== RUN LOCALLY ==\ndagger generate -y 'dag://#Docs.generate&docs=a%2Fb'" {
+		t.Fatalf("agent rerun must only apply the failed item, got %q", got)
+	}
+	fe.RerunSuggestion = func([]string) (string, []string) { return "", nil }
+	if lines := fe.renderRerunSection(nil); len(lines) != 0 {
+		t.Fatalf("a headless report must respect the rerun override, got %q", lines)
+	}
+}
+
 // TestGeneratorsReportSurfacesRuns covers the reveal-independent GENERATORS
 // section: a `dagger generate` run's generator spans surface in the final
 // report -- failed ones with a red row sorted first -- without any span setting
