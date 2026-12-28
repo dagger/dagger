@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
@@ -216,19 +217,63 @@ func TestAReturnedObjectIsNamedByItsContentAndItsCall(t *testing.T) {
 	require.Empty(t, named("make", map[string]any{"name": "one", "held": gone}))
 }
 
+// Two runs of one call are one call for the name of what it returns only where
+// its inputs hold the same. An input with a content digest counts by it. One
+// without counts by the run that made it: another run of its own call can have
+// made something else.
+func TestAReturnedObjectIsNamedByWhatItsCallsInputsHold(t *testing.T) {
+	t.Parallel()
+
+	// named is the name of an object that an engine of its own made by one call
+	// over one input, which has the content digest input, if any.
+	named := func(input digest.Digest) string {
+		t.Helper()
+		r := newRebindFixture(t)
+		mod := r.moduleOf("holder", "one", map[string]bool{})
+		over := r.published(mod)
+		if input != "" {
+			var err error
+			over, err = over.WithContentDigest(r.ctx, input)
+			require.NoError(t, err)
+		}
+		obj := &ModuleObject{Module: mod, TypeDef: mod.Self().ObjectDefs[0].Self().AsObject.Value.Self(), Fields: map[string]any{"name": "one"}}
+		made := moduleObjectTestSyntheticCall("make", obj)
+		made.Receiver = &dagql.ResultCallRef{ResultID: resultID(t, over)}
+		res, err := dagql.NewObjectResultForCall(obj, r.f.dag, made)
+		require.NoError(t, err)
+		out, err := r.hook(mod).fn.withReturnedContentDigest(r.ctx, res)
+		require.NoError(t, err)
+		frame, err := out.ResultCall()
+		require.NoError(t, err)
+		require.NotEmpty(t, frame.ContentDigest())
+		return frame.ContentDigest().String()
+	}
+	one, two := digest.FromString("one"), digest.FromString("two")
+
+	require.Equal(t, named(one), named(one), "two runs of the input that hold the same")
+	require.NotEqual(t, named(one), named(two), "two runs of the input that don't")
+	require.NotEqual(t, named(""), named(""), "two runs of the input that nothing says are equal")
+}
+
 // Two engines call one constructor under two recipes: the module rows differ,
 // and their implementation and arguments don't. The object each made is named
 // by the call both are, so a call over either finds what was computed over the
-// other, where the content is the same.
+// other, where the content is the same. So is an object that a function returns
+// over the constructor's, while the constructors' hold the same.
 func TestAReturnedObjectIsNamedAlikeThroughModulesOfOneImplementation(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
 		second JSON
+		// copied is whether the object is what a function returns over the
+		// constructor's. That function returns the same on both engines.
+		copied bool
 		runs   int
 	}{
-		"the same content":  {runs: 1},
-		"different content": {second: JSON(`{"message":"another"}`), runs: 2},
+		"the same content":                    {runs: 1},
+		"different content":                   {second: JSON(`{"message":"another"}`), runs: 2},
+		"a copy of an object that is equal":   {copied: true, runs: 2},
+		"a copy of an object that is another": {copied: true, second: JSON(`{"message":"another"}`), runs: 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -244,6 +289,10 @@ func TestAReturnedObjectIsNamedAlikeThroughModulesOfOneImplementation(t *testing
 				var obj dagql.ObjectResult[*ModuleObject]
 				require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &obj, dagql.Selector{Field: "example"}))
 				require.Equal(t, 1, f.runtime.constructed())
+				if tc.copied {
+					made := obj
+					require.NoError(t, f.dag.Select(ctx, made, &obj, dagql.Selector{Field: "copy"}))
+				}
 				return f, ctx, obj
 			}
 			check := func(f *moduleOwnershipTest, ctx context.Context, obj dagql.ObjectResult[*ModuleObject]) dagql.AnyResult {
@@ -277,7 +326,7 @@ func TestAReturnedObjectIsNamedAlikeThroughModulesOfOneImplementation(t *testing
 			_, err = second.cache.MergeValues(secondCtx, dagql.CloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			check(second, secondCtx, secondObj)
-			require.Len(t, second.runtime.executed(), tc.runs, "the constructor, and check where it ran")
+			require.Len(t, second.runtime.executed(), tc.runs, "the constructor, copy where it was called, and check where it ran")
 		})
 	}
 }

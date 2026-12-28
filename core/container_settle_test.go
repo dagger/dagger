@@ -448,6 +448,9 @@ func TestContainerStepStandsOnASettledParent(t *testing.T) {
 		"an object that holds what its function made": func(t *testing.T, e settleEngine, z dagql.ObjectResult[*Container]) dagql.ObjectResult[*Service] {
 			return e.returned(t, e.base, z)
 		},
+		"an object that holds nothing of what its function was given": func(t *testing.T, e settleEngine, z dagql.ObjectResult[*Container]) dagql.ObjectResult[*Service] {
+			return e.returned(t, z, e.base)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

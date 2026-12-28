@@ -17,7 +17,6 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
-	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
@@ -1356,8 +1355,9 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 // content is the same object. Every other module object, and list of objects,
 // that a call made is named by its content and the call: two runs of one call
 // that returned the same content made one value, and two calls that returned the
-// same content did not. A value the cache already holds keeps the name the call
-// that made it gave it.
+// same content did not. Calls of one function whose inputs hold the same are
+// one call here. A value the cache already holds keeps the name the call that
+// made it gave it.
 func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnValue dagql.AnyResult) (dagql.AnyResult, error) {
 	if returnValue == nil {
 		return returnValue, nil
@@ -1395,37 +1395,41 @@ func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnV
 }
 
 // withContentName gives value the content digest of what it holds, and of the
-// call that made it unless it is named by its content alone. The call goes by
-// its key K, so that calls of two recipes that the cache takes for one, such as
-// through two module rows of one implementation, name one content alike.
+// call that made it unless it is named by its content alone. The call counts
+// each of its inputs as the value counts what it holds (dagql.HeldDigests). So
+// calls through two module rows of one implementation name one content alike,
+// and so do the calls of two engines that each made an equal input. The call's
+// key K would tell the latter apart, because it counts an input by the run that
+// made it.
 func (fn *ModuleFunction) withContentName(ctx context.Context, value dagql.AnyResult, contentAlone bool) (dagql.AnyResult, error) {
-	dgst, err := fn.collectReturnedContent(ctx, value)
+	content, err := fn.collectReturnedContent(ctx, value)
 	if err != nil {
 		return nil, err
 	}
+	dgst := content.Digest()
 	if !contentAlone {
 		call, err := value.ResultCall()
 		if err != nil {
 			return nil, fmt.Errorf("result call: %w", err)
 		}
-		key, err := call.CallKey(ctx)
+		callDigest, err := content.digests.OfCall(ctx, call)
 		if err != nil {
-			return nil, fmt.Errorf("call key: %w", err)
+			return nil, fmt.Errorf("call digest: %w", err)
 		}
-		dgst = hashutil.HashStrings("returnedContent", key.String(), dgst.String())
+		dgst = hashutil.HashStrings("returnedContent", callDigest.String(), dgst.String())
 	}
 	return value.WithContentDigestAny(ctx, dgst)
 }
 
-// collectReturnedContent is the digest of all the content value holds, or an
-// error if any of it can't be collected: a digest of part of a value would take
-// it for another that differs in the rest.
-func (fn *ModuleFunction) collectReturnedContent(ctx context.Context, value dagql.AnyResult) (digest.Digest, error) {
+// collectReturnedContent collects all the content value holds, or fails if any
+// of it can't be collected: a digest of part of a value would take it for
+// another that differs in the rest.
+func (fn *ModuleFunction) collectReturnedContent(ctx context.Context, value dagql.AnyResult) (*CollectedContent, error) {
 	content := NewCollectedContent()
 	if err := fn.returnType.CollectContent(ctx, value, content); err != nil {
-		return "", fmt.Errorf("collect content: %w", err)
+		return nil, fmt.Errorf("collect content: %w", err)
 	}
-	return content.Digest(), nil
+	return content, nil
 }
 
 // functionCallReturnError is the error a function call fails with when its
