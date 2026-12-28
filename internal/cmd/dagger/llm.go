@@ -603,9 +603,6 @@ func fmtTokenGrowth(n int) string {
 	}
 }
 
-//go:embed llm_compact.md
-var compactPrompt string
-
 //go:embed llm_branch_summary.md
 var branchSummaryPrompt string
 
