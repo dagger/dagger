@@ -1600,7 +1600,7 @@ func (c *Cache) transferIdentityPlanOf(res *sharedResult) (transferIdentityPlan,
 		return transferIdentityPlan{}, err
 	}
 	for _, ref := range refs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		if err != nil {
 			return transferIdentityPlan{}, err
 		}

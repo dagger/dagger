@@ -74,9 +74,12 @@ func TestCollectContentIdentifiesObjects(t *testing.T) {
 		}
 		return newTypeDefAttachedResult(t, ctx, cache, dag, name+"-module", mod)
 	}
-	digestOf := func(t *testing.T, typ *ModuleObjectType, fields map[string]any) string {
+	digestOf := func(t *testing.T, typ *ModuleObjectType, fields map[string]any, views ...*ArtifactView) string {
 		t.Helper()
 		obj := &ModuleObject{Module: typ.mod, TypeDef: typ.typeDef, Fields: fields}
+		if len(views) > 0 {
+			obj.ArtifactView = views[0]
+		}
 		res, err := dagql.NewResultForCall(obj, moduleObjectTestSyntheticCall("make-"+typ.typeDef.Name, obj))
 		assert.NilError(t, err)
 		content := NewCollectedContent()
@@ -115,4 +118,40 @@ func TestCollectContentIdentifiesObjects(t *testing.T) {
 			assert.Equal(t, tc.sameDigest, digestOf(t, tc.a, tc.fields) == digestOf(t, tc.b, tc.fields))
 		})
 	}
+
+	// The same fields under another view select other artifacts.
+	t.Run("one object under two views", func(t *testing.T) {
+		view := func(key string) *ArtifactView {
+			return &ArtifactView{state: artifactViewState{Selections: map[string][]string{"origin": {key}}}}
+		}
+		obj := typ(mod, "EngineDev")
+		assert.Equal(t, digestOf(t, obj, fields, view("a")), digestOf(t, obj, fields, view("a")))
+		assert.Assert(t, digestOf(t, obj, fields, view("a")) != digestOf(t, obj, fields, view("b")))
+		assert.Assert(t, digestOf(t, obj, fields, view("a")) != digestOf(t, obj, fields))
+	})
+
+	// A read of a field tells no value, an empty list and an empty map apart.
+	t.Run("absent and empty values", func(t *testing.T) {
+		str := newTypeDefAttachedResult(t, ctx, cache, dag, "str", (&TypeDef{}).WithKind(TypeDefKindString).WithOptional(true))
+		list := newTypeDefAttachedResult(t, ctx, cache, dag, "str-list", &ListTypeDef{ElementTypeDef: str})
+		def := NewObjectTypeDef("Listing", "", nil)
+		def.Fields = append(def.Fields, newTypeDefDetachedResult(t, dag, "items-field", NewFieldTypeDef("items",
+			newTypeDefAttachedResult(t, ctx, cache, dag, "items-type", (&TypeDef{}).WithListOf(list).WithOptional(true)), "", nil)))
+		listing := &ModuleObjectType{mod: mod, typeDef: def}
+		for name, pair := range map[string][2]map[string]any{
+			"no list and an empty one":      {{"items": nil}, {"items": []any{}}},
+			"an empty list and a null item": {{"items": []any{}}, {"items": []any{nil}}},
+			"a null item after and before":  {{"items": []any{"a", nil}}, {"items": []any{nil, "a"}}},
+			"a private map and list":        {{"held": map[string]any{}}, {"held": []any{}}},
+			"a private null and empty list": {{"held": nil}, {"held": []any{}}},
+			"private lists nested two ways": {{"held": []any{[]any{"a"}, "b"}}, {"held": []any{[]any{"a", "b"}}}},
+			// The bytes of one key, its value and the next key, as one key.
+			"private keys holding delimiters": {
+				{"held": map[string]any{"a": 1, "b\x002\x00\x00c": 3}},
+				{"held": map[string]any{"a\x001\x00\x00b": 2, "c": 3}},
+			},
+		} {
+			assert.Assert(t, digestOf(t, listing, pair[0]) != digestOf(t, listing, pair[1]), name)
+		}
+	})
 }

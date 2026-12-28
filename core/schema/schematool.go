@@ -17,7 +17,7 @@ var _ SchemaResolvers = &schemaToolsSchema{}
 
 func (s *schemaToolsSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.Func("schema", s.schema).
+		dagql.Func("schema", s.schema).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Load a GraphQL introspection schema for merging.`).
 			Args(
@@ -30,7 +30,7 @@ func (s *schemaToolsSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Schema]{
 		dagql.Func("contents", s.contents).
 			Doc(`Serialize the schema back to introspection JSON.`),
-		dagql.Func("merge", s.merge).
+		dagql.Func("merge", s.merge).FollowsFromInputs().
 			Doc(`Merge a module's introspection-shaped type definitions into the schema, returning the combined schema.`).
 			Args(
 				dagql.Arg("moduleTypes").Doc(`Introspection JSON describing the types the module defines. Object, interface and enum types are appended to the schema, and a constructor field for the module is added to the Query type.`),

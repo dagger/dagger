@@ -53,7 +53,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				// Recorded by llmInputs, and in no released schema.
 				dagql.Arg("autoCompaction").View(core.UnfilteredFieldView).Internal(),
 			),
-		dagql.Func("llmContent", s.llmContent).
+		dagql.Func("llmContent", s.llmContent).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Experimental("LLM support is not yet stabilized").
 			Doc(`Start an empty run of text and media content, independent of any conversation.`,
@@ -63,18 +63,18 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	// visible to v1+ views.
 	srv.InstallObject(dagql.NewClass[*core.LLMContent](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.LLMContent]{
-		dagql.Func("withText", s.llmContentWithText).
+		dagql.Func("withText", s.llmContentWithText).FollowsFromInputs().
 			Doc(`Append a block of text.`).
 			Args(
 				dagql.Arg("text").Doc("The text."),
 			),
-		dagql.Func("withFile", s.llmContentWithFile).
+		dagql.Func("withFile", s.llmContentWithFile).FollowsFromInputs().
 			Doc(`Append an image, audio, or PDF file as an inline media block. The media kind follows the MIME type.`).
 			Args(
 				dagql.Arg("file").Doc("The media file. Its contents become the block's inline bytes."),
 				dagql.Arg("mimeType").Doc(`The media MIME type, e.g. "image/png". Inferred from the file's contents when omitted.`),
 			),
-		dagql.Func("withData", s.llmContentWithData).
+		dagql.Func("withData", s.llmContentWithData).FollowsFromInputs().
 			Doc(`Append image, audio, or PDF bytes as an inline media block. The media kind follows the MIME type.`,
 				`Prefer withFile for anything but small payloads: the bytes become part of the content's identity, so they travel with every reference to it.`).
 			Args(
@@ -84,7 +84,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 	// withMcpServer is withMCPServer in views before
 	// engine.IdentifierCasingVersion.
-	withMCPServerField := dagql.Func("withMcpServer", s.withMCPServer).
+	withMCPServerField := dagql.Func("withMcpServer", s.withMCPServer).FollowsFromInputs().
 		Doc("Add an external MCP server to the LLM").
 		Args(
 			dagql.Arg("name").Doc("The name of the MCP server"),
@@ -94,10 +94,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	identifyWorkspaceResults(dagql.Fields[*core.LLM]{
 		dagql.Func("__withOwnerAgent", func(_ context.Context, llm *core.LLM, args struct{ Handle string }) (*core.LLM, error) {
 			return llm.WithOwnerAgent(args.Handle), nil
-		}).View(AfterVersion("v1.0.0-0")),
+		}).FollowsFromInputs().View(AfterVersion("v1.0.0-0")),
 		dagql.Func("expertise", func(_ context.Context, llm *core.LLM, _ struct{}) (dagql.ObjectResultArray[*core.Expertise], error) {
 			return llm.Expertise, nil
-		}).View(AfterVersion("v1.0.0-0")).Doc("Expertise composed into this conversation, in order."),
+		}).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).Doc("Expertise composed into this conversation, in order."),
 		// Composition records its entries and, while they run, marks the
 		// conversation with the identities being composed (see
 		// core.ComposeExpertise), in one selector replay reproduces.
@@ -113,7 +113,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			llm.Expertise = entries
 			llm.ComposingExpertise = args.Composing
 			return llm, nil
-		}).View(AfterVersion("v1.0.0-0")),
+		}).FollowsFromInputs().View(AfterVersion("v1.0.0-0")),
 		// Composition is pure: it returns a new conversation. spawn composes
 		// through compose too, after minting the agent's identity.
 		dagql.NodeFunc("compose", s.compose).
@@ -129,12 +129,12 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			MaxEdge int
 		}) (*core.LLM, error) {
 			return llm.WithImagesFittedTo(ctx, args.MaxEdge)
-		}).View(AfterVersion("v1.0.0-0")),
+		}).FollowsFromInputs().View(AfterVersion("v1.0.0-0")),
 		dagql.Func("__withoutComposition", func(_ context.Context, llm *core.LLM, args struct {
 			Owner string
 		}) (*core.LLM, error) {
 			return llm.WithoutComposition(args.Owner), nil
-		}).View(AfterVersion("v1.0.0-0")),
+		}).FollowsFromInputs().View(AfterVersion("v1.0.0-0")),
 		// Composition re-stamps a dependency's contributions as the running
 		// entry's module's own, by position, so replay reproduces it (see
 		// core.ComposeExpertise).
@@ -146,7 +146,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			ActiveCount  int   `default:"0"` // for checkpoint readers after compaction
 		}) (*core.LLM, error) {
 			return llm.WithContributionOwner(args.Owner, args.Messages, args.Skills, args.Instructions)
-		}).View(AfterVersion("v1.0.0-0")),
+		}).FollowsFromInputs().View(AfterVersion("v1.0.0-0")),
 		dagql.Func("model", s.model).
 			WithInput(llmSessionInput).
 			Doc("The model the conversation is running against, after resolving any configured default."),
@@ -161,7 +161,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("__retainedMessageCount", func(_ context.Context, llm *core.LLM, _ struct{}) (int, error) {
 			return llm.RetainedMessageCount(), nil
 		}).View(compactionView),
-		dagql.Func("messages", s.messages).
+		dagql.Func("messages", s.messages).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The full message history, as structured messages.").
 			ViewDoc(compactionView, "The active conversation as structured messages, in the order they are sent to the model.", historyOrderDoc).
@@ -216,19 +216,19 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).").
 			ViewDoc(compactionView, "The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.", historyOrderDoc).
 			Args(includeCompactedArg()),
-		dagql.Func("withoutMessageHistory", s.withoutMessageHistory).
+		dagql.Func("withoutMessageHistory", s.withoutMessageHistory).FollowsFromInputs().
 			Doc("Clear the message history, keeping only the system prompts.").
 			ViewDoc(compactionView, "Clear the message history, keeping only the system prompts. Unlike compaction this is destructive: the resulting conversation has no record of the messages, including those already compacted, or of their token usage."),
-		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).
+		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).FollowsFromInputs().
 			View(BeforeVersion(removeDefaultPromptVersion)).
 			Doc("Clear the user-added system prompts, keeping only the default system prompt."),
-		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).
+		dagql.Func("withoutSystemPrompts", s.withoutSystemPrompts).FollowsFromInputs().
 			View(AfterVersion(removeDefaultPromptVersion)).
 			Doc("Clear all system prompts."),
 		dagql.Func("lastReply", s.lastReply).
 			Doc("The text of the model's most recent reply.").
 			ViewDoc(compactionView, "The text of the model's most recent reply, even if it has been compacted since. A compaction summary is not a reply."),
-		dagql.Func("withWorkspace", s.withWorkspace).
+		dagql.Func("withWorkspace", s.withWorkspace).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Bind the LLM to a workspace, exposing its modules as tools exactly as the Dagger CLI would serve them for that workspace.").
 			Args(
@@ -266,14 +266,14 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			WithInput(llmSessionInput).
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The reasoning effort in use, e.g. "low", "medium", or "high". Empty or "none" when reasoning is disabled.`),
-		dagql.Func("withReasoningEffort", s.withReasoningEffort).
+		dagql.Func("withReasoningEffort", s.withReasoningEffort).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Change the reasoning effort for the rest of the conversation, overriding any configured default. The message history is preserved; the new effort takes effect on the next step.").
 			Args(
 				dagql.Arg("effort").Doc(
 					`The reasoning effort, e.g. "low", "medium", or "high"; "none" disables reasoning. Supported levels are model-specific — some models also accept e.g. "minimal", "xhigh", or "max".`),
 			),
-		dagql.Func("withPrompt", s.withPrompt).
+		dagql.Func("withPrompt", s.withPrompt).FollowsFromInputs().
 			Doc("Queue a user prompt, to be sent to the model on the next step or loop.").
 			Args(
 				dagql.Arg("prompt").Doc("The prompt to send"),
@@ -304,17 +304,17 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("file").Doc("The media file."),
 				dagql.Arg("mimeType").Doc("The media MIME type; inferred from the file's contents when omitted."),
 			),
-		dagql.Func("withPromptFile", s.withPromptFile).
+		dagql.Func("withPromptFile", s.withPromptFile).FollowsFromInputs().
 			Doc("Queue a file's contents as a user prompt, like withPrompt.").
 			Args(
 				dagql.Arg("file").Doc("The file to read the prompt from"),
 			),
-		withLLMCallerOwner(dagql.Func("withSystemPrompt", s.withSystemPrompt)).
+		withLLMCallerOwner(dagql.Func("withSystemPrompt", s.withSystemPrompt).FollowsFromInputs()).
 			Doc("Add a system prompt, instructing the model across the whole conversation.").
 			Args(
 				dagql.Arg("prompt").Doc("The system prompt to send"),
 			),
-		dagql.Func("withResponse", s.withResponse).
+		dagql.Func("withResponse", s.withResponse).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Append an assistant response to the message history without calling the model, e.g. to reconstruct a conversation from another source.").
 			Args(
@@ -334,7 +334,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("errored").Doc("Whether the tool call resulted in an error"),
 				dagql.Arg("blocks").Doc("Ordered text and media returned by the tool"),
 			),
-		withLLMCallerOwner(dagql.Func("withTools", s.withTools)).
+		withLLMCallerOwner(dagql.Func("withTools", s.withTools).FollowsFromInputs()).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Expose an object's methods as tools. Every eligible method of the bound object becomes a tool; a tool that returns this object's own type replaces it as the new state. Repeatable to bind several objects.").
 			Args(
@@ -360,7 +360,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("Disable the default system prompt"),
 		casedField(withMCPServerField),
 		legacyField(withMCPServerField, "withMCPServer"),
-		withLLMCallerOwner(dagql.Func("withSkills", s.withSkills)).
+		withLLMCallerOwner(dagql.Func("withSkills", s.withSkills).FollowsFromInputs()).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Install skills from a directory, adding them to the skills the model discovers with ListSkills and reads with ReadSkill. " +
 				"Each skill is a directory containing a SKILL.md with name and description frontmatter, discovered anywhere in the tree. " +
@@ -424,7 +424,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		// lets spawn pin its result's identity by re-exec: re-loading a
 		// spawned agent's ID replays …llm!agent(handle:…) and lands on the same
 		// value, never re-minting an instance.
-		dagql.NodeFunc("agent", s.agent).
+		dagql.NodeFunc("agent", s.agent).FollowsFromInputs().
 			Experimental("Agent APIs are likely to change.").
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Reconstruct a spawned agent from its runtime handle.`,
@@ -436,7 +436,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("hasPending", s.hasPending).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Report whether anything is queued to send to the model: an unsent prompt or unevaluated tool results. When true, another step will do work; when false, the turn is complete."),
-		dagql.Func("fork", s.fork).
+		dagql.Func("fork", s.fork).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Fork the conversation, so that otherwise-identical follow-ups evaluate independently instead of deduplicating to a single cached result.").
 			Args(
@@ -449,7 +449,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("create a branch in the LLM's history"),
 		dagql.Func("tools", s.tools).
 			Doc("Render documentation for the tools currently exposed to the model."),
-		dagql.Func("tokenUsage", s.tokenUsage).
+		dagql.Func("tokenUsage", s.tokenUsage).FollowsFromInputs().
 			Doc("The cumulative token usage, summed across every API call in the conversation.").
 			ViewDoc(compactionView, "The cumulative token usage, summed across every API call in the conversation. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage."),
 		dagql.Func("contextTokens", s.contextTokens).
@@ -473,7 +473,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		// Origin is an explicit nullable accessor rather than field:"true":
 		// absent (the user's own prompts, model output, tool results) is the
 		// common case, and a struct-derived pointer field renders non-null.
-		dagql.Func("origin", s.messageOrigin).
+		dagql.Func("origin", s.messageOrigin).FollowsFromInputs().
 			Experimental("Agent APIs are likely to change.").
 			Doc(`Who put this message on the record, when it arrived through an agent mailbox.`,
 				`Null for the user's own prompts and for everything the model or tools produced.`),

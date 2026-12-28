@@ -55,7 +55,7 @@ type gitSchema struct {
 func (s *gitSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.GitHTTPAuthProvider](srv).View(serviceEndpointsView))
 	dagql.Fields[*core.Query]{
-		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).
+		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc("Use a server on this socket to obtain Git HTTP credentials on demand.").
 			Args(dagql.Arg("socket").Doc("A socket serving dagger.git.v1.GitHTTPAuth.")),
@@ -248,7 +248,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("bundle"),
 				dagql.Arg("prerequisiteRef"),
 			),
-		dagql.Func("withRemote", s.withRemote).
+		dagql.Func("withRemote", s.withRemote).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Register a named remote on this repository, replacing any registered remote of the same name.",
@@ -259,24 +259,24 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("url").Doc(`The remote's fetch URL.`),
 				dagql.Arg("pushUrl").Doc(`Push destination, when pushes go somewhere other than url. Empty uses url.`),
 			),
-		dagql.NodeFunc("remotes", s.remotes).
+		dagql.NodeFunc("remotes", s.remotes).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("List this repository's named remotes, with registered remotes overriding configured ones. Does not contact remote servers."),
-		dagql.Func("__withRemoteSelection", s.withRemoteSelection).
+		dagql.Func("__withRemoteSelection", s.withRemoteSelection).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("(Internal-only) Record captured remote configuration and upstream selection."),
-		dagql.NodeFunc("remote", s.remote).
+		dagql.NodeFunc("remote", s.remote).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("Look up a remote by name. Fails when the remote does not exist.").
 			Args(dagql.Arg("name").Doc("The remote's name.")),
-		dagql.NodeFunc("defaultRemote", s.defaultRemote).
+		dagql.NodeFunc("defaultRemote", s.defaultRemote).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("Return the sole remote, otherwise origin, otherwise the selected branch's upstream remote, otherwise null.",
 				"Frozen workspaces retain their captured upstream selection. Does not contact remote servers."),
 		dagql.NodeFunc("__cleaned", s.cleaned).
 			IsPersistable().
 			Doc(`(Internal-only) Cleans the git repository by removing untracked files and resetting modifications.`),
-		dagql.NodeFunc("withContents", s.withContents).
+		dagql.NodeFunc("withContents", s.withContents).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Replace this repository's storage with the supplied self-contained Git repository, retaining its logical URL and push destinations.",
@@ -424,7 +424,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			Doc("Return true when the other ref's commit equals this commit or is an ancestor of it.",
 				"Compares commit history across branches, tags and detached refs. Incomplete or unavailable history is an error.").
 			Args(dagql.Arg("other").Doc("The ref whose commit to look for in this ref's history.")),
-		dagql.NodeFunc("commonAncestor", s.commonAncestor).
+		dagql.NodeFunc("commonAncestor", s.commonAncestor).FollowsFromInputs().
 			Doc(`Find the best common ancestor between this ref and another ref.`).
 			Args(
 				dagql.Arg("other").Doc(`The other ref to compare against.`),
@@ -471,7 +471,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("(Internal-only) Materialize the repository containing a new commit."),
-		dagql.NodeFunc("asRepository", s.gitRefAsRepository).
+		dagql.NodeFunc("asRepository", s.gitRefAsRepository).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Return this ref's repository with HEAD pinned to the selected commit.",
@@ -500,14 +500,14 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		legacyField(previousSHAField, "previousSHA"),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
-		dagql.Func("__gitPushResult", s.pushResult).View(AfterVersion("v1.0.0-0")).
+		dagql.Func("__gitPushResult", s.pushResult).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).
 			Doc("(Internal-only) Reconstruct a completed push receipt without contacting the remote."),
 	}.Install(srv)
 
 	srv.InstallObject(dagql.NewClass[*core.GitBundle](srv).View(AfterVersion("v1.0.0-beta.10")))
 	srv.InstallObject(dagql.NewClass[*core.GitBundleRef](srv).View(AfterVersion("v1.0.0-beta.10")))
 	dagql.Fields[*core.GitBundle]{
-		dagql.NodeFunc("validate", s.validateBundle).
+		dagql.NodeFunc("validate", s.validateBundle).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Perform full structural verification of the bundle and error if it is malformed.`),
 		dagql.NodeFunc("asFile", s.bundleAsFile).

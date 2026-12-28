@@ -147,9 +147,9 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		Doc(`The URL to the source's git repo in a web browser. Only valid for git sources.`)
 	htmlRepoURLField := dagql.Func("htmlRepoUrl", s.moduleSourceHTMLRepoURL).
 		Doc(`The URL to access the web view of the repository (e.g., GitHub, GitLab, Bitbucket).`)
-	withVCSGeneratedPathsField := dagql.Func("withVcsGeneratedPaths", s.generatedCodeWithVCSGeneratedPaths).
+	withVCSGeneratedPathsField := dagql.Func("withVcsGeneratedPaths", s.generatedCodeWithVCSGeneratedPaths).FollowsFromInputs().
 		Doc(`Set the list of paths to mark generated in version control.`)
-	withVCSIgnoredPathsField := dagql.Func("withVcsIgnoredPaths", s.generatedCodeWithVCSIgnoredPaths).
+	withVCSIgnoredPathsField := dagql.Func("withVcsIgnoredPaths", s.generatedCodeWithVCSIgnoredPaths).FollowsFromInputs().
 		Doc(`Set the list of paths to ignore in version control.`)
 
 	identifyModuleSourceResults(identifyWorkspaceResults(dagql.Fields[*core.ModuleSource]{
@@ -4109,7 +4109,7 @@ type moduleNamespacedDefinitionArgs struct {
 // ModuleSource._moduleNamespacedDefinition, shared with tests like
 // moduleDefinitionField.
 func moduleNamespacedDefinitionField(resolver dagql.NodeFuncHandler[*core.ModuleSource, moduleNamespacedDefinitionArgs, dagql.ObjectResult[*core.Module]]) dagql.Field[*core.ModuleSource] {
-	return dagql.NodeFunc("_moduleNamespacedDefinition", resolver).
+	return dagql.NodeFunc("_moduleNamespacedDefinition", resolver).FollowsFromInputs().
 		View(AllVersion).
 		IsPersistable().
 		Doc(`The module's definition with its typedefs validated, namespaced into the module and patched.`,

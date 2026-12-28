@@ -17,6 +17,7 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
+	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
@@ -1344,31 +1345,83 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	return returnValue, nil
 }
 
-// withReturnedContentDigest gives the object a function returned a content
-// digest, when the function accepts Workspace args and returns a user module
-// object: one derived from all the content it returned. This ensures downstream
-// calls that reference the result get a different cache key when the
-// underlying content changes. The result is returnValue otherwise.
+// withReturnedContentDigest gives what a function returned a content digest, so
+// that the calls over it take two values that hold the same for one. The result
+// is returnValue where it gets none.
+//
+// A function given a Workspace reads what its call doesn't name, so the module
+// object it returns is named by its content alone: at another commit, the same
+// content is the same object. Every other module object, and list of objects,
+// that a call made is named by its content and the call: two runs of one call
+// that returned the same content made one value, and two calls that returned the
+// same content did not. A value the cache already holds keeps the name the call
+// that made it gave it.
 func (fn *ModuleFunction) withReturnedContentDigest(ctx context.Context, returnValue dagql.AnyResult) (dagql.AnyResult, error) {
-	if returnValue == nil || !fn.hasWorkspaceArgs() {
+	if returnValue == nil {
 		return returnValue, nil
 	}
-	returnType := fn.returnType
-	for nullable, ok := returnType.(*NullableType); ok; nullable, ok = returnType.(*NullableType) {
-		returnType = nullable.Inner
+	elem, list := fn.returnType, false
+	for unwrapped := false; !unwrapped; {
+		switch typ := elem.(type) {
+		case *NullableType:
+			elem = typ.Inner
+		case *ListType:
+			elem, list = typ.Underlying, true
+		default:
+			unwrapped = true
+		}
 	}
-	if _, ok := returnType.(*ModuleObjectType); !ok {
+	_, object := elem.(*ModuleObjectType)
+	if _, iface := elem.(*InterfaceType); !object && !iface {
 		return returnValue, nil
 	}
-	returnedContent := NewCollectedContent()
-	if err := fn.returnType.CollectContent(ctx, returnValue, returnedContent); err != nil {
-		return nil, fmt.Errorf("collect content: %w", err)
+	byContentAlone := object && !list && fn.hasWorkspaceArgs()
+	if !byContentAlone {
+		if _, err := returnValue.ID(); err == nil {
+			// Only a value the cache holds has an ID.
+			return returnValue, nil
+		}
 	}
-	returnValue, err := returnValue.WithContentDigestAny(ctx, returnedContent.Digest())
+	named, err := fn.withContentName(ctx, returnValue, byContentAlone)
 	if err != nil {
-		return nil, fmt.Errorf("set content digest on module function return value: %w", err)
+		// A value with no content digest is named by its call, which is
+		// never wrong: it is only shared with less.
+		slog.Warn("a module function's return value gets no content digest", "function", fn.metadata.Name, "err", err)
+		return returnValue, nil
 	}
-	return returnValue, nil
+	return named, nil
+}
+
+// withContentName gives value the content digest of what it holds, and of the
+// call that made it unless it is named by its content alone.
+func (fn *ModuleFunction) withContentName(ctx context.Context, value dagql.AnyResult, contentAlone bool) (dagql.AnyResult, error) {
+	dgst, err := fn.collectReturnedContent(ctx, value)
+	if err != nil {
+		return nil, err
+	}
+	if !contentAlone {
+		call, err := value.ResultCall()
+		if err != nil {
+			return nil, fmt.Errorf("result call: %w", err)
+		}
+		recipe, err := call.RecipeDigest(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("recipe digest: %w", err)
+		}
+		dgst = hashutil.HashStrings("returnedContent", recipe.String(), dgst.String())
+	}
+	return value.WithContentDigestAny(ctx, dgst)
+}
+
+// collectReturnedContent is the digest of all the content value holds, or an
+// error if any of it can't be collected: a digest of part of a value would take
+// it for another that differs in the rest.
+func (fn *ModuleFunction) collectReturnedContent(ctx context.Context, value dagql.AnyResult) (digest.Digest, error) {
+	content := NewCollectedContent()
+	if err := fn.returnType.CollectContent(ctx, value, content); err != nil {
+		return "", fmt.Errorf("collect content: %w", err)
+	}
+	return content.Digest(), nil
 }
 
 // functionCallReturnError is the error a function call fails with when its

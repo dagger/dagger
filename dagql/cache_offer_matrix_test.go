@@ -407,7 +407,7 @@ func TestOfferResourcesDoNotGateLookup(t *testing.T) {
 	ordinary := func(session string) *sharedResult {
 		c.egraphMu.Lock()
 		defer c.egraphMu.Unlock()
-		return c.lookupMatchForCallLocked(session, row.loadResultCall(), lookup.recipe, lookup.self, lookup.inputs, time.Now().Unix()).hit
+		return c.lookupMatchForCallLocked(session, row.loadResultCall(), lookup.key, lookup.self, lookup.inputs, time.Now().Unix()).hit
 	}
 	require.Same(t, row, ordinary("no-socket"))
 	generation := row.requiredSessionResourcesGen.Load()

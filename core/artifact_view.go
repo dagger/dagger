@@ -294,6 +294,14 @@ type ArtifactView struct {
 	encoded string
 }
 
+// artifactViewContentKey keys an object's view in its collected content.
+const artifactViewContentKey = "__daggerArtifactView"
+
+// collectContent collects the view's state, which is all that it is.
+func (v *ArtifactView) collectContent(content *CollectedContent) error {
+	return content.CollectJSONable(v.state)
+}
+
 type artifactViewInput struct {
 	State dagql.String
 }

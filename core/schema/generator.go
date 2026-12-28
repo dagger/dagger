@@ -13,7 +13,7 @@ type generatorSchema struct{}
 
 func (s generatorSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.Generator](srv).View(AfterVersion("v1.0.0-0")))
-	stale := dagql.NodeFunc("stale", s.stale).Doc("A check that passes when this generator would produce no changes.")
+	stale := dagql.NodeFunc("stale", s.stale).FollowsFromInputs().Doc("A check that passes when this generator would produce no changes.")
 	stale.Spec.Directives = append(stale.Spec.Directives, &ast.Directive{Name: "check"})
 	dagql.Fields[*core.Generator]{
 		// Generating dispatches the module function that is the generator, inside
@@ -22,7 +22,7 @@ func (s generatorSchema) Install(srv *dagql.Server) {
 		// Each completed generator has its own identity. Its source function
 		// still controls whether generation itself is cached.
 		dagql.NodeFunc("sync", s.sync).WithInput(dagql.PerCallInput).PinCaller().Doc("Run the generator and retain its result."),
-		dagql.NodeFunc("__withWorkspace", s.withWorkspace).Doc("A label of this generator for the caller that planned it in a workspace. Running the label binds that workspace and its client. The generator under it, which equal plans share, holds neither."),
+		dagql.NodeFunc("__withWorkspace", s.withWorkspace).FollowsFromInputs().Doc("A label of this generator for the caller that planned it in a workspace. Running the label binds that workspace and its client. The generator under it, which equal plans share, holds neither."),
 		stale,
 	}.Install(srv)
 }

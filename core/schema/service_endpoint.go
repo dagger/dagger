@@ -44,13 +44,13 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 			NotReplayable("A socket listener belongs to the session that created it").
 			Doc(`Allocate a socket listener and return its ID. The SDK registers the server separately.`),
 
-		dagql.Func("service", s.service).
+		dagql.Func("service", s.service).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`A service with no endpoints. Add endpoints with Service.withEndpoint.`),
 	}.Install(srv)
 
 	dagql.Fields[*core.Socket]{
-		dagql.Func("asServiceEndpoint", s.socketAsServiceEndpoint).
+		dagql.Func("asServiceEndpoint", s.socketAsServiceEndpoint).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.`),
 	}.Install(srv)
@@ -60,24 +60,24 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 			View(serviceEndpointsView).
 			Doc(`The names of the endpoints.`),
 
-		dagql.NodeFunc("endpointByName", s.endpointByName).
+		dagql.NodeFunc("endpointByName", s.endpointByName).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`The endpoint with this name.`).
 			Args(
 				dagql.Arg("name").Doc(`The name of the endpoint. Example: "tcp-80"`),
 			),
 
-		dagql.NodeFunc("endpointByPort", s.endpointByPort).
+		dagql.NodeFunc("endpointByPort", s.endpointByPort).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`The endpoint with this TCP binding port. Fails if no endpoint or more than one endpoint matches.`).
 			Args(dagql.Arg("port").Doc(`The TCP port on the service.`)),
 
-		dagql.NodeFunc("endpointByPath", s.endpointByPath).
+		dagql.NodeFunc("endpointByPath", s.endpointByPath).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`The endpoint with this Unix socket binding path. Fails if no endpoint or more than one endpoint matches.`).
 			Args(dagql.Arg("path").Doc(`The absolute path of the Unix socket on the service.`)),
 
-		dagql.NodeFunc("withEndpoint", s.withEndpoint).
+		dagql.NodeFunc("withEndpoint", s.withEndpoint).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`Add an endpoint, or replace the endpoint with this name.`,
 				`The endpoint keeps its backend: services that share endpoints of one container start that container one time.`).
@@ -86,7 +86,7 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 				dagql.Arg("endpoint").Doc(`The endpoint.`),
 			),
 
-		dagql.NodeFunc("withEndpointName", s.withEndpointName).
+		dagql.NodeFunc("withEndpointName", s.withEndpointName).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`Rename an endpoint. The new name must not belong to another endpoint.`).
 			Args(
@@ -94,7 +94,7 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 				dagql.Arg("newName").Doc(`The new name of the endpoint. Use a-z, 0-9 and hyphens.`),
 			),
 
-		dagql.NodeFunc("withTcpPort", s.withServiceTCPPort).
+		dagql.NodeFunc("withTcpPort", s.withServiceTCPPort).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`Set the TCP binding port of an existing endpoint. The server port stays the same.`).
 			Args(
@@ -102,7 +102,7 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 				dagql.Arg("port").Doc(`The port. 0 is a random port, only for Host.tunnel.`),
 			),
 
-		dagql.NodeFunc("withoutEndpoint", s.withoutEndpoint).
+		dagql.NodeFunc("withoutEndpoint", s.withoutEndpoint).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`Remove the endpoint with this name.`).
 			Args(
@@ -113,35 +113,35 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.ServiceEndpoint]{
 		dagql.Func("appProtocol", s.appProtocol).
 			Doc(`The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.`),
-		dagql.Func("withAppProtocol", s.withAppProtocol).
+		dagql.Func("withAppProtocol", s.withAppProtocol).FollowsFromInputs().
 			Doc(`Set the IANA service name of the protocol.`).
 			Args(dagql.Arg("protocol").Doc(`The IANA service name. Example: "http"`)),
 
 		dagql.Func("tcpPort", s.tcpPort).
 			Doc(`The port of a TCP binding. 0 is a random port. Null is no TCP binding.`,
 				`Default: the port of the server, or the port of appProtocol.`),
-		dagql.Func("withTcpPort", s.withTCPPort).
+		dagql.Func("withTcpPort", s.withTCPPort).FollowsFromInputs().
 			Doc(`Set the port of a TCP binding.`).
 			Args(dagql.Arg("port").Doc(`The port. 0 is a random port, only for Host.tunnel.`)),
-		dagql.Func("withoutTcpPort", s.withoutTCPPort).
+		dagql.Func("withoutTcpPort", s.withoutTCPPort).FollowsFromInputs().
 			Doc(`Remove the TCP binding.`),
 
 		dagql.Func("unixPath", s.unixPath).
 			Doc(`The path of a unix socket binding. Null is no unix socket binding.`,
 				`Default: the path of the server, for a unix socket.`),
-		dagql.Func("withUnixPath", s.withUnixPath).
+		dagql.Func("withUnixPath", s.withUnixPath).FollowsFromInputs().
 			Doc(`Set the path of a unix socket binding.`).
 			Args(dagql.Arg("path").Doc(`The absolute path. Example: "/run/docker.sock"`)),
-		dagql.Func("withoutUnixPath", s.withoutUnixPath).
+		dagql.Func("withoutUnixPath", s.withoutUnixPath).FollowsFromInputs().
 			Doc(`Remove the unix socket binding.`),
 
 		dagql.Func("forwardLevel", s.forwardLevel).
 			Doc(`How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.`),
-		dagql.Func("withForwardLevel", s.withForwardLevel).
+		dagql.Func("withForwardLevel", s.withForwardLevel).FollowsFromInputs().
 			Doc(`Set how a binding can forward the endpoint. A setting that breaks the level fails.`).
 			Args(dagql.Arg("level").Doc(`The forward level.`)),
 
-		dagql.Func("socket", s.socket).
+		dagql.Func("socket", s.socket).FollowsFromInputs().
 			Doc(`The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.`,
 				`It fails at the forward level IP.`),
 	}.Install(srv)
@@ -162,7 +162,7 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Container]{
-		dagql.NodeFunc("withServiceEndpointVariable", s.withServiceEndpointVariable).
+		dagql.NodeFunc("withServiceEndpointVariable", s.withServiceEndpointVariable).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".`).
 			Args(

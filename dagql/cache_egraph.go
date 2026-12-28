@@ -383,7 +383,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 	ctx context.Context,
 	sessionID string,
 	req *CallRequest,
-	requestDigest digest.Digest,
+	requestKey digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -401,9 +401,9 @@ func (c *Cache) lookupCacheForRequestLocked(
 	if req.ListItem {
 		match = c.lookupMatchForListItemLocked(sessionID, req, nowUnix)
 	} else {
-		match = c.lookupMatchForCallLocked(sessionID, req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
+		match = c.lookupMatchForCallLocked(sessionID, req.ResultCall, requestKey, requestSelf, requestInputs, nowUnix)
 	}
-	c.traceLookupAttempt(ctx, requestDigest.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
+	c.traceLookupAttempt(ctx, requestKey.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
 	hitRes := match.hit
 
 	// Fill the request's cache-evidence carrier (when armed) with the facts
@@ -442,25 +442,25 @@ func (c *Cache) lookupCacheForRequestLocked(
 	}
 
 	if hitRes == nil {
-		c.traceLookupMissNoMatch(ctx, requestDigest.String(), match.primaryLookupPossible, match.missingInputIndex)
+		c.traceLookupMissNoMatch(ctx, requestKey.String(), match.primaryLookupPossible, match.missingInputIndex)
 		return nil, false, 0, false, nil
 	}
 
 	// fast-path: if we got a very simple recipe-digest hit we can skip trying to teach the egraph anything new
-	if requestDigest != "" && len(req.ResultCall.ExtraDigests) == 0 && req.TTL == 0 && !req.IsPersistable && match.hitRecipeDigest {
+	if requestKey != "" && len(req.ResultCall.ExtraDigests) == 0 && req.TTL == 0 && !req.IsPersistable && match.hitRecipeDigest {
 		touchSharedResultLastUsed(hitRes, now.UnixNano())
 		retRes := Result[Typed]{
 			shared:   hitRes,
 			hitCache: true,
 		}
-		c.traceLookupHit(ctx, requestDigest.String(), hitRes)
+		c.traceLookupHit(ctx, requestKey.String(), hitRes)
 		return retRes, true, 0, false, nil
 	}
 	if readOnly {
 		// A repeat hit usually finds its identity already taught: then the
 		// write path below would change nothing, and the hit is answered
 		// under the read lock too.
-		if !c.hitTeachesNothingLocked(hitRes, req, requestSelf, requestInputs, requestInputRefs, persistedEdgeExpiresAtUnix) {
+		if !c.hitTeachesNothingLocked(hitRes, req, requestKey, requestSelf, requestInputs, requestInputRefs, persistedEdgeExpiresAtUnix) {
 			return nil, false, 0, true, nil
 		}
 		touchSharedResultLastUsed(hitRes, now.UnixNano())
@@ -468,7 +468,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 			shared:   hitRes,
 			hitCache: true,
 		}
-		c.traceLookupHit(ctx, requestDigest.String(), hitRes)
+		c.traceLookupHit(ctx, requestKey.String(), hitRes)
 		return retRes, true, persistedEdgeExpiresAtUnix, false, nil
 	}
 
@@ -483,25 +483,24 @@ func (c *Cache) lookupCacheForRequestLocked(
 	)
 	c.noteSavedEntryLocked(res.id)
 	touchSharedResultLastUsed(res, now.UnixNano())
-	if err := c.teachResultIdentityLocked(ctx, res, req.ResultCall, requestSelf, requestInputs, requestInputRefs); err != nil {
+	if err := c.teachResultIdentityLocked(ctx, res, req.ResultCall, requestKey, requestSelf, requestInputs, requestInputRefs); err != nil {
 		return nil, false, 0, false, err
 	}
 	retRes := Result[Typed]{
 		shared:   res,
 		hitCache: true,
 	}
-	c.traceLookupHit(ctx, requestDigest.String(), res)
+	c.traceLookupHit(ctx, requestKey.String(), res)
 	return retRes, true, persistedEdgeExpiresAtUnix, false, nil
 }
 
 // hitTeachesNothingLocked reports whether the write path of a hit (the expiry
 // merge and teachResultIdentityLocked) would leave everything as it is. It only
-// reads, so the caller holds egraphMu for reading or writing; the request's
-// recipe digest is derived before the lookup, so deriving it here reads the
-// memoized value without taking the lock again.
+// reads, so the caller holds egraphMu for reading or writing.
 func (c *Cache) hitTeachesNothingLocked(
 	res *sharedResult,
 	req *CallRequest,
+	requestKey digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -514,7 +513,7 @@ func (c *Cache) hitTeachesNothingLocked(
 		return false
 	}
 	// An error here fails the write path too; leave it to report it.
-	taught, err := c.frameGraphCall(req.ResultCall, requestSelf, requestInputs, requestInputRefs)
+	taught, err := c.frameGraphCall(req.ResultCall, requestKey, requestSelf, requestInputs, requestInputRefs)
 	return err == nil && c.graph.Knows(egraph.EntryID(res.id), taught, c.clockNow().Unix())
 }
 
@@ -561,7 +560,7 @@ func (c *Cache) lookupCacheForRequest(
 	sessionID string,
 	resolver TypeResolver,
 	req *CallRequest,
-	requestDigest digest.Digest,
+	requestKey digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -573,7 +572,7 @@ func (c *Cache) lookupCacheForRequest(
 	if resolver == nil {
 		return nil, false, errors.New("lookup cache for request: type resolver is nil")
 	}
-	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, missInputs)
+	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestKey, requestSelf, requestInputs, requestInputRefs, missInputs)
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -588,7 +587,7 @@ func (c *Cache) selectAndClaim(
 	ctx context.Context,
 	sessionID string,
 	req *CallRequest,
-	requestDigest digest.Digest,
+	requestKey digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -606,7 +605,7 @@ func (c *Cache) selectAndClaim(
 	// own synchronization, so they run under the read lock and concurrent
 	// lookups do not queue behind each other.
 	readHold := c.lookupReadLockGraph(ctx)
-	retRes, hit, persistedEdgeExpiresAtUnix, needsWrite, err := c.lookupCacheForRequestLocked(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, true)
+	retRes, hit, persistedEdgeExpiresAtUnix, needsWrite, err := c.lookupCacheForRequestLocked(ctx, sessionID, req, requestKey, requestSelf, requestInputs, requestInputRefs, true)
 	if err != nil || (!hit && !needsWrite) {
 		// A lookup that failed asks no miss, so its names go unread.
 		c.nameMissLocked(req, requestInputs, missInputs)
@@ -625,7 +624,7 @@ func (c *Cache) selectAndClaim(
 		// The hit teaches the e-graph: look it up again under the write lock.
 		readHold.Unlock()
 		c.lookupLockGraph(ctx)
-		retRes, hit, persistedEdgeExpiresAtUnix, _, err = c.lookupCacheForRequestLocked(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, false)
+		retRes, hit, persistedEdgeExpiresAtUnix, _, err = c.lookupCacheForRequestLocked(ctx, sessionID, req, requestKey, requestSelf, requestInputs, requestInputRefs, false)
 		if err == nil && hit {
 			hitShared, trackedCount, requiredGenAtSelection, err = c.claimLookupHitLocked(ctx, sessionID, retRes)
 		}
@@ -780,29 +779,29 @@ func (c *Cache) TeachCallEquivalentToResult(ctx context.Context, sessionID strin
 	if _, found := c.resultsByID[shared.id]; !found {
 		return fmt.Errorf("teach call equivalence: result %d was already collected", shared.id)
 	}
-	return c.teachResultIdentityLocked(ctx, shared, frame, term.self, term.inputs, term.inputRefs)
+	return c.teachResultIdentityLocked(ctx, shared, frame, term.key, term.self, term.inputs, term.inputRefs)
 }
 
-// frameTerm is a call frame's recipe digest, and its term: its self digest and the
+// frameTerm is a call frame's key (K), and its term: its self digest and the
 // digests of its inputs.
 type frameTerm struct {
-	recipe, self digest.Digest
-	inputs       []digest.Digest
-	inputRefs    []ResultCallStructuralInputRef
+	key, self digest.Digest
+	inputs    []digest.Digest
+	inputRefs []ResultCallStructuralInputRef
 }
 
 // frameTermOf derives frame's term. Resolving the frame's inputs may take egraphMu,
 // so a caller that takes it for writing derives the term before.
 func (c *Cache) frameTermOf(frame *ResultCall) (term frameTerm, err error) {
-	if term.recipe, err = frame.deriveRecipeDigest(c); err != nil {
-		return term, fmt.Errorf("derive request digest: %w", err)
+	if term.key, err = c.callKey(frame); err != nil {
+		return term, fmt.Errorf("derive request key: %w", err)
 	}
 	if term.self, term.inputRefs, err = frame.selfDigestAndInputRefs(c); err != nil {
 		return term, fmt.Errorf("derive request term digests: %w", err)
 	}
 	term.inputs = make([]digest.Digest, 0, len(term.inputRefs))
 	for _, ref := range term.inputRefs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		if err != nil {
 			return term, fmt.Errorf("derive request term input digest: %w", err)
 		}
@@ -851,8 +850,8 @@ func (c *Cache) TeachContentDigest(ctx context.Context, res AnyResult, contentDi
 			c.egraphMu.Unlock()
 			continue
 		}
-		c.traceTeachContentDigest(ctx, shared, oldContentDigest.String(), contentDigest.String(), term.recipe.String(), term.self.String(), term.inputs, frame)
-		if err := c.teachResultIdentityLocked(ctx, shared, frame, term.self, term.inputs, term.inputRefs); err != nil {
+		c.traceTeachContentDigest(ctx, shared, oldContentDigest.String(), contentDigest.String(), term.key.String(), term.self.String(), term.inputs, frame)
+		if err := c.teachResultIdentityLocked(ctx, shared, frame, term.key, term.self, term.inputs, term.inputRefs); err != nil {
 			c.egraphMu.Unlock()
 			return err
 		}
@@ -932,34 +931,30 @@ func (c *Cache) resultIDForCall(ctx context.Context, sessionID string, frame *Re
 
 	read := c.readGraph(ctx, workLookup)
 	defer read.Unlock()
-	match := c.lookupMatchForCallLocked(sessionID, frame, term.recipe, term.self, term.inputs, c.clockNow().Unix())
+	match := c.lookupMatchForCallLocked(sessionID, frame, term.key, term.self, term.inputs, c.clockNow().Unix())
 	if match.hit != nil {
 		return match.hit.id, nil
 	}
-	return 0, fmt.Errorf("resolve result ID for call: no attached result for %s", term.recipe)
+	return 0, fmt.Errorf("resolve result ID for call: no attached result for %s", term.key)
 }
 
 // frameGraphCall is the call of a frame as the e-graph is told it, with the
-// term it was derived to have.
-func (c *Cache) frameGraphCall(frame *ResultCall, self digest.Digest, inputs []digest.Digest, inputRefs []ResultCallStructuralInputRef) (*egraph.Call, error) {
+// key and the term it was derived to have.
+func (c *Cache) frameGraphCall(frame *ResultCall, key, self digest.Digest, inputs []digest.Digest, inputRefs []ResultCallStructuralInputRef) (*egraph.Call, error) {
 	provenance, err := c.inputProvenanceForRefs(inputRefs)
 	if err != nil {
 		return nil, err
 	}
-	recipe, err := frame.deriveRecipeDigest(c)
-	if err != nil {
-		return nil, err
-	}
-	return graphCall(recipe, frame.ExtraDigests, self, inputs, provenance), nil
+	return graphCall(key, frame.ExtraDigests, self, inputs, provenance), nil
 }
 
-// teachResultIdentityLocked tells the e-graph of a call that returned res. The
-// frame's recipe digest is derived before egraphMu is taken, for deriving one
-// resolves its inputs under it. Requires egraphMu for writing.
+// teachResultIdentityLocked tells the e-graph of a call that returned res.
+// Requires egraphMu for writing.
 func (c *Cache) teachResultIdentityLocked(
 	ctx context.Context,
 	res *sharedResult,
 	requestFrame *ResultCall,
+	requestKey digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -967,7 +962,7 @@ func (c *Cache) teachResultIdentityLocked(
 	if res == nil || res.id == 0 || requestFrame == nil {
 		return nil
 	}
-	taught, err := c.frameGraphCall(requestFrame, requestSelf, requestInputs, requestInputRefs)
+	taught, err := c.frameGraphCall(requestFrame, requestKey, requestSelf, requestInputs, requestInputRefs)
 	if err != nil {
 		return err
 	}
@@ -984,6 +979,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	ctx context.Context,
 	requestFrame *ResultCall,
 	responseFrame *ResultCall,
+	requestKey digest.Digest,
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
@@ -1006,33 +1002,26 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	}
 
 	var calls []*egraph.Call
-	addCall := func(of string, frame *ResultCall, self digest.Digest, inputs []digest.Digest, inputRefs []ResultCallStructuralInputRef) error {
-		// The frames' recipe digests are derived before egraphMu is taken:
-		// deriving one resolves its inputs under egraphMu.
-		if _, derived, err := frame.derivedRecipeDigest(); !derived {
-			return fmt.Errorf("index %s: frame %s indexed before its recipe digest was derived", of, frame.Field)
-		} else if err != nil {
-			return fmt.Errorf("index %s: %w", of, err)
-		}
-		call, err := c.frameGraphCall(frame, self, inputs, inputRefs)
+	if requestFrame != nil {
+		call, err := c.frameGraphCall(requestFrame, requestKey, requestSelf, requestInputs, requestInputRefs)
 		if err != nil {
-			return fmt.Errorf("index %s: %w", of, err)
+			return fmt.Errorf("index request: %w", err)
 		}
 		calls = append(calls, call)
-		return nil
-	}
-	if requestFrame != nil {
-		if err := addCall("request", requestFrame, requestSelf, requestInputs, requestInputRefs); err != nil {
-			return err
-		}
 	}
 	if !hasResultTerm {
 		resultTermSelf, resultTermInputs, resultTermInputRefs = "", nil, nil
 	}
 	if responseFrame != nil {
-		if err := addCall("response", responseFrame, resultTermSelf, resultTermInputs, resultTermInputRefs); err != nil {
-			return err
+		value, err := indexedValue(res, responseFrame)
+		if err != nil {
+			return fmt.Errorf("index response: %w", err)
 		}
+		call, err := c.frameGraphCall(responseFrame, value, resultTermSelf, resultTermInputs, resultTermInputRefs)
+		if err != nil {
+			return fmt.Errorf("index response: %w", err)
+		}
+		calls = append(calls, call)
 	}
 	if len(calls) == 0 {
 		return nil
@@ -1053,6 +1042,19 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 		c.teachGraphLocked(res, call)
 	}
 	return nil
+}
+
+// indexedValue is the V of res, which holds frame. The frame's recipe digest is
+// derived before egraphMu is taken, for deriving one resolves its inputs under it.
+func indexedValue(res *sharedResult, frame *ResultCall) (digest.Digest, error) {
+	if value := res.value.Load(); value != nil {
+		return *value, nil
+	}
+	recipe, derived, err := frame.derivedRecipeDigest()
+	if !derived {
+		return "", fmt.Errorf("frame %s indexed before its recipe digest was derived", frame.Field)
+	}
+	return recipe, err
 }
 
 func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedResult) {

@@ -91,7 +91,7 @@ func testStoreRowOf(t testing.TB, c *Cache, recipe digest.Digest, frame *ResultC
 	require.NoError(t, err)
 	kept := &testStoreCall{Recipe: request, Self: self, Extras: frame.ExtraDigests}
 	for _, ref := range refs {
-		input, err := ref.inputDigest(c)
+		input, err := ref.inputValue(c)
 		require.NoError(t, err)
 		kept.Inputs = append(kept.Inputs, input)
 	}

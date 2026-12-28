@@ -296,6 +296,9 @@ func (class Class[T]) Install(fields ...Field[T]) {
 			// a little hacky, but preserve a couple values
 			field.Spec.Type = oldSpec.Type
 			field.Spec.ViewFilter = oldSpec.ViewFilter
+			// The declaration is of the resolver, and an extension brings
+			// its own.
+			field.Spec.FollowsFromInputs = oldSpec.FollowsFromInputs
 		}
 
 		for _, other := range class.fields[field.Spec.Name] {
@@ -1172,8 +1175,13 @@ type FieldSpec struct {
 	// FollowsFromInputs marks a field whose result is a function of its
 	// inputs' values and its arguments alone. The bar a field must meet to
 	// declare it: two runs of it over the same inputs give the same result,
-	// every byte of what an engine stores and sends of it, file times left
-	// out. For a directory that is its whole snapshot, not only the path the
+	// every byte of what an engine stores and sends of it, file times and the
+	// platform label left out. A Directory or File carries a Platform that,
+	// where no input gives it, is the platform of the engine that made the
+	// result, and only Directory.terminal picks anything by it: its image. A
+	// field whose bytes, or whose choice of image or command, depend on the
+	// engine's platform still takes core.EngineDefaultPlatformImplicitInput.
+	// For a directory the bytes are its whole snapshot, not only the path the
 	// directory names, which is all core's content digest covers. Nothing it
 	// writes may come from the order of a map's walk or of goroutines finishing,
 	// from a clock or a random id, or from the engine's own state. Another
@@ -1187,6 +1195,15 @@ type FieldSpec struct {
 	// result, as Container.from by tag does. A field found not to meet the bar
 	// is undeclared, not worked around. The call frame carries it
 	// (ResultCall.FollowsFromInputs).
+	//
+	// A field whose result is a handle to state held apart from it (a cache
+	// volume, a Git mirror, an HTTP state) declares it too. For such a field it
+	// says that two runs over the same inputs name the same handle, not that
+	// what the handle holds is equal: no record carries that state, and a call
+	// that reads it doesn't follow from its inputs itself.
+	//
+	// An item of a list follows from its list, whatever the list's call
+	// declares: it is read out of the list's value.
 	FollowsFromInputs bool
 
 	// Trivial marks fields that only unwrap data from their receiver rather
@@ -1747,6 +1764,8 @@ func (fields Fields[T]) Install(server *Server) {
 			// Reflected struct fields are pure getter accessors. Keep their spans
 			// available as internal trace detail without presenting them as work.
 			Trivial: true,
+			// It reads the field out of the receiver's value.
+			FollowsFromInputs: true,
 		}
 		if dep, ok := field.Field.Tag.Lookup("deprecated"); ok {
 			reason := dep // keep "" if that’s what the module author wrote: @deprecated("") != @deprecated()

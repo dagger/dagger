@@ -30,7 +30,7 @@ func TestPartSourceSelectionLaterRoute(t *testing.T) {
 	ordinary := func() (*sharedResult, CacheHitRoute) {
 		c.egraphMu.Lock()
 		defer c.egraphMu.Unlock()
-		match := c.lookupMatchForCallLocked(session, frame, lookup.recipe, lookup.self, lookup.inputs, time.Now().Unix())
+		match := c.lookupMatchForCallLocked(session, frame, lookup.key, lookup.self, lookup.inputs, time.Now().Unix())
 		return match.hit, match.route
 	}
 	before, route := ordinary()

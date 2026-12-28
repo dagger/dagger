@@ -57,6 +57,8 @@ func ScopeModuleForSDKOperation(
 		Kind:        dagql.ResultCallKindSynthetic,
 		SyntheticOp: "sdk_scope_module",
 		Type:        dagql.NewResultCallType(scopedMod.Type()),
+		// The op and the source's implementation digest decide the value.
+		FollowsFromInputs: true,
 		Args: []*dagql.ResultCallArg{
 			{
 				Name:  "op",

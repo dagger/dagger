@@ -47,7 +47,7 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	// asJson is asJSON in views before engine.IdentifierCasingVersion.
-	asJSONField := dagql.NodeFunc("asJson", s.asJSON).
+	asJSONField := dagql.NodeFunc("asJson", s.asJSON).FollowsFromInputs().
 		Doc(`Parse the file contents as JSON.`)
 
 	dagql.Fields[*core.File]{
@@ -85,7 +85,7 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("name").Doc(`Name to set file to.`),
 			),
-		dagql.NodeFunc("search", s.search).
+		dagql.NodeFunc("search", s.search).FollowsFromInputs().
 			IsPersistable().
 			Doc(
 				// NOTE: sync with Directory.search
@@ -93,7 +93,7 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 				`Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.`,
 			).
 			Args((core.SearchOpts{}).Args()...),
-		dagql.NodeFunc("withReplaced", s.withReplaced).
+		dagql.NodeFunc("withReplaced", s.withReplaced).FollowsFromInputs().
 			IsPersistable().
 			Doc(
 				`Retrieves the file with content replaced with the given text.`,
@@ -130,7 +130,7 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 				dagql.Arg("timestamp").Doc(`Timestamp to set dir/files in.`,
 					`Formatted in seconds following Unix epoch (e.g., 1672531199).`),
 			),
-		dagql.NodeFuncWithDynamicInputs("chown", s.chown, s.chownDynamicInputs).
+		dagql.NodeFuncWithDynamicInputs("chown", s.chown, s.chownDynamicInputs).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Change the owner of the file recursively.`).
 			Args(
@@ -138,13 +138,13 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 					`The user and group can either be an ID (1000:1000) or a name (foo:bar).`,
 					`If the group is omitted, it defaults to the same as the user.`),
 			),
-		dagql.NodeFunc("asGitBundle", s.asGitBundle).
+		dagql.NodeFunc("asGitBundle", s.asGitBundle).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-beta.10")).
 			IsPersistable().
 			Doc(`Interpret this file as a Git bundle by lazily parsing its header.`),
 		casedField(asJSONField),
 		legacyField(asJSONField, "asJSON"),
-		dagql.NodeFunc("extract", s.extract).
+		dagql.NodeFunc("extract", s.extract).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc(`Extracts this archive file into a directory.`,

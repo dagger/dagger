@@ -222,7 +222,7 @@ func BenchmarkRemoteMiss(b *testing.B) {
 				require.NoError(b, err)
 				inputs := make([]digest.Digest, len(refs))
 				for i, ref := range refs {
-					inputs[i], err = ref.inputDigest(c)
+					inputs[i], err = ref.inputValue(c)
 					require.NoError(b, err)
 				}
 				require.Len(b, inputs, n)

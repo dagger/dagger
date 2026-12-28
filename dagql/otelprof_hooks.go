@@ -165,13 +165,13 @@ func OTelHostExecFromContext(ctx context.Context) OTelHostExec {
 // Target-before-primitive ordering: the caller mints this span under callsMu,
 // before publishing the ongoingCall, and stashes its SpanContext there — so every
 // joiner that observes the ongoingCall has a valid wait target.
-func beginOTelCallExec(callCtx context.Context, callKey, class string) (context.Context, trace.Span) {
+func beginOTelCallExec(callCtx context.Context, recipe, class string) (context.Context, trace.Span) {
 	prev := trace.SpanContextFromContext(callCtx)
 	ctx, span := Tracer(callCtx).Start(callCtx, class,
 		telemetry.Passthrough(),
 		trace.WithAttributes(
 			attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindCallExec.String()),
-			attribute.String(telemetry.DagDigestAttr, callKey),
+			attribute.String(telemetry.DagDigestAttr, recipe),
 		),
 	)
 	return MarkProfilingSpan(ctx, prev), span

@@ -407,6 +407,8 @@ func (frame *ResultCall) cloneElement(nth int) *ResultCall {
 	memo := newResultCallCloneMemo()
 	cp := frame.cloneWith(memo)
 	cp.Nth = int64(nth)
+	// An item is read out of the list's value (FieldSpec.FollowsFromInputs).
+	cp.FollowsFromInputs = true
 	if cp.Type != nil {
 		// The walk counted the list's type, which the element's frame has no
 		// node for.
@@ -492,8 +494,7 @@ func (frame *ResultCall) fork() *ResultCall {
 		// fork inherits the producer's decision; the element's own immediate
 		// receiver is the list (not a reflection type), so recomputing here would
 		// wrongly profile a reflection-list walk — inheritance is the correct rule.
-		ProfileSkip: frame.ProfileSkip,
-		// An element of a list that follows from its inputs does too.
+		ProfileSkip:       frame.ProfileSkip,
 		FollowsFromInputs: frame.FollowsFromInputs,
 	}
 	// What the fork allocated is its spine and four slices. The rest of it is
@@ -1449,20 +1450,31 @@ func (ref ResultCallStructuralInputRef) Validate() error {
 	}
 }
 
+// InputDigest names the input as the call asked for it: the recipe digest of a
+// result, or the digest itself. The cache keys a call by the result's V
+// instead (inputValue).
 func (ref ResultCallStructuralInputRef) InputDigest(ctx context.Context) (digest.Digest, error) {
 	c, err := EngineCache(ctx)
 	if err != nil {
 		return "", err
 	}
-	return ref.inputDigest(c)
+	return ref.digestBy(func(result *ResultCallRef) (digest.Digest, error) {
+		return recipeDigestForResultCallRef(c, result, map[sharedResultID]struct{}{})
+	})
 }
 
-func (ref ResultCallStructuralInputRef) inputDigest(c *Cache) (digest.Digest, error) {
+// inputValue is the digest the cache takes the input by: the V of a result
+// (cache_value_digest.go), or the digest itself.
+func (ref ResultCallStructuralInputRef) inputValue(c *Cache) (digest.Digest, error) {
+	return ref.digestBy(c.valueDigestOfRef)
+}
+
+func (ref ResultCallStructuralInputRef) digestBy(resultDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
 	switch {
 	case ref.Result != nil && ref.Digest != "":
 		return "", fmt.Errorf("structural input ref cannot have both result and digest")
 	case ref.Result != nil:
-		return recipeDigestForResultCallRef(c, ref.Result, map[sharedResultID]struct{}{})
+		return resultDigest(ref.Result)
 	case ref.Digest != "":
 		return ref.Digest, nil
 	default:

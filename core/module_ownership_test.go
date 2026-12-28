@@ -607,6 +607,7 @@ func TestModuleObjectMethodsDispatchAfterInstallingSessionRelease(t *testing.T) 
 			firstFrame, err := first.ResultCall()
 			require.NoError(t, err)
 			require.Equal(t, "example", firstFrame.Module.Name)
+			require.Equal(t, !explicit, firstFrame.FollowsFromInputs, "the default constructor runs nothing; a constructor function does")
 			scopedID := firstFrame.Module.ResultRef.ResultID
 			require.NotZero(t, scopedID)
 			require.NotEqual(t, modID, scopedID, "calls are keyed by the scoped module, not the operational one")
@@ -636,7 +637,10 @@ func TestModuleObjectMethodsDispatchAfterInstallingSessionRelease(t *testing.T) 
 			copiedFrame, err := copied.ResultCall()
 			require.NoError(t, err)
 			require.NotZero(t, copiedFrame.Module.ResultRef.ResultID)
-			require.Equal(t, firstFrame.ContentDigest() != "", copiedFrame.ContentDigest() != "")
+			// What a module function returns is named by its content; the
+			// default constructor runs no function.
+			require.NotEmpty(t, copiedFrame.ContentDigest())
+			require.Equal(t, explicit, firstFrame.ContentDigest() != "")
 			require.NoError(t, f.dag.Select(consumer, copied, &out, dagql.Selector{Field: "message"}))
 			require.Equal(t, "from runtime", out)
 

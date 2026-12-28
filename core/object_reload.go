@@ -116,7 +116,9 @@ func (obj *ModuleObject) stateRebindField(srv *dagql.Server) (dagql.Field[*Modul
 			Module:         module,
 			ModuleProvider: moduleProvider,
 			IsPersistable:  true,
-			Args:           dagql.NewInputSpecs(dagql.InputSpec{Name: "previous", Type: dagql.AnyID{}}),
+			// It overlays the previous receiver's state on the receiver's.
+			FollowsFromInputs: true,
+			Args:              dagql.NewInputSpecs(dagql.InputSpec{Name: "previous", Type: dagql.AnyID{}}),
 		},
 		Func: func(ctx context.Context, self dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
 			id, ok := args["previous"].(dagql.AnyID)

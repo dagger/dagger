@@ -64,6 +64,42 @@ func TestModuleObjectStateChangedFields(t *testing.T) {
 	require.ErrorContains(t, err, `field "b"`)
 }
 
+// The fields that copy or read a module object's value run nothing of the
+// module's, and follow from their inputs (dagql.FieldSpec.FollowsFromInputs).
+func TestModuleObjectValueFieldsFollowFromTheirInputs(t *testing.T) {
+	ctx := t.Context()
+	root := &Query{}
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	server := &moduleObjectTestServer{mockServer: &mockServer{}, cache: cache, root: root}
+	root.Server = server
+	dag := newCoreDagqlServerForTest(t, root)
+	server.dag = dag
+	ctx = engine.ContextWithClientMetadata(ContextWithQuery(ctx, root), &engine.ClientMetadata{ClientID: "follows-client", SessionID: "follows-session"})
+	ctx = dagql.ContextWithCache(ctx, cache)
+	installModuleObjectTestModuleClass(dag)
+	installTypeDefTestClasses(dag)
+
+	source := newTypeDefAttachedResult(t, ctx, cache, dag, "source", &ModuleSource{
+		Kind: ModuleSourceKindLocal, Local: &LocalModuleSource{ContextDirectoryPath: "/test"},
+	})
+	mod := newTypeDefAttachedResult(t, ctx, cache, dag, "module", &Module{
+		NameField: "Test", OriginalName: "Test", Source: dagql.NonNull(source),
+		Deps: NewSchemaBuilder(root, nil),
+	})
+	obj := &ModuleObject{Module: mod, TypeDef: NewObjectTypeDef("Test", "", nil)}
+
+	read, err := objField(mod, &FieldTypeDef{Name: "count", OriginalName: "count", TypeDef: newTypeDefAttachedResult(t, ctx, cache, dag, "count-type", (&TypeDef{}).WithKind(TypeDefKindInteger))})
+	require.NoError(t, err)
+	require.True(t, read.Spec.FollowsFromInputs)
+	set, err := obj.stateSetterField(dag)
+	require.NoError(t, err)
+	require.True(t, set.Spec.FollowsFromInputs)
+	setState, err := obj.privateCollectionStateField(dag)
+	require.NoError(t, err)
+	require.True(t, setState.Spec.FollowsFromInputs)
+}
+
 func TestModuleObjectStateWithFields(t *testing.T) {
 	ctx := t.Context()
 	cache, err := dagql.NewCache(ctx, "", nil, nil)

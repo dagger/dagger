@@ -119,7 +119,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 	}
 
 	identifyModuleSourceResults(identifyWorkspaceResults(dagql.Fields[*core.Workspace]{
-		dagql.NodeFunc("resolve", s.resolve).
+		dagql.NodeFunc("resolve", s.resolve).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Resolve an address in this workspace.",
 				"A DAG address (dag://<path>) selects exactly one workspace artifact: artifacts.filterUri(value).one(). Its typed loaders use that artifact and never fall back to external resolution.",
@@ -198,11 +198,11 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Doc("Return this workspace with the calling client's user-level config re-read and applied.",
 				"User-level config (the [workspaces.*] section of the Dagger config file) is read when a session loads its workspace, and snapshots keep that configuration. Call this to pick up edits made since, for example when an agent reloads its modules.",
 				"The entry is matched by the workspace's git origin remote. A workspace without one, or without a matching entry, gets no user-level config."),
-		dagql.Func("__withUserConfigOverlay", s.withUserConfigOverlay).
+		dagql.Func("__withUserConfigOverlay", s.withUserConfigOverlay).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")),
-		dagql.Func("__workspaceModule", s.workspaceModule).
+		dagql.Func("__workspaceModule", s.workspaceModule).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")),
-		dagql.NodeFunc("__workspaceSDK", s.workspaceSDK).
+		dagql.NodeFunc("__workspaceSDK", s.workspaceSDK).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")),
 		dagql.Func("path", s.legacyPath).
 			View(BeforeVersion("v1.0.0-0")).
@@ -275,7 +275,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("markers").Doc(`File basenames that mark a project root (e.g. ["go.mod"] or ["deno.json", "deno.jsonc"]).`),
 				dagql.Arg("exclude").Doc(`Glob patterns pruning the walk below start (e.g. ["**/node_modules/**"]).`),
 			),
-		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).
+		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Git state for this workspace. Errors if the workspace is not in a git repository."),
 		dagql.NodeFunc("withNewFile", s.withNewFile).

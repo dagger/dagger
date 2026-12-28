@@ -13,10 +13,10 @@ func installCollectionSchema(s *moduleSchema, dag *dagql.Server) {
 	dag.InstallObject(dagql.NewClass[*core.CollectionDelta](dag).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.CollectionDelta]{}.Install(dag)
 	dagql.Fields[*core.TypeDef]{
-		dagql.Func("withCollection", s.typeDefWithCollection).View(AfterVersion("v1.0.0-0")).Doc("Mark this object as a collection."),
-		dagql.Func("withCollectionKeys", s.typeDefWithCollectionKeys).View(AfterVersion("v1.0.0-0")).Doc("Select the stored keys field for this collection."),
-		dagql.Func("withCollectionGet", s.typeDefWithCollectionGet).View(AfterVersion("v1.0.0-0")).Doc("Select the item lookup function for this collection."),
-		dagql.Func("withCollectionDelta", s.typeDefWithCollectionDelta).View(AfterVersion("v1.0.0-0")).Doc("Select the field that receives changes from the original collection."),
+		dagql.Func("withCollection", s.typeDefWithCollection).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).Doc("Mark this object as a collection."),
+		dagql.Func("withCollectionKeys", s.typeDefWithCollectionKeys).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).Doc("Select the stored keys field for this collection."),
+		dagql.Func("withCollectionGet", s.typeDefWithCollectionGet).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).Doc("Select the item lookup function for this collection."),
+		dagql.Func("withCollectionDelta", s.typeDefWithCollectionDelta).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).Doc("Select the field that receives changes from the original collection."),
 		dagql.Func("asCollection", s.typeDefAsCollection).
 			View(AfterVersion("v1.0.0-0")).
 			DoNotCache("simple field selection").
@@ -25,16 +25,16 @@ func installCollectionSchema(s *moduleSchema, dag *dagql.Server) {
 	dagql.Fields[*core.ObjectTypeDef]{
 		// Records the caller's view, which selects the naming rules for the
 		// member name (see typeDefNamingView).
-		dagql.Func("__withCollectionMember", s.objectTypeDefWithCollectionMember).View(AllVersion),
-		dagql.NodeFunc("__collectionProjection", s.collectionProjection),
-		dagql.NodeFunc("__collectionTypeDef", s.collectionTypeDef),
+		dagql.Func("__withCollectionMember", s.objectTypeDefWithCollectionMember).FollowsFromInputs().View(AllVersion),
+		dagql.NodeFunc("__collectionProjection", s.collectionProjection).FollowsFromInputs(),
+		dagql.NodeFunc("__collectionTypeDef", s.collectionTypeDef).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.CollectionTypeDef]{
 		dagql.Func("keyType", s.collectionKeyType).Doc("The type of collection keys."),
 		dagql.Func("valueType", s.collectionValueType).Doc("The object type returned by get."),
 	}.Install(dag)
 	dagql.Fields[*core.Query]{
-		dagql.Func("__collectionDelta", s.collectionDelta),
+		dagql.Func("__collectionDelta", s.collectionDelta).FollowsFromInputs(),
 	}.Install(dag)
 }
 

@@ -13,7 +13,7 @@ var _ SchemaResolvers = &envfileSchema{}
 
 func (s envfileSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.Func("envFile", s.newEnvFile).
+		dagql.Func("envFile", s.newEnvFile).FollowsFromInputs().
 			Doc("Initialize an environment file").
 			Args(
 				dagql.Arg("expand").
@@ -35,7 +35,7 @@ func (s envfileSchema) Install(srv *dagql.Server) {
 				dagql.Arg("name").Doc("Variable name"),
 				dagql.Arg("value").Doc("Variable value"),
 			),
-		dagql.Func("withoutVariable", s.withoutVariable).
+		dagql.Func("withoutVariable", s.withoutVariable).FollowsFromInputs().
 			Doc("Remove all occurrences of the named variable").
 			Args(
 				dagql.Arg("name").Doc("Variable name"),
@@ -51,9 +51,9 @@ func (s envfileSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("name").Doc("Variable name"),
 			),
-		dagql.Func("asFile", s.asFile).
+		dagql.Func("asFile", s.asFile).FollowsFromInputs().
 			Doc("Return as a file"),
-		dagql.Func("namespace", s.namespace).
+		dagql.Func("namespace", s.namespace).FollowsFromInputs().
 			Doc(`Filters variables by prefix and removes the pref from keys.
 
 	Variables without the prefix are excluded. For example, with the prefix

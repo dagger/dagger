@@ -358,8 +358,8 @@ type ReadRecord struct {
 	// Return is how a call at another commit is given the target, when it is
 	// rebuilt (ReadReturn.Rebind). Its Refs name steps of Plan.
 	Return ReadReturn
-	// OwnCall is whether the call made its target's entry: the entry's recipe
-	// is the call's. A call another call's entry answered is not.
+	// OwnCall is whether the call made its target's entry: the entry's call key
+	// (K) is the call's. A call another call's entry answered is not.
 	OwnCall bool
 }
 

@@ -221,15 +221,15 @@ func (f *cacheTestShare) awaitForeign(session string, n int) {
 	}, 5*time.Second, time.Millisecond, "%d foreign waiters did not join %s's run", n, session)
 }
 
-// sharedRuns is how many runs are findable by their recipe digest, and how many
-// by their self digest.
-func (f *cacheTestShare) sharedRuns() (recipes, selves int) {
+// sharedRuns is how many runs are findable by their key, and how many by their
+// self digest.
+func (f *cacheTestShare) sharedRuns() (keys, selves int) {
 	f.cache.callsMu.Lock()
 	defer f.cache.callsMu.Unlock()
 	for _, runs := range f.cache.sharedRunsBySelf {
 		selves += len(runs)
 	}
-	return len(f.cache.sharedRunsByRecipe), selves
+	return len(f.cache.sharedRunsByKey), selves
 }
 
 // termOf is the term of the request's call as the classes of its inputs stand
@@ -284,8 +284,8 @@ func TestCacheCrossSessionCallJoinsARunOfAnotherSession(t *testing.T) {
 	gate.awaitStarted(t)
 	bDone := f.call(f.ctx("b"), "b", bReq, f.mustNotRun)
 	f.awaitForeign("a", 1)
-	recipes, _ := f.sharedRuns()
-	assert.Equal(t, 1, recipes, "the run takes joins while it runs")
+	keys, _ := f.sharedRuns()
+	assert.Equal(t, 1, keys, "the run takes joins while it runs")
 	gate.release()
 
 	a, b := f.receive(aDone, "the producer's call"), f.receive(bDone, "the joiner's call")
@@ -297,8 +297,8 @@ func TestCacheCrossSessionCallJoinsARunOfAnotherSession(t *testing.T) {
 	assert.Assert(t, !b.res.HitCache(), "the joiner waited for the run: its result is not a hit")
 	assert.Equal(t, a.res.cacheSharedResult(), b.res.cacheSharedResult(), "both sessions hold the one result")
 
-	recipes, selves := f.sharedRuns()
-	assert.Equal(t, 0, recipes+selves, "a run that ended takes no joins")
+	keys, selves := f.sharedRuns()
+	assert.Equal(t, 0, keys+selves, "a run that ended takes no joins")
 	stats := f.cache.SharedCallStats()
 	assert.Equal(t, uint64(1), stats.Joins)
 	assert.Equal(t, 0, len(stats.Releases))
@@ -522,7 +522,7 @@ func TestCacheCrossSessionCallDoesNotJoinARunByAReusedClassNumber(t *testing.T) 
 	c.egraphMu.Unlock()
 	bIdentity := requestIdentityOf(t, c, bReq)
 	assert.Equal(t, startTerm, f.termOf(bReq), "B's term is the one A started with")
-	_, ok, err := c.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bIdentity.recipe, bReq.ExtraDigests)
+	_, ok, err := c.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bIdentity.key, bReq.ExtraDigests)
 	assert.NilError(t, err)
 	assert.Assert(t, !ok, "B's own digests find no entry, A's included")
 
@@ -548,8 +548,8 @@ func TestCacheCrossSessionCallDoesNotJoinARunByAReusedClassNumber(t *testing.T) 
 	assert.Equal(t, 2, cacheTestShareInt(t, cRes.res), "C has the result of B's run")
 	assert.Equal(t, int32(2), f.callbacks.Load(), "A's run and B's run")
 	assert.Equal(t, uint64(1), c.SharedCallStats().Joins)
-	recipes, selves := f.sharedRuns()
-	assert.Equal(t, 0, recipes+selves, "both indexes drain")
+	keys, selves := f.sharedRuns()
+	assert.Equal(t, 0, keys+selves, "both indexes drain")
 	f.releaseSessions("a", "b", "c", "z")
 }
 
@@ -751,17 +751,17 @@ func TestCacheCrossSessionCallWithNoRunToJoinStartsItsRunWithoutTheGraphLock(t *
 // requestIdentityOf derives what a lookup derives from the request.
 func requestIdentityOf(t *testing.T, c *Cache, req *CallRequest) requestIdentity {
 	t.Helper()
-	recipe, err := req.deriveRecipeDigest(c)
+	key, err := c.callKey(req.ResultCall)
 	assert.NilError(t, err)
 	self, refs, err := req.selfDigestAndInputRefs(c)
 	assert.NilError(t, err)
 	inputs := make([]digest.Digest, 0, len(refs))
 	for _, ref := range refs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		assert.NilError(t, err)
 		inputs = append(inputs, dig)
 	}
-	return requestIdentity{recipe: recipe, self: self, inputs: inputs, inputRefs: refs}
+	return requestIdentity{key: key, self: self, inputs: inputs, inputRefs: refs}
 }
 
 // A call whose session lacks a session resource that a run's input needs does
@@ -991,15 +991,15 @@ func TestCacheCrossSessionCallAfterAFailedRunDoesNotJoinIt(t *testing.T) {
 	aReq, bReq, cReq := f.request("a"), f.request("b"), f.request("c")
 
 	var hookRan atomic.Bool
-	var recipesAtFailure atomic.Int32
+	var keysAtFailure atomic.Int32
 	f.cache.testAfterCallbackWaiterCheck = func() {
 		// Every run reaches this hook; the third session's own reaches it too.
 		if !hookRan.CompareAndSwap(false, true) {
 			return
 		}
 		// The callback has failed, and its waiters have not yet left.
-		recipes, _ := f.sharedRuns()
-		recipesAtFailure.Store(int32(recipes))
+		keys, _ := f.sharedRuns()
+		keysAtFailure.Store(int32(keys))
 		select {
 		case got := <-f.call(f.ctx("c"), "c", cReq, f.immediate(cReq, 3)):
 			assert.Check(t, got.err)
@@ -1016,7 +1016,7 @@ func TestCacheCrossSessionCallAfterAFailedRunDoesNotJoinIt(t *testing.T) {
 	assert.ErrorIs(t, f.receive(aDone, "the producer's call").err, failure)
 	b := f.receive(bDone, "the foreign waiter's call")
 	assert.NilError(t, b.err)
-	assert.Equal(t, int32(0), recipesAtFailure.Load(), "a failed run takes no more joins")
+	assert.Equal(t, int32(0), keysAtFailure.Load(), "a failed run takes no more joins")
 	assert.Equal(t, 3, cacheTestShareInt(t, b.res), "the foreign waiter decides again, and the third session's result is a hit")
 	assert.Assert(t, b.res.HitCache())
 	assert.Equal(t, int32(2), f.callbacks.Load(), "the producer's, and the third session's")
@@ -1043,8 +1043,8 @@ func TestCacheCrossSessionOwnRunIsJoinedByItsSessionOnly(t *testing.T) {
 	own.awaitStarted(t)
 
 	// The waiter's own run is not in the indexes that other sessions search.
-	recipes, selves := f.sharedRuns()
-	assert.Equal(t, 0, recipes+selves)
+	keys, selves := f.sharedRuns()
+	assert.Equal(t, 0, keys+selves)
 
 	// Another call of the waiter's session joins its own run.
 	b2Done := f.call(f.ctx("b"), "b", b2Req, f.mustNotRun)

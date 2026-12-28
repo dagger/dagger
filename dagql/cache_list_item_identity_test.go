@@ -248,6 +248,31 @@ func (e *listItemTestEnv) requireNoRows(sessions ...string) {
 	assert.Equal(e.t, 0, len(e.c.resultsByID), "rows left after every session ended")
 }
 
+// An item of a list follows from its list whatever the list's call declares:
+// it is read out of the list's value (FieldSpec.FollowsFromInputs).
+func TestListItemFollowsFromItsList(t *testing.T) {
+	t.Parallel()
+	e := newListItemTestEnv(t)
+	e.field("strs", DynamicResultArrayOutput{Elem: String("")}, 0, func(ctx context.Context) (AnyResult, error) {
+		return moduleStyleList(ctx, String(""), anyStrings("a"))
+	})
+	ctx := e.session("session-1")
+	list, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "strs"})
+	assert.NilError(t, err)
+	listCall, err := list.ResultCall()
+	assert.NilError(t, err)
+	assert.Assert(t, !listCall.FollowsFromInputs)
+
+	item, err := list.NthValue(ctx, 1)
+	assert.NilError(t, err)
+	itemCall, err := item.ResultCall()
+	assert.NilError(t, err)
+	assert.Assert(t, itemCall.FollowsFromInputs)
+	// The other two places an item's call is made say the same.
+	assert.Assert(t, listCall.cloneElement(1).FollowsFromInputs)
+	assert.Assert(t, persistedListItemCall(listCall, 1).FollowsFromInputs)
+}
+
 // A list of lists a module returns keeps every item at its own position.
 func TestModuleNestedListOfStringsKeepsItsItems(t *testing.T) {
 	t.Parallel()

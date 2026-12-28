@@ -410,6 +410,7 @@ func encodePersistedAbsentValue(enc *PersistEncodeContext, resultID uint64, hand
 func persistedListItemCall(parentCall *ResultCall, nth int) *ResultCall {
 	itemCall := parentCall.fork()
 	itemCall.Nth = int64(nth)
+	itemCall.FollowsFromInputs = true
 	if itemCall.Type != nil {
 		itemCall.Type = itemCall.Type.Elem
 	}

@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -108,9 +110,10 @@ func TestAWorkspaceArgumentIsKeyedByWhatItReads(t *testing.T) {
 	require.NotEqual(t, key(git()).digest, key(directory()).digest)
 }
 
-// The object a function that is given a workspace returns is given the content
-// digest of what it holds, as the function's own return is, so that a call at
-// another commit is given an object whose content carries that commit.
+// A rebuilt object is given a content digest as the function's own return is: of
+// what it holds alone, for a function given a workspace, so that a call at
+// another commit is given an object whose content carries that commit, and of
+// what it holds and its call, for any other.
 func TestARebuiltObjectOfAFunctionGivenAWorkspaceCarriesTheContentOfItsCommit(t *testing.T) {
 	t.Parallel()
 	r := newRebindFixture(t)
@@ -166,10 +169,110 @@ func TestARebuiltObjectOfAFunctionGivenAWorkspaceCarriesTheContentOfItsCommit(t 
 	atA := rebuild(givenWorkspace, wsA, "rebound-a")
 	require.NotEqual(t, digestOf(atA), digestOf(atB), "the commit is in the content of the copy")
 
-	// a function that is given no workspace sets no digest
+	// a function that is given no workspace names the object by its call too
 	none := rebuild(givesNone, wsB, "rebound-none")
 	require.NotEqual(t, digestOf(ownWithDigest), digestOf(none))
 	noneOwn, err := givesNone.fn.withReturnedContentDigest(r.ctx, own)
 	require.NoError(t, err)
-	require.Equal(t, digestOf(own), digestOf(noneOwn), "no content digest is set")
+	require.NotEqual(t, digestOf(own), digestOf(noneOwn), "a content digest is set")
+	require.NotEqual(t, digestOf(ownWithDigest), digestOf(noneOwn), "of the call as well as the content")
+}
+
+// Two runs of one call that returned the same content made one value: calls over
+// either find the other's. Two calls that returned the same content did not, and
+// neither did one call that returned different content. A value with content
+// that can't be collected gets no digest at all.
+func TestAReturnedObjectIsNamedByItsContentAndItsCall(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	mod := r.moduleOf("holder", "one", map[string]bool{})
+	fn := r.hook(mod).fn
+	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+
+	named := func(call string, fields map[string]any) string {
+		t.Helper()
+		obj := &ModuleObject{Module: mod, TypeDef: def, Fields: fields}
+		res, err := dagql.NewObjectResultForCall(obj, r.f.dag, moduleObjectTestSyntheticCall(call, obj))
+		require.NoError(t, err)
+		out, err := fn.withReturnedContentDigest(r.ctx, res)
+		require.NoError(t, err)
+		frame, err := out.ResultCall()
+		require.NoError(t, err)
+		return frame.ContentDigest().String()
+	}
+	one := map[string]any{"name": "one"}
+
+	require.NotEmpty(t, named("make", one))
+	require.Equal(t, named("make", one), named("make", one))
+	require.NotEqual(t, named("make", one), named("other", one))
+	require.NotEqual(t, named("make", one), named("make", map[string]any{"name": "two"}))
+	// two strings that are no ID, but decode to an empty one
+	require.NotEqual(t, named("make", map[string]any{"name": "EAE="}), named("make", map[string]any{"name": "EAI="}))
+
+	// a reference to a result the cache doesn't hold can't be collected
+	gone := call.NewEngineResultID(1<<40, call.NewType((&ModuleObject{Module: mod, TypeDef: def}).Type()))
+	require.Empty(t, named("make", map[string]any{"name": "one", "held": gone}))
+}
+
+// A function given a workspace names what it returns by its content alone, and
+// one it can't collect is returned with no name, not failed.
+func TestAWorkspaceFunctionReturnsWhatItCantCollect(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	mod := r.moduleOf("holder", "one", map[string]bool{})
+	fn := r.hook(mod).fn
+	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+	wsType := newTypeDefDetachedResult(t, r.f.dag, "uncollected-ws-type", (&TypeDef{}).WithObject(
+		newTypeDefDetachedResult(t, r.f.dag, "uncollected-ws-def", &ObjectTypeDef{Name: "Workspace"})))
+	fn.metadata = &Function{Args: dagql.ObjectResultArray[*FunctionArg]{
+		newTypeDefDetachedResult(t, r.f.dag, "uncollected-ws-arg", &FunctionArg{Name: "ws", TypeDef: wsType}),
+	}}
+	require.True(t, fn.hasWorkspaceArgs())
+
+	named := func(call string, fields map[string]any) string {
+		t.Helper()
+		obj := &ModuleObject{Module: mod, TypeDef: def, Fields: fields}
+		res, err := dagql.NewObjectResultForCall(obj, r.f.dag, moduleObjectTestSyntheticCall(call, obj))
+		require.NoError(t, err)
+		out, err := fn.withReturnedContentDigest(r.ctx, res)
+		require.NoError(t, err)
+		frame, err := out.ResultCall()
+		require.NoError(t, err)
+		return frame.ContentDigest().String()
+	}
+	one := map[string]any{"name": "one"}
+
+	require.NotEmpty(t, named("make", one))
+	require.Equal(t, named("make", one), named("other", one), "the content alone")
+	gone := call.NewEngineResultID(1<<40, call.NewType((&ModuleObject{Module: mod, TypeDef: def}).Type()))
+	require.Empty(t, named("make", map[string]any{"name": "one", "held": gone}))
+}
+
+// An object that many places hold is collected once. Each of this chain holds
+// the one before twice, which is 2^64 walks of the first for a walk per place.
+func TestCollectContentWalksASharedObjectOnce(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	mod := r.moduleOf("holder", "one", map[string]bool{})
+	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+	held := r.published(mod)
+	for range 64 {
+		id, err := held.ID()
+		require.NoError(t, err)
+		encoded, err := id.Encode()
+		require.NoError(t, err)
+		held = r.publish(r.object(mod, map[string]any{"left": encoded, "right": encoded}))
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		content := NewCollectedContent()
+		done <- (&ModuleObjectType{mod: mod, typeDef: def}).CollectContent(r.ctx, held, content)
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Minute):
+		t.Fatal("the walk doubles at each object")
+	}
 }

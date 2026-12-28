@@ -86,8 +86,8 @@ func (c *Cache) EquivalentResults(a, b uint64) bool {
 }
 
 // EquivalentCalls reports whether the cache holds the results of the two calls
-// to be interchangeable: their recipes are the same, or their recipe digests
-// share an equivalence class. It is for calls with no result of their own.
+// to be interchangeable: their keys are the same, or share an equivalence
+// class. It is for calls with no result of their own.
 func (c *Cache) EquivalentCalls(a, b *ResultCall) bool {
 	if a == nil || b == nil {
 		return false
@@ -95,11 +95,11 @@ func (c *Cache) EquivalentCalls(a, b *ResultCall) bool {
 	if a == b {
 		return true
 	}
-	da, err := a.deriveRecipeDigest(c)
+	da, err := c.callKey(a)
 	if err != nil {
 		return false
 	}
-	db, err := b.deriveRecipeDigest(c)
+	db, err := c.callKey(b)
 	if err != nil {
 		return false
 	}

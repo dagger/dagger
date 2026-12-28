@@ -36,7 +36,7 @@ func (s checksSchema) Install(srv *dagql.Server) {
 			dagql.Arg("collectionItem").View(AfterVersion(checkCollectionMetadataVersion)),
 			dagql.Arg("generatorAddress").View(AfterVersion(core.GeneratorProjectionVersion)),
 			dagql.Arg("workspace").View(AfterVersion(core.GeneratorProjectionVersion)),
-		), labelFromContent),
+		).FollowsFromInputs(), labelFromContent),
 		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").PinCaller().Doc("Run the check and retain its result."),
 		run,
 		dagql.NodeFunc("__reads", s.reads).Doc("What the check reads, as a directory of files of its workspace, where that is known apart from the check's identity: two checks of a workspace before and after a change with the same one are the same check. Null for every check but an SDK's staleness check, and for that one where it can't be said. It does not hold for a workspace given by a Git URL, whose Git metadata generation can read: don't ask there."),

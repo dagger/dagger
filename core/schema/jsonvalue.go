@@ -18,7 +18,7 @@ var _ SchemaResolvers = &jsonvalueSchema{}
 func (s jsonvalueSchema) Install(srv *dagql.Server) {
 	// Top-level constructor: json (creates new empty JSONValue)
 	dagql.Fields[*core.Query]{
-		dagql.Func("json", s.newJSONValue).
+		dagql.Func("json", s.newJSONValue).FollowsFromInputs().
 			Doc("Initialize a JSON value"),
 	}.Install(srv)
 
@@ -28,28 +28,28 @@ func (s jsonvalueSchema) Install(srv *dagql.Server) {
 			dagql.Arg("pretty").Doc("Pretty-print"),
 			dagql.Arg("indent").Doc("Optional line prefix"),
 		),
-		dagql.Func("withContents", s.withContents).Doc("Return a new json value, decoded from the given content").Args(
+		dagql.Func("withContents", s.withContents).FollowsFromInputs().Doc("Return a new json value, decoded from the given content").Args(
 			dagql.Arg("contents").Doc("New JSON-encoded contents"),
 		),
-		dagql.Func("newInteger", s.newInteger).Doc("Encode an integer to json").Args(
+		dagql.Func("newInteger", s.newInteger).FollowsFromInputs().Doc("Encode an integer to json").Args(
 			dagql.Arg("value").Doc("New integer value"),
 		),
 		dagql.Func("asInteger", s.asInteger).Doc("Decode an integer from json"),
-		dagql.Func("newString", s.newString).Doc("Encode a string to json").Args(
+		dagql.Func("newString", s.newString).FollowsFromInputs().Doc("Encode a string to json").Args(
 			dagql.Arg("value").Doc("New string value"),
 		),
 		dagql.Func("asString", s.asString).Doc("Decode a string from json"),
-		dagql.Func("newBoolean", s.newBoolean).Doc("Encode a boolean to json").Args(
+		dagql.Func("newBoolean", s.newBoolean).FollowsFromInputs().Doc("Encode a boolean to json").Args(
 			dagql.Arg("value").Doc("New boolean value"),
 		),
 		dagql.Func("asBoolean", s.asBoolean).Doc("Decode a boolean from json"),
 
-		dagql.Func("asArray", s.asArray).Doc("Decode an array from json"),
+		dagql.Func("asArray", s.asArray).FollowsFromInputs().Doc("Decode an array from json"),
 		dagql.Func("fields", s.fields).Doc("List fields of the encoded object"),
-		dagql.Func("field", s.field).Doc("Lookup the field at the given path, and return its value.").Args(
+		dagql.Func("field", s.field).FollowsFromInputs().Doc("Lookup the field at the given path, and return its value.").Args(
 			dagql.Arg("path").Doc("Path of the field to lookup, encoded as an array of field names"),
 		),
-		dagql.Func("withField", s.withField).Doc("Set a new field at the given path").Args(
+		dagql.Func("withField", s.withField).FollowsFromInputs().Doc("Set a new field at the given path").Args(
 			dagql.Arg("path").Doc("Path of the field to set, encoded as an array of field names"),
 			dagql.Arg("value").Doc("The new value of the field"),
 		),

@@ -114,9 +114,9 @@ func TestResultCallModuleMetadataDoesNotAffectStructuralIdentity(t *testing.T) {
 	require.Len(t, refsA, 1)
 	require.Len(t, refsB, 1)
 
-	inputA, err := refsA[0].inputDigest(nil)
+	inputA, err := refsA[0].inputValue(nil)
 	require.NoError(t, err)
-	inputB, err := refsB[0].inputDigest(nil)
+	inputB, err := refsB[0].inputValue(nil)
 	require.NoError(t, err)
 	require.Equal(t, inputA, inputB)
 }
@@ -166,9 +166,9 @@ func TestResultCallModuleIdentityIsStructuralInputOnly(t *testing.T) {
 	require.NoError(t, err)
 	moduleBDigest, err := moduleB.deriveRecipeDigest(nil)
 	require.NoError(t, err)
-	inputA, err := refsModuleA[len(refsModuleA)-1].inputDigest(nil)
+	inputA, err := refsModuleA[len(refsModuleA)-1].inputValue(nil)
 	require.NoError(t, err)
-	inputB, err := refsModuleB[len(refsModuleB)-1].inputDigest(nil)
+	inputB, err := refsModuleB[len(refsModuleB)-1].inputValue(nil)
 	require.NoError(t, err)
 	require.Equal(t, moduleADigest, inputA)
 	require.Equal(t, moduleBDigest, inputB)
@@ -199,9 +199,9 @@ func TestResultCallSelfDigestUsesRecipeDigestsForResultInputs(t *testing.T) {
 	require.Len(t, refsA, 1)
 	require.Len(t, refsB, 1)
 
-	inputA, err := refsA[0].inputDigest(nil)
+	inputA, err := refsA[0].inputValue(nil)
 	require.NoError(t, err)
-	inputB, err := refsB[0].inputDigest(nil)
+	inputB, err := refsB[0].inputValue(nil)
 	require.NoError(t, err)
 	require.Equal(t, inputA, inputB)
 }

@@ -23,6 +23,8 @@ func (obj *ModuleObject) privateCollectionStateField(srv *dagql.Server) (dagql.F
 		Spec: &dagql.FieldSpec{
 			Name: privateCollectionStateFieldName, Type: obj,
 			Module: module, ModuleProvider: provider, IsPersistable: true,
+			// It copies the receiver's value with the state given.
+			FollowsFromInputs: true,
 			GetDynamicInput: func(ctx context.Context, _ dagql.AnyResult, _ map[string]dagql.Input, _ call.View, req *dagql.CallRequest) error {
 				return req.SetImplicitInput(ctx, "collectionStateType", dagql.String(obj.TypeDef.Name))
 			},

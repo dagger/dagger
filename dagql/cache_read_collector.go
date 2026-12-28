@@ -522,9 +522,11 @@ type ReadCollector struct {
 	field string
 	hook  ReadPlanHook
 	base  digest.Digest
-	// request is the recipe digest of the call the collector is for, which the
-	// entry of a call that made its own has as its recipe (ReadRecord.OwnCall).
+	// request is the recipe digest of the call the collector is for, which a
+	// report of its record names. key is the call's K, which the entry of a
+	// call that made its own is indexed under (ReadRecord.OwnCall).
 	request digest.Digest
+	key     digest.Digest
 	// call is what the hook said of the call: the slots and inputs a plan is
 	// made again from.
 	call *ReadPlanCall
@@ -587,6 +589,7 @@ func newReadCollector(req *CallRequest, request digest.Digest, call *ReadPlanCal
 		hook:    req.ReadMetadata.PlanHook,
 		base:    call.BaseSelfDigest,
 		request: request,
+		key:     request,
 		call:    call,
 		nonRev:  nonRev,
 		refs:    make(map[sharedResultID]ReadStepRef, len(slots)),
@@ -2001,7 +2004,7 @@ func (c *StaticReadCheck) OnlyStaticAndWorkspaceLock(res AnyResult) bool {
 // beginReadRecord asks the field's hook about a call that is about to run,
 // and returns the collector for the function it runs, or nil, with why, for a
 // call that can leave no record. Nothing here fails the call.
-func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request digest.Digest) (*ReadCollector, readUnrecorded) {
+func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request, key digest.Digest) (*ReadCollector, readUnrecorded) {
 	// What the hook selects to answer is the cache's planning of this call,
 	// not a read of the function above it.
 	call, err := req.ReadMetadata.PlanHook.Prepare(WithoutReadState(ctx), req)
@@ -2052,6 +2055,9 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request d
 		}
 	}
 	rc := newReadCollector(req, request, call, slots, inputs, nonRev)
+	if rc != nil {
+		rc.key = key
+	}
 	if rc == nil {
 		return notKeyable()
 	}
@@ -2236,10 +2242,10 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		NonRevInputEqIDs: classes[:len(rc.nonRev)],
 		AnswerEqIDs:      classes[len(rc.nonRev):],
 		Return:           ret,
-		// The target is the call's own entry when its recipe is the call's: a
+		// The target is the call's own entry when its key is the call's: a
 		// call another call's entry answered, or one that returned an entry
-		// of another call, has a recipe of its own.
-		OwnCall: slices.Contains(target.recipeKeys, rc.request),
+		// of another call, has a key of its own.
+		OwnCall: slices.Contains(target.recipeKeys, rc.key),
 	}, target, time.Now().UnixNano())
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)

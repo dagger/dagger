@@ -135,7 +135,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("paths").Doc(`Paths of the files to remove (e.g., ["/file.txt"]).`),
 			),
-		dagql.NodeFunc("exists", s.exists).
+		dagql.NodeFunc("exists", s.exists).FollowsFromInputs().
 			IsPersistable().
 			Doc(`check if a file or directory exists`).
 			Args(
@@ -143,7 +143,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("expectedType").Doc(`If specified, also validate the type of file (e.g. "REGULAR_TYPE", "DIRECTORY_TYPE", or "SYMLINK_TYPE").`),
 				dagql.Arg("doNotFollowSymlinks").Doc(`If specified, do not follow symlinks.`),
 			),
-		dagql.NodeFunc("stat", s.stat).FollowsFromInputs().
+		dagql.NodeFunc("stat", s.stat).
 			Doc(`Return file status`).
 			Args(
 				dagql.Arg("path").Doc(`Path to stat (e.g., "/file.txt").`),
@@ -289,7 +289,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 					Doc(`How to handle hunks that no longer apply to the target content: fail (default), or apply what fits and leave git-style conflict markers where it doesn't.`).
 					View(AfterVersion("v1.0.0-0")),
 			),
-		dagql.NodeFunc("withPatchFile", s.withPatchFile).
+		dagql.NodeFunc("withPatchFile", s.withPatchFile).FollowsFromInputs().
 			IsPersistable().
 			Experimental("This API is highly experimental and may be removed or replaced entirely.").
 			Doc(`Retrieves this directory with the given Git-compatible patch file applied.`).
@@ -299,7 +299,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 					Doc(`How to handle hunks that no longer apply to the target content: fail (default), or apply what fits and leave git-style conflict markers where it doesn't.`).
 					View(AfterVersion("v1.0.0-0")),
 			),
-		dagql.NodeFunc("asGit", s.asGit).
+		dagql.NodeFunc("asGit", s.asGit).FollowsFromInputs().
 			Doc(`Converts this directory to a local git repository`),
 		dagql.NodeFunc("__withGitUncommitted", s.withGitUncommitted).
 			NotReplayable("Reads uncommitted changes from the originating client").
@@ -335,7 +335,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("target").Doc(`Location of the file or directory to link to (e.g., "/existing/file").`),
 				dagql.Arg("linkName").Doc(`Location where the symbolic link will be created (e.g., "/new-file-link").`),
 			),
-		dagql.NodeFunc("chown", s.chown).
+		dagql.NodeFunc("chown", s.chown).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Change the owner of the directory contents recursively.`).
 			Args(
@@ -369,7 +369,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("layer", s.changesetLayer).
 			Doc(`Return a snapshot containing only the created and modified files`),
-		dagql.NodeFunc("asPatch", s.changesetAsPatch).
+		dagql.NodeFunc("asPatch", s.changesetAsPatch).FollowsFromInputs().
 			Doc(`Return a Git-compatible patch of the changes`),
 		dagql.NodeFunc("export", s.changesetExport).
 			WithInput(dagql.PerClientInput).
@@ -389,10 +389,10 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("removedPaths", s.changesetRemovedPaths).
 			IsPersistable().
 			Doc(`Files and directories that were removed. Directories are indicated by a trailing slash, and their child paths are not included.`),
-		dagql.NodeFunc("diffStats", s.changesetDiffStats).
+		dagql.NodeFunc("diffStats", s.changesetDiffStats).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Structured per-path diff statistics (kind and line counts) for this changeset.`),
-		dagql.NodeFunc("withChangeset", s.changesetWithChangeset).
+		dagql.NodeFunc("withChangeset", s.changesetWithChangeset).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Add changes to an existing changeset`,
 				`By default the operation will fail in case of conflicts, for instance a file modified in both changesets. The behavior can be adjusted using onConflict argument`).
@@ -400,19 +400,19 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("changes").Doc(`Changes to merge into the actual changeset`),
 				dagql.Arg("onConflict").Doc(`What to do on a merge conflict`),
 			),
-		dagql.NodeFunc("__mergeForWorkspaceCommit", s.changesetMergeForWorkspaceCommit).
+		dagql.NodeFunc("__mergeForWorkspaceCommit", s.changesetMergeForWorkspaceCommit).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`(Internal-only) Reconcile approved workspace edits with incoming commit changes.`),
-		dagql.NodeFunc("__mergeWithChangeset", s.changesetMergeWithChangeset).
+		dagql.NodeFunc("__mergeWithChangeset", s.changesetMergeWithChangeset).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`(Internal-only) Produce the directory obtained by merging another changeset.`),
-		dagql.NodeFunc("__mergeWithChangesets", s.changesetMergeWithChangesets).
+		dagql.NodeFunc("__mergeWithChangesets", s.changesetMergeWithChangesets).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`(Internal-only) Produce the directory obtained by merging two or more ordered, nonempty changesets.`),
-		dagql.NodeFunc("withChangesets", s.changesetWithChangesets).
+		dagql.NodeFunc("withChangesets", s.changesetWithChangesets).FollowsFromInputs().
 			IsPersistable().
 			// ensure we are not exposing this feature on engines < v0.15.0
 			// before v0.15.0 the Go codegen can't handle the same value in multiple enums
@@ -429,7 +429,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
-		dagql.Func("changeset", s.changeset).
+		dagql.Func("changeset", s.changeset).FollowsFromInputs().
 			Doc(`Creates an empty changeset`),
 	}.Install(srv)
 

@@ -1811,6 +1811,8 @@ func (src *ModuleSource) SetUserDefaults(ctx context.Context, lines *EnvFile) er
 		Kind:        dagql.ResultCallKindSynthetic,
 		SyntheticOp: "module_source_user_defaults",
 		Type:        dagql.NewResultCallType(secret.Type()),
+		// The handle stands for the secret's value.
+		FollowsFromInputs: true,
 		Args: []*dagql.ResultCallArg{
 			{Name: "handle", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: string(handle)}},
 		},

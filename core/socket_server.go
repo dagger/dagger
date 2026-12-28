@@ -30,6 +30,8 @@ func (obj *ModuleObject) socketServerField() (dagql.Field[*ModuleObject], bool) 
 			Type:        &Socket{},
 			Description: "Return a socket that starts this object's serve function on demand.",
 			ViewFilter:  AfterVersion(engine.ServiceEndpointsVersion),
+			// The socket names the receiver and runs nothing.
+			FollowsFromInputs: true,
 		},
 		Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], _ map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
 			return dagql.NewResultForCurrentCall(ctx, &Socket{Kind: SocketKindModule, Server: receiver})

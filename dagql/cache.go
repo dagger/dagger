@@ -3212,8 +3212,9 @@ type Cache struct {
 	// storedLayers holds each distinct layer of the chains of the offered
 	// parts the cache holds once.
 	storedLayers *storedLayers
-	// entriesByRecipe maps each recipe digest to its entry. Guarded by
-	// egraphMu.
+	// entriesByRecipe maps each call key (cache_value_digest.go), its recipe
+	// digest where nothing below the call names a value apart, to its entry.
+	// Guarded by egraphMu.
 	entriesByRecipe        map[digest.Digest]sharedResultID
 	closing                atomic.Bool
 	activeGlobalOperations atomic.Int64
@@ -3272,15 +3273,15 @@ type Cache struct {
 	// two calls with the same call+concurrency key will be "single-flighted" (only one will actually run)
 	ongoingCalls map[callConcurrencyKeys]*ongoingCall
 
-	// sharedRunsByRecipe and sharedRunsBySelf index the runs that take callers
-	// of other sessions (indexSharedRunLocked), by the recipe digest and by the
-	// self digest of their call, under callsMu. A recipe digest names one run,
-	// and a self digest, which is the call's field and arguments without the
-	// results it takes as inputs, the runs of all the receivers and inputs it is
-	// called on, oldest first. A run is in them while it takes joins, and leaves
-	// them when it ends or fails (retireOngoingCallLocked).
-	sharedRunsByRecipe map[digest.Digest]*ongoingCall
-	sharedRunsBySelf   map[digest.Digest][]*ongoingCall
+	// sharedRunsByKey and sharedRunsBySelf index the runs that take callers of
+	// other sessions (indexSharedRunLocked), by the key and by the self digest of
+	// their call, under callsMu. A key names one run, and a self digest, which is
+	// the call's field and arguments without the results it takes as inputs, the
+	// runs of all the receivers and inputs it is called on, oldest first. A run is
+	// in them while it takes joins, and leaves them when it ends or fails
+	// (retireOngoingCallLocked).
+	sharedRunsByKey  map[digest.Digest]*ongoingCall
+	sharedRunsBySelf map[digest.Digest][]*ongoingCall
 
 	// sharedJoins, sharedReleases and sharedReleaseWait count the calls that
 	// joined another session's run, those of them that had to run their call
@@ -3693,6 +3694,10 @@ type sharedResult struct {
 	// value the engine computed, and for one restored after a restart. It
 	// goes with the value. Guarded by egraphMu.
 	merged *mergeOrigin
+	// value is the entry's V (cache_value_digest.go) where it is not the
+	// recipe digest of its frame, and nil where it is. It is stored before the
+	// entry can be looked up.
+	value atomic.Pointer[digest.Digest]
 	// transferRevision and dependencyOwnershipRevision move when what a
 	// transfer capture copies of the row changes: its value, payload or
 	// expiry (a replacement, a prune, a merge), or its dependencies. A
@@ -4698,7 +4703,7 @@ type ongoingCall struct {
 	// because the session was released meanwhile. Only the run's goroutine
 	// touches them, and it ends them once the waiters are woken.
 	foreignOperations []cacheOperation
-	// sharedRecipe, termSelf and termInputs are what a run that takes callers of
+	// sharedKey, termSelf and termInputs are what a run that takes callers of
 	// other sessions is found by (indexSharedRunLocked), and what its term is
 	// formed from when a call of another session decides to join it. They are set
 	// before the run is indexed and never change. inputIDs are the cached results
@@ -4706,7 +4711,7 @@ type ongoingCall struct {
 	// joining the run reads: read from the frame when first needed
 	// (resultInputIDs), which only a call of another session that may join the
 	// run needs.
-	sharedRecipe digest.Digest
+	sharedKey    digest.Digest
 	termSelf     digest.Digest
 	termInputs   []digest.Digest
 	inputIDsOnce sync.Once
@@ -5057,9 +5062,9 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 	shared.storeResultCall(req.ResultCall)
 	c.traceResultCallFrameUpdated(ctx, shared, "attach_result_normalized", frame, req.ResultCall)
 
-	callDigest, err := req.deriveRecipeDigest(c)
+	requestKey, err := c.callKey(req.ResultCall)
 	if err != nil {
-		return nil, fmt.Errorf("attach dependency result: derive request digest: %w", err)
+		return nil, fmt.Errorf("attach dependency result: derive request key: %w", err)
 	}
 	requestSelf, requestInputRefs, err := req.selfDigestAndInputRefs(c)
 	if err != nil {
@@ -5067,14 +5072,14 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 	}
 	requestInputs := make([]digest.Digest, 0, len(requestInputRefs))
 	for _, ref := range requestInputRefs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		if err != nil {
 			return nil, fmt.Errorf("attach dependency result: derive request term input digest: %w", err)
 		}
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, fmt.Errorf("attach dependency result: %w", err)
 	}
@@ -5524,6 +5529,7 @@ func (r Result[T]) NthValue(ctx context.Context, nth int) (ret AnyResult, rerr e
 	req.Type = req.Type.Elem.clone()
 	req.Receiver = &ResultCallRef{ResultID: uint64(r.shared.id), shared: r.shared}
 	req.Nth = int64(nth)
+	req.FollowsFromInputs = true
 	if shared := detached.cacheSharedResult(); shared != nil && shared.id == 0 {
 		shared.storeResultCall(req.ResultCall.clone())
 	}
@@ -8097,6 +8103,10 @@ func (c *Cache) getOrInitCallInner(
 	if err != nil {
 		return nil, fmt.Errorf("derive request digest: %w", err)
 	}
+	requestKey, err := c.callKey(req.ResultCall)
+	if err != nil {
+		return nil, fmt.Errorf("derive request key: %w", err)
+	}
 	// A session-bound call is made again by every session: its reads count as
 	// the call above it's do. Any other cached call runs only when its lookup
 	// misses: no read under it counts. The scope is set either way, before the
@@ -8122,7 +8132,7 @@ func (c *Cache) getOrInitCallInner(
 	}
 	requestInputs := make([]digest.Digest, 0, len(requestInputRefs))
 	for _, ref := range requestInputRefs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		if err != nil {
 			return nil, fmt.Errorf("derive request term input digest: %w", err)
 		}
@@ -8145,8 +8155,9 @@ func (c *Cache) getOrInitCallInner(
 			ev.PairingDigest = pairingDig
 		}
 	}
-	callKey := callDigest.String()
-	profOp.SetIdent(callKey)
+	callKey := requestKey.String()
+	// Profiles name the call by its recipe, as its span does.
+	profOp.SetIdent(callDigest.String())
 	if ctx.Value(cacheContextKey{callKey}) != nil {
 		return nil, ErrCacheRecursiveCall
 	}
@@ -8170,7 +8181,7 @@ func (c *Cache) getOrInitCallInner(
 	if ownRun {
 		callConcKeys = ownKeys
 	}
-	identity := requestIdentity{recipe: callDigest, self: requestSelf, inputs: requestInputs, inputRefs: requestInputRefs}
+	identity := requestIdentity{key: requestKey, self: requestSelf, inputs: requestInputs, inputRefs: requestInputRefs}
 
 	// A call joins a run of another session only if it takes callers of other
 	// sessions itself: its request allows it, and its concurrency key is its
@@ -8182,7 +8193,7 @@ func (c *Cache) getOrInitCallInner(
 	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
 		req.ConcurrencyKey == sessionID && !req.ListItem && !req.ReadVerifyNoExec
 	var missInputs [][]digest.Digest
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, &missInputs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, requestSelf, requestInputs, requestInputRefs, &missInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -8240,13 +8251,13 @@ func (c *Cache) getOrInitCallInner(
 		if oc == nil && confirmed != nil {
 			// The run was checked with callsMu released: it joins only if it still
 			// takes joins.
-			if c.sharedCandidateUsableLocked(sessionID, confirmed, callDigest, requestSelf) {
+			if c.sharedCandidateUsableLocked(sessionID, confirmed, requestKey, requestSelf) {
 				oc = confirmed.oc
 			}
 			confirmed = nil
 		}
 		if oc == nil && shareable && sharedTries < maxSharedJoinChecks {
-			if cands := c.sharedCandidatesLocked(sessionID, callDigest, requestSelf); len(cands) > 0 {
+			if cands := c.sharedCandidatesLocked(sessionID, requestKey, requestSelf); len(cands) > 0 {
 				sharedTries++
 				c.callsMu.Unlock()
 				confirmed = c.confirmSharedCandidates(ctx, sessionID, req, identity, cands)
@@ -8313,7 +8324,7 @@ func (c *Cache) getOrInitCallInner(
 		// the shared execution of this call's resolver; all singleflighted
 		// callers wait on this op (native: full detail, not filtered by profile-skip)
 		callCtx, execOp = wcprof.BeginOp(callCtx, wcprof.OpKindCallExec, profCallClass(req.ResultCall), wcprof.OpOpts{
-			Ident:    callKey,
+			Ident:    callDigest.String(),
 			ClientID: profClientID(ctx),
 		})
 	}
@@ -8325,7 +8336,7 @@ func (c *Cache) getOrInitCallInner(
 	// trace alone.
 	var execSpan trace.Span
 	if OTelProfActive(callCtx) && !req.ResultCall.ProfileSkip {
-		callCtx, execSpan = beginOTelCallExec(callCtx, callKey, profCallClass(req.ResultCall))
+		callCtx, execSpan = beginOTelCallExec(callCtx, callDigest.String(), profCallClass(req.ResultCall))
 		RecordOpSpan(execOp, execSpan)
 	}
 	sharedWorkCtx, releaseOperationLease, err := withOperationLease(withoutOperationLease(callCtx))
@@ -8407,7 +8418,7 @@ func (c *Cache) getOrInitCallInner(
 		c.indexSharedRunLocked(oc, identity)
 	}
 
-	go c.runCall(oc, callKey, fn, execOp, execSpan)
+	go c.runCall(oc, callDigest, callKey, fn, execOp, execSpan)
 
 	c.callsMu.Unlock()
 	if ev != nil {
@@ -8426,6 +8437,7 @@ func (c *Cache) getOrInitCallInner(
 // producer's session, and closing waitCh.
 func (c *Cache) runCall(
 	oc *ongoingCall,
+	recipe digest.Digest,
 	callKey string,
 	fn func(context.Context) (AnyResult, error),
 	execOp *wcprof.Op,
@@ -8445,7 +8457,7 @@ func (c *Cache) runCall(
 		if req.ResultCall.SessionBound() {
 			oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
 		} else {
-			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, digest.Digest(callKey))
+			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, recipe, digest.Digest(callKey))
 		}
 	}
 
@@ -8710,9 +8722,9 @@ func (c *Cache) lookupCallRequest(
 		return nil, false, fmt.Errorf("call request is nil")
 	}
 
-	callDigest, err := req.deriveRecipeDigest(c)
+	requestKey, err := c.callKey(req.ResultCall)
 	if err != nil {
-		return nil, false, fmt.Errorf("derive request digest: %w", err)
+		return nil, false, fmt.Errorf("derive request key: %w", err)
 	}
 	requestSelf, requestInputRefs, err := req.selfDigestAndInputRefs(c)
 	if err != nil {
@@ -8720,14 +8732,14 @@ func (c *Cache) lookupCallRequest(
 	}
 	requestInputs := make([]digest.Digest, 0, len(requestInputRefs))
 	for _, ref := range requestInputRefs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		if err != nil {
 			return nil, false, fmt.Errorf("derive request term input digest: %w", err)
 		}
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, nil)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, requestSelf, requestInputs, requestInputRefs, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -9409,7 +9421,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			}
 			inputDigests := make([]digest.Digest, 0, len(inputRefs))
 			for _, ref := range inputRefs {
-				dig, err := ref.inputDigest(c)
+				dig, err := ref.inputValue(c)
 				if err != nil {
 					return fmt.Errorf("derive result term input digest: %w", err)
 				}
@@ -9422,9 +9434,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		}
 	}
 
-	requestDigest, err := requestForIndex.deriveRecipeDigest(c)
+	requestDigest, err := c.callKey(requestForIndex.ResultCall)
 	if err != nil {
-		return fmt.Errorf("derive request digest: %w", err)
+		return fmt.Errorf("derive request key: %w", err)
 	}
 	requestSelf, requestInputRefs, err := requestForIndex.selfDigestAndInputRefs(c)
 	if err != nil {
@@ -9432,18 +9444,26 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	requestInputs := make([]digest.Digest, 0, len(requestInputRefs))
 	for _, ref := range requestInputRefs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		if err != nil {
 			return fmt.Errorf("derive request term input digest: %w", err)
 		}
 		requestInputs = append(requestInputs, dig)
 	}
+	// The result's V. An entry this publication makes is named here; one the
+	// cache already held keeps its name.
 	var responseDigest digest.Digest
-	if resultCall := oc.res.loadResultCall(); resultCall != nil {
-		responseDigest, err = resultCall.deriveRecipeDigest(c)
-		if err != nil {
-			return fmt.Errorf("derive result digest: %w", err)
-		}
+	switch resultCall := oc.res.loadResultCall(); {
+	case resultCall != nil && resWasCacheBacked:
+		responseDigest, err = c.entryValue(oc.res, resultCall)
+	case resultCall != nil:
+		responseDigest, err = c.nameEntry(oc.res, resultCall)
+	case !resWasCacheBacked && requestForIndex.ResultCall != nil:
+		// Answered with nothing: indexing gives the row the request's frame.
+		_, err = c.nameEntry(oc.res, requestForIndex.ResultCall)
+	}
+	if err != nil {
+		return fmt.Errorf("derive result digest: %w", err)
 	}
 	type resultCallDep struct {
 		resultID sharedResultID
@@ -9581,9 +9601,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		c.testBeforePublicationIndex(oc)
 	}
 	c.lockGraphFor(ctx, workPublication)
-	// One current entry per recipe (cache_current_entry.go). A fresh value is
-	// indexed under the recipe of its stored frame, unless that recipe
-	// already has a current entry: then it adopts a live one (D1), waits for
+	// One current entry per call key (cache_current_entry.go). A fresh value is
+	// indexed under the key of its stored frame, unless that key already has a
+	// current entry: then it adopts a live one (D1), waits for
 	// one still attaching, replaces an expired one that nothing uses in place,
 	// or retires an expired one that something uses (D9). An entry with a
 	// part that a demand found no source for (servableLocked) is taken as an
@@ -9599,11 +9619,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		releaseQueue    collectionQueue
 		replaceErr      error
 	)
-	// The recipe is the stored frame's: the value's own frame, or, for a call
+	// The key is the stored frame's: the value's own frame, or, for a call
 	// answered with nothing, the request frame indexing stores on the row.
-	recipeDigest := responseDigest
-	if recipeDigest == "" {
-		recipeDigest = requestDigest
+	entryKey := responseDigest
+	if entryKey == "" {
+		entryKey = requestDigest
 	}
 	for !resWasCacheBacked {
 		// Each decision reads the clock under the lock that makes it: an
@@ -9612,7 +9632,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		// decision.
 		nowUnix = c.clockNow().Unix()
 		oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
-		cur := c.currentEntryForRecipeLocked(recipeDigest)
+		cur := c.currentEntryForRecipeLocked(entryKey)
 		if req.ListItem {
 			// A list item read adopts only the item its list recorded for
 			// the position (cache_list_items.go). Another entry of the
@@ -9768,6 +9788,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			ctx,
 			indexedRequest,
 			resultCall,
+			requestDigest,
 			requestSelf,
 			requestInputs,
 			requestInputRefs,
@@ -9820,7 +9841,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		return failPartialPublication(indexErr)
 	}
 	if !resWasCacheBacked && !replacedInPlace && !unindexed {
-		c.indexRecipeLocked(recipeDigest, oc.res)
+		c.indexRecipeLocked(entryKey, oc.res)
 	}
 	// A session that does not cover the recorded item's requirements keeps
 	// its new item beside it, unrecorded, and so does an item whose call

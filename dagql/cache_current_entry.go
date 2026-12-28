@@ -10,12 +10,12 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
-// A cache has at most one current entry per recipe digest: the entry that
-// entriesByRecipe names. A computed entry is indexed under the recipe of its
-// stored call frame when it registers, and boot restore indexes the restored
-// entries that were indexed when they were saved. When a computation finishes
-// and its recipe already has a current entry, publication does not register a
-// second one (initCompletedResult):
+// A cache has at most one current entry per call key (K, cache_value_digest.go):
+// the entry that entriesByRecipe names. A computed entry is indexed under the
+// key of its stored call frame when it registers, and boot restore indexes the
+// restored entries that were indexed when they were saved. When a computation
+// finishes and its key already has a current entry, publication does not
+// register a second one (initCompletedResult):
 //   - a live entry is adopted, and the new value is released (D1), when the
 //     publishing session covers the entry's session-resource requirements. A
 //     late explicit dependency can raise those without changing the recipe;
@@ -48,7 +48,7 @@ import (
 // entry's attachment, and a dependent decoded after the new value's
 // attachment failed would fail on every hit.
 
-// currentEntryForRecipeLocked returns the recipe's current entry, or nil.
+// currentEntryForRecipeLocked returns the call key's current entry, or nil.
 // Requires egraphMu.
 func (c *Cache) currentEntryForRecipeLocked(recipe digest.Digest) *sharedResult {
 	id, ok := c.entriesByRecipe[recipe]
@@ -147,6 +147,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	// posted under them meanwhile, as they would had it an entry of its own.
 	c.graph.MoveLast(egraph.EntryID(cur.id))
 	cur.merged = fresh.merged
+	cur.value.Store(fresh.value.Load())
 	// A declined value never meets a retention edge here: its publication
 	// retires an entry that has one instead.
 	cur.persistDeclined = fresh.persistDeclined
@@ -268,18 +269,18 @@ func (c *Cache) indexRestoredEntries(indexed map[sharedResultID]struct{}) error 
 	}
 	read.Unlock()
 	slices.SortFunc(rows, compareSharedResults)
-	recipes := make([]digest.Digest, len(rows))
+	keys := make([]digest.Digest, len(rows))
 	for i, res := range rows {
-		recipe, err := res.loadResultCall().deriveRecipeDigest(c)
+		key, err := c.nameEntry(res, res.loadResultCall())
 		if err != nil {
 			return fmt.Errorf("index restored result %d: %w", res.id, err)
 		}
-		recipes[i] = recipe
+		keys[i] = key
 	}
 	c.egraphMu.Lock()
 	defer c.egraphMu.Unlock()
 	for i, res := range rows {
-		c.indexRecipeLocked(recipes[i], res)
+		c.indexRecipeLocked(keys[i], res)
 	}
 	return nil
 }

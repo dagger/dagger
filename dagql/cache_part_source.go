@@ -119,10 +119,10 @@ func (s *PartSourceLease) Release(ctx context.Context) error {
 }
 
 type partLookup struct {
-	frame        *ResultCall
-	recipe, self digest.Digest
-	inputs       []digest.Digest
-	extras       []call.ExtraDigest
+	frame     *ResultCall
+	key, self digest.Digest
+	inputs    []digest.Digest
+	extras    []call.ExtraDigest
 }
 
 func (c *Cache) partLookupFor(row *sharedResult) (partLookup, error) {
@@ -131,7 +131,7 @@ func (c *Cache) partLookupFor(row *sharedResult) (partLookup, error) {
 		return l, nil
 	}
 	var err error
-	l.recipe, err = l.frame.deriveRecipeDigest(c)
+	l.key, err = c.callKey(l.frame)
 	if err != nil {
 		return l, err
 	}
@@ -141,7 +141,7 @@ func (c *Cache) partLookupFor(row *sharedResult) (partLookup, error) {
 		return l, err
 	}
 	for _, ref := range refs {
-		d, err := ref.inputDigest(c)
+		d, err := ref.inputValue(c)
 		if err != nil {
 			return l, err
 		}
@@ -207,7 +207,7 @@ func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult,
 		out = append(out, partCandidate{row: row, route: route})
 	}
 	add(receiver, CacheHitRouteRecipe)
-	for _, row := range c.foundByDigestsLocked(now, l.recipe) {
+	for _, row := range c.foundByDigestsLocked(now, l.key) {
 		add(row, CacheHitRouteRecipe)
 	}
 	var extras []digest.Digest
