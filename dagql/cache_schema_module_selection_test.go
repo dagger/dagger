@@ -1,11 +1,14 @@
 package dagql
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/dagql/call"
 )
 
 func TestSchemaModuleSelectionFallback(t *testing.T) {
@@ -80,6 +83,37 @@ func TestSchemaModuleSelectionSkipsInaccessibleInstalled(t *testing.T) {
 			got, err = c.LoadResultByResultIDForSchema(ctx, "test-session", srv, id, candidates)
 			require.NoError(t, err)
 			require.Same(t, lower.cacheSharedResult(), got.cacheSharedResult())
+		})
+	}
+}
+
+// Two loads of one module are two runs, which stay apart. The installed one still
+// stands in for the recorded one, because it is the same code, and one of another
+// implementation doesn't.
+func TestSchemaModuleSelectionGoesByTheImplementation(t *testing.T) {
+	t.Parallel()
+	for _, same := range []bool{true, false} {
+		t.Run(fmt.Sprintf("same=%t", same), func(t *testing.T) {
+			t.Parallel()
+			ctx, c, srv := transferTestCache(t)
+			recorded := persistedListTestResult(t, ctx, c, srv, "recorded", String("recorded"))
+			operational := persistedListTestResult(t, ctx, c, srv, "operational", String("operational"))
+			scoped := persistedListTestResult(t, ctx, c, srv, "scoped", String("scoped"))
+			implementation := digest.FromString("implementation")
+			_, err := recorded.WithContentDigestAny(ctx, implementation, call.ExtraDigestLabelLookupOnly)
+			require.NoError(t, err)
+			want := operational
+			if !same {
+				implementation, want = digest.FromString("another implementation"), recorded
+			}
+			_, err = scoped.WithContentDigestAny(ctx, implementation, call.ExtraDigestLabelLookupOnly)
+			require.NoError(t, err)
+
+			id := func(res AnyResult) uint64 { return uint64(res.cacheSharedResult().id) }
+			got, err := c.LoadResultByResultIDForSchema(ctx, "test-session", srv, id(recorded), []SchemaModuleCandidate{{ModuleResultID: id(operational), ScopedResultID: id(scoped)}})
+			require.NoError(t, err)
+			require.Same(t, want.cacheSharedResult(), got.cacheSharedResult())
+			require.False(t, landingTestInClass(c, recorded.cacheSharedResult().id, scoped.cacheSharedResult().id))
 		})
 	}
 }

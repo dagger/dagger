@@ -304,6 +304,9 @@ var serveTreeEntrypointCaller = fmt.Sprintf(`type Entrypoint implements ModuleEn
           .withArg("token", typeDef.withKind(TypeDefKind.STRING_KIND)))
         .withFunction(function("Shared", typeDef.withKind(TypeDefKind.STRING_KIND))
           .withArg("token", typeDef.withKind(TypeDefKind.STRING_KIND))
+          .withCachePolicy(FunctionCachePolicy.Never))
+        .withFunction(function("Prepared", typeDef.withObject("Container"))
+          .withArg("token", typeDef.withKind(TypeDefKind.STRING_KIND))
           .withCachePolicy(FunctionCachePolicy.Never)),
     ]
   }
@@ -317,14 +320,19 @@ var serveTreeEntrypointCaller = fmt.Sprintf(`type Entrypoint implements ModuleEn
   ): JSON! {
     if (fnName == "") {
       ("{}" :: JSON!)
+    } else if (fnName == "Prepared") {
+      (JSON.encode(process(fnArgs).id) :: JSON!)
     } else {
-      (JSON.encode(container
-        .from(%q)
-        .withNewFile("/args.json", JSON.encode(fnArgs))
-        .withNewFile("/serve.sh", %q)
-        .withExec(["sh", "/serve.sh"], experimentalPrivilegedNesting: true)
-        .stdout) :: JSON!)
+      (JSON.encode(process(fnArgs).stdout) :: JSON!)
     }
+  }
+
+  let process(fnArgs: JSON!): Container! {
+    container
+      .from(%q)
+      .withNewFile("/args.json", JSON.encode(fnArgs))
+      .withNewFile("/serve.sh", %q)
+      .withExec(["sh", "/serve.sh"], experimentalPrivilegedNesting: true)
   }
 }
 `, alpineImage, serveTreeEntrypointScript)
@@ -935,6 +943,33 @@ source = "modules/caller"
 			Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, firstRun, serveTreeProcessRun.FindString(out), "the process ran again: %s", out)
+	})
+
+	// The process belongs to both hosts, and runs for the one that asks for its
+	// output first, which is not the one that made it: Prepared returns it
+	// before it has run.
+	t.Run("entrypoint module's process that another host made serves from this host's tree", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		token := serveTreeToken()
+		tree := goGitBase(t, c).
+			WithDirectory(".", serveTreeCachedModules(c)).
+			WithNewFile("modules/caller/dagger-module.toml", strings.Replace(sourcesModuleManifest, `name = "m"`, `name = "caller"`, 1)).
+			WithNewFile("modules/caller/entrypoint/main.dang", serveTreeEntrypointCaller).
+			WithoutFile("modules/caller/dagger.json")
+
+		made, err := tree.
+			With(daggerCallAt("./modules/caller", "prepared", "--token="+token, "workdir")).
+			Sync(ctx)
+		require.NoError(t, err)
+
+		out, err := made.
+			WithDirectory("/elsewhere", tree.Directory("/work")).
+			WithWorkdir("/elsewhere").
+			WithoutDirectory("/work").
+			With(daggerCallAt("./modules/caller", "prepared", "--token="+token, "stdout")).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `"cached":"`+token+`\n"`)
 	})
 
 	// The same entrypoint module in two checkouts on one host, with different

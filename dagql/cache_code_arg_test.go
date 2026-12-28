@@ -133,6 +133,7 @@ func TestRunsOverCodeArgumentStayApart(t *testing.T) {
 	ours := second.sel(second.sel(nil, "base"), "process")
 	landed := landingTestMerge(t, second.ctx, second.c, exportTestBundle(t, first.ctx, first.c, theirs))
 	theirID := landed[first.id(theirs)]
+	require.NotZero(t, theirID)
 	require.NotEqual(t, second.id(ours), theirID)
 	require.False(t, landingTestInClass(second.c, second.id(ours), theirID))
 	require.False(t, landingTestInClass(second.c, theirID, second.id(ours)))

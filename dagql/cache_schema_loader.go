@@ -28,6 +28,19 @@ func (c *Cache) LoadResultByResultIDForSchema(ctx context.Context, sessionID str
 	return result, err
 }
 
+// sameImplementationLocked reports whether two module rows are one module's
+// code: they are of one class, or have one implementation digest. Two loads of a
+// module are two runs, whose classes that digest doesn't join
+// (call.ExtraDigestLabelLookupOnly), and a call that takes the module as its code
+// answers for both (keyDerivation.codeOfRef). Requires egraphMu.
+func (c *Cache) sameImplementationLocked(a, b *sharedResult) bool {
+	if c.sharesClassLocked(a.id, b.id) {
+		return true
+	}
+	implementation := a.loadResultCall().ContentDigest()
+	return implementation != "" && implementation == b.loadResultCall().ContentDigest()
+}
+
 func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, recordedID uint64, installed []SchemaModuleCandidate) (sharedResultLookup, error) {
 	if recordedID == 0 {
 		return sharedResultLookup{}, fmt.Errorf("resolve result: zero result ID")
@@ -41,7 +54,6 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 	if recorded == nil {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: missing shared result", recordedID)
 	}
-	class := c.classOfEntryLocked(recorded.id)
 	var selected *sharedResult
 	for _, candidate := range installed {
 		operational := c.resultsByID[sharedResultID(candidate.ModuleResultID)]
@@ -54,7 +66,7 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 		if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, operational) || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, scoped) {
 			continue
 		}
-		if class != 0 && class == c.classOfEntryLocked(scoped.id) {
+		if c.sameImplementationLocked(recorded, scoped) {
 			selected = operational
 			break
 		}

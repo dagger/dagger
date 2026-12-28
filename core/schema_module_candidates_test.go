@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
@@ -21,6 +22,9 @@ type installedPreferenceServer struct {
 func (s *installedPreferenceServer) CurrentServedDeps(context.Context) (*SchemaBuilder, error) {
 	return s.served, nil
 }
+
+// installPreferenceScope installs _implementationScoped as the schema has it: the
+// implementation digest finds the module and joins no two loads of it.
 func installPreferenceScope(t *testing.T, srv *dagql.Server) {
 	t.Helper()
 	dagql.Fields[*Module]{dagql.NodeFunc("_implementationScoped", func(ctx context.Context, self dagql.ObjectResult[*Module], _ struct{}) (dagql.ObjectResult[*Module], error) {
@@ -28,7 +32,7 @@ func installPreferenceScope(t *testing.T, srv *dagql.Server) {
 		if err != nil {
 			return value, err
 		}
-		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().Name()))
+		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().Name()), call.ExtraDigestLabelLookupOnly)
 	})}.Install(srv)
 }
 func preferenceModule(t *testing.T, env *persistedFamiliesTestEnv, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, field, name string, dependencies ...dagql.ObjectResult[*Module]) dagql.ObjectResult[*Module] {
@@ -92,6 +96,15 @@ func TestModDepsForCallInstalledPreference(t *testing.T) {
 			loadedID, err := cache.PersistedResultID(loaded)
 			require.NoError(t, err)
 			require.Equal(t, installedID, loadedID, "comparison must retain the operational Module")
+
+			// A process that another client recorded runs as the installed module too.
+			theirs, err := cache.LoadResultByResultID(ctx, b.session, srv, recorded)
+			require.NoError(t, err)
+			own, err := query.ProcessModuleContext(ctx, theirs.(dagql.ObjectResult[*Module]))
+			require.NoError(t, err)
+			ownID, err := cache.PersistedResultID(own)
+			require.NoError(t, err)
+			require.Equal(t, installedID, ownID)
 			for _, position := range []string{"module", "receiver", "argument", "implicit", "ancestor"} {
 				t.Run(position, func(t *testing.T) {
 					ref := &dagql.ResultCallRef{ResultID: recorded}
@@ -205,7 +218,7 @@ func TestRecoveringTheSchemaOfAHandleIsNoReadOfTheCommit(t *testing.T) {
 		if err != nil {
 			return value, err
 		}
-		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().Name()))
+		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().Name()), call.ExtraDigestLabelLookupOnly)
 	})}.Install(srv)
 	query, err := CurrentQuery(ctx)
 	require.NoError(t, err)
