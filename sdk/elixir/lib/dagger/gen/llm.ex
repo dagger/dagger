@@ -65,6 +65,46 @@ defmodule Dagger.LLM do
   end
 
   @doc """
+  Whether automatic compaction is enabled.
+  """
+  @spec auto_compaction_enabled(t()) :: {:ok, boolean()} | {:error, term()}
+  def auto_compaction_enabled(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("autoCompactionEnabled")
+
+    Client.execute(llm.client, query_builder)
+  end
+
+  @doc """
+  The number of tokens in the context that calls for automatic compaction with the current model and default output limits, whether or not automatic compaction is enabled. Null if no threshold is set and the model's context window is unknown.
+
+  The next compaction can happen at another size: earlier if a step's maxTokens needs more room, or later after a compaction that freed up little. See withAutoCompactionThreshold.
+  """
+  @spec auto_compaction_threshold(t()) :: {:ok, integer() | nil} | {:error, term()}
+  def auto_compaction_threshold(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("autoCompactionThreshold")
+
+    Client.execute(llm.client, query_builder)
+  end
+
+  @doc """
+  Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.
+
+  Makes no request and changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary. The model can see the conversation's tools, but calls to them are never run and make the summary unusable. Does not answer pending input.
+  """
+  @spec compact(t()) :: Dagger.LLM.t()
+  def compact(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("compact")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
   Run expertise on this conversation, passing it through each function in order, and record it in expertise.
 
   Composing an entry that is already recorded refreshes its module: the module's contributions are cleared, all of its recorded entries run again, and compatible tool state is kept. Other contributions are untouched.
@@ -83,7 +123,7 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  estimated number of tokens currently occupying the context window; unlike tokenUsage this is not cumulative over the session
+  The estimated number of tokens the active conversation occupies in the context window. Unlike tokenUsage this is not cumulative: compaction reduces it.
   """
   @spec context_tokens(t()) :: {:ok, integer()} | {:error, term()}
   def context_tokens(%__MODULE__{} = llm) do
@@ -164,7 +204,7 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  The text of the model's most recent reply.
+  The text of the model's most recent reply, even if it has been compacted since. A compaction summary is not a reply.
   """
   @spec last_reply(t()) :: {:ok, String.t()} | {:error, term()}
   def last_reply(%__MODULE__{} = llm) do
@@ -176,6 +216,8 @@ defmodule Dagger.LLM do
 
   @doc """
   Send the queued prompt and step the model against the available tools, until it ends its turn: a reply with no tool calls and nothing left queued.
+
+  A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
   """
   @spec loop(t(), [{:max_steps, integer() | nil}, {:max_tokens, integer() | nil}]) ::
           Dagger.LLM.t()
@@ -193,12 +235,18 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  The full message history, as structured messages.
+  The active conversation as structured messages, in the order they are sent to the model.
+
+  With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
   """
-  @spec messages(t()) :: {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
-  def messages(%__MODULE__{} = llm) do
+  @spec messages(t(), [{:include_compacted, boolean() | nil}]) ::
+          {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
+  def messages(%__MODULE__{} = llm, optional_args \\ []) do
     query_builder =
-      llm.query_builder |> QB.select("messages") |> QB.select("id")
+      llm.query_builder
+      |> QB.select("messages")
+      |> QB.maybe_put_arg("includeCompacted", optional_args[:include_compacted])
+      |> QB.select("id")
 
     with {:ok, items} <- Client.execute(llm.client, query_builder) do
       {:ok,
@@ -324,6 +372,8 @@ defmodule Dagger.LLM do
 
   @doc """
   Advance the conversation by a single step: send the queued prompt or tool results to the model, evaluate any tool calls it makes, and queue their results. Use loop to step until the model ends its turn.
+
+  A step may first generate a compaction summary if automatic compaction is enabled. This additional model request does not count as a separate step.
   """
   @spec step(t(), [{:max_tokens, integer() | nil}]) :: Dagger.LLM.t()
   def step(%__MODULE__{} = llm, optional_args \\ []) do
@@ -360,7 +410,7 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  The cumulative token usage, summed across every API call in the conversation.
+  The cumulative token usage, summed across every API call in the conversation. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.
   """
   @spec token_usage(t()) :: Dagger.LLMTokenUsage.t()
   def token_usage(%__MODULE__{} = llm) do
@@ -385,14 +435,85 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization).
+  The active conversation rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization). Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.
+
+  With includeCompacted, the complete history in the order it was committed. The two orders differ on purpose: a summary is sent to the model before the messages that were kept, but was committed after them. So leaving the compacted messages out of the complete history does not necessarily give the active conversation's order.
   """
-  @spec transcript(t()) :: {:ok, String.t()} | {:error, term()}
-  def transcript(%__MODULE__{} = llm) do
+  @spec transcript(t(), [{:include_compacted, boolean() | nil}]) ::
+          {:ok, String.t()} | {:error, term()}
+  def transcript(%__MODULE__{} = llm, optional_args \\ []) do
     query_builder =
-      llm.query_builder |> QB.select("transcript")
+      llm.query_builder
+      |> QB.select("transcript")
+      |> QB.maybe_put_arg("includeCompacted", optional_args[:include_compacted])
 
     Client.execute(llm.client, query_builder)
+  end
+
+  @doc """
+  Compact automatically before a step, including inside loops and spawned agents, once the context reaches the threshold. Keeps the threshold: see withAutoCompactionThreshold.
+
+  If the model doesn't return a usable summary, it is discarded and the step continues with the original context, as long as that still fits the model's window.
+
+  The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
+  """
+  @spec with_auto_compaction(t()) :: Dagger.LLM.t()
+  def with_auto_compaction(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("withAutoCompaction")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Set how large the context may grow before automatic compaction. Doesn't change whether automatic compaction is enabled.
+
+  After a compaction that leaves the context near or above the threshold, or gives no usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
+  """
+  @spec with_auto_compaction_threshold(t(), integer()) :: Dagger.LLM.t()
+  def with_auto_compaction_threshold(%__MODULE__{} = llm, tokens) do
+    query_builder =
+      llm.query_builder
+      |> QB.select("withAutoCompactionThreshold")
+      |> QB.put_arg("tokens", tokens)
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Add guidance for generated summaries, manual and automatic, e.g. what to preserve. Repeatable: all of it applies, in order, in addition to the built-in handoff instructions. The model doesn't see it in ordinary requests, and it doesn't affect summaries supplied with withCompactionSummary.
+  """
+  @spec with_compaction_instructions(t(), String.t()) :: Dagger.LLM.t()
+  def with_compaction_instructions(%__MODULE__{} = llm, instructions) do
+    query_builder =
+      llm.query_builder
+      |> QB.select("withCompactionInstructions")
+      |> QB.put_arg("instructions", instructions)
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Replace older messages with the given summary, without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available with messages(includeCompacted: true).
+  """
+  @spec with_compaction_summary(t(), String.t()) :: Dagger.LLM.t()
+  def with_compaction_summary(%__MODULE__{} = llm, summary) do
+    query_builder =
+      llm.query_builder |> QB.select("withCompactionSummary") |> QB.put_arg("summary", summary)
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
   end
 
   @doc """
@@ -640,7 +761,51 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  Clear the message history, keeping only the system prompts.
+  Don't compact automatically. Keeps the threshold, for a later withAutoCompaction. The compact function still works.
+  """
+  @spec without_auto_compaction(t()) :: Dagger.LLM.t()
+  def without_auto_compaction(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("withoutAutoCompaction")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Restore the model's default threshold: 80% of its context window, capped at 400,000 tokens, or less if that would leave too little room for output. Doesn't change whether automatic compaction is enabled.
+
+  A model whose context window is unknown has no default, so it needs withAutoCompactionThreshold to compact automatically.
+  """
+  @spec without_auto_compaction_threshold(t()) :: Dagger.LLM.t()
+  def without_auto_compaction_threshold(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("withoutAutoCompactionThreshold")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Remove all guidance added with withCompactionInstructions. The built-in handoff instructions still apply.
+  """
+  @spec without_compaction_instructions(t()) :: Dagger.LLM.t()
+  def without_compaction_instructions(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("withoutCompactionInstructions")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Clear the message history, keeping only the system prompts. Unlike compaction this is destructive: the resulting conversation has no record of the messages, including those already compacted, or of their token usage.
   """
   @spec without_message_history(t()) :: Dagger.LLM.t()
   def without_message_history(%__MODULE__{} = llm) do

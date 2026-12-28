@@ -68,6 +68,33 @@ func ShrinkLLMImage(data []byte, mimeType string, maxEdge int) ([]byte, string) 
 	return data, mimeType
 }
 
+// estimateImageTokens approximates the visual payload in addition to the
+// text-only projection. Count roughly one token per 32x32 patch, bounded
+// because providers can downsample large images. Never decode the pixels
+// or charge for base64 bytes. Unknown formats keep the text fallback.
+func estimateImageTokens(block *LLMContentBlock) int64 {
+	if block == nil {
+		return 0
+	}
+	switch block.Kind {
+	case LLMContentImage:
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(block.Data))
+		if err != nil || "image/"+format != block.MIMEType {
+			return 0
+		}
+		pixels := float64(cfg.Width) * float64(cfg.Height)
+		return int64(min(1536, pixels/(32*32)))
+	case LLMContentToolResult:
+		var tokens int64
+		for _, child := range block.Content {
+			tokens += estimateImageTokens(child)
+		}
+		return tokens
+	default:
+		return 0
+	}
+}
+
 // llmImageOversized reads an image's header to tell whether ShrinkLLMImage
 // would shrink it: it decodes as its MIME type declares, a side is over
 // maxEdge, and decoding it fits the memory budget.

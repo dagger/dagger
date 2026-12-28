@@ -171,20 +171,31 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Reevaluate().
 			Doc(`The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.`,
 				`The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).`,
-				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`),
+				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`).
+			ViewDoc(compactionView, `The active conversation as of the last committed step, as structured messages in the order they are sent to the model: what snapshot's messages would return.`,
+				historyOrderDoc,
+				`The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).`,
+				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`).
+			Args(includeCompactedArg()),
 
 		dagql.NodeFunc("transcript", s.transcript).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
 			Doc(`The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.`,
-				`Readable from any session that holds the agent, like messages.`),
+				`Readable from any session that holds the agent, like messages.`).
+			ViewDoc(compactionView, `The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.`,
+				historyOrderDoc,
+				`Readable from any session that holds the agent, like messages.`).
+			Args(includeCompactedArg()),
 
 		dagql.NodeFunc("lastReply", s.lastReply).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
 			Doc(`The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.`,
+				`Readable from any session that holds the agent, like messages.`).
+			ViewDoc(compactionView, `The text of the model's most recent reply as of the last committed step, even if it has been compacted since: what snapshot's lastReply would return. A compaction summary is not a reply.`,
 				`Readable from any session that holds the agent, like messages.`),
 
 		dagql.NodeFuncWithDynamicInputs("tokenUsage", s.tokenUsage, agentConversationCacheKey).
@@ -192,6 +203,8 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Experimental("Agent APIs are likely to change.").
 			Reevaluate().
 			Doc(`The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.`,
+				`Readable from any session that holds the agent, like messages.`).
+			ViewDoc(compactionView, `The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return. Includes calls whose messages have been compacted, the calls that generated summaries, and discarded compaction attempts as far as the provider reported their usage.`,
 				`Readable from any session that holds the agent, like messages.`),
 
 		dagql.NodeFunc("send", s.send).
@@ -205,6 +218,10 @@ func (s agentSchema) Install(srv *dagql.Server) {
 				dagql.Arg("message").Doc(`The message text, appended to the agent's history as a prompt when a turn consumes it. When content is supplied, nonempty text precedes those blocks in the same user message.`),
 				dagql.Arg("replyTo").Doc(`The ref of a message in the SENDER's own mailbox this send answers (e.g. "#3", from its attribution header). The recipient sees the two paired, and awaiters of the replied-to message resolve with this reply immediately instead of at the sender's turn end.`),
 				dagql.Arg("content").Doc(`Ordered TEXT, IMAGE, AUDIO, or DOCUMENT user content blocks. File inputs are resolved and all content is validated before enqueueing. Pass an empty message for media-only sends.`),
+				dagql.Arg("passive").View(AfterVersion(core.AgentNoWakeSendVersion)).Doc(
+					`Deliver only into a model step the agent takes anyway, never waking it: none of the starting, restarting, or queueing above applies.`,
+					`A passive message never starts, restarts, resumes, or prolongs a turn. If the agent has no turn in flight (it is idle, never started, paused, failed, or stopped), the message expires at once and the agent is untouched. Mid-turn it waits without interrupting the in-flight step or tool call, and joins the turn's next model step when there is one (pending tool results, or another message to answer): delivery then reports STEERED.`,
+					`If the turn instead settles with no further model step, or is paused, interrupted, or stopped first, the message expires: delivery reports EXPIRED and response fails. The check and the enqueue are atomic with the turn's completion, so a passive send racing a settling turn can never open a new one.`),
 			),
 
 		// message is deliberately cached (no DoNotCache): the ref argument
@@ -226,6 +243,14 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("ref").Doc(`The message's short ref within this agent's runtime, e.g. "#3": the token its attribution header shows and a reply's replyTo names. A bare ordinal ("3") is accepted too.`),
 			),
+
+		dagql.NodeFunc("compact", s.compact).
+			View(compactionView).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Compacts the live conversation at a step boundary.").
+			Doc(`Summarize the agent's conversation to free up context, like LLM.compact, but in place: waits for the next step boundary, then replaces the agent's own conversation.`,
+				`Neither starts, wakes nor resumes the agent, and leaves its mailbox and an open turn as they are. Changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary, leaving the messages as they were.`,
+				`Only the session that owns the agent may compact it.`),
 
 		dagql.NodeFunc("pause", s.pause).
 			Experimental("Agent APIs are likely to change.").
@@ -284,10 +309,19 @@ func (s agentSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.AgentMessage]{
+		// Views before passive sends retain the original description.
 		dagql.Func("delivery", s.messageDelivery).
+			View(BeforeVersion(core.AgentNoWakeSendVersion)).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Blocks on pending delivery evidence in live runtime state.").
 			Doc(`How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), or queued behind it (QUEUED).`,
+				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
+
+		dagql.Func("delivery", s.messageDelivery).
+			View(AfterVersion(core.AgentNoWakeSendVersion)).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Blocks on pending delivery evidence in live runtime state.").
+			Doc(`How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), queued behind it (QUEUED), or, for a passive send, expired without entering the model's context (EXPIRED).`,
 				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
 
 		dagql.Func("edit", s.messageEdit).
@@ -544,7 +578,7 @@ const agentConversationInput = "agentConversation"
 // stores the newer conversation's answer under the older key, which is only
 // ever asked for again if the agent is reseeded back to that very
 // conversation; a read then sees the later history until its next step.
-func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}, req *dagql.CallRequest) error {
+func agentConversationCacheKey[A any](ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ A, req *dagql.CallRequest) error {
 	agents, err := agentRuntimes(ctx)
 	if err != nil {
 		return err
@@ -560,20 +594,20 @@ func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*c
 	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest.String()))
 }
 
-func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) ([]*core.LLMMessage, error) {
+func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmHistoryArgs) ([]*core.LLMMessage, error) {
 	llm, err := agentConversation(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
-	return llmMessageList(llm), nil
+	return llm.MessageHistory(args.IncludeCompacted), nil
 }
 
-func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
+func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmHistoryArgs) (string, error) {
 	llm, err := agentConversation(ctx, parent)
 	if err != nil {
 		return "", err
 	}
-	return llm.Transcript(), nil
+	return llm.Transcript(args.IncludeCompacted), nil
 }
 
 func (s agentSchema) lastReply(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
@@ -604,6 +638,7 @@ func (s agentSchema) send(ctx context.Context, parent dagql.ObjectResult[*core.A
 	Message string
 	ReplyTo string                                         `name:"replyTo" default:""`
 	Content []dagql.InputObject[core.LLMContentBlockInput] `default:"[]"`
+	Passive bool                                           `default:"false"`
 }) (res dagql.Result[core.AgentMessageID], _ error) {
 	blocks, err := resolveLLMContent(ctx, args.Content)
 	if err != nil {
@@ -615,7 +650,11 @@ func (s agentSchema) send(ctx context.Context, parent dagql.ObjectResult[*core.A
 	}
 	// Signal-with-start plus delivery-evidence computation both live in the
 	// registry's central enqueue path.
-	msg, err := agents.Send(ctx, parent, args.Message, args.ReplyTo, blocks...)
+	send := agents.Send
+	if args.Passive {
+		send = agents.SendPassive
+	}
+	msg, err := send(ctx, parent, args.Message, args.ReplyTo, blocks...)
 	if err != nil {
 		return res, err
 	}
@@ -789,6 +828,21 @@ func (s agentSchema) stop(ctx context.Context, parent dagql.ObjectResult[*core.A
 	// one session teardown performs on every surviving entry — the terminal
 	// telemetry record carries the difference (core.AgentStopReason).
 	if err := rt.Stop(ctx, args.Kill, nil, core.AgentStopExplicit); err != nil {
+		return res, err
+	}
+	return agentSelfID(ctx, parent)
+}
+
+func (s agentSchema) compact(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (res dagql.Result[core.AgentID], _ error) {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return res, err
+	}
+	rt, err := agents.RequireOwned(ctx, parent, "compaction")
+	if err != nil {
+		return res, err
+	}
+	if err := rt.Compact(ctx); err != nil {
 		return res, err
 	}
 	return agentSelfID(ctx, parent)

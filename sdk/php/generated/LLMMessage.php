@@ -23,6 +23,15 @@ class LLMMessage extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * Whether this message has been replaced by a summary and is no longer in the active context.
+     */
+    public function compacted(): bool
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('compacted');
+        return (bool)$this->queryLeaf($leafQueryBuilder, 'compacted');
+    }
+
+    /**
      * Who put this message on the record, when it arrived through an agent mailbox.
      *
      * Null for the user's own prompts and for everything the model or tools produced.
@@ -57,7 +66,9 @@ class LLMMessage extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.
+     * Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
+     *
+     * For a summary this is what generating it cost, including the conversation sent to the model, not the length of its text. A summary supplied with withCompactionSummary cost nothing.
      */
     public function tokenUsage(): LLMTokenUsage
     {

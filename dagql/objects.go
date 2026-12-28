@@ -1183,9 +1183,17 @@ type FieldSpec struct {
 	// keeps its call attributes.
 	CallerAttributedTelemetry bool
 
+	// viewDocs replace the description in some views; see Field.ViewDoc.
+	viewDocs []viewDoc
+
 	// extend is used during installation to copy the spec of a previous field
 	// with the same name
 	extend bool
+}
+
+type viewDoc struct {
+	view        ViewFilter
+	description string
 }
 
 func (spec FieldSpec) FieldDefinition(view call.View) *ast.FieldDefinition {
@@ -1194,6 +1202,11 @@ func (spec FieldSpec) FieldDefinition(view call.View) *ast.FieldDefinition {
 		Description: spec.Description,
 		Arguments:   spec.Args.ArgumentDefinitions(view),
 		Type:        spec.Type.Type(),
+	}
+	for _, doc := range spec.viewDocs {
+		if doc.view.Contains(view) {
+			def.Description = doc.description
+		}
 	}
 	if len(spec.Directives) > 0 {
 		def.Directives = slices.Clone(spec.Directives)
@@ -1854,6 +1867,18 @@ func (field Field[T]) Doc(paras ...string) Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.Description = FormatDescription(paras...)
+	return field
+}
+
+// ViewDoc replaces the description set by Doc in the views the filter
+// contains, so that views already released keep theirs. Unlike installing the
+// field a second time under a view filter, this doesn't make its calls depend
+// on the caller's view.
+func (field Field[T]) ViewDoc(view ViewFilter, paras ...string) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.viewDocs = append(field.Spec.viewDocs, viewDoc{view: view, description: FormatDescription(paras...)})
 	return field
 }
 

@@ -358,7 +358,7 @@ func TestBoundaryCommandsPreserveActiveTurn(t *testing.T) {
 	for _, state := range []core.AgentState{core.AgentStateIdle, core.AgentStatePaused, core.AgentStateRunning, core.AgentStateWaitingInput, core.AgentStateFailed} {
 		for _, operation := range []string{"model", "effort", "compact"} {
 			t.Run(string(state)+"/"+operation, func(t *testing.T) {
-				a, rt, _ := idleAgent(t, map[string]any{"model": "test-model", "reasoningEffort": "high", "lastReply": "summary"})
+				a, rt, _ := idleAgent(t, map[string]any{"model": "test-model", "reasoningEffort": "high", "sync": "compacted"})
 				rt.setState(state)
 				a.owned = false // attached workers obey exactly the same edit policy
 				turnCtx, cancel := context.WithCancelCause(t.Context())
@@ -376,7 +376,11 @@ func TestBoundaryCommandsPreserveActiveTurn(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.NoError(t, turnCtx.Err(), "editing must not cancel the active response waiter")
-				require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog())
+				if operation == "compact" {
+					require.Equal(t, []string{"compact"}, rt.verbLog())
+				} else {
+					require.Equal(t, []string{"beginEdit", "commitEdit"}, rt.verbLog())
+				}
 				require.Same(t, rt, a.runtime())
 				require.Equal(t, "agent-chief", a.agentHandle)
 				gotState, err := rt.State(t.Context())

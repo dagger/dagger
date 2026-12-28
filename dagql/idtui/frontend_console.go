@@ -561,7 +561,7 @@ func (fe *frontendPretty) consoleHelp(w http.ResponseWriter, _ *http.Request) {
 		"  GET  /calls?grep=<re> content-search ingested call payloads (full search, bounded previews)\n"+
 		"  GET  /toolset        the interactive LLM session's tool docs, when one is live\n"+
 		"  GET  /agents[?all=true]  roster tree (handle, name, state); recorded traces hide agents without a checkpoint unless all=true\n"+
-		"  GET  /transcript?agent=<handle|name>[&role=user|assistant|tool|system|gap&tool=...&grep=...&offset=0&limit=20&clip=4000]\n"+
+		"  GET  /transcript?agent=<handle|name>[&role=user|assistant|tool|system|summary|gap&tool=...&grep=...&offset=0&limit=20&clip=4000]\n"+
 		"                      readable transcript: recorded checkpoint data for dagger trace; idle runtime snapshots in engine sessions.\n"+
 		"                      Pages stop at ~40KiB; clip bounds each tool call/result in bytes (0 = unclipped). format=json for both routes\n"+
 		"                      falls back to a best-effort decode of loaded telemetry, with gaps marked\n"+
@@ -796,7 +796,7 @@ const consoleTranscriptQuery = `query ConsoleTranscript($handle: String!, $name:
       state
       snapshot {
         id
-        messages {
+        messages(includeCompacted: true) {
           role
           origin { kind agentName ref replyTo }
           content { kind text callId toolName arguments errored }
@@ -838,8 +838,8 @@ func serveConsoleTranscript(w http.ResponseWriter, r *http.Request, agents []con
 		return
 	}
 	role := strings.ToUpper(q.Get("role"))
-	if role != "" && role != "USER" && role != "ASSISTANT" && role != "SYSTEM" && role != "GAP" && role != "TOOL" {
-		http.Error(w, "role must be user, assistant, tool, system, or gap", http.StatusBadRequest)
+	if role != "" && role != "USER" && role != "ASSISTANT" && role != "SYSTEM" && role != "SUMMARY" && role != "GAP" && role != "TOOL" {
+		http.Error(w, "role must be user, assistant, tool, system, summary, or gap", http.StatusBadRequest)
 		return
 	}
 	offset, limit := 0, 20

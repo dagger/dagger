@@ -40,6 +40,7 @@ type fakeRuntime struct {
 	stops      int
 	reseeds    int
 	reseedErr  error
+	compactErr error
 	// refuseRunningReseed makes Reseed fail while the state is RUNNING, as
 	// the engine's Agent.reseed does.
 	refuseRunningReseed bool
@@ -102,6 +103,14 @@ func (f *fakeRuntime) SnapshotID(context.Context) (core.ID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.snapshot, nil
+}
+
+func (f *fakeRuntime) Compact(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verbs = append(f.verbs, "compact")
+	f.snapshot = "after-compact"
+	return f.compactErr
 }
 
 func (f *fakeRuntime) Stop(context.Context) error {
@@ -743,11 +752,11 @@ func modelOnlyDag(t *testing.T) *dagger.Client {
 	dag, err := dagger.Connect(t.Context(), dagger.WithConn(agentTestConn{do: func(req *http.Request) (*http.Response, error) {
 		var query dagger.Request
 		require.NoError(t, json.NewDecoder(req.Body).Decode(&query))
-		require.Regexp(t, "model|provider", query.Query)
-		body := `{"data":{"node":{"model":"test-model","provider":"local"}}}`
+		require.Regexp(t, "model|provider|autoCompactionEnabled", query.Query)
+		body := `{"data":{"node":{"model":"test-model","provider":"local","autoCompactionEnabled":true}}}`
 		if strings.Contains(query.Query, "withModel") {
 			// .clear re-applies the selected model and provider to the reset base.
-			body = `{"data":{"node":{"withModel":{"model":"test-model","provider":"local"}}}}`
+			body = `{"data":{"node":{"withModel":{"model":"test-model","provider":"local","autoCompactionEnabled":true}}}}`
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}}))

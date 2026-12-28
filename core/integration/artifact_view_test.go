@@ -406,6 +406,62 @@ type Case {
 	require.Contains(t, out, "2 failed", "a changed case must run again, and it fails under both routes")
 }
 
+// The checked module reaches the tool's module only through a dependency, so its
+// schema lacks the type that the tool returns.
+func (ArtifactsSuite) TestFilteredViewIndirectTool(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	call := func(id, name string) []core.LLMContentBlockInput {
+		return []core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindToolCall, CallID: id, ToolName: name}}
+	}
+	model := cannedRecordingModel(ctx, t, c, core.NewQuery(c).LLM().
+		WithPrompt("count").
+		WithResponse(call("call_1", "bump")).WithToolResult("call_1", "", false).
+		WithResponse(call("call_2", "bump")).WithToolResult("call_2", "", false).
+		WithResponse(call("call_3", "read")).WithToolResult("call_3", "", false).
+		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "done"}}))
+	manifest := func(name, dependency string) string {
+		return fmt.Sprintf("name = %q\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n[[dependencies]]\nname = %q\nsource = \"../%s\"\n", name, dependency, dependency)
+	}
+	base := artifactViewWorkspace(t, c, `type View {
+  cases: Cases! { Cases(names: ["a", "b"]) }
+}
+type Cases @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Case! @get { Case(name: name) }
+}
+type Case {
+  pub name: String!
+  verify: Void @check {
+    let transcript = middle.agent.withPrompt("count").loop.transcript
+    if (transcript.contains("count from 1 to 2") == false) { raise "wrong state: " + transcript }
+    if (transcript.contains("count is 2") == false) { raise "wrong state: " + transcript }
+    null
+  }
+}
+`).
+		WithNewFile("view/dagger-module.toml", manifest("view", "middle")).
+		WithNewFile("middle/dagger-module.toml", manifest("middle", "counter")).
+		WithNewFile("middle/main.dang", fmt.Sprintf(`type Middle {
+  agent: LLM! { llm(model: %q).withTools(counter) }
+}
+`, model)).
+		WithNewFile("counter/dagger-module.toml", "name = \"counter\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("counter/main.dang", `type Counter {
+  let count: Int! = 0
+  bump: Counter! @cache(policy: FunctionCachePolicy.NEVER) {
+    print("count from " + toString(count) + " to " + toString(count + 1))
+    count += 1
+    self
+  }
+  read: String! { "count is " + toString(count) }
+}
+`)
+	for _, args := range [][]string{nil, {"--view-case=a"}} {
+		out, err := base.With(daggerExec(append([]string{"--progress=report", "check", "--generated=false"}, args...)...)).CombinedOutput(ctx)
+		require.NoError(t, err, out)
+	}
+}
+
 func (ArtifactsSuite) TestFilteredViewPrivateCollection(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, `type View {
