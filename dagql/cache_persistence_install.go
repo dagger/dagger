@@ -75,7 +75,7 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	// carries.
 	persistDeclined, completedElsewhere := env.PersistDeclined, env.CompletedElsewhere
 	env.PersistDeclined, env.CompletedElsewhere = false, false
-	// The run the entry names goes onto it like the decline mark.
+	// The run the entry names goes onto it like the marks.
 	run, runOfImage := env.Run, env.RunOfImage
 	env.Run, env.RunOfImage = nil, false
 	res := &sharedResult{

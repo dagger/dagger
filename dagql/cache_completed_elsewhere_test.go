@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -264,4 +265,77 @@ func TestACompletionIsSaved(t *testing.T) {
 			require.NotContains(t, string(record), "completedElsewhere")
 		})
 	}
+}
+
+// completedTestSynced has e sync res, which has nothing left to complete. That takes no file.
+func completedTestSynced(t *testing.T, e *runsTest, res AnyResult) {
+	t.Helper()
+	require.True(t, CompletedElsewhere(res))
+	require.NoError(t, e.c.Sync(e.ctx, res))
+	value, ok := UnwrapAs[*adoptTestValue](res)
+	require.True(t, ok)
+	require.NotEmpty(t, value.pending())
+}
+
+// An entry that takes another engine's run has nothing left to complete, whether this engine
+// made the entry or merged it from a record that was made before the run. So a sync of it
+// takes no file, also after a restart, and a read takes the run's. While the store lacks a
+// file of the run, there is no run to take.
+func TestAnEntryThatTakesARunHasCompleted(t *testing.T) {
+	t.Parallel()
+	for name, merged := range map[string]bool{"made here": false, "merged before the run": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			files := &runsTestFiles{names: map[digest.Digest]string{}, lost: map[string]bool{}}
+			a, b, store := newRunsTest(t, "a", files), newRunsTest(t, "b", files), newTestStore(t)
+			step := func(e *runsTest) AnyResult { return e.sel(e.sel(nil, "source"), "step") }
+			ran := step(a)
+			if merged {
+				a.upload(store, ran)
+				b.merge(store, store.all()...)
+			}
+			taken := step(b)
+			require.False(t, CompletedElsewhere(taken))
+
+			run := a.file(a.ctx, ran)
+			store.mergeFrom(CacheID(a.c.ReportedIdentity().ID), uploadTestBundle(t, a.ctx, a.c, ran))
+			b.merge(store, store.all()...)
+			require.False(t, CompletedElsewhere(taken), "the store lacks the run's file")
+
+			a.upload(store, ran)
+			b.merge(store, store.all()...)
+			completedTestSynced(t, b, taken)
+			id := b.id(taken)
+			b.restart("test-session")
+			taken = step(b)
+			require.Equal(t, id, b.id(taken))
+			completedTestSynced(t, b, taken)
+			require.Equal(t, run, b.file(b.ctx, taken))
+			require.Zero(t, b.steps.runs.Load())
+		})
+	}
+}
+
+// A store names a run on a record that was made before the step ran, if the entry of the engine
+// that sent the record took the run since. It says then that the operation has completed. An
+// engine that gets the record holds the run, and has nothing left to complete.
+func TestARunNamedOnAnOlderRecordHasCompleted(t *testing.T) {
+	t.Parallel()
+	files := &runsTestFiles{names: map[digest.Digest]string{}, lost: map[string]bool{}}
+	a, b, c, store := newRunsTest(t, "a", files), newRunsTest(t, "b", files), newRunsTest(t, "c", files), newTestStore(t)
+	step := func(e *runsTest) AnyResult { return e.sel(e.sel(nil, "source"), "step") }
+	early, ran := step(c), step(a)
+	c.upload(store, early)
+	file, run, number := a.file(a.ctx, ran), a.ownRun(ran), store.numberOf(c.c, early)
+	entry := store.entry(number)
+	require.Nil(t, entry.run)
+	entry.run, entry.v, entry.completed = &run, run.Value(), true
+	store.setPart(number, files.offer(file))
+
+	b.merge(store, number)
+	landed := step(b)
+	require.Equal(t, entryRan, landingTestEntry(t, b.c, b.id(landed)).state)
+	completedTestSynced(t, b, landed)
+	require.Equal(t, file, b.file(b.ctx, landed))
+	require.Zero(t, b.steps.runs.Load())
 }

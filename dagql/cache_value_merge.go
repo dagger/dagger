@@ -3262,8 +3262,9 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		// record's expiry, or the engine image's.
 		row.res.noteSenderCopyLocked(commit.from, row.value.Number, row.value.ExpiresAtUnix)
 		// An expired record can be of an older run than a value that hasn't
-		// expired, so it says nothing of the value's operation.
-		if row.value.Completed && !row.action.installs() && !row.expired {
+		// expired, so it says nothing of the value's operation. Nor does a
+		// record say anything of a value that this engine computed.
+		if row.value.Completed && !row.action.installs() && !row.expired && row.res.imported {
 			row.res.completeElsewhere()
 		}
 		c.noteSavedEntryLocked(row.res.id)
@@ -3431,13 +3432,12 @@ type mergeReplacement struct {
 	old replacedValue
 }
 
-// completeElsewhere notes that the operation of res's value has completed in the
-// cache that the value came from (completedElsewhere). It notes nothing on a
-// value that this engine computed.
+// completeElsewhere notes that the operation of res's value has completed
+// (completedElsewhere).
 func (res *sharedResult) completeElsewhere() {
 	res.payloadMu.Lock()
 	defer res.payloadMu.Unlock()
-	res.completedElsewhere = res.imported
+	res.completedElsewhere = true
 }
 
 // installMergedRecordLocked gives res the row's relocated record as its

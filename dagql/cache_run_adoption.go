@@ -170,6 +170,9 @@ func (c *Cache) adoptRunLocked(ctx context.Context, res, source *sharedResult) b
 	res.run = c.capturedRunLocked(source)
 	res.runOfImage = source.runOfImage
 	res.runState = entryAdopted
+	// The run is whole (servesRunLocked), so a sync of res has nothing left to
+	// complete.
+	res.completeElsewhere()
 	c.noteSavedEntryLocked(res.id)
 	c.pendingRenames = append(c.pendingRenames, res.id)
 	c.renamesPending.Store(true)

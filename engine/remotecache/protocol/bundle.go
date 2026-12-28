@@ -58,7 +58,8 @@ type Row[R any] struct {
 	// operation has completed since. It was pending when an engine made the
 	// record (RecordParts.OperationPending), and some engine has had every part
 	// that it makes since. So a sync of the value on the recipient neither runs
-	// the operation nor downloads a part. An engine never sets it.
+	// the operation nor downloads a part. An engine never sets it, and the Cloud
+	// sets it on the record of a step that can differ only beside a Run.
 	Completed     bool  `json:"completed,omitempty"`
 	ExpiresAtUnix int64 `json:"expiresAtUnix,omitempty"`
 	// Held, when set, makes this a held row: the recipient's own entry that

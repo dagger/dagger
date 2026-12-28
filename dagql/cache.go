@@ -3856,11 +3856,11 @@ type sharedResult struct {
 	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
-	// completedElsewhere is set on an imported entry whose record says that its
-	// operation is pending, once the Cloud says that the operation has completed
-	// since (TransferredValue.Completed): by the merge that installs the record,
-	// or by a later one that keeps the value. It goes with the value. Guarded by
-	// payloadMu.
+	// completedElsewhere is set on an entry whose value says that its operation is
+	// pending, once the operation has completed all the same: the Cloud says so of
+	// an imported entry (TransferredValue.Completed), with the record or in a later
+	// merge that keeps the value, or the entry takes a run (adoptRunLocked). It
+	// goes with the value. Guarded by payloadMu.
 	completedElsewhere bool
 	// persistDeclined records that the call that computed the entry's value
 	// declined to persist it (DeclinePersistence), so no hit persists it
@@ -6391,9 +6391,10 @@ type OperationCompletedElsewhere interface{ OperationCompletedElsewhere() bool }
 // Sync makes sure res's operation completed, with any error it failed with.
 // A local hit's operation completed here, so its sync costs nothing. A
 // result merged from another engine's record of an operation that completed
-// there has nothing left to complete either: its sync returns at once, and
-// its content comes when something reads it, downloaded or computed as any
-// read of the result gets it. A result that holds its receiver's parts but
+// there has nothing left to complete either, nor has one that took the run
+// of another entry (adoptRunLocked): its sync returns at once, and its
+// content comes when something reads it, downloaded or computed as any read
+// of the result gets it. A result that holds its receiver's parts but
 // its own (PersistedPartDelegator), as a Container's withEnvVariable does,
 // has its own parts for its operation: its sync completes them and syncs the
 // receiver, by the same Sync, and the parts it holds of the receiver come as
@@ -6467,7 +6468,7 @@ func (c *Cache) delegatedSync(ctx context.Context, res AnyResult) (receiver AnyR
 
 // CompletedElsewhere reports whether res was merged from another engine's
 // record of an operation that completed there, before the record was made or
-// since (sharedResult.completedElsewhere).
+// since, or took the run of another entry (sharedResult.completedElsewhere).
 func CompletedElsewhere(res AnyResult) bool {
 	if res == nil {
 		return false
@@ -6479,8 +6480,8 @@ func CompletedElsewhere(res AnyResult) bool {
 	row.payloadMu.RLock()
 	imported, since := row.imported, row.completedElsewhere
 	row.payloadMu.RUnlock()
-	if !imported || since {
-		return imported
+	if since || !imported {
+		return since
 	}
 	done, ok := UnwrapAs[OperationCompletedElsewhere](res)
 	return ok && done.OperationCompletedElsewhere()
