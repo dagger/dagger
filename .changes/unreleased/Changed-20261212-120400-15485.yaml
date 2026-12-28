@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  `dagger module init` says how to call the module when it is not selected as the workspace main.
+time: 2026-12-12T14:07:20.000000000Z
+custom:
+    Author: Neirda24
+    PR: "15485"

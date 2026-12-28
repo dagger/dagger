@@ -143,6 +143,15 @@ var updateAliasCmd = &cobra.Command{
 	},
 }
 
+var developAliasCmd = &cobra.Command{
+	Use:                "develop",
+	Hidden:             true,
+	DisableFlagParsing: true,
+	RunE: func(*cobra.Command, []string) error {
+		return fmt.Errorf("dagger develop has been removed; use dagger generate to regenerate SDK code")
+	},
+}
+
 func newModuleUpdateCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "update [NAME|SOURCE...]",
