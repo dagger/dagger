@@ -296,6 +296,13 @@ func TestFieldsThatFollowFromInputsDeclareIt(t *testing.T) {
 		{"Query", "cacheVolume", true},
 		{"Query", "_httpState", true},
 		{"Query", "_remoteGitMirror", true},
+		{"Query", "__gitRepository", true},
+		// Read out of the refs that the remote has when a session lists them.
+		{"GitRepository", "head", false},
+		{"GitRepository", "ref", false},
+		{"GitRepository", "latest", false},
+		{"GitRepository", "branches", false},
+		{"GitRepository", "tags", false},
 		{"Query", "_clientFilesyncMirror", true},
 		{"Container", "stdout", true},
 		{"Container", "stderr", true},
@@ -357,6 +364,26 @@ func TestFieldsThatFollowFromInputsDeclareIt(t *testing.T) {
 		require.NoError(t, err, name)
 		require.True(t, frame.FollowsFromInputs, name)
 	}
+}
+
+// Files read by their object IDs from a remote repository are one value on every
+// engine: the repository each engine makes to read them from is one too.
+func TestFilesOfARemoteRepositoryAreOneValueOnEveryEngine(t *testing.T) {
+	t.Parallel()
+	salt := transferTestSalt(t)
+	read := func(session string) string {
+		t.Helper()
+		e := newFollowsTestEngine(t, salt, session)
+		var repo dagql.ObjectResult[*core.GitRepository]
+		require.NoError(t, e.srv.Select(e.ctx, e.srv.Root(), &repo, dagql.Selector{Field: "__gitRepository", Args: []dagql.NamedInput{
+			followsArg("url", dagql.NewString("https://unreachable.invalid/repository.git")),
+		}}))
+		files := e.dir(repo, "__sparseFiles", followsArg("files", dagql.ArrayInput[dagql.String](dagql.NewStringArray("100644 "+strings.Repeat("a", 40)+" a.txt"))))
+		value, err := dagql.ValueDigest(e.ctx, files)
+		require.NoError(t, err)
+		return value.String()
+	}
+	require.Equal(t, read("files-a"), read("files-b"))
 }
 
 // A git tree's call says it follows from its inputs, as the engine's own

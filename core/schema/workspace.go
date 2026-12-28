@@ -1953,8 +1953,8 @@ func repositoryReadDigest(ctx context.Context, ws *core.Workspace, files digest.
 
 // repositoryWithoutHeadDigest identifies the repository a read's objects are
 // fetched from (gitRepositoryWithoutHead), as its call names it: which
-// repository that is, and not which run of the call. Every engine runs it
-// itself, and a read one engine made is found by another.
+// repository that is, at any commit and on any engine, so that a read one
+// engine made is found by another.
 func repositoryWithoutHeadDigest(ctx context.Context, repo dagql.ObjectResult[*core.GitRepository]) (digest.Digest, error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {

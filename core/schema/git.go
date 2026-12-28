@@ -92,10 +92,15 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// repository is fully described by them, so git delegates to this field
 		// and every client with the same inputs shares one result and one
 		// downstream cache lineage.
-		dagql.NodeFunc("__gitRepository", s.gitRepository).
+		//
+		// It asks the remote for nothing, and each session lists the remote's
+		// refs itself (GitRepository.LoadStorageRemote), so it follows from its
+		// inputs. What is read out of that listing, such as a ref by its name,
+		// doesn't.
+		dagql.NodeFunc("__gitRepository", s.gitRepository).FollowsFromInputs().
 			// Still honor a deliberate per-client cache bust (a workspace lock
 			// refresh or override): those callers need fresh remote metadata,
-			// which this result caches for its lifetime.
+			// and this result keeps the listing that their session made.
 			WithInput(dagql.CacheScopeInput).
 			View(AllVersion).
 			Doc(`(Internal-only) Construct a remote Git repository from fully explicit inputs.`),
