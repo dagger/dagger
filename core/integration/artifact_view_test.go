@@ -572,6 +572,142 @@ type Package {
 	require.Equal(t, ran, checkCachingRuns(ctx, t, edited), "an unchanged session must reuse the checks")
 }
 
+// An edit can change what a helper is given and not what it returns, so that
+// the cache takes the collection of one session for that of the next. A filter
+// still finds it in the session after the edit and in the one after that. The
+// other collection is there so that a key names its route.
+func (ArtifactsSuite) TestFilteredViewAfterEdit(ctx context.Context, t *testctx.T) {
+	// A helper with no required arguments is a route of its own too.
+	const route = `
+  pub src: Directory! @defaultPath(path: "/packages")
+  listed(ws: Workspace!): Packages! { let me = self; me.list }
+  list: Packages! { Packages(names: src.entries) }`
+	for _, tc := range []struct {
+		name, source string
+		also         []string // further packages to select
+	}{
+		{name: "helper given a directory", source: `
+  listed(ws: Workspace!): Packages! { let me = self; me.list(dir: ws.directory("packages")) }
+  list(dir: Directory!): Packages! { Packages(names: dir.entries) }`},
+		{name: "helper given null for a workspace", source: `
+  listed(ws: Workspace!): Packages! { let me = self; me.list(dir: ws.directory("packages"), ws: null) }
+  list(dir: Directory!, ws: Workspace): Packages! { Packages(names: dir.entries) }`},
+		{name: "helper given a string", source: `
+  listed(ws: Workspace!): Packages! { let me = self; me.list(dir: ws.directory("packages"), note: ws.file("packages/right").contents) }
+  list(dir: Directory!, note: String!): Packages! { Packages(names: dir.entries) }`},
+		{name: "helper of a helper", source: `
+  listed(ws: Workspace!): Packages! { let me = self; me.outer(dir: ws.directory("packages")) }
+  outer(dir: Directory!): Packages! { let me = self; me.list(dir: dir) }
+  list(dir: Directory!): Packages! { Packages(names: dir.entries) }`},
+		{name: "helper that is a route", source: route},
+		{name: "helper that is a route, both selected", source: route, also: []string{"list.left"}},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			mod := artifactViewWorkspace(t, c, `type View {
+  fixed: Packages! { Packages(names: ["other"]) }`+tc.source+`
+}
+type Packages @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Package! @get { Package(name: name) }
+}
+type Package {
+  pub name: String!
+  verify: Void @check { null }
+}
+`).
+				WithNewFile("packages/left", "1").
+				WithNewFile("packages/right", "1")
+			edited := mod.WithNewFile("packages/right", "2")
+			// The edit is reverted, then a key appears and goes again.
+			grown := mod.WithNewFile("packages/third", "1")
+			args := []string{"check", "--generated=false", "--view-package=listed.right"}
+			for _, also := range tc.also {
+				args = append(args, "--view-package="+also)
+			}
+			passed := fmt.Sprintf("%d passed", 1+len(tc.also))
+			for i, session := range []*core.Container{mod, edited, edited, mod, grown, grown, mod} {
+				t.Logf("session %d", i)
+				out := checkCachingRun(ctx, t, session, core.ReturnTypeSuccess, args...)
+				require.Contains(t, out, passed, "session %d", i)
+			}
+		})
+	}
+}
+
+// Two collections that helpers made equal from different directories are both
+// found, although the cache takes them for each other: selected together, or one
+// in a session and the other in the next.
+func (ArtifactsSuite) TestFilteredViewEqualHelperCollections(ctx context.Context, t *testctx.T) {
+	// A helper that takes the Workspace declares its content as it returns,
+	// before the helper that called it does.
+	const workspace = "ws: Workspace!, "
+	for _, tc := range []struct{ name, second, param, arg string }{
+		{name: "one helper", second: "make"},
+		{name: "two helpers", second: "other"},
+		{name: "one helper given the workspace", second: "make", param: workspace, arg: "ws: ws, "},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			mod := artifactViewWorkspace(t, c, `type View {
+  one(ws: Workspace!): Packages! { let me = self; me.make(`+tc.arg+`dir: ws.directory("one")) }
+  two(ws: Workspace!): Packages! { let me = self; me.`+tc.second+`(`+tc.arg+`dir: ws.directory("two")) }
+  make(`+tc.param+`dir: Directory!): Packages! { Packages(names: dir.entries) }
+  other(dir: Directory!): Packages! { Packages(names: dir.entries) }
+}
+type Packages @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Package! @get { Package(name: name) }
+}
+type Package {
+  pub name: String!
+  verify: Void @check { null }
+}
+`).
+				WithNewFile("one/left", "1").
+				WithNewFile("one/right", "1").
+				WithNewFile("two/left", "2").
+				WithNewFile("two/right", "2")
+			for _, selected := range [][]string{{"one.left"}, {"two.right"}, {"one.left", "two.right"}} {
+				args := []string{"check", "--generated=false"}
+				for _, filter := range selected {
+					args = append(args, "--view-package="+filter)
+				}
+				out := checkCachingRun(ctx, t, mod, core.ReturnTypeSuccess, args...)
+				require.Contains(t, out, fmt.Sprintf("%d passed", len(selected)), "%v", selected)
+			}
+		})
+	}
+}
+
+// A route whose collection holds the same as a selected one is not given its
+// keys.
+func (ArtifactsSuite) TestFilteredViewEqualRoutes(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	mod := artifactViewWorkspace(t, c, `type View {
+  one(ws: Workspace!): Packages! { Packages(names: ["left", "right"], view: self) }
+  two(ws: Workspace!): Packages! { Packages(names: ["left", "right"], view: self) }
+}
+type Packages @collection {
+  pub names: [String!]! @keys
+  view: View!
+  lookup(name: String!): Package! @get { Package(name: name, view: view) }
+}
+type Package {
+  pub name: String!
+  view: View!
+  verify(ws: Workspace!): Void @check {
+    let root = view
+    let kept = root.two(ws: ws).names.join(",")
+    if (kept != "") { raise "two kept " + kept }
+    null
+  }
+}
+`)
+	out := checkCachingRun(ctx, t, mod, core.ReturnTypeSuccess, "check", "--generated=false", "--view-package=one.left")
+	require.Contains(t, out, "1 passed")
+}
+
 func (ArtifactsSuite) TestFilteredViewPrivateCollection(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, `type View {
