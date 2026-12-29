@@ -988,11 +988,15 @@ func (sess *daggerSession) shutdownTelemetry(ctx context.Context) error {
 		// The bounded lane drops spans rather than stall the session; report
 		// how many.
 		sess.spanQueue.LogShutdown(slog.With("sessionID", sess.sessionID), shutdownErr)
-		// The protected lane never drops and its queue is unbounded; report
-		// the most it held.
+		// The protected lane never drops on overflow and its queue is
+		// unbounded; report the most it held, and what it still held when its
+		// shutdown ran out of time.
 		if sess.protectedSpans != nil {
 			queued, peak := sess.protectedSpans.QueueStats()
 			slog.Info("session telemetry protected spans", "sessionID", sess.sessionID, "queued", queued, "peak", peak)
+			if held := sess.protectedSpans.Held(); held > 0 {
+				slog.Warn("session telemetry protected spans not exported in time", "sessionID", sess.sessionID, "undelivered", held, "error", shutdownErr)
+			}
 		}
 	}
 	if sess.workloadTracerProvider != nil {

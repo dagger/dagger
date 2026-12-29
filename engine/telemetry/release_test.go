@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -94,6 +95,129 @@ func TestReleasedLogProcessorIsInert(t *testing.T) {
 	require.False(t, processor.Enabled(t.Context(), sdklog.EnabledParameters{}))
 	require.NoError(t, processor.OnEmit(t.Context(), &sdklog.Record{}))
 	require.NoError(t, processor.ForceFlush(t.Context()))
+}
+
+// slowSpanExporter takes a while over each batch, unless its context ends.
+type slowSpanExporter struct {
+	spanCapture
+	delay time.Duration
+}
+
+func (e *slowSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	select {
+	case <-time.After(e.delay):
+		return e.spanCapture.ExportSpans(ctx, spans)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// startProtectedBacklog returns a provider with a protected lane and an
+// ordinary one on exporter, which have batches of ended spans queued.
+func startProtectedBacklog(exporter sdktrace.SpanExporter, batches int) (*sdktrace.TracerProvider, *ProtectedSpanProcessor, []sdktrace.SpanProcessor) {
+	protected := NewProtectedSpanProcessor(exporter)
+	processors := []sdktrace.SpanProcessor{
+		ReleaseSpanProcessor(protected),
+		ReleaseSpanProcessor(WithoutProtectedSpans(NewLargeQueueLiveSpanProcessor(exporter))),
+	}
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(processors[0]), sdktrace.WithSpanProcessor(processors[1]))
+	for i := range batches * LargeSpanExportBatchSize {
+		processors[0].OnEnd(callSpanStub(i).Snapshot())
+	}
+	return provider, protected, processors
+}
+
+// Protected spans queued when the shutdown's context ends, before the
+// shutdown or during it, are all exported.
+func TestShutdownTracerProviderPastDeadlineExportsProtectedBacklog(t *testing.T) {
+	t.Parallel()
+	const batches = 8
+	const delay = 100 * time.Millisecond
+	for name, timeout := range map[string]time.Duration{
+		"already ended":              -time.Second,
+		"ends during the shutdown":   batches * delay / 2,
+		"ends well after the export": time.Minute,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				exporter := &slowSpanExporter{delay: delay}
+				provider, protected, processors := startProtectedBacklog(exporter, batches)
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				start := time.Now()
+				err := ShutdownTracerProvider(ctx, provider, processors...)
+				if timeout < batches*delay {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				} else {
+					require.NoError(t, err)
+				}
+				require.Less(t, time.Since(start), 2*batches*delay, "it waits no longer than the export takes")
+				_, spans := exporter.snapshot()
+				require.Equal(t, batches*LargeSpanExportBatchSize, len(spans))
+				require.Zero(t, protected.Held())
+			})
+		})
+	}
+}
+
+// stuckSpanExporter returns from no export until release is closed, or, if it
+// heeds its context, until that ends.
+type stuckSpanExporter struct {
+	release      chan struct{}
+	heedsContext bool
+}
+
+func (e *stuckSpanExporter) ExportSpans(ctx context.Context, _ []sdktrace.ReadOnlySpan) error {
+	var ended <-chan struct{}
+	if e.heedsContext {
+		ended = ctx.Done()
+	}
+	select {
+	case <-e.release:
+		return nil
+	case <-ended:
+		return ctx.Err()
+	}
+}
+
+func (*stuckSpanExporter) Shutdown(context.Context) error { return nil }
+
+// An exporter that never returns holds a shutdown past its deadline up for a
+// bounded time, whether it heeds its context or not. What it didn't take is
+// still counted, and the processors are let go of as soon as it has returned.
+func TestShutdownTracerProviderPastDeadlineStuckExporter(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		heedsContext bool
+		bound        time.Duration
+	}{
+		"heeds its context":   {heedsContext: true, bound: tracerShutdownOverrun},
+		"ignores its context": {bound: tracerShutdownOverrun + tracerShutdownAbandon},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				exporter := &stuckSpanExporter{release: make(chan struct{}), heedsContext: tc.heedsContext}
+				provider, protected, processors := startProtectedBacklog(exporter, 2)
+				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+				defer cancel()
+				start := time.Now()
+				require.ErrorIs(t, ShutdownTracerProvider(ctx, provider, processors...), context.DeadlineExceeded)
+				require.Equal(t, tc.bound, time.Since(start))
+				require.Equal(t, 2*LargeSpanExportBatchSize, protected.Held())
+
+				if !tc.heedsContext {
+					close(exporter.release)
+				}
+				synctest.Wait()
+				for _, processor := range processors {
+					_, held := processor.(*releasedSpanProcessor).load()
+					require.False(t, held, "the processor is still held")
+				}
+			})
+		})
+	}
 }
 
 // OpenTelemetry's TracerProvider.Shutdown shuts none of its processors down

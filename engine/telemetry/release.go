@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -35,9 +36,10 @@ func (r *released[T]) load() (value T, ok bool) {
 	return *held, true
 }
 
-// shutdown shuts the held value down and lets go of it, however that went: a
-// processor whose shutdown ran out of time finishes on its own. Later calls
-// do nothing.
+// shutdown shuts the held value down and lets go of it, however that went.
+// What a shutdown that ran out of time leaves queued is up to the value: the
+// SDK's batch span processor still exports it in the background, while a
+// protected lane discards it. Later calls do nothing.
 func (r *released[T]) shutdown(op func(T) error) (err error) {
 	r.once.Do(func() {
 		// Let go only afterwards: a shutdown exports what is still queued.
@@ -121,23 +123,62 @@ func (p *releasedSpanProcessor) Shutdown(ctx context.Context) error {
 	return p.shutdown(func(next sdktrace.SpanProcessor) error { return next.Shutdown(ctx) })
 }
 
-// ShutdownTracerProvider shuts provider down within ctx, and then shuts down
-// the processors the provider did not get to.
+const (
+	// tracerShutdownOverrun is how long after its context has ended
+	// ShutdownTracerProvider still lets the processors, all together, export
+	// the spans they hold.
+	tracerShutdownOverrun = 4 * time.Second
+	// tracerShutdownAbandon is how long after that it waits for an export it
+	// has cancelled to return.
+	tracerShutdownAbandon = time.Second
+)
+
+// ShutdownTracerProvider shuts provider and its processors down, and returns
+// an error if that took longer than ctx.
 //
-// OpenTelemetry's TracerProvider.Shutdown returns once ctx has ended, leaving
-// the remaining processors running and reachable. Shut down here, such a
-// processor stops its worker even with ctx ended. processors are the ones the
-// provider was made with, each from ReleaseSpanProcessor, so that one the
-// provider did shut down is not shut down twice.
+// Spans still queued when ctx ends are not given up on at once: a protected
+// lane discards what it holds when its shutdown runs out of time, and
+// OpenTelemetry's TracerProvider.Shutdown shuts no processor down once its
+// context has ended. So the processors get tracerShutdownOverrun more. Then
+// their exports are cancelled, and the processors that the provider did not
+// get to are shut down here, to stop their workers and let go of them. If an
+// exporter ignores even that, ShutdownTracerProvider returns without it, and
+// the processors are let go of once it returns.
+//
+// processors are the ones the provider was made with, each from
+// ReleaseSpanProcessor, so that one the provider did shut down is not shut
+// down twice.
 func ShutdownTracerProvider(ctx context.Context, provider *sdktrace.TracerProvider, processors ...sdktrace.SpanProcessor) error {
-	err := provider.Shutdown(ctx)
-	if err == nil || ctx.Err() == nil {
-		return err
+	exportCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		err := provider.Shutdown(exportCtx)
+		if exportCtx.Err() != nil {
+			for _, processor := range processors {
+				err = errors.Join(err, processor.Shutdown(exportCtx))
+			}
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		return errors.Join(err, ctx.Err())
+	case <-ctx.Done():
 	}
-	for _, processor := range processors {
-		err = errors.Join(err, processor.Shutdown(ctx))
+	select {
+	case err := <-done:
+		return errors.Join(err, ctx.Err())
+	case <-time.After(tracerShutdownOverrun):
 	}
-	return err
+	cancel()
+	select {
+	case err := <-done:
+		return errors.Join(err, ctx.Err())
+	case <-time.After(tracerShutdownAbandon):
+		return errors.Join(errors.New("a span exporter did not return when cancelled"), ctx.Err())
+	}
 }
 
 type releasedMetricExporter struct {

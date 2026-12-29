@@ -66,8 +66,9 @@ func IsFinalExportAttempt(ctx context.Context) bool {
 // batch whose export fails goes back to the head of the queue, in order, and
 // is retried with exponential backoff until it lands or
 // CallPayloadMaxExportAttempts is spent. Shutdown keeps retrying within its
-// context; when that ends, it cancels the export in flight and returns only
-// once the worker has stopped, so the caller may shut the exporter down.
+// context; when that ends, it cancels the export in flight, discards what is
+// still queued (see Held) and returns only once the worker has stopped, so the
+// caller may shut the exporter down.
 type CallPayloadBatchProcessor struct {
 	*protectedBatcher[sdklog.Record]
 	accept func(sdklog.Record) bool
@@ -501,6 +502,14 @@ func (batcher *protectedBatcher[T]) QueueStats() (enqueued int64, peakHeld int) 
 	batcher.mu.Lock()
 	defer batcher.mu.Unlock()
 	return batcher.enqueued, batcher.peakHeld
+}
+
+// Held returns how many items the lane has taken in and neither exported nor
+// given up on. After a Shutdown that ran out of time, they are lost.
+func (batcher *protectedBatcher[T]) Held() int {
+	batcher.mu.Lock()
+	defer batcher.mu.Unlock()
+	return batcher.held
 }
 
 func (batcher *protectedBatcher[T]) deliveryError() error {

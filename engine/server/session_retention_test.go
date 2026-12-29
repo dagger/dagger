@@ -209,6 +209,44 @@ func retireHeldSession(t *testing.T, srv *Server, tc retentionCase, expired bool
 	return held, weak.Make(sess), db
 }
 
+// A session whose teardown ran out of time before its telemetry shut down
+// still publishes the protected spans it had queued to Cloud.
+func TestTeardownPastDeadlinePublishesProtectedSpans(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	receiver := newCloudReceiver(t, false)
+	sess, root := newCloudTestSession(t, &Server{}, &engine.ClientMetadata{
+		CloudAuth:               basicCloudAuth("dummy"),
+		CloudURL:                receiver.URL,
+		CloudTelemetryPublisher: engine.CloudTelemetryPublisherEngine,
+	})
+	spanCtx := engine.ContextWithClientMetadata(ctx, root.clientMetadata)
+	tracer := sess.tracerProvider.Tracer("test")
+	const checks = 20000
+	for i := range checks {
+		_, span := tracer.Start(spanCtx, "running", trace.WithAttributes(attribute.String(telemetry.CheckNameAttr, "check")))
+		// Only the span's end has this name.
+		span.SetName("ended " + strconv.Itoa(i))
+		span.End()
+	}
+
+	expired, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	require.ErrorIs(t, sess.shutdownTelemetry(expired), context.DeadlineExceeded)
+	require.NoError(t, sess.cloudForwarder.waitReleased(ctx))
+
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	ended := map[string]struct{}{}
+	for _, name := range receiver.spanNames {
+		if name != "running" {
+			ended[name] = struct{}{}
+		}
+	}
+	require.Equal(t, checks, len(ended))
+}
+
 // What a session kept to deliver call payloads is dropped with it, and
 // callers that outlive it can't start it over, not even while it is dropped.
 func TestRetiredSessionKeepsNoDeliveryState(t *testing.T) {
