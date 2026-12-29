@@ -819,6 +819,21 @@ collector only decides whether they leave the function a record
   ID that names a recipe and not a handle does pin it, taken or returned,
   since the recipe of a result of the commit names the commit it was made at
   (`namesRecipe`).
+- The runtime container of a module's entrypoint (`Module._entrypointRuntime`)
+  is a cached call whose result every call of the module is given, so no
+  function's collector sees what the entrypoint reads to build it. For a module
+  served from a revision of a Git tree, whose commit is in the call's key, the
+  resolver puts a collector of its own in the context of the evaluation
+  (`WithStaticReadCheck`) and asks it afterwards
+  (`StaticReadCheck.OnlyStaticAndWorkspaceLock`). The container is shared as
+  any result is only when that collector pinned nothing and kept no step but the
+  workspace lock's: the evaluation then read no more of the commit than the
+  implementation fixes (`StaticImplementationField`, whose derivations the
+  collector prunes) and the lock. Otherwise the resolver declines reuse
+  (`DeclineReuse`): the container is built again for each call, and the
+  function that is given it has no record (`reuse_declined`). The engine's own
+  work to evaluate the entrypoint is run without read state, so only the
+  entrypoint's requests are the collector's.
 
 ### Naming A Read By The Files It Selects
 

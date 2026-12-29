@@ -80,7 +80,7 @@ type moduleReadReuse struct {
 	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
 }
 
-type moduleReadReuseOptions struct{ lock, python, restart, runtime bool }
+type moduleReadReuseOptions struct{ lock, python, restart, runtime, runtimeReads bool }
 
 type moduleReadReuseOption func(*moduleReadReuseOptions)
 
@@ -109,6 +109,27 @@ func withEngineRestart(o *moduleReadReuseOptions) { o.restart = true }
 // is not the lock again. The runtime pulls the tag, and the module's function
 // returns the release of the image it got, and a random string of its call.
 func withEntrypointRuntime(o *moduleReadReuseOptions) { o.runtime = true }
+
+// withRuntimeReads makes the repository hold two modules whose entrypoints
+// declare a runtime member, with the commits s1 and s2, which has the lock of
+// withEntrypointRuntime's r1: s1 adds the modules, and s2 edits a file that is
+// not the lock. The workspace loads pyshape, whose runtime reads of its module
+// only what its files fix, and pulls the tag the lock
+// pins. Stamp is loaded from the repository by an address, and its runtime reads
+// the commit it is served at. Each module's function returns what its runtime
+// holds and a random string of its call.
+func withRuntimeReads(o *moduleReadReuseOptions) { o.runtimeReads = true }
+
+// runtimeCallArgs are the arguments, after fnArgs, that the entrypoint of a
+// fixture with a runtime takes: the runtime, and a callDigest that it sets on no
+// exec, as the generated entrypoints do for the exec of their module process. An
+// entrypoint that declares none takes every exec it starts for its module
+// process, the execs its runtime starts too, which a function's call that reads
+// the commit has not covered.
+const runtimeCallArgs = ", runtime: Container, callDigest: String"
+
+// gitRefVersion is the first API version that serves CurrentModule.gitRef.
+const gitRefVersion = "v1.0.0-beta.29"
 
 // readReuseGCThresholdBytes is a size the engine's cache never reaches, so
 // that nothing it saves is pruned before the test restarts it.
@@ -244,20 +265,20 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p3 && git tag p3"})
 		tags = []string{"p1", "p2", "p3"}
 	}
+	// The lock that pins the tag alpine:latest at the image of an address.
+	imagePinning := func(address string) string {
+		imageRef, err := core.NewQuery(c).Container().From(address).ImageRef(ctx)
+		require.NoError(t, err)
+		_, digest, found := strings.Cut(imageRef, "@")
+		require.True(t, found, imageRef)
+		return mustMarshalOCISHALock(t, digest)
+	}
 	if options.runtime {
-		// The image a tag of the lock is pinned to, as the lock records it.
-		pin := func(address string) string {
-			imageRef, err := core.NewQuery(c).Container().From(address).ImageRef(ctx)
-			require.NoError(t, err)
-			_, digest, found := strings.Cut(imageRef, "@")
-			require.True(t, found, imageRef)
-			return mustMarshalOCISHALock(t, digest)
-		}
 		entrypoint := fmt.Sprintf(runtimeEntrypoint,
 			`container
       .from("alpine:latest")
       .withExec(["sh", "-c", "tr -d '\\n' < /etc/alpine-release > /built"])`,
-			", runtime: Container",
+			runtimeCallArgs,
 			`(if (runtime == null) { "no runtime" } else { runtime.file("/built").contents })`)
 		commit := func(tag string) []string {
 			return []string{"sh", "-c", "git add -A && git commit -qm " + tag + " && git tag " + tag}
@@ -272,17 +293,62 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 			// the module is this test's own, so what it returns is not shared
 			// with another test's
 			WithNewFile(".dagger/modules/shared/nonce", rand.Text()).
-			WithNewFile(workspace.LockFileName, pin("alpine:3.19")).
+			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.19")).
 			WithNewFile("notes/unrelated.md", "r1\n").
 			WithExec([]string{"sh", "-c", "git init -q -b main"}).
 			WithExec(commit("r1")).
 			WithNewFile("notes/unrelated.md", "r2\n").
 			WithExec(commit("r2")).
-			WithNewFile(workspace.LockFileName, pin("alpine:3.20")).
+			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.20")).
 			WithExec(commit("r3")).
 			WithNewFile("notes/unrelated.md", "r4\n").
 			WithExec(commit("r4"))
 		tags = []string{"r1", "r2", "r3", "r4"}
+	}
+	if options.runtimeReads {
+		// The module of each name has an object of its own, which its
+		// entrypoint's types name.
+		module := func(ctr *core.Container, name, api, runtime string) *core.Container {
+			object := strings.ToUpper(name[:1]) + name[1:]
+			entrypoint := strings.ReplaceAll(fmt.Sprintf(runtimeEntrypoint, runtime, runtimeCallArgs,
+				`(if (runtime == null) { "no runtime" } else { runtime.file("/built").contents })`), "Shared", object)
+			dir := ".dagger/modules/" + name
+			return ctr.
+				WithNewFile(dir+"/dagger-module.toml", strings.Replace(runtimeModuleManifest, `name = "shared"`, "name = "+strconv.Quote(name), 1)).
+				WithNewFile(dir+"/entrypoint/main.dang", entrypoint).
+				WithNewFile(dir+"/entrypoint/dang.toml", runtimeModuleDangToml("2.1", api)).
+				// the module is this test's own, so what it returns is not shared
+				// with another test's
+				WithNewFile(dir+"/nonce", rand.Text())
+		}
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.pyshape]\nsource = \".dagger/modules/pyshape\"\nmain = true\n").
+			// a runtime that reads only static fields of its module, built on the
+			// image its tag pins
+			With(func(ctr *core.Container) *core.Container {
+				return module(ctr, "pyshape", namingCut, `container
+      .from("alpine:latest")
+      .withMountedDirectory("/context", currentModule.contextDirectory)
+      .withMountedDirectory("/source", currentModule.source)
+      .withNewFile("/subpath", currentModule.sourceSubpath)
+      .withNewFile("/names", currentModule.naming.typeNames(names: ["Thing"]).join(","))
+      .withNewFile("/built", Random.string)`)
+			}).
+			// the commit its module is served at, which is in what it builds: a
+			// module loaded from the repository by an address, which a call
+			// names with the commit
+			With(func(ctr *core.Container) *core.Container {
+				return module(ctr, "stamp", gitRefVersion, `container.withNewFile("/built", currentModule.gitRef!.commitSha + "-" + Random.string)`)
+			}).
+			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.19")).
+			WithNewFile("notes/unrelated.md", "s1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm s1 && git tag s1"}).
+			WithNewFile("notes/unrelated.md", "s2\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm s2 && git tag s2"})
+		tags = []string{"s1", "s2"}
 	}
 	repoDir := work.Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
@@ -320,7 +386,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder|Pyprobe|Shared)\.|(Container\.withExec|ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder|Pyprobe|Shared|Pyshape|Stamp)\.|(Container\.withExec|ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -1452,6 +1518,86 @@ func (ModuleSuite) TestGitModuleCallsWhoseRuntimeReadsTheWorkspaceLock(ctx conte
 	answered(s4)
 	require.Equal(t, out3, out4)
 	require.Equal(t, release3, release4)
+}
+
+// The runtime of a module's entrypoint is built once for the module at a
+// commit, and given to each call of it. Its container is kept, and the calls of
+// the module at another commit are answered by the record of a call at the
+// first, only if the runtime read nothing of the commit but what the module's
+// own files fix and the workspace's lock. A runtime that read more is built for
+// each call, and a call that is given it has no record, as its container is
+// what a call at another commit has no way to check.
+func (ModuleSuite) TestGitModuleRuntimeReadsOfTheCommit(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c, withRuntimeReads)
+
+	// built is the function of a module at a commit, with a tag that its call
+	// takes, and returns what its runtime holds and the random string of the
+	// call.
+	built := func(object string, path []string, commit, tag string) (runtime, random string, s span) {
+		t.Helper()
+		out, spans := h.callOn(object, path, commit, "built", "--tag", tag)
+		runtime, random, ok := strings.Cut(out, "@")
+		require.True(t, ok, out)
+		return runtime, random, spans[object+".built"]
+	}
+
+	// A runtime that reads what its module's files fix. The two parts share the
+	// engine and the harness's account of the spans, so they run one after the
+	// other.
+	func() {
+		call := func(commit, tag string) (string, string, span) {
+			return built("Pyshape", nil, commit, tag)
+		}
+
+		// Two calls at one commit, which differ in the tag they take, both run.
+		// The second is given the container the first's runtime built: the
+		// engine kept it, as it keeps a runtime of a module that is not served
+		// from Git.
+		runtimeOne, callOne, spanOne := call("s1", "one")
+		h.ranKept(t, spanOne)
+		runtimeTwo, callTwo, spanTwo := call("s1", "two")
+		h.ranKept(t, spanTwo)
+		require.NotEqual(t, callOne, callTwo, "both calls ran")
+		require.Equal(t, runtimeOne, runtimeTwo, "the calls were given one runtime")
+
+		// A commit that edited a file that is not the lock answers the call
+		// that ran at the first, by the one step that reads the lock.
+		runtimeAt2, callAt2, spanAt2 := call("s2", "one")
+		h.answeredByRecord(t, spanAt2, "1")
+		require.Equal(t, runtimeOne, runtimeAt2)
+		require.Equal(t, callOne, callAt2, "the call was answered, not run again")
+	}()
+
+	// A runtime that reads the commit. The module is loaded from the repository
+	// by an address that names the commit, as CurrentModule.gitRef is null for a
+	// module of a workspace.
+	func() {
+		call := func(commit, tag string) (sha, runtime string, s span) {
+			runtime, _, s = built("Stamp", []string{"-m", h.repo + "/.dagger/modules/stamp@" + h.sha[commit]}, commit, tag)
+			sha, _, ok := strings.Cut(runtime, "-")
+			require.True(t, ok, runtime)
+			return sha, runtime, s
+		}
+
+		// The runtime is built at the commit of the call that is given it. A
+		// call at the next commit that the record of the first answered would
+		// be given the first's.
+		shaOne, runtimeOne, spanOne := call("s1", "one")
+		require.Equal(t, h.sha["s1"], shaOne)
+		shaAt2, _, spanAt2 := call("s2", "one")
+		require.Equal(t, h.sha["s2"], shaAt2, "the runtime was built at the commit of the call, not at an earlier one")
+		_, runtimeTwo, spanTwo := call("s1", "two")
+
+		// Its container is no one else's: each call built it, and the calls
+		// that were given it have no record, the call of the runtime having
+		// declined reuse.
+		require.NotEqual(t, runtimeOne, runtimeTwo, "each call built its runtime")
+		for _, s := range []span{spanOne, spanAt2, spanTwo} {
+			h.ranUnrecorded(t, s, "reuse_declined", "Module._entrypointRuntime")
+		}
+	}()
 }
 
 // A module written in Python is answered at another commit as a Go one is: its

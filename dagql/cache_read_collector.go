@@ -1951,6 +1951,64 @@ func (rc *ReadCollector) placeOf(res AnyResult) (ReadStepRef, bool) {
 	return place, ok
 }
 
+// StaticReadCheck tells, once work that makes calls has run, whether it read of
+// the commit it runs at no more than a module's implementation fixes and the
+// workspace's lock. It is for work that no function's record covers, whose
+// result other calls are given although no key names what it read, as the
+// runtime container of a module's entrypoint is (WithStaticReadCheck).
+type StaticReadCheck struct {
+	rc *ReadCollector
+}
+
+// WithStaticReadCheck is ctx with a collector of the calls made directly under
+// it, which the check reads afterwards (OnlyStaticAndWorkspaceLock). The
+// collector has no input that carries the commit: what it collects is what
+// the work reads through the handles it selects, as a function's does.
+//
+// The lock is told apart by one answer for every workspace. The check asks
+// only whether the lock was read, which a host workspace's lock being a file
+// that no commit decides does not change: the function that is given the
+// result still has no record when its own lock is that file.
+func WithStaticReadCheck(ctx context.Context, field string) (context.Context, *StaticReadCheck) {
+	call := &ReadPlanCall{
+		BaseSelfDigest:        digest.FromString(field),
+		WorkspaceLockIdentity: func(context.Context) (string, error) { return "workspace-lock", nil },
+	}
+	rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: field}}, "", call, nil, nil, nil)
+	return ContextWithReadCollector(ctx, rc), &StaticReadCheck{rc: rc}
+}
+
+// OnlyStaticAndWorkspaceLock ends the check, which cannot be asked again, and
+// reports whether the work whose result is res read nothing but the fields a
+// module's implementation fixes (ReadMetadata.StaticImplementationField) and
+// the workspace's lock. It reports false when the work read what a plan would
+// check at another commit, or what no plan can, or when its result carries the
+// commit. A plan keeps the steps that return an answer, run a module function
+// or are needed by one, so a derivation from a static field that nothing reads
+// an answer of is no read.
+func (c *StaticReadCheck) OnlyStaticAndWorkspaceLock(res AnyResult) bool {
+	var returned sharedResultID
+	if res != nil {
+		if shared := res.cacheSharedResult(); shared != nil {
+			returned = shared.id
+		}
+	}
+	steps, _, _, unrecorded := c.rc.finish(returned, ReadReturn{Reusable: true})
+	if unrecorded.code != "" {
+		slog.Debug("a read of the commit that no plan can check ends the static read check",
+			"field", c.rc.field, "code", unrecorded.code, "call", unrecorded.call, "detail", unrecorded.detail)
+		return false
+	}
+	for _, step := range steps {
+		if step.Kind != ReadStepWorkspaceLock {
+			slog.Debug("a read of the commit beyond the implementation and the workspace lock ends the static read check",
+				"field", c.rc.field, "step", step.Field)
+			return false
+		}
+	}
+	return true
+}
+
 // beginReadRecord asks the field's hook about a call that is about to run,
 // and returns the collector for the function it runs, or nil, with why, for a
 // call that can leave no record. Nothing here fails the call.

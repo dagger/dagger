@@ -2612,3 +2612,134 @@ func TestWhatTheHookOfACallSelectsIsNoReadOfTheFunctionAboveIt(t *testing.T) {
 	require.Len(t, plan.Steps, 1, "the function's call of the child, and nothing the hook selected")
 	require.Equal(t, "child", plan.Steps[0].Field)
 }
+
+// What work reads of the commit when no function's record covers it is checked
+// by a collector of its own, which accepts a read of what the implementation
+// fixes and of the workspace lock, and nothing else of the commit.
+func TestAStaticReadCheckAcceptsOnlyWhatTheImplementationFixesAndTheWorkspaceLock(t *testing.T) {
+	t.Parallel()
+	// current is the handle to the commit the work runs at, and source a field
+	// of it that the implementation fixes.
+	current := func(h *collectorTest, ctx context.Context) AnyResult {
+		return h.callWith2(ctx, h.ambientHandle(ctx, "current", true))
+	}
+	source := func(h *collectorTest, ctx context.Context, cur AnyResult) AnyResult {
+		req := object(h.request("source", cur))
+		req.ReadMetadata.StaticImplementationField = true
+		planning, marks := planningReadMarks(ctx)
+		MarkAmbientRevision(planning)
+		req.readMarks = marks
+		return h.callWith2(ctx, req)
+	}
+	// built is what the work returns, made from results it took.
+	built := func(h *collectorTest, ctx context.Context, from AnyResult) AnyResult {
+		return h.callObject(ctx, h.request("build", nil, h.refArg("from", from)), 3)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// work makes the calls the work makes, and returns its result.
+		work func(h *collectorTest, ctx context.Context, other AnyResult) AnyResult
+		want bool
+	}{
+		{
+			name: "nothing of the commit",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				return h.callObject(ctx, h.request("build", nil), 3)
+			},
+			want: true,
+		},
+		{
+			name: "a field the implementation fixes",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				return built(h, ctx, source(h, ctx, current(h, ctx)))
+			},
+			want: true,
+		},
+		{
+			name: "a field the implementation fixes and the workspace lock",
+			work: func(h *collectorTest, ctx context.Context, other AnyResult) AnyResult {
+				src := source(h, ctx, current(h, ctx))
+				h.lockLookup(ctx, "from", other)
+				h.lockLookup(ctx, "again", other)
+				return built(h, ctx, src)
+			},
+			want: true,
+		},
+		{
+			name: "what the engine reads for itself, without read state",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				cur := current(h, ctx)
+				// the call a read of the member's would be, made by the engine
+				h.callObject(WithoutReadState(ctx), h.request("gitRef", cur), 4)
+				return built(h, ctx, source(h, ctx, cur))
+			},
+			want: true,
+		},
+		{
+			name: "a field the implementation does not fix",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				cur := current(h, ctx)
+				ref := h.callObject(ctx, h.request("gitRef", cur), 4)
+				return built(h, ctx, ref)
+			},
+		},
+		{
+			name: "a result that carries the commit",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				return current(h, ctx)
+			},
+		},
+		{
+			name: "a call of a module function",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				req := h.request("child", nil)
+				req.ReadMetadata.PlanHook = newReadHook("child")
+				h.call(ctx, req, 9)
+				return h.callObject(ctx, h.request("build", nil), 3)
+			},
+		},
+		{
+			name: "a call that changes what the client is served",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				h.effect(ctx, "a", digest.FromString("served:a").String(), nil)
+				return h.callObject(ctx, h.request("build", nil), 3)
+			},
+		},
+		{
+			name: "a read of the commit from outside a call's inputs",
+			work: func(h *collectorTest, ctx context.Context, other AnyResult) AnyResult {
+				h.lockLookup(ctx, "from", other, MarkAmbientRevision)
+				return h.callObject(ctx, h.request("build", nil), 3)
+			},
+		},
+		{
+			name: "a read that no plan can check",
+			work: func(h *collectorTest, ctx context.Context, other AnyResult) AnyResult {
+				h.lockLookup(ctx, "from", other, MarkUncheckableRead)
+				return h.callObject(ctx, h.request("build", nil), 3)
+			},
+		},
+		{
+			name: "a call that declined reuse of its result",
+			work: func(h *collectorTest, ctx context.Context, _ AnyResult) AnyResult {
+				req := h.request("asks", nil)
+				_, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
+					DeclineReuse(ctx)
+					return cacheTestIntResult(req.ResultCall, 1), nil
+				})
+				require.NoError(h.t, err)
+				return h.callObject(ctx, h.request("build", nil), 3)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			other := h.published("other", 2)
+			ctx, check := WithStaticReadCheck(h.ctx, "Module._entrypointRuntime")
+			returned := tc.work(h, ctx, other)
+			require.Equal(t, tc.want, check.OnlyStaticAndWorkspaceLock(returned))
+		})
+	}
+}

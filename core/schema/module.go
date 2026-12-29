@@ -3613,12 +3613,27 @@ func (s *moduleSchema) moduleEntrypointRuntime(
 	if !ok {
 		return inst, fmt.Errorf("module %q has no entrypoint that declares a runtime", src.ModuleName)
 	}
+	// A module served from a revision of a Git tree has the commit in its key,
+	// so the container is built again at each commit. Its calls at another
+	// commit are answered by the record of a call at the first, which has no
+	// read of the runtime: the container is given to them only if it was built
+	// from nothing the commit decides beyond the module's own files and the
+	// workspace's lock, which the record covers.
+	var check *dagql.StaticReadCheck
+	if src.CarriesRevision() {
+		ctx, check = dagql.WithStaticReadCheck(ctx, "Module._entrypointRuntime")
+	}
 	inst, declared, err := prebuilder.RuntimeContainer(ctx, mod)
 	if err != nil {
 		return inst, err
 	}
 	if !declared {
 		return inst, fmt.Errorf("module %q has no entrypoint that declares a runtime", src.ModuleName)
+	}
+	if check != nil && !check.OnlyStaticAndWorkspaceLock(inst) {
+		// Built again for each call, and no function that is given it has a
+		// record that another commit's call can be answered from.
+		dagql.DeclineReuse(ctx)
 	}
 	return inst, nil
 }
