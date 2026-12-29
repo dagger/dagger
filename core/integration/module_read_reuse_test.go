@@ -74,13 +74,22 @@ type moduleReadReuse struct {
 	// it. Only a test that asked for it (withEngineRestart) may call it.
 	restart func()
 
+	// settle marks the spans the engine has reported so far as read, once it has
+	// reported all of what the last command made, so that the spans a call of
+	// checkOn, callOn or callAt decides on are its own.
+	settle func()
+	// incomplete is how many execs the engine has reported, in the commands so
+	// far, as observed incompletely (incompleteObservationRecord). The engine
+	// keeps no record of such an exec, whatever the test expects of it.
+	incomplete func() int
+
 	answeredByRecord         func(t *testctx.T, s span, steps string)
 	answeredByReplayedRecord func(t *testctx.T, s span)
 	ranKept                  func(t *testctx.T, s span)
 	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
 }
 
-type moduleReadReuseOptions struct{ lock, python, restart, runtime, runtimeReads bool }
+type moduleReadReuseOptions struct{ lock, python, restart, runtime, runtimeReads, observed bool }
 
 type moduleReadReuseOption func(*moduleReadReuseOptions)
 
@@ -119,6 +128,14 @@ func withEntrypointRuntime(o *moduleReadReuseOptions) { o.runtime = true }
 // the commit it is served at. Each module's function returns what its runtime
 // holds and a random string of its call.
 func withRuntimeReads(o *moduleReadReuseOptions) { o.runtimeReads = true }
+
+// withObservedChecks makes the repository a workspace of one module whose check
+// reads a file of an observed directory in an exec, with the commits o1 to o4: o1
+// adds the module and the files input/read and input/unread, o2 edits a file
+// outside input, o3 edits input/read, and o4 edits input/unread. Each time the
+// check's body runs it records the line its exec printed, which is new each time
+// the exec runs (observedChecksModule).
+func withObservedChecks(o *moduleReadReuseOptions) { o.observed = true }
 
 // runtimeCallArgs are the arguments, after fnArgs, that the entrypoint of a
 // fixture with a runtime takes: the runtime, and a callDigest that it sets on no
@@ -183,7 +200,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder|Pyprobe|Shared|Pyshape|Stamp)\.|(Container\.withExec|ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder|Pyprobe|Shared|Pyshape|Stamp|Observed)\.|(Container\.withExec|ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor|observed)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -381,6 +398,30 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 			return n
 		},
 	}
+	h.settle = func() {
+		t.Helper()
+		// A command's spans may be reported after it ends: read until a read finds
+		// nothing new.
+		for quiet := 0; quiet < 2; {
+			fresh := 0
+			for _, s := range readSpans() {
+				if !seen[s.SpanID] {
+					seen[s.SpanID] = true
+					fresh++
+				}
+			}
+			if fresh == 0 {
+				quiet++
+			} else {
+				quiet = 0
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	h.incomplete = func() int {
+		t.Helper()
+		return incompleteObservations(ctx, t, cloud)
+	}
 	h.restart = func() {
 		t.Helper()
 		_, err := engine.Stop(ctx)
@@ -393,6 +434,37 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		h.client = client
 	}
 	return h
+}
+
+// incompleteObservations is how many log records of the cloud report an exec as
+// observed incompletely (incompleteObservationRecord).
+func incompleteObservations(ctx context.Context, t *testctx.T, cloud telemetrySplitCloud) int {
+	t.Helper()
+	count := func() int {
+		out, err := cloud.reader.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"sh", "-c", `grep -cF '` + incompleteObservationRecord + `' /events/` + cloud.eventsID + `/v1/logs.json.records 2>/dev/null || true`}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		out = strings.TrimSpace(out)
+		if out == "" {
+			return 0
+		}
+		n, err := strconv.Atoi(out)
+		require.NoError(t, err)
+		return n
+	}
+	// The logs of a command may be reported after it ends: read until two reads
+	// agree.
+	n := count()
+	for {
+		time.Sleep(time.Second)
+		next := count()
+		if next == n {
+			return n
+		}
+		n = next
+	}
 }
 
 // newModuleReadReuseRepo builds the repository container and commit tags for
@@ -607,7 +679,71 @@ func newModuleReadReuseRepo(
 			WithExec([]string{"sh", "-c", "git add -A && git commit -qm s2 && git tag s2"})
 		tags = []string{"s1", "s2"}
 	}
+	if options.observed {
+		commit := func(tag string) []string {
+			return []string{"sh", "-c", "git add -A && git commit -qm " + tag + " && git tag " + tag}
+		}
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.observed]\nsource = \".dagger/modules/observed\"\nmain = true\n").
+			WithNewFile(".dagger/modules/observed/dagger-module.toml", "name = \"observed\"\nengineVersion = \"v1.0.2\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile(".dagger/modules/observed/main.dang", observedChecksModule(rand.Text())).
+			WithNewFile("input/read", "one").
+			WithNewFile("input/unread", "a").
+			WithNewFile("notes/unrelated.md", "o1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main"}).
+			WithExec(commit("o1")).
+			WithNewFile("notes/unrelated.md", "o2\n").
+			WithExec(commit("o2")).
+			WithNewFile("input/read", "two").
+			WithExec(commit("o3")).
+			WithNewFile("input/unread", "b").
+			WithExec(commit("o4"))
+		tags = []string{"o1", "o2", "o3", "o4"}
+	}
 	return work, tags, target, targetSHA
+}
+
+// observedChecksModule is a Dang module whose check reads input/read of its
+// workspace through an observed directory, in an exec that prints the file and
+// a number that is new each time the exec runs. The check's body records what
+// the exec printed, so the log of runs says each time the body ran, and whether
+// its exec ran or was answered with the output of an earlier run.
+func observedChecksModule(nonce string) string {
+	runs := `container.from("` + alpineImage + `").withMountedCache("/runs", cacheVolume("observed-` + nonce + `"))`
+	return "# " + nonce + `
+type Observed {
+  let data: ObservedDirectory!
+
+  new(ws: Workspace!) {
+    self.data = ws.directory("input").observed
+    self
+  }
+
+  """Reads input/read in an exec, and records what it printed."""
+  pub probe: Void @check {
+    let printed = container.from("` + alpineImage + `").
+      withEnvVariable("NONCE", "` + nonce + `").
+      withMountedObservedDirectory("/src", data).
+      withExec(["sh", "-c", "printf '%s %s' $(cat /src/read) $(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')"]).
+      stdout
+    record(printed)
+    null
+  }
+
+  """Lists what the check recorded, one line each time its body ran."""
+  pub runs(at: String!): String! {
+    ` + runs + `.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
+  }
+
+  let record(line: String!): Void {
+    ` + runs + `.withEnvVariable("AT", currentTimestamp).withExec(["sh", "-c", "echo " + line + " >> /runs/log"]).sync
+    null
+  }
+}
+`
 }
 
 // A function that reads nothing of its commit is answered at another commit

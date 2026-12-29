@@ -637,6 +637,178 @@ func (ChecksAffectedSuite) TestSinceGitRefWorkspace(ctx context.Context, t *test
 	})
 }
 
+// observedChecksListing is what `dagger check -l` listed of the check of
+// observedChecksModule: whether it did.
+type observedChecksListing struct {
+	listed bool
+}
+
+// observedChecksStep is what one commit of a Git workspace did to the check of
+// observedChecksModule, on an engine.
+type observedChecksStep struct {
+	// ran is whether the check's body ran, execRan whether its exec ran and
+	// was not answered with what an earlier run printed, and printed is what the
+	// body recorded of it.
+	ran, execRan bool
+	printed      string
+	// span is what the cache decided for the call of the check's body.
+	span span
+	// since is the listing with --since the commit before, and changed the one
+	// with --changed a path of the commit's edit.
+	since, changed observedChecksListing
+}
+
+// observedChecksRun runs the check at each of the tags' commits in turn, on the
+// engine of h, and lists the checks affected by what each commit edited, with
+// --since the commit before and with --changed the path in changed.
+func observedChecksRun(ctx context.Context, t *testctx.T, h *moduleReadReuse, tags []string, changed map[string]string) map[string]observedChecksStep {
+	t.Helper()
+	list := func(tag string, flags ...string) observedChecksListing {
+		t.Helper()
+		run := h.client.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec(append([]string{"/bin/dagger", "check", "-l", "-W", h.repo + "@" + h.sha[tag]}, flags...), core.ContainerWithExecOpts{
+				DisableDaggerInDagger: true,
+			})
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		info, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check -l -W <%s> %s\n%s\n%s", tag, strings.Join(flags, " "), info, out)
+		// The calls a listing makes are not those of the next command.
+		h.settle()
+		return observedChecksListing{listed: strings.Contains(out, "probe")}
+	}
+
+	steps := map[string]observedChecksStep{}
+	var recorded []string
+	for i, tag := range tags {
+		step := observedChecksStep{}
+		spans := h.checkOn(tag, "probe", "Observed", "__check_probe")
+		step.span = spans["Observed.__check_probe"]
+		log, _ := h.callOn("Observed", nil, tag, "runs", "--at="+rand.Text())
+		var lines []string
+		if log != "" {
+			lines = strings.Split(log, "\n")
+		}
+		require.GreaterOrEqual(t, len(lines), len(recorded), "the log lost lines at %s", tag)
+		require.LessOrEqual(t, len(lines), len(recorded)+1, "the body ran twice at %s", tag)
+		if step.ran = len(lines) > len(recorded); step.ran {
+			step.printed = lines[len(lines)-1]
+			// A line is the file the exec read and a number that is new each time it
+			// ran.
+			step.execRan = len(recorded) == 0 || strings.Fields(step.printed)[1] != strings.Fields(recorded[len(recorded)-1])[1]
+		}
+		recorded = lines
+		t.Logf("%s: body ran %t, exec ran %t, printed %q; the check's call: outcome %s, route %q", tag, step.ran, step.execRan, step.printed,
+			step.span.Attrs["dagger.io/cache.outcome"], step.span.Attrs["dagger.io/cache.hit.route"])
+		if i > 0 {
+			step.since = list(tag, "--since="+h.sha[tags[i-1]])
+			step.changed = list(tag, "--changed", changed[tag])
+		}
+		steps[tag] = step
+	}
+	return steps
+}
+
+// observedChecksSettled runs observedChecksRun on an engine of its own and
+// returns once the engine has observed every exec of the check completely. That
+// is the premise of the test: the engine keeps no record of an exec that it
+// reports as observed incompletely (see observationSink), so the next commit
+// runs the exec and lists its check, as it should. Where the engine reports
+// one, the run starts again on another engine, with a module of a new nonce, up
+// to observationAttempts times. A failed assertion of the run never starts
+// again.
+func observedChecksSettled(ctx context.Context, t *testctx.T, c *dagger.Client, tags []string, changed map[string]string) (*moduleReadReuse, map[string]observedChecksStep) {
+	t.Helper()
+	var reported int
+	for n := 1; n <= observationAttempts; n++ {
+		h := newModuleReadReuse(ctx, t, c, withObservedChecks)
+		steps := observedChecksRun(ctx, t, h, tags, changed)
+		if reported = h.incomplete(); reported == 0 {
+			return h, steps
+		}
+		t.Logf("attempt %d of %d: the engine observed %d exec(s) incompletely, so the test starts again", n, observationAttempts, reported)
+	}
+	require.Fail(t, "the engine observed an exec incompletely in every attempt", "%d attempts, the last reported %d", observationAttempts, reported)
+	return nil, nil
+}
+
+// A check that read an observed directory is answered at another commit of a
+// Git workspace as long as what it read there is the same, and the listing of
+// the checks a commit affects never leaves out one that read what the commit
+// edited.
+//
+// The commits are: o1 adds the workspace; o2 edits a file outside input, which
+// nothing reads; o3 edits input/read, which the exec reads; o4 edits
+// input/unread, which the check's directory holds and its exec doesn't read.
+// One engine meets the four commits in turn. A second engine meets o1, o3 and
+// o4, so it never serves the check at o2, and must run and list o3 and o4 as
+// the first does.
+//
+// The listing at o4 is not asserted. Where a check's directory differs, the
+// listing says which of its files the check read only from the record of a run
+// of the check. A run in a Git workspace loads the module from Git, so its key
+// counts the commit (Module._implementationScoped). The listing loads the
+// module from a directory, so its key does not, and it finds no record of the
+// run. It lists the check with "no recorded reads are available for this
+// comparison", which is a listing that is too long and never too short.
+func (ChecksAffectedSuite) TestObservedChecksAcrossCommitsOfAGitWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	changed := map[string]string{"o2": "notes/unrelated.md", "o3": "input/read", "o4": "input/unread"}
+	executed := func(t *testctx.T, s span) {
+		t.Helper()
+		require.Equal(t, "executed", s.Attrs["dagger.io/cache.outcome"], s.Name)
+	}
+
+	h, steps := observedChecksSettled(ctx, t, c, []string{"o1", "o2", "o3", "o4"}, changed)
+
+	t.Run("the first commit", func(ctx context.Context, t *testctx.T) {
+		step := steps["o1"]
+		require.True(t, step.ran, "the body ran")
+		require.True(t, step.execRan, "its exec ran")
+		require.Equal(t, "one", strings.Fields(step.printed)[0])
+		h.ranKept(t, step.span)
+	})
+
+	t.Run("an edit outside what the check read", func(ctx context.Context, t *testctx.T) {
+		step := steps["o2"]
+		require.False(t, step.ran, "the body was answered, so it recorded nothing")
+		require.False(t, step.execRan, "and its exec did not run")
+		h.answeredByReplayedRecord(t, step.span)
+		require.False(t, step.since.listed, "--since: the check read nothing that changed")
+		require.False(t, step.changed.listed, "--changed: the path is not one it read")
+	})
+
+	t.Run("an edit of the file the exec read", func(ctx context.Context, t *testctx.T) {
+		step := steps["o3"]
+		require.True(t, step.ran, "the body ran")
+		require.True(t, step.execRan, "its exec ran again")
+		require.Equal(t, "two", strings.Fields(step.printed)[0])
+		executed(t, step.span)
+		require.True(t, step.since.listed, "--since: the check read the file")
+		require.True(t, step.changed.listed, "--changed: the file is one it read")
+	})
+
+	t.Run("an edit of a file of the directory that the exec did not read", func(ctx context.Context, t *testctx.T) {
+		step := steps["o4"]
+		require.True(t, step.ran, "the body ran, as the directory it was given is another")
+		require.False(t, step.execRan, "its exec was answered with what it printed at o3, which holds")
+		require.Equal(t, strings.Fields(steps["o3"].printed), strings.Fields(step.printed))
+		executed(t, step.span)
+	})
+
+	t.Run("an engine that served no commit says the same", func(ctx context.Context, t *testctx.T) {
+		_, again := observedChecksSettled(ctx, t, c, []string{"o1", "o3", "o4"}, changed)
+		for _, tag := range []string{"o3", "o4"} {
+			require.Equal(t, steps[tag].ran, again[tag].ran, tag)
+			require.Equal(t, steps[tag].execRan, again[tag].execRan, tag)
+			require.Equal(t, steps[tag].since, again[tag].since, "%s: --since", tag)
+			require.Equal(t, steps[tag].changed, again[tag].changed, "%s: --changed", tag)
+		}
+	})
+}
+
 // A CI checkout is a shallow clone. Its changes are read as those of any
 // checkout. --since finds the merge base in the history the clone holds, and
 // once the clone is deepened, in the history it gained.
