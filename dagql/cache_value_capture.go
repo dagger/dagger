@@ -3,6 +3,7 @@ package dagql
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -49,6 +50,10 @@ type capturedTransferRow struct {
 	// held row's record is copied only where the bundle reads it: its parts
 	// (copy, copyLate).
 	copied bool
+	// reads are the terms of the calls that made the entry, as of the check
+	// that found the row unchanged since the walk (checkCopied): a term indexed
+	// after it moves the row's transfer revision. A held row has none.
+	reads []capturedRead
 }
 
 // HeldCapturedClosure protects every exact source row while storage opens and
@@ -516,6 +521,10 @@ func (capture *HeldCapturedClosure) checkCopied(copied []bool, blockRow func(*ca
 		}
 		if c.rowMovedLocked(row) {
 			blockRow(row, fmt.Errorf("%w: row %d ownership changed", ErrPersistStateNotReady, row.shared.id))
+			continue
+		}
+		if !row.held {
+			row.reads = c.captureOwnReadsLocked(row.shared.id, now)
 		}
 	}
 	for i := range capture.selected {
@@ -1406,6 +1415,7 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		return nil
 	}
 	bundle := ValueBundle{Version: ValueBundleVersion, Roots: capture.roots}
+	readSteps := map[*ReadPlan]json.RawMessage{}
 	for _, row := range capture.order {
 		if row.held {
 			value := TransferredValue{Ordinal: row.ordinal, SenderNumber: uint64(row.shared.id), SenderReplacements: row.replacements, Record: PersistedRecord{ResultID: uint64(row.shared.id)}, ExpiresAtUnix: row.expiry, Held: row.recipe}
@@ -1423,7 +1433,7 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		// the receiver maps (transferSenderNumbers); its references were
 		// checked against its dependencies when it was normalized
 		// (checkRecords), and every dependency is a row of the bundle.
-		value := TransferredValue{Ordinal: row.ordinal, SenderNumber: uint64(row.shared.id), SenderReplacements: row.replacements, Record: row.transfer, ExpiresAtUnix: row.expiry}
+		value := TransferredValue{Ordinal: row.ordinal, SenderNumber: uint64(row.shared.id), SenderReplacements: row.replacements, Record: row.transfer, ExpiresAtUnix: row.expiry, Reads: c.transferredReads(row.reads, readSteps)}
 		for _, id := range row.deps {
 			value.DependencyIDs = append(value.DependencyIDs, uint64(capture.rows[sharedResultID(id)].ordinal))
 		}

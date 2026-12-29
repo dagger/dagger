@@ -176,7 +176,8 @@ func metadataDirectResultBytes(estimate CacheMetadataEstimate) int64 {
 	sharedGraphBytes := cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
 		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount) +
-		cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount)
+		cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount) +
+		estimate.ReadIndexBytes
 	return cacheMetadataResultEstimatedBytes +
 		(sharedGraphBytes+int64(estimate.ResultCount)-1)/int64(estimate.ResultCount)
 }

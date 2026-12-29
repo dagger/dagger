@@ -36,22 +36,16 @@ func TestNamespaceSourceMap(t *testing.T) {
 				Filename string
 				Line     int
 				Column   int
-				URL      dagql.Optional[dagql.String] `internal:"true"`
 			}) (*SourceMap, error) {
 				var module string
 				if args.Module.Valid {
 					module = string(args.Module.Value)
-				}
-				var url string
-				if args.URL.Valid {
-					url = string(args.URL.Value)
 				}
 				return &SourceMap{
 					Module:   module,
 					Filename: args.Filename,
 					Line:     args.Line,
 					Column:   args.Column,
-					URL:      url,
 				}, nil
 			}),
 		}.Install(dag)

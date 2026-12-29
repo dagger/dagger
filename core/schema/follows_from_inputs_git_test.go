@@ -114,7 +114,7 @@ func gitUploadPackHandler(t *testing.T, bare, home string) http.Handler {
 // snapshotFiles is every file of the directory's snapshot from its root, with
 // its mode and its bytes or link target. What an engine stores and sends of
 // a directory is its whole snapshot, while its content digest covers only
-// its own path: a sparse tree's lists sit beside its files, outside it.
+// its own path: a sparse tree is a directory at tree/ of its snapshot.
 func (e *followsTestEngine) snapshotFiles(dir dagql.ObjectResult[*core.Directory]) map[string]string {
 	e.t.Helper()
 	e.digest(dir) // evaluates it
@@ -165,8 +165,10 @@ func gitFollowsResults(t *testing.T, e *followsTestEngine, url, sha string, file
 	var ref dagql.ObjectResult[*core.GitRef]
 	require.NoError(t, e.srv.Select(e.ctx, repo, &ref, dagql.Selector{Field: "ref", Args: []dagql.NamedInput{followsArg("name", dagql.NewString(sha))}}))
 	out := map[string]string{}
-	for p, file := range e.snapshotFiles(e.dir(ref, "__sparseWorkspaceTree", followsArg("cwd", dagql.NewString(".")))) {
-		out["GitRef.__sparseWorkspaceTree "+p] = file
+	for _, field := range []string{"__sparseWorkspaceLists", "__sparseWorkspaceTree"} {
+		for p, file := range e.snapshotFiles(e.dir(ref, field, followsArg("cwd", dagql.NewString(".")))) {
+			out["GitRef."+field+" "+p] = file
+		}
 	}
 	sparse := e.dir(repo, "__sparseFiles", followsArg("files", dagql.ArrayInput[dagql.String](dagql.NewStringArray(files...))))
 	for p, file := range e.snapshotFiles(sparse) {
@@ -206,7 +208,8 @@ func TestDeclaredGitReadsFollowFromTheirInputs(t *testing.T) {
 	first := gitFollowsResults(t, newFollowsTestEngine(t, salt, "follows-git-a"), url, sha, files)
 	time.Sleep(1100 * time.Millisecond)
 	second := gitFollowsResults(t, newFollowsTestEngine(t, salt, "follows-git-b"), url, sha, files)
-	require.Contains(t, first, "GitRef.__sparseWorkspaceTree objects", "the sparse tree lists its objects")
+	require.Contains(t, first, "GitRef.__sparseWorkspaceLists objects", "the sparse tree's lists hold its objects")
+	require.Contains(t, first, "GitRef.__sparseWorkspaceTree tree", "and its tree holds the files")
 	for name, value := range first {
 		require.Equal(t, value, second[name], name)
 	}

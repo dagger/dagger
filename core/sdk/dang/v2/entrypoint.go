@@ -345,6 +345,19 @@ const EntrypointRuntimeImageMember = "runtimeImage"
 // declares sources: any other is handed the caller's workspace, which no key
 // of the module covers.
 //
+// A module served from a revision of a Git tree (ModuleSource.CarriesRevision)
+// has the container kept only if the member read of the revision nothing
+// beyond what the module's own files fix (currentModule's contextDirectory,
+// generatedContextDirectory, name, naming, source and sourceSubpath) and the
+// workspace's lock. A member
+// that reads more, such as currentModule's gitRef, a client the module serves
+// or a function of another module, has its container built for each call and
+// shared with no other, and no function that is given it is answered at another
+// commit by the record of a call at this one. So does a member of an entrypoint
+// that declares no callDigest and starts an exec: that entrypoint takes every
+// exec it starts for its module process (core.IsModuleProcessExec), which is a
+// read of the commit.
+//
 // What the member reads from outside the module is read once, when the
 // container is built. An image tag that a registry moves, such as that of a
 // base image the module configures, stays at the image it named then, until the

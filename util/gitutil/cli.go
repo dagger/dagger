@@ -22,8 +22,9 @@ import (
 // GitCLI carries config to pass to the git cli to make running multiple
 // commands less repetitive.
 type GitCLI struct {
-	git  string
-	exec func(context.Context, *exec.Cmd) error
+	git     string
+	exec    func(context.Context, *exec.Cmd) error
+	observe func(context.Context, *exec.Cmd) func(error)
 
 	args    []string
 	dir     string
@@ -64,6 +65,17 @@ func WithGitBinary(path string) Option {
 func WithExec(exec func(context.Context, *exec.Cmd) error) Option {
 	return func(b *GitCLI) {
 		b.exec = exec
+	}
+}
+
+// WithObserver calls observe with each command before it runs, and the
+// function it returns, if any, with the command's error once the command has
+// returned, with the command's ProcessState set if it started. It watches the
+// command and changes nothing about how it runs: the command is made, run and
+// cancelled as it is without an observer.
+func WithObserver(observe func(context.Context, *exec.Cmd) (done func(error))) Option {
+	return func(b *GitCLI) {
+		b.observe = observe
 	}
 }
 
@@ -248,7 +260,24 @@ func (cli *GitCLI) Run(ctx context.Context, args ...string) ([]byte, error) {
 // inputs take a single process. Stdin is per invocation rather than an Option
 // so that a single-use reader never carries over into CLIs derived with New.
 // A nil stdin reads from the null device, as Run does.
-func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...string) (_ []byte, rerr error) {
+func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+	return cli.run(ctx, stdin, nil, args...)
+}
+
+// RunToFile executes a git command with the given args, with out as its
+// stdout. The process writes into the file itself: a Go writer would take the
+// output through a pipe of 64 KB and a goroutine that copies it, which waits
+// for a processor each time the pipe fills. On a busy engine that wait is most
+// of the time of a command that prints megabytes, such as `ls-tree` of a large
+// tree. A stdout stream set with WithStreams is not given the output.
+func (cli *GitCLI) RunToFile(ctx context.Context, out *os.File, args ...string) error {
+	_, err := cli.run(ctx, nil, out, args...)
+	return err
+}
+
+// run is RunWithStdin, with its stdout going to out when that is not nil, and
+// not to the returned bytes.
+func (cli *GitCLI) run(ctx context.Context, stdin io.Reader, out *os.File, args ...string) (_ []byte, rerr error) {
 	ctx, span := Tracer(ctx).Start(ctx, strings.Join(append([]string{"git"}, args...), " "), trace.WithAttributes(
 		attribute.Bool(telemetry.UIEncapsulatedAttr, true),
 	))
@@ -303,6 +332,9 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 	errbuf := bytes.NewBuffer(nil)
 	cmd.Stdin = stdin
 	cmd.Stdout = buf
+	if out != nil {
+		cmd.Stdout = out
+	}
 	cmd.Stderr = errbuf
 	defer func() {
 		if rerr == nil || errbuf.Len() == 0 {
@@ -314,7 +346,7 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 	}()
 	if cli.streams != nil {
 		stdout, stderr, flush := cli.streams(ctx)
-		if stdout != nil {
+		if stdout != nil && out == nil {
 			cmd.Stdout = io.MultiWriter(stdout, cmd.Stdout)
 		}
 		if stderr != nil {
@@ -366,20 +398,7 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 
 	finishNetwork := enginetelemetry.PrepareCommandNetwork(ctx, cmd)
 	defer finishNetwork()
-	var err error
-	if cli.confined {
-		if cli.confiner == nil {
-			err = errors.New("git confinement is not available")
-		} else {
-			err = cli.confiner.Run(ctx, cli.view, cmd)
-		}
-	} else if cli.exec != nil {
-		// remote git commands spawn helper processes that inherit FDs and don't
-		// handle parent death signal so exec.CommandContext can't be used
-		err = cli.exec(ctx, cmd)
-	} else {
-		err = cmd.Run()
-	}
+	err := cli.execCommand(ctx, cmd)
 
 	if err != nil {
 		if cli.ignoreError {
@@ -397,6 +416,34 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 		return buf.Bytes(), fmt.Errorf("git error: %w", translateError(err, errbuf.String()))
 	}
 	return buf.Bytes(), nil
+}
+
+// execCommand runs cmd as cli is set to run it: confined, through its exec
+// hook, or as a plain process. It shows cmd to the observer, if any, before the
+// command runs, and the error to the observer's function once it has returned.
+func (cli *GitCLI) execCommand(ctx context.Context, cmd *exec.Cmd) error {
+	var done func(error)
+	if cli.observe != nil {
+		done = cli.observe(ctx, cmd)
+	}
+	var err error
+	if cli.confined {
+		if cli.confiner == nil {
+			err = errors.New("git confinement is not available")
+		} else {
+			err = cli.confiner.Run(ctx, cli.view, cmd)
+		}
+	} else if cli.exec != nil {
+		// remote git commands spawn helper processes that inherit FDs and don't
+		// handle parent death signal so exec.CommandContext can't be used
+		err = cli.exec(ctx, cmd)
+	} else {
+		err = cmd.Run()
+	}
+	if done != nil {
+		done(err)
+	}
+	return err
 }
 
 func getGitSSHCommand(knownHosts string) string {

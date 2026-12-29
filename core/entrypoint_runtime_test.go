@@ -106,3 +106,23 @@ func TestEntrypointRuntimeEvalStopsWhenItsSessionBeginsClosing(t *testing.T) {
 	})
 	require.ErrorIs(t, err, engine.ErrSessionClosing)
 }
+
+// A check of what an evaluation reads (dagql.WithStaticReadCheck) puts its
+// collector in the context of the evaluation. The requests the entrypoint makes
+// carry it, as they carry a function's, and the engine's own work to evaluate
+// the entrypoint does not: loading the container the entrypoint returned is no
+// read of it.
+func TestEntrypointRuntimeEvalGivesItsRequestsTheCollectorAndItsOwnWorkNone(t *testing.T) {
+	ctx := newModuleOwnershipTest(t).scopedSession("caller", engine.NewClientScopeAuthority())
+	ctx, _ = dagql.WithStaticReadCheck(ctx, "runtime")
+	collector := dagql.CurrentReadCollector(ctx)
+	require.NotNil(t, collector)
+	_, declared, err := EvalEntrypointRuntime(ctx, "runtime", func(evalCtx context.Context, fnCall *FunctionCall) (ctr dagql.ObjectResult[*Container], _ bool, _ error) {
+		require.Nil(t, dagql.CurrentReadCollector(evalCtx), "the engine's own work is collected by none")
+		require.Same(t, collector, fnCall.ReadCollector())
+		require.Same(t, collector, dagql.CurrentReadCollector(fnCall.ContextForRequests(t.Context())), "the entrypoint's requests are")
+		return ctr, true, nil
+	})
+	require.NoError(t, err)
+	require.True(t, declared)
+}

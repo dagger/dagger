@@ -28,6 +28,7 @@ import (
 	"github.com/dagger/dagger/engine/client/pathutil"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
@@ -1209,9 +1210,11 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		if err != nil {
 			return inst, err
 		}
-		if err := dag.Select(ctx, workspaceResult, &src.Git.UnfilteredContextDir, dagql.Selector{
-			Field: "directory",
-			Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String("/")}},
+		if err := core.ProfStep(ctx, "workspace.moduleSource.tree", "", func(ctx context.Context, _ *wcprof.Op) error {
+			return dag.Select(ctx, workspaceResult, &src.Git.UnfilteredContextDir, dagql.Selector{
+				Field: "directory",
+				Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String("/")}},
+			})
 		}); err != nil {
 			return inst, fmt.Errorf("workspace module source tree: %w", err)
 		}
@@ -1219,7 +1222,9 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		return inst, fmt.Errorf("workspace module source: unsupported workspace backing %T", base)
 	}
 
-	configFilename, found, err := moduleConfigInDir(ctx, core.NewModuleSourceFS(nil, src), ".")
+	configCtx, configOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "workspace.moduleSource.config", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	configFilename, found, err := moduleConfigInDir(configCtx, core.NewModuleSourceFS(nil, src), ".")
+	configOp.End(core.ProfStepOutcome(err))
 	if err != nil {
 		return inst, fmt.Errorf("workspace module source %q: find module config: %w", sourceRootPath, err)
 	}
@@ -1241,12 +1246,16 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		}
 	} else {
 		src.ConfigFilename = configFilename
-		if err := s.loadConfiguredModuleSource(ctx, src); err != nil {
+		if err := core.ProfStep(ctx, "workspace.moduleSource.load", "", func(ctx context.Context, _ *wcprof.Op) error {
+			return s.loadConfiguredModuleSource(ctx, src)
+		}); err != nil {
 			return inst, fmt.Errorf("load workspace module source: %w", err)
 		}
 	}
 	// A source in a Git workspace is a git source, which keeps none.
-	src.LoadDeclaredGitClients(ctx)
+	clientsCtx, clientsOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "workspace.moduleSource.clients", wcprof.OpOpts{WorkType: wcprof.WorkTypeEngine})
+	src.LoadDeclaredGitClients(clientsCtx)
+	clientsOp.End(wcprof.OutcomeOK)
 	return dagql.NewObjectResultForCurrentCall(ctx, dag, src)
 }
 
@@ -1622,6 +1631,12 @@ func (s *moduleSourceSchema) loadConfiguredModuleSource(ctx context.Context, src
 		return err
 	}
 	if err := s.loadEntrypointSources(ctx, src); err != nil {
+		return err
+	}
+	// Last, with the context the entrypoint's sources produce, which decides
+	// whether entrypoint.source is a path in the module or a reference to
+	// one outside it.
+	if err := src.ResolveExternalImplementation(ctx); err != nil {
 		return err
 	}
 	if err := src.LoadUserDefaults(ctx); err != nil {
@@ -2130,6 +2145,9 @@ func (s *moduleSourceSchema) moduleSourceWithSDK(
 		if err != nil {
 			return nil, fmt.Errorf("failed to load sdk for module source: %w", err)
 		}
+	}
+	if err := src.ResolveExternalImplementation(ctx); err != nil {
+		return nil, err
 	}
 
 	// New SDK means new exposed functions and types. Different .env entries might match.
@@ -3351,10 +3369,16 @@ func ignoresGeneratedPath(ignore string, generated []string) bool {
 // is used directly instead of re-resolving the module's declared dependencies;
 // re-resolution requires network access and, for private git dependencies,
 // credentials that module runtime code does not necessarily hold.
+//
+// sourceMapLinks says whether the code points the types of the modules loaded
+// from git to their files at their commits (see core.CodeGenerator). Code
+// that a running module reads of itself has none: it is the same at every
+// commit.
 func (s *moduleSourceSchema) runSDKCodegen(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (*core.GeneratedCode, error) {
 	deps := preloadedDeps
 	if deps == nil {
@@ -3372,7 +3396,7 @@ func (s *moduleSourceSchema) runSDKCodegen(
 		return nil, ErrSDKCodegenNotImplemented{SDK: srcInst.Self().SDK.Source}
 	}
 
-	generatedCode, err := generatedCodeImpl.Codegen(ctx, deps, srcInst)
+	generatedCode, err := generatedCodeImpl.Codegen(ctx, deps, srcInst, sourceMapLinks)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate code: %w", err)
 	}
@@ -3383,6 +3407,7 @@ func (s *moduleSourceSchema) runCodegen(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (res dagql.ObjectResult[*core.Directory], _ error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3390,7 +3415,7 @@ func (s *moduleSourceSchema) runCodegen(
 	}
 
 	// run codegen to get the generated context directory
-	generatedCode, err := s.runSDKCodegen(ctx, srcInst, preloadedDeps)
+	generatedCode, err := s.runSDKCodegen(ctx, srcInst, preloadedDeps, sourceMapLinks)
 	if err != nil {
 		return res, err
 	}
@@ -3622,10 +3647,15 @@ func (s *moduleSourceSchema) generatedModuleSource(
 // runGeneratedContext runs codegen, client generation, and module config writing for the given
 // module source, returning the original context directory and the fully-generated context
 // directory. Callers can use these two directories to produce either a diff or a Changeset.
+//
+// sourceMapLinks says whether the generated code points the types of the
+// modules loaded from git to their files at their commits (see
+// runSDKCodegen).
 func (s *moduleSourceSchema) runGeneratedContext(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (originalCtxDir dagql.ObjectResult[*core.Directory], genDirInst dagql.ObjectResult[*core.Directory], _ error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3642,7 +3672,7 @@ func (s *moduleSourceSchema) runGeneratedContext(
 	// run codegen too if we have a name and SDK
 	genDirInst = originalCtxDir
 	if modCfg.Name != "" && modCfg.SDK != nil && modCfg.SDK.Source != "" {
-		updatedGenDirInst, err := s.runCodegen(ctx, srcInst, preloadedDeps)
+		updatedGenDirInst, err := s.runCodegen(ctx, srcInst, preloadedDeps, sourceMapLinks)
 		var missingImplErr ErrSDKCodegenNotImplemented
 		if err != nil && !errors.As(err, &missingImplErr) {
 			return originalCtxDir, genDirInst, fmt.Errorf("failed to run codegen: %w", err)
@@ -3712,24 +3742,26 @@ func (s *moduleSourceSchema) moduleSourceGeneratedContextDirectory(
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	args struct{},
 ) (res dagql.ObjectResult[*core.Directory], _ error) {
-	return s.generatedContextDiff(ctx, srcInst, nil)
+	return s.generatedContextDiff(ctx, srcInst, nil, true)
 }
 
 // generatedContextDiff runs the generated context for srcInst and returns the
 // diff of the generated files relative to the original context directory. When
 // preloadedDeps is non-nil it is used instead of re-resolving the module's
-// declared dependencies (see runSDKCodegen).
+// declared dependencies (see runSDKCodegen). sourceMapLinks says whether the
+// generated code has the links of the modules loaded from git.
 func (s *moduleSourceSchema) generatedContextDiff(
 	ctx context.Context,
 	srcInst dagql.ObjectResult[*core.ModuleSource],
 	preloadedDeps *core.SchemaBuilder,
+	sourceMapLinks bool,
 ) (res dagql.ObjectResult[*core.Directory], _ error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return res, fmt.Errorf("failed to get dag server: %w", err)
 	}
 
-	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, preloadedDeps)
+	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, preloadedDeps, sourceMapLinks)
 	if err != nil {
 		return res, err
 	}
@@ -3816,7 +3848,7 @@ func (s *moduleSourceSchema) moduleSourceGeneratedContextChangeset(
 		return res, fmt.Errorf("failed to get dag server: %w", err)
 	}
 
-	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, nil)
+	originalCtxDir, genDirInst, err := s.runGeneratedContext(ctx, srcInst, nil, true)
 	if err != nil {
 		return res, err
 	}
@@ -4062,18 +4094,15 @@ func withNamespacedDefinition(ctx context.Context, mod, def *core.Module, modNam
 // into the module it is loaded as. With the receiver, the
 // implementation-scoped source, they name everything namespacing reads: the
 // definition; the dependencies' introspection schema, which decides which
-// types belong to a dependency; the module's name as loaded; the engine
-// version its functions are validated against; and the git repository and
-// commit that source maps link into, which the scoped source does not
-// identify. No per-client input, so a module loaded again by a new client
-// reuses the namespaced typedefs.
+// types belong to a dependency; the module's name as loaded; and the engine
+// version its functions are validated against. No per-client input, so a
+// module loaded again by a new client, at any commit, reuses the namespaced
+// typedefs.
 type moduleNamespacedDefinitionArgs struct {
 	Definition        core.ModuleID
 	IntrospectionJSON core.FileID `name:"introspectionJson"`
 	ModuleName        string
 	EngineVersion     string `default:""`
-	GitHTMLRepoURL    string `name:"gitHtmlRepoUrl" default:""`
-	GitCommit         string `default:""`
 }
 
 // moduleNamespacedDefinitionField declares
@@ -4084,14 +4113,12 @@ func moduleNamespacedDefinitionField(resolver dagql.NodeFuncHandler[*core.Module
 		View(AllVersion).
 		IsPersistable().
 		Doc(`The module's definition with its typedefs validated, namespaced into the module and patched.`,
-			`Keyed on the implementation-scoped source, the definition, the dependencies' introspection schema, the loaded module name, the engine version and the git source that source maps link into, so equivalent loads on different clients and engines share one result.`).
+			`Keyed on the implementation-scoped source, the definition, the dependencies' introspection schema, the loaded module name and the engine version, so equivalent loads on different clients and engines share one result.`).
 		Args(
 			dagql.Arg("definition").Doc(`The module's cached definition.`),
 			dagql.Arg("introspectionJson").Doc(`The introspection schema JSON file of the module's dependencies.`),
 			dagql.Arg("moduleName").Doc(`The module's name as loaded.`),
 			dagql.Arg("engineVersion").Doc(`The engine version the module's source requires.`),
-			dagql.Arg("gitHtmlRepoUrl").Doc(`The repository URL that source maps link into, for a git source.`),
-			dagql.Arg("gitCommit").Doc(`The commit that source maps link into, for a git source.`),
 		)
 }
 
@@ -4123,12 +4150,6 @@ func (s *moduleSourceSchema) namespacedDefinition(
 		{Name: "introspectionJson", Value: dagql.NewID[*core.File](schemaJSONFileID)},
 		{Name: "moduleName", Value: dagql.String(mod.NameField)},
 		{Name: "engineVersion", Value: dagql.String(src.Self().EngineVersion)},
-	}
-	if git := src.Self().Git; src.Self().Kind == core.ModuleSourceKindGit && git != nil {
-		args = append(args,
-			dagql.NamedInput{Name: "gitHtmlRepoUrl", Value: dagql.String(git.HTMLRepoURL)},
-			dagql.NamedInput{Name: "gitCommit", Value: dagql.String(git.Commit)},
-		)
 	}
 	if err := dag.Select(ctx, scopedSrc, &inst, dagql.Selector{Field: "_moduleNamespacedDefinition", View: call.View(core.GeneratorProjectionVersion), Args: args}); err != nil {
 		return inst, fmt.Errorf("failed to get namespaced definition for module %q: %w", mod.NameField, err)
@@ -4162,9 +4183,6 @@ func (s *moduleSourceSchema) moduleSourceNamespacedDefinition(
 	// The scoped source may be another client's with equal content, so
 	// what else namespacing and validation read comes from the arguments.
 	overrides := &core.SourceOverrides{EngineVersion: args.EngineVersion}
-	if args.GitHTMLRepoURL != "" || args.GitCommit != "" {
-		overrides.Git = &core.GitModuleSource{HTMLRepoURL: args.GitHTMLRepoURL, Commit: args.GitCommit}
-	}
 	mod := &core.Module{
 		Source:          dagql.NonNull(src),
 		ContextSource:   dagql.NonNull(src),
@@ -4577,7 +4595,7 @@ func (s *moduleSourceSchema) moduleSourceIntrospectionSchemaJSON(
 	if err != nil {
 		return inst, err
 	}
-	file, err := deps.SchemaIntrospectionJSONFileForModule(ctx)
+	file, err := deps.SchemaIntrospectionJSONFileForCodegen(ctx)
 	if err != nil {
 		return inst, err
 	}

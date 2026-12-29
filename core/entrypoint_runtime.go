@@ -137,7 +137,11 @@ func EvalEntrypointRuntime(
 	defer func() { declineOwnerSecretReuse(ctx, fnCall, nil) }()
 	fnCall.runUnder(ctx)
 	fnCall.trackBorrowingUnder(ctx)
-	evalCtx, stop := engine.StopWhenSessionCloses(ctx)
+	// The collector under ctx, if one is checking what the evaluation reads
+	// (dagql.WithStaticReadCheck), was taken by runUnder: the member's requests
+	// carry it. What the engine does itself to evaluate the member, such as
+	// loading the container the member returned, is no read of the member.
+	evalCtx, stop := engine.StopWhenSessionCloses(dagql.WithoutReadState(ctx))
 	ctr, declared, err := eval(evalCtx, fnCall)
 	stop()
 	if borrowErr := fnCall.requireBorrowed(ctx); borrowErr != nil {

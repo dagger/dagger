@@ -9,6 +9,7 @@ package core
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"strings"
 	"testing"
@@ -297,6 +298,278 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 		telemetryattrs.CacheSelfDigestAttr:     selfDig.String(),
 		telemetryattrs.CachePairingDigestAttr:  selfDig.String(),
 	})
+}
+
+// A call of a module function whose record the cache could keep only by
+// evicting plans says how many it evicted. A call that evicted none does not
+// say so.
+func TestRecordCacheEvidenceMappingReadPlansEvicted(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-read-plans-evicted-self")
+	for _, tc := range []struct {
+		name     string
+		outcome  dagql.CacheOutcome
+		route    dagql.CacheHitRoute
+		evicted  int
+		expected map[string]string
+	}{
+		{
+			name:    "a call that ran evicted a plan",
+			outcome: dagql.CacheOutcomeExecuted,
+			evicted: 1,
+			expected: map[string]string{
+				telemetryattrs.CacheReadPlansEvictedAttr: "1",
+			},
+		},
+		{
+			name:    "a call answered by a record evicted several",
+			outcome: dagql.CacheOutcomeHit,
+			route:   dagql.CacheHitRouteReadRecord,
+			evicted: 3,
+			expected: map[string]string{
+				telemetryattrs.CacheHitRouteAttr:         "read-record",
+				telemetryattrs.CacheReadPlansEvictedAttr: "3",
+			},
+		},
+		{
+			name:    "none evicted",
+			outcome: dagql.CacheOutcomeExecuted,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               tc.outcome,
+				HitRoute:              tc.route,
+				ReadPlansEvicted:      tc.evicted,
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+
+			got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+			want := map[string]string{
+				telemetryattrs.CacheContractAttr:      telemetryattrs.CacheContractV1,
+				telemetryattrs.CacheOutcomeAttr:       string(tc.outcome),
+				telemetryattrs.CacheSelfDigestAttr:    selfDig.String(),
+				telemetryattrs.CachePairingDigestAttr: selfDig.String(),
+			}
+			maps.Copy(want, tc.expected)
+			assert.DeepEqual(t, got, want)
+		})
+	}
+}
+
+// A call of a module function that checked plans of what the function read at
+// other commits says how many it made again and how many steps those made,
+// whether a record answered it or the function ran, and how many of those a
+// manifest digest answered without a result.
+func TestRecordCacheEvidenceMappingReadPlansChecked(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-read-plans-self")
+	for _, tc := range []struct {
+		name       string
+		outcome    dagql.CacheOutcome
+		route      dagql.CacheHitRoute
+		checked    [2]int
+		byManifest int
+		expected   map[string]string
+	}{
+		{
+			name:       "answered by a record, a step by its manifest digest",
+			outcome:    dagql.CacheOutcomeHit,
+			route:      dagql.CacheHitRouteReadRecord,
+			checked:    [2]int{1, 3},
+			byManifest: 2,
+			expected: map[string]string{
+				telemetryattrs.CacheHitRouteAttr:            "read-record",
+				telemetryattrs.CacheReadPlansCheckedAttr:    "1",
+				telemetryattrs.CacheReadStepsCheckedAttr:    "3",
+				telemetryattrs.CacheReadStepsByManifestAttr: "2",
+			},
+		},
+		{
+			name:    "answered by a record",
+			outcome: dagql.CacheOutcomeHit,
+			route:   dagql.CacheHitRouteReadRecord,
+			checked: [2]int{2, 7},
+			expected: map[string]string{
+				telemetryattrs.CacheHitRouteAttr:         "read-record",
+				telemetryattrs.CacheReadPlansCheckedAttr: "2",
+				telemetryattrs.CacheReadStepsCheckedAttr: "7",
+			},
+		},
+		{
+			name:    "no plan answered",
+			outcome: dagql.CacheOutcomeExecuted,
+			checked: [2]int{3, 0},
+			expected: map[string]string{
+				telemetryattrs.CacheReadPlansCheckedAttr: "3",
+				telemetryattrs.CacheReadStepsCheckedAttr: "0",
+			},
+		},
+		{
+			name:    "none checked",
+			outcome: dagql.CacheOutcomeExecuted,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               tc.outcome,
+				HitRoute:              tc.route,
+				ReadPlansChecked:      tc.checked[0],
+				ReadStepsChecked:      tc.checked[1],
+				ReadStepsByManifest:   tc.byManifest,
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+
+			got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+			want := map[string]string{
+				telemetryattrs.CacheContractAttr:      telemetryattrs.CacheContractV1,
+				telemetryattrs.CacheOutcomeAttr:       string(tc.outcome),
+				telemetryattrs.CacheSelfDigestAttr:    selfDig.String(),
+				telemetryattrs.CachePairingDigestAttr: selfDig.String(),
+			}
+			maps.Copy(want, tc.expected)
+			assert.DeepEqual(t, got, want)
+		})
+	}
+}
+
+// A call of a module function that ran and left no record of what it read says
+// why, as a fixed code, and the call that ended its chance of a record when a
+// call it made did. A call that kept a record, or that did not run, says
+// neither.
+func TestRecordCacheEvidenceMappingReadUnrecorded(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-read-unrecorded-self")
+	for _, tc := range []struct {
+		name     string
+		outcome  dagql.CacheOutcome
+		code     string
+		call     string
+		expected map[string]string
+	}{
+		{
+			name:    "a call the function made ended it",
+			outcome: dagql.CacheOutcomeExecuted,
+			code:    dagql.ReadUnrecordedUncheckableRead,
+			call:    "Query.currentWorkspace",
+			expected: map[string]string{
+				telemetryattrs.CacheReadUnrecordedAttr:     "uncheckable_read",
+				telemetryattrs.CacheReadUnrecordedCallAttr: "Query.currentWorkspace",
+			},
+		},
+		{
+			name:    "the hook declined",
+			outcome: dagql.CacheOutcomeExecuted,
+			code:    dagql.ReadUnrecordedHookDeclined,
+			expected: map[string]string{
+				telemetryattrs.CacheReadUnrecordedAttr: "hook_declined",
+			},
+		},
+		{
+			name:    "a record was kept",
+			outcome: dagql.CacheOutcomeExecuted,
+		},
+		{
+			name:    "a hit is not a run",
+			outcome: dagql.CacheOutcomeHit,
+			code:    dagql.ReadUnrecordedHookDeclined,
+			call:    "Probe.head",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               tc.outcome,
+				ReadUnrecorded:        tc.code,
+				ReadUnrecordedCall:    tc.call,
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+
+			got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+			want := map[string]string{
+				telemetryattrs.CacheContractAttr:      telemetryattrs.CacheContractV1,
+				telemetryattrs.CacheOutcomeAttr:       string(tc.outcome),
+				telemetryattrs.CacheSelfDigestAttr:    selfDig.String(),
+				telemetryattrs.CachePairingDigestAttr: selfDig.String(),
+			}
+			maps.Copy(want, tc.expected)
+			assert.DeepEqual(t, got, want)
+		})
+	}
+}
+
+// A call of a module function that returned the entry of another call carries
+// the record of what the function read as dagger.io/cache.call.reads, for the
+// remote cache to keep with the call. A record too large to carry is left out,
+// and the span says how large it was, as a decimal string like the other
+// cache facts. A call with none says neither.
+func TestRecordCacheEvidenceMappingCallReads(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-call-reads-self")
+	for _, tc := range []struct {
+		name    string
+		reads   string
+		omitted int
+		want    map[string]string
+		wantCap map[string]string
+	}{
+		{
+			name:  "a record",
+			reads: "cmVjb3Jk",
+			want:  map[string]string{telemetryattrs.CallReadsAttr: "cmVjb3Jk"},
+		},
+		{
+			name:    "a record too large",
+			omitted: 20000,
+			wantCap: map[string]string{telemetryattrs.CacheReadOmittedBytesAttr: "20000"},
+		},
+		{name: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               dagql.CacheOutcomeExecuted,
+				CallReads:             tc.reads,
+				CallReadsOmittedBytes: tc.omitted,
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+			attrs := evidenceTestEndedAttrs(t, sr, span)
+
+			got := map[string]string{}
+			for _, kv := range attrs {
+				if string(kv.Key) == telemetryattrs.CallReadsAttr {
+					assert.Equal(t, attribute.STRING, kv.Value.Type())
+					got[string(kv.Key)] = kv.Value.AsString()
+				}
+			}
+			want := map[string]string{}
+			maps.Copy(want, tc.want)
+			assert.DeepEqual(t, got, want)
+			// The cache facts are strings (evidenceTestCacheAttrs).
+			cacheAttrs := evidenceTestCacheAttrs(t, attrs)
+			for key, value := range tc.wantCap {
+				assert.Equal(t, cacheAttrs[key], value)
+			}
+			if tc.omitted == 0 {
+				_, has := cacheAttrs[telemetryattrs.CacheReadOmittedBytesAttr]
+				assert.Assert(t, !has)
+			}
+		})
+	}
 }
 
 // A serve-time miss stamps its reason on the executed call. The remote fact of
@@ -1151,9 +1424,9 @@ func TestCallEndAttrsReuseDeclined(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			res := evidenceTestChain(t, 2, content)
-			req := &dagql.CallRequest{ResultCall: evidenceTestFrame("asks"), ReuseDeclined: tc.declined, CacheEvidence: tc.evidence}
+			req := &dagql.CallRequest{ResultCall: evidenceTestFrame("asks"), CacheEvidence: tc.evidence}
 			sr, span := evidenceTestRecordingSpan(t)
-			span.SetAttributes(callEndAttrs(context.Background(), span, req, res, false)...)
+			span.SetAttributes(callEndAttrs(context.Background(), span, req, tc.declined, res, false)...)
 			kvs := evidenceTestEndedAttrs(t, sr, span)
 
 			got := evidenceTestCacheAttrs(t, kvs)

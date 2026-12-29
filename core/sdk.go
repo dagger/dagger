@@ -205,6 +205,13 @@ type CodeGenerator interface {
 
 		// Current instance of the module source.
 		dagql.ObjectResult[*ModuleSource],
+
+		// Whether the schema that the SDK is given has the links of the
+		// modules loaded from git (SchemaBuilder.SchemaIntrospectionJSONFileForCodegen),
+		// so that the generated code points to their files at their
+		// commits. Code that a running module reads of itself is generated
+		// without them, so that it is the same at every commit.
+		bool,
 	) (*GeneratedCode, error)
 }
 

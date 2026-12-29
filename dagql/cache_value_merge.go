@@ -784,6 +784,9 @@ type valueMergePrep struct {
 	// calls are the bundle's calls, each with its identity derived from
 	// its encoding, for the rows of the entries they returned.
 	calls []mergedCall
+	// reads are, on an engine, the records of the calls that made each row's
+	// entry, made again, by ordinal (prepareMergedReads).
+	reads map[uint64][]*decodedRead
 }
 
 // mergedCall is a bundle's call to teach onto the entry of a row: its
@@ -793,6 +796,9 @@ type mergedCall struct {
 	value  uint64
 	id     callIdentity
 	inputs []uint64
+	// reads are what the call read, made again: the records of the call that
+	// can be made (prepareMergedReads).
+	reads []*decodedRead
 }
 
 // mergeStaleError is planValueMergeLocked's answer when a held row doesn't
@@ -927,6 +933,7 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 	if prep.calls, err = c.prepareMergedCalls(prep.bundle.Calls); err != nil {
 		return nil, err
 	}
+	prep.reads = c.prepareMergedReads(prep.bundle, prep.calls)
 	// The rows outside the order, the roots' closure, are the held rows a
 	// call alone names (checkValueBundle).
 	if len(order) < len(prep.bundle.Values) {
@@ -1720,6 +1727,7 @@ func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 		value.Record.Call = value.Record.Call.clone()
 		value.Record.SnapshotLinks = cloneSnapshotRefLinks(value.Record.SnapshotLinks)
 		value.DependencyIDs = slices.Clone(value.DependencyIDs)
+		value.Reads = slices.Clone(value.Reads)
 		out.Values[i] = value
 	}
 	if in.Outputs != nil {
@@ -3383,6 +3391,13 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			row.keptTaught = c.identityMarkLocked(row.res) != mark
 		}
 		if !c.blobBacked {
+			// The entry's reads come before the note of the merge: they move
+			// the entry's transfer revision, which the note keeps.
+			if !row.expired && !row.keptExpired {
+				for _, read := range commit.prep.reads[row.ordinal] {
+					c.indexMergedReadLocked(ctx, row.res, read, true)
+				}
+			}
 			// The sender's entry stores the record: the Cloud's, with the
 			// record's expiry, or the engine image's.
 			row.res.noteSenderCopyLocked(commit.from, row.value.SenderNumber, true, row.value.ExpiresAtUnix)
@@ -3391,6 +3406,9 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			continue
 		}
 		c.mergeSenderHoldingLocked(ctx, cloudState, commit, row, change)
+		if !row.expired && !row.keptExpired {
+			c.keepMergedReadsLocked(row.res, commit.prep.reads[row.ordinal])
+		}
 	}
 	for _, merged := range commit.prep.calls {
 		res, value, ok := c.mergedCallValueLocked(commit, merged)
@@ -3423,6 +3441,11 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			}
 		}
 		c.teachCallIdentityLocked(ctx, res, merged.id)
+		if !c.blobBacked {
+			for _, read := range merged.reads {
+				c.indexMergedReadLocked(ctx, res, read, false)
+			}
+		}
 	}
 }
 

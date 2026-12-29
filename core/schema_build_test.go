@@ -134,3 +134,27 @@ func selectorCallID(selector dagql.Selector) *call.ID {
 		call.WithView(selector.View),
 	)
 }
+
+// The links of a schema JSON file are an argument of the call that makes it
+// only when there are some, so that a call that asks for none is the call it
+// was before the argument existed, and two commits' links are two calls.
+func TestSchemaJSONFileSelectorSourceMapGitBasesAreAnArgumentWhenGiven(t *testing.T) {
+	hiddenTypes, hiddenFields := moduleIntrospectionScrubConfig()
+	at := func(commit string) SourceMapGitBase {
+		return SourceMapGitBase{Module: "demo", HTMLRepoURL: "https://github.com/acme/demo", Commit: commit}
+	}
+
+	plain := schemaJSONFileSelector("v1.0.0", hiddenTypes, hiddenFields)
+	_, ok := dagql.Inputs(plain.Args).Lookup("sourceMapGitBases")
+	require.False(t, ok)
+	require.Len(t, plain.Args, 2)
+
+	first := schemaJSONFileSelector("v1.0.0", hiddenTypes, hiddenFields, at("c1"))
+	second := schemaJSONFileSelector("v1.0.0", hiddenTypes, hiddenFields, at("c2"))
+	bases, ok := dagql.Inputs(first.Args).Lookup("sourceMapGitBases")
+	require.True(t, ok)
+	require.Contains(t, bases.ToLiteral().Display(), "https://github.com/acme/demo")
+	require.NotEqual(t, selectorCallID(plain).Digest(), selectorCallID(first).Digest())
+	require.NotEqual(t, selectorCallID(first).Digest(), selectorCallID(second).Digest())
+	require.Equal(t, selectorCallID(first).Digest(), selectorCallID(schemaJSONFileSelector("v1.0.0", hiddenTypes, hiddenFields, at("c1"))).Digest())
+}

@@ -522,6 +522,9 @@ type BlobCacheUsage struct {
 	Terms      int
 	ClassSlots int
 	Holdings   int
+	// ReadIndexBytes is what the cache keeps of the records of what calls
+	// read (CacheMetadataEstimate.ReadIndexBytes).
+	ReadIndexBytes int64
 }
 
 // BlobCacheUsage reads what the cache holds, as its limits count it, under
@@ -535,13 +538,14 @@ func (c *Cache) BlobCacheUsage() (BlobCacheUsage, error) {
 	read := c.readGraphAs(workUpkeep)
 	defer read.Unlock()
 	usage := BlobCacheUsage{
-		PoolValues:    c.pool.values,
-		PoolBytes:     c.pool.bytes,
-		PoolBlobs:     len(c.pool.blobs),
-		PoolBlobBytes: c.pool.blobBytes,
-		Entries:       len(c.resultsByID),
-		Terms:         len(c.egraphTerms),
-		ClassSlots:    c.eqClassSlotsLocked(),
+		PoolValues:     c.pool.values,
+		PoolBytes:      c.pool.bytes,
+		PoolBlobs:      len(c.pool.blobs),
+		PoolBlobBytes:  c.pool.blobBytes,
+		Entries:        len(c.resultsByID),
+		Terms:          len(c.egraphTerms),
+		ClassSlots:     c.eqClassSlotsLocked(),
+		ReadIndexBytes: c.reads.bytes + c.keptReadBytes,
 	}
 	for _, state := range c.remoteCaches {
 		usage.Holdings += state.holdings

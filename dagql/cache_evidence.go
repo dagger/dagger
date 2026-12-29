@@ -28,6 +28,7 @@ const (
 	CacheHitRouteRecipe     CacheHitRoute = telemetryattrs.CacheHitRouteRecipe
 	CacheHitRouteDigest     CacheHitRoute = telemetryattrs.CacheHitRouteDigest
 	CacheHitRouteStructural CacheHitRoute = telemetryattrs.CacheHitRouteStructural
+	CacheHitRouteReadRecord CacheHitRoute = telemetryattrs.CacheHitRouteReadRecord
 )
 
 // CacheDecision is the per-invocation cache-evidence carrier: a plain record of
@@ -68,6 +69,48 @@ type CacheDecision struct {
 	HitMerge       uint64
 	HitMergedFile  string
 	HitFirstUse    bool
+
+	// ReadPlansChecked and ReadStepsChecked are, for a call of a module
+	// function that missed by its own key, how many plans of what the function
+	// read at other commits were made again before the function ran or a
+	// record answered the call (HitRoute CacheHitRouteReadRecord), and how
+	// many steps those made: what a check that fails costs. They, and the
+	// facts below up to ReadUnrecordedCall, are the work of the caller that did
+	// it, and a caller that joined the call reports none of them.
+	ReadPlansChecked int
+	ReadStepsChecked int
+	// ReadStepsByManifest is how many of those steps were answered by their
+	// manifest digest alone (call.ExtraDigestLabelManifest): the cache held no
+	// result of the step, and the class of its digest was the answer a record
+	// had. A trace tells such a hit from one that was made again on a result.
+	ReadStepsByManifest int
+
+	// ReadPlansEvicted is, for a call of a module function whose record was
+	// indexed, how many plans the bound on a base's plans for one set of inputs
+	// (maxReadPlansPerInputs) evicted for it: the plans it displaced, and its
+	// own when the others were used after it. A plan kept for other inputs is
+	// never one of them.
+	ReadPlansEvicted int
+
+	// ReadUnrecorded is, for a call of a module function that ran, why what
+	// it read was not recorded, as one of the fixed codes ReadUnrecorded...:
+	// no call of the function at another commit can be answered from this one.
+	// ReadUnrecordedCall is the call that ended the function's chance of a
+	// record (Type.field), when a call it made did. Both are "" when a record
+	// was kept, and for a call that failed.
+	ReadUnrecorded     string
+	ReadUnrecordedCall string
+
+	// CallReads is, for a call of a module function that returned the entry of
+	// another call, the record of what the function read that the call made or
+	// was answered by, encoded as dagger.io/cache.call.reads carries it
+	// (encodeCallReads), for the remote cache to send with the call. When the
+	// record is larger than the attribute may be it is left out, and
+	// CallReadsOmittedBytes says what it compressed to. A caller that joined
+	// the call reports it as the caller that ran it does: of identical calls
+	// in a session only one has a span, and it may be the one that joined.
+	CallReads             string
+	CallReadsOmittedBytes int
 
 	// LookupAtUnixNano is the time the lookup chose its candidates, under
 	// egraphMu; 0 when no lookup ran.
@@ -147,6 +190,8 @@ type CacheDecision struct {
 	Adopted                 bool
 	AdoptedRemote           bool
 	AdoptedMergedAtUnixNano int64
+	// AdoptedMergedRoute is the route of that merge (MergeRoute).
+	AdoptedMergedRoute MergeRoute
 
 	// KeptOverRemote records that the publication this call executed or
 	// joined found its recipe's current entry holding a Cloud merge's record
@@ -156,6 +201,8 @@ type CacheDecision struct {
 	// unknown).
 	KeptOverRemote                 bool
 	KeptOverRemoteMergedAtUnixNano int64
+	// KeptOverRemoteMergedRoute is the route of that merge (MergeRoute).
+	KeptOverRemoteMergedRoute MergeRoute
 
 	// SelfDigest is the engine-derived structural self digest of the call.
 	// Empty for CacheOutcomeUncached, whose path skips identity derivation.

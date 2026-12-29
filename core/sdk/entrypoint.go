@@ -7,6 +7,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/modules"
 	dangv2 "github.com/dagger/dagger/core/sdk/dang/v2"
+	"github.com/dagger/dagger/core/sdk/entrypoint"
 	"github.com/dagger/dagger/dagql"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
@@ -106,6 +107,25 @@ func (sdk *entrypointSDK) AttachDependencyResults(
 
 func (sdk *entrypointSDK) AlwaysEnablesSelfCalls() bool {
 	return true
+}
+
+// ExternalImplementationDigest digests the entrypoint's directory when
+// entrypoint.source names one outside the module, which the module's own
+// context does not hold; it is "" for a path inside the module.
+func (sdk *entrypointSDK) ExternalImplementationDigest(ctx context.Context, src *core.ModuleSource) (string, error) {
+	dag, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", fmt.Errorf("get Dagger server for module entrypoint: %w", err)
+	}
+	directory, external, err := entrypoint.ExternalDirectory(ctx, dag, src)
+	if err != nil || !external {
+		return "", err
+	}
+	var dgst string
+	if err := dag.Select(ctx, directory, &dgst, dagql.Selector{Field: "digest"}); err != nil {
+		return "", fmt.Errorf("digest module entrypoint source %q: %w", src.Entrypoint.Source, err)
+	}
+	return dgst, nil
 }
 
 func (sdk *entrypointSDK) HasNoRuntime() bool {

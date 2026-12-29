@@ -114,7 +114,7 @@ func idSetIndexMaps[K comparable, V cmp.Ordered](name string, x *idSetIndex[K, V
 
 // GraphMapCount is how many maps of the graph a prune may rebuild, which the
 // estimate reports the length and the count of deleted keys of (graphMaps).
-const GraphMapCount = 24
+const GraphMapCount = 35
 
 // graphMapNames are the names of the graph's maps, in the order the estimate
 // reports them. A test checks that they are GraphMapCount of them, which no check
@@ -143,7 +143,8 @@ func (c *Cache) graphMapList() []graphMap {
 
 // graphMaps are the maps a prune rebuilds when they are due: the maps of the
 // graph that grow with the results, terms, classes and digests, and so shrink
-// with them. Per-key sets and slices indexed by class number are not here.
+// with them, and those of the read index. Per-key sets and slices indexed by
+// class number are not here.
 func (c *Cache) graphMaps() []graphMap {
 	s := &c.graphSlack
 	out := []graphMap{
@@ -165,6 +166,19 @@ func (c *Cache) graphMaps() []graphMap {
 	out = append(out, idSetIndexMaps("outputEqClassResults", &c.outputEqClassResults)...)
 	out = append(out, idSetIndexMaps("termResults", &c.termResults)...)
 	out = append(out, idSetIndexMaps("resultTerms", &c.resultTerms)...)
+	// The read index's (cache_reads.go): the plans of the module functions that
+	// were recorded and the terms that find them again. They grow with the
+	// records and lose their keys with the results the records answer for.
+	r := &c.reads
+	out = append(out,
+		graphMapOf("readPlansByBucket", &r.plansByBucket, &r.slack.plansByBucket),
+		graphMapOf("readPlans", &r.plans, &r.slack.plans),
+		graphMapOf("readTerms", &r.terms, &r.slack.terms),
+	)
+	out = append(out, idSetIndexMaps("readTermsByKey", &r.termsByKey)...)
+	out = append(out, idSetIndexMaps("readTermsByResult", &r.termsByResult)...)
+	out = append(out, idSetIndexMaps("readTermsBySlot", &r.termsBySlot)...)
+	out = append(out, idSetIndexMaps("readInputEqClassToTerms", &r.inputEqClassToTerms)...)
 	return out
 }
 

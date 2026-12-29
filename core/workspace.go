@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -336,6 +337,35 @@ func (ws *Workspace) GitSparseTree() (*GitSparseTree, bool) {
 		return nil, false
 	}
 	return src.Sparse, true
+}
+
+// LockIdentity identifies the lock that applies to the lookups of a client served
+// this workspace, as a string that is the same for two workspaces that give them
+// the same lock (dagql.ReadPlanCall.WorkspaceLockIdentity). A workspace has none
+// to read when it has no lock path, or is not a Git ref's: its lookups are live.
+// The lock of a Git ref's workspace is the file its commit holds (see
+// GitSparseTree.LockIdentity), and it fails where the lists can't say which.
+// It fails for a host's workspace, whose lock is a file on the client's disk
+// that no commit decides.
+func (ws *Workspace) LockIdentity(ctx context.Context) (string, error) {
+	switch {
+	case ws != nil && ws.HostPath() != "":
+		return "", errors.New("the lock is a file of the client's host")
+	case ws == nil || ws.LockFile == "":
+		return workspaceLockNone, nil
+	}
+	if _, ok := ws.Source().(*WorkspaceSourceGitRef); !ok {
+		return workspaceLockNone, nil
+	}
+	sparse, ok := ws.GitSparseTree()
+	if !ok {
+		return "", errors.New("the workspace has no sparse tree to tell its lock from")
+	}
+	identity, ok := sparse.LockIdentity(ctx, ws.LockFile)
+	if !ok {
+		return "", errors.New("the sparse tree's lists do not tell which lock the workspace holds")
+	}
+	return identity, nil
 }
 
 // GitSparseTreeFS returns where to stat and read this workspace's tree
@@ -793,15 +823,16 @@ type persistedWorkspacePayload struct {
 }
 
 type persistedWorkspaceSource struct {
-	Kind           string                    `json:"kind"`
-	RootResultID   uint64                    `json:"rootResultID,omitempty"`
-	GitRefResultID uint64                    `json:"gitRefResultID,omitempty"`
-	SparseResultID uint64                    `json:"sparseResultID,omitempty"`
-	ChangesID      uint64                    `json:"changesID,omitempty"`
-	TouchedPaths   []string                  `json:"touchedPaths,omitempty"`
-	SeededPaths    []string                  `json:"seededPaths,omitempty"`
-	HostPath       string                    `json:"hostPath,omitempty"`
-	Base           *persistedWorkspaceSource `json:"base,omitempty"`
+	Kind                string                    `json:"kind"`
+	RootResultID        uint64                    `json:"rootResultID,omitempty"`
+	GitRefResultID      uint64                    `json:"gitRefResultID,omitempty"`
+	SparseResultID      uint64                    `json:"sparseResultID,omitempty"`
+	SparseListsResultID uint64                    `json:"sparseListsResultID,omitempty"`
+	ChangesID           uint64                    `json:"changesID,omitempty"`
+	TouchedPaths        []string                  `json:"touchedPaths,omitempty"`
+	SeededPaths         []string                  `json:"seededPaths,omitempty"`
+	HostPath            string                    `json:"hostPath,omitempty"`
+	Base                *persistedWorkspaceSource `json:"base,omitempty"`
 }
 
 const (
@@ -846,6 +877,13 @@ func encodePersistedWorkspaceSource(enc *dagql.PersistEncodeContext, src Workspa
 				return nil, err
 			}
 			payload.SparseResultID = sparseID
+		}
+		if src.Sparse != nil && src.Sparse.ListsDir.Self() != nil {
+			listsID, err := encodePersistedObjectRef(enc, src.Sparse.ListsDir, "workspace sparse tree lists")
+			if err != nil {
+				return nil, err
+			}
+			payload.SparseListsResultID = listsID
 		}
 		return payload, nil
 	case *WorkspaceSourceOverlay:
@@ -916,6 +954,14 @@ func decodePersistedWorkspaceSource(
 				return nil, err
 			}
 			source.Sparse = &GitSparseTree{Root: root}
+			if persisted.SparseListsResultID != 0 {
+				lists, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.SparseListsResultID, "workspace sparse tree lists")
+				if err != nil {
+					return nil, err
+				}
+				source.Sparse.ListsDir = lists
+				source.Sparse.DemandLists(ctx, dec.Server())
+			}
 		}
 		return source, nil
 	case persistedWorkspaceSourceOverlay:
@@ -1160,6 +1206,18 @@ func attachWorkspaceSource(
 			}
 			src.Sparse.Root = root
 			deps = append(deps, root)
+		}
+		if src.Sparse != nil && src.Sparse.ListsDir.Self() != nil {
+			attachedLists, err := attach(src.Sparse.ListsDir)
+			if err != nil {
+				return nil, fmt.Errorf("attach workspace sparse tree lists: %w", err)
+			}
+			lists, ok := attachedLists.(dagql.ObjectResult[*Directory])
+			if !ok {
+				return nil, fmt.Errorf("attach workspace sparse tree lists: unexpected result %T", attachedLists)
+			}
+			src.Sparse.ListsDir = lists
+			deps = append(deps, lists)
 		}
 		return deps, nil
 	case *WorkspaceSourceOverlay:

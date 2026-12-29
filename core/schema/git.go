@@ -366,6 +366,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`(Internal-only) Materialize full history and Git metadata regardless of keepGitDir.`),
+		dagql.NodeFunc("__sparseWorkspaceLists", s.sparseWorkspaceLists).FollowsFromInputs().
+			View(AfterVersion("v1.0.0-beta.26")).
+			IsPersistable().
+			Doc(`(Internal-only) The lists of every path of this ref's tree and its objects, with the files that loading a workspace at it reads marked.`).
+			Args(
+				dagql.Arg("cwd").Doc("The workspace directory, from the repository's root."),
+			),
 		dagql.NodeFunc("__sparseWorkspaceTree", s.sparseWorkspaceTree).FollowsFromInputs().
 			WithInput(core.GitCheckoutTimesInput).
 			View(AfterVersion("v1.0.0-beta.26")).

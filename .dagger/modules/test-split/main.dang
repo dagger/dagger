@@ -443,7 +443,7 @@ type TestSplit {
   container
   """
   pub testEbpf: Void @check {
-    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestImportChainOverlayDirectoryWithoutEntry$", "^TestImportChainWhiteoutOfADirectoryTheLayerMade$", "^TestImportChainOverlayDirectoryAfterAWhiteoutOfIt$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestLauncherViews$", "^TestDeclaredFieldsFollowFromTheirInputs$", "^TestLockOwnProgram$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema ./util/gitutil ./engine/server", ebpf: true, imageEntries: false)
+    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestImportChainOverlayDirectoryWithoutEntry$", "^TestImportChainWhiteoutOfADirectoryTheLayerMade$", "^TestImportChainOverlayDirectoryAfterAWhiteoutOfIt$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestLauncherViews$", "^TestDeclaredFieldsFollowFromTheirInputs$", "^TestLockOwnProgram$", "^TestGitFilesLoaderAsksNothingForAnotherEnginesRead$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema ./util/gitutil ./engine/server", ebpf: true, imageEntries: false)
   }
 
   """

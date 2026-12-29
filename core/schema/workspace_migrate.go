@@ -402,7 +402,7 @@ func (s *workspaceSchema) workspaceMigrationGitignoreCleanup(
 	}
 
 	sourceSchema := &moduleSourceSchema{}
-	generatedCode, err := sourceSchema.runSDKCodegen(ctx, source, nil)
+	generatedCode, err := sourceSchema.runSDKCodegen(ctx, source, nil, false)
 	if err != nil {
 		var missingImpl ErrSDKCodegenNotImplemented
 		if errors.As(err, &missingImpl) {

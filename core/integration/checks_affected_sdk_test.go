@@ -221,8 +221,13 @@ func (ChecksAffectedSuite) TestSDKScopeSources(ctx context.Context, t *testctx.T
 	t.Run("when it is called", func(ctx context.Context, t *testctx.T) {
 		// A workspace no other test has asked about, and one state directory
 		// for the CLI's runs, as on a developer's machine: to the engine they
-		// are then one host's checkout.
-		host := sdkSourcesWorkspace(t, c, repo, repo.source("says")).WithEnvVariable("XDG_STATE_HOME", "/dagger-state")
+		// are then one host's checkout. The workspace is unique in a file that
+		// scopeSources reads: a call whose reads give what an earlier call's
+		// did is answered by the record of that call, and a file it does not
+		// read would leave the workspace with the records of the other tests.
+		host := sdkSourcesWorkspace(t, c, repo, repo.source("says"), func(ctr *core.Container) *core.Container {
+			return ctr.WithNewFile("app/input.txt", rand.Text())
+		}).WithEnvVariable("XDG_STATE_HOME", "/dagger-state")
 		run := func(ctr *core.Container, args ...string) (*core.Container, int) {
 			// The engine's own calls show only at full verbosity.
 			ran := ctr.WithExec(append([]string{"dagger", "--progress=plain", "-vvv", "check"}, args...),
@@ -235,11 +240,16 @@ func (ChecksAffectedSuite) TestSDKScopeSources(ctx context.Context, t *testctx.T
 		_, plain := run(host)
 		require.Zero(t, plain, "a check without a comparison asks nothing")
 
-		ran, both := run(host.With(appendLine("README.md", "one")), "-l", "--uncommitted")
+		ran, both := run(host.With(appendLine("app/input.txt", "one")), "-l", "--uncommitted")
 		require.Equal(t, 2, both, "each side is asked")
 		// Another session, with the same base side and another edited one.
-		_, again := run(ran.With(appendLine("README.md", "two")), "-l", "--uncommitted")
+		ran, again := run(ran.With(appendLine("app/input.txt", "two")), "-l", "--uncommitted")
 		require.Equal(t, 1, again, "only the edited side is asked again")
+		// An edit to a file it does not read leaves what it reads as it was in
+		// the session before, so the record of that session answers the edited
+		// side, and nothing is asked.
+		_, unread := run(ran.With(appendLine("README.md", "three")), "-l", "--uncommitted")
+		require.Zero(t, unread, "an edit to a file it does not read asks nothing")
 	})
 
 	// Any change may affect the check of an SDK that does not say what it

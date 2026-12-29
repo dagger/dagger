@@ -134,32 +134,51 @@ func (c *Cache) writeSaveLog(ctx context.Context, q *persistdb.Queries, snapshot
 	}
 	defer w.Close()
 	var werr error
-	add := func(kind int, id int64, gone bool) {
+	add := func(kind int, id int64, key string, gone bool) {
 		if werr == nil {
-			werr = w.Add(ctx, persistdb.SaveLogRow{Seq: seq, Kind: kind, ID: id, Gone: gone})
+			werr = w.Add(ctx, persistdb.SaveLogRow{Seq: seq, Kind: kind, ID: id, Key: key, Gone: gone})
 		}
 	}
-	add(persistdb.SaveLogSave, 0, false)
+	add(persistdb.SaveLogSave, 0, "", false)
 	for _, id := range snapshot.goneResults {
-		add(persistdb.SaveLogResult, id, true)
+		add(persistdb.SaveLogResult, id, "", true)
 	}
 	for _, id := range snapshot.goneTerms {
-		add(persistdb.SaveLogTerm, id, true)
+		add(persistdb.SaveLogTerm, id, "", true)
 	}
 	for _, id := range snapshot.goneClasses {
-		add(persistdb.SaveLogClass, id, true)
+		add(persistdb.SaveLogClass, id, "", true)
+	}
+	for _, id := range snapshot.goneReadTerms {
+		add(persistdb.SaveLogReadTerm, id, "", true)
+	}
+	for _, digest := range snapshot.goneReadPlans {
+		add(persistdb.SaveLogReadPlan, 0, digest, true)
+	}
+	for _, key := range snapshot.goneReadSlots {
+		add(persistdb.SaveLogReadSlot, 0, persistdb.SaveLogSlotKey(key.base, key.plan), true)
 	}
 	for i := range snapshot.results {
 		// The entries the save wrote a row of, as it counts them.
 		if result := &snapshot.results[i]; result.recordWritten || result.write&^persistWriteRecord != 0 {
-			add(persistdb.SaveLogResult, int64(result.resultID), false)
+			add(persistdb.SaveLogResult, int64(result.resultID), "", false)
 		}
 	}
 	for i := range snapshot.terms {
-		add(persistdb.SaveLogTerm, snapshot.terms[i].row.ID, false)
+		add(persistdb.SaveLogTerm, snapshot.terms[i].row.ID, "", false)
 	}
 	for i := range snapshot.classes {
-		add(persistdb.SaveLogClass, snapshot.classes[i].id, false)
+		add(persistdb.SaveLogClass, snapshot.classes[i].id, "", false)
+	}
+	for i := range snapshot.readTerms {
+		add(persistdb.SaveLogReadTerm, snapshot.readTerms[i].row.ID, "", false)
+	}
+	for i := range snapshot.readPlans {
+		add(persistdb.SaveLogReadPlan, 0, snapshot.readPlans[i].Digest, false)
+	}
+	for i := range snapshot.readSlots {
+		slot := &snapshot.readSlots[i]
+		add(persistdb.SaveLogReadSlot, 0, persistdb.SaveLogSlotKey(slot.BaseSelfDigest, slot.PlanDigest), false)
 	}
 	if werr != nil {
 		return fmt.Errorf("write the save log: %w", werr)

@@ -28,17 +28,20 @@ func (s checksSchema) Install(srv *dagql.Server) {
 	// its cache decision, on a span no view shows (CallRequest.NoTelemetry):
 	// the remote cache learns what a check ran from it.
 	run.Spec.NoTelemetry = true
+	// Running a check dispatches the module function that is the check, inside
+	// the resolver: a function that calls one stays at its commit.
+	run = run.PinCaller()
 	dagql.Fields[*core.Check]{
 		keptFromContent(dagql.NodeFunc("__withAddress", s.withAddress).View(AllVersion).Args(
 			dagql.Arg("collectionItem").View(AfterVersion(checkCollectionMetadataVersion)),
 			dagql.Arg("generatorAddress").View(AfterVersion(core.GeneratorProjectionVersion)),
 			dagql.Arg("workspace").View(AfterVersion(core.GeneratorProjectionVersion)),
 		), labelFromContent),
-		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").Doc("Run the check and retain its result."),
+		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").PinCaller().Doc("Run the check and retain its result."),
 		run,
 		dagql.NodeFunc("__reads", s.reads).Doc("What the check reads, as a directory of files of its workspace, where that is known apart from the check's identity: two checks of a workspace before and after a change with the same one are the same check. Null for every check but an SDK's staleness check, and for that one where it can't be said. It does not hold for a workspace given by a Git URL, whose Git metadata generation can read: don't ask there."),
-		dagql.NodeFunc("pass", s.pass).DoNotCache("Read the current check result.").Doc("Run the check and return whether it passes."),
-		dagql.NodeFunc("error", s.error).DoNotCache("Read the current check result.").Doc("Run the check and return its failure, if any."),
+		dagql.NodeFunc("pass", s.pass).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return whether it passes."),
+		dagql.NodeFunc("error", s.error).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return its failure, if any."),
 	}.Install(srv)
 }
 

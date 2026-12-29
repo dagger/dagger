@@ -26,7 +26,8 @@ var ErrFollowerLogGap = errors.New("follower: the store's save log does not reac
 // deleted, each as its last save left it: true for a unit the store no
 // longer holds.
 type followedUnits struct {
-	results, terms, classes map[int64]bool
+	results, terms, classes, readTerms map[int64]bool
+	readPlans, readSlots               map[string]bool
 }
 
 // followedUnitsOf reads the units the rows of the saves after from, up to
@@ -34,7 +35,10 @@ type followedUnits struct {
 // save names is as that save left it. They must name each save from from+1 to
 // to once: a save names itself even when it wrote and deleted no unit.
 func followedUnitsOf(rows []persistdb.SaveLogRow, from, to int64) (*followedUnits, error) {
-	u := &followedUnits{results: map[int64]bool{}, terms: map[int64]bool{}, classes: map[int64]bool{}}
+	u := &followedUnits{
+		results: map[int64]bool{}, terms: map[int64]bool{}, classes: map[int64]bool{}, readTerms: map[int64]bool{},
+		readPlans: map[string]bool{}, readSlots: map[string]bool{},
+	}
 	var saves int64
 	for _, row := range rows {
 		switch row.Kind {
@@ -46,6 +50,12 @@ func followedUnitsOf(rows []persistdb.SaveLogRow, from, to int64) (*followedUnit
 			u.terms[row.ID] = row.Gone
 		case persistdb.SaveLogClass:
 			u.classes[row.ID] = row.Gone
+		case persistdb.SaveLogReadTerm:
+			u.readTerms[row.ID] = row.Gone
+		case persistdb.SaveLogReadPlan:
+			u.readPlans[row.Key] = row.Gone
+		case persistdb.SaveLogReadSlot:
+			u.readSlots[row.Key] = row.Gone
 		default:
 			return nil, fmt.Errorf("the save log names a kind of unit, %d, this cache does not know", row.Kind)
 		}
@@ -71,22 +81,29 @@ func writtenUnits(kind map[int64]bool) []int64 {
 // followedRows are the rows of the units a catch-up installs, read from the
 // store in one transaction, as the save it ends at left them.
 type followedRows struct {
-	results       []importedResultRow
-	classes       []persistdb.MirrorEqClass
-	classDigests  []persistdb.MirrorEqClassDigest
-	terms         []persistdb.MirrorTerm
-	termInputs    []persistdb.MirrorTermInput
-	outputClasses []persistdb.MirrorResultOutputEqClass
-	edges         []persistdb.MirrorPersistedEdge
-	calls         []persistdb.MirrorResultCall
-	taught        []persistdb.MirrorResultTaught
-	deps          []persistdb.MirrorResultDep
-	snapshots     []persistdb.MirrorResultSnapshotLink
-	// maxTermID is the highest number the store's terms have, and empty says
-	// the store holds no entry, class or term, which a restore reads nothing
-	// from.
-	maxTermID int64
-	empty     bool
+	results        []importedResultRow
+	classes        []persistdb.MirrorEqClass
+	classDigests   []persistdb.MirrorEqClassDigest
+	terms          []persistdb.MirrorTerm
+	termInputs     []persistdb.MirrorTermInput
+	outputClasses  []persistdb.MirrorResultOutputEqClass
+	edges          []persistdb.MirrorPersistedEdge
+	calls          []persistdb.MirrorResultCall
+	reads          []persistdb.MirrorResultRead
+	taught         []persistdb.MirrorResultTaught
+	deps           []persistdb.MirrorResultDep
+	snapshots      []persistdb.MirrorResultSnapshotLink
+	readTerms      []persistdb.MirrorReadTerm
+	readTermInputs []persistdb.MirrorReadTermInput
+	readPlans      []persistdb.MirrorReadPlan
+	readSlots      []persistdb.MirrorReadPlanSlot
+	// plans are the plans the rows' plan rows make again, by digest.
+	plans map[string]*ReadPlan
+	// maxTermID and maxReadTermID are the highest numbers the store's terms
+	// and read terms have, and empty says the store holds no entry, class or
+	// term, which a restore reads nothing from.
+	maxTermID, maxReadTermID int64
+	empty                    bool
 	// bundleWrites is the write count the store holds, if it holds one.
 	bundleWrites    uint64
 	hasBundleWrites bool
@@ -124,7 +141,7 @@ func (c *Cache) readFollowedRows(ctx context.Context, q *persistdb.Queries, unit
 			}
 		}
 	}
-	classIDs, termIDs := writtenUnits(units.classes), writtenUnits(units.terms)
+	classIDs, termIDs, readTermIDs := writtenUnits(units.classes), writtenUnits(units.terms), writtenUnits(units.readTerms)
 	read("classes", func() (err error) { rows.classes, err = q.ListMirrorEqClassesFor(ctx, classIDs); return })
 	read("class digests", func() (err error) { rows.classDigests, err = q.ListMirrorEqClassDigestsFor(ctx, classIDs); return })
 	read("terms", func() (err error) { rows.terms, err = q.ListMirrorTermsFor(ctx, termIDs); return })
@@ -135,18 +152,50 @@ func (c *Cache) readFollowedRows(ctx context.Context, q *persistdb.Queries, unit
 	})
 	read("retention edges", func() (err error) { rows.edges, err = q.ListMirrorPersistedEdgesFor(ctx, resultIDs); return })
 	read("kept calls", func() (err error) { rows.calls, err = q.ListMirrorResultCallsFor(ctx, resultIDs); return })
+	read("kept reads", func() (err error) { rows.reads, err = q.ListMirrorResultReadsFor(ctx, resultIDs); return })
 	read("taught digests", func() (err error) { rows.taught, err = q.ListMirrorResultTaughtFor(ctx, resultIDs); return })
 	read("dependencies", func() (err error) { rows.deps, err = q.ListMirrorResultDepsFor(ctx, resultIDs); return })
 	read("snapshot links", func() (err error) { rows.snapshots, err = q.ListMirrorResultSnapshotLinksFor(ctx, resultIDs); return })
+	read("read terms", func() (err error) { rows.readTerms, err = q.ListMirrorReadTermsFor(ctx, readTermIDs); return })
+	read("read term inputs", func() (err error) { rows.readTermInputs, err = q.ListMirrorReadTermInputsFor(ctx, readTermIDs); return })
 	if err != nil {
 		return nil, err
 	}
-	if len(rows.classes) != len(classIDs) || len(rows.terms) != len(termIDs) {
-		return nil, fmt.Errorf("the save log names %d classes and %d terms written, and the store holds %d and %d of them",
-			len(classIDs), len(termIDs), len(rows.classes), len(rows.terms))
+	if len(rows.classes) != len(classIDs) || len(rows.terms) != len(termIDs) || len(rows.readTerms) != len(readTermIDs) {
+		return nil, fmt.Errorf("the save log names %d classes, %d terms and %d read terms written, and the store holds %d, %d and %d of them",
+			len(classIDs), len(termIDs), len(readTermIDs), len(rows.classes), len(rows.terms), len(rows.readTerms))
 	}
 
+	// The plans the records read by, and each base's uses of them.
+	plans, bases := map[string]struct{}{}, map[string]struct{}{}
+	for key, gone := range units.readPlans {
+		if !gone {
+			plans[key] = struct{}{}
+		}
+	}
+	for key, gone := range units.readSlots {
+		if base, _, ok := persistdb.SplitSaveLogSlotKey(key); ok && !gone {
+			bases[base] = struct{}{}
+		}
+	}
+	for _, row := range rows.readTerms {
+		plans[row.PlanDigest] = struct{}{}
+		bases[row.BaseSelfDigest] = struct{}{}
+	}
+	for _, row := range rows.reads {
+		plans[row.PlanDigest] = struct{}{}
+	}
+	read("read plans", func() (err error) {
+		rows.readPlans, err = q.ListMirrorReadPlansFor(ctx, slices.Sorted(maps.Keys(plans)))
+		return
+	})
+	read("read plan uses", func() (err error) {
+		rows.readSlots, err = q.ListMirrorReadPlanSlotsFor(ctx, slices.Sorted(maps.Keys(bases)))
+		return
+	})
+	rows.plans = c.decodeReadPlans(rows.readPlans)
 	read("the highest term number", func() (err error) { rows.maxTermID, err = q.MaxMirrorTermID(ctx); return })
+	read("the highest read term number", func() (err error) { rows.maxReadTermID, err = q.MaxMirrorReadTermID(ctx); return })
 	read("whether the store is empty", func() (err error) { rows.empty, err = q.MirrorStoreEmpty(ctx); return })
 	read("the write count", func() error {
 		val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyBundleWrites)
@@ -254,8 +303,8 @@ func (c *Cache) readFollowedUnits(ctx context.Context) (*followedUnits, *followe
 	return units, rows, to, nil
 }
 
-// applyFollowedUnits puts the units into the copy: the entries, terms and
-// classes the saves deleted leave it, the ones they wrote leave it and
+// applyFollowedUnits puts the units into the copy: the entries, terms, classes
+// and read records the saves deleted leave it, the ones they wrote leave it and
 // come back as the rows say, and what the store holds as a whole (counters,
 // pool) is taken again, all in one hold of the graph lock. It returns the
 // entries a restore indexes by their recipe once the lock is released, and
@@ -264,6 +313,7 @@ func (c *Cache) readFollowedUnits(ctx context.Context) (*followedUnits, *followe
 //nolint:gocyclo // one pass over the kinds of unit a save names; split by kind it would hide the order they must be applied in
 func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, rows *followedRows) (indexed map[sharedResultID]struct{}, finalOffers []restoredFinalOffer, _ error) {
 	importRunID := c.nextImportRunID()
+	plans := rows.plans
 	indexed = map[sharedResultID]struct{}{}
 	installed := make(map[sharedResultID]struct{}, len(rows.results))
 	for i := range rows.results {
@@ -325,9 +375,14 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 		c.forgetClassPostingsLocked(class)
 	}
 
+	for id := range units.readTerms {
+		if term := c.reads.terms[readTermID(id)]; term != nil {
+			c.removeReadTermLocked(term)
+		}
+	}
 	gone := map[*sharedResult]struct{}{}
 	for _, res := range leaving {
-		if err := c.uninstallFollowerResultLocked(ctx, res); err != nil {
+		if err := c.uninstallFollowerResultLocked(ctx, res, !units.results[int64(res.id)]); err != nil {
 			return nil, nil, err
 		}
 		gone[res] = struct{}{}
@@ -370,6 +425,9 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 			return nil, nil, err
 		}
 	}
+	if restored, dropped := c.restoreKeptReadsLocked(rows.reads, rows.readPlans, plans); restored+dropped > 0 {
+		slog.Debug("dagql persistence: restored read records of the Cloud", "restored", restored, "dropped", dropped)
+	}
 	for _, row := range rows.taught {
 		if err := c.installResultTaughtLocked(row); err != nil {
 			return nil, nil, err
@@ -388,6 +446,10 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 			return nil, nil, err
 		}
 	}
+	if restored, dropped := c.restoreReadIndexLocked(plans, rows.readSlots, rows.readTerms, rows.readTermInputs); restored+dropped > 0 {
+		slog.Debug("dagql persistence: restored the read index", "records", restored, "left out", dropped)
+	}
+	c.followReadSlotUsesLocked(units, rows)
 	for _, row := range rows.deps {
 		if err := c.installResultDepLocked(ctx, importRunID, row); err != nil {
 			return nil, nil, err
@@ -430,6 +492,7 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 	// What the store holds as a whole.
 	c.raiseNextResultID(rows.maxResultNumber + 1)
 	c.nextEgraphTermID = egraphTermID(rows.maxTermID) + 1
+	c.reads.nextTermID = readTermID(rows.maxReadTermID)
 	switch {
 	case rows.empty:
 		// A restore of a store with no entry, class or term returns before it
@@ -448,17 +511,21 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 }
 
 // uninstallFollowerResultLocked takes res out of the graph as a restore put it
-// in, for an entry the store no longer holds, or holds in another state, which
-// the catch-up then installs again. The terms stay: the save log names those
-// the store lost, and the term of an entry that a restore of the store
-// installs is its own. Requires egraphMu for writing.
-func (c *Cache) uninstallFollowerResultLocked(ctx context.Context, res *sharedResult) error {
+// in, for an entry the store no longer holds, or holds in another state, and
+// then installs again (replaced). The terms stay: the save log names those the
+// store lost, and the term of an entry that a restore of the store installs
+// is its own. The read records whose target res is stay with an entry that
+// is replaced. Requires egraphMu for writing.
+func (c *Cache) uninstallFollowerResultLocked(ctx context.Context, res *sharedResult, replaced bool) error {
 	var rerr error
 	for _, offer := range res.partOffersLocked() {
 		_, err := c.retirePartOfferLocked(ctx, res, offer.held.Address)
 		rerr = errors.Join(rerr, err)
 	}
 	c.unindexRecipesLocked(res)
+	if !replaced {
+		c.removeReadTermsOfResultLocked(res.id)
+	}
 	c.detachResultFromEgraphLocked(ctx, res)
 	depIDs := slices.Clone(res.deps)
 	res.deps = nil
@@ -503,6 +570,28 @@ func (c *Cache) takeBackFollowedClassLocked(id eqClassID, deleted bool) error {
 	}
 	c.freeEqClassLocked(id)
 	return nil
+}
+
+// followReadSlotUsesLocked sets each held plan's last use to the one the store
+// holds, for the uses the saves wrote. Requires egraphMu for writing.
+func (c *Cache) followReadSlotUsesLocked(units *followedUnits, rows *followedRows) {
+	want := map[persistReadSlotKey]int64{}
+	for _, row := range rows.readSlots {
+		key := persistReadSlotKey{base: row.BaseSelfDigest, plan: row.PlanDigest}
+		if gone, named := units.readSlots[persistdb.SaveLogSlotKey(key.base, key.plan)]; named && !gone {
+			want[key] = row.LastUsedAtUnixNano
+		}
+	}
+	if len(want) == 0 {
+		return
+	}
+	for _, slots := range c.reads.plansByBucket {
+		for _, slot := range slots {
+			if last, ok := want[persistReadSlotKey{base: string(slot.base), plan: string(slot.plan.Digest)}]; ok {
+				slot.lastUsedAtUnixNano.Store(last)
+			}
+		}
+	}
 }
 
 // recomputeRequiredByDependentsLocked recomputes the session resources the
@@ -570,19 +659,42 @@ func (c *Cache) settleFollowedClassesLocked() {
 
 // followedKept is what the store holds as the catch-up leaves it: what it held
 // of the units the saves did not name, and what the rows read say of the
-// units they wrote. A save writes only what differs from it.
+// units they wrote and of the plans and uses read with them. A save writes
+// only what differs from it.
 func (c *Cache) followedKept(units *followedUnits, rows *followedRows) persistKept {
 	added := keptFromImportedRows(c.persistSeed, rows.results, rows.classes, rows.classDigests, rows.terms, rows.termInputs,
-		rows.outputClasses, rows.edges, rows.calls, rows.taught, rows.deps, rows.snapshots)
+		rows.outputClasses, rows.edges, rows.calls, rows.reads, rows.taught, rows.deps, rows.snapshots,
+		rows.readPlans, rows.readSlots, rows.readTerms, rows.readTermInputs, rows.plans)
+	replacedPlans := map[string]struct{}{}
+	for key := range units.readPlans {
+		replacedPlans[key] = struct{}{}
+	}
+	for _, row := range rows.readPlans {
+		replacedPlans[row.Digest] = struct{}{}
+	}
+	replacedSlots := map[persistReadSlotKey]struct{}{}
+	for key := range units.readSlots {
+		if base, plan, ok := persistdb.SplitSaveLogSlotKey(key); ok {
+			replacedSlots[persistReadSlotKey{base: base, plan: plan}] = struct{}{}
+		}
+	}
+	for _, row := range rows.readSlots {
+		replacedSlots[persistReadSlotKey{base: row.BaseSelfDigest, plan: row.PlanDigest}] = struct{}{}
+	}
 	named := func(kind map[int64]bool, id uint64) bool { _, ok := kind[int64(id)]; return ok }
 	byID := func(a, b keptUnit) int { return cmp.Compare(a.id, b.id) }
 	old := c.persistKept
 	return persistKept{
 		entries: mergeKept(old.entries, added.entries, func(e keptEntry) bool { return named(units.results, uint64(e.id)) },
 			func(a, b keptEntry) int { return cmp.Compare(a.id, b.id) }),
-		terms:   mergeKept(old.terms, added.terms, func(u keptUnit) bool { return named(units.terms, u.id) }, byID),
-		classes: mergeKept(old.classes, added.classes, func(u keptUnit) bool { return named(units.classes, u.id) }, byID),
-		edges:   old.edges,
+		terms:     mergeKept(old.terms, added.terms, func(u keptUnit) bool { return named(units.terms, u.id) }, byID),
+		classes:   mergeKept(old.classes, added.classes, func(u keptUnit) bool { return named(units.classes, u.id) }, byID),
+		readTerms: mergeKept(old.readTerms, added.readTerms, func(u keptUnit) bool { return named(units.readTerms, u.id) }, byID),
+		readPlans: mergeKept(old.readPlans, added.readPlans, func(p keptReadPlan) bool { _, ok := replacedPlans[p.digest]; return ok },
+			func(a, b keptReadPlan) int { return cmp.Compare(a.digest, b.digest) }),
+		readSlots: mergeKept(old.readSlots, added.readSlots, func(s keptReadSlot) bool { _, ok := replacedSlots[s.key]; return ok },
+			func(a, b keptReadSlot) int { return a.key.compare(b.key) }),
+		edges: old.edges,
 	}
 }
 

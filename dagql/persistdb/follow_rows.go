@@ -102,6 +102,14 @@ func (q *Queries) ListMirrorResultCallsFor(ctx context.Context, ids []int64) ([]
 		})
 }
 
+// ListMirrorResultReadsFor reads the kept read records of the entries numbered ids.
+func (q *Queries) ListMirrorResultReadsFor(ctx context.Context, ids []int64) ([]MirrorResultRead, error) {
+	return selectFor(ctx, q, `SELECT result_id, call_request, read_key, plan_digest, reads FROM result_reads WHERE result_id IN `+inList, jsonArray(ids),
+		func(r *sql.Rows, row *MirrorResultRead) error {
+			return r.Scan(&row.ResultID, &row.CallRequest, &row.ReadKey, &row.PlanDigest, &row.Reads)
+		})
+}
+
 // ListMirrorResultTaughtFor reads the taught content digests of the entries
 // numbered ids, in order.
 func (q *Queries) ListMirrorResultTaughtFor(ctx context.Context, ids []int64) ([]MirrorResultTaught, error) {
@@ -142,10 +150,49 @@ func (q *Queries) ListMirrorResultSnapshotLinksFor(ctx context.Context, ids []in
 		})
 }
 
+// ListMirrorReadTermsFor reads the read terms numbered ids.
+func (q *Queries) ListMirrorReadTermsFor(ctx context.Context, ids []int64) ([]MirrorReadTerm, error) {
+	return selectFor(ctx, q, `SELECT id, target_result_id, base_self_digest, plan_digest, non_rev_count, return_json, own_call FROM read_terms WHERE id IN `+inList+` ORDER BY id`, jsonArray(ids),
+		func(r *sql.Rows, row *MirrorReadTerm) error {
+			return r.Scan(&row.ID, &row.TargetResultID, &row.BaseSelfDigest, &row.PlanDigest, &row.NonRevCount, &row.ReturnJSON, &row.OwnCall)
+		})
+}
+
+// ListMirrorReadTermInputsFor reads the inputs of the read terms numbered ids.
+func (q *Queries) ListMirrorReadTermInputsFor(ctx context.Context, ids []int64) ([]MirrorReadTermInput, error) {
+	return selectFor(ctx, q, `SELECT read_term_id, position, input_eq_class_id FROM read_term_inputs WHERE read_term_id IN `+inList, jsonArray(ids),
+		func(r *sql.Rows, row *MirrorReadTermInput) error {
+			return r.Scan(&row.ReadTermID, &row.Position, &row.InputEqClassID)
+		})
+}
+
+// ListMirrorReadPlansFor reads the plans with the digests given.
+func (q *Queries) ListMirrorReadPlansFor(ctx context.Context, digests []string) ([]MirrorReadPlan, error) {
+	return selectFor(ctx, q, `SELECT digest, plan_json FROM read_plans WHERE digest IN `+inList, jsonArray(digests),
+		func(r *sql.Rows, row *MirrorReadPlan) error { return r.Scan(&row.Digest, &row.PlanJSON) })
+}
+
+// ListMirrorReadPlanSlotsFor reads the uses of plans by the bases given: all of
+// each base's.
+func (q *Queries) ListMirrorReadPlanSlotsFor(ctx context.Context, bases []string) ([]MirrorReadPlanSlot, error) {
+	return selectFor(ctx, q, `SELECT base_self_digest, plan_digest, last_used_at_unix_nano FROM read_plan_slots WHERE base_self_digest IN `+inList, jsonArray(bases),
+		func(r *sql.Rows, row *MirrorReadPlanSlot) error {
+			return r.Scan(&row.BaseSelfDigest, &row.PlanDigest, &row.LastUsedAtUnixNano)
+		})
+}
+
 // MaxMirrorTermID is the highest number a term the store holds has, or 0.
 func (q *Queries) MaxMirrorTermID(ctx context.Context) (int64, error) {
 	var id int64
 	err := q.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM terms`).Scan(&id)
+	return id, err
+}
+
+// MaxMirrorReadTermID is the highest number a read term the store holds has,
+// or 0.
+func (q *Queries) MaxMirrorReadTermID(ctx context.Context) (int64, error) {
+	var id int64
+	err := q.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM read_terms`).Scan(&id)
 	return id, err
 }
 

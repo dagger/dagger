@@ -399,6 +399,15 @@ func (o *mergeOrigin) mergedAt() int64 {
 	return o.committedAt
 }
 
+// mergeRoute is the route of the merge that installed an entry's value, or
+// MergeRouteUnnamed for an entry with no origin. Requires egraphMu.
+func (o *mergeOrigin) mergeRoute() MergeRoute {
+	if o == nil {
+		return MergeRouteUnnamed
+	}
+	return o.route
+}
+
 // mergeCommitted counts a committed merge of origin's route: the records
 // its bundle carried, held rows aside, and those it installed for a first
 // use.

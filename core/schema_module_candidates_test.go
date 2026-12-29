@@ -187,3 +187,55 @@ func TestModDepsForCallResolvesInstalledOnlyWhenNeeded(t *testing.T) {
 	require.ErrorContains(t, err, sentinel.Error())
 	require.NotZero(t, resolved.Load())
 }
+
+// A function that loads a result by its ID reads no commit by it. Loading it
+// still recovers a schema, which reads the modules the session serves to
+// choose the installed copy of each module the ID references. That is the
+// cache's own work, so it runs under no read state: otherwise every function
+// whose code loads an object of a module by its ID, as the code a generated
+// entrypoint runs does, would leave no record of its reads.
+func TestRecoveringTheSchemaOfAHandleIsNoReadOfTheCommit(t *testing.T) {
+	env := newPersistedFamiliesTestEnv(t, "schema-recovery-read")
+	ctx, cache, srv := env.open(t)
+	var scoped atomic.Int32
+	dagql.Fields[*Module]{dagql.NodeFunc("_implementationScoped", func(ctx context.Context, self dagql.ObjectResult[*Module], _ struct{}) (dagql.ObjectResult[*Module], error) {
+		scoped.Add(1)
+		value, err := dagql.NewObjectResultForCurrentCall(ctx, srv, self.Self().Clone())
+		if err != nil {
+			return value, err
+		}
+		return value.WithContentDigest(ctx, digest.FromString("implementation:"+self.Self().Name()))
+	})}.Install(srv)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	installed := preferenceModule(t, env, ctx, cache, srv, "installed", "installed")
+	served := &readStateServer{inner: &installedPreferenceServer{
+		persistedFamiliesTestQueryServer: query.Server.(*persistedFamiliesTestQueryServer),
+		served:                           NewSchemaBuilder(query, []Mod{NewUserMod(installed)}),
+	}}
+	query.Server = served
+	id, err := cache.PersistedResultID(installed)
+	require.NoError(t, err)
+	call := &dagql.ResultCall{
+		Kind: dagql.ResultCallKindField, Field: "report", Type: dagql.NewResultCallType(dagql.String("").Type()),
+		Module: &dagql.ResultCallModule{Name: "installed", ResultRef: &dagql.ResultCallRef{ResultID: id}},
+	}
+
+	collecting := dagql.ContextWithReadCollector(ctx, &dagql.ReadCollector{})
+	for name, load := range map[string]func() error{
+		"the dependencies of a call": func() error {
+			_, err := query.ModDepsForCall(collecting, call)
+			return err
+		},
+		"the server of a result's call": func() error {
+			_, err := serverForResultCall(collecting, call)
+			return err
+		},
+	} {
+		askedBefore := served.asked.Load()
+		require.NoError(t, load(), name)
+		require.Greater(t, served.asked.Load(), askedBefore, "%s asked which modules are served", name)
+	}
+	require.NotZero(t, scoped.Load(), "no implementation was selected")
+	require.Zero(t, served.underReadState.Load(), "the served modules were asked under the function's read state")
+}

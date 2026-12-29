@@ -3,6 +3,7 @@ package dagql
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -834,6 +835,9 @@ type storedBundleBuild struct {
 	// layers listed under each key (storedLayer.key).
 	listed      map[*storedLayer]int
 	listedByKey map[uint64][]int
+	// readPlans are the steps of the plans the records the build carries read
+	// by, each decompressed once (keptRead.transferred).
+	readPlans map[digest.Digest]json.RawMessage
 }
 
 // step is a step of the build's read (readPieces.step): between two of them
@@ -1059,8 +1063,20 @@ func storedClosureChildrenLocked(res *sharedResult) []sharedResultID {
 }
 
 // storedBundleValueLocked copies res's stored record into the build,
-// normalized for transfer, as stored. Requires egraphMu.
+// normalized for transfer, as stored, with the records the Cloud keeps of what
+// the calls that made it read (Cache.keptReads), beside it. A row the bundle
+// carries as a held row has none (storedBundleLocked). Requires egraphMu.
 func (c *Cache) storedBundleValueLocked(build *storedBundleBuild, res *sharedResult) error {
+	if err := c.storedBundleRecordLocked(build, res); err != nil {
+		return err
+	}
+	build.bundle.Values[len(build.bundle.Values)-1].Reads = build.transferredKeptReads(c.keptReads[res.id])
+	return nil
+}
+
+// storedBundleRecordLocked adds res's stored record to the build, without the
+// records of what the calls that made it read. Requires egraphMu.
+func (c *Cache) storedBundleRecordLocked(build *storedBundleBuild, res *sharedResult) error {
 	if body := res.stored; body != nil {
 		// A body goes as it is held, compressed, and the bundle's encoding
 		// writes it out (TransferredValue.MarshalJSON), with the entry's

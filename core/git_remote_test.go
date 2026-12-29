@@ -167,6 +167,41 @@ func TestGitMirrorFetchNegotiation(t *testing.T) {
 					require.Empty(t, packets, "complete cached refs need no remote contact")
 					require.Zero(t, cachedBytes)
 				}
+				// A bare repository logs no ref updates, and nothing here asks it to,
+				// so a hold has no reflog to expire.
+				require.NoDirExists(t, filepath.Join(mirror, "logs"))
+			})
+		}
+	}
+}
+
+// A blobless mirror's settings are written in one go. Git reads the config
+// they leave as it reads the one three "git config" commands leave.
+func TestInitMirrorRepoConfigMatchesGitConfig(t *testing.T) {
+	t.Parallel()
+	for i, remote := range []string{
+		"https://github.com/dagger/dagger",
+		"git://example.test/dagger.git",
+		"ssh://git@github.com/dagger/dagger.git",
+		"git@github.com:dagger/dagger.git",
+		`https://example.test/a"b\c d.git`,
+	} {
+		for _, blobless := range []bool{true, false} {
+			t.Run(fmt.Sprintf("remote%d/blobless=%v", i, blobless), func(t *testing.T) {
+				t.Parallel()
+				want := t.TempDir()
+				gitMirrorTestRun(t, want, "-c", "init.defaultBranch=main", "init", "--bare", "--quiet")
+				gitMirrorTestRun(t, want, "remote", "add", "origin", remote)
+				if blobless {
+					gitMirrorTestRun(t, want, "config", "extensions.partialClone", "origin")
+					gitMirrorTestRun(t, want, "config", "remote.origin.promisor", "true")
+					gitMirrorTestRun(t, want, "config", "remote.origin.partialCloneFilter", "blob:none")
+				}
+				got := t.TempDir()
+				require.NoError(t, initMirrorRepo(t.Context(), got, remote, blobless))
+				list := func(dir string) string { return gitMirrorTestRun(t, dir, "config", "--list", "--local") }
+				require.Equal(t, list(want), list(got))
+				require.Equal(t, remote, gitMirrorTestRun(t, got, "remote", "get-url", "origin"))
 			})
 		}
 	}

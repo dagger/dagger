@@ -56,6 +56,7 @@ type persistResultSnapshot struct {
 	resultDeps            []persistdb.MirrorResultDep
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
 	calls                 []persistdb.MirrorResultCall
+	reads                 []persistdb.MirrorResultRead
 	taught                []persistdb.MirrorResultTaught
 	edge                  *persistdb.MirrorPersistedEdge
 	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
@@ -83,6 +84,7 @@ const (
 	persistWriteDeps
 	persistWriteClasses
 	persistWriteCalls
+	persistWriteReads
 	persistWriteTaught
 	persistWriteEdge
 )
@@ -108,10 +110,19 @@ type persistClassSnapshot struct {
 // of everything the store holds, which the database holds once the save
 // commits (next).
 type persistStateSnapshot struct {
-	nextResultID          sharedResultID
-	results               []persistResultSnapshot
-	terms                 []persistTermSnapshot
-	classes               []persistClassSnapshot
+	nextResultID sharedResultID
+	results      []persistResultSnapshot
+	terms        []persistTermSnapshot
+	classes      []persistClassSnapshot
+	// readTerms, readPlans and readSlots are the read index a save writes
+	// (assembleReads), and what the database holds of it that the store no
+	// longer keeps.
+	readTerms             []persistReadTermSnapshot
+	readPlans             []persistdb.MirrorReadPlan
+	readSlots             []persistdb.MirrorReadPlanSlot
+	goneReadTerms         []int64
+	goneReadPlans         []string
+	goneReadSlots         []persistReadSlotKey
 	goneResults           []int64
 	goneTerms             []int64
 	goneClasses           []int64

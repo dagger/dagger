@@ -37,6 +37,8 @@ func WorkspaceToContext(ctx context.Context, ws dagql.ObjectResult[*Workspace]) 
 // existing way (an Env, or the module source).
 func WorkspaceFromContext(ctx context.Context) (dagql.ObjectResult[*Workspace], bool) {
 	if ws, ok := ctx.Value(workspaceContextKey{}).(dagql.ObjectResult[*Workspace]); ok && ws.Self() != nil {
+		// the workspace the caller runs at is the commit's
+		dagql.MarkAmbientRevision(ctx)
 		return ws, true
 	}
 	return dagql.ObjectResult[*Workspace]{}, false
