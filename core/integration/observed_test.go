@@ -88,8 +88,14 @@ func (ObservedSuite) TestOnlyAnExecReadsTheMount(ctx context.Context, t *testctx
 // An exec takes the result of an earlier one that differs from it only in its
 // observed directories, when what that run read holds in them, and runs
 // otherwise.
+//
+// The test relies on the record of four of its execs: first, second, through
+// and after, which an exec that differs only in what the run did not read takes
+// the result of. Where the engine reports one of them as observed incompletely
+// it has no record, so the test starts again (see observationSink.settle).
 func (ObservedSuite) TestExecReusedWhileWhatItReadHolds(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
+	c, traces := connectWithTrace(ctx, t)
+	sink := observationSinkOf(traces, c)
 	query := sdkcore.NewQuery(c)
 	src := query.Directory().
 		WithNewFile("read", "one").
@@ -99,98 +105,122 @@ func (ObservedSuite) TestExecReusedWhileWhatItReadHolds(ctx context.Context, t *
 		WithNewFile("other/a", "")
 	// The output is random, so two equal outputs are one run's.
 	const script = `cat /src/read; ls /src/listed; test -e /src/missing; cat; head -c 16 /dev/urandom | od -An -tx1; exit "$0"`
-	base := query.Container().From(alpineImage).WithEnvVariable("ONCE", rand.Text())
-	run := func(src *sdkcore.Directory, exit int) string {
-		out, err := base.
-			WithMountedObservedDirectory("/src", src.Observed()).
-			WithExec([]string{"sh", "-c", script, strconv.Itoa(exit)}, sdkcore.ContainerWithExecOpts{
-				RedirectStdin: "/src/stdin",
-				Expect:        sdkcore.ReturnTypeAny,
-			}).
-			Stdout(ctx)
+	sink.settle(ctx, t, func(a *observationAttempt) bool {
+		base := query.Container().From(alpineImage).WithEnvVariable("ONCE", a.nonce)
+		run := func(src *sdkcore.Directory, exit int) string {
+			out, err := base.
+				WithMountedObservedDirectory("/src", src.Observed()).
+				WithExec([]string{"sh", "-c", script, strconv.Itoa(exit)}, sdkcore.ContainerWithExecOpts{
+					RedirectStdin: "/src/stdin",
+					Expect:        sdkcore.ReturnTypeAny,
+				}).
+				Stdout(ctx)
+			require.NoError(t, err)
+			return out
+		}
+
+		first := run(src, 0)
+		if !a.complete() {
+			return false
+		}
+		require.Equal(t, first, run(src.WithNewFile("unread", "two"), 0), "an unread file")
+		require.Equal(t, first, run(src.WithNewFile("other/b", ""), 0), "a new name in a directory it didn't list")
+		require.Equal(t, first, run(src.WithoutFile("unread"), 0), "an unread file gone")
+
+		require.NotEqual(t, first, run(src.WithNewFile("stdin", "two"), 0), "its standard input")
+		require.NotEqual(t, first, run(src.WithNewFile("listed/b", ""), 0), "a directory it listed")
+		require.NotEqual(t, first, run(src.WithNewFile("missing", ""), 0), "a name it found missing")
+		// A file written over keeps its mode, so it is removed first.
+		require.NotEqual(t, first, run(src.WithoutFile("read").WithNewFile("read", "one", sdkcore.DirectoryWithNewFileOpts{Permissions: 0o755}), 0), "a read file's mode")
+		a.skip()
+		second := run(src.WithNewFile("read", "two"), 0)
+		if !a.complete() {
+			return false
+		}
+		require.NotEqual(t, first, second, "a read file")
+		require.Equal(t, second, run(src.WithNewFile("read", "two").WithNewFile("unread", "two"), 0), "the newer run's result")
+
+		// The mount follows a link on the way to the directory selected, and the
+		// run reads where it leads.
+		linked := func(read, unread string) *sdkcore.Directory {
+			return query.Directory().
+				WithNewFile("real/sub/read", read).
+				WithNewFile("real/sub/unread", unread).
+				WithNewFile("real/sub/stdin", "").
+				WithNewFile("real/sub/listed/a", "").
+				WithSymlink("real", "link").
+				Directory("link/sub")
+		}
+		through := run(linked("one", "one"), 0)
+		if !a.complete() {
+			return false
+		}
+		require.Equal(t, through, run(linked("one", "two"), 0), "an unread file behind a link")
+		require.Contains(t, run(linked("two", "one"), 0), "two", "a read file behind a link")
+
+		// A run that failed is never taken.
+		failed := run(src, 3)
+		require.NotEqual(t, failed, run(src.WithNewFile("unread", "two"), 3))
+
+		// While a service of the session runs, a run may be told what it didn't
+		// read, so its result is not taken for another, and neither is that of a
+		// run from before it.
+		quiet := src.WithNewFile("stdin", "quiet")
+		before := run(quiet, 0)
+		listening, err := query.Container().From(alpineImage).
+			WithEnvVariable("ONCE", rand.Text()).
+			WithExposedPort(8080).
+			AsService(sdkcore.ContainerAsServiceOpts{Args: []string{"sh", "-c", "while true; do nc -l -p 8080 </dev/null; done"}}).
+			Start(ctx)
 		require.NoError(t, err)
-		return out
-	}
+		require.NotEqual(t, before, run(quiet.WithNewFile("unread", "two"), 0), "a run from before the service")
+		third := src.WithNewFile("stdin", "three")
+		beside := run(third, 0)
+		require.NotEqual(t, beside, run(third.WithNewFile("unread", "two"), 0), "beside a service")
 
-	first := run(src, 0)
-	require.Equal(t, first, run(src.WithNewFile("unread", "two"), 0), "an unread file")
-	require.Equal(t, first, run(src.WithNewFile("other/b", ""), 0), "a new name in a directory it didn't list")
-	require.Equal(t, first, run(src.WithoutFile("unread"), 0), "an unread file gone")
-
-	require.NotEqual(t, first, run(src.WithNewFile("stdin", "two"), 0), "its standard input")
-	require.NotEqual(t, first, run(src.WithNewFile("listed/b", ""), 0), "a directory it listed")
-	require.NotEqual(t, first, run(src.WithNewFile("missing", ""), 0), "a name it found missing")
-	// A file written over keeps its mode, so it is removed first.
-	require.NotEqual(t, first, run(src.WithoutFile("read").WithNewFile("read", "one", sdkcore.DirectoryWithNewFileOpts{Permissions: 0o755}), 0), "a read file's mode")
-	second := run(src.WithNewFile("read", "two"), 0)
-	require.NotEqual(t, first, second, "a read file")
-	require.Equal(t, second, run(src.WithNewFile("read", "two").WithNewFile("unread", "two"), 0), "the newer run's result")
-
-	// The mount follows a link on the way to the directory selected, and the
-	// run reads where it leads.
-	linked := func(read, unread string) *sdkcore.Directory {
-		return query.Directory().
-			WithNewFile("real/sub/read", read).
-			WithNewFile("real/sub/unread", unread).
-			WithNewFile("real/sub/stdin", "").
-			WithNewFile("real/sub/listed/a", "").
-			WithSymlink("real", "link").
-			Directory("link/sub")
-	}
-	through := run(linked("one", "one"), 0)
-	require.Equal(t, through, run(linked("one", "two"), 0), "an unread file behind a link")
-	require.Contains(t, run(linked("two", "one"), 0), "two", "a read file behind a link")
-
-	// A run that failed is never taken.
-	failed := run(src, 3)
-	require.NotEqual(t, failed, run(src.WithNewFile("unread", "two"), 3))
-
-	// While a service of the session runs, a run may be told what it didn't
-	// read, so its result is not taken for another, and neither is that of a
-	// run from before it.
-	quiet := src.WithNewFile("stdin", "quiet")
-	before := run(quiet, 0)
-	listening, err := query.Container().From(alpineImage).
-		WithEnvVariable("ONCE", rand.Text()).
-		WithExposedPort(8080).
-		AsService(sdkcore.ContainerAsServiceOpts{Args: []string{"sh", "-c", "while true; do nc -l -p 8080 </dev/null; done"}}).
-		Start(ctx)
-	require.NoError(t, err)
-	require.NotEqual(t, before, run(quiet.WithNewFile("unread", "two"), 0), "a run from before the service")
-	third := src.WithNewFile("stdin", "three")
-	beside := run(third, 0)
-	require.NotEqual(t, beside, run(third.WithNewFile("unread", "two"), 0), "beside a service")
-
-	_, err = listening.Stop(ctx, sdkcore.ServiceStopOpts{Kill: true})
-	require.NoError(t, err)
-	fourth := src.WithNewFile("stdin", "four")
-	after := run(fourth, 0)
-	require.Equal(t, after, run(fourth.WithNewFile("unread", "two"), 0), "once the service is gone")
+		_, err = listening.Stop(ctx, sdkcore.ServiceStopOpts{Kill: true})
+		require.NoError(t, err)
+		fourth := src.WithNewFile("stdin", "four")
+		a.skip()
+		after := run(fourth, 0)
+		if !a.complete() {
+			return false
+		}
+		require.Equal(t, after, run(fourth.WithNewFile("unread", "two"), 0), "once the service is gone")
+		return true
+	})
 }
 
 // What a nested session reads of the mount, the exec's own processes read for
 // it, so it is recorded like any other read.
 func (ObservedSuite) TestNestedSessionReadsAreRecorded(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
+	c, traces := connectWithTrace(ctx, t)
+	sink := observationSinkOf(traces, c)
 	src := sdkcore.NewQuery(c).Directory().
 		WithNewFile("read", "one").
 		WithNewFile("unread", "one")
-	base := daggerCliBase(t, c).WithEnvVariable("ONCE", rand.Text())
-	run := func(src *sdkcore.Directory) string {
-		out, err := base.
-			WithMountedObservedDirectory("/src", src.Observed()).
-			WithExec([]string{"sh", "-c", `dagger query; head -c 16 /dev/urandom | od -An -tx1`}, sdkcore.ContainerWithExecOpts{
-				Stdin: `{host{file(path:"/src/read"){contents}}}`,
-			}).
-			Stdout(ctx)
-		require.NoError(t, err)
-		return out
-	}
+	sink.settle(ctx, t, func(a *observationAttempt) bool {
+		base := daggerCliBase(t, c).WithEnvVariable("ONCE", a.nonce)
+		run := func(src *sdkcore.Directory) string {
+			out, err := base.
+				WithMountedObservedDirectory("/src", src.Observed()).
+				WithExec([]string{"sh", "-c", `dagger query; head -c 16 /dev/urandom | od -An -tx1`}, sdkcore.ContainerWithExecOpts{
+					Stdin: `{host{file(path:"/src/read"){contents}}}`,
+				}).
+				Stdout(ctx)
+			require.NoError(t, err)
+			return out
+		}
 
-	first := run(src)
-	require.Contains(t, first, "one")
-	require.Equal(t, first, run(src.WithNewFile("unread", "two")))
-	require.Contains(t, run(src.WithNewFile("read", "two")), "two")
+		first := run(src)
+		if !a.complete() {
+			return false
+		}
+		require.Contains(t, first, "one")
+		require.Equal(t, first, run(src.WithNewFile("unread", "two")))
+		require.Contains(t, run(src.WithNewFile("read", "two")), "two")
+		return true
+	})
 }
 
 // askerModule is a Dang module whose function runs an exec over an observed

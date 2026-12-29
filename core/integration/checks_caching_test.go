@@ -343,14 +343,17 @@ func (ChecksSuite) TestCheckPlanningFromGitAcrossSessions(ctx context.Context, t
 }
 
 // observedQueryScript reads the file read of the observed directory whose ID is
-// in DATA, as a Dagger client in an exec does.
-const observedQueryScript = `set -e
+// in DATA, as a Dagger client in an exec does. The nonce is in the recipe of its
+// exec, so that the engine runs the exec, and observes it, for this nonce.
+func observedQueryScript(nonce string) string {
+	return `set -e
 auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
-query='{ container { from(address: \"` + alpineImage + `\") { withMountedObservedDirectory(path: \"/src\", source: \"'"$DATA"'\") { withExec(args: [\"cat\", \"/src/read\"]) { stdout } } } } }'
+query='{ container { from(address: \"` + alpineImage + `\") { withEnvVariable(name: \"NONCE\", value: \"` + nonce + `\") { withMountedObservedDirectory(path: \"/src\", source: \"'"$DATA"'\") { withExec(args: [\"cat\", \"/src/read\"]) { stdout } } } } } }'
 wget -qO /out --header "Authorization: Basic $auth" --header 'Content-Type: application/json' \
 	--post-data "{\"query\": \"$query\"}" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"
 grep -q '"stdout"' /out || { cat /out; exit 1; }
 `
+}
 
 // observedCompareScript compares, in a nested Dagger session, the observed
 // directories whose IDs are $DATA and $NONE.
@@ -373,15 +376,17 @@ if grep -q '"error' /out || ! grep -q '__recipeDifferences' /out; then cat /out;
 // Dagger client in a service reads: the first runs the service, and the second
 // takes what a function that asked it answered earlier. Each is checked in a
 // session of its own, as a service running beside a check says nothing of it.
-func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+//
+// The nonce keeps this test's runs, and its record of them, apart from any
+// other's. It is in the recipe of each exec that mounts an observed directory,
+// so that a workspace of a new nonce makes the engine run them, and observe them,
+// again.
+func observedChecksWorkspace(t testing.TB, c *dagger.Client, nonce string) *core.Container {
 	t.Helper()
 	toml := func(name string) string {
 		return "name = \"" + name + "\"\nengineVersion = \"v1.0.2\"\n[runtime]\nsource = \"dang\"\n"
 	}
-	exec := `container.from("` + alpineImage + `").withMountedObservedDirectory("/src", `
-	// The nonce keeps this test's runs, and its record of them, apart from any
-	// other's.
-	nonce := rand.Text()
+	exec := `container.from("` + alpineImage + `").withEnvVariable("NONCE", "` + nonce + `").withMountedObservedDirectory("/src", `
 	runs := `container.from("` + alpineImage + `").withMountedCache("/runs", cacheVolume("observed-` + nonce + `"))`
 	return gitRepoBase(t, c).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
@@ -437,7 +442,7 @@ type Reading {
   pub wrapById(id: String!): String! { "wrapped " + reader.readById(id) }
 }`).
 		WithNewFile("observed/dagger-module.toml", toml("observed")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n[[dependencies]]\nname = \"wrap\"\nsource = \"../wrap\"\n").
-		WithNewFile("observed/query.sh", observedQueryScript).
+		WithNewFile("observed/query.sh", observedQueryScript(nonce)).
 		WithNewFile("observed/compare.sh", observedCompareScript).
 		WithNewFile("observed/main.dang", "# "+nonce+"\n"+`type Observed {
   let data: ObservedDirectory!
@@ -615,53 +620,79 @@ type Reading {
 
 // A check over an observed directory passes without running while what its work
 // read of the directory holds.
+//
+// Each run reuses what the runs before it recorded, so the test needs a record
+// of every exec of the first four. Where the engine reports one as observed
+// incompletely, the test starts again from a workspace of a new nonce (see
+// observationSink.settle). The runs are in nested CLIs, whose telemetry the
+// script sends to the sink.
 func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := observedChecksWorkspace(t, c)
-	// ran runs every check in a new session and returns those whose bodies ran,
-	// once for each time. Each module keeps its own list of those that did.
-	seen := map[string]int{}
-	ran := func(read, unread, other, served string) []string {
-		out, err := base.
-			WithNewFile("input/read", read).
-			WithNewFile("input/unread", unread).
-			WithNewFile("other/value", other).
-			WithNewFile("served/read", served).
-			WithEnvVariable("XDG_STATE_HOME", "/tmp").
-			WithMountedTemp("/tmp").
-			WithEnvVariable("CACHE_BUST", rand.Text()).
-			// A check that fails doesn't stop the count.
-			WithExec([]string{"sh", "-c", `dagger call observed warm >&2 && dagger call asking warm >&2 || exit 1
+	sink := newObservationSink(ctx, t, c)
+	// inputs are the files of the runs: read, unread, other and served.
+	inputs := [][4]string{
+		{"one", "one", "a", "one"},
+		{"one", "one", "b", "one"},
+		{"one", "two", "b", "one"},
+		{"two", "two", "b", "one"},
+		{"two", "two", "b", "two"},
+	}
+	got := make([][]string, len(inputs))
+	sink.settle(ctx, t, func(a *observationAttempt) bool {
+		base := observedChecksWorkspace(t, c, a.nonce).With(sink.bound)
+		// ran runs every check in a new session and returns those whose bodies ran,
+		// once for each time. Each module keeps its own list of those that did.
+		seen := map[string]int{}
+		ran := func(read, unread, other, served string) []string {
+			out, err := base.
+				WithNewFile("input/read", read).
+				WithNewFile("input/unread", unread).
+				WithNewFile("other/value", other).
+				WithNewFile("served/read", served).
+				WithEnvVariable("XDG_STATE_HOME", "/tmp").
+				WithMountedTemp("/tmp").
+				WithEnvVariable("CACHE_BUST", rand.Text()).
+				// A check that fails doesn't stop the count.
+				WithExec([]string{"sh", "-c", sink.exports() + `dagger call observed warm >&2 && dagger call asking warm >&2 || exit 1
 for others in "serving asking" "observed asking" "observed serving"; do
 	set -- $others
 	dagger --progress=report check --skip="dag://?module=$1" --skip="dag://?module=$2" >&2
 done
 for module in observed serving asking; do dagger call $module runs --at=` + rand.Text() + `; echo; done`}, core.ContainerWithExecOpts{
-				DisableDaggerInDagger: true,
-			}).
-			Stdout(ctx)
-		require.NoError(t, err)
-		listed := map[string]int{}
-		for _, name := range strings.Fields(out) {
-			listed[name]++
+					DisableDaggerInDagger: true,
+				}).
+				Stdout(ctx)
+			require.NoError(t, err)
+			listed := map[string]int{}
+			for _, name := range strings.Fields(out) {
+				listed[name]++
+			}
+			var names []string
+			for name, n := range listed {
+				for range n - seen[name] {
+					names = append(names, name)
+				}
+			}
+			seen = listed
+			slices.Sort(names)
+			return names
 		}
-		var names []string
-		for name, n := range listed {
-			for range n - seen[name] {
-				names = append(names, name)
+		for i, input := range inputs {
+			got[i] = ran(input[0], input[1], input[2], input[3])
+			// The last run's records are no one's premise.
+			if i < len(inputs)-1 && !a.complete() {
+				return false
 			}
 		}
-		seen = listed
-		slices.Sort(names)
-		return names
-	}
+		return true
+	})
 
-	assert.Equal(t, []string{"byid", "cached", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "served", "wrapped"}, ran("one", "one", "a", "one"))
+	assert.Equal(t, []string{"byid", "cached", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "served", "wrapped"}, got[0])
 	// Only inner takes other. The function it calls takes the same data, so it
 	// doesn't run again, and inner keeps what it had read.
-	assert.Equal(t, []string{"inner"}, ran("one", "one", "b", "one"))
+	assert.Equal(t, []string{"inner"}, got[1])
 	// A failed exec may have read anything, and so may a comparison.
-	assert.Equal(t, []string{"compared", "rescued"}, ran("one", "two", "b", "one"), "an unread file changed")
-	assert.Equal(t, []string{"byid", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "wrapped"}, ran("two", "two", "b", "one"), "the file read changed")
-	assert.Equal(t, []string{"cached", "served"}, ran("two", "two", "b", "two"), "the file a service read changed")
+	assert.Equal(t, []string{"compared", "rescued"}, got[2], "an unread file changed")
+	assert.Equal(t, []string{"byid", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "wrapped"}, got[3], "the file read changed")
+	assert.Equal(t, []string{"cached", "served"}, got[4], "the file a service read changed")
 }

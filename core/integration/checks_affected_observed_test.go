@@ -22,7 +22,9 @@ import (
 // rescued has a complete record of what it read of the observed directory other,
 // and none of what it read of data. data is a filtered copy of the workspace's
 // root, so that a synced one and the engine's own of the same files are one.
-func observedReaderWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+// The nonce is in the recipe of each exec, so that the engine runs them for this
+// workspace, and observes them again, instead of taking the results of another.
+func observedReaderWorkspace(t testing.TB, c *dagger.Client, nonce string) *core.Container {
 	t.Helper()
 	return affectedWorkspace(t, c).
 		WithNewFile("dagger.toml", `[modules.reader]
@@ -40,6 +42,7 @@ source = "./reader-module"
   """The run that reads one file of the data, which its caller has made."""
   pub reading: Container! {
     container.from("`+alpineImage+`").
+      withEnvVariable("NONCE", "`+nonce+`").
       withMountedObservedDirectory("/src", data).
       withExec(["sh", "-c", "cat /src/data/read >/out; echo /src/data/listed/* >>/out"])
   }
@@ -58,6 +61,7 @@ source = "./reader-module"
   """Passes though its run failed, which may have read anything."""
   pub rescued: Void @check {
     container.from("`+alpineImage+`").
+      withEnvVariable("NONCE", "`+nonce+`").
       withMountedObservedDirectory("/other", other).
       withExec(["cat", "/other/read"]).
       sync
@@ -81,10 +85,19 @@ source = "./reader-module"
 
 // A check over an observed directory is affected only by what a run of it read.
 // The run is `dagger check` of the synced checkout, and --uncommitted compares
-// two checkouts the engine makes.
+// two checkouts the engine makes. The test needs a record of every exec of the
+// run, so it makes the run again where the engine reports one as observed
+// incompletely (see observationSink.settle).
 func (ChecksAffectedSuite) TestObservedReads(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	ran := observedReaderWorkspace(t, c).With(daggerNonNestedExec("check"))
+	sink := newObservationSink(ctx, t, c)
+	var ran *core.Container
+	sink.settle(ctx, t, func(a *observationAttempt) bool {
+		ran = observedReaderWorkspace(t, c, a.nonce).With(sink.cli(core.ReturnTypeSuccess, "check"))
+		_, err := ran.Sync(ctx)
+		require.NoError(t, err)
+		return a.complete()
+	})
 	row := func(out, description string) string {
 		for line := range strings.Lines(out) {
 			if strings.Contains(line, description) {
@@ -143,9 +156,12 @@ func (ChecksAffectedSuite) TestBatchArgumentNotAffected(ctx context.Context, t *
 // The dependency reads config.txt with a +defaultPath argument. A check that
 // reads only the observed directory is the control, and is not affected. An edit
 // of config.txt alone changes no call of either check, so no listing sees it, as
-// before records.
+// before records. The test needs a record of every exec of the run, so it makes
+// the run again where the engine reports one as observed incompletely (see
+// observationSink.settle).
 func (ChecksAffectedSuite) TestObservedReadsOfDependencyContext(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
+	sink := newObservationSink(ctx, t, c)
 	toml := func(name string) string {
 		return "name = \"" + name + "\"\nengineVersion = \"v1.0.2\"\n[runtime]\nsource = \"dang\"\n"
 	}
@@ -153,14 +169,16 @@ func (ChecksAffectedSuite) TestObservedReadsOfDependencyContext(ctx context.Cont
 		viaDefault = "Reads data and a default path."
 		plain      = "Reads data alone."
 	)
-	ran := affectedWorkspace(t, c).
-		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
-		WithNewFile("stamp-module/dagger-module.toml", toml("stamp")).
-		WithNewFile("stamp-module/main.dang", `type Stamp {
+	var ran *core.Container
+	sink.settle(ctx, t, func(a *observationAttempt) bool {
+		ran = affectedWorkspace(t, c).
+			WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
+			WithNewFile("stamp-module/dagger-module.toml", toml("stamp")).
+			WithNewFile("stamp-module/main.dang", `type Stamp {
   pub read(config: File! @defaultPath(path: "/config.txt")): String! { config.contents }
 }`).
-		WithNewFile("reader-module/dagger-module.toml", toml("reader")+"[[dependencies]]\nname = \"stamp\"\nsource = \"../stamp-module\"\n").
-		WithNewFile("reader-module/main.dang", `type Reader {
+			WithNewFile("reader-module/dagger-module.toml", toml("reader")+"[[dependencies]]\nname = \"stamp\"\nsource = \"../stamp-module\"\n").
+			WithNewFile("reader-module/main.dang", `type Reader {
   let data: ObservedDirectory!
   new(ws: Workspace!) {
     self.data = ws.directory("data").observed
@@ -169,6 +187,7 @@ func (ChecksAffectedSuite) TestObservedReadsOfDependencyContext(ctx context.Cont
   """`+viaDefault+`"""
   pub viaDefault: Void @check {
     container.from("`+alpineImage+`").
+      withEnvVariable("NONCE", "`+a.nonce+`").
       withMountedObservedDirectory("/src", data).
       withExec(["cat", "/src/read"]).
       withExec(["test", stamp.read, "=", "live"]).
@@ -178,18 +197,23 @@ func (ChecksAffectedSuite) TestObservedReadsOfDependencyContext(ctx context.Cont
   """`+plain+`"""
   pub plain: Void @check {
     container.from("`+alpineImage+`").
+      withEnvVariable("NONCE", "`+a.nonce+`").
       withMountedObservedDirectory("/src", data).
       withExec(["cat", "/src/read"]).
       sync
     null
   }
 }`).
-		WithNewFile("data/read", "one").
-		WithNewFile("data/unread", "one").
-		WithNewFile("config.txt", "live").
-		WithExec([]string{"git", "add", "."}).
-		WithExec([]string{"git", "commit", "-m", "reader"}).
-		With(daggerNonNestedExec("check"))
+			WithNewFile("data/read", "one").
+			WithNewFile("data/unread", "one").
+			WithNewFile("config.txt", "live").
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "reader"}).
+			With(sink.cli(core.ReturnTypeSuccess, "check"))
+		_, err := ran.Sync(ctx)
+		require.NoError(t, err)
+		return a.complete()
+	})
 	row := func(out, description string) string {
 		for line := range strings.Lines(out) {
 			if strings.Contains(line, description) {

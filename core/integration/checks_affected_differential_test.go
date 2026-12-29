@@ -27,16 +27,24 @@ import (
 
 // diffChecks are the checks the edits are judged by, as `dagger check` names
 // them in its report and as it selects them.
-var diffChecks = []string{"Probe.chkRead", "Probe.chkList", "Probe.chkMode", "Probe.chkLink", "Probe.chkCtl", "App.verifyApp"}
+var diffChecks = []string{"Probe.chkRead", "Probe.chkList", "Probe.chkMode", "Probe.chkLink", "Probe.chkCtl", "Probe.chkMany", "App.verifyApp"}
 
 // diffPins are the two checks that share a cache volume. The first fills it
 // from a file the second does not read, so the second is run after the first.
 var diffPins = []string{"Probe.pinFill", "Probe.pinUse"}
 
 // diffCounted are the checks whose runs the module's log counts.
-var diffCounted = []string{"Probe.chkRead", "Probe.chkList", "Probe.chkMode", "Probe.chkLink", "Probe.chkCtl", "Probe.pinFill", "Probe.pinUse"}
+var diffCounted = []string{"Probe.chkRead", "Probe.chkList", "Probe.chkMode", "Probe.chkLink", "Probe.chkCtl", "Probe.chkMany", "Probe.pinFill", "Probe.pinUse"}
 
-var diffSelect = []string{"dag://#Probe.chkRead", "dag://#Probe.chkList", "dag://#Probe.chkMode", "dag://#Probe.chkLink", "dag://#Probe.chkCtl", "dag://#App.verifyApp"}
+// diffKnown are the checks that an exec of the test can run under.
+var diffKnown = append(slices.Clone(diffChecks), diffPins...)
+
+var diffSelect = []string{"dag://#Probe.chkRead", "dag://#Probe.chkList", "dag://#Probe.chkMode", "dag://#Probe.chkLink", "dag://#Probe.chkCtl", "dag://#Probe.chkMany", "dag://#App.verifyApp"}
+
+// diffAlways is the check whose exec the engine always observes incompletely, so
+// that it never has a record of what the exec read. Any change of what the
+// exec's mount holds runs it again, and the listing names it.
+const diffAlways = "Probe.chkMany"
 
 // diffEdit is one edit of the base workspace, and what it must do to the checks.
 type diffEdit struct {
@@ -44,7 +52,10 @@ type diffEdit struct {
 	apply func(*core.Container) *core.Container
 	// affects are the checks whose runs the edit changes: they are listed, and
 	// they run again. No other check is listed, and no other of the probe
-	// module's, whose runs the test counts, runs again. The body of
+	// module's, whose runs the test counts, runs again, unless the engine has
+	// reported an exec of it as observed incompletely: no record says what such
+	// an exec read, so any change of its mount runs it again. diffAlways is one
+	// whatever the kernel does, so every edit of the data affects it. The body of
 	// App.verifyApp is judged by its verdict and the listing only.
 	affects []string
 	// flips are the checks whose verdict the edit changes.
@@ -58,8 +69,10 @@ type diffEdit struct {
 
 // diffProbeModule has one check for each way a run reads an observed
 // directory, each of which fails when what it reads is no longer what the base
-// holds. chkCtl reads a directory no edit touches. Each check records its run
-// in a cache volume of the test's own, so a rerun shows.
+// holds. chkCtl reads a directory no edit touches. chkMany reads a file after
+// it looks up more names than one observation records, so the engine has no
+// record of it (diffAlways). Each check records its run in a cache volume of the
+// test's own, so a rerun shows.
 func diffProbeModule(nonce string) string {
 	exec := `container.from("` + alpineImage + `").withMountedObservedDirectory(`
 	runs := `container.from("` + alpineImage + `").withMountedCache("/runs", cacheVolume("differential-` + nonce + `"))`
@@ -106,6 +119,13 @@ type Probe {
   pub chkCtl: Void @check {
     record("chkCtl")
     ` + exec + `"/other", other).withExec(["sh", "-c", "cat /other/read | grep -qx one"]).sync
+    null
+  }
+
+  """Looks up more names than one observation records, then reads a file."""
+  pub chkMany: Void @check {
+    record("chkMany")
+    run(": ` + nonce + `; ` + manyLookups("/src/data") + `; cat /src/data/read | grep -qx one").sync
     null
   }
 
@@ -177,11 +197,16 @@ source = "./probe-module"
 
 // diffCLI runs the dagger CLI, once for each container, and expects it to exit
 // as expect says. The checks under test may fail, so their runs take any exit;
-// a listing and a read of the log must succeed.
-func diffCLI(expect core.ReturnType, args ...string) core.WithContainerFunc {
+// a listing and a read of the log must succeed. A sink, where there is one,
+// receives the telemetry of the run, which says which execs the engine observed
+// incompletely.
+func diffCLI(sink *observationSink, expect core.ReturnType, args ...string) core.WithContainerFunc {
 	return func(ctr *core.Container) *core.Container {
+		ctr = ctr.WithEnvVariable("CACHE_BUST", rand.Text())
+		if sink != nil {
+			return ctr.With(sink.cli(expect, append([]string{"--progress=report"}, args...)...))
+		}
 		return ctr.
-			WithEnvVariable("CACHE_BUST", rand.Text()).
 			WithEnvVariable("XDG_STATE_HOME", "/tmp").
 			WithMountedTemp("/tmp").
 			WithExec(append([]string{"dagger", "--progress=report"}, args...), core.ContainerWithExecOpts{
@@ -212,7 +237,7 @@ func diffVerdicts(out string) map[string]bool {
 // diffRuns counts, for each check, the runs of its body that the module's log
 // holds.
 func diffRuns(ctx context.Context, ctr *core.Container) (map[string]int, error) {
-	out, err := ctr.With(diffCLI(core.ReturnTypeSuccess, "call", "probe", "runs", "--at="+rand.Text())).Stdout(ctx)
+	out, err := ctr.With(diffCLI(nil, core.ReturnTypeSuccess, "call", "probe", "runs", "--at="+rand.Text())).Stdout(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -226,8 +251,8 @@ func diffRuns(ctx context.Context, ctr *core.Container) (map[string]int, error) 
 // diffRun runs the checks of ctr on its engine: the checks that read an
 // observed directory, then the two that share a cache volume, one after the
 // other. It returns their verdicts, the container after the last run, and what
-// the runs said.
-func diffRun(ctx context.Context, ctr *core.Container) (map[string]bool, *core.Container, string, error) {
+// the runs said. The sink, if any, receives their telemetry.
+func diffRun(ctx context.Context, ctr *core.Container, sink *observationSink) (map[string]bool, *core.Container, string, error) {
 	verdicts := map[string]bool{}
 	var said strings.Builder
 	for _, run := range []struct{ selected, reported []string }{
@@ -235,7 +260,7 @@ func diffRun(ctx context.Context, ctr *core.Container) (map[string]bool, *core.C
 		{[]string{"dag://#Probe.pinFill"}, []string{"Probe.pinFill"}},
 		{[]string{"dag://#Probe.pinUse"}, []string{"Probe.pinUse"}},
 	} {
-		ctr = ctr.With(diffCLI(core.ReturnTypeAny, append([]string{"check"}, run.selected...)...))
+		ctr = ctr.With(diffCLI(sink, core.ReturnTypeAny, append([]string{"check"}, run.selected...)...))
 		out, err := ctr.CombinedOutput(ctx)
 		if err != nil {
 			return nil, nil, "", err
@@ -266,7 +291,9 @@ func diffFresh(ctx context.Context, t testing.TB, c *dagger.Client, nonce string
 			WithServiceBinding("dev-engine", svc).
 			WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", endpoint)
 	})
-	verdicts, _, _, err := diffRun(ctx, edit.apply(ctr))
+	// An engine that has not seen the workspace has no records to take, so
+	// which of its execs it observed incompletely is no matter.
+	verdicts, _, _, err := diffRun(ctx, edit.apply(ctr), nil)
 	return verdicts, err
 }
 
@@ -279,6 +306,14 @@ func diffFresh(ctx context.Context, t testing.TB, c *dagger.Client, nonce string
 // own for each edit, side by side. Besides what a run must agree with, the test
 // pins a documented limit of withMountedObservedDirectory: a cache volume that
 // one check filled from a file another does not read.
+//
+// The engine can observe an exec incompletely (see observed_incomplete_test.go),
+// and it keeps no record of what such an exec read. The runs on that engine send
+// their telemetry to a sink, which tells which checks' execs were reported. An
+// edit may list, and run again, a check that it does not affect only if the
+// engine has reported an exec of that check as observed incompletely before. So
+// an over-selection of any other check still fails the test. chkMany is one
+// whatever the kernel does, which also shows that the reports arrive.
 func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	nonce := rand.Text()
@@ -286,13 +321,13 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 		{
 			name:    "a file a check reads changes",
 			apply:   func(ctr *core.Container) *core.Container { return ctr.WithNewFile("data/read", "two") },
-			affects: []string{"Probe.chkRead", "Probe.pinUse"},
-			flips:   []string{"Probe.chkRead"},
+			affects: []string{"Probe.chkRead", "Probe.pinUse", diffAlways},
+			flips:   []string{"Probe.chkRead", diffAlways},
 		},
 		{
 			name:    "a file appears in a directory a check lists",
 			apply:   func(ctr *core.Container) *core.Container { return ctr.WithNewFile("data/listed/two", "two") },
-			affects: []string{"Probe.chkList"},
+			affects: []string{"Probe.chkList", diffAlways},
 			flips:   []string{"Probe.chkList"},
 		},
 		{
@@ -300,7 +335,7 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 			apply: func(ctr *core.Container) *core.Container {
 				return ctr.WithExec([]string{"chmod", "755", "data/script"})
 			},
-			affects: []string{"Probe.chkMode"},
+			affects: []string{"Probe.chkMode", diffAlways},
 			flips:   []string{"Probe.chkMode"},
 		},
 		{
@@ -308,7 +343,7 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 			apply: func(ctr *core.Container) *core.Container {
 				return ctr.WithExec([]string{"ln", "-sfn", "unread", "data/ln"})
 			},
-			affects: []string{"Probe.chkLink"},
+			affects: []string{"Probe.chkLink", diffAlways},
 			flips:   []string{"Probe.chkLink"},
 		},
 		{
@@ -322,7 +357,7 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 			// pinUse reads without reading data/unread: a documented limit.
 			name:    "a file that fills a cache volume is edited",
 			apply:   func(ctr *core.Container) *core.Container { return ctr.WithNewFile("data/unread", "two") },
-			affects: []string{"Probe.pinFill"},
+			affects: []string{"Probe.pinFill", diffAlways},
 			limits:  []string{"Probe.pinUse"},
 		},
 		{
@@ -350,8 +385,24 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 		}()
 	}
 
-	// The run that reuses what it can: one engine, which has run the base.
-	base, ran, baseOut, err := diffRun(ctx, diffWorkspace(t, c, nonce, nonNestedDevEngine(c)))
+	// The run that reuses what it can: one engine, which has run the base. The
+	// engine reports the execs of the checks that it observes incompletely,
+	// which no record then says what they read of, to the sink.
+	sink := newObservationSink(ctx, t, c)
+	reported := map[string]bool{}
+	// excuse notes the checks whose execs the engine has reported since the last
+	// call, and returns them. A report that no check of the test explains fails
+	// the test, as no listing could be taken for its effect.
+	excuse := func(label string) []string {
+		var fresh []string
+		for _, exec := range sink.newIncomplete(diffKnown) {
+			require.NotEmpty(t, exec.check, "%s: the engine reported an exec that no check of the test ran as observed incompletely: span %s", label, exec.span)
+			reported[exec.check] = true
+			fresh = append(fresh, exec.check)
+		}
+		return fresh
+	}
+	base, ran, baseOut, err := diffRun(ctx, diffWorkspace(t, c, nonce, nonNestedDevEngine(c)), sink)
 	require.NoError(t, err)
 	t.Logf("base\n%s", baseOut)
 	for _, name := range append(slices.Clone(diffChecks), diffPins...) {
@@ -362,23 +413,37 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 	for _, name := range diffCounted {
 		require.Equal(t, 1, before[name], "the base runs %s once", name)
 	}
+	// The channel works: the one exec that is always observed incompletely is
+	// reported, so that a run which reports nothing means the engine saw nothing
+	// wrong.
+	t.Logf("base: the engine reported as observed incompletely: %v", excuse("base"))
+	require.True(t, reported[diffAlways], "the engine reports the exec of %s, which looks up more names than one observation records, as observed incompletely", diffAlways)
 
 	type incremental struct {
 		listed   map[string]bool
 		verdicts map[string]bool
 		// ran is how many more times each counted check's body ran.
 		ran map[string]int
+		// excused are the checks that the engine had reported as observed
+		// incompletely before the edit was listed. No record says what they read,
+		// so the edit runs them again, whatever it changed of their mounts.
+		excused map[string]bool
 	}
 	got := make([]incremental, len(edits))
 	for i, edit := range edits {
+		got[i].excused = maps.Clone(reported)
+		// diffAlways is judged exactly, as the edits' affects say: it is listed
+		// when the edit changes what its mount holds, and by no other edit.
+		delete(got[i].excused, diffAlways)
 		edited := edit.apply(ran)
-		listing, err := edited.With(diffCLI(core.ReturnTypeSuccess, "check", "-l", "--uncommitted")).Stdout(ctx)
+		listing, err := edited.With(diffCLI(nil, core.ReturnTypeSuccess, "check", "-l", "--uncommitted")).Stdout(ctx)
 		require.NoError(t, err, edit.name)
-		verdicts, checked, out, err := diffRun(ctx, edited)
+		verdicts, checked, out, err := diffRun(ctx, edited, sink)
 		require.NoError(t, err, edit.name)
 		t.Logf("%s\n%s\n%s", edit.name, listing, out)
 		after, err := diffRuns(ctx, checked)
 		require.NoError(t, err, edit.name)
+		t.Logf("%s: the engine reported as observed incompletely: %v", edit.name, excuse(edit.name))
 
 		got[i].listed = map[string]bool{}
 		for _, m := range diffListedRow.FindAllStringSubmatch(diffColor.ReplaceAllString(listing, ""), -1) {
@@ -397,12 +462,16 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 		t.Run(edit.name, func(ctx context.Context, t *testctx.T) {
 			require.NoError(t, freshErr[i])
 			require.NotEmpty(t, fresh[i], "the oracle reports verdicts")
-			require.ElementsMatch(t, edit.affects, slices.Collect(maps.Keys(got[i].listed)), "the listing names the checks the edit affects, and no others")
+			for name := range got[i].listed {
+				require.Contains(t, diffKnown, name, "the listing names only the checks of the test")
+			}
 			for _, name := range append(slices.Clone(diffChecks), diffPins...) {
-				if slices.Contains(edit.limits, name) {
+				if slices.Contains(edit.limits, name) && !got[i].listed[name] {
 					// The documented limit: a pass from before the edit, where a fresh
 					// run fails. If this stops being so, the limit is gone, and the
-					// doc of withMountedObservedDirectory with it.
+					// doc of withMountedObservedDirectory with it. A check that the
+					// edit ran again, as it does one that the engine has no record of,
+					// says what a fresh run says, which the other branch judges.
 					require.True(t, got[i].verdicts[name], "%s passes from its record: the documented limit", name)
 					require.False(t, fresh[i][name], "%s fails on a fresh engine", name)
 				} else {
@@ -412,11 +481,13 @@ func (ChecksAffectedSuite) TestAffectedAgreesWithAFreshRun(ctx context.Context, 
 						require.True(t, got[i].listed[name], "%s changes its verdict, so the listing names it", name)
 					}
 				}
-				want := slices.Contains(edit.affects, name)
-				require.Equal(t, want, got[i].listed[name], "the listing names %s: %v", name, want)
+				// The listing names the checks the edit affects, and no others but
+				// those whose execs the engine reported as observed incompletely.
+				require.Empty(t, listingMismatch(name, slices.Contains(edit.affects, name), got[i].listed[name], got[i].excused[name]))
 				if slices.Contains(diffCounted, name) {
+					// A listed check runs once more, and one that is not listed does not.
 					wantRuns := 0
-					if want {
+					if got[i].listed[name] {
 						wantRuns = 1
 					}
 					require.Equal(t, wantRuns, got[i].ran[name], "%s runs again %d times", name, wantRuns)
