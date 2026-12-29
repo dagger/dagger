@@ -392,7 +392,6 @@ func archiveBuilds(do func(string, map[string]any, any) error, seed, goVersion, 
 					Tool           withID   `json:"tool"`
 					ManifestTool   withID   `json:"manifestTool"`
 					ManifestSource withID   `json:"manifestSource"`
-					Tools          withID   `json:"tools"`
 					HelperBinary   withID   `json:"helperBinary"`
 				} `json:"archiveBuilds"`
 			} `json:"module"`
@@ -418,7 +417,6 @@ func archiveBuilds(do func(string, map[string]any, any) error, seed, goVersion, 
 					tool { id }
 					manifestTool { id }
 					manifestSource { id }
-					tools { id }
 					helperBinary { id }
 				}
 			}
@@ -433,7 +431,7 @@ func archiveBuilds(do func(string, map[string]any, any) error, seed, goVersion, 
 		return nil, errors.New("archive builds: none")
 	}
 	var ids []string
-	for _, list := range [][]withID{got.Builds, got.Downloads, {got.Tool, got.ManifestTool, got.ManifestSource, got.Tools, got.HelperBinary}} {
+	for _, list := range [][]withID{got.Builds, got.Downloads, {got.Tool, got.ManifestTool, got.ManifestSource, got.HelperBinary}} {
 		for _, r := range list {
 			ids = append(ids, r.ID)
 		}
