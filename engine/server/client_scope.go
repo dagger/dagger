@@ -264,6 +264,7 @@ func (srv *Server) registerNestedClientTransportWith(
 		parentClientIDs:           parentIDs,
 		attachablesClientID:       attachablesClientID,
 		attachablesFromExecHelper: fromExecHelper,
+		attachablesFromParent:     hostFromParent,
 		hostServiceProxyClientID:  hostServiceProxyClientID,
 		inertAttachables:          inertAttachables,
 		ownsAttachables:           reg.ownsAttachables,

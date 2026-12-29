@@ -30,6 +30,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	serverresolver "github.com/dagger/dagger/engine/server/resolver"
+	"github.com/dagger/dagger/engine/session/sockets"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
@@ -40,6 +41,11 @@ var _ SchemaResolvers = &containerSchema{}
 
 func (s *containerSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ContainerRegistryAuthProvider](srv).View(serviceEndpointsView))
+	dagql.Fields[*core.ContainerRegistryAuthProvider]{
+		dagql.Func("socket", func(ctx context.Context, p *core.ContainerRegistryAuthProvider, _ struct{}) (dagql.ObjectResult[*core.Socket], error) {
+			return dedicatedProviderSocket(ctx, p.Socket, sockets.RegistryAuth)
+		}).View(serviceEndpointsView).WithInput(dagql.PerCallInput).Doc("The dedicated socket of this host provider. Custom providers cannot expose their underlying socket."),
+	}.Install(srv)
 	dagql.Fields[*core.Query]{
 		dagql.Func("containerRegistryAuthProvider", containerRegistryAuthProvider).
 			View(serviceEndpointsView).

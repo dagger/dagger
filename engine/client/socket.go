@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/session/sockets"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/util/grpcutil"
 	"google.golang.org/grpc"
@@ -19,6 +20,7 @@ import (
 
 type SocketProvider struct {
 	EnableHostNetworkAccess bool
+	Providers               sockets.HostProviders
 }
 
 func (p SocketProvider) Register(server *grpc.Server) {
@@ -31,6 +33,9 @@ func (p SocketProvider) CheckAgent(ctx context.Context, req *sshforward.CheckAge
 	}
 	if req.ID == "" {
 		return nil, status.Errorf(codes.InvalidArgument, "id is not set")
+	}
+	if p.Providers[req.ID] != nil {
+		return &sshforward.CheckAgentResponse{}, nil
 	}
 	u, err := url.Parse(req.ID)
 	if err != nil {
@@ -73,26 +78,9 @@ func (p SocketProvider) forward(stream sshforward.SSH_ForwardAgentServer, acknow
 	if len(v) == 0 || v[0] == "" {
 		return status.Errorf(codes.InvalidArgument, "missing socket url")
 	}
-	connURL, err := url.Parse(v[0])
+	conn, err := p.dial(stream.Context(), v[0])
 	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "invalid socket url %q: %s", v[0], err)
-	}
-
-	var network, addr string
-	switch connURL.Scheme {
-	case "unix":
-		network = "unix"
-		addr = connURL.Path
-	case "tcp", "udp":
-		network = connURL.Scheme
-		addr = connURL.Host
-	default:
-		return status.Errorf(codes.InvalidArgument, "invalid socket url: unsupported scheme %q", connURL.Scheme)
-	}
-
-	conn, err := (&net.Dialer{}).DialContext(stream.Context(), network, addr)
-	if err != nil {
-		return fmt.Errorf("dialer failed: %w", err)
+		return err
 	}
 	if acknowledge {
 		if err := stream.Send(&sshforward.BytesMessage{}); err != nil {
@@ -105,6 +93,34 @@ func (p SocketProvider) forward(stream sshforward.SSH_ForwardAgentServer, acknow
 		return fmt.Errorf("copy failed: %w", err)
 	}
 	return nil
+}
+
+func (p SocketProvider) dial(ctx context.Context, address string) (net.Conn, error) {
+	if register := p.Providers[address]; register != nil {
+		return sockets.DialHostProvider(ctx, register), nil
+	}
+	connURL, err := url.Parse(address)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid socket url %q: %s", address, err)
+	}
+
+	var network, addr string
+	switch connURL.Scheme {
+	case "unix":
+		network = "unix"
+		addr = connURL.Path
+	case "tcp", "udp":
+		network = connURL.Scheme
+		addr = connURL.Host
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "invalid socket url: unsupported scheme %q", connURL.Scheme)
+	}
+
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, fmt.Errorf("dialer failed: %w", err)
+	}
+	return conn, nil
 }
 
 // SocketSessionProxy forwards socket requests to the original client during scale-out.

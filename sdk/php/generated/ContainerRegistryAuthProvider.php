@@ -21,4 +21,13 @@ class ContainerRegistryAuthProvider extends Client\AbstractObject implements Cli
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('id');
         return new \Dagger\Id((string)$this->queryLeaf($leafQueryBuilder, 'id'));
     }
+
+    /**
+     * The dedicated socket of this host provider. Custom providers cannot expose their underlying socket.
+     */
+    public function socket(): Socket
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('socket');
+        return new \Dagger\Socket($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
 }

@@ -41,11 +41,12 @@ type SSHAgentAuthorization struct {
 type SocketKind string
 
 const (
-	SocketKindModule     SocketKind = "module"
-	SocketKindNative     SocketKind = "native"
-	SocketKindSSHHandle  SocketKind = "ssh_handle"
-	SocketKindUnixOpaque SocketKind = "unix_opaque"
-	SocketKindHostIP     SocketKind = "host_ip"
+	SocketKindHostProvider SocketKind = "host_provider"
+	SocketKindModule       SocketKind = "module"
+	SocketKindNative       SocketKind = "native"
+	SocketKindSSHHandle    SocketKind = "ssh_handle"
+	SocketKindUnixOpaque   SocketKind = "unix_opaque"
+	SocketKindHostIP       SocketKind = "host_ip"
 
 	// SocketKindServiceTCP is a TCP port of a service.
 	SocketKindServiceTCP SocketKind = "service_tcp"
