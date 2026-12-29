@@ -405,7 +405,7 @@ public function hello(
 
 ### Optional and default arguments
 
-Dagger arguments are required by default. A PHP default or a nullable type makes an argument optional.
+Dagger arguments are required by default. A PHP default makes an argument optional. Place it after every required argument, because PHP ignores a default written before one.
 
 ```php title="default value"
 #[DaggerFunction]
@@ -417,7 +417,7 @@ public function hello(string $name = 'world'): string
 
 ```php title="optional"
 #[DaggerFunction]
-public function hello(?string $name): string
+public function hello(?string $name = null): string
 {
     if ($name !== null) {
         return "Hello, {$name}";
@@ -427,12 +427,14 @@ public function hello(?string $name): string
 ```
 
 - A PHP default supplies the value of an omitted argument
-- A nullable type with no default (`?string $name`) makes the argument optional and passes `null` when omitted
-- A `Directory` or `File` parameter with `#[DefaultPath]` is also optional. See [Default paths](#default-paths)
+- A nullable type with a `null` default (`?string $name = null`) passes `null` when the argument is omitted
+- A `Directory` or `File` parameter with `#[DefaultPath]` is also optional. A nullable one (`?Directory`) needs no `null` default. See [Default paths](#default-paths)
+
+Write `string $name` when the caller must provide the argument. With a PHP library newer than `v1.0.0`, generation refuses `?string $name` without a default, a nullable argument whose default PHP ignores, and a nullable variadic argument such as `?string ...$names`.
 
 ### Nullability
 
-Use a nullable type (`?Dagger\Secret`, `?Dagger\Container`) when an argument may be absent. In this alternative to the starter, the constructor computes a fallback container. Replace the starter fields and methods with this code.
+Use a nullable type (`?Dagger\Secret`, `?Dagger\Container`) with a `null` default when an argument may be absent. In this alternative to the starter, the constructor computes a fallback container. Replace the starter fields and methods with this code.
 
 ```php
 private Container $ctr;
@@ -1118,7 +1120,7 @@ Import role attributes from `Dagger\Attribute` and add them alongside `#[DaggerF
 | `#[Up]` | `Service` | `dagger start` | start a long-running service |
 | `#[Agent]` | `LLM` | `dagger agent` | give an LLM a task |
 
-Checks, generators and services can require a `Workspace`. Any other argument needs a default, a nullable type or a supported `#[DefaultPath]`. The constructor must also work without caller-supplied arguments. Generators, services and agents need non-null returns.
+Checks, generators and services can require a `Workspace`. Any other argument needs a default or a supported `#[DefaultPath]`. The constructor must also work without caller-supplied arguments. Generators, services and agents need non-null returns.
 
 ### Attributes
 
