@@ -83,10 +83,10 @@ func (r *RustClientDev) WithGraphQLQuery(q *querybuilder.Selection) *RustClientD
 }
 
 // Regenerate the Rust SDK API client.
-func (r *RustClientDev) APIClient() *Changeset { // rust-client-dev (../../main.go:158:1)
+func (r *RustClientDev) APIClient() *Generator { // rust-client-dev (../../main.go:158:1)
 	q := r.query.Select("apiClient")
 
-	return new(Changeset).WithGraphQLQuery(q)
+	return new(Generator).WithGraphQLQuery(q)
 }
 
 // Rust container to develop the Rust SDK, without a Dagger engine

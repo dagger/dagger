@@ -140,6 +140,19 @@ func (r *Query) Address(value string) *core.Address {
 	return r.coreQuery.Address(value)
 }
 
+// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+//
+// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+//
+// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+//
+// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Query) Agent(handle string) *core.Agent {
+	return r.coreQuery.Agent(handle)
+}
+
 // Creates a file from arbitrary binary contents.
 func (r *Query) Blob(name string, contents core.Bytes, opts ...core.BlobOpts) *core.File {
 	return r.coreQuery.Blob(name, contents, opts...)
@@ -165,6 +178,11 @@ func (r *Query) Cloud() *core.Cloud {
 // To pull an image, follow up with the "from" function.
 func (r *Query) Container(opts ...core.ContainerOpts) *core.Container {
 	return r.coreQuery.Container(opts...)
+}
+
+// Use a server on this socket to obtain container registry credentials on demand.
+func (r *Query) ContainerRegistryAuthProvider(socket *core.Socket) *core.ContainerRegistryAuthProvider {
+	return r.coreQuery.ContainerRegistryAuthProvider(socket)
 }
 
 // The FunctionCall context that the SDK caller is currently executing in.
@@ -234,6 +252,11 @@ func (r *Query) Git(url string, opts ...core.GitOpts) *core.GitRepository {
 	return r.coreQuery.Git(url, opts...)
 }
 
+// Use a server on this socket to obtain Git HTTP credentials on demand.
+func (r *Query) GitHTTPAuthProvider(socket *core.Socket) *core.GitHTTPAuthProvider {
+	return r.coreQuery.GitHTTPAuthProvider(socket)
+}
+
 // Returns a file containing an http remote url content.
 func (r *Query) HTTP(url string, opts ...core.HTTPOpts) *core.File {
 	return r.coreQuery.HTTP(url, opts...)
@@ -287,6 +310,19 @@ func (r *Query) Node(ctx context.Context, id core.ID) (core.Node, error) {
 	return r.coreQuery.Node(ctx, id)
 }
 
+// Ask the user a question.
+//
+// Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
+//
+// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
+//
+// A module function that asks is never reused for another call, and neither is what it returns: calls on an object it returns are made again for each call of the function.
+//
+// Experimental: Prompt APIs are likely to change.
+func (r *Query) Prompt(message string, opts ...core.PromptOpts) *core.Prompt {
+	return r.coreQuery.Prompt(message, opts...)
+}
+
 // Load a GraphQL introspection schema for merging.
 func (r *Query) Schema(json core.JSON) *core.Schema {
 	return r.coreQuery.Schema(json)
@@ -304,11 +340,21 @@ func (r *Query) ServeModule(ctx context.Context, address string, opts ...core.Se
 	return r.coreQuery.ServeModule(ctx, address, opts...)
 }
 
+// A service with no endpoints. Add endpoints with Service.withEndpoint.
+func (r *Query) Service() *core.Service {
+	return r.coreQuery.Service()
+}
+
 // Sets a secret given a user defined name to its plaintext and returns the secret.
 //
 // The plaintext value is limited to a size of 128000 bytes.
 func (r *Query) SetSecret(name string, plaintext string) *core.Secret {
 	return r.coreQuery.SetSecret(name, plaintext)
+}
+
+// Allocate a socket listener and return its ID. The SDK registers the server separately.
+func (r *Query) SocketListener(ctx context.Context) (*core.SocketListener, error) {
+	return r.coreQuery.SocketListener(ctx)
 }
 
 // Creates source map metadata.
