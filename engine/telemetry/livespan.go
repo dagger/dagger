@@ -130,13 +130,13 @@ func (counts *SpanQueueCounts) Dropped() int64 {
 }
 
 // LogShutdown logs how many spans the queue dropped, once its processor's
-// shutdown returned shutdownErr. A shutdown that completed drained the queue,
-// so the count is final. One cut short leaves the queue handing spans on in
-// the background, so the count is only of those outstanding.
-func (counts *SpanQueueCounts) LogShutdown(lg *slog.Logger, shutdownErr error) {
+// shutdown returned shutdownErr. A shutdown that finished, even late, drained
+// the queue, so the count is final. One cut short leaves the queue handing
+// spans on in the background, so the count is only of those outstanding.
+func (counts *SpanQueueCounts) LogShutdown(lg *slog.Logger, drained bool, shutdownErr error) {
 	lg = lg.With("queued", counts.Queued())
 	switch dropped := counts.Dropped(); {
-	case shutdownErr != nil:
+	case !drained:
 		lg.Warn("session telemetry span count incomplete", "outstanding", dropped, "error", shutdownErr)
 	case dropped > 0:
 		lg.Warn("session telemetry dropped spans", "dropped", dropped)

@@ -965,7 +965,11 @@ func (client *clientRuntime) shutdownMetrics(ctx context.Context) error {
 // stop and drain every producer and complete cleanup that can emit telemetry.
 // Client metrics shut down first so exporter cleanup telemetry is still
 // accepted by the session trace/log providers before their final flush.
-func (sess *daggerSession) shutdownTelemetry(ctx context.Context) error {
+//
+// ctx is the shutdown's own time limit, which exporting protected spans may
+// overrun (enginetel.ShutdownTracerProvider). stopCtx is the caller's limit,
+// which nothing may; ctx must end when it does.
+func (sess *daggerSession) shutdownTelemetry(ctx, stopCtx context.Context) error {
 	start := time.Now()
 	var errs error
 	var traceDur, logDur, metricDur time.Duration
@@ -980,14 +984,16 @@ func (sess *daggerSession) shutdownTelemetry(ctx context.Context) error {
 		logDur = timedProviderOp(ctx, &errs, sess.loggerProvider.ForceFlush)
 	}
 	if sess.tracerProvider != nil {
+		var drained bool
 		var shutdownErr error
-		traceDur += timedProviderOp(ctx, &shutdownErr, func(ctx context.Context) error {
-			return enginetel.ShutdownTracerProvider(ctx, sess.tracerProvider, sess.spanProcessors...)
+		traceDur += timedProviderOp(ctx, &shutdownErr, func(ctx context.Context) (err error) {
+			drained, err = enginetel.ShutdownTracerProvider(ctx, stopCtx, sess.tracerProvider, sess.spanProcessors...)
+			return err
 		})
 		errs = errors.Join(errs, shutdownErr)
 		// The bounded lane drops spans rather than stall the session; report
 		// how many.
-		sess.spanQueue.LogShutdown(slog.With("sessionID", sess.sessionID), shutdownErr)
+		sess.spanQueue.LogShutdown(slog.With("sessionID", sess.sessionID), drained, shutdownErr)
 		// The protected lane never drops on overflow and its queue is
 		// unbounded; report the most it held, and what it still held when its
 		// shutdown ran out of time.
@@ -1373,7 +1379,7 @@ func (srv *Server) initializeDaggerSession(
 	sess.telemetryPubSub = srv.telemetryPubSub
 	srv.initializeSessionTelemetry(sess, clientMetadata)
 	failureCleanups.Add("shutdown session telemetry", func() error {
-		return sess.shutdownTelemetry(context.Background())
+		return sess.shutdownTelemetry(context.Background(), context.Background())
 	})
 	sess.interactive = clientMetadata.Interactive
 	sess.interactiveCommand = clientMetadata.InteractiveCommand
@@ -1620,7 +1626,7 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 	step = teardown.beginStep("session.shutdownTelemetry")
 	marker = srv.stampSessionComplete(telemetryCtx, sess)
 	srv.wcprofSpanCount.Reap(sess.wcprofTraceID)
-	telemetryErr := sess.shutdownTelemetry(telemetryCtx)
+	telemetryErr := sess.shutdownTelemetry(telemetryCtx, teardownCtx)
 	errs = errors.Join(errs, telemetryErr)
 	archiveErrs = errors.Join(archiveErrs, telemetryErr)
 	errs = errors.Join(errs, srv.finalizeSessionArchive(telemetryCtx, sess, archiveErrs))

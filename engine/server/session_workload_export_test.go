@@ -57,7 +57,7 @@ func TestSessionShutdownKeepsWorkloadExportOpen(t *testing.T) {
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			require.NoError(t, sess.shutdownTelemetry(ctx))
+			require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 		})
 		return sess, engine.ContextWithClientMetadata(t.Context(), md)
 	}
@@ -88,11 +88,11 @@ func TestSessionShutdownKeepsWorkloadExportOpen(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, first.shutdownTelemetry(ctx))
+	require.NoError(t, first.shutdownTelemetry(ctx, ctx))
 
 	emit(second, secondCtx, "second-after-first-shutdown")
 	waitFor("second-after-first-shutdown")
-	require.NoError(t, second.shutdownTelemetry(ctx))
+	require.NoError(t, second.shutdownTelemetry(ctx, ctx))
 	require.NoError(t, workloadExport.Shutdown(ctx))
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()

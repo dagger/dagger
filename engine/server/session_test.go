@@ -1909,7 +1909,7 @@ func TestTelemetryRoutesClientsAndAncestorsExactlyOnce(t *testing.T) {
 	for _, client := range sess.clientRuntimes {
 		srv.initializeClientMetrics(client)
 	}
-	t.Cleanup(func() { require.NoError(t, sess.shutdownTelemetry(context.Background())) })
+	t.Cleanup(func() { require.NoError(t, sess.shutdownTelemetry(context.Background(), context.Background())) })
 
 	emit := func(client *clientRuntime, name string, detached bool) trace.SpanID {
 		ctx := engine.ContextWithClientMetadata(context.Background(), client.clientMetadata)

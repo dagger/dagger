@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"testing"
 	"testing/synctest"
@@ -127,27 +128,39 @@ func startProtectedBacklog(exporter sdktrace.SpanExporter, batches int) (*sdktra
 	return provider, protected, processors
 }
 
-// Protected spans queued when the shutdown's context ends, before the
-// shutdown or during it, are all exported.
+// Protected spans queued when only the shutdown's own context has ended,
+// before the shutdown or during it, are all exported, with an engine deadline
+// yet to come or with none.
 func TestShutdownTracerProviderPastDeadlineExportsProtectedBacklog(t *testing.T) {
 	t.Parallel()
 	const batches = 8
 	const delay = 100 * time.Millisecond
-	for name, timeout := range map[string]time.Duration{
-		"already ended":              -time.Second,
-		"ends during the shutdown":   batches * delay / 2,
-		"ends well after the export": time.Minute,
+	for name, tc := range map[string]struct {
+		timeout        time.Duration
+		engineDeadline time.Duration // 0 for none
+	}{
+		"already ended": {timeout: -time.Second},
+		"already ended, engine deadline yet to come": {timeout: -time.Second, engineDeadline: 2 * batches * delay},
+		"ends during the shutdown":                   {timeout: batches * delay / 2},
+		"ends well after the export":                 {timeout: time.Minute},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				exporter := &slowSpanExporter{delay: delay}
 				provider, protected, processors := startProtectedBacklog(exporter, batches)
-				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				stopCtx := t.Context()
+				if tc.engineDeadline != 0 {
+					var cancel context.CancelFunc
+					stopCtx, cancel = context.WithTimeout(stopCtx, tc.engineDeadline)
+					defer cancel()
+				}
+				ctx, cancel := context.WithTimeout(stopCtx, tc.timeout)
 				defer cancel()
 				start := time.Now()
-				err := ShutdownTracerProvider(ctx, provider, processors...)
-				if timeout < batches*delay {
+				drained, err := ShutdownTracerProvider(ctx, stopCtx, provider, processors...)
+				require.True(t, drained, "it finished, if late")
+				if tc.timeout < batches*delay {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 				} else {
 					require.NoError(t, err)
@@ -183,32 +196,77 @@ func (e *stuckSpanExporter) ExportSpans(ctx context.Context, _ []sdktrace.ReadOn
 
 func (*stuckSpanExporter) Shutdown(context.Context) error { return nil }
 
-// An exporter that never returns holds a shutdown past its deadline up for a
-// bounded time, whether it heeds its context or not. What it didn't take is
+// failingSpanExporter fails every export at once.
+type failingSpanExporter struct{}
+
+func (failingSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error {
+	return errors.New("the store takes no writes")
+}
+func (failingSpanExporter) Shutdown(context.Context) error { return nil }
+
+// An exporter that never takes the spans holds a shutdown past its deadline
+// up for a bounded time, and no longer than the engine's deadline allows,
+// whether it fails, heeds its context or doesn't. What it didn't take is
 // still counted, and the processors are let go of as soon as it has returned.
 func TestShutdownTracerProviderPastDeadlineStuckExporter(t *testing.T) {
 	t.Parallel()
-	for name, tc := range map[string]struct {
-		heedsContext bool
-		bound        time.Duration
+	const (
+		none          = time.Duration(0)
+		passed        = -time.Second
+		duringOverrun = tracerShutdownOverrun / 2
+		duringAbandon = tracerShutdownOverrun + tracerShutdownAbandon/2
+	)
+	for _, tc := range []struct {
+		exporter       string
+		engine         string
+		engineDeadline time.Duration
+		bound          time.Duration
 	}{
-		"heeds its context":   {heedsContext: true, bound: tracerShutdownOverrun},
-		"ignores its context": {bound: tracerShutdownOverrun + tracerShutdownAbandon},
+		{"fails", "has no deadline", none, tracerShutdownOverrun},
+		{"fails", "deadline passed", passed, 0},
+		{"fails", "deadline during the export", duringOverrun, duringOverrun},
+		{"heeds its context", "has no deadline", none, tracerShutdownOverrun},
+		{"heeds its context", "deadline passed", passed, 0},
+		{"heeds its context", "deadline during the export", duringOverrun, duringOverrun},
+		{"ignores its context", "has no deadline", none, tracerShutdownOverrun + tracerShutdownAbandon},
+		{"ignores its context", "deadline passed", passed, 0},
+		{"ignores its context", "deadline during the export", duringOverrun, duringOverrun},
+		{"ignores its context", "deadline after the export is cancelled", duringAbandon, duringAbandon},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.exporter+"/engine "+tc.engine, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				exporter := &stuckSpanExporter{release: make(chan struct{}), heedsContext: tc.heedsContext}
+				release := make(chan struct{})
+				var exporter sdktrace.SpanExporter = failingSpanExporter{}
+				if tc.exporter != "fails" {
+					exporter = &stuckSpanExporter{release: release, heedsContext: tc.exporter == "heeds its context"}
+				}
 				provider, protected, processors := startProtectedBacklog(exporter, 2)
-				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+				// The first export is under way, or has failed.
+				time.Sleep(CallPayloadExportDelay)
+				synctest.Wait()
+				stopCtx := t.Context()
+				if tc.engineDeadline != none {
+					var cancel context.CancelFunc
+					stopCtx, cancel = context.WithDeadline(stopCtx, time.Now().Add(tc.engineDeadline))
+					defer cancel()
+				}
+				ctx, cancel := context.WithDeadline(stopCtx, time.Now().Add(-time.Second))
 				defer cancel()
 				start := time.Now()
-				require.ErrorIs(t, ShutdownTracerProvider(ctx, provider, processors...), context.DeadlineExceeded)
+				drained, err := ShutdownTracerProvider(ctx, stopCtx, provider, processors...)
 				require.Equal(t, tc.bound, time.Since(start))
+				require.False(t, drained)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				if tc.exporter == "ignores its context" && tc.engineDeadline == none {
+					require.ErrorContains(t, err, "did not return")
+				} else {
+					require.NotContains(t, err.Error(), "did not return", "the exporter isn't to blame")
+				}
 				require.Equal(t, 2*LargeSpanExportBatchSize, protected.Held())
 
-				if !tc.heedsContext {
-					close(exporter.release)
+				if tc.exporter == "ignores its context" {
+					close(release)
 				}
 				synctest.Wait()
 				for _, processor := range processors {
@@ -238,7 +296,8 @@ func TestShutdownTracerProviderPastDeadline(t *testing.T) {
 		span.End()
 		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 		defer cancel()
-		require.ErrorIs(t, ShutdownTracerProvider(ctx, provider, processors...), context.DeadlineExceeded)
+		_, err := ShutdownTracerProvider(ctx, t.Context(), provider, processors...)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		return provider, weak.Make(protected)
 	}
 	provider, protected := shutdown()

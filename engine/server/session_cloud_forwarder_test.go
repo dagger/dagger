@@ -750,7 +750,7 @@ func TestSessionCloudForwarderDrainsAfterTeardown(t *testing.T) {
 			require.Less(t, time.Since(start), bound+250*time.Millisecond, "the shutdown waits on the outage for at most one bound")
 
 			start = time.Now()
-			require.NoError(t, sess.shutdownTelemetry(ctx))
+			require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 			require.Less(t, time.Since(start), bound+time.Second, "teardown does not wait on the forwarder")
 			require.True(t, srv.cloudForwarders.KeepSet()[root.clientID], "the store is kept while the forwarder publishes")
 			require.Equal(t, 1, srv.clientDBs.OpenStats().Refs, "the forwarder holds the store open")
@@ -801,7 +801,7 @@ func TestCloudForwarderKeepsStoreFromCollection(t *testing.T) {
 		CloudTelemetryPublisher: engine.CloudTelemetryPublisherEngine,
 	})
 	emitCloudTestTelemetry(t, sess, root)
-	require.NoError(t, sess.shutdownTelemetry(ctx))
+	require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 	// No session keeps the store now; only the forwarder does.
 	age := func() {
 		old := time.Now().Add(-2 * clientdb.CollectGarbageAfter)

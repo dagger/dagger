@@ -126,58 +126,77 @@ func (p *releasedSpanProcessor) Shutdown(ctx context.Context) error {
 const (
 	// tracerShutdownOverrun is how long after its context has ended
 	// ShutdownTracerProvider still lets the processors, all together, export
-	// the spans they hold.
+	// the spans they hold. The engine's stop deadline ends it early.
 	tracerShutdownOverrun = 4 * time.Second
 	// tracerShutdownAbandon is how long after that it waits for an export it
-	// has cancelled to return.
+	// has cancelled to return. The engine's stop deadline ends it early.
 	tracerShutdownAbandon = time.Second
 )
 
-// ShutdownTracerProvider shuts provider and its processors down, and returns
-// an error if that took longer than ctx.
+// ShutdownTracerProvider shuts provider and its processors down. It returns
+// an error if that took longer than ctx, and whether the processors finished
+// exporting what they held, late or not.
 //
-// Spans still queued when ctx ends are not given up on at once: a protected
-// lane discards what it holds when its shutdown runs out of time, and
-// OpenTelemetry's TracerProvider.Shutdown shuts no processor down once its
-// context has ended. So the processors get tracerShutdownOverrun more. Then
-// their exports are cancelled, and the processors that the provider did not
-// get to are shut down here, to stop their workers and let go of them. If an
-// exporter ignores even that, ShutdownTracerProvider returns without it, and
-// the processors are let go of once it returns.
+// ctx is the shutdown's own time limit. stopCtx is the hard limit of what
+// waits for the shutdown: the engine's stop deadline, if it has one. ctx must
+// end when stopCtx does.
+//
+// Spans still queued when only ctx has ended are not given up on at once: a
+// protected lane discards what it holds when its shutdown runs out of time,
+// and OpenTelemetry's TracerProvider.Shutdown shuts no processor down once
+// its context has ended. So the processors get tracerShutdownOverrun more.
+// Then their exports are cancelled, and have tracerShutdownAbandon to return.
+//
+// Once stopCtx has ended, nothing is waited for: the exports are cancelled,
+// and protected spans still queued are lost.
+//
+// Whichever limit ended it, the processors that the provider did not get to
+// are shut down here, to stop their workers and let go of them. If that is
+// still going on when ShutdownTracerProvider returns, it finishes in the
+// background, as soon as the exports in flight have returned.
 //
 // processors are the ones the provider was made with, each from
 // ReleaseSpanProcessor, so that one the provider did shut down is not shut
 // down twice.
-func ShutdownTracerProvider(ctx context.Context, provider *sdktrace.TracerProvider, processors ...sdktrace.SpanProcessor) error {
-	exportCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+func ShutdownTracerProvider(ctx, stopCtx context.Context, provider *sdktrace.TracerProvider, processors ...sdktrace.SpanProcessor) (drained bool, err error) {
+	exportCtx, cancel := context.WithCancel(stopCtx)
 	defer cancel()
-	done := make(chan error, 1)
+	type result struct {
+		drained bool
+		err     error
+	}
+	done := make(chan result, 1)
 	go func() {
 		err := provider.Shutdown(exportCtx)
-		if exportCtx.Err() != nil {
+		drained := exportCtx.Err() == nil
+		if !drained {
 			for _, processor := range processors {
 				err = errors.Join(err, processor.Shutdown(exportCtx))
 			}
 		}
-		done <- err
+		done <- result{drained: drained, err: err}
 	}()
 
 	select {
-	case err := <-done:
-		return errors.Join(err, ctx.Err())
+	case res := <-done:
+		return res.drained, errors.Join(res.err, ctx.Err())
 	case <-ctx.Done():
 	}
 	select {
-	case err := <-done:
-		return errors.Join(err, ctx.Err())
+	case res := <-done:
+		return res.drained, errors.Join(res.err, ctx.Err())
+	case <-stopCtx.Done():
+		return false, ctx.Err()
 	case <-time.After(tracerShutdownOverrun):
 	}
 	cancel()
 	select {
-	case err := <-done:
-		return errors.Join(err, ctx.Err())
+	case res := <-done:
+		return res.drained, errors.Join(res.err, ctx.Err())
+	case <-stopCtx.Done():
+		return false, ctx.Err()
 	case <-time.After(tracerShutdownAbandon):
-		return errors.Join(errors.New("a span exporter did not return when cancelled"), ctx.Err())
+		return false, errors.Join(errors.New("a span exporter did not return when cancelled"), ctx.Err())
 	}
 }
 

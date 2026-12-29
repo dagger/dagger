@@ -2,10 +2,13 @@ package server
 
 import (
 	"context"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dagger/dagger/analytics"
@@ -21,6 +25,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/clientdb"
 	"github.com/dagger/dagger/engine/engineutil"
+	enginetel "github.com/dagger/dagger/engine/telemetry"
 )
 
 // retentionCase is something of a session's that can outlive it: work and
@@ -233,7 +238,7 @@ func TestTeardownPastDeadlinePublishesProtectedSpans(t *testing.T) {
 
 	expired, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 	defer cancelExpired()
-	require.ErrorIs(t, sess.shutdownTelemetry(expired), context.DeadlineExceeded)
+	require.ErrorIs(t, sess.shutdownTelemetry(expired, ctx), context.DeadlineExceeded)
 	require.NoError(t, sess.cloudForwarder.waitReleased(ctx))
 
 	receiver.mu.Lock()
@@ -245,6 +250,124 @@ func TestTeardownPastDeadlinePublishesProtectedSpans(t *testing.T) {
 		}
 	}
 	require.Equal(t, checks, len(ended))
+}
+
+// testSpanExporter exports spans with a function.
+type testSpanExporter func(context.Context, []sdktrace.ReadOnlySpan) error
+
+func (e testSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	return e(ctx, spans)
+}
+func (testSpanExporter) Shutdown(context.Context) error { return nil }
+
+// queueProtectedSpans has a new session of srv's send its spans to exporter,
+// queues protected ones, and returns the session.
+func queueProtectedSpans(t *testing.T, srv *Server, sessionID string, exporter sdktrace.SpanExporter, spans int) *daggerSession {
+	t.Helper()
+	sess, scope := newStrandedTeardownSession(t, srv, sessionID)
+	scope.Lease().Release()
+	if exporter != nil {
+		require.NoError(t, sess.tracerProvider.Shutdown(t.Context()))
+		sess.protectedSpans = enginetel.NewProtectedSpanProcessor(exporter)
+		sess.spanProcessors = []sdktrace.SpanProcessor{enginetel.ReleaseSpanProcessor(sess.protectedSpans)}
+		sess.tracerProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sess.spanProcessors[0]))
+	}
+	md := &engine.ClientMetadata{SessionID: sessionID, ClientID: sess.mainClientCallerID}
+	ctx := engine.ContextWithClientMetadata(t.Context(), md)
+	for range spans {
+		_, span := sess.tracerProvider.Tracer("test").Start(ctx, "queued", trace.WithAttributes(attribute.String(telemetry.CheckNameAttr, "check")))
+		span.End()
+	}
+	return sess
+}
+
+// An engine stop that is already out of time removes its sessions one at a
+// time, and none of them holds it up to export the spans it has queued. The
+// sessions' processors are still let go of.
+func TestGracefulStopPastDeadlineDoesntWaitForSpanExports(t *testing.T) {
+	const sessions = 3
+	stop := func(t *testing.T, srv *Server, exporter sdktrace.SpanExporter, ready func() bool) (providers []*sdktrace.TracerProvider, processors []weak.Pointer[enginetel.ProtectedSpanProcessor]) {
+		srv.wcprofSpanCount = newWcprofSpanCounter()
+		srv.daggerSessions = map[string]*daggerSession{}
+		srv.releasedSessionIDs = map[string]struct{}{}
+		srv.clientDBs = clientdb.NewDBs(t.TempDir())
+		srv.telemetryPubSub = NewPubSub(srv)
+		if exporter == nil {
+			// No store opens any more, so every write fails.
+			require.NoError(t, srv.clientDBs.Close())
+		}
+		for i := range sessions {
+			sess := queueProtectedSpans(t, srv, strconv.Itoa(i), exporter, 100)
+			srv.daggerSessions[sess.sessionID] = sess
+			providers = append(providers, sess.tracerProvider)
+			processors = append(processors, weak.Make(sess.protectedSpans))
+		}
+		require.Eventually(t, ready, 10*time.Second, time.Millisecond)
+
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		start := time.Now()
+		require.ErrorIs(t, srv.GracefulStop(ctx), context.DeadlineExceeded)
+		require.Less(t, time.Since(start), 2*time.Second, "the stop waited for its sessions' span exports")
+		require.Empty(t, srv.daggerSessions)
+		return providers, processors
+	}
+	requireLetGo := func(t *testing.T, providers []*sdktrace.TracerProvider, processors []weak.Pointer[enginetel.ProtectedSpanProcessor]) {
+		require.Len(t, processors, sessions)
+		for _, processor := range processors {
+			requireCollected(t, processor, "session's span processor")
+		}
+		runtime.KeepAlive(providers)
+	}
+
+	t.Run("writes fail", func(t *testing.T) {
+		srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+		providers, processors := stop(t, srv, nil, func() bool { return true })
+		requireLetGo(t, providers, processors)
+	})
+	t.Run("exporter ignores its context", func(t *testing.T) {
+		srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+		release := make(chan struct{})
+		releaseExports := sync.OnceFunc(func() { close(release) })
+		defer releaseExports()
+		var exporting atomic.Int32
+		providers, processors := stop(t, srv, testSpanExporter(func(context.Context, []sdktrace.ReadOnlySpan) error {
+			exporting.Add(1)
+			<-release
+			return nil
+		}), func() bool { return exporting.Load() == sessions })
+		releaseExports()
+		requireLetGo(t, providers, processors)
+	})
+}
+
+// A session that is reaped, with no engine deadline, may overrun its own
+// limit on the telemetry shutdown to deliver the protected spans it queued.
+func TestReapPastTelemetryLimitDeliversProtectedSpans(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newTeardownTestServer(t)
+		srv.clientDBs = clientdb.NewDBs(t.TempDir())
+		srv.telemetryPubSub = NewPubSub(srv)
+		// The store hangs for a second longer than that limit.
+		const hang = 61 * time.Second
+		recovered := make(chan struct{})
+		time.AfterFunc(hang, func() { close(recovered) })
+		var exported atomic.Int64
+		sess := queueProtectedSpans(t, srv, "session", testSpanExporter(func(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+			select {
+			case <-recovered:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			exported.Add(int64(len(spans)))
+			return nil
+		}), 100)
+		start := time.Now()
+		require.ErrorIs(t, srv.removeDaggerSession(t.Context(), sess), context.DeadlineExceeded)
+		require.Equal(t, hang, time.Since(start))
+		require.Zero(t, sess.protectedSpans.Held())
+		require.GreaterOrEqual(t, exported.Load(), int64(100))
+	})
 }
 
 // What a session kept to deliver call payloads is dropped with it, and
@@ -318,7 +441,7 @@ func TestRetiredSessionProvidersStayUsable(t *testing.T) {
 	logger := sess.loggerProvider.Logger("test")
 	tracer := sess.tracerProvider.Tracer("test")
 	_, open := tracer.Start(ctx, "open")
-	require.NoError(t, sess.shutdownTelemetry(ctx))
+	require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 
 	require.NotPanics(t, func() {
 		open.End()

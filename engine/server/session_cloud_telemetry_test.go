@@ -231,7 +231,7 @@ func newCloudTestSession(t *testing.T, srv *Server, md *engine.ClientMetadata) (
 // and its metric queue to publish the rest to Cloud and release.
 func publishRestToCloud(ctx context.Context, t *testing.T, sess *daggerSession) {
 	t.Helper()
-	require.NoError(t, sess.shutdownTelemetry(ctx))
+	require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 	require.NotNil(t, sess.cloudForwarder)
 	require.NoError(t, sess.cloudForwarder.waitReleased(ctx))
 	require.NotNil(t, sess.cloudMetrics)
@@ -413,7 +413,7 @@ func TestSessionWithoutPublisherStaysSilent(t *testing.T) {
 
 			emitCloudTestTelemetry(t, sess, root)
 			sess.flushSessionCloudTelemetry(ctx)
-			require.NoError(t, sess.shutdownTelemetry(ctx))
+			require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 			auths, _, _, _ := receiver.snapshot()
 			require.Empty(t, auths)
 		})
@@ -473,7 +473,7 @@ func TestSessionCloudTelemetryFlushIsBounded(t *testing.T) {
 	require.Contains(t, names, "final-span", "the final span reaches the client's stream")
 
 	start = time.Now()
-	require.NoError(t, sess.shutdownTelemetry(ctx))
+	require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 	require.Less(t, time.Since(start), bound+time.Second, "teardown waits on Cloud for the metric exporter's bound at most")
 	select {
 	case <-sess.cloudForwarder.done:
@@ -554,7 +554,7 @@ func TestScaleOutTelemetryFollowsTheSession(t *testing.T) {
 		CloudAuth: basicCloudAuth("dag_test_token"),
 		CloudURL:  receiver.URL,
 	})
-	t.Cleanup(func() { require.NoError(t, silent.shutdownTelemetry(context.Background())) })
+	t.Cleanup(func() { require.NoError(t, silent.shutdownTelemetry(context.Background(), context.Background())) })
 	params = engineclient.Params{}
 	silent.scaleOutTelemetryParams(silentRoot, &params)
 	require.False(t, params.EngineCloudTelemetry)
@@ -596,7 +596,7 @@ func TestTelemetryStreamsConfirmCloudPublishing(t *testing.T) {
 			sess, root := newCloudTestSession(t, &Server{}, tc.md)
 			// The session's telemetry ends first, as its teardown's does, so
 			// the main client's streams end once drained.
-			require.NoError(t, sess.shutdownTelemetry(context.Background()))
+			require.NoError(t, sess.shutdownTelemetry(context.Background(), context.Background()))
 			shutdownCh := make(chan struct{})
 			close(shutdownCh)
 			root.shutdownCh = shutdownCh
@@ -721,7 +721,7 @@ func TestPostedTelemetryReachesCloudOnce(t *testing.T) {
 			require.Equal(t, 1, clientLogs, "client log delivery")
 			require.Equal(t, 1, clientMetrics, "client metric delivery")
 
-			require.NoError(t, sess.shutdownTelemetry(ctx))
+			require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 			if publishing {
 				require.NoError(t, sess.cloudForwarder.waitReleased(ctx))
 				require.NoError(t, sess.cloudMetrics.waitReleased(ctx))
@@ -1074,7 +1074,7 @@ func TestSessionTeardownDoesNotWaitOnCloudMetrics(t *testing.T) {
 	emitCloudTestTelemetry(t, sess, root)
 
 	start := time.Now()
-	require.NoError(t, sess.shutdownTelemetry(ctx))
+	require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 	require.Less(t, time.Since(start), bound/2, "the session's end waited for Cloud to answer its last metrics")
 	select {
 	case <-sess.telemetryEnded:
@@ -1103,7 +1103,7 @@ func TestEngineStopDeliversLastCloudMetrics(t *testing.T) {
 		CloudTelemetryPublisher: engine.CloudTelemetryPublisherEngine,
 	})
 	emitCloudTestTelemetry(t, sess, root)
-	require.NoError(t, sess.shutdownTelemetry(ctx))
+	require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 
 	// Cloud answers shortly after the engine starts stopping.
 	time.AfterFunc(300*time.Millisecond, receiver.open)
@@ -1249,7 +1249,7 @@ func TestUnreachableCloudURLLeavesTheClientForwarding(t *testing.T) {
 		CloudURL:                unansweredURL(t),
 		CloudTelemetryPublisher: engine.CloudTelemetryPublisherEngine,
 	})
-	t.Cleanup(func() { require.NoError(t, sess.shutdownTelemetry(context.Background())) })
+	t.Cleanup(func() { require.NoError(t, sess.shutdownTelemetry(context.Background(), context.Background())) })
 
 	require.False(t, sess.publishesToCloud())
 	require.Nil(t, sess.cloudForwarder)
