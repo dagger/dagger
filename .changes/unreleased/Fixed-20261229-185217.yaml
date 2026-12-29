@@ -1,0 +1,15 @@
+kind: Fixed
+body: |
+  An upload to the remote cache whose connection drops before any answer is sent again, instead of losing the results that needed it
+
+  The engine reuses its connections to the remote cache's storage. When the
+  other end had dropped one, the upload that took it failed, and the results
+  that needed it did not reach the remote cache. The engine now sends such an
+  upload once more, on a new connection. An upload that times out is not sent
+  again. A failed upload's error says what its connection did, and a redirect
+  answer now fails the upload, where it could count as done with nothing
+  stored.
+time: 2026-12-29T18:52:17Z
+custom:
+    Author: sipsma
+    PR: "15726"
