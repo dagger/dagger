@@ -10,8 +10,8 @@ import (
 )
 
 // An origin says who produced a value. A view's selections are keyed by it, so
-// it must not change when a view wraps the producers, or when only something
-// per session differs under a value whose content is known.
+// it must not change when a view wraps the producers, when a session scopes
+// their cache differently, or when a module object learns a content digest.
 func TestArtifactViewOrigins(t *testing.T) {
 	ctx := t.Context()
 	cache, err := dagql.NewCache(ctx, "", nil, nil)
@@ -21,6 +21,11 @@ func TestArtifactViewOrigins(t *testing.T) {
 	root.Server = server
 	srv := newCoreDagqlServerForTest(t, root)
 	server.dag = srv
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Directory]{Typed: &Directory{}}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*File]{Typed: &File{}}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{Typed: &Workspace{}}))
+	unit := &ModuleObject{TypeDef: NewObjectTypeDef("Unit", "", nil)}
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*ModuleObject]{Typed: unit}))
 	ctx = engine.ContextWithClientMetadata(ContextWithQuery(dagql.ContextWithCache(ctx, cache), root), &engine.ClientMetadata{ClientID: "origin-client", SessionID: "origin-session"})
 
 	// content is the content digest the call's result declares, if any.
@@ -68,6 +73,10 @@ func TestArtifactViewOrigins(t *testing.T) {
 	}
 	argument := func(of dagql.AnyResult) func(*dagql.ResultCall) {
 		return func(frame *dagql.ResultCall) { frame.Args = nested(of) }
+	}
+	// typed makes a call's result one of value's type, whatever it holds.
+	typed := func(value dagql.Typed) func(*dagql.ResultCall) {
+		return func(frame *dagql.ResultCall) { frame.Type = dagql.NewResultCallType(value.Type()) }
 	}
 	implicit := func(of dagql.AnyResult) func(*dagql.ResultCall) {
 		return func(frame *dagql.ResultCall) { frame.ImplicitInputs = nested(of) }
@@ -130,30 +139,49 @@ func TestArtifactViewOrigins(t *testing.T) {
 		}
 	})
 
-	t.Run("calls with a content digest", func(t *testing.T) {
-		golang, other := call("golang"), call("other")
-		// Each session's workspace is a call of its own with no content.
-		first, second := call("currentWorkspace", scope("first")), call("currentWorkspace", scope("second"))
-		packages := func(content string, changes ...func(*dagql.ResultCall)) dagql.AnyResult {
-			return contentCall("packages", content, changes...)
+	t.Run("core objects with a content digest", func(t *testing.T) {
+		// The same tree, reached by calls that name different commits.
+		directory := func(commit, content string) dagql.AnyResult {
+			return contentCall("tree", content, typed(&Directory{}), literal(commit), scope(content))
 		}
-		a := packages("same", receiver(golang), argument(first))
-		b := packages("same", receiver(golang), argument(second))
+		a, b := directory("one", "same"), directory("two", "same")
 		requireDistinctRecipes(a, b)
 		require.Equal(t, originOf(a), originOf(b))
-		require.Equal(t, originOf(call("get", receiver(a), literal("."))), originOf(call("get", receiver(b), literal("."))))
-		// What only scopes the call's cache is no part of who produced it.
-		scoped := packages("same", receiver(golang), argument(second), scope("third"))
-		requireDistinctRecipes(b, scoped)
-		require.Equal(t, originOf(a), originOf(scoped))
+		require.Equal(t, originOf(call("make", argument(a))), originOf(call("make", argument(b))))
+		require.NotEqual(t, originOf(a), originOf(directory("one", "changed")))
+		file := contentCall("file", "same", typed(&File{}))
+		require.NotEqual(t, originOf(a), originOf(file), "a File is not a Directory with its content")
+	})
 
-		for name, different := range map[string]dagql.AnyResult{
-			"content":  packages("changed", receiver(golang), argument(call("currentWorkspace", scope("third")))),
-			"argument": packages("same", receiver(golang), argument(first), literal("tests")),
-			"receiver": packages("same", receiver(other), argument(first)),
-		} {
-			require.NotEqual(t, originOf(a), originOf(different), name)
+	t.Run("module objects and workspaces", func(t *testing.T) {
+		// Their content can follow what a view kept, or name a commit, so they
+		// are identified by their calls.
+		for name, value := range map[string]dagql.Typed{"module object": unit, "workspace": &Workspace{}} {
+			made := func(arg, content string) dagql.AnyResult {
+				return contentCall("made-"+name, content, typed(value), literal(arg), scope(content))
+			}
+			require.Equal(t, originOf(made("one", "all")), originOf(made("one", "some")), name)
+			require.NotEqual(t, originOf(made("one", "same")), originOf(made("two", "same")), name)
 		}
+	})
+
+	t.Run("implicit inputs", func(t *testing.T) {
+		golang := call("golang")
+		first, second := call("currentWorkspace", scope("first")), call("currentWorkspace", scope("second"))
+		require.Equal(t, originOf(first), originOf(second))
+		for name, change := range map[string][2]func(*dagql.ResultCall){
+			"the call's own": {scope("first"), scope("second")},
+			"an argument's":  {argument(first), argument(second)},
+		} {
+			a, b := call("list", receiver(golang), change[0]), call("list", receiver(golang), change[1])
+			requireDistinctRecipes(a, b)
+			require.Equal(t, originOf(a), originOf(b), name)
+		}
+		other := call("other")
+		require.NotEqual(t, originOf(call("list", receiver(golang))), originOf(call("list", receiver(other))))
+		require.NotEqual(t,
+			originOf(call("list", receiver(golang), literal("tests"))),
+			originOf(call("list", receiver(golang), literal("lint"))))
 	})
 
 	t.Run("modules", func(t *testing.T) {
@@ -196,17 +224,5 @@ func TestArtifactViewOrigins(t *testing.T) {
 		require.NotEqual(t, byRecipe(source), originOf(source))
 		view := call(artifactViewField, receiver(source))
 		require.Equal(t, recipeOf(call("get", receiver(source))), byRecipe(call("get", receiver(view))))
-	})
-
-	t.Run("calls without a content digest", func(t *testing.T) {
-		golang := call("golang")
-		first, second := call("currentWorkspace", scope("first")), call("currentWorkspace", scope("second"))
-		require.NotEqual(t, originOf(first), originOf(second))
-		require.NotEqual(t,
-			originOf(call("list", receiver(golang), scope("first"))),
-			originOf(call("list", receiver(golang), scope("second"))))
-		require.NotEqual(t,
-			originOf(call("list", receiver(golang), argument(first))),
-			originOf(call("list", receiver(golang), argument(second))))
 	})
 }

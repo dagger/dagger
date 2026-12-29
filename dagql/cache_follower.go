@@ -41,6 +41,7 @@ func OpenFollowerCache(ctx context.Context, dbPath string, opts ...CacheOption) 
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.nameLocks()
 	if !c.blobBacked {
 		return nil, errors.New("open a follower: the cache has no blob store")
 	}

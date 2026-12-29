@@ -3547,12 +3547,15 @@ type Cache struct {
 	// two calls with the same call+concurrency key will be "single-flighted" (only one will actually run)
 	ongoingCalls map[callConcurrencyKeys]*ongoingCall
 
-	// sharedRunsByRecipe and sharedRunsByTerm index the runs that take callers
+	// sharedRunsByRecipe and sharedRunsBySelf index the runs that take callers
 	// of other sessions (indexSharedRunLocked), by the recipe digest and by the
-	// term digest of their call, under callsMu. A run is in them while it takes
-	// joins, and leaves them when it ends or fails (retireOngoingCallLocked).
+	// self digest of their call, under callsMu. A recipe digest names one run,
+	// and a self digest, which is the call's field and arguments without the
+	// results it takes as inputs, the runs of all the receivers and inputs it is
+	// called on, oldest first. A run is in them while it takes joins, and leaves
+	// them when it ends or fails (retireOngoingCallLocked).
 	sharedRunsByRecipe map[digest.Digest]*ongoingCall
-	sharedRunsByTerm   map[string]*ongoingCall
+	sharedRunsBySelf   map[digest.Digest][]*ongoingCall
 
 	// sharedJoins, sharedReleases and sharedReleaseWait count the calls that
 	// joined another session's run, those of them that had to run their call
@@ -4027,6 +4030,16 @@ type hasCacheUsageIdentity interface {
 	// CacheUsageIdentities returns the stable identities for deduplicating
 	// physical storage accounting across cache results that share snapshots.
 	CacheUsageIdentities() []string
+}
+
+// hasCheckedCacheUsageIdentity is hasCacheUsageIdentity for a value that
+// other goroutines evaluate in place while the cache can already see it. It
+// reads its identities only when no evaluation is mutating it, and returns an
+// error, such as ErrPersistStateNotReady, when one is. The usage pass then
+// falls back to the row's recorded snapshot links instead of waiting on the
+// evaluation, as PersistedSnapshotRefLinksChecked does for persistence capture.
+type hasCheckedCacheUsageIdentity interface {
+	CacheUsageIdentitiesChecked() ([]string, error)
 }
 
 type cacheUsageMayChange interface {
@@ -5091,15 +5104,15 @@ type ongoingCall struct {
 	// because the session was released meanwhile. Only the run's goroutine
 	// touches them, and it ends them once the waiters are woken.
 	foreignOperations []cacheOperation
-	// sharedRecipe, sharedTerm, termSelf and termInputs are what a run that takes
-	// callers of other sessions is found by (indexSharedRunLocked). They are set
+	// sharedRecipe, termSelf and termInputs are what a run that takes callers of
+	// other sessions is found by (indexSharedRunLocked), and what its term is
+	// formed from when a call of another session decides to join it. They are set
 	// before the run is indexed and never change. inputIDs are the cached results
 	// its call's frame refers to, whose session resource requirements a call
 	// joining the run reads: read from the frame when first needed
 	// (resultInputIDs), which only a call of another session that may join the
 	// run needs.
 	sharedRecipe digest.Digest
-	sharedTerm   string
 	termSelf     digest.Digest
 	termInputs   []digest.Digest
 	inputIDsOnce sync.Once
@@ -8550,17 +8563,7 @@ func (c *Cache) getOrInitCallInner(
 	// session, so nothing narrower than the session decides who may share it.
 	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
 		req.ConcurrencyKey == sessionID && !req.ListItem
-	// A call that may share a run reads what it needs of the graph in the hold
-	// of the lock that its lookup takes. Between that lookup and its check of
-	// ongoingCalls it takes no lock that a run's indexing holds: the run that
-	// the call's twin started could otherwise end while the call waits for it,
-	// and the call would find no run to join.
-	var probe sharedRunProbe
-	var probeOut *sharedRunProbe
-	if shareable {
-		probeOut = &probe
-	}
-	hitRes, hit, err := c.lookupCacheForRequestProbing(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs, probeOut)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, callDigest, requestSelf, requestInputs, requestInputRefs)
 	if err != nil {
 		return nil, err
 	}
@@ -8578,17 +8581,15 @@ func (c *Cache) getOrInitCallInner(
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
 	}
+	// From its lookup to its check of ongoingCalls a call takes no lock that a
+	// run's indexing holds: the run that the call's twin started could otherwise
+	// end while the call waits for it, and the call would find no run to join.
 	if c.testAfterLookupMiss != nil {
 		c.testAfterLookupMiss(req)
-	}
-	if shareable && !probe.read {
-		// The lookup missed under the write lock, so it read nothing.
-		probe = c.probeSharedRun(ctx, identity)
 	}
 
 	var (
 		confirmed   *sharedCandidate
-		stale       []*ongoingCall
 		sharedTries int
 	)
 	for {
@@ -8613,18 +8614,16 @@ func (c *Cache) getOrInitCallInner(
 		if oc == nil && confirmed != nil {
 			// The run was checked with callsMu released: it joins only if it still
 			// takes joins.
-			if c.sharedCandidateUsableLocked(sessionID, confirmed, callDigest, probe.term) {
+			if c.sharedCandidateUsableLocked(sessionID, confirmed, callDigest, requestSelf) {
 				oc = confirmed.oc
 			}
 			confirmed = nil
 		}
 		if oc == nil && shareable && sharedTries < maxSharedJoinChecks {
-			if cands := c.sharedCandidatesLocked(sessionID, callDigest, probe.term); len(cands) > 0 {
+			if cands := c.sharedCandidatesLocked(sessionID, callDigest, requestSelf); len(cands) > 0 {
 				sharedTries++
 				c.callsMu.Unlock()
-				var staleNow []*ongoingCall
-				confirmed, staleNow = c.confirmSharedCandidates(ctx, sessionID, req, identity, cands)
-				stale = append(stale, staleNow...)
+				confirmed = c.confirmSharedCandidates(ctx, sessionID, req, identity, cands)
 				if confirmed == nil {
 					// None of them fits: the call runs itself.
 					sharedTries = maxSharedJoinChecks
@@ -8777,7 +8776,7 @@ func (c *Cache) getOrInitCallInner(
 		c.ongoingCalls[callConcKeys] = oc
 	}
 	if shareable {
-		c.indexSharedRunLocked(oc, identity, probe, stale)
+		c.indexSharedRunLocked(oc, identity)
 	}
 
 	go c.runCall(oc, callKey, fn, execOp, execSpan)
@@ -10498,17 +10497,41 @@ func cacheUsageRecordTypeFromSnapshotMetadata(ctx context.Context, snapshotManag
 	return string(md.RecordType), true, nil
 }
 
-func cacheUsageIdentitiesFromSelf(self Typed) []string {
+// cacheUsageIdentityProvider reports whether self has identities to read,
+// whether through the checked or the plain interface.
+func cacheUsageIdentityProvider(self Typed) bool {
 	if self == nil {
-		return nil
+		return false
 	}
-	identityer, ok := any(self).(hasCacheUsageIdentity)
-	if !ok {
-		return nil
+	if _, ok := any(self).(hasCheckedCacheUsageIdentity); ok {
+		return true
 	}
-	ids := append([]string(nil), identityer.CacheUsageIdentities()...)
+	_, ok := any(self).(hasCacheUsageIdentity)
+	return ok
+}
+
+// cacheUsageIdentitiesFromSelf reads self's identities. It returns an error
+// only when a checked provider cannot read them now, because an evaluation is
+// mutating the value.
+func cacheUsageIdentitiesFromSelf(self Typed) ([]string, error) {
+	if self == nil {
+		return nil, nil
+	}
+	var ids []string
+	switch provider := any(self).(type) {
+	case hasCheckedCacheUsageIdentity:
+		checked, err := provider.CacheUsageIdentitiesChecked()
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, checked...)
+	case hasCacheUsageIdentity:
+		ids = append(ids, provider.CacheUsageIdentities()...)
+	default:
+		return nil, nil
+	}
 	slices.Sort(ids)
-	return slices.Compact(ids)
+	return slices.Compact(ids), nil
 }
 
 func cacheUsageIdentitiesFromSnapshotLinks(links []PersistedSnapshotRefLink) []string {

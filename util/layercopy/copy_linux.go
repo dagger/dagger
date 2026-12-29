@@ -145,6 +145,10 @@ func (c *Copier) copy(ctx context.Context, src *source, matcher *matcher, srcPat
 				return err
 			}
 		}
+		if opts.CopyRootMetadata {
+			// After the entries, whose creation changes the directory's mtime.
+			return c.dest.applyMetadataPath(filepath.Join(c.dest.writeRoot, rel), &root, opts)
+		}
 		return nil
 	}
 
@@ -401,6 +405,12 @@ func (c *Copier) copyRegular(ent sourceEntry, realPath string, opts CopyOptions)
 			if err := os.Link(linkSrc, realPath); err != nil && !isHardlinkFallback(err) {
 				return err
 			} else if err == nil {
+				// A link to the source's own inode has the source's metadata
+				// already, and writing it again would change the source: a
+				// chown clears a file's capabilities.
+				if _, shared := c.dest.crossLinks[ino]; shared && opts.Chown == nil && opts.Mode == nil {
+					return nil
+				}
 				return c.dest.applyMetadataPath(realPath, &ent, opts)
 			}
 		}

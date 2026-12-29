@@ -87,8 +87,8 @@ func TestCacheCrossSessionRunBoundToItsSessionReleasesItsForeignWaiters(t *testi
 			assert.Equal(t, uint64(1), stats.Releases[sharedReleaseSessionBound])
 			assert.Equal(t, 1, len(stats.Releases), "no other reason")
 			assert.Equal(t, 0, stats.Running, "a bound run takes no joins")
-			recipes, terms := f.sharedRuns()
-			assert.Equal(t, 0, recipes+terms, "a bound run is in neither index")
+			recipes, selves := f.sharedRuns()
+			assert.Equal(t, 0, recipes+selves, "a bound run is in neither index")
 
 			second.release()
 			assert.NilError(t, f.receive(aDone, "the producer's call").err)

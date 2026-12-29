@@ -708,7 +708,9 @@ func TestContainerPersistedDetachedFileAndDirectoryPaths(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, restored.Mounts[0].TmpfsSource.Disk)
 	require.True(t, restored.Mounts[3].TmpfsSource.Disk, "a disk temp mount stays on disk")
-	require.ElementsMatch(t, []string{"root", "file", "dir"}, restored.CacheUsageIdentities())
+	identities, err := restored.CacheUsageIdentitiesChecked()
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"root", "file", "dir"}, identities)
 	manager.snapshotSizes = map[string]int64{"root": 10, "file": 20, "dir": 30}
 	for id, want := range manager.snapshotSizes {
 		size, found, err := restored.CacheUsageSize(ctx, manager, id)

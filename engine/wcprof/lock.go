@@ -10,9 +10,10 @@ import (
 
 // Holders a recorded wait on an RWMutex can name in place of an op.
 const (
-	// HolderUnknown: the lock's holder isn't known: it was released, or its
-	// holder changed as it was read. A hold taken for writing is never
-	// unknown: it is the ID of its hold record.
+	// HolderUnknown: the lock's holder isn't known: it was released, no
+	// taker has recorded itself as the holder yet, or the holder changed as
+	// it was read. A hold for writing that has recorded itself is named by
+	// the ID of its hold record.
 	HolderUnknown uint64 = math.MaxUint64
 	// HolderReaders: the lock was held for reading.
 	HolderReaders uint64 = math.MaxUint64 - 1
@@ -28,10 +29,11 @@ const (
 // stack (see lockhold.go). A taker makes itself the holder as soon as it
 // has the lock. Releasing it makes the holder unknown before the lock is
 // free, so a waiter that reads it before the next taker has made itself the
-// holder reads HolderUnknown, never the holder that released it; and a
-// waiter whose read overlaps a change of holder reads HolderUnknown too.
-// Readers are counted while a recorder is active, so the lock stays held by
-// HolderReaders until the last of them leaves.
+// holder reads HolderUnknown, never the holder that released it; so does a
+// waiter on a lock no taker has made itself the holder of yet, and one whose
+// read overlaps a change of holder. Readers are counted while a recorder is
+// active, so the lock stays held by HolderReaders until the last of them
+// leaves.
 //
 // Whether or not anything records, a writer can name the kind of work it
 // is (WriteLockAs, LockHolder), and a waited acquisition (ReadLockWaited,
@@ -621,13 +623,14 @@ func (m *RWMutex) release() {
 }
 
 // Holder is m's holder and when it took m, as a wait on m begun now would
-// record them; 0 while no recorder has been active.
+// record them: HolderUnknown with no time when the holder isn't known.
 func (m *RWMutex) Holder() (uint64, int64) {
 	return m.holderAt()
 }
 
 // holderAt reads m's holder and when it took m: HolderUnknown with no time
-// when the holder changed while it read, even to another and back.
+// when no taker has recorded itself as the holder yet, or when the holder
+// changed while it read, even to another and back.
 func (m *RWMutex) holderAt() (uint64, int64) {
 	return m.holderAtWith(nil)
 }
@@ -643,7 +646,9 @@ func (m *RWMutex) holderAtWith(between func()) (uint64, int64) {
 	if between != nil {
 		between()
 	}
-	if m.seq.Load() != seq {
+	// 0 means that no taker has recorded itself as the holder yet, which is
+	// a holder that isn't known: no hold has the ID 0.
+	if m.seq.Load() != seq || h == 0 {
 		return HolderUnknown, 0
 	}
 	return h, since

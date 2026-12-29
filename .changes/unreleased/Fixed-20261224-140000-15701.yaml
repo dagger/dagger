@@ -1,0 +1,6 @@
+kind: Fixed
+body: Fixed an engine crash with "index out of range" during cache garbage collection
+time: 2026-12-24T14:00:00Z
+custom:
+    Author: sipsma
+    PR: "15701"

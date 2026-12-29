@@ -62,6 +62,10 @@ type CopyOptions struct {
 	ReplaceExisting   bool
 	DestPathHintIsDir bool
 
+	// CopyRootMetadata, with CopyDirContents, also gives the destination
+	// directory the source directory's own mode, ownership, xattrs and times.
+	CopyRootMetadata bool
+
 	// DisableHardlinks disables all hardlink creation, including hardlink
 	// preservation between entries created by this copy.
 	DisableHardlinks bool

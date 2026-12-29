@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -162,11 +163,15 @@ func TestArtifactViewKeepsDistinctCollectionStates(t *testing.T) {
 	}
 }
 
-// A bound object's collection stays on its route when one of the object's inputs
-// learns its content after discovery, as a lazy Git tree does.
-func TestArtifactViewBoundRootLearnsContent(t *testing.T) {
-	ctx, cache, srv, base := artifactViewTestCollection(t)
-	attach := func(value dagql.Typed, frame *dagql.ResultCall) dagql.AnyResult {
+// artifactViewTestCalls attaches results as the calls their frames describe.
+// attach takes a module object or a value, ref refers to an attached result, and
+// object attaches a copy of base.
+func artifactViewTestCalls(t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, base dagql.ObjectResult[*ModuleObject]) (
+	attach func(dagql.Typed, *dagql.ResultCall) dagql.AnyResult,
+	ref func(dagql.AnyResult) *dagql.ResultCallRef,
+	object func(*dagql.ResultCall) dagql.ObjectResult[*ModuleObject],
+) {
+	attach = func(value dagql.Typed, frame *dagql.ResultCall) dagql.AnyResult {
 		t.Helper()
 		frame.Kind, frame.Type = dagql.ResultCallKindField, dagql.NewResultCallType(value.Type())
 		var detached dagql.AnyResult
@@ -181,19 +186,98 @@ func TestArtifactViewBoundRootLearnsContent(t *testing.T) {
 		require.NoError(t, err)
 		return attached
 	}
-	ref := func(result dagql.AnyResult) *dagql.ResultCallRef {
+	ref = func(result dagql.AnyResult) *dagql.ResultCallRef {
 		t.Helper()
 		id, err := result.ID()
 		require.NoError(t, err)
 		return &dagql.ResultCallRef{ResultID: id.EngineResultID()}
 	}
-
-	tree := attach(dagql.String("tree"), &dagql.ResultCall{Field: "tree"})
-	object := func(frame *dagql.ResultCall) dagql.ObjectResult[*ModuleObject] {
+	object = func(frame *dagql.ResultCall) dagql.ObjectResult[*ModuleObject] {
 		t.Helper()
 		copy := *base.Self()
 		return attach(&copy, frame).(dagql.ObjectResult[*ModuleObject])
 	}
+	return attach, ref, object
+}
+
+// Discovery reads what a collection holds only where a helper made it: the
+// collections that fields of a route made are found by their calls and paths.
+// The route that is the helper itself shares its keys with what the helper made.
+func TestArtifactViewRecordsWhatHelpersCollectionsHold(t *testing.T) {
+	ctx, cache, srv, base := artifactViewTestCollection(t)
+	attach, ref, _ := artifactViewTestCalls(t, ctx, cache, srv, base)
+	// Each value is a collection of its own, not a subset of base.
+	object := func(frame *dagql.ResultCall) dagql.ObjectResult[*ModuleObject] {
+		t.Helper()
+		copy := *base.Self()
+		copy.CollectionBase = nil
+		return attach(&copy, frame).(dagql.ObjectResult[*ModuleObject])
+	}
+
+	typeDef := newTypeDefAttachedResult(t, ctx, cache, srv, "held-view-object", base.Self().TypeDef)
+	nodeType := newTypeDefAttachedResult(t, ctx, cache, srv, "held-view-type", (&TypeDef{}).WithObjectTypeDef(typeDef))
+	bound := object(&dagql.ResultCall{Field: "bound"})
+	declared := func(frame *dagql.ResultCall) dagql.ObjectResult[*ModuleObject] {
+		t.Helper()
+		frame.Receiver = ref(bound)
+		value := object(frame)
+		require.NoError(t, cache.TeachContentDigest(ctx, value, digest.FromString(frame.Field)))
+		return value
+	}
+	direct := declared(&dagql.ResultCall{Field: "direct"})
+	helped := declared(&dagql.ResultCall{Field: "make", Args: []*dagql.ResultCallArg{{
+		Name: "dir", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: "other"},
+	}}})
+	helper := object(&dagql.ResultCall{Field: "make", Receiver: ref(bound)})
+
+	discovery := &artifactViewDiscovery{
+		rules: []artifactViewRule{{Dimension: "Items", Type: "Items", Keys: []string{"direct.a", "helped.b", "make.c"}, UniqueType: true}},
+	}
+	record := func(route, field string, value dagql.ObjectResult[*ModuleObject]) {
+		t.Helper()
+		node := &ModTreeNode{
+			Parent:              &ModTreeNode{Name: field, Type: nodeType, Parent: &ModTreeNode{RootValue: bound, Parent: &ModTreeNode{}}},
+			CollectionDimension: &ArtifactDimension{Identifier: "Items", CollectionType: "Items"},
+			CollectionRoute:     []string{route},
+		}
+		keys, err := value.Self().collectionKeys(ctx)
+		require.NoError(t, err)
+		require.NoError(t, discovery.record(ctx, value, node, keys))
+	}
+	record("direct", "direct", direct)
+	record("helped", "helped", helped)
+	record("make", "make", helper)
+	view, err := discovery.buildView(ctx, nil)
+	require.NoError(t, err)
+
+	selected := func(value dagql.AnyResult) []string {
+		t.Helper()
+		origin, err := (&artifactViewOrigins{}).of(ctx, value)
+		require.NoError(t, err)
+		return view.state.Selections[origin]
+	}
+	require.Equal(t, []string{"a"}, selected(direct))
+	require.Equal(t, []string{"b", "c"}, selected(helped))
+	require.Equal(t, []string{"b", "c"}, selected(helper))
+	require.Len(t, view.state.ByContent, 1, "a route's own collection is not read")
+	frame, err := helped.ResultCall()
+	require.NoError(t, err)
+	producer, err := artifactViewProducer(ctx, frame)
+	require.NoError(t, err)
+	require.Len(t, view.state.ByContent[producer], 1)
+	for _, keys := range view.state.ByContent[producer] {
+		require.Equal(t, []string{"b", "c"}, keys)
+	}
+}
+
+// A bound object's collection stays on its route when one of the object's inputs
+// learns its content after discovery, as a lazy Git tree does.
+func TestArtifactViewBoundRootLearnsContent(t *testing.T) {
+	ctx, cache, srv, base := artifactViewTestCollection(t)
+	attach, ref, object := artifactViewTestCalls(t, ctx, cache, srv, base)
+
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Directory]{Typed: &Directory{}}))
+	tree := attach(&Directory{}, &dagql.ResultCall{Field: "tree"})
 	bound := object(&dagql.ResultCall{Field: "bound", Args: []*dagql.ResultCallArg{{
 		Name: "source", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: ref(tree)},
 	}}})
@@ -229,25 +313,68 @@ func TestArtifactViewBoundRootLearnsContent(t *testing.T) {
 	require.Equal(t, "b", got[0].text)
 }
 
-// Sources that share an origin share the union of their keys, so the view is
-// the same whatever order discovery met them in.
-func TestArtifactViewMergesSourcesOfOneOrigin(t *testing.T) {
+// Sources that share an origin, or what made them and what they hold, share the
+// union of their keys, so the view is the same whatever order discovery met
+// them in.
+func TestArtifactViewMergesSourcesOfOneIdentity(t *testing.T) {
 	keys := func(key string) map[string][]string { return map[string][]string{"Items": {key}} }
+	base := artifactViewIdentity{origin: "base"}
+	listed := artifactViewMade{producer: "list", held: "equal"}
 	sources := []*artifactViewSource{
-		{origin: "base", required: keys("a")},
-		{origin: "base", required: keys("b")},
-		{valueOrigins: []string{"value"}, selected: keys("d")},
-		{valueOrigins: []string{"value"}, selected: keys("c")},
+		{identity: base, required: keys("a")},
+		{identity: base, required: keys("b")},
+		{values: []artifactViewIdentity{{origin: "value", made: listed}}, selected: keys("d")},
+		{values: []artifactViewIdentity{{origin: "value"}}, selected: keys("c")},
+		{values: []artifactViewIdentity{{origin: "other", made: listed}}, selected: keys("e")},
+		{values: []artifactViewIdentity{{origin: "third", made: artifactViewMade{producer: "two", held: "equal"}}}, selected: keys("f")},
 	}
 	var forward *ArtifactView
 	for range 2 {
 		view, err := (&artifactViewDiscovery{sources: sources}).buildView(t.Context(), nil)
 		require.NoError(t, err)
-		require.Equal(t, map[string][]string{"base": {"a", "b"}, "value": {"c", "d"}}, view.state.Selections)
+		require.Equal(t, map[string][]string{"base": {"a", "b"}, "value": {"c", "d", "e"}, "other": {"d", "e"}, "third": {"f"}}, view.state.Selections)
+		require.Equal(t, map[string]map[string][]string{"list": {"equal": {"d", "e"}}, "two": {"equal": {"f"}}}, view.state.ByContent)
 		if forward != nil {
 			require.Same(t, forward, view)
 		}
 		forward = view
 		slices.Reverse(sources)
 	}
+}
+
+// A collection whose content cannot be collected is found by its call and path
+// alone, rather than failing the call that looks it up.
+func TestArtifactViewSelectionSkipsUnloadableContent(t *testing.T) {
+	ctx, _, srv, base := artifactViewTestCollection(t)
+	// A reference that the engine does not hold.
+	missing, err := call.NewEngineResultID(1<<40, call.NewType(base.Type())).Encode()
+	require.NoError(t, err)
+	obj := *base.Self()
+	obj.Fields = maps.Clone(obj.Fields)
+	obj.Fields["privateRef"] = missing
+	// Left detached: attaching it would load the reference.
+	value, err := dagql.NewObjectResultForCall(&obj, srv, &dagql.ResultCall{
+		Kind: dagql.ResultCallKindField, Field: "unloadable", Type: dagql.NewResultCallType(obj.Type()),
+	})
+	require.NoError(t, err)
+	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
+	require.Error(t, typ.CollectContent(ctx, value, NewCollectedContent()))
+
+	frame, err := value.ResultCall()
+	require.NoError(t, err)
+	producer, err := artifactViewProducer(ctx, frame)
+	require.NoError(t, err)
+	view, err := newArtifactView(artifactViewState{
+		Selections: map[string][]string{"elsewhere": {"a"}},
+		ByContent:  map[string]map[string][]string{producer: {"held": {"a"}}},
+	})
+	require.NoError(t, err)
+	_, found, err := view.collectionSelection(ctx, &artifactViewOrigins{}, value)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = view.collectionSelection(canceled, &artifactViewOrigins{}, value)
+	require.ErrorIs(t, err, context.Canceled)
 }

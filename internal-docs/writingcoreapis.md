@@ -322,6 +322,13 @@ Rule of thumb:
 
 - if the object owns snapshots and you want pruning/accounting to make sense,
   implement these methods
+- if other goroutines evaluate the object in place while the cache can already
+  see it, as `Container` does, implement `CacheUsageIdentitiesChecked` instead
+  of `CacheUsageIdentities`. It reads under the same guard as
+  `PersistedSnapshotRefLinksChecked` and returns an error such as
+  `ErrPersistStateNotReady` while an evaluation is mutating the object. The
+  usage pass then uses the row's recorded snapshot links for that row, as it
+  does for a row with no value. `CacheUsageSize` must take the same guard.
 
 Good reference patterns:
 

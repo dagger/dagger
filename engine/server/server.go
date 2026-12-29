@@ -507,6 +507,8 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 			slog.Warn("failed to lower engine OOM score", "error", err)
 		}
 	}
+	// The engine must also keep running while memory runs out.
+	holdEngineProgram()
 
 	baseLabels := map[string]string{
 		wlabel.Executor:       "oci",
