@@ -730,6 +730,65 @@ func TestCacheObservedKey(t *testing.T) {
 	require.Empty(t, got)
 }
 
+// A record of a run over an input that can differ from one run to the next is
+// found for calls over that run alone. When the input's value is replaced, as
+// after it expired, a call over it still has the recipe it had, but not what
+// the first run read: the record is not found for it, and the names records
+// know the call by are other too.
+func TestCacheObservedKeyNamesTheRunOfAnInput(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	s1 := currentEntryTestSession(ctx, c, "session-1")
+	typ := NewResultCallType(String("").Type())
+	// A call that is not declared to follow from its inputs can differ.
+	input := observedTestRun(t, s1, c, srv, "session-1", "input", nil)
+	over := func(input AnyResult) *ResultCall {
+		source := &ResultCallRef{Call: &ResultCall{Kind: ResultCallKindField, Field: "source", Type: typ}}
+		observe := &ResultCall{
+			Kind: ResultCallKindField, Field: "observe", Type: typ,
+			Receiver: &ResultCallRef{ResultID: uint64(input.cacheSharedResult().id)},
+			Args:     []*ResultCallArg{{Name: "source", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: source}}},
+		}
+		return &ResultCall{Kind: ResultCallKindField, Field: "exec", Type: typ, Receiver: &ResultCallRef{Call: observe}}
+	}
+	keys := func(input AnyResult) (key, name digest.Digest) {
+		t.Helper()
+		call := over(input)
+		key, err := c.ObservedKey(call,
+			func(frame *ResultCall) bool { return frame.Field != "exec" },
+			func(frame *ResultCall) string {
+				if frame.Field == "observe" {
+					return "source"
+				}
+				return ""
+			})
+		require.NoError(t, err)
+		require.NotEmpty(t, key)
+		name, err = c.CallDigestReplacing(call, func(*ResultCallRef) (digest.Digest, bool, error) { return "", false, nil })
+		require.NoError(t, err)
+		return key, name
+	}
+
+	first, firstName := keys(input)
+	record := observedTestRecord("go.mod")
+	record.Key = first
+	observedTestRun(t, s1, c, srv, "session-1", "exec", record)
+	require.Len(t, c.ObservedCandidates(ctx, first), 1)
+	require.NoError(t, c.ReleaseSession(s1, "session-1"))
+	require.NoError(t, c.WaitSessionRelease(s1, "session-1"))
+
+	// The input expires, and its next run replaces its value.
+	currentEntryTestExpire(c, input)
+	s2 := currentEntryTestSession(ctx, c, "session-2")
+	again := observedTestRun(t, s2, c, srv, "session-2", "input", nil)
+	require.Equal(t, input.cacheSharedResult().id, again.cacheSharedResult().id)
+
+	second, secondName := keys(again)
+	require.NotEqual(t, first, second)
+	require.NotEqual(t, firstName, secondName)
+	require.Empty(t, c.ObservedCandidates(ctx, second))
+	require.Len(t, c.ObservedCandidates(ctx, first), 1, "the record still holds for the run it is of")
+}
+
 // An implicit input declared by LeaveOutOfRecords is in a call's identity, but
 // not in the names records know a run by: not in the call's own, nor in an
 // input counted by its recipe. Anything else that differs still is.

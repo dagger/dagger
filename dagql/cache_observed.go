@@ -393,11 +393,12 @@ func LeftOutOfRecords(name string) bool {
 // chain of receivers were given for the run only to observe: runs under one
 // key differ at most in those. The chain is walked from call down to the first
 // receiver follow rejects, and replaced names the argument of a call on it
-// that takes such a directory, or is "". Everything else counts by its content
-// where that is known, so that an input made another way with the same content
-// keeps the key. The implicit inputs that records leave out are left out of
-// each (see LeaveOutOfRecords). It is "" when the chain has no replaced
-// argument.
+// that takes such a directory, or is "". Everything else counts by its held
+// digest (recordNames): by its content where it has one, so that an input made
+// another way with the same content keeps the key, and by its run where it can
+// differ from one run to the next. The implicit inputs that records leave out
+// are left out of each (see LeaveOutOfRecords). It is "" when the chain has no
+// replaced argument.
 func (c *Cache) ObservedKey(call *ResultCall, follow func(*ResultCall) bool, replaced func(*ResultCall) string) (digest.Digest, error) {
 	chain := []*ResultCall{call}
 	deepest := -1
@@ -424,8 +425,8 @@ func (c *Cache) ObservedKey(call *ResultCall, follow func(*ResultCall) bool, rep
 		return "", nil
 	}
 
-	// A walk of its own, with no frame's memo, sees one state of the inputs.
-	walk := newRecordNamesWalk(c)
+	// A walk of its own sees one state of the inputs.
+	names := newRecordNames(c)
 	var below digest.Digest
 	for i := deepest; i >= 0; i-- {
 		frame := chain[i]
@@ -437,15 +438,15 @@ func (c *Cache) ObservedKey(call *ResultCall, follow func(*ResultCall) bool, rep
 				}
 			}
 		}
-		next, err := frame.digestWithInputsLeaving(func(ref *ResultCallRef) (digest.Digest, error) {
+		next, err := names.digest(frame, func(ref *ResultCallRef) (digest.Digest, bool, error) {
 			switch {
 			case ref == swapped:
-				return observedArgDigest, nil
+				return observedArgDigest, true, nil
 			case i < deepest && ref == frame.Receiver:
-				return below, nil
+				return below, true, nil
 			}
-			return walk.refDigest(ref)
-		}, walk.leaveOut)
+			return "", false, nil
+		})
 		if err != nil {
 			return "", fmt.Errorf("observed key of %s: %w", frame.Field, err)
 		}
@@ -454,20 +455,47 @@ func (c *Cache) ObservedKey(call *ResultCall, follow func(*ResultCall) bool, rep
 	return below, nil
 }
 
-// CallDigestReplacing is call's identity with each input counted by its
-// content where that is known, but for those replace gives a digest for: what
-// a caller keys a record by when it leaves out more than a whole argument
-// (see ObservedKey). It leaves out the implicit inputs that records leave out
-// (see LeaveOutOfRecords), in call and in the inputs it counts by their
-// recipe.
+// CallDigestReplacing is call's identity with each input counted by its held
+// digest, but for those replace gives a digest for: what a caller keys a record
+// by when it leaves out more than a whole argument (see ObservedKey). It leaves
+// out the implicit inputs that records leave out (see LeaveOutOfRecords), in
+// call and in the inputs it counts by their calls.
 func (c *Cache) CallDigestReplacing(call *ResultCall, replace func(*ResultCallRef) (digest.Digest, bool, error)) (digest.Digest, error) {
-	walk := newRecordNamesWalk(c)
-	return call.digestWithInputsLeaving(func(ref *ResultCallRef) (digest.Digest, error) {
-		if d, ok, err := replace(ref); ok || err != nil {
-			return d, err
+	return newRecordNames(c).digest(call, replace)
+}
+
+// recordNames names the calls and inputs of a record's run. It counts each
+// input by its held digest, as the cache counts what two values hold: an input
+// that can differ from one run to the next is named by the run, so a record of
+// a run over one never answers a call over another, though the two calls have
+// one recipe, as when an input's value was replaced after it expired. It leaves
+// out the implicit inputs that records leave out (see LeaveOutOfRecords).
+type recordNames struct {
+	c    *Cache
+	held *HeldDigests
+}
+
+// newRecordNames starts a walk of its own, which sees one state of the inputs.
+func newRecordNames(c *Cache) *recordNames {
+	return &recordNames{c: c, held: &HeldDigests{leaveOut: LeftOutOfRecords}}
+}
+
+// digest is the digest of call with each input counted by its held digest, and
+// the module it runs by its code's, but for the references replace gives a
+// digest for.
+func (names *recordNames) digest(call *ResultCall, replace func(*ResultCallRef) (digest.Digest, bool, error)) (digest.Digest, error) {
+	ofRef, ofCode := names.held.refDigests(names.c)
+	counted := func(of func(*ResultCallRef) (digest.Digest, error)) func(*ResultCallRef) (digest.Digest, error) {
+		return func(ref *ResultCallRef) (digest.Digest, error) {
+			if replace != nil {
+				if dgst, ok, err := replace(ref); ok || err != nil {
+					return dgst, err
+				}
+			}
+			return of(ref)
 		}
-		return walk.refDigest(ref)
-	}, walk.leaveOut)
+	}
+	return call.digestInputsFor(counted(ofRef), counted(ofCode), names.held.leaveOut)
 }
 
 type observedSinkKey struct{}
@@ -522,9 +550,9 @@ func (c *Cache) noteObservedRun(ctx context.Context, sink *observedSink, call *R
 }
 
 // observedRun returns the observed directories call took and, if it took any,
-// the name records know it by: a digest of the call over its inputs' content.
-// Not the call's content-preferred digest, which is its result's where it has
-// one, and so the same for two calls that read differently.
+// the name records know it by: a digest of the call over its inputs' held
+// digests. Not the call's content-preferred digest, which is its result's where
+// it has one, and so the same for two calls that read differently.
 func (c *Cache) observedRun(ctx context.Context, call *ResultCall) (digest.Digest, []digest.Digest, error) {
 	took, err := c.ObservedInputs(ctx, call)
 	if err != nil || len(took) == 0 {

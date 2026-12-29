@@ -41,6 +41,9 @@ type HeldDigests struct {
 	// run is whether one of them names a run: that of the result itself, or one
 	// that the result's content digest counts (ResultCall.contentName).
 	run bool
+	// leaveOut names implicit inputs that no digest it derives counts, or is
+	// nil where it leaves none out (see recordNames).
+	leaveOut func(name string) bool
 }
 
 // HeldDigest is the held digest of res alone.
@@ -121,7 +124,15 @@ func (held *HeldDigests) ofCode(c *Cache, res *sharedResult, frame *ResultCall) 
 }
 
 func (held *HeldDigests) ofCall(c *Cache, call *ResultCall) (digest.Digest, error) {
-	ofRef := func(of func(*Cache, *sharedResult, *ResultCall) (digest.Digest, error)) func(*ResultCallRef) (digest.Digest, error) {
+	ofRef, ofCode := held.refDigests(c)
+	return call.digestInputsFor(ofRef, ofCode, held.leaveOut)
+}
+
+// refDigests are what a call counts its inputs by: the held digest of the
+// result a reference names, or of the call written inline, and of the module
+// it runs as the code of the call.
+func (held *HeldDigests) refDigests(c *Cache) (ofRef, ofCode func(*ResultCallRef) (digest.Digest, error)) {
+	counted := func(of func(*Cache, *sharedResult, *ResultCall) (digest.Digest, error)) func(*ResultCallRef) (digest.Digest, error) {
 		return func(ref *ResultCallRef) (digest.Digest, error) {
 			if err := ref.Validate(); err != nil {
 				return "", err
@@ -136,7 +147,7 @@ func (held *HeldDigests) ofCall(c *Cache, call *ResultCall) (digest.Digest, erro
 			return of(c, res, res.loadResultCall())
 		}
 	}
-	return call.digestWithInputsAndModule(ofRef(held.of), ofRef(held.ofCode))
+	return counted(held.of), counted(held.ofCode)
 }
 
 // InputDigests derives what results count by in a digest that is made of them
