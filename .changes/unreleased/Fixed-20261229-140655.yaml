@@ -1,0 +1,6 @@
+kind: Fixed
+body: Allow authenticated downloads from GitHub Releases in the shell installer when GH_TOKEN or GITHUB_TOKEN is set.
+time: 2026-12-29T14:06:55.243785+01:00
+custom:
+    Author: marcofranssen
+    PR: "15716"
