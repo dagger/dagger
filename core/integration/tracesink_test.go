@@ -55,6 +55,13 @@ type agentTraceSink struct {
 	logs   []*collogspb.ExportLogsServiceRequest
 
 	timing sinkTiming
+
+	// onArrival, when set, is called as each export reaches a handler, after
+	// its arrival is stamped and before the handler waits for mu. A test that
+	// holds mu to make an export wait uses it to know the export has arrived.
+	// It is set before the first export it is meant to see, and not changed
+	// while handlers run.
+	onArrival func()
 }
 
 func newAgentTraceSink(t testing.TB) *agentTraceSink {
@@ -95,8 +102,18 @@ func (sink *agentTraceSink) clientOpts() []dagger.ClientOpt {
 	}
 }
 
+// arrive stamps the arrival of an export of the given kind, which its handler
+// times its wait for mu from, and tells onArrival.
+func (sink *agentTraceSink) arrive(kind string) sinkExport {
+	ex := sinkExport{kind: kind, arrived: time.Now()}
+	if sink.onArrival != nil {
+		sink.onArrival()
+	}
+	return ex
+}
+
 func (sink *agentTraceSink) tracesHandler(w http.ResponseWriter, r *http.Request) {
-	ex := sinkExport{kind: "traces", arrived: time.Now()}
+	ex := sink.arrive("traces")
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	ex.lockWait = time.Since(ex.arrived)
@@ -130,7 +147,7 @@ func (sink *agentTraceSink) tracesHandler(w http.ResponseWriter, r *http.Request
 }
 
 func (sink *agentTraceSink) logsHandler(w http.ResponseWriter, r *http.Request) {
-	ex := sinkExport{kind: "logs", arrived: time.Now()}
+	ex := sink.arrive("logs")
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	ex.lockWait = time.Since(ex.arrived)

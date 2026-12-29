@@ -17,12 +17,13 @@ import (
 // shows the wait in the profile, as a lock wait of the call's op on
 // dagql.calls.
 func TestCallWaitsForCallsLockWcprof(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	call := cacheTestIntCall("callsLockWait")
 
 	c.callsMu.Lock()
 	done := lockWaitTestCall(ctx, c, call, nil)
-	waitBlockedIn(t, "getOrInitCallInner(")
+	waitBlockedIn(t, "getOrInitCallInner")
 	c.callsMu.Unlock()
 	require.NoError(t, <-done)
 
@@ -33,6 +34,7 @@ func TestCallWaitsForCallsLockWcprof(t *testing.T) {
 // A call of the cache's arbitrary values that waits for the same lock shows
 // the wait as a lock wait of its op, too.
 func TestArbitraryCallWaitsForCallsLockWcprof(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	ctx, op := wcprof.BeginOp(ctx, wcprof.OpKindCall, "test.arbitrary", wcprof.OpOpts{})
 	require.NotNil(t, op)
@@ -43,7 +45,7 @@ func TestArbitraryCallWaitsForCallsLockWcprof(t *testing.T) {
 		_, err := c.GetOrInitArbitrary(ctx, "test-session", "callsLockWait", ArbitraryValueFunc(1))
 		done <- err
 	}()
-	waitBlockedIn(t, "getOrInitArbitrary(")
+	waitBlockedIn(t, "getOrInitArbitrary")
 	c.callsMu.Unlock()
 	require.NoError(t, <-done)
 	op.End(wcprof.OutcomeOK)
@@ -56,6 +58,7 @@ func TestArbitraryCallWaitsForCallsLockWcprof(t *testing.T) {
 // the snapshot has the lock, so that what waits for the lock meanwhile can be
 // told from the snapshot's own wait for it.
 func TestDebugSnapshotHoldRecordedWcprof(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	ctx, op := wcprof.BeginOp(ctx, wcprof.OpKindInternal, "test.snapshot", wcprof.OpOpts{})
 	require.NotNil(t, op)
@@ -64,7 +67,7 @@ func TestDebugSnapshotHoldRecordedWcprof(t *testing.T) {
 	c.callsMu.Lock()
 	done := make(chan error, 1)
 	go func() { done <- c.writeDebugCacheSnapshot(ctx, &bytes.Buffer{}) }()
-	waitBlockedIn(t, "writeDebugCacheSnapshot(")
+	waitBlockedIn(t, "writeDebugCacheSnapshot")
 	c.callsMu.Unlock()
 	require.NoError(t, <-done)
 	op.End(wcprof.OutcomeOK)
@@ -157,6 +160,7 @@ func TestRecordRemoteLookupAnswer(t *testing.T) {
 // is within the execution's op, which ends when the callback has let go of
 // the lock.
 func TestCallbackWaitsForCallsLockWithinExecWcprof(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	call := cacheTestIntCall("callsLockCallback")
 
@@ -168,7 +172,7 @@ func TestCallbackWaitsForCallsLockWithinExecWcprof(t *testing.T) {
 		c.callsMu.Lock()
 		go func() {
 			defer unlocked.Done()
-			waitBlockedIn(t, "(*Cache).runCall(")
+			waitBlockedIn(t, "(*Cache).runCall")
 			c.callsMu.Unlock()
 		}()
 	})
@@ -182,6 +186,7 @@ func TestCallbackWaitsForCallsLockWithinExecWcprof(t *testing.T) {
 // A call's wait for callsMu when its publication has finished is within the
 // publication's op, which ends when it has let go of the lock.
 func TestPublicationWaitsForCallsLockWithinPublicationWcprof(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	call := cacheTestIntCall("callsLockPublication")
 
@@ -193,7 +198,7 @@ func TestPublicationWaitsForCallsLockWithinPublicationWcprof(t *testing.T) {
 		c.callsMu.Lock()
 		go func() {
 			defer unlocked.Done()
-			waitBlockedIn(t, "(*Cache).publishRun(")
+			waitBlockedIn(t, "(*Cache).publishRun")
 			c.callsMu.Unlock()
 		}()
 	}
@@ -207,6 +212,7 @@ func TestPublicationWaitsForCallsLockWithinPublicationWcprof(t *testing.T) {
 // A waiter that leaves a published call and waits for callsMu to count itself
 // out shows the wait as a lock wait of its call's op.
 func TestWaiterLeaveWaitsForCallsLockWcprof(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	call := cacheTestIntCall("callsLockLeave")
 
@@ -216,7 +222,7 @@ func TestWaiterLeaveWaitsForCallsLockWcprof(t *testing.T) {
 		c.callsMu.Lock()
 		go func() {
 			defer unlocked.Done()
-			waitBlockedIn(t, "(*Cache).wait(")
+			waitBlockedIn(t, "(*Cache).wait")
 			c.callsMu.Unlock()
 		}()
 	}
@@ -231,6 +237,7 @@ func TestWaiterLeaveWaitsForCallsLockWcprof(t *testing.T) {
 // hold's own, within it, so that the calls that queue for callsMu meanwhile
 // are inside the hold and the two waits are told apart.
 func TestDebugSnapshotGraphWaitIsPartOfTheHoldWcprof(t *testing.T) {
+	ownGoroutines(t)
 	ctx, c := lockWaitTestCache(t)
 	ctx, op := wcprof.BeginOp(ctx, wcprof.OpKindInternal, "test.snapshot.graph", wcprof.OpOpts{})
 	require.NotNil(t, op)
@@ -240,10 +247,10 @@ func TestDebugSnapshotGraphWaitIsPartOfTheHoldWcprof(t *testing.T) {
 	c.callsMu.Lock()
 	done := make(chan error, 1)
 	go func() { done <- c.writeDebugCacheSnapshot(ctx, &bytes.Buffer{}) }()
-	waitBlockedIn(t, "writeDebugCacheSnapshot(")
+	waitBlockedIn(t, "writeDebugCacheSnapshot")
 	c.egraphMu.Lock()
 	c.callsMu.Unlock()
-	waitBlockedIn(t, "wcprof.ReadLockAs(")
+	waitBlockedIn(t, "wcprof.ReadLockAs")
 	c.egraphMu.Unlock()
 	require.NoError(t, <-done)
 	op.End(wcprof.OutcomeOK)

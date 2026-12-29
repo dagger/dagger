@@ -1214,7 +1214,9 @@ func (ModuleSuite) TestGitModuleCallAnsweredAfterAnEngineRestart(ctx context.Con
 	require.Equal(t, files, again, "the record the first engine saved answered, with its result")
 	answeredByReplayedRecord(t, spans["Probe.ctorFiles"])
 	require.Positive(t, inside("Workspace.directory", "hit", "digest"), "the plan's read found its files by their manifest")
-	require.Equal(t, 1, inside("Workspace.directory", "executed", ""), "the one read that ran is the unfiltered tree the module is loaded from")
+	// The modules of the workspace load at once, and each reads the whole tree.
+	// One of these calls has the span, and another one can run the read.
+	require.LessOrEqual(t, inside("Workspace.directory", "executed", ""), 1, "no read ran but that of the unfiltered tree the modules are loaded from")
 
 	again, spans = call("a2", "note")
 	require.Equal(t, note, again, "the notes did not change at a2")

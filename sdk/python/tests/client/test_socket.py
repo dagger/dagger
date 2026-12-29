@@ -42,6 +42,17 @@ class _Server(SocketServicer):
         yield ConnectionData(close_write=True)
 
 
+@pytest.fixture(autouse=True, scope="module")
+async def _module_loop():
+    # anyio gives each test its own event loop unless a wider-scoped async
+    # fixture is active. grpc.aio keeps one completion-event queue per process.
+    # An event for a call cancelled at the very end of a test can arrive after
+    # that test's loop has closed. The next loop to wake up takes the event,
+    # fails to hand it to the closed loop and raises "Event loop is closed" in
+    # whatever fixture or test is running. One loop for the file avoids this.
+    return asyncio.get_running_loop()
+
+
 @pytest.fixture
 async def session(monkeypatch: pytest.MonkeyPatch):
     service = _Server()

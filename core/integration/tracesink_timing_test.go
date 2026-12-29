@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,18 +134,18 @@ func TestTraceSinkTiming(t *testing.T) {
 	for range 9 {
 		require.Equal(t, http.StatusCreated, send(request(1)))
 	}
-	// One export arrives while the test's reads hold the sink. The hold is
-	// timed from just before the export reaches the sink, so it waits for
-	// most of it however late its goroutine runs.
+	// One export arrives while the test's reads hold the sink. The sink says
+	// when the export has arrived, and the hold is timed from then, so the
+	// export waits for all of it however late its goroutine runs.
 	sink.mu.Lock()
 	blocked := request(3)
-	sending := make(chan struct{})
+	arrived := make(chan struct{})
+	sink.onArrival = sync.OnceFunc(func() { close(arrived) })
 	answered := make(chan int)
 	go func() {
-		close(sending)
 		answered <- send(blocked)
 	}()
-	<-sending
+	<-arrived
 	time.Sleep(held)
 	sink.mu.Unlock()
 	require.Equal(t, http.StatusCreated, <-answered)
@@ -179,5 +180,6 @@ func TestTraceSinkTiming(t *testing.T) {
 	}
 	require.Len(t, slow, sinkSlowest)
 	require.NotEmpty(t, waited, report)
-	require.GreaterOrEqual(t, duration(`waited (\S+) for the lock`, waited), held/2)
+	// The export had arrived before the hold began and stayed until it ended.
+	require.GreaterOrEqual(t, duration(`waited (\S+) for the lock`, waited), held)
 }

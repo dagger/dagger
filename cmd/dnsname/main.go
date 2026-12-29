@@ -27,9 +27,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"strings"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
@@ -56,18 +59,38 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 
+	nameservers, err := getInterfaceAddresses(result.Interfaces[0].Name)
+	if err != nil {
+		return err
+	}
 	aliases := netConf.RuntimeConfig.Aliases[netConf.Name]
 	// A container with no name and no aliases has nothing to resolve: its
 	// hosts entry would be a bare IP that only makes dnsmasq reload, and that
 	// DEL can never match, so it would stay for the engine's life.
 	if podname != "" || len(aliases) > 0 {
-		if err := addHostsEntry(netConf, podname, aliases, ips); err != nil {
+		reloaded, err := addHostsEntry(netConf, podname, aliases, ips)
+		if err != nil {
 			return err
 		}
-	}
-	nameservers, err := getInterfaceAddresses(result.Interfaces[0].Name)
-	if err != nil {
-		return err
+		// dnsmasq listens on the bridge's addresses in its own network
+		// namespace. Under RootlessKit, CNI runs in a detached namespace, where
+		// those addresses have no listener, so the wait would only time out.
+		if reloaded && !inOtherNetNS(netConf.Pidfile) {
+			// The caller looks the name up as soon as ADD returns.
+			name := podname
+			if name == "" {
+				name = aliases[0]
+			}
+			servers := make([]string, 0, len(nameservers))
+			for _, ns := range nameservers {
+				servers = append(servers, net.JoinHostPort(ns, "53"))
+			}
+			// A name that doesn't resolve yet leaves the container usable by
+			// its address, so ADD still succeeds.
+			if err := waitResolves(context.Background(), servers, name, ipsOf(ips), resolveTimeout); err != nil {
+				logrus.Warnf("dnsmasq has not loaded the hosts entry of %s: %v", name, err)
+			}
+		}
 	}
 	// keep anything that was passed in already
 	nameservers = append(nameservers, result.DNS.Nameservers...)
@@ -79,11 +102,12 @@ func cmdAdd(args *skel.CmdArgs) error {
 }
 
 // addHostsEntry appends the container's entry to the dnsmasq hosts file and
-// makes dnsmasq reload it.
-func addHostsEntry(netConf *DNSNameConf, podname string, aliases []string, ips []*net.IPNet) error {
+// signals dnsmasq to reload it. It reports whether dnsmasq was running to be
+// signaled.
+func addHostsEntry(netConf *DNSNameConf, podname string, aliases []string, ips []*net.IPNet) (bool, error) {
 	lock := flock.New(netConf.Lockfile)
 	if err := lock.Lock(); err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		if err := lock.Unlock(); err != nil {
@@ -92,7 +116,7 @@ func addHostsEntry(netConf *DNSNameConf, podname string, aliases []string, ips [
 	}()
 
 	if err := appendToFile(netConf.Hosts, podname, aliases, ips); err != nil {
-		return err
+		return false, err
 	}
 	// Now we need to HUP
 	return dnshosts.Reload(netConf.Pidfile)
@@ -138,7 +162,7 @@ func cmdDel(args *skel.CmdArgs) error {
 	}
 
 	// Now we need to HUP
-	if err := dnshosts.Reload(netConf.Pidfile); err != nil {
+	if _, err := dnshosts.Reload(netConf.Pidfile); err != nil {
 		logrus.Error(err)
 	}
 	return nil
@@ -218,4 +242,25 @@ func parseConfig(stdin []byte, args string) (*DNSNameConf, *current.Result, stri
 		return nil, nil, "", err
 	}
 	return &conf, result, string(e.K8S_POD_NAME), nil
+}
+
+// inOtherNetNS reports whether the process whose PID is in pidfile is known
+// to be in another network namespace than this process. Reading another
+// process's namespace needs ptrace access to it, which a container without
+// CAP_SYS_PTRACE lacks for dnsmasq once it has changed its credentials; then
+// it is not known.
+func inOtherNetNS(pidfile string) bool {
+	pid, err := os.ReadFile(pidfile)
+	if err != nil {
+		return false
+	}
+	theirs, err := os.Stat(fmt.Sprintf("/proc/%s/ns/net", strings.TrimSpace(string(pid))))
+	if err != nil {
+		return false
+	}
+	ours, err := os.Stat("/proc/self/ns/net")
+	if err != nil {
+		return false
+	}
+	return !os.SameFile(ours, theirs)
 }
