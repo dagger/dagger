@@ -3850,11 +3850,18 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 	return cloned, true, nil
 }
 
+// CurrentWorkspaceLockDigest is the digest of the lock that the client under
+// ctx is served, as the session read it. It reads the lock as
+// CurrentWorkspaceLock does, so the function that asks for it, as a module's
+// entrypoint runtime does when its cache identity is made, has read the
+// workspace's lock too.
 func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (string, error) {
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
+		dagql.MarkAmbientRevision(ctx)
 		return "", err
 	}
+	dagql.MarkWorkspaceLockRead(ctx)
 	sess := client.daggerSession
 	// Nothing is staged in a remote workspace's lock.
 	lock, ok, err := sess.remoteWorkspaceLock(ctx, client.workspace)

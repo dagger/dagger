@@ -80,7 +80,7 @@ type moduleReadReuse struct {
 	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
 }
 
-type moduleReadReuseOptions struct{ lock, python, restart bool }
+type moduleReadReuseOptions struct{ lock, python, restart, runtime bool }
 
 type moduleReadReuseOption func(*moduleReadReuseOptions)
 
@@ -100,6 +100,15 @@ func withPythonProbe(o *moduleReadReuseOptions) { o.python = true }
 // withEngineRestart makes the engine one that keeps its cache across a restart
 // (moduleReadReuse.restart).
 func withEngineRestart(o *moduleReadReuseOptions) { o.restart = true }
+
+// withEntrypointRuntime makes the repository a workspace of one module whose
+// entrypoint declares a runtime member (runtimeEntrypoint), with the commits r1
+// to r4: r1 adds the module and a lock that pins the tag alpine:latest at the
+// image of alpine:3.19, r2 edits a file that is not the lock, r3 edits only the
+// lock, which pins the tag at the image of alpine:3.20, and r4 edits a file that
+// is not the lock again. The runtime pulls the tag, and the module's function
+// returns the release of the image it got, and a random string of its call.
+func withEntrypointRuntime(o *moduleReadReuseOptions) { o.runtime = true }
 
 // readReuseGCThresholdBytes is a size the engine's cache never reaches, so
 // that nothing it saves is pruned before the test restarts it.
@@ -235,6 +244,46 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p3 && git tag p3"})
 		tags = []string{"p1", "p2", "p3"}
 	}
+	if options.runtime {
+		// The image a tag of the lock is pinned to, as the lock records it.
+		pin := func(address string) string {
+			imageRef, err := core.NewQuery(c).Container().From(address).ImageRef(ctx)
+			require.NoError(t, err)
+			_, digest, found := strings.Cut(imageRef, "@")
+			require.True(t, found, imageRef)
+			return mustMarshalOCISHALock(t, digest)
+		}
+		entrypoint := fmt.Sprintf(runtimeEntrypoint,
+			`container
+      .from("alpine:latest")
+      .withExec(["sh", "-c", "tr -d '\\n' < /etc/alpine-release > /built"])`,
+			", runtime: Container",
+			`(if (runtime == null) { "no runtime" } else { runtime.file("/built").contents })`)
+		commit := func(tag string) []string {
+			return []string{"sh", "-c", "git add -A && git commit -qm " + tag + " && git tag " + tag}
+		}
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.shared]\nsource = \".dagger/modules/shared\"\nmain = true\n").
+			WithNewFile(".dagger/modules/shared/dagger-module.toml", runtimeModuleManifest).
+			WithNewFile(".dagger/modules/shared/entrypoint/main.dang", entrypoint).
+			// the module is this test's own, so what it returns is not shared
+			// with another test's
+			WithNewFile(".dagger/modules/shared/nonce", rand.Text()).
+			WithNewFile(workspace.LockFileName, pin("alpine:3.19")).
+			WithNewFile("notes/unrelated.md", "r1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main"}).
+			WithExec(commit("r1")).
+			WithNewFile("notes/unrelated.md", "r2\n").
+			WithExec(commit("r2")).
+			WithNewFile(workspace.LockFileName, pin("alpine:3.20")).
+			WithExec(commit("r3")).
+			WithNewFile("notes/unrelated.md", "r4\n").
+			WithExec(commit("r4"))
+		tags = []string{"r1", "r2", "r3", "r4"}
+	}
 	repoDir := work.Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
 	sha := map[string]string{}
@@ -271,7 +320,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		t.Helper()
 		raw, err := cloud.reader.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder|Pyprobe)\.|(Container\.withExec|ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
+			WithExec([]string{"sh", "-c", `grep -E '"name":"((Probe|Dep|Ctor|Marked|Unmarked|Test|Holder|ProbeBuilder|Pyprobe|Shared)\.|(Container\.withExec|ModuleSource\.asModule|Workspace\.(file|directory|glob|findUp|findRoots))"|Query\.(test|holder|ctor)")' /events/` + cloud.eventsID + `/v1/traces.json.spans | grep dagger.io/cache.outcome || true`}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		var spans []span
@@ -1351,6 +1400,58 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["g"]}, "locked")
 	ranUnrecorded(t, spans["Probe.locked"], "uncheckable_read", "GitRepository.tag")
+}
+
+// A function of a module whose entrypoint declares a runtime has read the
+// workspace's lock, because the runtime is built from the lock that pins the
+// tag it pulls: the function is answered at another commit that has the same
+// lock, and runs at one that has another, as one whose lookups the lock pins.
+func (ModuleSuite) TestGitModuleCallsWhoseRuntimeReadsTheWorkspaceLock(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c, withEntrypointRuntime)
+	call := func(tag string) (release, out string, s span) {
+		t.Helper()
+		out, spans := h.callOn("Shared", nil, tag, "built", "--tag", "x")
+		release, _, ok := strings.Cut(out, "@")
+		require.True(t, ok, out)
+		return release, out, spans["Shared.built"]
+	}
+	// answered is a call answered by the record of the function's call at
+	// another commit. It leaves out how many steps the record made again, so a
+	// record that holds no step for the lock fails the test at the commit that
+	// changes only the lock, by the release the call returned.
+	answered := func(s span) {
+		t.Helper()
+		require.Equal(t, "hit", s.Attrs["dagger.io/cache.outcome"], s.Name)
+		require.Equal(t, "read-record", s.Attrs["dagger.io/cache.hit.route"], s.Name)
+	}
+
+	// The lock of commit r1 pins the tag at the image of alpine:3.19.
+	release1, out1, s1 := call("r1")
+	h.ranKept(t, s1)
+	require.Regexp(t, `^3\.19\.`, release1)
+
+	// Commit r2 edited a file that is not the lock, so the lock is the one the
+	// function read, and so is the runtime it got.
+	release2, out2, s2 := call("r2")
+	answered(s2)
+	require.Equal(t, out1, out2, "the call was answered, not run again")
+	require.Equal(t, release1, release2)
+
+	// Commit r3 edited only the lock, which pins the tag at the image of
+	// alpine:3.20: the function runs, with a runtime of that image.
+	release3, out3, s3 := call("r3")
+	require.Regexp(t, `^3\.20\.`, release3, "the lock of the commit applies, not that of the record's commit")
+	h.ranKept(t, s3)
+	require.NotEqual(t, out1, out3)
+
+	// Commit r4 edited a file that is not the lock again: the record of r3, which
+	// the function made, answers it.
+	release4, out4, s4 := call("r4")
+	answered(s4)
+	require.Equal(t, out3, out4)
+	require.Equal(t, release3, release4)
 }
 
 // A module written in Python is answered at another commit as a Go one is: its
