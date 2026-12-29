@@ -9,7 +9,7 @@
       "SenderNumber": 1,
       "SenderReplacements": 0,
       "Record": {
-        "resultID": 1,
+        "resultID": 0,
         "envelope": {
           "version": 0,
           "kind": ""

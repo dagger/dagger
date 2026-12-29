@@ -1,4 +1,4 @@
-package protocol
+package protocol_test
 
 import (
 	"encoding/json"
@@ -10,18 +10,19 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // recordsMerge is a merge shaped as a fresh engine's placement merges are:
 // 2,000 records, each with its object's JSON and its call, over the record
 // before it.
-func recordsMerge() Merge {
+func recordsMerge() protocol.Merge[dagql.PersistedRecord] {
 	object := json.RawMessage(`{"rootfs":{"id":"` + strings.Repeat("a", 64) + `"},"config":{"env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","GOTOOLCHAIN=auto"],"workdir":"/src","entrypoint":["/bin/sh","-c"]},"platform":"linux/arm64","mounts":[]}`)
-	bundle := dagql.ValueBundle{Version: 9, Roots: []dagql.TransferredRoot{{Ordinal: 2000}}}
+	bundle := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 2000}}}
 	for i := range 2000 {
 		v := dagql.TransferredValue{
-			Ordinal:      dagql.TransferOrdinal(i + 1),
-			SenderNumber: uint64(1000 + i),
+			Ordinal: dagql.TransferOrdinal(i + 1),
+			Number:  uint64(1000 + i),
 			Record: dagql.PersistedRecord{
 				ResultID: uint64(1000 + i),
 				Envelope: dagql.PersistedResultEnvelope{Version: 1, Kind: "object", TypeName: "Container", ObjectCodec: "core", ResultID: uint64(1000 + i), ObjectJSON: object},
@@ -30,11 +31,11 @@ func recordsMerge() Merge {
 			ExpiresAtUnix: 1790086400,
 		}
 		if i > 0 {
-			v.DependencyIDs = []uint64{uint64(i)}
+			v.Deps = []protocol.Ordinal{protocol.Ordinal(i)}
 		}
-		bundle.Values = append(bundle.Values, v)
+		bundle.Rows = append(bundle.Rows, v)
 	}
-	return Merge{Bundle: bundle}
+	return protocol.Merge[dagql.PersistedRecord]{Bundle: bundle}
 }
 
 // allocatedBy returns the bytes the heap allocated running f, on average
@@ -61,24 +62,24 @@ func TestEncodeEnvelopeIsTheEnvelopesJSON(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		re   uint64
-		typ  Type
+		typ  protocol.Type
 		body any
 	}{
-		"merge":  {0, TypeMerge, sharedLayersMerge()},
-		"lookup": {0, TypeMerge, Merge{Bundle: dagql.ValueBundle{Version: 9}, Lookup: 7}},
-		"reply":  {41, TypeError, Error{Message: "<no & such>"}},
-		"hello":  {0, TypeHello, Hello{CacheID: "cache-a", Generation: 2}},
+		"merge":  {0, protocol.TypeMerge, sharedLayersMerge()},
+		"lookup": {0, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: dagql.ValueBundle{}, Lookup: 7}},
+		"reply":  {41, protocol.TypeError, protocol.Error{Message: "<no & such>"}},
+		"hello":  {0, protocol.TypeHello, protocol.Hello{CacheID: "cache-a", Generation: 2}},
 	} {
-		env, err := NewEnvelope(9, c.re, c.typ, c.body)
+		env, err := protocol.NewEnvelope(9, c.re, c.typ, c.body)
 		require.NoError(t, err, name)
 		want, err := json.Marshal(env)
 		require.NoError(t, err, name)
-		got, err := EncodeEnvelope(9, c.re, c.typ, c.body)
+		got, err := protocol.EncodeEnvelope(9, c.re, c.typ, c.body)
 		require.NoError(t, err, name)
 		require.Equal(t, string(want), string(got), name)
 	}
-	_, want := NewEnvelope(1, 0, TypeMerge, func() {})
-	_, got := EncodeEnvelope(1, 0, TypeMerge, func() {})
+	_, want := protocol.NewEnvelope(1, 0, protocol.TypeMerge, func() {})
+	_, got := protocol.EncodeEnvelope(1, 0, protocol.TypeMerge, func() {})
 	require.Error(t, got)
 	require.Equal(t, want.Error(), got.Error())
 }

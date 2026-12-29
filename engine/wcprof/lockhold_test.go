@@ -42,7 +42,6 @@ func TestEveryWayOfTakingTheLockRecordsAHold(t *testing.T) {
 		op    bool
 	}{
 		"Lock":            {take: func(_ context.Context, mu *RWMutex) { mu.Lock() }, kind: "other"},
-		"LockSelfTimed":   {take: func(_ context.Context, mu *RWMutex) { mu.LockSelfTimed() }, kind: "other"},
 		"TryLock":         {take: func(_ context.Context, mu *RWMutex) { mu.TryLock() }, kind: "other"},
 		"WriteLock":       {take: func(ctx context.Context, mu *RWMutex) { WriteLock(ctx, mu, "test.mu") }, kind: "other", ident: "test.mu", op: true},
 		"WriteLockAs":     {take: func(ctx context.Context, mu *RWMutex) { WriteLockAs(ctx, mu, "test.mu", testHolder) }, kind: "test.commit", ident: "test.mu", op: true},
@@ -182,11 +181,10 @@ func TestNoRecorderBeginsNoHold(t *testing.T) {
 	ctx := context.Background()
 	var mu RWMutex
 	for name, take := range map[string]func(){
-		"Lock":          mu.Lock,
-		"LockSelfTimed": mu.LockSelfTimed,
-		"TryLock":       func() { mu.TryLock() },
-		"WriteLock":     func() { WriteLock(ctx, &mu, "test.mu") },
-		"WriteLockAs":   func() { WriteLockAs(ctx, &mu, "test.mu", testHolder) },
+		"Lock":        mu.Lock,
+		"TryLock":     func() { mu.TryLock() },
+		"WriteLock":   func() { WriteLock(ctx, &mu, "test.mu") },
+		"WriteLockAs": func() { WriteLockAs(ctx, &mu, "test.mu", testHolder) },
 	} {
 		take()
 		if mu.hold.r != nil {

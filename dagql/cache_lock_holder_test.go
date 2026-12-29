@@ -119,8 +119,8 @@ func requireTakesNamed(t *testing.T, takers map[string][]uint64, op uint64, name
 // as its op, holding its closure, releasing it, and holding an entry by
 // number, so a wait behind any of them names the export.
 func TestExportCaptureNamesItsHolder(t *testing.T) {
-	ctx, c := storedPartTestCache(t)
-	root := storedPartTestPublish(t, ctx, c, "a", "capture-holder", &captureTestValue{text: "captured"})
+	ctx, c := bareTestCache(t)
+	root := captureTestPublish(t, ctx, c, "a", "capture-holder", &captureTestValue{text: "captured"})
 	takers := lockTakers(t, c)
 	opCtx, op := wcprof.BeginOp(wcprof.ContextWithProfiling(ctx), wcprof.OpKindRemoteCache, "test.export.capture", wcprof.OpOpts{})
 	defer op.End(wcprof.OutcomeOK)
@@ -137,8 +137,8 @@ func TestExportCaptureNamesItsHolder(t *testing.T) {
 // graph lock records that wait once, so the capture's waits on the lock
 // never overlap: one waiter can't wait twice at once.
 func TestExportCaptureRecordsItsLockWaitOnce(t *testing.T) {
-	ctx, c := storedPartTestCache(t)
-	root := storedPartTestPublish(t, ctx, c, "a", "capture-wait", &captureTestValue{text: "captured"})
+	ctx, c := bareTestCache(t)
+	root := captureTestPublish(t, ctx, c, "a", "capture-wait", &captureTestValue{text: "captured"})
 	opCtx, op := profiledRoot(ctx, "test.export.capture")
 	c.egraphMu.Lock()
 	done := make(chan error, 1)
@@ -167,8 +167,8 @@ func TestExportCaptureRecordsItsLockWaitOnce(t *testing.T) {
 // TestMakeResultUnpruneableNamesItsHolder: making a result unpruneable, as
 // loading a module's type definitions does, takes the graph lock as its op.
 func TestMakeResultUnpruneableNamesItsHolder(t *testing.T) {
-	ctx, c := storedPartTestCache(t)
-	root := storedPartTestPublish(t, ctx, c, "a", "unpruneable-holder", &captureTestValue{text: "kept"})
+	ctx, c := bareTestCache(t)
+	root := captureTestPublish(t, ctx, c, "a", "unpruneable-holder", &captureTestValue{text: "kept"})
 	takers := lockTakers(t, c)
 	opCtx, op := wcprof.BeginOp(wcprof.ContextWithProfiling(ctx), wcprof.OpKindCall, "test.coremod", wcprof.OpOpts{})
 	defer op.End(wcprof.OutcomeOK)

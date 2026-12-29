@@ -759,11 +759,10 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	require.Equal(t, holderChainCallA, holderChainCallB, "the note changed, which none of the functions read")
 	// A function of the held object returns an object that keeps the workspace
 	// the call is made in, and a function that calls it reads a file through
-	// the object. The workspace the object keeps is the cache's pick of its
-	// class, which is an older result than the one the function made, and the
-	// plan has a place for it because the function loaded the workspace from
-	// its ID. At another commit the object keeps that commit's workspace, and
-	// not the one of the commit the record was made at.
+	// the object. The workspace the object keeps is the one the function was
+	// answered with, which the plan has a place for. At another commit the
+	// object keeps that commit's workspace, and not the one of the commit the
+	// record was made at.
 	keptA, spans := holder("a", "call-kept")
 	require.True(t, strings.HasSuffix(keptA, ":a"), keptA)
 	ranKept(t, spans["Dep.kept"])
@@ -771,16 +770,15 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	require.True(t, strings.HasSuffix(keptB, ":b"), "the note changed, which the object the function made keeps: %s", keptB)
 	answeredByRecord(t, spans["Dep.kept"], "1")
 	// An object that keeps the ID of the workspace in a field that is a string,
-	// which the function did not load, is given the pick of the workspace's
-	// class by the cache. That result is none the function made, and the plan
-	// has no place for it, so no record is kept for the call at the first
-	// commit: a record would give the object the workspace of that commit at
-	// every other.
-	rawA, spansA := holder("a", "call-kept-raw")
-	rawB, _ := holder("b", "call-kept-raw")
+	// which the function did not load. The ID names the result the function was
+	// answered with, so this is the same: the plan has a place for it, and the
+	// object of another commit keeps that commit's workspace.
+	rawA, spans := holder("a", "call-kept-raw")
 	require.True(t, strings.HasSuffix(rawA, ":a"), rawA)
+	ranKept(t, spans["Dep.keptRaw"])
+	rawB, spans := holder("b", "call-kept-raw")
 	require.True(t, strings.HasSuffix(rawB, ":b"), "the note changed, which the object the function made keeps: %s", rawB)
-	ranUnrecorded(t, spansA["Dep.keptRaw"], "returned_value_holds_commit", "")
+	answeredByRecord(t, spans["Dep.keptRaw"], "1")
 	// The object's module changed, so the object is another one.
 	holderPureD, spans := holder("d", "pure")
 	ranKept(t, spans["Holder.pure"])
@@ -1026,11 +1024,11 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 }
 
 // A call whose receiver, arguments and dependencies share the workspace of a
-// Git tree is answered at another commit as one that shares none: the
-// workspace is one place of the call's plan, whoever holds it. This is a
-// receiver that keeps the workspace its function is given, a function that
-// gives it to a dependency's function, and a module that is loaded from the
-// client's own disk.
+// Git tree is answered at another commit as one that shares none: each result
+// that is the workspace is one place of the call's plan, whoever holds it.
+// This is a receiver that keeps the workspace its function is given, a
+// function that gives it to a dependency's function, and a module that is
+// loaded from the client's own disk.
 func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -1041,8 +1039,10 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
 
 	// A function that is given the workspace of the session, called on a builder
-	// that keeps the same workspace, as it is on the command line: the receiver
-	// and the argument are one place of the plan.
+	// that keeps the same workspace, as it is on the command line. The command
+	// line asks for the workspace once for each of the two calls, which gives two
+	// equal results, so the plan has a place for each and reads the file through
+	// both.
 	compare := func(tag string) (string, map[string]span) {
 		t.Helper()
 		return callOn("Probe", nil, tag, "builder", "with-workspace", "compare")
@@ -1051,7 +1051,7 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 	ranKept(t, spans["ProbeBuilder.compare"])
 	compareA2, spans := compare("a2")
 	require.Equal(t, compareA, compareA2, "the file it read did not change")
-	answeredByRecord(t, spans["ProbeBuilder.compare"], "1")
+	answeredByRecord(t, spans["ProbeBuilder.compare"], "2")
 	compareB, spans := compare("b")
 	require.True(t, strings.HasSuffix(compareB, ":b:b"), "the note changed, which the function read: %s", compareB)
 	ranKept(t, spans["ProbeBuilder.compare"])
@@ -1607,7 +1607,7 @@ func (ModuleSuite) TestGitModuleRuntimeReadsOfTheCommit(ctx context.Context, t *
 		// declined reuse.
 		require.NotEqual(t, runtimeOne, runtimeTwo, "each call built its runtime")
 		for _, s := range []span{spanOne, spanAt2, spanTwo} {
-			h.ranUnrecorded(t, s, "reuse_declined", "Module._entrypointRuntime")
+			h.ranUnrecorded(t, s, "reuse_declined", "Query._moduleEntrypointRuntime")
 		}
 	}()
 }

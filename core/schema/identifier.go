@@ -80,7 +80,7 @@ func (s identifierSchema) Install(srv *dagql.Server) {
 			View(beta25View).
 			Experimental(identifierExperimental).
 			Doc(`The acronyms and terms used to parse and format identifiers.`),
-		dagql.Func("naming", s.naming).
+		dagql.Func("naming", s.naming).FollowsFromInputs().
 			View(namingView).
 			Experimental(identifierExperimental).
 			Doc(`The engine's identifier naming rules at an engine version.`).
@@ -95,7 +95,7 @@ func (s identifierSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Naming]{
 		dagql.Func("version", s.namingVersion).
 			Doc(`The normalized engine version these rules answer for.`),
-		dagql.Func("identifier", s.identifier).
+		dagql.Func("identifier", s.identifier).FollowsFromInputs().
 			Doc(`Parse a name in any casing into words.`,
 				`Known acronyms and terms come from the naming dictionary; everything
 				else falls back to the case heuristic. Errors on non-ASCII input,
@@ -111,9 +111,9 @@ func (s identifierSchema) Install(srv *dagql.Server) {
 				dagql.Arg("casing").Doc("The casing to format the names in."),
 				dagql.Arg("acronyms").Doc("How to write acronyms and terms where a word starts with a capital."),
 			),
-		dagql.Func("dictionary", s.dictionary).
+		dagql.Func("dictionary", s.dictionary).FollowsFromInputs().
 			Doc(`The acronyms and terms used to parse and format identifiers.`),
-		dagql.Func("module", s.module).
+		dagql.Func("module", s.module).FollowsFromInputs().
 			Doc(`The names the engine gives the declarations of a module named by these rules.`).
 			Args(
 				dagql.Arg("name").Doc(`The module's name, which namespaces its types.`),
@@ -136,7 +136,7 @@ func (s identifierSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.IdentifierWord]{
 		// An explicit nullable accessor: a struct-derived pointer field
 		// renders non-null.
-		dagql.Func("term", s.wordTerm).
+		dagql.Func("term", s.wordTerm).FollowsFromInputs().
 			Doc(`The dictionary entry this word matched, if any.`),
 	}.Install(srv)
 

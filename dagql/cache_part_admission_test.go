@@ -20,8 +20,8 @@ func TestPartSourceSelectionLaterRoute(t *testing.T) {
 	frame.ExtraDigests = append(frame.ExtraDigests, call.ExtraDigest{Digest: extra})
 	receiver.cacheSharedResult().storeResultCall(frame)
 	c.egraphMu.Lock()
-	c.addResultDigestPostingLocked(first.cacheSharedResult().id, extra.String())
-	c.addResultDigestPostingLocked(second.cacheSharedResult().id, extra.String())
+	c.postForTest(first.cacheSharedResult().id, extra.String())
+	c.postForTest(second.cacheSharedResult().id, extra.String())
 	c.egraphMu.Unlock()
 	lookup, err := c.partLookupFor(receiver.cacheSharedResult())
 	require.NoError(t, err)
@@ -30,8 +30,8 @@ func TestPartSourceSelectionLaterRoute(t *testing.T) {
 	ordinary := func() (*sharedResult, CacheHitRoute) {
 		c.egraphMu.Lock()
 		defer c.egraphMu.Unlock()
-		match := c.lookupMatchForCallLocked(frame, lookup.recipe, lookup.self, lookup.inputs, time.Now().Unix())
-		return c.selectLookupCandidateForSessionLocked(session, match.candidates), match.route
+		match := c.lookupMatchForCallLocked(session, frame, lookup.key, lookup.self, lookup.inputs, time.Now().Unix())
+		return match.hit, match.route
 	}
 	before, route := ordinary()
 	require.Same(t, receiver.cacheSharedResult(), before)
@@ -113,7 +113,7 @@ func TestPartLazyOperationMissingOutputStopsOnce(t *testing.T) {
 	address := PersistedPartAddress{Part: "snapshot"}
 	calls := 0
 	err := c.RunLazyTask(ctx, receiver, "lazy:missing-output", LazyTaskSpec{Body: func(ctx context.Context) error {
-		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 		if err != nil {
 			return err
 		}
@@ -174,7 +174,7 @@ func TestPartLazyOperationPublishesOverObservedRepresentation(t *testing.T) {
 			defer cancel()
 			var published sharedResultPayloadState
 			err := c.RunLazyTask(ctx, receiver, "lazy:publishes", LazyTaskSpec{Body: func(ctx context.Context) error {
-				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 				if err != nil {
 					return err
 				}
@@ -248,7 +248,7 @@ func TestCommitReadyPartRejectsBrokenPreparation(t *testing.T) {
 			defer cancel()
 			var outcome PartInstallOutcome
 			err := c.RunLazyTask(ctx, receiver, "lazy:broken", LazyTaskSpec{Body: func(ctx context.Context) error {
-				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+				drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 				if err != nil {
 					return err
 				}

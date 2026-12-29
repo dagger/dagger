@@ -3,27 +3,18 @@ package dagql
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// routeTestCloud has an engine compute the field's result and export it to
-// a Cloud, and returns the bundle the Cloud sends a fresh engine for it.
-func routeTestCloud(t *testing.T, field string) ValueBundle {
+// routeTestSent has an engine compute the field's result and export it to a
+// store, and returns the bundle the store sends a fresh engine for it.
+func routeTestSent(t *testing.T, field string) ValueBundle {
 	t.Helper()
-	actx, a, asrv := transferTestCache(t)
-	res := persistedListTestResult(t, actx, a, asrv, field, &transferTestValue{Text: field})
-	exported := exportTestBundle(t, actx, a, res)
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(ctx, "cache-a", exported)
-	require.NoError(t, err)
-	require.Len(t, reply.Roots, 1)
-	got, err := cloud.StoredBundle(ctx, []uint64{reply.Roots[0].Number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	bundle, err := cloneValueBundle(got.Bundle)
-	require.NoError(t, err)
-	return bundle
+	ctx, a, srv := transferTestCache(t)
+	res := persistedListTestResult(t, ctx, a, srv, field, &transferTestValue{Text: field})
+	store := newTestStore(t)
+	return store.bundle(store.merge(uploadTestBundle(t, ctx, a, res))...)
 }
 
 // routeTestHit looks the field up on the engine with its decision armed,
@@ -48,10 +39,10 @@ func routeTestHit(t *testing.T, ctx context.Context, c *Cache, srv *Server, fiel
 func TestFirstUsesCountByRoute(t *testing.T) {
 	t.Parallel()
 	ctx, engine, srv := transferTestCache(t)
-	set := routeTestCloud(t, "route-set-file")
-	placed := routeTestCloud(t, "route-placed")
-	unused := routeTestCloud(t, "route-placed-unused")
-	looked := routeTestCloud(t, "route-lookup")
+	set := routeTestSent(t, "route-set-file")
+	placed := routeTestSent(t, "route-placed")
+	unused := routeTestSent(t, "route-placed-unused")
+	looked := routeTestSent(t, "route-lookup")
 
 	reply, err := engine.RestoreValues(ctx, set, nil, "check.whole")
 	require.NoError(t, err)

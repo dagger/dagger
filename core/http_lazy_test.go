@@ -12,6 +12,7 @@ import (
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -278,7 +279,7 @@ func TestHTTPChainAvoidsOperation(t *testing.T) {
 		require.Len(t, exported.Chains.Entries, 1)
 		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 		b.SetPartContentSource(partTestContentSource{provider})
-		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		imported := importedReply.Imported()
 		require.NoError(t, err)
 		loaded, err := b.LoadResultByResultID(bctx, "http-chain", bsrv, imported[0].ResultID)

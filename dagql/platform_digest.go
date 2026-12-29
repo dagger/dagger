@@ -6,12 +6,13 @@ import (
 	"github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
 // ExtraDigestLabelPlatform labels the identity of a result declared as made
 // for a platform (PlatformDigest).
-const ExtraDigestLabelPlatform = "platform"
+const ExtraDigestLabelPlatform = protocol.ExtraDigestLabelPlatform
 
 // buildPlatformPlaceholder stands, in a declared result's identity, for the
 // platform its commands ran on.

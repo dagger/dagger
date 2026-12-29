@@ -3,10 +3,15 @@ package core
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
+	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -108,9 +113,10 @@ func TestAWorkspaceArgumentIsKeyedByWhatItReads(t *testing.T) {
 	require.NotEqual(t, key(git()).digest, key(directory()).digest)
 }
 
-// The object a function that is given a workspace returns is given the content
-// digest of what it holds, as the function's own return is, so that a call at
-// another commit is given an object whose content carries that commit.
+// A rebuilt object is given a content digest as the function's own return is: of
+// what it holds alone, for a function given a workspace, so that a call at
+// another commit is given an object whose content carries that commit, and of
+// what it holds and its call, for any other.
 func TestARebuiltObjectOfAFunctionGivenAWorkspaceCarriesTheContentOfItsCommit(t *testing.T) {
 	t.Parallel()
 	r := newRebindFixture(t)
@@ -166,10 +172,224 @@ func TestARebuiltObjectOfAFunctionGivenAWorkspaceCarriesTheContentOfItsCommit(t 
 	atA := rebuild(givenWorkspace, wsA, "rebound-a")
 	require.NotEqual(t, digestOf(atA), digestOf(atB), "the commit is in the content of the copy")
 
-	// a function that is given no workspace sets no digest
+	// a function that is given no workspace names the object by its call too
 	none := rebuild(givesNone, wsB, "rebound-none")
 	require.NotEqual(t, digestOf(ownWithDigest), digestOf(none))
 	noneOwn, err := givesNone.fn.withReturnedContentDigest(r.ctx, own)
 	require.NoError(t, err)
-	require.Equal(t, digestOf(own), digestOf(noneOwn), "no content digest is set")
+	require.NotEqual(t, digestOf(own), digestOf(noneOwn), "a content digest is set")
+	require.NotEqual(t, digestOf(ownWithDigest), digestOf(noneOwn), "of the call as well as the content")
+}
+
+// Two runs of one call that returned the same content made one value: calls over
+// either find the other's. Two calls that returned the same content did not, and
+// neither did one call that returned different content. A value with content
+// that can't be collected gets no digest at all.
+func TestAReturnedObjectIsNamedByItsContentAndItsCall(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	mod := r.moduleOf("holder", "one", map[string]bool{})
+	fn := r.hook(mod).fn
+	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+
+	named := func(call string, fields map[string]any) string {
+		t.Helper()
+		obj := &ModuleObject{Module: mod, TypeDef: def, Fields: fields}
+		res, err := dagql.NewObjectResultForCall(obj, r.f.dag, moduleObjectTestSyntheticCall(call, obj))
+		require.NoError(t, err)
+		out, err := fn.withReturnedContentDigest(r.ctx, res)
+		require.NoError(t, err)
+		frame, err := out.ResultCall()
+		require.NoError(t, err)
+		return frame.ContentDigest().String()
+	}
+	one := map[string]any{"name": "one"}
+
+	require.NotEmpty(t, named("make", one))
+	require.Equal(t, named("make", one), named("make", one))
+	require.NotEqual(t, named("make", one), named("other", one))
+	require.NotEqual(t, named("make", one), named("make", map[string]any{"name": "two"}))
+	// two strings that are no ID, but decode to an empty one
+	require.NotEqual(t, named("make", map[string]any{"name": "EAE="}), named("make", map[string]any{"name": "EAI="}))
+
+	// a reference to a result the cache doesn't hold can't be collected
+	gone := call.NewEngineResultID(1<<40, call.NewType((&ModuleObject{Module: mod, TypeDef: def}).Type()))
+	require.Empty(t, named("make", map[string]any{"name": "one", "held": gone}))
+}
+
+// Two runs of one call are one call for the name of what it returns only where
+// its inputs hold the same. An input with a content digest counts by it. One
+// without counts by the run that made it: another run of its own call can have
+// made something else.
+func TestAReturnedObjectIsNamedByWhatItsCallsInputsHold(t *testing.T) {
+	t.Parallel()
+
+	// named is the name of an object that an engine of its own made by one call
+	// over one input, which has the content digest input, if any.
+	named := func(input digest.Digest) string {
+		t.Helper()
+		r := newRebindFixture(t)
+		mod := r.moduleOf("holder", "one", map[string]bool{})
+		over := r.published(mod)
+		if input != "" {
+			var err error
+			over, err = over.WithContentDigest(r.ctx, input)
+			require.NoError(t, err)
+		}
+		obj := &ModuleObject{Module: mod, TypeDef: mod.Self().ObjectDefs[0].Self().AsObject.Value.Self(), Fields: map[string]any{"name": "one"}}
+		made := moduleObjectTestSyntheticCall("make", obj)
+		made.Receiver = &dagql.ResultCallRef{ResultID: resultID(t, over)}
+		res, err := dagql.NewObjectResultForCall(obj, r.f.dag, made)
+		require.NoError(t, err)
+		out, err := r.hook(mod).fn.withReturnedContentDigest(r.ctx, res)
+		require.NoError(t, err)
+		frame, err := out.ResultCall()
+		require.NoError(t, err)
+		require.NotEmpty(t, frame.ContentDigest())
+		return frame.ContentDigest().String()
+	}
+	one, two := digest.FromString("one"), digest.FromString("two")
+
+	require.Equal(t, named(one), named(one), "two runs of the input that hold the same")
+	require.NotEqual(t, named(one), named(two), "two runs of the input that don't")
+	require.NotEqual(t, named(""), named(""), "two runs of the input that nothing says are equal")
+}
+
+// Two engines call one constructor under two recipes: the module rows differ,
+// and their implementation and arguments don't. The object each made is named
+// by the call both are, so a call over either finds what was computed over the
+// other, where the content is the same. So is an object that a function returns
+// over the constructor's, while the constructors' hold the same.
+func TestAReturnedObjectIsNamedAlikeThroughModulesOfOneImplementation(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		second JSON
+		// copied is whether the object is what a function returns over the
+		// constructor's. That function returns the same on both engines.
+		copied bool
+		runs   int
+	}{
+		"the same content":                    {runs: 1},
+		"different content":                   {second: JSON(`{"message":"another"}`), runs: 2},
+		"a copy of an object that is equal":   {copied: true, runs: 2},
+		"a copy of an object that is another": {copied: true, second: JSON(`{"message":"another"}`), runs: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// construct calls the constructor on an engine of its own, under a
+			// recipe of its own.
+			construct := func(session string, returns JSON) (*moduleOwnershipTest, context.Context, dagql.ObjectResult[*ModuleObject]) {
+				f := newModuleOwnershipTest(t)
+				f.runtime.newResult = returns
+				ctx := f.session(session)
+				mod := f.module(ctx, "example", moduleOwnershipModuleOpts{explicitConstructor: true, sourceAlone: true})
+				f.install(ctx, f.dag, mod)
+				var obj dagql.ObjectResult[*ModuleObject]
+				require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &obj, dagql.Selector{Field: "example"}))
+				require.Equal(t, 1, f.runtime.constructed())
+				if tc.copied {
+					made := obj
+					require.NoError(t, f.dag.Select(ctx, made, &obj, dagql.Selector{Field: "copy"}))
+				}
+				return f, ctx, obj
+			}
+			check := func(f *moduleOwnershipTest, ctx context.Context, obj dagql.ObjectResult[*ModuleObject]) dagql.AnyResult {
+				var out dagql.AnyResult
+				require.NoError(t, f.dag.Select(ctx, obj, &out, dagql.Selector{
+					Field: "check",
+					Args:  []dagql.NamedInput{{Name: "label", Value: dagql.String("x")}},
+				}))
+				return out
+			}
+
+			first, firstCtx, firstObj := construct("first", nil)
+			out := check(first, firstCtx, firstObj)
+			var bundle dagql.ValueBundle
+			require.NoError(t, first.cache.WithExportedValues(firstCtx, dagql.ValueSelection{Roots: []dagql.AnyResult{out}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
+				bundle = exported.Bundle
+				return nil
+			}))
+
+			second, secondCtx, secondObj := construct("second", tc.second)
+			firstCall, err := firstObj.ResultCall()
+			require.NoError(t, err)
+			secondCall, err := secondObj.ResultCall()
+			require.NoError(t, err)
+			firstRecipe, err := firstCall.RecipeDigest(firstCtx)
+			require.NoError(t, err)
+			secondRecipe, err := secondCall.RecipeDigest(secondCtx)
+			require.NoError(t, err)
+			require.NotEqual(t, firstRecipe, secondRecipe)
+
+			_, err = second.cache.MergeValues(secondCtx, dagql.CloudCacheID, protocoltest.Download(bundle))
+			require.NoError(t, err)
+			check(second, secondCtx, secondObj)
+			require.Len(t, second.runtime.executed(), tc.runs, "the constructor, copy where it was called, and check where it ran")
+		})
+	}
+}
+
+// A function given a workspace names what it returns by its content alone, and
+// one it can't collect is returned with no name, not failed.
+func TestAWorkspaceFunctionReturnsWhatItCantCollect(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	mod := r.moduleOf("holder", "one", map[string]bool{})
+	fn := r.hook(mod).fn
+	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+	wsType := newTypeDefDetachedResult(t, r.f.dag, "uncollected-ws-type", (&TypeDef{}).WithObject(
+		newTypeDefDetachedResult(t, r.f.dag, "uncollected-ws-def", &ObjectTypeDef{Name: "Workspace"})))
+	fn.metadata = &Function{Args: dagql.ObjectResultArray[*FunctionArg]{
+		newTypeDefDetachedResult(t, r.f.dag, "uncollected-ws-arg", &FunctionArg{Name: "ws", TypeDef: wsType}),
+	}}
+	require.True(t, fn.hasWorkspaceArgs())
+
+	named := func(call string, fields map[string]any) string {
+		t.Helper()
+		obj := &ModuleObject{Module: mod, TypeDef: def, Fields: fields}
+		res, err := dagql.NewObjectResultForCall(obj, r.f.dag, moduleObjectTestSyntheticCall(call, obj))
+		require.NoError(t, err)
+		out, err := fn.withReturnedContentDigest(r.ctx, res)
+		require.NoError(t, err)
+		frame, err := out.ResultCall()
+		require.NoError(t, err)
+		return frame.ContentDigest().String()
+	}
+	one := map[string]any{"name": "one"}
+
+	require.NotEmpty(t, named("make", one))
+	require.Equal(t, named("make", one), named("other", one), "the content alone")
+	gone := call.NewEngineResultID(1<<40, call.NewType((&ModuleObject{Module: mod, TypeDef: def}).Type()))
+	require.Empty(t, named("make", map[string]any{"name": "one", "held": gone}))
+}
+
+// An object that many places hold is collected once. Each of this chain holds
+// the one before twice, which is 2^64 walks of the first for a walk per place.
+func TestCollectContentWalksASharedObjectOnce(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	mod := r.moduleOf("holder", "one", map[string]bool{})
+	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+	held := r.published(mod)
+	for range 64 {
+		id, err := held.ID()
+		require.NoError(t, err)
+		encoded, err := id.Encode()
+		require.NoError(t, err)
+		held = r.publish(r.object(mod, map[string]any{"left": encoded, "right": encoded}))
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		content := NewCollectedContent(new(dagql.HeldDigests))
+		done <- (&ModuleObjectType{mod: mod, typeDef: def}).CollectContent(r.ctx, held, content)
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Minute):
+		t.Fatal("the walk doubles at each object")
+	}
 }

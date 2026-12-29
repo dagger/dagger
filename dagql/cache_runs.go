@@ -1,0 +1,127 @@
+package dagql
+
+import (
+	"slices"
+
+	"github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
+)
+
+// A step that doesn't follow from its inputs (ResultCall.canDiffer) can give
+// another result each time it runs, so each entry of it holds a value of its
+// own: its V names the run that made the value. Such a call's K answers the
+// call, by posting its entry and keeping its term, and joins no class, and its
+// term's output is never joined to another's.
+
+// canDiffer reports whether another run of the step frame calls could give
+// another result. A frame that doesn't declare otherwise can.
+func (frame *ResultCall) canDiffer() bool {
+	return frame == nil || !frame.FollowsFromInputs
+}
+
+// clearDeclarationOverOpenInputs has a call that takes an open input not follow
+// from its inputs. An input written inline that can differ names no value: the
+// call's K, taken over the recipe of that input, finds a result and names none,
+// since another run of the input gives another. Its result is a run's own.
+func (frame *ResultCall) clearDeclarationOverOpenInputs() {
+	if frame != nil && frame.FollowsFromInputs && frame.takesOpenInput() {
+		frame.FollowsFromInputs = false
+	}
+}
+
+// takesOpenInput reports whether frame refers to a call written inline that can
+// differ. Such a call that takes one itself can differ too, so frame's own
+// references say it.
+func (frame *ResultCall) takesOpenInput() bool {
+	open := func(ref *ResultCallRef) bool {
+		return ref != nil && ref.Call != nil && ref.Call.canDiffer()
+	}
+	if open(frame.Receiver) || frame.Module != nil && open(frame.Module.ResultRef) {
+		return true
+	}
+	var openIn func(*ResultCallLiteral) bool
+	openArgs := func(args []*ResultCallArg) bool {
+		return slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+			return arg != nil && openIn(arg.Value)
+		})
+	}
+	openIn = func(lit *ResultCallLiteral) bool {
+		return lit != nil && (open(lit.ResultRef) || slices.ContainsFunc(lit.ListItems, openIn) || openArgs(lit.ObjectFields))
+	}
+	return openArgs(frame.Args) || openArgs(frame.ImplicitInputs)
+}
+
+// callCanDifferLocked reports whether frame's call can name another value than
+// res's under its key and its term: the call can differ, or res's own step can.
+// Such a call joins no class with res, whether it is res's own call or one that
+// returned it: its key only finds res, and its term is one that can differ. own is
+// the frame that res takes where it has none yet, as a publication indexes it
+// before storing it, and else nil. Requires egraphMu.
+func callCanDifferLocked(frame *ResultCall, res *sharedResult, own *ResultCall) bool {
+	if held := res.loadResultCall(); held != nil {
+		own = held
+	}
+	return frame.canDiffer() || own.canDiffer()
+}
+
+// runValue is the V of res, an entry of a call that can differ: the run that
+// made its value, which res's number and the count of its replacements name in
+// this cache. The call is no part of it: the call's K is taken over its inputs'
+// names, which another cache that receives the run need not have.
+func (c *Cache) runValue(res *sharedResult) digest.Digest {
+	return c.ownRunName(res).Value()
+}
+
+// RunName names a run (protocol.RunName).
+type RunName = protocol.RunName
+
+// ownRunName names the run that res's own step makes: by this cache, res's
+// number and the count of its replacements.
+func (c *Cache) ownRunName(res *sharedResult) RunName {
+	id := c.ReportedIdentity().ID
+	if id == "" {
+		// A cache with no database has no identity, and its numbers last as
+		// long as its process.
+		id = c.traceBootID
+	}
+	return RunName{Cache: protocol.CacheID(id), Number: uint64(res.id), Replacements: res.replacements}
+}
+
+// findsOnly reports whether extras labels dig a digest that only finds a
+// result: one made from what a call was given, not from what its result holds
+// (call.ExtraDigestLabelLookupOnly, ExtraDigestLabelPlatform), or one an ID
+// names the value it was taken over by (call.ExtraDigestLabelValue). It is
+// posted for lookups, and joins no class.
+func findsOnly(extras []call.ExtraDigest, dig digest.Digest) bool {
+	return protocol.FindsOnly(extras, dig)
+}
+
+// valueOfExtras is the value digest an ID's extra digests name, or none.
+func valueOfExtras(extras []call.ExtraDigest) digest.Digest {
+	for _, extra := range extras {
+		if extra.Label == call.ExtraDigestLabelValue {
+			return extra.Digest
+		}
+	}
+	return ""
+}
+
+// JoinableContentDigest is ContentDigest, or none where that digest only
+// finds the result (findsOnly): the content digest that says two results are
+// one value. A digest derived from an input's must take this one, since one
+// that only finds the input says nothing of what it holds.
+//
+// A digest derived from inputs' content digests, as Directory.withDirectory's
+// is, says no more than the classes do over inputs counted by V or by a
+// digest of their bytes, so it may join. A content digest of one path of a
+// snapshot (core.GetContentHashFromDirectory) covers that path alone, and is
+// no proof that two results are equal; it joins as it always has.
+func (frame *ResultCall) JoinableContentDigest() digest.Digest {
+	content := frame.ContentDigest()
+	if content == "" || findsOnly(frame.ExtraDigests, content) {
+		return ""
+	}
+	return content
+}

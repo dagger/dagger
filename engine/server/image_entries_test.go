@@ -4,7 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -32,7 +33,7 @@ import (
 type testImageDir struct{ dir string }
 
 func (d testImageDir) WriteBundle(_ context.Context, bundle dagql.ValueBundle) error {
-	raw, err := json.Marshal(bundle)
+	raw, err := dagql.EncodeImageBundle(bundle)
 	if err != nil {
 		return err
 	}
@@ -84,8 +85,8 @@ func exportImageEntries(t *testing.T, src *adapterTestEngine, cfg config.RefConf
 	require.NoError(t, src.cache.ExportImageBundle(src.ctx, outputs, cfg, epoch, testImageDir{dir}))
 	raw, err := os.ReadFile(filepath.Join(dir, schema.EngineImageBundleFile))
 	require.NoError(t, err)
-	var bundle dagql.ValueBundle
-	require.NoError(t, json.Unmarshal(raw, &bundle))
+	bundle, err := dagql.DecodeImageBundle(raw)
+	require.NoError(t, err)
 	require.Len(t, bundle.Roots, len(names))
 	require.NotEmpty(t, bundle.Outputs, "the files' parts are outputs")
 	return dir, bundle
@@ -99,10 +100,10 @@ func expireImageRoot(t *testing.T, dir string, bundle dagql.ValueBundle, name st
 	t.Helper()
 	past := time.Now().Add(-time.Hour).Unix()
 	var ordinal dagql.TransferOrdinal
-	for i, value := range bundle.Values {
+	for i, value := range bundle.Rows {
 		if value.Record.Call != nil && value.Record.Call.Field == name {
 			ordinal = value.Ordinal
-			bundle.Values[i].ExpiresAtUnix = past
+			bundle.Rows[i].ExpiresAtUnix = past
 		}
 	}
 	require.NotZero(t, ordinal, "the bundle holds %s", name)
@@ -133,6 +134,41 @@ func imageBlobs(t *testing.T, dir string) map[string][]byte {
 	return blobs
 }
 
+// An engine checks and prepares the records of its image as it starts, not each at its
+// first use as it does the service's: the bundle says nothing beside a record of what the
+// service would read.
+func TestImageEntriesArePreparedAsTheyMerge(t *testing.T) {
+	t.Parallel()
+	src := newAdapterTestEngine(t)
+	dir, bundle := exportImageEntries(t, src, imageRefConfig, nil, "shipped")
+	for _, row := range bundle.Rows {
+		require.Nil(t, row.About, "row %d", row.Ordinal)
+		require.Nil(t, row.Parts, "row %d", row.Ordinal)
+	}
+	e := newAdapterTestEngine(t)
+	require.NoError(t, e.cache.SetImageContent(dir))
+	reply, err := e.cache.MergeValues(e.ctx, dagql.ImageCacheID, bundle)
+	require.NoError(t, err)
+	require.Len(t, reply.Values, len(bundle.Rows))
+	left := func(c *dagql.Cache) (records int64) {
+		for _, route := range c.FirstUse().Routes {
+			records += route.Merged
+		}
+		return records
+	}
+	require.Zero(t, left(e.cache), "no record is left for its first use")
+
+	var sent dagql.ValueBundle
+	require.NoError(t, src.adapter.Export(src.ctx, protocol.Export{Roots: []uint64{entryNumber(t, src.file(t, "shipped"))}}, nil, func(_ context.Context, exp remotecache.Export) error {
+		sent = *exp.Bundle
+		return nil
+	}))
+	fresh := newAdapterTestEngine(t)
+	_, err = fresh.adapter.Merge(fresh.ctx, 1, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(sent)}, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(sent.Rows)), left(fresh.cache), "each of the service's is")
+}
+
 // The image's entries exported with an epoch are their files dated at the
 // epoch at the latest, so two engines that wrote the same file at different
 // times ship the same blobs. The times are in no lookup's key: the bundle's
@@ -150,7 +186,7 @@ func TestImageEntriesClampedToTheEpoch(t *testing.T) {
 	dir, clamped := exportImageEntries(t, src, imageRefConfig, &epoch, "shipped")
 	_, unclamped := exportImageEntries(t, src, imageRefConfig, nil, "shipped")
 	require.Equal(t, unclamped.Roots, clamped.Roots)
-	require.Equal(t, unclamped.Values, clamped.Values, "every record, and so every lookup's key, is the same")
+	require.Equal(t, unclamped.Rows, clamped.Rows, "every record, and so every lookup's key, is the same")
 
 	blobs := imageBlobs(t, dir)
 	require.NotEmpty(t, blobs)
@@ -370,6 +406,21 @@ func TestBuiltinSDKFilesSayWhyTheyAreMissing(t *testing.T) {
 		require.ErrorIs(t, err, dagql.ErrUnknownEntry)
 		require.ErrorContains(t, err, "engine image entries: unexpected end of JSON input", "the lookup names why")
 	})
+	t.Run("the bundle is of another version", func(t *testing.T) {
+		dir, content := sdkImageEntriesDir(t)
+		file := filepath.Join(dir, schema.EngineImageBundleFile)
+		raw, err := os.ReadFile(file)
+		require.NoError(t, err)
+		version := func(v int) []byte { return fmt.Appendf(nil, `{"version":%d,`, v) }
+		other := bytes.Replace(raw, version(dagql.ValueBundleVersion), version(dagql.ValueBundleVersion+1), 1)
+		require.NotEqual(t, raw, other)
+		require.NoError(t, os.WriteFile(file, other, 0o644))
+		e, srv := newEngine(t)
+		srv.mergeImageEntries(e.ctx, dir, []digest.Digest{content})
+		_, err = e.cache.ImageEntryByContent(content, "Directory")
+		require.ErrorIs(t, err, dagql.ErrUnknownEntry)
+		require.ErrorContains(t, err, fmt.Sprintf("engine image entries: unsupported value bundle version %d", dagql.ValueBundleVersion+1), "the lookup names why")
+	})
 	t.Run("the image ships no entries", func(t *testing.T) {
 		e, srv := newEngine(t)
 		absent := filepath.Join(t.TempDir(), "entries")
@@ -409,8 +460,8 @@ func TestExportImageBundleWaitsForBusyResults(t *testing.T) {
 		require.NoError(t, exportErr(t, exported))
 		raw, err := os.ReadFile(filepath.Join(dir, schema.EngineImageBundleFile))
 		require.NoError(t, err)
-		var bundle dagql.ValueBundle
-		require.NoError(t, json.Unmarshal(raw, &bundle))
+		bundle, err := dagql.DecodeImageBundle(raw)
+		require.NoError(t, err)
 		require.ElementsMatch(t, []uint64{entryNumber(t, ready), entryNumber(t, busy)}, bundleRoots(&bundle), "every result is exported")
 		require.Len(t, bundle.Outputs, 2)
 	})

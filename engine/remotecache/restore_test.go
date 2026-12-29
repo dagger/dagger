@@ -3,6 +3,7 @@ package remotecache
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/metrics"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 )
@@ -32,13 +35,13 @@ import (
 // served over HTTP and parts merged by the fake adapter.
 
 // setFile is a set file of the parts, each encoded as the service encodes
-// it, at the bundle version.
-func setFile(t *testing.T, version int, parts ...dagql.ValueBundle) []byte {
+// it, of the cache pool.
+func setFile(t *testing.T, pool string, parts ...dagql.ValueBundle) []byte {
 	t.Helper()
 	enc, err := zstd.NewWriter(nil)
 	require.NoError(t, err)
 	defer enc.Close()
-	header := protocol.SetFileHeader{Version: version, Check: "test-base"}
+	header := protocol.SetFileHeader{Pool: pool, Check: "test-base"}
 	var raw [][]byte
 	var encoded bytes.Buffer
 	for _, part := range parts {
@@ -54,7 +57,7 @@ func setFile(t *testing.T, version int, parts ...dagql.ValueBundle) []byte {
 
 // part is a bundle whose one record is sender's.
 func part(sender uint64) dagql.ValueBundle {
-	return dagql.ValueBundle{Version: dagql.ValueBundleVersion, Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Values: []dagql.TransferredValue{{Ordinal: 1, SenderNumber: sender}}}
+	return dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Rows: []dagql.TransferredValue{{Ordinal: 1, Number: sender}}}
 }
 
 // fileServer serves set files by name, counting each one's GETs. A file
@@ -144,9 +147,9 @@ func restoreSession(t *testing.T, adapter *fakeAdapter) (*session, *recordingCon
 // merged is a commit's reply for a part: one value per record, on the
 // sender's number, each made new.
 func merged(part dagql.ValueBundle, at time.Time) dagql.MergeReply {
-	reply := dagql.MergeReply{Committed: true, EngineTimeUnixNano: at.UnixNano(), Rows: dagql.MergeRowCounts{Created: len(part.Values)}, LockWait: time.Millisecond, CommitHold: 2 * time.Millisecond, Prepare: 3 * time.Millisecond, Commit: 4 * time.Millisecond}
-	for _, value := range part.Values {
-		reply.Values = append(reply.Values, dagql.MergedValue{Ordinal: value.Ordinal, Number: value.SenderNumber})
+	reply := dagql.MergeReply{Committed: true, EngineTimeUnixNano: at.UnixNano(), Rows: dagql.MergeRowCounts{Created: len(part.Rows)}, LockWait: time.Millisecond, CommitHold: 2 * time.Millisecond, Prepare: 3 * time.Millisecond, Commit: 4 * time.Millisecond}
+	for _, value := range part.Rows {
+		reply.Values = append(reply.Values, dagql.MergedValue{Ordinal: value.Ordinal, Number: value.Number})
 	}
 	return reply
 }
@@ -162,7 +165,7 @@ func seen(t *testing.T, adapter *fakeAdapter, n int) []uint64 {
 	for range n {
 		select {
 		case part := <-adapter.restoreSeen:
-			senders = append(senders, part.Values[0].SenderNumber)
+			senders = append(senders, part.Rows[0].Number)
 		case <-time.After(10 * time.Second):
 			t.Fatalf("merged %d parts of %d", len(senders), n)
 		}
@@ -193,7 +196,7 @@ func TestRestoreMergesAFilesParts(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12)))
 
 	s.dispatch(request(t, 7, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	require.Equal(t, []uint64{11, 12}, seen(t, adapter, 2))
@@ -243,7 +246,7 @@ func TestRestoreMergesAChainsSegmentsInOrder(t *testing.T) {
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
 		reply := merged(part, time.Now())
 		for i := range reply.Values {
-			if part.Values[i].ExpiresAtUnix != 0 {
+			if part.Rows[i].ExpiresAtUnix != 0 {
 				// The later copy of 12 lands with a part complete.
 				reply.Values[i].Parts = []dagql.PersistedPartAddress{{Part: "fs"}}
 			}
@@ -253,10 +256,10 @@ func TestRestoreMergesAChainsSegmentsInOrder(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
 	again := part(12)
-	again.Values[0].ExpiresAtUnix = 1
+	again.Rows[0].ExpiresAtUnix = 1
 	whole := files.addChain(map[string][]byte{
-		"first":  setFile(t, dagql.ValueBundleVersion, part(11), part(12)),
-		"second": setFile(t, dagql.ValueBundleVersion, again, part(13)),
+		"first":  setFile(t, dagql.Pool(), part(11), part(12)),
+		"second": setFile(t, dagql.Pool(), again, part(13)),
 	}, "first", "second")
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
@@ -284,8 +287,8 @@ func TestRestoreRefusesAChainNotOfItsSegments(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
 	whole := files.addChain(map[string][]byte{
-		"first":  setFile(t, dagql.ValueBundleVersion, part(11)),
-		"second": setFile(t, dagql.ValueBundleVersion, part(12)),
+		"first":  setFile(t, dagql.Pool(), part(11)),
+		"second": setFile(t, dagql.Pool(), part(12)),
 	}, "first", "second")
 	whole.Segments = whole.Segments[:1]
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
@@ -306,7 +309,7 @@ func TestRestorePlansAPartsFetchesOnItsEntries(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	const fs, meta = dagql.PartKey("fs"), dagql.PartKey("meta")
-	file := setFile(t, dagql.ValueBundleVersion, part(11), part(12))
+	file := setFile(t, dagql.Pool(), part(11), part(12))
 	header, raw, err := protocol.ReadSetFile(file)
 	require.NoError(t, err)
 	header.Parts[0].Fetch = []protocol.SetFileFetch{{Ordinal: 1, Part: fs}, {Ordinal: 9, Part: fs}}
@@ -338,12 +341,12 @@ func TestRestoreDecodesTheNextPartWhileAPartMerges(t *testing.T) {
 	s.cfg.decode = func(data []byte) (dagql.ValueBundle, error) {
 		bundle, err := decodePart(data)
 		if err == nil {
-			decoded <- bundle.Values[0].SenderNumber
+			decoded <- bundle.Rows[0].Number
 		}
 		return bundle, err
 	}
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 11 {
+		if part.Rows[0].Number == 11 {
 			for {
 				select {
 				case n := <-decoded:
@@ -358,7 +361,7 @@ func TestRestoreDecodesTheNextPartWhileAPartMerges(t *testing.T) {
 		return merged(part, time.Now()), nil
 	}
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	restored := decode[protocol.Restored](t, conn.next(t))
@@ -382,11 +385,11 @@ func TestRestoreChecksTheNextPartWhileAPartMerges(t *testing.T) {
 	adapter := newFakeAdapter()
 	checked := make(chan uint64, 3)
 	adapter.check = func(part dagql.ValueBundle) error {
-		checked <- part.Values[0].SenderNumber
+		checked <- part.Rows[0].Number
 		return nil
 	}
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 11 {
+		if part.Rows[0].Number == 11 {
 			for {
 				select {
 				case n := <-checked:
@@ -402,7 +405,7 @@ func TestRestoreChecksTheNextPartWhileAPartMerges(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	restored := decode[protocol.Restored](t, conn.next(t))
@@ -423,12 +426,12 @@ func TestRestoreDecodesAPartWhileThePartBeforeIsChecked(t *testing.T) {
 	s.cfg.decode = func(data []byte) (dagql.ValueBundle, error) {
 		bundle, err := decodePart(data)
 		if err == nil {
-			decoded <- bundle.Values[0].SenderNumber
+			decoded <- bundle.Rows[0].Number
 		}
 		return bundle, err
 	}
 	adapter.check = func(part dagql.ValueBundle) error {
-		if part.Values[0].SenderNumber != 12 {
+		if part.Rows[0].Number != 12 {
 			return nil
 		}
 		for {
@@ -446,7 +449,7 @@ func TestRestoreDecodesAPartWhileThePartBeforeIsChecked(t *testing.T) {
 		return merged(part, time.Now()), nil
 	}
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	restored := decode[protocol.Restored](t, conn.next(t))
@@ -464,11 +467,11 @@ func TestRestoreChecksPartsAheadAsFarAsItsBudget(t *testing.T) {
 	adapter := newFakeAdapter()
 	checked := make(chan uint64, 5)
 	adapter.check = func(part dagql.ValueBundle) error {
-		checked <- part.Values[0].SenderNumber
+		checked <- part.Rows[0].Number
 		return nil
 	}
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 11 {
+		if part.Rows[0].Number == 11 {
 			for {
 				select {
 				case n := <-checked:
@@ -484,7 +487,7 @@ func TestRestoreChecksPartsAheadAsFarAsItsBudget(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13), part(14), part(15)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13), part(14), part(15)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	restored := decode[protocol.Restored](t, conn.next(t))
@@ -502,7 +505,7 @@ func TestRestoreDecodesNoFurtherAheadThanItsBudget(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
 	s, conn := restoreSession(t, adapter)
-	data := setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13), part(14))
+	data := setFile(t, dagql.Pool(), part(11), part(12), part(13), part(14))
 	_, raw, err := protocol.ReadSetFile(data)
 	require.NoError(t, err)
 	// Room for parts 12 and 13 beside part 11's merge, and not for 14.
@@ -511,12 +514,12 @@ func TestRestoreDecodesNoFurtherAheadThanItsBudget(t *testing.T) {
 	s.cfg.decode = func(data []byte) (dagql.ValueBundle, error) {
 		bundle, err := decodePart(data)
 		if err == nil {
-			decoded <- bundle.Values[0].SenderNumber
+			decoded <- bundle.Rows[0].Number
 		}
 		return bundle, err
 	}
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber != 11 {
+		if part.Rows[0].Number != 11 {
 			return merged(part, time.Now()), nil
 		}
 		timeout := time.After(5 * time.Second)
@@ -555,7 +558,7 @@ func TestRestoreMergesPartsLargerThanItsBudget(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	s.cfg.aheadBytes = 1
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	restored := decode[protocol.Restored](t, conn.next(t))
@@ -571,7 +574,7 @@ func TestRestoreStopsAtAPartItsCheckRefuses(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
 	adapter.check = func(part dagql.ValueBundle) error {
-		if part.Values[0].SenderNumber == 12 {
+		if part.Rows[0].Number == 12 {
 			return errors.New("refused")
 		}
 		return nil
@@ -581,7 +584,7 @@ func TestRestoreStopsAtAPartItsCheckRefuses(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	restored := decode[protocol.Restored](t, conn.next(t))
@@ -600,14 +603,14 @@ func TestRestoreGoesOnPastARefusedPart(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 12 {
+		if part.Rows[0].Number == 12 {
 			return dagql.MergeReply{Prepare: 5 * time.Millisecond, Commit: 6 * time.Millisecond}, &RefusedError{Err: errors.New("1 held rows are stale")}
 		}
 		return merged(part, time.Now()), nil
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13), part(14)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13), part(14)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	require.Equal(t, []uint64{11, 12, 13, 14}, seen(t, adapter, 4), "every part is merged, the refused one in its place")
@@ -636,7 +639,7 @@ func TestRestoreGoesOnPastARefusedPartOfAHead(t *testing.T) {
 	release := make(chan struct{})
 	var released sync.Once
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		switch part.Values[0].SenderNumber {
+		switch part.Rows[0].Number {
 		case 1:
 			<-release
 		case 12:
@@ -647,9 +650,9 @@ func TestRestoreGoesOnPastARefusedPartOfAHead(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
 	files := newFileServer(t)
-	headZ := files.add("headZ", setFile(t, dagql.ValueBundleVersion, part(1)))
-	headA := files.add("headA", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
-	headB := files.add("headB", setFile(t, dagql.ValueBundleVersion, part(21), part(22)))
+	headZ := files.add("headZ", setFile(t, dagql.Pool(), part(1)))
+	headA := files.add("headA", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
+	headB := files.add("headB", setFile(t, dagql.Pool(), part(21), part(22)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("z", &headZ, nil)))
 	require.Equal(t, []uint64{1}, seen(t, adapter, 1))
@@ -675,7 +678,7 @@ func TestRestoreNamesTheRefusedPartsBeforeAnErrorThatStopsAFile(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		switch part.Values[0].SenderNumber {
+		switch part.Rows[0].Number {
 		case 11:
 			return dagql.MergeReply{}, &RefusedError{Err: errors.New("1 held rows are stale")}
 		case 13:
@@ -685,7 +688,7 @@ func TestRestoreNamesTheRefusedPartsBeforeAnErrorThatStopsAFile(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13), part(14)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12), part(13), part(14)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("test-base", nil, &whole)))
 	file := decode[protocol.Restored](t, conn.next(t)).Files[0]
@@ -704,7 +707,7 @@ func TestRestoreNamesTheRefusedPartsOfAFileLeftWhenItsConnectionEnds(t *testing.
 	release := make(chan struct{})
 	var released sync.Once
 	adapter.restore = func(ctx context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		switch part.Values[0].SenderNumber {
+		switch part.Rows[0].Number {
 		case 1:
 			<-release
 		case 11:
@@ -718,9 +721,9 @@ func TestRestoreNamesTheRefusedPartsOfAFileLeftWhenItsConnectionEnds(t *testing.
 	s, _ := restoreSession(t, adapter)
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
 	files := newFileServer(t)
-	headZ := files.add("headZ", setFile(t, dagql.ValueBundleVersion, part(1)))
-	headA := files.add("headA", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
-	headB := files.add("headB", setFile(t, dagql.ValueBundleVersion, part(21), part(22)))
+	headZ := files.add("headZ", setFile(t, dagql.Pool(), part(1)))
+	headA := files.add("headA", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
+	headB := files.add("headB", setFile(t, dagql.Pool(), part(21), part(22)))
 
 	// headZ's merge holds the lane until headA and headB have downloaded.
 	// Then headA's first part is refused, and headB's first part waits for
@@ -755,7 +758,7 @@ func TestRestoreUsesTheConnectionsKnownRows(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	head := files.add("head", setFile(t, dagql.ValueBundleVersion, part(1)))
+	head := files.add("head", setFile(t, dagql.Pool(), part(1)))
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", &head, nil)))
 	require.Same(t, s.known, <-knownSeen)
 	require.Equal(t, protocol.TypeRestored, conn.next(t).Type)
@@ -787,7 +790,7 @@ func TestRestoreFillsAddressesFromTheTable(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	file := files.add("whole", setFile(t, dagql.ValueBundleVersion, bundle))
+	file := files.add("whole", setFile(t, dagql.Pool(), bundle))
 	file.Table = protocol.AddressTable{
 		Blobs: map[digest.Digest]dagql.BlobAddress{alone.Descriptor.Digest: {URL: "https://blobs/alone", ExpiresAtUnix: 1790003600}},
 		Packs: map[digest.Digest]dagql.BlobAddress{pack: {URL: "https://blobs/pack", ExpiresAtUnix: 1790003600}},
@@ -829,7 +832,7 @@ func TestRestoreLeavesPartsOfGoneLayersWithoutAnOffer(t *testing.T) {
 	owner := func(dependency uint64) *dagql.PersistedOfferOwner {
 		return &dagql.PersistedOfferOwner{DependencyIDs: []uint64{dependency}}
 	}
-	value := &dagql.SnapshotValue{Path: "/fs"}
+	value := &protocol.PartValue{Record: json.RawMessage(`{"path":"/fs"}`)}
 	bundle := part(5)
 	bundle.Outputs = []dagql.TransferredOutput{
 		{Ordinal: 1, Address: address("names-gone-blob"), State: "completed", Value: value, Owner: owner(11), Chain: chainOf("1/gone-blob", nil, base, lost)},
@@ -845,7 +848,7 @@ func TestRestoreLeavesPartsOfGoneLayersWithoutAnOffer(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	file := files.add("whole", setFile(t, dagql.ValueBundleVersion, bundle))
+	file := files.add("whole", setFile(t, dagql.Pool(), bundle))
 	signed := func(name string) dagql.BlobAddress {
 		return dagql.BlobAddress{URL: "https://blobs/" + name, ExpiresAtUnix: 1790003600}
 	}
@@ -864,7 +867,7 @@ func TestRestoreLeavesPartsOfGoneLayersWithoutAnOffer(t *testing.T) {
 	require.Len(t, got.Outputs, 6)
 	resolved := got
 	resolved.Outputs = slices.Clone(got.Outputs)
-	require.NoError(t, dagql.ResolveChainPrefixes(&resolved))
+	require.NoError(t, protocol.ResolveChainPrefixes(&resolved))
 	outputs := map[dagql.PartKey]dagql.TransferredOutput{}
 	for _, out := range resolved.Outputs {
 		outputs[out.Address.Part] = out
@@ -905,7 +908,7 @@ func TestRestoreMergesHeadsBesideWholes(t *testing.T) {
 	release := make(chan struct{})
 	var released sync.Once
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 101 {
+		if part.Rows[0].Number == 101 {
 			<-release
 		}
 		return merged(part, time.Now()), nil
@@ -915,11 +918,11 @@ func TestRestoreMergesHeadsBesideWholes(t *testing.T) {
 	// cleanup waits for its merges.
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
 	files := newFileServer(t)
-	headA := files.add("headA", setFile(t, dagql.ValueBundleVersion, part(1)))
-	wholeA := files.add("wholeA", setFile(t, dagql.ValueBundleVersion, part(101), part(102)))
-	headB := files.add("headB", setFile(t, dagql.ValueBundleVersion, part(2)))
-	wholeB := files.add("wholeB", setFile(t, dagql.ValueBundleVersion, part(201)))
-	headC := files.add("headC", setFile(t, dagql.ValueBundleVersion, part(3), part(4)))
+	headA := files.add("headA", setFile(t, dagql.Pool(), part(1)))
+	wholeA := files.add("wholeA", setFile(t, dagql.Pool(), part(101), part(102)))
+	headB := files.add("headB", setFile(t, dagql.Pool(), part(2)))
+	wholeB := files.add("wholeB", setFile(t, dagql.Pool(), part(201)))
+	headC := files.add("headC", setFile(t, dagql.Pool(), part(3), part(4)))
 
 	// Two claims offered together, each head then whole.
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", &headA, nil)))
@@ -974,7 +977,7 @@ func TestRestoreMergesHeadsPartByPartInTurn(t *testing.T) {
 	release := make(chan struct{})
 	var released sync.Once
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 1 {
+		if part.Rows[0].Number == 1 {
 			<-release
 		}
 		return merged(part, time.Now()), nil
@@ -982,9 +985,9 @@ func TestRestoreMergesHeadsPartByPartInTurn(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
 	files := newFileServer(t)
-	headZ := files.add("headZ", setFile(t, dagql.ValueBundleVersion, part(1)))
-	headA := files.add("headA", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
-	headB := files.add("headB", setFile(t, dagql.ValueBundleVersion, part(21), part(22)))
+	headZ := files.add("headZ", setFile(t, dagql.Pool(), part(1)))
+	headA := files.add("headA", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
+	headB := files.add("headB", setFile(t, dagql.Pool(), part(21), part(22)))
 
 	// headZ's merge holds the lane until headA and headB have both
 	// downloaded.
@@ -1021,29 +1024,29 @@ func TestRestoreMergesAHeadsLeadInTheTurnOfItsFirstPart(t *testing.T) {
 	var mu sync.Mutex
 	commits := map[uint64]int64{}
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 1 {
+		if part.Rows[0].Number == 1 {
 			<-release
 		}
 		at := time.Now()
 		mu.Lock()
-		commits[part.Values[0].SenderNumber] = at.UnixNano()
+		commits[part.Rows[0].Number] = at.UnixNano()
 		mu.Unlock()
 		return merged(part, at), nil
 	}
 	s, conn := restoreSession(t, adapter)
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
 	files := newFileServer(t)
-	v := dagql.ValueBundleVersion
-	headZ := files.add("headZ", setFile(t, v, part(1)))
+	pool := dagql.Pool()
+	headZ := files.add("headZ", setFile(t, pool, part(1)))
 	headA := files.addChain(map[string][]byte{
-		"firstA": setFile(t, v, part(11), part(12)),
-		"leadA":  setFile(t, v, part(13)),
-		"restA":  setFile(t, v, part(14)),
+		"firstA": setFile(t, pool, part(11), part(12)),
+		"leadA":  setFile(t, pool, part(13)),
+		"restA":  setFile(t, pool, part(14)),
 	}, "firstA", "leadA", "restA")
 	withRoles(&headA, protocol.SetFileFirst, protocol.SetFileLead, "")
 	headB := files.addChain(map[string][]byte{
-		"firstB": setFile(t, v, part(21)),
-		"restB":  setFile(t, v, part(22)),
+		"firstB": setFile(t, pool, part(21)),
+		"restB":  setFile(t, pool, part(22)),
 	}, "firstB", "restB")
 	withRoles(&headB, protocol.SetFileFirst, "")
 
@@ -1087,8 +1090,8 @@ func TestRestoreHeadDoesntWaitForAnotherHeadsDownload(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	headA := files.add("headA", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
-	headB := files.add("headB", setFile(t, dagql.ValueBundleVersion, part(21), part(22)))
+	headA := files.add("headA", setFile(t, dagql.Pool(), part(11), part(12), part(13)))
+	headB := files.add("headB", setFile(t, dagql.Pool(), part(21), part(22)))
 	gate := files.gate("headB")
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", &headA, nil)))
@@ -1115,7 +1118,7 @@ func TestRestoreRepliesWithEachWholesOwnEntriesWhenTheyInterleave(t *testing.T) 
 	var mu sync.Mutex
 	var order []uint64
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		sender := part.Values[0].SenderNumber
+		sender := part.Rows[0].Number
 		if i := slices.Index(turns, sender); i > 0 {
 			select {
 			case <-done[turns[i-1]]:
@@ -1131,8 +1134,8 @@ func TestRestoreRepliesWithEachWholesOwnEntriesWhenTheyInterleave(t *testing.T) 
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	wholeA := files.add("wholeA", setFile(t, dagql.ValueBundleVersion, part(11), part(12)))
-	wholeB := files.add("wholeB", setFile(t, dagql.ValueBundleVersion, part(21), part(22)))
+	wholeA := files.add("wholeA", setFile(t, dagql.Pool(), part(11), part(12)))
+	wholeB := files.add("wholeB", setFile(t, dagql.Pool(), part(21), part(22)))
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &wholeA)))
 	s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("b", nil, &wholeB)))
 	replies := map[uint64]protocol.RestoredFile{}
@@ -1161,9 +1164,9 @@ func TestRestoreHeadDoesntWaitForAWholesDownload(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(1)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(1)))
 	gate := files.gate("whole")
-	head := files.add("head", setFile(t, dagql.ValueBundleVersion, part(2)))
+	head := files.add("head", setFile(t, dagql.Pool(), part(2)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &whole)))
 	s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("b", &head, nil)))
@@ -1180,7 +1183,7 @@ func TestRestoreHeadDoesntWaitForAWholesDownload(t *testing.T) {
 // merged before, and the next restore goes on.
 func TestRestoreReportsWhatStoppedAFile(t *testing.T) {
 	t.Parallel()
-	good := setFile(t, dagql.ValueBundleVersion, part(1), part(2), part(3))
+	good := setFile(t, dagql.Pool(), part(1), part(2), part(3))
 	for _, tc := range []struct {
 		name  string
 		file  func(*fileServer) protocol.SetFile
@@ -1205,11 +1208,14 @@ func TestRestoreReportsWhatStoppedAFile(t *testing.T) {
 			file.Segments[0].Size++
 			return file
 		}, 0, "bytes, the restore says"},
-		{"another version", func(fs *fileServer) protocol.SetFile {
-			return fs.add("v9", setFile(t, dagql.ValueBundleVersion+1, part(1)))
-		}, 0, "unsupported value bundle version"},
+		{"another bundle version", func(fs *fileServer) protocol.SetFile {
+			return fs.add("bundles", setFile(t, engine.Version+"+r"+strconv.Itoa(dagql.ValueBundleVersion+1), part(1)))
+		}, 0, "this engine's is"},
+		{"another engine version", func(fs *fileServer) protocol.SetFile {
+			return fs.add("engines", setFile(t, "v0.0.1+r"+strconv.Itoa(dagql.ValueBundleVersion), part(1)))
+		}, 0, "this engine's is"},
 		{"undecodable part", func(fs *fileServer) protocol.SetFile {
-			data := setFile(t, dagql.ValueBundleVersion, part(1), part(2))
+			data := setFile(t, dagql.Pool(), part(1), part(2))
 			data[len(data)-3] ^= 0xff
 			return fs.add("corrupt", data)
 		}, 1, "part 1"},
@@ -1221,7 +1227,7 @@ func TestRestoreReportsWhatStoppedAFile(t *testing.T) {
 			t.Parallel()
 			adapter := newFakeAdapter()
 			adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-				if part.Values[0].SenderNumber == 2 {
+				if part.Rows[0].Number == 2 {
 					return dagql.MergeReply{}, errors.New("refused")
 				}
 				return merged(part, time.Now()), nil
@@ -1229,7 +1235,7 @@ func TestRestoreReportsWhatStoppedAFile(t *testing.T) {
 			s, conn := restoreSession(t, adapter)
 			files := newFileServer(t)
 			bad := tc.file(files)
-			next := files.add("next", setFile(t, dagql.ValueBundleVersion, part(9)))
+			next := files.add("next", setFile(t, dagql.Pool(), part(9)))
 
 			s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", nil, &bad)))
 			s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("d", nil, &next)))
@@ -1268,7 +1274,7 @@ func TestRestoreGivesUpAStalledDownload(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	s.cfg.getFile = getSetFile(&http.Client{}, 50*time.Millisecond)
 	files := newFileServer(t)
-	file := files.add("stalled", setFile(t, dagql.ValueBundleVersion, part(1)))
+	file := files.add("stalled", setFile(t, dagql.Pool(), part(1)))
 	files.gate("stalled")
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", nil, &file)))
 	got := decode[protocol.Restored](t, conn.next(t)).Files[0]
@@ -1287,7 +1293,7 @@ func TestRestoreOfAFileMergedWholeDoesNothing(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	file := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(1)))
+	file := files.add("whole", setFile(t, dagql.Pool(), part(1)))
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", nil, &file)))
 	require.True(t, decode[protocol.Restored](t, conn.next(t)).Files[0].Complete)
 	nextReport(t, adapter)
@@ -1319,19 +1325,30 @@ func TestRestoreOfAFileMergedWholeOnAnEarlierConnectionAnswersItsEntries(t *test
 		reply := merged(part, time.Now())
 		for i := range reply.Values {
 			reply.Values[i].Number *= 10
-			if part.Values[0].SenderNumber == 2 {
+			if part.Rows[0].Number == 2 {
 				reply.Values[i].Parts = []dagql.PersistedPartAddress{{Part: "metadata"}}
 			}
 		}
+		// The second part's record lands on an entry of another run.
+		if part.Rows[0].Number == 2 {
+			reply.Values[0].Other, reply.Values[0].V = true, "xxh3:4567"
+			reply.Values[0].Name.Was = "xxh3:89ab"
+		}
+		// Each part's merge has an entry of the engine's take a run.
+		reply.Adopted = []dagql.Adoption{{Number: 100 + part.Rows[0].Number, Value: "xxh3:0123"}}
 		return reply, nil
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	file := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(1), part(2)))
+	file := files.add("whole", setFile(t, dagql.Pool(), part(1), part(2)))
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", nil, &file)))
 	first := decode[protocol.Restored](t, conn.next(t)).Files[0]
 	require.True(t, first.Complete)
 	require.Equal(t, protocol.EntryNumbers{10, 20}, first.Entries)
+	adopted := []dagql.Adoption{{Number: 101, Value: "xxh3:0123"}, {Number: 102, Value: "xxh3:0123"}}
+	require.Equal(t, adopted, first.Adopted)
+	others := []protocol.OtherValue{{Number: 20, EntryName: protocol.EntryName{Value: "xxh3:4567", Was: "xxh3:89ab"}}}
+	require.Equal(t, others, first.Others)
 	nextReport(t, adapter)
 
 	// The connection drops before the service reads that answer. The same
@@ -1348,6 +1365,8 @@ func TestRestoreOfAFileMergedWholeOnAnEarlierConnectionAnswersItsEntries(t *test
 	require.Equal(t, first.Entries, again.Entries, "the entries its first merge noted")
 	require.Equal(t, first.PartsTable, again.PartsTable)
 	require.Equal(t, first.CompleteParts, again.CompleteParts, "and their complete parts")
+	require.Equal(t, adopted, again.Adopted, "and the entries that took runs, which the service may not have read of")
+	require.Equal(t, others, again.Others, "and those that may not hold the file's values")
 	complete, err := protocol.UnpackCompleteParts(again.PartsTable, again.CompleteParts)
 	require.NoError(t, err)
 	require.Equal(t, map[int][]dagql.PersistedPartAddress{1: {{Part: "metadata"}}}, complete)
@@ -1381,7 +1400,7 @@ func TestRestoreCountsLateMisses(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	head := files.add("head", setFile(t, dagql.ValueBundleVersion, part(1), part(2)))
+	head := files.add("head", setFile(t, dagql.Pool(), part(1), part(2)))
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", &head, nil)))
 	require.Equal(t, protocol.TypeRestored, conn.next(t).Type)
 	first := <-calls
@@ -1404,7 +1423,7 @@ func TestRestoreStopsWithItsConnection(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
 	adapter.restore = func(ctx context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 2 {
+		if part.Rows[0].Number == 2 {
 			<-ctx.Done()
 			return dagql.MergeReply{}, context.Cause(ctx)
 		}
@@ -1412,9 +1431,9 @@ func TestRestoreStopsWithItsConnection(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(1), part(2), part(3)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(1), part(2), part(3)))
 	// Another whole, still downloading when the connection ends.
-	queued := files.add("queued", setFile(t, dagql.ValueBundleVersion, part(4)))
+	queued := files.add("queued", setFile(t, dagql.Pool(), part(4)))
 	files.gate("queued")
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", nil, &whole)))
 	s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("d", nil, &queued)))
@@ -1438,7 +1457,7 @@ func TestRestoreStopsWithItsConnection(t *testing.T) {
 	require.Zero(t, adapter.landing.Load(), "no whole is left landing")
 	// A restore that arrives once the connection's end abandoned the files
 	// left is queued no more: nothing would end its whole's landing.
-	late := files.add("late", setFile(t, dagql.ValueBundleVersion, part(5)))
+	late := files.add("late", setFile(t, dagql.Pool(), part(5)))
 	s.restorer.handleRestore(request(t, 3, protocol.TypeRestore, restoreOf("e", nil, &late)))
 	require.Zero(t, adapter.landing.Load(), "no whole is left landing")
 }
@@ -1450,7 +1469,7 @@ func setFileOf(t *testing.T, parts []dagql.ValueBundle, unretained [][]dagql.Tra
 	enc, err := zstd.NewWriter(nil)
 	require.NoError(t, err)
 	defer enc.Close()
-	header := protocol.SetFileHeader{Version: dagql.ValueBundleVersion}
+	header := protocol.SetFileHeader{Pool: dagql.Pool()}
 	var raw [][]byte
 	var encoded bytes.Buffer
 	for i, part := range parts {
@@ -1479,7 +1498,7 @@ func TestRestoreHoldsEachPartUntilTheFileEnds(t *testing.T) {
 			var released atomic.Int32
 			second := make(chan struct{})
 			adapter.restore = func(ctx context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-				if part.Values[0].SenderNumber == 2 {
+				if part.Rows[0].Number == 2 {
 					switch end {
 					case "stopped":
 						<-second
@@ -1543,7 +1562,7 @@ func TestRestoreLogsHowItsDownloadBegan(t *testing.T) {
 	s.cfg.getFile = getSetFile(&http.Client{Transport: transport}, restoreIdleTimeout)
 	s.go_(s.restorer.run)
 	files := newFileServer(t)
-	slow := files.add("slow", setFile(t, dagql.ValueBundleVersion, part(1)))
+	slow := files.add("slow", setFile(t, dagql.Pool(), part(1)))
 	gate := files.gate("slow")
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", &slow, nil)))
 	// The store holds its first byte from the GET's arrival for held, so
@@ -1554,7 +1573,7 @@ func TestRestoreLogsHowItsDownloadBegan(t *testing.T) {
 	close(gate)
 	require.True(t, decode[protocol.Restored](t, conn.next(t)).Files[0].Complete)
 
-	fast := files.add("fast", setFile(t, dagql.ValueBundleVersion, part(2)))
+	fast := files.add("fast", setFile(t, dagql.Pool(), part(2)))
 	s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("d", &fast, nil)))
 	require.True(t, decode[protocol.Restored](t, conn.next(t)).Files[0].Complete)
 
@@ -1578,34 +1597,34 @@ func TestRestoreLogsHowItsDownloadBegan(t *testing.T) {
 // that didn't complete names none.
 func TestRestoreRepliesWithEachRecordsEntry(t *testing.T) {
 	t.Parallel()
-	first := dagql.ValueBundle{Version: dagql.ValueBundleVersion, Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Values: []dagql.TransferredValue{
-		{Ordinal: 1, SenderNumber: 12},
-		{Ordinal: 2, SenderNumber: 11},
+	first := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Rows: []dagql.TransferredValue{
+		{Ordinal: 1, Number: 12},
+		{Ordinal: 2, Number: 11},
 	}}
-	second := dagql.ValueBundle{Version: dagql.ValueBundleVersion, Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Values: []dagql.TransferredValue{
-		{Ordinal: 1, SenderNumber: 13},
-		{Ordinal: 2, SenderNumber: 11},
-		{Ordinal: 3, SenderNumber: 14, Held: "xxh3:14"},
-		{Ordinal: 4, SenderNumber: 15},
+	second := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Rows: []dagql.TransferredValue{
+		{Ordinal: 1, Number: 13},
+		{Ordinal: 2, Number: 11},
+		{Ordinal: 3, Number: 14, Held: &dagql.HeldRow{V: "xxh3:14"}},
+		{Ordinal: 4, Number: 15},
 	}}
 	for _, refuse := range []bool{false, true} {
 		t.Run(fmt.Sprint("refused=", refuse), func(t *testing.T) {
 			t.Parallel()
 			adapter := newFakeAdapter()
 			adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-				if refuse && part.Values[0].SenderNumber == 13 {
+				if refuse && part.Rows[0].Number == 13 {
 					return dagql.MergeReply{}, errors.New("refused")
 				}
 				reply := dagql.MergeReply{Committed: true, EngineTimeUnixNano: time.Now().UnixNano()}
-				for _, value := range part.Values {
-					if value.SenderNumber == 15 {
+				for _, value := range part.Rows {
+					if value.Number == 15 {
 						continue // landed nowhere
 					}
-					merged := dagql.MergedValue{Ordinal: value.Ordinal, Number: value.SenderNumber * 10}
-					if value.SenderNumber == 11 {
+					merged := dagql.MergedValue{Ordinal: value.Ordinal, Number: value.Number * 10}
+					if value.Number == 11 {
 						merged.Parts = []dagql.PersistedPartAddress{{Part: "metadata"}, {Part: "execMeta"}}
 					}
-					if value.SenderNumber == 13 {
+					if value.Number == 13 {
 						merged.Parts = []dagql.PersistedPartAddress{{Part: "metadata"}}
 					}
 					reply.Values = append(reply.Values, merged)
@@ -1616,7 +1635,7 @@ func TestRestoreRepliesWithEachRecordsEntry(t *testing.T) {
 			}
 			s, conn := restoreSession(t, adapter)
 			files := newFileServer(t)
-			whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, first, second))
+			whole := files.add("whole", setFile(t, dagql.Pool(), first, second))
 			s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("c", nil, &whole)))
 			file := decode[protocol.Restored](t, conn.next(t)).Files[0]
 			if refuse {
@@ -1663,8 +1682,8 @@ func TestRestoreReportsEachPartsStagesAndItsWindow(t *testing.T) {
 	}
 	s, _ := restoreSession(t, adapter)
 	files := newFileServer(t)
-	head := files.add("head", setFile(t, dagql.ValueBundleVersion, part(10)))
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(11), part(12)))
+	head := files.add("head", setFile(t, dagql.Pool(), part(10)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(11), part(12)))
 
 	s.dispatch(request(t, 7, protocol.TypeRestore, restoreOf("test-base", &head, nil)))
 	require.Equal(t, int64(0), <-landing, "a head isn't marked landing")
@@ -1756,7 +1775,7 @@ func TestRestoreReportsIdleOnceItsLastFileEnds(t *testing.T) {
 	release := make(chan struct{})
 	var released sync.Once
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 2 {
+		if part.Rows[0].Number == 2 {
 			<-release
 		}
 		return merged(part, time.Now()), nil
@@ -1764,7 +1783,7 @@ func TestRestoreReportsIdleOnceItsLastFileEnds(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
 	files := newFileServer(t)
-	whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(1), part(2)))
+	whole := files.add("whole", setFile(t, dagql.Pool(), part(1), part(2)))
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &whole)))
 	require.Equal(t, []uint64{1, 2}, seen(t, adapter, 2), "the second part's merge is going")
@@ -1794,7 +1813,7 @@ func TestRestoreReportsIdleOnlyOnceHeadsAndWholesHaveEnded(t *testing.T) {
 			release := make(chan struct{})
 			var released sync.Once
 			adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-				if part.Values[0].SenderNumber == tc.held {
+				if part.Rows[0].Number == tc.held {
 					<-release
 				}
 				return merged(part, time.Now()), nil
@@ -1802,8 +1821,8 @@ func TestRestoreReportsIdleOnlyOnceHeadsAndWholesHaveEnded(t *testing.T) {
 			s, conn := restoreSession(t, adapter)
 			t.Cleanup(func() { released.Do(func() { close(release) }) })
 			files := newFileServer(t)
-			head := files.add("head", setFile(t, dagql.ValueBundleVersion, part(1)))
-			whole := files.add("whole", setFile(t, dagql.ValueBundleVersion, part(101)))
+			head := files.add("head", setFile(t, dagql.Pool(), part(1)))
+			whole := files.add("whole", setFile(t, dagql.Pool(), part(101)))
 
 			s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", &head, &whole)))
 			require.ElementsMatch(t, []uint64{1, 101}, seen(t, adapter, 2))
@@ -1828,7 +1847,7 @@ func TestRestoreReportsIdleOncePerBurst(t *testing.T) {
 	release := make(chan struct{})
 	var released sync.Once
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
-		if part.Values[0].SenderNumber == 2 {
+		if part.Rows[0].Number == 2 {
 			<-release
 		}
 		return merged(part, time.Now()), nil
@@ -1836,10 +1855,10 @@ func TestRestoreReportsIdleOncePerBurst(t *testing.T) {
 	s, conn := restoreSession(t, adapter)
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
 	files := newFileServer(t)
-	a := files.add("a", setFile(t, dagql.ValueBundleVersion, part(1), part(2)))
-	b := files.add("b", setFile(t, dagql.ValueBundleVersion, part(11)))
-	c := files.add("c", setFile(t, dagql.ValueBundleVersion, part(21)))
-	d := files.add("d", setFile(t, dagql.ValueBundleVersion, part(31)))
+	a := files.add("a", setFile(t, dagql.Pool(), part(1), part(2)))
+	b := files.add("b", setFile(t, dagql.Pool(), part(11)))
+	c := files.add("c", setFile(t, dagql.Pool(), part(21)))
+	d := files.add("d", setFile(t, dagql.Pool(), part(31)))
 
 	// b comes while a's second part is merging, and ends before it.
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &a)))
@@ -1884,8 +1903,8 @@ func TestRestoreReportsIdleWhenItsConnectionEndsWithFilesLeft(t *testing.T) {
 	}
 	s, conn := restoreSession(t, adapter)
 	files := newFileServer(t)
-	done := files.add("done", setFile(t, dagql.ValueBundleVersion, part(1)))
-	queued := files.add("queued", setFile(t, dagql.ValueBundleVersion, part(2)))
+	done := files.add("done", setFile(t, dagql.Pool(), part(1)))
+	queued := files.add("queued", setFile(t, dagql.Pool(), part(2)))
 	files.gate("queued")
 
 	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("a", nil, &done)))
@@ -1910,4 +1929,35 @@ func TestRestoreReportsIdleWhenItsConnectionEndsWithFilesLeft(t *testing.T) {
 	other, _ := restoreSession(t, quiet)
 	other.close()
 	require.Zero(t, quiet.idles.Load())
+}
+
+// A later part's held row names a record an earlier part carried by the entry
+// that record landed as.
+func TestRestoreFileNamesAnEarlierPartsRecordByItsEntry(t *testing.T) {
+	t.Parallel()
+	f := &restoreFile{}
+	f.noteEntries(
+		dagql.ValueBundle{Rows: []dagql.TransferredValue{{Ordinal: 1, Number: 14}, {Ordinal: 2, Number: 15}}},
+		dagql.MergeReply{Values: []dagql.MergedValue{{Ordinal: 1, Number: 42, Replacements: 3}}},
+	)
+	held, ok := f.heldAs(14)
+	require.True(t, ok)
+	require.Equal(t, dagql.PlacedRow{Number: 42, Replacements: 3}, held)
+	// A record carried again stands as its later copy landed.
+	f.noteEntries(
+		dagql.ValueBundle{Rows: []dagql.TransferredValue{{Ordinal: 1, Number: 14}}},
+		// The entry took a run before this merge, which adopts nothing, and
+		// has restarted since, which keeps no Was: its count and the run's
+		// name are all that say which record the run is for.
+		dagql.MergeReply{Values: []dagql.MergedValue{{Ordinal: 1, Number: 43, Replacements: 1, Other: true, V: "xxh3:4567",
+			Name: dagql.RowName{EntryName: protocol.EntryName{Value: "xxh3:4567", Run: &dagql.RunName{Cache: "c", Number: 7, Replacements: 3}}}}}},
+	)
+	held, ok = f.heldAs(14)
+	require.True(t, ok)
+	require.Equal(t, dagql.PlacedRow{Number: 43, Replacements: 1, Other: true}, held)
+	require.Equal(t, []protocol.OtherValue{{Number: 43, Replacements: 1, EntryName: protocol.EntryName{Value: "xxh3:4567", Run: &dagql.RunName{Cache: "c", Number: 7, Replacements: 3}}}}, f.others())
+	_, ok = f.heldAs(15)
+	require.False(t, ok, "its record landed nowhere")
+	_, ok = f.heldAs(16)
+	require.False(t, ok, "no part carried it")
 }

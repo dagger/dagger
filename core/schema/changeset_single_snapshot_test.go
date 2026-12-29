@@ -8,6 +8,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -73,7 +74,7 @@ func TestSingleChangesetPreservesSnapshotsAfterTransfer(t *testing.T) {
 			// Keep new local directories distinct from the imported arm64
 			// scratch. Building the input must not acquire the receiver first.
 			srv.Root().(dagql.ObjectResult[*core.Query]).Self().Server.(*scratchTestServer).platform = core.Platform{OS: "linux", Architecture: "amd64"}
-			reply, err := cache.MergeValues(ctx, dagql.CloudCacheID, bundle)
+			reply, err := cache.MergeValues(ctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			imported := reply.Imported()
 			require.Len(t, imported, 1)

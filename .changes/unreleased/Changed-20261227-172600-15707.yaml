@@ -1,0 +1,9 @@
+kind: Changed
+body: |
+  Engines of different Dagger releases can use Dagger Cloud's remote cache at the same time
+
+  Each release has cached results of its own, and all releases share the copies of cache volumes. An engine with this change needs a remote cache service that supports it. Without one, it logs a warning and runs without the remote cache.
+time: 2026-12-27T17:26:00Z
+custom:
+  Author: sipsma
+  PR: "15707"

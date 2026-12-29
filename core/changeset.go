@@ -238,13 +238,13 @@ func (ch *Changeset) CopyDifferences(ctx context.Context) (paths []string, _ err
 		return memo.copyPaths, nil
 	}
 
-	beforeDigest, err := ch.Before.ContentPreferredDigest(ctx)
+	beforeDigest, err := dagql.HeldDigest(ctx, ch.Before)
 	if err != nil {
-		return nil, fmt.Errorf("before content-preferred digest: %w", err)
+		return nil, fmt.Errorf("before held digest: %w", err)
 	}
-	afterDigest, err := ch.After.ContentPreferredDigest(ctx)
+	afterDigest, err := dagql.HeldDigest(ctx, ch.After)
 	if err != nil {
-		return nil, fmt.Errorf("after content-preferred digest: %w", err)
+		return nil, fmt.Errorf("after held digest: %w", err)
 	}
 	if beforeDigest != afterDigest {
 		if err := ch.withMountedDirs(ctx, func(ctx context.Context, beforeDir, afterDir string, layers *fsdiff.LayerDelta) (err error) {
@@ -292,13 +292,13 @@ func (ch *Changeset) PathCountExceeds(ctx context.Context, limit int) (bool, err
 		return memo.boundExceeds, nil
 	}
 
-	beforeDigest, err := ch.Before.ContentPreferredDigest(ctx)
+	beforeDigest, err := dagql.HeldDigest(ctx, ch.Before)
 	if err != nil {
-		return false, fmt.Errorf("before content-preferred digest: %w", err)
+		return false, fmt.Errorf("before held digest: %w", err)
 	}
-	afterDigest, err := ch.After.ContentPreferredDigest(ctx)
+	afterDigest, err := dagql.HeldDigest(ctx, ch.After)
 	if err != nil {
-		return false, fmt.Errorf("after content-preferred digest: %w", err)
+		return false, fmt.Errorf("after held digest: %w", err)
 	}
 	if beforeDigest == afterDigest {
 		// Nothing changed; only a negative limit is exceeded by zero paths.
@@ -327,13 +327,13 @@ func (ch *Changeset) PathCountExceeds(ctx context.Context, limit int) (bool, err
 }
 
 func (ch *Changeset) computePathsOnce(ctx context.Context) (*ChangesetPaths, error) {
-	beforeDigest, err := ch.Before.ContentPreferredDigest(ctx)
+	beforeDigest, err := dagql.HeldDigest(ctx, ch.Before)
 	if err != nil {
-		return nil, fmt.Errorf("before content-preferred digest: %w", err)
+		return nil, fmt.Errorf("before held digest: %w", err)
 	}
-	afterDigest, err := ch.After.ContentPreferredDigest(ctx)
+	afterDigest, err := dagql.HeldDigest(ctx, ch.After)
 	if err != nil {
-		return nil, fmt.Errorf("after content-preferred digest: %w", err)
+		return nil, fmt.Errorf("after held digest: %w", err)
 	}
 	if beforeDigest == afterDigest {
 		return &ChangesetPaths{}, nil
@@ -847,13 +847,13 @@ func (ch *Changeset) AttachDependencyResults(
 const ChangesetPatchFilename = "diff.patch"
 
 func (ch *Changeset) IsEmpty(ctx context.Context) (bool, error) {
-	beforeDigest, err := ch.Before.ContentPreferredDigest(ctx)
+	beforeDigest, err := dagql.HeldDigest(ctx, ch.Before)
 	if err != nil {
-		return false, fmt.Errorf("before content-preferred digest: %w", err)
+		return false, fmt.Errorf("before held digest: %w", err)
 	}
-	afterDigest, err := ch.After.ContentPreferredDigest(ctx)
+	afterDigest, err := dagql.HeldDigest(ctx, ch.After)
 	if err != nil {
-		return false, fmt.Errorf("after content-preferred digest: %w", err)
+		return false, fmt.Errorf("after held digest: %w", err)
 	}
 	if beforeDigest == afterDigest {
 		return true, nil
@@ -1731,9 +1731,9 @@ func MergeBeforeDirectories(ctx context.Context, ch *Changeset, others ...*Chang
 	var haveLast bool
 	appendBefore := func(before dagql.ObjectResult[*Directory]) error {
 		return enginetel.Task(ctx, "append before", func(ctx context.Context) error {
-			dgst, err := before.ContentPreferredDigest(ctx)
+			dgst, err := dagql.HeldDigest(ctx, before)
 			if err != nil {
-				return fmt.Errorf("before content-preferred digest: %w", err)
+				return fmt.Errorf("before held digest: %w", err)
 			}
 			if haveLast && dgst == lastDigest {
 				return nil

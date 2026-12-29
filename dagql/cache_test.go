@@ -2770,7 +2770,7 @@ func TestCacheExpiredHeldEntrySurvivesReset(t *testing.T) {
 	// Another session misses on the expired entry, computes the recipe again
 	// and ends. Its entry is collected, and the class's terms with it, since
 	// the class's only other entry has expired.
-	again, err := c.GetOrInitCall(ctx, "other", noopTypeResolver{}, &CallRequest{ResultCall: frame.clone()}, ValueFunc(cacheTestIntResult(frame, 2)))
+	again, err := c.GetOrInitCall(ctx, "other", noopTypeResolver{}, &CallRequest{ResultCall: frame.clone()}, ValueFunc(cacheTestIntResult(frame, 1)))
 	assert.NilError(t, err)
 	assert.Assert(t, again.cacheSharedResult().id != heldID, "a second entry of the recipe")
 	assert.NilError(t, c.ReleaseSession(ctx, "other"))
@@ -2832,10 +2832,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		assert.Assert(t, cacheTestMustRecipeID(t, ctx, f1Res).Digest() != cacheTestMustRecipeID(t, ctx, f2Res).Digest())
 
 		g1Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "content-g",
-			Receiver: &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "content-g",
+			Receiver:          &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			return cacheTestPlainResult(NewInt(111)), nil
 		})
@@ -2844,10 +2845,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 
 		g2InitCalls := 0
 		g2Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "content-g",
-			Receiver: &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "content-g",
+			Receiver:          &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			g2InitCalls++
 			return cacheTestPlainResult(NewInt(222)), nil
@@ -2903,10 +2905,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		assert.Equal(t, 2, fInitCalls)
 
 		g1Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "deep-g",
-			Receiver: &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "deep-g",
+			Receiver:          &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			return cacheTestPlainResult(NewInt(121)), nil
 		})
@@ -2914,10 +2917,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		assert.Assert(t, !g1Res.HitCache())
 
 		h1Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "deep-h",
-			Receiver: &ResultCallRef{ResultID: uint64(g1Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "deep-h",
+			Receiver:          &ResultCallRef{ResultID: uint64(g1Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			return cacheTestPlainResult(NewInt(221)), nil
 		})
@@ -2925,10 +2929,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		assert.Assert(t, !h1Res.HitCache())
 
 		i1Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "deep-i",
-			Receiver: &ResultCallRef{ResultID: uint64(h1Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "deep-i",
+			Receiver:          &ResultCallRef{ResultID: uint64(h1Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			return cacheTestPlainResult(NewInt(321)), nil
 		})
@@ -2937,10 +2942,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 
 		g2InitCalls := 0
 		g2Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "deep-g",
-			Receiver: &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "deep-g",
+			Receiver:          &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			g2InitCalls++
 			return cacheTestPlainResult(NewInt(122)), nil
@@ -2953,10 +2959,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 
 		h2InitCalls := 0
 		h2Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "deep-h",
-			Receiver: &ResultCallRef{ResultID: uint64(g2Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "deep-h",
+			Receiver:          &ResultCallRef{ResultID: uint64(g2Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			h2InitCalls++
 			return cacheTestPlainResult(NewInt(222)), nil
@@ -2969,10 +2976,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 
 		i2InitCalls := 0
 		i2Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "deep-i",
-			Receiver: &ResultCallRef{ResultID: uint64(h2Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "deep-i",
+			Receiver:          &ResultCallRef{ResultID: uint64(h2Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			i2InitCalls++
 			return cacheTestPlainResult(NewInt(322)), nil
@@ -3014,44 +3022,49 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		assert.Assert(t, !f1Res.HitCache())
 
 		g1Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "late-g",
-			Receiver: &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "late-g",
+			Receiver:          &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			return cacheTestIntResult(&ResultCall{
-				Kind:         ResultCallKindField,
-				Type:         NewResultCallType(Int(0).Type()),
-				Field:        "late-g",
-				Receiver:     &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
-				ExtraDigests: []call.ExtraDigest{g1Only},
+				Kind:              ResultCallKindField,
+				FollowsFromInputs: true,
+				Type:              NewResultCallType(Int(0).Type()),
+				Field:             "late-g",
+				Receiver:          &ResultCallRef{ResultID: uint64(f1Res.cacheSharedResult().id)},
+				ExtraDigests:      []call.ExtraDigest{g1Only},
 			}, 141), nil
 		})
 		assert.NilError(t, err)
 		assert.Assert(t, !g1Res.HitCache())
 
 		h1Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "late-h",
-			Receiver: &ResultCallRef{ResultID: uint64(g1Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "late-h",
+			Receiver:          &ResultCallRef{ResultID: uint64(g1Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			return cacheTestIntResult(&ResultCall{
-				Kind:         ResultCallKindField,
-				Type:         NewResultCallType(Int(0).Type()),
-				Field:        "late-h",
-				Receiver:     &ResultCallRef{ResultID: uint64(g1Res.cacheSharedResult().id)},
-				ExtraDigests: []call.ExtraDigest{sharedA, sharedB, h1Only},
+				Kind:              ResultCallKindField,
+				FollowsFromInputs: true,
+				Type:              NewResultCallType(Int(0).Type()),
+				Field:             "late-h",
+				Receiver:          &ResultCallRef{ResultID: uint64(g1Res.cacheSharedResult().id)},
+				ExtraDigests:      []call.ExtraDigest{sharedA, sharedB, h1Only},
 			}, 241), nil
 		})
 		assert.NilError(t, err)
 		assert.Assert(t, !h1Res.HitCache())
 
 		i1Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "late-i",
-			Receiver: &ResultCallRef{ResultID: uint64(h1Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "late-i",
+			Receiver:          &ResultCallRef{ResultID: uint64(h1Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			return cacheTestPlainResult(NewInt(341)), nil
 		})
@@ -3069,18 +3082,20 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 
 		g2InitCalls := 0
 		g2Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "late-g",
-			Receiver: &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "late-g",
+			Receiver:          &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			g2InitCalls++
 			return cacheTestIntResult(&ResultCall{
-				Kind:         ResultCallKindField,
-				Type:         NewResultCallType(Int(0).Type()),
-				Field:        "late-g",
-				Receiver:     &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
-				ExtraDigests: []call.ExtraDigest{g2Only},
+				Kind:              ResultCallKindField,
+				FollowsFromInputs: true,
+				Type:              NewResultCallType(Int(0).Type()),
+				Field:             "late-g",
+				Receiver:          &ResultCallRef{ResultID: uint64(f2Res.cacheSharedResult().id)},
+				ExtraDigests:      []call.ExtraDigest{g2Only},
 			}, 142), nil
 		})
 		assert.NilError(t, err)
@@ -3089,18 +3104,20 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 
 		h2InitCalls := 0
 		h2Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "late-h",
-			Receiver: &ResultCallRef{ResultID: uint64(g2Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "late-h",
+			Receiver:          &ResultCallRef{ResultID: uint64(g2Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			h2InitCalls++
 			return cacheTestIntResult(&ResultCall{
-				Kind:         ResultCallKindField,
-				Type:         NewResultCallType(Int(0).Type()),
-				Field:        "late-h",
-				Receiver:     &ResultCallRef{ResultID: uint64(g2Res.cacheSharedResult().id)},
-				ExtraDigests: []call.ExtraDigest{sharedA, sharedB, h2Only},
+				Kind:              ResultCallKindField,
+				FollowsFromInputs: true,
+				Type:              NewResultCallType(Int(0).Type()),
+				Field:             "late-h",
+				Receiver:          &ResultCallRef{ResultID: uint64(g2Res.cacheSharedResult().id)},
+				ExtraDigests:      []call.ExtraDigest{sharedA, sharedB, h2Only},
 			}, 242), nil
 		})
 		assert.NilError(t, err)
@@ -3109,10 +3126,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 
 		i2InitCalls := 0
 		i2Res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-			Kind:     ResultCallKindField,
-			Type:     NewResultCallType(Int(0).Type()),
-			Field:    "late-i",
-			Receiver: &ResultCallRef{ResultID: uint64(h2Res.cacheSharedResult().id)},
+			Kind:              ResultCallKindField,
+			FollowsFromInputs: true,
+			Type:              NewResultCallType(Int(0).Type()),
+			Field:             "late-i",
+			Receiver:          &ResultCallRef{ResultID: uint64(h2Res.cacheSharedResult().id)},
 		}}, func(context.Context) (AnyResult, error) {
 			i2InitCalls++
 			return cacheTestPlainResult(NewInt(342)), nil
@@ -3179,9 +3197,10 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			yShared := yRes.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:  ResultCallKindField,
-					Type:  NewResultCallType(Int(0).Type()),
-					Field: "multi-z",
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             "multi-z",
 					Args: []*ResultCallArg{
 						{Name: "x", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(xShared.id)}}},
 						{Name: "y", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(yShared.id)}}},
@@ -3261,9 +3280,10 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			yShared := yRes.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:  ResultCallKindField,
-					Type:  NewResultCallType(Int(0).Type()),
-					Field: "multi-partial-z",
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             "multi-partial-z",
 					Args: []*ResultCallArg{
 						{Name: "x", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(xShared.id)}}},
 						{Name: "y", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(yShared.id)}}},
@@ -3336,10 +3356,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			parentShared := parent.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:     ResultCallKindField,
-					Type:     NewResultCallType(Int(0).Type()),
-					Field:    "bridge-g",
-					Receiver: &ResultCallRef{ResultID: uint64(parentShared.id)},
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             "bridge-g",
+					Receiver:          &ResultCallRef{ResultID: uint64(parentShared.id)},
 				},
 			}
 		}
@@ -3408,10 +3429,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			parentShared := parent.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:     ResultCallKindField,
-					Type:     NewResultCallType(Int(0).Type()),
-					Field:    "nobridge-g",
-					Receiver: &ResultCallRef{ResultID: uint64(parentShared.id)},
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             "nobridge-g",
+					Receiver:          &ResultCallRef{ResultID: uint64(parentShared.id)},
 				},
 			}
 		}
@@ -3480,10 +3502,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		rootReq := func(field string, extras ...call.ExtraDigest) *CallRequest {
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:         ResultCallKindField,
-					Type:         NewResultCallType(Int(0).Type()),
-					Field:        field,
-					ExtraDigests: slices.Clone(extras),
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					ExtraDigests:      slices.Clone(extras),
 				},
 			}
 		}
@@ -3503,10 +3526,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			parentShared := parent.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:     ResultCallKindField,
-					Type:     NewResultCallType(Int(0).Type()),
-					Field:    field,
-					Receiver: &ResultCallRef{ResultID: uint64(parentShared.id)},
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					Receiver:          &ResultCallRef{ResultID: uint64(parentShared.id)},
 				},
 			}
 		}
@@ -3515,9 +3539,10 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			rightShared := right.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:  ResultCallKindField,
-					Type:  NewResultCallType(Int(0).Type()),
-					Field: "fanout-join",
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             "fanout-join",
 					Args: []*ResultCallArg{
 						{Name: "left", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(leftShared.id)}}},
 						{Name: "right", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(rightShared.id)}}},
@@ -3610,10 +3635,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		rootReq := func(field string, extras ...call.ExtraDigest) *CallRequest {
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:         ResultCallKindField,
-					Type:         NewResultCallType(Int(0).Type()),
-					Field:        field,
-					ExtraDigests: slices.Clone(extras),
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					ExtraDigests:      slices.Clone(extras),
 				},
 			}
 		}
@@ -3633,10 +3659,11 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			parentShared := parent.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:     ResultCallKindField,
-					Type:     NewResultCallType(Int(0).Type()),
-					Field:    field,
-					Receiver: &ResultCallRef{ResultID: uint64(parentShared.id)},
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					Receiver:          &ResultCallRef{ResultID: uint64(parentShared.id)},
 				},
 			}
 		}
@@ -3645,9 +3672,10 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			rightShared := right.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:  ResultCallKindField,
-					Type:  NewResultCallType(Int(0).Type()),
-					Field: "fanout-late-join",
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             "fanout-late-join",
 					Args: []*ResultCallArg{
 						{Name: "left", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(leftShared.id)}}},
 						{Name: "right", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(rightShared.id)}}},
@@ -3659,9 +3687,10 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 			joinShared := join.cacheSharedResult()
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:  ResultCallKindField,
-					Type:  NewResultCallType(Int(0).Type()),
-					Field: "fanout-late-top",
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             "fanout-late-top",
 					Args: []*ResultCallArg{
 						{Name: "join", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(joinShared.id)}}},
 					},
@@ -3765,20 +3794,22 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		rootReq := func(field string, extras ...call.ExtraDigest) *CallRequest {
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:         ResultCallKindField,
-					Type:         NewResultCallType(Int(0).Type()),
-					Field:        field,
-					ExtraDigests: slices.Clone(extras),
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					ExtraDigests:      slices.Clone(extras),
 				},
 			}
 		}
 		unaryReq := func(parent AnyResult, field string) *CallRequest {
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:     ResultCallKindField,
-					Type:     NewResultCallType(Int(0).Type()),
-					Field:    field,
-					Receiver: &ResultCallRef{ResultID: uint64(parent.cacheSharedResult().id)},
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					Receiver:          &ResultCallRef{ResultID: uint64(parent.cacheSharedResult().id)},
 				},
 			}
 		}
@@ -3845,20 +3876,22 @@ func TestEquivalencySetCacheHits(t *testing.T) {
 		rootReq := func(field string, extras ...call.ExtraDigest) *CallRequest {
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:         ResultCallKindField,
-					Type:         NewResultCallType(Int(0).Type()),
-					Field:        field,
-					ExtraDigests: slices.Clone(extras),
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					ExtraDigests:      slices.Clone(extras),
 				},
 			}
 		}
 		unaryReq := func(parent AnyResult, field string) *CallRequest {
 			return &CallRequest{
 				ResultCall: &ResultCall{
-					Kind:     ResultCallKindField,
-					Type:     NewResultCallType(Int(0).Type()),
-					Field:    field,
-					Receiver: &ResultCallRef{ResultID: uint64(parent.cacheSharedResult().id)},
+					Kind:              ResultCallKindField,
+					FollowsFromInputs: true,
+					Type:              NewResultCallType(Int(0).Type()),
+					Field:             field,
+					Receiver:          &ResultCallRef{ResultID: uint64(parent.cacheSharedResult().id)},
 				},
 			}
 		}
@@ -3924,16 +3957,7 @@ func TestDirectDigestLookupHitsWithoutTermIndex(t *testing.T) {
 		assert.Assert(t, !firstRes.HitCache())
 
 		c.egraphMu.Lock()
-		c.inputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.outputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.egraphTerms = make(map[egraphTermID]*egraphTerm)
-		c.egraphTermsByTermDigest = idSetIndex[string, egraphTermID]{}
-		c.resultOutputEqClasses = idSetIndex[sharedResultID, eqClassID]{}
-		c.outputEqClassResults = idSetIndex[eqClassID, sharedResultID]{}
-		c.termInputProvenance = make(map[egraphTermID][]egraphInputProvenanceKind)
-		// The classes' uses went with the terms and the outputs.
-		clear(c.egraphUses)
-		c.liveEqClasses = 0
+		dropTermsForTest(t, c)
 		c.egraphMu.Unlock()
 
 		initCalls := 0
@@ -3975,16 +3999,7 @@ func TestDirectDigestLookupHitsWithoutTermIndex(t *testing.T) {
 		assert.Assert(t, !firstRes.HitCache())
 
 		c.egraphMu.Lock()
-		c.inputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.outputEqClassToTerms = idSetIndex[eqClassID, egraphTermID]{}
-		c.egraphTerms = make(map[egraphTermID]*egraphTerm)
-		c.egraphTermsByTermDigest = idSetIndex[string, egraphTermID]{}
-		c.resultOutputEqClasses = idSetIndex[sharedResultID, eqClassID]{}
-		c.outputEqClassResults = idSetIndex[eqClassID, sharedResultID]{}
-		c.termInputProvenance = make(map[egraphTermID][]egraphInputProvenanceKind)
-		// The classes' uses went with the terms and the outputs.
-		clear(c.egraphUses)
-		c.liveEqClasses = 0
+		dropTermsForTest(t, c)
 		c.egraphMu.Unlock()
 
 		initCalls := 0
@@ -4052,7 +4067,7 @@ func TestIndexResultDigestsUsesExplicitRequestAndResponseIDs(t *testing.T) {
 		responseDigest,
 		responseExtra.Digest,
 	} {
-		ok := c.egraphResultsByDigest.Contains(dig.String(), shared.id)
+		ok := c.digestFindsEntryLocked(dig.String(), shared.id)
 		assert.Assert(t, ok, "expected posting for digest %s", dig)
 	}
 
@@ -4635,10 +4650,11 @@ func TestHitTeachesReturnedRequestIDToCache(t *testing.T) {
 	assert.Assert(t, !parentBRes.HitCache())
 
 	childARes, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: &ResultCall{
-		Kind:     ResultCallKindField,
-		Type:     NewResultCallType(Int(0).Type()),
-		Field:    "teach-hit-child",
-		Receiver: &ResultCallRef{ResultID: uint64(parentARes.cacheSharedResult().id)},
+		Kind:              ResultCallKindField,
+		FollowsFromInputs: true,
+		Type:              NewResultCallType(Int(0).Type()),
+		Field:             "teach-hit-child",
+		Receiver:          &ResultCallRef{ResultID: uint64(parentARes.cacheSharedResult().id)},
 	}}, func(context.Context) (AnyResult, error) {
 		return cacheTestPlainResult(NewInt(1001)), nil
 	})
@@ -4646,10 +4662,11 @@ func TestHitTeachesReturnedRequestIDToCache(t *testing.T) {
 	assert.Assert(t, !childARes.HitCache())
 
 	childBReq := &CallRequest{ResultCall: &ResultCall{
-		Kind:     ResultCallKindField,
-		Type:     NewResultCallType(Int(0).Type()),
-		Field:    "teach-hit-child",
-		Receiver: &ResultCallRef{ResultID: uint64(parentBRes.cacheSharedResult().id)},
+		Kind:              ResultCallKindField,
+		FollowsFromInputs: true,
+		Type:              NewResultCallType(Int(0).Type()),
+		Field:             "teach-hit-child",
+		Receiver:          &ResultCallRef{ResultID: uint64(parentBRes.cacheSharedResult().id)},
 	}}
 	childBInitCalls := 0
 	childBRes, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, childBReq, func(context.Context) (AnyResult, error) {
@@ -4795,8 +4812,8 @@ func TestExtraDigestLabelIsolation(t *testing.T) {
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 0, c.Size())
-	assert.Equal(t, 0, len(c.egraphTerms))
-	assert.Equal(t, 0, len(c.egraphDigestToClass))
+	assert.Equal(t, 0, c.graph.Stats().Terms)
+	assert.Equal(t, 0, c.graph.Stats().Digests)
 }
 
 func TestCacheHitReturnIDGetsContentDigestFromEqClassMetadata(t *testing.T) {
@@ -4894,7 +4911,7 @@ func TestCacheTeachContentDigestPreservesAttachment(t *testing.T) {
 	shared := res.cacheSharedResult()
 	assert.Assert(t, shared != nil)
 	c.egraphMu.RLock()
-	ok := c.egraphResultsByDigest.Contains(contentDigest.String(), shared.id)
+	ok := c.digestFindsEntryLocked(contentDigest.String(), shared.id)
 	c.egraphMu.RUnlock()
 	assert.Assert(t, ok)
 
@@ -5128,15 +5145,15 @@ func TestCacheSecondaryIndexesCleanedOnRelease(t *testing.T) {
 	storageKey := storageID.Digest().String()
 	resultOutputEq := resultContent.String()
 	assert.Assert(t, storageKey != resultOutputEq)
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
-	assert.Assert(t, len(c.egraphTerms) > 0)
+	assert.Equal(t, 1, c.graph.Stats().Entries)
+	assert.Assert(t, c.graph.Stats().Terms > 0)
 	assert.Assert(t, c.Size() > 0)
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 0, len(c.ongoingCalls))
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
-	assert.Equal(t, 0, len(c.egraphTerms))
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 0, c.graph.Stats().Entries)
+	assert.Equal(t, 0, c.graph.Stats().Terms)
+	assert.Equal(t, 0, c.graph.Stats().Entries)
 }
 
 func TestCacheReleaseRemovesRecordedDigestPostingAfterOutputClassMerge(t *testing.T) {
@@ -5172,37 +5189,20 @@ func TestCacheReleaseRemovesRecordedDigestPostingAfterOutputClassMerge(t *testin
 	assert.Assert(t, shared != nil)
 
 	c.egraphMu.Lock()
-	outputEqClasses := c.outputEqClassesForResultLocked(shared.id)
-	outputClassCount := len(outputEqClasses)
-
-	var outputEqID eqClassID
-	for eqID := range outputEqClasses {
-		outputEqID = eqID
-		break
-	}
-	initialOutputEqID := outputEqID
-
-	foreignEqID := c.ensureEqClassForDigestLocked(ctxA, foreignDigest.String())
-	outputEqID = c.mergeEqClassesLocked(ctxA, outputEqID, foreignEqID)
-	digestsPresent := c.eqClassToDigests[outputEqID] != nil
-	ok := c.eqClassToDigests[outputEqID].Contains(foreignDigest.String())
-
-	// Removal covers production-recorded exact postings and broad imported
-	// postings, not arbitrary white-box mutations that bypass bookkeeping.
-	c.addResultDigestPostingLocked(shared.id, foreignDigest.String())
+	outputEqID := c.classOfEntryLocked(shared.id)
+	posted := c.postForTest(shared.id, foreignDigest.String())
+	joined := c.classOfDigestLocked(foreignDigest.String()) == c.classOfEntryLocked(shared.id)
 	c.egraphMu.Unlock()
-	assert.Assert(t, outputClassCount > 0)
-	assert.Assert(t, initialOutputEqID != 0)
 	assert.Assert(t, outputEqID != 0)
-	assert.Assert(t, digestsPresent)
-	assert.Assert(t, ok)
+	assert.Assert(t, posted)
+	assert.Assert(t, joined)
 
 	assert.NilError(t, c.ReleaseSession(ctxA, "release-eq-class-a"))
 
 	c.egraphMu.RLock()
-	ok = postingHeldForTest(&c.egraphResultsByDigest, foreignDigest.String())
+	found := c.foundByForTest(foreignDigest.String())
 	c.egraphMu.RUnlock()
-	assert.Assert(t, !ok)
+	assert.Equal(t, 0, len(found))
 	assert.Equal(t, 1, c.Size())
 
 	assert.NilError(t, c.ReleaseSession(ctxB, "release-eq-class-b"))
@@ -6241,12 +6241,12 @@ func TestCacheTTLWithDBUsesStorageAndCallIndexes(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, 1, initCalls)
 	assert.Assert(t, res2.HitCache())
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 1, c.graph.Stats().Entries)
 
 	cacheTestReleaseSession(t, c, ctx)
 	// Persist-safe only affects DB metadata persistence; in-memory cache entries are
 	// released when refs drain.
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 0, c.graph.Stats().Entries)
 	assert.Equal(t, 0, c.Size())
 }
 
@@ -6496,11 +6496,11 @@ func TestCacheNonPersistableDropsWhenRefsDrain(t *testing.T) {
 	})
 	assert.NilError(t, err)
 	assert.Equal(t, 0, c.EntryStats().RetainedCalls)
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 1, c.graph.Stats().Entries)
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 0, c.EntryStats().RetainedCalls)
-	assert.Equal(t, 0, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 0, c.graph.Stats().Entries)
 	assert.Equal(t, 0, c.Size())
 }
 
@@ -6540,7 +6540,7 @@ func TestCachePersistableHitUpgradesExistingResultToRetained(t *testing.T) {
 
 	cacheTestReleaseSession(t, c, ctx)
 	assert.Equal(t, 1, c.EntryStats().RetainedCalls)
-	assert.Equal(t, 1, c.resultOutputEqClasses.Len())
+	assert.Equal(t, 1, c.graph.Stats().Entries)
 
 	initCallsAfter := 0
 	resC, err := c.GetOrInitCall(ctx, "persistable-hit-after-release", noopTypeResolver{}, &CallRequest{
@@ -7143,14 +7143,8 @@ func TestCachePruneFreesEqClassesAndPreservesLookup(t *testing.T) {
 
 	assert.NilError(t, c.ReleaseSession(ctxPrunable, "prune-compact-prunable"))
 	c.egraphMu.Lock()
-	originalSlots := c.eqClassSlotsLocked()
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-1")
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-2")
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-3")
-	_ = c.ensureEqClassForDigestLocked(baseCtx, "prune-compact-dead-4")
-	bloatedSlots := c.eqClassSlotsLocked()
+	originalSlots := c.graph.Stats().Classes
 	c.egraphMu.Unlock()
-	assert.Assert(t, bloatedSlots > originalSlots)
 
 	report, err := c.Prune(baseCtx, []CachePrunePolicy{{All: true}})
 	assert.NilError(t, err)
@@ -7158,7 +7152,7 @@ func TestCachePruneFreesEqClassesAndPreservesLookup(t *testing.T) {
 	assert.Equal(t, cacheTestSharedResultEntryID(prunableRes), report.Entries[0].ID)
 
 	c.egraphMu.Lock()
-	freedSlots, liveClasses := c.eqClassSlotsLocked(), testLiveEqClassesLocked(c)
+	freedSlots, liveClasses := c.graph.Stats().Classes, testLiveEqClassesLocked(c)
 	_, activePresent := c.resultsByID[activeShared.id]
 	_, prunablePresent := c.resultsByID[prunableShared.id]
 	c.egraphMu.Unlock()
@@ -7273,10 +7267,9 @@ func TestCachePruneDoesNotProtectTermProvenanceOnlyResultFromActiveResult(t *tes
 		provenanceOnly.id: provenanceOnly,
 	}
 
-	rootEq := c.ensureEqClassForDigestLocked(baseCtx, "prune-structural-root")
-	provenanceEq := c.ensureEqClassForDigestLocked(baseCtx, "prune-structural-provenance-only")
-	c.addResultOutputEqClassLocked(root.id, rootEq)
-	c.addResultOutputEqClassLocked(provenanceOnly.id, provenanceEq)
+	c.teachGraphLocked(baseCtx, provenanceOnly, graphCall("prune-structural-provenance-only", nil, "", nil, nil, false))
+	c.teachGraphLocked(baseCtx, root, graphCall("prune-structural-root", nil, digest.FromString("prune-structural-root-term"),
+		[]digest.Digest{"prune-structural-provenance-only"}, []egraphInputProvenanceKind{egraphInputProvenanceKindResult}, false))
 	c.persistedEdgesByResult = map[sharedResultID]persistedEdge{
 		provenanceOnly.id: {
 			resultID:          provenanceOnly.id,
@@ -7284,12 +7277,6 @@ func TestCachePruneDoesNotProtectTermProvenanceOnlyResultFromActiveResult(t *tes
 		},
 	}
 
-	termID := egraphTermID(1)
-	c.egraphTerms[termID] = newEgraphTerm(termID, digest.FromString("prune-structural-root-term"), []eqClassID{provenanceEq}, rootEq)
-	c.useTermLocked(c.egraphTerms[termID])
-	c.outputEqClassToTerms.Delete(rootEq)
-	c.outputEqClassToTerms.Insert(rootEq, termID)
-	c.termInputProvenance[termID] = []egraphInputProvenanceKind{egraphInputProvenanceKindResult}
 	c.egraphMu.Unlock()
 	c.sessionMu.Lock()
 	c.sessionResultIDsBySession = map[string]map[sharedResultID]struct{}{

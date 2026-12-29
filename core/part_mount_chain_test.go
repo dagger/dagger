@@ -13,6 +13,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -73,7 +74,7 @@ func attachDirectoryChild(t *testing.T, ctx context.Context, cache *dagql.Cache,
 	t.Helper()
 	id, err := cache.PersistedResultID(parent)
 	require.NoError(t, err)
-	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Receiver: &dagql.ResultCallRef{ResultID: id}, Type: dagql.NewResultCallType(value.Type())}
+	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Receiver: &dagql.ResultCallRef{ResultID: id}, Type: dagql.NewResultCallType(value.Type()), FollowsFromInputs: true}
 	result, err := cache.GetOrInitCall(ctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) { return dagql.NewObjectResultForCall(value, srv, frame) })
 	require.NoError(t, err)
 	return result.(dagql.ObjectResult[*Directory])
@@ -220,7 +221,7 @@ func importedMountChainCost(t *testing.T, n int) mountChainCost {
 			source = append(source, entry.Provider)
 		}
 		b.SetPartContentSource(source)
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, reply.Imported()[0].ResultID)
 		require.NoError(t, err)
@@ -260,7 +261,7 @@ func builtThenOfferedMountChainCost(t *testing.T, n int) mountChainCost {
 			source = append(source, entry.Provider)
 		}
 		b.SetPartContentSource(source)
-		_, err := b.MergeValues(bctx, dagql.CloudCacheID, bundle.Bundle)
+		_, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle.Bundle))
 		require.NoError(t, err)
 		require.True(t, b.HasPartOffer(built.top, ContainerPartFS), "the merge offers the rootfs of the engine's own top")
 		for _, layer := range built.layers {

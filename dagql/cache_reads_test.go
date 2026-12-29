@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
@@ -20,6 +21,8 @@ type readIndexTest struct {
 	t   *testing.T
 	ctx context.Context
 	c   *Cache
+	// pins keep the classes there that the test names, until its next check.
+	pins []egraph.PinID
 	// evicted is how many plans the bound evicted for the record the last
 	// index indexed.
 	evicted int
@@ -27,7 +30,7 @@ type readIndexTest struct {
 
 func newReadIndexTest(t *testing.T) *readIndexTest {
 	t.Helper()
-	ctx, c := storedPartTestCache(t)
+	ctx, c := bareTestCache(t)
 	c.egraphMu.Lock()
 	t.Cleanup(c.egraphMu.Unlock)
 	c.initEgraphLocked()
@@ -35,7 +38,9 @@ func newReadIndexTest(t *testing.T) *readIndexTest {
 }
 
 func (h *readIndexTest) class(name string) eqClassID {
-	return h.c.ensureEqClassForDigestLocked(h.ctx, digest.FromString(name).String())
+	dig := digest.FromString(name).String()
+	h.pins = append(h.pins, h.c.pinDigestsLocked(h.ctx, []string{dig}))
+	return h.c.classOfDigestLocked(dig)
 }
 
 func (h *readIndexTest) classes(names ...string) []eqClassID {
@@ -50,7 +55,7 @@ func (h *readIndexTest) classes(names ...string) []eqClassID {
 func (h *readIndexTest) entry(output string) *sharedResult {
 	res := &sharedResult{id: h.c.takeResultIDs(1)}
 	h.c.putResultLocked(res)
-	h.c.addResultOutputEqClassLocked(res.id, h.class(output))
+	h.c.enterForTest(res.id, h.class(output))
 	return res
 }
 
@@ -104,19 +109,17 @@ func (h *readIndexTest) find(base string, plan *ReadPlan, nonRev []string, answe
 	return targets
 }
 
-// check ends the classes that ended, as a collection does, and checks the
-// index and the classes' uses and slots.
+// check has the classes go that only the test uses, and checks the index and
+// the e-graph.
 func (h *readIndexTest) check() {
 	h.t.Helper()
-	h.c.freeEndedEqClassesLocked()
-	require.Empty(h.t, h.c.readIndexErrorsLocked())
-	require.NoError(h.t, h.c.verifyEqClassSlotsLocked())
-	require.NoError(h.t, h.c.verifyEqClassUsesLocked())
+	h.c.unpinLocked(h.pins...)
+	h.pins = nil
+	require.NoError(h.t, h.c.verifyGraphLocked())
 }
 
 func (h *readIndexTest) hasClass(name string) bool {
-	_, ok := h.c.egraphDigestToClass[digest.FromString(name).String()]
-	return ok
+	return h.c.classOfDigestLocked(digest.FromString(name).String()) != 0
 }
 
 // A plan's digest is of what it reads, and of nothing it returned or any
@@ -440,11 +443,11 @@ func TestSetsOfInputsThatAUnionJoinsKeepTheirPlansTogether(t *testing.T) {
 	t.Parallel()
 	for _, order := range []string{"in-1 into in-2", "in-2 into in-1"} {
 		merge := func(h *readIndexTest) {
-			first, second := h.class("in-1"), h.class("in-2")
+			from, into := h.class("in-1"), h.class("in-2")
 			if order == "in-2 into in-1" {
-				first, second = second, first
+				from, into = into, from
 			}
-			h.c.mergeEqClassesLocked(h.ctx, first, second)
+			h.c.joinForTest(into, from)
 		}
 
 		t.Run("the same plan, "+order, func(t *testing.T) {
@@ -576,20 +579,20 @@ func TestReadTermsFollowTheirClassesThroughUnions(t *testing.T) {
 			require.Equal(t, []sharedResultID{one.id}, h.find("fn", plan, []string{"arg-1"}, "a1", "b"))
 			require.Equal(t, []sharedResultID{two.id}, h.find("fn", plan, []string{"arg-1"}, "a2", "b"))
 			require.Equal(t, []sharedResultID{one.id}, h.find("fn", plan, []string{"arg-1"}, "a1"), "a prefix of the answers")
-			terms := len(h.c.egraphTerms)
+			terms := h.c.graph.Stats().Terms
 
-			first, second := h.class("a1"), h.class("a2")
+			from, into := h.class("a1"), h.class("a2")
 			if order == "a2 into a1" {
-				first, second = second, first
+				from, into = into, from
 			}
-			h.c.mergeEqClassesLocked(h.ctx, first, second)
+			h.c.joinForTest(into, from)
 
 			both := []sharedResultID{one.id, two.id}
 			require.Equal(t, both, h.find("fn", plan, []string{"arg-1"}, "a1", "b"), "found by either class of the union")
 			require.Equal(t, both, h.find("fn", plan, []string{"arg-1"}, "a2", "b"))
 			require.Equal(t, both, h.find("fn", plan, []string{"arg-1"}, "a2"))
-			require.Equal(t, terms, len(h.c.egraphTerms), "the index made no term of the e-graph")
-			require.NotEqual(t, h.c.findEqClassLocked(h.class("result-1")), h.c.findEqClassLocked(h.class("result-2")),
+			require.Equal(t, terms, h.c.graph.Stats().Terms, "the index made no term of the e-graph")
+			require.NotEqual(t, h.class("result-1"), h.class("result-2"),
 				"the results of two calls that read alike are not one class")
 			h.check()
 
@@ -597,8 +600,8 @@ func TestReadTermsFollowTheirClassesThroughUnions(t *testing.T) {
 			// position of the plan's answers and among the non-revision inputs.
 			three := h.entry("result-3")
 			h.index("fn", plan, []string{"arg-2"}, []string{"c", "d"}, three, 3)
-			h.c.mergeEqClassesLocked(h.ctx, h.class("c"), h.class("d"))
-			h.c.mergeEqClassesLocked(h.ctx, h.class("arg-2"), h.class("arg-3"))
+			h.c.joinForTest(h.class("d"), h.class("c"))
+			h.c.joinForTest(h.class("arg-3"), h.class("arg-2"))
 			require.Equal(t, []sharedResultID{three.id}, h.find("fn", plan, []string{"arg-3"}, "d", "c"), "an input that names one class twice")
 			require.Equal(t, []sharedResultID{three.id}, h.find("fn", plan, []string{"arg-2"}, "c", "c"))
 			require.Empty(t, h.find("fn", plan, []string{"arg-1"}, "d", "c"), "under the inputs it was made with, and no others")
@@ -709,7 +712,7 @@ func TestReadRecordsAreChecked(t *testing.T) {
 	rec.AnswerEqIDs = []eqClassID{0}
 	require.ErrorContains(t, index(rec, target), "not a class")
 	rec = whole
-	rec.NonRevInputEqIDs = []eqClassID{eqClassID(len(h.c.egraphParents) + 10)}
+	rec.NonRevInputEqIDs = []eqClassID{eqClassID(1 << 20)}
 	require.ErrorContains(t, index(rec, target), "not a class")
 	require.ErrorContains(t, index(whole, nil), "not in the cache")
 	require.ErrorContains(t, index(whole, &sharedResult{id: h.c.takeResultIDs(1)}), "not in the cache")
@@ -734,7 +737,7 @@ func TestReadRecordsAreChecked(t *testing.T) {
 // the uses noted around it change.
 func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 	t.Parallel()
-	ctx, c := storedPartTestCache(t)
+	ctx, c := bareTestCache(t)
 	h := &readIndexTest{t: t, ctx: ctx, c: c}
 	c.egraphMu.Lock()
 	c.initEgraphLocked()
@@ -746,7 +749,7 @@ func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 		}
 	}
 	// Two answers joined, so that a lookup follows a union.
-	c.mergeEqClassesLocked(ctx, h.class("answer-1"), h.class("answer-2"))
+	c.joinForTest(h.class("answer-1"), h.class("answer-2"))
 	nonRev, answers := h.classes("arg"), h.classes("answer-2")
 	require.Len(t, c.readPlansLocked(digest.FromString("fn"), nonRev), maxReadPlansPerInputs)
 	c.egraphMu.Unlock()

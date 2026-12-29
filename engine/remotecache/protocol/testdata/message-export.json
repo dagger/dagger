@@ -1,0 +1,27 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "export",
+  "body": {
+    "roots": [
+      101
+    ],
+    "outputs": [
+      {
+        "number": 101,
+        "address": {
+          "outputPath": [
+            {
+              "field": "mounts"
+            },
+            {
+              "index": 2,
+              "isIndex": true
+            }
+          ],
+          "part": "rootfs"
+        }
+      }
+    ]
+  }
+}

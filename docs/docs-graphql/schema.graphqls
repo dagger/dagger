@@ -2136,6 +2136,19 @@ type Container implements Exportable & Node & Syncer {
     produced it.
     """
     transparentHugePages: Boolean = false
+
+    """
+    Promise that the command is reproducible: run again on the same inputs, it
+    gives the same result, both the files it writes and what it prints.
+
+    Dagger doesn't check the promise. It takes your word for it, and may use the
+    results of different runs of the command together. If the promise is false,
+    you can get a mix of them, such as the files one run wrote with the output
+    another run printed.
+
+    It is part of the exec's cache key: adding or removing it runs the command again.
+    """
+    reproducible: Boolean = false
   ): Container!
 
   """

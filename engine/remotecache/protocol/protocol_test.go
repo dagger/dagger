@@ -1,7 +1,8 @@
-package protocol
+package protocol_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,8 +13,15 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache/pack"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 )
+
+// The endpoint names the protocol's version.
+func TestEnginePathNamesVersion(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, fmt.Sprintf("/v%d/engine", protocol.Version), protocol.EnginePath)
+}
 
 func testLayer() snapshots.ExportLayer {
 	created := time.Unix(1790000000, 0).UTC()
@@ -32,13 +40,14 @@ func testAddress() dagql.PersistedPartAddress {
 	return dagql.PersistedPartAddress{OutputPath: dagql.PersistedRefPath{}.Field("rootfs"), Part: "fs"}
 }
 
-func testOffer() dagql.PersistedPartOffer {
+func testOffer() protocol.PartOffer {
 	layer := testLayer()
-	return dagql.PersistedPartOffer{
+	return protocol.PartOffer{
 		Address: testAddress(),
-		Value: dagql.SnapshotValue{
+		Value: protocol.PartValue{
 			Kind:     "directory",
-			Services: []dagql.TransferredServiceBinding{{ServiceResultID: 7, Hostname: "db"}},
+			Services: []uint64{7},
+			Record:   json.RawMessage(`{"path":"/","services":[{"service":1,"hostname":"db"}]}`),
 		},
 		Chain: dagql.OfferedChain{
 			Layers:     []snapshots.ExportLayer{layer},
@@ -51,13 +60,12 @@ func testOffer() dagql.PersistedPartOffer {
 
 func testBundle() dagql.ValueBundle {
 	return dagql.ValueBundle{
-		Version: 3,
-		Roots:   []dagql.TransferredRoot{{Ordinal: 1, ExpiresAtUnix: 1790086400}},
-		Values: []dagql.TransferredValue{{
-			Ordinal:            1,
-			SenderNumber:       12,
-			SenderReplacements: 1,
-			DependencyIDs:      []uint64{3},
+		Roots: []dagql.TransferredRoot{{Ordinal: 1, ExpiresAtUnix: 1790086400}},
+		Rows: []dagql.TransferredValue{{
+			Ordinal:      1,
+			Number:       12,
+			Replacements: 1,
+			Deps:         []protocol.Ordinal{3},
 		}},
 	}
 }
@@ -68,72 +76,72 @@ func TestMessagesRoundTrip(t *testing.T) {
 	bundle := testBundle()
 	layer := testLayer()
 	for _, tc := range []struct {
-		typ  Type
+		typ  protocol.Type
 		body any
 		into func() any
 	}{
-		{TypeHello, Hello{CacheID: "cache-1", Generation: 4, EngineVersion: "v0.20.0", EngineName: "dagger-engine"}, func() any { return &Hello{} }},
-		{TypeHello, Hello{CacheID: "cache-1", Generation: 5, EngineVersion: "v0.20.0", EngineName: "dagger-engine", Period: 3, Settled: true}, func() any { return &Hello{} }},
-		{TypeOpen, Open{Period: 4}, func() any { return &Open{} }},
-		{TypeOpened, Opened{}, func() any { return &Opened{} }},
-		{TypeSettle, Settle{Period: 4, Sessions: []SettleSession{{ID: "sess-1", Marker: true}, {ID: "sess-2"}}}, func() any { return &Settle{} }},
-		{TypeSettled, Settled{}, func() any { return &Settled{} }},
-		{TypeClaims, Claims{Sessions: []SessionClaim{{ID: "sess-1", Claim: "claim-1"}}}, func() any { return &Claims{} }},
-		{TypeClaimed, Claimed{}, func() any { return &Claimed{} }},
-		{TypeHello, Hello{CacheID: "cache-1", Generation: 6, EngineVersion: "v0.20.0", EngineName: "dagger-engine", Restored: []digest.Digest{digest.FromString("head"), digest.FromString("whole")}}, func() any { return &Hello{} }},
-		{TypeRestore, Restore{Sets: []RestoreSet{{Check: "test-base", Head: &SetFile{Digest: SetFileChain(digest.FromString("head")), Size: 712, Segments: []SetFileSegment{{Digest: digest.FromString("head"), Size: 712, Address: dagql.BlobAddress{URL: "https://blobs/head"}}}, Table: AddressTable{Blobs: map[digest.Digest]dagql.BlobAddress{layer.Descriptor.Digest: {URL: "https://blobs/get", ExpiresAtUnix: 1790007200}}, Packs: map[digest.Digest]dagql.BlobAddress{digest.FromString("pack"): {URL: "https://blobs/pack"}}}}}}}, func() any { return &Restore{} }},
-		{TypeRestore, Restore{Sets: []RestoreSet{{Check: "test-base", Whole: &SetFile{Digest: SetFileChain(digest.FromString("whole"), digest.FromString("again")), Size: 23_300_000, Segments: []SetFileSegment{{Digest: digest.FromString("whole"), Size: 23_000_000, Address: dagql.BlobAddress{URL: "https://blobs/whole"}}, {Digest: digest.FromString("again"), Size: 300_000, Address: dagql.BlobAddress{URL: "https://blobs/again"}}}, Table: AddressTable{}}}}}, func() any { return &Restore{} }},
-		{TypeRestored, Restored{Generation: 2, EngineTime: 1790000000123456789, Files: []RestoredFile{
-			{Digest: digest.FromString("head"), Complete: true, Parts: 2, Records: 12212, Rows: RowCounts{Kept: 4745, Created: 7467}, FirstCommit: 1790000000023456789, Entries: EntryNumbers{40, 41, 0, 12}, PartsTable: []dagql.PersistedPartAddress{{Part: "metadata"}}, CompleteParts: []byte{1, 1, 0}},
+		{protocol.TypeHello, protocol.Hello{CacheID: "cache-1", Generation: 4, EngineVersion: "v0.20.0", EngineName: "dagger-engine"}, func() any { return &protocol.Hello{} }},
+		{protocol.TypeHello, protocol.Hello{CacheID: "cache-1", Generation: 5, EngineVersion: "v0.20.0", EngineName: "dagger-engine", Period: 3, Settled: true}, func() any { return &protocol.Hello{} }},
+		{protocol.TypeOpen, protocol.Open{Period: 4}, func() any { return &protocol.Open{} }},
+		{protocol.TypeOpened, protocol.Opened{}, func() any { return &protocol.Opened{} }},
+		{protocol.TypeSettle, protocol.Settle{Period: 4, Sessions: []protocol.SettleSession{{ID: "sess-1", Marker: true}, {ID: "sess-2"}}}, func() any { return &protocol.Settle{} }},
+		{protocol.TypeSettled, protocol.Settled{}, func() any { return &protocol.Settled{} }},
+		{protocol.TypeClaims, protocol.Claims{Sessions: []protocol.SessionClaim{{ID: "sess-1", Claim: "claim-1"}}}, func() any { return &protocol.Claims{} }},
+		{protocol.TypeClaimed, protocol.Claimed{}, func() any { return &protocol.Claimed{} }},
+		{protocol.TypeHello, protocol.Hello{CacheID: "cache-1", Generation: 6, EngineVersion: "v0.20.0", EngineName: "dagger-engine", Restored: []digest.Digest{digest.FromString("head"), digest.FromString("whole")}}, func() any { return &protocol.Hello{} }},
+		{protocol.TypeRestore, protocol.Restore{Sets: []protocol.RestoreSet{{Check: "test-base", Head: &protocol.SetFile{Digest: protocol.SetFileChain(digest.FromString("head")), Size: 712, Segments: []protocol.SetFileSegment{{Digest: digest.FromString("head"), Size: 712, Address: dagql.BlobAddress{URL: "https://blobs/head"}}}, Table: protocol.AddressTable{Blobs: map[digest.Digest]dagql.BlobAddress{layer.Descriptor.Digest: {URL: "https://blobs/get", ExpiresAtUnix: 1790007200}}, Packs: map[digest.Digest]dagql.BlobAddress{digest.FromString("pack"): {URL: "https://blobs/pack"}}}}}}}, func() any { return &protocol.Restore{} }},
+		{protocol.TypeRestore, protocol.Restore{Sets: []protocol.RestoreSet{{Check: "test-base", Whole: &protocol.SetFile{Digest: protocol.SetFileChain(digest.FromString("whole"), digest.FromString("again")), Size: 23_300_000, Segments: []protocol.SetFileSegment{{Digest: digest.FromString("whole"), Size: 23_000_000, Address: dagql.BlobAddress{URL: "https://blobs/whole"}}, {Digest: digest.FromString("again"), Size: 300_000, Address: dagql.BlobAddress{URL: "https://blobs/again"}}}, Table: protocol.AddressTable{}}}}}, func() any { return &protocol.Restore{} }},
+		{protocol.TypeRestored, protocol.Restored{Generation: 2, EngineTime: 1790000000123456789, Files: []protocol.RestoredFile{
+			{Digest: digest.FromString("head"), Complete: true, Parts: 2, Records: 12212, Rows: protocol.RowCounts{Kept: 4745, Created: 7467}, FirstCommit: 1790000000023456789, Entries: protocol.EntryNumbers{40, 41, 0, 12}, PartsTable: []dagql.PersistedPartAddress{{Part: "metadata"}}, CompleteParts: []byte{1, 1, 0}},
 			{Digest: digest.FromString("whole"), Parts: 0, Error: "unsupported value bundle version 9"},
 			{Digest: digest.FromString("again"), Complete: true, Already: true},
-		}}, func() any { return &Restored{} }},
-		{TypeError, Error{Message: StaleSettle}, func() any { return &Error{} }},
-		{TypeWelcome, Welcome{}, func() any { return &Welcome{} }},
-		{TypeProbe, Probe{}, func() any { return &Probe{} }},
-		{TypeProbed, Probed{}, func() any { return &Probed{} }},
-		{TypeExport, Export{Roots: []uint64{12, 13}, Outputs: []ExportOutput{{Number: 12, Address: testAddress()}}}, func() any { return &Export{} }},
-		{TypeExported, Exported{ExportID: "x-1", Bundle: &bundle, Skipped: []SkippedRoot{{Number: 13, Reason: SkipBusy}}}, func() any { return &Exported{} }},
-		{TypeExported, Exported{Skipped: []SkippedRoot{{Number: 12, Reason: SkipGone}}}, func() any { return &Exported{} }},
-		{TypeExported, Exported{Skipped: []SkippedRoot{{Number: 14, Reason: SkipRefused, Message: "row 3: refused"}}}, func() any { return &Exported{} }},
-		{TypeUpload, Upload{ExportID: "x-1", URLs: map[digest.Digest]string{layer.Descriptor.Digest: "https://blobs/put"}}, func() any { return &Upload{} }},
-		{TypeUpload, Upload{ExportID: "x-1", URLs: map[digest.Digest]string{}, Packs: []UploadPack{{Pack: digest.FromString("pack"), URL: "https://blobs/put-pack", Members: []pack.Member{{Digest: layer.Descriptor.Digest, Size: 42}}}}}, func() any { return &Upload{} }},
-		{TypeUpload, Upload{ExportID: "x-2", URLs: map[digest.Digest]string{}, Merged: true}, func() any { return &Upload{} }},
-		{TypeUploaded, Uploaded{Done: []digest.Digest{layer.Descriptor.Digest}, Failed: []UploadFailure{{Digest: digest.FromString("other"), Message: "503"}}}, func() any { return &Uploaded{} }},
-		{TypeMerge, Merge{Bundle: bundle}, func() any { return &Merge{} }},
-		{TypeMerge, Merge{Bundle: bundle, Lookup: 31}, func() any { return &Merge{} }},
-		{TypeMerged, Merged{
+		}}, func() any { return &protocol.Restored{} }},
+		{protocol.TypeError, protocol.Error{Message: protocol.StaleSettle}, func() any { return &protocol.Error{} }},
+		{protocol.TypeWelcome, protocol.Welcome{}, func() any { return &protocol.Welcome{} }},
+		{protocol.TypeProbe, protocol.Probe{}, func() any { return &protocol.Probe{} }},
+		{protocol.TypeProbed, protocol.Probed{}, func() any { return &protocol.Probed{} }},
+		{protocol.TypeExport, protocol.Export{Roots: []uint64{12, 13}, Outputs: []protocol.ExportOutput{{Number: 12, Address: testAddress()}}}, func() any { return &protocol.Export{} }},
+		{protocol.TypeExported, protocol.Exported[dagql.PersistedRecord]{ExportID: "x-1", Bundle: &bundle, Skipped: []protocol.SkippedRoot{{Number: 13, Reason: protocol.SkipBusy}}}, func() any { return &protocol.Exported[dagql.PersistedRecord]{} }},
+		{protocol.TypeExported, protocol.Exported[dagql.PersistedRecord]{Skipped: []protocol.SkippedRoot{{Number: 12, Reason: protocol.SkipGone}}}, func() any { return &protocol.Exported[dagql.PersistedRecord]{} }},
+		{protocol.TypeExported, protocol.Exported[dagql.PersistedRecord]{Skipped: []protocol.SkippedRoot{{Number: 14, Reason: protocol.SkipRefused, Message: "row 3: refused"}}}, func() any { return &protocol.Exported[dagql.PersistedRecord]{} }},
+		{protocol.TypeUpload, protocol.Upload{ExportID: "x-1", URLs: map[digest.Digest]string{layer.Descriptor.Digest: "https://blobs/put"}}, func() any { return &protocol.Upload{} }},
+		{protocol.TypeUpload, protocol.Upload{ExportID: "x-1", URLs: map[digest.Digest]string{}, Packs: []protocol.UploadPack{{Pack: digest.FromString("pack"), URL: "https://blobs/put-pack", Members: []pack.Member{{Digest: layer.Descriptor.Digest, Size: 42}}}}}, func() any { return &protocol.Upload{} }},
+		{protocol.TypeUpload, protocol.Upload{ExportID: "x-2", URLs: map[digest.Digest]string{}, Merged: true}, func() any { return &protocol.Upload{} }},
+		{protocol.TypeUploaded, protocol.Uploaded{Done: []digest.Digest{layer.Descriptor.Digest}, Failed: []protocol.UploadFailure{{Digest: digest.FromString("other"), Message: "503"}}}, func() any { return &protocol.Uploaded{} }},
+		{protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: bundle}, func() any { return &protocol.Merge[dagql.PersistedRecord]{} }},
+		{protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: bundle, Lookup: 31}, func() any { return &protocol.Merge[dagql.PersistedRecord]{} }},
+		{protocol.TypeMerged, protocol.Merged{
 			Generation: 4,
 			EngineTime: 1790000000123456789,
-			Values:     []MergedValue{{Ordinal: 1, Number: 40, Replacements: 1, ExpiresAtUnix: 1790086400, Deps: []uint64{3}, Complete: []dagql.PersistedPartAddress{testAddress()}, Offered: []dagql.PersistedPartAddress{}}},
-			Retained:   []RetainedRoot{{Ordinal: 1, ExpiresAtUnix: 1790086400}},
-			Skipped:    []SkippedValue{{Ordinal: 2, Reason: SkipExpired}},
-		}, func() any { return &Merged{} }},
-		{TypeOffer, Offer{Items: []OfferItem{{Number: 40, Offers: []CloudPart{{Offer: testOffer(), CloudNumber: 12, CloudExpiresAtUnix: 1790086400, CloudStored: true}}}}}, func() any { return &Offer{} }},
-		{TypeOffered, Offered{Items: []OfferedItem{
-			{Number: 40, Replacements: 2, Deps: []uint64{3, 5}, Parts: []OfferedPart{{Address: testAddress(), Outcome: OfferAccepted}, {Address: testAddress(), Outcome: OfferInvalid, Message: "owner lacks service 7"}}},
+			Values:     []protocol.MergedValue{{Ordinal: 1, Number: 40, Replacements: 1, ExpiresAtUnix: 1790086400, Deps: []uint64{3}, Complete: []dagql.PersistedPartAddress{testAddress()}, Offered: []dagql.PersistedPartAddress{}}},
+			Retained:   []protocol.RetainedRoot{{Ordinal: 1, ExpiresAtUnix: 1790086400}},
+			Skipped:    []protocol.SkippedValue{{Ordinal: 2, Reason: protocol.SkipExpired}},
+		}, func() any { return &protocol.Merged{} }},
+		{protocol.TypeOffer, protocol.Offer{Items: []protocol.OfferItem{{Number: 40, Offers: []protocol.CloudPart{{Offer: testOffer(), CloudNumber: 12, CloudExpiresAtUnix: 1790086400, CloudStored: true}}}}}, func() any { return &protocol.Offer{} }},
+		{protocol.TypeOffered, protocol.Offered{Items: []protocol.OfferedItem{
+			{Number: 40, Replacements: 2, Deps: []uint64{3, 5}, Parts: []protocol.OfferedPart{{Address: testAddress(), Outcome: protocol.OfferAccepted}, {Address: testAddress(), Outcome: protocol.OfferInvalid, Message: "owner lacks service 7"}}},
 			{Number: 41, Gone: true},
-		}}, func() any { return &Offered{} }},
-		{TypeRenew, Renew{RenewalKey: "12/fs", Layers: []snapshots.ExportLayer{layer}, NeededBlob: layer.Descriptor.Digest}, func() any { return &Renew{} }},
-		{TypeRenew, Renew{RenewalKey: "12/fs", Layers: []snapshots.ExportLayer{layer}, NeededBlob: layer.Descriptor.Digest, Packs: map[digest.Digest]digest.Digest{layer.Descriptor.Digest: digest.FromString("pack")}}, func() any { return &Renew{} }},
-		{TypeRenewed, Renewed{Addresses: map[digest.Digest]dagql.BlobAddress{layer.Descriptor.Digest: {URL: "https://blobs/get2", ExpiresAtUnix: 1790007200}}}, func() any { return &Renewed{} }},
-		{TypeRenewed, Renewed{Unavailable: true}, func() any { return &Renewed{} }},
-		{TypeLookup, Lookup{
-			Misses: []LookupMiss{{Recipe: digest.FromString("recipe"), Extra: []digest.Digest{digest.FromString("extra")}, Field: "withExec", Self: digest.FromString("self"), Inputs: [][]digest.Digest{{digest.FromString("input"), digest.FromString("content")}}}, {Recipe: digest.FromString("other")}},
-		}, func() any { return &Lookup{} }},
-		{TypeLookedUp, LookedUp{Misses: []LookedUpMiss{
-			{Status: LookupUnknown},
-			{Status: LookupNotStored},
-			{Status: LookupDeferred},
-		}}, func() any { return &LookedUp{} }},
-		{TypeError, Error{Message: TooLargeMessage}, func() any { return &Error{} }},
+		}}, func() any { return &protocol.Offered{} }},
+		{protocol.TypeRenew, protocol.Renew{RenewalKey: "12/fs", Layers: []snapshots.ExportLayer{layer}, NeededBlob: layer.Descriptor.Digest}, func() any { return &protocol.Renew{} }},
+		{protocol.TypeRenew, protocol.Renew{RenewalKey: "12/fs", Layers: []snapshots.ExportLayer{layer}, NeededBlob: layer.Descriptor.Digest, Packs: map[digest.Digest]digest.Digest{layer.Descriptor.Digest: digest.FromString("pack")}}, func() any { return &protocol.Renew{} }},
+		{protocol.TypeRenewed, protocol.Renewed{Addresses: map[digest.Digest]dagql.BlobAddress{layer.Descriptor.Digest: {URL: "https://blobs/get2", ExpiresAtUnix: 1790007200}}}, func() any { return &protocol.Renewed{} }},
+		{protocol.TypeRenewed, protocol.Renewed{Unavailable: true}, func() any { return &protocol.Renewed{} }},
+		{protocol.TypeLookup, protocol.Lookup{
+			Misses: []protocol.LookupMiss{{Key: digest.FromString("key"), Extra: []digest.Digest{digest.FromString("extra")}, Field: "withExec", Self: digest.FromString("self"), Inputs: []protocol.LookupInput{{Digests: []digest.Digest{digest.FromString("input"), digest.FromString("content")}, Unbound: true}}}, {Key: digest.FromString("other")}},
+		}, func() any { return &protocol.Lookup{} }},
+		{protocol.TypeLookedUp, protocol.LookedUp{Misses: []protocol.LookedUpMiss{
+			{Status: protocol.LookupUnknown},
+			{Status: protocol.LookupNotStored},
+			{Status: protocol.LookupDeferred},
+		}}, func() any { return &protocol.LookedUp{} }},
+		{protocol.TypeError, protocol.Error{Message: protocol.TooLargeMessage}, func() any { return &protocol.Error{} }},
 	} {
 		t.Run(string(tc.typ), func(t *testing.T) {
-			env, err := NewEnvelope(9, 17, tc.typ, tc.body)
+			env, err := protocol.NewEnvelope(9, 17, tc.typ, tc.body)
 			require.NoError(t, err)
 			raw, err := json.Marshal(env)
 			require.NoError(t, err)
-			var got Envelope
+			var got protocol.Envelope
 			require.NoError(t, json.Unmarshal(raw, &got))
 			require.Equal(t, uint64(9), got.ID)
 			require.Equal(t, uint64(17), got.Re)
@@ -148,55 +156,55 @@ func TestMessagesRoundTrip(t *testing.T) {
 // derefBody returns the value a decode target points at.
 func derefBody(v any) any {
 	switch b := v.(type) {
-	case *Hello:
+	case *protocol.Hello:
 		return *b
-	case *Welcome:
+	case *protocol.Welcome:
 		return *b
-	case *Export:
+	case *protocol.Export:
 		return *b
-	case *Exported:
+	case *protocol.Exported[dagql.PersistedRecord]:
 		return *b
-	case *Upload:
+	case *protocol.Upload:
 		return *b
-	case *Uploaded:
+	case *protocol.Uploaded:
 		return *b
-	case *Merge:
+	case *protocol.Merge[dagql.PersistedRecord]:
 		return *b
-	case *Merged:
+	case *protocol.Merged:
 		return *b
-	case *Offer:
+	case *protocol.Offer:
 		return *b
-	case *Offered:
+	case *protocol.Offered:
 		return *b
-	case *Renew:
+	case *protocol.Renew:
 		return *b
-	case *Renewed:
+	case *protocol.Renewed:
 		return *b
-	case *Lookup:
+	case *protocol.Lookup:
 		return *b
-	case *LookedUp:
+	case *protocol.LookedUp:
 		return *b
-	case *Open:
+	case *protocol.Open:
 		return *b
-	case *Opened:
+	case *protocol.Opened:
 		return *b
-	case *Settle:
+	case *protocol.Settle:
 		return *b
-	case *Settled:
+	case *protocol.Settled:
 		return *b
-	case *Claims:
+	case *protocol.Claims:
 		return *b
-	case *Claimed:
+	case *protocol.Claimed:
 		return *b
-	case *Restore:
+	case *protocol.Restore:
 		return *b
-	case *Restored:
+	case *protocol.Restored:
 		return *b
-	case *Probe:
+	case *protocol.Probe:
 		return *b
-	case *Probed:
+	case *protocol.Probed:
 		return *b
-	case *Error:
+	case *protocol.Error:
 		return *b
 	}
 	panic("unknown body type")
@@ -204,13 +212,13 @@ func derefBody(v any) any {
 
 // The framing of design section 7.1: a request, and a reply naming it.
 func TestEnvelopeFraming(t *testing.T) {
-	request, err := NewEnvelope(17, 0, TypeExport, Export{Roots: []uint64{12}})
+	request, err := protocol.NewEnvelope(17, 0, protocol.TypeExport, protocol.Export{Roots: []uint64{12}})
 	require.NoError(t, err)
 	raw, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"id": 17, "type": "export", "body": {"roots": [12]}}`, string(raw))
 
-	reply, err := NewEnvelope(9, 17, TypeError, Error{Message: TooLargeMessage})
+	reply, err := protocol.NewEnvelope(9, 17, protocol.TypeError, protocol.Error{Message: protocol.TooLargeMessage})
 	require.NoError(t, err)
 	raw, err = json.Marshal(reply)
 	require.NoError(t, err)
@@ -219,7 +227,7 @@ func TestEnvelopeFraming(t *testing.T) {
 
 // An offer names the Cloud counterpart per offered part, not per item.
 func TestOfferShape(t *testing.T) {
-	raw, err := json.Marshal(Offer{Items: []OfferItem{{Number: 40, Offers: []CloudPart{{Offer: testOffer(), CloudNumber: 12, CloudExpiresAtUnix: 1790086400, CloudStored: true}}}}})
+	raw, err := json.Marshal(protocol.Offer{Items: []protocol.OfferItem{{Number: 40, Offers: []protocol.CloudPart{{Offer: testOffer(), CloudNumber: 12, CloudExpiresAtUnix: 1790086400, CloudStored: true}}}}})
 	require.NoError(t, err)
 	var shape struct {
 		Items []struct {
@@ -245,71 +253,54 @@ func TestOfferShape(t *testing.T) {
 
 // Every request has a reply type, and nothing else does.
 func TestReplyType(t *testing.T) {
-	for request, reply := range map[Type]Type{
-		TypeHello:   TypeWelcome,
-		TypeExport:  TypeExported,
-		TypeUpload:  TypeUploaded,
-		TypeMerge:   TypeMerged,
-		TypeOffer:   TypeOffered,
-		TypeRenew:   TypeRenewed,
-		TypeLookup:  TypeLookedUp,
-		TypeOpen:    TypeOpened,
-		TypeSettle:  TypeSettled,
-		TypeClaims:  TypeClaimed,
-		TypeRestore: TypeRestored,
-		TypeProbe:   TypeProbed,
+	for request, reply := range map[protocol.Type]protocol.Type{
+		protocol.TypeHello:   protocol.TypeWelcome,
+		protocol.TypeExport:  protocol.TypeExported,
+		protocol.TypeUpload:  protocol.TypeUploaded,
+		protocol.TypeMerge:   protocol.TypeMerged,
+		protocol.TypeOffer:   protocol.TypeOffered,
+		protocol.TypeRenew:   protocol.TypeRenewed,
+		protocol.TypeLookup:  protocol.TypeLookedUp,
+		protocol.TypeOpen:    protocol.TypeOpened,
+		protocol.TypeSettle:  protocol.TypeSettled,
+		protocol.TypeClaims:  protocol.TypeClaimed,
+		protocol.TypeRestore: protocol.TypeRestored,
+		protocol.TypeProbe:   protocol.TypeProbed,
 	} {
-		got, ok := ReplyType(request)
+		got, ok := protocol.ReplyType(request)
 		require.True(t, ok, request)
 		require.Equal(t, reply, got)
 	}
-	for _, notRequest := range []Type{TypeWelcome, TypeExported, TypeUploaded, TypeMerged, TypeOffered, TypeRenewed, TypeLookedUp, TypeOpened, TypeSettled, TypeClaimed, TypeRestored, TypeProbed, TypeError} {
-		_, ok := ReplyType(notRequest)
+	for _, notRequest := range []protocol.Type{protocol.TypeWelcome, protocol.TypeExported, protocol.TypeUploaded, protocol.TypeMerged, protocol.TypeOffered, protocol.TypeRenewed, protocol.TypeLookedUp, protocol.TypeOpened, protocol.TypeSettled, protocol.TypeClaimed, protocol.TypeRestored, protocol.TypeProbed, protocol.TypeError} {
+		_, ok := protocol.ReplyType(notRequest)
 		require.False(t, ok, notRequest)
 	}
-}
-
-// Every dagql offer outcome has a wire name.
-func TestOfferOutcomeOf(t *testing.T) {
-	for outcome, want := range map[dagql.OfferOutcome]OfferOutcome{
-		dagql.OfferAccepted:         OfferAccepted,
-		dagql.OfferAlreadyComplete:  OfferAlreadyComplete,
-		dagql.OfferExecutionStarted: OfferExecutionStarted,
-		dagql.OfferUnavailable:      OfferUnavailable,
-		dagql.OfferInvalid:          OfferInvalid,
-	} {
-		got, err := OfferOutcomeOf(outcome)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	}
-	_, err := OfferOutcomeOf(dagql.OfferOutcome(200))
-	require.Error(t, err)
 }
 
 // A lookup and its answer have the wire names the service reads. A merge
 // always carries its lookup, 0 for a merge of the service's own placement,
 // and a merge's reply always carries its stale rows.
 func TestLookupShape(t *testing.T) {
-	raw, err := json.Marshal(Lookup{Misses: []LookupMiss{{Recipe: "xxh3:1", Extra: []digest.Digest{"xxh3:2"}, Field: "withExec", Self: "xxh3:3", Inputs: [][]digest.Digest{{"xxh3:4", "xxh3:5"}}}}})
+	raw, err := json.Marshal(protocol.Lookup{Misses: []protocol.LookupMiss{{Key: "xxh3:1", Extra: []digest.Digest{"xxh3:2"}, Field: "withExec", Self: "xxh3:3", Inputs: []protocol.LookupInput{{Digests: []digest.Digest{"xxh3:4", "xxh3:5"}, Unbound: true}}}}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"misses": [{"recipe": "xxh3:1", "extra": ["xxh3:2"], "field": "withExec", "self": "xxh3:3", "inputs": [["xxh3:4", "xxh3:5"]]}]}`, string(raw))
+	require.JSONEq(t, `{"misses": [{"key": "xxh3:1", "extra": ["xxh3:2"], "field": "withExec", "self": "xxh3:3", "inputs": [{"digests": ["xxh3:4", "xxh3:5"], "unbound": true}]}]}`, string(raw))
 
-	raw, err = json.Marshal(LookedUp{Misses: []LookedUpMiss{{Status: LookupDeferred}, {Status: LookupUnknown}}})
+	raw, err = json.Marshal(protocol.LookedUp{Misses: []protocol.LookedUpMiss{{Status: protocol.LookupDeferred}, {Status: protocol.LookupUnknown}}})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"misses": [{"status": "deferred"}, {"status": "unknown"}]}`, string(raw))
 
-	for status, want := range map[LookupStatus]string{
-		LookupUnknown:   "unknown",
-		LookupNotStored: "notStored",
-		LookupDeferred:  "deferred",
+	for status, want := range map[protocol.LookupStatus]string{
+		protocol.LookupUnknown:   "unknown",
+		protocol.LookupNotStored: "notStored",
+		protocol.LookupDeferred:  "deferred",
 	} {
 		require.Equal(t, want, string(status))
 	}
 
-	raw, err = json.Marshal(Merge{})
+	raw, err = json.Marshal(protocol.Merge[dagql.PersistedRecord]{})
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"lookup":0`)
-	raw, err = json.Marshal(Merged{})
+	raw, err = json.Marshal(protocol.Merged{})
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"stale":`)
 }
@@ -321,9 +312,9 @@ func TestLookupShape(t *testing.T) {
 func TestMergeListsSharedLayersOnce(t *testing.T) {
 	layer := testLayer()
 	addresses := map[digest.Digest]dagql.BlobAddress{layer.Descriptor.Digest: {URL: "https://blobs.example/layer"}}
-	bundle := dagql.ValueBundle{Version: 9, Roots: []dagql.TransferredRoot{{Ordinal: 1}}}
+	bundle := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 1}}}
 	for i := range 2 {
-		bundle.Values = append(bundle.Values, dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i + 1), SenderNumber: uint64(i + 1)})
+		bundle.Rows = append(bundle.Rows, dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i + 1), Number: uint64(i + 1)})
 		bundle.Outputs = append(bundle.Outputs, dagql.TransferredOutput{
 			Ordinal: dagql.TransferOrdinal(i + 1),
 			Address: testAddress(),
@@ -332,17 +323,17 @@ func TestMergeListsSharedLayersOnce(t *testing.T) {
 		})
 	}
 	count := func(body any) int {
-		env, err := NewEnvelope(1, 0, TypeMerge, body)
+		env, err := protocol.NewEnvelope(1, 0, protocol.TypeMerge, body)
 		require.NoError(t, err)
 		return strings.Count(string(env.Body), "https://blobs.example/layer")
 	}
-	require.Equal(t, 1, count(Merge{Bundle: bundle}))
-	require.Equal(t, 2, count(Exported{Bundle: &bundle}))
+	require.Equal(t, 1, count(protocol.Merge[dagql.PersistedRecord]{Bundle: bundle}))
+	require.Equal(t, 2, count(protocol.Exported[dagql.PersistedRecord]{Bundle: &bundle}))
 
-	env, err := NewEnvelope(1, 0, TypeMerge, Merge{Bundle: bundle, Lookup: 3})
+	env, err := protocol.NewEnvelope(1, 0, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: bundle, Lookup: 3})
 	require.NoError(t, err)
-	var got Merge
+	var got protocol.Merge[dagql.PersistedRecord]
 	require.NoError(t, env.Decode(&got))
-	require.NoError(t, dagql.ResolveChainPrefixes(&got.Bundle), "the engine's merge resolves the layers")
-	require.Equal(t, Merge{Bundle: bundle, Lookup: 3}, got)
+	require.NoError(t, protocol.ResolveChainPrefixes(&got.Bundle), "the engine's merge resolves the layers")
+	require.Equal(t, protocol.Merge[dagql.PersistedRecord]{Bundle: bundle, Lookup: 3}, got)
 }

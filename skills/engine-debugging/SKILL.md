@@ -299,6 +299,7 @@ useful when debugging a specific subsystem and needing the current mental model:
 
 - `cachebasics.md`: result model, `GetOrInitCall`, dependencies, public cache APIs
 - `egraph.md`: symbolic equivalence, terms, eq-classes, hit selection
+- `runs.md`: steps that can give another result each time, call keys, value digests
 - `cache_persistence.md`: startup/shutdown persistence model
 - `cache_pruning.md`: retention roots, persisted-edge pruning, size accounting
 - `lazy_evaluation.md`: lazy result evaluation and object materialization

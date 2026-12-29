@@ -3,12 +3,17 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -296,6 +301,81 @@ func TestGitRepositoryRemotesPersistence(t *testing.T) {
 		require.Equal(t, repo.Remotes, restored.Remotes)
 		require.IsType(t, &LocalGitRepository{}, restored.Backend)
 	}
+}
+
+// What sessions list of a remote repository changes neither what its call says of
+// the remote nor what is saved of it, and it can be saved while they list.
+func TestListingARemoteLeavesItsRepositoryUnchanged(t *testing.T) {
+	t.Parallel()
+
+	ctx, cache, _ := gitListingTestCache(t)
+	url, err := gitutil.ParseURL("https://example.com/repo.git")
+	require.NoError(t, err)
+	backend := &RemoteGitRepository{URL: url, Platform: Platform{OS: "linux", Architecture: "amd64"}}
+	pinned := &gitutil.Ref{Name: "refs/heads/main", SHA: strings.Repeat("a", 40)}
+	repo := &GitRepository{Backend: backend, Remote: &gitutil.Remote{Head: pinned}}
+	saved := func() string {
+		encoded, err := repo.EncodePersistedObject(ctx, dagql.NewPersistEncodeContext(cache, 0, nil))
+		require.NoError(t, err)
+		return string(encoded.JSON)
+	}
+	unlisted := saved()
+
+	var sessions sync.WaitGroup
+	for i := range 4 {
+		name := fmt.Sprintf("session-%d", i)
+		ctx := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: name, SessionID: name})
+		refs := []*gitutil.Ref{{Name: "refs/heads/main", SHA: strings.Repeat(strconv.Itoa(i), 40)}}
+		require.NoError(t, backend.PrimeRemote(ctx, &gitutil.Remote{Refs: refs}))
+		sessions.Go(func() {
+			listed, err := repo.LoadStorageRemote(ctx)
+			if assert.NoError(t, err) {
+				assert.Equal(t, &gitutil.Remote{Refs: refs, Head: pinned}, listed)
+			}
+		})
+	}
+	for range 100 {
+		if !assert.Equal(t, unlisted, saved()) {
+			break
+		}
+	}
+	sessions.Wait()
+	require.Equal(t, unlisted, saved())
+	require.Equal(t, &gitutil.Remote{Head: pinned}, repo.Remote)
+}
+
+// A local repository's refs are those of its storage. They are saved with it, and
+// a restored one lists them without reading the storage.
+func TestARestoredLocalRepositoryHasItsListing(t *testing.T) {
+	t.Parallel()
+
+	ctx, cache, srv := gitListingTestCache(t)
+	listing := &gitutil.Remote{
+		Refs:    []*gitutil.Ref{{Name: "refs/heads/main", SHA: strings.Repeat("a", 40)}},
+		Symrefs: map[string]string{"HEAD": "refs/heads/main"},
+	}
+	repo := &GitRepository{
+		Backend: &LocalGitRepository{Directory: volumeTestCachedObjectResult(t, ctx, cache, srv, "refs", "git-directory", &Directory{})},
+		Remote:  listing,
+	}
+	encoded, err := repo.EncodePersistedObject(ctx, dagql.NewPersistEncodeContext(cache, 0, nil))
+	require.NoError(t, err)
+	restored, err := (&GitRepository{}).DecodePersistedObject(ctx, dagql.NewPersistDecodeContext(srv, 0, nil), encoded.JSON)
+	require.NoError(t, err)
+	listed, err := restored.(*GitRepository).LoadStorageRemote(ctx)
+	require.NoError(t, err)
+	require.Equal(t, listing, listed)
+}
+
+func gitListingTestCache(t *testing.T) (context.Context, *dagql.Cache, *dagql.Server) {
+	t.Helper()
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Directory]{}))
+	return dagql.ContextWithCache(ctx, cache), cache, srv
 }
 
 func TestGitRemoteHandleAndUpstreamPersistence(t *testing.T) {

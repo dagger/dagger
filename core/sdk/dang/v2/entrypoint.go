@@ -332,7 +332,7 @@ const EntrypointRuntimeImageMember = "runtimeImage"
 // container every call of the module runs its process in, with the module
 // installed. The engine calls it without arguments, once for a module's
 // implementation and not once a call: it builds the container, keeps it as
-// Module._entrypointRuntime's result, and passes it to each call as the
+// Query._moduleEntrypointRuntime's result, and passes it to each call as the
 // nullable runtime argument that call declares. An entrypoint that declares
 // only one of the two gets neither, and an engine without the member passes no
 // argument, so a call given none builds the container itself. An entrypoint

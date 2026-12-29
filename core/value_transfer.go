@@ -369,6 +369,7 @@ func (family foreignFamilyCodec) mapSnapshotParts(v dagql.PersistedPayloadVisit,
 	case "File":
 		out.ValueKind = "file"
 		p := &payload.file
+		out.OperationPending = p.OperationState == "pending"
 		if p.Form == persistedFileFormSnapshot || p.ValueKnown {
 			out.Value = transferSnapshotValue("file", p.File, &p.Platform, p.Services)
 		}
@@ -378,6 +379,7 @@ func (family foreignFamilyCodec) mapSnapshotParts(v dagql.PersistedPayloadVisit,
 	case "Directory":
 		out.ValueKind = "directory"
 		p := &payload.directory
+		out.OperationPending = p.OperationState == "pending"
 		if p.Form == persistedDirectoryFormSnapshot || p.ValueKnown {
 			out.Value = transferSnapshotValue("directory", p.Dir, &p.Platform, p.Services)
 		}
@@ -403,7 +405,11 @@ func mapContainerTransferParts(v dagql.PersistedPayloadVisit, p persistedContain
 	if p.Metadata.Consumed {
 		metadata = "metadata"
 	}
-	outputs := []dagql.CapturedCodecOutput{{Address: dagql.PersistedPartAddress{OutputPath: v.Path, Part: ContainerPartMetadata}, State: metadata}}
+	outputs := []dagql.CapturedCodecOutput{{
+		Address:          dagql.PersistedPartAddress{OutputPath: v.Path, Part: ContainerPartMetadata},
+		State:            metadata,
+		OperationPending: p.OperationState == "pending",
+	}}
 	expected := map[dagql.PartKey]struct{ kind, role string }{ContainerPartFS: {containerPartDirectory, "fs"}, ContainerPartExecMeta: {containerPartSnapshot, "meta"}}
 	targets := map[string]bool{}
 	for i, mount := range p.Metadata.Value.Mounts {

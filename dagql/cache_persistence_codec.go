@@ -10,11 +10,10 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // PersistEncodeContext is the explicit context handed to every persisted
@@ -370,46 +369,12 @@ const (
 	PersistedRefLocalBacking PersistedRefKind = "local_backing"
 )
 
-// PersistedRefPathElem is one declared position: a field name or a list
-// index relative to the enclosing owner.
-type PersistedRefPathElem struct {
-	Field   string `json:"field,omitempty"`
-	Index   int    `json:"index,omitempty"`
-	IsIndex bool   `json:"isIndex,omitempty"`
-}
-
-// PersistedRefPath is the declared position of a reference relative to its
-// exact owner row, interpreted by codec family and envelope version.
-type PersistedRefPath []PersistedRefPathElem
-
-// Field appends a declared field position.
-func (p PersistedRefPath) Field(name string) PersistedRefPath {
-	cp := make(PersistedRefPath, len(p), len(p)+1)
-	copy(cp, p)
-	return append(cp, PersistedRefPathElem{Field: name})
-}
-
-// Index appends a declared list position.
-func (p PersistedRefPath) Index(i int) PersistedRefPath {
-	cp := make(PersistedRefPath, len(p), len(p)+1)
-	copy(cp, p)
-	return append(cp, PersistedRefPathElem{Index: i, IsIndex: true})
-}
-
-func (p PersistedRefPath) String() string {
-	var sb strings.Builder
-	for _, elem := range p {
-		if elem.IsIndex {
-			sb.WriteString("[" + strconv.Itoa(elem.Index) + "]")
-			continue
-		}
-		if sb.Len() > 0 {
-			sb.WriteString(".")
-		}
-		sb.WriteString(elem.Field)
-	}
-	return sb.String()
-}
+// The declared position of a reference, which the remote cache protocol
+// shares.
+type (
+	PersistedRefPathElem = protocol.PersistedRefPathElem
+	PersistedRefPath     = protocol.PersistedRefPath
+)
 
 // PersistedRef is one declared reference reported by VisitEncodedReferences.
 // Row references carry ResultID; storage roles carry Role and RefKey. A
@@ -442,9 +407,12 @@ func VisitPersistedRow(visit PersistedRefVisitor, kind PersistedRefKind, path Pe
 	if ref.ResultID == 0 {
 		return false, fmt.Errorf("persisted reference %s: replaced row %d with zero", path, *id)
 	}
-	changed := ref.ResultID != *id
+	if ref.ResultID == *id {
+		// Nothing is written then: a visitor that only checks reads what others read too.
+		return false, nil
+	}
 	*id = ref.ResultID
-	return changed, nil
+	return true, nil
 }
 
 // VisitPersistedCallID reports the row reference inside a handle-form typed
@@ -508,7 +476,9 @@ func VisitPersistedSnapshotRoles(visit PersistedRefVisitor, kind PersistedRefKin
 		if ref.RefKey == "" {
 			return fmt.Errorf("persisted snapshot role %q: replaced identity with empty key", links[i].Role)
 		}
-		links[i].RefKey = ref.RefKey
+		if ref.RefKey != links[i].RefKey {
+			links[i].RefKey = ref.RefKey
+		}
 	}
 	return nil
 }

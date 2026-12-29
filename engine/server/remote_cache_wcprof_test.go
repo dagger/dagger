@@ -11,6 +11,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/engine/wcprof"
@@ -171,7 +172,7 @@ func TestRemoteCacheAdapterMergeProfiled(t *testing.T) {
 
 	wcprof.EnsureRecorder()
 	ctx, root := wcprof.BeginOp(wcprof.ContextWithProfiling(t.Context()), wcprof.OpKindRemoteCache, "test.merge", wcprof.OpOpts{})
-	_, err := adapter.Merge(ctx, 41, protocol.Merge{Bundle: bundle}, nil)
+	_, err := adapter.Merge(ctx, 41, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(bundle)}, nil)
 	require.NoError(t, err)
 	root.End(wcprof.OutcomeOK)
 
@@ -209,7 +210,7 @@ func TestRemoteCacheAdapterOfferProfiled(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, chain.Release(context.Background())) })
 	spec := adapterTestPlatform.Spec()
 	offer := protocol.CloudPart{
-		Offer:       dagql.PersistedPartOffer{Address: snapshotPart, Value: dagql.SnapshotValue{Kind: "file", Path: "/offered.txt", Platform: &spec}, Chain: dagql.OfferedChain{Layers: chain.Layers, RenewalKey: "7/snapshot"}},
+		Offer:       dagql.WirePartOffer(dagql.PersistedPartOffer{Address: snapshotPart, Value: dagql.SnapshotValue{Kind: "file", Path: "/offered.txt", Platform: &spec}, Chain: dagql.OfferedChain{Layers: chain.Layers, RenewalKey: "7/snapshot"}}),
 		CloudNumber: 7,
 	}
 

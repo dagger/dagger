@@ -604,11 +604,7 @@ func (lazy *FileContainerImageLazy) Evaluate(ctx context.Context, file *File) er
 			return nil, err
 		}
 		if lazy.Manifest {
-			parentDigest, err := lazy.Parent.RecipeDigest(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return lazy.Parent.Self().Manifest(ctx, parentDigest, lazy.ForcedCompression, lazy.MediaTypes)
+			return ContainerManifest(ctx, lazy.Parent, lazy.ForcedCompression, lazy.MediaTypes)
 		}
 		variants := make([]*Container, 0, len(lazy.PlatformVariants))
 		for _, variant := range lazy.PlatformVariants {

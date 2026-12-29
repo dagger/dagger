@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// relocateTestSets are the sets a Cloud sends a fresh engine for three
+// relocateTestSets are the sets a store sends a fresh engine for three
 // results of one engine: "kept", "shared", and "root", a list of the two.
 // Each set's records carry their parts, as a restore's set files' do, so a
 // merge leaves them unprepared.
@@ -19,37 +18,20 @@ type relocateTestSets struct {
 	kept, shared, root ValueBundle
 }
 
-func relocateTestCloudSets(t *testing.T) relocateTestSets {
+func relocateTestSentSets(t *testing.T) relocateTestSets {
 	t.Helper()
 	actx, a, asrv := transferTestCache(t)
 	kept := persistedListTestResult(t, actx, a, asrv, "set-kept", String("kept"))
 	shared := persistedListTestResult(t, actx, a, asrv, "set-shared", String("shared"))
 	root := persistedListTestResult(t, actx, a, asrv, "set-root", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{kept, shared}})
-	exported := exportTestBundle(t, actx, a, root)
-	require.Len(t, exported.Values, 3)
+	exported := uploadTestBundle(t, actx, a, root)
+	require.Len(t, exported.Rows, 3)
 
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(ctx, "cache-a", exported)
-	require.NoError(t, err)
-	numbers := map[uint64]uint64{}
-	for _, value := range reply.Values {
-		for _, sent := range exported.Values {
-			if sent.Ordinal == value.Ordinal {
-				numbers[sent.SenderNumber] = value.Number
-			}
-		}
-	}
-	set := func(res AnyResult) ValueBundle {
-		n := numbers[uint64(res.cacheSharedResult().id)]
-		require.NotZero(t, n)
-		got, err := cloud.StoredBundle(ctx, []uint64{n}, time.Now().Unix(), nil)
-		require.NoError(t, err)
-		bundle, err := cloneValueBundle(got.Bundle)
-		require.NoError(t, err)
-		return bundle
-	}
+	store := newTestStore(t)
+	store.merge(exported)
+	set := func(res AnyResult) ValueBundle { return store.bundle(store.numberOf(a, res)) }
 	sets := relocateTestSets{kept: set(kept), shared: set(shared), root: set(root)}
-	require.Len(t, sets.root.Values, 3)
+	require.Len(t, sets.root.Rows, 3)
 
 	// A merge of the root's set leaves every record unprepared.
 	pctx, c, _ := transferTestCache(t)
@@ -178,7 +160,7 @@ func relocateTestRestore(t *testing.T, ctx context.Context, c *Cache, bundle Val
 // root's reference to it moves, and nothing is relocated under the lock.
 func TestRestoredSetRelocatesBeforeTheGraphLock(t *testing.T) {
 	t.Parallel()
-	sets := relocateTestCloudSets(t)
+	sets := relocateTestSentSets(t)
 	ctx, c, _ := transferTestCache(t)
 	relocateTestRestore(t, ctx, c, sets.kept)
 	var under []uint64
@@ -202,7 +184,7 @@ func TestRestoredSetRelocatesBeforeTheGraphLock(t *testing.T) {
 // reply, as relocating them under it does.
 func TestRestoredSetRelocatedBeforeTheLockLandsAsUnderIt(t *testing.T) {
 	t.Parallel()
-	sets := relocateTestCloudSets(t)
+	sets := relocateTestSentSets(t)
 	land := func(t *testing.T, before bool) relocateTestLanding {
 		ctx, c, _ := transferTestCache(t)
 		c.testNoPrerelocation = !before
@@ -229,7 +211,7 @@ func TestRestoredSetRelocatedBeforeTheLockLandsAsUnderIt(t *testing.T) {
 // the relocation used.
 func TestRestoredSetOvertakenBeforeItsCommitRelocatesUnderTheLock(t *testing.T) {
 	t.Parallel()
-	sets := relocateTestCloudSets(t)
+	sets := relocateTestSentSets(t)
 	land := func(t *testing.T, order string) relocateTestLanding {
 		ctx, c, _ := transferTestCache(t)
 		under := 0
@@ -276,11 +258,52 @@ func TestRestoredSetOvertakenBeforeItsCommitRelocatesUnderTheLock(t *testing.T) 
 	}
 }
 
+// A restore relocates a set's records by the decision it made before it
+// warmed its targets. Here the engine made the kept record's entry itself, so
+// the root set's restore warms it, and meanwhile another restore lands the
+// shared record, at another number than the one decided for it. The root's
+// record was relocated to the number that no longer holds, so the commit
+// relocates it again under the lock, and the cache and the reply end as when
+// the sets land one after the other.
+func TestRestoredSetOvertakenAfterItsDecisionRelocatesUnderTheLock(t *testing.T) {
+	t.Parallel()
+	sets := relocateTestSentSets(t)
+	land := func(t *testing.T, overtaken bool) relocateTestLanding {
+		ctx, c, srv := transferTestCache(t)
+		kept := persistedListTestResult(t, ctx, c, srv, "set-kept", String("kept"))
+		// Its parts aren't captured yet: the restore warms it.
+		kept.cacheSharedResult().completeParts.Store(nil)
+		under := 0
+		c.testRelocatedUnderLock = func(uint64) { under++ }
+		landShared := func() { relocateTestRestore(t, ctx, c, sets.shared) }
+		if overtaken {
+			warmed := false
+			c.testWarmHeld = func() {
+				c.testWarmHeld = nil
+				warmed = true
+				landShared()
+			}
+			defer func() { require.True(t, warmed, "the restore warmed the kept entry") }()
+		} else {
+			landShared()
+		}
+		reply := relocateTestRestore(t, ctx, c, sets.root)
+		return relocateTestLand(t, c, reply, under)
+	}
+	want := land(t, false)
+	require.Len(t, want.reply, 4, "three records and the root")
+	require.Zero(t, want.under, "nothing relocated under the lock")
+	got := land(t, true)
+	require.Equal(t, 1, got.under, "the root's record, whose numbers no longer hold, is relocated under the lock")
+	got.under = 0
+	require.Equal(t, want, got)
+}
+
 // A restore's reply decodes its values' part addresses after its commit has
 // let go of the graph lock: only the entries' part keys are read under it.
 func TestRestoreRepliesWithItsPartsOutsideTheGraphLock(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, c, _ := transferTestCache(t)
 	decoded, locked := 0, 0
 	c.testMergeReplyPartsDecoding = func() {

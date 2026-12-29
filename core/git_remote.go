@@ -126,7 +126,8 @@ func (repo *RemoteGitRepository) Remote(ctx context.Context) (result *gitutil.Re
 // in the session see the newer refs.
 //
 // The listing is kept as JSON so that each read decodes its own copy: later
-// tweaks (e.g. setting GitRepository.Remote.Head) stay scoped to that caller.
+// tweaks (e.g. LoadStorageRemote setting the pinned HEAD) stay scoped to that
+// caller.
 type gitRemoteListing struct {
 	mu      sync.Mutex
 	payload string
@@ -440,11 +441,12 @@ func (repo *RemoteGitRepository) remoteCacheKey(ctx context.Context) (string, er
 	inputs := []string{clientMetadata.SessionID, repo.URL.Remote()}
 	inputs = append(inputs, repo.remoteCacheScope()...)
 	if repo.AuthProvider.Self() != nil {
-		scope, err := repo.AuthProvider.ContentPreferredDigest(ctx)
+		// The remote can list other refs for a provider that gives other credentials.
+		provider, err := dagql.HeldDigest(ctx, repo.AuthProvider)
 		if err != nil {
 			return "", err
 		}
-		inputs = append(inputs, "provider:"+scope.String())
+		inputs = append(inputs, "provider:"+provider.String())
 	}
 	return hashutil.HashStrings(inputs...).String(), nil
 }

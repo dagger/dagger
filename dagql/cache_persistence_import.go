@@ -7,7 +7,6 @@ import (
 	"hash/maphash"
 	"runtime"
 	"slices"
-	"strconv"
 	"sync"
 
 	"github.com/dagger/dagger/dagql/persistdb"
@@ -22,9 +21,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 	return c.importPersistedStateFrom(ctx, c.pdb)
 }
 
-// importPersistedStateFrom restores the cache from the store q reads: the
-// cache's own database, or, for a follower, one read transaction of it, so
-// that every table is read as of one save.
+// importPersistedStateFrom restores the cache from the store q reads.
 //
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queries) error {
@@ -46,9 +43,6 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		readTermInputRows       []persistdb.MirrorReadTermInput
 		resultOutputEqClassRows []persistdb.MirrorResultOutputEqClass
 		persistedEdgeRows       []persistdb.MirrorPersistedEdge
-		resultCallRows          []persistdb.MirrorResultCall
-		resultReadRows          []persistdb.MirrorResultRead
-		resultTaughtRows        []persistdb.MirrorResultTaught
 		resultDepRows           []persistdb.MirrorResultDep
 		resultSnapshotRows      []persistdb.MirrorResultSnapshotLink
 		snapshotContentRows     []persistdb.MirrorSnapshotContentLink
@@ -59,11 +53,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// The tables are independent reads of a store nothing else writes yet, so
 	// they are listed concurrently, each on its own connection.
 	lists, listCtx := errgroup.WithContext(ctx)
-	var layers *storedLayers
-	if c.blobBacked {
-		layers = c.storedLayers
-	}
-	listImportedResultRows(lists, listCtx, &resultRows, layers, c.persistSeed, q.EachMirrorResult)
+	listImportedResultRows(lists, listCtx, &resultRows, c.persistSeed, q.EachMirrorResult)
 	listMirrorRows(lists, listCtx, "eq_classes", &eqClassRows, q.ListMirrorEqClasses)
 	listMirrorRows(lists, listCtx, "eq_class_digests", &eqClassDigestRows, q.ListMirrorEqClassDigests)
 	listMirrorRows(lists, listCtx, "terms", &termRows, q.ListMirrorTerms)
@@ -74,9 +64,6 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	listMirrorRows(lists, listCtx, "read_term_inputs", &readTermInputRows, q.ListMirrorReadTermInputs)
 	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, q.ListMirrorResultOutputEqClasses)
 	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, q.ListMirrorPersistedEdges)
-	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, q.ListMirrorResultCalls)
-	listMirrorRows(lists, listCtx, "result_reads", &resultReadRows, q.ListMirrorResultReads)
-	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, q.ListMirrorResultTaught)
 	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, q.ListMirrorResultDeps)
 	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, q.ListMirrorResultSnapshotLinks)
 	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, q.ListMirrorSnapshotContentLinks)
@@ -93,44 +80,15 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// A plan is made again from its steps and must have the digest it was
 	// saved under, which takes no lock of the cache's.
 	readPlans := c.decodeReadPlans(readPlanRows)
-	// A blob-backed cache counts its writes on from where its last save
-	// read them, as each restored entry takes back its change stamp, so a
-	// stored bundle's position taken before the restart compares after it
-	// (ChangedSince, RestoredPosition). A count the store doesn't have, as
-	// one saved before saves kept it doesn't, or that can't be read, isn't
-	// taken: the cache counts on from its highest restored stamp, so that a
-	// write after the open still counts above every one, and restores no
-	// position, so that no bundle kept from before the open compares. That
-	// loses only what kept those bundles current; the store is restored.
-	var writes uint64
-	trusted := false
-	if c.blobBacked {
-		val, found, err := q.SelectMetaValue(ctx, persistdb.MetaKeyBundleWrites)
-		if err != nil {
-			return fmt.Errorf("read the write count: %w", err)
-		}
-		if found {
-			if writes, err = strconv.ParseUint(val, 10, 64); err != nil {
-				slog.Warn("dagql persistence: the saved write count can't be read; no bundle from before the open compares after it", "value", val, "err", err)
-			} else {
-				trusted = true
-			}
-		}
-	}
-
 	var eagerDecodeResultIDs []sharedResultID
-	indexed := make(map[sharedResultID]struct{})
 
 	c.egraphMu.Lock()
 	importErr := func() error {
-		c.initEgraphLocked()
-		var highestStamp uint64
+		c.loadGraphLocked()
 
-		c.liveEqClasses = 0
 		if err := c.installEqClassesLocked(eqClassRows, eqClassDigestRows); err != nil {
 			return err
 		}
-		c.rebuildFreeEqClassesLocked()
 
 		var maxResultID sharedResultID
 		for i := range resultRows {
@@ -142,9 +100,6 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			if resultID > maxResultID {
 				maxResultID = resultID
 			}
-			if row.Indexed {
-				indexed[resultID] = struct{}{}
-			}
 
 			decode, err := c.installResultLocked(ctx, importRunID, row)
 			if err != nil {
@@ -152,41 +107,6 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 			if decode {
 				eagerDecodeResultIDs = append(eagerDecodeResultIDs, resultID)
-			}
-			if stamp := uint64(row.ChangeStamp); stamp > highestStamp {
-				highestStamp = stamp
-			}
-		}
-		if trusted && writes < highestStamp {
-			slog.Warn("dagql persistence: the saved write count is below a saved stamp; no bundle from before the open compares after it", "count", writes, "stamp", highestStamp)
-			trusted = false
-		}
-		if trusted {
-			c.writes, c.restoredWrites = writes, writes
-		} else {
-			c.writes, c.restoredWrites = highestStamp, 0
-		}
-
-		for _, row := range resultCallRows {
-			if err := c.installResultCallLocked(row); err != nil {
-				return err
-			}
-		}
-
-		// The records kept for an entry's calls, and for the calls that returned
-		// it, are as they were saved, to be read when a bundle is made of them.
-		// A row whose plan or call is gone is left out, with a log: the entry
-		// keeps what it has, and the next save writes it so.
-		if restored, dropped := c.restoreKeptReadsLocked(resultReadRows, readPlanRows, readPlans); restored+dropped > 0 {
-			slog.Debug("dagql persistence: restored read records of the Cloud", "restored", restored, "dropped", dropped)
-		}
-
-		// An entry's taught content digests come back in order, with how many
-		// its saved frame had taken; the body worker gives it the rest once
-		// it starts (queueRestoredTaughtContent).
-		for _, row := range resultTaughtRows {
-			if err := c.installResultTaughtLocked(row); err != nil {
-				return err
 			}
 		}
 
@@ -196,8 +116,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 
-		maxTermID, err := c.installTermsLocked(ctx, importRunID, termRows, termInputRows)
-		if err != nil {
+		if err := c.installTermsLocked(termRows, termInputRows); err != nil {
 			return err
 		}
 
@@ -207,9 +126,21 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 
+		for i := range resultRows {
+			if err := c.installRunTermLocked(&resultRows[i].MirrorResult); err != nil {
+				return err
+			}
+		}
+
 		// The classes and the entries are back, which the read index names.
 		if restored, dropped := c.restoreReadIndexLocked(readPlans, readPlanSlotRows, readTermRows, readTermInputRows); restored+dropped > 0 {
 			slog.Debug("dagql persistence: restored the read index", "records", restored, "left out", dropped)
+		}
+		// A save names only classes that something it saves uses, so a class that
+		// nothing uses now, which goes, is one that only a record or an entry
+		// that the restore left out used.
+		if err := c.endGraphLoadLocked(); err != nil {
+			return err
 		}
 
 		for _, row := range resultDepRows {
@@ -227,33 +158,15 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		c.markImportedBorrowedLocked()
 
 		var finalErr error
-		finalOffers, finalErr = c.finishRestoredResultsLocked(ctx, nil)
+		finalOffers, finalErr = c.finishRestoredResultsLocked(ctx)
 		if finalErr != nil {
 			return finalErr
 		}
-
-		c.restoreDigestPostingsLocked()
 
 		// Only move the result-ID counter forward: numeric result IDs must be
 		// engine-lifetime unique, so importing must never re-expose an ID the
 		// running engine already allocated.
 		c.raiseNextResultID(maxResultID + 1)
-		c.nextEgraphTermID = maxTermID + 1
-		if c.nextEgraphTermID == 0 {
-			c.nextEgraphTermID = 1
-		}
-		// A class that nothing restored uses has ended, as one made and never
-		// used has: the collector frees it. A save names only classes that
-		// something it saves uses, so only a record or an entry the restore left
-		// out leaves one.
-		for _, row := range eqClassRows {
-			if id := eqClassID(row.ID); c.egraphParents[id] == id && c.egraphUses[id] == 0 {
-				c.endedEqClasses = append(c.endedEqClasses, id)
-			}
-		}
-		// The restore wrote every entry at once, outside the pool's kept
-		// measure: it is counted once, from the walk.
-		c.poolRecountLocked()
 
 		return nil
 	}()
@@ -265,17 +178,9 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// with it, so what the restore's own work changes from here on, such as
 	// an offer it settles, is written then.
 	kept := keptFromImportedRows(c.persistSeed, resultRows, eqClassRows, eqClassDigestRows, termRows, termInputRows,
-		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultReadRows, resultTaughtRows, resultDepRows, resultSnapshotRows,
+		resultOutputEqClassRows, persistedEdgeRows, resultDepRows, resultSnapshotRows,
 		readPlanRows, readPlanSlotRows, readTermRows, readTermInputRows, readPlans)
-	if err := c.indexRestoredEntries(indexed); err != nil {
-		return err
-	}
-	if c.blobBacked {
-		if err := c.holdRestoredFramesCompressed(); err != nil {
-			return err
-		}
-	}
-
+	c.deriveRestoredRecipes()
 	for _, resultID := range eagerDecodeResultIDs {
 		res := c.resultsByID[resultID]
 		state := res.loadPayloadState()
@@ -435,24 +340,23 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 }
 
 // finishRestoredResultsLocked takes the steps of a restore that look at each
-// entry once the entries, their dependencies and their offers are installed,
-// for every entry (only is nil) or for the entries only names: it checks the
-// references of their records, attaches their saved offers, reads the
+// entry once the entries, their dependencies and their offers are installed: it
+// checks the references of their records, attaches their saved offers, reads the
 // offers a completed output has made obsolete, which the caller settles
 // (settleRestoredOffers), gives each its release and recomputes the session
 // resources each requires. Requires egraphMu for writing.
-func (c *Cache) finishRestoredResultsLocked(ctx context.Context, only map[sharedResultID]struct{}) ([]restoredFinalOffer, error) {
-	if err := c.validateStoredOwnershipLocked(only); err != nil {
+func (c *Cache) finishRestoredResultsLocked(ctx context.Context) ([]restoredFinalOffer, error) {
+	if err := c.validateStoredOwnershipLocked(); err != nil {
 		return nil, err
 	}
-	if err := c.restoreOfferOwnersLocked(ctx, only); err != nil {
+	if err := c.restoreOfferOwnersLocked(ctx); err != nil {
 		return nil, err
 	}
-	finalOffers, err := c.restoredFinalOffersLocked(only)
+	finalOffers, err := c.restoredFinalOffersLocked()
 	if err != nil {
 		return nil, err
 	}
-	for res := range c.restoredResultsLocked(only) {
+	for _, res := range c.resultsByID {
 		if res.hasValue {
 			res.persistedEnvelope = nil
 		} else if env := res.persistedEnvelope; env != nil && len(env.PendingOffers) > 0 {
@@ -469,17 +373,12 @@ func (c *Cache) finishRestoredResultsLocked(ctx context.Context, only map[shared
 
 	// recomputeRequiredSessionResourcesLocked reads each dep's STORED
 	// set, so a result must be recomputed after all of its deps or a
-	// parent visited first inherits nothing from them. The deps that only
-	// leaves out kept the set they were restored with.
+	// parent visited first inherits nothing from them.
 	const (
 		requiredRecomputePending = iota + 1
 		requiredRecomputeDone
 	)
-	visits := len(c.resultsByID)
-	if only != nil {
-		visits = len(only)
-	}
-	recomputeState := make(map[sharedResultID]int, visits)
+	recomputeState := make(map[sharedResultID]int, len(c.resultsByID))
 	var recomputeDepsFirst func(res *sharedResult) error
 	recomputeDepsFirst = func(res *sharedResult) error {
 		switch recomputeState[res.id] {
@@ -494,9 +393,6 @@ func (c *Cache) finishRestoredResultsLocked(ctx context.Context, only map[shared
 			if dep == nil {
 				return fmt.Errorf("recompute imported required session resources: missing dep result %d of result %d", depID, res.id)
 			}
-			if _, named := only[depID]; only != nil && !named {
-				continue
-			}
 			if err := recomputeDepsFirst(dep); err != nil {
 				return err
 			}
@@ -507,7 +403,7 @@ func (c *Cache) finishRestoredResultsLocked(ctx context.Context, only map[shared
 		recomputeState[res.id] = requiredRecomputeDone
 		return nil
 	}
-	for res := range c.restoredResultsLocked(only) {
+	for _, res := range c.resultsByID {
 		if err := recomputeDepsFirst(res); err != nil {
 			return nil, err
 		}
@@ -537,31 +433,14 @@ const importResultBatchRows = 64
 
 // importedResultRow is a results row as the import keeps it: its columns,
 // with its self payload and call frame decoded and their raw bytes dropped
-// (SelfPayload and CallFrameJSON are empty), and the sizes those had. A nil
-// env or frame means the row stored none.
+// (SelfPayload and CallFrameJSON are empty). A nil env means the row stored
+// none, and so does a nil frame.
 type importedResultRow struct {
 	persistdb.MirrorResult
-	payloadBytes   int
-	callFrameBytes int
-	env            *PersistedResultEnvelope
-	envErr         error
-	frame          *ResultCall
-	frameErr       error
-	// body is, on a blob-backed cache, the row's stored record as it was
-	// held, whose envelope env is without its value, and parts the record's
-	// parts (decodeStoredRow).
-	body  *storedBody
-	parts *partFacts
-	// storedParts are, on a blob-backed cache, the stored parts the row's
-	// envelope saved, which decoding takes out of it, held as the cache
-	// holds them (storedLayers.part); hasStoredParts says whether it saved
-	// any. strippedBytes is the length of the envelope's JSON without them,
-	// for a row that saved no stored record (body). partsErr is the first of
-	// them that can't be held.
-	storedParts    storedPartList
-	hasStoredParts bool
-	strippedBytes  int
-	partsErr       error
+	env      *PersistedResultEnvelope
+	envErr   error
+	frame    *ResultCall
+	frameErr error
 	// recordBytes fingerprints the record row as the database holds it
 	// (recordBytesPrint), and recordInputs the fields of the entry its
 	// envelope there carries (recordInputsPrint), for what the cache keeps
@@ -573,29 +452,19 @@ type importedResultRow struct {
 }
 
 // decode decodes the row's call frame and self payload, fingerprints them
-// with seed, and drops their raw bytes. Decoding reads only the row, and on
-// a blob-backed cache, whose stored layers are layers, that table. A
-// blob-backed cache's stored record is taken back as it was held, its value
-// not decoded, and its stored parts are held as the cache holds them, ready
-// for the import to put on the entry.
-func (row *importedResultRow) decode(layers *storedLayers, seed maphash.Seed) {
-	row.payloadBytes = len(row.SelfPayload)
-	row.callFrameBytes = len(row.CallFrameJSON)
+// with seed, and drops their raw bytes. Decoding reads only the row.
+func (row *importedResultRow) decode(seed maphash.Seed) {
 	row.recordBytes = recordBytesPrint(seed, row.CallFrameJSON, row.SelfPayload)
 	if row.CallFrameJSON != "" {
 		row.frame = &ResultCall{}
 		row.frameErr = json.Unmarshal([]byte(row.CallFrameJSON), row.frame)
-		if row.frameErr == nil && layers == nil {
-			// An engine's cache counts the frames it holds, and counts this
-			// one here, outside the lock that registers it.
+		if row.frameErr == nil {
+			// The cache counts the frames it holds, and counts this one here,
+			// outside the lock that registers it.
 			row.frame.sealBytes()
 		}
 	}
-	switch {
-	case len(row.SelfPayload) == 0:
-	case layers != nil && isStoredRow(row.SelfPayload):
-		row.env, row.body, row.parts, row.envErr = decodeStoredRow(row.SelfPayload, row.frame)
-	default:
+	if len(row.SelfPayload) > 0 {
 		row.env = new(PersistedResultEnvelope)
 		row.envErr = json.Unmarshal(row.SelfPayload, row.env)
 	}
@@ -603,46 +472,10 @@ func (row *importedResultRow) decode(layers *storedLayers, seed maphash.Seed) {
 		// The fields as the saved envelope carries them, before the import
 		// moves any onto the entry. Offers that can't be fingerprinted keep
 		// 0, so the save compares the record.
-		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.Run, runRanBy(row.env.RunRan), row.env.PendingOffers)
-		if layers != nil {
-			row.holdStoredParts(layers)
-		}
+		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.BoundSession, row.env.Run, row.env.RunOfImage, row.env.PendingOffers)
 	}
 	row.SelfPayload = nil
 	row.CallFrameJSON = ""
-}
-
-// holdStoredParts takes the stored parts out of the row's decoded envelope
-// and holds them in layers, the cache's table, as the cache holds them,
-// with the length of the envelope's JSON as the entry keeps it, without
-// them, for a row with no stored record (restoreStoredPartsLocked).
-func (row *importedResultRow) holdStoredParts(layers *storedLayers) {
-	if len(row.env.StoredParts) == 0 {
-		return
-	}
-	parts := row.env.StoredParts
-	row.env.StoredParts = nil
-	row.hasStoredParts = true
-	for _, part := range parts {
-		key, err := partAddressKey(part.Address)
-		if err != nil {
-			row.partsErr = err
-			return
-		}
-		row.storedParts = row.storedParts.with(key, layers.part(part))
-	}
-	if row.body == nil {
-		// Without what the import moves onto the entry too, as the
-		// envelope it keeps has none of it.
-		kept := *row.env
-		kept.PersistDeclined, kept.Run, kept.RunRan = false, nil, 0
-		stripped, err := json.Marshal(&kept)
-		if err != nil {
-			row.partsErr = err
-			return
-		}
-		row.strippedBytes = len(stripped)
-	}
 }
 
 // listImportedResultRows lists the results table into dst, in the table's
@@ -651,7 +484,7 @@ func (row *importedResultRow) holdStoredParts(layers *storedLayers) {
 // decoded, so a restore never holds the whole table's bytes beside their
 // decoded form. The import loop checks the rows in order, so the error it
 // reports is the one of the first invalid row.
-func listImportedResultRows(lists *errgroup.Group, ctx context.Context, dst *[]importedResultRow, layers *storedLayers, seed maphash.Seed, each func(context.Context, func(persistdb.MirrorResult) error) error) {
+func listImportedResultRows(lists *errgroup.Group, ctx context.Context, dst *[]importedResultRow, seed maphash.Seed, each func(context.Context, func(persistdb.MirrorResult) error) error) {
 	lists.Go(func() error {
 		pending := make(chan []importedResultRow, runtime.GOMAXPROCS(0))
 		var decoders sync.WaitGroup
@@ -659,7 +492,7 @@ func listImportedResultRows(lists *errgroup.Group, ctx context.Context, dst *[]i
 			decoders.Go(func() {
 				for batch := range pending {
 					for i := range batch {
-						batch[i].decode(layers, seed)
+						batch[i].decode(seed)
 					}
 				}
 			})

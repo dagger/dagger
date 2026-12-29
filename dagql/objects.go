@@ -296,7 +296,12 @@ func (class Class[T]) Install(fields ...Field[T]) {
 			// a little hacky, but preserve a couple values
 			field.Spec.Type = oldSpec.Type
 			field.Spec.ViewFilter = oldSpec.ViewFilter
+			// The declaration is of the resolver, and an extension brings
+			// its own.
+			field.Spec.FollowsFromInputs = oldSpec.FollowsFromInputs
+			field.Spec.FollowsWithdrawn = oldSpec.FollowsWithdrawn
 		}
+		field.Spec.noteMarkedArgs()
 
 		for _, other := range class.fields[field.Spec.Name] {
 			if field.Spec.ViewFilter == nil && other.Spec.ViewFilter != nil {
@@ -351,6 +356,7 @@ func (class Class[T]) Interfaces() []*Interface {
 }
 
 func (class Class[T]) Extend(spec FieldSpec, fun FieldFunc) {
+	spec.noteMarkedArgs()
 	class.fieldsL.Lock()
 	f := &Field[T]{
 		Spec: &spec,
@@ -595,6 +601,15 @@ func (r ObjectResult[T]) sortCallArgsToSchema(fieldSpec *FieldSpec, view call.Vi
 	})
 }
 
+// argWriteContext is the context to write argSpec's argument into a call in.
+func argWriteContext(ctx context.Context, srv *Server, argSpec InputSpec) context.Context {
+	ctx = srvToContext(ctx, srv)
+	if argSpec.LazyRef {
+		ctx = withLazyRefArg(ctx)
+	}
+	return ctx
+}
+
 // scopeDynamicInputs scopes the arguments the dynamic input hook set or
 // replaced, and defaults. The selector inputs still in scoped were scoped
 // already: scoping loads every object argument again.
@@ -614,8 +629,13 @@ func scopeDynamicInputs(ctx context.Context, srv *Server, scope ResultScope, spe
 		if !changed {
 			continue
 		}
-		inputArgs[argSpec.Name] = updated
-		if err := req.SetArgInput(ctx, argSpec.Name, updated, argSpec.Sensitive); err != nil {
+		frameArg, err := resultCallArgFromInput(argWriteContext(ctx, srv, argSpec), argSpec.Name, updated, argSpec.Sensitive)
+		if err != nil {
+			return err
+		}
+		req.SetArg(frameArg)
+		inputArgs[argSpec.Name], err = boundInput(ctx, argSpec, updated, frameArg)
+		if err != nil {
 			return err
 		}
 	}
@@ -649,12 +669,15 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 				}
 				namedInput.Value = updated
 			}
-			inputArgs[argSpec.Name] = namedInput.Value
-			frameArg, err := resultCallArgFromInput(ctx, argSpec.Name, namedInput.Value, argSpec.Sensitive)
+			frameArg, err := resultCallArgFromInput(argWriteContext(ctx, srv, argSpec), argSpec.Name, namedInput.Value, argSpec.Sensitive)
 			if err != nil {
 				return nil, nil, err
 			}
 			frameArgs = append(frameArgs, frameArg)
+			inputArgs[argSpec.Name], err = boundInput(ctx, argSpec, namedInput.Value, frameArg)
+			if err != nil {
+				return nil, nil, err
+			}
 
 		case argSpec.Default != nil:
 			inputArgs[argSpec.Name] = argSpec.Default
@@ -668,11 +691,63 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 	return inputArgs, frameArgs, nil
 }
 
+// noteMarkedArgs works out declaringArgs and codeArgs, from the inputs of any
+// view.
+func (spec *FieldSpec) noteMarkedArgs() {
+	spec.declaringArgs, spec.codeArgs = nil, nil
+	for _, input := range spec.Args.raw {
+		if input.DeclaresFollowsFromInputs {
+			spec.declaringArgs = append(spec.declaringArgs, input.Name)
+		}
+		if input.Code {
+			spec.codeArgs = append(spec.codeArgs, input.Name)
+		}
+	}
+}
+
+// markCodeArgs marks those of a call's arguments that refer to a module whose
+// code the call runs.
+func (spec *FieldSpec) markCodeArgs(args []*ResultCallArg) {
+	if len(spec.codeArgs) == 0 {
+		return
+	}
+	for _, arg := range args {
+		arg.Code = arg.Value != nil && arg.Value.Kind == ResultCallLiteralKindResultRef &&
+			slices.Contains(spec.codeArgs, arg.Name)
+	}
+}
+
+// followsFromInputs reports whether a call of the field with the arguments args
+// is declared to follow from its inputs: by the field, or by an argument.
+func (spec *FieldSpec) followsFromInputs(args []*ResultCallArg) bool {
+	if spec.FollowsFromInputs {
+		return true
+	}
+	return len(spec.declaringArgs) > 0 && slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+		return arg.Value != nil && arg.Value.Kind == ResultCallLiteralKindBool && arg.Value.BoolValue &&
+			slices.Contains(spec.declaringArgs, arg.Name)
+	})
+}
+
 // putVolatileInputs copies the volatile arguments' values from prepared into
 // inputs, which were rebuilt from a call that doesn't hold them.
 func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[string]Input) {
 	for _, argSpec := range spec.Args.inputs(view) {
 		if input, ok := prepared[argSpec.Name]; ok && argSpec.Volatile {
+			inputs[argSpec.Name] = input
+		}
+	}
+}
+
+// putLazyRefInputs keeps a lazy-ref argument the field's hook left in place as
+// the caller gave it. Its frame can refer to the result a recipe ID names
+// (heldRefFromIDInput), and the resolver still gets the recipe.
+func putLazyRefInputs(spec *FieldSpec, view call.View, prepared, inputs map[string]Input, authored, args []*ResultCallArg) {
+	for _, argSpec := range spec.Args.inputs(view) {
+		input, ok := prepared[argSpec.Name]
+		if ok && argSpec.LazyRef && slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+			return arg.Name == argSpec.Name && slices.Contains(authored, arg)
+		}) {
 			inputs[argSpec.Name] = input
 		}
 	}
@@ -741,7 +816,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			Kind:              ResultCallKindField,
 			Type:              NewResultCallType(astType),
 			Field:             sel.Field,
-			FollowsFromInputs: field.Spec.FollowsFromInputs,
+			FollowsFromInputs: field.Spec.followsFromInputs(frameArgs),
 			View:              view,
 			Receiver:          receiverRef,
 			Module:            module,
@@ -800,6 +875,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			return r, nil, err
 		}
 		putVolatileInputs(field.Spec, view, volatileInputs, inputArgs)
+		putLazyRefInputs(field.Spec, view, volatileInputs, inputArgs, req.AuthoredArgs, req.Args)
 	}
 
 	if scope := CurrentResultScope(ctx); scope != nil {
@@ -832,6 +908,9 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		})
 		req.ImplicitInputs = implicitInputs
 	}
+
+	// The hook and the scoping can have set any of them.
+	field.Spec.markCodeArgs(req.Args)
 
 	if sel.ReadVerifyManifest && slices.ContainsFunc(req.ExtraDigests, func(extra call.ExtraDigest) bool {
 		return extra.Label == call.ExtraDigestLabelManifest && extra.Digest != ""
@@ -1172,22 +1251,52 @@ type FieldSpec struct {
 	// FollowsFromInputs marks a field whose result is a function of its
 	// inputs' values and its arguments alone. The bar a field must meet to
 	// declare it: two runs of it over the same inputs give the same result,
-	// every byte of what an engine stores and sends of it, file times left
-	// out. For a directory that is its whole snapshot, not only the path the
+	// every byte of what an engine stores and sends of it, file times and the
+	// platform label left out. A Directory or File carries a Platform that,
+	// where no input gives it, is the platform of the engine that made the
+	// result, and only Directory.terminal picks anything by it: its image. A
+	// field whose bytes, or whose choice of image or command, depend on the
+	// engine's platform still takes core.EngineDefaultPlatformImplicitInput.
+	// For a directory the bytes are its whole snapshot, not only the path the
 	// directory names, which is all core's content digest covers. Nothing it
 	// writes may come from the order of a map's walk or of goroutines finishing,
 	// from a clock or a random id, or from the engine's own state. Another
 	// cache's run of such a call is then the same result as this cache's own
 	// wherever their inputs are, and the next run gives the content a stored
-	// run has: a stored value over it goes out without its content
-	// (entryCanDifferLocked). A call that runs a process or a module's code
+	// run has: the remote cache sends a stored value over it without its
+	// content. A call that runs a process or a module's code
 	// doesn't follow from its inputs. It may read from outside the engine only
 	// content addressed by a hash its key holds, such as a commit, blob ids or
 	// an image digest, or select a call that does and return that call's own
 	// result, as Container.from by tag does. A field found not to meet the bar
 	// is undeclared, not worked around. The call frame carries it
 	// (ResultCall.FollowsFromInputs).
+	//
+	// A field whose result is a handle to state held apart from it (a cache
+	// volume, a Git mirror, an HTTP state) declares it too. For such a field it
+	// says that two runs over the same inputs name the same handle, not that
+	// what the handle holds is equal: no record carries that state, and a call
+	// that reads it doesn't follow from its inputs itself.
+	//
+	// An item of a list follows from its list, whatever the list's call
+	// declares: it is read out of the list's value.
 	FollowsFromInputs bool
+
+	// FollowsWithdrawn is set where the field's dynamic input hook withdraws
+	// FollowsFromInputs from some calls. No hook runs over a call written from
+	// an ID, so this is asked of it instead: it reports whether, by the ID's
+	// arguments alone, the call may be one of those.
+	FollowsWithdrawn func(*call.ID) bool
+
+	// declaringArgs names the arguments that can declare that a call follows
+	// from its inputs (InputSpec.DeclaresFollowsFromInputs). It is worked out
+	// when the field is installed, so a call of any other field reads none of
+	// its arguments for it.
+	declaringArgs []string
+
+	// codeArgs names the arguments that are a module whose code a call runs
+	// (InputSpec.Code). It is worked out as declaringArgs is.
+	codeArgs []string
 
 	// Trivial marks fields that only unwrap data from their receiver rather
 	// than performing meaningful work. Their telemetry spans are internal, and
@@ -1371,6 +1480,21 @@ type InputSpec struct {
 	// call fills its arguments from the call before the volatile values are
 	// put back.
 	Volatile bool
+
+	// DeclaresFollowsFromInputs marks a Boolean argument by which a caller
+	// declares that its call follows from its inputs: a true value does what
+	// FieldSpec.FollowsFromInputs does for every call of a field. The engine
+	// takes the caller's word, on a field it couldn't declare that of itself,
+	// such as one that runs the caller's command.
+	DeclaresFollowsFromInputs bool
+
+	// Code marks an argument that is a module whose code the call runs, as a
+	// command does that is the process of a module. The module is then no value
+	// that the call reads: the call's key takes it by its implementation digest,
+	// as the key of a call to one of the module's functions does. So two loads of
+	// one module, which can hold two builds of it, make one call. Whatever the
+	// call reads of a build has to be an input of its own.
+	Code bool
 }
 
 func (spec *InputSpec) merge(other *InputSpec) {
@@ -1407,6 +1531,12 @@ func (spec *InputSpec) merge(other *InputSpec) {
 	}
 	if other.Volatile {
 		spec.Volatile = other.Volatile
+	}
+	if other.DeclaresFollowsFromInputs {
+		spec.DeclaresFollowsFromInputs = other.DeclaresFollowsFromInputs
+	}
+	if other.Code {
+		spec.Code = other.Code
 	}
 }
 
@@ -1449,6 +1579,21 @@ func (arg Argument) LazyRef() Argument {
 // InputSpec.Volatile.
 func (arg Argument) Volatile() Argument {
 	arg.Spec.Volatile = true
+	return arg
+}
+
+// DeclaresFollowsFromInputs marks a Boolean argument whose true value declares
+// that the call follows from its inputs. See
+// InputSpec.DeclaresFollowsFromInputs.
+func (arg Argument) DeclaresFollowsFromInputs() Argument {
+	arg.Spec.DeclaresFollowsFromInputs = true
+	return arg
+}
+
+// Code marks an argument that is a module whose code the call runs. See
+// InputSpec.Code.
+func (arg Argument) Code() Argument {
+	arg.Spec.Code = true
 	return arg
 }
 
@@ -1747,6 +1892,8 @@ func (fields Fields[T]) Install(server *Server) {
 			// Reflected struct fields are pure getter accessors. Keep their spans
 			// available as internal trace detail without presenting them as work.
 			Trivial: true,
+			// It reads the field out of the receiver's value.
+			FollowsFromInputs: true,
 		}
 		if dep, ok := field.Field.Tag.Lookup("deprecated"); ok {
 			reason := dep // keep "" if that’s what the module author wrote: @deprecated("") != @deprecated()
@@ -1869,6 +2016,16 @@ func (field Field[T]) FollowsFromInputs() Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.FollowsFromInputs = true
+	return field
+}
+
+// FollowsWithdrawnWhen goes with FollowsFromInputs on a field whose dynamic
+// input hook withdraws it. See FieldSpec.FollowsWithdrawn.
+func (field Field[T]) FollowsWithdrawnWhen(withdrawn func(*call.ID) bool) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.FollowsWithdrawn = withdrawn
 	return field
 }
 

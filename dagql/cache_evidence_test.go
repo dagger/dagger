@@ -7,6 +7,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"gotest.tools/v3/assert"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 )
 
 func cacheTestArmedRequest(frame *ResultCall) *CallRequest {
@@ -216,11 +218,10 @@ func TestCacheEvidenceSawExpiredThroughEqClassExpansion(t *testing.T) {
 	t.Parallel()
 	ctx, c := cacheTestEvidenceEnv(t)
 
-	// Build the state where appendTermSetResultsLocked's SECOND loop — the
-	// output-eq-class digest expansion — is the only place expiry can be
-	// observed: the term survives with no directly-associated results (its
-	// observed result is collected), while the term's output eq-class still
-	// indexes an equivalent result that has expired.
+	// Build the state where the lookup by the call's term is the only place
+	// expiry can be observed: the term survives, the entry observed for it is
+	// collected, and the term's class still has an equivalent entry, which has
+	// expired.
 	contentDigest := digest.FromString("evidence-exp-content")
 	inputDigest := digest.FromString("evidence-exp-input")
 	consumerFrame := func() *ResultCall {
@@ -262,8 +263,7 @@ func TestCacheEvidenceSawExpiredThroughEqClassExpansion(t *testing.T) {
 	assert.NilError(t, err)
 
 	// 3. Collect the term's observed result: release its only owning session,
-	// then prove it is gone so the first accumulation loop (direct term
-	// results) has nothing at all — live or expired — to visit.
+	// then prove it is gone, so that the class has only the sibling.
 	assert.NilError(t, c.ReleaseSession(scratchCtx, "evidence-exp-session"))
 	c.egraphMu.Lock()
 	_, stillLive := c.resultsByID[collectedID]
@@ -277,8 +277,7 @@ func TestCacheEvidenceSawExpiredThroughEqClassExpansion(t *testing.T) {
 
 	// 5. Re-issue the consumer call: recipe index no longer holds the
 	// collected result, the request carries no extra digests, so the lookup
-	// reaches the structural term — whose only candidate route is the
-	// eq-class expansion, where the expired sibling is dropped.
+	// reaches the term, whose class's only entry is the expired sibling.
 	frameB := consumerFrame()
 	req := cacheTestArmedRequest(frameB)
 	initCalls := 0
@@ -495,10 +494,10 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 
 	t.Run("merged", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		before := time.Now().UnixNano()
-		_, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		after := time.Now().UnixNano()
 		ev := hit(t, ctx, c, srv)
@@ -510,14 +509,14 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 
 	t.Run("kept local", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		local := persistedListTestResult(t, ctx, c, srv, "root", &transferTestValue{Text: "local"})
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		assert.Equal(t, uint64(local.cacheSharedResult().id), reply.Imported()[0].ResultID, "the merge kept the local value")
 		c.egraphMu.RLock()
-		_, cloud := local.cacheSharedResult().cloudHoldingLocked()
+		cloud := local.cacheSharedResult().cloudHoldingLocked()
 		c.egraphMu.RUnlock()
 		assert.Assert(t, cloud != nil, "and gave it a Cloud holding")
 		ev := hit(t, ctx, c, srv)
@@ -527,9 +526,9 @@ func TestCacheEvidenceRemoteHit(t *testing.T) {
 
 	t.Run("replaced locally", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		merged, err := c.LoadResultByResultID(ctx, "", srv, reply.Imported()[0].ResultID)
 		assert.NilError(t, err)
@@ -778,4 +777,36 @@ func TestCacheEvidenceCallerSkipsAnUnreportedCall(t *testing.T) {
 	outerRecipe, err := outer.deriveRecipeDigest(c)
 	assert.NilError(t, err)
 	assert.Equal(t, outerRecipe, below.CacheEvidence.Caller, "past a cached call that isn't reported, the reported one above it")
+}
+
+// A call over a run keys on another digest than its recipe, which calls over
+// every run of the receiver share: its row reports that K.
+func TestCacheEvidenceNamesTheKOfACallOverARun(t *testing.T) {
+	t.Parallel()
+	w := newAdoptTest(t, "")
+	ran := w.sel(w.sel(nil, "x"), "lazy")
+	w.evaluate(ran)
+	for _, tc := range []struct {
+		res     AnyResult
+		overRun bool
+	}{{res: w.sel(w.sel(nil, "base"), "pure")}, {res: w.sel(ran, "pure"), overRun: true}} {
+		frame, err := tc.res.ResultCall()
+		assert.NilError(t, err)
+		recipe, err := frame.deriveRecipeDigest(w.c)
+		assert.NilError(t, err)
+		key, err := w.c.callKey(frame)
+		assert.NilError(t, err)
+		req := cacheTestArmedRequest(frame)
+		_, err = w.c.GetOrInitCall(w.ctx, "test-session", w.srv, req, func(context.Context) (AnyResult, error) {
+			return nil, errors.New("the call is held")
+		})
+		assert.NilError(t, err)
+		if !tc.overRun {
+			assert.Equal(t, recipe, key)
+			assert.Equal(t, "", req.CacheEvidence.CallKey.String())
+			continue
+		}
+		assert.Assert(t, recipe != key)
+		assert.Equal(t, key, req.CacheEvidence.CallKey)
+	}
 }

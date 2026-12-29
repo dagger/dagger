@@ -1,7 +1,6 @@
 package dagql
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"runtime"
@@ -9,14 +8,14 @@ import (
 	"testing"
 	"weak"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
 // mergeTestDropStreams are bundle streams that exercise what a prepared merge
 // lets go of: a record renumbered before its commit (a root whose child
-// landed first), a root sent with an offer as the Cloud sends a part (an
-// output with its owner), which an engine keeps and the Cloud drops, and an
-// engine's root sent above a held row, as the Cloud receives one.
+// landed first), a root sent with an offer (an output with its owner), and a
+// root sent above a held row.
 func mergeTestDropStreams(t *testing.T) map[string][]ValueBundle {
 	t.Helper()
 	child, root := mergeTestMovingStream(t)
@@ -26,7 +25,7 @@ func mergeTestDropStreams(t *testing.T) map[string][]ValueBundle {
 	offered := persistedListTestResult(t, ctx, source, srv, "drop-offered-root", &transferTestValue{Text: "offered"})
 	mergeTestOfferOn(t, ctx, source, offered, "/offered", owner)
 	withOffer := cloudTestBundle(t, ctx, source, offered)
-	require.Len(t, withOffer.Values, 2, "the offered root and its offer's owner")
+	require.Len(t, withOffer.Rows, 2, "the offered root and its offer's owner")
 	require.Len(t, withOffer.Outputs, 1, "the offered root goes with its offer")
 	return map[string][]ValueBundle{
 		"moved":   {child, root},
@@ -36,8 +35,7 @@ func mergeTestDropStreams(t *testing.T) map[string][]ValueBundle {
 }
 
 // mergeTestHeldStream is an engine's export of a child, and then of a root
-// above it that sends the child as a held row, as an engine sends a row the
-// Cloud already holds.
+// above it that sends the child as a held row.
 func mergeTestHeldStream(t *testing.T) (child, root ValueBundle) {
 	t.Helper()
 	ctx, engine, srv := transferTestCache(t)
@@ -46,7 +44,7 @@ func mergeTestHeldStream(t *testing.T) (child, root ValueBundle) {
 	transferTestDependency(engine, ctx, r, c)
 	child = exportTestBundle(t, ctx, engine, c)
 	root = engineHeldTestBundle(t, engine, exportTestBundle(t, ctx, engine, r), c)
-	require.Len(t, root.Values, 2, "the root and its held child")
+	require.Len(t, root.Rows, 2, "the root and its held child")
 	return child, root
 }
 
@@ -63,27 +61,6 @@ func mergeTestSentOffers(bundle ValueBundle, ordinal TransferOrdinal) int {
 	return n
 }
 
-// mergeTestDropSkip reports a stream a kind of cache doesn't merge: the
-// Cloud drops offers and refuses the offered stream, whose offer's owner is
-// reachable only through the offer (TestMergeValuesCloudChecksClosureAfterDroppingParts),
-// and only the Cloud merges an engine's held rows.
-func mergeTestDropSkip(cacheName, streamName string) bool {
-	return cacheName == "cloud" && streamName == "offered" || cacheName == "engine" && streamName == "held"
-}
-
-// mergeTestDropCaches are the two kinds of cache that merge: an engine, from
-// the Cloud, and the Cloud, from an engine.
-var mergeTestDropCaches = map[string]func(t *testing.T) (context.Context, *Cache, CacheID){
-	"engine": func(t *testing.T) (context.Context, *Cache, CacheID) {
-		ctx, c, _ := transferTestCache(t)
-		return ctx, c, cloudCacheID
-	},
-	"cloud": func(t *testing.T) (context.Context, *Cache, CacheID) {
-		ctx, c := storedPartTestCache(t, WithBlobStore())
-		return ctx, c, "sender"
-	},
-}
-
 // A prepared merge waiting for its commit holds no copy of its bundle's
 // payloads or call frames: of each row, only its own fields and its offers,
 // which the commit's closure reads, and of each record's entry in the
@@ -91,38 +68,31 @@ var mergeTestDropCaches = map[string]func(t *testing.T) (context.Context, *Cache
 // commit reads each record as prepared, and commits.
 func TestPreparedMergeHoldsNoCopyOfItsRecords(t *testing.T) {
 	t.Parallel()
-	for cacheName, newCache := range mergeTestDropCaches {
-		for streamName, bundles := range mergeTestDropStreams(t) {
-			if mergeTestDropSkip(cacheName, streamName) {
-				continue
-			}
-			t.Run(cacheName+"/"+streamName, func(t *testing.T) {
-				t.Parallel()
-				ctx, c, from := newCache(t)
-				for _, bundle := range bundles {
-					p, err := c.PrepareValueMerge(ctx, from, bundle)
-					require.NoError(t, err)
-					require.NotEmpty(t, p.prep.bundle.Values)
-					for _, row := range p.prep.bundle.Values {
-						require.Equal(t, PersistedRecord{Envelope: PersistedResultEnvelope{PendingOffers: row.Record.Envelope.PendingOffers}}, row.Record,
-							"row %d holds no copy of its record", row.Ordinal)
-						if !c.blobBacked {
-							require.Equal(t, mergeTestSentOffers(bundle, row.Ordinal), len(row.Record.Envelope.PendingOffers),
-								"an engine's row keeps its offers")
-						}
-					}
-					for id, plan := range p.prep.plans {
-						if p.prep.held[id] {
-							continue
-						}
-						require.NotNil(t, plan.frame, "row %d's plan keeps its frame", id)
-					}
-					reply, err := c.CommitValueMerge(ctx, p)
-					require.NoError(t, err)
-					require.True(t, reply.Committed)
+	for streamName, bundles := range mergeTestDropStreams(t) {
+		t.Run(streamName, func(t *testing.T) {
+			t.Parallel()
+			ctx, c, _ := transferTestCache(t)
+			for _, bundle := range bundles {
+				p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
+				require.NoError(t, err)
+				require.NotEmpty(t, p.prep.bundle.Rows)
+				for _, row := range p.prep.bundle.Rows {
+					require.Equal(t, PersistedRecord{Envelope: PersistedResultEnvelope{PendingOffers: row.Record.Envelope.PendingOffers}}, row.Record,
+						"row %d holds no copy of its record", row.Ordinal)
+					require.Equal(t, mergeTestSentOffers(bundle, row.Ordinal), len(row.Record.Envelope.PendingOffers),
+						"an engine's row keeps its offers")
 				}
-			})
-		}
+				for id, plan := range p.prep.plans {
+					if p.prep.held[id] {
+						continue
+					}
+					require.NotNil(t, plan.frame, "row %d's plan keeps its frame", id)
+				}
+				reply, err := c.CommitValueMerge(ctx, p)
+				require.NoError(t, err)
+				require.True(t, reply.Committed)
+			}
+		})
 	}
 }
 
@@ -133,45 +103,40 @@ func TestPreparedMergeHoldsNoCopyOfItsRecords(t *testing.T) {
 // prepared, and commits.
 func TestPreparedMergeHoldsNoPrivateCache(t *testing.T) {
 	t.Parallel()
-	for cacheName, newCache := range mergeTestDropCaches {
-		for streamName, bundles := range mergeTestDropStreams(t) {
-			if mergeTestDropSkip(cacheName, streamName) {
-				continue
-			}
-			t.Run(cacheName+"/"+streamName, func(t *testing.T) {
-				t.Parallel()
-				ctx, c, from := newCache(t)
-				for _, bundle := range bundles {
-					var private []weak.Pointer[sharedResult]
-					c.testPrivateMergeCache = func(p *Cache) {
-						for _, res := range p.resultsByID {
-							private = append(private, weak.Make(res))
-						}
+	for streamName, bundles := range mergeTestDropStreams(t) {
+		t.Run(streamName, func(t *testing.T) {
+			t.Parallel()
+			ctx, c, _ := transferTestCache(t)
+			for _, bundle := range bundles {
+				var private []weak.Pointer[sharedResult]
+				c.testPrivateMergeCache = func(p *Cache) {
+					for _, res := range p.resultsByID {
+						private = append(private, weak.Make(res))
 					}
-					p, err := c.PrepareValueMerge(ctx, from, bundle)
-					require.NoError(t, err)
-					require.NotEmpty(t, private)
-					require.Nil(t, p.prep.early, "the early decision of the rows is the preparation's")
-					for id := range p.prep.held {
-						_, ok := p.prep.records[id]
-						require.False(t, ok, "held row %d keeps no record", id)
-					}
-					runtime.GC()
-					for _, entry := range private {
-						require.Nil(t, entry.Value(), "the prepared merge holds no entry of its private cache")
-					}
-					reply, err := c.CommitValueMerge(ctx, p)
-					require.NoError(t, err)
-					require.True(t, reply.Committed)
-					require.Empty(t, reply.Stale)
 				}
-			})
-		}
+				p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
+				require.NoError(t, err)
+				require.NotEmpty(t, private)
+				require.Nil(t, p.prep.early, "the early decision of the rows is the preparation's")
+				for id := range p.prep.held {
+					_, ok := p.prep.records[id]
+					require.False(t, ok, "held row %d keeps no record", id)
+				}
+				runtime.GC()
+				for _, entry := range private {
+					require.Nil(t, entry.Value(), "the prepared merge holds no entry of its private cache")
+				}
+				reply, err := c.CommitValueMerge(ctx, p)
+				require.NoError(t, err)
+				require.True(t, reply.Committed)
+				require.Empty(t, reply.Stale)
+			}
+		})
 	}
 }
 
 func mergeTestBundleRow(bundle ValueBundle, ordinal TransferOrdinal) TransferredValue {
-	for _, row := range bundle.Values {
+	for _, row := range bundle.Rows {
 		if row.Ordinal == ordinal {
 			return row
 		}
@@ -181,84 +146,76 @@ func mergeTestBundleRow(bundle ValueBundle, ordinal TransferOrdinal) Transferred
 
 // A merge whose prepared merge let go of its record copies commits the same
 // as one that kept them: the same reply, and the same entries, record for
-// record, on an engine and on the Cloud.
+// record.
 func TestPreparedMergeCommitsTheSameWithoutItsRecordCopies(t *testing.T) {
 	t.Parallel()
-	for cacheName, newCache := range mergeTestDropCaches {
-		for streamName, bundles := range mergeTestDropStreams(t) {
-			if mergeTestDropSkip(cacheName, streamName) {
-				continue
-			}
-			t.Run(cacheName+"/"+streamName, func(t *testing.T) {
-				t.Parallel()
-				merge := func(keep bool) ([]MergeReply, []string) {
-					ctx, c, from := newCache(t)
-					c.testKeepRecordCopies = keep
-					var replies []MergeReply
-					for _, bundle := range bundles {
-						p, err := c.PrepareValueMerge(ctx, from, bundle)
-						require.NoError(t, err)
-						reply, err := c.CommitValueMerge(ctx, p)
-						require.NoError(t, err)
-						require.True(t, reply.Committed)
-						replies = append(replies, MergeReply{Values: reply.Values, Roots: reply.Roots, Stale: reply.Stale, Rows: reply.Rows})
-					}
-					return replies, mergeTestWholeState(t, c)
+	for streamName, bundles := range mergeTestDropStreams(t) {
+		t.Run(streamName, func(t *testing.T) {
+			t.Parallel()
+			merge := func(keep bool) ([]MergeReply, []string) {
+				ctx, c, _ := transferTestCache(t)
+				c.testKeepRecordCopies = keep
+				var replies []MergeReply
+				for _, bundle := range bundles {
+					p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
+					require.NoError(t, err)
+					reply, err := c.CommitValueMerge(ctx, p)
+					require.NoError(t, err)
+					require.True(t, reply.Committed)
+					replies = append(replies, MergeReply{Values: reply.Values, Roots: reply.Roots, Stale: reply.Stale, Rows: reply.Rows})
 				}
-				keptReplies, keptState := merge(true)
-				droppedReplies, droppedState := merge(false)
-				require.NotEmpty(t, keptState)
-				require.Equal(t, keptReplies, droppedReplies)
-				require.Equal(t, keptState, droppedState)
-			})
-		}
+				return replies, mergeTestWholeState(t, c)
+			}
+			keptReplies, keptState := merge(true)
+			droppedReplies, droppedState := merge(false)
+			require.NotEmpty(t, keptState)
+			require.Equal(t, keptReplies, droppedReplies)
+			require.Equal(t, keptState, droppedState)
+		})
 	}
 }
 
-// A caller whose preparation keeps no light record's input, the Cloud's or
-// an engine's with none, may let its input go once PrepareValueMerge
+// A caller whose preparation keeps no light record's input may let its input go once PrepareValueMerge
 // returns: the commit is the same, reply and entries record for record, as
 // when the caller keeps it, even with every byte of the input's payloads
-// overwritten. On an engine the moved stream's child is kept, a light
-// record, so the engine merges the offered stream alone.
+// overwritten. The moved stream's child is kept, a light record, so that stream
+// is left out.
 func TestPreparedMergeCommitsTheSameWithItsInputLetGo(t *testing.T) {
 	t.Parallel()
-	for cacheName, newCache := range mergeTestDropCaches {
-		for streamName, bundles := range mergeTestDropStreams(t) {
-			if mergeTestDropSkip(cacheName, streamName) || cacheName == "engine" && streamName == "moved" {
-				continue
-			}
-			t.Run(cacheName+"/"+streamName, func(t *testing.T) {
-				t.Parallel()
-				merge := func(letGo bool) ([]MergeReply, []string) {
-					ctx, c, from := newCache(t)
-					var replies []MergeReply
-					for _, bundle := range bundles {
-						input, err := cloneValueBundle(bundle)
-						require.NoError(t, err)
-						p, err := c.PrepareValueMerge(ctx, from, input)
-						require.NoError(t, err)
-						require.Nil(t, p.input.Values, "no light record keeps the input")
-						if letGo {
-							for i := range input.Values {
-								mergeTestOverwritePayloads(&input.Values[i].Record.Envelope)
-								input.Values[i].Record = PersistedRecord{}
-							}
-						}
-						reply, err := c.CommitValueMerge(ctx, p)
-						require.NoError(t, err)
-						require.True(t, reply.Committed)
-						replies = append(replies, MergeReply{Values: reply.Values, Roots: reply.Roots, Stale: reply.Stale, Rows: reply.Rows})
-					}
-					return replies, mergeTestWholeState(t, c)
-				}
-				keptReplies, keptState := merge(false)
-				goneReplies, goneState := merge(true)
-				require.NotEmpty(t, keptState)
-				require.Equal(t, keptReplies, goneReplies)
-				require.Equal(t, keptState, goneState)
-			})
+	for streamName, bundles := range mergeTestDropStreams(t) {
+		if streamName == "moved" {
+			continue
 		}
+		t.Run(streamName, func(t *testing.T) {
+			t.Parallel()
+			merge := func(letGo bool) ([]MergeReply, []string) {
+				ctx, c, _ := transferTestCache(t)
+				var replies []MergeReply
+				for _, bundle := range bundles {
+					input, err := cloneValueBundle(bundle)
+					require.NoError(t, err)
+					p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(input))
+					require.NoError(t, err)
+					require.Nil(t, p.input.Rows, "no light record keeps the input")
+					if letGo {
+						for i := range input.Rows {
+							mergeTestOverwritePayloads(&input.Rows[i].Record.Envelope)
+							input.Rows[i].Record = PersistedRecord{}
+						}
+					}
+					reply, err := c.CommitValueMerge(ctx, p)
+					require.NoError(t, err)
+					require.True(t, reply.Committed)
+					replies = append(replies, MergeReply{Values: reply.Values, Roots: reply.Roots, Stale: reply.Stale, Rows: reply.Rows})
+				}
+				return replies, mergeTestWholeState(t, c)
+			}
+			keptReplies, keptState := merge(false)
+			goneReplies, goneState := merge(true)
+			require.NotEmpty(t, keptState)
+			require.Equal(t, keptReplies, goneReplies)
+			require.Equal(t, keptState, goneState)
+		})
 	}
 }
 
@@ -275,10 +232,9 @@ func mergeTestOverwritePayloads(env *PersistedResultEnvelope) {
 	}
 }
 
-// mergeTestWholeState is a cache's entries as merge leaves them, however
-// each holds its record: each entry's number, dependencies, call frame and
-// whole envelope, decoded when held compressed (the Cloud's stored bodies),
-// in number order.
+// mergeTestWholeState is a cache's entries as merge leaves them:
+// each entry's number, dependencies, call frame and whole envelope, in number
+// order.
 func mergeTestWholeState(t *testing.T, c *Cache) []string {
 	t.Helper()
 	c.egraphMu.RLock()
@@ -290,16 +246,33 @@ func mergeTestWholeState(t *testing.T, c *Cache) []string {
 			deps = append(deps, uint64(dep))
 		}
 		slices.Sort(deps)
-		frame, err := res.entryFrameLocked().decode()
+		call, err := json.Marshal(res.loadResultCall())
 		require.NoError(t, err)
-		call, err := json.Marshal(frame)
-		require.NoError(t, err)
-		env, err := res.loadPayloadState().wholeEnvelope(uint64(id))
-		require.NoError(t, err)
-		envelope, err := json.Marshal(env)
+		envelope, err := json.Marshal(res.persistedEnvelope)
 		require.NoError(t, err)
 		out = append(out, fmt.Sprintf("%d deps=%v call=%s envelope=%s", id, deps, call, envelope))
 	}
 	slices.Sort(out)
+	return out
+}
+
+// engineHeldTestBundle is bundle with the row of each of held sent as a held
+// row: its V and sending facts, with no record and no dependencies.
+func engineHeldTestBundle(t *testing.T, c *Cache, bundle ValueBundle, held ...AnyResult) ValueBundle {
+	t.Helper()
+	out := bundle
+	out.Rows = append([]TransferredValue(nil), bundle.Rows...)
+	for _, res := range held {
+		shared := res.cacheSharedResult()
+		found := false
+		for i, row := range out.Rows {
+			if row.Number != uint64(shared.id) {
+				continue
+			}
+			out.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: &HeldRow{V: heldRowTestV(t, c, res)}}
+			found = true
+		}
+		require.True(t, found, "the bundle carries entry %d", shared.id)
+	}
 	return out
 }

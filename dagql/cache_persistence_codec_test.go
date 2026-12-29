@@ -61,7 +61,7 @@ func (s persistTestScalar) Decoder() InputDecoder { return s }
 func (s persistTestScalar) ToLiteral() call.Literal { return call.NewLiteralString(string(s)) }
 
 func persistCodecFrame(field string, typ Typed) *ResultCall {
-	return &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(typ.Type())}
+	return &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(typ.Type()), FollowsFromInputs: true}
 }
 
 func persistCodecRoundTrip(t *testing.T, ctx context.Context, srv *Server, cache PersistedObjectCache, res AnyResult) (PersistedResultEncoding, AnyResult) {

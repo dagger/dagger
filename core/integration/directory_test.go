@@ -3487,14 +3487,11 @@ func (DirectorySuite) TestExistsUsingAbsoluteSymlink(ctx context.Context, t *tes
 	require.True(t, ok)
 }
 
+// A step that changes nothing gives an equal directory. So what runs over the two
+// directories runs once.
 func (DirectorySuite) TestDirCaching(ctx context.Context, t *testctx.T) {
-	// NOTE: This test requires that WithNewFile sets the creation date to the current time,
-	// if this side-effect were to ever change (i.e. adopting SOURCE_DATE_EPOCH functionality),
-	// then this test will break.
-
-	randID := rand.Text()
-
 	c := connect(ctx, t)
+	randID := rand.Text()
 	d1, err := sdkcore.NewQuery(c).Directory().
 		WithoutFile("non-existent").
 		WithNewFile("file", randID).
@@ -3507,27 +3504,26 @@ func (DirectorySuite) TestDirCaching(ctx context.Context, t *testctx.T) {
 		Sync(ctx)
 	require.NoError(t, err)
 
-	out, err := sdkcore.NewQuery(c).Container().
-		From(alpineImage).
-		WithMountedDirectory("/d1", d1).
-		WithMountedDirectory("/d2", d2).
-		WithExec([]string{"sh", "-c", "diff <(stat /d1/file | grep Modify) <(stat /d2/file | grep Modify)"}). // they should be the exact same file (i.e. same creation time)
-		Stdout(ctx)
-	require.NoError(t, err)
-	require.Equal(t, out, "")
-
-	d3 := sdkcore.NewQuery(c).Directory().
+	d3, err := sdkcore.NewQuery(c).Directory().
 		WithNewFile("not", "used").
-		WithNewFile("file", "data")
-
-	out, err = sdkcore.NewQuery(c).Container().
-		From(alpineImage).
-		WithMountedDirectory("/d1", d1).
-		WithMountedDirectory("/d3", d3).
-		WithExec([]string{"sh", "-c", "! diff <(stat /d1/file | grep Modify) <(stat /d3/file | grep Modify)"}). // should be different since "not", "used" file still changed the disk
-		Stdout(ctx)
+		WithNewFile("file", randID).
+		Sync(ctx)
 	require.NoError(t, err)
-	require.NotEqual(t, out, "")
+
+	// over runs a command over dir that prints something else each time it runs.
+	over := func(dir *sdkcore.Directory) string {
+		t.Helper()
+		out, err := sdkcore.NewQuery(c).Container().
+			From(alpineImage).
+			WithMountedDirectory("/dir", dir).
+			WithExec([]string{"sh", "-c", "head -c 16 /dev/urandom | base64"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+	first := over(d1)
+	require.Equal(t, first, over(d2), "withoutFile changed nothing")
+	require.NotEqual(t, first, over(d3), "the other file is in the directory")
 }
 
 func (DirectorySuite) TestDirectoryResolveBrokenSymlinks(ctx context.Context, t *testctx.T) {

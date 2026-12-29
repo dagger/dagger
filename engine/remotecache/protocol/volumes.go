@@ -1,10 +1,6 @@
 package protocol
 
-import (
-	"github.com/opencontainers/go-digest"
-
-	"github.com/dagger/dagger/dagql"
-)
+import "github.com/opencontainers/go-digest"
 
 // A cache volume travels between engines as copies of its files. When a
 // session ends, its engine saves a copy of each cache volume its steps used.
@@ -41,9 +37,9 @@ type VolumeName struct {
 // VolumeObject is one object of a copy. Address is where to download it, in
 // a copy the service sends, and nil in one an engine saves.
 type VolumeObject struct {
-	Digest  digest.Digest      `json:"digest"`
-	Size    int64              `json:"size"`
-	Address *dagql.BlobAddress `json:"address,omitempty"`
+	Digest  digest.Digest `json:"digest"`
+	Size    int64         `json:"size"`
+	Address *BlobAddress  `json:"address,omitempty"`
 }
 
 // VolumeCopy is a copy of a volume: all the objects it needs, its manifest

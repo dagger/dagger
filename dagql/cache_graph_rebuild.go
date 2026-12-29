@@ -11,8 +11,8 @@ import (
 	"github.com/dagger/dagger/util/heapmodel"
 )
 
-// A Go map never gives back the tables it grew to, so the maps of the cache's
-// graph, which grow with the cache and lose their keys when a prune removes
+// A Go map never gives back the tables it grew to, so the maps the cache keeps
+// beside its e-graph, which grow with the cache and lose their keys when a prune removes
 // results, hold after a prune the tables of their peak. The runtime exposes no
 // map's number of tables, so each map counts the keys deleted from it since it
 // was made (mapSlack), and a prune that has removed results copies each map
@@ -66,16 +66,10 @@ func copyMapAtLength[K comparable, V any](m map[K]V) map[K]V {
 }
 
 // graphMapSlack are the counts of the Cache's plain maps. The indexes
-// (idSetIndex, digestPostings) count their own maps.
+// (idSetIndex) count their own maps.
 type graphMapSlack struct {
 	resultsByID            mapSlack
-	resultIndexedDigests   mapSlack
 	persistedEdgesByResult mapSlack
-	entriesByRecipe        mapSlack
-	egraphTerms            mapSlack
-	termInputProvenance    mapSlack
-	eqClassToDigests       mapSlack
-	egraphDigestToClass    mapSlack
 }
 
 // graphMap is one map of the cache's graph that a prune may rebuild.
@@ -114,7 +108,7 @@ func idSetIndexMaps[K comparable, V cmp.Ordered](name string, x *idSetIndex[K, V
 
 // GraphMapCount is how many maps of the graph a prune may rebuild, which the
 // estimate reports the length and the count of deleted keys of (graphMaps).
-const GraphMapCount = 35
+const GraphMapCount = 11
 
 // graphMapNames are the names of the graph's maps, in the order the estimate
 // reports them. A test checks that they are GraphMapCount of them, which no check
@@ -141,31 +135,16 @@ func (c *Cache) graphMapList() []graphMap {
 	return c.graphMapsList
 }
 
-// graphMaps are the maps a prune rebuilds when they are due: the maps of the
-// graph that grow with the results, terms, classes and digests, and so shrink
-// with them, and those of the read index. Per-key sets and slices indexed by
-// class number are not here.
+// graphMaps are the maps a prune rebuilds when they are due: those that grow with
+// the results, and so shrink with them, and those of the read index. Per-key sets
+// are not here, and neither is the e-graph, which has no maps: it keeps the rows
+// that a prune frees, for what comes next.
 func (c *Cache) graphMaps() []graphMap {
 	s := &c.graphSlack
 	out := []graphMap{
 		graphMapOf("resultsByID", &c.resultsByID, &s.resultsByID),
-		graphMapOf("resultIndexedDigests", &c.resultIndexedDigests, &s.resultIndexedDigests),
 		graphMapOf("persistedEdgesByResult", &c.persistedEdgesByResult, &s.persistedEdgesByResult),
-		graphMapOf("entriesByRecipe", &c.entriesByRecipe, &s.entriesByRecipe),
-		graphMapOf("egraphTerms", &c.egraphTerms, &s.egraphTerms),
-		graphMapOf("termInputProvenance", &c.termInputProvenance, &s.termInputProvenance),
-		graphMapOf("eqClassToDigests", &c.eqClassToDigests, &s.eqClassToDigests),
-		graphMapOf("egraphDigestToClass", &c.egraphDigestToClass, &s.egraphDigestToClass),
-		graphMapOf("egraphResultsByDigest.one", &c.egraphResultsByDigest.one, &c.egraphResultsByDigest.oneSlack),
-		graphMapOf("egraphResultsByDigest.rest", &c.egraphResultsByDigest.rest, &c.egraphResultsByDigest.restSlack),
 	}
-	out = append(out, idSetIndexMaps("egraphTermsByTermDigest", &c.egraphTermsByTermDigest)...)
-	out = append(out, idSetIndexMaps("inputEqClassToTerms", &c.inputEqClassToTerms)...)
-	out = append(out, idSetIndexMaps("outputEqClassToTerms", &c.outputEqClassToTerms)...)
-	out = append(out, idSetIndexMaps("resultOutputEqClasses", &c.resultOutputEqClasses)...)
-	out = append(out, idSetIndexMaps("outputEqClassResults", &c.outputEqClassResults)...)
-	out = append(out, idSetIndexMaps("termResults", &c.termResults)...)
-	out = append(out, idSetIndexMaps("resultTerms", &c.resultTerms)...)
 	// The read index's (cache_reads.go): the plans of the module functions that
 	// were recorded and the terms that find them again. They grow with the
 	// records and lose their keys with the results the records answer for.
@@ -178,7 +157,6 @@ func (c *Cache) graphMaps() []graphMap {
 	out = append(out, idSetIndexMaps("readTermsByKey", &r.termsByKey)...)
 	out = append(out, idSetIndexMaps("readTermsByResult", &r.termsByResult)...)
 	out = append(out, idSetIndexMaps("readTermsBySlot", &r.termsBySlot)...)
-	out = append(out, idSetIndexMaps("readInputEqClassToTerms", &r.inputEqClassToTerms)...)
 	return out
 }
 
@@ -209,7 +187,7 @@ type rebuiltGraphMap struct {
 //
 // A swap changes no map's content, and no code keeps a map across a hold of the
 // graph lock except one walk: a read of the store in pieces (walkStoreLocked)
-// ranges over resultsByID and egraphTerms while it lets the lock go between
+// ranges over resultsByID and the read terms while it lets the lock go between
 // steps. It already tolerates the map changing there: a key added or deleted
 // meanwhile may or may not be visited, and the writers' notes make the save read
 // it again. After a swap it goes on over the old map, which no writer changes, so

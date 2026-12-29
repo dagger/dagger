@@ -3,11 +3,11 @@ package dagql
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -57,8 +57,8 @@ func (h *readTransferTest) index(own bool, answer string, edit ...func(*ReadReco
 	rec := ReadRecord{
 		BaseSelfDigest:   h.base,
 		Plan:             h.plan,
-		NonRevInputEqIDs: []eqClassID{h.a.ensureEqClassForDigestLocked(h.ctx, h.inputDigest)},
-		AnswerEqIDs:      []eqClassID{h.a.ensureEqClassForDigestLocked(h.ctx, readTransferAnswer(answer))},
+		NonRevInputEqIDs: []eqClassID{h.a.classForTest(h.inputDigest)},
+		AnswerEqIDs:      []eqClassID{h.a.classForTest(readTransferAnswer(answer))},
 		OwnCall:          own,
 	}
 	for _, e := range edit {
@@ -88,7 +88,7 @@ func (h *readTransferTest) merge(bundle ValueBundle) (*Cache, uint64) {
 	var sent ValueBundle
 	require.NoError(h.t, json.Unmarshal(raw, &sent))
 	ctx, b, _ := transferTestCache(h.t)
-	reply, err := b.MergeValues(ctx, cloudCacheID, sent)
+	reply, err := b.MergeValues(ctx, cloudCacheID, protocoltest.Download(sent))
 	require.NoError(h.t, err)
 	merged := reply.Imported()
 	require.Len(h.t, merged, 1)
@@ -108,8 +108,8 @@ func TestReadsTravelWithTheEntryTheirCallsMade(t *testing.T) {
 	h.index(false, "another call's")
 
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-	require.Len(t, bundle.Values, 1)
-	require.Len(t, bundle.Values[0].Reads, 2, "the entry carries the reads of the calls that made it, not of a call it answered")
+	require.Len(t, bundle.Rows, 1)
+	require.Len(t, bundle.Rows[0].Reads, 2, "the entry carries the reads of the calls that made it, not of a call it answered")
 
 	b, number := h.merge(bundle)
 	for answer, own := range map[string]bool{"one": true, "two": true, "another call's": false} {
@@ -144,20 +144,17 @@ func TestTheReadsOfCallsThatReturnedAnEntryTravelWithIt(t *testing.T) {
 	_, err := h.a.GetOrInitCall(h.ctx, "test-session", h.srv, &CallRequest{ResultCall: frame, IsPersistable: true},
 		func(context.Context) (AnyResult, error) { return h.value, nil })
 	require.NoError(t, err)
-	pb, err := frame.callPB(h.a)
-	require.NoError(t, err)
-	id, err := callIdentityFromPB(pb)
-	require.NoError(t, err)
+	returned := testStoreCallOf(t, h.a, frame)
 	h.index(true, "own")
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	steps, err := encodeReadPlan(h.plan)
 	require.NoError(t, err)
-	sent := id.transferred(bundle.Values[0].Ordinal)
-	for _, in := range id.inputs {
+	sent := TransferredCall{Value: bundle.Rows[0].Ordinal, Self: returned.Self, Key: returned.Key, Extras: returned.Extras}
+	for _, in := range returned.Inputs {
 		bundle.InputDigests = append(bundle.InputDigests, []string{in.String()})
 		sent.Inputs = append(sent.Inputs, len(bundle.InputDigests))
 	}
-	bundle.Values[0].ReturnedReads = []TransferredRead{{
+	bundle.Rows[0].ReturnedReads = []TransferredRead{{
 		Base:    h.base,
 		Plan:    h.plan.Digest,
 		Steps:   steps,
@@ -210,15 +207,15 @@ func TestAMergeLeavesOutReadsItCannotMake(t *testing.T) {
 			h.index(true, "bad")
 			h.index(true, "good")
 			bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-			require.Len(t, bundle.Values[0].Reads, 2)
+			require.Len(t, bundle.Rows[0].Reads, 2)
 			// the record of "bad" is the one the fault is given to
 			bad := 0
-			for i, read := range bundle.Values[0].Reads {
+			for i, read := range bundle.Rows[0].Reads {
 				if read.Answers[0][0] == readTransferAnswer("bad") {
 					bad = i
 				}
 			}
-			fault(&bundle.Values[0].Reads[bad])
+			fault(&bundle.Rows[0].Reads[bad])
 
 			b, _ := h.merge(bundle)
 			require.Len(t, h.find(b, "good"), 1, "the record that is whole is indexed")
@@ -247,13 +244,13 @@ func TestAnExpiredRowBringsNoReads(t *testing.T) {
 			transferTestDependency(h.a, h.ctx, root, h.value)
 			bundle := exportTestBundle(t, h.ctx, h.a, root)
 			carried := 0
-			for i := range bundle.Values {
-				if bundle.Values[i].SenderNumber != uint64(h.target().id) {
+			for i := range bundle.Rows {
+				if bundle.Rows[i].Number != uint64(h.target().id) {
 					continue
 				}
-				carried = len(bundle.Values[i].Reads)
+				carried = len(bundle.Rows[i].Reads)
 				if expired {
-					bundle.Values[i].ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
+					bundle.Rows[i].ExpiresAtUnix = time.Now().Add(-time.Hour).Unix()
 				}
 			}
 			require.Equal(t, 1, carried, "the dependency carries its reads whether or not it has expired")
@@ -279,7 +276,7 @@ func TestAnEntrysReadsAreSentInOneOrder(t *testing.T) {
 		}
 		bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 		var answers [][][]string
-		for _, read := range bundle.Values[0].Reads {
+		for _, read := range bundle.Rows[0].Reads {
 			answers = append(answers, read.Answers)
 		}
 		return answers
@@ -299,8 +296,8 @@ func TestAnEntryMergedWithItsReadsIsUnchangedAtTheNextMerge(t *testing.T) {
 	h.index(true, "one")
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
 	// The Cloud sends a record at a stamp of its cache.
-	bundle.SenderCache = "cache-a"
-	bundle.Values[0].SenderStamp = 1
+	bundle.Store = "cache-a"
+	bundle.Rows[0].Stamp = 1
 
 	ctx, b, _ := transferTestCache(t)
 	first := unchangedRowsTestLand(t, ctx, b, bundle)
@@ -335,7 +332,7 @@ func TestAnEntryReplacedInPlaceKeepsNoReadsOfTheValueItReplaced(t *testing.T) {
 		bundle := exportTestBundle(t, sender.ctx, sender.a, sender.value)
 
 		h := expired(t)
-		reply, err := h.a.MergeValues(h.ctx, cloudCacheID, bundle)
+		reply, err := h.a.MergeValues(h.ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.Equal(t, 1, reply.Rows.Replaced)
 		require.Len(t, h.find(h.a, "new"), 1, "the records the merge brings")
@@ -365,21 +362,6 @@ func TestAnEntryReplacedInPlaceKeepsNoReadsOfTheValueItReplaced(t *testing.T) {
 		defer h.a.egraphMu.RUnlock()
 		require.Empty(t, h.a.readIndexErrorsLocked())
 	})
-}
-
-// An engine merges only the bundles of its own version: a bundle that is the
-// version before, which has no reads, is refused.
-func TestAVersionOfAnotherBundleIsRefused(t *testing.T) {
-	t.Parallel()
-	h := newReadTransferTest(t)
-	h.index(true, "one")
-	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-	require.Equal(t, ValueBundleVersion, bundle.Version)
-
-	ctx, b, _ := transferTestCache(t)
-	bundle.Version = ValueBundleVersion - 1
-	_, err := b.MergeValues(ctx, cloudCacheID, bundle)
-	require.ErrorContains(t, err, fmt.Sprintf("unsupported value bundle version %d", bundle.Version))
 }
 
 // An entry's reads are part of what an export carries of it, so that a
@@ -425,16 +407,16 @@ func TestAnEntryKnownBeforeItsReadsIsSentThemInFull(t *testing.T) {
 		return out
 	}
 	first := export()
-	require.Empty(t, first.Bundle.Values[0].Held)
-	require.Empty(t, first.Bundle.Values[0].Reads)
+	require.Empty(t, first.Bundle.Rows[0].Held)
+	require.Empty(t, first.Bundle.Rows[0].Reads)
 	known.Merged(first.Rows)
 
-	require.NotEmpty(t, export().Bundle.Values[0].Held, "an entry the recipient merged, unchanged, is sent held")
+	require.NotEmpty(t, export().Bundle.Rows[0].Held, "an entry the recipient merged, unchanged, is sent held")
 
 	h.index(true, "one")
 	again := export()
-	require.Empty(t, again.Bundle.Values[0].Held, "an entry whose reads came after is sent in full")
-	require.Len(t, again.Bundle.Values[0].Reads, 1)
+	require.Empty(t, again.Bundle.Rows[0].Held, "an entry whose reads came after is sent in full")
+	require.Len(t, again.Bundle.Rows[0].Reads, 1)
 }
 
 // A class travels as the digests of the answer's entry, in the order a call
@@ -446,6 +428,8 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	h := newReadTransferTest(t)
 	manifest := call.ExtraDigest{Digest: digest.FromString("manifest"), Label: call.ExtraDigestLabelManifest}
 	content := call.ExtraDigest{Digest: digest.FromString("content"), Label: call.ExtraDigestLabelContent}
+	entryManifest := call.ExtraDigest{Digest: digest.FromString("the entry's manifest"), Label: call.ExtraDigestLabelManifest}
+	entryContent := call.ExtraDigest{Digest: digest.FromString("the entry's content"), Label: call.ExtraDigestLabelContent}
 	now := time.Now().Unix()
 
 	// a class no entry holds has its digests, those with a label first
@@ -453,40 +437,31 @@ func TestAReadClassTravelsAsItsDigests(t *testing.T) {
 	recipe, err := recipeDigestForCachedResult(h.a, h.input.cacheSharedResult().id, map[sharedResultID]struct{}{})
 	require.NoError(t, err)
 	h.a.egraphMu.Lock()
-	scalarClass := h.a.ensureEqClassForDigestLocked(h.ctx, readTransferAnswer("scalar"))
-	scalar = h.a.captureReadClassLocked(scalarClass, now)
-	class := h.a.ensureEqClassForDigestLocked(h.ctx, digest.FromString("recipe-0").String())
-	for i := 1; i < 20; i++ {
-		h.a.mergeEqClassesLocked(h.ctx, class, h.a.ensureEqClassForDigestLocked(h.ctx, digest.FromString("recipe-"+string(rune('a'+i))).String()))
+	scalar = h.a.captureReadClassLocked(h.a.classForTest(readTransferAnswer("scalar")), now)
+	var recipes []string
+	for i := range 20 {
+		recipes = append(recipes, digest.FromString("recipe-"+string(rune('a'+i))).String())
 	}
-	root := h.a.eqClassRootLocked(class)
-	h.a.eqClassExtraDigests[root] = withExtraDigests(h.a.eqClassExtraDigests[root], content, manifest)
-	noMember = h.a.captureReadClassLocked(root, now)
+	// an entry gave the class its labeled digests, and is gone
+	h.a.classForTest(recipes...)
+	gone := &sharedResult{id: h.a.takeResultIDs(1)}
+	h.a.putResultLocked(gone)
+	h.a.teachGraphLocked(h.ctx, gone, graphCall(digest.Digest(recipes[0]), []call.ExtraDigest{content, manifest}, "", nil, nil, false))
+	h.a.removeResultFromEgraphLocked(h.ctx, gone)
+	noMember = h.a.captureReadClassLocked(h.a.classOfDigestLocked(recipes[0]), now)
 	// the class of an entry has its recipe's digest and the labeled digests
-	inputClass := h.a.eqClassRootLocked(h.a.egraphDigestToClass[recipe.String()])
-	h.a.eqClassExtraDigests[inputClass] = withExtraDigests(h.a.eqClassExtraDigests[inputClass], content, manifest)
-	member = h.a.captureReadClassLocked(inputClass, now)
+	entry := h.input.cacheSharedResult()
+	h.a.teachGraphLocked(h.ctx, entry, graphCall(recipe, []call.ExtraDigest{entryContent, entryManifest}, "", nil, nil, false))
+	member = h.a.captureReadClassLocked(h.a.classOfEntryLocked(entry.id), now)
 	h.a.egraphMu.Unlock()
 
-	digestsOf := func(class capturedClass, first string) ([]string, int) { return class.digests(h.a, first) }
-	digests, left := digestsOf(scalar, "")
-	require.Equal(t, []string{readTransferAnswer("scalar")}, digests)
-	require.Zero(t, left)
+	require.Equal(t, []string{readTransferAnswer("scalar")}, scalar.digests(h.a))
 	// The class has twenty digests and two labeled ones.
-	digests, left = digestsOf(noMember, "")
+	digests := noMember.digests(h.a)
 	require.Len(t, digests, maxClassDigests)
 	require.Equal(t, []string{manifest.Digest.String(), content.Digest.String()}, digests[:2], "the manifest digest first, then the content digest")
-	require.Equal(t, 22-maxClassDigests, left)
-	named := readTransferAnswer("the input's own")
-	digests, left = digestsOf(noMember, named)
-	require.Len(t, digests, maxClassDigests)
-	require.Equal(t, []string{named, manifest.Digest.String()}, digests[:2], "the digest a call names its input by goes first")
-	require.Equal(t, 23-maxClassDigests, left)
-
-	digests, left = digestsOf(member, "")
-	require.Equal(t, []string{recipe.String(), manifest.Digest.String(), content.Digest.String()}, digests,
+	require.Equal(t, []string{recipe.String(), entryManifest.Digest.String(), entryContent.Digest.String()}, member.digests(h.a),
 		"the recipe digest, which names the entry as an answer, then the manifest digest and the content digest")
-	require.Zero(t, left)
 }
 
 // The class of an answer that is an entry of a call with a manifest digest and
@@ -527,13 +502,13 @@ func TestTheManifestDigestOfAnAnswerWithNoContentDigestTravelsWithTheRecord(t *t
 	require.NoError(t, err)
 	require.Equal(t, recipe.String(), answer)
 	h.index(true, "unused", func(rec *ReadRecord) {
-		rec.AnswerEqIDs = []eqClassID{h.a.ensureEqClassForDigestLocked(h.ctx, answer)}
+		rec.AnswerEqIDs = []eqClassID{h.a.classForTest(answer)}
 	})
 
 	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
-	require.Len(t, bundle.Values[0].Reads, 1)
-	require.Len(t, bundle.Values[0].Reads[0].Answers, 1)
-	require.Equal(t, []string{recipe.String(), manifest.String()}, bundle.Values[0].Reads[0].Answers[0], "the recipe digest of the entry, then the manifest digest")
+	require.Len(t, bundle.Rows[0].Reads, 1)
+	require.Len(t, bundle.Rows[0].Reads[0].Answers, 1)
+	require.Equal(t, []string{recipe.String(), manifest.String()}, bundle.Rows[0].Reads[0].Answers[0], "the recipe digest of the entry, then the manifest digest")
 
 	b, number := h.merge(bundle)
 	b.egraphMu.RLock()

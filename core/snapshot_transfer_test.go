@@ -33,7 +33,8 @@ func transferCache(t testing.TB, store *testutil.Store, path, session string) (c
 
 func attachTransferObject[T dagql.Typed](t testing.TB, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, session, field string, value T) dagql.ObjectResult[T] {
 	t.Helper()
-	call := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Type: dagql.NewResultCallType(value.Type())}
+	// The tests stand these objects for ones any engine makes alike.
+	call := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Type: dagql.NewResultCallType(value.Type()), FollowsFromInputs: true}
 	result, err := cache.GetOrInitCall(ctx, session, srv, &dagql.CallRequest{ResultCall: call, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) {
 		return dagql.NewObjectResultForCall(value, srv, call)
 	})

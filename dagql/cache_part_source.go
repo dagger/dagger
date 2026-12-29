@@ -34,9 +34,13 @@ type PartDescriptor struct {
 type PartProbe struct {
 	Descriptor                                         PartDescriptor
 	LocalComplete, RestoreOnly, HasLazyOperation, Busy bool
-	DescriptorRev                                      uint64
-	OutputRev                                          OutputRevision
-	OfferRev                                           uint64
+	// Copies marks a part the value's step doesn't make: the group that
+	// fills it runs none of the step (LazyOperationRoute.Copies), or it is
+	// its receiver's (PartDelegation).
+	Copies        bool
+	DescriptorRev uint64
+	OutputRev     OutputRevision
+	OfferRev      uint64
 }
 
 // PersistedPartDescriber is pure: it neither loads references nor opens storage.
@@ -77,6 +81,10 @@ type PartSourceLease struct {
 	facts      partSourceFacts
 	lookup     partLookup
 	sessionID  string
+	// outside marks a source that held no value of the receiver's class when
+	// it was selected, for a receiver that can differ: its part is another
+	// execution's (cache_mixed_run.go).
+	outside bool
 	// admitted is the cache's offer the scan copied into offer, which
 	// identifies it to the prefetcher. It holds nothing of the offer.
 	admitted   *partOffer
@@ -119,10 +127,10 @@ func (s *PartSourceLease) Release(ctx context.Context) error {
 }
 
 type partLookup struct {
-	frame        *ResultCall
-	recipe, self digest.Digest
-	inputs       []digest.Digest
-	extras       []call.ExtraDigest
+	frame     *ResultCall
+	key, self digest.Digest
+	inputs    []digest.Digest
+	extras    []call.ExtraDigest
 }
 
 func (c *Cache) partLookupFor(row *sharedResult) (partLookup, error) {
@@ -131,7 +139,7 @@ func (c *Cache) partLookupFor(row *sharedResult) (partLookup, error) {
 		return l, nil
 	}
 	var err error
-	l.recipe, err = l.frame.deriveRecipeDigest(c)
+	l.key, err = c.callKey(l.frame)
 	if err != nil {
 		return l, err
 	}
@@ -141,7 +149,7 @@ func (c *Cache) partLookupFor(row *sharedResult) (partLookup, error) {
 		return l, err
 	}
 	for _, ref := range refs {
-		d, err := ref.inputDigest(c)
+		d, err := ref.inputValue(c)
 		if err != nil {
 			return l, err
 		}
@@ -186,18 +194,38 @@ func (c *Cache) partFactsLocked(row *sharedResult) partSourceFacts {
 // This collector deliberately does not call or change ordinary early-return
 // lookup helpers. Every route is collected before availability is ranked.
 func (c *Cache) collectPartCandidatesLocked(receiver *sharedResult, l partLookup, sessionID string) []partCandidate {
-	return c.collectPartCandidatesWithAdmissionLocked(receiver, l, func(row *sharedResult) bool { return c.sessionSatisfiesResourceRequirementsLocked(sessionID, row) })
+	// The rows the receiver keeps (cache_row_holds.go) stay its sources past
+	// their expiry.
+	return c.collectPartCandidatesWithAdmissionLocked(receiver, l, func(row *sharedResult) bool {
+		return c.sessionSatisfiesResourceRequirementsLocked(sessionID, row)
+	}, receiver.keepsLocked()...)
 }
 
-func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult, l partLookup, allowed func(*sharedResult) bool) []partCandidate {
+// collectPartCandidatesWithAdmissionLocked returns the rows that may supply
+// receiver's parts, of those allowed. kept are sources whose expiry doesn't
+// count.
+func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult, l partLookup, allowed func(*sharedResult) bool, kept ...*sharedResult) []partCandidate {
 	now := c.clockNow().Unix()
 	seen := map[sharedResultID]bool{}
 	out := []partCandidate{}
+	// Another run of a call that can differ holds another value, whose parts
+	// are not the receiver's: only an entry of the receiver's value supplies
+	// one. A receiver whose call was run again for a part no source of its
+	// value has (runCallForPart) takes it from that run, and is closed for it
+	// (cache_mixed_run.go). A closed entry lends a part only to what is closed
+	// with it.
+	sameValueOnly := len(receiver.unavailableParts) == 0 && receiver.loadResultCall().canDiffer()
 	add := func(row *sharedResult, route CacheHitRoute) {
 		if row == nil || seen[row.id] || c.resultsByID[row.id] != row {
 			return
 		}
-		if row != receiver && row.expiresAtUnix != 0 && row.expiresAtUnix <= now {
+		if row != receiver && sameValueOnly && !c.sharesClassLocked(receiver.id, row.id) {
+			return
+		}
+		if row != receiver && !slices.Contains(kept, row) && row.expiresAtUnix != 0 && row.expiresAtUnix <= now {
+			return
+		}
+		if row != receiver && mixedBeyond(row, receiver) {
 			return
 		}
 		if !allowed(row) {
@@ -207,34 +235,51 @@ func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult,
 		out = append(out, partCandidate{row: row, route: route})
 	}
 	add(receiver, CacheHitRouteRecipe)
-	exact := newSharedResultSet()
-	c.appendDigestResultsLocked(exact, l.recipe, now, nil)
-	for row := range exact.Items() {
+	for _, row := range kept {
+		add(row, CacheHitRouteDigest)
+	}
+	// An entry that took a run (cache_run_adoption.go) has its parts from the
+	// entries of that value, which no digest or term of its own call need
+	// reach.
+	if receiver.runState == entryAdopted {
+		var taken []*sharedResult
+		for id := range c.classMembersLocked(receiver.id) {
+			if row := c.servableCandidateLocked(id, now, nil); row != nil {
+				taken = append(taken, row)
+			}
+		}
+		slices.SortFunc(taken, compareSharedResults)
+		for _, row := range taken {
+			add(row, CacheHitRouteDigest)
+		}
+	}
+	for _, row := range c.foundByDigestsLocked(now, l.key) {
 		add(row, CacheHitRouteRecipe)
 	}
-	extra := newSharedResultSet()
-	for _, d := range l.extras {
-		c.appendDigestResultsLocked(extra, d.Digest, now, nil)
+	var extras []digest.Digest
+	for _, extra := range l.extras {
+		// A digest that only finds a result says nothing of what it holds, so
+		// a result posted under it has no part of the receiver's.
+		if !findsOnly(l.extras, extra.Digest) {
+			extras = append(extras, extra.Digest)
+		}
 	}
-	for row := range extra.Items() {
+	for _, row := range c.foundByDigestsLocked(now, extras...) {
 		add(row, CacheHitRouteDigest)
 	}
 	if l.frame != nil {
-		ids := make([]eqClassID, len(l.inputs))
-		possible := true
-		for i, d := range l.inputs {
-			ids[i] = c.findEqClassLocked(c.egraphDigestToClass[d.String()])
-			if ids[i] == 0 {
-				possible = false
-				break
+		classes, _ := c.graph.Term(l.self, l.inputs, now)
+		var structural []*sharedResult
+		for _, class := range classes {
+			for id := range c.entriesOfClassLocked(class) {
+				if row := c.servableCandidateLocked(id, now, nil); row != nil {
+					structural = append(structural, row)
+				}
 			}
 		}
-		if possible {
-			structural := newSharedResultSet()
-			c.appendTermSetResultsLocked(structural, c.egraphTermsByTermDigest.Members(calcEgraphTermDigest(l.self, ids)), now, nil)
-			for row := range structural.Items() {
-				add(row, CacheHitRouteStructural)
-			}
+		slices.SortFunc(structural, compareSharedResults)
+		for _, row := range structural {
+			add(row, CacheHitRouteStructural)
 		}
 	}
 	return out
@@ -458,6 +503,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 			return nil, candidates, partRefused("scan: candidate facts or session")
 		}
 	}
+	demand.noteBusyDonor(best < 0 && demand != nil && c.passedBusyDonorLocked(row, candidates))
 	if best < 0 {
 		c.egraphMu.Unlock()
 		return nil, candidates, nil
@@ -475,6 +521,9 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 		return nil, candidates, partRefused("scan: selected row no longer a candidate")
 	}
 	source = &PartSourceLease{cache: c, sourceID: uint64(selected.row.id), target: clonePartAddress(address), readiness: rank, route: selected.route, record: selected.record, version: selected.version, facts: selected.facts, lookup: lookup, sessionID: session, offerRev: selected.facts.offers}
+	// Entries of a step that follows from its inputs hold one value by that
+	// declaration, whatever their classes say.
+	source.outside = selected.row != row && row.loadResultCall().canDiffer() && !c.sharesClassLocked(row.id, selected.row.id)
 	if rank == PartReady {
 		source.source = selected.row
 		selected.row = nil
@@ -525,6 +574,55 @@ type PartDemandState struct {
 	progress map[partProgressKey]partProgressSeen
 	// started is when the demand began; an install logs its wait from here.
 	started time.Time
+	// busyDonor is set while the demand's last scan passed over a busy donor
+	// (passedBusyDonorLocked), and donorWaits counts the times the demand has
+	// waited for one.
+	busyDonor  bool
+	donorWaits uint64
+}
+
+// waitsForDonor reports whether the demand, about to run a step or a call for
+// its receiver, should select a source again instead: its last scan passed over
+// a busy donor. It waits for donors as many times as a reselect loop goes round
+// before it warns, and then runs.
+func (d *PartDemandState) waitsForDonor() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.busyDonor || d.donorWaits >= partReselectWarnAfter {
+		return false
+	}
+	d.donorWaits++
+	return true
+}
+
+func (d *PartDemandState) noteBusyDonor(busy bool) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.busyDonor = busy
+}
+
+// passedBusyDonorLocked reports whether a scan of candidates, which found
+// receiver no source, passed over a row that holds its value and is busy for a
+// moment, while receiver's own step has run: waiting for the row can spare
+// running the step again (rerunsStepLocked). A row running its own step is not
+// waited for: it is making another run. Requires egraphMu for writing.
+func (c *Cache) passedBusyDonorLocked(receiver *sharedResult, candidates []partCandidate) bool {
+	if !rerunsStepLocked(receiver) {
+		return false
+	}
+	for _, candidate := range candidates {
+		busy := candidate.unready || candidate.probe != nil && candidate.probe.LocalComplete && candidate.probe.Busy
+		if busy && candidate.row != receiver && c.sharesClassLocked(receiver.id, candidate.row.id) && !candidate.row.writerGate().runningOwnStep() {
+			return true
+		}
+	}
+	return false
 }
 
 func partContentKey(id sharedResultID, address PersistedPartAddress, offer *PersistedPartOffer, revision uint64) string {

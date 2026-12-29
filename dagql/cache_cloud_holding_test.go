@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,7 +30,7 @@ func (res *sharedResult) testPartOffers() map[string]*partOffer {
 func (c *Cache) testOfferParts(ctx context.Context, receiver AnyResult, offers []PersistedPartOffer) ([]OfferDisposition, error) {
 	items := make([]CloudPartOffer, len(offers))
 	for i, offer := range offers {
-		items[i] = CloudPartOffer{Offer: offer, CloudNumber: testCloudNumber}
+		items[i] = CloudPartOffer{Offer: WirePartOffer(offer), CloudNumber: testCloudNumber}
 	}
 	return c.OfferParts(ctx, receiver, items)
 }
@@ -40,7 +41,8 @@ func (c *Cache) testAttachPartOfferLocked(res *sharedResult, address PersistedPa
 	if res != nil {
 		res.noteCloudCopyLocked(testCloudNumber, false, 0)
 	}
-	return c.attachPartOfferLocked(res, cloudCacheID, address, offer)
+	_, err := c.attachPartOfferLocked(context.Background(), res, cloudCacheID, address, offer)
+	return err
 }
 
 // testReplacePartOfferLocked replaces res's offer at address as an offer from
@@ -61,7 +63,8 @@ func testOfferPartLocked(t *testing.T, ctx context.Context, c *Cache, res *share
 	record := PersistedPartOffer{Address: PersistedPartAddress{Part: "snapshot"}, Value: SnapshotValue{Kind: "directory"}, Owner: PersistedOfferOwner{DependencyIDs: []uint64{uint64(dependency.id)}}}
 	owner, err := c.newOfferOwnerLocked(ctx, record.Owner)
 	require.NoError(t, err)
-	require.NoError(t, c.attachPartOfferLocked(res, cloudCacheID, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner}))
+	_, err = c.attachPartOfferLocked(ctx, res, cloudCacheID, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner})
+	require.NoError(t, err)
 }
 
 // An engine's Cloud holding owns nothing. An entry the Cloud holds a copy
@@ -115,8 +118,7 @@ func TestCacheFailedReplacementWithACloudHoldingIsCollected(t *testing.T) {
 }
 
 // An engine's Cloud holding owns nothing: an entry the Cloud offers a part of
-// goes when its session ends, as it would with no offer, and the holding is in
-// none of the indexes of engine caches' holdings.
+// goes when its session ends, as it would with no offer.
 func TestCloudHoldingOwnsNothing(t *testing.T) {
 	t.Parallel()
 	ctx, c, srv := transferTestCache(t)
@@ -126,18 +128,16 @@ func TestCloudHoldingOwnsNothing(t *testing.T) {
 	})
 	require.NoError(t, err)
 	id := receiver.cacheSharedResult().id
-	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 11}})
+	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 11}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	c.egraphMu.RLock()
-	key, cloud := receiver.cacheSharedResult().cloudHoldingLocked()
+	cloud := receiver.cacheSharedResult().cloudHoldingLocked()
 	owners := receiver.cacheSharedResult().incomingOwnershipCount.Load()
-	indexed := len(c.holderEntriesForTest()) + len(c.remoteCaches)
 	c.egraphMu.RUnlock()
-	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: 11}, key)
 	require.NotNil(t, cloud)
+	require.Equal(t, uint64(11), cloud.number)
 	require.EqualValues(t, 1, owners, "only the session owns the entry")
-	require.Zero(t, indexed)
 
 	require.NoError(t, c.ReleaseSession(ctx, "session"))
 	c.egraphMu.RLock()
@@ -156,36 +156,28 @@ func TestOfferRekeysTheCloudHolding(t *testing.T) {
 	receiver := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 	row := receiver.cacheSharedResult()
 	first, second := time.Now().Add(time.Hour).Unix(), time.Now().Add(2*time.Hour).Unix()
-	holding := func() (HolderKey, int64, int, int) {
+	holding := func() (uint64, int64, int) {
 		c.egraphMu.RLock()
 		defer c.egraphMu.RUnlock()
-		key, cloud := row.cloudHoldingLocked()
-		clouds := 0
-		for _, ref := range row.holderRefsLocked() {
-			if ref.key.Cache == cloudCacheID {
-				clouds++
-			}
-		}
-		return key, cloud.expiresAtUnix, len(row.testPartOffers()), clouds
+		cloud := row.cloudHoldingLocked()
+		return cloud.number, cloud.expiresAtUnix, len(row.testPartOffers())
 	}
 
-	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 10, CloudStored: true, CloudExpiresAtUnix: first}})
+	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 10, CloudStored: true, CloudExpiresAtUnix: first}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
-	key, expires, offers, clouds := holding()
-	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: 10}, key)
+	number, expires, offers := holding()
+	require.Equal(t, uint64(10), number)
 	require.Equal(t, first, expires)
 	require.Equal(t, 1, offers)
-	require.Equal(t, 1, clouds)
 
-	out, err = c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 12, CloudStored: true, CloudExpiresAtUnix: second}})
+	out, err = c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 12, CloudStored: true, CloudExpiresAtUnix: second}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
-	key, expires, offers, clouds = holding()
-	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: 12}, key, "the holding names the latest Cloud entry")
+	number, expires, offers = holding()
+	require.Equal(t, uint64(12), number, "the holding names the latest Cloud entry")
 	require.Equal(t, second, expires)
 	require.Equal(t, 1, offers, "and keeps its offer")
-	require.Equal(t, 1, clouds, "an engine entry has one Cloud holding")
 }
 
 // An offer that names no Cloud entry is refused, and leaves no holding.
@@ -193,11 +185,11 @@ func TestOfferPartsRefusesAnOfferWithNoCloudEntry(t *testing.T) {
 	t.Parallel()
 	ctx, c, srv := transferTestCache(t)
 	receiver := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
-	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer()}})
+	out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer())}})
 	require.Error(t, err)
 	require.Equal(t, OfferInvalid, out[0].Outcome)
 	c.egraphMu.RLock()
-	_, cloud := receiver.cacheSharedResult().cloudHoldingLocked()
+	cloud := receiver.cacheSharedResult().cloudHoldingLocked()
 	c.egraphMu.RUnlock()
 	require.Nil(t, cloud)
 }
@@ -216,7 +208,7 @@ func TestCloudHoldingSurvivesRestart(t *testing.T) {
 			receiver := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 			id := receiver.cacheSharedResult().id
 			expires := time.Now().Add(time.Hour).Unix()
-			out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 42, CloudStored: stored, CloudExpiresAtUnix: expires}})
+			out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 42, CloudStored: stored, CloudExpiresAtUnix: expires}})
 			require.NoError(t, err)
 			require.Equal(t, OfferAccepted, out[0].Outcome)
 			require.NoError(t, c.ReleaseSession(ctx, "test-session"))
@@ -226,11 +218,11 @@ func TestCloudHoldingSurvivesRestart(t *testing.T) {
 			restored.egraphMu.RLock()
 			row := restored.resultsByID[id]
 			require.NotNil(t, row)
-			key, cloud := row.cloudHoldingLocked()
+			cloud := row.cloudHoldingLocked()
 			offers := row.testPartOffers()
 			restored.egraphMu.RUnlock()
-			require.Equal(t, HolderKey{Cache: cloudCacheID, Number: 42}, key)
-			require.Equal(t, !stored, cloud.is(heldUnstored))
+			require.Equal(t, uint64(42), cloud.number)
+			require.Equal(t, !stored, cloud.unstored)
 			if stored {
 				require.Equal(t, expires, cloud.expiresAtUnix)
 			} else {
@@ -254,67 +246,27 @@ func TestImportValuesKeepsTheSendersNumber(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	bundle := cloudTestBundle(t, actx, a, receiver)
-	require.Len(t, bundle.Values, 1)
-	require.Equal(t, uint64(receiver.cacheSharedResult().id), bundle.Values[0].SenderNumber)
+	require.Len(t, bundle.Rows, 1)
+	require.Equal(t, uint64(receiver.cacheSharedResult().id), bundle.Rows[0].Number)
 
 	bctx, b, _ := transferTestCache(t)
-	mappingReply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	mappingReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	mapping := mappingReply.Imported()
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	row := b.resultsByID[sharedResultID(mapping[0].ResultID)]
-	key, cloud := row.cloudHoldingLocked()
+	cloud := row.cloudHoldingLocked()
 	offers := row.testPartOffers()
 	b.egraphMu.RUnlock()
-	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: bundle.Values[0].SenderNumber}, key)
-	require.False(t, cloud.is(heldUnstored), "a merged record is stored")
-	require.Equal(t, bundle.Values[0].ExpiresAtUnix, cloud.expiresAtUnix)
+	require.Equal(t, protocoltest.Number(bundle.Rows[0].Number), cloud.number)
+	require.False(t, cloud.unstored, "a merged record is stored")
+	require.Equal(t, bundle.Rows[0].ExpiresAtUnix, cloud.expiresAtUnix)
 	require.Len(t, offers, 1)
 
-	bundle.Values[0].SenderNumber = 0
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	unnumbered := protocoltest.Download(bundle)
+	unnumbered.Rows[0].Number = 0
+	_, err = b.MergeValues(bctx, cloudCacheID, unnumbered)
 	require.ErrorContains(t, err, "no sender number")
-}
-
-// The Cloud's operations on engine caches' holdings refuse the key an engine
-// keeps its Cloud holding under: that holding owns nothing, and only merges
-// and offers keep it.
-func TestAttachRemoteHoldingRefusesTheCloudKey(t *testing.T) {
-	t.Parallel()
-	cloud := newCloudCache(t)
-	_, err := cloud.AttachRemoteHolding(t.Context(), HolderKey{Cache: cloudCacheID, Number: 1}, holdingOf("cloud-key"))
-	require.ErrorContains(t, err, "not an engine cache")
-}
-
-// A class keeps its terms while any value in it has not expired, the entry's
-// own or another cache's copy: an entry known only through holdings keeps
-// them for an unexpired copy, and loses them once every copy has expired.
-func TestHeldCopyKeepsTheClassTerms(t *testing.T) {
-	t.Parallel()
-	now := time.Now().Unix()
-	for _, tc := range []struct {
-		name    string
-		expires int64
-		kept    bool
-	}{
-		{"unexpired", now + 3600, true},
-		{"no-expiry", 0, true},
-		{"expired", now - 3600, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cloud := newCloudCache(t)
-			a := newCloudApplier(t, cloud)
-			held := holdingOf("held-" + tc.name)
-			held.ExpiresAtUnix = tc.expires
-			a.call(callRow{key: HolderKey{"cache-a", 1}, session: "s", holding: held})
-			cloud.egraphMu.RLock()
-			class := cloud.eqClassRootLocked(cloud.egraphDigestToClass[held.Recipe.String()])
-			kept := cloud.hasUnexpiredResultForOutputEqClassLocked(class, now)
-			cloud.egraphMu.RUnlock()
-			require.Equal(t, tc.kept, kept)
-		})
-	}
 }
 
 // An offer of a part the engine already has is answered already complete, and
@@ -343,15 +295,15 @@ func TestOfferAlreadyCompleteRecordsTheCloudCounterpart(t *testing.T) {
 				stored bool
 			}{{10, true}, {12, false}, {14, true}} {
 				expires := time.Now().Add(time.Duration(counterpart.number) * time.Hour).Unix()
-				out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: counterpart.number, CloudStored: counterpart.stored, CloudExpiresAtUnix: expires}})
+				out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: counterpart.number, CloudStored: counterpart.stored, CloudExpiresAtUnix: expires}})
 				require.NoError(t, err)
 				require.Equal(t, OfferAlreadyComplete, out[0].Outcome)
 				c.egraphMu.RLock()
-				key, cloud := row.cloudHoldingLocked()
+				cloud := row.cloudHoldingLocked()
 				offers := len(row.testPartOffers())
 				c.egraphMu.RUnlock()
-				require.Equal(t, HolderKey{Cache: cloudCacheID, Number: counterpart.number}, key)
-				require.Equal(t, !counterpart.stored, cloud.is(heldUnstored))
+				require.Equal(t, counterpart.number, cloud.number)
+				require.Equal(t, !counterpart.stored, cloud.unstored)
 				if !counterpart.stored {
 					expires = 0
 				}
@@ -362,20 +314,15 @@ func TestOfferAlreadyCompleteRecordsTheCloudCounterpart(t *testing.T) {
 	}
 }
 
-// testClassTermsKept reports whether the term guard keeps the terms of res's
-// output classes now.
+// testClassTermsKept reports whether the terms of res's class would stay now if
+// an entry left it.
 func testClassTermsKept(t *testing.T, c *Cache, res *sharedResult) bool {
 	t.Helper()
 	c.egraphMu.RLock()
 	defer c.egraphMu.RUnlock()
-	classes := c.outputEqClassRootsLocked(res.id)
-	require.NotEmpty(t, classes)
-	now := time.Now().Unix()
-	kept := false
-	for class := range classes {
-		kept = kept || c.hasUnexpiredResultForOutputEqClassLocked(class, now)
-	}
-	return kept
+	class := c.classOfEntryLocked(res.id)
+	require.NotZero(t, class)
+	return c.classUsableForTest(class, time.Now().Unix())
 }
 
 // An engine entry's Cloud holding keeps its class's terms only while its
@@ -407,7 +354,7 @@ func TestCloudStoredDecidesTheClassTerms(t *testing.T) {
 		{"stored and expired", true, now - 60, false},
 		{"stored and unexpired", true, now + 3600, true},
 	} {
-		out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: testLiveOffer(), CloudNumber: 21, CloudStored: step.stored, CloudExpiresAtUnix: step.expires}})
+		out, err := c.OfferParts(ctx, receiver, []CloudPartOffer{{Offer: WirePartOffer(testLiveOffer()), CloudNumber: 21, CloudStored: step.stored, CloudExpiresAtUnix: step.expires}})
 		require.NoError(t, err)
 		require.Equal(t, OfferAccepted, out[0].Outcome, step.name)
 		require.Equal(t, step.kept, testClassTermsKept(t, c, row), step.name)
@@ -423,15 +370,15 @@ func TestBorrowedOfferRenewsByItsOwnKey(t *testing.T) {
 	chain := newChainFixture(t, "borrowed")
 	f := newExhaustionFixture(t, chain)
 	taken := renewalConsumer(t, attachTestBridge(t, f.cache.PartContentSource()), renewChain(chain))
-	out, err := f.cache.OfferParts(f.ctx, f.receiver, []CloudPartOffer{{Offer: exhaustionOffer(chain, "cloud-entry-99", false), CloudNumber: 21}})
+	out, err := f.cache.OfferParts(f.ctx, f.receiver, []CloudPartOffer{{Offer: WirePartOffer(exhaustionOffer(chain, "cloud-entry-99", false)), CloudNumber: 21}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	row := f.receiver.cacheSharedResult()
 	f.cache.egraphMu.RLock()
-	key, cloud := row.cloudHoldingLocked()
+	cloud := row.cloudHoldingLocked()
 	f.cache.egraphMu.RUnlock()
-	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: 21}, key, "the holding names the counterpart, not the donor")
-	require.True(t, cloud.is(heldUnstored))
+	require.Equal(t, uint64(21), cloud.number, "the holding names the counterpart, not the donor")
+	require.True(t, cloud.unstored)
 
 	require.NoError(t, f.run())
 	require.True(t, f.installed())
@@ -479,23 +426,23 @@ func TestOfferAlreadyCompleteOnAReferencedRowRecordsItsCounterpart(t *testing.T)
 	offer := testLiveOffer()
 	offer.Address.OutputPath = PersistedRefPath{}.Field("items").Index(0)
 	expires := time.Now().Add(2 * time.Hour).Unix()
-	out, err := c.OfferParts(ctx, list, []CloudPartOffer{{Offer: offer, CloudNumber: 42, CloudStored: true, CloudExpiresAtUnix: expires}})
+	out, err := c.OfferParts(ctx, list, []CloudPartOffer{{Offer: WirePartOffer(offer), CloudNumber: 42, CloudStored: true, CloudExpiresAtUnix: expires}})
 	require.NoError(t, err)
 	require.Equal(t, OfferAlreadyComplete, out[0].Outcome)
 
 	c.egraphMu.RLock()
-	leafKey, leafCloud := leafRow.cloudHoldingLocked()
-	listKey, listCloud := listRow.cloudHoldingLocked()
+	leafCloud := leafRow.cloudHoldingLocked()
+	listCloud := listRow.cloudHoldingLocked()
 	offers := len(leafRow.testPartOffers()) + len(listRow.testPartOffers())
 	owners := len(c.offerOwners)
 	gotLeafOwners, gotListOwners := leafRow.incomingOwnershipCount.Load(), listRow.incomingOwnershipCount.Load()
 	c.egraphMu.RUnlock()
 	require.NotNil(t, leafCloud, "the referenced row records the counterpart")
-	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: 42}, leafKey)
-	require.False(t, leafCloud.is(heldUnstored))
+	require.Equal(t, uint64(42), leafCloud.number)
+	require.False(t, leafCloud.unstored)
 	require.Equal(t, expires, leafCloud.expiresAtUnix)
-	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: 30}, listKey, "the receiver keeps its own counterpart")
-	require.False(t, listCloud.is(heldUnstored))
+	require.Equal(t, uint64(30), listCloud.number, "the receiver keeps its own counterpart")
+	require.False(t, listCloud.unstored)
 	require.Equal(t, listExpires, listCloud.expiresAtUnix)
 	require.Zero(t, offers, "a complete part takes no offer")
 	require.Zero(t, owners)

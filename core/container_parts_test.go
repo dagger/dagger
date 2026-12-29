@@ -43,10 +43,11 @@ type containerPartsTestBaseOp struct {
 	// mountBodyHook, when set, runs inside each mount group's body before
 	// it returns (used to rendezvous concurrent group completions).
 	mountBodyHook func(target string)
-	// fsBodyHook, when set, runs inside the fs group's body before it
-	// returns.
-	fsBodyHook func()
-	fsErr      error
+	// metaBodyHook and fsBodyHook, when set, run inside the metadata and
+	// the fs group's body before it returns.
+	metaBodyHook func()
+	fsBodyHook   func()
+	fsErr        error
 }
 
 type containerPartsTestDirectorySourceOp struct {
@@ -131,6 +132,9 @@ func (op *containerPartsTestBaseOp) EvaluateContainerGroup(ctx context.Context, 
 			ctr.VolatileEnv = append([]string(nil), op.volatileEnv...)
 			if op.platform.OS != "" {
 				ctr.Platform = op.platform
+			}
+			if op.metaBodyHook != nil {
+				op.metaBodyHook()
 			}
 			return nil
 		})
@@ -243,15 +247,27 @@ func attachContainerPartsTestResult(
 ) dagql.ObjectResult[*Container] {
 	t.Helper()
 	frame := &dagql.ResultCall{
-		Kind:        dagql.ResultCallKindSynthetic,
-		SyntheticOp: op,
-		Type:        dagql.NewResultCallType((&Container{}).Type()),
+		Kind:              dagql.ResultCallKindSynthetic,
+		SyntheticOp:       op,
+		Type:              dagql.NewResultCallType((&Container{}).Type()),
+		FollowsFromInputs: containerPartsTestFollows(ctr.Lazy),
 	}
 	resAny, err := cache.GetOrInitCall(ctx, sessionID, srv, &dagql.CallRequest{ResultCall: frame}, func(context.Context) (dagql.AnyResult, error) {
 		return dagql.NewObjectResultForCall(ctr, srv, frame)
 	})
 	require.NoError(t, err)
 	return resAny.(dagql.ObjectResult[*Container])
+}
+
+// containerPartsTestFollows reports whether the schema declares that the field
+// lazy stands for follows from its inputs.
+func containerPartsTestFollows(lazy Lazy[*Container]) bool {
+	switch lazy.(type) {
+	case *ContainerExecLazy, *containerExecTestRun, *ContainerVolatileExecCacheHitLazy,
+		*ContainerWithEnvFileVariablesLazy, *ContainerWithVolatileVariableLazy, *ContainerWithMountedPathDockerfileCompatLazy:
+		return false
+	}
+	return true
 }
 
 func attachContainerPartsTestObject[T dagql.Typed](

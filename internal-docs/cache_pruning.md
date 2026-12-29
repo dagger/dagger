@@ -54,6 +54,7 @@ Retention comes from explicit ownership edges:
 - session ownership
 - persisted edges
 - exact dependency edges between results
+- holds of a result on another one that it takes parts from
 
 This distinction matters a lot.
 
@@ -163,6 +164,16 @@ The cache adds exact dependency edges from a few important sources:
 
 The important thing is not how they were discovered. The important thing is that
 once they exist, they participate in real retention and prune simulation.
+
+## Holds On A Source Of Parts
+
+A result that takes another result's run has none of the files of that run at first
+(`runs.md`). It takes them from the other result when something reads them. So it
+owns that one for as long as it holds the run (`dagql/cache_row_holds.go`).
+
+This edge is not a dependency. The result wasn't computed from its source, so no
+record names the edge, and nothing that walks dependencies follows it. It only saves
+work. If a new dependency would close a circle of owners through it, the edge goes.
 
 ## Session Release Is The First Pruning Pass
 
@@ -389,15 +400,15 @@ weighted, to the bytes that the call frames, the cached values and the engine's
 snapshot metadata count for themselves:
 
 ```text
-estimated bytes = 958*R + 428*T + 21*C + 235*D + 21*E + F + P + O + S + U + L + X
+estimated bytes = 764*R + 68*T + 4*C + 85*D + 21*E + F + P + O + S + U + L + I + X
 ```
 
 Where:
 
 - `R` is `len(resultsByID)`, the number of live `sharedResult`s
-- `T` is `len(egraphTerms)`, the number of live symbolic operation terms
-- `C` is the number of allocated union-find class slots
-- `D` is `len(egraphDigestToClass)`, the number of digests in the digest index
+- `T` is the number of live symbolic operation terms (`Graph.Stats`)
+- `C` is the number of classes of equal digests
+- `D` is the number of digests in the e-graph
 - `E` is the number of dependency edges between the results: each is a number
   in its parent's list of dependencies and one in its dependency's list of
   parents (`sharedResult.deps` and `depParents`). The cache keeps the count as
@@ -413,22 +424,20 @@ Where:
   identity hold (below)
 - `L` is the usage chain bytes: what the memo of snapshot chains that the usage
   passes carry from one to the next takes (below)
+- `I` is the read index bytes: what the index of the module functions' reads holds
+  (`dagql/cache_reads.go`)
 - `X` is the external bytes: what the engine holds in memory for its snapshots,
   outside the cache (below)
 
 Each weight is the heap that one unit of the structure its term counts takes at
-rest: a result's entry, its links to its terms and its place in the indexes
-(`R`), a term with the indexes of its inputs and its output class (`T`), a class
-slot (`C`), a digest's entries in the digest-to-class index and the digest
-postings (`D`), and the two numbers and the spare room that an edge takes in the
-dependency lists (`E`). They are not claims about the isolated size of any one Go
-object, and they are the same for every result, which one weight per structure
-can follow only on average. Some entries grow with something a term does not
-count: a second result under a digest adds to the digest's posting list while `D`
-stays, and a second term for a result adds to its associations. So the weight of
-a digest is an average over the postings per digest that the profiles had, and
-the weight of a result over their associations. How the weights are measured is
-under [Calibration And Scale Evidence](#calibration-and-scale-evidence).
+rest: a result's entry, its row in the e-graph and its place in the cache's own
+indexes (`R`), a term's row with those of its inputs (`T`), a class's number
+(`C`), a digest's row with those of the entries it finds (`D`), and the two
+numbers and the spare room that an edge takes in the dependency lists (`E`). They
+are the same for every result, which one weight per structure can follow only on
+average: a term can have more inputs than the average, and a digest can find more
+entries. How the weights are measured is under
+[Calibration And Scale Evidence](#calibration-and-scale-evidence).
 
 No weight covers anything but its own structure. The call frames, the values and
 the snapshot metadata are counted by what they hold, so the estimate follows the
@@ -969,8 +978,6 @@ Before.UsageChainBytes + snapshot.stateBytes + snapshot.usageBytes +
 snapshot.chainBytes`. A pass that finds the plan at or under the maximum
 removes nothing and ends its report with the estimate as it is then.
 
-A blob-backed cache charges no state: its estimate is its pool's.
-
 ### Usage Bytes
 
 The publication of the usage measurements gives each result two maps for the
@@ -1066,8 +1073,7 @@ frees none of it, so a pass that removes only what no session holds
 (`WithRemovableOnly`) is not made to remove anything by it: a pass whose
 removable bytes are at the maximum removes nothing when the memo puts the
 estimate over it. A pass that plans from the estimate is owed the memo's bytes
-like any other bytes of the estimate, and removes the results it can. A blob-backed
-cache has no memo and charges none.
+like any other bytes of the estimate, and removes the results it can.
 
 ### Limits From The Engine's Memory
 
@@ -1099,10 +1105,7 @@ does not block the implementation. Configuration is under
 zero resolves to the default of that field, and the resolved target must be
 positive and lower than the maximum.
 
-Before it estimates, `PruneMetadataEstimate` frees the classes that ended since
-the last collection (joined into another, or made and never used), as the next
-collection would: they hold no entry. When the estimate exceeds the maximum,
-it:
+When the estimate exceeds the maximum, `PruneMetadataEstimate`:
 
 1. snapshots active session roots and the retained graph in structural mode
 2. computes active closure and candidates using `KeepDuration=0`, no filters,
@@ -1114,8 +1117,7 @@ it:
    the lowest result IDs so that every pass over the same cache shares them alike
 4. reuses the existing greedy ownership simulation until the target is reached
    or candidates are exhausted
-5. applies persisted-edge cuts through the shared live collector, which frees
-   the classes the cuts end
+5. applies persisted-edge cuts through the shared live collector
 6. runs the snapshot garbage collection when roots were removed, and reports the
    final structural estimate, measured again after it so that it shows what the
    engine freed for the snapshots
@@ -1128,7 +1130,6 @@ the bytes that frees as the removable bytes. The pass removes nothing when they
 are at most the maximum, and the engine blocks its monitor until a pass can
 lower the estimate. When they are over it, the pass plans the shortest run of
 candidates, in candidate order, that brings the removable bytes to the target.
-The overshoot allowance doesn't apply to such a plan.
 
 Structural snapshot mode skips physical size measurement, usage-identity
 details, call labels, cloned call frames, digest derivation, and per-root report
@@ -1463,35 +1464,34 @@ already reclaimed the data.
 That is enough to understand the current prune story at a high level. The
 lease/snapshot side can be documented in finer detail separately.
 
-## Eq-Classes Freed As Pruning Ends Them
+## Eq-Classes Go As Pruning Ends Them
 
-A prune removes results through the shared live collector, which frees each
-eq-class the removal leaves with no term and no entry, and each class a union
-joined away, as it finishes (`freeEndedEqClassesLocked`). Every live class keeps
-its number: a number names its class for as long as the class lives. Freed
-numbers are taken again by new classes; the class arrays keep their
-high-water length. Structural pruning charges allocated class slots, which
-are then the live classes and those ended since the last collection.
+A prune removes results through the shared live collector. As a result leaves the
+e-graph, its terms go if no result of its class can be used any more, and each
+eq-class that nothing uses then goes with its digests. No later pass frees them.
+So the cardinalities that the structural weights are charged by are always those of
+what is live.
 
-This keeps the e-graph structure tidy after repeated merge-and-prune cycles and
-makes cuts lower the structural class term. It frees class slots, not the tables
-of the maps that held the classes: the next section covers those.
+The e-graph's rows are in pages, and a row that is freed is used again by the next
+one (package `dagql/egraph`). The pages are given back only when the cache is
+emptied. So after a prune the e-graph keeps the memory of the most it held, which
+the estimate doesn't count, and what comes next takes free rows before it takes
+memory. The rows of a term's inputs are the exception that can grow sooner: they
+are in a run, and a run is used again only by a term with as many inputs.
 
 ## The Graph's Maps Are Rebuilt After A Prune
 
-A Go map never gives back the tables it grew to. The maps of the graph grow with
-the results, terms, classes and digests, and a prune that removes most of them
-leaves each map holding the tables of its peak, which the structural weights then
-have to count (`Map slack`, under the calibration section below).
+A Go map never gives back the tables it grew to. The maps the cache keeps beside
+its e-graph grow with the results and with the read index, and a prune that removes
+most of them leaves each map holding the tables of its peak.
 
 The cache therefore copies a map that lost enough of its keys into a new map made
 at its length (`rebuildGraphMaps`, `dagql/cache_graph_rebuild.go`):
 
 - **What counts.** The runtime exposes no map's number of tables, so each map
   counts the keys deleted from it since it was made, at the cache's start or at
-  its last rebuild (`mapSlack`). The counters are inside `idSetIndex` and
-  `digestPostings`, for each of their two maps, and on the `Cache` for the plain
-  maps (`graphSlack`). A deletion counts only when the map held the key, and every
+  its last rebuild (`mapSlack`). The counters are inside `idSetIndex`, for each of
+  its two maps, and on the `Cache` for the plain maps (`graphSlack`). A deletion counts only when the map held the key, and every
   path counts, session release included, so the count also bounds what keys
   replaced at a steady length add.
 - **When a map is due.** The map held at most its length plus its count of
@@ -1510,14 +1510,10 @@ at its length (`rebuildGraphMaps`, `dagql/cache_graph_rebuild.go`):
   for each prune. It can also leave a map whose copy would free a table, when the
   model's tables for the length plus the deletions fall short of twice those for the
   length.
-- **Which maps.** `resultsByID`, `resultIndexedDigests`, `persistedEdgesByResult`,
-  `entriesByRecipe`, `egraphTerms`, `termInputProvenance`, `eqClassToDigests`,
-  `egraphDigestToClass`, and both maps of `egraphResultsByDigest` and of each
-  `idSetIndex` of the graph (`graphMaps`), and the read index's maps (`plansByBucket`,
-  `plans` and `terms`, and the `termsByKey`, `termsByResult`, `termsBySlot` and
-  `inputEqClassToTerms` indexes). The sets inside the indexes, the
-  slices that class numbers index, `eqClassExtraDigests` and the maps that only an
-  import fills are left as they are.
+- **Which maps.** `resultsByID` and `persistedEdgesByResult`, and the read index's
+  maps (`plansByBucket`, `plans` and `terms`, and the `termsByKey`, `termsByResult`
+  and `termsBySlot` indexes). `graphMaps` lists them. The sets inside the indexes
+  are left as they are.
 - **When it runs.** At the end of a metadata prune that removed roots and of a disk
   prune that removed entries, before the metadata prune measures what it freed.
   A prune that removes nothing rebuilds nothing, nor does one whose removal loop
@@ -1532,7 +1528,7 @@ at its length (`rebuildGraphMaps`, `dagql/cache_graph_rebuild.go`):
   map is still due, copies it, swaps it in and sets its count to zero. A swap
   changes no map's content. No code keeps a map across a hold of the lock except
   the walk that reads the store in pieces (`walkStoreLocked`), which ranges over
-  `resultsByID` and `egraphTerms` while it lets the lock go. It already tolerates a
+  `resultsByID` while it lets the lock go. It already tolerates a
   map changing between two steps, and after a swap it goes on over the old map.
 - **What it reports.** `CacheMetadataPruneReport.GraphRebuild` and
   `CachePruneReport.GraphRebuild` give the maps rebuilt, the entries copied, the
@@ -1546,8 +1542,7 @@ The estimate reports each of these maps' length and count of deleted keys
 `dagger_dagql_cache_graph_map_entries{map}` and
 `dagger_dagql_cache_graph_map_removed{map}`. The estimate does not charge them: a
 heap profile is read against them, since the tables a map holds depend on how many
-entries it has held, and a bound on its length from the number of results, terms,
-class slots or digests can sit on the wrong side of a power of two of tables.
+entries it has held.
 
 What it leaves: the sets inside the indexes keep the tables they grew to, and a
 cache that serves a workload with no prune (the second workload's engine) keeps
@@ -1568,10 +1563,10 @@ The engine exposes that through `EngineLocalCacheEntries`.
 So the disk-prune-size view and the user-visible cache-entry view come from the
 same accounting path.
 
-Structural pruning has Prometheus gauges for the estimate and for each term it
+Structural pruning has Prometheus gauges for the estimate and for the terms it
 is built from, all set from one reading of the same O(1) estimate the trigger
 uses (`cmd/engine/metrics.go`), so the terms of a scrape are those of the
-estimate it shows:
+estimate it shows. The read index bytes (`I`) have no gauge of their own:
 
 - `dagger_dagql_cache_metadata_estimated_bytes`, the estimate;
 - the counts `dagger_dagql_cache_metadata_results`, `_terms`, `_class_slots`,
@@ -1634,31 +1629,78 @@ session-owned or merely persistable lifetime.
 
 ### Weights And Counted Memory Against The Heap
 
-The weights come from heap-reachability profiles of an engine at rest. A
-profile finds every live object and the path of roots and fields that holds it,
-so it gives the bytes under each field of the cache, which a profile of
-allocation sites cannot (it names who allocated, not who holds). The structures
-that the graph weights stand for are the fields of the e-graph and of the entry
-(`sharedResult`) that the profile finds under the cache, and each is assigned to
-the term it grows with:
+**The weights of a term, a class and a digest are the sizes of the e-graph's
+rows.** The e-graph (package `dagql/egraph`) keeps everything in rows of fixed
+sizes, so what one more of each takes is known from the code:
 
-| Term | Fields |
-| --- | --- |
-| result (`R`) | the entry itself, `entriesByRecipe`, `resultTerms`, `outputEqClassResults`, `resultsByID`, `resultOutputEqClasses`, `persistedEdgesByResult`, `recipeKeys` and the entry's small fields |
-| term (`T`) | `egraphTerms`, `termInputProvenance`, `inputEqClassToTerms`, `egraphTermsByTermDigest`, `outputEqClassToTerms`, `termResults` |
-| class slot (`C`) | `egraphParents`, `freeEqClassIDs`, `egraphUses`, `endedEqClasses`, `egraphRanks` |
-| digest (`D`) | `egraphDigestToClass`, `egraphResultsByDigest`, `resultIndexedDigests`, `eqClassToDigests`, `eqClassExtraDigests` |
-| edge (`E`) | the entry's `deps` and `depParents` |
+| Row | Bytes | How many |
+| --- | ---: | --- |
+| digest | 48, and about 10.5 in the index of digests | one for each digest |
+| class number | 4 | one for each class |
+| term | 32, and about 10.5 in the index of terms | one for each term |
+| input | 16 | one for each input of a term |
+| posting | 24 | one for each entry that a digest finds |
+| label | 16 | one for each digest that a call gave with a label |
+| entry | 40, and about 10.5 in the index of entries | one for each result |
 
-Two assignments are an average and not a count. `persistedEdgesByResult` has one
-retention record for each result that has one, which a cold scalar can have with
-no dependency and a dependency does not add, so it is charged to the result
-(an average over the share of results with records) and not to the edges.
-`termResults` has a member for each association of a term with a result, so its
-charge to the term is an average over the results of each term.
+An index has 8 bytes for each slot, in 64 segments. A large segment that only grows
+is between 68% and 85% full, since it grows by a quarter when it is 85% full, and
+10.5 bytes is 8 bytes at the middle of that. A small segment can be emptier, and
+one that lost rows keeps its slots. An `xxh3` digest is in its row. A `sha256` digest takes 32
+bytes more.
 
-Three structures of the entry are in no weight, and no term counts them. They are
-the measured gaps of the count:
+The counts that the estimate has are of terms, classes and digests, so the
+inputs of a term, and the postings and labels of a digest, go into the weights as
+averages. Four workloads had these:
+
+| Workload | Inputs for each term | Postings for each digest | Labels for each digest |
+| --- | ---: | ---: | ---: |
+| 200,000 calls of an engine | 1.00 | 1.00 | 0.06 |
+| Recorded calls of many engines, A | 1.09 | 1.15 | 0.03 |
+| Recorded calls of many engines, B | 1.60 | 1.08 | 0.07 |
+| Recorded calls of many engines, C | 2.03 | 1.04 | 0.02 |
+
+- **Term: 68 bytes.** 32 + 10.5 + 16 for each of 1.6 inputs.
+- **Class: 4 bytes.** Its number.
+- **Digest: 85 bytes.** 48 + 10.5 + 24 for each of 1.07 postings, and 0.7
+  for the labels.
+
+Each input beyond the average adds 16 bytes that the estimate leaves out, and each
+posting 24. The weights are constants all the same, because the rows are the small
+part: in the benchmark below, a result's entry and its call frame take six times
+what the rows do.
+
+**The weights of a result and of an edge are from heap-reachability profiles** of
+engines at rest. Such a profile finds every live object and the path of roots and
+fields that holds it, so it gives the bytes under each field of the cache, which a
+profile of allocation sites cannot (it names who allocated, not who holds).
+
+- **Result: 764 bytes.** It stands for the entry (`sharedResult`) and its small
+  fields, its row in the e-graph, and its place in `resultsByID` and
+  `persistedEdgesByResult`. It also still counts a place in `entriesByRecipe`, the
+  map from a call to its current entry, which the cache no longer has: the e-graph
+  marks that entry among its own rows. The profiles are of engines before the
+  e-graph kept rows: three of an engine that served `cli/cli` read 904 to 1,056
+  bytes, a later one 959, and one of an engine that served the second workload 965.
+  In the last, about 148 of the 965 bytes were three maps that the cache no longer
+  has: from results to their terms, from results to their classes, and from classes
+  to results. The row that took their place is 50 bytes, so 958, the fit over the
+  first three, became 860. The entry then lost the fields that only the remote
+  cache's store used, and takes 480 bytes of the heap and not 576: 764. An entry
+  whose V is not its recipe digest (`runs.md`) takes 80 bytes more, for its name,
+  which the weight doesn't count. **No profile has been read since,** so this weight
+  is worked out and not measured.
+- **Edge: 21 bytes.** The entry's `deps` and `depParents`. An edge took 27.8
+  bytes in the profile of the second workload and 19.8 in one of `cli/cli`, and
+  the fit over the two is 21.5.
+
+`persistedEdgesByResult` has one retention record for each result that has one,
+which a cold scalar can have with no dependency and a dependency does not add. So
+it is charged to the result, as an average over the share of results with
+records, and not to the edges.
+
+Three structures of the entry are in no weight, and no term counts them. These are
+their bytes in the three profiles of `cli/cli`:
 
 | Structure | Calibration | After a prune | After a prune, rebased |
 | --- | ---: | ---: | ---: |
@@ -1667,163 +1709,49 @@ the measured gaps of the count:
 | `onRelease`, the release functions of the results | 2.9 MiB | 4.6 MiB | 3.8 MiB |
 
 The state term `S` counts three other structures (the snapshot links, the lazy
-state and the complete parts) and none of these. The profile puts `partGate` and
-the entry's `$sub_objects$` in its entry category, which the fit reads together
-with its graph category, and `onRelease` in its state category, which the fit
-does not read. So a ratio over the graph and entry categories as a whole would
-contain the first two gaps and not `onRelease`; the ratios below are over the
-fields that the weights stand for. The graph category holds one more structure that
-no weight counts, `ongoingCalls` (0.09 MiB at each profile).
+state and the complete parts) and none of these.
 
-Two profiles of an engine that rebuilds the maps of its graph after a prune
-(`rebuildGraphMaps`) give the bytes a unit takes. One is of an engine that served the
-16-step round of `cli/cli`, at the first probe after a prune that removed 24,032
-persisted roots and rebuilt 18 maps (88,386 results). The other is of an engine that
-served the second workload and ran no prune (95,994 results, at probe 16). The
-bytes each holds under the fields of a term, over the term's count at the same
-moment:
+**The benchmark of the e-graph is a check on the weights.** It fills a cache with
+200,000 calls, each a field of an earlier call's result, prunes half of the
+estimate, and reads the live heap after a collection. The e-graph's own memory is
+what it counts itself (`Graph.Stats`), with the room of its pages and indexes:
 
-| Bytes for each | `cli/cli` | Second workload | Fitted (rounded) | Weight before this fit |
+| 200,000 calls | Heap | E-graph | Estimate | Estimate / heap |
 | --- | ---: | ---: | ---: | ---: |
-| result | not read | 965 | 958 kept | 958 |
-| term | 506 | 415 | 427.8 (428) | 630 |
-| class slot | 28 | 20 | 21.1 (21) | 37 |
-| digest | 232 | 235 | 234.9 (235) | 312 |
-| edge | not read | 27.8 | 21 kept | 21 |
+| filled (162,500 results) | 291.9 MB | 38.9 MB | 298.8 MB | 1.02 |
+| after the prune (81,273 results) | 166.3 MB | 41.4 MB | 149.4 MB | 0.90 |
 
-Each weight of a term, a class slot and a digest is the least-squares fit over the
-two profiles, per term, with each profile's error taken against its own memory: the
-profile's live heap less every group outside the cache, 858.9 and 483.6 MiB. The
-second workload has more terms, class slots and digests than `cli/cli`, so it weighs
-more in the fit, and `cli/cli`'s terms are counted under their bytes (428 against
-506). The metrics scrape of each is the one taken after the probe's forced
-collection.
+The run is of entries that took 576 bytes, and the estimates are worked out from
+its counts with the weight that goes with them, 860. The heap less the frames, the
+e-graph and the edges was 777 bytes for each result, and 828 with its row. The
+entries of 480 bytes take 96 off all three. In the four workloads, once filled, the
+weights give the rows 0.97 to 1.04 of what the e-graph takes. After the prune the
+estimate is lower than the heap, because half of the e-graph's rows are free and it
+doesn't count them.
 
-**The bytes of a result and of an edge are not read from the `cli/cli` profile.**
-The profile has 30,384 `sharedResult` objects by type for 88,386 results, so at
-least 58,002 results were not reached by type, where the profile of that engine before
-the rebuild has 97,136 for 97,075 and the second workload's 96,126 for 95,994. What
-those results hold sits under `resultsByID > $sub_objects$`, 220.3 MiB in 2.8 million
-objects, where earlier profiles had 4.5 MiB in the map's tables and the results'
-contents under their own fields. The map reader of goref (`mapiter.go`)
-returns for the whole map when it fails to load one table, and what is left of the
-map is then scanned without types. Why it fails for this map is not known, and
-whether the rebuild causes it was not tested. A result's bytes and an edge's (the
-`deps` and `depParents` of the results) are fields of the results, so they are
-missing: `deps` holds 5.51 MiB for 954,337 edges, and one `uint64` for each edge
-needs 7.28 MiB. That check shows bytes that are missing and does not show that a
-profile that passes it is read in full; the second workload's profile passes it
-(3.07 MiB against 2.68 MiB needed), and has 96,126 `sharedResult` objects by type for
-95,994 registered results. Those two counts do not show that each registered result was
-reached, only that there are at least as many objects as results; that would take a
-match of the identities. The fields of
-the terms, class slots and digests are fields of the cache and not of a result:
-`*egraphTerm` has 128,252 objects for 128,252 terms. A result's weight stays at 958,
-the fit over three earlier profiles of `cli/cli` (904 to 1,056 bytes for a result),
-which agrees with 965 from the second workload's profile and 959 from a profile of
-`cli/cli` after them. An edge's weight stays at 21: the second workload's profile
-gives 27.8 bytes for an edge, a profile of `cli/cli` before the rebuild gives 19.8
-(the rebuild does not change these slices), and the fit over the two is 21.5.
-
-How the weights count what the two profiles hold under the fields of the graph (the
-count over the bytes). The first two columns are over the terms, class slots and
-digests, which both profiles read; the last is over all five terms, which only the
-second workload's profile reads:
-
-| Weights | `cli/cli`, T C D | Second workload, T C D | Second workload, R T C D E |
-| --- | ---: | ---: | ---: |
-| Before this fit: 958, 630, 37, 312, 21 | 1.29 | 1.44 | 1.24 |
-| These: 958, 428, 21, 235, 21 | 0.91 | 1.02 | 1.00 |
-| Fitted on the second workload only | 0.89 | 1.00 | 1.00 |
-| Fitted on `cli/cli` only | 1.00 | 1.12 | |
-
-Fitted on one profile and read on the other, the weights are 11% and 12% off. That
-is the error of these terms on a workload other than the one the weights were
-fitted to.
-
-**Charging each map by its layout was tried and not taken.** The estimate reports
-the length of each of the 24 maps, so each could be charged by
-`heapmodel.MapLayout.Bytes` at its length, with weights fitted to what the layouts
-leave. Over the same terms, class slots and digests, it counts `cli/cli` at 0.96 and
-the second workload at 1.01 when fitted on both. Fitted on one profile and read on the
-other it is 5% off in both directions (0.95 on `cli/cli` fitted on the second
-workload, 1.05 on the second workload fitted on `cli/cli`), against 11% and 12% for the
-fixed weights, so it generalises better. The bytes that remain for a unit when the
-layouts of its maps are taken off are:
-
-| Remainder for each | `cli/cli` | Second workload |
-| --- | ---: | ---: |
-| term | 274 | 231 |
-| class slot | 28 | 20 |
-| digest | 112 | 118 |
-
-It was not taken for three reasons. The gain is small: on `cli/cli`, the fixed
-weights leave 9.7 MiB of those fields uncounted and the layouts 4.3 MiB, which is 5.4 MiB
-(0.5% of a 1 GiB estimate), and fitted on one profile and read on the other the
-difference is 6.3 MiB. The estimate would carry code that charges 24 maps by their
-layouts, with a slot size for each map type that has to change whenever the map's
-key or value type does, and the prune's simulation (`metadataDirectResultBytes`),
-which prices what a prune frees by per-unit weights, would no longer match it:
-a layout charge falls only when a map's length crosses a table bracket, and a rebuild
-keeps the length, so it does not change at a rebuild. And it does not count the slack
-that sessions ending leave in the maps between prunes, 17.8 MiB on the second workload,
-which is the same order as what it gains.
-
-The layout does not explain why a term holds 22% more in `cli/cli` than in the second
-workload, 506 against 415 bytes. The model gives each of the term maps 256 tables in
-both workloads (the `cli/cli` profile shows 256 in each; the second workload's does not
-separate `egraphTerms`, `termInputProvenance` or `egraphTermsByTermDigest.one`, so 256
-is the model's figure there), the layouts charge them alike, and the remainders still
-differ by 19% (274 against 231). What does differ between the workloads is the number
-of keys of the class-keyed indexes that hold several members, each of which takes a
-set: `inputEqClassToTerms` holds 12,296 for 128,252 terms (9.6%) in `cli/cli` and 7,803
-for 175,019 (4.5%) in the second workload. The bytes of those sets were not measured, so
-that is a reading and not a finding.
+**The estimate counts rows and not the e-graph's own memory,** which `Graph.Stats`
+also has. The e-graph keeps the pages that a prune empties. Counted by its memory,
+a prune would free only what is outside the e-graph, and the next one would start
+from the most the e-graph ever held. The next terms and digests take those free
+rows first, so they are room, and no prune can lower them.
 
 ### Map slack
 
-The profiles that the weights were fitted to hold more bytes in the maps of the
-graph than the model gives for their length, so the bytes that the weights were
-fitted to include that room. Three profiles of an engine that did not rebuild its
-maps gave the first fit, and are the table that follows; the two profiles of the
-refit are after it. A profile gives the tables of a map as the objects of
-the map's leaf (two for each table and two for the map), and `heapmodel.MapLayout.Bytes`
-gives the bytes that a length needs. The difference is the slack. Most maps have
-a length that is only bounded, by the number of results, class slots, digests or
-terms. A smaller length gives an equal or smaller modeled size, so the difference
-at the bound is a floor on the difference at the true length, summed over the
-maps where it is positive. `entriesByRecipe` has no such bound: its length is
-estimated as the key strings that the profile attributes to its field, which can
-be fewer than its entries when a key shares bytes that the profile attributes
-through another path, so its slack is an estimate. The one-member maps of
-`inputEqClassToTerms` and `outputEqClassToTerms` share a leaf that the profile does
-not divide, so they are compared together with two maps at the bound. At the
-three profiles of the first fit, the slack of the maps that the profile separates is:
-
-| Maps | Calibration | After a prune | After a prune, rebased |
-| --- | ---: | ---: | ---: |
-| keyed by results, bounded: `resultsByID`, the one-member maps of `resultOutputEqClasses` and `resultTerms`, `resultIndexedDigests` | 5.9 MiB | 11.8 MiB | 11.8 MiB |
-| keyed by digests, bounded: `egraphDigestToClass`, the one-member map of `egraphResultsByDigest` (separated only in the calibration and rebased profiles) | 0 | 6.7 MiB | 8.1 MiB |
-| keyed by class slots, bounded: `outputEqClassResults`, `eqClassToDigests` (not separated in the rebased profile), the two one-member maps of `inputEqClassToTerms` and `outputEqClassToTerms` together | 3.4 MiB | 0 | 2.3 MiB |
-| **floor** | 9.3 MiB | 18.4 MiB | 22.1 MiB |
-| `entriesByRecipe`, estimated | 1.7 MiB | 3.3 MiB | 3.3 MiB |
-| floor and estimate | 10.9 MiB | 21.8 MiB | 25.5 MiB |
-
-The floor is 8.0%, 7.6% and 8.7% of the graph and entry categories, and 2.2% of the
-live heap in the rebased profile; with the estimate it is 9.4%, 9.0% and 10.0%.
-The figures leave out what the profile does not separate: the maps of the terms
-(`egraphTerms`, `termInputProvenance` and `termResults` at some probes), the sets
-inside the maps, and the maps of the entries.
+A Go map keeps its tables when entries leave it, and one near the capacity of its
+tables can grow them when its entries are replaced at a steady length. So the maps
+beside the e-graph can hold more bytes than their length needs, and the profiles
+that gave a result's weight include that room. In the profile of the second
+workload, whose engine never pruned, `entriesByRecipe`, which the cache no longer
+has, held 3.33 MiB more than `heapmodel.MapLayout.Bytes` gives for its length, and
+`resultsByID` 2.26 MiB: 256 tables where the model gives 128. Its sessions had
+ended 640,964 results.
 
 Two measurements of a map of results to pointers show how a map can hold more
-tables than its length needs. The profiles do not record which of them, or what
-peak, gave the maps of any one profile their tables, and the engine of those profiles
-did not rebuild its maps:
+tables than its length needs:
 
 - **Removals.** A map grown to 150,000 entries with half of them deleted is
   2.26 MiB (16-byte slots), 3.33 MiB (24-byte slots) or 5.01 MiB (32-byte slots)
-  smaller when its entries are copied into a map made at their number. Those are
-  the savings of rebuilding these scratch maps.
+  smaller when its entries are copied into a map made at their number.
 - **Replacing entries at a steady length.** A map of 37,502 entries (65.4% of the
   split load of 64 tables) takes no more heap when each of its keys is deleted once
   and a new key inserted in its place, three times over. Maps of 45,875, 51,609 and
@@ -1836,31 +1764,7 @@ Copying a map into one made at its length takes 1.6 to 2.1 ms for a map of 75,00
 entries kept and 22 to 53 ms for 500,000, measured on a map alone. A prune that
 removed something does it for the maps that lost enough keys (the rebuild, above).
 
-The two profiles that the weights were refitted to were taken of an engine that
-rebuilds. The maps they separate hold this slack, in the same way (the tables the
-profile shows against the model's at the exact length that the engine reports for
-each map):
-
-| Profile | Slack in the maps it separates | Where |
-| --- | ---: | --- |
-| `cli/cli`, after a prune that rebuilt 18 maps | 4.7 MiB | `eqClassToDigests` and `termResults.one` 2.26 MiB each (256 tables held, 128 modeled), the `.many` maps of `inputEqClassToTerms` and `outputEqClassToTerms` 0.16 MiB |
-| the second workload, no prune | 17.8 MiB | `resultIndexedDigests` 5.01, `entriesByRecipe` 3.33, and 2.26 each for `resultsByID`, `resultOutputEqClasses.one`, `outputEqClassResults.one` and `resultTerms.one`, which hold 256 tables for 128 modeled |
-
-The `cli/cli` slack comes from the order of events. The rebuild copied
-`eqClassToDigests` at 126,123 entries and `termResults.one` at 133,281, and three test
-sessions ended after it. The maps lost 18,644 and 20,720 entries net (19,272 and
-21,348 keys deleted, some replaced by new ones) and hold 107,479 and 112,561. The
-results a running session holds are not removed by a prune, and leave the maps when
-the session ends, after the rebuild. Three maps are due at the next prune: these two,
-and `inputEqClassToTerms.many` (12,296 entries and 6,249 deleted keys model to 32 tables
-against 16). `outputEqClassToTerms.many` is not: 6,046 entries and 829 deleted keys
-model to 8 tables, as 6,046 does. The 0.16 MiB is measured for the leaf that the two
-`.many` maps share. The six maps that the profile does not separate are not due by
-the same rule. The second workload's slack is a limit: its sessions ended
-640,964 results and no prune ran, so no rebuild did, and the cache keeps the tables
-that the results had at their peak. The slack of the maps that the profile does not
-separate, or separates only in part (for example `persistedEdgesByResult`, which shows
-11 of 128 tables), is not in these figures.
+### The estimate against the heap in tests
 
 The three populations of the whole-cache test are a check on the weights and not
 a fit: the estimate of each is between 0.8 and 1.4 of its heap
@@ -1883,9 +1787,9 @@ than its budget, and one far above it prunes what it could keep.
 | `TestMemoryBytesTracksTheHeapOfTheEnginesMetadata` (`internal/fastbolt`, read back after it is built) | 1.00 |
 | `TestMemoryBytesTracksTheHeapOfALoadedManager` (`engine/snapshots`) | 0.94 |
 | `TestMetadataEstimateTracksTheHeapOfMixedCalls` (30,000 calls, the whole estimate) | 0.97 |
-| `TestMetadataEstimateTracksTheHeapOfAWholeCacheBeforeAndAfterAPrune` (`core`), light scalars | 1.10, 1.06 after a prune |
-| ... heavy containers with snapshots | 1.10, 1.03 after a prune |
-| ... a mix of both | 1.12, 1.04 after a prune |
+| `TestMetadataEstimateTracksTheHeapOfAWholeCacheBeforeAndAfterAPrune` (`core`), light scalars | 1.03, 0.90 after a prune |
+| ... heavy containers with snapshots | 1.09, 1.03 after a prune |
+| ... a mix of both | 1.05, 0.91 after a prune |
 
 The test of mixed calls builds calls with a receiver, arguments of five kinds
 and extra digests on a real cache, and the last three rows come from one test
@@ -1899,7 +1803,8 @@ live heap before and after a prune that removes about half, which also collects
 half of the snapshots. Each population must be between 0.8 and 1.4 before and
 after. It checks that the external bytes fall with the collected snapshots. After
 the prune the ratio is lower in each population, because the estimate falls with
-the results removed and the heap falls by less. The test takes about 0.3 s.
+the results removed and the heap falls by less: the e-graph keeps the rows that the
+prune frees. The test takes about 0.3 s.
 
 The test leaves out what only the engine has: results that own snapshot links
 (so a prune's proration among owners is tested on its own), overlay mounts and
@@ -1907,10 +1812,11 @@ the records of pulled content, and the engine's own layout of the metadata
 database. Whether the whole estimate follows the heap of a real workload is
 measured on the engine itself, by comparing the `afterPruneEstimatedBytes` and
 the external bytes of its `dagql metadata prune finished` record with the live
-heap in a heap profile taken after the prune. The record carries every term of
-the estimate, before the prune and after it (results, terms, class slots, digests,
-edges, offer owner bytes, payload bytes, frame bytes, state bytes and external bytes), so the estimate
-under any weights can be worked out from the records.
+heap in a heap profile taken after the prune. The record carries the
+estimate and its counts of results, terms, class slots, digests and edges, before the
+prune and after it. So the estimate under other weights is the one recorded, plus
+each count times the change of its weight. The record also has the bytes that the
+estimate adds to those, but for the read index's.
 
 ### Earlier Benchmarks
 

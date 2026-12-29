@@ -30,7 +30,7 @@ func (s *querySchema) Install(srv *dagql.Server) {
 		// JSON and written to a core.File. This is currently used internally for calling
 		// module SDKs and is thus hidden the same way the rest of introspection is hidden
 		// (via the magic __ prefix).
-		dagql.NodeFunc("__schemaJSONFile", s.schemaJSONFile).
+		dagql.NodeFunc("__schemaJSONFile", s.schemaJSONFile).FollowsFromInputs().
 			// The JSON includes __schemaVersion, so keep results distinct per view
 			// even when the visible schema AST is otherwise identical.
 			View(AllVersion).
@@ -43,7 +43,7 @@ func (s *querySchema) Install(srv *dagql.Server) {
 				dagql.Arg("hiddenFields").Doc("Fields to hide from the schema JSON file, formatted as Type.field."),
 				dagql.Arg("sourceMapGitBases").Doc("Modules loaded from git, whose @sourceMap directives get a link to their files in the schema JSON file, each as the module's name, the repository's URL and the commit, separated by tabs."),
 			),
-		dagql.NodeFunc("_remoteGitMirror", s.remoteGitMirror).
+		dagql.NodeFunc("_remoteGitMirror", s.remoteGitMirror).FollowsFromInputs().
 			View(AfterVersion("v0.21.0")).
 			IsPersistable().
 			Doc(`(Internal-only) Returns the persistent bare git mirror for a remote URL.`).
@@ -51,7 +51,7 @@ func (s *querySchema) Install(srv *dagql.Server) {
 				dagql.Arg("remoteURL").Doc("Normalized remote repository URL."),
 				dagql.Arg("blobless").View(AfterVersion("v1.0.0-beta.26")).Doc("A separate partial clone of the remote, holding only the file contents asked for."),
 			),
-		dagql.NodeFunc("_clientFilesyncMirror", s.clientFilesyncMirror).
+		dagql.NodeFunc("_clientFilesyncMirror", s.clientFilesyncMirror).FollowsFromInputs().
 			View(AfterVersion("v0.21.0")).
 			IsPersistable().
 			Doc(`(Internal-only) Returns the persistent filesync mirror for a stable client and drive.`).

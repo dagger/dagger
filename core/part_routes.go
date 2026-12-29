@@ -238,6 +238,7 @@ func (router *partRouter) route(demand dagql.PartKey, withWriteSet bool) (dagql.
 		}
 		if demand != ContainerPartMetadata && !p.Metadata.Consumed {
 			route.NeedsMetadata = true
+			route.Copies = router.copiesBeforeMetadata(field, demand)
 			return route, nil
 		}
 		demanded := router.partGroups(demand)
@@ -248,6 +249,11 @@ func (router *partRouter) route(demand dagql.PartKey, withWriteSet bool) (dagql.
 			return route, fmt.Errorf("Container lazy: part maps to %d groups", len(demanded.groups))
 		}
 		route.Group.Group = demanded.groups[0]
+		recipe, err := router.containerRecipeRoute()
+		if err != nil {
+			return route, err
+		}
+		route.Copies = !containerGroupRunsStep(containerRecipeWritesSnapshots(field, recipe), route.Group.Group)
 		if demand == ContainerPartMetadata {
 			add(demand)
 			return route, nil
@@ -315,6 +321,19 @@ func (router *partRouter) partGroups(part dagql.PartKey) containerPartGroups {
 	}
 	router.groups[part] = mapped
 	return mapped
+}
+
+// copiesBeforeMetadata reports whether field's step only copies part, in a
+// record whose metadata hasn't run. Such a record holds the parent's mounts,
+// which the step hasn't changed yet. A cache may only ever get this record of
+// the container, and it learns from it which parts the step makes.
+func (router *partRouter) copiesBeforeMetadata(field string, part dagql.PartKey) bool {
+	mapped := router.partGroups(part)
+	if mapped.err != nil || len(mapped.groups) != 1 {
+		return false
+	}
+	recipe, err := router.containerRecipeRoute()
+	return err == nil && !containerGroupRunsStep(containerRecipeWritesSnapshots(field, recipe), mapped.groups[0])
 }
 
 // writeSetError returns the first error mapping a Container part to its
@@ -404,6 +423,22 @@ func decodeContainerRecipeRoute(field string, raw json.RawMessage) (containerRec
 		route.path = p.LinkPath
 	}
 	return route, nil
+}
+
+// containerRecipeWritesSnapshots reports whether the recorded operation's step
+// writes snapshot parts (containerSnapshotWriter): it is one of the fields
+// containerRecipeGroups doesn't map as a change of metadata alone.
+func containerRecipeWritesSnapshots(field string, route containerRecipeRoute) bool {
+	switch field {
+	case "withExec":
+		return !route.volatileCacheHit
+	case "from", "withRootfs",
+		"withMountedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat",
+		"withDirectory", "withFile", "withNewFile", "withoutDirectory", "withoutFile", "withoutFiles", "withSymlink":
+		return true
+	default:
+		return false
+	}
 }
 
 func containerRecipeGroups(field string, route containerRecipeRoute, ctr *Container, parts []dagql.PartKey) ([]dagql.LazyGroupKey, error) {

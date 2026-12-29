@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -52,28 +54,70 @@ func TestRemoteCacheAdapterMergesABundle(t *testing.T) {
 		bundle = exp.Bundle
 		return nil
 	}))
-	require.Len(t, bundle.Values, 1)
+	require.Len(t, bundle.Rows, 1)
 
 	target := newGCTestCache(t)
 	adapter := newTestRemoteCacheAdapter(t, target)
-	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge{Bundle: bundle}, nil)
+	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(bundle)}, nil)
 	require.NoError(t, err)
 	require.Equal(t, target.Identity().Generation, merged.Generation)
 	require.NotZero(t, merged.EngineTime)
 	require.Len(t, merged.Values, 1)
 	value := merged.Values[0]
-	require.Equal(t, bundle.Values[0].Ordinal, value.Ordinal)
+	require.Equal(t, bundle.Rows[0].Ordinal, value.Ordinal)
 	require.NotZero(t, value.Number)
 	require.NotNil(t, value.Deps)
 	require.NotNil(t, value.Complete)
 	require.NotNil(t, value.Offered)
 	require.Equal(t, []protocol.RetainedRoot{{Ordinal: bundle.Roots[0].Ordinal, ExpiresAtUnix: bundle.Roots[0].ExpiresAtUnix}}, merged.Retained)
 	require.Empty(t, merged.Skipped)
+}
 
-	// The identity the integration says in hello is the cache's.
-	cacheID, generation := adapter.CacheIdentity()
-	require.Equal(t, target.Identity().ID, cacheID)
-	require.Equal(t, target.Identity().Generation, generation)
+// The identity the integration says in hello is the cache's, with its pool. A
+// cache without persistence has no identity, and says none.
+func TestRemoteCacheAdapterSaysTheCachesPool(t *testing.T) {
+	t.Parallel()
+	cache, err := dagql.NewCache(t.Context(), filepath.Join(t.TempDir(), "cache.db"), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+	require.NotEmpty(t, cache.Identity().ID)
+
+	cacheID, generation := newTestRemoteCacheAdapter(t, cache).CacheIdentity()
+	require.Equal(t, reportedID(cache), cacheID)
+	require.Equal(t, uint64(1), generation)
+	// What the cache itself keys on stays the ID alone.
+	input, err := dagql.PerEngineCacheInput.Resolver(dagql.ContextWithCache(t.Context(), cache), nil)
+	require.NoError(t, err)
+	require.Equal(t, dagql.NewString(cache.Identity().ID), input)
+
+	cacheID, generation = newTestRemoteCacheAdapter(t, newGCTestCache(t)).CacheIdentity()
+	require.Empty(t, cacheID)
+	require.Zero(t, generation)
+}
+
+// The reply to a merge gives the V of an entry that may not hold the value of the row that
+// landed on it, also where the V is only the recipe digest of the entry's call, which the
+// engine leaves out elsewhere. An entry that is unbound has none, and one that holds the
+// row's value needs none.
+func TestMergedReplyNamesWhatEachRowLandedOn(t *testing.T) {
+	t.Parallel()
+	v, was := digest.FromString("v"), digest.FromString("was")
+	adopted := []dagql.Adoption{{Number: 4, Value: v, Was: was}}
+	reply := mergedReply(dagql.MergeReply{
+		Values: []dagql.MergedValue{
+			{Ordinal: 1, Number: 1},
+			{Ordinal: 2, Number: 2, Other: true, V: v},
+			{Ordinal: 3, Number: 3, Other: true, Name: dagql.RowName{EntryName: protocol.EntryName{Unbound: true}}},
+			{Ordinal: 4, Number: 4, Other: true, V: v, Name: dagql.RowName{EntryName: protocol.EntryName{Value: v, Was: was}}},
+		},
+		Adopted: adopted,
+	})
+	names := map[uint64]protocol.EntryName{}
+	for _, value := range reply.Values {
+		names[value.Number] = value.EntryName
+	}
+	require.Equal(t, map[uint64]protocol.EntryName{1: {}, 2: {Value: v}, 3: {Unbound: true}, 4: {Value: v, Was: was}}, names)
+	require.Equal(t, adopted, reply.Adopted)
 }
 
 // The rows a committed merge from the service lands on become known to the
@@ -92,7 +136,7 @@ func TestRemoteCacheAdapterKnowsTheRowsAMergeLands(t *testing.T) {
 	target := newGCTestCache(t)
 	adapter := newTestRemoteCacheAdapter(t, target)
 	known := dagql.NewKnownRows()
-	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge{Bundle: bundle}, known)
+	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(bundle)}, known)
 	require.NoError(t, err)
 	require.Len(t, merged.Values, 1)
 	number := merged.Values[0].Number
@@ -107,7 +151,7 @@ func TestRemoteCacheAdapterKnowsTheRowsAMergeLands(t *testing.T) {
 	require.Equal(t, []uint64{number}, exp.Rows.Held, "an export sends it as a held row")
 
 	other := newTestRemoteCacheAdapter(t, newGCTestCache(t))
-	_, err = other.Merge(t.Context(), 1, protocol.Merge{Bundle: bundle}, nil)
+	_, err = other.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(bundle)}, nil)
 	require.NoError(t, err)
 }
 
@@ -136,7 +180,7 @@ func TestRemoteCacheAdapterKnowsAnImageEntryAMergeKeeps(t *testing.T) {
 	require.Equal(t, shipped, entryNumber(t, hit))
 
 	known := dagql.NewKnownRows()
-	merged, err := e.adapter.Merge(e.ctx, 1, protocol.Merge{Bundle: records}, known)
+	merged, err := e.adapter.Merge(e.ctx, 1, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(records)}, known)
 	require.NoError(t, err)
 	require.Len(t, merged.Values, 1)
 	require.Equal(t, shipped, merged.Values[0].Number, "the service's record landed on the image's entry")
@@ -171,7 +215,7 @@ func TestRemoteCacheAdapterMergeLogsItsClock(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge{Bundle: bundle}, nil)
+	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(bundle)}, nil)
 	require.NoError(t, err)
 
 	var lines []map[string]any
@@ -208,7 +252,7 @@ func TestRemoteCacheAdapterAnswersACommittedMergeDespiteAReleaseError(t *testing
 			},
 		}, errors.New("release failed")
 	}
-	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge{}, nil)
+	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{}, nil)
 	require.NoError(t, err, "a committed merge is answered merged")
 	require.Equal(t, protocol.Merged{
 		Generation: 4,
@@ -229,9 +273,9 @@ func TestRemoteCacheAdapterMergeNamesItsRoute(t *testing.T) {
 		got = append(got, source)
 		return dagql.MergeReply{}, errors.New("refused")
 	}
-	_, err := adapter.Merge(t.Context(), 21, protocol.Merge{}, nil)
+	_, err := adapter.Merge(t.Context(), 21, protocol.Merge[dagql.PersistedRecord]{}, nil)
 	require.Error(t, err)
-	_, err = adapter.Merge(t.Context(), 22, protocol.Merge{Lookup: 5}, nil)
+	_, err = adapter.Merge(t.Context(), 22, protocol.Merge[dagql.PersistedRecord]{Lookup: 5}, nil)
 	require.Error(t, err)
 	require.Equal(t, []dagql.MergeSource{
 		{Route: dagql.MergeRouteDeferred, Merge: 21},
@@ -246,7 +290,7 @@ func TestRemoteCacheAdapterAnswersAStaleMerge(t *testing.T) {
 	adapter.mergeValues = func(context.Context, dagql.ValueBundle, dagql.MergeSource) (dagql.MergeReply, error) {
 		return dagql.MergeReply{Generation: 4, EngineTimeUnixNano: 42, Stale: []dagql.TransferOrdinal{2, 5}}, nil
 	}
-	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge{}, nil)
+	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{}, nil)
 	require.NoError(t, err, "a stale merge is answered merged")
 	require.Equal(t, protocol.Merged{
 		Generation: 4,
@@ -263,7 +307,7 @@ func TestRemoteCacheAdapterMergeRefused(t *testing.T) {
 	adapter.mergeValues = func(context.Context, dagql.ValueBundle, dagql.MergeSource) (dagql.MergeReply, error) {
 		return dagql.MergeReply{}, errors.New("the bundle would close a cycle")
 	}
-	_, err := adapter.Merge(t.Context(), 1, protocol.Merge{}, nil)
+	_, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{}, nil)
 	require.ErrorContains(t, err, "cycle")
 }
 
@@ -272,41 +316,41 @@ func TestRemoteCacheAdapterMergeRefused(t *testing.T) {
 // wait for each other.
 func TestRemoteCacheAdapterLookupMergesGoFirst(t *testing.T) {
 	adapter := newTestRemoteCacheAdapter(t, newGCTestCache(t))
-	const lookupVersion, placementVersion = 1, 2
-	entered := make(chan int, 4)
-	release := map[int]chan struct{}{lookupVersion: make(chan struct{}), placementVersion: make(chan struct{})}
+	const lookupStore, placementStore = "lookup", "placement"
+	entered := make(chan string, 4)
+	release := map[string]chan struct{}{lookupStore: make(chan struct{}), placementStore: make(chan struct{})}
 	adapter.mergeValues = func(_ context.Context, bundle dagql.ValueBundle, _ dagql.MergeSource) (dagql.MergeReply, error) {
-		entered <- bundle.Version
-		<-release[bundle.Version]
+		entered <- bundle.Store
+		<-release[bundle.Store]
 		return dagql.MergeReply{}, errors.New("refused")
 	}
-	merge := func(ctx context.Context, id, lookup uint64, version int) <-chan error {
+	merge := func(ctx context.Context, id, lookup uint64, store string) <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			_, err := adapter.Merge(ctx, id, protocol.Merge{Bundle: dagql.ValueBundle{Version: version}, Lookup: lookup}, nil)
+			_, err := adapter.Merge(ctx, id, protocol.Merge[dagql.PersistedRecord]{Bundle: dagql.ValueBundle{Store: store}, Lookup: lookup}, nil)
 			done <- err
 		}()
 		return done
 	}
-	lookup := merge(t.Context(), 10, 3, lookupVersion)
-	require.Equal(t, lookupVersion, <-entered)
-	placement := merge(t.Context(), 11, 0, placementVersion)
+	lookup := merge(t.Context(), 10, 3, lookupStore)
+	require.Equal(t, lookupStore, <-entered)
+	placement := merge(t.Context(), 11, 0, placementStore)
 	canceledCtx, cancel := context.WithCancel(t.Context())
-	canceled := merge(canceledCtx, 12, 0, placementVersion)
+	canceled := merge(canceledCtx, 12, 0, placementStore)
 	select {
 	case v := <-entered:
-		t.Fatalf("merge %d went while a lookup's merge was in progress", v)
+		t.Fatalf("a %s merge went while a lookup's merge was in progress", v)
 	case <-time.After(100 * time.Millisecond):
 	}
 	cancel()
 	require.ErrorIs(t, <-canceled, context.Canceled, "a waiting merge ends with its context")
 
-	close(release[lookupVersion])
+	close(release[lookupStore])
 	require.ErrorContains(t, <-lookup, "refused")
-	require.Equal(t, placementVersion, <-entered)
-	second := merge(t.Context(), 13, 0, placementVersion)
-	require.Equal(t, placementVersion, <-entered, "placement merges don't wait for each other")
-	close(release[placementVersion])
+	require.Equal(t, placementStore, <-entered)
+	second := merge(t.Context(), 13, 0, placementStore)
+	require.Equal(t, placementStore, <-entered, "placement merges don't wait for each other")
+	close(release[placementStore])
 	require.ErrorContains(t, <-placement, "refused")
 	require.ErrorContains(t, <-second, "refused")
 }
@@ -372,8 +416,8 @@ func TestRemoteCacheAdapterRestoreNamesAStaleRow(t *testing.T) {
 	part := export(second)
 	require.Equal(t, []uint64{entryNumber(t, shared)}, part.Rows.Held, "the part holds the row its known set knows")
 	var held dagql.TransferredValue
-	for _, value := range part.Bundle.Values {
-		if value.Held != "" {
+	for _, value := range part.Bundle.Rows {
+		if value.Held != nil {
 			held = value
 		}
 	}
@@ -381,16 +425,17 @@ func TestRemoteCacheAdapterRestoreNamesAStaleRow(t *testing.T) {
 
 	// An engine that never had the shared row refuses the part.
 	target := newTestRemoteCacheAdapter(t, newGCTestCache(t))
-	checked, err := target.CheckRestorePart(*part.Bundle)
+	bundle := protocoltest.Download(*part.Bundle)
+	checked, err := target.CheckRestorePart(bundle)
 	require.NoError(t, err)
-	reply, _, err := target.RestorePart(t.Context(), *part.Bundle, checked, nil, dagql.NewKnownRows(), "")
+	reply, _, err := target.RestorePart(t.Context(), bundle, checked, nil, dagql.NewKnownRows(), "")
 	var refused *remotecache.RefusedError
 	require.ErrorAs(t, err, &refused, "a part refused whole commits nothing, which its restore goes on past")
 	require.False(t, reply.Committed)
 	require.Positive(t, reply.Prepare, "the refused part's preparation took time, which its file's total counts")
 	require.Positive(t, reply.Commit, "and so did the commit that found its row stale")
 	require.ErrorContains(t, err, "1 held rows are stale")
-	require.ErrorContains(t, err, fmt.Sprintf("row %d, recipe %s: no entry", held.Ordinal, held.Held))
+	require.ErrorContains(t, err, fmt.Sprintf("row %d, value %s: no entry", held.Ordinal, held.Held.V))
 }
 
 // A restore's part refused for stale held rows names the first few and counts
@@ -401,7 +446,7 @@ func TestRemoteCacheAdapterRestoreBoundsTheStaleRowsItNames(t *testing.T) {
 	reply := dagql.MergeReply{}
 	for i := range 5 {
 		ordinal := dagql.TransferOrdinal(10 + i)
-		part.Values = append(part.Values, dagql.TransferredValue{Ordinal: ordinal, Held: digest.FromString(fmt.Sprintf("recipe-%d", i))})
+		part.Rows = append(part.Rows, dagql.TransferredValue{Ordinal: ordinal, Held: &dagql.HeldRow{V: digest.FromString(fmt.Sprintf("value-%d", i))}})
 		reply.Stale = append(reply.Stale, ordinal)
 		reply.StaleWhy = append(reply.StaleWhy, fmt.Sprintf("why-%d", i))
 	}
@@ -409,8 +454,8 @@ func TestRemoteCacheAdapterRestoreBoundsTheStaleRowsItNames(t *testing.T) {
 		return reply, nil
 	}
 	_, _, err := adapter.RestorePart(t.Context(), part, nil, nil, nil, "")
-	require.EqualError(t, err, fmt.Sprintf("5 held rows are stale: row 10, recipe %s: why-0; row 11, recipe %s: why-1; row 12, recipe %s: why-2; and 2 more",
-		part.Values[0].Held, part.Values[1].Held, part.Values[2].Held))
+	require.EqualError(t, err, fmt.Sprintf("5 held rows are stale: row 10, value %s: why-0; row 11, value %s: why-1; row 12, value %s: why-2; and 2 more",
+		part.Rows[0].Held.V, part.Rows[1].Held.V, part.Rows[2].Held.V))
 }
 
 // A restore's part waits behind a merge that answers a lookup, as a
@@ -430,7 +475,7 @@ func TestRemoteCacheAdapterRestoreWaitsForLookupMerges(t *testing.T) {
 	}
 	lookup := make(chan error, 1)
 	go func() {
-		_, err := adapter.Merge(t.Context(), 1, protocol.Merge{Lookup: 2}, nil)
+		_, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{Lookup: 2}, nil)
 		lookup <- err
 	}()
 	require.Equal(t, "lookup", <-entered)
@@ -549,7 +594,7 @@ func (e *adapterTestEngine) publishLazyFile(t *testing.T, name string, receiver 
 	t.Helper()
 	file := &core.File{File: new(core.LazyAccessor[string, *core.File]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.File]), Platform: adapterTestPlatform, Lazy: lazy}
 	file.SetPath("/pending")
-	call := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: name, Type: dagql.NewResultCallType(file.Type())}
+	call := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: name, Type: dagql.NewResultCallType(file.Type()), FollowsFromInputs: true}
 	if receiver != nil {
 		call.Receiver = &dagql.ResultCallRef{ResultID: entryNumber(t, receiver)}
 	}
@@ -625,9 +670,9 @@ const goneNumber = 1 << 40
 func bundleRoots(bundle *dagql.ValueBundle) []uint64 {
 	var roots []uint64
 	for _, root := range bundle.Roots {
-		for _, value := range bundle.Values {
+		for _, value := range bundle.Rows {
 			if value.Ordinal == root.Ordinal {
-				roots = append(roots, value.SenderNumber)
+				roots = append(roots, value.Number)
 			}
 		}
 	}
@@ -699,9 +744,9 @@ func TestRemoteCacheAdapterExportHoldsKnownRows(t *testing.T) {
 	exp = export(protocol.Export{Roots: []uint64{entryNumber(t, second)}}, known)
 	require.Equal(t, []uint64{entryNumber(t, core)}, exp.Rows.Held)
 	var held []uint64
-	for _, value := range exp.Bundle.Values {
-		if value.Held != "" {
-			held = append(held, value.SenderNumber)
+	for _, value := range exp.Bundle.Rows {
+		if value.Held != nil {
+			held = append(held, value.Number)
 		}
 	}
 	require.Equal(t, []uint64{entryNumber(t, core)}, held)
@@ -922,7 +967,7 @@ func TestExportLogAttrs(t *testing.T) {
 func TestExportLogAttrsPhases(t *testing.T) {
 	local := exportCapture{hold: time.Millisecond}
 	values := &dagql.ExportedValues{
-		Bundle:           dagql.ValueBundle{Values: make([]dagql.TransferredValue, 3)},
+		Bundle:           dagql.ValueBundle{Rows: make([]dagql.TransferredValue, 3)},
 		Rows:             dagql.ExportedRows{Held: []uint64{4, 5}},
 		ChainTime:        time.Second,
 		CopiedRows:       14,
@@ -936,8 +981,8 @@ func TestExportLogAttrsPhases(t *testing.T) {
 	carried := &dagql.ResultCallContentPreferred{Recipe: digest.FromString("recipe"), Digest: digest.FromString("named")}
 	carriedJSON, err := json.Marshal(carried)
 	require.NoError(t, err)
-	values.Bundle.Values[0].Record.Call = &dagql.ResultCall{Field: "service", Type: &dagql.ResultCallType{NamedType: "Service"}, ContentPreferred: carried}
-	values.Bundle.Values[1].Record.Call = &dagql.ResultCall{Field: "service", Type: &dagql.ResultCallType{NamedType: "Service"}}
+	values.Bundle.Rows[0].Record.Call = &dagql.ResultCall{Field: "service", Type: &dagql.ResultCallType{NamedType: "Service"}, ContentPreferred: carried}
+	values.Bundle.Rows[1].Record.Call = &dagql.ResultCall{Field: "service", Type: &dagql.ResultCallType{NamedType: "Service"}}
 	want := []any{
 		"chains", time.Second,
 		"hold", time.Millisecond,
@@ -1047,7 +1092,7 @@ func TestExportLogAttrsPhases(t *testing.T) {
 func TestOfferLogAttrs(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	l1, l2 := digest.FromString("lower"), digest.FromString("upper")
-	offer := dagql.PersistedPartOffer{
+	offer := protocol.PartOffer{
 		Address: dagql.PersistedPartAddress{OutputPath: dagql.PersistedRefPath{}.Field("items").Index(0), Part: "fs"},
 		Chain: dagql.OfferedChain{
 			Layers: []bkcache.ExportLayer{{Descriptor: ocispecs.Descriptor{Digest: l1, Size: 10}}, {Descriptor: ocispecs.Descriptor{Digest: l2, Size: 32}}},
@@ -1088,7 +1133,7 @@ func TestOfferLogAttrs(t *testing.T) {
 	expired.Chain.Addresses = map[digest.Digest]dagql.BlobAddress{l1: {URL: "https://blobs.example/lower", ExpiresAtUnix: now.Unix() - 5}}
 	m = logAttrs(offerLogAttrs(5, expired, disposition, protocol.OfferAccepted, 0, now))
 	require.Negative(t, m["expires_in"].(time.Duration))
-	m = logAttrs(offerLogAttrs(5, dagql.PersistedPartOffer{}, disposition, protocol.OfferAccepted, 0, now))
+	m = logAttrs(offerLogAttrs(5, protocol.PartOffer{}, disposition, protocol.OfferAccepted, 0, now))
 	require.Equal(t, time.Duration(0), m["expires_in"], "no address expires")
 }
 
@@ -1107,15 +1152,15 @@ func requireBusySkip(t *testing.T, root uint64, skip protocol.SkippedRoot) {
 // sent in full depending on it. A held row only a held row depends on is
 // one of them: the held row above it stands for its closure.
 func TestExportLogCountsHeldRowsNothingStandsOn(t *testing.T) {
-	held := func(ordinal dagql.TransferOrdinal, deps ...uint64) dagql.TransferredValue {
-		return dagql.TransferredValue{Ordinal: ordinal, SenderNumber: uint64(ordinal), Held: digest.FromString(fmt.Sprint(ordinal)), DependencyIDs: deps}
+	held := func(ordinal dagql.TransferOrdinal, deps ...dagql.TransferOrdinal) dagql.TransferredValue {
+		return dagql.TransferredValue{Ordinal: ordinal, Number: uint64(ordinal), Held: &dagql.HeldRow{V: digest.FromString(fmt.Sprint(ordinal))}, Deps: deps}
 	}
 	values := &dagql.ExportedValues{
 		Bundle: dagql.ValueBundle{
 			Roots: []dagql.TransferredRoot{{Ordinal: 1}, {Ordinal: 8}},
-			Values: []dagql.TransferredValue{
+			Rows: []dagql.TransferredValue{
 				// Sent in full, on two held rows.
-				{Ordinal: 1, SenderNumber: 1, DependencyIDs: []uint64{2, 3}},
+				{Ordinal: 1, Number: 1, Deps: []dagql.TransferOrdinal{2, 3}},
 				held(2),
 				// An output is on it, and it keeps its link to the row below.
 				held(3, 4),
@@ -1134,7 +1179,7 @@ func TestExportLogCountsHeldRowsNothingStandsOn(t *testing.T) {
 				Ordinal: 3,
 				Address: dagql.PersistedPartAddress{Part: "snapshot"},
 				State:   "completed",
-				Value:   &dagql.SnapshotValue{Kind: "directory", Services: []dagql.TransferredServiceBinding{{ServiceResultID: 6}}},
+				Value:   &protocol.PartValue{Kind: "directory", Services: []uint64{6}},
 				Owner:   &dagql.PersistedOfferOwner{DependencyIDs: []uint64{5}},
 			}},
 		},
@@ -1163,18 +1208,18 @@ func BenchmarkCountHeldUnneeded(b *testing.B) {
 	const n = 50_000
 	bundle := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 1}}}
 	for i := 1; i <= n; i++ {
-		value := dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i), SenderNumber: uint64(i)}
+		value := dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i), Number: uint64(i)}
 		switch i {
 		case 1:
 			value.Record.Call = &dagql.ResultCall{Field: "root", Type: &dagql.ResultCallType{NamedType: "Directory"}}
-			value.DependencyIDs = []uint64{2}
+			value.Deps = []dagql.TransferOrdinal{2}
 		default:
-			value.Held = digest.FromString(fmt.Sprint(i))
+			value.Held = &dagql.HeldRow{V: digest.FromString(fmt.Sprint(i))}
 			if i < n {
-				value.DependencyIDs = []uint64{uint64(i + 1)}
+				value.Deps = []dagql.TransferOrdinal{dagql.TransferOrdinal(i + 1)}
 			}
 		}
-		bundle.Values = append(bundle.Values, value)
+		bundle.Rows = append(bundle.Rows, value)
 	}
 	for i := 2; i <= n; i += 100 {
 		bundle.Outputs = append(bundle.Outputs, dagql.TransferredOutput{Ordinal: dagql.TransferOrdinal(i), Address: dagql.PersistedPartAddress{Part: "snapshot"}, State: "pending"})
@@ -1189,7 +1234,7 @@ func BenchmarkCountHeldUnneeded(b *testing.B) {
 	})
 	b.Run("content_preferred", func(b *testing.B) {
 		for range b.N {
-			_ = countCarriedContentPreferred(bundle.Values)
+			_ = countCarriedContentPreferred(bundle.Rows)
 		}
 		b.ReportMetric(float64(b.Elapsed())/float64(b.N)/n, "ns/row")
 	})
@@ -1222,7 +1267,8 @@ func TestRemoteCacheAdapterExportWithNoSurvivingRoot(t *testing.T) {
 }
 
 // Offers go to entries by number: a pending part accepts its offer, a
-// complete one is already complete, and a missing number is gone. An item
+// complete one is already complete, a missing number is gone, and a part whose
+// value the engine can't read is refused alone. An item
 // carries its entry's replacement count and dependencies.
 func TestRemoteCacheAdapterOfferParts(t *testing.T) {
 	e := newAdapterTestEngine(t)
@@ -1239,20 +1285,26 @@ func TestRemoteCacheAdapterOfferParts(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, chain.Release(context.Background())) })
 	spec := adapterTestPlatform.Spec()
 	offer := protocol.CloudPart{
-		Offer:       dagql.PersistedPartOffer{Address: snapshotPart, Value: dagql.SnapshotValue{Kind: "file", Path: "/offered.txt", Platform: &spec}, Chain: dagql.OfferedChain{Layers: chain.Layers, RenewalKey: "7/snapshot"}},
+		Offer:       dagql.WirePartOffer(dagql.PersistedPartOffer{Address: snapshotPart, Value: dagql.SnapshotValue{Kind: "file", Path: "/offered.txt", Platform: &spec}, Chain: dagql.OfferedChain{Layers: chain.Layers, RenewalKey: "7/snapshot"}}),
 		CloudNumber: 7,
 	}
+	unread := offer
+	unread.Offer.Value.Record = json.RawMessage(`{"path":7}`)
 	logs := &lockedLog{}
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	offered, err := e.adapter.OfferParts(e.ctx, protocol.Offer{Items: []protocol.OfferItem{
+		{Number: entryNumber(t, pending), Offers: []protocol.CloudPart{unread}},
 		{Number: entryNumber(t, pending), Offers: []protocol.CloudPart{offer}},
 		{Number: entryNumber(t, complete), Offers: []protocol.CloudPart{offer}},
 		{Number: goneNumber, Offers: []protocol.CloudPart{offer}},
 	}})
 	require.NoError(t, err)
+	require.Contains(t, offered.Items[0].Parts[0].Message, "part value's record")
+	offered.Items[0].Parts[0].Message = ""
 	require.Equal(t, protocol.Offered{Items: []protocol.OfferedItem{
+		{Number: entryNumber(t, pending), Replacements: state.Replacements, Deps: state.Deps, Parts: []protocol.OfferedPart{{Address: snapshotPart, Outcome: protocol.OfferInvalid}}},
 		{Number: entryNumber(t, pending), Replacements: state.Replacements, Deps: state.Deps, Parts: []protocol.OfferedPart{{Address: snapshotPart, Outcome: protocol.OfferAccepted}}},
 		{Number: entryNumber(t, complete), Parts: []protocol.OfferedPart{{Address: snapshotPart, Outcome: protocol.OfferAlreadyComplete}}},
 		{Number: goneNumber, Gone: true},
@@ -1268,8 +1320,8 @@ func TestRemoteCacheAdapterOfferParts(t *testing.T) {
 			lines = append(lines, line)
 		}
 	}
-	require.Len(t, lines, 2)
-	for i, item := range offered.Items[:2] {
+	require.Len(t, lines, 3)
+	for i, item := range offered.Items[:3] {
 		require.Equal(t, json.Number(fmt.Sprint(item.Number)), lines[i]["entry"])
 		require.Equal(t, string(item.Parts[0].Outcome), lines[i]["outcome"])
 		admit, err := lines[i]["admit"].(json.Number).Int64()
@@ -1328,7 +1380,7 @@ func TestRemoteCacheAdapterMergeReturnsWhenCancelled(t *testing.T) {
 	published := make(chan error, 1)
 	go func() {
 		ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{ClientID: "target", SessionID: "target"})
-		frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType(value.Type()), Field: "merged"}
+		frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType(value.Type()), Field: "merged", FollowsFromInputs: true}
 		_, err := target.GetOrInitCall(ctx, "target", gcTestTypeResolver{}, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) {
 			return dagql.NewResultForCall(value, frame)
 		})
@@ -1343,7 +1395,7 @@ func TestRemoteCacheAdapterMergeReturnsWhenCancelled(t *testing.T) {
 	mergeCtx, cancel := context.WithCancel(t.Context())
 	merged := make(chan error, 1)
 	go func() {
-		_, err := adapter.Merge(mergeCtx, 1, protocol.Merge{Bundle: bundle}, nil)
+		_, err := adapter.Merge(mergeCtx, 1, protocol.Merge[dagql.PersistedRecord]{Bundle: protocoltest.Download(bundle)}, nil)
 		merged <- err
 	}()
 	select {
@@ -1389,4 +1441,41 @@ func TestExportLayerBuildsWhileNoSessionIsLive(t *testing.T) {
 	ledger.sessionEnded("sess-a", "a", "", true)
 	require.Equal(t, runtime.NumCPU(), a.exportConfig().Builds.Workers, "its end frees the cores again")
 	require.Equal(t, exportRefConfig.Compression, a.exportConfig().Compression, "the same blobs either way")
+}
+
+// Every dagql offer outcome has a wire name.
+func TestOfferOutcomeOf(t *testing.T) {
+	for outcome, want := range map[dagql.OfferOutcome]protocol.OfferOutcome{
+		dagql.OfferAccepted:         protocol.OfferAccepted,
+		dagql.OfferAlreadyComplete:  protocol.OfferAlreadyComplete,
+		dagql.OfferExecutionStarted: protocol.OfferExecutionStarted,
+		dagql.OfferUnavailable:      protocol.OfferUnavailable,
+		dagql.OfferInvalid:          protocol.OfferInvalid,
+	} {
+		got, err := offerOutcomeOf(outcome)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	_, err := offerOutcomeOf(dagql.OfferOutcome(200))
+	require.Error(t, err)
+}
+
+// A merge can land on an entry that took a run before it, of which the service
+// may not have heard: the reply adopts nothing, and the entry's name says which
+// run it took.
+func TestRemoteCacheAdapterNamesTheRunAMergeTargetTookBefore(t *testing.T) {
+	t.Parallel()
+	adapter := newTestRemoteCacheAdapter(t, newGCTestCache(t))
+	run := dagql.RunName{Cache: "c", Number: 7, Replacements: 1}
+	adapter.mergeValues = func(context.Context, dagql.ValueBundle, dagql.MergeSource) (dagql.MergeReply, error) {
+		return dagql.MergeReply{Generation: 4, Committed: true, Values: []dagql.MergedValue{{Ordinal: 1, Number: 3,
+			Name: dagql.RowName{EntryName: protocol.EntryName{Value: "xxh3:4567", Was: "xxh3:89ab", Run: &run}}}}}, nil
+	}
+	merged, err := adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{}, nil)
+	require.NoError(t, err)
+	require.Empty(t, merged.Adopted)
+	require.Len(t, merged.Values, 1)
+	require.Equal(t, digest.Digest("xxh3:4567"), merged.Values[0].Value)
+	require.Equal(t, digest.Digest("xxh3:89ab"), merged.Values[0].Was)
+	require.Equal(t, &run, merged.Values[0].Run)
 }

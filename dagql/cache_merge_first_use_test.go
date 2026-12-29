@@ -11,45 +11,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// firstUseTestSet is a bundle the Cloud sends a fresh engine, decoded as its
-// encoding carries it, and the Cloud's numbers of its three records.
+// firstUseTestSet is a bundle a store sends a fresh engine, and the store's
+// numbers of its three records.
 type firstUseTestSet struct {
 	bundle         ValueBundle
 	good, bad, dep uint64
 }
 
-// firstUseTestCloud has an engine compute three results, a record "fu-bad"
+// firstUseTestSent has an engine compute three results, a record "fu-bad"
 // whose payload names its dependency "fu-dep", and "fu-good", which proves a
-// part complete, and export the two roots to a Cloud. It returns the set the
-// Cloud sends a fresh engine for them.
-func firstUseTestCloud(t *testing.T) firstUseTestSet {
+// part complete, and export the two roots to a store. It returns the set the
+// store sends a fresh engine for them.
+func firstUseTestSent(t *testing.T) firstUseTestSet {
 	t.Helper()
 	actx, a, asrv := transferTestCache(t)
 	depRes := persistedListTestResult(t, actx, a, asrv, "fu-dep", &transferTestValue{Text: "dep"})
 	goodRes := persistedListTestResult(t, actx, a, asrv, "fu-good", &transferTestValue{Text: "ready"})
 	badRes := persistedListTestResult(t, actx, a, asrv, "fu-bad", &transferTestValue{Text: "bad", Child: uint64(depRes.cacheSharedResult().id)})
 	transferTestDependency(a, actx, badRes, depRes)
-	exported := exportTestBundle(t, actx, a, goodRes, badRes)
-
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	reply, err := cloud.MergeValues(ctx, "cache-a", exported)
-	require.NoError(t, err)
-	numbers := map[uint64]uint64{}
-	for _, value := range reply.Values {
-		for _, sent := range exported.Values {
-			if sent.Ordinal == value.Ordinal {
-				numbers[sent.SenderNumber] = value.Number
-			}
-		}
-	}
-	set := firstUseTestSet{good: numbers[uint64(goodRes.cacheSharedResult().id)], bad: numbers[uint64(badRes.cacheSharedResult().id)], dep: numbers[uint64(depRes.cacheSharedResult().id)]}
-	require.NotZero(t, set.good)
-	require.NotZero(t, set.bad)
-	require.NotZero(t, set.dep)
-	got, err := cloud.StoredBundle(ctx, []uint64{set.good, set.bad}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	set.bundle, err = cloneValueBundle(got.Bundle)
-	require.NoError(t, err)
+	store := newTestStore(t)
+	store.merge(uploadTestBundle(t, actx, a, goodRes, badRes))
+	set := firstUseTestSet{good: store.numberOf(a, goodRes), bad: store.numberOf(a, badRes), dep: store.numberOf(a, depRes)}
+	set.bundle = store.bundle(set.good, set.bad)
 	return set
 }
 
@@ -57,11 +40,18 @@ func firstUseTestCloud(t *testing.T) firstUseTestSet {
 // good record, and returns the set.
 func (set firstUseTestSet) spoil(t *testing.T) firstUseTestSet {
 	t.Helper()
+	return set.spoilNaming(t, set.good)
+}
+
+// spoilNaming has the bad record's payload name the record of the store's
+// entry number, instead of its dependency, and returns the set.
+func (set firstUseTestSet) spoilNaming(t *testing.T, number uint64) firstUseTestSet {
+	t.Helper()
 	bad := firstUseTestValue(t, set.bundle, set.bad)
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal(bad.Record.Envelope.ObjectJSON, &payload))
-	require.EqualValues(t, set.dep, payload["child"])
-	payload["child"] = set.good
+	require.EqualValues(t, firstUseTestValue(t, set.bundle, set.dep).Record.ResultID, payload["child"])
+	payload["child"] = firstUseTestValue(t, set.bundle, number).Record.ResultID
 	raw, err := json.Marshal(payload)
 	require.NoError(t, err)
 	bad.Record.Envelope.ObjectJSON = raw
@@ -79,12 +69,12 @@ func (set firstUseTestSet) spoilJSON(t *testing.T) firstUseTestSet {
 	return set
 }
 
-// firstUseTestValue returns the bundle's value of the Cloud's entry number.
+// firstUseTestValue returns the bundle's value of the store's entry number.
 func firstUseTestValue(t *testing.T, bundle ValueBundle, number uint64) *TransferredValue {
 	t.Helper()
-	for i := range bundle.Values {
-		if bundle.Values[i].SenderNumber == number {
-			return &bundle.Values[i]
+	for i := range bundle.Rows {
+		if bundle.Rows[i].Number == number {
+			return &bundle.Rows[i]
 		}
 	}
 	t.Fatalf("the bundle carries no value of entry %d", number)
@@ -122,7 +112,7 @@ func firstUseTestCallIn(t *testing.T, ctx context.Context, c *Cache, srv *Server
 }
 
 // firstUseTestReplyParts returns the complete parts the merge reply reports
-// for the bundle's row of the Cloud's entry number.
+// for the bundle's row of the store's entry number.
 func firstUseTestReplyParts(t *testing.T, bundle ValueBundle, reply MergeReply, number uint64) []PersistedPartAddress {
 	t.Helper()
 	ordinal := firstUseTestValue(t, bundle, number).Ordinal
@@ -136,7 +126,7 @@ func firstUseTestReplyParts(t *testing.T, bundle ValueBundle, reply MergeReply, 
 }
 
 // firstUseTestEntry returns the engine's entry of the merge reply's value of
-// the bundle's row for the Cloud's entry number.
+// the bundle's row for the store's entry number.
 func firstUseTestEntry(t *testing.T, bundle ValueBundle, reply MergeReply, number uint64) uint64 {
 	t.Helper()
 	ordinal := firstUseTestValue(t, bundle, number).Ordinal
@@ -157,7 +147,7 @@ func firstUseTestEntry(t *testing.T, bundle ValueBundle, reply MergeReply, numbe
 // names it answers that the engine no longer has it.
 func TestMergedSetWithOneBadPayloadMissesOnlyThatRecord(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	require.NotNil(t, firstUseTestValue(t, set.bundle, set.bad).Parts, "the Cloud's value carries its parts")
 	set = set.spoil(t)
 
@@ -184,12 +174,36 @@ func TestMergedSetWithOneBadPayloadMissesOnlyThatRecord(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnknownEntry, "the bad record's entry is gone for an export that names it")
 }
 
+// A payload that names its own record is a bad one, which is refused where the
+// record is prepared: at its first use, or as it lands if the value doesn't carry
+// its parts.
+func TestAMergedPayloadThatNamesItsOwnRecordIsRefused(t *testing.T) {
+	t.Parallel()
+	set := firstUseTestSent(t)
+	set = set.spoilNaming(t, set.bad)
+
+	ctx, engine, srv := transferTestCache(t)
+	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
+	require.NoError(t, err, "the set lands")
+	require.True(t, reply.Committed)
+	hit, _ := firstUseTestLookup(t, ctx, engine, srv, "fu-bad")
+	require.False(t, hit, "the bad record misses at its first use")
+	require.Equal(t, int64(1), engine.FirstUse().Refused)
+
+	for i := range set.bundle.Rows {
+		set.bundle.Rows[i].Parts = nil
+	}
+	ctx, engine, _ = transferTestCache(t)
+	_, err = engine.MergeValues(ctx, cloudCacheID, set.bundle)
+	require.ErrorContains(t, err, "is not a direct dependency")
+}
+
 // A record from the Cloud whose payload isn't JSON is a bad payload like any
 // other: its set lands, and only that record, refused at its first use,
 // misses.
 func TestMergedSetWithOnePayloadNotJSONMissesOnlyThatRecord(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t).spoilJSON(t)
+	set := firstUseTestSent(t).spoilJSON(t)
 
 	ctx, engine, srv := transferTestCache(t)
 	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
@@ -210,11 +224,11 @@ func TestMergedSetWithOnePayloadNotJSONMissesOnlyThatRecord(t *testing.T) {
 // same, value by value, and each root hits with the same value.
 func TestMergedSetRepliesAsPreparedSetDoes(t *testing.T) {
 	t.Parallel()
-	bundle := firstUseTestCloud(t).bundle
+	bundle := firstUseTestSent(t).bundle
 	prepared := bundle
-	prepared.Values = append([]TransferredValue(nil), bundle.Values...)
-	for i := range prepared.Values {
-		prepared.Values[i].Parts = nil
+	prepared.Rows = append([]TransferredValue(nil), bundle.Rows...)
+	for i := range prepared.Rows {
+		prepared.Rows[i].Parts = nil
 	}
 	merge := func(bundle ValueBundle) (MergeReply, map[string]string) {
 		ctx, engine, srv := transferTestCache(t)
@@ -245,28 +259,12 @@ func TestMergedSetRepliesAsPreparedSetDoes(t *testing.T) {
 	require.NotZero(t, complete, "the reply reports a complete part")
 }
 
-// firstUseTestPrepareAll prepares the payload of every record c holds merged
-// unprepared, as each one's first use would.
-func firstUseTestPrepareAll(t *testing.T, ctx context.Context, c *Cache) {
-	t.Helper()
-	c.egraphMu.RLock()
-	entries := make([]*sharedResult, 0, len(c.resultsByID))
-	for _, res := range c.resultsByID {
-		entries = append(entries, res)
-	}
-	c.egraphMu.RUnlock()
-	for _, res := range entries {
-		require.NoError(t, c.prepareMergedPayload(ctx, res, workLookup))
-		require.False(t, res.holdsUnpreparedPayload())
-	}
-}
-
 // A cache counts the payloads its calls prepared at their first use and
 // those refused, with the time preparing took in all and at the longest:
 // the work a restore defers onto the calls that use its records.
 func TestFirstUseCountsWhatCallsPrepared(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t).spoil(t)
+	set := firstUseTestSent(t).spoil(t)
 
 	ctx, engine, srv := transferTestCache(t)
 	_, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
@@ -289,7 +287,7 @@ func TestFirstUseCountsWhatCallsPrepared(t *testing.T) {
 // reference to its dependency names the engine's entry, not the Cloud's.
 func TestMergedRecordReplacingAnEntryInPlaceIsPreparedAtItsFirstUse(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, srv := transferTestCache(t)
 	// The engine's numbers run apart from the Cloud's.
 	for i := range 4 {
@@ -317,7 +315,7 @@ func TestMergedRecordReplacingAnEntryInPlaceIsPreparedAtItsFirstUse(t *testing.T
 // records it installs before the commit takes the graph lock.
 func TestMergedSetDecidesItsRowsBeforeItsCommitOnly(t *testing.T) {
 	t.Parallel()
-	bundle := firstUseTestCloud(t).bundle
+	bundle := firstUseTestSent(t).bundle
 	ctx, c, _ := transferTestCache(t)
 	prerelocated := false
 	c.testPrerelocated = func(map[uint64]map[uint64]sharedResultID) { prerelocated = true }
@@ -335,7 +333,7 @@ func TestMergedSetDecidesItsRowsBeforeItsCommitOnly(t *testing.T) {
 // prepare: an export of the entry captures the computed value.
 func TestComputedValueReplacingAMergedRecordLeavesNothingToPrepare(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, srv := transferTestCache(t)
 	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
 	require.NoError(t, err)
@@ -364,7 +362,7 @@ func TestComputedValueReplacingAMergedRecordLeavesNothingToPrepare(t *testing.T)
 // keeps what it proves complete.
 func TestMergedRecordPreparedBeforeAMergeCommitsKeepsItsCompleteParts(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, _ := transferTestCache(t)
 	first, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
 	require.NoError(t, err)
@@ -396,7 +394,7 @@ func TestMergedRecordPreparedBeforeAMergeCommitsKeepsItsCompleteParts(t *testing
 // runs its call. The save counts what it prepared and refused.
 func TestSaveLeavesOutARecordRefusedAtItsPreparation(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t).spoil(t)
+	set := firstUseTestSent(t).spoil(t)
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, engine, srv := persistedListTestCache(t, path)
 	srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
@@ -426,7 +424,7 @@ func TestSaveLeavesOutARecordRefusedAtItsPreparation(t *testing.T) {
 // install it.
 func TestFirstUseNamesItsLongestPreparation(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, srv := transferTestCache(t)
 	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
 	require.NoError(t, err)

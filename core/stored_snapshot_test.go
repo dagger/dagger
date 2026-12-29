@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
@@ -131,6 +132,30 @@ func TestRestoredSnapshotRoundTrip(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Opening a restored value's saved snapshot runs none of its step, so it closes
+// nothing: the next session's call is answered with the entry.
+func TestRestoredSnapshotOpenKeepsTheEntry(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"Directory", "File"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			ctx, cache, srv := containerPersistenceTestCache(t, "", newContainerPersistenceTestSnapshots(), "a")
+			res := attachStoredSnapshotTestValue(t, ctx, cache, srv, "a", "saved", storedSnapshotTestValue(kind, "saved", "/", true), false)
+			id, err := cache.PersistedResultID(res)
+			require.NoError(t, err)
+			require.NoError(t, cache.Evaluate(ctx, res))
+			_, open := storedSnapshotTestOpen(res)
+			require.True(t, open)
+
+			other := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "b", SessionID: "b"})
+			again := attachStoredSnapshotTestValue(t, other, cache, srv, "b", "saved", storedSnapshotTestValue(kind, "other", "/", true), false)
+			answeredBy, err := cache.PersistedResultID(again)
+			require.NoError(t, err)
+			require.Equal(t, id, answeredBy)
+		})
 	}
 }
 

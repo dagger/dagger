@@ -10,6 +10,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/wcprof"
 )
@@ -96,7 +97,7 @@ func TestExportProfiled(t *testing.T) {
 		return err
 	}
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}, Outputs: []protocol.ExportOutput{{Number: 12}}}))
-	exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+	exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 	require.NotEmpty(t, exportID)
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{d1: "put-1", d2: "put-2"}}))
 	require.Equal(t, protocol.TypeUploaded, conn.next(t).Type)
@@ -151,7 +152,7 @@ func TestExportProfiledFacts(t *testing.T) {
 		}
 		s, conn := profiledSession(t, adapter)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		require.Empty(t, decode[protocol.Exported](t, conn.next(t)).ExportID)
+		require.Empty(t, decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID)
 		export, events := profiledExport(t, "")
 		require.Equal(t, "ok", export.Outcome)
 		requireFact(t, export, events, "export.no_bundle")
@@ -163,7 +164,7 @@ func TestExportProfiledFacts(t *testing.T) {
 		}
 		s, conn := profiledSession(t, adapter)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{}}))
 		require.Equal(t, protocol.TypeUploaded, conn.next(t).Type)
 		export, events := profiledExport(t, exportID)
@@ -180,7 +181,7 @@ func TestExportProfiledRoots(t *testing.T) {
 	}
 	s, conn := profiledSession(t, adapter)
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12, 31}}))
-	exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+	exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{}}))
 	require.Equal(t, protocol.TypeUploaded, conn.next(t).Type)
 	export, events := profiledExport(t, exportID)

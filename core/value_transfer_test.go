@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
@@ -50,31 +51,34 @@ func TestValueTransferForeignForms(t *testing.T) {
 	}
 }
 
+// foreignFamilySamples has a payload of each foreign family, by its codec, with a
+// reference in each place where one can be: through service bindings, lazy
+// operations, a cache volume's source and module dependencies. field is the call's.
+var foreignFamilySamples = map[string]struct {
+	field, native string
+	refs          int
+}{
+	"File":                 {"", `{"form":"lazy","file":"/data","platform":"linux/amd64","services":[{"serviceResultID":7,"hostname":"db"}],"lazyKind":"file.withName","lazyJSON":{"parentResultID":8,"filename":"x"}}`, 2},
+	"Directory":            {"", `{"form":"lazy","dir":"/","platform":"linux/amd64","services":[{"serviceResultID":7,"hostname":"db"}],"lazyKind":"directory.withFile","lazyJSON":{"parentResultID":8,"destPath":"/a.txt","sourceResultID":9}}`, 3},
+	"Container":            {"withUser", `{"metadata":{"consumed":true,"value":{"platform":"linux/amd64","config":{},"defaultTerminalCmd":{},"services":[{"serviceResultID":7,"hostname":"db"}]}},"parts":{"fs":{"kind":"directory","role":"fs","path":"/","services":[{"serviceResultID":10,"hostname":"cache"}]},"execMeta":{"kind":"absent"}},"lazyJSON":{"parentResultID":8,"name":"root"}}`, 3},
+	"CacheVolume":          {"", `{"form":"native","key":"build","sourceResultID":9,"selector":"/"}`, 1},
+	"ModuleSource":         {"", `{"kind":"LOCAL_SOURCE","moduleName":"test","local":{"ContextDirectoryPath":"/alice/project"},"dependencyResultIDs":[11,12]}`, 2},
+	"HTTPState":            {"", `{"form":"native","url":"https://example.test/file"}`, 0},
+	"ClientFilesyncMirror": {"", `{"form":"native","stableClientID":"alice","drive":"/"}`, 0},
+	"RemoteGitMirror":      {"", `{"form":"native","remoteURL":"https://example.test/repo"}`, 0},
+}
+
 // A foreign payload its family validated stays valid once the family's
 // visitor relocates its references, as a stored bundle relocates the records
 // it copies to its ordinals after validating them. Every foreign family has a
-// sample, and each reference a sample makes, through service bindings, lazy
-// operations, a cache volume's source and module dependencies, is moved.
+// sample, and each reference a sample makes is moved.
 func TestValueTransferRelocatedForeignStaysValid(t *testing.T) {
-	samples := map[string]struct {
-		field, native string
-		refs          int
-	}{
-		"File":                 {"", `{"form":"lazy","file":"/data","platform":"linux/amd64","services":[{"serviceResultID":7,"hostname":"db"}],"lazyKind":"file.withName","lazyJSON":{"parentResultID":8,"filename":"x"}}`, 2},
-		"Directory":            {"", `{"form":"lazy","dir":"/","platform":"linux/amd64","services":[{"serviceResultID":7,"hostname":"db"}],"lazyKind":"directory.withFile","lazyJSON":{"parentResultID":8,"destPath":"/a.txt","sourceResultID":9}}`, 3},
-		"Container":            {"withUser", `{"metadata":{"consumed":true,"value":{"platform":"linux/amd64","config":{},"defaultTerminalCmd":{},"services":[{"serviceResultID":7,"hostname":"db"}]}},"parts":{"fs":{"kind":"directory","role":"fs","path":"/","services":[{"serviceResultID":10,"hostname":"cache"}]},"execMeta":{"kind":"absent"}},"lazyJSON":{"parentResultID":8,"name":"root"}}`, 3},
-		"CacheVolume":          {"", `{"form":"native","key":"build","sourceResultID":9,"selector":"/"}`, 1},
-		"ModuleSource":         {"", `{"kind":"LOCAL_SOURCE","moduleName":"test","local":{"ContextDirectoryPath":"/alice/project"},"dependencyResultIDs":[11,12]}`, 2},
-		"HTTPState":            {"", `{"form":"native","url":"https://example.test/file"}`, 0},
-		"ClientFilesyncMirror": {"", `{"form":"native","stableClientID":"alice","drive":"/"}`, 0},
-		"RemoteGitMirror":      {"", `{"form":"native","remoteURL":"https://example.test/repo"}`, 0},
-	}
 	for _, family := range dagql.PersistedObjectFamilies() {
 		codec, ok := family.Transfer.(foreignFamilyCodec)
 		if !ok {
 			continue
 		}
-		sample, ok := samples[string(codec)]
+		sample, ok := foreignFamilySamples[string(codec)]
 		require.True(t, ok, "family %s has no sample", family.Name)
 		v := dagql.PersistedPayloadVisit{Payload: json.RawMessage(sample.native)}
 		if sample.field != "" {
@@ -178,6 +182,36 @@ func TestLazyOperationTransferState(t *testing.T) {
 		`{"form":"transfer_pending","operationState":"invented","lazyKind":"scratch","lazyJSON":{}}`,
 	} {
 		require.Error(t, foreignFamilyCodec("Directory").ValidateForeign(dagql.PersistedPayloadVisit{Payload: json.RawMessage(invalid)}))
+	}
+}
+
+// The parts of a record of a pending operation say that it is pending, once for each
+// payload, and those of any other record don't.
+func TestPartsSayThatTheirOperationIsPending(t *testing.T) {
+	for _, tc := range []struct{ family, pending string }{
+		{"File", `{"form":"transfer_pending","platform":"linux/amd64","operationState":"pending","lazyKind":"file.withName","lazyJSON":{"parentResultID":8,"filename":"x"}}`},
+		{"Directory", `{"form":"transfer_pending","platform":"linux/amd64","operationState":"pending","lazyKind":"scratch","lazyJSON":{}}`},
+		{"Container", `{"operationState":"pending","metadata":{"consumed":true,"value":{"platform":"linux/amd64","config":{},"defaultTerminalCmd":{}}},"parts":{"fs":{"kind":"pending"},"execMeta":{"kind":"pending"}},"lazyJSON":{"parentResultID":8}}`},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			for state, want := range map[string]int{"pending": 1, "evaluated": 0} {
+				v := dagql.PersistedPayloadVisit{
+					Payload: json.RawMessage(strings.Replace(tc.pending, `"operationState":"pending"`, `"operationState":"`+state+`"`, 1)),
+					Call:    &dagql.ResultCall{Field: "withExec"},
+				}
+				codec := foreignFamilyCodec(tc.family)
+				require.NoError(t, codec.ValidateForeign(v))
+				outputs, err := codec.MapSnapshotParts(v)
+				require.NoError(t, err)
+				said := 0
+				for _, output := range outputs {
+					if output.OperationPending {
+						said++
+					}
+				}
+				require.Equal(t, want, said, "%s", state)
+			}
+		})
 	}
 }
 

@@ -269,6 +269,10 @@ func (c *Cache) preparePartDependenciesLocked(receiver *sharedResult, deps []*sh
 		}
 		seen[row.id] = true
 		for child := range c.resultOwnershipChildrenLocked(row) {
+			if child.kept {
+				// It gives way (giveWayLocked).
+				continue
+			}
 			if child.owner != nil {
 				for _, dep := range child.owner.deps {
 					if err := walk(dep); err != nil {
@@ -405,8 +409,14 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 	if p == nil || p.cache != c || !p.consumed.CompareAndSwap(false, true) {
 		return nil, PartInstallRefused, fmt.Errorf("commit part: consumed preparation")
 	}
+	// What an install closed for a mixed run, for once the graph lock is
+	// dropped.
+	var closed closedForMix
+	// What was kept until the receiver's new dependencies came, likewise.
+	var releases []OnReleaseFunc
 	defer func() {
-		rerr = errors.Join(rerr, p.release(ctx, outcome == PartInstalled))
+		c.finishClosing(ctx, closed)
+		rerr = errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), releases), p.release(ctx, outcome == PartInstalled))
 		if outcome == PartInstalled && c.testPartInstalled != nil {
 			c.testPartInstalled()
 		}
@@ -446,6 +456,27 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 	c.lockGraphForCtx(ctx, workPart)
 	defer c.egraphMu.Unlock()
 	row := p.receiver
+	// A part that came from outside the receiver's class closes the receiver,
+	// and so do the outputs of its own step run again (cache_mixed_run.go).
+	// Deferred before the gate and payload locks are taken, so that it runs
+	// once they are released, still under egraphMu: no reader is given the new
+	// part before the receiver is closed.
+	var mixes mixedCause
+	defer func() {
+		if mixes != "" {
+			closed = c.closeMixedLocked(row, source.sessionID, mixes)
+			closed.source = source.sourceID
+		}
+		if outcome == PartInstalled {
+			queue, err := c.giveWayLocked(ctx, row, p.deps)
+			if len(queue) > 0 {
+				var collectErr error
+				releases, collectErr = c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
+				err = errors.Join(err, collectErr)
+			}
+			rerr = errors.Join(rerr, err)
+		}
+	}()
 	if c.resultsByID[row.id] != row || !p.permit.task.active.Load() {
 		return nil, PartInstallRefused, partRefused("commit: receiver unregistered or task inactive")
 	}
@@ -581,6 +612,15 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 	}
 
 	token.installed.Store(installed)
+	switch {
+	// The classes may have been joined since the source was selected.
+	case source.outside && !c.sharesClassLocked(row.id, sharedResultID(source.sourceID)):
+		mixes = mixedByPart
+	case p.original != nil && p.original.again:
+		mixes = mixedByRerun
+	case p.original != nil && !p.original.copies && len(p.original.group.OutputPath) == 0 && c.taintClosesLocked(row, source.sessionID):
+		mixes = mixedByTaint
+	}
 	return &ReadyPartReceipt{cache: c, receiver: row, task: token}, PartInstalled, nil
 }
 func (c *Cache) FinishReadyPart(ctx context.Context, receipt *ReadyPartReceipt) (rerr error) {

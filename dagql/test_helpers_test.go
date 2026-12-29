@@ -16,6 +16,9 @@ func cacheTestIntCall(field string, extras ...call.ExtraDigest) *ResultCall {
 		Type:         NewResultCallType(Int(0).Type()),
 		Field:        field,
 		ExtraDigests: slices.Clone(extras),
+		// As most fields these calls stand for do. A test of runs declares
+		// otherwise.
+		FollowsFromInputs: true,
 	}
 }
 

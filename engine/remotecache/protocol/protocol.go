@@ -1,7 +1,8 @@
 // Package protocol defines the messages an engine and the remote cache
 // service exchange over one WebSocket. Both sides import it, so a change to
-// the wire format fails to build on the other side. Bundles, offers and
-// addresses are dagql's own transfer types.
+// the wire format fails to build on the other side. It imports nothing of the
+// engine's cache: a bundle's records are the engine's own, which the messages
+// that carry a bundle take as a type parameter (Bundle).
 //
 // Every message is one JSON object in one text message: an Envelope. Either
 // side may send requests, and many may be in flight both ways. A reply names
@@ -16,14 +17,25 @@ import (
 
 	"github.com/opencontainers/go-digest"
 
-	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache/pack"
-	"github.com/dagger/dagger/engine/snapshots"
 )
 
 const (
-	// EnginePath is the service endpoint an engine dials.
-	EnginePath = "/v1/engine"
+	// Version is the version of the protocol between an engine and the
+	// service: the messages, the bundles and set files they carry, and what
+	// the service reads of an engine's spans and engine events. It is raised
+	// when the other side would behave wrongly without knowing of a change;
+	// losing a cache hit is not behaving wrongly.
+	//
+	// A commit that raises it raises dagql.ValueBundleVersion too. An
+	// engine's cache pool is its engine version and that bundle version, and
+	// two unreleased builds can have one engine version: raising Version alone
+	// would leave them in one pool, where the service could give an engine of
+	// the new version a set file saved in the old form.
+	Version = 3
+
+	// EnginePath is the service endpoint an engine dials. It names Version.
+	EnginePath = "/v3/engine"
 
 	// MaxMessageBytes is the largest message either side accepts, set as
 	// each side's read limit. A reader closes the connection on a larger
@@ -201,6 +213,10 @@ type Hello struct {
 	Generation    uint64 `json:"generation"`
 	EngineVersion string `json:"engineVersion"`
 	EngineName    string `json:"engineName"`
+	// VolumeFormat is the format of the cache volume manifests the engine
+	// writes and reads (volumecopy.FormatVersion). Engines of different
+	// cache pools share cache volumes when this matches.
+	VolumeFormat int `json:"volumeFormat"`
 	// Period is the engine's current idle period (Open), and Settled is set
 	// when the engine connects already settled for it: the service then asks
 	// it for nothing until an Open with a later period.
@@ -324,8 +340,8 @@ type Settled struct{}
 // over this connection, and that hasn't changed since, as a held row
 // (Upload.Merged). In an export that selects parts, a held row keeps its
 // links to the rows below it, and a part can sit on it. The Cloud's merge
-// refuses the whole bundle as stale if any held row's recipe has no live
-// entry there, or that entry lacks a part the export puts on the held row,
+// refuses the whole bundle as stale if it finds no live entry for any held
+// row, or that entry lacks a part the export puts on the held row,
 // and commits nothing; the service then sends Upload without Merged, and
 // asks for the roots again.
 type Export struct {
@@ -335,8 +351,8 @@ type Export struct {
 
 // ExportOutput selects one part of an entry for upload.
 type ExportOutput struct {
-	Number  uint64                     `json:"number"`
-	Address dagql.PersistedPartAddress `json:"address"`
+	Number  uint64               `json:"number"`
+	Address PersistedPartAddress `json:"address"`
 }
 
 // SkipReason says why a root was left out of an export or a merge.
@@ -360,10 +376,10 @@ const (
 // connection ends. The bundle's records carry no offers of parts: an
 // engine's offers are the Cloud's own, and its parts go as the bundle's
 // outputs.
-type Exported struct {
-	ExportID string             `json:"exportID,omitempty"`
-	Bundle   *dagql.ValueBundle `json:"bundle,omitempty"`
-	Skipped  []SkippedRoot      `json:"skipped,omitempty"`
+type Exported[R any] struct {
+	ExportID string        `json:"exportID,omitempty"`
+	Bundle   *Bundle[R]    `json:"bundle,omitempty"`
+	Skipped  []SkippedRoot `json:"skipped,omitempty"`
 }
 
 // SkippedRoot is an exported root left out, by number. Message is the
@@ -421,15 +437,14 @@ type UploadFailure struct {
 	Message string        `json:"message"`
 }
 
-// Merge gives the engine a bundle of the Cloud's values. Its SenderNumbers
+// Merge gives the engine a bundle of the Cloud's values. Its rows' Numbers
 // are the Cloud's numbers, and its outputs carry GET addresses. A held row
-// names, by recipe, a value the engine is expected to hold; the engine
-// resolves it as it would keep a record of that recipe. The rows a committed
-// merge lands on are the Cloud's records, so the engine's later exports over
-// the connection send them as held rows, as they do the rows of an export
+// names an entry that the engine is expected to hold (HeldRow). The rows a
+// committed merge lands on are the Cloud's records, so the engine's later exports
+// over the connection send them as held rows, as they do the rows of an export
 // the service merged (Upload.Merged).
-type Merge struct {
-	Bundle dagql.ValueBundle `json:"bundle"`
+type Merge[R any] struct {
+	Bundle Bundle[R] `json:"bundle"`
 	// Lookup is the ID of the engine's Lookup this merge answers, or 0 for a
 	// merge that answers none, such as one of roots lookups deferred. The
 	// engine commits a merge that answers a lookup ahead of the others.
@@ -437,16 +452,16 @@ type Merge struct {
 }
 
 // MarshalJSON encodes a merge with its bundle's layers and addresses listed
-// once (dagql.ShareChainLayers): a merge of a large closure would otherwise
+// once (ShareChainLayers): a merge of a large closure would otherwise
 // list each shared base layer, with its address, once for every output on
 // it, which put merges over MaxMessageBytes. The engine's merge gives each
-// output its chain back (dagql.ResolveChainPrefixes).
-func (m Merge) MarshalJSON() ([]byte, error) {
-	bundle, err := dagql.ShareChainLayers(m.Bundle)
+// output its chain back (ResolveChainPrefixes).
+func (m Merge[R]) MarshalJSON() ([]byte, error) {
+	bundle, err := ShareChainLayers(m.Bundle)
 	if err != nil {
 		return nil, err
 	}
-	type merge Merge
+	type merge Merge[R]
 	return json.Marshal(merge{Bundle: bundle, Lookup: m.Lookup})
 }
 
@@ -461,39 +476,45 @@ type Merged struct {
 	Retained   []RetainedRoot `json:"retained"`
 	Skipped    []SkippedValue `json:"skipped,omitempty"`
 	// Stale are the bundle's held rows the engine didn't hold when the
-	// merge decided: no current entry for the recipe, one with no value of
+	// merge decided: no entry that the row names, one with no value of
 	// its own, or an expired one the row hasn't outlived. A reply with Stale
 	// committed nothing, and its Values, Retained and Skipped are empty.
-	Stale []dagql.TransferOrdinal `json:"stale"`
+	Stale []Ordinal `json:"stale"`
+	// Adopted are the engine's entries that took a run as the merge committed.
+	Adopted []Adoption `json:"adopted,omitempty"`
 }
 
 // MergedValue is the engine entry a bundle record landed on, and its value
 // state at the replacement count.
 type MergedValue struct {
-	Ordinal       dagql.TransferOrdinal        `json:"ordinal"`
-	Number        uint64                       `json:"number"`
-	Replacements  uint64                       `json:"replacements"`
-	ExpiresAtUnix int64                        `json:"expiresAtUnix"`
-	Deps          []uint64                     `json:"deps"`
-	Complete      []dagql.PersistedPartAddress `json:"complete"`
-	Offered       []dagql.PersistedPartAddress `json:"offered"`
+	Ordinal       Ordinal                `json:"ordinal"`
+	Number        uint64                 `json:"number"`
+	Replacements  uint64                 `json:"replacements"`
+	ExpiresAtUnix int64                  `json:"expiresAtUnix"`
+	Deps          []uint64               `json:"deps"`
+	Complete      []PersistedPartAddress `json:"complete"`
+	Offered       []PersistedPartAddress `json:"offered"`
 	// Stored reports that the engine stored the value's record from the
 	// bundle (dagql.MergedValue.Stored), not that it kept a value it had:
 	// only then is the engine's copy the record the service sent it.
 	Stored bool `json:"stored,omitempty"`
+	// EntryName is what the entry is called. Its Value is left out only where the
+	// entry holds the value of the row that landed on it, or is Unbound. It can be
+	// there for one that holds the row's value too.
+	EntryName
 }
 
 // RetainedRoot is a merged root the engine retains, until ExpiresAtUnix
 // (0: never).
 type RetainedRoot struct {
-	Ordinal       dagql.TransferOrdinal `json:"ordinal"`
-	ExpiresAtUnix int64                 `json:"expiresAtUnix"`
+	Ordinal       Ordinal `json:"ordinal"`
+	ExpiresAtUnix int64   `json:"expiresAtUnix"`
 }
 
 // SkippedValue is a bundle root left out, by ordinal.
 type SkippedValue struct {
-	Ordinal dagql.TransferOrdinal `json:"ordinal"`
-	Reason  SkipReason            `json:"reason"`
+	Ordinal Ordinal    `json:"ordinal"`
+	Reason  SkipReason `json:"reason"`
 }
 
 // Offer places the Cloud's parts on the engine's own entries, by the
@@ -513,10 +534,10 @@ type OfferItem struct {
 // CloudPart is one offered part and the Cloud counterpart of the entry its
 // address resolves to (dagql.CloudPartOffer).
 type CloudPart struct {
-	Offer              dagql.PersistedPartOffer `json:"offer"`
-	CloudNumber        uint64                   `json:"cloudNumber"`
-	CloudExpiresAtUnix int64                    `json:"cloudExpiresAtUnix"`
-	CloudStored        bool                     `json:"cloudStored"`
+	Offer              PartOffer `json:"offer"`
+	CloudNumber        uint64    `json:"cloudNumber"`
+	CloudExpiresAtUnix int64     `json:"cloudExpiresAtUnix"`
+	CloudStored        bool      `json:"cloudStored"`
 }
 
 // Offered answers Offer, one item per offered item, in order.
@@ -537,9 +558,9 @@ type OfferedItem struct {
 
 // OfferedPart is one offered part's outcome.
 type OfferedPart struct {
-	Address dagql.PersistedPartAddress `json:"address"`
-	Outcome OfferOutcome               `json:"outcome"`
-	Message string                     `json:"message,omitempty"`
+	Address PersistedPartAddress `json:"address"`
+	Outcome OfferOutcome         `json:"outcome"`
+	Message string               `json:"message,omitempty"`
 }
 
 // OfferOutcome is what the engine did with an offered part.
@@ -553,29 +574,12 @@ const (
 	OfferInvalid          OfferOutcome = "invalid"
 )
 
-// OfferOutcomeOf names a dagql offer outcome on the wire.
-func OfferOutcomeOf(outcome dagql.OfferOutcome) (OfferOutcome, error) {
-	switch outcome {
-	case dagql.OfferAccepted:
-		return OfferAccepted, nil
-	case dagql.OfferAlreadyComplete:
-		return OfferAlreadyComplete, nil
-	case dagql.OfferExecutionStarted:
-		return OfferExecutionStarted, nil
-	case dagql.OfferUnavailable:
-		return OfferUnavailable, nil
-	case dagql.OfferInvalid:
-		return OfferInvalid, nil
-	}
-	return "", fmt.Errorf("unknown offer outcome %d", outcome)
-}
-
 // Renew asks the service for fresh download addresses of an offered chain's
 // layers.
 type Renew struct {
-	RenewalKey string                  `json:"renewalKey"`
-	Layers     []snapshots.ExportLayer `json:"layers"`
-	NeededBlob digest.Digest           `json:"neededBlob"`
+	RenewalKey string        `json:"renewalKey"`
+	Layers     []ExportLayer `json:"layers"`
+	NeededBlob digest.Digest `json:"neededBlob"`
 	// Packs maps each of the layers stored in a pack to its pack's ID, as
 	// the chain's offer carried them.
 	Packs map[digest.Digest]digest.Digest `json:"packs,omitempty"`
@@ -584,8 +588,8 @@ type Renew struct {
 // Renewed answers Renew: an address per layer, or Unavailable when a layer is
 // missing.
 type Renewed struct {
-	Addresses   map[digest.Digest]dagql.BlobAddress `json:"addresses,omitempty"`
-	Unavailable bool                                `json:"unavailable,omitempty"`
+	Addresses   map[digest.Digest]BlobAddress `json:"addresses,omitempty"`
+	Unavailable bool                          `json:"unavailable,omitempty"`
 }
 
 // The bounds of a Lookup.
@@ -606,19 +610,25 @@ type Lookup struct {
 	Misses []LookupMiss `json:"misses"`
 }
 
-// LookupMiss is one call the engine's cache missed: its recipe digest, its
-// extra digests, which the engine's own lookup tries after the recipe, and
-// its term, which that lookup tries last: the call's self digest over its
-// input digests, matched by the inputs' classes. Each input is named by
-// digests of its class, at most LookupInputDigests: the one the term takes
-// first, then others the engine knows the class by, such as a content digest.
-// Field names the call, for logs.
+// LookupMiss is one call the engine's cache missed: its key, its extra digests,
+// which the engine's own lookup tries after the key, and its term, which that
+// lookup tries last: the call's self digest over its inputs, matched by their
+// classes. Field names the call, for logs.
 type LookupMiss struct {
-	Recipe digest.Digest     `json:"recipe"`
-	Extra  []digest.Digest   `json:"extra,omitempty"`
-	Field  string            `json:"field,omitempty"`
-	Self   digest.Digest     `json:"self,omitempty"`
-	Inputs [][]digest.Digest `json:"inputs,omitempty"`
+	// Key is the call's K, or its O if it takes an unbound input.
+	Key    digest.Digest   `json:"key"`
+	Extra  []digest.Digest `json:"extra,omitempty"`
+	Field  string          `json:"field,omitempty"`
+	Self   digest.Digest   `json:"self,omitempty"`
+	Inputs []LookupInput   `json:"inputs,omitempty"`
+}
+
+// LookupInput is one input of a missed call: at most LookupInputDigests digests
+// that name it. The first is its V, or its O if it is unbound. The others are
+// those that the engine knows its class by, such as a content digest.
+type LookupInput struct {
+	Digests []digest.Digest `json:"digests"`
+	Unbound bool            `json:"unbound,omitempty"`
 }
 
 // LookedUp answers Lookup, one item per miss, in order, as soon as the
@@ -690,10 +700,10 @@ type SetFile struct {
 // SetFileSegment is one segment of a set file: the digest and size of its
 // bytes, its download address, and its role in the file.
 type SetFileSegment struct {
-	Digest  digest.Digest     `json:"digest"`
-	Size    int64             `json:"size"`
-	Address dagql.BlobAddress `json:"address"`
-	Role    SetFileRole       `json:"role,omitempty"`
+	Digest  digest.Digest `json:"digest"`
+	Size    int64         `json:"size"`
+	Address BlobAddress   `json:"address"`
+	Role    SetFileRole   `json:"role,omitempty"`
 }
 
 // SetFileRole is what a segment is in its file. A head's first part, what
@@ -738,7 +748,7 @@ type Restored struct {
 // landed on, by the numbers the engine's rows, replies and prune events
 // name them by: one for each record the file carries in full
 // (a value with no Held), in the order of its first appearance, segment by
-// segment, part by part and within a part in its bundle's Values order. A
+// segment, part by part and within a part in its bundle's Rows order. A
 // record a later part carries again in full, as a later segment carries
 // one that changed, keeps its place and takes the entry its later copy
 // landed on. A record that landed on no entry is 0. A root that had expired
@@ -750,7 +760,14 @@ type Restored struct {
 // landed left it (PackCompleteParts): the engine's own parts for a record
 // it kept. Both
 // are set when Entries is, and empty when no entry has a complete part.
-// With Already, all three are what this engine process's merge of the file
+//
+// Adopted are the engine's entries that took a run as the file's parts merged.
+// They are set whether or not the file is Complete, and the engine's next spans
+// name them too. Others are the entries of Entries that may not hold the value of
+// the record that landed on them, and are set when Entries is: every other entry
+// of Entries holds it.
+//
+// With Already, all five are what this engine process's merge of the file
 // answered, on this connection or an earlier one.
 type RestoredFile struct {
 	Digest      digest.Digest `json:"digest"`
@@ -764,8 +781,20 @@ type RestoredFile struct {
 	Error       string        `json:"error,omitempty"`
 	Entries     EntryNumbers  `json:"entries,omitempty"`
 
-	PartsTable    []dagql.PersistedPartAddress `json:"partsTable,omitempty"`
-	CompleteParts []byte                       `json:"completeParts,omitempty"`
+	PartsTable    []PersistedPartAddress `json:"partsTable,omitempty"`
+	CompleteParts []byte                 `json:"completeParts,omitempty"`
+
+	Adopted []Adoption   `json:"adopted,omitempty"`
+	Others  []OtherValue `json:"others,omitempty"`
+}
+
+// OtherValue is an engine's entry that a file's record landed on and that may
+// not hold the record's value, at its replacement count. It always has a Value,
+// unless it is Unbound.
+type OtherValue struct {
+	Number       uint64 `json:"number"`
+	Replacements uint64 `json:"replacements,omitempty"`
+	EntryName
 }
 
 // RowCounts counts merged records by what their merge did with each
@@ -774,7 +803,6 @@ type RowCounts struct {
 	Held     int `json:"held,omitempty"`
 	Kept     int `json:"kept,omitempty"`
 	Created  int `json:"created,omitempty"`
-	Stored   int `json:"stored,omitempty"`
 	Replaced int `json:"replaced,omitempty"`
 	Retired  int `json:"retired,omitempty"`
 }
@@ -786,9 +814,9 @@ type RowCounts struct {
 // its layer renews it, by its chain's renewal key. One the service's records
 // say the store no longer has is in Gone, and is signed for no one.
 type AddressTable struct {
-	Blobs map[digest.Digest]dagql.BlobAddress `json:"blobs,omitempty"`
-	Packs map[digest.Digest]dagql.BlobAddress `json:"packs,omitempty"`
-	Gone  GoneObjects                         `json:"gone,omitzero"`
+	Blobs map[digest.Digest]BlobAddress `json:"blobs,omitempty"`
+	Packs map[digest.Digest]BlobAddress `json:"packs,omitempty"`
+	Gone  GoneObjects                   `json:"gone,omitzero"`
 }
 
 // GoneObjects are the blobs, by digest, and the packs, by ID, that a set

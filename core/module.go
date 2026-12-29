@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
 	"golang.org/x/mod/semver"
 
@@ -404,6 +405,17 @@ func ImplementationScopedModule(
 		return dagql.ObjectResult[*Module]{}, fmt.Errorf("implementation-scoped module: select field: %w", err)
 	}
 	return scoped, nil
+}
+
+// ModuleCodeDigest is what the code of mod counts by in a digest that is made
+// from digests. It is that of mod's implementation-scoped module, so every load of
+// a module with the same code has one.
+func ModuleCodeDigest(ctx context.Context, digests dagql.InputDigests, mod dagql.ObjectResult[*Module]) (digest.Digest, error) {
+	scoped, err := ImplementationScopedModule(ctx, mod)
+	if err != nil {
+		return "", err
+	}
+	return digests.OfCode(ctx, scoped)
 }
 
 func (mod *Module) RuntimeContainer() dagql.Nullable[dagql.ObjectResult[*Container]] {

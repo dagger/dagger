@@ -49,7 +49,7 @@ func partTestEquivalent(t *testing.T, c *Cache, receiver, donor AnyResult) {
 	dig, err := receiver.cacheSharedResult().loadResultCall().deriveRecipeDigest(c)
 	require.NoError(t, err)
 	c.egraphMu.Lock()
-	c.addResultDigestPostingLocked(donor.cacheSharedResult().id, dig.String())
+	c.postForTest(donor.cacheSharedResult().id, dig.String())
 	c.egraphMu.Unlock()
 }
 func TestPartSourceSelection(t *testing.T) {
@@ -202,7 +202,7 @@ func TestPartDecisionFinalSource(t *testing.T) {
 	address := PersistedPartAddress{Part: "snapshot"}
 	require.NoError(t, c.RunLazyTask(ctx, receiver, "lazy:whole", LazyTaskSpec{Body: func(ctx context.Context) error {
 		task := PartTaskFromContext(ctx)
-		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, task)
+		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, task)
 		require.NoError(t, err)
 		require.Equal(t, GateGranted, outcome)
 		require.NoError(t, drain.Wait(ctx))

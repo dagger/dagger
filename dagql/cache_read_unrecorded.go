@@ -100,6 +100,9 @@ const (
 	ReadUnrecordedPlanUnmakeable = "plan_unmakeable"
 	// ReadUnrecordedRecordRefused: the cache refused the record.
 	ReadUnrecordedRecordRefused = "record_refused"
+	// ReadUnrecordedAdopted: another run of the call landed first, so the
+	// function's value was discarded for that run's.
+	ReadUnrecordedAdopted = "adopted_entry"
 )
 
 // readUnrecorded is why a call of a module function left no record: a fixed

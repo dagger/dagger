@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/xxh3"
 )
@@ -216,6 +217,33 @@ func TestHasherKnownDigests(t *testing.T) {
 			WithString(big[:directWriteThreshold]).
 			DigestAndClose())
 }
+
+// HashStrings writes the digest digest.NewDigest makes of the same stream, and
+// allocates only that.
+func TestHashStringsDigest(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	cases := [][]string{nil, {""}, {"run", "cache", "1234567", "0"}, {"a", "", "bc"}}
+	for _, n := range []int{1, 21, 128, maxBufferLen + 1, 1 << 20} {
+		cases = append(cases, []string{string(payload(rng, n))}, []string{"a", string(payload(rng, n)), "b"})
+	}
+	for i, ins := range cases {
+		h := xxh3.New()
+		for _, in := range ins {
+			_, _ = h.WriteString(in)
+			_, _ = h.Write([]byte{0})
+		}
+		require.Equal(t, digest.NewDigest(XXH3, h), HashStrings(ins...), "case %d", i)
+	}
+}
+
+func TestHashStringsAllocatesItsResultAlone(t *testing.T) {
+	cache := strings.Repeat("c", 40)
+	require.LessOrEqual(t, testing.AllocsPerRun(1000, func() {
+		hashSink = HashStrings("run", cache, "1234567", "0")
+	}), 1.0)
+}
+
+var hashSink digest.Digest
 
 func TestHasherDropsOversizedBuffers(t *testing.T) {
 	h := NewHasher()

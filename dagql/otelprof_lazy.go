@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 
 	"github.com/opencontainers/go-digest"
@@ -239,6 +240,10 @@ type lazySpanCacheState struct {
 	// mergedAt when that merge committed (0 when unknown).
 	remote   bool
 	mergedAt int64
+	// name is what the entry is called outside this engine, and adoptions the
+	// entries that took a run while the attempt ran.
+	name      RowName
+	adoptions []Adoption
 }
 
 // lazySpanCacheState reads the state a lazy op span reports for row once its
@@ -251,14 +256,29 @@ func (c *Cache) lazySpanCacheState(ctx context.Context, row *sharedResult, frame
 	var state lazySpanCacheState
 	state.parts, state.partSizes = c.spanPartKeysAndSizes(ctx, row)
 	if frame != nil {
-		state.contentDigest = frame.ContentDigest()
+		state.contentDigest = frame.JoinableContentDigest()
 	}
-	read := c.readGraph(ctx, workOther)
-	defer read.Unlock()
+	read := c.readRenamed(ctx, c.readGraph)
+	state.name = c.nameLocked(row, map[sharedResultID]bool{})
+	// The frame that the name is of. frame, read before the hold, may not be
+	// it.
+	named := row.loadResultCall()
 	state.deps = sortedResultIDs(row.deps)
 	state.replacements = row.replacements
 	state.remote = row.imported
 	state.mergedAt = row.merged.mergedAt()
+	read.Unlock()
+	c.nameUnbound(ctx, row, &state.name)
+	// A name leaves out a V that is the recipe digest of the entry's call,
+	// which a call's span gives as its output. A lazy span gives no output.
+	if !state.name.Unbound && state.name.Value == "" {
+		recipe, err := named.deriveRecipeDigest(c)
+		if err != nil {
+			slog.WarnContext(ctx, "derive the value of a cache entry", "entry", uint64(row.id), "error", err)
+		} else {
+			state.name.Value = recipe
+		}
+	}
 	return state
 }
 
@@ -296,6 +316,8 @@ func endOTelLazyOp(span trace.Span, attrs []attribute.KeyValue, isResume bool, s
 				attrs = append(attrs, attribute.StringSlice(telemetryattrs.CachePartSizesAttr, sizes))
 			}
 		}
+		attrs = append(attrs, cacheState.name.Attrs()...)
+		attrs = append(attrs, AdoptionAttrs(cacheState.adoptions)...)
 		if cacheState.contentDigest != "" {
 			attrs = append(attrs, attribute.String(telemetryattrs.CacheOutputContentDigestAttr, cacheState.contentDigest.String()))
 		}

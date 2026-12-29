@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
@@ -25,6 +26,8 @@ type moduleDefinitionTestResolver struct {
 	runs atomic.Int32
 	// typedefs, when set, supplies the definition's object typedefs.
 	typedefs func() dagql.ObjectResultArray[*core.TypeDef]
+	// source is the source of the last run.
+	source atomic.Pointer[dagql.ObjectResult[*core.ModuleSource]]
 }
 
 func moduleDefinitionTestCache(t *testing.T, path, session string, stub *moduleDefinitionTestResolver) (context.Context, *dagql.Cache, *dagql.Server) {
@@ -88,6 +91,7 @@ func moduleDefinitionTestEnv(t *testing.T, path, session string, stub *moduleDef
 	dagql.Fields[*core.CurrentModule]{dagql.Func("name", (&moduleSchema{}).currentModuleName)}.Install(srv)
 	resolver := func(ctx context.Context, src dagql.ObjectResult[*core.ModuleSource], args moduleDefinitionArgs) (dagql.ObjectResult[*core.Module], error) {
 		stub.runs.Add(1)
+		stub.source.Store(&src)
 		runtime, err := args.Runtime.Load(ctx, srv)
 		if err != nil {
 			return dagql.ObjectResult[*core.Module]{}, err
@@ -113,6 +117,11 @@ func withClient(ctx context.Context, client, session string) context.Context {
 func attachDefinitionTestResult[T dagql.Typed](t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, session, field string, value T) dagql.ObjectResult[T] {
 	t.Helper()
 	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Type: dagql.NewResultCallType(value.Type())}
+	return attachDefinitionTestCall(t, ctx, cache, srv, session, frame, value)
+}
+
+func attachDefinitionTestCall[T dagql.Typed](t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, session string, frame *dagql.ResultCall, value T) dagql.ObjectResult[T] {
+	t.Helper()
 	res, err := cache.GetOrInitCall(ctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) {
 		return dagql.NewObjectResultForCall(value, srv, frame)
 	})
@@ -131,7 +140,9 @@ type definitionTestInputs struct {
 // and schema rows named by their fields.
 func definitionTestInputsFor(t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, session, sourceField string, scoped digest.Digest, runtimeField, schemaField string) definitionTestInputs {
 	t.Helper()
-	dir := attachDefinitionTestResult(t, ctx, cache, srv, session, sourceField+"-context", &core.Directory{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, Dir: new(core.LazyAccessor[string, *core.Directory]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]), Lazy: &core.DirectoryScratchLazy{LazyState: core.NewLazyState()}})
+	// Its frame follows from its inputs, as Query.directory's does.
+	contextDir := &core.Directory{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, Dir: new(core.LazyAccessor[string, *core.Directory]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]), Lazy: &core.DirectoryScratchLazy{LazyState: core.NewLazyState()}}
+	dir := attachDefinitionTestCall(t, ctx, cache, srv, session, &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: sourceField + "-context", Type: dagql.NewResultCallType(contextDir.Type()), FollowsFromInputs: true}, contextDir)
 	src := attachDefinitionTestResult(t, ctx, cache, srv, session, sourceField, &core.ModuleSource{Kind: core.ModuleSourceKindDir, ModuleName: "demo", ModuleOriginalName: "demo", ContextDirectory: dir})
 	src, err := src.WithContentDigest(ctx, scoped)
 	require.NoError(t, err)
@@ -202,6 +213,82 @@ func TestModuleDefinitionIdentity(t *testing.T) {
 	same := selectDefinition(t, ctx, srv, equivalent, "demo")
 	require.EqualValues(t, 5, runs.Load(), "the same scoped digest under another recipe hits structurally")
 	require.Same(t, first.Unwrap(), same.Unwrap())
+}
+
+// Two runs of one step hold two context directories, and a module source over
+// each. Their implementation-scoped sources are one value when the runs' files
+// are equal, so the second definition is a hit. When the files differ the
+// second definition runs, over its own run's files.
+func TestModuleDefinitionScopedSourcesOfTwoRuns(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		files [2]string
+		runs  int32
+	}{
+		{name: "equal files", files: [2]string{"main.go", "main.go"}, runs: 1},
+		{name: "different files", files: [2]string{"main.go", "edited main.go"}, runs: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stub := &moduleDefinitionTestResolver{}
+			ctx, cache, srv := moduleDefinitionTestCache(t, "", "s1", stub)
+			// A run's files stand in its directory's path, which is all the
+			// digest here reads.
+			dagql.Fields[*core.Directory]{
+				dagql.NodeFunc("digest", func(_ context.Context, dir dagql.ObjectResult[*core.Directory], _ struct{}) (dagql.String, error) {
+					files, _ := dir.Self().Dir.Peek()
+					return dagql.String(digest.FromString(files)), nil
+				}),
+			}.Install(srv)
+			in := definitionTestInputsFor(t, ctx, cache, srv, "s1", "source", digest.FromString("unused"), "runtime", "schema")
+
+			// The first session's run is guarded by a handle that the second
+			// session lacks, so the second session runs the step again.
+			const handle = dagql.SessionResourceHandle("two-runs")
+			require.NoError(t, cache.BindSessionResource(ctx, "s1", "s1", handle, "s1"))
+			sourceOfRun := func(session, files string, guarded bool) (dagql.ObjectResult[*core.Directory], dagql.ObjectResult[*core.ModuleSource]) {
+				t.Helper()
+				sctx := withClient(ctx, session, session)
+				frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "context-run", Type: dagql.NewResultCallType((&core.Directory{}).Type())}
+				res, err := cache.GetOrInitCall(sctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (dagql.AnyResult, error) {
+					path := new(core.LazyAccessor[string, *core.Directory])
+					path.SetValue(files)
+					res, err := dagql.NewObjectResultForCall(&core.Directory{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, Dir: path, Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory])}, srv, frame)
+					if err != nil || !guarded {
+						return res, err
+					}
+					return res.WithSessionResourceHandle(ctx, handle)
+				})
+				require.NoError(t, err)
+				dir := res.(dagql.ObjectResult[*core.Directory])
+				src := attachDefinitionTestCall(t, sctx, cache, srv, session, &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "asModuleSource", Type: dagql.NewResultCallType((&core.ModuleSource{}).Type()), Receiver: &dagql.ResultCallRef{ResultID: persistedID(t, cache, dir)}},
+					&core.ModuleSource{Kind: core.ModuleSourceKindDir, ModuleName: "demo", ModuleOriginalName: "demo", ContextDirectory: dir})
+				scoped, err := core.ImplementationScopedModuleSource(sctx, src)
+				require.NoError(t, err)
+				return dir, scoped
+			}
+			dirA, a := sourceOfRun("s1", tc.files[0], true)
+			dirB, b := sourceOfRun("s2", tc.files[1], false)
+			require.NotEqual(t, persistedID(t, cache, dirA), persistedID(t, cache, dirB), "a session without the handle runs its own")
+
+			// The unguarded run's definition first: the first session holds
+			// the handle, so nothing keeps it from that answer.
+			in.source = b
+			fromB := selectDefinition(t, withClient(ctx, "s2", "s2"), srv, in, "demo")
+			require.EqualValues(t, 1, stub.runs.Load())
+			in.source = a
+			fromA := selectDefinition(t, ctx, srv, in, "demo")
+			require.EqualValues(t, tc.runs, stub.runs.Load())
+			if tc.runs == 1 {
+				require.Same(t, fromB.Unwrap(), fromA.Unwrap())
+				return
+			}
+			ran := stub.source.Load()
+			require.NotNil(t, ran)
+			require.Equal(t, persistedID(t, cache, dirA), persistedID(t, cache, ran.Self().ContextDirectory), "the run reads its own run's files")
+		})
+	}
 }
 
 // Discovery of one definition runs under two scopes that key on the source
@@ -275,6 +362,33 @@ func TestModuleDefinitionScopeCoversInputs(t *testing.T) {
 	require.NotEqual(t, first.operation, viaOtherSchema.operation, "a different schema file is a different operation scope")
 	require.NotEqual(t, first.currentModule, viaOtherSchema.currentModule)
 
+	// Two runs of one runtime call hold two runtimes, under one recipe.
+	const handle = dagql.SessionResourceHandle("module-definition-runtime")
+	require.NoError(t, cache.BindSessionResource(ctx, "s1", "s1", handle, "s1"))
+	runOf := func(session string, guarded bool) dagql.ObjectResult[*core.Container] {
+		t.Helper()
+		sctx := withClient(ctx, session, session)
+		frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "runtime-run", Type: dagql.NewResultCallType((&core.Container{}).Type())}
+		res, err := cache.GetOrInitCall(sctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (dagql.AnyResult, error) {
+			res, err := dagql.NewObjectResultForCall(&core.Container{Platform: core.Platform{OS: "linux", Architecture: "arm64"}, FS: new(core.LazyAccessor[*core.Directory, *core.Container]), MetaSnapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Container])}, srv, frame)
+			if err != nil || !guarded {
+				return res, err
+			}
+			return res.WithSessionResourceHandle(ctx, handle)
+		})
+		require.NoError(t, err)
+		return res.(dagql.ObjectResult[*core.Container])
+	}
+	ran, ranAgain := base, base
+	ran.runtime = runOf("s1", true)
+	ranAgain.runtime = runOf("s2", false)
+	require.NotEqual(t, persistedID(t, cache, ran.runtime), persistedID(t, cache, ranAgain.runtime), "a session without the handle runs its own")
+	viaRun, viaRunAgain := scope(ran, "demo"), scope(ranAgain, "demo")
+	require.NotEqual(t, viaRun.operation, viaRunAgain.operation, "another run of the runtime is a different operation scope")
+	require.NotEqual(t, viaRun.currentModule, viaRunAgain.currentModule)
+	require.Equal(t, persistedID(t, cache, ran.runtime), viaRun.runtime)
+	require.Equal(t, persistedID(t, cache, ranAgain.runtime), viaRunAgain.runtime, "the current module carries its own run's runtime")
+
 	// The behavior an SDK sees: the same source loaded under two names
 	// answers currentModule.name with each name, in one session, and the
 	// first selection is unchanged after the second.
@@ -296,7 +410,7 @@ func TestModuleDefinitionScopeCoversInputs(t *testing.T) {
 	require.Equal(t, persistedID(t, cache, base.runtime), runtime)
 	require.NotEqual(t, persistedID(t, cache, otherSchemaOperation), persistedID(t, cache, demoOperation))
 
-	// The identity is portable: it is made of recipe digests, so a result
+	// The identity is portable: it is made of value digests, so a result
 	// referenced by a handle names the same definition.
 	runtimeID, err := base.runtime.ID()
 	require.NoError(t, err)
@@ -428,14 +542,14 @@ func TestModuleDefinitionImportedHit(t *testing.T) {
 		bundle = values.Bundle
 		return nil
 	}))
-	require.Len(t, bundle.Values, 10, "leaf, module, definition, typedef, object typedef, source map, source, its context directory, runtime, schema")
+	require.Len(t, bundle.Rows, 10, "leaf, module, definition, typedef, object typedef, source map, source, its context directory, runtime, schema")
 
 	stubB := &moduleDefinitionTestResolver{}
 	bctx, b, srvB := moduleDefinitionTestCache(t, filepath.Join(t.TempDir(), "b.db"), "b", stubB)
 	for i := range 7 {
 		attachDefinitionTestResult(t, bctx, b, srvB, "b", "padding", &core.Module{NameField: string(rune('p' + i))})
 	}
-	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	mapping := reply.Imported()
 	require.Len(t, mapping, 1)

@@ -1,99 +1,92 @@
 package dagql
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/opencontainers/go-digest"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
 // A merge's preparation reserves its records' numbers without the graph
-// lock (takeResultIDs): it finishes while a reader holds the lock, as a set
-// file's walk or a save's snapshot does. Taking the lock for writing to
+// lock (takeResultIDs): it finishes while a reader holds the lock, as a
+// save's snapshot does. Taking the lock for writing to
 // reserve them waited for every reader in progress, and every new reader
-// waited behind it. On the Cloud and on an engine alike.
+// waited behind it.
 func TestPrepareValueMergeReservesItsNumbersBesideAReader(t *testing.T) {
 	t.Parallel()
-	for _, target := range []string{"cloud", "engine"} {
-		t.Run(target, func(t *testing.T) {
-			t.Parallel()
-			bundle := splitTestSource(t)
-			from := CacheID("cache-a")
-			var ctx context.Context
-			var c *Cache
-			if target == "cloud" {
-				ctx, c = storedPartTestCache(t, WithBlobStore())
-			} else {
-				from = cloudCacheID
-				ctx, c, _ = transferTestCache(t)
-			}
-			type prepared struct {
-				p   *PreparedValueMerge
-				err error
-			}
-			done := make(chan prepared, 1)
-			c.egraphMu.RLock()
-			go func() {
-				p, err := c.PrepareValueMerge(ctx, from, bundle)
-				done <- prepared{p, err}
-			}()
-			var got prepared
-			var waited bool
-			select {
-			case got = <-done:
-			case <-time.After(10 * time.Second):
-				waited = true
-			}
-			c.egraphMu.RUnlock()
-			if waited {
-				got = <-done
-				if got.p != nil {
-					got.p.Release()
-				}
-				t.Fatal("the preparation waited for the reader to let go of the graph lock")
-			}
-			require.NoError(t, got.err)
-			reply, err := c.CommitValueMerge(ctx, got.p)
-			require.NoError(t, err)
-			require.True(t, reply.Committed)
-		})
+	bundle := splitTestSource(t)
+	ctx, c, _ := transferTestCache(t)
+	type prepared struct {
+		p   *PreparedValueMerge
+		err error
 	}
+	done := make(chan prepared, 1)
+	c.egraphMu.RLock()
+	go func() {
+		p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
+		done <- prepared{p, err}
+	}()
+	var got prepared
+	var waited bool
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		waited = true
+	}
+	c.egraphMu.RUnlock()
+	if waited {
+		got = <-done
+		if got.p != nil {
+			got.p.Release()
+		}
+		t.Fatal("the preparation waited for the reader to let go of the graph lock")
+	}
+	require.NoError(t, got.err)
+	reply, err := c.CommitValueMerge(ctx, got.p)
+	require.NoError(t, err)
+	require.True(t, reply.Committed)
 }
 
 // Entry numbers stay one an entry when merges reserve theirs beside the
-// Cloud's own new entries: merges of distinct records prepared and committed
-// side by side with holdings that make entries of their own leave every
-// record and every holding on an entry of its own.
+// engine's own new entries: merges of distinct records prepared and committed
+// side by side with calls that make entries of their own leave every
+// record and every call on an entry of its own.
 func TestResultIDsStayUniqueBesideMergesReservations(t *testing.T) {
 	t.Parallel()
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
+	ctx, c := bareTestCache(t)
 	const n = 16
 	bundles := make([]ValueBundle, n)
 	for i := range bundles {
-		bundles[i], _ = mergeTestSource(t, fmt.Sprint("merged root ", i), fmt.Sprint("sent ", i))
+		bundles[i] = mergeTestSource(t, fmt.Sprint("merged root ", i), fmt.Sprint("sent ", i))
 	}
 	replies := make([]MergeReply, n)
-	errs := make([]error, 2*n)
+	errs := make([]error, n)
+	calls := make([]uint64, n)
+	callErrs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() {
-			replies[i], errs[i] = cloud.MergeValues(ctx, CacheID(fmt.Sprint("cache-", i)), bundles[i])
+			replies[i], errs[i] = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundles[i]))
 		})
 		wg.Go(func() {
-			_, errs[n+i] = cloud.AttachRemoteHolding(ctx, HolderKey{Cache: "cache-holdings", Number: uint64(i + 1)}, RemoteHolding{Recipe: digest.FromString(fmt.Sprint("holding ", i)), Field: "holding"})
+			frame := cacheTestIntCall(fmt.Sprint("call ", i))
+			res, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{ResultCall: frame}, ValueFunc(cacheTestIntResult(frame, i)))
+			if callErrs[i] = err; err == nil {
+				calls[i] = uint64(res.cacheSharedResult().id)
+			}
 		})
 	}
 	wg.Wait()
-	for _, err := range errs {
+	for _, err := range slices.Concat(errs, callErrs) {
 		require.NoError(t, err)
 	}
-	cloud.egraphMu.RLock()
-	defer cloud.egraphMu.RUnlock()
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
 	owner := map[uint64]string{}
 	claim := func(number uint64, by string) {
 		t.Helper()
@@ -102,7 +95,7 @@ func TestResultIDsStayUniqueBesideMergesReservations(t *testing.T) {
 			require.Equal(t, other, by, "entry %d is one record's", number)
 		}
 		owner[number] = by
-		require.NotNil(t, cloud.resultsByID[sharedResultID(number)], "%s's entry %d is in the cache", by, number)
+		require.NotNil(t, c.resultsByID[sharedResultID(number)], "%s's entry %d is in the cache", by, number)
 	}
 	for i, reply := range replies {
 		require.True(t, reply.Committed)
@@ -110,12 +103,10 @@ func TestResultIDsStayUniqueBesideMergesReservations(t *testing.T) {
 			claim(value.Number, fmt.Sprintf("merge %d's record %d", i, value.Ordinal))
 		}
 	}
-	for i := range n {
-		entry, h := cloud.holdingLocked(HolderKey{Cache: "cache-holdings", Number: uint64(i + 1)})
-		require.NotNil(t, h)
-		claim(uint64(entry.id), fmt.Sprint("holding ", i))
+	for i, number := range calls {
+		claim(number, fmt.Sprint("call ", i))
 	}
-	for id, res := range cloud.resultsByID {
+	for id, res := range c.resultsByID {
 		require.Equal(t, id, res.id, "entry %d is filed under its own number", id)
 	}
 }
@@ -129,7 +120,7 @@ func TestAReopenedCacheNumbersAboveAMergesReservation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, cache, srv := persistedListTestCache(t, path)
 	persistedListTestResult(t, ctx, cache, srv, "before", Int(1))
-	p, err := cache.PrepareValueMerge(ctx, cloudCacheID, splitTestSource(t))
+	p, err := cache.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(splitTestSource(t)))
 	require.NoError(t, err)
 	reply, err := cache.CommitValueMerge(ctx, p)
 	require.NoError(t, err)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +17,9 @@ import (
 // of 10,000 entries (design 11.1): 1,000 roots, each with a dependency of its
 // own. B already has the recipes of half the roots and their dependencies, so
 // 1,000 records land on B's entries and 1,000 create new ones. Each operation
-// merges into a new B. It reports records merged per second, and the longest
+// merges into a new B. The steps follow from their inputs: two caches that ran
+// a step that can differ hold two values, and neither lands on the other's. It
+// reports records merged per second, and the longest
 // time a reader looping on B's egraphMu waited during a merge: the longest
 // graph-lock hold another operation sees.
 func BenchmarkMergeValues(b *testing.B) {
@@ -31,7 +34,7 @@ func BenchmarkMergeValues(b *testing.B) {
 	}
 	publish := func(ctx context.Context, c *Cache, srv *Server, field string) AnyResult {
 		value := &transferTestValue{Text: field}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
 		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})
@@ -49,10 +52,10 @@ func BenchmarkMergeValues(b *testing.B) {
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: sent}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, 2*roots)
+	require.Len(b, bundle.Rows, 2*roots)
 
 	var merging, longest time.Duration
 	b.ResetTimer()
@@ -150,7 +153,7 @@ func BenchmarkWithExportedValuesSharedClosure(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		require.NoError(b, c.WithExportedValues(ctx, selection, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-			records = len(values.Bundle.Values)
+			records = len(values.Bundle.Rows)
 			b.StopTimer()
 			encoded, err := json.Marshal(values.Bundle)
 			require.NoError(b, err)
@@ -198,7 +201,9 @@ type mergeBenchShape struct {
 
 // BenchmarkMergeValuesLargeRecords merges bundles of records of 10 KB or more
 // into an engine cache that is empty, so every record creates an entry, and
-// into one that already has every entry, so every record lands on one. Each
+// into one that already has every entry, so every record lands on one: there
+// the steps follow from their inputs, and in the empty cache they can differ,
+// so its records name the runs that made them. Each
 // record references its dependency in its payload, and about half carry the
 // Cloud's offer of their part, as in the end-to-end run's merges. The shapes:
 //   - roots of their own, 100 to 2,000 records of about 10 KB;
@@ -242,7 +247,7 @@ func benchmarkMergeLargeRecords(b *testing.B, shape mergeBenchShape, existing bo
 		if child != nil {
 			value.Child = uint64(child.cacheSharedResult().id)
 		}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: existing}
 		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})
@@ -283,10 +288,10 @@ func benchmarkMergeLargeRecords(b *testing.B, shape mergeBenchShape, existing bo
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: roots}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, shape.records)
+	require.Len(b, bundle.Rows, shape.records)
 	encoded, err := json.Marshal(bundle)
 	require.NoError(b, err)
 
@@ -353,11 +358,10 @@ func benchmarkMergeLargeRecords(b *testing.B, shape mergeBenchShape, existing bo
 	b.ReportMetric(float64(longestWait.Microseconds())/1000, "reader-wait-ms")
 }
 
-// BenchmarkValueMergeSplit merges an engine's export into a new Cloud cache,
-// once with MergeValues and once prepared and then committed. A caller that
-// holds a lock of its own across a merge, as the remote-cache service holds
-// its work lock, holds it for all of MergeValues; once it prepares outside
-// that lock, for the commit only. The shapes are a reply of about 2 MB, 200
+// BenchmarkValueMergeSplit merges an engine's export into a new cache, once with
+// MergeValues and once prepared and then committed. A caller that holds a lock
+// of its own across a merge holds it for all of MergeValues; once it prepares
+// outside that lock, for the commit only. The shapes are a reply of about 2 MB, 200
 // records of about 10 KB as roots with a dependency each, and a module's
 // runtime container, one root over 63 records of about 16 KB.
 //
@@ -414,15 +418,15 @@ func benchmarkValueMergeSplit(b *testing.B, shape mergeBenchShape) {
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: roots}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, shape.records)
+	require.Len(b, bundle.Rows, shape.records)
 	encoded, err := json.Marshal(bundle)
 	require.NoError(b, err)
 
-	newCloud := func() *Cache {
-		c, err := NewCache(ctx, "", nil, nil, WithBlobStore())
+	newEngine := func() *Cache {
+		c, err := NewCache(ctx, "", nil, nil)
 		require.NoError(b, err)
 		return c
 	}
@@ -438,11 +442,11 @@ func benchmarkValueMergeSplit(b *testing.B, shape mergeBenchShape) {
 	b.ResetTimer()
 	for range b.N {
 		b.StopTimer()
-		merged, split := newCloud(), newCloud()
+		merged, split := newEngine(), newEngine()
 		b.StartTimer()
 
 		start := time.Now()
-		want, err := merged.MergeValues(ctx, "cache-a", bundle)
+		want, err := merged.MergeValues(ctx, cloudCacheID, bundle)
 		add(&merge, time.Since(start))
 		require.NoError(b, err)
 
@@ -467,7 +471,7 @@ func benchmarkValueMergeSplit(b *testing.B, shape mergeBenchShape) {
 		}()
 		b.StartTimer()
 		start = time.Now()
-		p, err := split.PrepareValueMerge(ctx, "cache-a", bundle)
+		p, err := split.PrepareValueMerge(ctx, cloudCacheID, bundle)
 		add(&prepare, time.Since(start))
 		b.StopTimer()
 		close(stop)
@@ -550,10 +554,10 @@ func benchmarkMergeResent(b *testing.B, shape mergeBenchShape) {
 	}
 	var bundle ValueBundle
 	require.NoError(b, a.WithExportedValues(actx, ValueSelection{Roots: roots}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		bundle = values.Bundle
+		bundle = protocoltest.Download(values.Bundle)
 		return nil
 	}))
-	require.Len(b, bundle.Values, shape.records)
+	require.Len(b, bundle.Rows, shape.records)
 	encoded, err := json.Marshal(bundle)
 	require.NoError(b, err)
 

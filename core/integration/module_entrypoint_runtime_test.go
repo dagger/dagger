@@ -255,12 +255,10 @@ func (ModuleSuite) TestModuleEntrypointRuntimeIsTheEngines(ctx context.Context, 
 	for _, tc := range []struct{ name, args, err string }{
 		{"without the module", "", "is built only for a call of the module"},
 		{"with a module", `(module: "another")`, `cannot use internal argument "module"`},
+		{"with an implementation", `(implementation: "another")`, `cannot use internal argument "implementation"`},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
-			_, err := testutil.QueryWithClient[any](c, t, fmt.Sprintf(
-				`{directory{withNewFile(path: "dagger-module.toml", contents: %q){withNewFile(path: "entrypoint/main.dang", contents: %q){asModuleSource{asModule{_entrypointRuntime%s{id}}}}}}}`,
-				runtimeModuleManifest, takesRuntime(`raise "evaluated the runtime"`), tc.args,
-			), nil)
+			_, err := testutil.QueryWithClient[any](c, t, fmt.Sprintf(`{_moduleEntrypointRuntime%s{id}}`, tc.args), nil)
 			require.ErrorContains(t, err, tc.err)
 		})
 	}

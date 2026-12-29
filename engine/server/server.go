@@ -882,6 +882,7 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 		// A call that waits on the run of another session shows the run's own
 		// spans and logs beneath it.
 		dagql.WithRunTelemetry(runTelemetry{srv: srv}),
+		dagql.WithOverMixedRunHook(core.NoteCallOverMixedRun),
 	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
@@ -1240,6 +1241,14 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 			}
 		}
 	})
+
+	// Sessions are gone, so no call adopts another run from here. Said here
+	// and not at the cache's close, which an engine that discards its state
+	// skips.
+	if srv.engineCache != nil {
+		noted, dropped, unnamed := srv.engineCache.AdoptionCounts()
+		slog.Info("dagql cache adoptions", "adoptionsNoted", noted, "adoptionsDropped", dropped, "adoptionsUnnamed", unnamed)
+	}
 
 	// Sessions are gone, and their stores' ends final: forwarders still
 	// publishing to Cloud get one Cloud bound to finish, then stop,

@@ -23,6 +23,7 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/engine/telemetryattrs"
@@ -68,7 +69,7 @@ func TestGitSparseTreeManifestOfAMergedRecord(t *testing.T) {
 	}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		require.Len(t, exported.Chains.Entries, 1)
 		b.SetPartContentSource(partTestContentSource{&testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}})
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		imported := reply.Imported()
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
@@ -204,7 +205,7 @@ func withMergedGitWorkspace(
 			return down(&m.ListsDown)(ctx, desc)
 		}}
 		b.SetPartContentSource(partPathContentSource{"/" + gitSparseTreeDir: m.Tree, "/": m.Lists})
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		imported := reply.Imported()
 		// A result is decoded on the server it is given, and the context of the

@@ -11,8 +11,6 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
-
-	"github.com/dagger/dagger/dagql"
 )
 
 // A set file is one file the service publishes of a check's set: the
@@ -20,8 +18,8 @@ import (
 // merges as it would a merge's bundles. The service writes it; the engine
 // reads it. It is one line of JSON, its header (SetFileHeader), then its
 // parts back to back, each exactly as many bytes as the header says. A part
-// is one zstd frame of the JSON of a closed dagql.ValueBundle, with its
-// layers listed once as a merge's is (Merge.MarshalJSON), and no download
+// is one zstd frame of the JSON of a closed Bundle, with its layers listed
+// once as a merge's is (Merge.MarshalJSON), and no download
 // addresses: a table beside the file gives them. A file's bytes are named
 // by their digest.
 //
@@ -32,9 +30,10 @@ import (
 
 // SetFileHeader is a set file's first line.
 type SetFileHeader struct {
-	// Version is the bundle version of every part (dagql.ValueBundleVersion).
-	// An engine reads no part of a file of another version.
-	Version int `json:"version"`
+	// Pool is the cache pool of the engines whose records the file's parts
+	// hold, "<engine version>+r<dagql.ValueBundleVersion>". An engine reads
+	// no part of a file of another pool.
+	Pool string `json:"pool"`
 	// Parts are the file's parts, in the order they follow the header and
 	// are merged.
 	Parts []SetFilePart `json:"parts"`
@@ -56,11 +55,11 @@ type SetFileHeader struct {
 // of the file carries, and which live meanwhile only as long as the
 // restore holds them.
 type SetFilePart struct {
-	Bytes      int64                   `json:"bytes"`
-	Records    int                     `json:"records"`
-	Unretained []dagql.TransferOrdinal `json:"unretained,omitempty"`
+	Bytes      int64     `json:"bytes"`
+	Records    int       `json:"records"`
+	Unretained []Ordinal `json:"unretained,omitempty"`
 	// Fetch are parts of the part's records that the set's runs read
-	// (dagql.PartRead with a session), for the engine to fetch ahead once it
+	// (PartRead with a session), for the engine to fetch ahead once it
 	// has merged the part (dagql.Cache.PlanPartFetch).
 	Fetch []SetFileFetch `json:"fetch,omitempty"`
 }
@@ -69,8 +68,8 @@ type SetFilePart struct {
 // bundle with Ordinal, and its part Part, as a read names it (at any of the
 // record's output paths), or the whole record when Part is empty.
 type SetFileFetch struct {
-	Ordinal dagql.TransferOrdinal `json:"ordinal"`
-	Part    dagql.PartKey         `json:"part,omitempty"`
+	Ordinal Ordinal `json:"ordinal"`
+	Part    PartKey `json:"part,omitempty"`
 }
 
 // SetFileChain is the digest that names a chain of segments, those whose
@@ -88,8 +87,8 @@ func SetFileChain(segments ...digest.Digest) digest.Digest {
 // returns the part and what the header says of it. The part's JSON is
 // written once, into buf, and compressed from there: give every part of a
 // file the same buf, which then grows once, to the file's largest part.
-func EncodeSetFilePart(enc *zstd.Encoder, buf *bytes.Buffer, bundle dagql.ValueBundle) ([]byte, SetFilePart, error) {
-	shared, err := dagql.ShareChainLayers(bundle)
+func EncodeSetFilePart[R any](enc *zstd.Encoder, buf *bytes.Buffer, bundle Bundle[R]) ([]byte, SetFilePart, error) {
+	shared, err := ShareChainLayers(bundle)
 	if err != nil {
 		return nil, SetFilePart{}, err
 	}
@@ -98,7 +97,7 @@ func EncodeSetFilePart(enc *zstd.Encoder, buf *bytes.Buffer, bundle dagql.ValueB
 		return nil, SetFilePart{}, err
 	}
 	part := enc.EncodeAll(buf.Bytes(), nil)
-	return part, SetFilePart{Bytes: int64(len(part)), Records: len(bundle.Values)}, nil
+	return part, SetFilePart{Bytes: int64(len(part)), Records: len(bundle.Rows)}, nil
 }
 
 // SetFileBuffers returns a set file of the parts, each as EncodeSetFilePart
@@ -158,8 +157,8 @@ func ReadSetFile(data []byte) (SetFileHeader, [][]byte, error) {
 
 // DecodeSetFilePart decodes one part of a set file with dec, as json.Unmarshal
 // decodes the JSON of its frame (decodeBundle).
-func DecodeSetFilePart(dec *zstd.Decoder, part []byte) (dagql.ValueBundle, error) {
-	var bundle dagql.ValueBundle
+func DecodeSetFilePart[R any](dec *zstd.Decoder, part []byte) (Bundle[R], error) {
+	var bundle Bundle[R]
 	if err := decodeBundle(dec, part, &bundle); err != nil {
 		return bundle, fmt.Errorf("set file part: %w", err)
 	}

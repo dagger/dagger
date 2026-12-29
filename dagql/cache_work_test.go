@@ -57,7 +57,7 @@ func TestLookupLockWaitsNameTheirHolder(t *testing.T) {
 // restore.
 func TestLookupBehindARestoreCommitNamesTheRestore(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, srv := transferTestCache(t)
 	inCommit, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -96,7 +96,7 @@ func TestLookupBehindARestoreCommitNamesTheRestore(t *testing.T) {
 // the kind of writer that let it in, beside its time.
 func TestMergePreparationReportsItsLockWaits(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, _ := transferTestCache(t)
 	engine.lockGraphFor(ctx, workOffer)
 	type restored struct {
@@ -129,7 +129,7 @@ func TestMergePreparationReportsItsLockWaits(t *testing.T) {
 // by export.
 func TestFirstUsesCountByPath(t *testing.T) {
 	t.Parallel()
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, engine, srv := transferTestCache(t)
 	reply, err := engine.MergeValues(ctx, cloudCacheID, set.bundle)
 	require.NoError(t, err)
@@ -210,7 +210,7 @@ func TestCacheWritersNameTheirKind(t *testing.T) {
 // and a call's teaching of an equivalent call. A hit's decode of a merged
 // record takes the lock only for reading, so it names none.
 func TestRemoteCacheWritersNameTheirKind(t *testing.T) {
-	set := firstUseTestCloud(t)
+	set := firstUseTestSent(t)
 	ctx, c, srv, _ := partTestCache(t)
 	takes := lockTakes(t, c)
 

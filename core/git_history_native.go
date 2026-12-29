@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/gitutil"
 )
 
@@ -117,8 +118,8 @@ func gitIsAncestor(ctx context.Context, git *gitutil.GitCLI, ancestor, commit st
 
 // ownedShallowHistoryCandidate authorizes answering a read about other from
 // child's owned store. The other ref must carry the same remote capability as
-// the child's history source: a remote ref of the exact same repository
-// recipe (including auth), or another owned checkout inheriting the same
+// the child's history source: a remote ref of that same repository value,
+// which takes its auth in, or another owned checkout inheriting the same
 // history source. Equal URLs, SHAs or contents confer nothing. The direct
 // parent relationship (nativeParentHistoryCandidate) is accepted as before.
 func ownedShallowHistoryCandidate(ctx context.Context, child, other *GitRef) (bool, error) {
@@ -144,11 +145,11 @@ func ownedShallowHistoryCandidate(ctx context.Context, child, other *GitRef) (bo
 	}
 	switch backend := other.Backend.(type) {
 	case *RemoteGitRef:
-		want, err := source.Repo.RecipeDigest(ctx)
+		want, err := dagql.ValueDigest(ctx, source.Repo)
 		if err != nil {
 			return false, err
 		}
-		got, err := other.Repo.RecipeDigest(ctx)
+		got, err := dagql.ValueDigest(ctx, other.Repo)
 		if err != nil {
 			return false, err
 		}
@@ -158,11 +159,11 @@ func ownedShallowHistoryCandidate(ctx context.Context, child, other *GitRef) (bo
 		if repo == nil || other.Repo.Self().Backend != repo || repo.HistorySource.Self() == nil {
 			return false, nil
 		}
-		want, err := local.repo.HistorySource.RecipeDigest(ctx)
+		want, err := dagql.ValueDigest(ctx, local.repo.HistorySource)
 		if err != nil {
 			return false, err
 		}
-		got, err := repo.HistorySource.RecipeDigest(ctx)
+		got, err := dagql.ValueDigest(ctx, repo.HistorySource)
 		if err != nil {
 			return false, err
 		}
@@ -412,15 +413,15 @@ func nativeParentHistoryCandidate(ctx context.Context, child, remote *GitRef) (b
 	default:
 		return false, nil
 	}
-	parentRecipe, err := parent.Repo.RecipeDigest(ctx)
+	parentRepo, err := dagql.ValueDigest(ctx, parent.Repo)
 	if err != nil {
 		return false, err
 	}
-	remoteRecipe, err := remote.Repo.RecipeDigest(ctx)
+	remoteRepo, err := dagql.ValueDigest(ctx, remote.Repo)
 	if err != nil {
 		return false, err
 	}
-	return parentRecipe == remoteRecipe, nil
+	return parentRepo == remoteRepo, nil
 }
 
 // validateNativeParentHistory accepts only complete storage: owned shallow

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -33,7 +34,7 @@ func TestPartTypedPublicationRoles(t *testing.T) {
 			providers[string(entry.Address.Part)] = entry.Provider
 		}
 		b.SetPartContentSource(providers)
-		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		imported := importedReply.Imported()
 		require.NoError(t, err)
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)

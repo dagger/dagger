@@ -27,8 +27,9 @@ import (
 //     of a Git tree (ModuleSource.CarriesRevision), the objects of other such
 //     modules that it holds, and the workspaces of a Git tree that it holds or
 //     that the call is given: the commit itself. A workspace that is held and
-//     given too is one slot, whose number the content and the arguments hash.
-//     A plan makes its calls on what each slot is at the commit of the call.
+//     given too is one slot, whose number the content and the arguments hash,
+//     and two results that are one workspace are two. A plan makes its calls on
+//     what each slot is at the commit of the call.
 //   - A workspace that is identified by its content in another way is an
 //     input, and one that is a client's host is none a record can be keyed by.
 //   - The other inputs are the receiver's own content, collected as its module
@@ -75,7 +76,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 
 	// The receiver is the same input at two commits when its content is,
 	// whichever commit its module is served from.
-	content := NewCollectedContent()
+	content := NewCollectedContent(new(dagql.HeldDigests))
 	content.moduleDigests[mod.Self()] = static
 	content.held = &heldObjects{}
 	var receiver dagql.AnyResult

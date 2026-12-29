@@ -15,6 +15,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
@@ -265,7 +266,7 @@ func TestScratchDirectoryAcquisition(t *testing.T) {
 				require.NoError(t, err)
 				return json.Unmarshal(raw, &bundle)
 			}))
-			require.Len(t, bundle.Values, 1)
+			require.Len(t, bundle.Rows, 1)
 			require.Empty(t, bundle.Outputs)
 			observed := &scratchObservedManager{SnapshotManager: bStore.Manager}
 			bStore.Manager = observed
@@ -292,7 +293,7 @@ func TestScratchDirectoryAcquisition(t *testing.T) {
 			observed.calls.Store(0)
 			// The imported row's arm64 platform must survive an amd64 B default.
 			srv.Root().(dagql.ObjectResult[*core.Query]).Self().Server.(*scratchTestServer).platform = core.Platform{OS: "linux", Architecture: "amd64"}
-			importedReply, err := b.MergeValues(ctx, dagql.CloudCacheID, *bundle)
+			importedReply, err := b.MergeValues(ctx, dagql.CloudCacheID, protocoltest.Download(*bundle))
 			imported := importedReply.Imported()
 			require.NoError(t, err)
 			row := imported[0].ResultID

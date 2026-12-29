@@ -17,6 +17,7 @@ import (
 	digest "github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -38,15 +39,12 @@ func BenchmarkCacheMetadataEstimate(b *testing.B) {
 	for _, resultCount := range []int{200_000, 1_000_000} {
 		b.Run(strconv.Itoa(resultCount), func(b *testing.B) {
 			result := &sharedResult{}
-			term := &egraphTerm{}
-			c := &Cache{
-				resultsByID:   make(map[sharedResultID]*sharedResult, resultCount),
-				egraphTerms:   make(map[egraphTermID]*egraphTerm, resultCount),
-				egraphParents: make([]eqClassID, resultCount+1),
-			}
+			c := &Cache{resultsByID: make(map[sharedResultID]*sharedResult, resultCount)}
 			for i := range resultCount {
-				c.resultsByID[sharedResultID(i+1)] = result
-				c.egraphTerms[egraphTermID(i+1)] = term
+				id := egraph.EntryID(i + 1)
+				c.resultsByID[sharedResultID(id)] = result
+				c.graph.PutEntry(egraph.Entry{ID: id, Value: egraph.Never})
+				c.graph.Teach(id, &egraph.Call{Key: digest.FromString(strconv.Itoa(i)), Self: "self"}, 1)
 			}
 
 			b.ReportAllocs()

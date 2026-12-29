@@ -41,7 +41,7 @@ var _ SchemaResolvers = &containerSchema{}
 func (s *containerSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ContainerRegistryAuthProvider](srv).View(serviceEndpointsView))
 	dagql.Fields[*core.Query]{
-		dagql.Func("containerRegistryAuthProvider", containerRegistryAuthProvider).
+		dagql.Func("containerRegistryAuthProvider", containerRegistryAuthProvider).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc("Use a server on this socket to obtain container registry credentials on demand.").
 			Args(dagql.Arg("socket").Doc("A socket serving dagger.registry.v1.ContainerRegistryAuth.")),
@@ -62,12 +62,12 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 	// withGpu, experimentalWithGpu and experimentalWithAllGpus are spelled
 	// withGPU, experimentalWithGPU and experimentalWithAllGPUs in views before
 	// engine.IdentifierCasingVersion.
-	withGPUField := dagql.NodeFunc("withGpu", s.withAllGPUs).
+	withGPUField := dagql.NodeFunc("withGpu", s.withAllGPUs).FollowsFromInputs().
 		View(AfterVersion(gpuAPIVersion)).
 		Doc(`Configures all GPUs available on the host to be accessible to this container.`,
 			`This currently works with NVIDIA devices only, and requires the engine to run with GPU support enabled.`)
 	experimentalWithGPUField := func(withGPU string) dagql.Field[*core.Container] {
-		return dagql.NodeFunc("experimentalWithGpu", s.withGPU).
+		return dagql.NodeFunc("experimentalWithGpu", s.withGPU).FollowsFromInputs().
 			View(AfterVersion(gpuAPIVersion)).
 			Doc(`Configures the provided list of devices to be accessible to this container.`,
 				`This currently works for Nvidia devices only.`).
@@ -77,7 +77,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Deprecated(fmt.Sprintf(`Use %q instead, which exposes all GPUs available on the host.`, withGPU))
 	}
 	experimentalWithAllGPUsField := func(withGPU string) dagql.Field[*core.Container] {
-		return dagql.NodeFunc("experimentalWithAllGpus", s.withAllGPUs).
+		return dagql.NodeFunc("experimentalWithAllGpus", s.withAllGPUs).FollowsFromInputs().
 			View(AfterVersion(gpuAPIVersion)).
 			Doc(`Configures all available GPUs on the host to be accessible to this container.`,
 				`This currently works for Nvidia devices only.`).
@@ -202,7 +202,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Doc(`Unset the container's working directory.`,
 				`Should default to "/".`),
 
-		dagql.NodeFunc("envVariables", s.envVariables).
+		dagql.NodeFunc("envVariables", s.envVariables).FollowsFromInputs().
 			Doc(`Retrieves the list of persistent environment variables configured on the container.`),
 
 		dagql.NodeFunc("envVariable", s.envVariable).
@@ -271,7 +271,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				return nil, err
 			}
 			return ctr, nil
-		}).
+		}).FollowsFromInputs().
 			Doc(`(Internal-only) Set Docker image config metadata fields not yet exposed as public container APIs.`).
 			Args(
 				dagql.Arg("healthcheck").Doc(`JSON-encoded Docker HealthcheckConfig.`),
@@ -310,7 +310,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("name").Doc(`The name of the environment variable (e.g., "HOST").`),
 			),
 
-		dagql.NodeFunc("withoutVolatileVariable", s.withoutVolatileVariable).
+		dagql.NodeFunc("withoutVolatileVariable", s.withoutVolatileVariable).FollowsFromInputs().
 			View(AfterVersion("v0.21.4")).
 			Doc(`Retrieves this container minus the given volatile environment variable.`).
 			Args(
@@ -359,7 +359,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				return nil, err
 			}
 			return ctr, nil
-		}).
+		}).FollowsFromInputs().
 			Doc(`Retrieves this container with the specificed docker healtcheck command set.`).
 			Args(
 				dagql.Arg("args").Doc(`Healthcheck command to execute. Example: ["go", "run", "main.go"].`),
@@ -388,10 +388,10 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				return nil, err
 			}
 			return ctr, nil
-		}).
+		}).FollowsFromInputs().
 			Doc(`Retrieves this container without a configured docker healtcheck command.`),
 
-		dagql.NodeFunc("dockerHealthcheck", s.healthcheck).
+		dagql.NodeFunc("dockerHealthcheck", s.healthcheck).FollowsFromInputs().
 			Doc(`Retrieves this container's configured docker healthcheck.`),
 
 		dagql.NodeFunc("entrypoint", s.entrypoint).
@@ -504,7 +504,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
 			),
 
-		dagql.NodeFunc("withMountedVolume", s.withMountedVolume).
+		dagql.NodeFunc("withMountedVolume", s.withMountedVolume).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Retrieves this container plus a volume mounted at the given path.`).
 			Args(
@@ -530,7 +530,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
 			),
 
-		dagql.NodeFunc("withUnixSocket", s.withUnixSocket).
+		dagql.NodeFunc("withUnixSocket", s.withUnixSocket).FollowsFromInputs().
 			Doc(`Retrieves this container plus a socket forwarded to the given Unix socket path.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the forwarded Unix socket (e.g., "/tmp/socket").`),
@@ -543,7 +543,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
 			),
 
-		dagql.NodeFunc("withoutUnixSocket", s.withoutUnixSocket).
+		dagql.NodeFunc("withoutUnixSocket", s.withoutUnixSocket).FollowsFromInputs().
 			Doc(`Retrieves this container with a previously added Unix socket removed.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the socket to remove (e.g., "/tmp/socket").`),
@@ -744,9 +744,15 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`Without this, a command gets huge pages only for memory its own program asks huge pages for, as on a host set to "madvise". That only matters on hosts with Linux 6.18 or later whose transparent huge pages are set to "always" (/sys/kernel/mm/transparent_hugepage/enabled, or a size under /sys/kernel/mm/transparent_hugepage/hugepages-*). With the usual default settings, this changes nothing. On older kernels, commands get what the host's settings give them, whether they set this or not.`,
 					`It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.`,
 				),
+				dagql.Arg("moduleContext").Code(),
+				dagql.Arg("reproducible").DeclaresFollowsFromInputs().View(AfterVersion("v1.0.1-0")).Doc(
+					`Promise that the command is reproducible: run again on the same inputs, it gives the same result, both the files it writes and what it prints.`,
+					`Dagger doesn't check the promise. It takes your word for it, and may use the results of different runs of the command together. If the promise is false, you can get a mix of them, such as the files one run wrote with the output another run printed.`,
+					`It is part of the exec's cache key: adding or removing it runs the command again.`,
+				),
 			),
 
-		dagql.NodeFunc("stdout", s.stdout).
+		dagql.NodeFunc("stdout", s.stdout).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`The buffered standard output stream of the last executed command`,
 				`Returns an error if no command was executed`),
@@ -754,7 +760,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			View(BeforeVersion("v0.12.0")).
 			Extend(),
 
-		dagql.NodeFunc("stderr", s.stderr).
+		dagql.NodeFunc("stderr", s.stderr).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`The buffered standard error stream of the last executed command`,
 				`Returns an error if no command was executed`),
@@ -762,11 +768,11 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			View(BeforeVersion("v0.12.0")).
 			Extend(),
 
-		dagql.NodeFunc("combinedOutput", s.combinedOutput).
+		dagql.NodeFunc("combinedOutput", s.combinedOutput).FollowsFromInputs().
 			Doc(`The combined buffered standard output and standard error stream of the last executed command`,
 				`Returns an error if no command was executed`),
 
-		dagql.NodeFunc("exitCode", s.exitCode).
+		dagql.NodeFunc("exitCode", s.exitCode).FollowsFromInputs().
 			Doc(`The exit code of the last executed command`,
 				`Returns an error if no command was executed`),
 
@@ -944,7 +950,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					View(AfterVersion("v1.0.0-beta.22")),
 			),
 
-		dagql.NodeFunc("import", s.import_).
+		dagql.NodeFunc("import", s.import_).FollowsFromInputs().
 			Doc(`Reads the container from an OCI tarball.`).
 			Args(
 				dagql.Arg("source").Doc(`File to read the container from.`),
@@ -1072,7 +1078,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Doc(`Indicate that subsequent operations should not be featured more prominently in the UI.`,
 				`This is the initial state of all containers.`),
 
-		dagql.NodeFunc("withDefaultTerminalCmd", s.withDefaultTerminalCmd).
+		dagql.NodeFunc("withDefaultTerminalCmd", s.withDefaultTerminalCmd).FollowsFromInputs().
 			View(AllVersion).
 			Deprecated("Use withShell.").
 			Doc(`Set the default command to invoke for the container's terminal API.`).
@@ -1089,7 +1095,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				absolutely necessary and only with trusted commands.`),
 			),
 
-		dagql.NodeFunc("withShell", s.withShell).
+		dagql.NodeFunc("withShell", s.withShell).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Set the shell used by terminal() and withRun().`).
 			Args(
@@ -1101,7 +1107,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("insecureRootCapabilities").Doc(`Give the shell all root capabilities. Use only with trusted commands.`),
 			),
 
-		dagql.NodeFunc("shell", s.shell).
+		dagql.NodeFunc("shell", s.shell).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Return the configured shell command. Defaults to ["sh"].`).
 			Args(dagql.Arg("batch").Doc(`Return the batch command instead of the interactive command.`)),
@@ -1156,7 +1162,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 		casedField(withGPUField),
 		legacyField(withGPUField, "withGPU"),
 
-		dagql.NodeFunc("experimentalWithGPU", s.withGPU).
+		dagql.NodeFunc("experimentalWithGPU", s.withGPU).FollowsFromInputs().
 			View(BeforeVersion(gpuAPIVersion)).
 			Doc(`EXPERIMENTAL API! Subject to change/removal at any time.`,
 				`Configures the provided list of devices to be accessible to this container.`,
@@ -1167,7 +1173,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 		casedField(experimentalWithGPUField("withGpu")),
 		legacyField(experimentalWithGPUField("withGPU"), "experimentalWithGPU"),
 
-		dagql.NodeFunc("experimentalWithAllGPUs", s.withAllGPUs).
+		dagql.NodeFunc("experimentalWithAllGPUs", s.withAllGPUs).FollowsFromInputs().
 			View(BeforeVersion(gpuAPIVersion)).
 			Doc(`EXPERIMENTAL API! Subject to change/removal at any time.`,
 				`Configures all available GPUs on the host to be accessible to this container.`,
@@ -1914,6 +1920,11 @@ type containerExecArgs struct {
 
 	// ModuleContext carries the module whose execution context owns this exec.
 	ModuleContext dagql.Optional[core.ModuleID] `name:"moduleContext" internal:"true"`
+
+	// Reproducible is the caller's promise that the command gives the same
+	// result from the same inputs. Running it reads it nowhere: it declares
+	// that the call follows from its inputs.
+	Reproducible bool `default:"false"`
 }
 
 func (s *containerSchema) withError(ctx context.Context, parent dagql.ObjectResult[*core.Container], args struct{ Err string }) (inst dagql.ObjectResult[*core.Container], rerr error) {
@@ -2650,15 +2661,16 @@ func (s *containerSchema) withVolatileVariable(ctx context.Context, parent dagql
 		return inst, fmt.Errorf("record volatile variable %q: %w", args.Name, err)
 	}
 
-	parentDig, err := parent.ContentPreferredDigest(ctx)
-	if err != nil {
-		return inst, err
-	}
-
-	return inst.WithContentDigest(ctx, hashutil.HashStrings(
-		string(parentDig),
-		fmt.Sprintf("with-volatile-variable-name-only:%s", args.Name),
-	))
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		parentDig, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", err
+		}
+		return hashutil.HashStrings(
+			string(parentDig),
+			fmt.Sprintf("with-volatile-variable-name-only:%s", args.Name),
+		), nil
+	})
 }
 
 type containerWithImageConfigMetadataArgs struct {
@@ -3284,10 +3296,6 @@ func (s *containerSchema) withMountedPathDockerfileCompat(ctx context.Context, p
 	// A taught content digest is a global alias for the result's cache identity,
 	// so it must still include everything that distinguishes this container:
 	// the parent it was built from and the target/readOnly mount config.
-	parentDgst, err := parent.ContentPreferredDigest(ctx)
-	if err != nil {
-		return inst, fmt.Errorf("failed to content hash dockerfile bind mount: parent digest: %w", err)
-	}
 	srcSnapshot, err := dir.Self().Snapshot.GetOrEval(ctx, dir.Result)
 	if err != nil {
 		return inst, fmt.Errorf("failed to content hash dockerfile bind mount: source snapshot: %w", err)
@@ -3308,13 +3316,19 @@ func (s *containerSchema) withMountedPathDockerfileCompat(ctx context.Context, p
 		}
 		srcHash = string(dgst)
 	}
-	return inst.WithContentDigest(ctx, hashutil.HashStrings(
-		"__withMountedPathDockerfileCompat",
-		string(parentDgst),
-		target,
-		strconv.FormatBool(args.ReadOnly),
-		srcHash,
-	))
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", fmt.Errorf("failed to content hash dockerfile bind mount: parent digest: %w", err)
+		}
+		return hashutil.HashStrings(
+			"__withMountedPathDockerfileCompat",
+			string(parentDgst),
+			target,
+			strconv.FormatBool(args.ReadOnly),
+			srcHash,
+		), nil
+	})
 }
 
 type containerWithMountedCacheArgs struct {
@@ -4224,37 +4238,40 @@ func (s *containerSchema) withDirectory(ctx context.Context, parent dagql.Object
 	// the parent and every argument but the source, whose copied files
 	// srcDgst stands for. A source without a content digest leaves the copy
 	// keyed by its recipe.
-	srcDgst, err := copySourceDigest(ctx, dir, args.Gitignore)
+	dir, err = keyedSparseRead(ctx, dir)
 	if err != nil {
 		return inst, err
-	}
-	if srcDgst == "" {
-		return inst, nil
-	}
-	parentDgst, err := parent.ContentPreferredDigest(ctx)
-	if err != nil {
-		return inst, fmt.Errorf("container withDirectory: parent digest: %w", err)
 	}
 	permissions := "unset"
 	if args.Permissions.Valid {
 		permissions = strconv.Itoa(int(args.Permissions.Value))
 	}
-	in := []string{
-		"__containerWithDirectory",
-		string(parentDgst),
-		args.Path,
-		strconv.FormatBool(args.Expand),
-		args.Owner,
-		strconv.FormatBool(args.InheritOwner),
-		permissions,
-		strconv.FormatBool(args.Gitignore),
-		strconv.Itoa(len(args.Include)),
-	}
-	in = append(in, args.Include...)
-	in = append(in, strconv.Itoa(len(args.Exclude)))
-	in = append(in, args.Exclude...)
-	in = append(in, string(srcDgst))
-	return inst.WithContentDigest(ctx, hashutil.HashStrings(in...))
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		srcDgst, err := copySourceDigest(ctx, digests, dir, args.Gitignore)
+		if err != nil || srcDgst == "" {
+			return "", err
+		}
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", fmt.Errorf("container withDirectory: parent digest: %w", err)
+		}
+		in := []string{
+			"__containerWithDirectory",
+			string(parentDgst),
+			args.Path,
+			strconv.FormatBool(args.Expand),
+			args.Owner,
+			strconv.FormatBool(args.InheritOwner),
+			permissions,
+			strconv.FormatBool(args.Gitignore),
+			strconv.Itoa(len(args.Include)),
+		}
+		in = append(in, args.Include...)
+		in = append(in, strconv.Itoa(len(args.Exclude)))
+		in = append(in, args.Exclude...)
+		in = append(in, string(srcDgst))
+		return hashutil.HashStrings(in...), nil
+	})
 }
 
 type containerWithFileArgs struct {
@@ -5094,11 +5111,7 @@ func (s *containerSchema) layer(
 	if err := evaluateContainerImageParts(ctx, cache, parent); err != nil {
 		return inst, err
 	}
-	parentDigest, err := parent.RecipeDigest(ctx)
-	if err != nil {
-		return inst, err
-	}
-	f, err := parent.Self().Layer(ctx, parentDigest, args.ForcedCompression.Value, args.MediaTypes, args.ID)
+	f, err := core.ContainerLayer(ctx, parent, args.ForcedCompression.Value, args.MediaTypes, args.ID)
 	if err != nil {
 		return inst, err
 	}

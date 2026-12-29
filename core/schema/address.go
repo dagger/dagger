@@ -347,10 +347,10 @@ var _ SchemaResolvers = &addressSchema{}
 
 func (s *addressSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.Func("address", s.legacyAddress).
+		dagql.Func("address", s.legacyAddress).FollowsFromInputs().
 			View(BeforeVersion("v1.0.0-0")).
 			Doc(`initialize an address to load directories, containers, secrets or other object types.`),
-		dagql.Func("address", s.address).
+		dagql.Func("address", s.address).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Resolve external references only."),
 	}.Install(srv)

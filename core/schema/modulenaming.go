@@ -21,7 +21,7 @@ func (s *moduleSourceSchema) installModuleNaming(dag *dagql.Server) {
 	dag.InstallObject(dagql.NewClass[*core.ModuleNaming](dag).View(view))
 
 	dagql.Fields[*core.ModuleSource]{
-		dagql.Func("naming", s.moduleSourceNaming).
+		dagql.Func("naming", s.moduleSourceNaming).FollowsFromInputs().
 			View(view).
 			Experimental(identifierExperimental).
 			Doc(`The names the engine gives this module's own declarations, by the naming rules of the version the module is named by: its engine version, capped at the engine's own.`,

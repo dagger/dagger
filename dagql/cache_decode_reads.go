@@ -48,13 +48,11 @@ type graphReads struct {
 	recorded bool
 }
 
-// graphRead is one entry as a load read it: the entry, whether it has no
-// value of this engine (noValueLocked) or offers a part (hasPartOffersLocked),
-// and, when it held a payload to decode, the entries it depends on, then
-// still in the cache.
+// graphRead is one entry as a load read it: the entry, whether it offers a part
+// (hasPartOffersLocked), and, when it held a payload to decode, the entries it
+// depends on, then still in the cache.
 type graphRead struct {
 	res     *sharedResult
-	noValue bool
 	offered bool
 	// decodes is set when the entry held a payload to decode: deps are its
 	// dependencies then. depsChanged is set once the load's own decode of
@@ -136,7 +134,7 @@ func (c *Cache) readGraphForDecode(ctx context.Context, root *sharedResult) *gra
 	readHold := c.readLockGraphGathered(ctx, workLookup)
 	defer readHold.Unlock()
 	read := func(res *sharedResult) *graphRead {
-		row := &graphRead{res: res, noValue: res.noValueLocked(), offered: res.hasPartOffersLocked()}
+		row := &graphRead{res: res, offered: res.hasPartOffersLocked()}
 		reads.rows[res.id] = row
 		return row
 	}

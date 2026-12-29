@@ -5,15 +5,17 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // borrowedResultsKey carries the borrowedResults of the call whose resolver
 // runs under a context.
 type borrowedResultsKey struct{}
 
-// borrowedResults are the results through which a call's resolver borrowed
-// session resources that its call's inputs don't name
-// (RequireSessionResourcesOf).
+// borrowedResults is what a call's resolver reports of its run that the call's
+// inputs don't name: the results through which it borrowed session resources
+// (RequireSessionResourcesOf), and whether it computed over a mixed run
+// (NoteOverMixedRun).
 type borrowedResults struct {
 	mu      sync.Mutex
 	results []*sharedResult
@@ -21,6 +23,12 @@ type borrowedResults struct {
 	// resolver borrows learns what its result now requires while it goes on. Set
 	// before the resolver runs.
 	onBorrow func()
+	// overMixed is read once the resolver has returned.
+	overMixed atomic.Bool
+}
+
+func (b *borrowedResults) sawMixed() bool {
+	return b != nil && b.overMixed.Load()
 }
 
 func (b *borrowedResults) load() []*sharedResult {
@@ -88,9 +96,9 @@ func RequireSessionResourcesOf(ctx context.Context, results ...AnyResult) error 
 
 // requireBorrowedSessionResourcesLocked gives res a dependency on every
 // session-resource result in the closures of the results its call's
-// resolver borrowed through, so res requires what they require. Callers hold
-// the egraphMu write lock.
-func (c *Cache) requireBorrowedSessionResourcesLocked(ctx context.Context, res *sharedResult, borrowed []*sharedResult) error {
+// resolver borrowed through, so res requires what they require. Requires
+// egraphMu for writing; the caller collects what it returns.
+func (c *Cache) requireBorrowedSessionResourcesLocked(ctx context.Context, res *sharedResult, borrowed []*sharedResult) (collectionQueue, error) {
 	var resources []*sharedResult
 	seen := map[sharedResultID]bool{}
 	var walk func(*sharedResult)
@@ -115,7 +123,7 @@ func (c *Cache) requireBorrowedSessionResourcesLocked(ctx context.Context, res *
 		// A borrowed result the cache no longer holds can't say what it
 		// required: fail rather than publish a result without it.
 		if c.resultsByID[b.id] != b {
-			return fmt.Errorf("require borrowed session resources: result %d was already collected", b.id)
+			return nil, fmt.Errorf("require borrowed session resources: result %d was already collected", b.id)
 		}
 		walk(b)
 	}

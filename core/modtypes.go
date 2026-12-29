@@ -28,17 +28,48 @@ type CollectedContent struct {
 	// object types were collected, so that each is scoped once.
 	moduleDigests map[*Module]digest.Digest
 
+	// digests derives what the core objects that the value holds, and the modules
+	// of its module objects, are counted by.
+	digests dagql.InputDigests
+
 	// held, when set, takes the objects of other modules served from a revision
 	// that the collected value holds (collectHeld).
 	held *heldObjects
 
+	// objects are the digests of the module objects already collected, so that
+	// an object held in many places is walked once.
+	objects map[collectedObject]digest.Digest
+
 	digest digest.Digest
 }
 
-func NewCollectedContent() *CollectedContent {
+// collectedObject is one module object a result holds, as a type of a module
+// reads it.
+type collectedObject struct {
+	result   uint64
+	mod      *Module
+	typeName string
+}
+
+// NewCollectedContent collects content that counts each result it holds by digests.
+func NewCollectedContent(digests dagql.InputDigests) *CollectedContent {
 	return &CollectedContent{
 		hasher:        hashutil.NewHasher(),
 		moduleDigests: map[*Module]digest.Digest{},
+		digests:       digests,
+		objects:       map[collectedObject]digest.Digest{},
+	}
+}
+
+// part collects one part of the content apart from the rest, to be hashed into
+// it by its digest.
+func (content *CollectedContent) part() *CollectedContent {
+	return &CollectedContent{
+		hasher:        hashutil.NewHasher(),
+		moduleDigests: content.moduleDigests,
+		digests:       content.digests,
+		held:          content.held,
+		objects:       content.objects,
 	}
 }
 
@@ -58,11 +89,8 @@ func (content *CollectedContent) Digest() digest.Digest {
 func (content *CollectedContent) CollectObjectType(ctx context.Context, mod dagql.ObjectResult[*Module], typeName string) error {
 	dgst, ok := content.moduleDigests[mod.Self()]
 	if !ok {
-		scoped, err := ImplementationScopedModule(ctx, mod)
-		if err != nil {
-			return fmt.Errorf("collect object type %q: %w", typeName, err)
-		}
-		dgst, err = scoped.ContentPreferredDigest(ctx)
+		var err error
+		dgst, err = ModuleCodeDigest(ctx, content.digests, mod)
 		if err != nil {
 			return fmt.Errorf("collect object type %q: module digest: %w", typeName, err)
 		}
@@ -138,13 +166,9 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			return nil
 		}
 	}
-	call, err := res.ResultCall()
+	dgst, err := content.digests.Of(ctx, res)
 	if err != nil {
-		return fmt.Errorf("result call: %w", err)
-	}
-	dgst, err := call.ContentPreferredDigest(ctx)
-	if err != nil {
-		return fmt.Errorf("content preferred digest: %w", err)
+		return fmt.Errorf("collect ID: %w", err)
 	}
 	content.hasher.WithString(string(dgst))
 	return nil
@@ -259,6 +283,7 @@ func (content *CollectedContent) collectUnknown(ctx context.Context, value any, 
 	case call.ID:
 		return content.collectID(ctx, &value, true, own)
 	case []any:
+		content.hasher.WithString("list").WithInt64(int64(len(value)))
 		for i, value := range value {
 			if err := content.CollectIndexed(i, func() error {
 				return content.collectUnknown(ctx, value, own)
@@ -268,6 +293,7 @@ func (content *CollectedContent) collectUnknown(ctx context.Context, value any, 
 		}
 		return nil
 	case map[string]any:
+		content.hasher.WithString("map").WithInt64(int64(len(value)))
 		for _, k := range slices.Sorted(maps.Keys(value)) {
 			if err := content.CollectKeyed(k, func() error {
 				return content.collectUnknown(ctx, value[k], own)
@@ -277,12 +303,14 @@ func (content *CollectedContent) collectUnknown(ctx context.Context, value any, 
 		}
 		return nil
 	case string:
+		// A string is an ID only if it decodes to one that refers to
+		// something: some that are no ID decode to an empty one, and are
+		// collected as what they say.
 		var idp call.ID
-		if err := idp.Decode(value); err == nil {
+		if err := idp.Decode(value); err == nil && !collectedContentInvalidID(&idp) {
 			return content.collectID(ctx, &idp, true, own)
-		} else {
-			return content.CollectJSONable(value)
 		}
+		return content.CollectJSONable(value)
 	default:
 		return content.CollectJSONable(value)
 	}
@@ -310,9 +338,10 @@ func (content *CollectedContent) CollectIndexed(i int, value func() error) error
 }
 
 // CollectKeyedUnknown hashes an unknown value, preceded by its map key and
-// followed by a delimiter.
+// followed by a delimiter. A key may hold any byte, the delimiter's too, so its
+// length goes first.
 func (content *CollectedContent) CollectKeyed(key string, value func() error) error {
-	content.hasher.WithString(key)
+	content.hasher.WithInt64(int64(len(key))).WithString(key)
 	if err := value(); err != nil {
 		return err
 	}
@@ -489,6 +518,8 @@ func (t *ListType) CollectContent(ctx context.Context, value dagql.AnyResult, co
 		return fmt.Errorf("%T.CollectContent: expected Enumerable, got %T: %#v", t, value, value)
 	}
 
+	// An item that is null is left out, so the length is content too.
+	content.hasher.WithString("list").WithInt64(int64(list.Len()))
 	for i := 1; i <= list.Len(); i++ {
 		item, err := value.NthValue(ctx, i)
 		if err != nil {
@@ -600,14 +631,15 @@ func (t *NullableType) convertToSDKInput(ctx context.Context, value dagql.Typed,
 }
 
 func (t *NullableType) CollectContent(ctx context.Context, value dagql.AnyResult, content *CollectedContent) error {
-	if value == nil {
-		return nil
+	// Whether there is a value is content: no list and an empty one differ.
+	if value != nil {
+		if val, present := value.DerefValue(); present {
+			content.hasher.WithString("present")
+			return t.Inner.CollectContent(ctx, val, content)
+		}
 	}
-	val, present := value.DerefValue()
-	if !present {
-		return nil
-	}
-	return t.Inner.CollectContent(ctx, val, content)
+	content.hasher.WithString("absent")
+	return nil
 }
 
 func (t *NullableType) SourceMod() Mod {

@@ -30,6 +30,9 @@ type filesystemOutput struct {
 type lazyEvalBody struct {
 	evaluated func() bool
 	evaluate  func(context.Context) error
+	// opens marks a body that opens the value's saved snapshot, which runs
+	// none of the value's step.
+	opens bool
 }
 
 // lazyEvalFunc is the LazyEvalFunc shared by Directory and File. kind names
@@ -55,7 +58,11 @@ func (out *filesystemOutput) lazyEvalFunc(kind string, lazyLocked func() (pendin
 	}
 	return func(ctx context.Context) error {
 		if host := out.partHost.Load(); host != nil {
-			return host.RunNative(ctx, dagql.LazyGroupWhole, []dagql.PartKey{"snapshot"}, body.evaluate)
+			run := host.RunNative
+			if body.opens {
+				run = host.RunCopy
+			}
+			return run(ctx, dagql.LazyGroupWhole, []dagql.PartKey{"snapshot"}, body.evaluate)
 		}
 		return body.evaluate(ctx)
 	}

@@ -2,13 +2,13 @@ package dagql
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"maps"
 	"slices"
 
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -39,6 +39,8 @@ type resultOwnershipChild struct {
 	result   *sharedResult
 	resultID sharedResultID
 	owner    *offerOwner
+	// kept says that res only keeps result (cache_row_holds.go).
+	kept bool
 }
 
 func (c *Cache) resultOwnershipChildrenLocked(res *sharedResult) iter.Seq[resultOwnershipChild] {
@@ -50,6 +52,11 @@ func (c *Cache) resultOwnershipChildrenLocked(res *sharedResult) iter.Seq[result
 		}
 		for _, offer := range res.partOffersLocked() {
 			if !yield(resultOwnershipChild{owner: offer.owner}) {
+				return
+			}
+		}
+		for _, kept := range res.keepsLocked() {
+			if !yield(resultOwnershipChild{result: kept, resultID: kept.id, kept: true}) {
 				return
 			}
 		}
@@ -150,23 +157,9 @@ func (c *Cache) releaseOfferOwnerLocked(ctx context.Context, owner *offerOwner) 
 	return queue, rerr
 }
 
-// partAddressKey is a part address's key: its JSON encoding. Every call row
-// keys its parts, so the common address, a part of the value itself under a
-// name of plain characters, is written out directly, as json.Marshal writes
-// it: the encoder and the path's check cost a call row more than the rest of
-// its parts' handling.
+// partAddressKey is a part address's key (protocol.PartAddressKey).
 func partAddressKey(address PersistedPartAddress) (string, error) {
-	if address.Part == "" {
-		return "", fmt.Errorf("part address: empty part")
-	}
-	if len(address.OutputPath) == 0 && plainJSONString(string(address.Part)) {
-		return `{"part":"` + string(address.Part) + `"}`, nil
-	}
-	if _, err := canonicalPath(address.OutputPath); err != nil {
-		return "", err
-	}
-	data, err := json.Marshal(address)
-	return string(data), err
+	return protocol.PartAddressKey(address)
 }
 
 func (c *Cache) validateOfferAttachmentLocked(res *sharedResult, address PersistedPartAddress, offer *partOffer) (string, error) {
@@ -204,6 +197,10 @@ func (c *Cache) validateOfferAttachmentLocked(res *sharedResult, address Persist
 		}
 		seen[row.id] = true
 		for child := range c.resultOwnershipChildrenLocked(row) {
+			if child.kept {
+				// It gives way (giveWayLocked).
+				continue
+			}
 			if child.owner != nil {
 				for dep := range offerOwnershipChildrenLocked(child.owner) {
 					if err := walk(dep); err != nil {
@@ -227,28 +224,29 @@ func (c *Cache) validateOfferAttachmentLocked(res *sharedResult, address Persist
 // Slot publication transfers the preparation hold. The offer goes into the
 // holding of the cache it came from, from: res's image or Cloud holding
 // (senderHoldingLocked), which the caller has noted. Callers release a refused
-// preparation and run any collection callbacks after leaving egraphMu.
-func (c *Cache) attachPartOfferLocked(res *sharedResult, from CacheID, address PersistedPartAddress, offer *partOffer) error {
+// preparation, collect what is returned and run any collection callbacks after
+// leaving egraphMu.
+func (c *Cache) attachPartOfferLocked(ctx context.Context, res *sharedResult, from CacheID, address PersistedPartAddress, offer *partOffer) (collectionQueue, error) {
 	key, err := c.validateOfferAttachmentLocked(res, address, offer)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, cloud := res.senderHoldingLocked(from)
-	if cloud == nil {
-		return fmt.Errorf("offer attachment: result %d has no holding of %q", res.id, from)
+	held := res.senderHoldingLocked(from)
+	if held == nil {
+		return nil, fmt.Errorf("offer attachment: result %d has no holding of %q", res.id, from)
 	}
-	if cloud.partLocked(key).offer != nil {
-		return fmt.Errorf("offer attachment: occupied address %s", key)
+	if held.offerLocked(key) != nil {
+		return nil, fmt.Errorf("offer attachment: occupied address %s", key)
 	}
 	if offer.owner.slots != 0 {
-		return fmt.Errorf("offer attachment: owner already attached")
+		return nil, fmt.Errorf("offer attachment: owner already attached")
 	}
-	cloud.setPartLocked(key, heldPart{state: heldPartComplete, offer: offer})
+	held.setOfferLocked(key, offer)
 	offer.owner.slots++
 	offer.owner.origin, offer.owner.address = res.id, address
 	res.offersStateLocked().revision++
 	c.noteSavedEntryLocked(res.id)
-	return nil
+	return c.giveWayLocked(ctx, res, offer.owner.deps)
 }
 func (c *Cache) replacePartOfferLocked(ctx context.Context, res *sharedResult, address PersistedPartAddress, offer *partOffer) (collectionQueue, error) {
 	key, err := c.validateOfferAttachmentLocked(res, address, offer)
@@ -257,20 +255,21 @@ func (c *Cache) replacePartOfferLocked(ctx context.Context, res *sharedResult, a
 	}
 	old := res.partOfferLocked(key)
 	if old == nil {
-		return nil, c.attachPartOfferLocked(res, cloudCacheID, address, offer)
+		return c.attachPartOfferLocked(ctx, res, cloudCacheID, address, offer)
 	}
 	if offer.owner != old.owner && offer.owner.slots != 0 {
 		return nil, fmt.Errorf("offer replacement: owner already attached")
 	}
-	_, cloud := res.offerHoldingLocked()
-	cloud.setPartLocked(key, heldPart{state: heldPartComplete, offer: offer})
+	res.offerHoldingLocked().setOfferLocked(key, offer)
 	c.partOfferReplaced(old, offer)
 	offer.owner.slots++
 	offer.owner.origin, offer.owner.address = res.id, address
 	old.owner.slots--
 	res.offersStateLocked().revision++
 	c.noteSavedEntryLocked(res.id)
-	return c.releaseOfferOwnerLocked(ctx, old.owner)
+	queue, err := c.releaseOfferOwnerLocked(ctx, old.owner)
+	freed, giveErr := c.giveWayLocked(ctx, res, offer.owner.deps)
+	return append(queue, freed...), errors.Join(err, giveErr)
 }
 func (c *Cache) retirePartOfferLocked(ctx context.Context, res *sharedResult, address PersistedPartAddress) (collectionQueue, error) {
 	key, err := partAddressKey(address)
@@ -281,8 +280,7 @@ func (c *Cache) retirePartOfferLocked(ctx context.Context, res *sharedResult, ad
 	if old == nil {
 		return nil, nil
 	}
-	_, cloud := res.offerHoldingLocked()
-	cloud.deletePartLocked(key)
+	res.offerHoldingLocked().deleteOfferLocked(key)
 	c.partOfferGone(old)
 	old.owner.slots--
 	res.offersStateLocked().revision++
@@ -430,19 +428,23 @@ func IsImportedResult(result AnyResult) bool {
 	return result != nil && result.cacheSharedResult() != nil && result.cacheSharedResult().imported
 }
 
-// ownedResultIDsLocked projects ownership paths for closure-only walks. It
-// deliberately preserves duplicates; it is never a direct dependency set.
-func (c *Cache) ownedResultIDsLocked(res *sharedResult) iter.Seq[sharedResultID] {
+// savedResultIDsLocked projects the ownership a restore makes again, for the
+// save's closure: dependencies, and what offer owners own. What a row holds
+// only while the engine runs (cache_row_holds.go) is left out: a row saved
+// through it would be restored with nothing owning it. It deliberately
+// preserves duplicates; it is never a direct dependency set.
+func (c *Cache) savedResultIDsLocked(res *sharedResult) iter.Seq[sharedResultID] {
 	return func(yield func(sharedResultID) bool) {
-		for child := range c.resultOwnershipChildrenLocked(res) {
-			if child.owner != nil {
-				for dep := range offerOwnershipChildrenLocked(child.owner) {
-					if !yield(dep.id) {
-						return
-					}
-				}
-			} else if !yield(child.resultID) {
+		for _, id := range res.deps {
+			if !yield(id) {
 				return
+			}
+		}
+		for _, offer := range res.partOffersLocked() {
+			for dep := range offerOwnershipChildrenLocked(offer.owner) {
+				if !yield(dep.id) {
+					return
+				}
 			}
 		}
 	}
@@ -451,10 +453,9 @@ func offerMetadataBytes(owner *offerOwner) int64 {
 	return 128 + int64(len(owner.record.DependencyIDs))*16
 }
 
-// restoreOfferOwnersLocked attaches the offers restored entries saved, of every
-// entry or of those only names.
-func (c *Cache) restoreOfferOwnersLocked(ctx context.Context, only map[sharedResultID]struct{}) error {
-	for res := range c.restoredResultsLocked(only) {
+// restoreOfferOwnersLocked attaches the offers restored entries saved.
+func (c *Cache) restoreOfferOwnersLocked(ctx context.Context) error {
+	for _, res := range c.resultsByID {
 		env := res.persistedEnvelope
 		if env == nil {
 			continue
@@ -464,7 +465,7 @@ func (c *Cache) restoreOfferOwnersLocked(ctx context.Context, only map[sharedRes
 		// restored from its saved state has only Cloud holdings, since the
 		// image's aren't saved.
 		from := cloudCacheID
-		if _, image := res.imageHoldingLocked(); image != nil {
+		if res.imageHoldingLocked() != nil {
 			from = imageCacheID
 		}
 		for _, record := range env.PendingOffers {
@@ -473,7 +474,8 @@ func (c *Cache) restoreOfferOwnersLocked(ctx context.Context, only map[sharedRes
 				return err
 			}
 			record.Owner = owner.record
-			if err := c.attachPartOfferLocked(res, from, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner}); err != nil {
+			// Nothing is kept yet, so nothing gives way.
+			if _, err := c.attachPartOfferLocked(ctx, res, from, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner}); err != nil {
 				return err
 			}
 		}
@@ -507,33 +509,13 @@ func (c *Cache) debugOfferOwnersLocked() []CacheDebugOfferOwner {
 	return owners
 }
 
-// restoredResultsLocked are the entries a restore's whole-graph steps visit:
-// every entry, or those only names. Requires egraphMu.
-func (c *Cache) restoredResultsLocked(only map[sharedResultID]struct{}) iter.Seq[*sharedResult] {
-	return func(yield func(*sharedResult) bool) {
-		if only == nil {
-			for _, res := range c.resultsByID {
-				if !yield(res) {
-					return
-				}
-			}
-			return
-		}
-		for id := range only {
-			if res := c.resultsByID[id]; res != nil && !yield(res) {
-				return
-			}
-		}
-	}
-}
-
 // validateStoredOwnershipLocked scopes offer references to their own owners.
 // The ordinary envelope walker receives a copy without those separate edges.
 // Rows are checked on all cores: a check reads only its own row, and nothing
 // writes rows while the caller holds egraphMu.
-func (c *Cache) validateStoredOwnershipLocked(only map[sharedResultID]struct{}) error {
+func (c *Cache) validateStoredOwnershipLocked() error {
 	results := make([]*sharedResult, 0, len(c.resultsByID))
-	for res := range c.restoredResultsLocked(only) {
+	for _, res := range c.resultsByID {
 		if res.persistedEnvelope != nil {
 			results = append(results, res)
 		}
@@ -551,15 +533,6 @@ func validateStoredOwnership(res *sharedResult) error {
 		}
 	}
 	env.PendingOffers = nil
-	if res.stored != nil {
-		// A record held compressed names what its body says.
-		for ref := range res.stored.refs.all() {
-			if !res.deps.has(sharedResultID(ref)) {
-				return fmt.Errorf("result %d: reference to %d is not a direct dependency", res.id, ref)
-			}
-		}
-		return nil
-	}
 	_, err := VisitEncodedReferences(PersistedRecord{ResultID: uint64(res.id), Envelope: env, Call: res.loadResultCall(), SnapshotLinks: res.loadSnapshotOwnerLinks()}, func(ref *PersistedRef) error {
 		if ref.RecipeID != nil {
 			return nil
@@ -576,19 +549,4 @@ func validateStoredOwnership(res *sharedResult) error {
 		return fmt.Errorf("result %d: %w", res.id, err)
 	}
 	return nil
-}
-
-// plainJSONString reports whether json.Marshal writes s between its quotes as
-// it is: printable ASCII with nothing it escapes, neither a quote nor a
-// backslash, nor <, > and &, which it escapes for HTML.
-func plainJSONString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		switch b := s[i]; {
-		case b < 0x20 || b >= 0x7f:
-			return false
-		case b == '"' || b == '\\' || b == '<' || b == '>' || b == '&':
-			return false
-		}
-	}
-	return true
 }

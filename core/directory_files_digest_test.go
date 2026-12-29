@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/opencontainers/go-digest"
@@ -46,7 +47,7 @@ func TestDirectoryFilesDigestTravelsWithTheDirectory(t *testing.T) {
 			return nil
 		}))
 		bctx, b, bsrv := transferCache(t, consumer, filepath.Join(t.TempDir(), "b.db"), "b")
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		imported := reply.Imported()
 		require.Len(t, imported, 1)

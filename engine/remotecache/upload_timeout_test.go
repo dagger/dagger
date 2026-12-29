@@ -16,6 +16,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
@@ -228,7 +229,7 @@ func TestStalledUploadFreesItsSlot(t *testing.T) {
 	upload := func(id uint64, dgst digest.Digest, address string) protocol.Uploaded {
 		t.Helper()
 		s.dispatch(request(t, id, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		exported := decode[protocol.Exported](t, conn.next(t))
+		exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 		s.dispatch(request(t, id+1, protocol.TypeUpload, protocol.Upload{ExportID: exported.ExportID, URLs: map[digest.Digest]string{dgst: address}}))
 		reply := conn.next(t)
 		require.Equal(t, protocol.TypeUploaded, reply.Type)

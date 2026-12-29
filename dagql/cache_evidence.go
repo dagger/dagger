@@ -6,6 +6,8 @@ import (
 
 	"github.com/opencontainers/go-digest"
 
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 )
 
@@ -52,6 +54,12 @@ type CacheDecision struct {
 
 	// HitRoute is how the hit was found. Set only for Outcome == CacheOutcomeHit.
 	HitRoute CacheHitRoute
+
+	// HitFoundOnly records that only a digest that only finds results reached
+	// the entry, so the hit taught the cache nothing of the call
+	// (Cache.foundOnlyLocked). The remote cache takes none of the call either.
+	// Meaningful only for hits.
+	HitFoundOnly bool
 
 	// HitRemote records that the value the lookup chose was installed by a
 	// Cloud merge (the entry is imported), and HitMergedAtUnixNano when that
@@ -138,8 +146,9 @@ type CacheDecision struct {
 
 	// MissUnavailableParts records that the lookup passed by a candidate
 	// because a part of its value that a demand found no source for is still
-	// incomplete: the call runs again to make it. Meaningful only for misses
-	// (Outcome executed).
+	// incomplete, or because the candidate awaits the files of a run
+	// (Cache.awaitingFiles): the call runs again to make them. Meaningful only
+	// for misses (Outcome executed).
 	MissUnavailableParts bool
 
 	// MissSawExpired records that TTL expiry eliminated at least one
@@ -177,10 +186,10 @@ type CacheDecision struct {
 	MissFreshInputs []int
 
 	// MissRemoteLookup is what the miss did about asking the remote cache
-	// service for the call's value (RemoteLookupQueued, RemoteLookupAsked or
-	// RemoteLookupDropped), or "" when it asked nothing: no connection serves
-	// lookups, or no other engine can have the call (Cache.noteRemoteMiss).
-	// Meaningful only for misses (Outcome executed).
+	// service for the call's value, a value of
+	// telemetryattrs.CacheMissRemoteLookupAttr, or "" when it asked nothing: no
+	// connection serves lookups, or no other engine can have the call
+	// (Cache.noteRemoteMiss). Meaningful only for misses (Outcome executed).
 	MissRemoteLookup string
 
 	// Adopted records that the publication this call executed or joined
@@ -193,25 +202,32 @@ type CacheDecision struct {
 	// AdoptedMergedRoute is the route of that merge (MergeRoute).
 	AdoptedMergedRoute MergeRoute
 
-	// KeptOverRemote records that the publication this call executed or
-	// joined found its recipe's current entry holding a Cloud merge's record
-	// and kept the call's value, whose content was made, in its place: in the
-	// entry, or as a new current entry beside the retired one.
-	// KeptOverRemoteMergedAtUnixNano is when that merge committed (0 when
-	// unknown).
-	KeptOverRemote                 bool
-	KeptOverRemoteMergedAtUnixNano int64
-	// KeptOverRemoteMergedRoute is the route of that merge (MergeRoute).
-	KeptOverRemoteMergedRoute MergeRoute
+	// unreported is the cache's list of the entries that took another's run
+	// and that no row has named (TakeRunAdoptions).
+	unreported *unreportedAdoptions
 
 	// SelfDigest is the engine-derived structural self digest of the call.
 	// Empty for CacheOutcomeUncached, whose path skips identity derivation.
 	SelfDigest digest.Digest
 
+	// CallKey is the call's K: the call hashed with each input's V. Empty where
+	// it is the recipe digest of the call, as for a call over no run, and for
+	// CacheOutcomeUncached.
+	CallKey digest.Digest
+
 	// StructuralInputs is the exact ordered structural-input digest list used
 	// for the equivalence lookup (receiver, reference-valued arguments in
 	// order, digest witnesses, module). Nil for CacheOutcomeUncached.
 	StructuralInputs []digest.Digest
+
+	// OtherSessionsMatch reports that a session other than the call's own, on
+	// this engine or another, can match the call (!onlyItsSessionMatches), and
+	// ExtraDigests are the extra digests of the call's request that another
+	// cache is told of (transferExtras), nil if it has none. The remote cache
+	// keeps such a call on the entry it returned. Both are unset for
+	// CacheOutcomeUncached.
+	OtherSessionsMatch bool
+	ExtraDigests       []call.ExtraDigest
 
 	// PairingDigest is the self digest derived with implicit inputs excluded —
 	// the cross-run pairing anchor. Empty for CacheOutcomeUncached.
@@ -259,6 +275,18 @@ type CacheResultState struct {
 	// Replacements counts the replacements of the entry's value in place;
 	// the state above describes the current value.
 	Replacements uint64
+	// Name is what the entry is called outside this engine.
+	Name RowName
+}
+
+// RowName is what a row says an entry is called (cache_unbound.go). Its Value
+// is "" where the entry's V is the recipe digest of its call, or where the entry
+// is unbound.
+type RowName struct {
+	protocol.EntryName
+	// UnboundCall is the O of an unbound entry, or "" where that is the recipe
+	// digest of its call, or where the O couldn't be derived.
+	UnboundCall digest.Digest
 }
 
 // ResultState reads res's state in the cache that decided this call, with the
@@ -300,6 +328,22 @@ func (ev *CacheDecision) HitLoad() HitLoad {
 		return HitLoad{}
 	}
 	return HitLoad{Decoded: ev.hitLoad.decoded.Load(), Waits: ev.hitLoad.waits()}
+}
+
+// TakeRunAdoptions takes the entries that took another's run, and the steps
+// renamed above them, that no row has named yet, for the call's row to name
+// (cache_run_adoption.go), res being the call's result. Only what writes the
+// row calls it. The Cloud reads a row only where it names an entry
+// (dagger.io/cache.result.id), so the row of a call that failed, or whose
+// result is in no cache, takes none.
+func (ev *CacheDecision) TakeRunAdoptions(res AnyResult) []Adoption {
+	if ev == nil || ev.unreported == nil {
+		return nil
+	}
+	if _, ok := CacheResultNumber(res); !ok {
+		return nil
+	}
+	return ev.unreported.take()
 }
 
 // NewCacheDecision returns an empty carrier with its index sentinel set.

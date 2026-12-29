@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -14,17 +13,16 @@ import (
 // included, would: one visit of its references checks and relocates them.
 func TestMergePreparationRelocatesAsValidateThenVisit(t *testing.T) {
 	t.Parallel()
-	cctx, cloud, batch := storedBenchCloud(t)
-	got, err := cloud.StoredBundle(cctx, batch, time.Now().Unix(), nil)
-	require.NoError(t, err)
+	store, roots := storeTestPool(t)
+	bundle := store.bundle(roots...)
 	// Each part is owned by its row's dependencies, as an engine that
 	// captured it from its row's inputs offers it.
 	deps := map[TransferOrdinal][]uint64{}
-	for _, row := range got.Bundle.Values {
-		deps[row.Ordinal] = row.DependencyIDs
+	for _, row := range bundle.Rows {
+		deps[row.Ordinal] = plainOrdinals(row.Deps)
 	}
-	for i := range got.Bundle.Outputs {
-		output := &got.Bundle.Outputs[i]
+	for i := range bundle.Outputs {
+		output := &bundle.Outputs[i]
 		if output.Chain != nil {
 			output.Owner = &PersistedOfferOwner{DependencyIDs: slices.Clone(deps[output.Ordinal])}
 		}
@@ -32,8 +30,8 @@ func TestMergePreparationRelocatesAsValidateThenVisit(t *testing.T) {
 
 	// Without their parts, the records are prepared as they land, as a
 	// merge prepares an engine's.
-	for i := range got.Bundle.Values {
-		got.Bundle.Values[i].Parts = nil
+	for i := range bundle.Rows {
+		bundle.Rows[i].Parts = nil
 	}
 	ctx, engine, _ := transferTestCache(t)
 	// The test reads each row's record as the bundle carried it, from the
@@ -44,32 +42,46 @@ func TestMergePreparationRelocatesAsValidateThenVisit(t *testing.T) {
 	engine.egraphMu.Lock()
 	engine.nextSharedResultID.Store(10_000)
 	engine.egraphMu.Unlock()
-	prep, err := engine.prepareValueMerge(ctx, cloudCacheID, got.Bundle, false, false)
+	prep, err := engine.prepareValueMerge(ctx, cloudCacheID, bundle, false, false)
 	require.NoError(t, err)
 	require.Empty(t, prep.stale)
 	require.Equal(t, uint64(10_000), prep.firstID)
 
-	relocate := func(ref *PersistedRef) {
-		if ref.RecipeID == nil && ref.ResultID != 0 {
-			ref.ResultID = prep.firstID + ref.ResultID - 1
-		}
-	}
+	// A record names the rows by numbers of its own, which its row says, and an offer,
+	// which was an output of the bundle, by their ordinals.
 	offers, owned, children := 0, 0, 0
 	for _, id := range prep.order {
 		row := prep.index[id]
-		require.NoError(t, validateTransferRecord(row.Record, row.DependencyIDs))
+		record := row.Record
+		record.Envelope.PendingOffers = nil
+		require.NoError(t, validateTransferRecord(record, row.DepNumbers))
+		ordinals := map[uint64]uint64{record.ResultID: id}
+		for i, number := range row.DepNumbers {
+			ordinals[number] = uint64(row.Deps[i])
+		}
 		var refs []uint64
-		want, err := VisitEncodedReferences(row.Record, func(ref *PersistedRef) error {
-			if ref.Kind == PersistedRefChild && ref.ResultID != 0 {
-				children++
+		relocate := func(ordinalOf func(uint64) uint64) func(*PersistedRef) error {
+			return func(ref *PersistedRef) error {
+				if ref.RecipeID == nil && ref.ResultID != 0 {
+					if ref.Kind == PersistedRefChild {
+						children++
+					}
+					ref.ResultID = prep.firstID + ordinalOf(ref.ResultID) - 1
+					refs = append(refs, ref.ResultID)
+				}
+				return nil
 			}
-			relocate(ref)
-			if ref.RecipeID == nil && ref.ResultID != 0 {
-				refs = append(refs, ref.ResultID)
-			}
-			return nil
-		})
+		}
+		want, err := VisitEncodedReferences(record, relocate(func(number uint64) uint64 {
+			require.Contains(t, ordinals, number)
+			return ordinals[number]
+		}))
 		require.NoError(t, err)
+		want.Envelope.PendingOffers, err = clonePartOffers(row.Record.Envelope.PendingOffers)
+		require.NoError(t, err)
+		for i := range want.Envelope.PendingOffers {
+			require.NoError(t, visitPersistedPartOffer(&want.Envelope.PendingOffers[i], nil, relocate(func(ordinal uint64) uint64 { return ordinal })))
+		}
 		want.Envelope.Imported = true
 		want.Call = prep.records[id].Call
 		offers += len(want.Envelope.PendingOffers)
@@ -97,35 +109,33 @@ func TestMergePreparationRelocatesAsValidateThenVisit(t *testing.T) {
 // (TestMergedSetWithOneBadPayloadMissesOnlyThatRecord).
 func TestMergeValuesRefusesUndeclaredPayloadReference(t *testing.T) {
 	t.Parallel()
-	cctx, cloud, batch := storedBenchCloud(t)
-	got, err := cloud.StoredBundle(cctx, batch[:1], time.Now().Unix(), nil)
-	require.NoError(t, err)
-	// The bundle as its encoding carries it, without its records' parts.
-	bundle, err := cloneValueBundle(got.Bundle)
-	require.NoError(t, err)
-	for i := range bundle.Values {
-		bundle.Values[i].Parts = nil
+	store, roots := storeTestPool(t)
+	// The bundle without its records' parts.
+	bundle := store.bundle(roots[0])
+	for i := range bundle.Rows {
+		bundle.Rows[i].Parts = nil
 	}
 	var target *TransferredValue
-	for i := range bundle.Values {
-		if len(bundle.Values[i].DependencyIDs) == 1 {
-			target = &bundle.Values[i]
+	for i := range bundle.Rows {
+		if len(bundle.Rows[i].Deps) == 1 {
+			target = &bundle.Rows[i]
 			break
 		}
 	}
 	require.NotNil(t, target)
 	var other TransferOrdinal
-	for _, row := range bundle.Values {
-		if row.Ordinal != target.Ordinal && uint64(row.Ordinal) != target.DependencyIDs[0] {
+	for _, row := range bundle.Rows {
+		if row.Ordinal != target.Ordinal && row.Ordinal != target.Deps[0] {
 			other = row.Ordinal
 			break
 		}
 	}
 	require.NotZero(t, other)
-	value, err := readStoredBenchPayload(target.Record.Envelope.ObjectJSON)
-	require.NoError(t, err)
-	require.Equal(t, target.DependencyIDs[0], value.Child)
-	value.Child = uint64(other)
+	value := new(transferTestValue)
+	require.NoError(t, json.Unmarshal(target.Record.Envelope.ObjectJSON, value))
+	require.Equal(t, target.DepNumbers[0], value.Child)
+	value.Child = bundle.Rows[other-1].Record.ResultID
+	var err error
 	target.Record.Envelope.ObjectJSON, err = json.Marshal(value)
 	require.NoError(t, err)
 
@@ -135,4 +145,14 @@ func TestMergeValuesRefusesUndeclaredPayloadReference(t *testing.T) {
 	engine.egraphMu.RLock()
 	defer engine.egraphMu.RUnlock()
 	require.Empty(t, engine.resultsByID)
+}
+
+// plainOrdinals are a row's dependencies as the numbers that an offer's owner
+// names rows by.
+func plainOrdinals(ordinals []TransferOrdinal) []uint64 {
+	var out []uint64
+	for _, ordinal := range ordinals {
+		out = append(out, uint64(ordinal))
+	}
+	return out
 }

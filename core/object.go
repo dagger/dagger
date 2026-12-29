@@ -669,6 +669,32 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 	if !ok {
 		return fmt.Errorf("expected *ModuleObject, got %T", value)
 	}
+	// An object is hashed by its own digest, which is kept for the next place
+	// that holds it: with each of a chain of objects held twice by the one
+	// before, a walk of every place doubles at every step. A collection that
+	// keeps the places it meets (heldObjects) walks every one of them.
+	key := collectedObject{mod: t.mod.Self(), typeName: t.typeDef.Name}
+	if id, err := value.ID(); err == nil && content.held == nil {
+		key.result = id.EngineResultID()
+		if dgst, ok := content.objects[key]; ok {
+			content.hasher.WithString(dgst.String())
+			return nil
+		}
+	}
+	part := content.part()
+	if err := t.collectFields(ctx, value, obj, part); err != nil {
+		return err
+	}
+	dgst := part.Digest()
+	if key.result != 0 {
+		content.objects[key] = dgst
+	}
+	content.hasher.WithString(dgst.String())
+	return nil
+}
+
+// collectFields collects what obj, the object value holds, is made of.
+func (t *ModuleObjectType) collectFields(ctx context.Context, value dagql.AnyResult, obj *ModuleObject, content *CollectedContent) error {
 	if err := content.CollectObjectType(ctx, t.mod, t.typeDef.Name); err != nil {
 		return err
 	}
@@ -690,6 +716,13 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 		// the original collection's reference to itself.
 		if err := content.CollectKeyed(collectionBaseField, func() error { return content.CollectJSONable(texts) }); err != nil {
 			return err
+		}
+	}
+	if view := obj.ArtifactView; view != nil {
+		// The view is part of what the object is: the same fields under
+		// another view select other artifacts.
+		if err := content.CollectKeyed(artifactViewContentKey, func() error { return view.collectContent(content) }); err != nil {
+			return fmt.Errorf("failed to collect content for the artifact view: %w", err)
 		}
 	}
 	parentCall, err := value.ResultCall()
@@ -1672,6 +1705,8 @@ func (obj *ModuleObject) installConstructor(ctx context.Context, dag *dagql.Serv
 			ModuleProvider:   moduleProvider,
 			DeprecatedReason: objDef.Deprecated,
 			IsPersistable:    true,
+			// It builds the empty object of the module's type and runs nothing.
+			FollowsFromInputs: true,
 		}
 
 		if objDef.SourceMap.Valid {
@@ -1969,6 +2004,8 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 			spec.Type = &Generator{}
 			spec.ViewFilter = AfterVersion(fun.ProjectionVersion())
 			spec.IsPersistable = false
+			// The generator is the receiver, the function and the arguments.
+			spec.FollowsFromInputs = true
 			spec.ReadMetadata.PlanHook = nil
 			fields = append(fields, dagql.Field[*ModuleObject]{
 				Spec: &spec,
@@ -2029,6 +2066,9 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		// must run fresh gets a new Check object, and every read of one
 		// object shares its run.
 		projectionSpec.TTL = 0
+		// The check is the receiver, the function and the arguments. Running
+		// it is a call of its own.
+		projectionSpec.FollowsFromInputs = true
 		projectionSpec.ReadMetadata.PlanHook = nil
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &projectionSpec,
@@ -2078,6 +2118,8 @@ func objField(mod dagql.ObjectResult[*Module], field *FieldTypeDef) (dagql.Field
 		ModuleProvider:   moduleProvider,
 		DeprecatedReason: field.Deprecated,
 		Trivial:          true,
+		// It reads the field out of the receiver's value.
+		FollowsFromInputs: true,
 	}
 	spec.Directives = append(spec.Directives, &ast.Directive{
 		Name: trivialFieldDirectiveName,

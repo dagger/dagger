@@ -4,12 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/opencontainers/go-digest"
 
 	workspacepkg "github.com/dagger/dagger/core/workspace"
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/hashutil"
 )
+
+// DirectoryWorkspaceAddressScheme starts the address of a workspace made from a
+// directory (Directory.asWorkspace). What follows names the directory by its
+// value (dagql.ValueDigest).
+const DirectoryWorkspaceAddressScheme = "directory://"
 
 // ContentIdentity returns a digest of everything a caller can observe through
 // ws, when ws can have one: its source is a Git ref or an in-engine directory,
@@ -24,22 +31,26 @@ import (
 //
 // The digest covers every field except the client route (ClientID and the
 // host path), which says where host operations go, not what the workspace
-// holds. Live remote reads, such as a Git remote's current tags, are not part
-// of the workspace and are not covered.
-func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok bool, _ error) {
+// holds, and the address of a workspace made from a directory. That address
+// only names the directory, which the source covers by what it holds. So two
+// workspaces with one identity can have two such addresses, and a call that
+// returns one's address can answer for the other. Live remote reads, such as a
+// Git remote's current tags, are not part of the workspace and are not covered.
+//
+// It is a digest that is made of the results the workspace holds, each counted by
+// digests (dagql.Result.WithDigestOver).
+func (ws *Workspace) ContentIdentity(ctx context.Context, digests dagql.InputDigests) (_ digest.Digest, ok bool, _ error) {
 	if ws == nil || !contentIdentifiableSource(ws.source) {
 		return "", false, nil
 	}
 
 	parts := []string{"workspace-content-identity/v1"}
-	addResult := func(label string, res interface {
-		ContentPreferredDigest(context.Context) (digest.Digest, error)
-	}, present bool) error {
+	addResult := func(label string, res dagql.AnyResult, present bool) error {
 		if !present {
 			parts = append(parts, label, "")
 			return nil
 		}
-		dgst, err := res.ContentPreferredDigest(ctx)
+		dgst, err := digests.Of(ctx, res)
 		if err != nil {
 			return fmt.Errorf("workspace content identity: %s: %w", label, err)
 		}
@@ -95,6 +106,10 @@ func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok b
 	if err := addResult("mounts", ws.mounts, ws.mounts.Self() != nil); err != nil {
 		return "", false, err
 	}
+	address := ws.Address
+	if strings.HasPrefix(address, DirectoryWorkspaceAddressScheme) {
+		address = ""
+	}
 	for _, field := range []struct {
 		label string
 		value any
@@ -105,7 +120,7 @@ func (ws *Workspace) ContentIdentity(ctx context.Context) (_ digest.Digest, ok b
 		{"selectedEnv", ws.selectedEnv},
 		{"moduleClients", ws.moduleClients},
 		{"clientModules", ws.clientModules},
-		{"address", ws.Address},
+		{"address", address},
 		{"cwd", ws.Cwd},
 		{"configFile", ws.ConfigFile},
 		{"lockFile", ws.LockFile},

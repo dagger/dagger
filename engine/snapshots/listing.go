@@ -19,6 +19,7 @@ import (
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/pkg/labels"
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/dagger/dagger/util/compressutil"
 	digest "github.com/opencontainers/go-digest"
@@ -42,10 +43,10 @@ import (
 // Importing a listing rebuilds the layer's tar from it and its contents and
 // applies that, so a layer comes back exactly as its tar would have.
 const (
-	MediaTypeListing     = "application/vnd.dagger.listing.v1.tar"
-	MediaTypeListingZstd = MediaTypeListing + "+zstd"
-	MediaTypeContent     = "application/vnd.dagger.content.v1"
-	MediaTypeContentZstd = MediaTypeContent + "+zstd"
+	MediaTypeListing     = protocol.MediaTypeListing
+	MediaTypeListingZstd = protocol.MediaTypeListingZstd
+	MediaTypeContent     = protocol.MediaTypeContent
+	MediaTypeContentZstd = protocol.MediaTypeContentZstd
 
 	// ListingInlineMax is the smallest file whose bytes go in a content blob
 	// of their own. A content blob costs an engine a content commit and a
@@ -82,12 +83,12 @@ var paxBasicKeys = map[string]bool{
 
 // IsListing reports whether desc is a listing.
 func IsListing(desc ocispecs.Descriptor) bool {
-	return desc.MediaType == MediaTypeListing || desc.MediaType == MediaTypeListingZstd
+	return protocol.IsListing(desc)
 }
 
 // IsContent reports whether desc is a content blob.
 func IsContent(desc ocispecs.Descriptor) bool {
-	return desc.MediaType == MediaTypeContent || desc.MediaType == MediaTypeContentZstd
+	return protocol.IsContent(desc)
 }
 
 // listingMediaType returns the media types of a listing and its content

@@ -383,7 +383,7 @@ func (obj *ModuleObject) collectionFields(ctx context.Context, dag *dagql.Server
 			},
 		},
 		{
-			Spec: &dagql.FieldSpec{Name: "subset", Description: "Select keys from this collection. Preserve author order.", Type: obj, Module: moduleID, ModuleProvider: moduleProvider,
+			Spec: &dagql.FieldSpec{Name: "subset", Description: "Select keys from this collection. Preserve author order.", Type: obj, Module: moduleID, ModuleProvider: moduleProvider, FollowsFromInputs: true,
 				Args: dagql.NewInputSpecs(dagql.InputSpec{Name: "keys", Type: members.Keys.TypeDef.Self().ToInput()})},
 			Func: func(ctx context.Context, self dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
 				inputs, ok := args["keys"].(dagql.DynamicArrayInput)

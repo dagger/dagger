@@ -31,7 +31,7 @@ func TestExportKnownRows(t *testing.T) {
 		t.Helper()
 		id++
 		s.dispatch(request(t, id, protocol.TypeExport, protocol.Export{Roots: []uint64{root}}))
-		exported := decode[protocol.Exported](t, conn.next(t))
+		exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 		require.NotEmpty(t, exported.ExportID)
 		known := adapter.known.Load()
 		require.NotNil(t, known)
@@ -66,14 +66,14 @@ func TestExportKnownRows(t *testing.T) {
 // the service holds the records it sent.
 func TestMergeKnownRows(t *testing.T) {
 	adapter := newFakeAdapter()
-	adapter.merge = func(context.Context, protocol.Merge) (protocol.Merged, error) {
+	adapter.merge = func(context.Context, protocol.Merge[dagql.PersistedRecord]) (protocol.Merged, error) {
 		return protocol.Merged{}, nil
 	}
 	adapter.export = func(ctx context.Context, req protocol.Export, consume func(context.Context, Export) error) error {
 		return consume(ctx, Export{Bundle: testBundle()})
 	}
 	s, conn := testSession(t, adapter)
-	s.dispatch(request(t, 1, protocol.TypeMerge, protocol.Merge{Bundle: *testBundle()}))
+	s.dispatch(request(t, 1, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: *testBundle()}))
 	require.Equal(t, protocol.TypeMerged, conn.next(t).Type)
 	merged := adapter.mergeKnown.Load()
 	require.NotNil(t, merged, "a merge gets the connection's known set")
@@ -103,7 +103,7 @@ func TestExportStaleForgetsOnlyTheStaleRows(t *testing.T) {
 		t.Helper()
 		id++
 		s.dispatch(request(t, id, protocol.TypeExport, protocol.Export{Roots: []uint64{root}}))
-		exported := decode[protocol.Exported](t, conn.next(t))
+		exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 		known := adapter.known.Load()
 		id++
 		upload.ExportID = exported.ExportID

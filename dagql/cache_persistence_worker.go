@@ -14,66 +14,13 @@ import (
 	"github.com/dagger/dagger/engine/slog"
 )
 
-// Checkpoint saves a blob-backed cache, the Cloud's, without closing it: the
-// same save as Close's, the closure of the stored roots in one transaction,
-// with each value's stored parts. A crash of the process during a save keeps
-// the previous one, and a blob-backed cache restores the last save however
-// its process ended (NewCache). Its store is written with synchronous=NORMAL
-// (prepareCacheDBs), so an operating-system crash or a power loss leaves it
-// whole too, though it can lose the latest save. Only a blob-backed cache
-// checkpoints while it runs: it never decodes a value, so its save copies
-// stored records as they are.
-//
-// SQLite writes a save to the write-ahead log first, so the log grows to
-// about the store's size, and SQLite then reuses the file without shrinking
-// it. So after the save, Checkpoint copies the log into the database, which
-// syncs it, and truncates the log: between saves, the store takes its own
-// size on disk, not twice that. A checkpoint that another connection keeps
-// from completing, with a lock it holds, leaves the log as it is: the save
-// stands, and a later one truncates it.
-func (c *Cache) Checkpoint(ctx context.Context) error {
-	if !c.blobBacked {
-		return errors.New("checkpoint: the cache has no blob store")
-	}
-	if c.follower {
-		return errors.New("checkpoint: the cache is a copy of a store another process writes")
-	}
-	op, err := c.beginCacheOperation()
-	if err != nil {
-		return err
-	}
-	defer op.finish(false)
-	if c.sqlDB == nil || c.pdb == nil {
-		return errors.New("checkpoint: the cache has no persistence database")
-	}
-	c.checkpointMu.Lock()
-	defer c.checkpointMu.Unlock()
-	if err := c.persistCurrentState(ctx); err != nil {
-		return err
-	}
-	// A follower's read transaction keeps the log from being truncated, and a
-	// TRUNCATE checkpoint then waits for it: with a follower attached the
-	// checkpoint only copies what it can, and the log grows until the
-	// follower's transaction ends (AttachFollower).
-	mode := "TRUNCATE"
-	if c.followers.Load() > 0 {
-		mode = "PASSIVE"
-	}
-	var busy, logFrames, copied int
-	if err := c.sqlDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &logFrames, &copied); err != nil {
-		return fmt.Errorf("checkpoint: saved, but truncating the write-ahead log failed: %w", err)
-	}
-	if busy != 0 {
-		slog.Warn("dagql checkpoint saved, but the write-ahead log is in use and stays at its size", "frames", logFrames, "copied", copied)
-	}
-	return nil
-}
-
 func (c *Cache) persistCurrentState(ctx context.Context) error {
 	if c.sqlDB == nil || c.pdb == nil {
 		return nil
 	}
 
+	// A save holds what is found by the V an adopted entry now has.
+	c.renameAboveAdopted(ctx)
 	c.prepareMergedPayloadsForSave(ctx)
 	snapshot, err := c.snapshotPersistState(ctx)
 	if err != nil {
@@ -88,8 +35,6 @@ func (c *Cache) persistCurrentState(ctx context.Context) error {
 	step := c.lockGraphAs(ctx, "dagql.persist")
 	c.persistedResults = len(snapshot.next.entries)
 	c.persistedWritten = snapshot.written
-	c.persistSnapshotHeld = snapshot.walk.longest
-	c.persistWalk = snapshot.walk
 	c.unlockGraphAs(step)
 	if testPersistFullSave != nil && snapshot.full != nil {
 		testPersistFullSave(ctx, c, snapshot.full)
@@ -105,10 +50,9 @@ var testPersistFullSave func(ctx context.Context, c *Cache, full *persistStateSn
 
 // snapshotPersistState reads the store, holding egraphMu for reading in
 // pieces (readStore), and works out with no lock held what the save writes:
-// what of the store differs from what the database holds (persistKept). A
-// Checkpoint runs it beside other readers, so it reads class roots without
-// compressing their paths, which writes. It doesn't encode results' rows:
-// applyPersistStateSnapshot encodes each as it writes it.
+// what of the store differs from what the database holds (persistKept). It
+// doesn't encode results' rows: applyPersistStateSnapshot encodes each as it
+// writes it.
 func (c *Cache) snapshotPersistState(ctx context.Context) (persistStateSnapshot, error) {
 	if c.persistSeed == (maphash.Seed{}) {
 		// A cache that restored nothing keeps nothing yet, so any seed
@@ -116,16 +60,15 @@ func (c *Cache) snapshotPersistState(ctx context.Context) (persistStateSnapshot,
 		c.persistSeed = maphash.MakeSeed()
 	}
 	_, step := BeginStep(ctx, "dagql.persist.snapshot")
-	rd, walk, nextResultID, writes, fullRead, err := c.readStore()
+	rd, nextResultID, fullRead, err := c.readStore()
 	step.End(err)
 	if err != nil {
 		return persistStateSnapshot{}, err
 	}
-	snapshot, err := rd.assemble(nextResultID, writes)
+	snapshot, err := rd.assemble(nextResultID)
 	if err != nil {
 		return persistStateSnapshot{}, err
 	}
-	snapshot.walk = walk
 	if testPersistNotes != nil && rd.prints != nil {
 		before := c.testPersistPrints
 		if before == nil {
@@ -165,7 +108,7 @@ func (c *Cache) snapshotPersistState(ctx context.Context) (persistStateSnapshot,
 		}
 	}
 	if fullRead != nil {
-		full, err := fullRead.assemble(nextResultID, writes)
+		full, err := fullRead.assemble(nextResultID)
 		if err != nil {
 			return persistStateSnapshot{}, fmt.Errorf("the full save in the last hold: %w", err)
 		}
@@ -180,9 +123,7 @@ func (c *Cache) snapshotPersistState(ctx context.Context) (persistStateSnapshot,
 
 // encodePersistedResultRow encodes one entry's saved row from its snapshot:
 // its self payload, its call frame and its snapshot links. It reads only the
-// snapshot, so a save calls it for each row it writes, whichever rows those
-// are. A blob-backed cache's stored record is saved as it is held
-// (encodeStoredRow).
+// snapshot.
 func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *persistResultSnapshot) error {
 	encoding, err := c.persistResultEnvelope(ctx, resultSnapshot)
 	switch {
@@ -191,37 +132,12 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 	case err != nil:
 		return fmt.Errorf("persist result %d envelope: %w", resultSnapshot.resultID, err)
 	}
-	var payload []byte
-	if c.blobBacked && resultSnapshot.persistedEnvelope != nil {
-		body := resultSnapshot.stored
-		if body == nil {
-			// A record the body worker hasn't compressed yet is
-			// compressed here, as the worker would.
-			if body, err = newStoredBody(&sharedResult{id: resultSnapshot.resultID}, resultSnapshot.persistedEnvelope, resultSnapshot.frame); err != nil {
-				return fmt.Errorf("persist result %d stored record: %w", resultSnapshot.resultID, err)
-			}
-		}
-		// A light envelope is shared by the entries of its content, and
-		// names no row: the saved record names the entry's own.
-		encoding.Envelope.ResultID = uint64(resultSnapshot.resultID)
-		payload, err = encodeStoredRow(&encoding.Envelope, body, resultSnapshot.partFacts)
-	} else {
-		payload, err = json.Marshal(encoding.Envelope)
-	}
+	payload, err := json.Marshal(encoding.Envelope)
 	if err != nil {
 		return fmt.Errorf("persist result %d payload: %w", resultSnapshot.resultID, err)
 	}
-	switch {
-	case resultSnapshot.frame != nil:
+	if resultSnapshot.frame != nil {
 		callFrameJSON, err := json.Marshal(resultSnapshot.frame)
-		if err != nil {
-			return fmt.Errorf("persist result %d call frame JSON: %w", resultSnapshot.resultID, err)
-		}
-		resultSnapshot.row.CallFrameJSON = string(callFrameJSON)
-	case resultSnapshot.stored.holdsFrame():
-		// A frame held in the body is written out as it is held: the JSON
-		// the frame itself encodes to (storedBody.withFrame).
-		callFrameJSON, err := resultSnapshot.stored.frameJSON()
 		if err != nil {
 			return fmt.Errorf("persist result %d call frame JSON: %w", resultSnapshot.resultID, err)
 		}
@@ -270,11 +186,6 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	if err := q.UpsertMeta(ctx, persistdb.MetaKeyNextResultID, strconv.FormatUint(uint64(snapshot.nextResultID), 10)); err != nil {
 		return fmt.Errorf("save next result ID: %w", err)
 	}
-	if c.blobBacked {
-		if err := q.UpsertMeta(ctx, persistdb.MetaKeyBundleWrites, strconv.FormatUint(snapshot.writes, 10)); err != nil {
-			return fmt.Errorf("save write count: %w", err)
-		}
-	}
 
 	// What the store no longer holds goes, the rows that name a unit
 	// before the unit's own: the read index first, which names entries and
@@ -304,9 +215,6 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		}{
 			{"result_snapshot_links", q.DeleteMirrorResultSnapshotLinks},
 			{"persisted_edges", q.DeleteMirrorPersistedEdge},
-			{"result_taught", q.DeleteMirrorResultTaught},
-			{"result_calls", q.DeleteMirrorResultCalls},
-			{"result_reads", q.DeleteMirrorResultReads},
 			{"result_deps", q.DeleteMirrorResultDeps},
 			{"result_output_eq_classes", q.DeleteMirrorResultOutputEqClasses},
 			{"result_records", q.DeleteMirrorResultRecord},
@@ -367,7 +275,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		if result.write&persistWriteRecord == 0 {
 			continue
 		}
-		if result.frame == nil && !result.stored.holdsFrame() {
+		if result.frame == nil {
 			if result.self == nil || result.self.Type() == nil || result.self.Type().Name() != "Query" {
 				return fmt.Errorf("persist result %d: missing result call frame", result.resultID)
 			}
@@ -401,8 +309,6 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		result.row.CallFrameJSON = ""
 		result.frame = nil
 		result.self = nil
-		result.stored = nil
-		result.partFacts = nil
 	}
 	for _, term := range snapshot.terms {
 		if err := q.UpsertMirrorTerm(ctx, term.row); err != nil {
@@ -459,42 +365,6 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 				}
 			}
 		}
-		if result.write&persistWriteCalls != 0 {
-			if result.held {
-				if err := q.DeleteMirrorResultCalls(ctx, id); err != nil {
-					return fmt.Errorf("delete result_calls of result %d: %w", id, err)
-				}
-			}
-			for _, row := range result.calls {
-				if err := q.InsertMirrorResultCall(ctx, row); err != nil {
-					return fmt.Errorf("insert result_call (%d,%s): %w", row.ResultID, row.RequestDigest, err)
-				}
-			}
-		}
-		if result.write&persistWriteReads != 0 {
-			if result.held {
-				if err := q.DeleteMirrorResultReads(ctx, id); err != nil {
-					return fmt.Errorf("delete result_reads of result %d: %w", id, err)
-				}
-			}
-			for _, row := range result.reads {
-				if err := q.InsertMirrorResultRead(ctx, row); err != nil {
-					return fmt.Errorf("insert result_read (%d,%s,%s): %w", row.ResultID, row.Inputs, row.ReadKey, err)
-				}
-			}
-		}
-		if result.write&persistWriteTaught != 0 {
-			if result.held {
-				if err := q.DeleteMirrorResultTaught(ctx, id); err != nil {
-					return fmt.Errorf("delete result_taught of result %d: %w", id, err)
-				}
-			}
-			for _, row := range result.taught {
-				if err := q.InsertMirrorResultTaught(ctx, row); err != nil {
-					return fmt.Errorf("insert result_taught (%d,%d): %w", row.ResultID, row.Position, err)
-				}
-			}
-		}
 		if result.write&persistWriteEdge != 0 {
 			if result.held {
 				if err := q.DeleteMirrorPersistedEdge(ctx, id); err != nil {
@@ -525,8 +395,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			}
 		}
 	}
-	// An engine's snapshot metadata is written whole: a blob-backed cache
-	// has none.
+	// The snapshot metadata is written whole.
 	if err := q.ClearMirrorSnapshotMetadata(ctx); err != nil {
 		return fmt.Errorf("clear snapshot metadata: %w", err)
 	}
@@ -550,14 +419,8 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			return fmt.Errorf("insert imported_layer_diff_index (%s,%s,%s): %w", row.ParentSnapshotID, row.DiffID, row.SnapshotID, err)
 		}
 	}
-	if err := c.writeSaveLog(ctx, q, snapshot, db == c.sqlDB); err != nil {
-		return err
-	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit persistence mirror tx: %w", err)
-	}
-	if snapshot.clearedSaveLog {
-		c.saveLogReset = false
 	}
 	snapshot.written = 0
 	for i := range snapshot.results {
@@ -602,13 +465,12 @@ func (c *Cache) persistResultEnvelope(ctx context.Context, snapshot *persistResu
 	defer func() {
 		if rerr == nil && snapshot != nil {
 			encoding.Envelope.Imported = snapshot.imported
+			encoding.Envelope.CompletedElsewhere = snapshot.completedElsewhere
 			encoding.Envelope.PersistDeclined = snapshot.persistDeclined
 			encoding.Envelope.BoundSession = snapshot.boundSession
-			encoding.Envelope.Run, encoding.Envelope.RunRan = snapshot.run, uint8(snapshot.runRan)
+			encoding.Envelope.Run = snapshot.run
+			encoding.Envelope.RunOfImage = snapshot.runOfImage
 			encoding.Envelope.PendingOffers, rerr = clonePartOffers(snapshot.pendingOffers)
-			for _, part := range snapshot.storedParts {
-				encoding.Envelope.StoredParts = append(encoding.Envelope.StoredParts, part.offer())
-			}
 		}
 	}()
 	if snapshot != nil && snapshot.persistedEnvelope != nil {

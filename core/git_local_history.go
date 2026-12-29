@@ -32,11 +32,11 @@ func (repo *LocalGitRepository) validateHistorySource(ctx context.Context) error
 		if expected.Self() == nil {
 			return fmt.Errorf("owned shallow history source is not inherited from its parent")
 		}
-		want, err := expected.RecipeDigest(ctx)
+		want, err := dagql.ValueDigest(ctx, expected)
 		if err != nil {
 			return err
 		}
-		got, err := repo.HistorySource.RecipeDigest(ctx)
+		got, err := dagql.ValueDigest(ctx, repo.HistorySource)
 		if err != nil {
 			return err
 		}

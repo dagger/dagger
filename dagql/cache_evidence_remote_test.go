@@ -2,8 +2,8 @@ package dagql
 
 // Cache-evidence facts about remote candidates and new inputs: which inputs of
 // a missed call were new to the cache, which lost candidates were values a
-// Cloud merge installed, publication adopting a merged entry or keeping its
-// made value over one, and the merge origin a lazy-evaluation span reports.
+// Cloud merge installed, publication adopting a merged entry, and the merge
+// origin a lazy-evaluation span reports.
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"gotest.tools/v3/assert"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 )
 
@@ -100,9 +101,9 @@ func TestCacheEvidenceExpiredRemote(t *testing.T) {
 
 	t.Run("merged", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		merged, err := c.LoadResultByResultID(ctx, "", srv, reply.Imported()[0].ResultID)
 		assert.NilError(t, err)
@@ -179,157 +180,45 @@ func (evidenceRemoteTestPending) LazyEvalFunc() LazyEvalFunc {
 }
 
 // A merge that lands between a call's lookup and its publication is adopted
-// by the publication when the call's value has made nothing yet: the merged
-// entry's content can be fetched, and the call's would have to be made. The
-// call's span says so, with the merge's commit time after the lookup.
+// by the publication, whether the call's value has made its content yet or
+// not: whichever lands first is kept. The call returns the merged record's
+// value and releases its own, and its span says it adopted a record, with the
+// merge's commit time after the lookup.
 func TestCacheEvidenceAdoptedRemote(t *testing.T) {
 	t.Parallel()
-	bundle, _ := mergeTestSource(t, "root", "sent")
-	ctx, c, srv := transferTestCache(t)
-	var (
-		once     sync.Once
-		reply    MergeReply
-		mergeErr error
-	)
-	c.testBeforePublicationIndex = func(*ongoingCall) {
-		once.Do(func() { reply, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle) })
-	}
-	frame := evidenceRemoteTestRootFrame()
-	req := &CallRequest{ResultCall: frame, IsPersistable: true, CacheEvidence: NewCacheDecision()}
-	res, err := c.GetOrInitCall(ctx, "test-session", srv, req, func(context.Context) (AnyResult, error) {
-		return NewResultForCall(evidenceRemoteTestPending{&transferTestValue{Text: "computed"}}, frame)
-	})
-	assert.NilError(t, err)
-	assert.NilError(t, mergeErr)
-	assert.Equal(t, reply.Imported()[0].ResultID, uint64(res.cacheSharedResult().id), "the publication adopted the merged entry")
-
-	ev := req.CacheEvidence
-	assert.Equal(t, CacheOutcomeExecuted, ev.Outcome)
-	assert.Assert(t, ev.Adopted)
-	assert.Assert(t, ev.AdoptedRemote)
-	assert.Assert(t, ev.AdoptedMergedAtUnixNano > ev.LookupAtUnixNano,
-		"merged at %d, looked up at %d", ev.AdoptedMergedAtUnixNano, ev.LookupAtUnixNano)
-	assert.Assert(t, !ev.KeptOverRemote)
-}
-
-// A merge that lands between a call's lookup and its publication doesn't take
-// the place of a value the call has made: the publication keeps the call's
-// value, in the merged entry, which nothing else uses. The call returns its
-// own value, the entry's content is read from it rather than fetched with the
-// offer the merged record came with, and the call's span says the
-// publication kept its value over a merged record, with the merge's commit
-// time after the lookup.
-func TestCacheEvidenceKeptOverRemote(t *testing.T) {
-	t.Parallel()
-	bundle, _ := mergeTestSource(t, "root", "sent")
-	ctx, c, srv := transferTestCache(t)
-	leaf := persistedListTestResult(t, ctx, c, srv, "leaf", String("owned"))
-	var (
-		once     sync.Once
-		reply    MergeReply
-		mergeErr error
-	)
-	c.testBeforePublicationIndex = func(*ongoingCall) {
-		once.Do(func() {
-			reply, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle)
-			if mergeErr != nil {
-				return
+	for name, computed := range map[string]Typed{
+		"content still to be made": evidenceRemoteTestPending{&transferTestValue{Text: "computed"}},
+		"content made":             &transferTestValue{Text: "computed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bundle := mergeTestSource(t, "root", "sent")
+			ctx, c, srv := transferTestCache(t)
+			var (
+				once     sync.Once
+				reply    MergeReply
+				mergeErr error
+			)
+			c.testBeforePublicationIndex = func(*ongoingCall) {
+				once.Do(func() { reply, mergeErr = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle)) })
 			}
-			// The record comes with an offer of its content, as one the
-			// Cloud stores does.
-			c.egraphMu.Lock()
-			merged := c.resultsByID[sharedResultID(reply.Imported()[0].ResultID)]
-			record := PersistedPartOffer{Address: PersistedPartAddress{Part: "snapshot"}, Value: SnapshotValue{Kind: "directory"}, Owner: PersistedOfferOwner{DependencyIDs: []uint64{uint64(leaf.cacheSharedResult().id)}}}
-			owner, err := c.newOfferOwnerLocked(ctx, record.Owner)
-			if err == nil {
-				err = c.testAttachPartOfferLocked(merged, record.Address, &partOffer{layeredOffer: c.storedLayers.hold(record), owner: owner})
-			}
-			c.egraphMu.Unlock()
-			mergeErr = err
-		})
-	}
-	frame := evidenceRemoteTestRootFrame()
-	req := &CallRequest{ResultCall: frame, IsPersistable: true, CacheEvidence: NewCacheDecision()}
-	res, err := c.GetOrInitCall(ctx, "test-session", srv, req, func(context.Context) (AnyResult, error) {
-		return NewResultForCall(&transferTestValue{Text: "ready"}, frame)
-	})
-	assert.NilError(t, err)
-	assert.NilError(t, mergeErr)
-	assert.Equal(t, "ready", res.Unwrap().(*transferTestValue).Text, "the call returns the value it made")
-	assert.Equal(t, reply.Imported()[0].ResultID, uint64(res.cacheSharedResult().id), "in the merged entry, which nothing used")
-
-	c.egraphMu.RLock()
-	offers := 0
-	for range res.cacheSharedResult().partOffersLocked() {
-		offers++
-	}
-	imported := res.cacheSharedResult().imported
-	c.egraphMu.RUnlock()
-	assert.Equal(t, 0, offers, "the merged record's offer went with its value")
-	assert.Assert(t, !imported)
-	source, err := c.AcquireEquivalentPartSource(ctx, res, PersistedPartAddress{Part: "snapshot"})
-	assert.NilError(t, err)
-	assert.Assert(t, source != nil)
-	assert.Equal(t, PartReady, source.Readiness(), "the content is the engine's own")
-	assert.Assert(t, source.source == res.cacheSharedResult())
-	assert.NilError(t, source.Release(ctx))
-
-	ev := req.CacheEvidence
-	assert.Equal(t, CacheOutcomeExecuted, ev.Outcome)
-	assert.Assert(t, !ev.Adopted)
-	assert.Assert(t, ev.KeptOverRemote)
-	assert.Assert(t, ev.KeptOverRemoteMergedAtUnixNano > ev.LookupAtUnixNano,
-		"merged at %d, looked up at %d", ev.KeptOverRemoteMergedAtUnixNano, ev.LookupAtUnixNano)
-}
-
-// evidenceRemoteTestReported is a transferTestValue that reports its
-// laziness, as core's values do. It carries a lazy evaluation either way, and
-// reports computation pending or not, as a value whose operation hasn't or
-// has already run does.
-type evidenceRemoteTestReported struct {
-	*transferTestValue
-	pending bool
-}
-
-func (evidenceRemoteTestReported) LazyEvalFunc() LazyEvalFunc {
-	return func(context.Context) error { return nil }
-}
-func (v evidenceRemoteTestReported) HasPendingLazyComputation() bool { return v.pending }
-func (evidenceRemoteTestReported) LazyGroupStoredPart(LazyGroupKey) PartKey {
-	return ""
-}
-
-// A value that reports its laziness is judged by its report when a merge
-// lands between its call's lookup and its publication: one whose operation
-// already ran is kept over the merged record, though it still carries a lazy
-// evaluation, and one with computation pending adopts the record.
-func TestCacheEvidenceKeptOverRemoteByReport(t *testing.T) {
-	t.Parallel()
-	for _, pending := range []bool{false, true} {
-		bundle, _ := mergeTestSource(t, "root", "sent")
-		ctx, c, srv := transferTestCache(t)
-		var (
-			once     sync.Once
-			mergeErr error
-		)
-		c.testBeforePublicationIndex = func(*ongoingCall) {
-			once.Do(func() { _, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle) })
-		}
-		frame := evidenceRemoteTestRootFrame()
-		req := &CallRequest{ResultCall: frame, IsPersistable: true, CacheEvidence: NewCacheDecision()}
-		res, err := c.GetOrInitCall(ctx, "test-session", srv, req, func(context.Context) (AnyResult, error) {
-			return NewResultForCall(evidenceRemoteTestReported{&transferTestValue{Text: "computed"}, pending}, frame)
-		})
-		assert.NilError(t, err)
-		assert.NilError(t, mergeErr)
-		ev := req.CacheEvidence
-		assert.Equal(t, !pending, ev.KeptOverRemote, "pending %v", pending)
-		assert.Equal(t, pending, ev.Adopted && ev.AdoptedRemote, "pending %v", pending)
-		if pending {
+			frame := evidenceRemoteTestRootFrame()
+			req := &CallRequest{ResultCall: frame, IsPersistable: true, CacheEvidence: NewCacheDecision()}
+			res, err := c.GetOrInitCall(ctx, "test-session", srv, req, func(context.Context) (AnyResult, error) {
+				return NewResultForCall(computed, frame)
+			})
+			assert.NilError(t, err)
+			assert.NilError(t, mergeErr)
+			assert.Equal(t, reply.Imported()[0].ResultID, uint64(res.cacheSharedResult().id), "the publication adopted the merged entry")
 			assert.Equal(t, "sent", res.Unwrap().(*transferTestValue).Text)
-		} else {
-			assert.Equal(t, "computed", res.Unwrap().(evidenceRemoteTestReported).Text)
-		}
+
+			ev := req.CacheEvidence
+			assert.Equal(t, CacheOutcomeExecuted, ev.Outcome)
+			assert.Assert(t, ev.Adopted)
+			assert.Assert(t, ev.AdoptedRemote)
+			assert.Assert(t, ev.AdoptedMergedAtUnixNano > ev.LookupAtUnixNano,
+				"merged at %d, looked up at %d", ev.AdoptedMergedAtUnixNano, ev.LookupAtUnixNano)
+		})
 	}
 }
 
@@ -391,10 +280,10 @@ func TestLazySpanCacheStateRemote(t *testing.T) {
 	t.Parallel()
 	t.Run("merged", func(t *testing.T) {
 		t.Parallel()
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		before := time.Now().UnixNano()
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 		after := time.Now().UnixNano()
 		merged, err := c.LoadResultByResultID(ctx, "", srv, reply.Imported()[0].ResultID)
@@ -458,12 +347,12 @@ func TestLazyOpSpanStampsValueRemote(t *testing.T) {
 func TestCacheEvidenceRemoteFactsChangeNoDecision(t *testing.T) {
 	t.Parallel()
 	for _, armed := range []bool{false, true} {
-		bundle, _ := mergeTestSource(t, "root", "sent")
+		bundle := mergeTestSource(t, "root", "sent")
 		ctx, c, srv := transferTestCache(t)
 		var once sync.Once
 		var mergeErr error
 		c.testBeforePublicationIndex = func(*ongoingCall) {
-			once.Do(func() { _, mergeErr = c.MergeValues(ctx, cloudCacheID, bundle) })
+			once.Do(func() { _, mergeErr = c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle)) })
 		}
 		frame := evidenceRemoteTestRootFrame()
 		req := &CallRequest{ResultCall: frame, IsPersistable: true}
@@ -482,7 +371,7 @@ func TestCacheEvidenceRemoteFactsChangeNoDecision(t *testing.T) {
 		c.egraphMu.RLock()
 		imported := res.cacheSharedResult().imported
 		c.egraphMu.RUnlock()
-		assert.Assert(t, !imported, "armed=%v: the call's made value is kept either way", armed)
-		assert.Equal(t, "computed", res.Unwrap().(*transferTestValue).Text, "armed=%v", armed)
+		assert.Assert(t, imported, "armed=%v: the record that landed first is kept either way", armed)
+		assert.Equal(t, "sent", res.Unwrap().(*transferTestValue).Text, "armed=%v", armed)
 	}
 }

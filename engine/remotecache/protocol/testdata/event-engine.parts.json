@@ -1,0 +1,13 @@
+{
+  "parts": [
+    {
+      "resultId": 101,
+      "part": "rootfs",
+      "deps": [
+        102
+      ],
+      "replacements": 1,
+      "rawSize": 4096
+    }
+  ]
+}

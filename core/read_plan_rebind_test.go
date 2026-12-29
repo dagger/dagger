@@ -58,7 +58,12 @@ func (r *rebindFixture) object(mod dagql.ObjectResult[*Module], fields map[strin
 // that another object holds a field of.
 func (r *rebindFixture) published(mod dagql.ObjectResult[*Module]) dagql.ObjectResult[*ModuleObject] {
 	r.t.Helper()
-	detached := r.object(mod, map[string]any{})
+	return r.publish(r.object(mod, map[string]any{}))
+}
+
+// publish is detached as a result the cache holds.
+func (r *rebindFixture) publish(detached dagql.ObjectResult[*ModuleObject]) dagql.ObjectResult[*ModuleObject] {
+	r.t.Helper()
 	call, err := detached.ResultCall()
 	require.NoError(r.t, err)
 	res, err := r.f.cache.GetOrInitCall(r.ctx, r.sess, r.f.dag, &dagql.CallRequest{ResultCall: call}, dagql.ValueFunc(detached))

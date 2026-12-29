@@ -172,7 +172,7 @@ func TestGitSizersDoNotWaitForALockHeldAcrossAnOperation(t *testing.T) {
 		}
 	}
 
-	repo := &GitRepository{Remote: &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "refs/heads/main", SHA: strings.Repeat("a", 40)}}}}
+	repo := &GitRepository{listed: &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "refs/heads/main", SHA: strings.Repeat("a", 40)}}}}
 	listed := repo.CachePayloadBytes()
 	repo.remoteMu.Lock()
 	listing := sizeWithin(t, "repository", repo.CachePayloadBytes)

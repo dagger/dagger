@@ -534,7 +534,7 @@ func (q *Query) ModDepsForCall(ctx context.Context, rootCall *dagql.ResultCall) 
 	// module, and then the session's installed modules aren't needed.
 	var installed []dagql.SchemaModuleCandidate
 	if len(moduleIDs) > 0 {
-		installed, err = q.installedSchemaModuleCandidates(ctx, cache)
+		installed, err = q.installedSchemaModuleCandidates(ctx, cache, "")
 		if err != nil {
 			return nil, err
 		}

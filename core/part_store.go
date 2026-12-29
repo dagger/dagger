@@ -309,11 +309,32 @@ type containerAcquiredOutput struct {
 	Payload  persistedContainerPayload
 	Links    []dagql.PersistedSnapshotRefLink
 	Revision dagql.OutputRevision
+	// call is the call that recorded the value, when it is known.
+	call *dagql.ResultCall
 
 	// router routes parts under the view's recorded operation, built on
 	// first use: a published view doesn't change, so neither do its routes.
 	routerMu sync.Mutex
 	router   *partRouter
+}
+
+// pendingOwnPart reports whether the view has yet to get something the call's
+// step makes: its metadata, or a part that the call doesn't copy from its
+// receiver.
+func (view *containerAcquiredOutput) pendingOwnPart() bool {
+	if !view.Payload.Metadata.Consumed {
+		return true
+	}
+	for part, descriptor := range view.Payload.Parts {
+		if descriptor.Kind != containerPartPending || view.passesThrough(view.call, part) {
+			continue
+		}
+		delegation, err := containerPartDelegation(dagql.PersistedPayloadVisit{Call: view.call, SnapshotLinks: view.Links}, view.Payload, part)
+		if err != nil || delegation == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // passesThrough reports whether the view's recorded operation copies part
@@ -340,7 +361,7 @@ func (container *Container) PersistedOutputRevision() (dagql.OutputRevision, err
 	if view := container.acquiredOutput.Load(); view != nil {
 		return view.Revision, nil
 	}
-	unlock, err := container.tryPartPublicationGuard()
+	unlock, err := container.tryPartReadGuard()
 	if err != nil {
 		return 0, err
 	}
@@ -356,7 +377,7 @@ func (container *Container) PersistedSnapshotRefLinksChecked() ([]dagql.Persiste
 	if view := container.acquiredOutput.Load(); view != nil {
 		return dagql.ClonePersistedSnapshotLinks(view.Links), nil
 	}
-	unlock, err := container.tryPartPublicationGuard()
+	unlock, err := container.tryPartReadGuard()
 	if err != nil {
 		return nil, err
 	}
@@ -689,6 +710,17 @@ func (s *containerPartStore) prepareAssignments() {
 // Commit must never wait for native pointer, whole-body or group locks while
 // holding the cache gate. Native activation takes all of them by try-lock.
 func (container *Container) tryPartPublicationGuard() (func(), error) {
+	return container.tryPartGuard(false)
+}
+
+// tryPartReadGuard is tryPartPublicationGuard for a reader, which a copy under
+// way doesn't exclude (lockLazyForPersistence). A publication replaces how the
+// whole container is read, so it excludes copies too.
+func (container *Container) tryPartReadGuard() (func(), error) {
+	return container.tryPartGuard(true)
+}
+
+func (container *Container) tryPartGuard(besideCopies bool) (func(), error) {
 	if !container.lazyOpMu.TryLock() {
 		return nil, fmt.Errorf("%w: Container operation pointer busy", dagql.ErrPersistStateNotReady)
 	}
@@ -723,6 +755,9 @@ func (container *Container) tryPartPublicationGuard() (func(), error) {
 			continue
 		}
 		if !group.mu.TryLock() {
+			if besideCopies && containerGroupCopies(key) {
+				continue
+			}
 			unlock()
 			return nil, fmt.Errorf("%w: Container %T group %q busy (consumed=%t)", dagql.ErrPersistStateNotReady, lazy, key, group.done.Load())
 		}

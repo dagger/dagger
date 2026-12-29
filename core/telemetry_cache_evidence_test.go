@@ -10,6 +10,7 @@ package core
 import (
 	"context"
 	"maps"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -26,8 +28,13 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
+	"github.com/dagger/dagger/engine/snapshots/config"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/telemetryattrs"
+	"github.com/dagger/dagger/engine/wcprof"
+	"github.com/dagger/dagger/internal/buildkit/util/compression"
 )
 
 func evidenceTestFrame(field string) *dagql.ResultCall {
@@ -179,6 +186,27 @@ func TestRecordCacheEvidenceMappingHit(t *testing.T) {
 	assert.DeepEqual(t, inputs, []string{inputA.String(), inputB.String()})
 }
 
+// A call span names its K where that isn't its recipe digest.
+func TestRecordCacheEvidenceMappingCallKey(t *testing.T) {
+	t.Parallel()
+	key := digest.FromString("evidence-map-call-key")
+	for _, named := range []bool{true, false} {
+		sr, span := evidenceTestRecordingSpan(t)
+		ev := &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, MissUnknownInputIndex: -1}
+		if named {
+			ev.CallKey = key
+		}
+		span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, ev, nil)...)
+		got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+		if named {
+			assert.Equal(t, key.String(), got[telemetryattrs.CacheCallKeyAttr])
+		} else {
+			_, present := got[telemetryattrs.CacheCallKeyAttr]
+			assert.Assert(t, !present)
+		}
+	}
+}
+
 // A call span names its caller's recipe digest when the call has one, and
 // carries no caller attribute when it has none.
 func TestRecordCacheEvidenceMappingCaller(t *testing.T) {
@@ -264,7 +292,8 @@ func TestRecordCacheEvidenceMappingJoinedStampsNoMissFacts(t *testing.T) {
 
 // A hit on a value from the remote cache says so, with the merge's commit
 // time, route and number, and that it was the record's first use, beside
-// the lookup's own time.
+// the lookup's own time. A hit that only a digest that only finds results
+// reached says that too.
 func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 	t.Parallel()
 	sr, span := evidenceTestRecordingSpan(t)
@@ -272,7 +301,8 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 	selfDig := digest.FromString("evidence-remote-self")
 	span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
 		Outcome:               dagql.CacheOutcomeHit,
-		HitRoute:              dagql.CacheHitRouteRecipe,
+		HitRoute:              dagql.CacheHitRouteDigest,
+		HitFoundOnly:          true,
 		HitRemote:             true,
 		HitMergedAtUnixNano:   1760000000123456789,
 		HitMergedRoute:        dagql.MergeRouteDeferred,
@@ -288,7 +318,8 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 	assert.DeepEqual(t, got, map[string]string{
 		telemetryattrs.CacheContractAttr:       telemetryattrs.CacheContractV1,
 		telemetryattrs.CacheOutcomeAttr:        "hit",
-		telemetryattrs.CacheHitRouteAttr:       "recipe",
+		telemetryattrs.CacheHitRouteAttr:       "digest",
+		telemetryattrs.CacheHitFoundOnlyAttr:   "true",
 		telemetryattrs.CacheHitRemoteAttr:      "true",
 		telemetryattrs.CacheHitMergedAtAttr:    "1760000000123456789",
 		telemetryattrs.CacheHitMergedRouteAttr: "deferred",
@@ -718,11 +749,11 @@ func TestRecordCacheEvidenceMappingRemoteLookup(t *testing.T) {
 		lookup  string
 		want    map[string]string
 	}{
-		{outcome: dagql.CacheOutcomeExecuted, lookup: dagql.RemoteLookupQueued, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "queued"}},
-		{outcome: dagql.CacheOutcomeExecuted, lookup: dagql.RemoteLookupAsked, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "asked"}},
-		{outcome: dagql.CacheOutcomeExecuted, lookup: dagql.RemoteLookupDropped, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "dropped"}},
+		{outcome: dagql.CacheOutcomeExecuted, lookup: telemetryattrs.CacheMissRemoteLookupQueued, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "queued"}},
+		{outcome: dagql.CacheOutcomeExecuted, lookup: telemetryattrs.CacheMissRemoteLookupAsked, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "asked"}},
+		{outcome: dagql.CacheOutcomeExecuted, lookup: telemetryattrs.CacheMissRemoteLookupDropped, want: map[string]string{telemetryattrs.CacheMissRemoteLookupAttr: "dropped"}},
 		{outcome: dagql.CacheOutcomeExecuted, want: map[string]string{}},
-		{outcome: dagql.CacheOutcomeJoined, lookup: dagql.RemoteLookupQueued, want: map[string]string{}},
+		{outcome: dagql.CacheOutcomeJoined, lookup: telemetryattrs.CacheMissRemoteLookupQueued, want: map[string]string{}},
 	} {
 		t.Run(string(tc.outcome)+"/"+tc.lookup, func(t *testing.T) {
 			t.Parallel()
@@ -738,9 +769,8 @@ func TestRecordCacheEvidenceMappingRemoteLookup(t *testing.T) {
 	}
 }
 
-// Adoption, and keeping a made value over a merged record, are facts of the
-// publication, so the executed call and the calls that joined it stamp them,
-// with the merge's origin when the entry was remote.
+// Adoption is a fact of the publication, so the executed call and the calls
+// that joined it stamp it, with the merge's origin when the entry was remote.
 func TestRecordCacheEvidenceMappingAdopted(t *testing.T) {
 	t.Parallel()
 	selfDig := digest.FromString("evidence-adopted-self")
@@ -779,28 +809,6 @@ func TestRecordCacheEvidenceMappingAdopted(t *testing.T) {
 		{
 			name: "hit",
 			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeHit, Adopted: true, AdoptedRemote: true},
-			want: map[string]string{telemetryattrs.CacheOutcomeAttr: "hit"},
-		},
-		{
-			name: "executed, kept over a merged record",
-			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, KeptOverRemote: true, KeptOverRemoteMergedAtUnixNano: 1760000000123456789},
-			want: map[string]string{
-				telemetryattrs.CacheOutcomeAttr:                "executed",
-				telemetryattrs.CacheKeptOverRemoteAttr:         "true",
-				telemetryattrs.CacheKeptOverRemoteMergedAtAttr: "1760000000123456789",
-			},
-		},
-		{
-			name: "joined, kept over a merged record after a restart",
-			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeJoined, KeptOverRemote: true},
-			want: map[string]string{
-				telemetryattrs.CacheOutcomeAttr:        "joined",
-				telemetryattrs.CacheKeptOverRemoteAttr: "true",
-			},
-		},
-		{
-			name: "hit, kept",
-			ev:   dagql.CacheDecision{Outcome: dagql.CacheOutcomeHit, KeptOverRemote: true},
 			want: map[string]string{telemetryattrs.CacheOutcomeAttr: "hit"},
 		},
 	} {
@@ -1442,4 +1450,347 @@ func TestCallEndAttrsReuseDeclined(t *testing.T) {
 			assert.Equal(t, preferred, !tc.declined, "a span that declined reuse carries no content digest")
 		})
 	}
+}
+
+// evidenceRunKeys are the attributes that say which run an entry holds, that it
+// holds none yet, and which entries took one.
+var evidenceRunKeys = []string{
+	telemetryattrs.CacheValueAttr,
+	telemetryattrs.CacheValueWasAttr,
+	telemetryattrs.CacheValueRunAttr,
+	telemetryattrs.CacheUnboundAttr,
+	telemetryattrs.CacheUnboundCallAttr,
+	telemetryattrs.CacheMixedAttr,
+	telemetryattrs.CacheRunAdoptersAttr,
+}
+
+// evidenceEngine is an engine whose call and lazy evaluation spans are recorded.
+// It has the fields of installCallRunChain, whose Directory.callRunCopy is a
+// lazy step that can differ, and Directory.followingCopy, the same step where
+// it follows from its inputs.
+type evidenceEngine struct {
+	ctx   context.Context
+	cache *dagql.Cache
+	srv   *dagql.Server
+	spans *tracetest.SpanRecorder
+}
+
+func newEvidenceEngine(t *testing.T, name string) evidenceEngine {
+	t.Helper()
+	store := testutil.NewStore(t)
+	ctx, cache, srv := transferCache(t, store, filepath.Join(t.TempDir(), name+".db"), name)
+	installCallRunChain(t, srv, store, false, true)
+	// A source that no copy can read.
+	dagql.Fields[*Query]{{
+		Spec: &dagql.FieldSpec{Name: "missingDirectory", Type: &Directory{}, FollowsFromInputs: true},
+		Func: func(ctx context.Context, _ dagql.ObjectResult[*Query], _ map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
+			ref, _ := store.Build(t, nil, "payload", "call bytes")
+			return dagql.NewObjectResultForCurrentCall(ctx, srv, partTestDirectory(ref, "/missing"))
+		},
+	}}.Install(srv)
+	dagql.Fields[*Directory]{
+		dagql.NodeFunc("followingCopy", func(ctx context.Context, parent dagql.ObjectResult[*Directory], args callRunCopyArgs) (dagql.ObjectResult[*Directory], error) {
+			return lazyCopy(ctx, srv, parent, args)
+		}).IsPersistable().FollowsFromInputs(),
+	}.Install(srv)
+	srv.Around(AroundFunc)
+
+	spans := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(spans),
+	)
+	ctx, root := tp.Tracer("cache-evidence-test").Start(ctx, name)
+	t.Cleanup(func() { root.End() })
+	return evidenceEngine{ctx: ctx, cache: cache, srv: srv, spans: spans}
+}
+
+func (e evidenceEngine) query(t *testing.T, field string) dagql.ObjectResult[*Directory] {
+	t.Helper()
+	var res dagql.ObjectResult[*Directory]
+	assert.NilError(t, e.srv.Select(e.ctx, e.srv.Root(), &res, dagql.Selector{Field: field}))
+	return res
+}
+
+func (e evidenceEngine) copyOf(t *testing.T, parent, source dagql.ObjectResult[*Directory]) dagql.ObjectResult[*Directory] {
+	t.Helper()
+	return e.copyBy(t, "callRunCopy", parent, source)
+}
+
+func (e evidenceEngine) copyBy(t *testing.T, field string, parent, source dagql.ObjectResult[*Directory]) dagql.ObjectResult[*Directory] {
+	t.Helper()
+	id, err := source.ID()
+	assert.NilError(t, err)
+	var res dagql.ObjectResult[*Directory]
+	assert.NilError(t, e.srv.Select(e.ctx, parent, &res, dagql.Selector{Field: field, Args: []dagql.NamedInput{
+		{Name: "source", Value: dagql.NewID[*Directory](id)},
+	}}))
+	return res
+}
+
+// named returns the evidenceRunKeys of each span that ended returns. A value is
+// a string or a []string, as its attribute is.
+func (e evidenceEngine) named(t *testing.T, lazy bool, do func() dagql.AnyResult) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, attrs := range e.ended(t, lazy, do) {
+		found = append(found, runKeys(attrs))
+	}
+	return found
+}
+
+func runKeys(attrs map[attribute.Key]attribute.Value) map[string]any {
+	named := map[string]any{}
+	for _, key := range evidenceRunKeys {
+		if value, ok := attrs[attribute.Key(key)]; ok {
+			named[key] = value.AsInterface()
+		}
+	}
+	return named
+}
+
+// ended returns the attributes of each span that do ends for the entry of the
+// result it returns, in the order they ended: the spans of its calls, or with
+// lazy those of its lazy evaluation.
+func (e evidenceEngine) ended(t *testing.T, lazy bool, do func() dagql.AnyResult) []map[attribute.Key]attribute.Value {
+	t.Helper()
+	before := len(e.spans.Ended())
+	number, ok := dagql.CacheResultNumber(do())
+	assert.Assert(t, ok)
+	var found []map[attribute.Key]attribute.Value
+	for _, span := range e.spans.Ended()[before:] {
+		attrs := map[attribute.Key]attribute.Value{}
+		for _, kv := range span.Attributes() {
+			attrs[kv.Key] = kv.Value
+		}
+		isLazy := attrs[attribute.Key(telemetryattrs.WcprofOpKindAttr)].AsString() == wcprof.OpKindLazy.String()
+		if isLazy != lazy || attrs[attribute.Key(telemetryattrs.CacheResultIDAttr)].AsString() != strconv.FormatUint(number, 10) {
+			continue
+		}
+		found = append(found, attrs)
+	}
+	return found
+}
+
+// call returns the result of the call that do makes, and what its span names.
+func (e evidenceEngine) call(t *testing.T, do func() dagql.ObjectResult[*Directory]) (dagql.ObjectResult[*Directory], map[string]any) {
+	t.Helper()
+	var res dagql.ObjectResult[*Directory]
+	found := e.named(t, false, func() dagql.AnyResult {
+		res = do()
+		return res
+	})
+	assert.Equal(t, 1, len(found))
+	return res, found[0]
+}
+
+// evaluate evaluates res, which fails if fails is set, and returns what each
+// lazy span of that names, in the order they ended: the last one ends the
+// evaluation. The adoptions that they name are returned apart, one value for
+// each span that names some.
+func (e evidenceEngine) evaluate(t *testing.T, res dagql.ObjectResult[*Directory], fails bool) (spans []map[string]any, adopted []any) {
+	t.Helper()
+	spans = e.named(t, true, func() dagql.AnyResult {
+		err := e.cache.Evaluate(e.ctx, res)
+		assert.Equal(t, fails, err != nil, "%v", err)
+		return res
+	})
+	assert.Assert(t, len(spans) > 0)
+	for _, named := range spans {
+		if names, ok := named[telemetryattrs.CacheRunAdoptersAttr]; ok {
+			adopted = append(adopted, names)
+			delete(named, telemetryattrs.CacheRunAdoptersAttr)
+		}
+	}
+	return spans, adopted
+}
+
+// callKey is what an unbound entry goes by once every input of its call is
+// bound, where that isn't its recipe digest.
+func (e evidenceEngine) callKey(t *testing.T, res dagql.ObjectResult[*Directory]) string {
+	t.Helper()
+	frame, err := res.ResultCall()
+	assert.NilError(t, err)
+	key, err := frame.CallKey(e.ctx)
+	assert.NilError(t, err)
+	recipe, err := frame.RecipeDigest(e.ctx)
+	assert.NilError(t, err)
+	assert.Assert(t, key != recipe)
+	return key.String()
+}
+
+// evidenceRun is engine b just after it has merged engine a's run of a step
+// that it had made and not run.
+type evidenceRun struct {
+	b        evidenceEngine
+	provider *testutil.Provider
+	// head is what the step u is over, and over a step over u that only b has.
+	head, u, over dagql.ObjectResult[*Directory]
+	// held is what b's entry of the step names once it holds a's run, and
+	// adopted how the span that names its adoption has it.
+	held    map[string]any
+	adopted []string
+}
+
+// plus is held and more.
+func (r *evidenceRun) plus(more map[string]any) map[string]any {
+	all := maps.Clone(r.held)
+	maps.Copy(all, more)
+	return all
+}
+
+// withEvidenceRun has engine a run a step and engine b make the same call
+// without running it, merges a's into b, and runs check.
+func withEvidenceRun(t *testing.T, check func(*testing.T, *evidenceRun)) {
+	t.Helper()
+	a, b := newEvidenceEngine(t, "a"), newEvidenceEngine(t, "b")
+
+	// A call that follows from its inputs holds what its recipe names.
+	aHead, named := a.call(t, func() dagql.ObjectResult[*Directory] { return a.query(t, "callRunDirectory") })
+	assert.DeepEqual(t, map[string]any{}, named)
+	aStep, named := a.call(t, func() dagql.ObjectResult[*Directory] { return a.copyOf(t, aHead, aHead) })
+	assert.DeepEqual(t, map[string]any{telemetryattrs.CacheUnboundAttr: "true"}, named)
+	spans, adopted := a.evaluate(t, aStep, false)
+	ran, err := dagql.ValueDigest(a.ctx, aStep)
+	assert.NilError(t, err)
+	for _, span := range spans {
+		assert.DeepEqual(t, map[string]any{telemetryattrs.CacheValueAttr: ran.String()}, span)
+	}
+	assert.Equal(t, 0, len(adopted))
+	_, named = a.call(t, func() dagql.ObjectResult[*Directory] { return a.copyOf(t, aHead, aHead) })
+	assert.DeepEqual(t, map[string]any{telemetryattrs.CacheValueAttr: ran.String()}, named)
+	aNumber, ok := dagql.CacheResultNumber(aStep)
+	assert.Assert(t, ok)
+	runName := a.cache.ReportedIdentity().ID + "/" + strconv.FormatUint(aNumber, 10) + "/0"
+
+	bHead := b.query(t, "callRunDirectory")
+	u, named := b.call(t, func() dagql.ObjectResult[*Directory] { return b.copyOf(t, bHead, bHead) })
+	assert.DeepEqual(t, map[string]any{telemetryattrs.CacheUnboundAttr: "true"}, named)
+	was, err := dagql.ValueDigest(b.ctx, u)
+	assert.NilError(t, err)
+	// Nothing below this one has run either, so it goes by its recipe.
+	over, named := b.call(t, func() dagql.ObjectResult[*Directory] { return b.copyOf(t, u, u) })
+	assert.DeepEqual(t, map[string]any{telemetryattrs.CacheUnboundAttr: "true"}, named)
+	uNumber, ok := dagql.CacheResultNumber(u)
+	assert.Assert(t, ok)
+
+	selection := dagql.ValueSelection{Roots: []dagql.AnyResult{aHead, aStep}}
+	for _, res := range selection.Roots {
+		selection.Outputs = append(selection.Outputs, dagql.SelectedValueOutput{Result: res, Address: dagql.PersistedPartAddress{Part: "snapshot"}})
+	}
+	assert.NilError(t, a.cache.WithExportedValues(a.ctx, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
+		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
+		b.cache.SetPartContentSource(partTestContentSource{provider})
+		reply, err := b.cache.MergeValues(b.ctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
+		assert.NilError(t, err)
+		assert.Equal(t, 1, len(reply.Adopted))
+		check(t, &evidenceRun{
+			b: b, provider: provider, head: bHead, u: u, over: over,
+			held: map[string]any{
+				telemetryattrs.CacheValueAttr:    ran.String(),
+				telemetryattrs.CacheValueWasAttr: was.String(),
+				telemetryattrs.CacheValueRunAttr: runName,
+			},
+			adopted: []string{strconv.FormatUint(uNumber, 10) + "/0/" + ran.String() + "/" + was.String() + "/" + runName},
+		})
+		return nil
+	}))
+}
+
+// The span of a call and that of a lazy evaluation name an entry as the remote
+// cache reads it, and leave out what doesn't apply to it.
+func TestCacheEvidenceNamesRuns(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a lazy evaluation names a recipe", func(t *testing.T) {
+		t.Parallel()
+		e := newEvidenceEngine(t, "recipe")
+		head := e.query(t, "callRunDirectory")
+		var res dagql.ObjectResult[*Directory]
+		calls := e.ended(t, false, func() dagql.AnyResult {
+			res = e.copyBy(t, "followingCopy", head, head)
+			return res
+		})
+		assert.Equal(t, 1, len(calls))
+		// The call's span leaves out the V that is the output it gives. A lazy
+		// span gives no output, so it names that V.
+		assert.DeepEqual(t, map[string]any{}, runKeys(calls[0]))
+		output := calls[0][attribute.Key(telemetry.DagOutputAttr)].AsString()
+		assert.Assert(t, output != "")
+		spans, adopted := e.evaluate(t, res, false)
+		for _, span := range spans {
+			assert.DeepEqual(t, map[string]any{telemetryattrs.CacheValueAttr: output}, span)
+		}
+		assert.Equal(t, 0, len(adopted))
+	})
+
+	t.Run("a call names the adoption", func(t *testing.T) {
+		t.Parallel()
+		withEvidenceRun(t, func(t *testing.T, r *evidenceRun) {
+			again := func() dagql.ObjectResult[*Directory] { return r.b.copyOf(t, r.head, r.head) }
+			_, named := r.b.call(t, again)
+			assert.DeepEqual(t, r.plus(map[string]any{telemetryattrs.CacheRunAdoptersAttr: r.adopted}), named)
+			// One span names an adoption.
+			_, named = r.b.call(t, again)
+			assert.DeepEqual(t, r.held, named)
+
+			// What has not run over an entry that now holds a run goes by
+			// its call over that run.
+			over, named := r.b.call(t, func() dagql.ObjectResult[*Directory] { return r.b.copyOf(t, r.u, r.u) })
+			assert.DeepEqual(t, map[string]any{
+				telemetryattrs.CacheUnboundAttr:     "true",
+				telemetryattrs.CacheUnboundCallAttr: r.b.callKey(t, over),
+			}, named)
+		})
+	})
+
+	t.Run("a lazy evaluation names the adoption", func(t *testing.T) {
+		t.Parallel()
+		withEvidenceRun(t, func(t *testing.T, r *evidenceRun) {
+			spans, adopted := r.b.evaluate(t, r.u, false)
+			for _, span := range spans {
+				assert.DeepEqual(t, r.held, span)
+			}
+			assert.DeepEqual(t, []any{r.adopted}, adopted)
+			_, named := r.b.call(t, func() dagql.ObjectResult[*Directory] { return r.b.copyOf(t, r.head, r.head) })
+			assert.DeepEqual(t, r.held, named)
+
+			// An evaluation that fails leaves its entry unbound.
+			missing := r.b.query(t, "missingDirectory")
+			bad, named := r.b.call(t, func() dagql.ObjectResult[*Directory] { return r.b.copyOf(t, r.u, missing) })
+			unbound := map[string]any{
+				telemetryattrs.CacheUnboundAttr:     "true",
+				telemetryattrs.CacheUnboundCallAttr: r.b.callKey(t, bad),
+			}
+			assert.DeepEqual(t, unbound, named)
+			spans, adopted = r.b.evaluate(t, bad, true)
+			for _, span := range spans {
+				assert.DeepEqual(t, unbound, span)
+			}
+			assert.Equal(t, 0, len(adopted))
+		})
+	})
+
+	t.Run("the files of the run can't be fetched", func(t *testing.T) {
+		t.Parallel()
+		withEvidenceRun(t, func(t *testing.T, r *evidenceRun) {
+			// The call runs again for them, so the entry holds another
+			// run's files beside the value it names.
+			r.provider.BeforeRead = func(context.Context, ocispec.Descriptor) error { return errPartInjectedProvider }
+			mixed := r.plus(map[string]any{telemetryattrs.CacheMixedAttr: "true"})
+			spans, adopted := r.b.evaluate(t, r.u, false)
+			assert.DeepEqual(t, mixed, spans[len(spans)-1])
+			for _, span := range spans {
+				// A span that ended before the entry closed says nothing of it.
+				if _, closed := span[telemetryattrs.CacheMixedAttr]; closed {
+					assert.DeepEqual(t, mixed, span)
+				} else {
+					assert.DeepEqual(t, r.held, span)
+				}
+			}
+			assert.DeepEqual(t, []any{r.adopted}, adopted)
+			_, named := r.b.call(t, func() dagql.ObjectResult[*Directory] { return r.b.copyOf(t, r.head, r.head) })
+			assert.DeepEqual(t, mixed, named)
+		})
+	})
 }

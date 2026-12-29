@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,6 +84,27 @@ func TestRecomposeToolOwners(t *testing.T) {
 		_, err := preserveRecomposedTools(t.Context(), srv, makeLLM(owners[0]), makeLLM(owners[1]))
 		require.NoError(t, err, "%q -> %q", owners[0], owners[1])
 	}
+}
+
+// Two lazy bindings of one recipe can name two runs. A reload doesn't take the
+// two for one value, and moves the previous one's state over.
+func TestRecomposeToolRuns(t *testing.T) {
+	t.Parallel()
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	installModuleObjectTestModuleClass(srv)
+	dagql.Fields[*LLM]{}.Install(srv)
+	objType, ok := srv.ObjectType("Module")
+	require.True(t, ok)
+	recipe := call.New().Append((&Module{}).Type(), "tool")
+	makeLLM := func(run string) dagql.ObjectResult[*LLM] {
+		id := recipe.With(call.WithValueDigest(digest.FromString(run)))
+		return newTypeDefDetachedResult(t, srv, "llm-"+run, &LLM{mcp: &MCP{mu: new(sync.Mutex), boundTools: []boundTool{{id: id, objType: objType}}}})
+	}
+	_, err := preserveRecomposedTools(t.Context(), srv, makeLLM("first"), makeLLM("first"))
+	require.NoError(t, err)
+	// Rebinding loads the bindings, which this server can't.
+	_, err = preserveRecomposedTools(t.Context(), srv, makeLLM("first"), makeLLM("second"))
+	require.ErrorContains(t, err, `load current state for "Module"`)
 }
 
 func TestExpertiseIdentity(t *testing.T) {

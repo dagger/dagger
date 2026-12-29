@@ -375,7 +375,7 @@ func TestCachePersistenceCleanShutdownToggleOnClose(t *testing.T) {
 
 	assert.NilError(t, c.Close(context.Background()))
 
-	db, q, err := prepareCacheDBs(ctx, dbPath, false)
+	db, q, err := prepareCacheDBs(ctx, dbPath)
 	assert.NilError(t, err)
 	defer func() {
 		assert.NilError(t, closeCacheDBs(db, q))

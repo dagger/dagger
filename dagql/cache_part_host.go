@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -88,11 +89,25 @@ func (host *PartHost) Admitted(ctx context.Context) bool {
 // RunNative enters the gate before the body takes any core latch. The raw
 // callback remains the only owner of native completion and consumption.
 func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts []PartKey, body func(context.Context) error) error {
+	return host.runBody(ctx, group, parts, body, false)
+}
+
+// RunCopy is RunNative for a body that runs none of the value's step: it
+// copies parts the value has from elsewhere, such as a parent's, or opens its
+// saved ones. What it copies says nothing of whether the step has run
+// (entryRun).
+func (host *PartHost) RunCopy(ctx context.Context, group LazyGroupKey, parts []PartKey, body func(context.Context) error) error {
+	return host.runBody(ctx, group, parts, body, true)
+}
+
+func (host *PartHost) runBody(ctx context.Context, group LazyGroupKey, parts []PartKey, body func(context.Context) error, copies bool) error {
 	if !host.Admitted(ctx) {
 		return host.Evaluate(ctx, parts...)
 	}
 	token := PartTaskFromContext(ctx)
 	c := host.cache
+	// A run with no session closes a run-again entry all the same.
+	sessionID, _ := partSession(ctx)
 	c.lockGraphForCtx(ctx, workPart)
 	gate := host.row.partGateCell().loadOrCreate()
 	gate.mu.Lock()
@@ -114,13 +129,41 @@ func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts [
 			return ErrLazyTaskBusy
 		}
 	}
-	gate.groups.set(key, &partLazyEvaluationState{phase: LazyEvaluationRunning, task: token, writeSet: writes})
+	gate.groups.set(key, &partLazyEvaluationState{phase: LazyEvaluationRunning, task: token, writeSet: writes, copies: copies})
 	gate.revision++
 	gate.mu.Unlock()
+	// Running the step again is a second execution beside what was answered
+	// under the entry's V (cache_mixed_run.go). The body publishes straight
+	// into the value, so the entry closes before it runs, whether or not it
+	// succeeds. So does it before a tainted session runs the step.
+	//
+	// An inline value's step is not followed. A value with a path is a list item
+	// that has no entry of its own (attachInlineHosts), and none has a step:
+	// only Directory, File and Container do, and no field returns a list of
+	// those without an entry for each. The types don't enforce that.
+	ownStep := !copies && len(host.path) == 0
+	var closed closedForMix
+	if ownStep {
+		switch {
+		case rerunsStepLocked(host.row):
+			closed = c.closeMixedLocked(host.row, sessionID, mixedByRerun)
+		case c.taintClosesLocked(host.row, sessionID):
+			closed = c.closeMixedLocked(host.row, sessionID, mixedByTaint)
+		}
+	}
 	c.egraphMu.Unlock()
+	c.finishClosing(ctx, closed)
 	err := body(ctx)
-	// Native core callbacks have released their latches before this publication.
+	// Native core callbacks have released their latches before this publication,
+	// and the value can be asked whether it has run all of its step.
+	ran := err == nil && len(host.path) == 0 && !copies
+	completed := ran && !pendingOwnRun(Result[Typed]{shared: host.row})
 	c.lockGraphForCtx(ctx, workPart)
+	// The session can have been tainted while the body ran.
+	closed = closedForMix{}
+	if ownStep && c.taintClosesLocked(host.row, sessionID) {
+		closed = c.closeMixedLocked(host.row, sessionID, mixedByTaint)
+	}
 	gate.mu.Lock()
 	current := gate.groups.get(key)
 	if current.task == token {
@@ -139,7 +182,11 @@ func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts [
 		gate.revision++
 	}
 	gate.mu.Unlock()
+	if ran {
+		c.ranPartsLocked(ctx, host.row, completed)
+	}
 	c.egraphMu.Unlock()
+	c.finishClosing(ctx, closed)
 	return err
 }
 
@@ -149,11 +196,13 @@ func (host *PartHost) RunNative(ctx context.Context, group LazyGroupKey, parts [
 // acquired from a source gets them from its descriptor instead. Core calls it
 // from an evaluation body, before the body's output can be persisted, so its
 // lock order is the body's latch, then egraphMu.
-func (host *PartHost) AddDependencies(ctx context.Context, deps []AnyResult) error {
+func (host *PartHost) AddDependencies(ctx context.Context, deps []AnyResult) (rerr error) {
 	if host == nil || len(deps) == 0 {
 		return nil
 	}
 	c := host.cache
+	var releases []OnReleaseFunc
+	defer func() { rerr = errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), releases)) }()
 	c.lockGraphForCtx(ctx, workPart)
 	defer c.egraphMu.Unlock()
 	if _, found := c.resultsByID[host.row.id]; !found {
@@ -170,7 +219,13 @@ func (host *PartHost) AddDependencies(ctx context.Context, deps []AnyResult) err
 		}
 		depShareds = append(depShareds, depShared)
 	}
-	return c.addExplicitDependenciesLocked(ctx, host.row, depShareds, "part_dependency")
+	queue, err := c.addExplicitDependenciesLocked(ctx, host.row, depShareds, "part_dependency")
+	if len(queue) > 0 {
+		var collectErr error
+		releases, collectErr = c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
+		err = errors.Join(err, collectErr)
+	}
+	return err
 }
 
 // SetContentDigestAfterEvaluation defers output equivalence until this native

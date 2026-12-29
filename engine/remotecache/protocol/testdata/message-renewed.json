@@ -1,0 +1,14 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "renewed",
+  "body": {
+    "addresses": {
+      "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": {
+        "url": "https://blobs.test/base",
+        "expiresAtUnix": 1800000000
+      }
+    },
+    "unavailable": true
+  }
+}

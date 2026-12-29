@@ -17,6 +17,7 @@ import (
 	dagqlintrospection "github.com/dagger/dagger/dagql/introspection"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
@@ -231,10 +232,10 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}
 
 	dagql.Fields[*core.Query]{
-		dagql.Func("module", s.module).
+		dagql.Func("module", s.module).FollowsFromInputs().
 			Doc(`Create a new module.`),
 
-		dagql.Func("typeDef", s.typeDef).
+		dagql.Func("typeDef", s.typeDef).FollowsFromInputs().
 			Doc(`Create a new TypeDef.`),
 
 		dagql.Func("__loadInputTypeDef", s.loadInputTypeDef).
@@ -246,25 +247,25 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		// The typedef constructors that normalize a name record the caller's
 		// view in their call (View(AllVersion)): it selects the naming rules,
 		// so the cache must keep the results apart. See typeDefNamingView.
-		dagql.Func("__function", s.internalFunction),
-		dagql.Func("__functionExact", s.internalFunctionExact),
-		dagql.Func("__functionArg", s.functionArg).View(AllVersion),
-		dagql.Func("__functionArgExact", s.internalFunctionArg),
-		dagql.Func("__fieldTypeDef", s.fieldTypeDef).View(AllVersion),
-		dagql.Func("__fieldTypeDefExact", s.internalFieldTypeDef),
-		dagql.Func("__enumMemberTypeDef", s.enumMemberTypeDef).View(AllVersion),
-		dagql.Func("__enumValueTypeDef", s.enumValueTypeDef),
-		dagql.Func("__listTypeDef", s.listTypeDef),
-		dagql.Func("__objectTypeDef", s.objectTypeDef).View(AllVersion),
-		dagql.Func("__interfaceTypeDef", s.interfaceTypeDef).View(AllVersion),
-		dagql.Func("__inputTypeDef", s.inputTypeDef),
-		dagql.Func("__scalarTypeDef", s.scalarTypeDef).View(AllVersion),
-		dagql.Func("__enumTypeDef", s.enumTypeDef).View(AllVersion),
+		dagql.Func("__function", s.internalFunction).FollowsFromInputs(),
+		dagql.Func("__functionExact", s.internalFunctionExact).FollowsFromInputs(),
+		dagql.Func("__functionArg", s.functionArg).FollowsFromInputs().View(AllVersion),
+		dagql.Func("__functionArgExact", s.internalFunctionArg).FollowsFromInputs(),
+		dagql.Func("__fieldTypeDef", s.fieldTypeDef).FollowsFromInputs().View(AllVersion),
+		dagql.Func("__fieldTypeDefExact", s.internalFieldTypeDef).FollowsFromInputs(),
+		dagql.Func("__enumMemberTypeDef", s.enumMemberTypeDef).FollowsFromInputs().View(AllVersion),
+		dagql.Func("__enumValueTypeDef", s.enumValueTypeDef).FollowsFromInputs(),
+		dagql.Func("__listTypeDef", s.listTypeDef).FollowsFromInputs(),
+		dagql.Func("__objectTypeDef", s.objectTypeDef).FollowsFromInputs().View(AllVersion),
+		dagql.Func("__interfaceTypeDef", s.interfaceTypeDef).FollowsFromInputs().View(AllVersion),
+		dagql.Func("__inputTypeDef", s.inputTypeDef).FollowsFromInputs(),
+		dagql.Func("__scalarTypeDef", s.scalarTypeDef).FollowsFromInputs().View(AllVersion),
+		dagql.Func("__enumTypeDef", s.enumTypeDef).FollowsFromInputs().View(AllVersion),
 
-		dagql.Func("generatedCode", s.generatedCode).
+		dagql.Func("generatedCode", s.generatedCode).FollowsFromInputs().
 			Doc(`Create a code generation result, given a directory containing the generated code.`),
 
-		dagql.Func("function", s.function).
+		dagql.Func("function", s.function).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Creates a function.`).
 			Args(
@@ -272,7 +273,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("returnType").Doc(`Return type of the function.`),
 			),
 
-		dagql.Func("sourceMap", s.sourceMap).
+		dagql.Func("sourceMap", s.sourceMap).FollowsFromInputs().
 			Doc(`Creates source map metadata.`).
 			Args(
 				dagql.Arg("module").Doc("The source module owning this source map.").Internal(),
@@ -281,9 +282,26 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("column").Doc("The column number within the line."),
 			),
 
-		dagql.FuncWithDynamicInputs("currentModule", s.currentModule, s.currentModuleCacheKey).
+		dagql.FuncWithDynamicInputs("currentModule", s.currentModule, s.currentModuleCacheKey).FollowsFromInputs().
 			AmbientHandle().
 			Doc(`The module currently being served in the session, if any.`),
+
+		// The module whose code it runs is an argument and not the receiver, so
+		// that it can be declared to be code. A module's calls then share the
+		// container across the sessions that load it, though each load can hold
+		// a build of its own. The container outlives them as the runtime a module
+		// SDK builds does.
+		dagql.NodeFuncWithDynamicInputs("_moduleEntrypointRuntime", s.moduleEntrypointRuntime, s.moduleEntrypointRuntimeInputs).
+			WithInput(core.EngineDefaultPlatformImplicitInput).
+			IsPersistable().
+			Doc(`The container every call of a module runs its process in, with the module installed, built, when its entrypoint declares one.`).
+			Args(
+				// Both are set by core.ModuleEntrypointRuntime alone, from one
+				// module, for a call whose entrypoint declares and takes the
+				// runtime: nothing here checks that again.
+				dagql.Arg("implementation").Code().Internal().Doc(`The module, scoped to its implementation.`),
+				dagql.Arg("module").Volatile().Internal().Doc(`The module as loaded, which the entrypoint runs as. A module of the same implementation can be loaded under another name, by another client. What the two can differ in that the container can depend on is in the call's key.`),
+			),
 
 		dagql.Func("currentTypeDefs", s.currentTypeDefs).
 			WithInput(dagql.CurrentSchemaInput).
@@ -402,19 +420,19 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("userDefaults", s.moduleUserDefaults).
 			Doc(`User-defined default values, loaded from local .env files.`),
 
-		dagql.Func("withDescription", s.moduleWithDescription).
+		dagql.Func("withDescription", s.moduleWithDescription).FollowsFromInputs().
 			Doc(`Retrieves the module with the given description`).
 			Args(
 				dagql.Arg("description").Doc(`The description to set`),
 			),
 
-		dagql.Func("withObject", s.moduleWithObject).
+		dagql.Func("withObject", s.moduleWithObject).FollowsFromInputs().
 			Doc(`This module plus the given Object type and associated functions.`),
 
-		dagql.Func("withInterface", s.moduleWithInterface).
+		dagql.Func("withInterface", s.moduleWithInterface).FollowsFromInputs().
 			Doc(`This module plus the given Interface type and associated functions`),
 
-		dagql.Func("withEnum", s.moduleWithEnum).
+		dagql.Func("withEnum", s.moduleWithEnum).FollowsFromInputs().
 			Doc(`This module plus the given Enum type and associated values`),
 
 		dagql.Func("runtime", s.moduleRuntime).
@@ -447,21 +465,6 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Args(
 				dagql.Arg("platform").Doc(`The platform of the engine whose calls start from it, when not this engine's, such as an engine image's of another platform.`),
 			),
-
-		// Selected on the implementation-scoped module, so a module's calls
-		// share the container across sessions. It outlives them as the
-		// runtime a module SDK builds does.
-		dagql.NodeFuncWithDynamicInputs("_entrypointRuntime", s.moduleEntrypointRuntime, s.moduleEntrypointRuntimeInputs).
-			WithInput(core.EngineDefaultPlatformImplicitInput).
-			IsPersistable().
-			Doc(`The container every call of the module runs its process in, with the module installed, built, when its entrypoint declares one.`).
-			Args(
-				// Set by core.ModuleEntrypointRuntime alone, which selects the
-				// field on this very module's implementation, for a call whose
-				// entrypoint declares and takes the runtime: nothing here
-				// checks that again.
-				dagql.Arg("module").Volatile().Internal().Doc(`The module as loaded, which the entrypoint runs as. The receiver can be the same implementation loaded under another name, by another client. What the two can differ in that the container can depend on is in the call's key.`),
-			),
 	}.Install(dag)
 
 	dagql.Fields[*core.CurrentModule]{
@@ -490,7 +493,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			StaticImplementationField().
 			Doc(`The name of the module being executed in`),
 
-		dagql.FuncWithDynamicInputs("naming", s.currentModuleNaming, s.currentModuleNamingCacheKey).
+		dagql.FuncWithDynamicInputs("naming", s.currentModuleNaming, s.currentModuleNamingCacheKey).FollowsFromInputs().
 			StaticImplementationField().
 			View(AfterVersion("v1.0.0-beta.26")).
 			Experimental(identifierExperimental).
@@ -525,39 +528,39 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 
 	dagql.Fields[*core.Function]{
-		dagql.Func("withDescription", s.functionWithDescription).
+		dagql.Func("withDescription", s.functionWithDescription).FollowsFromInputs().
 			Doc(`Returns the function with the given doc string.`).
 			Args(
 				dagql.Arg("description").Doc(`The doc string to set.`),
 			),
 
-		dagql.Func("withDeprecated", s.functionWithDeprecated).
+		dagql.Func("withDeprecated", s.functionWithDeprecated).FollowsFromInputs().
 			Doc(`Returns the function with the provided deprecation reason.`).
 			Args(
 				dagql.Arg("reason").Doc(`Reason or migration path describing the deprecation.`),
 			),
 
-		dagql.Func("withCheck", s.functionWithCheck).
+		dagql.Func("withCheck", s.functionWithCheck).FollowsFromInputs().
 			Doc(`Returns the function with a flag indicating it's a check.`),
 
-		dagql.Func("withGenerator", s.functionWithGenerator).
+		dagql.Func("withGenerator", s.functionWithGenerator).FollowsFromInputs().
 			Doc(`Returns the function with a flag indicating it's a generator.`),
 
-		dagql.Func("withUp", s.functionWithUp).
+		dagql.Func("withUp", s.functionWithUp).FollowsFromInputs().
 			Doc(`Returns the function with a flag indicating it returns a service for dagger up.`),
 
-		dagql.Func("withAgent", s.functionWithAgent).
+		dagql.Func("withAgent", s.functionWithAgent).FollowsFromInputs().
 			Experimental("Agent APIs are likely to change.").
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Returns the function with a flag indicating it is a source of expertise.`),
 
-		dagql.Func("withSourceMap", s.functionWithSourceMap).
+		dagql.Func("withSourceMap", s.functionWithSourceMap).FollowsFromInputs().
 			Doc(`Returns the function with the given source map.`).
 			Args(
 				dagql.Arg("sourceMap").Doc(`The source map for the function definition.`),
 			),
 
-		dagql.Func("withArg", s.functionWithArg).
+		dagql.Func("withArg", s.functionWithArg).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Returns the function with the provided argument`).
 			Args(
@@ -571,16 +574,16 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("deprecated").Doc(`If deprecated, the reason or migration path.`),
 			),
 
-		dagql.Func("withCachePolicy", s.functionWithCachePolicy).
+		dagql.Func("withCachePolicy", s.functionWithCachePolicy).FollowsFromInputs().
 			Doc(`Returns the function updated to use the provided cache policy.`).
 			Args(
 				dagql.Arg("policy").Doc(`The cache policy to use.`),
 				dagql.Arg("timeToLive").Doc(`The TTL for the cache policy, if applicable. Provided as a duration string, e.g. "5m", "1h30s".`),
 			),
-		dagql.Func("__withReturnType", s.functionWithReturnType),
-		dagql.Func("__withSourceMap", s.functionWithSourceMapResult),
-		dagql.Func("__withArg", s.functionWithArgResult),
-		dagql.Func("__asConstructor", s.functionAsConstructor),
+		dagql.Func("__withReturnType", s.functionWithReturnType).FollowsFromInputs(),
+		dagql.Func("__withSourceMap", s.functionWithSourceMapResult).FollowsFromInputs(),
+		dagql.Func("__withArg", s.functionWithArgResult).FollowsFromInputs(),
+		dagql.Func("__asConstructor", s.functionAsConstructor).FollowsFromInputs(),
 	}.Install(dag)
 
 	dagql.Fields[*core.Function]{
@@ -594,12 +597,12 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 
 	dagql.Fields[*core.FunctionArg]{
-		dagql.Func("__withTypeDef", s.functionArgWithTypeDef),
-		dagql.Func("__withSourceMap", s.functionArgWithSourceMap),
-		dagql.Func("__withDefaultValue", s.functionArgWithDefaultValue),
-		dagql.Func("__withDefaultPath", s.functionArgWithDefaultPath),
-		dagql.Func("__withDefaultAddress", s.functionArgWithDefaultAddress),
-		dagql.Func("__withIgnore", s.functionArgWithIgnore),
+		dagql.Func("__withTypeDef", s.functionArgWithTypeDef).FollowsFromInputs(),
+		dagql.Func("__withSourceMap", s.functionArgWithSourceMap).FollowsFromInputs(),
+		dagql.Func("__withDefaultValue", s.functionArgWithDefaultValue).FollowsFromInputs(),
+		dagql.Func("__withDefaultPath", s.functionArgWithDefaultPath).FollowsFromInputs(),
+		dagql.Func("__withDefaultAddress", s.functionArgWithDefaultAddress).FollowsFromInputs(),
+		dagql.Func("__withIgnore", s.functionArgWithIgnore).FollowsFromInputs(),
 	}.Install(dag)
 
 	dagql.Fields[*core.FunctionArg]{
@@ -618,23 +621,23 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 
 	dagql.Fields[*core.TypeDef]{
-		dagql.Func("withOptional", s.typeDefWithOptional).
+		dagql.Func("withOptional", s.typeDefWithOptional).FollowsFromInputs().
 			Doc(`Sets whether this type can be set to null.`),
 
-		dagql.Func("withKind", s.typeDefWithKind).
+		dagql.Func("withKind", s.typeDefWithKind).FollowsFromInputs().
 			Doc(`Sets the kind of the type.`),
 
-		dagql.Func("withScalar", s.typeDefWithScalar).
+		dagql.Func("withScalar", s.typeDefWithScalar).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Returns a TypeDef of kind Scalar with the provided name.`).
 			Args(
 				dagql.Arg("sourceModuleName").Doc(`The module owning this scalar type.`).Internal(),
 			),
 
-		dagql.Func("withListOf", s.typeDefWithListOf).
+		dagql.Func("withListOf", s.typeDefWithListOf).FollowsFromInputs().
 			Doc(`Returns a TypeDef of kind List with the provided type for its elements.`),
 
-		dagql.Func("withObject", s.typeDefWithObject).
+		dagql.Func("withObject", s.typeDefWithObject).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Returns a TypeDef of kind Object with the provided name.`,
 				`Note that an object's fields and functions may be omitted if the
@@ -644,14 +647,14 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("sourceModuleName").Doc(`The module owning this object type.`).Internal(),
 			),
 
-		dagql.Func("withInterface", s.typeDefWithInterface).
+		dagql.Func("withInterface", s.typeDefWithInterface).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Returns a TypeDef of kind Interface with the provided name.`).
 			Args(
 				dagql.Arg("sourceModuleName").Doc(`The module owning this interface type.`).Internal(),
 			),
 
-		dagql.Func("withField", s.typeDefWithObjectField).
+		dagql.Func("withField", s.typeDefWithObjectField).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Adds a static field for an Object TypeDef, failing if the type is not an object.`).
 			Args(
@@ -662,13 +665,13 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("deprecated").Doc(`If deprecated, the reason or migration path.`),
 			),
 
-		dagql.Func("withFunction", s.typeDefWithFunction).
+		dagql.Func("withFunction", s.typeDefWithFunction).FollowsFromInputs().
 			Doc(`Adds a function for an Object or Interface TypeDef, failing if the type is not one of those kinds.`),
 
-		dagql.Func("withConstructor", s.typeDefWithObjectConstructor).
+		dagql.Func("withConstructor", s.typeDefWithObjectConstructor).FollowsFromInputs().
 			Doc(`Adds a function for constructing a new instance of an Object TypeDef, failing if the type is not an object.`),
 
-		dagql.Func("withEnum", s.typeDefWithEnum).
+		dagql.Func("withEnum", s.typeDefWithEnum).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Returns a TypeDef of kind Enum with the provided name.`,
 				`Note that an enum's values may be omitted if the intent is only to refer to an enum.
@@ -680,7 +683,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("sourceModuleName").Doc(`The module owning this enum type.`).Internal(),
 			),
 
-		dagql.Func("withEnumValue", s.typeDefWithEnumValue).
+		dagql.Func("withEnumValue", s.typeDefWithEnumValue).FollowsFromInputs().
 			Doc(`Adds a static value for an Enum TypeDef, failing if the type is not an enum.`).
 			Deprecated("Use `withEnumMember` instead").
 			Args(
@@ -690,7 +693,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("deprecated").Doc(`If deprecated, the reason or migration path.`),
 			),
 
-		dagql.Func("withEnumMember", s.typeDefWithEnumMember).
+		dagql.Func("withEnumMember", s.typeDefWithEnumMember).FollowsFromInputs().
 			View(AllVersion).
 			Doc(`Adds a static value for an Enum TypeDef, failing if the type is not an enum.`).
 			Args(
@@ -700,12 +703,12 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("sourceMap").Doc(`The source map for the enum member definition.`),
 				dagql.Arg("deprecated").Doc(`If deprecated, the reason or migration path.`),
 			),
-		dagql.Func("__withListTypeDef", s.typeDefWithListTypeDef),
-		dagql.Func("__withObjectTypeDef", s.typeDefWithObjectTypeDef),
-		dagql.Func("__withInterfaceTypeDef", s.typeDefWithInterfaceTypeDef),
-		dagql.Func("__withInputTypeDef", s.typeDefWithInputTypeDef),
-		dagql.Func("__withScalarTypeDef", s.typeDefWithScalarTypeDef),
-		dagql.Func("__withEnumTypeDef", s.typeDefWithEnumTypeDef),
+		dagql.Func("__withListTypeDef", s.typeDefWithListTypeDef).FollowsFromInputs(),
+		dagql.Func("__withObjectTypeDef", s.typeDefWithObjectTypeDef).FollowsFromInputs(),
+		dagql.Func("__withInterfaceTypeDef", s.typeDefWithInterfaceTypeDef).FollowsFromInputs(),
+		dagql.Func("__withInputTypeDef", s.typeDefWithInputTypeDef).FollowsFromInputs(),
+		dagql.Func("__withScalarTypeDef", s.typeDefWithScalarTypeDef).FollowsFromInputs(),
+		dagql.Func("__withEnumTypeDef", s.typeDefWithEnumTypeDef).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.TypeDef]{
 		dagql.Func("asList", s.typeDefAsList).
@@ -738,45 +741,45 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("constructor", s.objectTypeDefConstructor).
 			DoNotCache("simple field selection").
 			Doc(`The function used to construct new instances of this object, if any.`),
-		dagql.Func("__withName", s.objectTypeDefWithName),
-		dagql.Func("__withSourceMap", s.objectTypeDefWithSourceMap),
-		dagql.Func("__withSourceModuleName", s.objectTypeDefWithSourceModuleName),
-		dagql.Func("__withField", s.objectTypeDefWithField),
-		dagql.Func("__withFunction", s.objectTypeDefWithFunction),
-		dagql.Func("__withFunctions", s.objectTypeDefWithFunctions),
-		dagql.Func("__withConstructor", s.objectTypeDefWithConstructor),
+		dagql.Func("__withName", s.objectTypeDefWithName).FollowsFromInputs(),
+		dagql.Func("__withSourceMap", s.objectTypeDefWithSourceMap).FollowsFromInputs(),
+		dagql.Func("__withSourceModuleName", s.objectTypeDefWithSourceModuleName).FollowsFromInputs(),
+		dagql.Func("__withField", s.objectTypeDefWithField).FollowsFromInputs(),
+		dagql.Func("__withFunction", s.objectTypeDefWithFunction).FollowsFromInputs(),
+		dagql.Func("__withFunctions", s.objectTypeDefWithFunctions).FollowsFromInputs(),
+		dagql.Func("__withConstructor", s.objectTypeDefWithConstructor).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.InterfaceTypeDef]{
 		dagql.Func("functions", s.interfaceTypeDefFunctions).
 			DoNotCache("simple field selection").
 			Doc(`Functions defined on this interface, if any.`),
-		dagql.Func("__withName", s.interfaceTypeDefWithName),
-		dagql.Func("__withSourceMap", s.interfaceTypeDefWithSourceMap),
-		dagql.Func("__withSourceModuleName", s.interfaceTypeDefWithSourceModuleName),
-		dagql.Func("__withFunction", s.interfaceTypeDefWithFunction),
-		dagql.Func("__withFunctions", s.interfaceTypeDefWithFunctions),
+		dagql.Func("__withName", s.interfaceTypeDefWithName).FollowsFromInputs(),
+		dagql.Func("__withSourceMap", s.interfaceTypeDefWithSourceMap).FollowsFromInputs(),
+		dagql.Func("__withSourceModuleName", s.interfaceTypeDefWithSourceModuleName).FollowsFromInputs(),
+		dagql.Func("__withFunction", s.interfaceTypeDefWithFunction).FollowsFromInputs(),
+		dagql.Func("__withFunctions", s.interfaceTypeDefWithFunctions).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.InputTypeDef]{
 		dagql.Func("fields", s.inputTypeDefFields).
 			DoNotCache("simple field selection").
 			Doc(`Static fields defined on this input object, if any.`),
-		dagql.Func("__withField", s.inputTypeDefWithField),
+		dagql.Func("__withField", s.inputTypeDefWithField).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.FieldTypeDef]{
 		dagql.Func("typeDef", s.fieldTypeDefTypeDef).
 			DoNotCache("simple field selection").
 			Doc(`The type of the field.`),
-		dagql.Func("__withTypeDef", s.fieldTypeDefWithTypeDef),
-		dagql.Func("__withSourceMap", s.fieldTypeDefWithSourceMap),
+		dagql.Func("__withTypeDef", s.fieldTypeDefWithTypeDef).FollowsFromInputs(),
+		dagql.Func("__withSourceMap", s.fieldTypeDefWithSourceMap).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.ListTypeDef]{
 		dagql.Func("elementTypeDef", s.listElementTypeDef).
 			DoNotCache("simple field selection").
 			Doc(`The type of the elements in the list.`),
-		dagql.Func("__withElementTypeDef", s.listTypeDefWithElementTypeDef),
+		dagql.Func("__withElementTypeDef", s.listTypeDefWithElementTypeDef).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.ScalarTypeDef]{
-		dagql.Func("__withName", s.scalarTypeDefWithName),
+		dagql.Func("__withName", s.scalarTypeDefWithName).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.EnumTypeDef]{
 		dagql.Func("values", s.enumTypeDefValues).
@@ -786,14 +789,14 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("members", s.enumTypeDefMembers).
 			DoNotCache("simple field selection").
 			Doc(`The members of the enum.`),
-		dagql.Func("__withName", s.enumTypeDefWithName),
-		dagql.Func("__withSourceMap", s.enumTypeDefWithSourceMap),
-		dagql.Func("__withSourceModuleName", s.enumTypeDefWithSourceModuleName),
-		dagql.Func("__withMember", s.enumTypeDefWithMember),
+		dagql.Func("__withName", s.enumTypeDefWithName).FollowsFromInputs(),
+		dagql.Func("__withSourceMap", s.enumTypeDefWithSourceMap).FollowsFromInputs(),
+		dagql.Func("__withSourceModuleName", s.enumTypeDefWithSourceModuleName).FollowsFromInputs(),
+		dagql.Func("__withMember", s.enumTypeDefWithMember).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.EnumMemberTypeDef]{
-		dagql.Func("__withName", s.enumMemberTypeDefWithName),
-		dagql.Func("__withSourceMap", s.enumMemberTypeDefWithSourceMap),
+		dagql.Func("__withName", s.enumMemberTypeDefWithName).FollowsFromInputs(),
+		dagql.Func("__withSourceMap", s.enumMemberTypeDefWithSourceMap).FollowsFromInputs(),
 	}.Install(dag)
 }
 
@@ -3564,6 +3567,8 @@ func (s *moduleSchema) moduleRuntimeImage(
 }
 
 type moduleEntrypointRuntimeArgs struct {
+	// Implementation only names the call.
+	Implementation dagql.Optional[core.ModuleID]
 	// Module is required (see load), but optional to dagql, which rebuilds a
 	// call's arguments from a frame that holds no volatile one.
 	Module dagql.Optional[core.ModuleID]
@@ -3585,7 +3590,7 @@ func (args moduleEntrypointRuntimeArgs) load(ctx context.Context) (inst dagql.Ob
 
 func (s *moduleSchema) moduleEntrypointRuntimeInputs(
 	ctx context.Context,
-	_ dagql.ObjectResult[*core.Module],
+	_ dagql.ObjectResult[*core.Query],
 	args moduleEntrypointRuntimeArgs,
 	req *dagql.CallRequest,
 ) error {
@@ -3598,7 +3603,7 @@ func (s *moduleSchema) moduleEntrypointRuntimeInputs(
 
 func (s *moduleSchema) moduleEntrypointRuntime(
 	ctx context.Context,
-	_ dagql.ObjectResult[*core.Module],
+	_ dagql.ObjectResult[*core.Query],
 	args moduleEntrypointRuntimeArgs,
 ) (inst dagql.ObjectResult[*core.Container], _ error) {
 	mod, err := args.load(ctx)
@@ -3621,7 +3626,7 @@ func (s *moduleSchema) moduleEntrypointRuntime(
 	// workspace's lock, which the record covers.
 	var check *dagql.StaticReadCheck
 	if src.CarriesRevision() {
-		ctx, check = dagql.WithStaticReadCheck(ctx, "Module._entrypointRuntime")
+		ctx, check = dagql.WithStaticReadCheck(ctx, "Query._moduleEntrypointRuntime")
 	}
 	inst, declared, err := prebuilder.RuntimeContainer(ctx, mod)
 	if err != nil {
@@ -3670,6 +3675,7 @@ func (s *moduleSchema) moduleImplementationScoped(
 	scopedDigestInputs := append([]string{"Module._implementationScoped"}, implementationInputs...)
 	// A git module's code can serve modules beside it in its repository, which
 	// its own files do not cover; its commit covers the whole tree.
+	var changedWorkspace *core.Workspace
 	if src.Kind == core.ModuleSourceKindGit && src.Git != nil {
 		scopedDigestInputs = append(scopedDigestInputs, "gitCommit:"+src.Git.Commit)
 		// Loaded through a workspace, it serves from the workspace's tree, which
@@ -3679,13 +3685,7 @@ func (s *moduleSchema) moduleImplementationScoped(
 		if ws := src.Workspace.Self(); ws != nil {
 			_, edited := ws.OverlayChanges()
 			if _, mounted := ws.MountsDir(); edited || mounted {
-				identity, ok, err := ws.ContentIdentity(ctx)
-				if err != nil {
-					return inst, fmt.Errorf("failed to get git module workspace identity: %w", err)
-				}
-				if ok {
-					scopedDigestInputs = append(scopedDigestInputs, "workspace:"+identity.String())
-				}
+				changedWorkspace = ws
 			}
 		}
 	}
@@ -3699,7 +3699,6 @@ func (s *moduleSchema) moduleImplementationScoped(
 	if origin := parentMod.Self().OriginInput(); origin != "" {
 		scopedDigestInputs = append(scopedDigestInputs, origin)
 	}
-	scopedDigest := hashutil.HashStrings(scopedDigestInputs...)
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, fmt.Errorf("failed to get dag server: %w", err)
@@ -3708,5 +3707,15 @@ func (s *moduleSchema) moduleImplementationScoped(
 	if err != nil {
 		return inst, err
 	}
-	return inst.WithContentDigest(ctx, scopedDigest)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		identity, ok, err := changedWorkspace.ContentIdentity(ctx, digests)
+		if err != nil {
+			return "", fmt.Errorf("failed to get git module workspace identity: %w", err)
+		}
+		inputs := slices.Clone(scopedDigestInputs)
+		if ok {
+			inputs = append(inputs, "workspace:"+identity.String())
+		}
+		return hashutil.HashStrings(inputs...), nil
+	}, call.ExtraDigestLabelLookupOnly)
 }

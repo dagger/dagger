@@ -119,7 +119,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 	}
 
 	identifyModuleSourceResults(identifyWorkspaceResults(dagql.Fields[*core.Workspace]{
-		dagql.NodeFunc("resolve", s.resolve).
+		dagql.NodeFunc("resolve", s.resolve).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Resolve an address in this workspace.",
 				"A DAG address (dag://<path>) selects exactly one workspace artifact: artifacts.filterUri(value).one(). Its typed loaders use that artifact and never fall back to external resolution.",
@@ -198,11 +198,11 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Doc("Return this workspace with the calling client's user-level config re-read and applied.",
 				"User-level config (the [workspaces.*] section of the Dagger config file) is read when a session loads its workspace, and snapshots keep that configuration. Call this to pick up edits made since, for example when an agent reloads its modules.",
 				"The entry is matched by the workspace's git origin remote. A workspace without one, or without a matching entry, gets no user-level config."),
-		dagql.Func("__withUserConfigOverlay", s.withUserConfigOverlay).
+		dagql.Func("__withUserConfigOverlay", s.withUserConfigOverlay).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")),
-		dagql.Func("__workspaceModule", s.workspaceModule).
+		dagql.Func("__workspaceModule", s.workspaceModule).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")),
-		dagql.NodeFunc("__workspaceSDK", s.workspaceSDK).
+		dagql.NodeFunc("__workspaceSDK", s.workspaceSDK).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")),
 		dagql.Func("path", s.legacyPath).
 			View(BeforeVersion("v1.0.0-0")).
@@ -275,7 +275,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("markers").Doc(`File basenames that mark a project root (e.g. ["go.mod"] or ["deno.json", "deno.jsonc"]).`),
 				dagql.Arg("exclude").Doc(`Glob patterns pruning the walk below start (e.g. ["**/node_modules/**"]).`),
 			),
-		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).
+		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Git state for this workspace. Errors if the workspace is not in a git repository."),
 		dagql.NodeFunc("withNewFile", s.withNewFile).
@@ -748,7 +748,12 @@ func syntheticWorkspaceFromDirectory(
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
 
-	rootDigest, err := root.ContentPreferredDigest(ctx)
+	// The address names the directory by its value. A digest of its content is
+	// known or not by when this runs, so two engines would store two workspaces
+	// of one directory. It is taken after the files are detected: where that
+	// runs the directory's steps, the directory is named by their runs from then
+	// on.
+	rootValue, err := dagql.ValueDigest(ctx, root)
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
@@ -756,7 +761,7 @@ func syntheticWorkspaceFromDirectory(
 		Cwd:        detected.Cwd,
 		ConfigFile: detected.ConfigFile,
 		LockFile:   detected.LockFile,
-		Address:    addressScheme + rootDigest.String(),
+		Address:    addressScheme + rootValue.String(),
 	}
 	ws.SetRootfs(root)
 	ws.SetSource(core.NewWorkspaceSourceDirectory(root))
@@ -882,11 +887,10 @@ func markUncheckableWorkspace(ctx context.Context, ws *core.Workspace) {
 // content (a Git ref or an in-engine directory) by that content: functions that
 // take it then hit across calls, sessions and engines.
 func withWorkspaceContentIdentity(ctx context.Context, inst dagql.ObjectResult[*core.Workspace]) (dagql.ObjectResult[*core.Workspace], error) {
-	identity, ok, err := inst.Self().ContentIdentity(ctx)
-	if err != nil || !ok {
-		return inst, err
-	}
-	return inst.WithContentDigest(ctx, identity)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		identity, _, err := inst.Self().ContentIdentity(ctx, digests)
+		return identity, err
+	})
 }
 
 func (s *workspaceSchema) cwd(
@@ -1411,7 +1415,7 @@ func contentKeyedFilteredRead(
 	if err != nil {
 		return dir, err
 	}
-	if call.ContentDigest() != "" {
+	if call.JoinableContentDigest() != "" {
 		return dir, nil
 	}
 	if dir.Self() == nil {
@@ -1952,7 +1956,9 @@ func repositoryReadDigest(ctx context.Context, ws *core.Workspace, files digest.
 }
 
 // repositoryWithoutHeadDigest identifies the repository a read's objects are
-// fetched from (gitRepositoryWithoutHead).
+// fetched from (gitRepositoryWithoutHead), as its call names it: which
+// repository that is, at any commit and on any engine, so that a read one
+// engine made is found by another.
 func repositoryWithoutHeadDigest(ctx context.Context, repo dagql.ObjectResult[*core.GitRepository]) (digest.Digest, error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -1962,7 +1968,11 @@ func repositoryWithoutHeadDigest(ctx context.Context, repo dagql.ObjectResult[*c
 	if err != nil {
 		return "", err
 	}
-	return headless.ContentPreferredDigest(ctx)
+	call, err := headless.ResultCall()
+	if err != nil {
+		return "", err
+	}
+	return call.ContentPreferredDigest(ctx)
 }
 
 // workspaceDirectoryReadCacheKey keys a read of a directory like

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dagger/dagger/dagql/egraph"
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 )
 
@@ -42,8 +43,8 @@ const persistCatchUpRounds = 3
 // persistNotes are the entries, terms, read terms and classes whose saved rows
 // a write changed while a save read the store, for the save to read again.
 // Writers note under egraphMu held for writing, and a save takes the notes
-// under it held for reading, which no writer can hold meanwhile. Guarded by
-// egraphMu.
+// under it held for reading, which no writer can hold meanwhile
+// (takePersistNotesLocked). Guarded by egraphMu.
 type persistNotes struct {
 	// reading is set while a save reads the store.
 	reading   bool
@@ -87,32 +88,44 @@ func (c *Cache) noteSavedEntryLocked(id sharedResultID) {
 	if id == 0 || !c.persistNotes.taking() {
 		return
 	}
+	// A write that changes an entry in several places in a row, as one that
+	// posts it under each of its digests does, notes it once.
+	if n := len(c.persistNotes.entries); n > 0 && c.persistNotes.entries[n-1] == id {
+		return
+	}
 	c.persistNotes.entries = append(c.persistNotes.entries, id)
 }
 
-// noteSavedTermLocked notes that a write changed what a save writes of the
-// term numbered id, or that the term came or went. Requires egraphMu for
-// writing.
-func (c *Cache) noteSavedTermLocked(id egraphTermID) {
-	if id == 0 || !c.persistNotes.taking() {
-		return
+// takePersistNotesLocked returns the notes made so far, and starts afresh. The
+// e-graph notes what changed of its terms and classes, and which entries went
+// from one class to another. Requires egraphMu for reading, which no writer can
+// hold meanwhile, and that only one save takes notes.
+func (c *Cache) takePersistNotesLocked() persistNotes {
+	taken, changed := c.persistNotes.take(), c.graph.TakeChanges()
+	for _, id := range changed.Entries {
+		taken.entries = append(taken.entries, sharedResultID(id))
 	}
-	c.persistNotes.terms = append(c.persistNotes.terms, id)
+	taken.terms = append(taken.terms, changed.Terms...)
+	taken.classes = append(taken.classes, changed.Classes...)
+	return taken
 }
 
-// noteSavedClassLocked notes that a write changed what a save writes of the
-// class numbered id, or of the rows that name it, resolved to their roots:
-// its digests, its root, or whether it lives. Requires egraphMu for writing.
-func (c *Cache) noteSavedClassLocked(id eqClassID) {
-	if id == 0 || !c.persistNotes.taking() {
-		return
-	}
-	c.persistNotes.classes = append(c.persistNotes.classes, id)
+// beginSaveReadLocked and endSaveReadLocked are around a save's read of the
+// store: writers note what they change of it, and no class or term number that
+// is freed meanwhile names another one.
+func (c *Cache) beginSaveReadLocked() {
+	c.persistNotes.reading = true
+	c.graph.BeginSave()
 }
 
-// savingLocked reports whether a save is reading the store: no freed class
-// number is taken again meanwhile, so that a number a save has read names
-// one class, or none, for the whole read. Requires egraphMu.
+func (c *Cache) endSaveReadLocked() {
+	c.persistNotes.reading = false
+	c.graph.EndSave(testPersistNotesAlways)
+}
+
+// savingLocked reports whether a save is reading the store: no class or term
+// number that is freed meanwhile is taken again, so that a number a save has read names
+// one of them, or none, for the whole read. Requires egraphMu.
 func (c *Cache) savingLocked() bool {
 	return c.persistNotes.reading
 }
@@ -128,10 +141,6 @@ type persistRead struct {
 	terms     []persistTermRead
 	classes   []persistClassRead
 	readTerms []persistReadTermRead
-	// keptPlans are, on the Cloud, the plans its kept records read by, by
-	// digest, as of the save's last hold (captureKeptReadPlansLocked). An
-	// engine has none.
-	keptPlans []*internedReadPlan
 	// again holds the reads made after the walk, in the order made, and
 	// rereading says that reads go there.
 	again struct {
@@ -145,11 +154,7 @@ type persistRead struct {
 	// keeps a copy of them.
 	deps      []persistdb.MirrorResultDep
 	classRows []persistdb.MirrorResultOutputEqClass
-	calls     []persistdb.MirrorResultCall
-	reads     []persistdb.MirrorResultRead
-	taught    []persistdb.MirrorResultTaught
 	inputs    []persistdb.MirrorTermInput
-	inputIDs  []eqClassID
 	digests   []persistdb.MirrorEqClassDigest
 	// readInputs are the inputs of the read term being read.
 	readInputs []persistdb.MirrorReadTermInput
@@ -160,8 +165,7 @@ type persistRead struct {
 		entries, terms, classes, readTerms int
 	}
 	// edges holds each entry read's ownership edges, and ids each entry
-	// read's output classes and each term's and read term's input classes,
-	// all resolved to their roots.
+	// read's class and each term's and read term's input classes.
 	edges []sharedResultID
 	ids   []eqClassID
 	// units counts the units read.
@@ -180,10 +184,10 @@ type persistEntryRead struct {
 	// valid says the entry is attached cleanly with its payload prepared,
 	// root that it is a stored root.
 	valid, root bool
-	// edges and classes are where its ownership edges and its output
-	// classes are, in the read's edges and ids.
-	edgeAt, edgeN   int32
-	classAt, classN int32
+	// edges is where its ownership edges are, in the read's edges, and class
+	// is its class, or 0.
+	edgeAt, edgeN int32
+	class         eqClassID
 	// next is its fingerprints, for the save's next kept table, and result
 	// what the save writes of it when any moved from what the database
 	// holds.
@@ -202,8 +206,8 @@ type persistTermRead struct {
 	term    *persistTermSnapshot
 }
 
-// persistClassRead is what a save read of one class: present only for a
-// class that is its own root.
+// persistClassRead is what a save read of one class: present only if the cache
+// held it.
 type persistClassRead struct {
 	id      eqClassID
 	present bool
@@ -220,14 +224,15 @@ func newPersistRead(kept *persistKept, seed maphash.Seed) *persistRead {
 }
 
 // sizeFor makes room for a walk of the store as it is: one read of each
-// entry, term and live class, and of as many edges as the last save read,
+// entry, term and class, and of as many edges as the last save read,
 // with room for a little growth, so that no slice grows by copying. Requires
 // egraphMu for reading.
 func (rd *persistRead) sizeFor(c *Cache) {
 	room := func(n int) int { return n + n/16 }
 	rd.entries = slices.Grow(rd.entries, room(len(c.resultsByID)))
-	rd.terms = slices.Grow(rd.terms, room(len(c.egraphTerms)))
-	rd.classes = slices.Grow(rd.classes, room(c.liveEqClasses))
+	stats := c.graph.Stats()
+	rd.terms = slices.Grow(rd.terms, room(stats.Terms))
+	rd.classes = slices.Grow(rd.classes, room(stats.Classes))
 	rd.readTerms = slices.Grow(rd.readTerms, room(len(c.reads.terms)))
 	rd.edges = slices.Grow(rd.edges, room(rd.kept.edges))
 }
@@ -305,10 +310,13 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	e := persistEntryRead{id: id, present: true}
 	// A record whose payload is still as the Cloud sent it names rows by the
 	// Cloud's numbers: one refused at its preparation
-	// (prepareMergedPayloadsForSave) is left out, with all that owns it.
-	e.valid = res.attachmentState() == resultAttachmentClean && !res.holdsUnpreparedPayload()
+	// (prepareMergedPayloadsForSave) is left out, with all that owns it. So is
+	// an entry that awaits the files of a run (awaitingFiles): what it lacks
+	// isn't saved, so restored it would answer its call.
+	_, awaiting := c.awaitingFiles[id]
+	e.valid = !awaiting && res.attachmentState() == resultAttachmentClean && !res.holdsUnpreparedPayload()
 	e.edgeAt = int32(len(rd.edges))
-	for depID := range c.ownedResultIDsLocked(res) {
+	for depID := range c.savedResultIDsLocked(res) {
 		rd.edges = append(rd.edges, depID)
 	}
 	e.edgeN = int32(len(rd.edges)) - e.edgeAt
@@ -328,64 +336,13 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 
 	classes := rd.classRows[:0]
 	var classesPrint rowsPrint
-	e.classAt = int32(len(rd.ids))
-	for outputEqID := range c.resultOutputEqClasses.All(id) {
-		outputEqID = c.eqClassRootLocked(outputEqID)
-		// Two of the entry's classes joined since name one root once.
-		if outputEqID == 0 || slices.Contains(rd.ids[e.classAt:], outputEqID) {
-			continue
-		}
-		rd.ids = append(rd.ids, outputEqID)
-		row := persistdb.MirrorResultOutputEqClass{ResultID: int64(id), EqClassID: int64(outputEqID)}
+	if e.class = c.classOfEntryLocked(id); e.class != 0 {
+		row := persistdb.MirrorResultOutputEqClass{ResultID: int64(id), EqClassID: int64(e.class)}
 		classesPrint.add(rowPrint(seed, row))
 		classes = append(classes, row)
 	}
-	e.classN = int32(len(rd.ids)) - e.classAt
 	next.classes = classesPrint.value(seed)
 	rd.classRows = classes
-
-	calls := rd.calls[:0]
-	var callsPrint rowsPrint
-	for request, call := range res.keptCallsLocked() {
-		row := persistdb.MirrorResultCall{ResultID: int64(id), RequestDigest: request.String(), Call: call.saved, Reported: call.reported}
-		callsPrint.add(rowPrint(seed, keptCallRowOf(row)))
-		calls = append(calls, row)
-	}
-	next.calls = callsPrint.value(seed)
-	rd.calls = calls
-
-	// The records kept for the calls that made the entry, and for those that
-	// returned it (cache_kept_reads.go), by their keys: a record is fixed once
-	// it is kept, so its key stands for it.
-	reads := rd.reads[:0]
-	var readsPrint rowsPrint
-	addRead := func(inputs string, r *keptRead, reported int64) {
-		row := persistdb.MirrorResultRead{ResultID: int64(id), Inputs: inputs, ReadKey: r.key.String(), PlanDigest: r.plan.digest.String(), Reads: r.record, Reported: reported}
-		readsPrint.add(rowPrint(seed, keptReadRowOf(row)))
-		reads = append(reads, row)
-	}
-	for _, r := range c.keptReads[id] {
-		addRead("", r, 0)
-	}
-	if res.calls != nil {
-		for _, r := range res.calls.reads {
-			addRead(r.inputs.String(), r.read, r.reported)
-		}
-	}
-	next.reads = readsPrint.value(seed)
-	rd.reads = reads
-
-	taught := rd.taught[:0]
-	var taughtPrint rowsPrint
-	if tc := res.taughtContent; tc != nil {
-		for i, digest := range tc.digests {
-			row := persistdb.MirrorResultTaught{ResultID: int64(id), Position: int64(i), Digest: digest.String(), Given: i < tc.given}
-			taughtPrint.add(rowPrint(seed, row))
-			taught = append(taught, row)
-		}
-	}
-	next.taught = taughtPrint.value(seed)
-	rd.taught = taught
 
 	var edge *persistdb.MirrorPersistedEdge
 	var edgePrint rowsPrint
@@ -409,30 +366,34 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	if err != nil {
 		return err
 	}
-	cloudKey, cloud := res.cloudHoldingLocked()
-	var cloudStored bool
-	var cloudExpiresAtUnix int64
-	if cloud != nil {
-		cloudStored = !cloud.is(heldUnstored)
-		cloudExpiresAtUnix = cloud.expiresAtUnix
+	// The zero holding, of no number, is saved as none.
+	cloud := holding{unstored: true}
+	if held := res.cloudHoldingLocked(); held != nil {
+		cloud = *held
 	}
 	row := persistdb.MirrorResult{
-		ID:                        int64(id),
-		ExpiresAtUnix:             res.expiresAtUnix,
-		Replacements:              int64(res.replacements),
-		Indexed:                   len(res.recipeKeys) > 0,
-		CloudHoldingNumber:        int64(cloudKey.Number),
-		CloudHoldingStored:        cloudStored,
-		CloudHoldingExpiresAtUnix: cloudExpiresAtUnix,
+		ID:            int64(id),
+		ExpiresAtUnix: res.expiresAtUnix,
+		Replacements:  int64(res.replacements),
+
+		CloudHoldingNumber:        int64(cloud.number),
+		CloudHoldingStored:        !cloud.unstored,
+		CloudHoldingExpiresAtUnix: cloud.expiresAtUnix,
 		CreatedAtUnixNano:         payload.createdAtUnixNano,
 		LastUsedAtUnixNano:        payload.lastUsedAtUnixNano,
 		RecordType:                handleString(res.recordType),
 		Description:               handleString(res.description),
-		ChangeStamp:               int64(res.changedAt),
+		Postings:                  c.savedPostingsLocked(id),
+		RunState:                  int64(res.runState),
+		RunTerm:                   int64(c.graph.Made(egraph.EntryID(id))),
 	}
+	if value := res.storedValue(); value != "" {
+		row.Value = value.String()
+	}
+
 	next.row = resultRowPrint(seed, row)
-	run := savedRunLocked(res)
-	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, run, res.runRan, offers); err != nil {
+	run := res.run
+	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, savedBoundSession(res), run, res.runOfImage, offers); err != nil {
 		return fmt.Errorf("persist result %d: %w", id, err)
 	}
 	next.recordWrites = payload.recordWrites
@@ -459,15 +420,6 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	if !held || next.classes != prev.classes {
 		writes |= persistWriteClasses
 	}
-	if !held || next.calls != prev.calls {
-		writes |= persistWriteCalls
-	}
-	if !held || next.reads != prev.reads {
-		writes |= persistWriteReads
-	}
-	if !held || next.taught != prev.taught {
-		writes |= persistWriteTaught
-	}
 	if !held || next.edge != prev.edge {
 		writes |= persistWriteEdge
 	}
@@ -485,15 +437,6 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		if writes&persistWriteClasses != 0 {
 			result.outputEqClasses = slices.Clone(classes)
 		}
-		if writes&persistWriteCalls != 0 {
-			result.calls = slices.Clone(calls)
-		}
-		if writes&persistWriteReads != 0 {
-			result.reads = slices.Clone(reads)
-		}
-		if writes&persistWriteTaught != 0 {
-			result.taught = slices.Clone(taught)
-		}
 		if writes&persistWriteEdge != 0 {
 			result.edge = edge
 		}
@@ -502,20 +445,18 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 				payload.snapshotOwnerLinks = cloneSnapshotRefLinks(payload.snapshotLinkIntent.Links)
 			}
 			result.imported = res.imported
+			result.completedElsewhere = payload.completedElsewhere
 			result.persistDeclined = res.persistDeclined
-			result.boundSession = res.boundSession
+			result.boundSession = savedBoundSession(res)
 			result.run = run
-			result.runRan = res.runRan
+			result.runOfImage = res.runOfImage
 			result.pendingOffers = offers
-			result.storedParts = res.storedPartsLocked()
 			result.frame = res.loadResultCall().clone()
 			result.self = payload.self
 			result.isObject = payload.isObject
 			result.hasValue = payload.hasValue
 			result.sessionResourceHandle = res.sessionResourceHandle
 			result.persistedEnvelope = payload.persistedEnvelope
-			result.stored = payload.stored
-			result.partFacts = payload.partFacts
 			result.snapshotOwnerLinks = payload.snapshotOwnerLinks
 		}
 		e.result = result
@@ -524,44 +465,38 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	return nil
 }
 
-// readTermLocked reads the term numbered id, term or nil if the cache doesn't
-// hold it. Requires egraphMu for reading.
-func (c *Cache) readTermLocked(rd *persistRead, id egraphTermID, term *egraphTerm) error {
+// readTermLocked reads the term numbered id, if the cache holds it. Requires
+// egraphMu for reading.
+func (c *Cache) readTermLocked(rd *persistRead, id egraphTermID) {
 	rd.units++
-	if term == nil {
+	term, held := c.graph.ReadTerm(id)
+	if !held {
 		rd.addTerm(persistTermRead{id: id})
 		if rd.prints != nil {
 			delete(rd.prints.terms, id)
 		}
-		return nil
+		return
 	}
 	seed := rd.seed
-	t := persistTermRead{id: id, present: true, output: c.eqClassRootLocked(term.outputEqID)}
-	inputProvenance := c.termInputProvenance[id]
-	if len(inputProvenance) != len(term.inputEqIDs) {
-		return fmt.Errorf("persist term %d: input provenance len %d does not match input eq IDs len %d", id, len(inputProvenance), len(term.inputEqIDs))
-	}
+	t := persistTermRead{id: id, present: true, output: term.Output}
 	inputs := rd.inputs[:0]
 	var inputsPrint rowsPrint
 	t.inAt = int32(len(rd.ids))
-	inputEqIDs := rd.inputIDs[:0]
-	for i, inputEqID := range term.inputEqIDs {
-		inputEqID = c.eqClassRootLocked(inputEqID)
-		inputEqIDs = append(inputEqIDs, inputEqID)
-		rd.ids = append(rd.ids, inputEqID)
+	for i, input := range term.Inputs {
+		rd.ids = append(rd.ids, input.Class)
 		row := persistdb.MirrorTermInput{
 			TermID:         int64(id),
 			Position:       int64(i),
-			InputEqClassID: int64(inputEqID),
-			ProvenanceKind: inputProvenance[i].String(),
+			InputEqClassID: int64(input.Class),
+			ProvenanceKind: inputProvenance(input).String(),
 		}
 		inputsPrint.add(rowPrint(seed, row))
 		inputs = append(inputs, row)
 	}
 	t.inN = int32(len(rd.ids)) - t.inAt
-	rd.inputs, rd.inputIDs = inputs, inputEqIDs
-	selfDigest := term.selfDigest.String()
-	t.fp = termPrint(seed, selfDigest, int64(t.output), inputsPrint)
+	rd.inputs = inputs
+	selfDigest := term.Self.String()
+	t.fp = termPrint(seed, keptTermRow{SelfDigest: selfDigest, OutputEqClassID: int64(t.output), CanDiffer: term.Differs}, inputsPrint)
 	if rd.prints != nil {
 		rd.prints.terms[id] = t.fp
 	}
@@ -570,46 +505,36 @@ func (c *Cache) readTermLocked(rd *persistRead, id egraphTermID, term *egraphTer
 			row: persistdb.MirrorTerm{
 				ID:              int64(id),
 				SelfDigest:      selfDigest,
-				TermDigest:      calcEgraphTermDigest(term.selfDigest, inputEqIDs),
+				TermDigest:      termDigest(term),
 				OutputEqClassID: int64(t.output),
+				CanDiffer:       term.Differs,
 			},
 			inputs: slices.Clone(inputs),
 			held:   held,
 		}
 	}
 	rd.addTerm(t)
-	return nil
 }
 
-// readClassLocked reads the class numbered id: present only if it is its own
-// root, with the digests a save writes for it. Requires egraphMu for reading.
+// readClassLocked reads the class numbered id, if the cache holds it, with the
+// digests a save writes for it. Requires egraphMu for reading.
 func (c *Cache) readClassLocked(rd *persistRead, id eqClassID) {
 	rd.units++
-	if int(id) >= len(c.egraphParents) || c.egraphParents[id] != id {
+	if !c.graph.Has(id) {
 		rd.addClass(persistClassRead{id: id})
 		return
 	}
 	seed := rd.seed
 	rows := rd.digests[:0]
-	for dig := range c.eqClassToDigests[id].All() {
-		if dig != "" {
-			rows = append(rows, persistdb.MirrorEqClassDigest{EqClassID: int64(id), Digest: dig})
-		}
+	for dig := range c.digestsOfClassLocked(id) {
+		rows = append(rows, persistdb.MirrorEqClassDigest{EqClassID: int64(id), Digest: dig})
 	}
-	for _, extra := range c.eqClassExtraDigests[id] {
-		if extra.Digest == "" {
-			continue
-		}
-		dig := extra.Digest.String()
-		rows = append(rows,
-			persistdb.MirrorEqClassDigest{EqClassID: int64(id), Digest: dig},
-			persistdb.MirrorEqClassDigest{EqClassID: int64(id), Digest: dig, Label: extra.Label})
+	for extra := range c.graph.Labeled(id) {
+		rows = append(rows, persistdb.MirrorEqClassDigest{EqClassID: int64(id), Digest: extra.Digest.String(), Label: extra.Label})
 	}
-	// A digest the class holds and an extra digest of it name one row once.
 	slices.SortFunc(rows, func(a, b persistdb.MirrorEqClassDigest) int {
 		return cmp.Or(cmp.Compare(a.Digest, b.Digest), cmp.Compare(a.Label, b.Label))
 	})
-	rows = slices.Compact(rows)
 	rd.digests = rows
 	var digestsPrint rowsPrint
 	for _, row := range rows {
@@ -627,13 +552,13 @@ func (c *Cache) readClassLocked(rd *persistRead, id eqClassID) {
 // between two pieces; a nil r reads it all in the hold the caller has.
 // Requires egraphMu for reading.
 //
-// It first collects the numbers of the entries and of the terms by ranging
-// over the cache's maps across the holds it lets go, and sorts them with no
-// lock held. A map may change between two steps of a range: every key there
-// at the start and still there is visited once, and one added or deleted
+// It first collects the numbers of the entries and of the read terms by
+// ranging over the cache's maps across the holds it lets go, and sorts them
+// with no lock held. A map may change between two steps of a range: every key
+// there at the start and still there is visited once, and one added or deleted
 // meanwhile may or may not be. A writer notes each of those, and the save
-// reads it again. Classes are read by number, through the union-find's
-// slots.
+// reads it again. The e-graph yields its terms and classes by number, with the
+// same rule.
 func (c *Cache) walkStoreLocked(rd *persistRead, r *readPieces) error {
 	rd.sizeFor(c)
 	step := func() {
@@ -660,16 +585,8 @@ func (c *Cache) walkStoreLocked(rd *persistRead, r *readPieces) error {
 		}
 		step()
 	}
-	termIDs := make([]egraphTermID, 0, len(c.egraphTerms))
-	for id := range c.egraphTerms {
-		termIDs = append(termIDs, id)
-		step()
-	}
-	sorted(func() { slices.Sort(termIDs) })
-	for _, id := range termIDs {
-		if err := c.readTermLocked(rd, id, c.egraphTerms[id]); err != nil {
-			return err
-		}
+	for id := range c.graph.AllTerms() {
+		c.readTermLocked(rd, id)
 		step()
 	}
 	readTermIDs := make([]readTermID, 0, len(c.reads.terms))
@@ -682,10 +599,7 @@ func (c *Cache) walkStoreLocked(rd *persistRead, r *readPieces) error {
 		c.readReadTermLocked(rd, id, c.reads.terms[id])
 		step()
 	}
-	for id := eqClassID(1); int(id) < len(c.egraphParents); id++ {
-		if c.egraphParents[id] != id {
-			continue
-		}
+	for id := range c.graph.AllClasses() {
 		c.readClassLocked(rd, id)
 		step()
 	}
@@ -693,26 +607,20 @@ func (c *Cache) walkStoreLocked(rd *persistRead, r *readPieces) error {
 }
 
 // readNotedLocked reads again each unit noted, taking a step of r after
-// each, or none with a nil r, and returns how many it read. Requires
-// egraphMu for reading.
-func (c *Cache) readNotedLocked(rd *persistRead, notes persistNotes, r *readPieces) (int, error) {
-	read := 0
+// each, or none with a nil r. Requires egraphMu for reading.
+func (c *Cache) readNotedLocked(rd *persistRead, notes persistNotes, r *readPieces) error {
 	slices.Sort(notes.entries)
 	for _, id := range slices.Compact(notes.entries) {
 		if err := c.readEntryLocked(rd, id, c.resultsByID[id]); err != nil {
-			return read, err
+			return err
 		}
-		read++
 		if r != nil {
 			r.step()
 		}
 	}
 	slices.Sort(notes.terms)
 	for _, id := range slices.Compact(notes.terms) {
-		if err := c.readTermLocked(rd, id, c.egraphTerms[id]); err != nil {
-			return read, err
-		}
-		read++
+		c.readTermLocked(rd, id)
 		if r != nil {
 			r.step()
 		}
@@ -720,7 +628,6 @@ func (c *Cache) readNotedLocked(rd *persistRead, notes persistNotes, r *readPiec
 	slices.Sort(notes.readTerms)
 	for _, id := range slices.Compact(notes.readTerms) {
 		c.readReadTermLocked(rd, id, c.reads.terms[id])
-		read++
 		if r != nil {
 			r.step()
 		}
@@ -728,59 +635,37 @@ func (c *Cache) readNotedLocked(rd *persistRead, notes persistNotes, r *readPiec
 	slices.Sort(notes.classes)
 	for _, id := range slices.Compact(notes.classes) {
 		c.readClassLocked(rd, id)
-		read++
 		if r != nil {
 			r.step()
 		}
 	}
-	return read, nil
-}
-
-// persistWalk is how a save's read of the store went, for its log line and
-// its tests.
-type persistWalk struct {
-	// longest is the longest a single hold of egraphMu lasted, held their
-	// total, and took the read's whole time, from its first hold to the end
-	// of its last.
-	longest, held, took time.Duration
-	// pieces counts the holds, rounds the rounds that read noted units
-	// again in pieces, and last the units the last hold read again.
-	pieces, rounds, last int
+	return nil
 }
 
 // readStore reads the store for a save: a walk of every unit in pieces,
 // rounds that read again in pieces what writers noted meanwhile, and a last
-// hold that reads again what was noted since. It returns what it read, how
-// the read went, the next result number and the write count as of the last
-// hold, and, in tests that check saves (testPersistFullSave), a read of the
-// whole store taken in that last hold.
-func (c *Cache) readStore() (rd *persistRead, walk persistWalk, nextResultID sharedResultID, writes uint64, full *persistRead, rerr error) {
+// hold that reads again what was noted since. It returns what it read, the
+// next result number as of the last hold, and, in tests that check saves
+// (testPersistFullSave), a read of the whole store taken in that last hold.
+func (c *Cache) readStore() (rd *persistRead, nextResultID sharedResultID, full *persistRead, rerr error) {
 	rd = newPersistRead(&c.persistKept, c.persistSeed)
 	r := c.readInPiecesFor(graphHolders[workUpkeep], persistPieceHold)
-	r.report = func(d time.Duration) {
-		walk.held += d
-		if d > walk.longest {
-			walk.longest = d
-		}
-		walk.pieces++
-	}
-	started := time.Now()
 	// What was noted since the last save, in tests that note always, is
 	// what testPersistNotes holds this save's changes against.
-	since := c.persistNotes.take()
-	c.persistNotes.reading = true
+	since := c.takePersistNotesLocked()
+	c.beginSaveReadLocked()
 	defer func() {
 		if rerr != nil {
 			// A save that fails leaves the notes for the next one, which
 			// reads the whole store again anyway.
-			c.persistNotes.reading = false
+			since.add(c.takePersistNotesLocked())
+			c.endSaveReadLocked()
 			c.persistNotes.add(since)
 		}
 		r.done()
-		walk.took = time.Since(started)
 	}()
-	fail := func(err error) (*persistRead, persistWalk, sharedResultID, uint64, *persistRead, error) {
-		return nil, walk, 0, 0, nil, err
+	fail := func(err error) (*persistRead, sharedResultID, *persistRead, error) {
+		return nil, 0, nil, err
 	}
 	if err := c.walkStoreLocked(rd, r); err != nil {
 		return fail(err)
@@ -791,32 +676,27 @@ func (c *Cache) readStore() (rd *persistRead, walk persistWalk, nextResultID sha
 	rd.rereading = true
 	// What fits in one piece is read in the last hold.
 	perPiece := rd.units / (r.yields() + 1)
-	notes := c.persistNotes.take()
+	notes := c.takePersistNotesLocked()
 	since.add(notes)
-	for ; walk.rounds < persistCatchUpRounds && notes.count() > perPiece; walk.rounds++ {
-		if _, err := c.readNotedLocked(rd, notes, r); err != nil {
+	for round := 0; round < persistCatchUpRounds && notes.count() > perPiece; round++ {
+		if err := c.readNotedLocked(rd, notes, r); err != nil {
 			return fail(err)
 		}
-		notes = c.persistNotes.take()
+		notes = c.takePersistNotesLocked()
 		since.add(notes)
 	}
 	// The last hold starts afresh, with what was noted before it: it holds
 	// egraphMu for reading only as long as reading those again takes.
 	r.yield()
-	last := c.persistNotes.take()
+	last := c.takePersistNotesLocked()
 	since.add(last)
 	notes.add(last)
-	var err error
-	if walk.last, err = c.readNotedLocked(rd, notes, nil); err != nil {
+	if err := c.readNotedLocked(rd, notes, nil); err != nil {
 		return fail(err)
 	}
-	c.captureKeptReadPlansLocked(rd)
 	// Every entry the save keeps was installed under egraphMu, so its number
-	// is below this, whatever a merge reserves meanwhile (takeResultIDs). A
-	// write applies its stamps before it lets go of egraphMu
-	// (stampPendingLocked), so every row's stamp is at most this count.
+	// is below this, whatever a merge reserves meanwhile (takeResultIDs).
 	nextResultID = sharedResultID(c.nextSharedResultID.Load())
-	writes = c.writes
 	// A save into a database that holds nothing writes everything, as a full
 	// save does: only one that could leave something out is checked.
 	if testPersistFullSave != nil && !c.persistKept.empty() {
@@ -825,13 +705,12 @@ func (c *Cache) readStore() (rd *persistRead, walk persistWalk, nextResultID sha
 		if err := c.walkStoreLocked(full, nil); err != nil {
 			return fail(err)
 		}
-		c.captureKeptReadPlansLocked(full)
 	}
-	c.persistNotes.reading = false
+	c.endSaveReadLocked()
 	if rd.prints != nil {
 		rd.prints.noted = since
 	}
-	return rd, walk, nextResultID, writes, full, nil
+	return rd, nextResultID, full, nil
 }
 
 // persistPrints are, in tests that note always (testPersistNotesAlways),
@@ -857,7 +736,7 @@ func newPersistPrints() *persistPrints {
 // persistEntryPrint is an entry's fingerprints but its record's, with its
 // results row's taken without its last use.
 type persistEntryPrint struct {
-	Row, RecordInputs, Deps, Classes, Calls, Reads, Taught, Edge uint64
+	Row, RecordInputs, Deps, Classes, Edge uint64
 }
 
 // noteEntry keeps an entry read's fingerprints without its last use, which a
@@ -870,9 +749,6 @@ func (p *persistPrints) noteEntry(seed maphash.Seed, e *persistEntryRead, row pe
 		RecordInputs: e.next.recordInputs,
 		Deps:         e.next.deps,
 		Classes:      e.next.classes,
-		Calls:        e.next.calls,
-		Reads:        e.next.reads,
-		Taught:       e.next.taught,
 		Edge:         e.next.edge,
 	}
 }
@@ -882,14 +758,11 @@ func (p *persistPrints) noteEntry(seed maphash.Seed, e *persistEntryRead, row pe
 var testPersistNotes func(c *Cache, before, after *persistPrints)
 
 // printClasses keeps the fingerprint of each class a present entry or term
-// read names, as its root, when it was read as one.
+// read names.
 func (rd *persistRead) printClasses(entries []persistEntryRead) {
 	named := make(map[eqClassID]struct{})
 	for i := range entries {
-		e := &entries[i]
-		for _, id := range rd.ids[e.classAt : e.classAt+e.classN] {
-			named[id] = struct{}{}
-		}
+		named[entries[i].class] = struct{}{}
 	}
 	for i := range rd.terms {
 		t := &rd.terms[i]
@@ -965,10 +838,9 @@ const noEntry = ^sharedResultID(0)
 // hold as it is, and what the database holds that the store no longer does.
 //
 //nolint:gocyclo // the closure, then each kind of unit in turn
-func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (persistStateSnapshot, error) {
+func (rd *persistRead) assemble(nextResultID sharedResultID) (persistStateSnapshot, error) {
 	var snapshot persistStateSnapshot
 	snapshot.nextResultID = nextResultID
-	snapshot.writes = writes
 
 	rd.entries = readAgain(rd.entries, rd.again.entries, func(e *persistEntryRead) uint64 { return uint64(e.id) })
 	rd.terms = readAgain(rd.terms, rd.again.terms, func(t *persistTermRead) uint64 { return uint64(t.id) })
@@ -1065,9 +937,9 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 				return persistStateSnapshot{}, fmt.Errorf("persist result %d: a dependency is outside persisted root closure", e.id)
 			}
 		}
-		for _, id := range rd.ids[e.classAt : e.classAt+e.classN] {
-			retainedOutputs[id] = struct{}{}
-			namedClasses[id] = struct{}{}
+		if e.class != 0 {
+			retainedOutputs[e.class] = struct{}{}
+			namedClasses[e.class] = struct{}{}
 		}
 	}
 
@@ -1109,7 +981,7 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 			continue
 		}
 		if !k.present {
-			return persistStateSnapshot{}, fmt.Errorf("persist eq class %d: a saved unit names it, but it was not read as its own root", k.id)
+			return persistStateSnapshot{}, fmt.Errorf("persist eq class %d: a saved unit names it, but the cache does not hold it", k.id)
 		}
 		delete(namedClasses, k.id)
 		keptClasses.at(uint64(k.id))

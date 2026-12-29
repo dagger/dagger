@@ -15,7 +15,7 @@ var _ SchemaResolvers = &volumeSchema{}
 
 func (s *volumeSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.NodeFunc("engineVolume", s.engineVolume).
+		dagql.NodeFunc("engineVolume", s.engineVolume).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Constructs an engine-managed volume backed by operator-provided storage beneath the configured engine state root.").
 			Args(

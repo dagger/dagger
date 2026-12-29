@@ -109,6 +109,8 @@ Important places where this happens:
 
 This matters because the `sharedResult` is the stable cache-owned object, while typed wrappers may be re-created on hit paths. The cache re-derives the current `LazyEvalFunc` from the wrapped value and stores it on the `sharedResult` so later `Evaluate` calls have the right callback.
 
+A lazy container, directory or file whose work hasn't started doesn't always do it. If the step can give another result each time, and another result of the same call over equal inputs has run it, the lazy result takes that run, and its parts come from the other result (`runs.md`).
+
 ## Evaluate Flow
 
 For a single result, `Cache.evaluateResolved` routes the demand: a value that does not implement `HasLazyEvaluationParts` goes straight to the whole-result group; a parts value has its demand resolved to named groups (`ResolveLazyEvalGroups`, run outside `lazyMu` because it may re-enter the cache to settle the value's own metadata part) and each group is evaluated in order. `Cache.evaluateGroup` then works roughly like this, per (result, group):

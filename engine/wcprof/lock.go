@@ -75,15 +75,6 @@ type RWMutex struct {
 	// take is recorded (begin). Only the writer that holds m reads or writes
 	// it.
 	hold holdState
-	// holds, when set, sees each hold of m for writing as it ends
-	// (ObserveHolds). heldAt is when the writer that holds m took it, by
-	// holdClock, and waited how long it waited to: set as it takes m while
-	// holds is set, and 0 otherwise, so that a release with no observer
-	// reads one field of its own. Only the writer that holds m reads or
-	// writes them.
-	holds  atomic.Pointer[func(kind LockHolder, waited, held time.Duration)]
-	heldAt int64
-	waited time.Duration
 	// readHolds, when set, sees each hold of m for reading taken with
 	// RLockAs or ReadLockAs as it ends (ObserveReadHolds).
 	readHolds atomic.Pointer[func(kind LockHolder, waited, held time.Duration)]
@@ -174,19 +165,6 @@ type LockWait struct {
 // counts itself as waiting (Waiting).
 func (m *RWMutex) Lock() {
 	in := takeIntentFor(nil, "", 0, 0) //nolint:staticcheck // SA1012: a take with no context, which recorderForTake records while engine-global recording is on.
-	m.took(m.lock(in))
-}
-
-// LockSelfTimed locks m for writing, as Lock does, for a holder that times
-// its own hold: m's hold observer (ObserveHolds) doesn't see it.
-func (m *RWMutex) LockSelfTimed() {
-	in := takeIntentFor(nil, "", 0, 0) //nolint:staticcheck // SA1012: a take with no context, which recorderForTake records while engine-global recording is on.
-	m.lock(in)
-}
-
-// lock locks m for writing, begins its hold (begin), and returns how long it
-// waited.
-func (m *RWMutex) lock(in takeIntent) time.Duration {
 	var waited time.Duration
 	if !m.RWMutex.TryLock() {
 		m.waiting.Add(1)
@@ -198,7 +176,6 @@ func (m *RWMutex) lock(in takeIntent) time.Duration {
 	if in.r != nil {
 		m.begin(in, nil, LockWait{Waited: waited})
 	}
-	return waited
 }
 
 // TryLock tries to lock m for writing, naming no kind of work.
@@ -210,45 +187,11 @@ func (m *RWMutex) TryLock() bool {
 	if in.r != nil {
 		m.begin(in, nil, LockWait{})
 	}
-	m.took(0)
 	return true
 }
 
-// ObserveHolds calls f with each hold of m for writing as it ends, until
-// the returned stop is called: the kind of work its writer named
-// (WriteLockAs), 0 for none, how long the writer waited to take m, and how
-// long it held m. A hold taken before f was set, or ended after stop, isn't
-// seen, nor is one taken with LockSelfTimed. f runs in the releasing
-// goroutine while m is still held, so it must not take m, and should cost
-// little: it delays every waiter. One f at a time: a later call replaces an
-// earlier one.
-func (m *RWMutex) ObserveHolds(f func(kind LockHolder, waited, held time.Duration)) (stop func()) {
-	m.holds.Store(&f)
-	return func() { m.holds.CompareAndSwap(&f, nil) }
-}
-
-// holdClock is the start of the clock holds are timed by (heldAt).
+// holdClock is the start of the clock read holds are timed by (ReadHold).
 var holdClock = time.Now()
-
-// took notes, for m's hold observer if it has one, when the writer that
-// now holds m took it and how long it waited to (heldAt).
-func (m *RWMutex) took(waited time.Duration) {
-	if m.holds.Load() == nil {
-		return
-	}
-	m.heldAt = int64(time.Since(holdClock)) + 1
-	m.waited = waited
-}
-
-// endHold tells m's hold observer, if it still has one, of the hold its
-// writer is ending (took).
-func (m *RWMutex) endHold() {
-	held := time.Duration(int64(time.Since(holdClock)) + 1 - m.heldAt)
-	m.heldAt = 0
-	if f := m.holds.Load(); f != nil {
-		(*f)(m.kind, m.waited, held)
-	}
-}
 
 // ObserveReadHolds calls f with each hold of m for reading taken with
 // RLockAs or ReadLockAs, as it ends, until the returned stop is called: the
@@ -402,30 +345,14 @@ func (h *ReadHold) kind() LockHolder {
 	return LockHolder(h.held & (1<<readHoldKindBits - 1))
 }
 
-// Again ends the hold and takes m for reading again, as the same kind of
-// work, running between, unless nil, while m is let go. The hold taken again
-// is a hold of its own.
-func (h *ReadHold) Again(between func()) {
-	m, kind := h.m, h.kind()
-	h.Unlock()
-	if between != nil {
-		between()
-	}
-	*h = m.RLockAs(kind)
-}
-
 // Unlock unlocks m for writing. While someone waits for m, it records for
-// them that a writer of its kind released m (released), and it tells m's
-// hold observer of the hold (ObserveHolds). It clears the kind for the
-// next writer. A hold that is recorded (begin) is appended to the recorder
-// once m is free.
+// them that a writer of its kind released m (released). It clears the kind
+// for the next writer. A hold that is recorded (begin) is appended to the
+// recorder once m is free.
 func (m *RWMutex) Unlock() {
 	waiting := m.waiting.Load() != 0
 	if waiting {
 		m.recordRelease()
-	}
-	if m.heldAt != 0 {
-		m.endHold()
 	}
 	m.kind = 0
 	if m.hold.r != nil {
@@ -523,9 +450,7 @@ func (m *RWMutex) RLock() {
 }
 
 // Waiting reports whether any acquisition of m is waiting for it now, for
-// reading or for writing, however it takes m. A holder of m for writing
-// asks it between two of its writes, to let m go only when someone waits
-// (dagql's RemoteWrites).
+// reading or for writing, however it takes m.
 func (m *RWMutex) Waiting() bool {
 	return m.waiting.Load() != 0
 }

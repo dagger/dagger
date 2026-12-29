@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"github.com/vektah/gqlparser/v2/ast"
 	"gotest.tools/v3/assert"
@@ -45,6 +46,8 @@ func newListItemTestEnv(t *testing.T) *listItemTestEnv {
 		Kind:  ResultCallKindField,
 		Type:  NewResultCallType((&cacheTestObject{}).Type()),
 		Field: "parent",
+
+		FollowsFromInputs: true,
 	}, srv, &cacheTestObject{Value: 1})
 	return &listItemTestEnv{t: t, base: base, c: c, srv: srv, parent: parent}
 }
@@ -246,6 +249,57 @@ func (e *listItemTestEnv) requireNoRows(sessions ...string) {
 	e.c.egraphMu.RLock()
 	defer e.c.egraphMu.RUnlock()
 	assert.Equal(e.t, 0, len(e.c.resultsByID), "rows left after every session ended")
+}
+
+// An item of a list follows from its list whatever the list's call declares:
+// it is read out of the list's value (FieldSpec.FollowsFromInputs).
+func TestListItemFollowsFromItsList(t *testing.T) {
+	t.Parallel()
+	e := newListItemTestEnv(t)
+	e.field("strs", DynamicResultArrayOutput{Elem: String("")}, 0, func(ctx context.Context) (AnyResult, error) {
+		return moduleStyleList(ctx, String(""), anyStrings("a"))
+	})
+	ctx := e.session("session-1")
+	list, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "strs"})
+	assert.NilError(t, err)
+	assert.NilError(t, e.c.TeachContentDigest(ctx, list, digest.FromString("strs")))
+	listCall, err := list.ResultCall()
+	assert.NilError(t, err)
+	assert.Assert(t, !listCall.FollowsFromInputs)
+	assert.Assert(t, listCall.ContentDigest() != "")
+
+	item, err := list.NthValue(ctx, 1)
+	assert.NilError(t, err)
+	itemCall, err := item.ResultCall()
+	assert.NilError(t, err)
+	assert.Assert(t, itemCall.FollowsFromInputs)
+	// The other two places an item's call is made say the same.
+	assert.Assert(t, listCall.cloneElement(1).FollowsFromInputs)
+	assert.Assert(t, persistedListItemCall(listCall, 1).FollowsFromInputs)
+	// The list's extra digests name the list, and none of the three gives
+	// them to the item.
+	assert.Equal(t, 0, len(itemCall.ExtraDigests))
+	assert.Equal(t, 0, len(listCall.cloneElement(1).ExtraDigests))
+	assert.Equal(t, 0, len(persistedListItemCall(listCall, 1).ExtraDigests))
+}
+
+// A list named by its content gives its items none of that name: a read of a
+// position finds neither the list nor the item at another position by it.
+func TestListItemIsNotFoundByItsListsDigest(t *testing.T) {
+	t.Parallel()
+	e := newListItemTestEnv(t)
+	e.field("strs", DynamicResultArrayOutput{Elem: String("")}, 0, func(ctx context.Context) (AnyResult, error) {
+		return moduleStyleList(ctx, String(""), anyStrings("a", "b"))
+	})
+	ctx := e.session("session-1")
+	list, err := e.attach(ctx, "session-1").Select(ctx, e.srv, Selector{Field: "strs"})
+	assert.NilError(t, err)
+	assert.NilError(t, e.c.TeachContentDigest(ctx, list, digest.FromString("strs")))
+	for i, want := range []string{"a", "b"} {
+		item, err := list.NthValue(ctx, i+1)
+		assert.NilError(t, err)
+		assert.Equal(t, want, leafText(item.Unwrap()))
+	}
 }
 
 // A list of lists a module returns keeps every item at its own position.

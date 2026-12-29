@@ -75,7 +75,7 @@ func TestGateKeepsNoDrainTicketOfAGroupThatRan(t *testing.T) {
 	require.NoError(t, c.RunLazyTask(ctx, receiver, "lazy:drain", LazyTaskSpec{Body: func(ctx context.Context) error {
 		task := PartTaskFromContext(ctx)
 		token = weak.Make(task)
-		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, task)
+		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, task)
 		if err != nil {
 			return err
 		}
@@ -139,7 +139,7 @@ func TestGateKeepsNoTokenOfAGroupThatAFoundSourceSupplied(t *testing.T) {
 	require.NoError(t, c.RunLazyTask(ctx, receiver, "lazy:whole", LazyTaskSpec{Body: func(ctx context.Context) error {
 		task := PartTaskFromContext(ctx)
 		token = weak.Make(task)
-		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, task)
+		drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, task)
 		if err != nil {
 			return err
 		}

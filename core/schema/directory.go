@@ -135,7 +135,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("paths").Doc(`Paths of the files to remove (e.g., ["/file.txt"]).`),
 			),
-		dagql.NodeFunc("exists", s.exists).
+		dagql.NodeFunc("exists", s.exists).FollowsFromInputs().
 			IsPersistable().
 			Doc(`check if a file or directory exists`).
 			Args(
@@ -143,7 +143,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("expectedType").Doc(`If specified, also validate the type of file (e.g. "REGULAR_TYPE", "DIRECTORY_TYPE", or "SYMLINK_TYPE").`),
 				dagql.Arg("doNotFollowSymlinks").Doc(`If specified, do not follow symlinks.`),
 			),
-		dagql.NodeFunc("stat", s.stat).FollowsFromInputs().
+		dagql.NodeFunc("stat", s.stat).
 			Doc(`Return file status`).
 			Args(
 				dagql.Arg("path").Doc(`Path to stat (e.g., "/file.txt").`),
@@ -289,7 +289,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 					Doc(`How to handle hunks that no longer apply to the target content: fail (default), or apply what fits and leave git-style conflict markers where it doesn't.`).
 					View(AfterVersion("v1.0.0-0")),
 			),
-		dagql.NodeFunc("withPatchFile", s.withPatchFile).
+		dagql.NodeFunc("withPatchFile", s.withPatchFile).FollowsFromInputs().
 			IsPersistable().
 			Experimental("This API is highly experimental and may be removed or replaced entirely.").
 			Doc(`Retrieves this directory with the given Git-compatible patch file applied.`).
@@ -299,13 +299,13 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 					Doc(`How to handle hunks that no longer apply to the target content: fail (default), or apply what fits and leave git-style conflict markers where it doesn't.`).
 					View(AfterVersion("v1.0.0-0")),
 			),
-		dagql.NodeFunc("asGit", s.asGit).
+		dagql.NodeFunc("asGit", s.asGit).FollowsFromInputs().
 			Doc(`Converts this directory to a local git repository`),
 		dagql.NodeFunc("__withGitUncommitted", s.withGitUncommitted).
 			NotReplayable("Reads uncommitted changes from the originating client").
 			WithInput(dagql.PerClientInput).
 			Doc(`(Internal-only) Apply the calling client checkout's uncommitted changes (including untracked files) to this directory, which must be a checkout of the same HEAD.`),
-		dagql.NodeFunc("asWorkspace", s.asWorkspace).
+		dagql.NodeFunc("asWorkspace", s.asWorkspace).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Creates a synthetic workspace from this directory.").
 			Args(
@@ -335,7 +335,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("target").Doc(`Location of the file or directory to link to (e.g., "/existing/file").`),
 				dagql.Arg("linkName").Doc(`Location where the symbolic link will be created (e.g., "/new-file-link").`),
 			),
-		dagql.NodeFunc("chown", s.chown).
+		dagql.NodeFunc("chown", s.chown).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Change the owner of the directory contents recursively.`).
 			Args(
@@ -369,7 +369,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("layer", s.changesetLayer).
 			Doc(`Return a snapshot containing only the created and modified files`),
-		dagql.NodeFunc("asPatch", s.changesetAsPatch).
+		dagql.NodeFunc("asPatch", s.changesetAsPatch).FollowsFromInputs().
 			Doc(`Return a Git-compatible patch of the changes`),
 		dagql.NodeFunc("export", s.changesetExport).
 			WithInput(dagql.PerClientInput).
@@ -389,10 +389,10 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("removedPaths", s.changesetRemovedPaths).
 			IsPersistable().
 			Doc(`Files and directories that were removed. Directories are indicated by a trailing slash, and their child paths are not included.`),
-		dagql.NodeFunc("diffStats", s.changesetDiffStats).
+		dagql.NodeFunc("diffStats", s.changesetDiffStats).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Structured per-path diff statistics (kind and line counts) for this changeset.`),
-		dagql.NodeFunc("withChangeset", s.changesetWithChangeset).
+		dagql.NodeFunc("withChangeset", s.changesetWithChangeset).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Add changes to an existing changeset`,
 				`By default the operation will fail in case of conflicts, for instance a file modified in both changesets. The behavior can be adjusted using onConflict argument`).
@@ -400,19 +400,19 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("changes").Doc(`Changes to merge into the actual changeset`),
 				dagql.Arg("onConflict").Doc(`What to do on a merge conflict`),
 			),
-		dagql.NodeFunc("__mergeForWorkspaceCommit", s.changesetMergeForWorkspaceCommit).
+		dagql.NodeFunc("__mergeForWorkspaceCommit", s.changesetMergeForWorkspaceCommit).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`(Internal-only) Reconcile approved workspace edits with incoming commit changes.`),
-		dagql.NodeFunc("__mergeWithChangeset", s.changesetMergeWithChangeset).
+		dagql.NodeFunc("__mergeWithChangeset", s.changesetMergeWithChangeset).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`(Internal-only) Produce the directory obtained by merging another changeset.`),
-		dagql.NodeFunc("__mergeWithChangesets", s.changesetMergeWithChangesets).
+		dagql.NodeFunc("__mergeWithChangesets", s.changesetMergeWithChangesets).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`(Internal-only) Produce the directory obtained by merging two or more ordered, nonempty changesets.`),
-		dagql.NodeFunc("withChangesets", s.changesetWithChangesets).
+		dagql.NodeFunc("withChangesets", s.changesetWithChangesets).FollowsFromInputs().
 			IsPersistable().
 			// ensure we are not exposing this feature on engines < v0.15.0
 			// before v0.15.0 the Go codegen can't handle the same value in multiple enums
@@ -429,7 +429,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
-		dagql.Func("changeset", s.changeset).
+		dagql.Func("changeset", s.changeset).FollowsFromInputs().
 			Doc(`Creates an empty changeset`),
 	}.Install(srv)
 
@@ -594,8 +594,9 @@ func (s *directorySchema) withDirectory(ctx context.Context, parent dagql.Object
 // from content-keyed parts stays content-keyed, and what is read from it
 // afterwards, such as a subdirectory, is keyed by what it holds rather than by
 // every part it was made from. The digest comes from the inputs' digests, so
-// the copy stays lazy. Either side without a content digest leaves the copy
-// keyed by its recipe.
+// the copy stays lazy. Either side without a content digest that says what it
+// holds (dagql.ResultCall.JoinableContentDigest) leaves the copy keyed by its
+// recipe.
 func withDirectoryContentDigest(
 	ctx context.Context,
 	res dagql.ObjectResult[*core.Directory],
@@ -611,39 +612,48 @@ func withDirectoryContentDigest(
 	if err != nil {
 		return res, err
 	}
+	src, err = keyedSparseRead(ctx, src)
+	if err != nil {
+		return res, err
+	}
 	parentCall, err := parent.ResultCall()
 	if err != nil {
 		return res, err
 	}
-	srcDgst, err := copySourceDigest(ctx, src, args.Gitignore)
-	if err != nil {
-		return res, err
-	}
-	parentDgst := parentCall.ContentDigest()
-	if parentDgst == "" || srcDgst == "" {
+	if parentCall.JoinableContentDigest() == "" {
 		return res, nil
 	}
 	permissions := "unset"
 	if perms != nil {
 		permissions = strconv.Itoa(*perms)
 	}
-	in := []string{
-		"__withDirectory",
-		string(parentDgst),
-		args.Path,
-		args.Owner,
-		permissions,
-		strconv.FormatBool(args.Gitignore),
-		strconv.Itoa(len(args.Include)),
-	}
-	in = append(in, args.Include...)
-	in = append(in, strconv.Itoa(len(args.Exclude)))
-	in = append(in, args.Exclude...)
-	in = append(in, string(srcDgst))
-	if sourcePath != "" {
-		in = append(in, "sourcePath", sourcePath)
-	}
-	return res.WithContentDigest(ctx, hashutil.HashStrings(in...))
+	return res.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		srcDgst, err := copySourceDigest(ctx, digests, src, args.Gitignore)
+		if err != nil || srcDgst == "" {
+			return "", err
+		}
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", err
+		}
+		in := []string{
+			"__withDirectory",
+			string(parentDgst),
+			args.Path,
+			args.Owner,
+			permissions,
+			strconv.FormatBool(args.Gitignore),
+			strconv.Itoa(len(args.Include)),
+		}
+		in = append(in, args.Include...)
+		in = append(in, strconv.Itoa(len(args.Exclude)))
+		in = append(in, args.Exclude...)
+		in = append(in, string(srcDgst))
+		if sourcePath != "" {
+			in = append(in, "sourcePath", sourcePath)
+		}
+		return hashutil.HashStrings(in...), nil
+	})
 }
 
 // copySourceDigest is what a copy of src, into a directory or a container, is
@@ -655,24 +665,20 @@ func withDirectoryContentDigest(
 // applies .gitignore rules reads them only from src's root down, so the files
 // are all it needs. It is still keyed by src's content digest, which also says
 // where src is rooted: a stricter key than the copy needs, kept as it was. It
-// is "" when src has no content digest.
-func copySourceDigest(ctx context.Context, src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
-	src, err := keyedSparseRead(ctx, src)
-	if err != nil {
-		return "", err
-	}
+// is "" when src has no content digest. A src that is a read of a tree of its own
+// has none until it is read (keyedSparseRead).
+func copySourceDigest(ctx context.Context, digests dagql.InputDigests, src dagql.ObjectResult[*core.Directory], gitignore bool) (digest.Digest, error) {
 	srcCall, err := src.ResultCall()
 	if err != nil {
 		return "", err
 	}
-	contentDgst := srcCall.ContentDigest()
-	if contentDgst == "" {
+	if srcCall.JoinableContentDigest() == "" {
 		return "", nil
 	}
 	if filesDgst := src.Self().FilesDigest(); filesDgst != "" && !gitignore {
 		return filesDgst, nil
 	}
-	return contentDgst, nil
+	return digests.Of(ctx, src)
 }
 
 type WithDirectoryDockerfileCompatArgs struct {
@@ -793,10 +799,6 @@ func (s *directorySchema) withDirectoryDockerfileCompatContentHashed(
 	// A taught content digest is a global alias for the result's cache
 	// identity, so it covers every argument but the source, whose copied
 	// content srcHash stands for.
-	parentDgst, err := parent.ContentPreferredDigest(ctx)
-	if err != nil {
-		return dagql.ObjectResult[*core.Directory]{}, fmt.Errorf("failed to content hash dockerfile copy: parent digest: %w", err)
-	}
 	permissions := "unset"
 	if args.Permissions.Valid {
 		permissions = strconv.Itoa(int(args.Permissions.Value))
@@ -806,22 +808,28 @@ func (s *directorySchema) withDirectoryDockerfileCompatContentHashed(
 	if err != nil {
 		return res, err
 	}
-	return res.WithContentDigest(ctx, hashutil.HashStrings(
-		"__withDirectoryDockerfileCompat",
-		string(parentDgst),
-		args.Path,
-		args.Owner,
-		permissions,
-		args.SrcPath,
-		strconv.FormatBool(args.FollowSymlink),
-		strconv.FormatBool(args.DirCopyContents),
-		strconv.FormatBool(args.AttemptUnpackDockerCompatibility),
-		strconv.FormatBool(args.CreateDestPath),
-		strconv.FormatBool(args.AllowWildcard),
-		strconv.FormatBool(args.AllowEmptyWildcard),
-		strconv.FormatBool(args.AlwaysReplaceExistingDestPaths),
-		srcHash,
-	))
+	return res.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		parentDgst, err := digests.Of(ctx, parent)
+		if err != nil {
+			return "", fmt.Errorf("failed to content hash dockerfile copy: parent digest: %w", err)
+		}
+		return hashutil.HashStrings(
+			"__withDirectoryDockerfileCompat",
+			string(parentDgst),
+			args.Path,
+			args.Owner,
+			permissions,
+			args.SrcPath,
+			strconv.FormatBool(args.FollowSymlink),
+			strconv.FormatBool(args.DirCopyContents),
+			strconv.FormatBool(args.AttemptUnpackDockerCompatibility),
+			strconv.FormatBool(args.CreateDestPath),
+			strconv.FormatBool(args.AllowWildcard),
+			strconv.FormatBool(args.AllowEmptyWildcard),
+			strconv.FormatBool(args.AlwaysReplaceExistingDestPaths),
+			srcHash,
+		), nil
+	})
 }
 
 // withDirectoryDockerfileCompatResultHashed performs the copy and content
@@ -2160,7 +2168,7 @@ func (s *directorySchema) terminal(
 		ctr = inst
 	}
 
-	dirDig, err := dir.ContentPreferredDigest(ctx)
+	dirDig, err := dagql.HeldDigest(ctx, dir)
 	if err != nil {
 		return res, err
 	}
@@ -2244,7 +2252,7 @@ func (s *directorySchema) asWorkspace(
 	dir dagql.ObjectResult[*core.Directory],
 	args workspaceArgs,
 ) (dagql.ObjectResult[*core.Workspace], error) {
-	return syntheticWorkspaceFromRootfs(ctx, dir, args.Cwd, "directory://")
+	return syntheticWorkspaceFromRootfs(ctx, dir, args.Cwd, core.DirectoryWorkspaceAddressScheme)
 }
 
 type directoryWithSymlinkArgs struct {

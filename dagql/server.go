@@ -1643,6 +1643,9 @@ type recipeLoadState struct {
 
 	mu    sync.Mutex
 	loads map[string]*recipeLoadFuture
+
+	// heldBelow keeps namesHeldRunBelow of each ID asked about.
+	heldBelow sync.Map
 }
 
 func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
@@ -1656,7 +1659,14 @@ func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
 		return nil, fmt.Errorf("load recipe: invalid ID")
 	}
 
-	key := id.Digest().String()
+	// An encoded ID keeps one call for a recipe digest. Where it held two runs
+	// of that call, it can't say which of the two each place took, and one of
+	// them for both would be another computation than the ID's.
+	if _, err := state.cache.takesByValue(state.sessionID, id.ValueDigests()); err != nil {
+		return nil, fmt.Errorf("load %s: %w", idInputDebugString(id), err)
+	}
+
+	key := id.RecipeValueKey()
 	state.mu.Lock()
 	if future := state.loads[key]; future != nil {
 		state.mu.Unlock()
@@ -1674,10 +1684,15 @@ func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
 
 func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	callCtx := state.ctx
-	if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
-		return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
-	} else if ok {
-		return hit, nil
+	// A lookup by recipe finds any run of the call. An ID that names no run of
+	// the call that this cache holds, but one of a call below, is loaded from
+	// its inputs, so that what it finds is over that run.
+	if state.namesHeldRun(id) || !state.namesHeldRunBelow(id) {
+		if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
+			return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
+		} else if ok {
+			return hit, nil
+		}
 	}
 
 	if nth := int(id.Nth()); nth != 0 {
@@ -1728,7 +1743,7 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 				return err
 			}
 			loadedMu.Lock()
-			loadedInputs[inputID.Digest().String()] = res
+			loadedInputs[inputID.RecipeValueKey()] = res
 			loadedMu.Unlock()
 			return nil
 		})
@@ -1738,7 +1753,7 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	}
 	var base AnyResult
 	if receiver := id.Receiver(); receiver != nil {
-		base = loadedInputs[receiver.Digest().String()]
+		base = loadedInputs[receiver.RecipeValueKey()]
 		if base == nil {
 			return nil, fmt.Errorf("load %s: missing loaded receiver", idInputDebugString(id))
 		}
@@ -1753,6 +1768,10 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	frame, err := state.loadedResultCallFromRecipeID(id, loadedInputs, lazyRefs)
 	if err != nil {
 		return nil, fmt.Errorf("load %s: build result call: %w", idInputDebugString(id), err)
+	}
+	if spec, ok := declaringSpec(srv, id); ok {
+		// The lookup below is by the key that the call had when it was made.
+		spec.markCodeArgs(frame.Args)
 	}
 	callCtx = ContextWithCall(callCtx, frame)
 	sel, err := selectorFromLoadedCall(callCtx, frame, baseObj, id, lazyRefs)
@@ -1879,7 +1898,7 @@ func (state *recipeLoadState) loadedResultCallFromRecipeID(id *call.ID, loadedIn
 		View:         id.View(),
 		Nth:          id.Nth(),
 		EffectIDs:    id.EffectIDs(),
-		ExtraDigests: id.ExtraDigests(),
+		ExtraDigests: withoutValueDigests(id.ExtraDigests()),
 	}
 	if receiver := id.Receiver(); receiver != nil {
 		receiverRef, err := state.loadedResultCallRefForRecipeID(receiver, loadedInputs)
@@ -1910,7 +1929,7 @@ func (state *recipeLoadState) loadedResultCallFromRecipeID(id *call.ID, loadedIn
 			// result to reference. Carry it through in pure recipe form so the
 			// frame keeps the full argument structure (preserving call
 			// identity) without requiring — or triggering — evaluation.
-			value, litErr := resultCallLiteralFromRecipeLiteral(state.ctx, arg.Value(), nil)
+			value, litErr := resultCallLiteralFromRecipeLiteral(withLazyRefArg(state.ctx), arg.Value(), nil)
 			if litErr != nil {
 				err = litErr
 			} else {
@@ -1938,6 +1957,37 @@ func (state *recipeLoadState) loadedResultCallFromRecipeID(id *call.ID, loadedIn
 	return frame, nil
 }
 
+// namesHeldRun reports whether id names a value of its call that this cache
+// holds.
+func (state *recipeLoadState) namesHeldRun(id *call.ID) bool {
+	byValue, err := state.cache.takesByValue(state.sessionID, id.ValueDigests())
+	// It fails only where the cache holds one of several.
+	return byValue || err != nil
+}
+
+// namesHeldRunBelow reports whether id names a value this cache holds of any
+// call below its own.
+func (state *recipeLoadState) namesHeldRunBelow(id *call.ID) bool {
+	if held, ok := state.heldBelow.Load(id); ok {
+		return held.(bool)
+	}
+	held := slices.ContainsFunc(state.directRecipeInputIDs(id, nil), func(ref *call.ID) bool {
+		return !ref.IsHandle() && ref.RecipeValueKey() != ref.Digest().String() &&
+			(state.namesHeldRun(ref) || state.namesHeldRunBelow(ref))
+	})
+	state.heldBelow.Store(id, held)
+	return held
+}
+
+// withoutValueDigests are the extra digests a call loaded from an ID takes of
+// it: what the ID was taken over says which result to load, and is no fact
+// about the call.
+func withoutValueDigests(extras []call.ExtraDigest) []call.ExtraDigest {
+	return slices.DeleteFunc(extras, func(extra call.ExtraDigest) bool {
+		return extra.Label == call.ExtraDigestLabelValue
+	})
+}
+
 func (state *recipeLoadState) loadedResultCallRefForRecipeID(id *call.ID, loadedInputs map[string]AnyResult) (*ResultCallRef, error) {
 	if id == nil {
 		return nil, nil
@@ -1946,7 +1996,7 @@ func (state *recipeLoadState) loadedResultCallRefForRecipeID(id *call.ID, loaded
 		return nil, fmt.Errorf("handle-form IDs cannot be used as recipe input refs: %s", idInputDebugString(id))
 	}
 
-	res := loadedInputs[id.Digest().String()]
+	res := loadedInputs[id.RecipeValueKey()]
 	if res == nil {
 		return nil, fmt.Errorf("missing loaded result for %s", id.Digest())
 	}

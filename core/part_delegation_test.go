@@ -12,6 +12,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -112,7 +113,7 @@ func TestPartDelegationSyncOverAReceiverCompletedElsewhere(t *testing.T) {
 			require.NoError(t, a.WithExportedValues(actx, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 				provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 				b.SetPartContentSource(partTestContentSource{provider})
-				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 				require.NoError(t, err)
 				loaded, err := b.LoadResultByResultID(bctx, "", bsrv, reply.Imported()[0].ResultID)
 				require.NoError(t, err)
@@ -189,7 +190,8 @@ func attachDelegationChild(t testing.TB, ctx context.Context, cache *dagql.Cache
 	t.Helper()
 	id, err := cache.PersistedResultID(parent)
 	require.NoError(t, err)
-	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Receiver: &dagql.ResultCallRef{ResultID: id}, Type: dagql.NewResultCallType(value.Type())}
+	// Each field the tests delegate through follows from its receiver.
+	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: field, Receiver: &dagql.ResultCallRef{ResultID: id}, Type: dagql.NewResultCallType(value.Type()), FollowsFromInputs: true}
 	result, err := cache.GetOrInitCall(ctx, session, srv, &dagql.CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (dagql.AnyResult, error) { return dagql.NewObjectResultForCall(value, srv, frame) })
 	require.NoError(t, err)
 	return result.(dagql.ObjectResult[*Container])
@@ -231,7 +233,7 @@ func TestPartDelegationRealStore(t *testing.T) {
 			require.NoError(t, a.WithExportedValues(actx, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 				provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 				b.SetPartContentSource(partTestContentSource{provider})
-				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 				imported := importedReply.Imported()
 				require.NoError(t, err)
 				loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)

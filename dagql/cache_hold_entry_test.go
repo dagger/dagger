@@ -8,23 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// HoldEntry refuses a number the cache doesn't have, and an entry known only
-// through other caches' holdings, which has no value.
-func TestHoldEntryRefusesWhatHasNoValue(t *testing.T) {
+// HoldEntry refuses a number the cache doesn't have.
+func TestHoldEntryRefusesAnUnknownNumber(t *testing.T) {
 	t.Parallel()
 	ctx, c, _ := transferTestCache(t)
 	_, _, err := c.HoldEntry(ctx, 12345)
 	require.ErrorIs(t, err, ErrUnknownEntry)
-
-	cloud := newCloudCache(t)
-	_, err = cloud.AttachRemoteHolding(t.Context(), HolderKey{Cache: "cache-a", Number: 1}, holdingOf("known-only-through-holdings"))
-	require.NoError(t, err)
-	cloud.egraphMu.RLock()
-	number := cloud.holderEntriesForTest()[HolderKey{Cache: "cache-a", Number: 1}]
-	cloud.egraphMu.RUnlock()
-	require.NotZero(t, number)
-	_, _, err = cloud.HoldEntry(t.Context(), uint64(number))
-	require.ErrorIs(t, err, errEntryHasNoValue)
 }
 
 // A held entry outlives every session that owned it, and is collected when
@@ -49,8 +38,8 @@ func TestHoldEntryHoldsWithoutASession(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{held}}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		require.Len(t, values.Bundle.Values, 1)
-		require.Equal(t, number, values.Bundle.Values[0].SenderNumber)
+		require.Len(t, values.Bundle.Rows, 1)
+		require.Equal(t, number, values.Bundle.Rows[0].Number)
 		return nil
 	}))
 
@@ -74,8 +63,8 @@ func TestHoldEntryHoldsANilResult(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, release(ctx)) }()
 	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{held}}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
-		require.Len(t, values.Bundle.Values, 1)
-		require.Equal(t, persistedResultKindNull, values.Bundle.Values[0].Record.Envelope.Kind, "a null record")
+		require.Len(t, values.Bundle.Rows, 1)
+		require.Equal(t, persistedResultKindNull, values.Bundle.Rows[0].Record.Envelope.Kind, "a null record")
 		return nil
 	}))
 }

@@ -85,7 +85,7 @@ func Install[R dagql.Typed](srv *dagql.Server) {
 				X: args.X,
 				Y: args.Y,
 			}, nil
-		}),
+		}).FollowsFromInputs(),
 	}.Install(srv)
 
 	dagql.Fields[*Point]{
@@ -98,7 +98,7 @@ func Install[R dagql.Typed](srv *dagql.Server) {
 			shifted := *self
 			shifted.X -= args.Amount
 			return &shifted, nil
-		}), // TODO @deprecate
+		}).FollowsFromInputs(), // TODO @deprecate
 		dagql.Func("shift", func(ctx context.Context, self *Point, args struct {
 			Direction Direction
 			Amount    int `default:"1"`

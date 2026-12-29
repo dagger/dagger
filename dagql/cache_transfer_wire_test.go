@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
@@ -38,9 +39,9 @@ func TestValueBundleWireListsLayersOnce(t *testing.T) {
 	for i := range 20 {
 		base = append(base, layer(fmt.Sprint("base-", i)))
 	}
-	bundle := ValueBundle{Version: ValueBundleVersion, Roots: []TransferredRoot{{Ordinal: 1}}}
+	bundle := ValueBundle{Roots: []TransferredRoot{{Ordinal: 1}}}
 	for i := range 50 {
-		bundle.Values = append(bundle.Values, TransferredValue{Ordinal: TransferOrdinal(i + 1), SenderNumber: uint64(100 + i)})
+		bundle.Rows = append(bundle.Rows, TransferredValue{Ordinal: TransferOrdinal(i + 1), Number: uint64(100 + i)})
 		layers := append(append([]snapshots.ExportLayer{}, base...), layer(fmt.Sprint("own-", i)))
 		chain := &OfferedChain{Layers: layers, RenewalKey: fmt.Sprintf("%d/fs", 100+i), Addresses: map[digest.Digest]BlobAddress{}}
 		for _, l := range layers {
@@ -56,7 +57,7 @@ func TestValueBundleWireListsLayersOnce(t *testing.T) {
 			Ordinal: TransferOrdinal(i + 1),
 			Address: PersistedPartAddress{Part: "fs"},
 			State:   "completed",
-			Value:   &SnapshotValue{Kind: "directory"},
+			Value:   &protocol.PartValue{Kind: "directory", Record: json.RawMessage(`{}`)},
 			Chain:   chain,
 			Owner:   &PersistedOfferOwner{},
 		})
@@ -67,7 +68,7 @@ func TestValueBundleWireListsLayersOnce(t *testing.T) {
 	other := layer("other")
 	bundle.Outputs[0].Chain.Addresses[other.Descriptor.Digest] = address(other)
 
-	shared, err := ShareChainLayers(bundle)
+	shared, err := protocol.ShareChainLayers(bundle)
 	require.NoError(t, err)
 	data, err := json.Marshal(shared)
 	require.NoError(t, err)
@@ -77,12 +78,12 @@ func TestValueBundleWireListsLayersOnce(t *testing.T) {
 
 	var decoded ValueBundle
 	require.NoError(t, json.Unmarshal(data, &decoded))
-	require.NoError(t, ResolveChainPrefixes(&decoded))
+	require.NoError(t, protocol.ResolveChainPrefixes(&decoded))
 	require.Empty(t, decoded.Layers)
 	require.Empty(t, decoded.Addresses)
 	require.Equal(t, bundle.Outputs, decoded.Outputs)
 	require.Equal(t, bundle.Roots, decoded.Roots)
-	require.Len(t, decoded.Values, len(bundle.Values))
+	require.Len(t, decoded.Rows, len(bundle.Rows))
 
 	first, second := decoded.Outputs[0].Chain, decoded.Outputs[1].Chain
 	require.Equal(t, reflect.ValueOf(first.Layers[0].Descriptor.Annotations).Pointer(), reflect.ValueOf(second.Layers[0].Descriptor.Annotations).Pointer(), "a base layer is listed once and shared")
@@ -111,7 +112,7 @@ func TestValueBundleWireListsPacksOnce(t *testing.T) {
 		base = append(base, layer(fmt.Sprint("packed-", i)))
 	}
 	bundle := func(packed bool) ValueBundle {
-		b := ValueBundle{Version: ValueBundleVersion, Roots: []TransferredRoot{{Ordinal: 1}}}
+		b := ValueBundle{Roots: []TransferredRoot{{Ordinal: 1}}}
 		for i := range 50 {
 			chain := &OfferedChain{Layers: append([]snapshots.ExportLayer{}, base...), RenewalKey: fmt.Sprintf("%d/fs", 100+i)}
 			if packed {
@@ -120,13 +121,13 @@ func TestValueBundleWireListsPacksOnce(t *testing.T) {
 					chain.Packs[l.Descriptor.Digest] = pack
 				}
 			}
-			b.Values = append(b.Values, TransferredValue{Ordinal: TransferOrdinal(i + 1), SenderNumber: uint64(100 + i)})
+			b.Rows = append(b.Rows, TransferredValue{Ordinal: TransferOrdinal(i + 1), Number: uint64(100 + i)})
 			b.Outputs = append(b.Outputs, TransferredOutput{Ordinal: TransferOrdinal(i + 1), Address: PersistedPartAddress{Part: "fs"}, State: "completed", Chain: chain})
 		}
 		return b
 	}
 	size := func(b ValueBundle) int {
-		shared, err := ShareChainLayers(b)
+		shared, err := protocol.ShareChainLayers(b)
 		require.NoError(t, err)
 		data, err := json.Marshal(shared)
 		require.NoError(t, err)
@@ -143,7 +144,7 @@ func TestValueBundleWireListsPacksOnce(t *testing.T) {
 	// A chain may list one layer twice, as an image holding two equal layers
 	// does: both are its one listed layer in its pack.
 	packed.Outputs = append(packed.Outputs, TransferredOutput{Ordinal: 3, Address: PersistedPartAddress{Part: "twice"}, State: "completed", Chain: &OfferedChain{Layers: []snapshots.ExportLayer{base[1], base[1]}, Packs: map[digest.Digest]digest.Digest{base[1].Descriptor.Digest: pack}}})
-	shared, err := ShareChainLayers(packed)
+	shared, err := protocol.ShareChainLayers(packed)
 	require.NoError(t, err)
 	require.Len(t, shared.Layers, len(base)+2, "each packed layer once, and the first layer alone and in another pack")
 	for _, out := range shared.Outputs {
@@ -153,18 +154,6 @@ func TestValueBundleWireListsPacksOnce(t *testing.T) {
 	require.NoError(t, err)
 	var decoded ValueBundle
 	require.NoError(t, json.Unmarshal(data, &decoded))
-	require.NoError(t, ResolveChainPrefixes(&decoded))
+	require.NoError(t, protocol.ResolveChainPrefixes(&decoded))
 	require.Equal(t, packed.Outputs, decoded.Outputs)
-}
-
-// A bundle of version 5, from before a merge listed its layers once, is
-// refused, not misread, as an older cache refuses this version: an engine
-// and a service of different versions fail loudly rather than install
-// chains with no layers.
-func TestValueBundleOfTheVersionBeforeSharedLayersRefused(t *testing.T) {
-	c, err := NewCache(t.Context(), "", nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = c.CloseDiscardingPersistence() })
-	_, err = c.MergeValues(t.Context(), CloudCacheID, ValueBundle{Version: 5, Roots: []TransferredRoot{{Ordinal: 1}}})
-	require.ErrorContains(t, err, "unsupported value bundle version 5")
 }

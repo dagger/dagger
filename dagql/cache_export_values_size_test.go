@@ -17,6 +17,6 @@ func TestExportMakesItsBundlesValuesAtTheSizeOfItsRows(t *testing.T) {
 	c.testKeepEveryKnownRow = true
 	values := linkTestCapture(t, ctx, c, known, rows["deep"], rows["root"])
 	require.Zero(t, values.LeftOutHeld)
-	require.Len(t, values.Bundle.Values, 5)
-	require.Equal(t, len(values.Bundle.Values), cap(values.Bundle.Values))
+	require.Len(t, values.Bundle.Rows, 5)
+	require.Equal(t, len(values.Bundle.Rows), cap(values.Bundle.Rows))
 }

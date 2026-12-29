@@ -115,7 +115,7 @@ func TestScopedSnapshotCanonicalKeys(t *testing.T) {
 }
 func TestScopedSnapshotSQLConflict(t *testing.T) {
 	ctx := context.Background()
-	db, q, err := prepareCacheDBs(ctx, filepath.Join(t.TempDir(), "cache.db"), false)
+	db, q, err := prepareCacheDBs(ctx, filepath.Join(t.TempDir(), "cache.db"))
 	require.NoError(t, err)
 	defer closeCacheDBs(db, q)
 	require.NoError(t, q.UpsertMirrorResult(ctx, persistdb.MirrorResult{ID: 1}))
@@ -134,4 +134,18 @@ func TestScopedDecodeRejectsMismatchedCarrierBeforeCodec(t *testing.T) {
 	ctx := context.WithValue(t.Context(), copiedDecodeRolesKey{}, &copiedDecodeRoles{ResultID: 2})
 	_, err := DefaultPersistedSelfCodec.DecodeResult(ctx, nil, 1, nil, PersistedResultEnvelope{Version: persistedResultEnvelopeVersion, Kind: persistedResultKindNull, ResultID: 1})
 	require.ErrorContains(t, err, "carrier owner mismatch")
+}
+
+// resultSnapshotLeaseID is the ID of the lease a result holds for the snapshot
+// of a role, at a path of its record.
+func resultSnapshotLeaseID(resultID sharedResultID, role string, path ...PersistedRefPath) string {
+	var scope PersistedRefPath
+	if len(path) != 0 {
+		scope = path[0]
+	}
+	canonical, err := canonicalPath(scope)
+	if err != nil {
+		panic(err)
+	} // all callers validate the map first
+	return resultSnapshotLeaseIDForKey(resultID, snapshotOwnerKey{Path: canonical, Role: role})
 }

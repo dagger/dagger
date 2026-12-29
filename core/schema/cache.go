@@ -19,7 +19,7 @@ func (s *cacheSchema) Name() string {
 
 func (s *cacheSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.NodeFuncWithDynamicInputs("cacheVolume", s.cacheVolume, s.cacheVolumeCacheKey).
+		dagql.NodeFuncWithDynamicInputs("cacheVolume", s.cacheVolume, s.cacheVolumeCacheKey).FollowsFromInputs().
 			IsPersistable().
 			Doc("Constructs a cache volume for a given cache key.").
 			Args(

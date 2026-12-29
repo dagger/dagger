@@ -9,6 +9,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/engine/wcprof"
@@ -105,7 +106,7 @@ func TestTransferredRecordsWithoutAddressesRerunLocally(t *testing.T) {
 			bundle := a.export(t, actx, seed)
 
 			bctx := dagql.ContextWithServer(b.session(t, "b1"), b.dag)
-			_, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, bundle)
+			_, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			wcprof.EnsureRecorder()
 			pctx, root := wcprof.BeginOp(wcprof.ContextWithProfiling(bctx), wcprof.OpKindSessionPhase, "test.localRerun", wcprof.OpOpts{})
@@ -132,7 +133,7 @@ func TestTransferredRecordDownloadsAnAddressThatCameAfterIt(t *testing.T) {
 	recordsOnly := a.export(t, actx, seed)
 
 	bctx := dagql.ContextWithServer(b.session(t, "b1"), b.dag)
-	_, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, recordsOnly)
+	_, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(recordsOnly))
 	require.NoError(t, err)
 	hit := fileContentsTestFile(t, b, bctx, "contents")
 	require.True(t, hit.HitCache(), "the other engine hits the merged record")
@@ -142,7 +143,7 @@ func TestTransferredRecordDownloadsAnAddressThatCameAfterIt(t *testing.T) {
 		require.Len(t, exported.Chains.Entries, 1, "the file's snapshot is offered")
 		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 		b.cache.SetPartContentSource(fileContentsTestSource{provider})
-		_, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		_, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		require.NoError(t, b.cache.Evaluate(bctx, hit))
 		require.Positive(t, provider.Reads.Load(), "the file downloads from the address that came after its record")

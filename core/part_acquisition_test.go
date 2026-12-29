@@ -15,6 +15,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
@@ -131,7 +132,7 @@ func TestPartAcquisitionRootRoutes(t *testing.T) {
 					}
 					b.SetPartContentSource(partTestContentSource{provider})
 				}
-				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 				imported := importedReply.Imported()
 				require.NoError(t, err)
 				loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
@@ -250,7 +251,7 @@ func TestPartContainerMixedRestart(t *testing.T) {
 			providers[string(entry.Address.Part)] = p
 		}
 		b.SetPartContentSource(providers)
-		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		imported := importedReply.Imported()
 		require.NoError(t, err)
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
@@ -298,7 +299,7 @@ func TestPartContainerMixedRestart(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, record.Envelope.PendingOffers)
 		require.NoError(t, b.WithExportedValues(bctx, dagql.ValueSelection{Roots: []dagql.AnyResult{result}}, config.RefConfig{}, func(_ context.Context, forward *dagql.ExportedValues) error {
-			require.Empty(t, forward.Bundle.Values[0].Record.Envelope.PendingOffers)
+			require.Empty(t, forward.Bundle.Rows[0].Record.Envelope.PendingOffers)
 			return nil
 		}))
 		return nil
@@ -327,7 +328,7 @@ func TestPartMountReceiverRoles(t *testing.T) {
 	content := digest.FromString("mount receiver roles")
 	require.NoError(t, b.TeachContentDigest(bctx, local, content))
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		imported := importedReply.Imported()
 		require.NoError(t, err)
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
@@ -353,7 +354,7 @@ func TestPartPrivateWholeImport(t *testing.T) {
 	// The receiver is another cache's, which runs the import's records.
 	bctx, _, bcache, bsrv, _ := executionFixture(t)
 	require.NoError(t, cache.WithExportedValues(ctx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		importedReply, err := bcache.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		importedReply, err := bcache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		imported := importedReply.Imported()
 		require.NoError(t, err)
 		loaded, err := bcache.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
@@ -391,13 +392,18 @@ func (l *partSourceLogs) into(ctx context.Context) context.Context {
 	return slog.WithLogger(ctx, slog.New(slog.NewJSONHandler(l, nil)))
 }
 
+// text is every line captured so far.
+func (l *partSourceLogs) text() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
 // computed returns the entry and part of each part computed for want of a
 // source, in log order.
 func (l *partSourceLogs) computed(t *testing.T) []string {
 	t.Helper()
-	l.mu.Lock()
-	text := l.buf.String()
-	l.mu.Unlock()
+	text := l.text()
 	var out []string
 	for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
 		if line == "" {
@@ -502,7 +508,7 @@ func TestPartPrivateGroupKeepsRecordedMetadata(t *testing.T) {
 			providers[string(entry.Address.Part)] = entry.Provider
 		}
 		b.SetPartContentSource(providers)
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		childID := reply.Imported()[0].ResultID
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, childID)

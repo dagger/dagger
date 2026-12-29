@@ -29,6 +29,8 @@ type moduleOwnershipRuntime struct {
 	// runtime was called with. It stands for a function that takes as long as
 	// its caller lets it.
 	during func(ctx context.Context) error
+	// newResult, if set, is what the constructor returns.
+	newResult JSON
 
 	mu               sync.Mutex
 	constructorCalls int
@@ -68,6 +70,9 @@ func (sdk *moduleOwnershipRuntime) Call(ctx context.Context, _ *engineutil.Execu
 	sdk.mu.Unlock()
 	switch fnCall.Name {
 	case "", "copy":
+		if fnCall.Name == "" && sdk.newResult != nil {
+			return fnCall.ReturnValue(ctx, sdk.newResult)
+		}
 		return fnCall.ReturnValue(ctx, JSON(`{"message":"from runtime"}`))
 	case "Get":
 		if sdk.getResult != nil {
@@ -253,6 +258,9 @@ type moduleOwnershipModuleOpts struct {
 	git         bool
 	deps        []Mod
 	includeSelf bool
+	// sourceAlone leaves the module's source without its context directory,
+	// which has no snapshot, so that the module can be exported.
+	sourceAlone bool
 }
 
 // module builds and attaches an operational module in the given session. Its
@@ -278,8 +286,10 @@ func (f *moduleOwnershipTest) module(ctx context.Context, name string, opts modu
 		srcOp += "-" + opts.revision
 		contextRevision = opts.revision
 	}
-	src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+contextRevision,
-		&Directory{filesDigest: digest.FromString(contextRevision)})
+	if !opts.sourceAlone {
+		src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+contextRevision,
+			&Directory{filesDigest: digest.FromString(contextRevision)})
+	}
 	srcRes := newTypeDefDetachedResult(f.t, f.dag, srcOp, src)
 	installed := name
 	if opts.installedAs != "" {
@@ -607,6 +617,7 @@ func TestModuleObjectMethodsDispatchAfterInstallingSessionRelease(t *testing.T) 
 			firstFrame, err := first.ResultCall()
 			require.NoError(t, err)
 			require.Equal(t, "example", firstFrame.Module.Name)
+			require.Equal(t, !explicit, firstFrame.FollowsFromInputs, "the default constructor runs nothing; a constructor function does")
 			scopedID := firstFrame.Module.ResultRef.ResultID
 			require.NotZero(t, scopedID)
 			require.NotEqual(t, modID, scopedID, "calls are keyed by the scoped module, not the operational one")
@@ -636,7 +647,10 @@ func TestModuleObjectMethodsDispatchAfterInstallingSessionRelease(t *testing.T) 
 			copiedFrame, err := copied.ResultCall()
 			require.NoError(t, err)
 			require.NotZero(t, copiedFrame.Module.ResultRef.ResultID)
-			require.Equal(t, firstFrame.ContentDigest() != "", copiedFrame.ContentDigest() != "")
+			// What a module function returns is named by its content; the
+			// default constructor runs no function.
+			require.NotEmpty(t, copiedFrame.ContentDigest())
+			require.Equal(t, explicit, firstFrame.ContentDigest() != "")
 			require.NoError(t, f.dag.Select(consumer, copied, &out, dagql.Selector{Field: "message"}))
 			require.Equal(t, "from runtime", out)
 

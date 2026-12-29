@@ -3,10 +3,12 @@ package dagql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
@@ -56,7 +58,7 @@ func (out *OfferDisposition) noteReceiverLocked(root *sharedResult) {
 // the Cloud's class still names that counterpart, not the donor. The entry
 // keeps the counterpart as its Cloud holding.
 type CloudPartOffer struct {
-	Offer PersistedPartOffer
+	Offer protocol.PartOffer
 	// CloudNumber is the counterpart's number in the Cloud cache.
 	CloudNumber uint64
 	// CloudStored is whether the counterpart stores a record. It may not:
@@ -149,9 +151,8 @@ type offerRowCapture struct {
 
 //nolint:gocyclo // Offer admission validates and publishes under the graph and gate locks in one sequence; splitting it would cut across lock scopes.
 func (c *Cache) offerPart(ctx context.Context, root *sharedResult, item CloudPartOffer) (out OfferDisposition) {
-	input := item.Offer
-	out.Address = clonePartAddress(input.Address)
-	if _, err := partAddressKey(input.Address); err != nil {
+	out.Address = clonePartAddress(item.Offer.Address)
+	if _, err := partAddressKey(item.Offer.Address); err != nil {
 		out.Outcome, out.Err = OfferInvalid, err
 		return out
 	}
@@ -159,14 +160,6 @@ func (c *Cache) offerPart(ctx context.Context, root *sharedResult, item CloudPar
 		out.Outcome, out.Err = OfferInvalid, errors.New("offer: no Cloud entry number")
 		return out
 	}
-	copied, err := clonePartOffers([]PersistedPartOffer{input})
-	if err != nil {
-		out.Outcome, out.Err = OfferInvalid, err
-		return out
-	}
-	offer := copied[0]
-	slices.Sort(offer.Owner.DependencyIDs)
-	offer.Owner.DependencyIDs = slices.Compact(offer.Owner.DependencyIDs)
 	captures := map[uint64]*offerRowCapture{}
 	defer func() {
 		for _, capture := range captures {
@@ -174,7 +167,7 @@ func (c *Cache) offerPart(ctx context.Context, root *sharedResult, item CloudPar
 		}
 	}()
 	var captureErr error
-	id, address, err := resolveSelectedRecord(uint64(root.id), offer.Address, func(id uint64) (PersistedRecord, bool) {
+	id, address, err := resolveSelectedRecord(uint64(root.id), item.Offer.Address, func(id uint64) (PersistedRecord, bool) {
 		if capture := captures[id]; capture != nil {
 			return capture.record, true
 		}
@@ -192,7 +185,7 @@ func (c *Cache) offerPart(ctx context.Context, root *sharedResult, item CloudPar
 		gate.mu.Lock()
 		capture.gateRevision = gate.revision
 		if row == root {
-			out.Outcome = offerGateOutcomeLocked(gate, offer.Address)
+			out.Outcome = offerGateOutcomeLocked(gate, item.Offer.Address)
 			out.noteReceiverLocked(root)
 			if out.Outcome == OfferAlreadyComplete {
 				// The part is the root's own, and the offer still names the
@@ -220,8 +213,22 @@ func (c *Cache) offerPart(ctx context.Context, root *sharedResult, item CloudPar
 		out.Outcome, out.Err = OfferInvalid, err
 		return out
 	}
-	offer.Address = address
+	// The address can still be the caller's.
+	address = clonePartAddress(address)
 	out.Target, out.TargetAddress = id, clonePartAddress(address)
+	// The offer is read only here, so that the answer to one that can't be read says
+	// how the receiver was, as the answer to any other refused offer does.
+	offer, err := persistedPartOfferOf(item.Offer)
+	if err == nil {
+		offer, err = clonePartOffer(offer)
+	}
+	if err != nil {
+		out.Outcome, out.Err = OfferInvalid, fmt.Errorf("offer: %w", err)
+		return out
+	}
+	slices.Sort(offer.Owner.DependencyIDs)
+	offer.Owner.DependencyIDs = slices.Compact(offer.Owner.DependencyIDs)
+	offer.Address = address
 	capture := captures[id]
 	row := capture.row
 	probes, err := describePartRecord(capture.record)
@@ -353,7 +360,7 @@ func (c *Cache) offerPart(ctx context.Context, root *sharedResult, item CloudPar
 				// Both primitives validate the owner graph before any mutation.
 				next := &partOffer{layeredOffer: held, owner: owner}
 				if current == nil {
-					out.Err = c.attachPartOfferLocked(row, cloudCacheID, address, next)
+					queue, out.Err = c.attachPartOfferLocked(ctx, row, cloudCacheID, address, next)
 				} else {
 					queue, out.Err = c.replacePartOfferLocked(ctx, row, address, next)
 				}

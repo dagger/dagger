@@ -23,7 +23,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Doc(`Turn the container into a Service.`,
 				`Be sure to set any exposed ports before this conversion.`),
 
-		dagql.NodeFunc("asService", s.containerAsService).
+		dagql.NodeFunc("asService", s.containerAsService).FollowsFromInputs().
 			View(AfterVersion("v0.15.0")).
 			Doc(`Turn the container into a Service.`,
 				`Be sure to set any exposed ports before this conversion.`).
@@ -53,7 +53,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 				),
 			),
 
-		dagql.NodeFunc("asStdioServer", s.containerAsStdioServer).
+		dagql.NodeFunc("asStdioServer", s.containerAsStdioServer).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc(`Turn the container into a stdio server: an endpoint that starts a new process for each connection.`,
 				`The connection is the stdin and the stdout of the process. Its stderr goes to the logs.`,
@@ -137,7 +137,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("hostname", s.hostname).
 			Doc(`Retrieves a hostname which can be used by clients to reach this container.`),
 
-		dagql.Func("withHostname", s.withHostname).
+		dagql.Func("withHostname", s.withHostname).FollowsFromInputs().
 			Doc(`Configures a hostname which can be used by clients within the session to reach this container.`).
 			Args(
 				dagql.Arg("hostname").Doc(`The hostname to use.`),

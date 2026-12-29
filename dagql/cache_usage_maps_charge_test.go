@@ -142,20 +142,6 @@ func TestUsageTotalFollowsTheMapsOfTheEntries(t *testing.T) {
 	requireUsageLedgerMatches(t, c)
 }
 
-// A blob-backed cache's estimate is its pool's: it charges no usage maps.
-func TestBlobBackedCacheChargesNoUsageMaps(t *testing.T) {
-	t.Parallel()
-
-	c := stateTestCache()
-	c.blobBacked = true
-	row := &sharedResult{id: 1}
-	c.putResultLocked(row)
-	sizes, recordTypes := usageMapsOf(2)
-	c.setUsageMapsLocked(row, sizes, recordTypes)
-	assert.Equal(t, int64(0), c.MetadataEstimate().UsageBytes)
-	assert.Equal(t, int64(0), c.state.usage)
-}
-
 // The publication of the usage measurements gives each entry the maps of the
 // identities it owns and no map when it owns none, charges what it publishes,
 // and a metadata snapshot credits each entry with its maps' bytes, so that a

@@ -568,7 +568,7 @@ func agentConversation(ctx context.Context, parent dagql.ObjectResult[*core.Agen
 const agentConversationInput = "agentConversation"
 
 // agentConversationCacheKey keys a cached conversation read (messages,
-// tokenUsage) by the conversation it reads: the recipe digest of the agent's
+// tokenUsage) by the conversation it reads: the value digest of the agent's
 // committed conversation, resolved live before every call. Lookup failures
 // stop the read before cache lookup or execution. An uncached retry in the
 // resolver could succeed if composition finishes in between, returning
@@ -587,7 +587,7 @@ func agentConversationCacheKey[A any](ctx context.Context, parent dagql.ObjectRe
 	if err != nil {
 		return err
 	}
-	digest, err := conversation.RecipeDigest(ctx)
+	digest, err := dagql.ValueDigest(ctx, conversation)
 	if err != nil {
 		return fmt.Errorf("agent %q conversation digest: %w", parent.Self().Name, err)
 	}

@@ -55,7 +55,7 @@ type gitSchema struct {
 func (s *gitSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.GitHTTPAuthProvider](srv).View(serviceEndpointsView))
 	dagql.Fields[*core.Query]{
-		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).
+		dagql.Func("gitHttpAuthProvider", gitHTTPAuthProvider).FollowsFromInputs().
 			View(serviceEndpointsView).
 			Doc("Use a server on this socket to obtain Git HTTP credentials on demand.").
 			Args(dagql.Arg("socket").Doc("A socket serving dagger.git.v1.GitHTTPAuth.")),
@@ -92,10 +92,15 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// repository is fully described by them, so git delegates to this field
 		// and every client with the same inputs shares one result and one
 		// downstream cache lineage.
-		dagql.NodeFunc("__gitRepository", s.gitRepository).
+		//
+		// It asks the remote for nothing, and each session lists the remote's
+		// refs itself (GitRepository.LoadStorageRemote), so it follows from its
+		// inputs. What is read out of that listing, such as a ref by its name,
+		// doesn't.
+		dagql.NodeFunc("__gitRepository", s.gitRepository).FollowsFromInputs().
 			// Still honor a deliberate per-client cache bust (a workspace lock
 			// refresh or override): those callers need fresh remote metadata,
-			// which this result caches for its lifetime.
+			// and this result keeps the listing that their session made.
 			WithInput(dagql.CacheScopeInput).
 			View(AllVersion).
 			Doc(`(Internal-only) Construct a remote Git repository from fully explicit inputs.`),
@@ -111,7 +116,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("files").Doc(`Each file as "mode oid path".`),
 				dagql.Arg("dirs").Doc("Directories to write, even when empty."),
 			),
-		dagql.NodeFunc("__resolvedRef", s.resolvedRef).
+		dagql.NodeFunc("__resolvedRef", s.resolvedRef).FollowsFromInputs().
 			View(AllVersion).
 			IsPersistable().
 			Doc(`(Internal-only) Returns a Git ref identified by its resolved name and commit.`),
@@ -248,7 +253,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("bundle"),
 				dagql.Arg("prerequisiteRef"),
 			),
-		dagql.Func("withRemote", s.withRemote).
+		dagql.Func("withRemote", s.withRemote).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Register a named remote on this repository, replacing any registered remote of the same name.",
@@ -259,24 +264,24 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("url").Doc(`The remote's fetch URL.`),
 				dagql.Arg("pushUrl").Doc(`Push destination, when pushes go somewhere other than url. Empty uses url.`),
 			),
-		dagql.NodeFunc("remotes", s.remotes).
+		dagql.NodeFunc("remotes", s.remotes).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("List this repository's named remotes, with registered remotes overriding configured ones. Does not contact remote servers."),
-		dagql.Func("__withRemoteSelection", s.withRemoteSelection).
+		dagql.Func("__withRemoteSelection", s.withRemoteSelection).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("(Internal-only) Record captured remote configuration and upstream selection."),
-		dagql.NodeFunc("remote", s.remote).
+		dagql.NodeFunc("remote", s.remote).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("Look up a remote by name. Fails when the remote does not exist.").
 			Args(dagql.Arg("name").Doc("The remote's name.")),
-		dagql.NodeFunc("defaultRemote", s.defaultRemote).
+		dagql.NodeFunc("defaultRemote", s.defaultRemote).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("Return the sole remote, otherwise origin, otherwise the selected branch's upstream remote, otherwise null.",
 				"Frozen workspaces retain their captured upstream selection. Does not contact remote servers."),
 		dagql.NodeFunc("__cleaned", s.cleaned).
 			IsPersistable().
 			Doc(`(Internal-only) Cleans the git repository by removing untracked files and resetting modifications.`),
-		dagql.NodeFunc("withContents", s.withContents).
+		dagql.NodeFunc("withContents", s.withContents).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Replace this repository's storage with the supplied self-contained Git repository, retaining its logical URL and push destinations.",
@@ -382,6 +387,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("cwd").Doc("The workspace directory, from the repository's root."),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().
+			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			View(AllVersion).
@@ -424,7 +430,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			Doc("Return true when the other ref's commit equals this commit or is an ancestor of it.",
 				"Compares commit history across branches, tags and detached refs. Incomplete or unavailable history is an error.").
 			Args(dagql.Arg("other").Doc("The ref whose commit to look for in this ref's history.")),
-		dagql.NodeFunc("commonAncestor", s.commonAncestor).
+		dagql.NodeFunc("commonAncestor", s.commonAncestor).FollowsFromInputs().
 			Doc(`Find the best common ancestor between this ref and another ref.`).
 			Args(
 				dagql.Arg("other").Doc(`The other ref to compare against.`),
@@ -471,7 +477,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("(Internal-only) Materialize the repository containing a new commit."),
-		dagql.NodeFunc("asRepository", s.gitRefAsRepository).
+		dagql.NodeFunc("asRepository", s.gitRefAsRepository).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Return this ref's repository with HEAD pinned to the selected commit.",
@@ -500,14 +506,14 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		legacyField(previousSHAField, "previousSHA"),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
-		dagql.Func("__gitPushResult", s.pushResult).View(AfterVersion("v1.0.0-0")).
+		dagql.Func("__gitPushResult", s.pushResult).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).
 			Doc("(Internal-only) Reconstruct a completed push receipt without contacting the remote."),
 	}.Install(srv)
 
 	srv.InstallObject(dagql.NewClass[*core.GitBundle](srv).View(AfterVersion("v1.0.0-beta.10")))
 	srv.InstallObject(dagql.NewClass[*core.GitBundleRef](srv).View(AfterVersion("v1.0.0-beta.10")))
 	dagql.Fields[*core.GitBundle]{
-		dagql.NodeFunc("validate", s.validateBundle).
+		dagql.NodeFunc("validate", s.validateBundle).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Perform full structural verification of the bundle and error if it is malformed.`),
 		dagql.NodeFunc("asFile", s.bundleAsFile).
@@ -541,6 +547,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().
+			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
 			Doc(`The filesystem tree at this commit.`).
@@ -1772,15 +1779,15 @@ func (s *gitSchema) bundleFile(
 		if err != nil {
 			return inst, fmt.Errorf("load git bundle base: %w", err)
 		}
-		parentDigest, err := parent.RecipeDigest(ctx)
+		parentValue, err := dagql.ValueDigest(ctx, parent)
 		if err != nil {
 			return inst, fmt.Errorf("read git bundle repository identity: %w", err)
 		}
-		baseDigest, err := loaded.Self().Repo.RecipeDigest(ctx)
+		baseValue, err := dagql.ValueDigest(ctx, loaded.Self().Repo)
 		if err != nil {
 			return inst, fmt.Errorf("read git bundle base repository identity: %w", err)
 		}
-		if parentDigest != baseDigest {
+		if parentValue != baseValue {
 			return inst, fmt.Errorf("git bundle base must belong to the bundled repository")
 		}
 		base = loaded.Self()
@@ -2266,37 +2273,13 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 	if repo.UpstreamRemote != nil {
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
-	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		backendInputs, err := repositoryBackendDigestInputs(ctx, digests, repo)
 		if err != nil {
-			return inst, err
+			return "", err
 		}
-		dgstInputs = append(dgstInputs, localInputs...)
-	}
-	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
-		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)
-		if remoteRepo.SSHAuthSocket.Self() != nil {
-			dgstInputs = append(dgstInputs, "sshAuthSock", string(remoteRepo.SSHAuthSocket.Self().Handle))
-		}
-		if remoteRepo.AuthToken.Self() != nil {
-			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
-		}
-		if remoteRepo.AuthProvider.Self() != nil {
-			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "authProvider", scope.String())
-		}
-		if remoteRepo.AuthHeader.Self() != nil {
-			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))
-		}
-	}
-	inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(dgstInputs...))
-	if err != nil {
-		return inst, err
-	}
-	return inst, nil
+		return hashutil.HashStrings(slices.Concat(dgstInputs, backendInputs)...), nil
+	})
 }
 
 // loadRefListing returns the listing that a ref name is resolved in. A scoped
@@ -2320,12 +2303,46 @@ func loadRefListing(ctx context.Context, repo *core.GitRepository, name string) 
 	return repo.LoadRemote(ctx)
 }
 
+// repositoryBackendDigestInputs is what a ref or commit of a repository is
+// identified by besides its URL, SHA and remotes: a local repository's state, or
+// the credentials that a remote one is read with.
+func repositoryBackendDigestInputs(ctx context.Context, digests dagql.InputDigests, repo *core.GitRepository) ([]string, error) {
+	if local, ok := repo.Backend.(*core.LocalGitRepository); ok {
+		return localRepositoryDigestInputs(ctx, digests, repo, local)
+	}
+	remote, ok := repo.Backend.(*core.RemoteGitRepository)
+	if !ok {
+		return nil, nil
+	}
+	inputs := []string{"authUsername", remote.AuthUsername}
+	for _, credential := range []struct {
+		name string
+		set  bool
+		res  dagql.AnyResult
+	}{
+		{"sshAuthSock", remote.SSHAuthSocket.Self() != nil, remote.SSHAuthSocket},
+		{"authToken", remote.AuthToken.Self() != nil, remote.AuthToken},
+		{"authProvider", remote.AuthProvider.Self() != nil, remote.AuthProvider},
+		{"authHeader", remote.AuthHeader.Self() != nil, remote.AuthHeader},
+	} {
+		if !credential.set {
+			continue
+		}
+		dgst, err := digests.Of(ctx, credential.res)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", credential.name, err)
+		}
+		inputs = append(inputs, credential.name, dgst.String())
+	}
+	return inputs, nil
+}
+
 // localRepositoryDigestInputs is what a ref or commit of a local repository is
 // identified by besides its SHA and remotes. The URL is empty there, and a SHA
 // alone doesn't identify the repository state it was resolved in: two checkouts
 // at the same commit can differ in tags and remotes, which refs, releaseTag and
 // ancestorReleaseTag depend on.
-func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
+func localRepositoryDigestInputs(ctx context.Context, digests dagql.InputDigests, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
 	if local.CommittedCheckout {
 		// Its directory also differs with the checked-out branch and where
 		// HEAD is, which say nothing about another commit: take its tags alone.
@@ -2364,19 +2381,24 @@ func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, 
 		}
 		return inputs, nil
 	}
-	dirDgst, err := local.Directory.ContentPreferredDigest(ctx)
+	dirDgst, err := digests.Of(ctx, local.Directory)
 	if err != nil {
 		return nil, err
 	}
 	inputs := []string{"localRepo", dirDgst.String()}
 	if local.Upstream.Self() != nil {
 		// The same storage can carry different authority to complete its
-		// history or reopen its remote. Keep the exact source recipe.
-		upstreamDigest, err := local.Upstream.RecipeDigest(ctx)
+		// history or reopen its remote. Keep the exact source recipe, and what
+		// it holds: its provider of credentials can differ from run to run.
+		recipe, err := local.Upstream.RecipeDigest(ctx)
 		if err != nil {
 			return nil, err
 		}
-		inputs = append(inputs, "upstreamCapability", upstreamDigest.String())
+		upstream, err := digests.Of(ctx, local.Upstream)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, "upstreamCapability", recipe.String(), upstream.String())
 	}
 	return inputs, nil
 }
@@ -2426,19 +2448,8 @@ func (s *gitSchema) commit(ctx context.Context, parent dagql.ObjectResult[*core.
 		}
 		return s.selectCommit(ctx, parent, sha)
 	}
-	// A scoped repository lists its refs under remoteMu (see loadRefListing),
-	// and its Remote is not read here, where a concurrent selection may be
-	// loading it.
-	var remote *gitutil.Remote
-	if local, ok := parent.Self().Backend.(*core.LocalGitRepository); ok && local.Scoped {
-		var err error
-		if remote, err = loadRefListing(ctx, parent.Self(), args.ID); err != nil {
-			return inst, err
-		}
-	} else {
-		remote = parent.Self().Remote
-	}
-	ref, err := remote.Lookup(args.ID)
+	// The ID is a full SHA here, which names its commit without a listing.
+	ref, err := parent.Self().Remote.Lookup(args.ID)
 	if err != nil {
 		return inst, err
 	}
@@ -3043,6 +3054,31 @@ func gitTreeFollowsFromInputs(keepsGitDir bool, depth int, includeTags bool) boo
 	return !keepsGitDir || (depth > 0 && !includeTags)
 }
 
+// gitTreeIDMayDiffer reports whether a tree call written from id may be one
+// canonicalGitTreeArgs withdraws the declaration from
+// (dagql.FieldSpec.FollowsWithdrawn). The ID doesn't say whether the repository
+// keeps .git, so it is taken to: a call over one that doesn't has neither depth
+// nor includeTags left in its ID.
+func gitTreeIDMayDiffer(id *call.ID) bool {
+	discardGitDir, depth, includeTags := false, int64(1), false
+	for _, arg := range id.Args() {
+		switch value := arg.Value().(type) {
+		case *call.LiteralBool:
+			switch arg.Name() {
+			case "discardGitDir":
+				discardGitDir = value.Value()
+			case "includeTags":
+				includeTags = value.Value()
+			}
+		case *call.LiteralInt:
+			if arg.Name() == "depth" {
+				depth = value.Value()
+			}
+		}
+	}
+	return !gitTreeFollowsFromInputs(!discardGitDir, int(depth), includeTags)
+}
+
 func canonicalGitTreeArgs(req *dagql.CallRequest, repoDiscardsGitDir, discardGitDir bool, depth int, includeTags bool) {
 	if req.ResultCall != nil && !gitTreeFollowsFromInputs(!repoDiscardsGitDir && !discardGitDir, depth, includeTags) {
 		req.ResultCall.FollowsFromInputs = false
@@ -3185,37 +3221,13 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 	if repo.UpstreamRemote != nil {
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
-	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
+	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		backendInputs, err := repositoryBackendDigestInputs(ctx, digests, repo)
 		if err != nil {
-			return inst, err
+			return "", err
 		}
-		dgstInputs = append(dgstInputs, localInputs...)
-	}
-	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
-		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)
-		if remoteRepo.SSHAuthSocket.Self() != nil {
-			dgstInputs = append(dgstInputs, "sshAuthSock", string(remoteRepo.SSHAuthSocket.Self().Handle))
-		}
-		if remoteRepo.AuthToken.Self() != nil {
-			dgstInputs = append(dgstInputs, "authToken", string(remoteRepo.AuthToken.Self().Handle))
-		}
-		if remoteRepo.AuthProvider.Self() != nil {
-			scope, err := remoteRepo.AuthProvider.ContentPreferredDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "authProvider", scope.String())
-		}
-		if remoteRepo.AuthHeader.Self() != nil {
-			dgstInputs = append(dgstInputs, "authHeader", string(remoteRepo.AuthHeader.Self().Handle))
-		}
-	}
-	inst, err = inst.WithContentDigest(ctx, hashutil.HashStrings(dgstInputs...))
-	if err != nil {
-		return inst, err
-	}
-	return inst, nil
+		return hashutil.HashStrings(slices.Concat(dgstInputs, backendInputs)...), nil
+	})
 }
 
 type commitTreeArgs struct {

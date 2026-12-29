@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"testing"
@@ -13,8 +14,10 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call/callpbv1"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 )
 
@@ -50,7 +53,7 @@ func TestWorkspaceMadeAnotherWayMeetsEarlierReads(t *testing.T) {
 	}
 	identity := func(t *testing.T, ctx context.Context, ws dagql.ObjectResult[*core.Workspace]) string {
 		t.Helper()
-		id, ok, err := ws.Self().ContentIdentity(ctx)
+		id, ok, err := ws.Self().ContentIdentity(ctx, new(dagql.HeldDigests))
 		require.NoError(t, err)
 		require.True(t, ok)
 		return id.String()
@@ -134,18 +137,27 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	readA := read(t, a, traced, moved)
 	require.NoError(t, a.cache.Evaluate(traced, readA))
 	span.End()
-	var call string
+	// The span names the call's inputs too, as the Cloud keeps them: each by
+	// its V.
+	var call, key string
+	var inputValues []string
 	for _, ended := range recorder.Ended() {
 		if ended.Name() != "Workspace.directory" {
 			continue
 		}
 		for _, kv := range ended.Attributes() {
-			if string(kv.Key) == "dagger.io/dag.call" && kv.Value.AsString() != "" {
+			switch {
+			case string(kv.Key) == "dagger.io/dag.call" && kv.Value.AsString() != "":
 				call = kv.Value.AsString()
+			case string(kv.Key) == telemetryattrs.CacheCallKeyAttr:
+				key = kv.Value.AsString()
+			case string(kv.Key) == telemetryattrs.CacheStructuralInputsAttr:
+				inputValues = kv.Value.AsStringSlice()
 			}
 		}
 	}
 	require.NotEmpty(t, call, "A's read span carries its call")
+	require.Len(t, inputValues, 1, "the read's one input is its receiver")
 	var pb callpbv1.Call
 	require.NoError(t, pb.Decode(call))
 	// The read's entry is a directory another call made first, so the call's
@@ -176,12 +188,12 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 	require.NoError(t, a.cache.WithExportedValues(a1, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		bundle := exported.Bundle
 		// The read's call, as the Cloud sends one with the receiver it stores:
-		// its identity, the receiver named by its digest.
+		// its identity, the receiver named by its V.
 		movedNumber, ok := dagql.CacheResultNumber(moved)
 		require.True(t, ok)
 		var readRow, movedRow dagql.TransferOrdinal
-		for _, v := range bundle.Values {
-			switch v.SenderNumber {
+		for _, v := range bundle.Rows {
+			switch v.Number {
 			case readNumber:
 				readRow = v.Ordinal
 			case movedNumber:
@@ -190,18 +202,18 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		}
 		require.NotZero(t, readRow, "the read's entry is in the bundle")
 		require.NotZero(t, movedRow, "its receiver is in the bundle")
-		bundle.InputDigests = append(bundle.InputDigests, []string{pb.ReceiverDigest})
+		bundle.InputDigests = append(bundle.InputDigests, inputValues)
 		bundle.Calls = append(bundle.Calls, dagql.TransferredCall{
-			Value:  readRow,
-			Recipe: recipe,
+			Value: readRow,
+			// A span names the call's K where it isn't the recipe digest.
+			Key:    cmp.Or(digest.Digest(key), recipe),
 			Self:   self,
-			Field:  pb.Field,
 			Inputs: []int{len(bundle.InputDigests)},
 		})
 		require.Len(t, exported.Chains.Entries, 1, "the read's content is offered")
 		b.cache.SetPartContentSource(fileContentsTestSource{&testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}})
 		b1 := b.session(t, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 
 		// B makes the same workspace another way, its working directory
@@ -212,6 +224,69 @@ func TestWorkspaceMadeAnotherWayMeetsAnotherEnginesKeptRead(t *testing.T) {
 		require.True(t, read(t, b, b1, given).HitCache(), "B's read is A's, not made again")
 		return nil
 	}))
+}
+
+// directoryTestWorkspace is the workspace of the directory that has files, whose
+// content digest e has learned where content isn't "".
+func directoryTestWorkspace(t *testing.T, e *transferTestEngine, ctx context.Context, content digest.Digest, files ...dagql.Selector) dagql.ObjectResult[*core.Workspace] {
+	t.Helper()
+	var dir dagql.ObjectResult[*core.Directory]
+	require.NoError(t, e.dag.Select(ctx, e.dag.Root(), &dir, append([]dagql.Selector{{Field: "directory"}}, files...)...))
+	if content != "" {
+		require.NoError(t, e.cache.TeachContentDigest(ctx, dir, content))
+	}
+	var ws dagql.ObjectResult[*core.Workspace]
+	require.NoError(t, e.dag.Select(ctx, dir, &ws, dagql.Selector{Field: "asWorkspace"}))
+	return ws
+}
+
+func withTestFile(path string) dagql.Selector {
+	return dagql.Selector{Field: "withNewFile", Args: []dagql.NamedInput{
+		{Name: "path", Value: dagql.NewString(path)},
+		{Name: "contents", Value: dagql.NewString(path)},
+	}}
+}
+
+// Two engines make a workspace of one directory, and only one of them knows the
+// directory's content digest by then. The two are one value, down to the
+// address: the functions that take it share their results.
+func TestWorkspaceOfADirectoryIsOneValueWhateverIsKnownOfItsContent(t *testing.T) {
+	t.Parallel()
+	salt := transferTestSalt(t)
+	made := func(session string, content digest.Digest) (value digest.Digest, address string) {
+		e := newTransferTestEngine(t, salt)
+		ctx := e.session(t, session)
+		ws := directoryTestWorkspace(t, e, ctx, content, withTestFile("a.txt"))
+		value, err := dagql.ValueDigest(ctx, ws)
+		require.NoError(t, err)
+		return value, ws.Self().Address
+	}
+	value, address := made("early", "")
+	laterValue, laterAddress := made("later", digest.FromString("a directory with a.txt"))
+	require.Equal(t, value, laterValue)
+	require.Equal(t, address, laterAddress)
+}
+
+// Two directories made in two ways are two values, and so their workspaces have
+// two addresses. The workspaces of two that hold the same content still have one
+// content identity, as when an edit leaves a directory's files as they were.
+func TestWorkspacesOfEqualDirectoriesHaveOneContentIdentity(t *testing.T) {
+	t.Parallel()
+	salt, content := transferTestSalt(t), digest.FromString("a directory with a.txt")
+	made := func(session string, files ...dagql.Selector) (identity, address string) {
+		e := newTransferTestEngine(t, salt)
+		ctx := e.session(t, session)
+		ws := directoryTestWorkspace(t, e, ctx, content, files...)
+		frame, err := ws.ResultCall()
+		require.NoError(t, err)
+		require.NotEmpty(t, frame.ContentDigest())
+		return frame.ContentDigest().String(), ws.Self().Address
+	}
+	identity, address := made("one-way", withTestFile("a.txt"))
+	other, otherAddress := made("another-way", withTestFile("a.txt"), withTestFile("b.txt"),
+		dagql.Selector{Field: "withoutFile", Args: []dagql.NamedInput{{Name: "path", Value: dagql.NewString("b.txt")}}})
+	require.NotEqual(t, address, otherAddress)
+	require.Equal(t, identity, other)
 }
 
 // A workspace without a content identity, read from a client's host, keeps

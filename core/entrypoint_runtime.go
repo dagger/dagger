@@ -14,8 +14,8 @@ import (
 type entrypointRuntimeCallKey struct{}
 
 // ModuleEntrypointRuntime returns the container that the runtime member of mod's
-// entrypoint declares, built (Module._entrypointRuntime), for fnCall, a call of
-// mod whose resolver runs under ctx. The container is one for all the calls of
+// entrypoint declares, built (Query._moduleEntrypointRuntime), for fnCall, a call
+// of mod whose resolver runs under ctx. The container is one for all the calls of
 // the module's implementation, whichever session makes them.
 //
 // The entrypoint runs as mod itself: what it can read of mod beyond the
@@ -38,13 +38,18 @@ func ModuleEntrypointRuntime(
 	if err != nil {
 		return inst, err
 	}
+	scopedID, err := scoped.ID()
+	if err != nil {
+		return inst, fmt.Errorf("module entrypoint runtime: implementation ID: %w", err)
+	}
 	modID, err := mod.ID()
 	if err != nil {
 		return inst, fmt.Errorf("module entrypoint runtime: module ID: %w", err)
 	}
-	err = dag.Select(context.WithValue(ctx, entrypointRuntimeCallKey{}, fnCall), scoped, &inst, dagql.Selector{
-		Field: "_entrypointRuntime",
+	err = dag.Select(context.WithValue(ctx, entrypointRuntimeCallKey{}, fnCall), dag.Root(), &inst, dagql.Selector{
+		Field: "_moduleEntrypointRuntime",
 		Args: []dagql.NamedInput{
+			{Name: "implementation", Value: dagql.Opt(dagql.NewID[*Module](scopedID))},
 			{Name: "module", Value: dagql.Opt(dagql.NewID[*Module](modID))},
 		},
 	})
@@ -63,7 +68,7 @@ const (
 )
 
 // SetEntrypointRuntimeInputs puts into the cache identity of req, a selection
-// of Module._entrypointRuntime on the implementation-scoped mod, what else the
+// of Query._moduleEntrypointRuntime for the implementation of mod, what else the
 // runtime member of mod's entrypoint can depend on:
 //
 //   - The name mod is loaded under and the version its API is served at. The
@@ -113,7 +118,7 @@ func SetEntrypointRuntimeInputs(ctx context.Context, mod *Module, req *dagql.Cal
 
 // EvalEntrypointRuntime runs eval, which evaluates the runtime member of a
 // module's entrypoint as the function call it is given, for the resolver of
-// Module._entrypointRuntime running under ctx. Every session's calls of the
+// Query._moduleEntrypointRuntime running under ctx. Every session's calls of the
 // module get the container, as they get a function's cached result, so its
 // evaluation is run as a function's is (ModuleFunction.Call):
 //
@@ -122,6 +127,9 @@ func SetEntrypointRuntimeInputs(ctx context.Context, mod *Module, req *dagql.Cal
 //     rather than running on while other sessions wait for it.
 //   - The container requires what the evaluation borrowed of the session's
 //     resources.
+//   - It answers no other session when it computed over a mixed run
+//     (dagql.NoteOverMixedRun), and neither does the function call that the
+//     container was made for.
 //   - The container isn't reused when the evaluation asked the user something
 //     or read its owner's secret, and neither is the result of the function
 //     call that it was made for. A function that returns a container and read
@@ -147,5 +155,6 @@ func EvalEntrypointRuntime(
 	if borrowErr := fnCall.requireBorrowed(ctx); borrowErr != nil {
 		return ctr, false, borrowErr
 	}
+	fnCall.noteOverMixedRun(ctx)
 	return ctr, declared && err == nil, err
 }

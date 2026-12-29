@@ -101,6 +101,7 @@ func (id *ID) FilterTransferDigests() (*ID, error) {
 		if err != nil {
 			return nil, err
 		}
+		copy.setValueKey()
 		memo[id] = copy
 		delete(active, id)
 		return copy, nil

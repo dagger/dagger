@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,7 +26,7 @@ func mergeTestMovingStream(t *testing.T) (child, root ValueBundle) {
 	r := persistedListTestResult(t, ctx, a, srv, "moved-root", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{c}})
 	child = exportTestBundle(t, ctx, a, c)
 	root = exportTestBundle(t, ctx, a, r)
-	require.Len(t, root.Values, 2)
+	require.Len(t, root.Rows, 2)
 	return child, root
 }
 
@@ -40,7 +41,7 @@ func mergeTestMovingPayloadStream(t *testing.T) (child, root ValueBundle) {
 	transferTestDependency(a, ctx, r, c)
 	child = exportTestBundle(t, ctx, a, c)
 	root = exportTestBundle(t, ctx, a, r)
-	require.Len(t, root.Values, 2)
+	require.Len(t, root.Rows, 2)
 	return child, root
 }
 
@@ -85,7 +86,7 @@ func mergeTestStream(t *testing.T, setup func(*Cache), bundles ...ValueBundle) [
 		setup(c)
 	}
 	for _, bundle := range bundles {
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 		require.True(t, reply.Committed)
 	}
@@ -160,7 +161,7 @@ func TestMergeValuesDecodesAMovedPayloadOnce(t *testing.T) {
 	// Not parallel: the codec's step hook is the package's.
 	child, root := mergeTestMovingPayloadStream(t)
 	ctx, c, _ := transferTestCache(t)
-	_, err := c.MergeValues(ctx, cloudCacheID, child)
+	_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(child))
 	require.NoError(t, err)
 	var mu sync.Mutex
 	visits := 0
@@ -180,7 +181,7 @@ func TestMergeValuesDecodesAMovedPayloadOnce(t *testing.T) {
 		}
 	}
 	c.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	reply, err := c.MergeValues(ctx, cloudCacheID, root)
+	reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(root))
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 	require.Len(t, moved, 1, "the root's reference moves")
@@ -188,176 +189,6 @@ func TestMergeValuesDecodesAMovedPayloadOnce(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, 1, visits, "the root's payload is visited once")
-}
-
-// A Cloud merge whose early decision no longer holds at its commit: between
-// the root's preparation and its commit, another engine's exports land, the
-// root's child among them as an entry of its own, so the commit relocates
-// the root under the lock. The root is stored, and measured, at the numbers
-// it is installed at.
-func TestCloudMergeRelocatesUnderTheLockWhatAnotherExportMoved(t *testing.T) {
-	t.Parallel()
-	child, root := mergeTestMovingPayloadStream(t)
-	others := mergeTestManyRoots(t, 9)
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	storedTestHoldWhole(cloud)
-	var under []uint64
-	cloud.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	p, err := cloud.PrepareValueMerge(ctx, "cache-a", root)
-	require.NoError(t, err)
-	require.Empty(t, under)
-
-	// The other engine's exports take numbers past the root's own, so that
-	// the child's entry has a number of more digits than the one the
-	// preparation gave it.
-	reply, err := cloud.MergeValues(ctx, "cache-b", others)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	reply, err = cloud.MergeValues(ctx, "cache-b", child)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.Len(t, reply.Values, 1)
-	childNumber := reply.Values[0].Number
-
-	reply, err = cloud.CommitValueMerge(ctx, p)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.NotEmpty(t, under, "the root is relocated under the lock")
-	var rootNumber uint64
-	for _, value := range reply.Values {
-		if value.Number != childNumber {
-			rootNumber = value.Number
-		}
-	}
-	require.NotZero(t, rootNumber)
-	cloud.egraphMu.RLock()
-	res := cloud.resultsByID[sharedResultID(rootNumber)]
-	require.NotNil(t, res)
-	require.NotNil(t, res.persistedEnvelope)
-	installed := PersistedRecord{ResultID: rootNumber, Envelope: *res.persistedEnvelope, Call: res.loadResultCall()}
-	measured := res.storedRecordBytes
-	cloud.egraphMu.RUnlock()
-	var payload transferTestValue
-	require.NoError(t, json.Unmarshal(installed.Envelope.ObjectJSON, &payload))
-	require.Equal(t, childNumber, payload.Child, "the root's payload names the child's entry")
-	require.Equal(t, encodedRecordBytes(installed), measured, "the record's size is the stored record's")
-}
-
-// The Cloud relocates before its commit's lock a record its preparation
-// couldn't, a list whose two items, the retired and the current value of one
-// recipe, land on the one entry the Cloud holds for it, and measures the
-// list there, at the numbers it is installed at: here numbers of fewer
-// digits than the ones the preparation gave its items.
-func TestCloudMeasuresARecordRelocatedBeforeTheLock(t *testing.T) {
-	t.Parallel()
-	ctx, a, srv := transferTestCache(t)
-	old := persistedListTestResult(t, ctx, a, srv, "measured-recipe", String("old"))
-	mergeTestExpire(a, old.cacheSharedResult())
-	frame := old.cacheSharedResult().loadResultCall().clone()
-	fresh, err := a.GetOrInitCall(ctx, "measured-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
-		return NewResultForCall(String("fresh"), frame)
-	})
-	require.NoError(t, err)
-	root := persistedListTestResult(t, ctx, a, srv, "measured-both-values", DynamicResultArrayOutput{Elem: String(""), Values: []AnyResult{old, fresh}})
-	freshBundle := exportTestBundle(t, ctx, a, fresh)
-	bundle := exportTestBundle(t, ctx, a, root)
-	require.Len(t, bundle.Values, 3)
-	rootOrdinal := mergeTestOrdinalOf(t, bundle, root.cacheSharedResult())
-	others := mergeTestManyRoots(t, 99)
-
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
-	storedTestHoldWhole(cloud)
-	reply, err := cloud.MergeValues(cctx, "cache-a", freshBundle)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.Len(t, reply.Values, 1)
-	freshNumber := reply.Values[0].Number
-	reply, err = cloud.MergeValues(cctx, "cache-b", others)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-
-	var under []uint64
-	cloud.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	reply, err = cloud.MergeValues(cctx, "cache-a", bundle)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.Empty(t, under, "nothing is relocated under the lock")
-	rootNumber := mergeTestValueOf(t, reply, rootOrdinal).Number
-	cloud.egraphMu.RLock()
-	res := cloud.resultsByID[sharedResultID(rootNumber)]
-	require.NotNil(t, res)
-	require.NotNil(t, res.persistedEnvelope)
-	installed := PersistedRecord{ResultID: rootNumber, Envelope: *res.persistedEnvelope, Call: res.loadResultCall()}
-	measured := res.storedRecordBytes
-	cloud.egraphMu.RUnlock()
-	require.Len(t, installed.Envelope.Items, 2)
-	for _, item := range installed.Envelope.Items {
-		require.Equal(t, freshNumber, item.ResultID, "each item names the recipe's entry")
-	}
-	require.Equal(t, encodedRecordBytes(installed), measured, "the record's size is the stored record's")
-	require.NoError(t, a.ReleaseSession(ctx, "measured-session"))
-}
-
-// The Cloud prepares an engine's export as an engine prepares a merge from
-// the Cloud: a record whose references move is relocated to the numbers it
-// is installed at in the one visit of its payload, and that visit reads the
-// decode the record's validation made. Nothing relocates it again before the
-// commit or under the graph lock, and the Cloud measures the record it
-// stores.
-func TestCloudMergeVisitsAMovedPayloadOnce(t *testing.T) {
-	// Not parallel: the codec's step hook is the package's.
-	child, root := mergeTestMovingPayloadStream(t)
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	storedTestHoldWhole(cloud)
-	reply, err := cloud.MergeValues(ctx, "cache-a", child)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.Len(t, reply.Values, 1)
-	childNumber := reply.Values[0].Number
-
-	var mu sync.Mutex
-	memos := map[string][]*PayloadMemo{}
-	steps := func(step string, v PersistedPayloadVisit) {
-		if !bytes.Contains(v.Payload, []byte("moved-payload-root")) {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		memos[step] = append(memos[step], v.Memo)
-	}
-	transferTestCodecSteps.Store(&steps)
-	defer transferTestCodecSteps.Store(nil)
-	var under []uint64
-	cloud.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	reply, err = cloud.MergeValues(ctx, "cache-a", root)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.Empty(t, under, "nothing is relocated under the lock")
-	mu.Lock()
-	require.Len(t, memos["validate"], 1)
-	require.Len(t, memos["visit"], 1, "the root's payload is visited once")
-	require.NotNil(t, memos["visit"][0])
-	require.Same(t, memos["validate"][0], memos["visit"][0], "the visit reads the validation's decode")
-	mu.Unlock()
-
-	var rootNumber uint64
-	for _, value := range reply.Values {
-		if value.Number != childNumber {
-			rootNumber = value.Number
-		}
-	}
-	require.NotZero(t, rootNumber)
-	cloud.egraphMu.RLock()
-	res := cloud.resultsByID[sharedResultID(rootNumber)]
-	require.NotNil(t, res)
-	require.NotNil(t, res.persistedEnvelope)
-	installed := PersistedRecord{ResultID: rootNumber, Envelope: *res.persistedEnvelope, Call: res.loadResultCall()}
-	measured := res.storedRecordBytes
-	cloud.egraphMu.RUnlock()
-	var payload transferTestValue
-	require.NoError(t, json.Unmarshal(installed.Envelope.ObjectJSON, &payload))
-	require.Equal(t, childNumber, payload.Child, "the root's payload names the child's entry")
-	require.Equal(t, encodedRecordBytes(installed), measured, "the record's size is the stored record's")
 }
 
 // A merge renumbers its records as it is prepared, outside its caller's
@@ -368,7 +199,7 @@ func TestPreparedMergeRelocatesBeforeItsCommit(t *testing.T) {
 	t.Parallel()
 	child, root := mergeTestMovingStream(t)
 	ctx, c, _ := transferTestCache(t)
-	_, err := c.MergeValues(ctx, cloudCacheID, child)
+	_, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(child))
 	require.NoError(t, err)
 	committing := false
 	var relocatedWhileCommitting []bool
@@ -379,7 +210,7 @@ func TestPreparedMergeRelocatesBeforeItsCommit(t *testing.T) {
 		}
 	}
 	c.testRelocatedUnderLock = func(ordinal uint64) { under = append(under, ordinal) }
-	p, err := c.PrepareValueMerge(ctx, cloudCacheID, root)
+	p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(root))
 	require.NoError(t, err)
 	committing = true
 	reply, err := c.CommitValueMerge(ctx, p)
@@ -394,9 +225,9 @@ func TestPreparedMergeRelocatesBeforeItsCommit(t *testing.T) {
 // Requires egraphMu.
 func mergeTestEntryNames(c *Cache) map[uint64]string {
 	names := make(map[uint64]string, len(c.resultsByID))
-	for id, res := range c.resultsByID {
-		keys := make([]string, 0, len(res.recipeKeys))
-		for _, key := range res.recipeKeys {
+	for id := range c.resultsByID {
+		var keys []string
+		for _, key := range c.currentKeysLocked(id) {
 			keys = append(keys, key.String())
 		}
 		slices.Sort(keys)
@@ -472,7 +303,7 @@ func TestRestoreValuesOvertakenAsPreparedLandsTheSame(t *testing.T) {
 	keptBundle := exportTestBundle(t, sctx, source, kept)
 	sharedBundle := exportTestBundle(t, sctx, source, shared)
 	rootBundle := exportTestBundle(t, sctx, source, root)
-	require.Len(t, rootBundle.Values, 3)
+	require.Len(t, rootBundle.Rows, 3)
 
 	type landing struct {
 		state []string
@@ -485,7 +316,7 @@ func TestRestoreValuesOvertakenAsPreparedLandsTheSame(t *testing.T) {
 		var under atomic.Int64
 		c.testRelocatedUnderLock = func(uint64) { under.Add(1) }
 		restore := func(bundle ValueBundle) MergeReply {
-			reply, err := c.RestoreValues(ctx, bundle, nil, "")
+			reply, err := c.RestoreValues(ctx, protocoltest.Download(bundle), nil, "")
 			require.NoError(t, err)
 			require.True(t, reply.Committed)
 			t.Cleanup(func() { require.NoError(t, reply.Release(context.Background())) })
@@ -509,7 +340,7 @@ func TestRestoreValuesOvertakenAsPreparedLandsTheSame(t *testing.T) {
 			c.testRecordPayloadPreparing = nil
 			require.True(t, overtaken.Load())
 		case "overtaken before its commit":
-			p, err := c.PrepareValueMerge(ctx, cloudCacheID, rootBundle)
+			p, err := c.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(rootBundle))
 			require.NoError(t, err)
 			p.restore, p.hold = true, true
 			restore(sharedBundle)

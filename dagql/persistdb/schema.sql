@@ -3,21 +3,6 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
 
--- save_log names the units each save wrote or deleted, for a reader process
--- that follows the store while another process writes it. A save writes it,
--- in its own transaction, only while a follower is attached
--- (Cache.AttachFollower), so it is empty otherwise. seq is the save's number
--- (meta's save_seq), kind says what id and key name (persistdb.SaveLog*), and
--- gone is 1 for a unit the save deleted, 0 for one it wrote.
-CREATE TABLE IF NOT EXISTS save_log (
-    seq INTEGER NOT NULL,
-    kind INTEGER NOT NULL,
-    id INTEGER NOT NULL,
-    key TEXT NOT NULL DEFAULT '',
-    gone INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(seq, kind, id, key)
-) STRICT, WITHOUT ROWID;
-
 -- results are each entry's own fields. Its record, which is most of its
 -- bytes and changes rarely, is in result_records, so that a save writing a
 -- change of the entry's fields, such as its last use, leaves its record as it
@@ -27,7 +12,7 @@ CREATE TABLE IF NOT EXISTS results (
     output_effect_ids_json TEXT NOT NULL DEFAULT '[]',
     expires_at_unix INTEGER NOT NULL DEFAULT 0,
     replacements INTEGER NOT NULL DEFAULT 0,
-    indexed INTEGER NOT NULL DEFAULT 0,
+
     cloud_holding_number INTEGER NOT NULL DEFAULT 0,
     cloud_holding_stored INTEGER NOT NULL DEFAULT 0,
     cloud_holding_expires_at_unix INTEGER NOT NULL DEFAULT 0,
@@ -35,7 +20,16 @@ CREATE TABLE IF NOT EXISTS results (
     last_used_at_unix_nano INTEGER NOT NULL,
     record_type TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
-    change_stamp INTEGER NOT NULL DEFAULT 0
+
+    -- value is the entry's value digest where it isn't its recipe's.
+    value TEXT NOT NULL DEFAULT '',
+    -- postings are the digests that find the entry and that its class doesn't
+    -- say all of, or that find it before any other.
+    postings TEXT NOT NULL DEFAULT '',
+    -- run_state is what the entry holds of a run, and run_term the term of
+    -- the call that made its value: both 0 but for a call that can differ.
+    run_state INTEGER NOT NULL DEFAULT 0,
+    run_term INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS result_records (
@@ -62,6 +56,9 @@ CREATE TABLE IF NOT EXISTS terms (
     self_digest TEXT NOT NULL,
     term_digest TEXT NOT NULL,
     output_eq_class_id INTEGER NOT NULL,
+    -- can_differ marks the term of a call that can differ, whose output equal
+    -- inputs don't join to another's.
+    can_differ INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(output_eq_class_id) REFERENCES eq_classes(id) ON DELETE CASCADE
 ) STRICT;
 
@@ -89,50 +86,6 @@ CREATE TABLE IF NOT EXISTS result_deps (
     PRIMARY KEY(parent_result_id, dep_result_id),
     FOREIGN KEY(parent_result_id) REFERENCES results(id) ON DELETE CASCADE,
     FOREIGN KEY(dep_result_id) REFERENCES results(id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- result_calls are, on the Cloud, the calls engines reported returning an
--- entry other than their own: each call's identity as JSON, by request digest,
--- and when a span last reported it, in Unix nanoseconds.
--- A store from before the table has none, as no cache kept any.
-CREATE TABLE IF NOT EXISTS result_calls (
-    result_id INTEGER NOT NULL,
-    request_digest TEXT NOT NULL,
-    call TEXT NOT NULL,
-    reported INTEGER NOT NULL,
-    PRIMARY KEY(result_id, request_digest),
-    FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- result_reads are, on the Cloud, what the calls that returned an entry read
--- (the read records of module functions' calls): one row for each record, by
--- its key, which is a digest of the record. inputs is empty for the records of
--- the calls that made the entry; for a call that returned it, it names what the
--- record reads for, and reported is when a span last reported it, in Unix
--- nanoseconds. reads is the record as compressed JSON, and plan_digest the plan
--- it read by (read_plans).
-CREATE TABLE IF NOT EXISTS result_reads (
-    result_id INTEGER NOT NULL,
-    inputs TEXT NOT NULL,
-    read_key TEXT NOT NULL,
-    plan_digest TEXT NOT NULL,
-    reads BLOB NOT NULL,
-    reported INTEGER NOT NULL,
-    PRIMARY KEY(result_id, inputs, read_key),
-    FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- result_taught are, on the Cloud, the content digests holdings' spans taught
--- an entry, in the order they were taught, and whether the entry's frame had
--- taken each when it was saved. A store from before the table has none, as
--- no cache kept any.
-CREATE TABLE IF NOT EXISTS result_taught (
-    result_id INTEGER NOT NULL,
-    position INTEGER NOT NULL,
-    digest TEXT NOT NULL,
-    given INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(result_id, position),
-    FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS persisted_edges (

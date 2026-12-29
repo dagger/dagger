@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/xxh3"
 	"golang.org/x/sys/unix"
+	"gotest.tools/v3/golden"
 )
 
 // fixture builds a tree with what a cache volume holds: many small files,
@@ -1209,6 +1210,49 @@ func TestManifest(t *testing.T) {
 	}
 	_, err = ParseManifest([]byte("not a manifest"))
 	require.Error(t, err)
+}
+
+// Engines of different releases share cache volumes, so a manifest that one
+// release writes is read by another. The sample holds what is written before
+// compression, so that a new compressor leaves it as it is.
+func TestManifestWireSample(t *testing.T) {
+	t.Parallel()
+	const changed = `The volume copy manifest's wire form changed, or the sample did. Engines of different releases share cache volumes, and one reads what another wrote.
+Raise volumecopy.FormatVersion, and write the sample again with "go test ./engine/volumecopy -run TestManifestWireSample -update".`
+	// Every field has a value of its own, so that fields that trade places
+	// show.
+	m := &Manifest{
+		Name:    "a volume",
+		Objects: []Object{{Digest: digest.FromString("one"), Size: 1000}, {Digest: digest.FromString("two"), Size: 2000}},
+		Packs: []Pack{
+			{Object: 0, Off: 1, Size: 600, Raw: 5000, Sum: sha256.Sum256([]byte("pack"))},
+			{Object: 1, Off: 2, Size: 700, Raw: 900, Sum: sha256.Sum256([]byte("other pack"))},
+		},
+		Entries: []Entry{
+			{Path: "", Kind: KindDir, Mode: 0o755, UID: 1, GID: 2, Mtime: 5},
+			{Path: "a", Kind: KindDir, Mode: 0o555, UID: 3, GID: 4, Mtime: -7, Xattrs: []Xattr{{Name: "user.x", Value: []byte("v")}}},
+			{Path: "a/big", Kind: KindFile, Mode: 0o644, UID: 5, GID: 6, Mtime: 8, Size: 600, Hash: [16]byte{1, 2, 3}, Extents: []Extent{{Pack: 0, Off: 10, Len: 200}, {Pack: 1, Off: 20, Len: 400}}},
+			{Path: "a/empty", Kind: KindFile, Mode: 0o4755, UID: 7, GID: 9, Mtime: 11, Extents: []Extent{}},
+			{Path: "a/link", Kind: KindSymlink, Mode: 0o777, UID: 12, GID: 13, Mtime: 14, Target: "../b"},
+			{Path: "a/same", Kind: KindHardlink, Mode: 0o600, UID: 15, GID: 16, Mtime: 17, Target: "a/big"},
+		},
+	}
+	golden.AssertBytes(t, m.encode(), "manifest.dvcm", changed)
+
+	// An object holds the manifest as one zstd frame, whichever compressor
+	// wrote it.
+	dec, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+	defer dec.Close()
+	raw, err := dec.DecodeAll(m.Marshal(), nil)
+	require.NoError(t, err, changed)
+	require.Equal(t, golden.Get(t, "manifest.dvcm"), raw, changed)
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	require.NoError(t, err)
+	defer enc.Close()
+	got, err := ParseManifest(enc.EncodeAll(golden.Get(t, "manifest.dvcm"), nil))
+	require.NoError(t, err, changed)
+	require.Equal(t, m, got, changed)
 }
 
 // A save that ends well has counted, in its Progress, what its stats say.

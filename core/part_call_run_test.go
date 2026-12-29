@@ -12,6 +12,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -67,20 +68,7 @@ func installCallRunChain(t *testing.T, srv *dagql.Server, store *testutil.Store,
 	dagql.Fields[*Directory]{
 		dagql.NodeFunc("callRunCopy", func(ctx context.Context, parent dagql.ObjectResult[*Directory], args callRunCopyArgs) (dagql.ObjectResult[*Directory], error) {
 			runs.copy.Add(1)
-			src, err := args.Source.Load(ctx, srv)
-			if err != nil {
-				return dagql.ObjectResult[*Directory]{}, err
-			}
-			dir := &Directory{
-				Platform: parent.Self().Platform,
-				Lazy:     &DirectoryWithDirectoryLazy{LazyState: NewLazyState(), Parent: parent, DestDir: "/", Source: src},
-				Dir:      new(LazyAccessor[string, *Directory]),
-				Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
-			}
-			if parentDir, ok := parent.Self().Dir.Peek(); ok {
-				dir.SetPath(parentDir)
-			}
-			return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
+			return lazyCopy(ctx, srv, parent, args)
 		}).IsPersistable(),
 	}.Install(srv)
 
@@ -101,6 +89,25 @@ func installCallRunChain(t *testing.T, srv *dagql.Server, store *testutil.Store,
 	}
 	dagql.Fields[*Directory]{file}.Install(srv)
 	return runs
+}
+
+// lazyCopy returns parent with the source of args copied over it, which is done
+// when it is evaluated.
+func lazyCopy(ctx context.Context, srv *dagql.Server, parent dagql.ObjectResult[*Directory], args callRunCopyArgs) (dagql.ObjectResult[*Directory], error) {
+	src, err := args.Source.Load(ctx, srv)
+	if err != nil {
+		return dagql.ObjectResult[*Directory]{}, err
+	}
+	dir := &Directory{
+		Platform: parent.Self().Platform,
+		Lazy:     &DirectoryWithDirectoryLazy{LazyState: NewLazyState(), Parent: parent, DestDir: "/", Source: src},
+		Dir:      new(LazyAccessor[string, *Directory]),
+		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+	}
+	if parentDir, ok := parent.Self().Dir.Peek(); ok {
+		dir.SetPath(parentDir)
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
 }
 
 // callRunB is engine B, where a File's chain was merged and the layers of
@@ -157,7 +164,7 @@ func withCallRunChainOnB(t *testing.T, levels int, fileReplayable bool, check fu
 		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 		provider.BeforeRead = func(context.Context, ocispec.Descriptor) error { return errPartInjectedProvider }
 		b.SetPartContentSource(partTestContentSource{provider})
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		require.Len(t, reply.Imported(), 2, "the head and the file are merged")
 		cb := &callRunB{ctx: bctx, cache: b, runs: bRuns, provider: provider}

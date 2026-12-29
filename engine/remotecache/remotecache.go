@@ -113,7 +113,8 @@ func (e *RefusedError) Unwrap() error { return e.Err }
 // Adapter is the engine's side of the service's requests: its cache
 // operations by entry number, and the renewal mailbox.
 type Adapter interface {
-	// CacheIdentity returns the engine cache's identity and generation.
+	// CacheIdentity returns the engine cache's identity, "<id>@<pool>"
+	// (dagql.Pool), and its generation.
 	CacheIdentity() (cacheID string, generation uint64)
 	// ImageEntries returns the numbers of the cache's entries its engine
 	// image ships, sorted (protocol.Hello's Image).
@@ -128,7 +129,7 @@ type Adapter interface {
 	// the service's request ID, for logs. known are the rows the service
 	// merged over this connection: the rows a committed merge lands on join
 	// them, since the service holds the records it sent.
-	Merge(ctx context.Context, id uint64, req protocol.Merge, known *dagql.KnownRows) (protocol.Merged, error)
+	Merge(ctx context.Context, id uint64, req protocol.Merge[dagql.PersistedRecord], known *dagql.KnownRows) (protocol.Merged, error)
 	// OfferParts places offered parts on the cache's entries by number.
 	OfferParts(ctx context.Context, req protocol.Offer) (protocol.Offered, error)
 	// TakeRenewalRequest waits for the next read that needs fresh download

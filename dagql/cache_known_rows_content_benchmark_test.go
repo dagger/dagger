@@ -16,8 +16,7 @@ import (
 // closure the Cloud already has, the shape of a stopping engine's content
 // export: a chain of known rows from the root down to the part's row, each
 // with a known side subtree nothing in the export needs. It reports the
-// rows and bytes the bundle carries, the capture's time, and the Cloud
-// commit's hold of the graph lock merging it.
+// rows and bytes the bundle carries, and the capture's time.
 func BenchmarkContentExportHeldSubtrees(b *testing.B) {
 	for _, shape := range []struct{ chain, side int }{{10, 100}, {50, 200}} {
 		b.Run(fmt.Sprintf("chain%d/side%d", shape.chain, shape.side), func(b *testing.B) {
@@ -56,23 +55,13 @@ func BenchmarkContentExportHeldSubtrees(b *testing.B) {
 				above, part = link, link
 			}
 			known := NewKnownRows()
-			var first ValueBundle
 			require.NoError(b, engine.WithExportedValues(ectx, ValueSelection{Roots: []AnyResult{root}, Known: known}, config.RefConfig{}, func(_ context.Context, v *ExportedValues) error {
-				first = v.Bundle
 				known.Merged(v.Rows)
 				return nil
 			}))
-			cctx := cacheTestContext(context.Background())
-			cloud, err := NewCache(cctx, "", nil, nil, WithBlobStore())
-			require.NoError(b, err)
-			b.Cleanup(func() { require.NoError(b, cloud.CloseDiscardingPersistence()) })
-			_, err = cloud.MergeValues(cctx, "engine", first)
-			require.NoError(b, err)
-			storedTestCompress(cloud)
-
 			selection := ValueSelection{Roots: []AnyResult{root}, Outputs: []SelectedValueOutput{{Result: part, Address: PersistedPartAddress{Part: "snapshot"}}}, Known: known}
 			var rows, bytes int
-			var capture, hold time.Duration
+			var capture time.Duration
 			b.ResetTimer()
 			for range b.N {
 				var bundle ValueBundle
@@ -84,19 +73,12 @@ func BenchmarkContentExportHeldSubtrees(b *testing.B) {
 				capture += time.Since(start)
 				raw, err := json.Marshal(bundle)
 				require.NoError(b, err)
-				rows, bytes = len(bundle.Values), len(raw)
-				p, err := cloud.PrepareValueMerge(cctx, "engine", bundle)
-				require.NoError(b, err)
-				reply, err := cloud.CommitValueMerge(cctx, p)
-				require.NoError(b, err)
-				require.True(b, reply.Committed)
-				hold += reply.CommitHold
+				rows, bytes = len(bundle.Rows), len(raw)
 			}
 			per := func(d time.Duration) float64 { return float64(d) / float64(b.N) }
 			b.ReportMetric(float64(rows), "rows")
 			b.ReportMetric(float64(bytes), "bundle-bytes")
 			b.ReportMetric(per(capture)/1e6, "capture-ms/op")
-			b.ReportMetric(per(hold)/1e6, "hold-ms/op")
 		})
 	}
 }

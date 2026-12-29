@@ -1,6 +1,7 @@
-package protocol
+package protocol_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -8,13 +9,14 @@ import (
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/snapshots"
 )
 
 // sharedLayersMerge is a merge shaped as test-base's large placement merges
 // are: 2,000 outputs, each a chain of 30 base layers its closure shares and
 // one of its own, with a download address for every layer.
-func sharedLayersMerge() Merge {
+func sharedLayersMerge() protocol.Merge[dagql.PersistedRecord] {
 	layer := func(name string) snapshots.ExportLayer {
 		return snapshots.ExportLayer{
 			Descriptor: ocispecs.Descriptor{
@@ -33,9 +35,9 @@ func sharedLayersMerge() Merge {
 	for i := range 30 {
 		base = append(base, layer(fmt.Sprint("base-", i)))
 	}
-	bundle := dagql.ValueBundle{Version: 9, Roots: []dagql.TransferredRoot{{Ordinal: 1}}}
+	bundle := dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 1}}}
 	for i := range 2000 {
-		bundle.Values = append(bundle.Values, dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i + 1), SenderNumber: uint64(i + 1)})
+		bundle.Rows = append(bundle.Rows, dagql.TransferredValue{Ordinal: dagql.TransferOrdinal(i + 1), Number: uint64(i + 1)})
 		layers := append(append([]snapshots.ExportLayer{}, base...), layer(fmt.Sprint("own-", i)))
 		chain := &dagql.OfferedChain{Layers: layers, RenewalKey: fmt.Sprintf("%d/fs", i+1), Addresses: map[digest.Digest]dagql.BlobAddress{}}
 		for _, l := range layers {
@@ -45,17 +47,17 @@ func sharedLayersMerge() Merge {
 			Ordinal: dagql.TransferOrdinal(i + 1),
 			Address: dagql.PersistedPartAddress{Part: "fs"},
 			State:   "completed",
-			Value:   &dagql.SnapshotValue{Kind: "directory"},
+			Value:   &protocol.PartValue{Kind: "directory", Record: json.RawMessage(`{"path":"/"}`)},
 			Chain:   chain,
 			Owner:   &dagql.PersistedOfferOwner{},
 		})
 	}
-	return Merge{Bundle: bundle}
+	return protocol.Merge[dagql.PersistedRecord]{Bundle: bundle}
 }
 
 func BenchmarkMergeSharedLayers(b *testing.B) {
 	merge := sharedLayersMerge()
-	env, err := NewEnvelope(1, 0, TypeMerge, merge)
+	env, err := protocol.NewEnvelope(1, 0, protocol.TypeMerge, merge)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -63,7 +65,7 @@ func BenchmarkMergeSharedLayers(b *testing.B) {
 		b.ReportAllocs()
 		b.ReportMetric(float64(len(env.Body)), "bytes/msg")
 		for b.Loop() {
-			if _, err := NewEnvelope(1, 0, TypeMerge, merge); err != nil {
+			if _, err := protocol.NewEnvelope(1, 0, protocol.TypeMerge, merge); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -71,7 +73,7 @@ func BenchmarkMergeSharedLayers(b *testing.B) {
 	b.Run("message", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := EncodeEnvelope(1, 0, TypeMerge, merge); err != nil {
+			if _, err := protocol.EncodeEnvelope(1, 0, protocol.TypeMerge, merge); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -79,12 +81,12 @@ func BenchmarkMergeSharedLayers(b *testing.B) {
 	b.Run("decode", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			var got Merge
+			var got protocol.Merge[dagql.PersistedRecord]
 			if err := env.Decode(&got); err != nil {
 				b.Fatal(err)
 			}
 			// As the engine's merge resolves it.
-			if err := dagql.ResolveChainPrefixes(&got.Bundle); err != nil {
+			if err := protocol.ResolveChainPrefixes(&got.Bundle); err != nil {
 				b.Fatal(err)
 			}
 		}

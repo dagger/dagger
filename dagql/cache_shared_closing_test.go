@@ -19,8 +19,8 @@ func (f *cacheTestShare) scopedCtx(session string) (context.Context, *engine.Cli
 // A run whose producer's session is closing takes no more joins: the work that
 // needs the session stops, so a call that joined it would wait for a run that
 // is likely to fail. A call of another session that arrives then runs its call,
-// and that run takes the closing run's recipe digest, so that the calls that
-// come after join it: the closing run keeps it from no live one.
+// and that run takes the closing run's key, so that the calls that come after
+// join it: the closing run keeps it from no live one.
 func TestCacheCrossSessionRunOfAClosingProducerTakesNoJoins(t *testing.T) {
 	t.Parallel()
 
@@ -42,13 +42,13 @@ func TestCacheCrossSessionRunOfAClosingProducerTakesNoJoins(t *testing.T) {
 	second.awaitStarted(t)
 	assert.Equal(t, uint64(0), f.cache.SharedCallStats().Joins, "B did not join the closing run")
 	assert.Equal(t, 1, f.cache.SharedCallStats().Running, "B's run is the one that takes joins")
-	// The recipe digest itself: a call joins by it, and would find the closing
-	// run under it otherwise.
+	// The key itself: a call joins by it, and would find the closing run under it
+	// otherwise.
 	runB := f.run("b")
 	f.cache.callsMu.Lock()
-	recipeHolder, indexed := f.cache.sharedRunsByRecipe[runB.sharedRecipe], f.cache.sharedRunIndexedLocked(runB)
+	keyHolder, indexed := f.cache.sharedRunsByKey[runB.sharedKey], f.cache.sharedRunIndexedLocked(runB)
 	f.cache.callsMu.Unlock()
-	assert.Assert(t, recipeHolder == runB, "B's run took the recipe digest of the closing run")
+	assert.Assert(t, keyHolder == runB, "B's run took the key of the closing run")
 	assert.Assert(t, indexed, "B's run takes joins")
 
 	// C arrives while both runs go on: it joins B's run, not A's.
@@ -66,8 +66,8 @@ func TestCacheCrossSessionRunOfAClosingProducerTakesNoJoins(t *testing.T) {
 	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Joins)
 	producer.release()
 	assert.NilError(t, f.receive(aDone, "A's call").err)
-	recipes, selves := f.sharedRuns()
-	assert.Equal(t, 0, recipes+selves, "both indexes drain")
+	keys, selves := f.sharedRuns()
+	assert.Equal(t, 0, keys+selves, "both indexes drain")
 	f.releaseSessions("a", "b", "c")
 }
 
@@ -101,26 +101,26 @@ func TestCacheCrossSessionCallJoinsTheLiveRunByTermNotAClosingOne(t *testing.T) 
 	assert.Equal(t, 2, cacheTestShareInt(t, c.res))
 	producer.release()
 	assert.NilError(t, f.receive(aDone, "A's call").err)
-	recipes, selves := f.sharedRuns()
-	assert.Equal(t, 0, recipes+selves, "both indexes drain")
+	keys, selves := f.sharedRuns()
+	assert.Equal(t, 0, keys+selves, "both indexes drain")
 	f.releaseSessions("a", "b", "c")
 }
 
 // A call that checked a run before its producer's session began closing does
 // not join it after: a closing run takes no more joins, whether the call found
-// the run by its recipe digest or by its self digest, and whether or not a live
-// run has taken its place.
+// the run by its key or by its self digest, and whether or not a live run has
+// taken its place.
 func TestCacheCrossSessionCallDoesNotJoinARunThatBeganClosingAfterItWasChecked(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// byRecipe is whether the call's recipe digest is the run's, and not only
-		// its self digest.
-		byRecipe bool
+		// byKey is whether the call's key is the run's, and not only its self
+		// digest.
+		byKey bool
 	}{
-		{name: "found by its recipe digest", byRecipe: true},
-		{name: "found by its self digest", byRecipe: false},
+		{name: "found by its key", byKey: true},
+		{name: "found by its self digest", byKey: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -130,7 +130,7 @@ func TestCacheCrossSessionCallDoesNotJoinARunThatBeganClosingAfterItWasChecked(t
 			producer := newCacheTestGate(t)
 			aReq := f.requestOn("a", f.receiverOf("a", "xclosingchecked-content"))
 			cReq := f.requestOn("c", f.receiverOf("c", "xclosingchecked-content"))
-			if tc.byRecipe {
+			if tc.byKey {
 				aReq, cReq = f.request("a"), f.request("c")
 			}
 			aDone := f.call(aCtx, "a", aReq, f.gated(producer, aReq, 1, nil))
@@ -140,16 +140,16 @@ func TestCacheCrossSessionCallDoesNotJoinARunThatBeganClosingAfterItWasChecked(t
 			// takes callsMu again to join.
 			id := requestIdentityOf(t, f.cache, cReq)
 			f.cache.callsMu.Lock()
-			cands := f.cache.sharedCandidatesLocked("c", id.recipe, id.self)
+			cands := f.cache.sharedCandidatesLocked("c", id.key, id.self)
 			f.cache.callsMu.Unlock()
 			assert.Equal(t, 1, len(cands))
-			assert.Equal(t, !tc.byRecipe, cands[0].bySelf)
+			assert.Equal(t, !tc.byKey, cands[0].bySelf)
 			confirmed := f.cache.confirmSharedCandidates(f.ctx("c"), "c", cReq, id, cands)
 			assert.Assert(t, confirmed != nil, "C may join A's run while A's session is not closing")
 			usable := func() bool {
 				f.cache.callsMu.Lock()
 				defer f.cache.callsMu.Unlock()
-				return f.cache.sharedCandidateUsableLocked("c", confirmed, id.recipe, id.self)
+				return f.cache.sharedCandidateUsableLocked("c", confirmed, id.key, id.self)
 			}
 			assert.Assert(t, usable(), "C may still join A's run")
 

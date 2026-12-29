@@ -6,6 +6,8 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/dagql/call"
 )
 
 func TestSchemaModuleSelectionFallback(t *testing.T) {
@@ -81,5 +83,40 @@ func TestSchemaModuleSelectionSkipsInaccessibleInstalled(t *testing.T) {
 			require.NoError(t, err)
 			require.Same(t, lower.cacheSharedResult(), got.cacheSharedResult())
 		})
+	}
+}
+
+// Two loads of one module are two runs, which stay apart. An installed one still
+// stands in for a recorded one of its implementation, because it is the same code.
+// The one that the recorded module is a copy of goes before the others.
+func TestSchemaModuleSelectionGoesByTheImplementation(t *testing.T) {
+	t.Parallel()
+	ctx, c, srv := transferTestCache(t)
+	module := func(name, implementation string) AnyResult {
+		res := persistedListTestResult(t, ctx, c, srv, name, String(name))
+		if implementation != "" {
+			_, err := res.WithContentDigestAny(ctx, digest.FromString(implementation), call.ExtraDigestLabelLookupOnly)
+			require.NoError(t, err)
+		}
+		return res
+	}
+	id := func(res AnyResult) uint64 { return uint64(res.cacheSharedResult().id) }
+	first, second := module("first", ""), module("second", "")
+	scopedFirst, scopedSecond := module("scopedFirst", "one"), module("scopedSecond", "one")
+	installed := []SchemaModuleCandidate{
+		{ModuleResultID: id(first), ScopedResultID: id(scopedFirst)},
+		{ModuleResultID: id(second), ScopedResultID: id(scopedSecond)},
+	}
+	require.False(t, landingTestInClass(c, scopedFirst.cacheSharedResult().id, scopedSecond.cacheSharedResult().id))
+	theirs, another := module("theirs", "one"), module("another", "two")
+	for name, tc := range map[string]struct{ recorded, want AnyResult }{
+		"a copy of the first":                      {scopedFirst, first},
+		"a copy of the second":                     {scopedSecond, second},
+		"another session's, of the implementation": {theirs, first},
+		"another session's, of another":            {another, another},
+	} {
+		got, err := c.LoadResultByResultIDForSchema(ctx, "test-session", srv, id(tc.recorded), installed)
+		require.NoError(t, err, name)
+		require.Same(t, tc.want.cacheSharedResult(), got.cacheSharedResult(), name)
 	}
 }

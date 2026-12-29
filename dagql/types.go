@@ -16,6 +16,7 @@ import (
 	"golang.org/x/exp/constraints"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // Typed is any value that knows its GraphQL type.
@@ -126,6 +127,12 @@ type AnyResult interface {
 
 	// WithContentDigest returns a new AnyResult with the given content digest.
 	WithContentDigestAny(context.Context, digest.Digest, ...string) (AnyResult, error)
+	// WithDigestOverAny returns a new AnyResult with a content digest made from the
+	// digests of other results (Result.WithDigestOver).
+	WithDigestOverAny(context.Context, func(InputDigests) (digest.Digest, error)) (AnyResult, error)
+	// WithContentAloneAny is WithDigestOverAny for an object of a module whose
+	// digest is made of what the object holds alone (ResultCall.ContentAlone).
+	WithContentAloneAny(context.Context, func(InputDigests) (digest.Digest, error)) (AnyResult, error)
 	// WithSessionResourceHandle returns a new AnyResult with the given session resource handle.
 	WithSessionResourceHandleAny(context.Context, SessionResourceHandle) (AnyResult, error)
 
@@ -179,7 +186,7 @@ type HasLazyEvaluation interface {
 
 // PartKey identifies one separately evaluable piece of a result's value.
 // Keys are defined by the value's package; dagql treats them as opaque.
-type PartKey string
+type PartKey = protocol.PartKey
 
 // LazyGroupKey identifies one evaluation group of a result. Every part
 // maps to exactly one group; a group's single body fills all its parts.

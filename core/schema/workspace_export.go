@@ -127,7 +127,7 @@ func (s *workspaceSchema) saveWorkspace(ctx context.Context, source dagql.Object
 		args.From = dagql.Opt(dagql.NewID[*core.Workspace](fromID))
 		same := sourceID.IsHandle() && fromID.IsHandle() && sourceID.EngineResultID() == fromID.EngineResultID()
 		if !sourceID.IsHandle() && !fromID.IsHandle() {
-			same = sourceID.Digest() == fromID.Digest()
+			same = sourceID.RecipeValueKey() == fromID.RecipeValueKey()
 		}
 		if same {
 			return nil

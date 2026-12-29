@@ -31,7 +31,11 @@ func (w *schemaModuleCandidateWalk) describe() string {
 	return fmt.Sprintf("%q (result %d, %s)", w.name, w.id, via)
 }
 
-func (q *Query) installedSchemaModuleCandidates(ctx context.Context, cache *dagql.Cache) ([]dagql.SchemaModuleCandidate, error) {
+// installedSchemaModuleCandidates returns the modules that the session serves and
+// their dependencies, those that are installed as name first. Two names of one
+// module have one implementation digest, and the first candidate that has the
+// digest answers for a module that another session loaded.
+func (q *Query) installedSchemaModuleCandidates(ctx context.Context, cache *dagql.Cache, name string) ([]dagql.SchemaModuleCandidate, error) {
 	served, err := q.CurrentServedDeps(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("served modules for schema recovery: %w", err)
@@ -41,7 +45,7 @@ func (q *Query) installedSchemaModuleCandidates(ctx context.Context, cache *dagq
 		queue = append(queue, &schemaModuleCandidateWalk{mod: mod})
 	}
 	seen := map[uint64]bool{}
-	var candidates []dagql.SchemaModuleCandidate
+	var named, candidates []dagql.SchemaModuleCandidate
 	for head := 0; head < len(queue); head++ {
 		walk := queue[head]
 		mod := walk.mod.ModuleResult()
@@ -67,12 +71,17 @@ func (q *Query) installedSchemaModuleCandidates(ctx context.Context, cache *dagq
 		if err != nil {
 			return nil, fmt.Errorf("installed module %s: implementation-scoped module: %w", walk.describe(), err)
 		}
-		candidates = append(candidates, dagql.SchemaModuleCandidate{ModuleResultID: id, ScopedResultID: scopedID})
+		candidate := dagql.SchemaModuleCandidate{ModuleResultID: id, ScopedResultID: scopedID}
+		if walk.name == name {
+			named = append(named, candidate)
+		} else {
+			candidates = append(candidates, candidate)
+		}
 		for _, dep := range value.Deps.Mods() {
 			queue = append(queue, &schemaModuleCandidateWalk{mod: dep, parent: walk})
 		}
 	}
-	return candidates, nil
+	return append(named, candidates...), nil
 }
 
 // ProcessModuleContext returns the module a process runs as, given the module
@@ -102,7 +111,8 @@ func (q *Query) ProcessModuleContext(ctx context.Context, mod dagql.ObjectResult
 	if err != nil {
 		return mod, fmt.Errorf("process module context: %w", err)
 	}
-	installed, err := q.installedSchemaModuleCandidates(ctx, cache)
+	// The process can read its module's name, so a copy of that name goes first.
+	installed, err := q.installedSchemaModuleCandidates(ctx, cache, mod.Self().Name())
 	if err != nil {
 		return mod, fmt.Errorf("process module context: %w", err)
 	}

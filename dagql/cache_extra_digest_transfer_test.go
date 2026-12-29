@@ -59,8 +59,8 @@ func TestExtraDigestMetadata(t *testing.T) {
 			require.Contains(t, frame.ExtraDigests, replacedExtra, "the frame keeps the replaced digest")
 			// Both travel with the result.
 			bundle := exportTestBundle(t, ctx, cache, res)
-			require.Len(t, bundle.Values, 1)
-			require.Subset(t, bundle.Values[0].Record.Call.ExtraDigests, []call.ExtraDigest{
+			require.Len(t, bundle.Rows, 1)
+			require.Subset(t, bundle.Rows[0].Record.Call.ExtraDigests, []call.ExtraDigest{
 				{Digest: second, Label: call.ExtraDigestLabelContent},
 				replacedExtra,
 			})
@@ -76,10 +76,8 @@ func TestExtraDigestMetadata(t *testing.T) {
 				t.Helper()
 				c.egraphMu.RLock()
 				seen := map[call.ExtraDigest]struct{}{}
-				for eqID := range c.outputEqClassesForResultLocked(result.cacheSharedResult().id) {
-					for _, extra := range c.eqClassExtraDigests[c.findEqClassLocked(eqID)] {
-						seen[extra] = struct{}{}
-					}
+				for _, extra := range c.labeledDigestsOfClassLocked(c.classOfEntryLocked(result.cacheSharedResult().id)) {
+					seen[extra] = struct{}{}
 				}
 				c.egraphMu.RUnlock()
 				require.Contains(t, seen, call.ExtraDigest{Digest: first, Label: call.ExtraDigestLabelContent})

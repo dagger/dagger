@@ -23,6 +23,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache/pack"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/volumecopy"
 )
 
 // These tests drive a session's handlers directly, through dispatch, over a
@@ -122,7 +123,7 @@ func (c *serviceConn) send(t *testing.T, env protocol.Envelope) {
 
 type fakeAdapter struct {
 	export   func(context.Context, protocol.Export, func(context.Context, Export) error) error
-	merge    func(context.Context, protocol.Merge) (protocol.Merged, error)
+	merge    func(context.Context, protocol.Merge[dagql.PersistedRecord]) (protocol.Merged, error)
 	offer    func(context.Context, protocol.Offer) (protocol.Offered, error)
 	renewals chan *dagql.RenewalRequest
 	replies  chan dagql.RenewalReply
@@ -214,9 +215,11 @@ func newFakeAdapter() *fakeAdapter {
 
 func (a *fakeAdapter) CheckRestorePart(part dagql.ValueBundle) (*dagql.CheckedValues, error) {
 	if a.check != nil {
-		return nil, a.check(part)
+		if err := a.check(part); err != nil {
+			return nil, err
+		}
 	}
-	return nil, nil
+	return &dagql.CheckedValues{}, nil
 }
 
 func (a *fakeAdapter) RestorePart(ctx context.Context, part dagql.ValueBundle, _ *dagql.CheckedValues, unretained []dagql.TransferOrdinal, known *dagql.KnownRows, source string) (dagql.MergeReply, time.Duration, error) {
@@ -337,7 +340,7 @@ func (a *fakeAdapter) Export(ctx context.Context, req protocol.Export, known *da
 	return a.export(ctx, req, consume)
 }
 
-func (a *fakeAdapter) Merge(ctx context.Context, id uint64, req protocol.Merge, known *dagql.KnownRows) (protocol.Merged, error) {
+func (a *fakeAdapter) Merge(ctx context.Context, id uint64, req protocol.Merge[dagql.PersistedRecord], known *dagql.KnownRows) (protocol.Merged, error) {
 	a.mergeKnown.Store(known)
 	a.mergeIDs <- id
 	return a.merge(ctx, req)
@@ -424,7 +427,7 @@ func decode[T any](t *testing.T, env protocol.Envelope) T {
 }
 
 func testBundle() *dagql.ValueBundle {
-	return &dagql.ValueBundle{Version: 3, Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Values: []dagql.TransferredValue{{Ordinal: 1, SenderNumber: 12}}}
+	return &dagql.ValueBundle{Roots: []dagql.TransferredRoot{{Ordinal: 1}}, Rows: []dagql.TransferredValue{{Ordinal: 1, Number: 12}}}
 }
 
 // Reconnection waits start at a second, double to 3 seconds, move by at
@@ -459,7 +462,7 @@ func TestHello(t *testing.T) {
 	hello := conn.next(t)
 	require.Equal(t, protocol.TypeHello, hello.Type)
 	require.Equal(t, uint64(1), hello.ID, "IDs start at 1")
-	require.Equal(t, protocol.Hello{CacheID: "cache-1", Generation: 3, EngineVersion: "v0.20.0", EngineName: "dagger-engine", Image: protocol.EntryNumbers{1, 2, 3, 7}}, decode[protocol.Hello](t, hello))
+	require.Equal(t, protocol.Hello{CacheID: "cache-1", Generation: 3, EngineVersion: "v0.20.0", EngineName: "dagger-engine", VolumeFormat: volumecopy.FormatVersion, Image: protocol.EntryNumbers{1, 2, 3, 7}}, decode[protocol.Hello](t, hello))
 	s.dispatch(protocol.Envelope{ID: 1, Re: hello.ID, Type: protocol.TypeWelcome, Body: json.RawMessage(`{}`)})
 	// Renewals start only after the welcome is consumed. Wait for one before
 	// canceling so the hello reply cannot race with cancellation.
@@ -519,7 +522,7 @@ func TestExportWithNoSurvivingRoot(t *testing.T) {
 	reply := conn.next(t)
 	require.Equal(t, protocol.TypeExported, reply.Type)
 	require.Equal(t, uint64(7), reply.Re)
-	exported := decode[protocol.Exported](t, reply)
+	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, reply)
 	require.Nil(t, exported.Bundle)
 	require.Empty(t, exported.ExportID)
 	require.Len(t, exported.Skipped, 2)
@@ -545,7 +548,7 @@ func TestExportUpload(t *testing.T) {
 		return nil
 	}
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-	exported := decode[protocol.Exported](t, conn.next(t))
+	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 	require.NotEmpty(t, exported.ExportID)
 	require.Equal(t, testBundle(), exported.Bundle)
 	select {
@@ -592,7 +595,7 @@ func TestUploadRefusesBytesThatDontMatchTheDigest(t *testing.T) {
 	up := protocol.UploadPack{Pack: id, Members: members, URL: "put-pack"}
 
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-	exported := decode[protocol.Exported](t, conn.next(t))
+	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{
 		ExportID: exported.ExportID,
 		URLs:     map[digest.Digest]string{right: "put-right"},
@@ -644,7 +647,7 @@ func TestCutUploadAnswersWithWhatArrived(t *testing.T) {
 		return context.Cause(ctx)
 	}
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-	exported := decode[protocol.Exported](t, conn.next(t))
+	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exported.ExportID, URLs: map[digest.Digest]string{d1: "put-1", d2: "put-2"}}))
 	<-put
@@ -689,7 +692,7 @@ func TestCutUploadAnswersForBlobsWaitingForASlot(t *testing.T) {
 		s.uploadSlots <- struct{}{}
 	}
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-	exported := decode[protocol.Exported](t, conn.next(t))
+	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exported.ExportID, URLs: map[digest.Digest]string{d1: "put-1", d2: "put-2"}}))
 	put := <-putting
@@ -757,7 +760,7 @@ func TestExportUploadPack(t *testing.T) {
 	resized.URL = "put-resized"
 
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-	exported := decode[protocol.Exported](t, conn.next(t))
+	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{
 		ExportID: exported.ExportID,
 		URLs:     map[digest.Digest]string{d3: "put-3"},
@@ -837,7 +840,7 @@ func TestUploadConcurrencyIsPerEngine(t *testing.T) {
 	var exportIDs []string
 	for root := uint64(1); root <= ExportsInFlight; root++ {
 		s.dispatch(request(t, root, protocol.TypeExport, outputsExport(root)))
-		exportIDs = append(exportIDs, decode[protocol.Exported](t, conn.next(t)).ExportID)
+		exportIDs = append(exportIDs, decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID)
 	}
 	for i, exportID := range exportIDs {
 		urls := map[digest.Digest]string{}
@@ -940,7 +943,7 @@ func uploadSession(t *testing.T, data blobs) (*session, *recordingConn, *uploadL
 	}
 	s, conn, logs := loggedSession(t, adapter)
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-	exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+	exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 	require.NotEmpty(t, exportID)
 	return s, conn, logs, exportID
 }
@@ -1083,7 +1086,7 @@ func TestExportEndedLogged(t *testing.T) {
 			s.cfg.put = okPut
 			requested := time.Now()
 			s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12, 13}}))
-			exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+			exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 			// Once the session waits for the upload, the wait has started.
 			synctest.Wait()
 			time.Sleep(wait)
@@ -1113,7 +1116,7 @@ func TestExportEndedLogged(t *testing.T) {
 		}
 		s, conn, logs := loggedSession(t, adapter)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		require.Empty(t, decode[protocol.Exported](t, conn.next(t)).ExportID)
+		require.Empty(t, decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID)
 		line := logs.waitLines(t, "remote cache export ended", 1)[0]
 		require.Equal(t, "no_bundle", line["outcome"])
 		require.Equal(t, "", line["export"])
@@ -1125,7 +1128,7 @@ func TestExportEndedLogged(t *testing.T) {
 		adapter.export = exportOf(blobs{d1: "first"})
 		s, conn, logs := loggedSession(t, adapter)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{}}))
 		require.Equal(t, protocol.TypeUploaded, conn.next(t).Type)
 		line := logs.waitLines(t, "remote cache export ended", 1)[0]
@@ -1137,7 +1140,7 @@ func TestExportEndedLogged(t *testing.T) {
 		adapter.export = exportOf(blobs{})
 		s, conn, logs := loggedSession(t, adapter)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.cancel(errors.New("connection dropped"))
 		line := logs.waitLines(t, "remote cache export ended", 1)[0]
 		require.Equal(t, "INFO", line["level"])
@@ -1156,7 +1159,7 @@ func TestExportEndedLogged(t *testing.T) {
 		s, conn, logs := loggedSession(t, adapter)
 		s.cfg.put = okPut
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{d1: "put-1"}}))
 		require.Equal(t, protocol.TypeUploaded, conn.next(t).Type)
 		s.cancel(errors.New("session ended"))
@@ -1181,7 +1184,7 @@ func TestExportEndedLogged(t *testing.T) {
 			}
 		}
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{d1: "put-1"}}))
 		require.Equal(t, protocol.TypeUploaded, conn.next(t).Type)
 		line := logs.waitLines(t, "remote cache export ended", 1)[0]
@@ -1194,7 +1197,7 @@ func TestExportEndedLogged(t *testing.T) {
 		s, conn, logs := loggedSession(t, adapter)
 		s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-		exportID := decode[protocol.Exported](t, conn.next(t)).ExportID
+		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{d1: "https://blobs.example/put?X-Amz-Signature=secret"}}))
 		require.Equal(t, protocol.TypeUploaded, conn.next(t).Type)
 		line := logs.waitLines(t, "remote cache export ended", 1)[0]
@@ -1360,7 +1363,7 @@ func TestRecordsExportHasItsOwnSlots(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("an export that selects no outputs waited for the other exports' slots")
 	}
-	require.Equal(t, uint64(10), decode[protocol.Exported](t, conn.next(t)).Skipped[0].Number)
+	require.Equal(t, uint64(10), decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).Skipped[0].Number)
 
 	// One that holds its slot makes the next that selects none wait.
 	s.dispatch(request(t, 20, protocol.TypeExport, protocol.Export{Roots: []uint64{20}}))
@@ -1470,7 +1473,7 @@ func TestExportSlotsKeepTheProtocolBounds(t *testing.T) {
 	enter(5)
 	// The first ends: the service sends another that selects outputs.
 	close(held(1))
-	require.Equal(t, uint64(1), decode[protocol.Exported](t, conn.next(t)).Skipped[0].Number)
+	require.Equal(t, uint64(1), decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).Skipped[0].Number)
 	s.dispatch(request(t, 6, protocol.TypeExport, outputsExport(6)))
 	enter(6)
 }
@@ -1478,20 +1481,20 @@ func TestExportSlotsKeepTheProtocolBounds(t *testing.T) {
 // A merge is answered merged, or with an error reply when it fails.
 func TestMerge(t *testing.T) {
 	adapter := newFakeAdapter()
-	adapter.merge = func(_ context.Context, req protocol.Merge) (protocol.Merged, error) {
+	adapter.merge = func(_ context.Context, req protocol.Merge[dagql.PersistedRecord]) (protocol.Merged, error) {
 		if len(req.Bundle.Roots) == 0 {
 			return protocol.Merged{}, errors.New("empty bundle")
 		}
 		return protocol.Merged{Generation: 3, EngineTime: 42, Values: []protocol.MergedValue{{Ordinal: 1, Number: 40}}, Retained: []protocol.RetainedRoot{{Ordinal: 1}}}, nil
 	}
 	s, conn := testSession(t, adapter)
-	s.dispatch(request(t, 7, protocol.TypeMerge, protocol.Merge{Bundle: *testBundle()}))
+	s.dispatch(request(t, 7, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: *testBundle()}))
 	reply := conn.next(t)
 	require.Equal(t, protocol.TypeMerged, reply.Type)
 	require.Equal(t, uint64(7), reply.Re)
 	require.Equal(t, uint64(40), decode[protocol.Merged](t, reply).Values[0].Number)
 
-	s.dispatch(request(t, 8, protocol.TypeMerge, protocol.Merge{}))
+	s.dispatch(request(t, 8, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{}))
 	reply = conn.next(t)
 	require.Equal(t, protocol.TypeError, reply.Type)
 	require.Equal(t, uint64(8), reply.Re)
@@ -1692,7 +1695,7 @@ func (c *queuedWriterConn) Write(ctx context.Context, msg protocol.Message) erro
 // requests go on.
 func TestRenewalTimingOutBehindTheWriterKeepsTheSession(t *testing.T) {
 	adapter := newFakeAdapter()
-	adapter.merge = func(context.Context, protocol.Merge) (protocol.Merged, error) {
+	adapter.merge = func(context.Context, protocol.Merge[dagql.PersistedRecord]) (protocol.Merged, error) {
 		return protocol.Merged{Generation: 3}, nil
 	}
 	conn := &queuedWriterConn{recordingConn: newRecordingConn(), writeSlot: make(chan struct{}, 1)}
@@ -1710,7 +1713,7 @@ func TestRenewalTimingOutBehindTheWriterKeepsTheSession(t *testing.T) {
 	}
 	<-conn.writeSlot
 	require.NoError(t, s.ctx.Err(), "the connection survives the renewal's timeout")
-	s.dispatch(request(t, 7, protocol.TypeMerge, protocol.Merge{Bundle: *testBundle()}))
+	s.dispatch(request(t, 7, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: *testBundle()}))
 	reply := conn.next(t)
 	require.Equal(t, protocol.TypeMerged, reply.Type, "other requests go on")
 }
@@ -1921,13 +1924,13 @@ func TestRunReturnsWhenCancelled(t *testing.T) {
 	t.Run("mid-merge", func(t *testing.T) {
 		adapter := newFakeAdapter()
 		entered, returned := make(chan struct{}), make(chan error, 1)
-		adapter.merge = func(ctx context.Context, _ protocol.Merge) (protocol.Merged, error) {
+		adapter.merge = func(ctx context.Context, _ protocol.Merge[dagql.PersistedRecord]) (protocol.Merged, error) {
 			close(entered)
 			<-ctx.Done()
 			returned <- context.Cause(ctx)
 			return protocol.Merged{}, context.Cause(ctx)
 		}
-		serving(t, adapter, request(t, 2, protocol.TypeMerge, protocol.Merge{}), entered)
+		serving(t, adapter, request(t, 2, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{}), entered)
 		require.Error(t, <-returned, "the merge's context was cancelled")
 	})
 	t.Run("mid-export", func(t *testing.T) {
@@ -2026,8 +2029,8 @@ func TestLookup(t *testing.T) {
 	}})
 	require.Equal(t, int64(protocol.LookupMisses), adapter.takeLimit.Load())
 	require.Len(t, sent.Misses, 6)
-	require.Equal(t, protocol.LookupMiss{Recipe: misses[0].Recipe, Extra: misses[0].Extra, Field: "withExec"}, sent.Misses[0])
-	require.Equal(t, misses[5].Recipe, sent.Misses[5].Recipe)
+	require.Equal(t, protocol.LookupMiss{Key: misses[0].Recipe, Extra: misses[0].Extra, Field: "withExec"}, sent.Misses[0])
+	require.Equal(t, misses[5].Recipe, sent.Misses[5].Key)
 
 	s.close()
 	require.False(t, within(t, adapter.lookups), "the session stops lookups when it ends")
@@ -2082,8 +2085,8 @@ func TestMergeReadFromTheConnection(t *testing.T) {
 	for _, bodyFirst := range []bool{false, true} {
 		t.Run(fmt.Sprint("bodyFirst=", bodyFirst), func(t *testing.T) {
 			adapter := newFakeAdapter()
-			got := make(chan protocol.Merge, 1)
-			adapter.merge = func(_ context.Context, req protocol.Merge) (protocol.Merged, error) {
+			got := make(chan protocol.Merge[dagql.PersistedRecord], 1)
+			adapter.merge = func(_ context.Context, req protocol.Merge[dagql.PersistedRecord]) (protocol.Merged, error) {
 				got <- req
 				return protocol.Merged{Generation: 3}, nil
 			}
@@ -2091,7 +2094,7 @@ func TestMergeReadFromTheConnection(t *testing.T) {
 			s := newSession(t.Context(), conn, adapter, newSettings(Config{}))
 			t.Cleanup(s.close)
 			s.go_(s.read)
-			sent := protocol.Merge{Bundle: *testBundle(), Lookup: 5}
+			sent := protocol.Merge[dagql.PersistedRecord]{Bundle: *testBundle(), Lookup: 5}
 			env := request(t, 21, protocol.TypeMerge, sent)
 			if bodyFirst {
 				conn.inbound <- fmt.Appendf(nil, `{"body":%s,"id":%d,"type":%q}`, env.Body, env.ID, env.Type)

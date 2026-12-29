@@ -66,7 +66,7 @@ func TestAnObjectOfAnotherRevisionModuleIsCollectedAsAPlace(t *testing.T) {
 		require.NoError(t, err)
 		holderObj := publish(&ModuleObject{Module: holder, TypeDef: holderDef, Fields: map[string]any{"dep": encoded}})
 
-		content := NewCollectedContent()
+		content := NewCollectedContent(new(dagql.HeldDigests))
 		static, err := holder.Self().StaticImplementationDigest(ctx)
 		require.NoError(t, err)
 		content.moduleDigests[holder.Self()] = static

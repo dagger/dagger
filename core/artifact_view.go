@@ -294,6 +294,14 @@ type ArtifactView struct {
 	encoded string
 }
 
+// artifactViewContentKey keys an object's view in its collected content.
+const artifactViewContentKey = "__daggerArtifactView"
+
+// collectContent collects the view's state, which is all that it is.
+func (v *ArtifactView) collectContent(content *CollectedContent) error {
+	return content.CollectJSONable(v.state)
+}
+
 type artifactViewInput struct {
 	State dagql.String
 }
@@ -385,11 +393,7 @@ func (v *ArtifactView) ApplyToID(ctx context.Context, srv *dagql.Server, id *cal
 		}
 		// The handle's own call: a session's lookup can pick another route's
 		// result with equal content. The caller holds the handle's result.
-		frame, err := cache.ResultCallByResultID(ctx, "", id.EngineResultID())
-		if err != nil {
-			return nil, err
-		}
-		id, err = frame.RecipeID(ctx)
+		id, err = cache.RecipeIDByResultID(ctx, "", id.EngineResultID())
 		if err != nil {
 			return nil, err
 		}
@@ -437,6 +441,8 @@ func (obj *ModuleObject) artifactViewField() (dagql.Field[*ModuleObject], error)
 	return dagql.Field[*ModuleObject]{
 		Spec: &dagql.FieldSpec{
 			Name: artifactViewField, Type: obj, Module: module, ModuleProvider: provider,
+			// What the view keeps of a collection is one of the inputs.
+			FollowsFromInputs: true,
 			GetDynamicInput: func(ctx context.Context, self dagql.AnyResult, args map[string]dagql.Input, _ call.View, req *dagql.CallRequest) error {
 				// Views carry concrete installed SDK types. Equal source content
 				// under another installation name cannot reuse this result.
@@ -646,7 +652,7 @@ func artifactViewHeld(ctx context.Context, result dagql.AnyResult) (string, erro
 	if !ok {
 		return "", nil
 	}
-	held := NewCollectedContent()
+	held := NewCollectedContent(new(dagql.HeldDigests))
 	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 	if err := typ.CollectContent(dagql.WithResultScope(ctx, nil), result, held); err != nil {
 		if ctx.Err() != nil {
@@ -849,7 +855,7 @@ func (d *artifactViewDiscovery) identity(ctx context.Context, result dagql.AnyOb
 	if err != nil {
 		return identity, err
 	}
-	if frame.ContentDigest() == "" {
+	if !frame.IdentifiedByContentAlone() {
 		return identity, nil
 	}
 	onPath, err := path.matches(ctx, &artifactViewOrigins{byRecipe: true}, frame)

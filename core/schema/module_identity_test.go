@@ -8,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 )
@@ -220,17 +222,38 @@ func TestModuleSourceIdentityHoldsItsResolvedSDK(t *testing.T) {
 	before := attachDefinitionTestResult(t, ctx, cache, srv, "sdk", "sdk-before-the-branch-moved", &core.Module{NameField: "sdk"})
 	after := attachDefinitionTestResult(t, ctx, cache, srv, "sdk", "sdk-after-the-branch-moved", &core.Module{NameField: "sdk"})
 
-	idBefore, ok, err := source(before).ContentIdentity(ctx)
+	idBefore, ok, err := source(before).ContentIdentity(ctx, new(dagql.HeldDigests))
 	require.NoError(t, err)
 	require.True(t, ok)
-	idAfter, ok, err := source(after).ContentIdentity(ctx)
+	idAfter, ok, err := source(after).ContentIdentity(ctx, new(dagql.HeldDigests))
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.NotEqual(t, idBefore, idAfter, "sources holding different SDK modules are different sources")
 
-	_, ok, err = source(dagql.ObjectResult[*core.Module]{}).ContentIdentity(ctx)
+	_, ok, err = source(dagql.ObjectResult[*core.Module]{}).ContentIdentity(ctx, new(dagql.HeldDigests))
 	require.NoError(t, err)
 	require.False(t, ok, "a source whose module SDK it doesn't hold has no identity")
+
+	// Another engine loads the SDK module itself, and can get another one. The two
+	// sources are two values, with one content name.
+	identified := func(ctx context.Context, srv *dagql.Server, sdkMod dagql.ObjectResult[*core.Module]) (content, name digest.Digest) {
+		t.Helper()
+		src := source(sdkMod)
+		res, err := dagql.NewObjectResultForCall(src, srv, &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "source", Type: dagql.NewResultCallType(src.Type())})
+		require.NoError(t, err)
+		call, err := identifiedModuleSourceResult(ctx, res).ResultCall()
+		require.NoError(t, err)
+		name, err = call.ContentPreferredDigest(ctx)
+		require.NoError(t, err)
+		return call.ContentDigest(), name
+	}
+	otherCtx, otherCache, otherSrv, _ := prebuildTestEnv(t, "sdk")
+	theirs := attachDefinitionTestResult(t, otherCtx, otherCache, otherSrv, "sdk", "sdk-before-the-branch-moved", &core.Module{NameField: "sdk"})
+	content, name := identified(ctx, srv, before)
+	theirContent, theirName := identified(otherCtx, otherSrv, theirs)
+	require.Equal(t, idBefore, content)
+	require.NotEqual(t, content, theirContent)
+	require.Equal(t, name, theirName)
 }
 
 // A source's identity holds its user defaults as a function sees them,
@@ -252,7 +275,7 @@ func TestModuleSourceIdentityHoldsItsExpandedUserDefaults(t *testing.T) {
 			ModuleOriginalName: "demo",
 		}
 		require.NoError(t, src.SetUserDefaults(ctx, &core.EnvFile{Expand: true, Environ: []string{"greeting=${GREETING}"}}))
-		id, ok, err := src.ContentIdentity(ctx)
+		id, ok, err := src.ContentIdentity(ctx, new(dagql.HeldDigests))
 		require.NoError(t, err)
 		require.True(t, ok)
 		return id.String()
@@ -288,7 +311,7 @@ func TestModuleSourceUserDefaultsFollowTheClientThatSetsThem(t *testing.T) {
 	}
 	identity := func(ctx context.Context, src *core.ModuleSource) string {
 		t.Helper()
-		id, ok, err := src.ContentIdentity(ctx)
+		id, ok, err := src.ContentIdentity(ctx, new(dagql.HeldDigests))
 		require.NoError(t, err)
 		require.True(t, ok)
 		return id.String()
@@ -351,7 +374,7 @@ func TestModuleLoadedOutlivesItsSession(t *testing.T) {
 	selection := dagql.ValueSelection{Roots: []dagql.AnyResult{kept}}
 	require.NoError(t, a.cache.WithExportedValues(later, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 		b1 := b.session(t, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		require.True(t, moduleIdentityTestLoad(t, b, b1, moduleIdentityTestSource(t, b, b1, "kept")).HitCache(),
 			"another engine sent the module loads nothing again")

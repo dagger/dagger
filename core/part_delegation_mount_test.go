@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -46,9 +47,9 @@ func TestPartDelegationMountRoles(t *testing.T) {
 				require.Empty(t, exported.Chains.Entries)
 				if mismatch {
 					var root *dagql.PersistedRecord
-					for i := range exported.Bundle.Values {
-						if exported.Bundle.Values[i].Record.Call.Field == "withoutMount" {
-							root = &exported.Bundle.Values[i].Record
+					for i := range exported.Bundle.Rows {
+						if exported.Bundle.Rows[i].Record.Call.Field == "withoutMount" {
+							root = &exported.Bundle.Rows[i].Record
 						}
 					}
 					require.NotNil(t, root)
@@ -61,7 +62,7 @@ func TestPartDelegationMountRoles(t *testing.T) {
 					root.Envelope.ObjectJSON, err = json.Marshal(payload)
 					require.NoError(t, err)
 				}
-				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+				importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 				imported := importedReply.Imported()
 				require.NoError(t, err)
 				loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)
@@ -98,10 +99,10 @@ func TestPartDelegationMountRoles(t *testing.T) {
 				}
 				attachTransferObject(t, cctx, c, csrv, "c", "mountRoleParent", makeParent(cStore))
 				require.NoError(t, b.WithExportedValues(bctx, dagql.ValueSelection{Roots: []dagql.AnyResult{got}}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, forwarded *dagql.ExportedValues) error {
-					for _, value := range forwarded.Bundle.Values {
+					for _, value := range forwarded.Bundle.Rows {
 						require.Empty(t, value.Record.SnapshotLinks)
 					}
-					mappedReply, err := c.MergeValues(cctx, dagql.CloudCacheID, forwarded.Bundle)
+					mappedReply, err := c.MergeValues(cctx, dagql.CloudCacheID, protocoltest.Download(forwarded.Bundle))
 					mapped := mappedReply.Imported()
 					require.NoError(t, err)
 					final, err := c.LoadResultByResultID(cctx, "", csrv, mapped[0].ResultID)

@@ -6,19 +6,13 @@ import (
 
 	"github.com/containerd/containerd/v2/core/content"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
+
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
-type ExportLayer struct {
-	Descriptor  ocispecs.Descriptor
-	Description string
-	CreatedAt   *time.Time
-	// Computed is set when the export computed the layer's blob: it diffed
-	// and compressed the layer's snapshot, or converted the snapshot's
-	// stored blob to the export's compression. It is clear when the export
-	// used a blob that already existed, such as a pulled image layer's or
-	// one an earlier export computed.
-	Computed bool
-}
+// ExportLayer is one layer of a chain. The remote cache sends it, so its
+// protocol package declares it.
+type ExportLayer = protocol.ExportLayer
 
 type ExportChain struct {
 	Layers []ExportLayer

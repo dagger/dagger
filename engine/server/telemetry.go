@@ -119,7 +119,7 @@ func (srv *Server) sessionResourceAttrs(sessionID string) []attribute.KeyValue {
 		attrs = append(attrs, attribute.String(telemetryattrs.EngineSessionAttr, sessionID))
 	}
 	if srv.engineCache != nil {
-		if identity := srv.engineCache.Identity(); identity.ID != "" {
+		if identity := srv.engineCache.ReportedIdentity(); identity.ID != "" {
 			attrs = append(attrs, attribute.String(telemetryattrs.EngineCacheAttr, identity.String()))
 		}
 	}

@@ -12,8 +12,8 @@ import (
 // a first use of a merged record came by (FirstUseStats.Paths), the kind
 // of writer holding the graph lock when a lookup waits for it
 // (LookupLockWaits), and the kind of each hold of the graph lock
-// (ObserveGraphHolds, ObserveGraphReadHolds). Work under a context carries
-// its kind (withCacheWork); work that carries none is workOther.
+// (graphHolders). Work under a context carries its kind (withCacheWork); work
+// that carries none is workOther.
 type cacheWork uint8
 
 const (
@@ -48,15 +48,8 @@ const (
 	workUpkeep
 	// workHold is the service's holds on entries, and their release.
 	workHold
-	// workRemote is the remote cache service's writes of engines' holdings
-	// and of the store's parts, and its collections of them, that take the
-	// graph lock themselves: those outside a hold the service took
-	// (HoldRemoteWrites); and its reads of them, and of entries' facts.
+	// workRemote is the remote cache's questions of the cache's entries.
 	workRemote
-	// workBody is the body worker's installing of the stored bodies of
-	// entries a merge or a restore landed, and of the content digests
-	// taught to them.
-	workBody
 	numCacheWork
 )
 
@@ -75,7 +68,6 @@ var cacheWorkNames = [numCacheWork]string{
 	workUpkeep:      "upkeep",
 	workHold:        "hold",
 	workRemote:      "remote",
-	workBody:        "body",
 }
 
 func (w cacheWork) String() string { return cacheWorkNames[w] }
@@ -103,32 +95,6 @@ func graphHolderWork(h wcprof.LockHolder) (cacheWork, bool) {
 		}
 	}
 	return workOther, true
-}
-
-// ObserveGraphHolds calls f with each hold of the graph lock for writing
-// that the cache takes itself, as it ends, until the returned stop is
-// called: the kind of work it held the lock for, whose name is its
-// cacheWork's ("merge", "remote" and so on, "other" for none), how long it
-// waited to take the lock, and how long it held it. A hold through
-// HoldRemoteWrites is its holder's to time, and isn't seen. f runs in the
-// releasing goroutine while the lock is still held, so it must not touch
-// the cache, and should cost little: every waiter waits for it too.
-func (c *Cache) ObserveGraphHolds(f func(work wcprof.LockHolder, waited, held time.Duration)) (stop func()) {
-	return c.egraphMu.ObserveHolds(f)
-}
-
-// ObserveGraphReadHolds calls f with each hold of the graph lock for
-// reading as it ends, until the returned stop is called: the kind of work
-// it held the lock for, how long it waited to take the lock, and how long it
-// held it. The kind is the one the reader's context names
-// (wcprof.WithLockHolder), so that a caller can tell its own kinds of reads
-// apart, and otherwise the cache's kind of work, whose name is its
-// cacheWork's. A read in pieces is a hold for each piece. f runs in the
-// releasing goroutine once it has let the lock go, in many at once, so it
-// must be safe for that, and should cost little: there are many more reads
-// than writes.
-func (c *Cache) ObserveGraphReadHolds(f func(work wcprof.LockHolder, waited, held time.Duration)) (stop func()) {
-	return c.egraphMu.ObserveReadHolds(f)
 }
 
 type cacheWorkKey struct{}
@@ -168,17 +134,13 @@ func (c *Cache) lockGraphSkipping(ctx context.Context, work cacheWork, skip int)
 }
 
 // graphReader is the kind of work a read of the graph lock under ctx is
-// for: the kind ctx names (wcprof.WithLockHolder), or else the work ctx
-// carries, or otherwise when it carries none. It looks in ctx only while
-// the lock's reads are timed (wcprof.RWMutex.TimingReads: observed, or
-// recorded), as looking costs more than the read's own take of the lock; a
-// read that begins as one starts can name otherwise.
+// for: the work ctx carries, or otherwise when it carries none. It looks in
+// ctx only while the lock's reads are timed (wcprof.RWMutex.TimingReads:
+// observed, or recorded), as looking costs more than the read's own take of
+// the lock; a read that begins as one starts can name otherwise.
 func (c *Cache) graphReader(ctx context.Context, otherwise cacheWork) wcprof.LockHolder {
 	if !c.egraphMu.TimingReads() {
 		return graphHolders[otherwise]
-	}
-	if kind, ok := wcprof.LockHolderOf(ctx); ok {
-		return kind
 	}
 	return graphHolders[cacheWorkOf(ctx, otherwise)]
 }

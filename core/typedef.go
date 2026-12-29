@@ -2571,6 +2571,10 @@ type FunctionCall struct {
 	// copies, like returnState.
 	ownerSecretRead *atomic.Bool
 
+	// overMixedRun records that a call the function's code made computed over
+	// a mixed run (NoteCallOverMixedRun). Engine-side only; shared by copies.
+	overMixedRun *atomic.Bool
+
 	// prompted records that the call, or a call it made, asked the user a
 	// question (see MarkPrompted). Engine-side only; shared by copies.
 	prompted *promptedMark
@@ -3020,6 +3024,7 @@ func (fnCall *FunctionCall) APIView() *FunctionCall {
 func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	fnCall.returnState = &functionCallReturnState{}
 	fnCall.ownerSecretRead = &atomic.Bool{}
+	fnCall.overMixedRun = &atomic.Bool{}
 	fnCall.prompted = &promptedMark{}
 	return &fnCall
 }
@@ -3098,6 +3103,15 @@ func (fnCall *FunctionCall) trackBorrowingUnder(ctx context.Context) {
 // the cached call's key doesn't name.
 func (fnCall *FunctionCall) requireBorrowed(ctx context.Context) error {
 	return dagql.RequireSessionResourcesOf(ctx, fnCall.borrowedResults()...)
+}
+
+// noteOverMixedRun tells the cached call whose resolver runs under ctx that it
+// computed over a mixed run, if a call that the call's code made did
+// (NoteCallOverMixedRun).
+func (fnCall *FunctionCall) noteOverMixedRun(ctx context.Context) {
+	if fnCall.overMixedRun.Load() {
+		dagql.NoteOverMixedRun(ctx)
+	}
 }
 
 // TracksBorrowing reports whether the call records what its work borrows

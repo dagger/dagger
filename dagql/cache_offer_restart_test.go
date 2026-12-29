@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -110,7 +111,7 @@ func TestOfferPendingRestartAndForward(t *testing.T) {
 	// bytes.
 	path := filepath.Join(t.TempDir(), "b.db")
 	bctx, b := reopenTransferTestCache(t, path)
-	mappingReply, err := b.MergeValues(bctx, cloudCacheID, cloudTestBundle(t, actx, a, receiver))
+	mappingReply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(cloudTestBundle(t, actx, a, receiver)))
 	mapping := mappingReply.Imported()
 	require.NoError(t, err)
 	id := mapping[0].ResultID
@@ -149,7 +150,7 @@ func TestOfferPendingRestartAndForward(t *testing.T) {
 	// B's export to C carries the entry without the restored offer, and asks
 	// for nothing.
 	cctx, c, _ := transferTestCache(t)
-	forwardedReply, err := c.MergeValues(cctx, cloudCacheID, exportTestBundle(t, bctx, b, Result[Typed]{shared: b.resultsByID[sharedResultID(id)]}))
+	forwardedReply, err := c.MergeValues(cctx, cloudCacheID, protocoltest.Download(exportTestBundle(t, bctx, b, Result[Typed]{shared: b.resultsByID[sharedResultID(id)]})))
 	forwarded := forwardedReply.Imported()
 	require.NoError(t, err)
 	c.egraphMu.RLock()

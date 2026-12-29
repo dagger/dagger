@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	workspacepkg "github.com/dagger/dagger/core/workspace"
+	"github.com/dagger/dagger/dagql"
 )
 
 // TestWorkspaceContentIdentity checks that a workspace holding its own content
@@ -19,7 +20,7 @@ func TestWorkspaceContentIdentity(t *testing.T) {
 
 	identity := func(ws *Workspace) digest.Digest {
 		t.Helper()
-		dgst, ok, err := ws.ContentIdentity(f.ctx)
+		dgst, ok, err := ws.ContentIdentity(f.ctx, new(dagql.HeldDigests))
 		require.NoError(t, err)
 		require.True(t, ok, "a workspace holding its own content must have an identity")
 		require.NotEmpty(t, dgst)
@@ -143,7 +144,7 @@ func TestWorkspaceContentIdentity(t *testing.T) {
 				return ws
 			}(),
 		} {
-			_, ok, err := ws.ContentIdentity(f.ctx)
+			_, ok, err := ws.ContentIdentity(f.ctx, new(dagql.HeldDigests))
 			require.NoError(t, err, name)
 			require.False(t, ok, "%s must keep its per-call key", name)
 		}

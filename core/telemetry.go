@@ -10,11 +10,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
@@ -59,15 +61,8 @@ func noteModuleCallResult(ctx context.Context, res dagql.AnyResult) error {
 	// Which function call made this one is the engine's bookkeeping, no read
 	// of the commit by the function that made it.
 	ctx = dagql.WithoutReadState(ctx)
-	query, err := CurrentQuery(ctx)
+	fnCall, err := enclosingFunctionCall(ctx)
 	if err != nil {
-		return nil //nolint:nilerr // not a client's call: no function call made it
-	}
-	fnCall, err := query.Server.EnclosingFunctionCall(ctx)
-	switch {
-	case errors.Is(err, ErrNoCurrentFunctionCall), errors.Is(err, ErrNoCurrentModule):
-		return nil
-	case err != nil:
 		return fmt.Errorf("note module call result: %w", err)
 	}
 	if !fnCall.TracksBorrowing() {
@@ -84,6 +79,35 @@ func noteModuleCallResult(ctx context.Context, res dagql.AnyResult) error {
 	}
 	fnCall.NoteWorkResult(res)
 	return nil
+}
+
+// NoteCallOverMixedRun records on the function call whose work made a call
+// that the call computed over a mixed run, which makes the function's own
+// result its session's (dagql.WithOverMixedRunHook).
+func NoteCallOverMixedRun(ctx context.Context) error {
+	ctx = dagql.WithoutReadState(ctx)
+	fnCall, err := enclosingFunctionCall(ctx)
+	if err != nil {
+		return fmt.Errorf("note a call over a mixed run: %w", err)
+	}
+	if fnCall != nil && fnCall.overMixedRun != nil {
+		fnCall.overMixedRun.Store(true)
+	}
+	return nil
+}
+
+// enclosingFunctionCall is the function call whose work a call made under ctx
+// does, or nil when no function call's does.
+func enclosingFunctionCall(ctx context.Context) (*FunctionCall, error) {
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, nil //nolint:nilerr // not a client's call: no function call made it
+	}
+	fnCall, err := query.Server.EnclosingFunctionCall(ctx)
+	if errors.Is(err, ErrNoCurrentFunctionCall) || errors.Is(err, ErrNoCurrentModule) {
+		return nil, nil
+	}
+	return fnCall, err
 }
 
 func aroundFuncTelemetry(
@@ -541,25 +565,8 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 		attribute.String(telemetryattrs.CacheContractAttr, telemetryattrs.CacheContractV1),
 		attribute.String(telemetryattrs.CacheOutcomeAttr, string(ev.Outcome)),
 	)
-	if ev.Outcome == dagql.CacheOutcomeHit && ev.HitRoute != "" {
-		attrs = append(attrs, attribute.String(telemetryattrs.CacheHitRouteAttr, string(ev.HitRoute)))
-	}
-	if ev.Outcome == dagql.CacheOutcomeHit && ev.HitRemote {
-		attrs = append(attrs, attribute.String(telemetryattrs.CacheHitRemoteAttr, "true"))
-		if ev.HitMergedAtUnixNano != 0 {
-			attrs = append(attrs,
-				attribute.String(telemetryattrs.CacheHitMergedAtAttr, strconv.FormatInt(ev.HitMergedAtUnixNano, 10)),
-				attribute.String(telemetryattrs.CacheHitMergedRouteAttr, ev.HitMergedRoute.String()))
-			if ev.HitMerge != 0 {
-				attrs = append(attrs, attribute.String(telemetryattrs.CacheHitMergeAttr, strconv.FormatUint(ev.HitMerge, 10)))
-			}
-			if ev.HitMergedFile != "" {
-				attrs = append(attrs, attribute.String(telemetryattrs.CacheHitMergedFileAttr, ev.HitMergedFile))
-			}
-			if ev.HitFirstUse {
-				attrs = append(attrs, attribute.String(telemetryattrs.CacheHitFirstUseAttr, "true"))
-			}
-		}
+	if ev.Outcome == dagql.CacheOutcomeHit {
+		attrs = appendHitRouteAttrs(attrs, ev)
 	}
 	if ev.Outcome == dagql.CacheOutcomeExecuted {
 		// Miss facts describe why the executed call's lookup found nothing
@@ -610,9 +617,8 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 			attrs = append(attrs, attribute.String(telemetryattrs.CachePairingDigestAttr, ev.PairingDigest.String()))
 		}
 	}
-	if ev.Caller != "" {
-		attrs = append(attrs, attribute.String(telemetryattrs.CacheCallerAttr, ev.Caller.String()))
-	}
+	attrs = appendDigestAttr(attrs, telemetryattrs.CacheCallKeyAttr, ev.CallKey)
+	attrs = appendDigestAttr(attrs, telemetryattrs.CacheCallerAttr, ev.Caller)
 	if resultNumber, ok := dagql.CacheResultNumber(res); ok {
 		attrs = append(attrs, attribute.String(telemetryattrs.CacheResultIDAttr, strconv.FormatUint(resultNumber, 10)))
 	}
@@ -636,8 +642,39 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 	if state, ok := ev.ResultState(context.WithoutCancel(ctx), res); ok {
 		attrs = append(attrs, cacheStateAttrs(state)...)
 	}
+	attrs = append(attrs, dagql.AdoptionAttrs(ev.TakeRunAdoptions(res))...)
 	// After the state's read, so that its wait is among the hit's.
 	return appendHitAttrs(attrs, ev)
+}
+
+// appendHitRouteAttrs stamps how a hit was found, and what installed its value.
+func appendHitRouteAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) []attribute.KeyValue {
+	if ev.HitRoute != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheHitRouteAttr, string(ev.HitRoute)))
+	}
+	if ev.HitFoundOnly {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheHitFoundOnlyAttr, "true"))
+	}
+	if !ev.HitRemote {
+		return attrs
+	}
+	attrs = append(attrs, attribute.String(telemetryattrs.CacheHitRemoteAttr, "true"))
+	if ev.HitMergedAtUnixNano == 0 {
+		return attrs
+	}
+	attrs = append(attrs,
+		attribute.String(telemetryattrs.CacheHitMergedAtAttr, strconv.FormatInt(ev.HitMergedAtUnixNano, 10)),
+		attribute.String(telemetryattrs.CacheHitMergedRouteAttr, ev.HitMergedRoute.String()))
+	if ev.HitMerge != 0 {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheHitMergeAttr, strconv.FormatUint(ev.HitMerge, 10)))
+	}
+	if ev.HitMergedFile != "" {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheHitMergedFileAttr, ev.HitMergedFile))
+	}
+	if ev.HitFirstUse {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheHitFirstUseAttr, "true"))
+	}
+	return attrs
 }
 
 // appendHitAttrs appends a hit's load attributes (appendHitLoadAttrs), and
@@ -735,7 +772,7 @@ func appendReadEvidenceAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision
 }
 
 // appendAdoptionAttrs appends the facts of a publication that adopted its
-// recipe's live entry, or kept its made value over a Cloud merge's record.
+// recipe's live entry.
 func appendAdoptionAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) []attribute.KeyValue {
 	if (ev.Outcome == dagql.CacheOutcomeExecuted || ev.Outcome == dagql.CacheOutcomeJoined) && ev.Adopted {
 		// A publication fact, shared by the call that executed and the calls
@@ -746,12 +783,6 @@ func appendAdoptionAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) []
 			if ev.AdoptedMergedAtUnixNano != 0 {
 				attrs = append(attrs, attribute.String(telemetryattrs.CacheAdoptedMergedAtAttr, strconv.FormatInt(ev.AdoptedMergedAtUnixNano, 10)))
 			}
-		}
-	}
-	if (ev.Outcome == dagql.CacheOutcomeExecuted || ev.Outcome == dagql.CacheOutcomeJoined) && ev.KeptOverRemote {
-		attrs = append(attrs, attribute.String(telemetryattrs.CacheKeptOverRemoteAttr, "true"))
-		if ev.KeptOverRemoteMergedAtUnixNano != 0 {
-			attrs = append(attrs, attribute.String(telemetryattrs.CacheKeptOverRemoteMergedAtAttr, strconv.FormatInt(ev.KeptOverRemoteMergedAtUnixNano, 10)))
 		}
 	}
 	return attrs
@@ -797,7 +828,7 @@ func cacheStateAttrs(state dagql.CacheResultState) []attribute.KeyValue {
 	if state.Replacements != 0 {
 		attrs = append(attrs, attribute.String(telemetryattrs.CacheReplacementsAttr, strconv.FormatUint(state.Replacements, 10)))
 	}
-	return attrs
+	return append(attrs, state.Name.Attrs()...)
 }
 
 type moduleCallRef struct {
@@ -927,8 +958,46 @@ func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, 
 	}
 	attrs = appendPendingAttrs(attrs, res)
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
+	attrs = appendCallExtrasAttr(ctx, attrs, req, reuseDeclined)
 	attrs = appendFollowsFromInputsAttr(attrs, req)
 	return appendReuseDeclinedAttr(attrs, reuseDeclined)
+}
+
+// appendCallExtrasAttr stamps the extra digests of the call's own request
+// (telemetryattrs.CallExtrasAttr) on a call that returned the entry of another
+// recipe and that the remote cache may keep on that entry: one that reached a
+// cache decision, that another session can match and that didn't decline reuse
+// of its result. attrs has the recipe of the returned entry already
+// (appendStatusAttrs).
+func appendCallExtrasAttr(ctx context.Context, attrs []attribute.KeyValue, req *dagql.CallRequest, reuseDeclined bool) []attribute.KeyValue {
+	ev := req.CacheEvidence
+	if ev == nil || ev.Outcome == "" || !ev.OtherSessionsMatch || reuseDeclined {
+		return attrs
+	}
+	output := slices.IndexFunc(attrs, func(attr attribute.KeyValue) bool {
+		return attr.Key == telemetry.DagOutputAttr
+	})
+	if output < 0 {
+		return attrs
+	}
+	request, err := req.RecipeDigest(ctx)
+	if err != nil || attrs[output].Value.AsString() == request.String() {
+		return attrs
+	}
+	extras, err := protocol.EncodeCallExtras(ev.ExtraDigests)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to encode the call's extra digests", "field", req.Field, "err", err)
+		return attrs
+	}
+	return append(attrs, attribute.String(telemetryattrs.CallExtrasAttr, extras))
+}
+
+// appendDigestAttr appends dig under key, if there is one.
+func appendDigestAttr(attrs []attribute.KeyValue, key string, dig digest.Digest) []attribute.KeyValue {
+	if dig == "" {
+		return attrs
+	}
+	return append(attrs, attribute.String(key, dig.String()))
 }
 
 // appendReuseDeclinedAttr stamps a call's declaration that its result is its

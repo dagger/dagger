@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
 
@@ -51,19 +53,51 @@ func reexportTestChain(i int) dagql.OfferedChain {
 	return chain
 }
 
-// reexportTestAddresses gives a Cloud bundle's outputs what the service gives
-// them before it sends a merge (withAddresses): a signed download address for
-// each layer, and a renewal key naming the storing entry. The addresses are
-// padded to the length of a store's, so the message is the size an engine
-// sends.
-func reexportTestAddresses(result dagql.StoredBundleResult) dagql.ValueBundle {
-	bundle := result.Bundle
-	for i := range bundle.Outputs {
-		out := &bundle.Outputs[i]
-		if out.Chain == nil {
-			continue
-		}
-		chain := *out.Chain
+// reexportTestNumber is a number for the value of a recipe.
+func reexportTestNumber(t *testing.T, recipe digest.Digest) uint64 {
+	t.Helper()
+	number, err := strconv.ParseUint(recipe.Encoded()[:15], 16, 64)
+	require.NoError(t, err)
+	return number
+}
+
+// reexportTestRecords has the rows of a bundle that an engine sent, by the recipes of their
+// values. In place of the engine's numbers, the records have those of reexportTestNumber, so
+// that the records of two engines compare.
+func reexportTestRecords(t *testing.T, bundle *dagql.ValueBundle) map[digest.Digest]dagql.TransferredValue {
+	t.Helper()
+	numbers := map[uint64]uint64{}
+	for _, row := range bundle.Rows {
+		numbers[row.Number] = reexportTestNumber(t, row.About.Recipe)
+	}
+	rows := map[digest.Digest]dagql.TransferredValue{}
+	for _, row := range bundle.Rows {
+		record, err := dagql.VisitEncodedReferences(row.Record, func(ref *dagql.PersistedRef) error {
+			if ref.RecipeID == nil && ref.ResultID != 0 {
+				require.Contains(t, numbers, ref.ResultID)
+				ref.ResultID = numbers[ref.ResultID]
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		row.Record = record
+		rows[row.About.Recipe] = row
+	}
+	return rows
+}
+
+// reexportTestBundle is the bundle that a store sends of all values of one that an
+// engine sent, as an engine receives it: each value's record as the engine sent it, and
+// its part with what the service gives it, a signed download address for each layer, and a
+// renewal key naming the storing entry. The addresses are padded to the length of a
+// store's, so the message is the size an engine sends.
+func reexportTestBundle(t *testing.T, sent *dagql.ValueBundle) dagql.ValueBundle {
+	t.Helper()
+	bundle := protocoltest.Download(*sent)
+	bundle.Store = "store"
+	value := dagql.WirePartValue(dagql.SnapshotValue{Kind: "file", Path: "/pending"})
+	for i, row := range bundle.Rows {
+		chain := reexportTestChain(i)
 		chain.Addresses = map[digest.Digest]dagql.BlobAddress{}
 		for _, l := range chain.Layers {
 			d := l.Descriptor.Digest.Encoded()
@@ -72,67 +106,51 @@ func reexportTestAddresses(result dagql.StoredBundleResult) dagql.ValueBundle {
 				ExpiresAtUnix: 1794372000,
 			}
 		}
-		chain.RenewalKey = fmt.Sprintf("%d/%s", result.Donors[i], out.Address.Part)
-		out.Chain = &chain
+		chain.RenewalKey = fmt.Sprintf("%d/%s", row.Number, snapshotPart.Part)
+		bundle.Outputs = append(bundle.Outputs, dagql.TransferredOutput{
+			Ordinal: row.Ordinal, Address: snapshotPart, State: "completed",
+			Value: &value, Chain: &chain, Owner: &dagql.PersistedOfferOwner{},
+		})
 	}
-	return bundle
+	bundle, err := protocol.ShareChainLayers(bundle)
+	require.NoError(t, err)
+	data, err := json.Marshal(bundle)
+	require.NoError(t, err)
+	var received dagql.ValueBundle
+	require.NoError(t, json.Unmarshal(data, &received))
+	return received
 }
 
 // exportedBytes is the size of the Exported message an export's bundle goes
 // in: what the engine checks against protocol.MaxMessageBytes.
 func exportedBytes(t *testing.T, bundle *dagql.ValueBundle) int {
 	t.Helper()
-	env, err := protocol.NewEnvelope(1, 1, protocol.TypeExported, protocol.Exported{ExportID: "export", Bundle: bundle})
+	env, err := protocol.NewEnvelope(1, 1, protocol.TypeExported, protocol.Exported[dagql.PersistedRecord]{ExportID: "export", Bundle: bundle})
 	require.NoError(t, err)
 	data, err := json.Marshal(env)
 	require.NoError(t, err)
 	return len(data)
 }
 
-// cloudRecords are the records a Cloud's bundle of root carries: what the
-// Cloud holds of root's closure, whatever its numbers for it.
-func cloudRecords(t *testing.T, cloud *dagql.Cache, root uint64) []string {
-	t.Helper()
-	got, err := cloud.StoredBundle(t.Context(), []uint64{root}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Empty(t, got.Gone)
-	require.Empty(t, got.NoValue)
-	var records []string
-	for _, value := range got.Bundle.Values {
-		// Each Cloud numbers, replaces and stamps its entries itself.
-		value.SenderNumber, value.SenderReplacements, value.SenderStamp = 0, 0, 0
-		data, err := json.Marshal(value)
-		require.NoError(t, err)
-		records = append(records, string(data))
-	}
-	return records
-}
-
-func newReexportTestCloud(t *testing.T) *dagql.Cache {
-	t.Helper()
-	cloud, err := dagql.NewCache(t.Context(), "", nil, nil, dagql.WithBlobStore())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
-	return cloud
-}
-
 // An engine that imported rows from the Cloud, and then sends them in full,
 // as it does after the Cloud refused them as stale held rows or on a new
 // connection, sends records the size of those the Cloud first had from the
 // engine that made them: not the Cloud's offers of their parts, which the
-// Cloud drops when it merges a bundle, since the upload decides what it
-// stores. And the Cloud that merges them holds what it held before.
+// Cloud drops from a bundle, since the upload decides what it
+// stores. And the Cloud then keeps of them what it kept before.
 //
-// The seed engine makes a large refused export's rows, and the Cloud stores
+// The seed engine makes a large refused export's rows, and a store keeps
 // each row's part as a chain of that export's length. A second
-// engine imports the rows from the Cloud's bundle, with an address for every
-// layer, and exports them all in full to a Cloud that has lost them.
+// engine imports the rows from the store's bundle, with an address for every
+// layer, and exports them all in full to a store that has lost them.
 func TestRemoteCacheAdapterReexportLeavesOutTheCloudsOffers(t *testing.T) {
 	t.Parallel()
 	seed := newAdapterTestEngine(t)
 	var root dagql.AnyResult
 	for i := range reexportTestRows {
 		row, _ := seed.publishFile(t, fmt.Sprint("row-", i), root)
+		// The Cloud stores a part only of a step that ran.
+		require.NoError(t, seed.cache.Evaluate(seed.ctx, row))
 		root = row
 	}
 	export := func(adapter *RemoteCacheAdapter, number uint64) *dagql.ValueBundle {
@@ -144,40 +162,21 @@ func TestRemoteCacheAdapterReexportLeavesOutTheCloudsOffers(t *testing.T) {
 		}))
 		require.Empty(t, got.Skipped)
 		require.NotNil(t, got.Bundle)
-		require.Len(t, got.Bundle.Values, reexportTestRows)
+		require.Len(t, got.Bundle.Rows, reexportTestRows)
 		return got.Bundle
 	}
 	first := export(seed.adapter, entryNumber(t, root))
 	firstBytes := exportedBytes(t, first)
 
-	// The Cloud merges the seed's export and stores every row's part.
-	cloud := newReexportTestCloud(t)
-	merged, err := cloud.MergeValues(t.Context(), "seed", *first)
-	require.NoError(t, err)
-	require.True(t, merged.Committed)
-	require.Len(t, merged.Values, reexportTestRows)
-	var cloudRoot uint64
-	for i, value := range merged.Values {
-		if value.Ordinal == first.Roots[0].Ordinal {
-			cloudRoot = value.Number
-		}
-		stored, _, err := cloud.SetStoredPart(t.Context(), value.Number, dagql.PersistedPartOffer{Address: snapshotPart, Value: dagql.SnapshotValue{Kind: "file", Path: "/pending"}, Chain: reexportTestChain(i)}, 0)
-		require.NoError(t, err)
-		require.True(t, stored)
-	}
-	require.NotZero(t, cloudRoot)
-	held := cloudRecords(t, cloud, cloudRoot)
-
-	// A fresh engine imports the rows, each with its part's offer.
-	built, err := cloud.StoredBundle(t.Context(), []uint64{cloudRoot}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Outputs, reexportTestRows)
+	// A store has the seed's records and every row's part. A fresh engine imports the
+	// rows, each with its part's offer.
+	bundle := reexportTestBundle(t, first)
 	fresh := newAdapterTestEngine(t)
-	imported, err := fresh.adapter.Merge(t.Context(), 1, protocol.Merge{Bundle: reexportTestAddresses(built)}, nil)
+	imported, err := fresh.adapter.Merge(t.Context(), 1, protocol.Merge[dagql.PersistedRecord]{Bundle: bundle}, nil)
 	require.NoError(t, err)
 	var freshRoot uint64
 	for _, value := range imported.Values {
-		if value.Ordinal == built.Bundle.Roots[0].Ordinal {
+		if value.Ordinal == bundle.Roots[0].Ordinal {
 			freshRoot = value.Number
 		}
 		require.Len(t, value.Offered, 1, "the imported row holds the Cloud's offer of its part")
@@ -187,7 +186,7 @@ func TestRemoteCacheAdapterReexportLeavesOutTheCloudsOffers(t *testing.T) {
 	// It sends them all in full.
 	again := export(fresh.adapter, freshRoot)
 	withOffers := 0
-	for _, value := range again.Values {
+	for _, value := range again.Rows {
 		require.Empty(t, value.Held)
 		if len(value.Record.Envelope.PendingOffers) > 0 {
 			withOffers++
@@ -198,18 +197,20 @@ func TestRemoteCacheAdapterReexportLeavesOutTheCloudsOffers(t *testing.T) {
 	assert.Less(t, againBytes, protocol.MaxMessageBytes, "the import's export is %s", mib(againBytes))
 	require.LessOrEqual(t, againBytes, firstBytes*5/4, "the import's export is %s against the seed's %s", mib(againBytes), mib(firstBytes))
 
-	// A Cloud that lost the rows holds the same records once it merges them.
-	lost := newReexportTestCloud(t)
-	remerged, err := lost.MergeValues(t.Context(), "fresh", *again)
-	require.NoError(t, err)
-	require.True(t, remerged.Committed)
-	var lostRoot uint64
-	for _, value := range remerged.Values {
-		if value.Ordinal == again.Roots[0].Ordinal {
-			lostRoot = value.Number
-		}
+	// A store that lost the rows has the same records once it has these, and is told the
+	// same of them, but that the engine got them.
+	records, resent := reexportTestRecords(t, first), reexportTestRecords(t, again)
+	require.Len(t, records, reexportTestRows)
+	require.Len(t, resent, len(records))
+	for recipe, want := range records {
+		require.Contains(t, resent, recipe)
+		got := resent[recipe]
+		require.False(t, want.About.Imported)
+		want.About.Imported, want.Record.Envelope.Imported = true, true
+		require.Equal(t, want.About, got.About)
+		require.Equal(t, want.Parts, got.Parts)
+		require.Equal(t, want.Record, got.Record)
 	}
-	require.Equal(t, held, cloudRecords(t, lost, lostRoot))
 }
 
 func mib(n int) string {

@@ -2,9 +2,6 @@ package dagql
 
 import (
 	"context"
-	"fmt"
-	"maps"
-	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -12,225 +9,15 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine"
-	set "github.com/hashicorp/go-set/v3"
 	"github.com/opencontainers/go-digest"
 	"gotest.tools/v3/assert"
 )
 
 func assertCacheDerivedIndexesConsistent(t testing.TB, c *Cache) {
 	t.Helper()
-	c.egraphMu.Lock()
-	err := cacheDerivedIndexesErrorLocked(c)
-	c.egraphMu.Unlock()
-	assert.NilError(t, err)
-}
-
-// cacheDerivedIndexesErrorLocked checks every derived index family in
-// order and returns the first inconsistency it finds.
-func cacheDerivedIndexesErrorLocked(c *Cache) error {
-	if err := cacheOutputEqClassForwardErrorLocked(c); err != nil {
-		return err
-	}
-	if err := cacheOutputEqClassInverseErrorLocked(c); err != nil {
-		return err
-	}
-	if err := cacheOutputEqClassSurvivorErrorLocked(c, time.Now().Unix()); err != nil {
-		return err
-	}
-	if err := cacheOutputEqClassCandidatesErrorLocked(c, time.Now().Unix()); err != nil {
-		return err
-	}
-	exactDigestsByResult, err := cacheExactDigestIndexErrorLocked(c)
-	if err != nil {
-		return err
-	}
-	if err := cacheBroadDigestMarkerErrorLocked(c); err != nil {
-		return err
-	}
-	return cacheDigestPostingErrorLocked(c, exactDigestsByResult)
-}
-
-// cacheOutputEqClassForwardErrorLocked checks the result → output eq-class
-// associations: every association names a root, once, with its inverse
-// membership present.
-func cacheOutputEqClassForwardErrorLocked(c *Cache) error {
-	if len(c.egraphTerms) != 0 && c.resultOutputEqClasses.Len() == 0 {
-		return fmt.Errorf("e-graph has %d terms but no result/output eq-class associations", len(c.egraphTerms))
-	}
-
-	for resID := range c.resultOutputEqClasses.Keys() {
-		outputEqIDs := c.resultOutputEqClasses.Members(resID)
-		seenRoots := make(map[eqClassID]struct{}, outputEqIDs.Size())
-		for outputEqID := range outputEqIDs.All() {
-			root := c.findEqClassLocked(outputEqID)
-			if outputEqID != root {
-				return fmt.Errorf("result %d has non-root output eq class %d (root %d)", resID, outputEqID, root)
-			}
-			_, duplicateRoot := seenRoots[root]
-			if duplicateRoot {
-				return fmt.Errorf("result %d has duplicate associations for output eq-class root %d", resID, root)
-			}
-			seenRoots[root] = struct{}{}
-			results := c.outputEqClassResults.Members(root)
-			if !results.Contains(resID) {
-				return fmt.Errorf("result %d output eq class %d is missing inverse membership", resID, root)
-			}
-		}
-	}
-	return nil
-}
-
-// cacheOutputEqClassInverseErrorLocked checks the output eq-class → results
-// map: every key is a root and every member exists with its forward
-// membership present.
-func cacheOutputEqClassInverseErrorLocked(c *Cache) error {
-	for outputEqID := range c.outputEqClassResults.Keys() {
-		results := c.outputEqClassResults.Members(outputEqID)
-		root := c.findEqClassLocked(outputEqID)
-		if outputEqID != root {
-			return fmt.Errorf("inverse output eq-class key %d is not a root (root %d)", outputEqID, root)
-		}
-		for resID := range results.All() {
-			if c.resultsByID[resID] == nil {
-				return fmt.Errorf("inverse output eq class %d references missing result %d", outputEqID, resID)
-			}
-			found := c.resultOutputEqClasses.Contains(resID, root)
-			if !found {
-				return fmt.Errorf("inverse output eq class %d result %d is missing forward membership", root, resID)
-			}
-		}
-	}
-	return nil
-}
-
-// cacheOutputEqClassSurvivorErrorLocked checks that the survivor predicate
-// of every live output eq-class root agrees with the digest-posting
-// semantics at nowUnix: a class survives while an entry posted under one of
-// its digests has an unexpired value, its own or another cache's copy.
-func cacheOutputEqClassSurvivorErrorLocked(c *Cache, nowUnix int64) error {
-	liveOutputRoots := make(map[eqClassID]struct{}, c.outputEqClassToTerms.Len()+c.outputEqClassResults.Len())
-	for outputEqID := range c.outputEqClassToTerms.Keys() {
-		root := c.findEqClassLocked(outputEqID)
-		if root != 0 {
-			liveOutputRoots[root] = struct{}{}
-		}
-	}
-	for outputEqID := range c.outputEqClassResults.Keys() {
-		root := c.findEqClassLocked(outputEqID)
-		if root != 0 {
-			liveOutputRoots[root] = struct{}{}
-		}
-	}
-	for root := range liveOutputRoots {
-		oldSemanticsHasUnexpiredResult := false
-		for dig := range c.eqClassToDigests[root].All() {
-			for resID := range c.egraphResultsByDigest.Items(dig) {
-				res := c.resultsByID[resID]
-				if res != nil && (!res.noValueLocked() && !c.resultExpiredAtLocked(res, nowUnix) || res.hasUnexpiredHoldingLocked(nowUnix)) {
-					oldSemanticsHasUnexpiredResult = true
-					break
-				}
-			}
-			if oldSemanticsHasUnexpiredResult {
-				break
-			}
-		}
-		if oldSemanticsHasUnexpiredResult != c.hasUnexpiredResultForOutputEqClassLocked(root, nowUnix) {
-			return fmt.Errorf("output eq-class root %d survivor predicate differs from digest-posting semantics", root)
-		}
-	}
-	return nil
-}
-
-// cacheOutputEqClassCandidatesErrorLocked checks that the servable results
-// of every output eq-class root read from outputEqClassResults are the ones
-// the digest postings of its digests name, and that both record the same
-// expiry evidence, so a structural lookup's fallback to a term's output class
-// and the canonical equivalent search find the same candidates, and a miss
-// reports the same facts, through either index.
-func cacheOutputEqClassCandidatesErrorLocked(c *Cache, nowUnix int64) error {
-	for root := range c.outputEqClassResults.Keys() {
-		fromPostings := newSharedResultSet()
-		var postingsExpired expirySeen
-		for dig := range c.eqClassToDigests[root].All() {
-			c.appendDigestResultsLocked(fromPostings, digest.Digest(dig), nowUnix, &postingsExpired)
-		}
-		fromClass := newSharedResultSet()
-		var classExpired expirySeen
-		c.appendOutputEqClassResultsLocked(fromClass, root, nowUnix, &classExpired)
-		if !slices.Equal(sharedResultSetIDs(fromPostings), sharedResultSetIDs(fromClass)) {
-			return fmt.Errorf("output eq-class root %d candidates %v differ from its digest postings' %v",
-				root, sharedResultSetIDs(fromClass), sharedResultSetIDs(fromPostings))
-		}
-		if postingsExpired != classExpired {
-			return fmt.Errorf("output eq-class root %d records expiry %+v, its digest postings %+v",
-				root, classExpired, postingsExpired)
-		}
-	}
-	return nil
-}
-
-func sharedResultSetIDs(results *set.TreeSet[*sharedResult]) []sharedResultID {
-	ids := make([]sharedResultID, 0, results.Size())
-	for res := range results.Items() {
-		ids = append(ids, res.id)
-	}
-	return ids
-}
-
-// cacheExactDigestIndexErrorLocked checks the exact digest index: every
-// indexed result exists, lists each digest once, and has its posting. It
-// returns the digests listed per result for the posting check.
-func cacheExactDigestIndexErrorLocked(c *Cache) (map[sharedResultID]map[string]struct{}, error) {
-	exactDigestsByResult := make(map[sharedResultID]map[string]struct{}, len(c.resultIndexedDigests))
-	for resID, digests := range c.resultIndexedDigests {
-		if c.resultsByID[resID] == nil {
-			return nil, fmt.Errorf("exact digest index references missing result %d", resID)
-		}
-		seen := make(map[string]struct{}, len(digests))
-		for _, dig := range digests {
-			_, duplicate := seen[dig]
-			if duplicate {
-				return nil, fmt.Errorf("result %d exact digest index contains duplicate %q", resID, dig)
-			}
-			seen[dig] = struct{}{}
-			if !c.egraphResultsByDigest.Contains(dig, resID) {
-				return nil, fmt.Errorf("result %d exact digest %q is missing its posting", resID, dig)
-			}
-		}
-		exactDigestsByResult[resID] = seen
-	}
-	return exactDigestsByResult, nil
-}
-
-// cacheBroadDigestMarkerErrorLocked checks that every broadly indexed
-// result exists.
-func cacheBroadDigestMarkerErrorLocked(c *Cache) error {
-	for resID := range c.broadlyIndexedResults {
-		if c.resultsByID[resID] == nil {
-			return fmt.Errorf("broad digest marker references missing result %d", resID)
-		}
-	}
-	return nil
-}
-
-// cacheDigestPostingErrorLocked checks the digest postings: every member
-// exists and is either exact-listed for that digest or broadly indexed.
-func cacheDigestPostingErrorLocked(c *Cache, exactDigestsByResult map[sharedResultID]map[string]struct{}) error {
-	for dig := range c.egraphResultsByDigest.Digests() {
-		for resID := range c.egraphResultsByDigest.Items(dig) {
-			if c.resultsByID[resID] == nil {
-				return fmt.Errorf("digest posting %q references missing result %d", dig, resID)
-			}
-			_, exact := exactDigestsByResult[resID][dig]
-			_, broad := c.broadlyIndexedResults[resID]
-			if !exact && !broad {
-				return fmt.Errorf("digest posting %q result %d is neither exact-listed nor broad", dig, resID)
-			}
-		}
-	}
-	return nil
+	assert.NilError(t, c.verifyGraph())
 }
 
 func cacheTestSessionContext(ctx context.Context, sessionID string) context.Context {
@@ -358,14 +145,12 @@ func TestCacheCanonicalEquivalentReadsOutputEqClassResults(t *testing.T) {
 			nowUnix := time.Now().Unix()
 
 			c.egraphMu.Lock()
-			root := c.eqClassRootLocked(c.egraphDigestToClass[digest.FromString("derived-index-wide-output-content").String()])
-			members := slices.Collect(c.outputEqClassResults.Items(root))
-			digestCount := c.eqClassToDigests[root].Size()
-			_, broad := c.broadlyIndexedResults[members[0]]
+			root := c.classOfDigestLocked(digest.FromString("derived-index-wide-output-content").String())
+			members := slices.Sorted(c.entriesOfClassLocked(root))
+			digestCount := len(slices.Collect(c.digestsOfClassLocked(root)))
 			c.egraphMu.Unlock()
 			assert.Equal(t, width, len(members))
 			assert.Assert(t, digestCount > width, "wide output class has only %d digests", digestCount)
-			assert.Equal(t, imported, broad)
 
 			const loadSession = "canonical-load"
 			loadCtx := cacheTestSessionContext(f.ctx, loadSession)
@@ -380,17 +165,23 @@ func TestCacheCanonicalEquivalentReadsOutputEqClassResults(t *testing.T) {
 				return ids
 			}
 			for i, id := range canonicalIDs() {
-				assert.Equal(t, members[0], id, "result %d did not resolve to the lowest-ID equivalent", members[i])
+				assert.Equal(t, members[i], id, "result %d did not resolve to itself", members[i])
 			}
 
 			c.egraphMu.Lock()
 			c.resultsByID[members[0]].expiresAtUnix = nowUnix - 1
-			indexErr := cacheDerivedIndexesErrorLocked(c)
 			c.egraphMu.Unlock()
-			assert.NilError(t, indexErr)
-			for i, id := range canonicalIDs()[1:] {
-				assert.Equal(t, members[1], id, "result %d resolved to an expired equivalent", members[i+1])
+			assertCacheDerivedIndexesConsistent(t, c)
+			for i, id := range canonicalIDs() {
+				assert.Equal(t, members[i], id, "result %d did not resolve to itself: no other has its value's digest", members[i])
 			}
+
+			// one the session can't be served takes an equal value of its
+			// class, and never an expired one
+			requireSessionResource(c, c.resultsByID[members[1]], "a resource the session lacks")
+			lookup, err := c.sharedResultByResultID(loadCtx, loadSession, members[1], sharedResultLookupCanonicalEquivalent)
+			assert.NilError(t, err)
+			assert.Equal(t, members[2], lookup.res.id)
 		})
 	}
 }
@@ -458,101 +249,6 @@ func TestCacheRestoredTermLookupExaminesEachClassResultOnce(t *testing.T) {
 	assert.Equal(t, live, restored, "a restored engine's lookup examines the class's results once each, as the live one's does")
 }
 
-// Reading a class's results from its own set finds the same candidates as
-// reading them through every digest's posting, and records the same expiry
-// evidence, over generated classes: results posted under several digests of
-// their class (content digests shared across results, structural calls
-// taught onto them), classes merged through a shared digest, and among the
-// results expired ones, imported ones and ones whose dependency attachment
-// failed, on a live engine and on one restored from its saved state.
-func TestCacheOutputEqClassResultsMatchDigestPostings(t *testing.T) {
-	t.Parallel()
-	rng := rand.New(rand.NewPCG(5, 23))
-	var multiPosted, expiredSeen, remoteSeen, failedSeen int
-	for i := range 24 {
-		imported := i%2 == 1
-		f := &cacheDerivedIndexFixture{setupSession: fmt.Sprintf("generated-classes-%d", i)}
-		if imported {
-			f.dbPath = filepath.Join(t.TempDir(), "cache.db")
-		}
-		f.cache, f.ctx = newCacheDerivedIndexFixtureCache(t, f.setupSession, f.dbPath)
-		classes := 2 + rng.IntN(4)
-		contents := make([]digest.Digest, classes)
-		for j := range contents {
-			contents[j] = digest.FromString(fmt.Sprintf("generated-%d-content-%d", i, j))
-		}
-		receiver := cacheDerivedIndexPublishPersistedResult(t, f, cacheTestIntCall(fmt.Sprintf("generated-%d-receiver", i)), cacheTestIntCall(fmt.Sprintf("generated-%d-receiver", i)), 0)
-		for k := range 6 + rng.IntN(20) {
-			extras := []call.ExtraDigest{{Label: call.ExtraDigestLabelContent, Digest: contents[rng.IntN(classes)]}}
-			if rng.IntN(4) == 0 {
-				// A second shared content digest merges two classes, and
-				// posts the result under both.
-				extras = append(extras, call.ExtraDigest{Label: call.ExtraDigestLabelContent, Digest: contents[rng.IntN(classes)]})
-			}
-			field := fmt.Sprintf("generated-%d-%d", i, k)
-			res := cacheDerivedIndexPublishPersistedResult(t, f, cacheTestIntCall(field), cacheTestIntCall(field, extras...), k)
-			for s := range rng.IntN(3) {
-				structural := &ResultCall{
-					Kind:     ResultCallKindField,
-					Type:     NewResultCallType(Int(0).Type()),
-					Field:    fmt.Sprintf("generated-%d-%d-structural-%d", i, k, s),
-					Receiver: &ResultCallRef{ResultID: uint64(receiver.cacheSharedResult().id)},
-				}
-				assert.NilError(t, f.cache.TeachCallEquivalentToResult(f.ctx, f.setupSession, structural, res))
-			}
-		}
-		assert.NilError(t, f.cache.ReleaseSession(f.ctx, f.setupSession))
-		if imported {
-			assert.NilError(t, f.cache.Close(t.Context()))
-			f.cache, f.ctx = newCacheDerivedIndexFixtureCache(t, f.setupSession, f.dbPath)
-		}
-		c := f.cache
-		nowUnix := time.Now().Unix()
-		c.egraphMu.Lock()
-		for _, id := range slices.Sorted(maps.Keys(c.resultsByID)) {
-			res := c.resultsByID[id]
-			switch rng.IntN(5) {
-			case 0:
-				res.expiresAtUnix = nowUnix - 1
-				res.imported = rng.IntN(2) == 0
-			case 1:
-				res.openAttachment(nil)
-				res.endAttachment(fmt.Errorf("generated attachment failure"))
-			}
-		}
-		for root := range c.outputEqClassResults.Keys() {
-			var seen expirySeen
-			c.appendOutputEqClassResultsLocked(newSharedResultSet(), root, nowUnix, &seen)
-			if seen.any {
-				expiredSeen++
-			}
-			if seen.remote {
-				remoteSeen++
-			}
-			for id := range c.outputEqClassResults.All(root) {
-				posted := 0
-				for dig := range c.eqClassToDigests[root].All() {
-					if c.egraphResultsByDigest.Contains(dig, id) {
-						posted++
-					}
-				}
-				if posted > 1 {
-					multiPosted++
-				}
-				if c.resultsByID[id].attachmentState() == resultAttachmentFailed {
-					failedSeen++
-				}
-			}
-		}
-		err := cacheOutputEqClassCandidatesErrorLocked(c, nowUnix)
-		c.egraphMu.Unlock()
-		assert.NilError(t, err, "generated case %d (imported=%v)", i, imported)
-		f.close(t)
-	}
-	t.Logf("results posted under several digests %d, classes with expired results %d, with imported expired results %d, failed attachments %d", multiPosted, expiredSeen, remoteSeen, failedSeen)
-	assert.Assert(t, multiPosted > 0 && expiredSeen > 0 && remoteSeen > 0 && failedSeen > 0, "the generated classes cover every case")
-}
-
 func TestCacheOutputEqClassInverseMixedSurvivor(t *testing.T) {
 	baseCtx := t.Context()
 	c, err := NewCache(baseCtx, "", nil, nil)
@@ -568,28 +264,21 @@ func TestCacheOutputEqClassInverseMixedSurvivor(t *testing.T) {
 	assertCacheDerivedIndexesConsistent(t, c)
 
 	c.egraphMu.Lock()
-	classes := c.outputEqClassesForResultLocked(sharedA.id)
-	classCount := len(classes)
-	var outputEqID eqClassID
-	for outputEqID = range classes {
-	}
-	termCount := c.outputEqClassToTerms.Size(outputEqID)
+	outputEqID := c.classOfEntryLocked(sharedA.id)
+	terms := slices.Sorted(c.graph.Terms(outputEqID))
 	c.egraphMu.Unlock()
-	assert.Equal(t, 1, classCount)
-	assert.Assert(t, termCount > 0)
+	assert.Assert(t, outputEqID != 0)
+	assert.Assert(t, len(terms) > 0)
 
 	assert.NilError(t, c.ReleaseSession(ctxA, "inverse-mixed-a"))
 
 	c.egraphMu.Lock()
-	removedPresent := c.outputEqClassResults.Contains(outputEqID, sharedA.id)
-	survivorPresent := c.outputEqClassResults.Contains(outputEqID, sharedB.id)
-	survivingTermCount := c.outputEqClassToTerms.Size(outputEqID)
-	indexErr := cacheDerivedIndexesErrorLocked(c)
+	survivors := slices.Collect(c.entriesOfClassLocked(outputEqID))
+	survivingTerms := slices.Sorted(c.graph.Terms(outputEqID))
 	c.egraphMu.Unlock()
-	assert.Assert(t, !removedPresent)
-	assert.Assert(t, survivorPresent)
-	assert.Equal(t, termCount, survivingTermCount)
-	assert.NilError(t, indexErr)
+	assert.DeepEqual(t, []sharedResultID{sharedB.id}, survivors)
+	assert.DeepEqual(t, terms, survivingTerms)
+	assertCacheDerivedIndexesConsistent(t, c)
 
 	assert.NilError(t, c.ReleaseSession(ctxB, "inverse-mixed-b"))
 	assert.Equal(t, 0, c.Size())
@@ -614,35 +303,24 @@ func TestCacheOutputEqClassInverseExpiredOnlyDoesNotSurvive(t *testing.T) {
 	sharedA := resA.cacheSharedResult()
 	sharedB := resB.cacheSharedResult()
 	c.egraphMu.Lock()
-	classes := c.outputEqClassesForResultLocked(sharedA.id)
-	classCount := len(classes)
-	var outputEqID eqClassID
-	for outputEqID = range classes {
-	}
-	removedTermIDs := make([]egraphTermID, 0, c.outputEqClassToTerms.Size(outputEqID))
-	for termID := range c.outputEqClassToTerms.All(outputEqID) {
-		removedTermIDs = append(removedTermIDs, termID)
-	}
+	outputEqID := c.classOfEntryLocked(sharedA.id)
+	termCount := len(slices.Collect(c.graph.Terms(outputEqID)))
 	sharedB.expiresAtUnix = time.Now().Add(-time.Hour).Unix()
 	c.egraphMu.Unlock()
-	assert.Equal(t, 1, classCount)
-	assert.Assert(t, len(removedTermIDs) > 0)
+	assert.Assert(t, outputEqID != 0)
+	assert.Assert(t, termCount > 0)
 
 	assert.NilError(t, c.ReleaseSession(ctxA, "inverse-expired-a"))
 
 	c.egraphMu.Lock()
 	survivorPresent := c.resultsByID[sharedB.id] == sharedB
-	removedTerms := make(map[egraphTermID]bool, len(removedTermIDs))
-	for _, termID := range removedTermIDs {
-		removedTerms[termID] = c.egraphTerms[termID] == nil
-	}
-	indexErr := cacheDerivedIndexesErrorLocked(c)
+	survivorClass := c.classOfEntryLocked(sharedB.id)
+	retained := slices.Collect(c.graph.Terms(survivorClass))
 	c.egraphMu.Unlock()
 	assert.Assert(t, survivorPresent)
-	for termID, removed := range removedTerms {
-		assert.Assert(t, removed, "expired-only output term %d was retained", termID)
-	}
-	assert.NilError(t, indexErr)
+	assert.Equal(t, outputEqID, survivorClass)
+	assert.Equal(t, 0, len(retained), "terms of a class whose one entry has expired were retained: %v", retained)
+	assertCacheDerivedIndexesConsistent(t, c)
 
 	assert.NilError(t, c.ReleaseSession(ctxB, "inverse-expired-b"))
 	assert.NilError(t, c.ReleaseSession(ctxKeeper, "inverse-expired-keeper"))
@@ -661,31 +339,16 @@ func TestCacheOutputEqClassInverseMergeThenRemoval(t *testing.T) {
 	sharedB := resB.cacheSharedResult()
 
 	c.egraphMu.Lock()
-	classesA := c.outputEqClassesForResultLocked(sharedA.id)
-	classesB := c.outputEqClassesForResultLocked(sharedB.id)
-	classCountA, classCountB := len(classesA), len(classesB)
-	var rootA, rootB eqClassID
-	for rootA = range classesA {
-	}
-	for rootB = range classesB {
-	}
-	distinctRoots := rootA != rootB
-	// Exercise the idempotent result-already-in-both-roots merge case.
-	c.addResultOutputEqClassLocked(sharedA.id, rootB)
-	mergedRoot := c.mergeEqClassesLocked(baseCtx, rootA, rootB)
-	mergedA := slices.Collect(c.resultOutputEqClasses.Items(sharedA.id))
-	mergedB := slices.Collect(c.resultOutputEqClasses.Items(sharedB.id))
-	mergedCount := c.outputEqClassResults.Size(mergedRoot)
-	indexErr := cacheDerivedIndexesErrorLocked(c)
+	classA, classB := c.classOfEntryLocked(sharedA.id), c.classOfEntryLocked(sharedB.id)
+	c.joinForTest(classA, classB)
+	mergedA, mergedB := c.classOfEntryLocked(sharedA.id), c.classOfEntryLocked(sharedB.id)
+	merged := slices.Sorted(c.entriesOfClassLocked(mergedA))
 	c.egraphMu.Unlock()
-	assert.Equal(t, 1, classCountA)
-	assert.Equal(t, 1, classCountB)
-	assert.Assert(t, distinctRoots)
-	assert.Assert(t, mergedRoot != 0)
-	assert.DeepEqual(t, mergedA, []eqClassID{mergedRoot})
-	assert.DeepEqual(t, mergedB, []eqClassID{mergedRoot})
-	assert.Equal(t, 2, mergedCount)
-	assert.NilError(t, indexErr)
+	assert.Assert(t, classA != 0 && classB != 0 && classA != classB)
+	assert.Equal(t, classA, mergedA)
+	assert.Equal(t, classA, mergedB)
+	assert.DeepEqual(t, []sharedResultID{sharedA.id, sharedB.id}, merged)
+	assertCacheDerivedIndexesConsistent(t, c)
 
 	assert.NilError(t, c.ReleaseSession(ctxA, "inverse-merge-a"))
 	assertCacheDerivedIndexesConsistent(t, c)
@@ -702,32 +365,18 @@ func TestCacheOutputEqClassInverseFreedClassesAndReset(t *testing.T) {
 	cacheTestPublishContentResult(t, c, ctxA, "inverse-free-a", 1, digest.FromString("inverse-free-a"))
 	cacheTestPublishContentResult(t, c, ctxB, "inverse-free-b", 2, digest.FromString("inverse-free-b"))
 
-	c.egraphMu.Lock()
-	for i := range 8 {
-		c.ensureEqClassForDigestLocked(baseCtx, fmt.Sprintf("inverse-free-dead-%d", i))
+	classes := func() int {
+		c.egraphMu.RLock()
+		defer c.egraphMu.RUnlock()
+		return c.graph.Stats().Classes
 	}
-	oldSlots := c.eqClassSlotsLocked()
-	c.freeEndedEqClassesLocked()
-	newSlots := c.eqClassSlotsLocked()
-	indexErr := cacheDerivedIndexesErrorLocked(c)
-	c.egraphMu.Unlock()
-	assert.Assert(t, oldSlots > newSlots)
-	assert.NilError(t, indexErr)
-
+	before := classes()
 	assert.NilError(t, c.ReleaseSession(ctxA, "inverse-free-a"))
+	assert.Assert(t, classes() < before)
 	assertCacheDerivedIndexesConsistent(t, c)
 	assert.NilError(t, c.ReleaseSession(ctxB, "inverse-free-b"))
 
-	c.egraphMu.Lock()
-	outputEqClassResultsNil := idSetIndexResetForTest(&c.outputEqClassResults)
-	resultOutputEqClassesNil := idSetIndexResetForTest(&c.resultOutputEqClasses)
-	resultIndexedDigestsNil := c.resultIndexedDigests == nil
-	broadlyIndexedResultsNil := c.broadlyIndexedResults == nil
-	c.egraphMu.Unlock()
-	assert.Assert(t, outputEqClassResultsNil)
-	assert.Assert(t, resultOutputEqClassesNil)
-	assert.Assert(t, resultIndexedDigestsNil)
-	assert.Assert(t, broadlyIndexedResultsNil)
+	assertGraphReset(t, c)
 }
 
 func TestCacheReleaseCascadePreservesCallbacksAndCleansDerivedIndexes(t *testing.T) {
@@ -758,19 +407,15 @@ func TestCacheReleaseCascadePreservesCallbacksAndCleansDerivedIndexes(t *testing
 
 	c.egraphMu.Lock()
 	childOwners := child.cacheSharedResult().incomingOwnershipCount.Load()
-	indexErr := cacheDerivedIndexesErrorLocked(c)
 	c.egraphMu.Unlock()
 	assert.Equal(t, int64(2), childOwners)
-	assert.NilError(t, indexErr)
+	assertCacheDerivedIndexesConsistent(t, c)
 	assert.NilError(t, c.ReleaseSession(ctxChild, "inverse-cascade-child"))
 	assert.NilError(t, c.ReleaseSession(ctxParent, "inverse-cascade-parent"))
 
 	assert.Assert(t, slices.Equal(callbacks, []string{"parent", "child"}), "callback order: %v", callbacks)
 	assert.Equal(t, 0, c.Size())
-	c.egraphMu.Lock()
-	outputEqClassResultsNil := idSetIndexResetForTest(&c.outputEqClassResults)
-	c.egraphMu.Unlock()
-	assert.Assert(t, outputEqClassResultsNil)
+	assertGraphReset(t, c)
 }
 
 func TestCacheExactDigestPostingRemoval(t *testing.T) {
@@ -809,129 +454,83 @@ func TestCacheExactDigestPostingRemoval(t *testing.T) {
 	}
 
 	c.egraphMu.Lock()
-	before := len(c.resultIndexedDigests[shared.id])
+	posted := c.digestsFindingEntryLocked(shared.id)
+	slices.Sort(posted)
 	for _, dig := range expectedDigests {
-		c.addResultDigestPostingLocked(shared.id, dig)
-		c.addResultDigestPostingLocked(shared.id, dig)
+		assert.Assert(t, !c.postForTest(shared.id, dig), "%s was posted already", dig)
 	}
-	after := len(c.resultIndexedDigests[shared.id])
-	indexErr := cacheDerivedIndexesErrorLocked(c)
+	after := len(c.digestsFindingEntryLocked(shared.id))
 	c.egraphMu.Unlock()
-	assert.Equal(t, before, after)
-	assert.Equal(t, len(expectedDigests), before)
-	assert.NilError(t, indexErr)
+	assert.DeepEqual(t, slices.Sorted(slices.Values(expectedDigests)), posted)
+	assert.Equal(t, len(expectedDigests), after)
+	assertCacheDerivedIndexesConsistent(t, c)
 
 	assert.NilError(t, c.ReleaseSession(ctxTarget, "exact-posting-target"))
 	c.egraphMu.Lock()
-	_, reversePresent := c.resultIndexedDigests[shared.id]
-	removedPostings := make(map[string]bool, len(expectedDigests))
 	for _, dig := range expectedDigests {
-		removedPostings[dig] = !c.egraphResultsByDigest.Contains(dig, shared.id)
+		assert.Equal(t, 0, len(c.foundByForTest(dig)), "%s finds a result that left", dig)
 	}
-	indexErr = cacheDerivedIndexesErrorLocked(c)
 	c.egraphMu.Unlock()
-	assert.Assert(t, !reversePresent)
-	for dig, removed := range removedPostings {
-		assert.Assert(t, removed, "removed result %d remains posted under %q", shared.id, dig)
-	}
-	assert.NilError(t, indexErr)
+	assertCacheDerivedIndexesConsistent(t, c)
 
 	assert.NilError(t, c.ReleaseSession(ctxKeeper, "exact-posting-keeper"))
 }
 
-func TestCacheBroadImportedPostingRemoval(t *testing.T) {
+// A restored entry is found by every digest of its class, though the store keeps
+// only the postings that say more than the class does and the first of each digest,
+// until it leaves the cache; and with the last one the e-graph is empty.
+func TestRestoredEntriesAreFoundByTheDigestsOfTheirClasses(t *testing.T) {
 	const width = 4
 	f := cacheDerivedIndexWideOutputFixture(t, width, true)
 	defer f.close(t)
+	c := f.cache
 
-	f.cache.egraphMu.Lock()
-	type importedState struct {
-		broad      bool
-		exactCount int
+	digestsOf := make(map[sharedResultID][]string, len(f.allResultIDs))
+	// The lock is let go where a check fails too: the fixture's close takes it.
+	locked := func(check func()) {
+		c.egraphMu.Lock()
+		defer c.egraphMu.Unlock()
+		check()
 	}
-	imported := make(map[sharedResultID]importedState, len(f.cache.resultsByID))
-	for resultID := range f.cache.resultsByID {
-		_, broad := f.cache.broadlyIndexedResults[resultID]
-		imported[resultID] = importedState{broad, len(f.cache.resultIndexedDigests[resultID])}
-	}
-	// A broad imported result may later gain an exact runtime posting. The broad
-	// marker remains authoritative while the new posting is recorded exactly.
-	mixedID := f.allResultIDs[0]
-	mixedDigest := digest.FromString("broad-imported-later-exact").String()
-	f.cache.addResultDigestPostingLocked(mixedID, mixedDigest)
-	_, stillBroad := f.cache.broadlyIndexedResults[mixedID]
-	mixedDigests := slices.Clone(f.cache.resultIndexedDigests[mixedID])
-	type fixtureState struct {
-		present, persisted bool
-		owners             int64
-		deps               int
-	}
-	fixtures := make(map[sharedResultID]fixtureState, len(f.allResultIDs))
-	for _, resultID := range f.allResultIDs {
-		res := f.cache.resultsByID[resultID]
-		_, persisted := f.cache.persistedEdgesByResult[resultID]
-		state := fixtureState{present: res != nil, persisted: persisted}
-		if res != nil {
-			state.owners, state.deps = res.incomingOwnershipCount.Load(), len(res.deps)
+	locked(func() {
+		for _, id := range f.allResultIDs {
+			res := c.resultsByID[id]
+			assert.Assert(t, res != nil, "result %d is missing after the import", id)
+			_, persisted := c.persistedEdgesByResult[id]
+			assert.Assert(t, persisted, "result %d has no persisted edge", id)
+			assert.Equal(t, int64(1), res.incomingOwnershipCount.Load(), "result %d has one owner, its edge", id)
+			assert.Equal(t, 0, len(res.deps))
+			for posting := range c.graph.Postings(egraph.EntryID(id)) {
+				assert.Assert(t, posting.Own || posting.Current || posting.First || posting.Loose, "the store kept a posting of result %d that its class says", id)
+			}
+			digestsOf[id] = slices.Sorted(c.digestsOfClassLocked(c.classOfEntryLocked(id)))
+			assert.Assert(t, len(digestsOf[id]) >= width)
+			for _, dig := range digestsOf[id] {
+				assert.Assert(t, slices.Contains(c.foundByForTest(dig), id), "%s doesn't find result %d", dig, id)
+			}
 		}
-		fixtures[resultID] = state
-	}
-	for i := range 8 {
-		f.cache.ensureEqClassForDigestLocked(f.ctx, fmt.Sprintf("broad-imported-dead-%d", i))
-	}
-	oldSlots := f.cache.eqClassSlotsLocked()
-	f.cache.freeEndedEqClassesLocked()
-	newSlots := f.cache.eqClassSlotsLocked()
-	indexErr := cacheDerivedIndexesErrorLocked(f.cache)
-	f.cache.egraphMu.Unlock()
-	for resultID, state := range imported {
-		assert.Assert(t, state.broad, "imported result %d is not marked broad", resultID)
-		assert.Equal(t, 0, state.exactCount, "imported result %d duplicated broad postings into the exact index", resultID)
-	}
-	assert.Assert(t, stillBroad)
-	assert.DeepEqual(t, mixedDigests, []string{mixedDigest})
-	for resultID, state := range fixtures {
-		assert.Assert(t, state.present, "fixture result %d is missing after import", resultID)
-		assert.Assert(t, state.persisted, "fixture result %d has no persisted edge", resultID)
-		assert.Equal(t, int64(1), state.owners, "fixture result %d does not have exactly one persisted owner", resultID)
-		assert.Equal(t, 0, state.deps, "fixture result %d unexpectedly owns dependency edges", resultID)
-	}
-	assert.Assert(t, newSlots < oldSlots, "the classes that ended were not freed: %d -> %d", oldSlots, newSlots)
-	assert.NilError(t, indexErr)
+		// What is taught of one since is posted for it.
+		assert.Assert(t, c.postForTest(f.allResultIDs[0], digest.FromString("restored-later").String()))
+		assert.Assert(t, c.digestFindsEntryLocked(digest.FromString("restored-later").String(), f.allResultIDs[0]))
+		digestsOf[f.allResultIDs[0]] = append(digestsOf[f.allResultIDs[0]], digest.FromString("restored-later").String())
+	})
+	assertCacheDerivedIndexesConsistent(t, c)
 
 	pruneCtx := withMetadataPruneContext(f.ctx)
-	for i, resultID := range f.allResultIDs {
-		_, removed, err := f.cache.removePersistedEdge(pruneCtx, resultID)
+	for i, id := range f.allResultIDs {
+		_, removed, err := c.removePersistedEdge(pruneCtx, id)
 		assert.NilError(t, err)
-		assert.Assert(t, removed, "persisted edge for result %d was not removed", resultID)
-
-		f.cache.egraphMu.Lock()
-		collected := f.cache.resultsByID[resultID] == nil
-		resultCount := len(f.cache.resultsByID)
-		removedPostings := make(map[string]bool, f.cache.egraphResultsByDigest.Len())
-		for dig := range f.cache.egraphResultsByDigest.Digests() {
-			removedPostings[dig] = !f.cache.egraphResultsByDigest.Contains(dig, resultID)
-		}
-		indexErr := cacheDerivedIndexesErrorLocked(f.cache)
-		f.cache.egraphMu.Unlock()
-		assert.Assert(t, collected, "result %d survived removal of its only owner", resultID)
-		assert.Equal(t, len(f.allResultIDs)-i-1, resultCount, "cutting result %d collected an unexpected result set", resultID)
-		for dig, removed := range removedPostings {
-			assert.Assert(t, removed, "removed broad result %d remains posted under %q", resultID, dig)
-		}
-		assert.NilError(t, indexErr)
+		assert.Assert(t, removed, "the persisted edge of result %d was not removed", id)
+		locked(func() {
+			assert.Assert(t, c.resultsByID[id] == nil, "result %d survived removal of its only owner", id)
+			assert.Equal(t, len(f.allResultIDs)-i-1, len(c.resultsByID))
+			for _, dig := range digestsOf[id] {
+				assert.Assert(t, !slices.Contains(c.foundByForTest(dig), id), "%s finds result %d, which left", dig, id)
+			}
+		})
+		assertCacheDerivedIndexesConsistent(t, c)
 	}
-
-	f.cache.egraphMu.Lock()
-	egraphResultsByDigestNil := postingsResetForTest(&f.cache.egraphResultsByDigest)
-	resultIndexedDigestsNil := f.cache.resultIndexedDigests == nil
-	broadlyIndexedResultsNil := f.cache.broadlyIndexedResults == nil
-	outputEqClassResultsNil := idSetIndexResetForTest(&f.cache.outputEqClassResults)
-	f.cache.egraphMu.Unlock()
-	assert.Assert(t, egraphResultsByDigestNil)
-	assert.Assert(t, resultIndexedDigestsNil)
-	assert.Assert(t, broadlyIndexedResultsNil)
-	assert.Assert(t, outputEqClassResultsNil)
+	assertGraphReset(t, c)
 }
 
 func TestCachePersistedFreshPruneCleansDerivedIndexes(t *testing.T) {
@@ -940,212 +539,25 @@ func TestCachePersistedFreshPruneCleansDerivedIndexes(t *testing.T) {
 	defer f.close(t)
 
 	f.cache.egraphMu.Lock()
-	type freshState struct {
-		exactCount int
-		broad      bool
-	}
-	fresh := make(map[sharedResultID]freshState, len(f.cache.resultsByID))
 	for resultID := range f.cache.resultsByID {
-		_, broad := f.cache.broadlyIndexedResults[resultID]
-		fresh[resultID] = freshState{len(f.cache.resultIndexedDigests[resultID]), broad}
+		assert.Assert(t, len(f.cache.digestsFindingEntryLocked(resultID)) > 0, "result %d is posted under no digest", resultID)
 	}
-	indexErr := cacheDerivedIndexesErrorLocked(f.cache)
 	f.cache.egraphMu.Unlock()
-	for resultID, state := range fresh {
-		assert.Assert(t, state.exactCount > 0, "persisted-fresh result %d has no exact digest postings", resultID)
-		assert.Assert(t, !state.broad, "persisted-fresh result %d is marked broad", resultID)
-	}
-	assert.NilError(t, indexErr)
+	assertCacheDerivedIndexesConsistent(t, f.cache)
 
 	report, err := f.cache.PruneMetadataEstimate(f.ctx, 2, 1)
 	assert.NilError(t, err)
 	assert.Assert(t, report.Triggered)
 	assert.Equal(t, len(f.allResultIDs), report.RemovedPersistedRootCount)
-	f.cache.egraphMu.Lock()
-	egraphResultsByDigestNil := postingsResetForTest(&f.cache.egraphResultsByDigest)
-	resultIndexedDigestsNil := f.cache.resultIndexedDigests == nil
-	broadlyIndexedResultsNil := f.cache.broadlyIndexedResults == nil
-	outputEqClassResultsNil := idSetIndexResetForTest(&f.cache.outputEqClassResults)
-	f.cache.egraphMu.Unlock()
-	assert.Assert(t, egraphResultsByDigestNil)
-	assert.Assert(t, resultIndexedDigestsNil)
-	assert.Assert(t, broadlyIndexedResultsNil)
-	assert.Assert(t, outputEqClassResultsNil)
+	assertGraphReset(t, f.cache)
 }
 
-// eqClassContents is what the class tables hold, with each class named by its
-// smallest digest, so two caches compare whatever numbers their classes have.
-type eqClassContents struct {
-	// Digests maps each digest of a live class to its class.
-	Digests map[string]string
-	// Extras maps each live class to its extra digests.
-	Extras map[string][]string
-	// Outputs maps each entry to its output classes.
-	Outputs map[sharedResultID][]string
-	// Terms maps each term to its self digest, input classes and output class.
-	Terms map[egraphTermID][]string
-}
-
-// testEqClassContentsLocked reads the tables' contents over the classes a
-// term or an entry uses, each class named by its smallest digest. Requires
-// egraphMu for writing.
-func testEqClassContentsLocked(c *Cache) eqClassContents {
-	name := func(id eqClassID) string {
-		root := c.findEqClassLocked(id)
-		digests := slices.Collect(c.eqClassToDigests[root].Items())
-		if len(digests) == 0 {
-			return fmt.Sprintf("<no digest: %d>", root)
-		}
-		return digests[0]
-	}
-	live := map[eqClassID]bool{}
-	out := eqClassContents{Digests: map[string]string{}, Extras: map[string][]string{}, Outputs: map[sharedResultID][]string{}, Terms: map[egraphTermID][]string{}}
-	for id, term := range c.egraphTerms {
-		if term == nil {
-			continue
-		}
-		row := []string{term.selfDigest.String()}
-		for _, in := range term.inputEqIDs {
-			live[c.findEqClassLocked(in)] = true
-			row = append(row, name(in))
-		}
-		live[c.findEqClassLocked(term.outputEqID)] = true
-		out.Terms[id] = append(row, name(term.outputEqID))
-	}
-	for resID := range c.resultOutputEqClasses.Keys() {
-		classes := c.resultOutputEqClasses.Members(resID)
-		for id := range classes.All() {
-			live[c.findEqClassLocked(id)] = true
-			out.Outputs[resID] = append(out.Outputs[resID], name(id))
-		}
-		slices.Sort(out.Outputs[resID])
-	}
-	for dig, id := range c.egraphDigestToClass {
-		if live[c.findEqClassLocked(id)] {
-			out.Digests[dig] = name(id)
-		}
-	}
-	for root := range live {
-		var extras []string
-		for _, extra := range c.eqClassExtraDigests[root] {
-			extras = append(extras, extra.Label+":"+extra.Digest.String())
-		}
-		if len(extras) > 0 {
-			slices.Sort(extras)
-			out.Extras[name(root)] = extras
-		}
-	}
-	return out
-}
-
-// Freeing the classes that ended keeps the number of every live class: a
-// class's number names it for as long as it lives, so what holds the number
-// outside the e-graph's own tables, such as a saved row, stays right. The
-// numbers it frees, the dead classes' and the class a union joined away, are
-// taken by the classes created after it before any new number, and the slots
-// in use count only the classes that hold one.
-func TestFreeingClassesKeepsLiveClassNumbers(t *testing.T) {
-	t.Parallel()
-	ctx := cacheTestContext(t.Context())
-	c, err := NewCache(ctx, "", nil, nil)
-	assert.NilError(t, err)
-
+// assertGraphReset checks that the e-graph is as in a cache that has had
+// nothing: with no row, and no memory for one.
+func assertGraphReset(t testing.TB, c *Cache) {
+	t.Helper()
 	c.egraphMu.Lock()
 	defer c.egraphMu.Unlock()
-	c.initEgraphLocked()
-	a := c.ensureEqClassForDigestLocked(ctx, "numbers-a")
-	dead1 := c.ensureEqClassForDigestLocked(ctx, "numbers-dead-1")
-	b := c.ensureEqClassForDigestLocked(ctx, "numbers-b")
-	dead2 := c.ensureEqClassForDigestLocked(ctx, "numbers-dead-2")
-	joined := c.ensureEqClassForDigestLocked(ctx, "numbers-joined")
-	d := c.ensureEqClassForDigestLocked(ctx, "numbers-d")
-	dead3 := c.ensureEqClassForDigestLocked(ctx, "numbers-dead-3")
-	c.resultsByID = map[sharedResultID]*sharedResult{
-		1: {id: 1, self: Int(1), hasValue: true, resultCall: cacheTestIntCall("numbers-a")},
-		2: {id: 2, self: Int(2), hasValue: true, resultCall: cacheTestIntCall("numbers-b")},
-		3: {id: 3, self: Int(3), hasValue: true, resultCall: cacheTestIntCall("numbers-d")},
-	}
-	c.addResultOutputEqClassLocked(1, a)
-	c.addResultOutputEqClassLocked(2, b)
-	c.addResultOutputEqClassLocked(3, d)
-	// numbers-joined joins b's class: its digest now names b's root.
-	root := c.mergeEqClassesLocked(ctx, b, joined)
-	absorbed := joined
-	if root == joined {
-		absorbed = b
-	}
-	live := map[string]eqClassID{}
-	for _, dig := range []string{"numbers-a", "numbers-b", "numbers-joined", "numbers-d"} {
-		live[dig] = c.findEqClassLocked(c.egraphDigestToClass[dig])
-	}
-	assert.Equal(t, root, live["numbers-b"])
-	assert.Equal(t, root, live["numbers-joined"])
-	assert.Equal(t, 7, c.eqClassSlotsLocked())
-
-	c.freeEndedEqClassesLocked()
-	for dig, want := range live {
-		assert.Equal(t, want, c.egraphDigestToClass[dig], "digest %s keeps its class's number", dig)
-		assert.Equal(t, want, c.findEqClassLocked(want), "class of %s is a root under its own number", dig)
-	}
-	freed := []eqClassID{dead1, dead2, dead3, absorbed}
-	for _, id := range freed {
-		assert.Equal(t, eqClassID(0), c.findEqClassLocked(id), "class %d is freed", id)
-	}
-	_, deadDigest := c.egraphDigestToClass["numbers-dead-1"]
-	assert.Assert(t, !deadDigest)
-	assert.Equal(t, 3, c.eqClassSlotsLocked())
-
-	// The freed numbers are taken before any new one, which comes after
-	// every slot.
-	slots := eqClassID(len(c.egraphParents))
-	var got []eqClassID
-	for i := range freed {
-		got = append(got, c.ensureEqClassForDigestLocked(ctx, fmt.Sprintf("numbers-new-%d", i)))
-	}
-	slices.Sort(freed)
-	slices.Sort(got)
-	assert.DeepEqual(t, freed, got)
-	next := c.ensureEqClassForDigestLocked(ctx, "numbers-new-last")
-	assert.Equal(t, slots, next)
-	assert.Equal(t, 3+len(freed)+1, c.eqClassSlotsLocked())
-}
-
-// Freeing the classes that ended leaves what the live classes hold as it
-// was: which digests share a class, each class's extra digests, each entry's
-// output classes, and each term's self, inputs and output, each class named
-// by its digests. The digest map then holds exactly the live digests.
-func TestFreeingClassesKeepsTheLiveContents(t *testing.T) {
-	baseCtx := t.Context()
-	c, err := NewCache(baseCtx, "", nil, nil)
-	assert.NilError(t, err)
-	ctxA := cacheTestSessionContext(baseCtx, "contents-a")
-	ctxB := cacheTestSessionContext(baseCtx, "contents-b")
-	parent := cacheTestPublishContentResult(t, c, ctxA, "contents-a", 1, digest.FromString("contents-a"))
-	cacheTestPublishContentResult(t, c, ctxB, "contents-b", 2, digest.FromString("contents-b"))
-	parentCall, err := parent.ResultCall()
-	assert.NilError(t, err)
-	child := cacheTestIntCall("contents-child")
-	child.Receiver = &ResultCallRef{Call: parentCall}
-	_, err = c.GetOrInitCall(ctxA, "contents-a", noopTypeResolver{}, &CallRequest{ResultCall: child}, ValueFunc(cacheTestIntResult(child, 3)))
-	assert.NilError(t, err)
-
-	c.egraphMu.Lock()
-	for i := range 8 {
-		c.ensureEqClassForDigestLocked(baseCtx, fmt.Sprintf("contents-dead-%d", i))
-	}
-	before, oldSlots := testEqClassContentsLocked(c), c.eqClassSlotsLocked()
-	c.freeEndedEqClassesLocked()
-	after, newSlots := testEqClassContentsLocked(c), c.eqClassSlotsLocked()
-	digests := slices.Sorted(maps.Keys(c.egraphDigestToClass))
-	indexErr := cacheDerivedIndexesErrorLocked(c)
-	c.egraphMu.Unlock()
-	assert.Assert(t, oldSlots > newSlots)
-	assert.NilError(t, indexErr)
-	assert.Assert(t, len(before.Terms) > 0)
-	assert.Assert(t, len(before.Extras) > 0)
-	assert.DeepEqual(t, before, after)
-	assert.DeepEqual(t, slices.Sorted(maps.Keys(before.Digests)), digests)
-
-	assert.NilError(t, c.ReleaseSession(ctxA, "contents-a"))
-	assert.NilError(t, c.ReleaseSession(ctxB, "contents-b"))
+	assert.Assert(t, c.graph.Empty())
+	assert.Equal(t, egraph.Stats{}, c.graph.Stats())
 }

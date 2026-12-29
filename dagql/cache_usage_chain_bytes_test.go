@@ -90,12 +90,6 @@ func TestUsageChainBytesAreAFixedTermOfTheEstimate(t *testing.T) {
 	c.keepSnapshotChains(snapshotChains{parents: smallParents, chains: smallChains})
 	assert.Equal(t, snapshotChainBytes(smallParents, smallChains), c.MetadataEstimate().UsageChainBytes)
 	assert.Assert(t, c.MetadataEstimate().UsageChainBytes < kept.UsageChainBytes)
-
-	// A blob-backed cache's estimate is its pool's.
-	blob := stateTestCache()
-	blob.blobBacked = true
-	blob.keepSnapshotChains(snapshotChains{parents: parents, chains: chains})
-	assert.Equal(t, int64(0), blob.MetadataEstimate().UsageChainBytes)
 }
 
 // The memo is not credited to any result, because removing results does not free

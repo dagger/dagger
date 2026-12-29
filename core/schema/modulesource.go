@@ -147,9 +147,9 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		Doc(`The URL to the source's git repo in a web browser. Only valid for git sources.`)
 	htmlRepoURLField := dagql.Func("htmlRepoUrl", s.moduleSourceHTMLRepoURL).
 		Doc(`The URL to access the web view of the repository (e.g., GitHub, GitLab, Bitbucket).`)
-	withVCSGeneratedPathsField := dagql.Func("withVcsGeneratedPaths", s.generatedCodeWithVCSGeneratedPaths).
+	withVCSGeneratedPathsField := dagql.Func("withVcsGeneratedPaths", s.generatedCodeWithVCSGeneratedPaths).FollowsFromInputs().
 		Doc(`Set the list of paths to mark generated in version control.`)
-	withVCSIgnoredPathsField := dagql.Func("withVcsIgnoredPaths", s.generatedCodeWithVCSIgnoredPaths).
+	withVCSIgnoredPathsField := dagql.Func("withVcsIgnoredPaths", s.generatedCodeWithVCSIgnoredPaths).FollowsFromInputs().
 		Doc(`Set the list of paths to ignore in version control.`)
 
 	identifyModuleSourceResults(identifyWorkspaceResults(dagql.Fields[*core.ModuleSource]{
@@ -4109,7 +4109,7 @@ type moduleNamespacedDefinitionArgs struct {
 // ModuleSource._moduleNamespacedDefinition, shared with tests like
 // moduleDefinitionField.
 func moduleNamespacedDefinitionField(resolver dagql.NodeFuncHandler[*core.ModuleSource, moduleNamespacedDefinitionArgs, dagql.ObjectResult[*core.Module]]) dagql.Field[*core.ModuleSource] {
-	return dagql.NodeFunc("_moduleNamespacedDefinition", resolver).
+	return dagql.NodeFunc("_moduleNamespacedDefinition", resolver).FollowsFromInputs().
 		View(AllVersion).
 		IsPersistable().
 		Doc(`The module's definition with its typedefs validated, namespaced into the module and patched.`,
@@ -4353,19 +4353,20 @@ func (s *moduleSourceSchema) moduleDefViaRuntime(
 	return def.Self(), nil
 }
 
-// moduleDefinitionIdentity names one definition by its inputs: the recipe
+// moduleDefinitionIdentity names one definition by its inputs: the value
 // digests of the runtime and of the introspection file, and the module
-// name. Recipe digests are portable: an imported row keeps them, and a
-// result referenced by a handle derives them from its stored call frame.
-// Engine-local numbers would not do: a scope that carries them can reach
+// name. A recipe digest would not do: two runs of one recipe can hold two
+// runtimes, and a scope they shared would run the first one's for both.
+// Value digests are portable: a saved row keeps them, and a result
+// referenced by a handle is that row's. Engine-local numbers would not do: a scope that carries them can reach
 // an exported closure through CurrentModule, and on the importing engine
 // the same numbers can name different results.
 func moduleDefinitionIdentity(ctx context.Context, runtime dagql.ObjectResult[*core.Container], schema dagql.ObjectResult[*core.File], moduleName string) (digest.Digest, error) {
-	runtimeDigest, err := runtime.RecipeDigest(ctx)
+	runtimeDigest, err := dagql.ValueDigest(ctx, runtime)
 	if err != nil {
 		return "", fmt.Errorf("module definition identity: runtime: %w", err)
 	}
-	schemaDigest, err := schema.RecipeDigest(ctx)
+	schemaDigest, err := dagql.ValueDigest(ctx, schema)
 	if err != nil {
 		return "", fmt.Errorf("module definition identity: introspection json: %w", err)
 	}
@@ -4564,7 +4565,7 @@ func (s *moduleSourceSchema) moduleSourceModuleTypesDefinition(
 	if err != nil {
 		return inst, fmt.Errorf("failed to load schema introspection json for module types definition: %w", err)
 	}
-	schemaDigest, err := schema.RecipeDigest(ctx)
+	schemaDigest, err := dagql.ValueDigest(ctx, schema)
 	if err != nil {
 		return inst, fmt.Errorf("module types definition identity: introspection json: %w", err)
 	}
@@ -4715,6 +4716,15 @@ func (s *moduleSourceSchema) moduleSourceImplementationScoped(
 	if err != nil {
 		return inst, err
 	}
+	// The digest joins: scoped sources with one digest are one value, whatever
+	// runs made them, because it holds what their files and config were
+	// measured to be. A scoped module's digest only finds: a module's runtime
+	// is read through it (Module.runtime), and no digest names that runtime.
+	//
+	// The digest leaves out two things. One is the SDK module's own runtime
+	// container, which a caller can't read through the source. The other is
+	// where the source was loaded from (ref, local path, commit, name): an SDK
+	// function that reads one of those can get another client's answer.
 	return inst.WithContentDigest(ctx, scopedDigest)
 }
 

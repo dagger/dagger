@@ -20,6 +20,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
@@ -308,19 +309,18 @@ func TestHTTPChecksumHitsOnAnotherEngine(t *testing.T) {
 		Args:  []dagql.NamedInput{{Name: "url", Value: dagql.String(origin.url)}},
 	}))
 	// sent is a call that returned the entry of value, as the Cloud sends it: its
-	// identity, with its one input, its receiver, named by its digest in bundle.
+	// identity, with its one input, its receiver, named by its V in bundle.
 	sent := func(bundle *dagql.ValueBundle, frame *dagql.ResultCall, value dagql.TransferOrdinal) dagql.TransferredCall {
-		recipe, err := frame.RecipeDigest(a1)
+		key, err := frame.CallKey(a1)
 		require.NoError(t, err)
 		self, inputs, err := frame.SelfDigestAndInputRefs(a1)
 		require.NoError(t, err)
-		pb, err := frame.CallPB(a1)
-		require.NoError(t, err)
-		call := dagql.TransferredCall{Value: value, Recipe: recipe, Self: self, Field: pb.Field}
+		call := dagql.TransferredCall{Value: value, Key: key, Self: self}
 		if len(inputs) > 0 {
 			require.Len(t, inputs, 1)
-			require.NotEmpty(t, pb.ReceiverDigest)
-			bundle.InputDigests = append(bundle.InputDigests, []string{pb.ReceiverDigest})
+			receiver, err := frame.ReceiverValueDigest(a1)
+			require.NoError(t, err)
+			bundle.InputDigests = append(bundle.InputDigests, []string{receiver.String()})
 			call.Inputs = []int{len(bundle.InputDigests)}
 		}
 		return call
@@ -342,7 +342,7 @@ func TestHTTPChecksumHitsOnAnotherEngine(t *testing.T) {
 		bundle.Calls = []dagql.TransferredCall{sent(&bundle, httpCall, file), sent(&bundle, resolveCall, file)}
 		record(b)
 		b1 := httpSession(t, b, "b1")
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(bundle))
 		require.NoError(t, err)
 
 		fileB, err := httpSelect(b, b1, origin.url, checksum)

@@ -30,6 +30,11 @@ type PartGateCell struct {
 	// changes; concurrent scans of one row's parts would each be refused by
 	// the others' installations and scan again, about n² scans for n parts.
 	scanMu sync.Mutex
+	// keeps is the rows the row takes parts from, which it keeps
+	// (cache_row_holds.go), and kept is how many rows keep it. Guarded by
+	// egraphMu.
+	keeps []*sharedResult
+	kept  int
 }
 
 // partGateCell returns res's part state, making it if res has none.
@@ -464,6 +469,9 @@ type partLazyEvaluationState struct {
 	task     *PartTaskToken
 	writeSet []PersistedPartAddress
 	drain    *DrainTicket
+	// copies marks a group that runs none of the value's step
+	// (PartHost.RunCopy, LazyOperationRoute.Copies).
+	copies bool
 }
 type writerTicket struct{ done chan struct{} }
 type PartPermit struct {
@@ -485,6 +493,12 @@ type OriginalPermit struct {
 	group    LazyGroupAddress
 	writeSet []PersistedPartAddress
 	gate     *PartWriterGate
+	// copies is LazyOperationRoute.Copies.
+	copies bool
+	// again marks an operation whose step the entry has run before
+	// (rerunsStepLocked), as of when it began: publishing its outputs closes the
+	// entry.
+	again bool
 }
 
 // SourceCheck is private evidence; only a validated source scan can construct it.
@@ -570,6 +584,21 @@ func (c *Cache) TryAcquire(ctx context.Context, receiver AnyResult, address Pers
 	row.partGateCell().active.Store(true)
 	return gate.newPermit(task, address, false), GateGranted, nil
 }
+
+// runningCopyLocked returns the attempt and write set of a copy under way on
+// the value at path (PartHost.RunCopy), or nil. A saved operation's copy runs
+// on a value of its own (it has a drain), so it isn't one. The gate's mutex is
+// held.
+func (gate *PartWriterGate) runningCopyLocked(path PersistedRefPath) (*PartTaskToken, []PersistedPartAddress) {
+	for _, entry := range gate.groups {
+		group := entry.state
+		if group.copies && group.drain == nil && group.phase == LazyEvaluationRunning && len(group.writeSet) > 0 && slices.Equal(group.writeSet[0].OutputPath, path) {
+			return group.task, group.writeSet
+		}
+	}
+	return nil, nil
+}
+
 func (gate *PartWriterGate) newPermit(task *PartTaskToken, address PersistedPartAddress, decision bool) *PartPermit {
 	ticket := &writerTicket{done: make(chan struct{})}
 	permit := &PartPermit{gate: gate, task: task, address: clonePartAddress(address), ticket: ticket, decision: decision}
@@ -592,7 +621,8 @@ func (permit *PartPermit) releaseLocked() {
 	close(permit.ticket.done)
 	permit.gate.revision++
 }
-func (c *Cache) PrepareOriginal(ctx context.Context, receiver AnyResult, group LazyGroupAddress, writeSet []PersistedPartAddress, task *PartTaskToken) (*DrainTicket, GateOutcome, error) {
+func (c *Cache) PrepareOriginal(ctx context.Context, receiver AnyResult, route LazyOperationRoute, task *PartTaskToken) (*DrainTicket, GateOutcome, error) {
+	group, writeSet := route.Group, route.WriteSet
 	if err := context.Cause(ctx); err != nil {
 		return nil, GateReselect, err
 	}
@@ -634,7 +664,7 @@ func (c *Cache) PrepareOriginal(ctx context.Context, receiver AnyResult, group L
 			drain.writers = append(drain.writers, writer.ticket.done)
 		}
 	}
-	gate.groups.set(lazyGroupAddressKey(group), &partLazyEvaluationState{phase: LazyEvaluationPreparing, task: task, writeSet: drain.writeSet, drain: drain})
+	gate.groups.set(lazyGroupAddressKey(group), &partLazyEvaluationState{phase: LazyEvaluationPreparing, task: task, writeSet: drain.writeSet, drain: drain, copies: route.Copies})
 	gate.revision++
 	return drain, GateGranted, nil
 }
@@ -710,9 +740,27 @@ func (c *Cache) BeginOriginal(ctx context.Context, check *SourceCheck) (*Origina
 	if !drain.currentLocked() || !drain.drainedLocked() || gate.revision != check.gateRevision {
 		return nil, GateReselect, nil
 	}
-	gate.groups.get(lazyGroupAddressKey(drain.group)).phase = LazyEvaluationRunning
+	state := gate.groups.get(lazyGroupAddressKey(drain.group))
+	state.phase = LazyEvaluationRunning
 	gate.revision++
-	return &OriginalPermit{task: drain.task, group: drain.group, writeSet: drain.writeSet, gate: gate}, GateGranted, nil
+	again := !state.copies && len(drain.group.OutputPath) == 0 && rerunsStepLocked(drain.task.row)
+	return &OriginalPermit{task: drain.task, group: drain.group, writeSet: drain.writeSet, gate: gate, copies: state.copies, again: again}, GateGranted, nil
+}
+
+// runningOwnStep reports whether the value of the gate's row is running some of
+// its step, as opposed to copying a part.
+func (gate *PartWriterGate) runningOwnStep() bool {
+	if gate == nil {
+		return false
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	for _, entry := range gate.groups {
+		if state := entry.state; state.phase == LazyEvaluationRunning && !state.copies {
+			return true
+		}
+	}
+	return false
 }
 
 // EndBody runs only after the body and its preparations have stopped. A source

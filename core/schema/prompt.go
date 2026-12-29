@@ -36,7 +36,7 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.Query]{
 		// Views before promptReuseVersion retain the original field description.
-		dagql.Func("prompt", s.prompt).
+		dagql.Func("prompt", s.prompt).FollowsFromInputs().
 			View(core.ViewIntersection{view, BeforeVersion(promptReuseVersion)}).
 			Experimental(promptExperimental).
 			Doc(`Ask the user a question.`,
@@ -51,7 +51,7 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 				),
 			),
 
-		dagql.Func("prompt", s.prompt).
+		dagql.Func("prompt", s.prompt).FollowsFromInputs().
 			View(AfterVersion(promptReuseVersion)).
 			Experimental(promptExperimental).
 			Doc(`Ask the user a question.`,
@@ -95,7 +95,7 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("multiline").Doc(`Accept several lines.`),
 			),
-		dagql.Func("withChoice", s.withChoice).
+		dagql.Func("withChoice", s.withChoice).FollowsFromInputs().
 			Experimental(promptExperimental).
 			Doc(`Offer one more choice to answer with, after those already offered.`,
 				`The choices are only asked for by choice: the other kinds of answer take none.`).

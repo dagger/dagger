@@ -26,7 +26,7 @@ func kindOf(ctx context.Context) string {
 func TestWorkIsLabeledByKind(t *testing.T) {
 	adapter := newFakeAdapter()
 	kinds := make(chan string, 8)
-	adapter.merge = func(ctx context.Context, _ protocol.Merge) (protocol.Merged, error) {
+	adapter.merge = func(ctx context.Context, _ protocol.Merge[dagql.PersistedRecord]) (protocol.Merged, error) {
 		kinds <- "merge=" + kindOf(ctx)
 		return protocol.Merged{}, nil
 	}
@@ -42,12 +42,12 @@ func TestWorkIsLabeledByKind(t *testing.T) {
 		return err
 	}
 
-	s.dispatch(request(t, 7, protocol.TypeMerge, protocol.Merge{Bundle: *testBundle()}))
+	s.dispatch(request(t, 7, protocol.TypeMerge, protocol.Merge[dagql.PersistedRecord]{Bundle: *testBundle()}))
 	conn.next(t)
 	require.Equal(t, "merge="+wcprof.CPUKindMerge, <-kinds)
 
 	s.dispatch(request(t, 8, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
-	exported := decode[protocol.Exported](t, conn.next(t))
+	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 	require.Equal(t, "capture="+wcprof.CPUKindExportCapture, <-kinds)
 	s.dispatch(request(t, 9, protocol.TypeUpload, protocol.Upload{ExportID: exported.ExportID, URLs: map[digest.Digest]string{d: "put-1"}}))
 	conn.next(t)

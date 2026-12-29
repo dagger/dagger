@@ -288,6 +288,8 @@ func (obj *ModuleObject) stateSetterField(srv *dagql.Server) (dagql.Field[*Modul
 			Module:         module,
 			ModuleProvider: moduleProvider,
 			IsPersistable:  true,
+			// It copies the receiver's value with one field replaced.
+			FollowsFromInputs: true,
 			Args: dagql.NewInputSpecs(
 				dagql.InputSpec{Name: "name", Type: dagql.String("")},
 				dagql.InputSpec{Name: "value", Type: dagql.InputObject[StateValue]{}},

@@ -2,17 +2,20 @@ package dagql
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
 	"sync/atomic"
 	"time"
 
-	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/wcprof"
@@ -88,22 +91,23 @@ type EGraphDebugResult struct {
 
 type CacheDebugResult struct {
 	EGraphDebugResult
-	ValueState                            any              `json:"value_state,omitempty"`
-	ResultCall                            *ResultCall      `json:"result_call,omitempty"`
-	ResultCallRecipeDigest                string           `json:"result_call_recipe_digest,omitempty"`
-	ResultCallRecipeDigestError           string           `json:"result_call_recipe_digest_error,omitempty"`
-	ResultCallContentPreferredDigest      string           `json:"result_call_content_preferred_digest,omitempty"`
-	ResultCallContentPreferredDigestError string           `json:"result_call_content_preferred_digest_error,omitempty"`
-	ResultCallInputDigests                []string         `json:"result_call_input_digests,omitempty"`
-	ResultCallInputDigestsError           string           `json:"result_call_input_digests_error,omitempty"`
-	AssociatedTermIDs                     []uint64         `json:"associated_term_ids,omitempty"`
-	IndexedDigests                        []string         `json:"indexed_digests,omitempty"`
-	ExpiresAtUnix                         int64            `json:"expires_at_unix,omitempty"`
-	CreatedAtUnixNano                     int64            `json:"created_at_unix_nano,omitempty"`
-	LastUsedAtUnixNano                    int64            `json:"last_used_at_unix_nano,omitempty"`
-	CacheUsageSizeByIdentity              map[string]int64 `json:"cache_usage_size_by_identity,omitempty"`
-	PersistedEnvelopeKind                 string           `json:"persisted_envelope_kind,omitempty"`
-	PersistedEnvelopeTypeName             string           `json:"persisted_envelope_type_name,omitempty"`
+	ValueState                            any         `json:"value_state,omitempty"`
+	ResultCall                            *ResultCall `json:"result_call,omitempty"`
+	ResultCallRecipeDigest                string      `json:"result_call_recipe_digest,omitempty"`
+	ResultCallRecipeDigestError           string      `json:"result_call_recipe_digest_error,omitempty"`
+	ResultCallContentPreferredDigest      string      `json:"result_call_content_preferred_digest,omitempty"`
+	ResultCallContentPreferredDigestError string      `json:"result_call_content_preferred_digest_error,omitempty"`
+	ResultCallInputDigests                []string    `json:"result_call_input_digests,omitempty"`
+	ResultCallInputDigestsError           string      `json:"result_call_input_digests_error,omitempty"`
+	// AssociatedTermIDs are the result's terms in ResultTerms.
+	AssociatedTermIDs         []uint64         `json:"associated_term_ids,omitempty"`
+	IndexedDigests            []string         `json:"indexed_digests,omitempty"`
+	ExpiresAtUnix             int64            `json:"expires_at_unix,omitempty"`
+	CreatedAtUnixNano         int64            `json:"created_at_unix_nano,omitempty"`
+	LastUsedAtUnixNano        int64            `json:"last_used_at_unix_nano,omitempty"`
+	CacheUsageSizeByIdentity  map[string]int64 `json:"cache_usage_size_by_identity,omitempty"`
+	PersistedEnvelopeKind     string           `json:"persisted_envelope_kind,omitempty"`
+	PersistedEnvelopeTypeName string           `json:"persisted_envelope_type_name,omitempty"`
 	// CompleteParts are the address keys of the entry's complete parts, as
 	// dagger.io/cache.parts names them: those its current record reports
 	// locally complete. When the snapshot could not read the current record,
@@ -116,6 +120,12 @@ type CacheDebugResult struct {
 	// entry, and CloudHolding what the entry knows of its Cloud counterpart.
 	OfferedParts []string                `json:"offered_parts,omitempty"`
 	CloudHolding *CacheDebugCloudHolding `json:"cloud_holding,omitempty"`
+	// Run is the run the entry's value is of where that isn't a run of its
+	// own: one it took from another entry, or was given by a merge
+	// (sharedResult.run).
+	Run *RunName `json:"run,omitempty"`
+	// RunOfImage says that Run is an engine image's (sharedResult.runOfImage).
+	RunOfImage bool `json:"run_of_image,omitempty"`
 }
 
 // CacheDebugCloudHolding is an engine entry's Cloud holding: the Cloud entry
@@ -144,6 +154,8 @@ type EGraphDebugInputProvenance struct {
 	Kind string `json:"kind"`
 }
 
+// EGraphDebugResultTerm is a term that gave a result. The terms of a class are
+// listed for its lowest-numbered result alone: they gave the others as well.
 type EGraphDebugResultTerm struct {
 	SharedResultID  uint64                       `json:"shared_result_id"`
 	TermID          uint64                       `json:"term_id"`
@@ -209,16 +221,6 @@ func newTraceBootID() string {
 		return bootID
 	}
 	return fmt.Sprintf("boot-%d", time.Now().UnixNano())
-}
-
-func debugInputProvenance(inputs []egraphInputProvenanceKind) []map[string]any {
-	out := make([]map[string]any, 0, len(inputs))
-	for _, input := range inputs {
-		out = append(out, map[string]any{
-			"kind": input.String(),
-		})
-	}
-	return out
 }
 
 func debugResultCallSummary(frame *ResultCall) (field string, kind string, typeName string) {
@@ -598,76 +600,6 @@ func (c *Cache) traceDependencyRemoved(ctx context.Context, resID, depID sharedR
 	})
 }
 
-func (c *Cache) traceEqClassCreated(ctx context.Context, classID eqClassID, dig string) {
-	c.traceLazy(ctx, "eq_class_created", func() []any {
-		return []any{"phase", "runtime", "eq_class_id", classID, "digest", dig}
-	})
-}
-
-func (c *Cache) traceEqClassMerged(ctx context.Context, ids []eqClassID, root eqClassID) {
-	c.traceLazy(ctx, "eq_class_merged", func() []any {
-		return []any{
-			"phase", "runtime",
-			"merge_ids", ids,
-			"root_eq_class_id", root,
-			"merge_eq_class_details", c.debugEqClassMergeDetails(ids),
-		}
-	})
-}
-
-func debugExtraDigestsForTrace(extras []call.ExtraDigest) []string {
-	if len(extras) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(extras))
-	for _, extra := range extras {
-		label := extra.Label
-		if label == "" {
-			label = "unlabeled"
-		}
-		out = append(out, fmt.Sprintf("%s=%s", label, extra.Digest))
-	}
-	slices.Sort(out)
-	return out
-}
-
-func (c *Cache) debugEqClassMergeDetails(ids []eqClassID) []map[string]any {
-	if c == nil || len(ids) == 0 {
-		return nil
-	}
-	out := make([]map[string]any, 0, len(ids))
-	for _, id := range ids {
-		root := c.findEqClassLocked(id)
-		if root == 0 {
-			continue
-		}
-		digests := make([]string, 0, c.eqClassToDigests[root].Size())
-		for dig := range c.eqClassToDigests[root].All() {
-			digests = append(digests, dig)
-		}
-		slices.Sort(digests)
-		out = append(out, map[string]any{
-			"eq_class_id":     root,
-			"digests":         digests,
-			"extra_digests":   debugExtraDigestsForTrace(c.eqClassExtraDigests[root]),
-			"input_term_ids":  c.debugEqClassTermIDs(c.inputEqClassToTerms.Members(root)),
-			"output_term_ids": c.debugEqClassTermIDs(c.outputEqClassToTerms.Members(root)),
-		})
-	}
-	return out
-}
-
-func (c *Cache) debugEqClassTermIDs(terms idMembers[egraphTermID]) []uint64 {
-	if terms.Size() == 0 {
-		return nil
-	}
-	out := make([]uint64, 0, terms.Size())
-	for termID := range terms.Items() {
-		out = append(out, uint64(termID))
-	}
-	return out
-}
-
 func (c *Cache) traceTeachContentDigest(ctx context.Context, res *sharedResult, oldContentDigest, newContentDigest, requestDigest, requestSelf string, requestInputs []digest.Digest, frame *ResultCall) {
 	c.traceLazy(ctx, "teach_content_digest", func() []any {
 		args := []any{
@@ -705,52 +637,23 @@ func (c *Cache) traceTeachContentDigest(ctx context.Context, res *sharedResult, 
 	})
 }
 
-func (c *Cache) traceTeachResultIdentityRootSet(ctx context.Context, res *sharedResult, requestDigest, requestSelf string, requestInputs []digest.Digest, requestFrame *ResultCall, mergeIDs []eqClassID) {
-	c.traceLazy(ctx, "teach_result_identity_root_set", func() []any {
-		args := []any{
+func (c *Cache) traceTeachResultIdentity(ctx context.Context, res *sharedResult, requestFrame *ResultCall, taught *egraph.Call) {
+	c.traceLazy(ctx, "teach_result_identity", func() []any {
+		field, kind, typeName := debugResultCallSummary(requestFrame)
+		return []any{
 			"phase", "runtime",
 			"shared_result_id", res.id,
 			"record_type", handleString(res.recordType),
 			"description", handleString(res.description),
-			"request_digest", requestDigest,
-			"request_self_digest", requestSelf,
-			"request_input_digests", requestInputs,
-			"merge_eq_class_ids", mergeIDs,
-			"merge_eq_class_details", c.debugEqClassMergeDetails(mergeIDs),
+			"eq_class_id", c.classOfEntryLocked(res.id),
+			"request_digest", taught.Key,
+			"request_self_digest", taught.Self,
+			"request_inputs", taught.Inputs,
+			"request_extra_digests", taught.Equal,
+			"result_call_field", field,
+			"result_call_kind", kind,
+			"result_call_type", typeName,
 		}
-		if requestFrame != nil {
-			field, kind, typeName := debugResultCallSummary(requestFrame)
-			args = append(args,
-				"result_call_field", field,
-				"result_call_kind", kind,
-				"result_call_type", typeName,
-			)
-		}
-		return args
-	})
-}
-
-func (c *Cache) traceTermInputsRepaired(ctx context.Context, termID egraphTermID, oldInputs, newInputs []eqClassID) {
-	c.traceLazy(ctx, "term_inputs_repaired", func() []any {
-		return []any{"phase", "runtime", "term_id", termID, "old_input_eq_ids", oldInputs, "new_input_eq_ids", newInputs}
-	})
-}
-
-func (c *Cache) traceTermRehomedUnderEqClasses(ctx context.Context, termID egraphTermID, inputEqIDs []eqClassID) {
-	c.traceLazy(ctx, "term_rehomed_under_eq_classes", func() []any {
-		return []any{"phase", "runtime", "term_id", termID, "input_eq_ids", inputEqIDs}
-	})
-}
-
-func (c *Cache) traceTermDigestRecomputed(ctx context.Context, termID egraphTermID, oldTermDigest, newTermDigest string) {
-	c.traceLazy(ctx, "term_digest_recomputed", func() []any {
-		return []any{"phase", "runtime", "term_id", termID, "old_term_digest", oldTermDigest, "new_term_digest", newTermDigest}
-	})
-}
-
-func (c *Cache) traceTermOutputsMerged(ctx context.Context, termID, otherTermID egraphTermID, lhs, rhs eqClassID) {
-	c.traceLazy(ctx, "term_outputs_merged", func() []any {
-		return []any{"phase", "runtime", "term_id", termID, "other_term_id", otherTermID, "lhs_output_eq_id", lhs, "rhs_output_eq_id", rhs}
 	})
 }
 
@@ -760,55 +663,21 @@ func (c *Cache) traceLookupAttempt(ctx context.Context, requestDigest, selfDiges
 	})
 }
 
-func (c *Cache) traceLookupMissNoMatch(ctx context.Context, requestDigest string, primaryLookupPossible bool, missingInputIndex int, termDigest string, termSetSize int) {
+func (c *Cache) traceLookupMissNoMatch(ctx context.Context, requestDigest string, primaryLookupPossible bool, missingInputIndex int) {
 	c.traceLazy(ctx, "lookup_miss_reason", func() []any {
-		return []any{"phase", "runtime", "request_digest", requestDigest, "reason", "no_matching_result", "primary_lookup_possible", primaryLookupPossible, "missing_input_index", missingInputIndex, "term_digest", termDigest, "term_set_size", termSetSize}
+		return []any{"phase", "runtime", "request_digest", requestDigest, "reason", "no_matching_result", "primary_lookup_possible", primaryLookupPossible, "missing_input_index", missingInputIndex}
 	})
 }
 
-func (c *Cache) traceLookupHit(ctx context.Context, requestDigest string, res *sharedResult, termDigest string) {
+func (c *Cache) traceLookupHit(ctx context.Context, requestDigest string, res *sharedResult) {
 	c.traceLazy(ctx, "lookup_hit", func() []any {
-		return []any{"phase", "runtime", "request_digest", requestDigest, "shared_result_id", res.id, "term_digest", termDigest}
+		return []any{"phase", "runtime", "request_digest", requestDigest, "shared_result_id", res.id}
 	})
 }
 
 func (c *Cache) traceResultCreated(ctx context.Context, res *sharedResult) {
 	c.traceLazy(ctx, "result_created", func() []any {
 		return []any{"phase", "runtime", "shared_result_id", res.id, "record_type", handleString(res.recordType), "description", handleString(res.description)}
-	})
-}
-
-func (c *Cache) traceResultTermAssocUpdated(ctx context.Context, resID sharedResultID, termID egraphTermID, inputProvenance []egraphInputProvenanceKind) {
-	c.traceLazy(ctx, "result_term_assoc_updated", func() []any {
-		return []any{"phase", "runtime", "shared_result_id", resID, "term_id", termID, "input_provenance", debugInputProvenance(inputProvenance)}
-	})
-}
-
-func (c *Cache) traceResultTermAssocAdded(ctx context.Context, resID sharedResultID, termID egraphTermID, inputProvenance []egraphInputProvenanceKind) {
-	c.traceLazy(ctx, "result_term_assoc_added", func() []any {
-		return []any{"phase", "runtime", "shared_result_id", resID, "term_id", termID, "input_provenance", debugInputProvenance(inputProvenance)}
-	})
-}
-
-func (c *Cache) traceResultTermAssocRemoved(ctx context.Context, resID sharedResultID, termID egraphTermID) {
-	c.traceLazy(ctx, "result_term_assoc_removed", func() []any {
-		return []any{"phase", "runtime", "shared_result_id", resID, "term_id", termID}
-	})
-}
-
-func (c *Cache) traceTermCreated(ctx context.Context, phase string, importRunID string, term *egraphTerm) {
-	c.traceLazy(ctx, "term_created", func() []any {
-		args := []any{"phase", phase, "term_id", term.id, "self_digest", term.selfDigest.String(), "term_digest", term.termDigest, "output_eq_id", term.outputEqID}
-		if importRunID != "" {
-			args = append(args, "import_run_id", importRunID)
-		}
-		return args
-	})
-}
-
-func (c *Cache) traceTermRemoved(ctx context.Context, termID egraphTermID) {
-	c.traceLazy(ctx, "term_removed", func() []any {
-		return []any{"phase", "runtime", "term_id", termID}
 	})
 }
 
@@ -826,8 +695,8 @@ func (c *Cache) tracePersistedPayloadImportedLazy(ctx context.Context, importRun
 
 func (c *Cache) traceImportResultLoaded(ctx context.Context, importRunID string, resID sharedResultID, frame *ResultCall) {
 	c.traceLazy(ctx, "import_result_loaded", func() []any {
-		callFrameJSON, _ := json.Marshal(frame)
-		return []any{"phase", "import", "import_run_id", importRunID, "shared_result_id", resID, "call_frame_json", string(callFrameJSON)}
+		field, _, typeName := debugResultCallSummary(frame)
+		return []any{"phase", "import", "import_run_id", importRunID, "shared_result_id", resID, "result_call_field", field, "result_call_type", typeName}
 	})
 }
 
@@ -1018,7 +887,6 @@ func (c *Cache) tracePersistedPayloadDecoded(ctx context.Context, res *sharedRes
 	})
 }
 
-//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (c *Cache) DebugEGraphSnapshot() *EGraphDebugSnapshot {
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
@@ -1046,11 +914,10 @@ func (c *Cache) DebugEGraphSnapshot() *EGraphDebugSnapshot {
 			depIDs = append(depIDs, uint64(depID))
 		}
 		slices.Sort(depIDs)
-		outputEqIDs := make([]uint64, 0, c.resultOutputEqClasses.Size(resultID))
-		for outputEqID := range c.outputEqClassesForResultLocked(resultID) {
-			outputEqIDs = append(outputEqIDs, uint64(outputEqID))
+		var outputEqIDs []uint64
+		if class := c.classOfEntryLocked(resultID); class != 0 {
+			outputEqIDs = []uint64{uint64(class)}
 		}
-		slices.Sort(outputEqIDs)
 		links := res.loadSnapshotOwnerLinks()
 		slices.SortFunc(links, func(a, b PersistedSnapshotRefLink) int {
 			switch {
@@ -1095,7 +962,7 @@ func (c *Cache) DebugEGraphSnapshot() *EGraphDebugSnapshot {
 			PersistedEdgeUnpruneable:   c.persistedEdgesByResult[res.id].unpruneable,
 			PersistedEdgeExpiresAtUnix: c.persistedEdgesByResult[res.id].expiresAtUnix,
 			Replacements:               res.replacements,
-			Indexed:                    len(res.recipeKeys) > 0,
+			Indexed:                    len(c.currentKeysLocked(res.id)) > 0,
 			ExplicitDeps:               depIDs,
 			HeldDependencyResults:      len(res.deps),
 			SnapshotLinks:              links,
@@ -1103,82 +970,84 @@ func (c *Cache) DebugEGraphSnapshot() *EGraphDebugSnapshot {
 		})
 	}
 
-	termIDs := make([]egraphTermID, 0, len(c.egraphTerms))
-	for termID := range c.egraphTerms {
-		termIDs = append(termIDs, termID)
+	for term := range c.debugTermsLocked() {
+		snap.Terms = append(snap.Terms, term)
 	}
-	slices.Sort(termIDs)
-	for _, termID := range termIDs {
-		term := c.egraphTerms[termID]
-		if term == nil {
-			continue
-		}
-		inputEqIDs := make([]uint64, 0, len(term.inputEqIDs))
-		for _, in := range term.inputEqIDs {
-			inputEqIDs = append(inputEqIDs, uint64(in))
-		}
-		snap.Terms = append(snap.Terms, EGraphDebugTerm{
-			TermID:     uint64(term.id),
-			SelfDigest: term.selfDigest.String(),
-			InputEqIDs: inputEqIDs,
-			TermDigest: term.termDigest,
-			OutputEqID: uint64(term.outputEqID),
-		})
-	}
-
+	termsOf := c.debugResultTermsLocked()
 	for _, resultID := range resultIDs {
-		assocTermIDs := make([]egraphTermID, 0, len(c.termIDsForResultLocked(resultID)))
-		for termID := range c.termIDsForResultLocked(resultID) {
-			assocTermIDs = append(assocTermIDs, termID)
-		}
-		if len(assocTermIDs) == 0 {
-			continue
-		}
-		slices.Sort(assocTermIDs)
-		for _, termID := range assocTermIDs {
-			inputProvenance := make([]EGraphDebugInputProvenance, 0, len(c.termInputProvenance[termID]))
-			for _, input := range c.termInputProvenance[termID] {
-				inputProvenance = append(inputProvenance, EGraphDebugInputProvenance{
-					Kind: input.String(),
-				})
-			}
-			snap.ResultTerms = append(snap.ResultTerms, EGraphDebugResultTerm{
-				SharedResultID:  uint64(resultID),
-				TermID:          uint64(termID),
-				InputProvenance: inputProvenance,
-			})
-		}
+		snap.ResultTerms = append(snap.ResultTerms, termsOf[resultID]...)
 	}
-
-	digests := make([]string, 0, len(c.egraphDigestToClass))
-	for dig := range c.egraphDigestToClass {
-		digests = append(digests, dig)
-	}
-	slices.Sort(digests)
-	classMembers := make(map[eqClassID][]string)
-	for _, dig := range digests {
-		root := c.findEqClassLocked(c.egraphDigestToClass[dig])
-		snap.Digests = append(snap.Digests, EGraphDebugDigestMapping{
-			Digest:    dig,
-			EqClassID: uint64(root),
-		})
-		classMembers[root] = append(classMembers[root], dig)
-	}
-	classIDs := make([]eqClassID, 0, len(classMembers))
-	for classID := range classMembers {
-		classIDs = append(classIDs, classID)
-	}
-	slices.Sort(classIDs)
-	for _, classID := range classIDs {
-		members := append([]string(nil), classMembers[classID]...)
-		slices.Sort(members)
-		snap.EqClasses = append(snap.EqClasses, EGraphDebugEqClass{
-			EqClassID: uint64(classID),
-			Digests:   members,
-		})
-	}
+	snap.Digests, snap.EqClasses = c.debugClassesLocked()
 
 	return snap
+}
+
+// debugTermsLocked yields the e-graph's terms, in number order. Requires
+// egraphMu.
+func (c *Cache) debugTermsLocked() iter.Seq[EGraphDebugTerm] {
+	return func(yield func(EGraphDebugTerm) bool) {
+		for id := range c.graph.AllTerms() {
+			term, ok := c.graph.ReadTerm(id)
+			if !ok {
+				continue
+			}
+			inputs := make([]uint64, len(term.Inputs))
+			for i, input := range term.Inputs {
+				inputs[i] = uint64(input.Class)
+			}
+			if !yield(EGraphDebugTerm{
+				TermID:     uint64(id),
+				SelfDigest: term.Self.String(),
+				InputEqIDs: inputs,
+				TermDigest: termDigest(term),
+				OutputEqID: uint64(term.Output),
+			}) {
+				return
+			}
+		}
+	}
+}
+
+// debugResultTermsLocked are, for the lowest-numbered result of each class, the
+// terms that gave the class, in number order. They gave the class's other
+// results as well, for which they are not repeated: a class can have thousands
+// of each. Requires egraphMu.
+func (c *Cache) debugResultTermsLocked() map[sharedResultID][]EGraphDebugResultTerm {
+	out := make(map[sharedResultID][]EGraphDebugResultTerm)
+	for class := range c.graph.AllClasses() {
+		var first sharedResultID
+		for id := range c.entriesOfClassLocked(class) {
+			if first == 0 || id < first {
+				first = id
+			}
+		}
+		if first == 0 {
+			continue
+		}
+		for _, id := range slices.Sorted(c.graph.Terms(class)) {
+			term, _ := c.graph.ReadTerm(id)
+			provenance := make([]EGraphDebugInputProvenance, len(term.Inputs))
+			for i, input := range term.Inputs {
+				provenance[i].Kind = inputProvenance(input).String()
+			}
+			out[first] = append(out[first], EGraphDebugResultTerm{SharedResultID: uint64(first), TermID: uint64(id), InputProvenance: provenance})
+		}
+	}
+	return out
+}
+
+// debugClassesLocked are the class of each digest, in the digests' order, and
+// each class's digests, in number order. Requires egraphMu.
+func (c *Cache) debugClassesLocked() (digests []EGraphDebugDigestMapping, classes []EGraphDebugEqClass) {
+	for class := range c.graph.AllClasses() {
+		members := slices.Sorted(c.digestsOfClassLocked(class))
+		classes = append(classes, EGraphDebugEqClass{EqClassID: uint64(class), Digests: members})
+		for _, dig := range members {
+			digests = append(digests, EGraphDebugDigestMapping{Digest: dig, EqClassID: uint64(class)})
+		}
+	}
+	slices.SortFunc(digests, func(a, b EGraphDebugDigestMapping) int { return cmp.Compare(a.Digest, b.Digest) })
+	return digests, classes
 }
 
 type cacheDebugCallDigests struct {
@@ -1242,7 +1111,7 @@ func (c *Cache) debugWarmCompleteParts(ctx context.Context) {
 	read := c.readGraphAs(workOther)
 	rows := make([]*sharedResult, 0, len(c.resultsByID))
 	for _, res := range c.resultsByID {
-		if res.incomingOwnershipCount.Load() > 0 && !res.noValueLocked() {
+		if res.incomingOwnershipCount.Load() > 0 {
 			rows = append(rows, res)
 		}
 	}
@@ -1256,13 +1125,13 @@ func (c *Cache) debugWarmCompleteParts(ctx context.Context) {
 // holding. Requires egraphMu.
 func debugPartsLocked(res *sharedResult) (complete []string, partial bool, offered []string, holding *CacheDebugCloudHolding) {
 	complete, current := completePartKeysCoverageLocked(res)
-	partial = !current && !res.noValueLocked()
+	partial = !current
 	for key := range res.partOffersLocked() {
 		offered = append(offered, key)
 	}
 	slices.Sort(offered)
-	if key, h := res.cloudHoldingLocked(); h != nil {
-		holding = &CacheDebugCloudHolding{Number: key.Number, Stored: !h.is(heldUnstored), ExpiresAtUnix: h.expiresAtUnix}
+	if h := res.cloudHoldingLocked(); h != nil {
+		holding = &CacheDebugCloudHolding{Number: h.number, Stored: !h.unstored, ExpiresAtUnix: h.expiresAtUnix}
 	}
 	return complete, partial, offered, holding
 }
@@ -1400,13 +1269,18 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 	}
 	slices.Sort(resultIDs)
 
-	resultIndexDigests := slices.Sorted(c.egraphResultsByDigest.Digests())
+	// The digests each result is posted under. Those of its class find it too.
 	indexedDigestsByResult := make(map[sharedResultID][]string, len(resultIDs))
-	for _, dig := range resultIndexDigests {
-		for resultID := range c.egraphResultsByDigest.Items(dig) {
-			indexedDigestsByResult[resultID] = append(indexedDigestsByResult[resultID], dig)
+	resultsByIndexedDigest := make(map[string][]uint64, len(resultIDs))
+	for _, resultID := range resultIDs {
+		digests := c.digestsFindingEntryLocked(resultID)
+		slices.Sort(digests)
+		indexedDigestsByResult[resultID] = digests
+		for _, dig := range digests {
+			resultsByIndexedDigest[dig] = append(resultsByIndexedDigest[dig], uint64(resultID))
 		}
 	}
+	termsOf := c.debugResultTermsLocked()
 
 	if err := writeArrayField("results", func(writeElem func(any) error) error {
 		for _, resultID := range resultIDs {
@@ -1421,11 +1295,10 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 			}
 			slices.Sort(depIDs)
 
-			outputEqIDs := make([]uint64, 0, c.resultOutputEqClasses.Size(resultID))
-			for outputEqID := range c.outputEqClassesForResultLocked(resultID) {
-				outputEqIDs = append(outputEqIDs, uint64(outputEqID))
+			var outputEqIDs []uint64
+			if class := c.classOfEntryLocked(resultID); class != 0 {
+				outputEqIDs = []uint64{uint64(class)}
 			}
-			slices.Sort(outputEqIDs)
 
 			links := res.loadSnapshotOwnerLinks()
 			slices.SortFunc(links, func(a, b PersistedSnapshotRefLink) int {
@@ -1468,11 +1341,10 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 				observed.inputDigestsErr = unavailable
 			}
 
-			assocTermIDs := make([]uint64, 0, len(c.termIDsForResultLocked(resultID)))
-			for termID := range c.termIDsForResultLocked(resultID) {
-				assocTermIDs = append(assocTermIDs, uint64(termID))
+			var assocTermIDs []uint64
+			for _, term := range termsOf[resultID] {
+				assocTermIDs = append(assocTermIDs, term.TermID)
 			}
-			slices.Sort(assocTermIDs)
 
 			persistedEnvelopeKind := ""
 			persistedEnvelopeTypeName := ""
@@ -1502,7 +1374,7 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 					PersistedEdgeUnpruneable:   c.persistedEdgesByResult[res.id].unpruneable,
 					PersistedEdgeExpiresAtUnix: c.persistedEdgesByResult[res.id].expiresAtUnix,
 					Replacements:               res.replacements,
-					Indexed:                    len(res.recipeKeys) > 0,
+					Indexed:                    len(c.currentKeysLocked(res.id)) > 0,
 					ExplicitDeps:               depIDs,
 					HeldDependencyResults:      len(res.deps),
 					SnapshotLinks:              links,
@@ -1516,7 +1388,7 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 				ResultCallInputDigests:                observed.inputDigests,
 				ResultCallInputDigestsError:           observed.inputDigestsErr,
 				AssociatedTermIDs:                     assocTermIDs,
-				IndexedDigests:                        append([]string(nil), indexedDigestsByResult[resultID]...),
+				IndexedDigests:                        indexedDigestsByResult[resultID],
 				ExpiresAtUnix:                         res.expiresAtUnix,
 				CreatedAtUnixNano:                     state.createdAtUnixNano,
 				LastUsedAtUnixNano:                    state.lastUsedAtUnixNano,
@@ -1536,6 +1408,8 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 				CompletePartsPartial:      completePartsPartial,
 				OfferedParts:              offeredParts,
 				CloudHolding:              cloudHolding,
+				Run:                       res.run,
+				RunOfImage:                res.runOfImage,
 			}); err != nil {
 				return err
 			}
@@ -1546,18 +1420,10 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 	}
 
 	if err := writeArrayField("result_digest_indexes", func(writeElem func(any) error) error {
-		for _, dig := range resultIndexDigests {
-			if !c.egraphResultsByDigest.Has(dig) {
-				continue
-			}
-			indexedResultIDs := make([]uint64, 0, c.egraphResultsByDigest.Size(dig))
-			for resultID := range c.egraphResultsByDigest.Items(dig) {
-				indexedResultIDs = append(indexedResultIDs, uint64(resultID))
-			}
-			slices.Sort(indexedResultIDs)
+		for _, dig := range slices.Sorted(maps.Keys(resultsByIndexedDigest)) {
 			if err := writeElem(CacheDebugResultDigestIndex{
 				Digest:          dig,
-				SharedResultIDs: indexedResultIDs,
+				SharedResultIDs: resultsByIndexedDigest[dig],
 			}); err != nil {
 				return err
 			}
@@ -1567,28 +1433,9 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 		return err
 	}
 
-	termIDs := make([]egraphTermID, 0, len(c.egraphTerms))
-	for termID := range c.egraphTerms {
-		termIDs = append(termIDs, termID)
-	}
-	slices.Sort(termIDs)
 	if err := writeArrayField("terms", func(writeElem func(any) error) error {
-		for _, termID := range termIDs {
-			term := c.egraphTerms[termID]
-			if term == nil {
-				continue
-			}
-			inputEqIDs := make([]uint64, 0, len(term.inputEqIDs))
-			for _, in := range term.inputEqIDs {
-				inputEqIDs = append(inputEqIDs, uint64(in))
-			}
-			if err := writeElem(EGraphDebugTerm{
-				TermID:     uint64(term.id),
-				SelfDigest: term.selfDigest.String(),
-				InputEqIDs: inputEqIDs,
-				TermDigest: term.termDigest,
-				OutputEqID: uint64(term.outputEqID),
-			}); err != nil {
+		for term := range c.debugTermsLocked() {
+			if err := writeElem(term); err != nil {
 				return err
 			}
 		}
@@ -1599,24 +1446,8 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 
 	if err := writeArrayField("result_terms", func(writeElem func(any) error) error {
 		for _, resultID := range resultIDs {
-			assocTermIDs := make([]egraphTermID, 0, len(c.termIDsForResultLocked(resultID)))
-			for termID := range c.termIDsForResultLocked(resultID) {
-				assocTermIDs = append(assocTermIDs, termID)
-			}
-			if len(assocTermIDs) == 0 {
-				continue
-			}
-			slices.Sort(assocTermIDs)
-			for _, termID := range assocTermIDs {
-				inputProvenance := make([]EGraphDebugInputProvenance, 0, len(c.termInputProvenance[termID]))
-				for _, input := range c.termInputProvenance[termID] {
-					inputProvenance = append(inputProvenance, EGraphDebugInputProvenance{Kind: input.String()})
-				}
-				if err := writeElem(EGraphDebugResultTerm{
-					SharedResultID:  uint64(resultID),
-					TermID:          uint64(termID),
-					InputProvenance: inputProvenance,
-				}); err != nil {
+			for _, term := range termsOf[resultID] {
+				if err := writeElem(term); err != nil {
 					return err
 				}
 			}
@@ -1626,20 +1457,10 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 		return err
 	}
 
-	digests := make([]string, 0, len(c.egraphDigestToClass))
-	for dig := range c.egraphDigestToClass {
-		digests = append(digests, dig)
-	}
-	slices.Sort(digests)
-	classMembers := make(map[eqClassID][]string)
+	digests, classes := c.debugClassesLocked()
 	if err := writeArrayField("digests", func(writeElem func(any) error) error {
 		for _, dig := range digests {
-			root := c.findEqClassLocked(c.egraphDigestToClass[dig])
-			classMembers[root] = append(classMembers[root], dig)
-			if err := writeElem(EGraphDebugDigestMapping{
-				Digest:    dig,
-				EqClassID: uint64(root),
-			}); err != nil {
+			if err := writeElem(dig); err != nil {
 				return err
 			}
 		}
@@ -1647,20 +1468,9 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 	}); err != nil {
 		return err
 	}
-
-	classIDs := make([]eqClassID, 0, len(classMembers))
-	for classID := range classMembers {
-		classIDs = append(classIDs, classID)
-	}
-	slices.Sort(classIDs)
 	if err := writeArrayField("eq_classes", func(writeElem func(any) error) error {
-		for _, classID := range classIDs {
-			members := append([]string(nil), classMembers[classID]...)
-			slices.Sort(members)
-			if err := writeElem(EGraphDebugEqClass{
-				EqClassID: uint64(classID),
-				Digests:   members,
-			}); err != nil {
+		for _, class := range classes {
+			if err := writeElem(class); err != nil {
 				return err
 			}
 		}
@@ -1680,6 +1490,10 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 				case a.callKey < b.callKey:
 					return -1
 				case a.callKey > b.callKey:
+					return 1
+				case a.recipe < b.recipe:
+					return -1
+				case a.recipe > b.recipe:
 					return 1
 				case a.concurrencyKey < b.concurrencyKey:
 					return -1

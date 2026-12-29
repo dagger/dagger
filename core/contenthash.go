@@ -106,7 +106,7 @@ func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Director
 	if err != nil {
 		return dir, fmt.Errorf("directory call: %w", err)
 	}
-	if id == nil || call.ContentDigest() != "" {
+	if id == nil || call.JoinableContentDigest() != "" {
 		return dir, nil
 	}
 	snapshot, err := dir.Self().Snapshot.GetOrEval(ctx, dir.Result)
@@ -138,7 +138,7 @@ func KeyFileByContent(ctx context.Context, file dagql.ObjectResult[*File]) (dagq
 	if err != nil {
 		return file, err
 	}
-	if frame.ContentDigest() != "" {
+	if frame.JoinableContentDigest() != "" {
 		return file, nil
 	}
 	// A sync can leave a result completed on another engine to its reader, so

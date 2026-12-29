@@ -662,14 +662,13 @@ The TLC runs' outputs are not committed.
 A call that returns an entry of another recipe, such as a module function
 returning a container its body built, makes no entry of its own. The cache
 teaches the entry the call's identity. With call records, the Cloud keeps
-each such call on its stored entry (`keepCallLocked`), saves it in
-`result_calls`, and sends it in bundles with the entry. A merging engine then
-teaches the call onto the entry (`teachCallIdentityLocked`,
-`dagql/cache_call_records.go` and `cache_value_merge.go`). The model needs
+each such call on its stored entry, and sends it in bundles with the entry. A
+merging engine then teaches the call onto the entry
+(`teachCallIdentityLocked`, `dagql/cache_value_merge.go`). The model needs
 no new action for it. Here is how each part maps onto what is modelled:
 
 - **Teaching.** It merges the call into the entry's equivalence class
-  through `applyPreparedResultIdentityLocked`, inside the merge's
+  through `teachGraphLocked`, inside the merge's
   write-locked section. It adds no entry, owner, dependency or retention
   edge, and no recipe-index key. So `Current` and `MergeTarget` are
   unchanged by it, and a fresh-value publication of the taught call adopts
@@ -707,19 +706,17 @@ no new action for it. Here is how each part maps onto what is modelled:
   can't detect that mutation: incoming records are never expired (see the
   scope limits above), and static equivalence already allows the
   cross-call hit. The Go tests in `dagql/cache_call_records_test.go` cover
-  the guards, including
-  `TestCallRecordOnAnExpiredRowLeavesTheEnginesValueAlone`,
-  `TestCallRecordExpiredCallIsNotTaughtOnAValueTheEngineKept` and
-  `TestCallRecordPastExpiriesLeaveAReplacementAlone`.
-- **Kept calls and `result_calls`.** Kept calls are data on a Cloud entry.
-  They own nothing, are saved only for entries the snapshot keeps, and are
-  deleted with their entry (a foreign key with `ON DELETE CASCADE`). They
-  change no ownership, retention or restart state the model tracks.
+  a merge's guards, including
+  `TestCallRecordOnAnExpiredRowLeavesTheEnginesValueAlone` and
+  `TestCallRecordExpiredCallIsNotTaughtOnAValueTheEngineKept`.
+- **Kept calls.** They are data on a Cloud entry, in the Cloud's own store.
+  They own nothing, and change no ownership, retention or restart state the
+  model tracks.
 - **Call inputs.** An input entry a bundle adds for a call travels as a
   root. Each root targets its own current entry independently, as two
   `MergeLive` steps do.
-- **Out of scope.** Deriving a call's identity from its span encoding, and
-  the bundle's new version, are encoding questions, outside the model.
+- **Out of scope.** How a span says a call's identity, and the bundle's new
+  version, are encoding questions, outside the model.
 
 | Configuration | Question | Distinct states | Depth | Wall seconds |
 | --- | --- | ---: | ---: | ---: |

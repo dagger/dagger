@@ -44,7 +44,7 @@ func recordsOnlyCapture(t *testing.T, ctx context.Context, c *Cache, known *Know
 	defer func() { c.testTransferCopied = nil }()
 	var bundle ValueBundle
 	var rows ExportedRows
-	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{root}, Known: known}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
+	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{root}, Known: known, ForStore: true}, config.RefConfig{}, func(_ context.Context, values *ExportedValues) error {
 		bundle, rows = values.Bundle, values.Rows
 		return nil
 	}))
@@ -59,11 +59,11 @@ func knownRowsTestNumber(res AnyResult) uint64 {
 // those of the rows it carries in full.
 func heldNumbers(bundle ValueBundle) (held, full map[uint64]bool) {
 	held, full = map[uint64]bool{}, map[uint64]bool{}
-	for _, row := range bundle.Values {
-		if row.Held != "" {
-			held[row.SenderNumber] = true
+	for _, row := range bundle.Rows {
+		if row.Held != nil {
+			held[row.Number] = true
 		} else {
-			full[row.SenderNumber] = true
+			full[row.Number] = true
 		}
 	}
 	return held, full
@@ -91,7 +91,7 @@ func TestRecordsOnlyExportHoldsKnownRows(t *testing.T) {
 	require.False(t, copied[core], "the held row's record isn't copied")
 	require.False(t, copied[base])
 	require.Equal(t, []uint64{core}, rows.Held)
-	_, err := validateValueBundle(second)
+	err := validateValueBundle(second)
 	require.NoError(t, err)
 }
 
@@ -152,14 +152,17 @@ func TestExportWithoutKnownHoldsNothing(t *testing.T) {
 	require.Empty(t, held, "a selection without Known holds nothing")
 }
 
-// A known row whose recipe another row of the closure shares goes in full: a
-// merge refuses a bundle with a held row beside a record of its recipe.
-func TestRecordsOnlyExportCarriesASharedRecipeInFull(t *testing.T) {
+// A known row is held though a record of the closure shares its recipe: the
+// held row names it by its value, and a step that follows from its inputs has
+// one value. A store merges the two.
+func TestRecordsOnlyExportHoldsARowWhoseRecipeARecordShares(t *testing.T) {
 	t.Parallel()
 	ctx, c, srv := transferTestCache(t)
+	store := newTestStore(t)
 	old := persistedListTestResult(t, ctx, c, srv, "known-recipe", String("old"))
 	known := NewKnownRows()
-	_, rows, _ := recordsOnlyCapture(t, ctx, c, known, old)
+	bundle, rows, _ := recordsOnlyCapture(t, ctx, c, known, old)
+	stored := store.merge(bundle)
 	known.Merged(rows)
 
 	// The old entry, which the root uses, is retired when its recipe gets a
@@ -167,63 +170,15 @@ func TestRecordsOnlyExportCarriesASharedRecipeInFull(t *testing.T) {
 	root := persistedListTestResult(t, ctx, c, srv, "known-recipe-root", String("root"))
 	transferTestDependency(c, ctx, root, old)
 	currentEntryTestExpire(c, old)
-	fresh := persistedListTestResult(t, ctx, c, srv, "known-recipe", String("fresh"))
+	fresh := persistedListTestResult(t, ctx, c, srv, "known-recipe", String("old"))
 	require.NotEqual(t, knownRowsTestNumber(old), knownRowsTestNumber(fresh))
 	transferTestDependency(c, ctx, root, fresh)
 
-	bundle, rows, _ := recordsOnlyCapture(t, ctx, c, known, root)
+	bundle, _, _ = recordsOnlyCapture(t, ctx, c, known, root)
 	held, full := heldNumbers(bundle)
-	require.Empty(t, held, "the old entry goes in full beside the new one")
-	require.Equal(t, map[uint64]bool{knownRowsTestNumber(root): true, knownRowsTestNumber(old): true, knownRowsTestNumber(fresh): true}, full)
-	require.Empty(t, rows.Held)
-	_, err := validateValueBundle(bundle)
-	require.NoError(t, err)
-}
-
-// A held row goes in full only for a recipe a row the bundle carries shares:
-// a row of its recipe that only a left-out root reaches doesn't count. Here
-// root a reaches the old entry, known and busy, which a held row needs no
-// copy of; root b reaches the new entry of its recipe and a busy row. b is
-// left out, and a goes with the old entry held, where carrying it in full
-// would have found it busy and left a out too.
-func TestRecordsOnlyExportHoldsARowWhoseRecipeOnlyALeftOutRootShares(t *testing.T) {
-	t.Parallel()
-	ctx, c, srv := transferTestCache(t)
-	old := persistedListTestResult(t, ctx, c, srv, "left-out-recipe", String("old"))
-	known := NewKnownRows()
-	_, rows, _ := recordsOnlyCapture(t, ctx, c, known, old)
-	known.Merged(rows)
-
-	a := persistedListTestResult(t, ctx, c, srv, "left-out-recipe-a", String("a"))
-	transferTestDependency(c, ctx, a, old)
-	currentEntryTestExpire(c, old)
-	fresh := persistedListTestResult(t, ctx, c, srv, "left-out-recipe", String("fresh"))
-	require.NotEqual(t, knownRowsTestNumber(old), knownRowsTestNumber(fresh))
-	blocker := persistedListTestResult(t, ctx, c, srv, "left-out-recipe-blocker", String("blocker"))
-	b := persistedListTestResult(t, ctx, c, srv, "left-out-recipe-b", String("b"))
-	transferTestDependency(c, ctx, b, fresh)
-	transferTestDependency(c, ctx, b, blocker)
-	for _, r := range []AnyResult{old, blocker} {
-		res := r.cacheSharedResult()
-		res.lazyState().mu.Lock()
-		res.lazyState().whole.syncPending = true
-		res.lazyState().mu.Unlock()
-		defer func() {
-			res.lazyState().mu.Lock()
-			res.lazyState().whole.syncPending = false
-			res.lazyState().mu.Unlock()
-		}()
-	}
-
-	var values *ExportedValues
-	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{a, b}, Known: known}, config.RefConfig{}, func(_ context.Context, v *ExportedValues) error {
-		values = v
-		return nil
-	}))
-	require.Len(t, values.LeftOut, 1)
-	require.Equal(t, 1, values.LeftOut[0].Index, "only b is left out")
-	held, full := heldNumbers(values.Bundle)
-	require.Equal(t, map[uint64]bool{knownRowsTestNumber(old): true}, held, "the old entry goes held: no row the bundle carries shares its recipe")
-	require.Equal(t, map[uint64]bool{knownRowsTestNumber(a): true}, full)
-	require.Equal(t, []uint64{knownRowsTestNumber(old)}, values.Rows.Held)
+	require.Equal(t, map[uint64]bool{knownRowsTestNumber(old): true}, held)
+	require.Equal(t, map[uint64]bool{knownRowsTestNumber(root): true, knownRowsTestNumber(fresh): true}, full)
+	roots := store.merge(bundle)
+	require.Equal(t, append(stored, stored...), []uint64{store.entry(roots[0]).deps[0].entry, store.entry(roots[0]).deps[1].entry}, "the two are one entry of the store's")
+	require.Len(t, store.bundle(roots...).Rows, 2)
 }

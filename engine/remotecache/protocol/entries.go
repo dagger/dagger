@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
-	"github.com/dagger/dagger/dagql"
 )
 
 // EntryNumbers are engine entry numbers in an order both sides know, such as
@@ -58,8 +56,8 @@ func (e *EntryNumbers) UnmarshalJSON(data []byte) error {
 // distinct address once, in the order first named, and the positions that
 // have any, packed as varints: the position's difference from the last such
 // position, the number of its parts, then each part's index in the table.
-func PackCompleteParts(parts [][]dagql.PersistedPartAddress) ([]dagql.PersistedPartAddress, []byte) {
-	var table []dagql.PersistedPartAddress
+func PackCompleteParts(parts [][]PersistedPartAddress) ([]PersistedPartAddress, []byte) {
+	var table []PersistedPartAddress
 	index := map[string]uint64{}
 	var packed []byte
 	last := 0
@@ -89,10 +87,10 @@ func PackCompleteParts(parts [][]dagql.PersistedPartAddress) ([]dagql.PersistedP
 // UnpackCompleteParts returns, for each position of a restored file's
 // entries that has complete parts, its parts' addresses, as
 // PackCompleteParts packed them.
-func UnpackCompleteParts(table []dagql.PersistedPartAddress, packed []byte) (map[int][]dagql.PersistedPartAddress, error) {
-	parts := map[int][]dagql.PersistedPartAddress{}
+func UnpackCompleteParts(table []PersistedPartAddress, packed []byte) (map[int][]PersistedPartAddress, error) {
+	parts := map[int][]PersistedPartAddress{}
 	err := readCompleteParts(packed, len(table), func(position int, indexes []uint64) error {
-		addresses := make([]dagql.PersistedPartAddress, 0, len(indexes))
+		addresses := make([]PersistedPartAddress, 0, len(indexes))
 		for _, i := range indexes {
 			addresses = append(addresses, table[i])
 		}

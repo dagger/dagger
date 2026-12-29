@@ -17,7 +17,7 @@ var _ SchemaResolvers = &errorSchema{}
 
 func (s *errorSchema) Install(dag *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.Func("error", s.error).
+		dagql.Func("error", s.error).FollowsFromInputs().
 			Doc(`Create a new error.`).
 			Args(
 				dagql.Arg("message").Doc(`A brief description of the error.`),
@@ -25,7 +25,7 @@ func (s *errorSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 
 	dagql.Fields[*core.Error]{
-		dagql.Func("withValue", s.withValue).
+		dagql.Func("withValue", s.withValue).FollowsFromInputs().
 			Doc(`Add a value to the error.`),
 	}.Install(dag)
 

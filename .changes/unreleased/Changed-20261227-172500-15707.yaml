@@ -1,0 +1,9 @@
+kind: Changed
+body: |
+  The engine's cache needs less memory and less CPU
+
+  With 162,500 results in it, the cache takes 292 MB of memory instead of 386 MB, and a garbage collection takes 31% less CPU.
+time: 2026-12-27T17:25:00Z
+custom:
+  Author: sipsma
+  PR: "15707"

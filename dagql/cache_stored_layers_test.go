@@ -46,47 +46,6 @@ func storedLayersTestPart(part string, layers []snapshots.ExportLayer, packs map
 	}
 }
 
-// Parts that sit on one base hold its layers once: storing many parts on a
-// deep base grows the live heap by far less than one copy of the base for
-// each part. A copy of a layer, with its annotations, takes about 500 bytes,
-// and a part's pointer to a held layer 8.
-//
-// Not parallel: it measures the process's live heap, which other tests
-// running beside it would change.
-func TestStoredPartsHoldSharedLayersOnce(t *testing.T) {
-	const parts, baseLayers = 200, 40
-	ctx, c := storedPartTestCache(t, WithBlobStore())
-	base := make([]snapshots.ExportLayer, baseLayers)
-	for i := range base {
-		base[i] = storedLayersTestLayer(fmt.Sprintf("shared-base-%d", i), fmt.Sprintf("layer %d of the base", i))
-	}
-	numbers := make([]uint64, parts)
-	offers := make([]PersistedPartOffer, parts)
-	for i := range parts {
-		res := storedPartTestPublish(t, ctx, c, "s", fmt.Sprintf("shared-base-part-%d", i), &captureTestValue{text: "v"})
-		numbers[i] = uint64(res.cacheSharedResult().id)
-		chain := make([]snapshots.ExportLayer, 0, baseLayers+1)
-		for _, layer := range base {
-			// Each part's chain is decoded apart, as an export's are.
-			chain = append(chain, cloneExportLayer(layer))
-		}
-		chain = append(chain, storedLayersTestLayer(fmt.Sprintf("top-%d", i), "the part's own layer"))
-		offers[i] = storedLayersTestPart("snapshot", chain, nil)
-	}
-
-	before := storedLayersTestLiveHeap()
-	for i := range parts {
-		stored, _, err := c.SetStoredPart(ctx, numbers[i], offers[i], 0)
-		require.NoError(t, err)
-		require.True(t, stored)
-	}
-	grown := storedLayersTestLiveHeap() - before
-	runtime.KeepAlive(offers)
-
-	perReference := float64(grown) / float64(parts*baseLayers)
-	require.Less(t, perReference, 64.0, "storing %d parts on a base of %d layers grew the live heap by %d bytes, %.0f bytes for each part's reference to a base layer", parts, baseLayers, grown, perReference)
-}
-
 func storedLayersTestLiveHeap() int64 {
 	var stats runtime.MemStats
 	runtime.GC()
@@ -95,13 +54,23 @@ func storedLayersTestLiveHeap() int64 {
 	return int64(stats.HeapAlloc)
 }
 
-// Every reader of a stored part sees the offer it was stored with: parts
-// that share layers, a layer of the same blob described differently, a
-// layer in a pack, and a caller that changes the offer it was given. The
-// sweep's and the drops' answers are each part's own.
-func TestStoredPartOffersAreAsStored(t *testing.T) {
+// cloneExportLayer copies a layer and what its descriptor refers to.
+func cloneExportLayer(layer snapshots.ExportLayer) snapshots.ExportLayer {
+	layer.Descriptor.Annotations = maps.Clone(layer.Descriptor.Annotations)
+	layer.Descriptor.URLs = slices.Clone(layer.Descriptor.URLs)
+	layer.Descriptor.Data = slices.Clone(layer.Descriptor.Data)
+	layer.Descriptor.Platform = clonePlatform(layer.Descriptor.Platform)
+	if layer.CreatedAt != nil {
+		created := *layer.CreatedAt
+		layer.CreatedAt = &created
+	}
+	return layer
+}
+
+// Each held part's offer reads back as it was given: parts that share layers,
+// a layer of the same blob described differently, and a layer in a pack.
+func TestHeldOffersAreAsGiven(t *testing.T) {
 	t.Parallel()
-	ctx, c := storedPartTestCache(t, WithBlobStore())
 	b1, b2 := storedLayersTestLayer("b1", "the base"), storedLayersTestLayer("b2", "the base's second layer")
 	b1Again := storedLayersTestLayer("b1", "the same blob, from another snapshot's history")
 	b1Again.Descriptor.URLs = []string{"https://mirror.example/b1"}
@@ -121,80 +90,29 @@ func TestStoredPartOffersAreAsStored(t *testing.T) {
 		"four":  storedLayersTestPart("snapshot", clone(b1, b2), nil),
 		"empty": storedLayersTestPart("snapshot", nil, nil),
 	}
-	numbers := map[string]uint64{}
-	for _, name := range slices.Sorted(maps.Keys(want)) {
-		res := storedPartTestPublish(t, ctx, c, "s", "as-stored-"+name, &captureTestValue{text: name})
-		numbers[name] = uint64(res.cacheSharedResult().id)
-		stored, _, err := c.SetStoredPart(ctx, numbers[name], want[name], 0)
-		require.NoError(t, err)
-		require.True(t, stored)
-	}
-	read := func(name string) PersistedPartOffer {
-		t.Helper()
-		return storedPartTestOffer(t, c, numbers[name], want[name].Address)
+	table, held := &storedLayers{}, map[string]layeredOffer{}
+	for name, offer := range want {
+		held[name] = table.hold(offer)
 	}
 	for name, offer := range want {
-		require.Equal(t, offer, read(name), name)
+		require.Equal(t, offer, held[name].record(), name)
 	}
 
 	// The parts share what they have in common, and nothing else.
-	c.egraphMu.RLock()
-	held := map[string][]*storedLayer{}
-	for name, number := range numbers {
-		key, err := partAddressKey(want[name].Address)
-		require.NoError(t, err)
-		part, _ := c.resultsByID[sharedResultID(number)].storedParts.find(key)
-		held[name] = part.layers
-	}
-	c.egraphMu.RUnlock()
-	require.Same(t, held["one"][0], held["two"][0], "one base layer")
-	require.Same(t, held["one"][1], held["two"][1], "one base layer in one pack")
-	require.Same(t, held["one"][0], held["four"][0])
-	require.NotSame(t, held["one"][0], held["three"][0], "the same blob, described otherwise")
-	require.NotSame(t, held["one"][1], held["three"][1], "the same layer in another pack")
-	require.NotSame(t, held["one"][1], held["four"][1], "the same layer in no pack")
-
-	// A caller's changes to its offer reach no part.
-	scribbled := read("one")
-	scribbled.Chain.Layers[0].Description = "changed"
-	scribbled.Chain.Layers[0].Descriptor.Annotations["containerd.io/uncompressed"] = "changed"
-	*scribbled.Chain.Layers[0].CreatedAt = time.Unix(0, 0)
-	scribbled.Chain.Packs[b2.Descriptor.Digest] = packB
-	threeRead := read("three")
-	threeRead.Chain.Layers[0].Descriptor.Platform.OSFeatures[0] = "changed"
-	threeRead.Chain.Layers[0].Descriptor.URLs[0] = "changed"
-	for name, offer := range want {
-		require.Equal(t, offer, read(name), name)
-	}
-
-	blobs, err := c.LiveBlobs()
-	require.NoError(t, err)
-	require.ElementsMatch(t, []digest.Digest{b1.Descriptor.Digest, b2.Descriptor.Digest, testDigest("t1"), testDigest("t2")}, blobs)
-	packs, err := c.LivePacks()
-	require.NoError(t, err)
-	require.Equal(t, slices.Sorted(slices.Values([]digest.Digest{packA, packB})), packs)
-	members, err := c.LivePackMembers()
-	require.NoError(t, err)
-	require.Equal(t, map[digest.Digest]digest.Digest{b2.Descriptor.Digest: min(packA, packB)}, members)
-
-	dropped, _, err := c.DropStoredPack(packB)
-	require.NoError(t, err)
-	require.Equal(t, []StoredPart{{Number: numbers["three"], Address: want["three"].Address}}, dropped)
-	dropped, _, err = c.DropStoredParts(testDigest("t2"))
-	require.NoError(t, err)
-	require.Equal(t, []StoredPart{{Number: numbers["two"], Address: want["two"].Address}}, dropped)
-	for _, name := range []string{"one", "four", "empty"} {
-		require.Equal(t, want[name], read(name), name)
-	}
+	layers := func(name string) []*storedLayer { return held[name].layers }
+	require.Same(t, layers("one")[0], layers("two")[0], "one base layer")
+	require.Same(t, layers("one")[1], layers("two")[1], "one base layer in one pack")
+	require.Same(t, layers("one")[0], layers("four")[0])
+	require.NotSame(t, layers("one")[0], layers("three")[0], "the same blob, described otherwise")
+	require.NotSame(t, layers("one")[1], layers("three")[1], "the same layer in another pack")
+	require.NotSame(t, layers("one")[1], layers("four")[1], "the same layer in no pack")
 }
 
 // A layer is found among the many the table holds for its blob as fast as
 // among one. Engines describe one blob many ways: each build of the same
 // content stamps its own creation time, and an export notes whether it
-// computed the blob. On a store that many engines filled, an upload's parts
-// were compared against every such variant of each layer's blob, one by one
-// under the table's one lock: storing an upload's parts could take seconds
-// at a stopping engine's last export. The timing is each arm's
+// computed the blob. Compared with every such variant of its blob, one by one
+// under the table's one lock, a chain's layers took seconds to hold. The timing is each arm's
 // fastest of several rounds, so a busy machine slows both alike.
 func TestStoredLayersFindALayerAmongManyOfItsBlobAsAmongOne(t *testing.T) {
 	t.Parallel()
@@ -206,11 +124,11 @@ func TestStoredLayersFindALayerAmongManyOfItsBlobAsAmongOne(t *testing.T) {
 		layer.Descriptor.Annotations["buildkit/createdat"] = created.Format(time.RFC3339Nano)
 		return layer
 	}
-	part := func(table *storedLayers, layer snapshots.ExportLayer) storedPart {
-		return table.part(storedLayersTestPart("snapshot", []snapshots.ExportLayer{layer}, nil))
+	part := func(table *storedLayers, layer snapshots.ExportLayer) layeredOffer {
+		return table.hold(storedLayersTestPart("snapshot", []snapshots.ExportLayer{layer}, nil))
 	}
 	one, many := &storedLayers{}, &storedLayers{}
-	held := []storedPart{part(one, variant(0))}
+	held := []layeredOffer{part(one, variant(0))}
 	for i := range variants {
 		held = append(held, part(many, variant(i)))
 	}
@@ -369,7 +287,7 @@ func TestStoredLayersHoldEqualLayersAsOneAndOthersApart(t *testing.T) {
 		if pack != "" {
 			packs = map[digest.Digest]digest.Digest{layer.Descriptor.Digest: pack}
 		}
-		return table.part(storedLayersTestPart("snapshot", []snapshots.ExportLayer{layer}, packs)).layers[0]
+		return table.hold(storedLayersTestPart("snapshot", []snapshots.ExportLayer{layer}, packs)).layers[0]
 	}
 	first := withAnnotations(base(), keys)
 	for name, build := range equal {
@@ -390,7 +308,7 @@ func TestStoredLayersHoldEqualLayersAsOneAndOthersApart(t *testing.T) {
 	}
 
 	// Two decodes of one encoding, as two engines' exports of one layer
-	// reach the service, are one layer.
+	// reach a cache, are one layer.
 	encoded, err := json.Marshal(first)
 	require.NoError(t, err)
 	decode := func() snapshots.ExportLayer {
@@ -428,7 +346,7 @@ func TestStoredLayersHoldEqualLayersAsOneAndOthersApart(t *testing.T) {
 			twin[i](&l)
 			return l
 		}
-		require.Equal(t, storedLayerEncoding(build(0), ""), storedLayerEncoding(build(1), ""), name)
+		require.Equal(t, storedLayerKey(build(0), ""), storedLayerKey(build(1), ""), name)
 		require.False(t, reflect.DeepEqual(build(0), build(1)), name)
 		table := &storedLayers{}
 		nilOne, emptyOne := part(table, build(0), ""), part(table, build(1), "")
@@ -446,46 +364,42 @@ func TestStoredLayersHoldEqualLayersAsOneAndOthersApart(t *testing.T) {
 	require.Same(t, inA, part(table, cloneExportLayer(first), testDigest("pack-a")))
 }
 
-// The cache holds a layer only while a stored part names it: once the
-// parts that named a layer are gone, the collector frees it, and the table
-// forgets it.
+// The table holds a layer only while a part names it: once the parts that
+// named a layer are gone, the collector frees it, and the table forgets it.
 func TestStoredLayersForgetLayersNoPartNames(t *testing.T) {
 	t.Parallel()
-	ctx, c := storedPartTestCache(t, WithBlobStore())
-	res := storedPartTestPublish(t, ctx, c, "s", "forgotten-layers", &captureTestValue{text: "v"})
-	number := uint64(res.cacheSharedResult().id)
-	stored, _, err := c.SetStoredPart(ctx, number, storedLayersTestPart("snapshot", []snapshots.ExportLayer{storedLayersTestLayer("forgotten", "")}, nil), 0)
-	require.NoError(t, err)
-	require.True(t, stored)
+	table := &storedLayers{}
+	part := table.hold(storedLayersTestPart("snapshot", []snapshots.ExportLayer{storedLayersTestLayer("forgotten", "")}, nil))
 	layers := func() int {
-		c.storedLayers.mu.Lock()
-		defer c.storedLayers.mu.Unlock()
-		return len(c.storedLayers.byKey)
+		table.mu.Lock()
+		defer table.mu.Unlock()
+		return len(table.byKey)
 	}
+	runtime.GC()
 	require.Equal(t, 1, layers())
-
-	_, _, err = c.DropStoredParts(testDigest("forgotten"))
-	require.NoError(t, err)
+	runtime.KeepAlive(part)
 	require.Eventually(t, func() bool {
 		runtime.GC()
 		return layers() == 0
 	}, 10*time.Second, 10*time.Millisecond)
 }
 
-// A closed cache with stored parts is freed once nothing refers to it: the
-// layers it holds don't keep it alive. A cache without stored parts is the
-// control.
-func TestClosedCacheWithStoredPartsIsFreed(t *testing.T) {
+// A closed cache with offered parts is freed once nothing refers to it: the
+// layers it holds don't keep it alive. A cache without offers is the control.
+func TestClosedCacheWithOfferedPartsIsFreed(t *testing.T) {
 	t.Parallel()
-	freed := func(store bool) func() bool {
+	freed := func(offer bool) func() bool {
 		ctx := cacheTestContext(t.Context())
-		c, err := NewCache(ctx, "", nil, nil, WithBlobStore())
+		c, err := NewCache(ctx, "", nil, nil)
 		require.NoError(t, err)
-		if store {
-			res := storedPartTestPublish(t, ctx, c, "s", "freed-cache", &captureTestValue{text: "v"})
-			stored, _, err := c.SetStoredPart(ctx, uint64(res.cacheSharedResult().id), storedLayersTestPart("snapshot", []snapshots.ExportLayer{storedLayersTestLayer("freed", "")}, nil), 0)
+		srv := newDagqlServerForTest(t, &persistCodecRoot{})
+		srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
+		ctx = srvToContext(ContextWithCache(ctx, c), srv)
+		if offer {
+			res := persistedListTestResult(t, ctx, c, srv, "freed-cache", &transferTestValue{Text: "v"})
+			answers, err := c.testOfferParts(ctx, res, []PersistedPartOffer{storedLayersTestPart("snapshot", []snapshots.ExportLayer{storedLayersTestLayer("freed", "")}, nil)})
 			require.NoError(t, err)
-			require.True(t, stored)
+			require.Equal(t, OfferAccepted, answers[0].Outcome)
 		}
 		require.NoError(t, c.CloseDiscardingPersistence())
 		cache := weak.Make(c)
@@ -494,6 +408,6 @@ func TestClosedCacheWithStoredPartsIsFreed(t *testing.T) {
 			return cache.Value() == nil
 		}
 	}
-	require.Eventually(t, freed(false), 10*time.Second, 10*time.Millisecond, "a closed cache without stored parts is freed")
-	require.Eventually(t, freed(true), 10*time.Second, 10*time.Millisecond, "a closed cache with stored parts is freed")
+	require.Eventually(t, freed(false), 10*time.Second, 10*time.Millisecond, "a closed cache without offers is freed")
+	require.Eventually(t, freed(true), 10*time.Second, 10*time.Millisecond, "a closed cache with offers is freed")
 }

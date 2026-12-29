@@ -1667,9 +1667,10 @@ func (container *Container) partSnapshotID(part dagql.PartKey) string {
 
 // CacheUsageIdentitiesChecked returns the snapshot identities the container
 // holds, which the cache uses to deduplicate physical storage across results
-// that share snapshots. It reads them under the publication guard, so while an
+// that share snapshots. It reads them under the reader's guard, so while an
 // evaluation is mutating the container the cache can already see, it fails
-// with dagql.ErrPersistStateNotReady instead of racing the evaluation.
+// with dagql.ErrPersistStateNotReady instead of racing the evaluation. A group
+// that only copies a part stops no read, which has that part once it is set.
 func (container *Container) CacheUsageIdentitiesChecked() ([]string, error) {
 	if container == nil {
 		return nil, nil
@@ -1693,12 +1694,12 @@ func (container *Container) CacheUsageIdentitiesChecked() ([]string, error) {
 	return identities, nil
 }
 
-// cacheUsageHolding finds, under the publication guard, the snapshot ref that
+// cacheUsageHolding finds, under the reader's guard, the snapshot ref that
 // holds identity and whether the container holds identity at all. A container
 // restored from persistence holds identities it has no ref for yet. Sizing a
 // ref walks directories, so the caller sizes it after the guard is released.
 func (container *Container) cacheUsageHolding(identity string) (ref bkcache.ImmutableRef, owned bool, err error) {
-	unlock, err := container.tryPartPublicationGuard()
+	unlock, err := container.tryPartReadGuard()
 	if err != nil {
 		return nil, false, err
 	}
@@ -1743,7 +1744,7 @@ func (container *Container) cacheUsageHolding(identity string) (ref bkcache.Immu
 }
 
 // CacheUsageSize sizes one of the container's snapshot identities. It reads the
-// container's fields under the publication guard, so while an evaluation is
+// container's fields under the reader's guard, so while an evaluation is
 // mutating the container its size is unknown (ok false), and the previous size
 // stands until the next usage pass.
 func (container *Container) CacheUsageSize(ctx context.Context, sizeProvider dagql.CacheUsageSizeProvider, identity string) (int64, bool, error) {
@@ -2089,7 +2090,7 @@ func (*Container) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 		if _, err := mapContainerTransferParts(dagql.PersistedPayloadVisit{SnapshotLinks: links}, envelope); err != nil {
 			return nil, err
 		}
-		container.acquiredOutput.Store(&containerAcquiredOutput{Payload: envelope, Links: dagql.ClonePersistedSnapshotLinks(links), Revision: 1})
+		container.acquiredOutput.Store(&containerAcquiredOutput{Payload: envelope, Links: dagql.ClonePersistedSnapshotLinks(links), Revision: 1, call: dec.Call()})
 		for part, descriptor := range envelope.Parts {
 			if descriptor.Kind == containerPartAbsent {
 				container.setAbsentTransferPart(part)
@@ -7531,13 +7532,14 @@ func (container *Container) Publish(
 	return withDig.String(), nil
 }
 
-func (container *Container) Manifest(
+// ContainerManifest is the manifest of ctr's image.
+func ContainerManifest(
 	ctx context.Context,
-	containerDigest digest.Digest,
+	ctr dagql.ObjectResult[*Container],
 	forcedCompression ImageLayerCompression,
 	mediaTypes ImageMediaTypes,
 ) (f *File, rerr error) {
-	image, err := container.prepareContainerImage(ctx, containerDigest, forcedCompression, mediaTypes)
+	image, err := prepareContainerImage(ctx, ctr, forcedCompression, mediaTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -7545,13 +7547,36 @@ func (container *Container) Manifest(
 	return containerImageBlobFile(ctx, image.Manifest(), "manifest.json")
 }
 
-func (container *Container) prepareContainerImage(
+// preparedImageKey keys the image prepareContainerImage makes of ctr for the
+// session. It counts ctr by its value: two runs of one call can hold other
+// files, and each has its own image.
+func preparedImageKey(
 	ctx context.Context,
-	containerDigest digest.Digest,
+	sessionID string,
+	ctr dagql.AnyResult,
+	forcedCompression ImageLayerCompression,
+	mediaTypes ImageMediaTypes,
+) (string, error) {
+	value, err := dagql.ValueDigest(ctx, ctr)
+	if err != nil {
+		return "", fmt.Errorf("container value digest: %w", err)
+	}
+	return hashutil.HashStrings(
+		"prepare-container-image",
+		sessionID,
+		value.String(),
+		string(forcedCompression),
+		string(mediaTypes),
+	).String(), nil
+}
+
+func prepareContainerImage(
+	ctx context.Context,
+	ctr dagql.ObjectResult[*Container],
 	forcedCompression ImageLayerCompression,
 	mediaTypes ImageMediaTypes,
 ) (*engineutil.PreparedContainerImage, error) {
-	variants := filterEmptyContainers([]*Container{container})
+	variants := filterEmptyContainers([]*Container{ctr.Self()})
 	inputByPlatform, err := getVariantRefs(ctx, variants)
 	if err != nil {
 		return nil, err
@@ -7575,13 +7600,10 @@ func (container *Container) prepareContainerImage(
 	if err != nil {
 		return nil, fmt.Errorf("prepare container image session metadata: %w", err)
 	}
-	cacheKey := hashutil.HashStrings(
-		"prepare-container-image",
-		clientMetadata.SessionID,
-		containerDigest.String(),
-		string(forcedCompression),
-		string(mediaTypes),
-	).String()
+	cacheKey, err := preparedImageKey(ctx, clientMetadata.SessionID, ctr, forcedCompression, mediaTypes)
+	if err != nil {
+		return nil, err
+	}
 	cacheRes, err := cache.GetOrInitArbitrary(ctx, clientMetadata.SessionID, cacheKey, func(ctx context.Context) (any, error) {
 		return bk.PrepareContainerImage(ctx, inputByPlatform, useOCIMediaTypes(mediaTypes), string(forcedCompression))
 	})
@@ -7596,14 +7618,15 @@ func (container *Container) prepareContainerImage(
 	return image, nil
 }
 
-func (container *Container) Layer(
+// ContainerLayer is the blob id of ctr's image.
+func ContainerLayer(
 	ctx context.Context,
-	containerDigest digest.Digest,
+	ctr dagql.ObjectResult[*Container],
 	forcedCompression ImageLayerCompression,
 	mediaTypes ImageMediaTypes,
 	id string,
 ) (f *File, rerr error) {
-	image, err := container.prepareContainerImage(ctx, containerDigest, forcedCompression, mediaTypes)
+	image, err := prepareContainerImage(ctx, ctr, forcedCompression, mediaTypes)
 	if err != nil {
 		return nil, err
 	}

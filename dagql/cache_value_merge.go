@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,59 +12,52 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/dagql/egraph"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 )
 
 // MergeValues merges a bundle of transferred values into the cache, and
-// replaces a fresh import: every record lands on its recipe's current entry
-// when the cache has one. The Cloud calls it to store an engine's export, from
-// that engine's cache; an engine calls it for the Cloud's merge, from
+// replaces a fresh import: every record lands on the entry that holds the
+// value the record is, when the cache has one (cache_merge_landing.go). An
+// engine calls it for the Cloud's merge, from
 // cloudCacheID, and at start for its image's entries, from imageCacheID.
 //
 // It derives each record's recipe outside the graph lock, in a private cache
-// with provisional numbers, as an import did. An engine prepares a record its
-// cache already holds a value for from its call and offers only, since merge
-// keeps that value. Then, in one hold of egraphMu, it picks every record's
+// with provisional numbers, as an import did. It prepares a record its cache
+// already holds a value for from its call and offers only, since merge keeps
+// that value. Then, in one hold of egraphMu, it picks every record's
 // target and decides it, relocates the records to the final numbers and runs
 // every check that can fail, and only then changes the cache. The decision
 // starts again in two cases: an entry whose dependency attachment is still
 // open is waited on first, and a decision that installs a record prepared from
 // its call and offers only prepares the bundle in full first.
 //
-// For each record, by its recipe's current entry:
+// For each record, by the entry it lands on:
 //   - none: a new entry stores the record;
-//   - an entry with no value, known only through holdings: it stores the
-//     record, and its replacement count stays;
-//   - an unexpired value: the entry keeps it, since the same recipe means an
-//     interchangeable value;
-//   - an expired value and an unexpired record: the Cloud replaces the value
-//     in place. An engine does the same when nothing uses the entry, and
-//     otherwise retires it and stores the record in a new entry;
+//   - an unexpired value: the entry keeps it, since it is the record's value;
+//   - an expired value and an unexpired record: the record replaces the value
+//     in place when nothing uses the entry. Otherwise the entry is retired and
+//     a new one stores the record;
 //   - both expired: the entry keeps its value and adds only what it lacks.
 //
-// Every target learns the record's identity, and the sender's holding: on an
-// engine its Cloud holding, on the Cloud the sending engine's holding at the
-// record's replacement count. Unexpired roots are retained. An engine admits
-// the bundle's parts as offers by what the target kept; the Cloud admits none
-// until it has the bytes (SetStoredPart). An expired root is answered expired,
-// and only what the live roots need is merged; but a part of a set file, cut
-// from one bundle, lands its expired roots too (valueMergePrep.restore). An
-// engine merges its image's entries without the expiries the cache that built
-// the image gave them, so none is left out however old the image.
+// Every target learns the record's identity, and the sender's copy, as its
+// Cloud or image holding. Unexpired roots are retained, and the bundle's parts
+// are admitted as offers by what the target kept. An expired root is answered
+// expired, and only what the live roots need is merged; but a part of a set
+// file, cut from one bundle, lands its expired roots too
+// (valueMergePrep.restore). An engine merges its image's entries without the
+// expiries the cache that built the image gave them, so none is left out
+// however old the image.
 //
-// A held row names by recipe a value the recipient holds: the Cloud's, in a
-// bundle the Cloud sends an engine, or the engine's own, in an export an
-// engine sends the Cloud. It lands on the recipe's current entry, which keeps
-// its value, and the rows that depend on it relocate onto that entry. It
-// holds when merge would keep the entry's value for a record of the recipe
-// with the row's expiry, judged against the cache before the merge, and the
-// entry has every part the bundle puts on the row (staleHeldPartsLocked). On
-// the Cloud, a held row teaches the sending engine's holding of the row when
-// the Cloud has none yet.
-// If any held row doesn't hold, the merge commits nothing and its reply names
-// every stale held row. A bundle that carries a held row and a record of the
-// same recipe is malformed.
+// A held row names a value the engine holds already (HeldRow). It lands on the
+// entry it names, which keeps its value, and the rows that depend on it
+// relocate onto that entry. It holds when merge would keep the entry's value
+// for a record with the row's expiry, judged against the cache before the
+// merge. If any held row doesn't hold, the merge commits nothing and its reply
+// names every stale held row.
 //
 // The reply reports every target as the commit left it, read under the same
 // lock, with the cache's generation and clock. Merge runs in no session and
@@ -138,6 +132,42 @@ type CheckedValues struct {
 	used  atomic.Bool
 }
 
+// PlacedRow is the engine's entry that the record of an earlier part of a set
+// file landed on, as a held row of a later part names it.
+type PlacedRow struct {
+	Number, Replacements uint64
+	// Other says that the entry may not hold the record's value
+	// (MergedValue.Other).
+	Other bool
+}
+
+// NameHeldRows names each of the part's held rows by the recipient's own
+// entry, where placed, which knows what the records of earlier parts landed
+// as, has one for the row's sender number. An entry can hold another V here
+// than the part names it by, as a step over one that hasn't run does. It is
+// called before the part is merged.
+func (v *CheckedValues) NameHeldRows(placed func(senderNumber uint64) (PlacedRow, bool)) {
+	others := map[uint64]bool{}
+	name := func(row *TransferredValue) {
+		if row.Held == nil {
+			return
+		}
+		if entry, ok := placed(row.Number); ok {
+			row.Held = &HeldRow{Number: entry.Number, Replacements: entry.Replacements}
+			others[uint64(row.Ordinal)] = entry.Other
+		}
+	}
+	for i := range v.input.Rows {
+		name(&v.input.Rows[i])
+	}
+	if v.prep != nil {
+		for _, row := range v.prep.index {
+			name(row)
+		}
+		v.prep.heldOther = others
+	}
+}
+
 // Took returns how long the check took.
 func (v *CheckedValues) Took() time.Duration {
 	return v.took
@@ -154,9 +184,6 @@ func (v *CheckedValues) Took() time.Duration {
 // its envelope. The caller may drop bundle once the part is merged.
 func (c *Cache) CheckRestoreValues(bundle ValueBundle) (*CheckedValues, error) {
 	began := time.Now()
-	if c.blobBacked {
-		return nil, fmt.Errorf("merge values: the Cloud merges from engine caches")
-	}
 	if err := checkSenderAddresses(cloudCacheID, bundle); err != nil {
 		return nil, err
 	}
@@ -208,8 +235,8 @@ type PreparedValueMerge struct {
 	cache *Cache
 	from  CacheID
 	// input is the bundle as sent, for the commit to prepare in full again
-	// if it installs a light record after all. Only an engine prepares
-	// light records, and only then is input kept.
+	// if it installs a light record after all. It is kept only when the
+	// preparation prepared some.
 	input ValueBundle
 	prep  *valueMergePrep
 	op    cacheOperation
@@ -227,8 +254,8 @@ type PreparedValueMerge struct {
 	ended atomic.Bool
 }
 
-// Source names where the bundle came from, on an engine: the route that
-// brought it and the service's number for it or its set file
+// Source names where the bundle came from: the route that brought it and the
+// service's number for it or its set file
 // (MergeSource). The entries the merge installs keep it, and the first uses
 // of their records are counted by it (FirstUseStats.Routes). Call it
 // before CommitValueMerge.
@@ -237,15 +264,10 @@ func (p *PreparedValueMerge) Source(source MergeSource) {
 }
 
 // Unretained has the commit give the bundle's roots of these ordinals no
-// retention edge: on an engine, an engine's retention edge; on the Cloud,
-// its stored root. Such a root's value lives, as a value nothing retains
-// does on an engine, only through what holds it: the entries that depend
-// on it, and holdings, its sender's among them. A remote cache service
-// merges so the records an export carries for a root it doesn't send, as
-// the lower half of a root's closure or the members of a root still
-// running, so that they keep no retention of their own beyond the root
-// that carries them. It is the merging caller's choice, never a bundle's:
-// nothing an engine sends says it. Call it before CommitValueMerge.
+// retention edge. Such a root's value lives, as any value nothing retains does,
+// only through what holds it: the entries that depend on it, and a restore's
+// hold (RestoreValues). It is the merging caller's choice, never a bundle's.
+// Call it before CommitValueMerge.
 func (p *PreparedValueMerge) Unretained(ordinals ...TransferOrdinal) {
 	if p.unretained == nil {
 		p.unretained = map[TransferOrdinal]bool{}
@@ -278,7 +300,7 @@ func (c *Cache) checkMergedRecipesForTests(commit *valueMergeCommit) {
 	var landed []mergedRecipe
 	for _, row := range commit.rows {
 		if row.action.installs() {
-			landed = append(landed, mergedRecipe{frame: row.res.loadResultCall(), recipe: row.plan.recipe})
+			landed = append(landed, mergedRecipe{frame: row.res.loadResultCall(), recipe: row.recipe})
 		}
 	}
 	if len(landed) > 0 {
@@ -296,12 +318,9 @@ var errValueMergeEnded = errors.New("commit value merge: the prepared merge has 
 // and validates every payload the merge will install. It reserves the
 // numbers without egraphMu (takeResultIDs), and takes egraphMu to read the
 // cache and, warming its targets' parts, to capture them. It reads input
-// only while it runs, and keeps it only on an engine
-// whose preparation prepared light records, for the commit to prepare in
-// full again (PreparedValueMerge.input): that engine's caller leaves input
-// unchanged until the prepared merge's terminal action. The Cloud never keeps
-// it, and neither does an engine with no light record: their callers may
-// change or drop input once PrepareValueMerge returns.
+// only while it runs, and keeps it only if it prepared light records, for the
+// commit to prepare in full again (PreparedValueMerge.input): its caller leaves
+// input unchanged until the prepared merge's terminal action.
 //
 // A preparation that fails, or whose context is cancelled, returns no
 // prepared merge.
@@ -309,15 +328,11 @@ func (c *Cache) PrepareValueMerge(ctx context.Context, from CacheID, input Value
 	switch {
 	case from == "":
 		return nil, fmt.Errorf("merge values: no sending cache")
-	case c.blobBacked && from == cloudCacheID:
-		return nil, fmt.Errorf("merge values: the Cloud merges from engine caches")
-	case !c.blobBacked && !senderCache(from):
+	case from != cloudCacheID && from != imageCacheID:
 		return nil, fmt.Errorf("merge values: an engine merges only from the Cloud or its image, not %q", from)
 	}
-	if !c.blobBacked {
-		if err := checkSenderAddresses(from, input); err != nil {
-			return nil, err
-		}
+	if err := checkSenderAddresses(from, input); err != nil {
+		return nil, err
 	}
 	prep, err := c.checkValueMerge(from, input, false)
 	if err != nil {
@@ -344,10 +359,8 @@ func (c *Cache) prepareCheckedMerge(ctx context.Context, from CacheID, input Val
 	if len(prep.light) > 0 {
 		p.input = input
 	}
-	// The commit's warming captures only targets that changed since: its
-	// caller commits under its own lock, the remote cache service's work
-	// lock, and the captures take egraphMu for writing, which waits for
-	// egraphMu's readers.
+	// The commit's warming captures only targets that changed since: the
+	// captures take egraphMu for writing, which waits for egraphMu's readers.
 	// It renumbers its records too, as the commit will decide them: the
 	// commit takes each one whose numbers still hold, and relocates any
 	// other under the graph lock (relocateMergeRowsLocked).
@@ -401,10 +414,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 	ctx = withCacheWork(ctx, work)
 	p.input, p.prep = ValueBundle{}, nil
 	prep.unretained = p.unretained
-	var origin *mergeOrigin
-	if !c.blobBacked {
-		origin = &mergeOrigin{route: p.source.Route, number: p.source.Merge, file: p.source.File}
-	}
+	origin := &mergeOrigin{route: p.source.Route, number: p.source.Merge, file: p.source.File}
 	prep.origin = origin
 	if len(prep.stale) > 0 {
 		return c.staleMergeReply(prep.stale, prep.staleReasons()), nil
@@ -424,16 +434,25 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 	for {
 		asked := time.Now()
 		c.lockGraphFor(ctx, work)
+		// The rows find entries by their V: an adoption since the preparation
+		// leaves steps to name first, as before a call.
+		if c.renamesPending.Load() {
+			c.egraphMu.Unlock()
+			c.renameAboveAdopted(ctx)
+			continue
+		}
 		locked := time.Now()
 		steps := beginMergeSteps(ctx, locked)
 		if c.testMergeCommitLocked != nil {
 			c.testMergeCommitLocked()
 		}
-		// Each row's current entry is looked up once in a hold, for every
-		// step of the commit that reads it: nothing else writes meanwhile.
-		targets := c.mergeTargetsLocked(prep)
-		steps.done("targets")
-		target, wait := c.mergeAttachmentWaitLocked(prep, targets)
+		// The rows are decided once in a hold, for every step of the commit
+		// that reads them: nothing else writes meanwhile. Every expiry is
+		// judged by the clock read under the lock that decides.
+		commit := &valueMergeCommit{prep: prep, from: from, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
+		decided := c.decideMergeRowsLocked(commit)
+		steps.done("decide")
+		target, wait := c.mergeAttachmentWaitLocked(commit)
 		steps.done("attachments")
 		if wait != nil {
 			c.egraphMu.Unlock()
@@ -447,7 +466,7 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 			}
 			continue
 		}
-		commit, err := c.planValueMergeLocked(ctx, from, prep, targets, steps)
+		err := c.planValueMergeLocked(ctx, commit, decided, steps)
 		var stale *mergeStaleError
 		if errors.As(err, &stale) {
 			c.egraphMu.Unlock()
@@ -455,11 +474,12 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		}
 		if errors.Is(err, errMergeNeedsFullPrep) {
 			c.egraphMu.Unlock()
-			waited := prep.lockWaits
+			waited, others := prep.lockWaits, prep.heldOther
 			if prep, err = c.prepareValueMerge(ctx, from, input, false, restore); err != nil {
 				return MergeReply{}, err
 			}
 			prep.lockWaits.addAll(waited)
+			prep.heldOther = others
 			prep.unretained = p.unretained
 			prep.restore = restore
 			prep.origin = origin
@@ -474,18 +494,14 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		}
 		commit.hold = hold
 		commit.steps = steps
-		reply, parts, finish := c.commitValueMergeLocked(ctx, commit)
+		commitCtx, adoptions := withAdoptions(ctx)
+		reply, parts, finish := c.commitValueMergeLocked(commitCtx, commit)
 		reply.Committed, reply.CommitHold, reply.Warm = true, time.Since(locked), warmed
 		reply.LockWait = locked.Sub(asked)
 		reply.PrepareLockWait, reply.PrepareLockWaits = prep.lockWaits.total(), prep.lockWaits.byHolder()
-		var stored []*sharedResult
 		merged := 0
 		for _, row := range commit.rows {
-			switch {
-			case !row.action.installs():
-			case c.blobBacked:
-				stored = append(stored, row.res)
-			case row.firstUse != nil:
+			if row.action.installs() && row.firstUse != nil {
 				merged++
 			}
 		}
@@ -493,20 +509,24 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		steps.done("after")
 		c.egraphMu.Unlock()
 		c.finishMergeReply(&reply, parts)
-		c.queueStoredBodies(stored)
-		if origin != nil {
-			sent := 0
-			for _, value := range prep.bundle.Values {
-				if value.Held == "" {
-					sent++
-				}
+		sent := 0
+		for _, value := range prep.bundle.Rows {
+			if value.Held == nil {
+				sent++
 			}
-			c.mergeCommitted(origin, sent, merged)
 		}
+		c.mergeCommitted(origin, sent, merged)
 		// A recording engine records the commit's hold of the graph lock as
 		// an op of the merge's, and the steps of the commit as ops of its own.
 		steps.record(ctx, locked, reply.CommitHold, commit.rows, commit.kept)
-		err = finish(ctx)
+		// Releasing a replaced value can let its entry, and so others of
+		// its call, take a run: the reply reports those too. The steps renamed
+		// above them wait for a span: a reply names no join that only what was
+		// asked here could use.
+		err = finish(commitCtx)
+		if reply.Adopted = adoptions.taken(); len(reply.Adopted) > 0 {
+			c.nameAdopted(commitCtx, &reply)
+		}
 		if c.testAfterTransferCommit != nil {
 			c.testAfterTransferCommit()
 		}
@@ -538,9 +558,10 @@ type MergeReply struct {
 	// observations.
 	Generation         uint64
 	EngineTimeUnixNano int64
-	// Change is, on the Cloud, what the sender's holdings changed, for the
-	// service's next CollectRemoteHoldings.
-	Change RemoteChange
+	// Adopted are the entries that took a run during the commit. The spans that
+	// follow name them too (CacheDecision.TakeRunAdoptions), and name the steps
+	// renamed above them, which this doesn't.
+	Adopted []Adoption
 	// Committed reports that the merge changed the cache. A committed merge
 	// can still return an error, from releasing a replaced value after the
 	// lock; the reply then describes what the cache holds all the same.
@@ -549,8 +570,7 @@ type MergeReply struct {
 	// A merge with stale rows commits nothing: the reply has only them, and
 	// the generation and clock.
 	Stale []TransferOrdinal
-	// StaleWhy says, for each of Stale in order, which check found it stale,
-	// for the Cloud's log. It isn't sent to the engine.
+	// StaleWhy says, for each of Stale in order, which check found it stale.
 	StaleWhy []string
 	// CommitHold is how long the commit held egraphMu, from taking it to
 	// releasing it, and LockWait how long the commit waited to take it.
@@ -580,43 +600,28 @@ type MergeReply struct {
 // a held row, which stands for the recipient's own value; a record that
 // lands on an entry that keeps its value (kept): one the cache already had,
 // or one another record of the bundle with the same recipe stores; one a new
-// entry stores (created), one an entry with no value takes (stored), one
-// that replaces an expired value in place (replaced), and one a new entry
-// stores while the expired value it supersedes stays in use (retired).
-//
-// Of the kept records, on a blob-backed cache, KeptWithHolding are those
-// whose sender's holding the cache had before the commit, and KeptTaught
-// those of them whose identity taught the entry a class, a term or a digest
-// all the same: what a held row in their place wouldn't have taught it. On
-// an engine, Unchanged are the kept records of the Cloud's whose entry
-// merged them already, unchanged since: the commit didn't teach them again
-// (unchangedCloudRowLocked).
+// entry stores (created); one that replaces an expired value in place
+// (replaced), and one a new entry stores while the expired value it supersedes
+// stays in use (retired). Of the kept records, Unchanged are those of the
+// Cloud's whose entry merged them already, unchanged since: the commit didn't
+// teach them again (unchangedCloudRowLocked).
 type MergeRowCounts struct {
-	Held, Kept, Created, Stored, Replaced, Retired int
-	KeptWithHolding, KeptTaught                    int
-	Unchanged                                      int
+	Held, Kept, Created, Replaced, Retired int
+	Unchanged                              int
 }
 
 // count counts one decided row.
 func (n *MergeRowCounts) count(row *mergeRow) {
 	switch {
-	case row.value.Held != "":
+	case row.value.Held != nil:
 		n.Held++
 	case row.action == mergeKeep:
 		n.Kept++
-		if row.keptWithHolding {
-			n.KeptWithHolding++
-		}
-		if row.keptTaught {
-			n.KeptTaught++
-		}
 		if row.unchanged {
 			n.Unchanged++
 		}
 	case row.action == mergeCreate:
 		n.Created++
-	case row.action == mergeStore:
-		n.Stored++
 	case row.action == mergeReplace:
 		n.Replaced++
 	case row.action == mergeRetire:
@@ -642,9 +647,22 @@ type MergedValue struct {
 	Parts        []PersistedPartAddress
 	OfferedParts []PersistedPartAddress
 	// Stored reports that the commit stored the record's value on the
-	// target: a new entry, one with no value, or one in place of an expired
-	// value (MergeRowCounts' created, stored, replaced and retired).
+	// target: a new entry, or one in place of an expired value
+	// (MergeRowCounts' created, replaced and retired).
 	Stored bool
+	// Name is, on an engine, what the reply calls the target: its V, and
+	// whether it is unbound or mixed. It has no O.
+	Name RowName
+	// Other reports, on an engine, that the target may not hold the value of
+	// the record merged onto it: it is unbound or mixed, the record's step can
+	// differ and the target isn't of its run, or the step follows from its
+	// inputs and one below it is reported so. V is then the target's V, where
+	// the target is bound. A restore tells the service of these
+	// (protocol.RestoredFile.Others).
+	Other bool
+	V     digest.Digest
+	// Held reports that the record was a held row (KnownRows.Received).
+	Held bool
 }
 
 // MergedRoot is one root of the bundle: its target and retention, or expired.
@@ -676,10 +694,6 @@ func (r MergeReply) Imported() []ImportedValue {
 // in a private cache under provisional numbers. A record that becomes a new
 // entry keeps its provisional number, firstID + ordinal - 1.
 type valueMergePrep struct {
-	// senderImported are, on the Cloud, the rows whose record its sender
-	// imported, by ordinal: the sender's envelope's mark, read before the
-	// prepared record imported (mergeRunLocked).
-	senderImported map[uint64]bool
 	// payloadPreparing is the cache's testRecordPayloadPreparing.
 	payloadPreparing func(uint64) error
 	// lockWaits gathers the preparation's waits for egraphMu, by the kind of
@@ -707,11 +721,6 @@ type valueMergePrep struct {
 	restore bool
 	order   []uint64
 	index   map[uint64]*TransferredValue
-	// rows are the bundle's ordinals by sender number, which its records'
-	// own references name rows by, and senders the reverse
-	// (transferSenderNumbers).
-	rows    map[uint64]uint64
-	senders transferSenderNumbers
 	firstID uint64
 	plans   map[uint64]transferIdentityPlan
 	// records are the bundle's records at their provisional numbers, by
@@ -720,69 +729,62 @@ type valueMergePrep struct {
 	// has no refs.
 	records map[uint64]PersistedRecord
 	refs    map[uint64][]uint64
-	// recordBytes are, on a blob-backed cache only, each record's size as
-	// persistence writes it, by ordinal (encodedRecordBytes), measured once
-	// the record is prepared with its payload: relocation changes only
-	// reference numbers.
-	recordBytes map[uint64]int64
-	// bodies are, on a blob-backed cache, the stored bodies made of the
-	// records the early decision installs, by ordinal, each of the record
-	// whose size recordBytes holds (preparedBody): the commit installs one
-	// when it installs that record as it was measured.
-	bodies map[uint64]*preparedBody
 	// completeParts are the part keys each record but a light one proves
 	// complete, by ordinal. A part key is an address and its completeness,
 	// which the record's payload decides; relocation rewrites only reference
 	// numbers, never to or from zero, so the keys read at provisional numbers
 	// are the ones at the final numbers.
 	completeParts map[uint64][]string
-	// partFacts are, on a blob-backed cache, each record's parts as the
-	// Cloud keeps them with it (partFacts), by ordinal, for a record
-	// prepared with its payload: those it declares absent or pending, as
-	// its outputs map them, and its complete ones, each read from addresses
-	// and states, which relocation leaves as sent. An engine keeps none.
-	partFacts map[uint64]*partFacts
+	// landed is what each record but a light one says of its parts, by
+	// ordinal (landRunLocked).
+	landed map[uint64]landedParts
+	// targets are the entries the preparation found the rows to land on, for
+	// the commit to warm (warmMergeTargetParts).
+	targets []*sharedResult
 	// light are the records prepared from their call and offers only: the
 	// cache held a value for their recipe that merge keeps.
 	light map[uint64]bool
-	// unprepared are, on an engine, the records whose values carry their
-	// parts (TransferredValue.Parts), the Cloud's: each is prepared from
-	// its call and offers only, its complete parts are the ones it carries,
-	// and an install leaves its payload for its first use
-	// (mergedFirstUse). origin is, on an engine, the merge that installs
-	// them (mergeOrigin), nil on the Cloud.
+	// unprepared are the records whose values carry their parts
+	// (TransferredValue.Parts), the Cloud's: each is prepared from its call
+	// and offers only, its complete parts are the ones it carries, and an
+	// install leaves its payload for its first use (mergedFirstUse). origin
+	// is the merge that installs them (mergeOrigin).
 	unprepared map[uint64]bool
 	origin     *mergeOrigin
-	// held are the held rows, by ordinal. Each is prepared from its
-	// recipe's current entry's call frame, with no record or payload, and
-	// its plan has only its recipe. stale are the held rows the cache didn't
-	// hold at preparation: a merge with any commits nothing, and its
-	// preparation stops once they are known.
-	held  map[uint64]bool
-	stale []TransferOrdinal
-	// chains are, on an engine, the layers of the chain of each output the
-	// bundle offers, as the cache holds them (storedLayers), by ordinal and
+	// held are the held rows, by ordinal, and heldRows the entry the
+	// preparation found each to stand for. Each is prepared from that entry's
+	// call frame, with no record or payload, and its plan has only its
+	// recipe. stale are the held rows the cache didn't hold at preparation: a
+	// merge with any commits nothing, and its preparation stops once they are
+	// known.
+	held     map[uint64]bool
+	heldRows map[uint64]heldRowEntry
+	stale    []TransferOrdinal
+	// heldOther are the held rows whose entry may not hold the value of the
+	// record it stands for: an earlier part of a set file landed that record
+	// there (CheckedValues.NameHeldRows).
+	heldOther map[uint64]bool
+	// chains are the layers of the chain of each output the bundle offers, as
+	// the cache holds them (storedLayers), by ordinal and
 	// part key: taken from the table as the outputs become offers
 	// (embedMergedParts), before the commit's lock, under which the commit
 	// attaches the offers it admits with them (mergedOfferLocked).
 	chains map[uint64]map[string][]*storedLayer
 	// staleWhy says why each of stale is stale (markStale).
 	staleWhy map[TransferOrdinal]string
-	// heldParts are, on the Cloud, the outputs an engine's bundle puts on
-	// its held rows, by ordinal, which the commit checks against the
-	// Cloud's own copies of the rows (staleHeldPartsLocked).
-	heldParts map[uint64][]TransferredOutput
-	// early is the decision of the rows made as the records were prepared,
-	// on an engine (earlyMergeRows), or nil: each record that installs is
+	// early is the decision of the rows made as the records were prepared
+	// (earlyMergeRows), or nil: each record that installs is
 	// relocated to its final numbers as it is prepared, where it can be
-	// (earlyNumbers), and only the others are relocated after.
+	// (earlyNumbers), and only the others are relocated after. A restore
+	// that prepares no record with its payload relocates them all after, by
+	// this decision (prerelocationDecision).
 	early *valueMergeCommit
 	// calls are the bundle's calls, each with its identity, for the rows of
 	// the entries they returned.
 	calls []mergedCall
 	// reads are the records of the calls that made each row's entry, made
-	// again, by ordinal, and returned, on an engine, those of the calls that
-	// returned it (prepareMergedReads).
+	// again, by ordinal, and returned those of the calls that returned it
+	// (prepareMergedReads).
 	reads    map[uint64][]*decodedRead
 	returned map[uint64][]*decodedRead
 }
@@ -821,14 +823,12 @@ func (c *Cache) staleMergeReply(stale []TransferOrdinal, why []string) MergeRepl
 var errMergeNeedsFullPrep = errors.New("merge values: a light record is installed")
 
 // prepareValueMerge validates the bundle and derives each record's identity.
-// On an engine, the bundle's outputs with chains become offers embedded in
-// their records; the Cloud drops the bundle's parts, since the upload decides
-// what it stores.
+// The bundle's outputs with chains become offers embedded in their records.
 //
-// A record's identity comes from its call. With skipKept, on an engine, a
-// record whose recipe's current entry holds a value merge would keep, as the
-// cache stands, is prepared light: from its call and offers only, since merge
-// doesn't install it. Its payload is neither validated by its codec nor
+// A record's identity comes from its call. With skipKept, a record that lands
+// on an entry whose value merge would keep, as the cache stands, is prepared
+// light: from its call and offers only, since merge doesn't install it. Its
+// payload is neither validated by its codec nor
 // relocated; its shape, its call's references and its offers' are checked
 // (validateTransferRecordShape).
 //
@@ -844,11 +844,10 @@ func (c *Cache) prepareValueMerge(ctx context.Context, from CacheID, input Value
 
 // checkValueMerge is the start of a merge's preparation (prepareValueMerge),
 // everything before it reads the cache's state: it clones the bundle,
-// resolves its chains' prefixes, validates it, embeds its parts as offers on
-// an engine, and derives its calls' identities. It reads only what the cache
-// is, an engine's or the Cloud's, so nothing the cache does meanwhile changes
-// what it returns, and the rest of the preparation (prepareCheckedValueMerge)
-// can follow it at any later time.
+// resolves its chains' prefixes, validates it, embeds its parts as offers, and
+// derives its calls' identities. Nothing the cache does meanwhile changes what
+// it returns, so the rest of the preparation (prepareCheckedValueMerge) can
+// follow it at any later time.
 //
 // With sharePayloads, the clone leaves the bytes of each record's payload
 // shared with input (copyValueBundle), for a caller that never writes into
@@ -868,68 +867,116 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 		for i := range bundle.Roots {
 			bundle.Roots[i].ExpiresAtUnix = 0
 		}
-		for i := range bundle.Values {
-			bundle.Values[i].ExpiresAtUnix = 0
+		for i := range bundle.Rows {
+			bundle.Rows[i].ExpiresAtUnix = 0
 		}
 	}
 	// A prefix output becomes the offer of the chain layers it names.
-	if err := ResolveChainPrefixes(&bundle); err != nil {
+	if err := protocol.ResolveChainPrefixes(&bundle); err != nil {
 		return nil, err
 	}
 	// The bundle is validated once, before its outputs become offers: each
 	// output with a chain is checked as the offer it becomes, against the
 	// same slots, and the ownership walk takes its owner's dependencies in
 	// the same order. Each payload merge uses is validated below.
-	order, err := checkValueBundle(bundle, true, nil, carriedDeclaredParts(c, bundle))
+	checked, err := checkValueBundle(from, bundle, true, carriedDeclaredParts(bundle))
 	if err != nil {
 		return nil, err
 	}
-	// The Cloud drops the parts below, but checks those on held rows against
-	// its own copies of the rows when it commits (staleHeldPartsLocked).
-	var heldParts map[uint64][]TransferredOutput
-	if c.blobBacked {
-		heldParts = heldRowOutputs(bundle)
-	}
-	chains, err := c.embedMergedParts(&bundle)
+	dropDigestsOverUnbound(bundle)
+	chains, err := c.embedMergedParts(&bundle, checked.values)
 	if err != nil {
 		return nil, err
 	}
-	var recordBytes map[uint64]int64
-	var facts map[uint64]*partFacts
-	if c.blobBacked {
-		// Dropping the parts drops their owners' edges, so the roots'
-		// closure is walked again without them. Its rows were checked above,
-		// and dropping their parts changed nothing else of them.
-		rows := make(bundleRows, len(bundle.Values)+1)
-		for i := range bundle.Values {
-			rows[bundle.Values[i].Ordinal] = &bundle.Values[i]
-		}
-		if order, err = bundleClosure(bundle, rows, nil); err != nil {
-			return nil, err
-		}
-		recordBytes = map[uint64]int64{}
-		facts = map[uint64]*partFacts{}
+	prep := &valueMergePrep{lockWaits: &graphLockWaits{}, payloadPreparing: c.testRecordPayloadPreparing, from: from, bundle: bundle, order: checked.order, index: map[uint64]*TransferredValue{}, plans: map[uint64]transferIdentityPlan{}, records: map[uint64]PersistedRecord{}, refs: map[uint64][]uint64{}, completeParts: map[uint64][]string{}, landed: map[uint64]landedParts{}, held: map[uint64]bool{}, heldRows: map[uint64]heldRowEntry{}, chains: chains}
+	senders := transferSenderNumbers(nil)
+	if from != cloudCacheID {
+		senders = transferSenders(prep.bundle)
 	}
-	prep := &valueMergePrep{lockWaits: &graphLockWaits{}, payloadPreparing: c.testRecordPayloadPreparing, from: from, bundle: bundle, order: order, index: map[uint64]*TransferredValue{}, plans: map[uint64]transferIdentityPlan{}, records: map[uint64]PersistedRecord{}, refs: map[uint64][]uint64{}, recordBytes: recordBytes, completeParts: map[uint64][]string{}, partFacts: facts, held: map[uint64]bool{}, heldParts: heldParts, chains: chains}
-	prep.rows = make(map[uint64]uint64, len(prep.bundle.Values))
-	for i := range prep.bundle.Values {
-		row := &prep.bundle.Values[i]
+	for i := range prep.bundle.Rows {
+		row := &prep.bundle.Rows[i]
 		prep.index[uint64(row.Ordinal)] = row
-		if c.blobBacked && row.Record.Envelope.Imported {
-			if prep.senderImported == nil {
-				prep.senderImported = map[uint64]bool{}
-			}
-			prep.senderImported[uint64(row.Ordinal)] = true
+		if senders != nil && row.Held == nil {
+			// From here on, each record's numbers are those the row says.
+			row.DepNumbers = senders.dependencies(row.Deps)
 		}
-		prep.rows[row.SenderNumber] = uint64(row.Ordinal)
+		// What the Cloud learned of a value's content after it got the record
+		// is of the call from here on, as if the record had had it.
+		for _, content := range row.Contents {
+			row.Record.Call = frameWithContentDigest(row.Record.Call, content, contentDigestMarks{})
+		}
 	}
-	prep.senders = transferSenders(prep.bundle)
-	prep.markUnprepared(c)
-	if prep.calls, err = c.prepareMergedCalls(prep.bundle.Calls, prep.bundle.InputDigests); err != nil {
-		return nil, err
-	}
+	prep.markUnprepared()
+	prep.calls = prepareMergedCalls(prep.bundle.Calls, prep.bundle.InputDigests)
 	prep.reads, prep.returned = c.prepareMergedReads(prep.bundle)
 	return prep, nil
+}
+
+// dropDigestsOverUnbound takes the digests of what a result holds, which join it
+// with others (withoutContentJoins), from each record, and each call, of a result
+// that had an unbound entry among its dependencies where the record was made. Such
+// a digest may count that dependency by the V of a run that hadn't happened, which
+// only the cache that made the record knows. This cache can give the dependency
+// another run, and the digest would then join this result with what that cache
+// later makes over that V.
+func dropDigestsOverUnbound(bundle ValueBundle) {
+	rows := make(map[TransferOrdinal]*TransferredValue, len(bundle.Rows))
+	for i := range bundle.Rows {
+		rows[bundle.Rows[i].Ordinal] = &bundle.Rows[i]
+	}
+	unbound := make(map[TransferOrdinal]bool, len(bundle.Rows))
+	var isUnbound func(TransferOrdinal) bool
+	isUnbound = func(ordinal TransferOrdinal) bool {
+		if answer, asked := unbound[ordinal]; asked {
+			return answer
+		}
+		unbound[ordinal] = false
+		answer := false
+		switch row := rows[ordinal]; {
+		case row == nil:
+		case row.Held != nil:
+			answer = row.Held.Unbound
+		case row.Record.Call.canDiffer():
+			answer = row.Run == nil
+		default:
+			answer = slices.ContainsFunc(row.Deps, isUnbound)
+		}
+		unbound[ordinal] = answer
+		return answer
+	}
+	overUnbound := func(ordinal TransferOrdinal) bool {
+		row := rows[ordinal]
+		return row != nil && slices.ContainsFunc(row.Deps, isUnbound)
+	}
+	for i := range bundle.Rows {
+		row := &bundle.Rows[i]
+		if row.Record.Call == nil || !overUnbound(row.Ordinal) {
+			continue
+		}
+		extras := row.Record.Call.ExtraDigests
+		// Those that the service learned later are of the same kind.
+		row.Contents = slices.DeleteFunc(row.Contents, func(content digest.Digest) bool { return !findsOnly(extras, content) })
+		row.Record.Call.ExtraDigests = withoutContentJoins(extras)
+	}
+	for i := range bundle.Calls {
+		if kept := &bundle.Calls[i]; overUnbound(kept.Value) {
+			kept.Extras = withoutContentJoins(kept.Extras)
+		}
+	}
+}
+
+// withoutContentJoins returns extras less the digests of what a result holds
+// that join it with others. One that only finds the result (findsOnly), as a
+// module's implementation-scoped digest does, joins nothing and is kept.
+func withoutContentJoins(extras []call.ExtraDigest) []call.ExtraDigest {
+	all := slices.Clone(extras)
+	return slices.DeleteFunc(extras, func(extra call.ExtraDigest) bool {
+		switch extra.Label {
+		case call.ExtraDigestLabelContent, call.ExtraDigestLabelReplacedContent:
+			return !findsOnly(all, extra.Digest)
+		}
+		return false
+	})
 }
 
 // prepareCheckedValueMerge is the rest of a merge's preparation
@@ -938,6 +985,9 @@ func (c *Cache) checkValueMerge(from CacheID, input ValueBundle, sharePayloads b
 // which records are light with skipKept, and prepares the others' payloads.
 func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePrep, skipKept bool) (*valueMergePrep, error) {
 	ctx = withGraphLockWaits(ctx, prep.lockWaits)
+	// A merge finds entries by their V, so it first names the steps above an
+	// entry that took another run, as a call does.
+	c.renameAboveAdopted(ctx)
 	heldFrames := c.resolveHeldRows(ctx, prep)
 	if len(prep.stale) > 0 {
 		return prep, nil
@@ -946,7 +996,7 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 	// The records' numbers are the merge's own from here, taken without the
 	// graph lock (takeResultIDs): no entry takes one until the commit, under
 	// egraphMu, and those it doesn't take stay gaps.
-	prep.firstID = uint64(c.takeResultIDs(uint64(len(prep.bundle.Values))))
+	prep.firstID = uint64(c.takeResultIDs(uint64(len(prep.bundle.Rows))))
 
 	relocate := func(ref *PersistedRef) error {
 		if ref.RecipeID != nil || ref.ResultID == 0 {
@@ -958,49 +1008,44 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 		ref.ResultID = prep.firstID + ref.ResultID - 1
 		return nil
 	}
-	// A record names itself and the rows it references by the sender's
-	// numbers, as the sender stores it; the bundle's own offers name rows
-	// by ordinal (relocate).
-	relocateRecord := func(ref *PersistedRef) error {
-		if ref.RecipeID != nil || ref.ResultID == 0 {
-			return nil
-		}
-		ordinal, ok := prep.rows[ref.ResultID]
-		if !ok {
-			return fmt.Errorf("transfer reference %d names no row", ref.ResultID)
-		}
-		ref.ResultID = ordinal
-		return relocate(ref)
-	}
 	// Every record is first relocated in its call and offers, which is all
 	// its identity and the bundle's ownership graph read. Relocation maps
 	// ordinals one to one onto nonzero numbers, so what the validation
 	// checked at ordinals holds at provisional numbers: neither the records
 	// nor the private cache's ownership are checked again.
-	private, err := c.privateMergeCache(ctx, prep, heldFrames, relocateRecord, relocate)
+	private, err := c.privateMergeCache(ctx, prep, heldFrames, relocate)
 	if err != nil {
 		return nil, err
 	}
 	if err := c.planMergeIdentities(prep, private); err != nil {
 		return nil, err
 	}
-	if err := prep.checkHeldRecipes(); err != nil {
-		return nil, err
-	}
 
-	if skipKept && !c.blobBacked {
-		prep.light = c.keptMergeRecords(ctx, prep)
-	}
-	// The rows are decided now, as the cache stands, so that a record is
-	// relocated to its final numbers as it is prepared, with one decode of
-	// its payload (earlyMergeRows), rather than decoded again to be
-	// relocated after (prerelocateMergeRows). On the Cloud, a record's size
-	// is measured so, at the numbers it is installed at (recordBytes).
-	if !c.testNoPrerelocation {
-		prep.early = c.earlyMergeRows(ctx, prep)
+	// The rows are decided now, as the cache stands: a record merge keeps is
+	// left light, and one it installs is relocated to its final numbers as it
+	// is prepared, with one decode of its payload (earlyMergeRows), rather
+	// than decoded again to be relocated after (prerelocateMergeRows).
+	if skipKept || !c.testNoPrerelocation && prep.preparesPayloads() {
+		if decided := c.earlyMergeRows(ctx, prep); decided != nil {
+			for _, row := range decided.rows {
+				if row.target != nil {
+					prep.targets = append(prep.targets, row.target)
+				}
+			}
+			if skipKept {
+				prep.light = decided.keptRows()
+			}
+			// A merge that prepares no record with its payload has nothing
+			// to relocate so. A restore of a set file, whose every record
+			// carries its parts, keeps the decision all the same, to
+			// relocate its records by once its targets are warm.
+			if !c.testNoPrerelocation && (prep.restore || prep.preparesPayloads()) && !decided.installsLight() {
+				prep.early = decided
+			}
+		}
 	}
 	// Every other record is prepared with its payload.
-	if err := prep.prepareRecordPayloads(ctx, relocateRecord, relocate); err != nil {
+	if err := prep.prepareRecordPayloads(ctx, relocate); err != nil {
 		return nil, err
 	}
 	// A preparation cancelled after its last payload, or with every record
@@ -1027,8 +1072,8 @@ func (c *Cache) prepareCheckedValueMerge(ctx context.Context, prep *valueMergePr
 // preparation, read a row's record, its call and payload, from records,
 // never from the bundle's row.
 func (prep *valueMergePrep) dropRecordCopies() {
-	for i := range prep.bundle.Values {
-		row := &prep.bundle.Values[i]
+	for i := range prep.bundle.Rows {
+		row := &prep.bundle.Rows[i]
 		row.Record = PersistedRecord{Envelope: PersistedResultEnvelope{PendingOffers: row.Record.Envelope.PendingOffers}}
 	}
 	for _, rec := range prep.records {
@@ -1042,24 +1087,20 @@ func (prep *valueMergePrep) dropRecordCopies() {
 
 // prepareMergedCalls gives each of a bundle's calls its identity, each
 // input's digest the first of those the bundle names it by (lists,
-// ValueBundle.InputDigests). checkValueBundle has checked the places. Only an
-// engine merges calls: the Cloud learns calls from spans.
-func (c *Cache) prepareMergedCalls(calls []TransferredCall, lists [][]string) ([]mergedCall, error) {
+// ValueBundle.InputDigests). checkValueBundle has checked the places.
+func prepareMergedCalls(calls []TransferredCall, lists [][]string) []mergedCall {
 	if len(calls) == 0 {
-		return nil, nil
-	}
-	if c.blobBacked {
-		return nil, fmt.Errorf("merge values: the bundle carries calls, which only an engine merges")
+		return nil
 	}
 	merged := make([]mergedCall, 0, len(calls))
 	for _, transferred := range calls {
-		id := callIdentity{field: transferred.Field, recipe: transferred.Recipe, self: transferred.Self, extras: transferred.Extras, inputs: make([]digest.Digest, len(transferred.Inputs))}
+		id := callIdentity{key: transferred.Key, self: transferred.Self, extras: transferred.Extras, inputs: make([]digest.Digest, len(transferred.Inputs))}
 		for j, place := range transferred.Inputs {
 			id.inputs[j] = digest.Digest(lists[place-1][0])
 		}
 		merged = append(merged, mergedCall{value: uint64(transferred.Value), id: id, inputs: transferred.Inputs})
 	}
-	return merged, nil
+	return merged
 }
 
 // privateMergeCache builds the private cache a preparation derives the
@@ -1067,22 +1108,17 @@ func (c *Cache) prepareMergedCalls(calls []TransferredCall, lists [][]string) ([
 // in its call and offers, a held row standing in with its entry's own call
 // frame (heldFrames), and the bundle's ownership graph, with its offers'
 // owners. It holds no lock: the private cache is the preparation's own.
-func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, heldFrames map[uint64]entryFrame, relocateRecord, relocate PersistedRefVisitor) (*Cache, error) {
-	private := &Cache{resultsByID: map[sharedResultID]*sharedResult{}, testRecipeFromBody: c.testRecipeFromBody, storedLayers: c.storedLayers}
+func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, heldFrames map[uint64]*ResultCall, relocate PersistedRefVisitor) (*Cache, error) {
+	private := &Cache{resultsByID: map[sharedResultID]*sharedResult{}, storedLayers: c.storedLayers}
 	for _, id := range prep.order {
 		row := prep.index[id]
 		if prep.held[id] {
 			// The held row stands in with its entry's own call frame, whose
-			// recipe the rows that depend on it derive theirs from: decoded,
-			// or held in the entry's stored body with its recipe. The frame
+			// recipe the rows that depend on it derive theirs from. The frame
 			// is the cache's: nothing below relocates or rewires it. It has
 			// no record: the commit installs none for it.
 			res := &sharedResult{id: sharedResultID(prep.firstID + id - 1), imported: true, expiresAtUnix: row.ExpiresAtUnix}
-			if frame := heldFrames[id]; frame.call != nil {
-				res.storeResultCall(frame.call)
-			} else {
-				res.stored = frame.body
-			}
+			res.storeResultCall(heldFrames[id])
 			private.putResultLocked(res)
 			continue
 		}
@@ -1091,7 +1127,7 @@ func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, hel
 		rec.Envelope.ResultID = rec.ResultID
 		rec.Envelope.Imported = true
 		rec.Call = rec.Call.clone()
-		if err := visitResultCallReferences(rec.Call, relocateRecord); err != nil {
+		if err := visitResultCallReferences(rec.Call, recordReferences(row, relocate)); err != nil {
 			return nil, err
 		}
 		offers, err := clonePartOffers(rec.Envelope.PendingOffers)
@@ -1104,18 +1140,16 @@ func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, hel
 			}
 		}
 		rec.Envelope.PendingOffers = offers
-		deps := make(resultIDSet, 0, len(row.DependencyIDs))
-		for _, dep := range row.DependencyIDs {
-			deps.add(sharedResultID(prep.firstID + dep - 1))
+		deps := make(resultIDSet, 0, len(row.Deps))
+		for _, dep := range row.Deps {
+			deps.add(sharedResultID(prep.firstID + uint64(dep) - 1))
 		}
 		prep.records[id] = rec
 		res := &sharedResult{id: sharedResultID(rec.ResultID), imported: true, isObject: rec.Envelope.Kind == persistedResultKindObject, persistedEnvelope: &rec.Envelope, deps: deps, expiresAtUnix: row.ExpiresAtUnix, sessionResourceHandle: rec.Envelope.SessionResourceHandle, boundSession: rec.Envelope.BoundSession}
 		res.storeResultCall(rec.Call)
-		if !c.blobBacked {
-			// The private offers attach to the sender's holding, as they will
-			// in the cache.
-			res.noteSenderCopyLocked(prep.from, row.SenderNumber, row.ExpiresAtUnix)
-		}
+		// The private offers attach to the sender's holding, as they will
+		// in the cache.
+		res.noteSenderCopyLocked(prep.from, row.Number, row.ExpiresAtUnix)
 		private.putResultLocked(res)
 	}
 	for _, res := range private.resultsByID {
@@ -1136,7 +1170,7 @@ func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, hel
 	}
 	// The bundle's offers are checked in its own ownership graph here, and
 	// against the cache's when the merge decides.
-	if err := private.restoreOfferOwnersLocked(ctx, nil); err != nil {
+	if err := private.restoreOfferOwnersLocked(ctx); err != nil {
 		return nil, err
 	}
 	if c.testPrivateMergeCache != nil {
@@ -1145,19 +1179,55 @@ func (c *Cache) privateMergeCache(ctx context.Context, prep *valueMergePrep, hel
 	return private, nil
 }
 
+// notePlanRefs records on plan what the frame of the row numbered from firstID
+// refers to in the private cache c.
+func (c *Cache) notePlanRefs(plan *transferIdentityPlan, firstID uint64) error {
+	module := func(ref *ResultCallRef) {
+		content := c.contentOfRef(ref)
+		if content == "" {
+			return
+		}
+		plan.codeApart = true
+		if ref.Call == nil {
+			if plan.codes == nil {
+				plan.codes = map[uint64]digest.Digest{}
+			}
+			plan.codes[ref.ResultID-firstID+1] = content
+		}
+	}
+	return walkTransferCalls(plan.frame, func(frame *ResultCall) error {
+		if frame.Module != nil && frame.Module.ResultRef != nil {
+			module(frame.Module.ResultRef)
+		}
+		for _, arg := range frame.Args {
+			if arg != nil && arg.Code {
+				module(arg.Value.ResultRef)
+			}
+		}
+		return nil
+	}, func(ref *ResultCallRef) error {
+		if ref.Call == nil && ref.ResultID != 0 {
+			plan.over = append(plan.over, ref.ResultID-firstID+1)
+		}
+		return nil
+	})
+}
+
 // planMergeIdentities derives each record's identity in the private cache,
-// in dependency order; a held row's is its recipe alone, which an engine
-// leaves where the row has it (valueMergePrep.planOf).
+// in dependency order; a held row's is its recipe alone, as its entry's frame
+// derives it (resolveHeldRows), which stays there (valueMergePrep.planOf).
 func (c *Cache) planMergeIdentities(prep *valueMergePrep, private *Cache) error {
 	for i, id := range prep.order {
-		if prep.held[id] {
-			if c.blobBacked {
-				prep.plans[id] = transferIdentityPlan{recipe: prep.index[id].Held}
-			}
-		} else {
+		if !prep.held[id] {
 			plan, err := private.transferIdentityPlanOf(private.resultsByID[sharedResultID(prep.firstID+id-1)])
 			if err != nil {
 				return err
+			}
+			if err := private.notePlanRefs(&plan, prep.firstID); err != nil {
+				return err
+			}
+			if run := prep.index[id].Run; run != nil && plan.frame.canDiffer() {
+				plan.runValue = run.Value()
 			}
 			prep.plans[id] = plan
 		}
@@ -1193,7 +1263,7 @@ func (prep *valueMergePrep) preparesPayloads() bool {
 // cancelled before the first record in dependency order that failed was
 // started, or once a record before it was prepared; otherwise that record's
 // failure.
-func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocateRecord, relocate PersistedRefVisitor) error {
+func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocate PersistedRefVisitor) error {
 	ids := make([]uint64, 0, len(prep.order))
 	for _, id := range prep.order {
 		if prep.preparesPayload(id) {
@@ -1215,7 +1285,7 @@ func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocateR
 				return err
 			}
 		}
-		if prepared[i], err = prep.prepareRecordPayload(ids[i], relocateRecord, relocate, prep.earlyNumbers(ids[i])); err != nil {
+		if prepared[i], err = prep.prepareRecordPayload(ids[i], relocate, prep.earlyNumbers(ids[i])); err != nil {
 			return err
 		}
 		cancelled[i] = context.Cause(ctx) != nil
@@ -1245,18 +1315,7 @@ func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocateR
 		}
 		prep.refs[id] = p.refs
 		prep.completeParts[id] = p.completeParts
-		if prep.partFacts != nil {
-			prep.partFacts[id] = &partFacts{declared: p.declared, complete: sharedPartKeys(p.completeParts)}
-		}
-		if prep.recordBytes != nil {
-			prep.recordBytes[id] = p.recordBytes
-		}
-		if p.body != nil {
-			if prep.bodies == nil {
-				prep.bodies = map[uint64]*preparedBody{}
-			}
-			prep.bodies[id] = p.body
-		}
+		prep.landed[id] = p.landed
 	}
 	return nil
 }
@@ -1265,41 +1324,39 @@ func (prep *valueMergePrep) prepareRecordPayloads(ctx context.Context, relocateR
 // (prepareRecordPayload), which prepareRecordPayloads applies to the merge's
 // preparation. A record relocated to its final numbers as it was prepared
 // has the final number of each provisional number it references, in
-// numbers, and its offers at their provisional numbers too, in offers. On a
-// blob-backed cache, body is the record's stored body, for one the early
-// decision installs (preparedBody).
+// numbers, and its offers at their provisional numbers too, in offers.
 type preparedRecordPayload struct {
 	record        PersistedRecord
 	refs          []uint64
 	completeParts []string
-	declared      []declaredPart
-	recordBytes   int64
-	body          *preparedBody
+	landed        landedParts
 	numbers       map[uint64]sharedResultID
 	offers        []PersistedPartOffer
 }
 
 // earlyMergeRows decides the bundle's rows under the read lock as the commit
-// would decide them as the cache stands (decideMergeRowsLocked), for each
-// record's preparation to relocate it to its final numbers (earlyNumbers).
-// It decides nothing, and returns nil, when the decision installs a light
-// record: the commit prepares the bundle in full again first. Nor does it
-// decide anything for a merge that prepares no record with its payload
-// (preparesPayloads), as a restore of a set file, whose every record
-// carries its parts: there is nothing to relocate so, and the merge decides
-// its rows once, in its commit.
+// would decide them as the cache stands (decideMergeRowsLocked), and returns
+// nil when that fails: the commit decides again, and answers the failure.
 func (c *Cache) earlyMergeRows(ctx context.Context, prep *valueMergePrep) *valueMergeCommit {
-	if !prep.preparesPayloads() {
-		return nil
-	}
 	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
-	c.decideMergeRowsLocked(commit)
-	read.Unlock()
-	if commit.installsLight() {
+	defer read.Unlock()
+	if err := c.decideMergeRowsLocked(commit); err != nil {
 		return nil
 	}
 	return commit
+}
+
+// keptRows returns, by ordinal, the records commit keeps rather than
+// installs.
+func (commit *valueMergeCommit) keptRows() map[uint64]bool {
+	kept := map[uint64]bool{}
+	for _, row := range commit.rows {
+		if row.action == mergeKeep && !commit.prep.held[row.ordinal] {
+			kept[row.ordinal] = true
+		}
+	}
+	return kept
 }
 
 // earlyNumbers returns the final number the early decision (earlyMergeRows)
@@ -1327,7 +1384,10 @@ func (prep *valueMergePrep) earlyNumbers(id uint64) func(uint64) (sharedResultID
 		}
 		return decided.id, true
 	}
-	named := append([]uint64{id}, prep.index[id].DependencyIDs...)
+	named := []uint64{id}
+	for _, dep := range prep.index[id].Deps {
+		named = append(named, uint64(dep))
+	}
 	for _, offer := range prep.index[id].Record.Envelope.PendingOffers {
 		named = append(named, offer.Owner.DependencyIDs...)
 		for _, service := range offer.Value.Services {
@@ -1348,74 +1408,86 @@ func (prep *valueMergePrep) earlyNumbers(id uint64) func(uint64) (sharedResultID
 	return final
 }
 
-// checkHeldRecipes refuses a bundle that carries a held row and a record of
-// the same recipe, as malformed: the held row is checked against the
-// recipe's current entry, which the record could replace. It runs once every
-// row's recipe is derived; a preparation that finds a held row stale has
-// answered before then, committing nothing either way.
-func (prep *valueMergePrep) checkHeldRecipes() error {
-	if len(prep.held) == 0 {
-		return nil
-	}
-	records := map[digest.Digest]uint64{}
-	for _, id := range prep.order {
-		if !prep.held[id] {
-			if _, ok := records[prep.plans[id].recipe]; !ok {
-				records[prep.plans[id].recipe] = id
-			}
-		}
-	}
-	for _, id := range prep.order {
-		if !prep.held[id] {
-			continue
-		}
-		if other, ok := records[prep.index[id].Held]; ok {
-			return fmt.Errorf("merge values: held row %d and row %d have the same recipe", id, other)
-		}
-	}
-	return nil
-}
-
-// recipe returns the recipe of row id: a held row's, as the row gives it, and
-// a record's, as its plan derived it.
+// recipe returns the recipe of row id: a held row's, that of the frame of the
+// entry it stands for (resolveHeldRows), and a record's, as its plan derived
+// it.
 func (prep *valueMergePrep) recipe(id uint64) digest.Digest {
 	if plan, ok := prep.plans[id]; ok {
 		return plan.recipe
 	}
-	return prep.index[id].Held
+	return prep.heldRows[id].recipe
 }
 
-// planOf returns the identity plan of row id. An engine plans no held row
-// (planMergeIdentities): its plan is its recipe alone.
+// planOf returns the identity plan of row id: a held row's is its recipe alone
+// (planMergeIdentities).
 func (prep *valueMergePrep) planOf(id uint64) transferIdentityPlan {
 	if plan, ok := prep.plans[id]; ok {
 		return plan
 	}
-	return transferIdentityPlan{recipe: prep.index[id].Held}
+	return transferIdentityPlan{recipe: prep.heldRows[id].recipe}
 }
 
-// resolveHeldRows marks the bundle's held rows and returns, by ordinal, the
-// call frame of each one's recipe's current entry, whose recipe it checks is
-// the row's. A held row is stale (prep.stale, sorted) when the commit would
-// find it so as the cache stands (planValueMergeLocked), or its entry's frame
-// derives another recipe, so the list is complete for this moment. It
-// derives the recipes after egraphMu is released, since deriving can read the
-// cache.
-func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[uint64]entryFrame {
-	frames := map[uint64]entryFrame{}
+// heldRowEntry is the entry a held row stands for, as the preparation found
+// it: its replacement count then, and its frame's recipe.
+type heldRowEntry struct {
+	res          *sharedResult
+	replacements uint64
+	recipe       digest.Digest
+}
+
+// heldEntryLocked returns the entry a held row stands for, or nil. The
+// recipient's own number and replacement count name it exactly. A V names the
+// entry that holds that value. Requires egraphMu.
+func (c *Cache) heldEntryLocked(held *HeldRow) *sharedResult {
+	if held.Number != 0 {
+		res := c.resultsByID[sharedResultID(held.Number)]
+		if res == nil || res.replacements != held.Replacements {
+			return nil
+		}
+		return res
+	}
+	// The current entry of a step that follows from its inputs is found by
+	// its V, which is its K.
+	if res := c.currentEntryForRecipeLocked(held.V); res != nil && currentOfValue(res, held.V) {
+		return res
+	}
+	return c.entryOfValueLocked(held.V, c.clockNow().Unix())
+}
+
+// preparedHeldEntryLocked returns the entry the preparation found the held
+// row of ordinal to stand for, while the cache still has it at its
+// replacement count, and nil otherwise. Requires egraphMu.
+func (c *Cache) preparedHeldEntryLocked(prep *valueMergePrep, ordinal uint64) *sharedResult {
+	held := prep.heldRows[ordinal]
+	if held.res == nil || c.resultsByID[held.res.id] != held.res || held.res.replacements != held.replacements {
+		return nil
+	}
+	return held.res
+}
+
+// resolveHeldRows marks the bundle's held rows, finds the entry each stands
+// for (prep.heldRows), and returns, by ordinal, their call frames. A held row
+// is stale (prep.stale, sorted) when the commit would find it so as the cache
+// stands (planValueMergeLocked), so the list is complete for this moment. It
+// derives the frames' recipes after egraphMu is released, since deriving can
+// read the cache.
+func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[uint64]*ResultCall {
+	frames := map[uint64]*ResultCall{}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	now := c.clockNow().Unix()
-	for _, row := range prep.bundle.Values {
-		if row.Held == "" {
+	// unbound memoizes unboundLocked over this hold.
+	unbound := map[sharedResultID]bool{}
+	for _, row := range prep.bundle.Rows {
+		if row.Held == nil {
 			continue
 		}
 		id := uint64(row.Ordinal)
 		prep.held[id] = true
-		cur := c.currentEntryForRecipeLocked(row.Held)
-		why := c.heldRowStaleWhyLocked(cur, row.ExpiresAtUnix, now)
-		var frame entryFrame
+		cur := c.heldEntryLocked(row.Held)
+		why := c.heldRowStaleWhyLocked(cur, row.ExpiresAtUnix, now, unbound)
+		var frame *ResultCall
 		if why == "" {
-			if frame = cur.entryFrameLocked(); !frame.ok() {
+			if frame = cur.loadResultCall(); frame == nil {
 				why = "no call frame"
 			}
 		}
@@ -1424,14 +1496,18 @@ func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[u
 			continue
 		}
 		frames[id] = frame
+		prep.heldRows[id] = heldRowEntry{res: cur, replacements: cur.replacements}
 	}
 	read.Unlock()
 	for id, frame := range frames {
-		if recipe, err := frame.recipeDigest(c); err != nil {
+		recipe, err := frame.deriveRecipeDigest(c)
+		if err != nil {
 			prep.markStale(TransferOrdinal(id), fmt.Sprintf("recipe: %v", err))
-		} else if recipe != prep.index[id].Held {
-			prep.markStale(TransferOrdinal(id), "the entry's recipe is another")
+			continue
 		}
+		held := prep.heldRows[id]
+		held.recipe = recipe
+		prep.heldRows[id] = held
 	}
 	slices.Sort(prep.stale)
 	return frames
@@ -1456,16 +1532,23 @@ func (prep *valueMergePrep) staleReasons() []string {
 }
 
 // heldRowStaleWhyLocked says why a held row with the expiry doesn't hold on
-// cur, its recipe's current entry, and "" when it holds: merge would keep
-// cur's value for a record of the recipe with that expiry
-// (decideMergeRowLocked) only when cur has a value, and the value hasn't
-// expired or the row has. Requires egraphMu.
-func (c *Cache) heldRowStaleWhyLocked(cur *sharedResult, expiresAtUnix, now int64) string {
+// cur, the entry it names, and "" when it holds: merge would keep cur's value
+// for a record with that expiry (decideMergeRowLocked) only when cur has a
+// value, and the value hasn't expired or the row has. An engine stands on no
+// unbound entry: not on one that hasn't run, which the record may bring the
+// run of, nor on one that follows from such an entry, whose value isn't
+// decided yet. Nor does it stand on one closed for a mixed run. unbound is
+// unboundLocked's memo. Requires egraphMu.
+func (c *Cache) heldRowStaleWhyLocked(cur *sharedResult, expiresAtUnix, now int64, unbound map[sharedResultID]bool) string {
 	switch {
 	case cur == nil:
 		return "no entry"
-	case cur.noValueLocked():
-		return "no value"
+	case cur.runState == entryUnrun:
+		return "hasn't run"
+	case c.unboundLocked(cur, unbound):
+		return "unbound"
+	case mixedBeyond(cur, nil):
+		return "closed for a mixed run"
 	case c.resultExpiredAtLocked(cur, now) && (expiresAtUnix == 0 || expiresAtUnix > now):
 		return "expired"
 	}
@@ -1483,13 +1566,13 @@ func (c *Cache) heldRowStaleWhyLocked(cur *sharedResult, expiresAtUnix, now int6
 // the result's numbers are those final numbers, by provisional number, when
 // any differs, and its offers the record's offers at provisional numbers. It
 // returns the prepared record and changes nothing in prep.
-func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relocate PersistedRefVisitor, final func(uint64) (sharedResultID, bool)) (preparedRecordPayload, error) {
+func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocate PersistedRefVisitor, final func(uint64) (sharedResultID, bool)) (preparedRecordPayload, error) {
 	row := prep.index[id]
 	// The record's payloads are decoded once for its validation, its part
 	// mapping and its part description, which all read them as sent; the
 	// visit below checks and relocates its references.
 	memos := payloadMemos{}
-	direct, err := validateMemoTransferRecordContent(row.Record, prep.senders.dependencies(row.DependencyIDs), memos)
+	direct, err := validateMemoTransferRecordContent(row.Record, namedDependencies(row.DepNumbers), memos)
 	if err != nil {
 		return preparedRecordPayload{}, fmt.Errorf("row %d: %w", id, err)
 	}
@@ -1497,15 +1580,13 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 	if err != nil {
 		return preparedRecordPayload{}, err
 	}
-	// The complete parts and the declared ones are read from the parts'
-	// addresses and states, which relocation leaves as sent, so they're
-	// described as sent. A record with an output at an address that has no
-	// key declares none, as its answers read it when they decoded it: a
-	// bundle of it fails as it normalizes it.
-	completeParts := memoRecordCompletePartKeys(row.Record, memos)
-	var declared []declaredPart
-	if prep.partFacts != nil {
-		declared, _ = declaredPartsOf(outputs)
+	// The complete parts and what the record says of its run are read from the
+	// parts' addresses and states, which relocation leaves as sent, so they're
+	// described as sent.
+	completeParts, copied := memoRecordPartKeys(row.Record, memos)
+	landed, err := landedPartsOf(outputs, row.Record.Envelope.PendingOffers, copied)
+	if err != nil {
+		return preparedRecordPayload{}, fmt.Errorf("row %d: %w", id, err)
 	}
 	var refs []uint64
 	numbers := map[uint64]sharedResultID{}
@@ -1530,29 +1611,20 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 			return nil
 		}
 	}
-	// The record's own references name rows by sender number, as do its
-	// direct dependencies here; its offers, the bundle's, by ordinal.
+	// The record's own references name rows by the numbers that it has for
+	// them, as do its direct dependencies here; its offers, the bundle's, by
+	// ordinal.
 	checkDirect := directTransferReferences(direct)
-	ownRef := collect(relocateRecord)
+	ownRef := collect(recordReferences(row, relocate))
 	bare := row.Record
 	bare.Envelope.PendingOffers = nil
-	// named are, on a blob-backed cache, the entries the record's child and
-	// call references name at the numbers it is relocated to, which its
-	// stored body keeps (normalizeTransferRecordRefs).
-	var named []uint64
 	// The visit reads each payload's decode from memos, and is their last
 	// reader.
 	rec, err := visitMemoEncodedReferences(bare, memos, func(ref *PersistedRef) error {
 		if err := checkDirect(ref); err != nil {
 			return fmt.Errorf("row %d: %w", id, err)
 		}
-		if err := ownRef(ref); err != nil {
-			return err
-		}
-		if prep.recordBytes != nil && ref.RecipeID == nil && ref.ResultID != 0 && (ref.Kind == PersistedRefChild || ref.Kind == PersistedRefCall) {
-			named = append(named, ref.ResultID)
-		}
-		return nil
+		return ownRef(ref)
 	})
 	if err != nil {
 		return preparedRecordPayload{}, err
@@ -1568,7 +1640,7 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 	}
 	slices.Sort(refs)
 	rec.Envelope.Imported = true
-	out := preparedRecordPayload{record: rec, refs: slices.Compact(refs), completeParts: completeParts, declared: declared}
+	out := preparedRecordPayload{record: rec, refs: slices.Compact(refs), landed: landed, completeParts: completeParts}
 	if moved {
 		// Relocated to its final numbers, call and all: the record's call
 		// and offers at provisional numbers are the merge's too.
@@ -1586,69 +1658,31 @@ func (prep *valueMergePrep) prepareRecordPayload(id uint64, relocateRecord, relo
 		// identity merge applies.
 		out.record.Call = prep.records[id].Call
 	}
-	// A blob-backed cache prepares every record so: skipKept applies to an
-	// engine only.
-	if prep.recordBytes != nil {
-		out.recordBytes, out.body = prep.storedForm(id, rec, named)
-	}
 	return out, nil
 }
 
-// keptMergeRecords returns the records merge would keep, deciding now
-// (decideMergeRowLocked): their recipe's current entry has a value, and
-// either it hasn't expired or the record has. A wrong guess costs no
-// correctness: planValueMergeLocked refuses to install a light record.
-func (c *Cache) keptMergeRecords(ctx context.Context, prep *valueMergePrep) map[uint64]bool {
-	kept := map[uint64]bool{}
-	now := c.clockNow().Unix()
-	read := c.readLockGraphGathered(ctx, workMerge)
-	defer read.Unlock()
-	for _, id := range prep.order {
-		if prep.held[id] {
-			continue
-		}
-		cur := c.currentEntryForRecipeLocked(prep.plans[id].recipe)
-		if cur == nil || cur.noValueLocked() {
-			continue
-		}
-		expiry := prep.index[id].ExpiresAtUnix
-		if !c.resultExpiredAtLocked(cur, now) || expiry != 0 && expiry <= now {
-			kept[id] = true
-		}
-	}
-	return kept
-}
-
-// embedMergedParts prepares the bundle's parts for the cache. On an engine,
-// the outputs with chains become offers embedded in their records (one with
-// none offers nothing, and its part has no offer), and every
-// offer the records carry has its chain's layers taken from the cache's
-// table (valueMergePrep.chains), by ordinal and part key: the bundle's check
-// refused a row that offers one part twice. The Cloud drops every part,
-// since the upload decides what it stores.
-func (c *Cache) embedMergedParts(bundle *ValueBundle) (map[uint64]map[string][]*storedLayer, error) {
-	if c.blobBacked {
-		for i := range bundle.Values {
-			bundle.Values[i].Record.Envelope.PendingOffers = nil
-		}
-		bundle.Outputs = nil
-		return nil, nil
-	}
+// embedMergedParts prepares the bundle's parts for the cache: the outputs with
+// chains become offers embedded in their records (one with none offers nothing,
+// and its part has no offer), and every offer the records carry has its chain's
+// layers taken from the cache's table (valueMergePrep.chains), by ordinal and
+// part key: the bundle's check refused a row that offers one part twice. values
+// are the outputs' values, as the check read them.
+func (c *Cache) embedMergedParts(bundle *ValueBundle, values []SnapshotValue) (map[uint64]map[string][]*storedLayer, error) {
 	index := map[uint64]*TransferredValue{}
-	for i := range bundle.Values {
-		index[uint64(bundle.Values[i].Ordinal)] = &bundle.Values[i]
+	for i := range bundle.Rows {
+		index[uint64(bundle.Rows[i].Ordinal)] = &bundle.Rows[i]
 	}
-	for _, output := range bundle.Outputs {
+	for i, output := range bundle.Outputs {
 		if output.Chain == nil {
 			continue
 		}
 		row := index[uint64(output.Ordinal)]
-		row.Record.Envelope.PendingOffers = append(row.Record.Envelope.PendingOffers, PersistedPartOffer{Address: output.Address, Value: *output.Value, Chain: *output.Chain, Owner: *output.Owner})
+		row.Record.Envelope.PendingOffers = append(row.Record.Envelope.PendingOffers, PersistedPartOffer{Address: output.Address, Value: values[i], Chain: *output.Chain, Owner: *output.Owner})
 	}
 	bundle.Outputs = nil
 	var chains map[uint64]map[string][]*storedLayer
-	for i := range bundle.Values {
-		row := &bundle.Values[i]
+	for i := range bundle.Rows {
+		row := &bundle.Rows[i]
 		for _, offer := range row.Record.Envelope.PendingOffers {
 			key, err := partAddressKey(offer.Address)
 			if err != nil {
@@ -1679,32 +1713,15 @@ func cloneValueBundle(in ValueBundle) (ValueBundle, error) {
 // record's payload when payloads is true. Without it, the copy's envelopes
 // carry the input's bytes (copyPersistedEnvelope).
 func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
-	out := ValueBundle{Version: in.Version, Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), InputDigests: cloneDigestLists(in.InputDigests), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), SenderCache: in.SenderCache}
+	out := ValueBundle{Roots: slices.Clone(in.Roots), Calls: slices.Clone(in.Calls), InputDigests: cloneDigestLists(in.InputDigests), Layers: slices.Clone(in.Layers), Addresses: maps.Clone(in.Addresses), Store: in.Store}
 	for i := range out.Calls {
 		call := &out.Calls[i]
 		call.Inputs, call.Extras = slices.Clone(call.Inputs), slices.Clone(call.Extras)
 	}
-	if in.Values != nil {
-		out.Values = make([]TransferredValue, len(in.Values))
+	if in.Rows != nil {
+		out.Rows = make([]TransferredValue, len(in.Rows))
 	}
-	for i, value := range in.Values {
-		if value.storedEnvelope != nil {
-			// A stored envelope is decoded as the bundle's encoding would
-			// have carried it.
-			rec, err := decodeStoredRecord(value.storedEnvelope, value.storedEnvelopeBytes, value.Record.ResultID, value.Record.Call)
-			if err != nil {
-				return ValueBundle{}, err
-			}
-			value.Record.Envelope, value.storedEnvelope, value.storedEnvelopeBytes = rec.Envelope, nil, 0
-		}
-		if value.storedCall != nil {
-			// So is a stored call frame.
-			frame, err := decodeStoredFrame(value.storedCall, value.storedCallBytes)
-			if err != nil {
-				return ValueBundle{}, err
-			}
-			value.Record.Call, value.storedCall, value.storedCallBytes = frame, nil, 0
-		}
+	for i, value := range in.Rows {
 		env, err := copyPersistedEnvelope(value.Record.Envelope, payloads)
 		if err != nil {
 			return ValueBundle{}, err
@@ -1712,10 +1729,10 @@ func copyValueBundle(in ValueBundle, payloads bool) (ValueBundle, error) {
 		value.Record.Envelope = env
 		value.Record.Call = value.Record.Call.clone()
 		value.Record.SnapshotLinks = cloneSnapshotRefLinks(value.Record.SnapshotLinks)
-		value.DependencyIDs = slices.Clone(value.DependencyIDs)
+		value.Deps, value.DepNumbers, value.Contents = slices.Clone(value.Deps), slices.Clone(value.DepNumbers), slices.Clone(value.Contents)
 		value.Reads = cloneTransferredReads(value.Reads)
 		value.ReturnedReads = cloneTransferredReads(value.ReturnedReads)
-		out.Values[i] = value
+		out.Rows[i] = value
 	}
 	if in.Outputs != nil {
 		out.Outputs = make([]TransferredOutput, len(in.Outputs))
@@ -1757,7 +1774,8 @@ func cloneDigestLists(lists [][]string) [][]string {
 func cloneTransferredOutput(output TransferredOutput) (TransferredOutput, error) {
 	output.Address = clonePartAddress(output.Address)
 	if output.Value != nil {
-		value := cloneSnapshotValue(*output.Value)
+		value := *output.Value
+		value.Services, value.Record = slices.Clone(value.Services), bytes.Clone(value.Record)
 		output.Value = &value
 	}
 	if output.Chain != nil {
@@ -1792,13 +1810,13 @@ func (c *Cache) transferIdentityPlanOf(res *sharedResult) (transferIdentityPlan,
 	if err != nil {
 		return transferIdentityPlan{}, err
 	}
-	plan := transferIdentityPlan{frame: frame, description: res.description, recordType: res.recordType, recipe: recipe, self: self}
+	plan := transferIdentityPlan{frame: frame, description: res.description, recordType: res.recordType, recipe: recipe, self: self, inputRefs: refs}
 	plan.provenance, err = c.inputProvenanceForRefs(refs)
 	if err != nil {
 		return transferIdentityPlan{}, err
 	}
 	for _, ref := range refs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		if err != nil {
 			return transferIdentityPlan{}, err
 		}
@@ -1807,26 +1825,33 @@ func (c *Cache) transferIdentityPlanOf(res *sharedResult) (transferIdentityPlan,
 	return plan, nil
 }
 
-// warmMergeTargetParts reads the complete parts of each recipe's current
-// entry, so the reply can report them without capturing under the lock. It
-// holds the targets whose parts it must read again for their captures
+// warmMergeTargetParts reads the complete parts of the entries the rows are
+// likely to land on, each record's recipe's current entry and those the
+// preparation found, so the reply can report them without capturing under the
+// lock. It holds the entries whose parts it must read again for their captures
 // together (holdRowsForCapture), in a few holds of egraphMu for writing
-// rather than two for each target: each hold waits for egraphMu's readers.
+// rather than two for each: each hold waits for egraphMu's readers.
 func (c *Cache) warmMergeTargetParts(ctx context.Context, prep *valueMergePrep) {
-	// A blob-backed cache, the Cloud's, has no local completions to find,
-	// and its merge's caller reads no parts from the reply (mergeReplyLocked).
-	if c.blobBacked {
-		return
-	}
 	reader := c.completePartSizeReader()
 	read := c.readLockGraphGathered(ctx, workMerge)
 	targets := make([]*sharedResult, 0, len(prep.order))
 	seen := map[*sharedResult]bool{}
-	for _, id := range prep.order {
-		if res := c.currentEntryForRecipeLocked(prep.recipe(id)); res != nil && !seen[res] && !res.noValueLocked() && !res.holdsUnpreparedPayload() && !completePartsCurrent(res, reader) {
+	warm := func(res *sharedResult) {
+		if res != nil && c.resultsByID[res.id] == res && !seen[res] && !res.holdsUnpreparedPayload() && !completePartsCurrent(res, reader) {
 			seen[res] = true
 			targets = append(targets, res)
 		}
+	}
+	// A held row's entry is the one the preparation found it to stand for.
+	for _, id := range prep.order {
+		if held := prep.heldRows[id].res; held != nil {
+			warm(held)
+		} else {
+			warm(c.currentEntryForRecipeLocked(prep.recipe(id)))
+		}
+	}
+	for _, res := range prep.targets {
+		warm(res)
 	}
 	read.Unlock()
 	if len(targets) == 0 {
@@ -1853,44 +1878,26 @@ func (c *Cache) warmMergeTargetParts(ctx context.Context, prep *valueMergePrep) 
 	_ = release()
 }
 
-// mergeTargets are each row's current entry, its recipe's, by ordinal, as
-// one hold of egraphMu finds them (mergeTargetsLocked): the commit's steps in
-// that hold read them there, not from the recipe index once each.
-type mergeTargets []*sharedResult
-
-// mergeTargetsLocked returns each of prep's rows' current entry, by
-// ordinal. Requires egraphMu, and holds only while it is held.
-func (c *Cache) mergeTargetsLocked(prep *valueMergePrep) mergeTargets {
-	targets := make(mergeTargets, len(prep.bundle.Values)+1)
-	for _, id := range prep.order {
-		if id < uint64(len(targets)) {
-			targets[id] = c.currentEntryForRecipeLocked(prep.recipe(id))
+// mergeAttachmentWaitLocked returns the attachment to wait on when an entry
+// the merge lands on, or a held row's entry, is still attaching: merge changes
+// nothing until every one is settled. Requires egraphMu.
+func (c *Cache) mergeAttachmentWaitLocked(commit *valueMergeCommit) (*sharedResult, <-chan struct{}) {
+	for _, row := range commit.rows {
+		if res := row.target; res != nil && res.attachmentState() == resultAttachmentOpen {
+			wait, _ := res.attachmentWait()
+			return res, wait
 		}
 	}
-	return targets
-}
-
-// of returns the current entry of the row of ordinal id: from the hold's
-// targets when it has them, and from the recipe index otherwise, as an
-// engine's early decision reads it (earlyMergeRows). Requires egraphMu.
-func (targets mergeTargets) of(c *Cache, prep *valueMergePrep, id uint64) *sharedResult {
-	if id < uint64(len(targets)) {
-		return targets[id]
-	}
-	return c.currentEntryForRecipeLocked(prep.recipe(id))
-}
-
-// mergeAttachmentWaitLocked returns the attachment to wait on when a record's
-// target is still attaching: merge changes nothing until every target is
-// settled. Requires egraphMu.
-func (c *Cache) mergeAttachmentWaitLocked(prep *valueMergePrep, targets mergeTargets) (*sharedResult, <-chan struct{}) {
-	for _, id := range prep.order {
-		res := targets.of(c, prep, id)
-		if res == nil || res.attachmentState() != resultAttachmentOpen {
+	prep := commit.prep
+	for id := range prep.held {
+		if commit.byOrdinal[id] != nil {
 			continue
 		}
-		wait, _ := res.attachmentWait()
-		return res, wait
+		res := c.preparedHeldEntryLocked(prep, id)
+		if res != nil && res.attachmentState() == resultAttachmentOpen {
+			wait, _ := res.attachmentWait()
+			return res, wait
+		}
 	}
 	return nil, nil
 }
@@ -1902,15 +1909,14 @@ const (
 	// mergeCreate: the recipe has no current entry; a new entry stores the
 	// record.
 	mergeCreate mergeAction = iota
-	// mergeStore: the current entry has no value; it stores the record.
-	mergeStore
 	// mergeKeep: the current entry keeps its value.
 	mergeKeep
 	// mergeReplace: the current entry's value has expired, and the record
 	// replaces it in place.
 	mergeReplace
-	// mergeRetire: the current entry's expired value is in use; the entry is
-	// retired and a new entry stores the record.
+	// mergeRetire: the current entry's expired value is in use, or it has
+	// another V than the record; the entry is retired and a new entry stores
+	// the record.
 	mergeRetire
 )
 
@@ -1923,16 +1929,27 @@ func (a mergeAction) installs() bool {
 type mergeRow struct {
 	ordinal uint64
 	value   *TransferredValue
-	// run is, on the Cloud, the run the row's record comes from, and runRan
-	// whether, and how, the Cloud knows that run ran its step, as the record
-	// the row installs keeps them (mergeRunLocked).
-	run    RunName
-	runRan runRanBy
-	// parts are, on the Cloud, the parts of the record the row installs
-	// (partFacts), from its preparation.
-	parts  *partFacts
-	plan   transferIdentityPlan
-	action mergeAction
+	plan    transferIdentityPlan
+	action  mergeAction
+	// key is the record's K over the names of the entries the rows below it
+	// land on, inputs its term's inputs over them, and v the V of the entry
+	// it lands on (cache_merge_landing.go). canDiffer is whether its step
+	// can differ.
+	key, v    digest.Digest
+	inputs    []digest.Digest
+	canDiffer bool
+	// recipe is, on a row that installs, the recipe digest of its frame as
+	// installed: its own over the recipes of those entries, which another
+	// record may have given another than the sender's.
+	recipe digest.Digest
+	// lands is the row whose entry this one lands on, when another row
+	// decided it.
+	lands *mergeRow
+	// group is the records of the row's value, nil for a held row, and
+	// decided marks the row that has been decided for them
+	// (landMergeRowsLocked).
+	group   *mergeGroup
+	decided bool
 	// target is the recipe's entry before the merge, if any.
 	target *sharedResult
 	// res is the entry that holds the record's value after the merge: the
@@ -1942,27 +1959,19 @@ type mergeRow struct {
 	expired bool
 	// keptExpired marks a kept value that had expired.
 	keptExpired bool
-	// keptWithHolding marks, on a blob-backed cache, a kept record whose
-	// sender's holding the cache had before the commit, and keptTaught one
-	// of those whose identity taught its entry a class, a term or a digest
-	// that the holding hadn't (applyMergedIdentitiesLocked).
-	keptWithHolding, keptTaught bool
-	// unchanged marks, on an engine, a kept record of the Cloud's that its
-	// entry merged already at the same change stamp, unchanged here since:
-	// its identity and the Cloud's copy aren't taught again
-	// (unchangedCloudRowLocked).
+	// unchanged marks a kept record of the Cloud's that its entry merged
+	// already at the same change stamp, unchanged here since: its identity
+	// and the Cloud's copy aren't taught again (unchangedCloudRowLocked).
 	unchanged bool
+	// runOfImage says that the run the row's record names is an engine
+	// image's.
+	runOfImage bool
 	// rec and deps are the record relocated to the final numbers, for an
 	// action that installs it. firstUse is set for a record installed with
 	// its payload unprepared (relocateUnpreparedRow).
 	rec      PersistedRecord
 	deps     []sharedResultID
 	firstUse *mergedFirstUse
-	// recordBytes is rec's size, on a blob-backed cache, and body rec's
-	// stored body when the preparation made it of rec as installed
-	// (preparedBody).
-	recordBytes int64
-	body        *preparedBody
 	// offers are the record's incoming offers, and admitted those this row's
 	// selection admitted, in commit order: a later row can still supersede
 	// one for the same part. The final set per entry and part key is
@@ -1977,9 +1986,9 @@ type valueMergeCommit struct {
 	from      CacheID
 	rows      []*mergeRow
 	byOrdinal map[uint64]*mergeRow
-	// heldAt, on an engine, has the entry each held row lands on, by ordinal,
-	// for a held row whose recipe's current entry holds a value that hasn't
-	// expired (keptHeldEntryLocked): merge keeps that value, and nothing of
+	// heldAt has the entry each held row lands on, by ordinal,
+	// for a held row whose entry holds a value that hasn't expired
+	// (keptHeldEntryLocked): merge keeps that value, and nothing of
 	// the row installs or changes, so the row has no mergeRow. It is nil
 	// until a row is so kept, and kept counts them. Any other held row has a
 	// mergeRow, as a record has.
@@ -1994,13 +2003,11 @@ type valueMergeCommit struct {
 	// final offer is an admitted one (selectMergedOffersLocked).
 	finalOffers map[*sharedResult]map[string]layeredOffer
 	newOffers   map[*sharedResult]map[string]bool
+
 	// hold has the commit hold every entry it lands on (RestoreValues).
 	hold  bool
 	roots []MergedRoot
 	now   int64
-	// targets are the rows' current entries as the commit's hold found
-	// them, nil for a decision made apart from a commit (earlyMergeRows).
-	targets mergeTargets
 	// steps times the steps of the commit's own work under the hold, when a
 	// recording asks for it; nil otherwise (beginMergeSteps).
 	steps *mergeSteps
@@ -2024,38 +2031,34 @@ func (commit *valueMergeCommit) keptHeldEntry(ordinal uint64) *sharedResult {
 	return nil
 }
 
-// planValueMergeLocked decides every record and runs every check that can
-// fail, without changing the cache, by the rows' current entries as the
-// hold finds them (targets). Requires egraphMu for writing. It ends a step of
-// steps, which may be nil, as each of its parts is done: they replace one
-// step for the whole plan, so that a recording says which part takes the time.
-func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *valueMergePrep, targets mergeTargets, steps *mergeSteps) (*valueMergeCommit, error) {
+// planValueMergeLocked runs every check of commit's merge that can fail,
+// without changing the cache, over its decided rows: decided is what deciding
+// them returned. Requires egraphMu for writing. It ends a step of steps, which
+// may be nil, as each of its parts is done: they replace one step for the
+// whole plan, so that a recording says which part takes the time.
+func (c *Cache) planValueMergeLocked(ctx context.Context, commit *valueMergeCommit, decided error, steps *mergeSteps) error {
 	if err := context.Cause(ctx); err != nil {
-		return nil, err
+		return err
 	}
-	// Every expiry is judged by the clock read under the lock that decides.
-	now := c.clockNow().Unix()
-	commit := &valueMergeCommit{prep: prep, from: from, byOrdinal: map[uint64]*mergeRow{}, now: now, targets: targets}
+	prep, now := commit.prep, commit.now
 
-	// A held row holds when merge would keep its recipe's current entry's
-	// value for a record with the row's expiry, as the cache stands before
-	// the merge.
-	if stale, why := c.staleHeldRowsLocked(prep, targets, now); len(stale) > 0 {
-		return nil, &mergeStaleError{ordinals: stale, why: why}
-	}
-	if stale, why := c.staleHeldPartsLocked(prep, targets); len(stale) > 0 {
-		return nil, &mergeStaleError{ordinals: stale, why: why}
+	// A held row holds when merge would keep the value of the entry it names
+	// for a record with the row's expiry, as the cache stands before the
+	// merge.
+	if stale, why := c.staleHeldRowsLocked(prep, now); len(stale) > 0 {
+		return &mergeStaleError{ordinals: stale, why: why}
 	}
 	steps.done("plan.stale")
 
-	c.decideMergeRowsLocked(commit)
+	if decided != nil {
+		return decided
+	}
 	// Everything after the decisions reads the payloads and parts of the
 	// records merge installs, which a light record doesn't have: the cache
 	// changed since the preparation.
 	if commit.installsLight() {
-		return nil, errMergeNeedsFullPrep
+		return errMergeNeedsFullPrep
 	}
-	steps.done("plan.decide")
 	commit.byNumber = make(map[sharedResultID]*sharedResult, len(commit.rows))
 	commit.installed = map[*sharedResult]*mergeRow{}
 	for _, row := range commit.rows {
@@ -2067,36 +2070,32 @@ func (c *Cache) planValueMergeLocked(ctx context.Context, from CacheID, prep *va
 	steps.done("plan.maps")
 
 	if err := c.relocateMergeRowsLocked(commit); err != nil {
-		return nil, err
+		return err
 	}
 	steps.done("plan.relocate")
 	if err := c.selectMergedOffersLocked(commit); err != nil {
-		return nil, err
+		return err
 	}
 	steps.done("plan.offers")
 	if err := c.checkMergeGraphLocked(ctx, commit); err != nil {
-		return nil, err
+		return err
 	}
 	steps.done("plan.check")
-	return commit, nil
+	return nil
 }
 
 // decideMergeRowsLocked decides what commit's merge does with each record of
 // its prepared bundle as the cache stands, by commit's clock: the rows of the
-// unexpired roots' closure, each with its action and the entry it lands on.
-// It reads the cache and changes nothing: egraphMu is held for reading at
-// least.
-func (c *Cache) decideMergeRowsLocked(commit *valueMergeCommit) {
+// unexpired roots' closure, each with its action and the entry it lands on
+// (landMergeRowsLocked). It reads the cache and changes nothing: egraphMu is
+// held for reading at least.
+func (c *Cache) decideMergeRowsLocked(commit *valueMergeCommit) error {
 	prep, now := commit.prep, commit.now
 	// An expired root is skipped, with whatever only it needs, unless the
 	// bundle is a part of a set file (valueMergePrep.restore).
 	var merged map[uint64]bool
 	merged, commit.roots = prep.liveClosure(now)
 
-	// A recipe is decided once, by its best record: the first unexpired one
-	// in dependency order, or the first if all have expired. The recipe's
-	// other records land on the same entry.
-	best := map[string]*mergeRow{}
 	for _, id := range prep.order {
 		if !merged[id] {
 			continue
@@ -2104,52 +2103,36 @@ func (c *Cache) decideMergeRowsLocked(commit *valueMergeCommit) {
 		value := prep.index[id]
 		if res := c.keptHeldEntryLocked(commit, id); res != nil {
 			if commit.heldAt == nil {
-				commit.heldAt = make([]*sharedResult, len(prep.bundle.Values)+1)
+				commit.heldAt = make([]*sharedResult, len(prep.bundle.Rows)+1)
 			}
 			commit.heldAt[id] = res
 			commit.kept++
 			continue
 		}
 		row := &mergeRow{ordinal: id, value: value, plan: prep.planOf(id)}
+		// A run that the image's own bundle names is the image's, as is one a
+		// record says is (TransferredValue.RunOfImage).
+		row.runOfImage = value.Run != nil && (prep.from == imageCacheID || value.RunOfImage)
 		row.expired = value.ExpiresAtUnix != 0 && value.ExpiresAtUnix <= now
 		commit.rows = append(commit.rows, row)
 		commit.byOrdinal[id] = row
-		recipe := row.plan.recipe.String()
-		if b := best[recipe]; b == nil || b.expired && !row.expired {
-			best[recipe] = row
-		}
 	}
-	for _, row := range commit.rows {
-		if b := best[row.plan.recipe.String()]; b == row {
-			c.decideMergeRowLocked(row, commit.targets.of(c, prep, row.ordinal), now, sharedResultID(prep.firstID+row.ordinal-1))
-		}
-	}
-	for _, row := range commit.rows {
-		b := best[row.plan.recipe.String()]
-		if b == row {
-			continue
-		}
-		// Its parts are admitted against the value the entry holds after
-		// the merge: the best record's, or the one the entry keeps.
-		row.action, row.target, row.res = mergeKeep, b.res, b.res
-		row.keptExpired = b.keptExpired || b.action.installs() && b.expired
-	}
+	return c.landMergeRowsLocked(commit)
 }
 
 // keptHeldEntryLocked returns the entry the held row of ordinal id lands on
-// when merge only keeps it, on an engine: the recipe's current entry, if it
-// holds a value that hasn't expired at commit's clock. Any other held row, with
-// no entry, one with no value, or one that has expired, is decided as a record
-// is (decideMergeRowLocked), and so is every held row on the Cloud, which
-// teaches the sender's holding. A held row that is kept has no record to
-// relocate, no identity to teach its entry and no parts to admit: only its
-// entry matters. Requires egraphMu.
+// when merge only keeps it: the entry the preparation found the row to stand
+// for, if its value hasn't expired at commit's clock. Any other held row, with
+// no entry or one that has expired, is decided as a record is
+// (decideMergeRowLocked). A held row that is kept has no record to relocate, no
+// identity to teach its entry and no parts to admit: only its entry matters.
+// Requires egraphMu.
 func (c *Cache) keptHeldEntryLocked(commit *valueMergeCommit, id uint64) *sharedResult {
-	if c.blobBacked || !commit.prep.held[id] {
+	if !commit.prep.held[id] {
 		return nil
 	}
-	cur := commit.targets.of(c, commit.prep, id)
-	if cur == nil || cur.noValueLocked() || c.resultExpiredAtLocked(cur, commit.now) {
+	cur := c.preparedHeldEntryLocked(commit.prep, id)
+	if cur == nil || c.resultExpiredAtLocked(cur, commit.now) {
 		return nil
 	}
 	return cur
@@ -2178,8 +2161,8 @@ func (prep *valueMergePrep) liveClosure(now int64) (map[uint64]bool, []MergedRoo
 		}
 		merged[id] = true
 		row := prep.index[id]
-		for _, dep := range row.DependencyIDs {
-			need(dep)
+		for _, dep := range row.Deps {
+			need(uint64(dep))
 		}
 		for _, offer := range row.Record.Envelope.PendingOffers {
 			for _, dep := range offer.Owner.DependencyIDs {
@@ -2199,27 +2182,20 @@ func (prep *valueMergePrep) liveClosure(now int64) (map[uint64]bool, []MergedRoo
 }
 
 // staleHeldRowsLocked returns, sorted, the held rows that don't hold as the
-// cache stands (heldRowStaleWhyLocked), with expiries judged at now. On the
-// Cloud, an engine's held row holds whether or not the Cloud holds that
-// engine's holding of the row yet: the commit teaches a missing one
-// (applyMergedIdentitiesLocked). Requires egraphMu.
-func (c *Cache) staleHeldRowsLocked(prep *valueMergePrep, targets mergeTargets, now int64) ([]TransferOrdinal, []string) {
+// cache stands (heldRowStaleWhyLocked), and each one's reason in the same order,
+// with expiries judged at now. Requires egraphMu.
+func (c *Cache) staleHeldRowsLocked(prep *valueMergePrep, now int64) ([]TransferOrdinal, []string) {
 	why := map[TransferOrdinal]string{}
+	unbound := map[sharedResultID]bool{}
 	for _, id := range prep.order {
 		if !prep.held[id] {
 			continue
 		}
 		row := prep.index[id]
-		if reason := c.heldRowStaleWhyLocked(targets.of(c, prep, id), row.ExpiresAtUnix, now); reason != "" {
+		if reason := c.heldRowStaleWhyLocked(c.preparedHeldEntryLocked(prep, id), row.ExpiresAtUnix, now, unbound); reason != "" {
 			why[TransferOrdinal(id)] = reason
 		}
 	}
-	return sortedStale(why)
-}
-
-// sortedStale returns the stale rows of why, sorted, and each one's reason
-// in the same order.
-func sortedStale(why map[TransferOrdinal]string) ([]TransferOrdinal, []string) {
 	if len(why) == 0 {
 		return nil, nil
 	}
@@ -2229,140 +2205,6 @@ func sortedStale(why map[TransferOrdinal]string) ([]TransferOrdinal, []string) {
 		reasons[i] = why[ordinal]
 	}
 	return stale, reasons
-}
-
-// heldRowOutputs returns the bundle's outputs on its held rows, by ordinal.
-func heldRowOutputs(bundle ValueBundle) map[uint64][]TransferredOutput {
-	held := map[uint64]bool{}
-	for _, row := range bundle.Values {
-		if row.Held != "" {
-			held[uint64(row.Ordinal)] = true
-		}
-	}
-	var outputs map[uint64][]TransferredOutput
-	for _, output := range bundle.Outputs {
-		if id := uint64(output.Ordinal); held[id] {
-			if outputs == nil {
-				outputs = map[uint64][]TransferredOutput{}
-			}
-			outputs[id] = append(outputs[id], output)
-		}
-	}
-	return outputs
-}
-
-// staleHeldPartsLocked returns, sorted, the held rows whose parts the Cloud's
-// own copy of the row doesn't have: the current entry of the row's recipe,
-// which the row lands on, must have each part at its address, at least as
-// complete as the row says it is (checkHeldPart). A held
-// row whose recipe has no current entry is stale already
-// (staleHeldRowsLocked). Requires egraphMu.
-func (c *Cache) staleHeldPartsLocked(prep *valueMergePrep, targets mergeTargets) ([]TransferOrdinal, []string) {
-	why := map[TransferOrdinal]string{}
-	for id, outputs := range prep.heldParts {
-		cur := targets.of(c, prep, id)
-		if cur == nil {
-			why[TransferOrdinal(id)] = "no entry"
-		} else if reason := c.entryPartsWhyLocked(cur, outputs); reason != "" {
-			why[TransferOrdinal(id)] = reason
-		}
-	}
-	return sortedStale(why)
-}
-
-// entryHasPartsLocked reports whether res's stored record has each of
-// outputs' parts (entryPartsWhyLocked). Requires egraphMu.
-func (c *Cache) entryHasPartsLocked(res *sharedResult, outputs []TransferredOutput) bool {
-	return c.entryPartsWhyLocked(res, outputs) == ""
-}
-
-// entryPartsWhyLocked says why res's stored record doesn't have each of
-// outputs' parts, as checkHeldPart checks them (recordPartsLocked), and ""
-// when it has them. Requires egraphMu.
-func (c *Cache) entryPartsWhyLocked(res *sharedResult, outputs []TransferredOutput) string {
-	if res.noValueLocked() {
-		return "no value"
-	}
-	parts, ok := c.recordPartsLocked(res)
-	if !ok {
-		return "no record of its parts"
-	}
-	for _, output := range outputs {
-		key, err := partAddressKey(output.Address)
-		if err != nil {
-			return fmt.Sprintf("part address: %v", err)
-		}
-		part, ok := parts.at(key, output.Address)
-		if !ok {
-			return fmt.Sprintf("part %s missing", key)
-		}
-		if err := checkHeldPart(output, part); err != nil {
-			return fmt.Sprintf("part %s: %v", key, err)
-		}
-	}
-	return ""
-}
-
-// recordParts are a stored record's parts as its mapping has them, for a
-// check of outputs against them (checkOutputPart), which reads a part's
-// state and a pending part's kind. A Cloud record's are the parts its entry
-// keeps of it (partFacts), whole or compressed, as a stored row's outputs
-// are checked (checkValueBundle): the parts it declares absent or pending,
-// with their kinds, and those it proves complete, a state of completed,
-// absent or metadata. Together they are every part the record maps to, so
-// the record isn't decoded. An engine's record's are its mapping's.
-type recordParts struct {
-	declared []declaredPart
-	complete *partKeySet
-	mapped   map[string]CapturedCodecOutput
-}
-
-// recordPartsLocked returns res's stored record's parts, or false if the
-// record can't be read. Requires egraphMu.
-func (c *Cache) recordPartsLocked(res *sharedResult) (recordParts, bool) {
-	if c.blobBacked {
-		return recordParts{declared: res.partFacts.declaredParts(), complete: res.partFacts.completeParts()}, true
-	}
-	rec, err := c.storedRecordLocked(res)
-	if err != nil {
-		return recordParts{}, false
-	}
-	outputs, err := mapTransferredOutputs(rec)
-	if err != nil {
-		return recordParts{}, false
-	}
-	mapped := make(map[string]CapturedCodecOutput, len(outputs))
-	for _, part := range outputs {
-		if key, err := partAddressKey(part.Address); err == nil {
-			mapped[key] = part
-		}
-	}
-	return recordParts{mapped: mapped}, true
-}
-
-// at returns the record's part at the address, whose key is key: a mapped
-// one; a declared one, the last declared at the key, as checkValueBundle
-// reads a stored row's; or one only proven complete, which is completed,
-// or metadata for the metadata part, the one part whose complete state is
-// metadata.
-func (p recordParts) at(key string, address PersistedPartAddress) (CapturedCodecOutput, bool) {
-	if p.mapped != nil {
-		part, ok := p.mapped[key]
-		return part, ok
-	}
-	for i := len(p.declared) - 1; i >= 0; i-- {
-		if p.declared[i].key == key {
-			return p.declared[i].output(), true
-		}
-	}
-	if !p.complete.has(key) {
-		return CapturedCodecOutput{}, false
-	}
-	state := "completed"
-	if address.Part == "metadata" {
-		state = "metadata"
-	}
-	return CapturedCodecOutput{Address: address, State: state}, true
 }
 
 // installsLight reports whether the commit installs a light record.
@@ -2375,23 +2217,20 @@ func (commit *valueMergeCommit) installsLight() bool {
 	return false
 }
 
-// decideMergeRowLocked decides a record whose recipe no earlier record of the
-// bundle has, by the recipe's current entry, cur; fresh is the number a new
-// entry takes. Requires egraphMu.
-func (c *Cache) decideMergeRowLocked(row *mergeRow, cur *sharedResult, now int64, fresh sharedResultID) {
+// decideMergeRowLocked decides what a record does on the entry it lands on,
+// cur, or on a new one. other says that cur has a V that isn't the record's:
+// the record isn't installed on it. fresh is the number a new entry takes.
+// Requires egraphMu.
+func (c *Cache) decideMergeRowLocked(row *mergeRow, cur *sharedResult, other bool, now int64, fresh sharedResultID) {
 	row.target = cur
 	switch {
 	case cur == nil:
 		row.action, row.res = mergeCreate, &sharedResult{id: fresh}
-	case cur.noValueLocked():
-		row.action, row.res = mergeStore, cur
 	case !c.resultExpiredAtLocked(cur, now):
 		row.action, row.res = mergeKeep, cur
 	case row.expired:
 		row.action, row.res, row.keptExpired = mergeKeep, cur, true
-	case c.blobBacked || !c.resultInUseLocked(cur):
-		// The Cloud always replaces: nothing of it uses an entry across an
-		// unlock.
+	case !other && !c.resultInUseLocked(cur):
 		row.action, row.res = mergeReplace, cur
 	default:
 		row.action, row.res = mergeRetire, &sharedResult{id: fresh}
@@ -2445,15 +2284,8 @@ func (p *prerelocatedRecord) holds(final func(uint64) (sharedResultID, error)) b
 // A merge that prepares no record with its payload and leaves none
 // unprepared relocates nothing here, and doesn't decide its rows before its
 // commit.
-//
-// The Cloud doesn't decide its rows again once it decided them as it prepared
-// the records (earlyMergeRows): its commit comes later, behind the commits of
-// its sender's earlier exports, so a second decision here is no nearer the
-// commit's than the first. It relocates here, by that decision, only the
-// records the preparation didn't relocate, and the commit relocates under the
-// lock each record whose numbers no longer hold, as it relocates any.
 func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) {
-	if c.testNoPrerelocation || len(prep.stale) > 0 || !prep.preparesPayloads() && len(prep.unprepared) == 0 {
+	if c.testNoPrerelocation || len(prep.stale) > 0 || len(prep.unprepared) == 0 && !prep.preparesPayloads() {
 		return
 	}
 	commit := c.prerelocationDecision(ctx, prep)
@@ -2502,7 +2334,6 @@ func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) 
 		}
 	}
 	relocated := make([]*prerelocatedRecord, len(moved))
-	movedBytes := make([]int64, len(moved))
 	_ = forEachIndexParallel(len(moved), func(i int) error {
 		numbers := map[uint64]sharedResultID{}
 		rec, err := VisitEncodedReferences(prep.records[moved[i]], func(ref *PersistedRef) error {
@@ -2521,7 +2352,6 @@ func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) 
 		// relocates it under the lock and answers its error.
 		if err == nil {
 			relocated[i] = &prerelocatedRecord{rec: rec, numbers: numbers}
-			movedBytes[i] = prep.measuredBytes(rec)
 		}
 		return nil
 	})
@@ -2529,13 +2359,11 @@ func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) 
 	// taken only at numbers that each name one provisional number; any other
 	// is left to the commit, which relocates it from the numbers it has.
 	relocatedAgain := make([]*prerelocatedRecord, len(again))
-	againBytes := make([]int64, len(again))
 	_ = forEachIndexParallel(len(again), func(i int) error {
 		pre := prep.prerelocated[again[i]]
 		rec, numbers, err := pre.relocateFrom(again[i], finalErr)
 		if err == nil {
 			relocatedAgain[i] = newPreparedRelocation(rec, numbers)
-			againBytes[i] = prep.measuredBytes(rec)
 		}
 		return nil
 	})
@@ -2549,7 +2377,7 @@ func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) 
 	}
 	for i, ordinal := range moved {
 		if relocated[i] != nil {
-			prep.keepPrerelocated(ordinal, relocated[i], movedBytes[i])
+			prep.prerelocated[ordinal] = relocated[i]
 		}
 	}
 	for i, row := range unprepared {
@@ -2559,47 +2387,32 @@ func (c *Cache) prerelocateMergeRows(ctx context.Context, prep *valueMergePrep) 
 	}
 	for i, ordinal := range again {
 		if relocatedAgain[i] != nil {
-			prep.keepPrerelocated(ordinal, relocatedAgain[i], againBytes[i])
+			prep.prerelocated[ordinal] = relocatedAgain[i]
 		}
 	}
 	c.notePrerelocated(prep)
 }
 
-// measuredBytes is, on the Cloud, a record's size as it stores it
-// (recordBytes), measured where the record is relocated before the commit,
-// at the numbers the commit takes it at when they hold; 0 on an engine.
-func (prep *valueMergePrep) measuredBytes(rec PersistedRecord) int64 {
-	if prep.recordBytes == nil {
-		return 0
-	}
-	return encodedRecordBytes(rec)
-}
-
-// keepPrerelocated keeps pre, relocated before the commit, as the record of
-// ordinal, and on the Cloud its size measured with it (measuredBytes). A body
-// made of the record at its numbers before is no longer the record's: the
-// commit installs this one whole.
-func (prep *valueMergePrep) keepPrerelocated(ordinal uint64, pre *prerelocatedRecord, bytes int64) {
-	prep.prerelocated[ordinal] = pre
-	if prep.recordBytes != nil {
-		prep.recordBytes[ordinal] = bytes
-	}
-	delete(prep.bodies, ordinal)
-}
-
-// prerelocationDecision is the decision prerelocateMergeRows relocates by: on
-// the Cloud, the one its preparation made (earlyMergeRows), if it made one;
-// otherwise one made now under the read lock, as the commit would decide, or
-// nil when that installs a light record, which the commit prepares in full
-// again first.
+// prerelocationDecision is the decision prerelocateMergeRows relocates by, made
+// now under the read lock, as the commit would decide, or nil when that installs
+// a light record, which the commit prepares in full again first.
+//
+// A restore that prepared no record with its payload doesn't decide again
+// here: its decision is the one its preparation made (early), since only the
+// warming of its targets came between the two. A merge that commits meanwhile
+// can cost it a relocation under the lock, and nothing else.
 func (c *Cache) prerelocationDecision(ctx context.Context, prep *valueMergePrep) *valueMergeCommit {
-	if c.blobBacked && prep.early != nil {
+	if prep.early != nil && !prep.preparesPayloads() {
 		return prep.early
 	}
 	commit := &valueMergeCommit{prep: prep, byOrdinal: map[uint64]*mergeRow{}, now: c.clockNow().Unix()}
 	read := c.readLockGraphGathered(ctx, workMerge)
-	c.decideMergeRowsLocked(commit)
+	err := c.decideMergeRowsLocked(commit)
 	read.Unlock()
+	if err != nil {
+		// The commit decides again, and answers it.
+		return nil
+	}
 	if commit.installsLight() {
 		return nil
 	}
@@ -2658,7 +2471,7 @@ func (c *Cache) notePrerelocated(prep *valueMergePrep) {
 // to the final numbers, which number and relocate give, as
 // relocateMergeRowsLocked relocates any record, and its payload stays as the
 // Cloud sent it. The row keeps what preparing it at its first use takes
-// (mergedFirstUse): the entry of each Cloud number its payload can name, one
+// (mergedFirstUse): the entry of each number its payload can have, that of one
 // of its direct dependencies, which are the row's dependencies too, and its
 // complete parts as the bundle carried them, and the merge's origin as the
 // preparation has it, which the commit gives a record relocated before it.
@@ -2683,14 +2496,16 @@ func relocateUnpreparedRow(prep *valueMergePrep, row *mergeRow, source Persisted
 	}
 	compactOfferOwners(offers)
 	rec.Envelope.PendingOffers = offers
-	use := &mergedFirstUse{numbers: make(map[uint64]sharedResultID, len(row.value.DependencyIDs)), complete: sharedPartKeys(prep.completeParts[row.ordinal]), origin: prep.origin}
+	use := &mergedFirstUse{numbers: make(map[uint64]sharedResultID, len(row.value.Deps)), complete: sharedPartKeys(prep.completeParts[row.ordinal]), origin: prep.origin}
 	seen := map[sharedResultID]bool{}
-	for _, dep := range row.value.DependencyIDs {
-		n, err := number(dep)
+	for i, dep := range row.value.Deps {
+		n, err := number(uint64(dep))
 		if err != nil {
 			return err
 		}
-		use.numbers[prep.index[dep].SenderNumber] = n
+		if named := row.value.DepNumbers[i]; named != 0 {
+			use.numbers[named] = n
+		}
 		if !seen[n] {
 			seen[n] = true
 			row.deps = append(row.deps, n)
@@ -2698,7 +2513,6 @@ func relocateUnpreparedRow(prep *valueMergePrep, row *mergeRow, source Persisted
 		}
 	}
 	row.rec = rec
-	row.recordBytes = prep.recordBytes[row.ordinal]
 	row.offers = rec.Envelope.PendingOffers
 	row.firstUse = use
 	return nil
@@ -2739,19 +2553,17 @@ func (c *Cache) relocateMergeRowsLocked(commit *valueMergeCommit) error {
 	for _, row := range commit.rows {
 		source := prep.records[row.ordinal]
 		if !row.action.installs() {
-			if !c.blobBacked {
-				offers, err := clonePartOffers(source.Envelope.PendingOffers)
-				if err != nil {
+			offers, err := clonePartOffers(source.Envelope.PendingOffers)
+			if err != nil {
+				return err
+			}
+			for i := range offers {
+				if err := visitPersistedPartOffer(&offers[i], nil, relocate); err != nil {
 					return err
 				}
-				for i := range offers {
-					if err := visitPersistedPartOffer(&offers[i], nil, relocate); err != nil {
-						return err
-					}
-				}
-				compactOfferOwners(offers)
-				row.offers = offers
 			}
+			compactOfferOwners(offers)
+			row.offers = offers
 			continue
 		}
 		if prep.unprepared[row.ordinal] {
@@ -2769,12 +2581,10 @@ func (c *Cache) relocateMergeRowsLocked(commit *valueMergeCommit) error {
 			moved = moved || uint64(n) != provisional
 		}
 		rec := source
-		// relocated is whether the record is relocated here, under the lock.
-		relocated := false
 		if pre := prep.prerelocated[row.ordinal]; pre != nil && pre.from != nil {
 			delete(prep.prerelocated, row.ordinal)
 			var err error
-			if rec, relocated, err = c.relocatePreparedRecordLocked(row.ordinal, pre, final); err != nil {
+			if rec, err = c.relocatePreparedRecordLocked(row.ordinal, pre, final); err != nil {
 				return err
 			}
 		} else if moved {
@@ -2791,7 +2601,6 @@ func (c *Cache) relocateMergeRowsLocked(commit *valueMergeCommit) error {
 				if rec, err = VisitEncodedReferences(source, relocate); err != nil {
 					return err
 				}
-				relocated = true
 			}
 		} else {
 			// The record is shared with the preparation: copy what the
@@ -2805,8 +2614,8 @@ func (c *Cache) relocateMergeRowsLocked(commit *valueMergeCommit) error {
 		}
 		compactOfferOwners(rec.Envelope.PendingOffers)
 		seen := map[sharedResultID]bool{}
-		for _, dep := range row.value.DependencyIDs {
-			n, err := number(dep)
+		for _, dep := range row.value.Deps {
+			n, err := number(uint64(dep))
 			if err != nil {
 				return err
 			}
@@ -2825,30 +2634,9 @@ func (c *Cache) relocateMergeRowsLocked(commit *valueMergeCommit) error {
 		// checks aren't repeated here. The offers, every row's, are checked
 		// at the final numbers with the graph (checkMergeGraphLocked).
 		row.rec = rec
-		row.recordBytes, row.body = c.installedStoredForm(prep, row.ordinal, rec, relocated)
-		if !c.blobBacked {
-			row.offers = rec.Envelope.PendingOffers
-		}
+		row.offers = rec.Envelope.PendingOffers
 	}
 	return nil
-}
-
-// installedStoredForm returns, on a blob-backed cache, the size of rec, the
-// record the commit installs for the row of ordinal, and the body the
-// preparation made of it, if any; on an engine, none of either.
-// relocated says whether the commit relocated rec under its lock: the
-// preparation measured the record at the numbers it gave it, and made its
-// body of it so, and the commit installs it at others.
-func (c *Cache) installedStoredForm(prep *valueMergePrep, ordinal uint64, rec PersistedRecord, relocated bool) (int64, *preparedBody) {
-	switch {
-	case !c.blobBacked:
-		return 0, nil
-	case relocated:
-		return encodedRecordBytes(rec), nil
-	case c.testMergesInstallWhole:
-		return prep.recordBytes[ordinal], nil
-	}
-	return prep.recordBytes[ordinal], prep.bodies[ordinal]
 }
 
 // relocateUnpreparedRowLocked relocates, for the commit, an installed record
@@ -2859,7 +2647,7 @@ func (c *Cache) relocateUnpreparedRowLocked(prep *valueMergePrep, row *mergeRow,
 	pre := prep.prerelocated[row.ordinal]
 	delete(prep.prerelocated, row.ordinal)
 	if pre != nil && pre.holds(final) {
-		row.rec, row.recordBytes, row.offers, row.firstUse, row.deps = pre.rec, prep.recordBytes[row.ordinal], pre.rec.Envelope.PendingOffers, pre.firstUse, pre.deps
+		row.rec, row.offers, row.firstUse, row.deps = pre.rec, pre.rec.Envelope.PendingOffers, pre.firstUse, pre.deps
 		row.firstUse.origin = prep.origin
 		return nil
 	}
@@ -2872,17 +2660,16 @@ func (c *Cache) relocateUnpreparedRowLocked(prep *valueMergePrep, row *mergeRow,
 // relocatePreparedRecordLocked returns a record relocated as it was prepared
 // (earlyNumbers) at the commit's numbers, final: as it is when those are the
 // numbers it was given, and otherwise relocated from those, each of which
-// names one provisional number (prerelocatedRecord.from), and then whether it
-// relocated it. Requires egraphMu.
-func (c *Cache) relocatePreparedRecordLocked(ordinal uint64, pre *prerelocatedRecord, final func(uint64) (sharedResultID, error)) (PersistedRecord, bool, error) {
+// names one provisional number (prerelocatedRecord.from). Requires egraphMu.
+func (c *Cache) relocatePreparedRecordLocked(ordinal uint64, pre *prerelocatedRecord, final func(uint64) (sharedResultID, error)) (PersistedRecord, error) {
 	if pre.holds(final) {
-		return pre.rec, false, nil
+		return pre.rec, nil
 	}
 	if c.testRelocatedUnderLock != nil {
 		c.testRelocatedUnderLock(ordinal)
 	}
 	rec, _, err := pre.relocateFrom(ordinal, final)
-	return rec, true, err
+	return rec, err
 }
 
 // relocateFrom returns a record relocated as it was prepared, of ordinal, at
@@ -2937,7 +2724,8 @@ func compactOfferOwners(offers []PersistedPartOffer) {
 // graph is each entry's dependencies, the installed record's new ones for an
 // entry that takes one, and the owners of each entry's offers as the commit
 // leaves them (selectMergedOffersLocked): an offer admission discards, or one
-// an admitted offer replaces, adds no edge. Each bundle's own graph is
+// an admitted offer replaces, adds no edge. Nor does what a row keeps
+// (cache_row_holds.go), which gives way to an offer (giveWayLocked). Each bundle's own graph is
 // acyclic, but a kept entry's edges and a new record's can close a cycle when
 // two caches' values of the same recipes depend on each other differently
 // through explicit dependencies. A bundle that would close one is refused,
@@ -3213,11 +3001,10 @@ func (c *Cache) mergeEntryLocked(commit *valueMergeCommit, number sharedResultID
 }
 
 // commitValueMergeLocked changes the cache as the merge decided, and reads
-// the reply. Nothing it does can fail short of an invariant violation: an
-// engine entry that meets one is taken back as a failed replacement is, and a
-// Cloud entry goes back to no value, keeping its holdings. It returns the
+// the reply. Nothing it does can fail short of an invariant violation: an entry
+// that meets one is taken back as a failed replacement is. It returns the
 // work that runs after the lock is released. Requires egraphMu for writing.
-func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCommit) (MergeReply, []mergeReplyParts, func(context.Context) error) { //nolint:gocyclo // one commit, step by step, under one hold of the graph lock
+func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCommit) (MergeReply, []mergeReplyParts, func(context.Context) error) {
 	c.initEgraphLocked()
 	if c.offerOwners == nil {
 		c.offerOwners = map[offerOwnerID]*offerOwner{}
@@ -3226,22 +3013,14 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 		queue    collectionQueue
 		errs     error
 		replaced []mergeReplacement
-		change   RemoteChange
 		created  collectionQueue
 	)
-	// The merge's origin commits now, before any entry names it. The Cloud
-	// keeps none.
+	// The merge's origin commits now, before any entry names it.
 	origin := commit.prep.origin
-	if origin != nil {
-		origin.committedAt = time.Now().UnixNano()
-	}
+	origin.committedAt = time.Now().UnixNano()
 
 	// The values.
 	for _, row := range commit.rows {
-		if c.blobBacked && row.action.installs() {
-			row.run, row.runRan = c.mergeRunLocked(commit.prep, row)
-			row.parts = commit.prep.partFacts[row.ordinal]
-		}
 		switch row.action {
 		case mergeKeep:
 			continue
@@ -3252,39 +3031,26 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			c.installMergedRecordLocked(row.res, row, origin)
 			c.putResultLocked(row.res)
 			row.res.onRelease = c.resultSnapshotLeaseCleanup(row.res)
-			c.indexRecipeLocked(row.plan.recipe, row.res)
+			c.landRunLocked(commit.prep, row)
 			created = append(created, row.res)
-		case mergeStore:
-			c.installMergedRecordLocked(row.res, row, origin)
-			if row.res.onRelease == nil {
-				row.res.onRelease = c.resultSnapshotLeaseCleanup(row.res)
-			}
 		case mergeReplace:
 			fresh := &sharedResult{}
 			c.installMergedRecordLocked(fresh, row, origin)
-			oldFrame := row.res.entryFrameLocked()
 			old, more, err := c.replaceResultValueInPlaceLocked(ctx, row.res, fresh, row.value.ExpiresAtUnix)
 			queue = append(queue, more...)
 			errs = errors.Join(errs, err)
-			// The entry took the fresh record's frame: the content digests
-			// spans taught it before go on that frame too, and those of the
-			// replaced frame when it has none (a restored entry).
-			t := row.res.taughtContent
-			if (t == nil || len(t.digests) == 0 && !t.from.ok()) && oldFrame.ok() {
-				t = row.res.taughtStateLocked()
-				t.from = oldFrame
-			}
-			if t != nil {
-				t.given = 0
-				t.frame++
-			}
-			c.queueTaughtContentLocked(row.res)
-			c.setExpiryLocked(row.res, row.value.ExpiresAtUnix)
+			row.res.expiresAtUnix = row.value.ExpiresAtUnix
+			c.landRunLocked(commit.prep, row)
 			// The old value's release runs after the lock; until it has,
 			// readers wait on the entry's attachment.
 			// A merge has no span of its own to target.
 			row.res.openAttachment(newAttachHolder(wcprof.CurrentOpID(ctx), nil))
 			replaced = append(replaced, mergeReplacement{res: row.res, old: old})
+		}
+	}
+	for _, row := range commit.rowsByEntry() {
+		if row.action.installs() {
+			c.indexLandedLocked(row)
 		}
 	}
 	commit.steps.done("values")
@@ -3305,11 +3071,8 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			c.incrementIncomingOwnershipLocked(ctx, dep)
 		}
 		res.dependencyOwnershipRevision++
-		if err := c.bindMergedFrameLocked(res, row.action == mergeReplace || row.action == mergeStore); err != nil {
+		if err := c.bindMergedFrameLocked(res, row.action == mergeReplace); err != nil {
 			errs = errors.Join(errs, err)
-		}
-		if row.body != nil {
-			c.installPreparedBodyLocked(res, row.body)
 		}
 	}
 	commit.steps.done("dependencies")
@@ -3323,12 +3086,11 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 	}
 	commit.steps.done("requirements")
 
-	// Identity, and the sender's holding.
-	c.applyMergedIdentitiesLocked(ctx, commit, &change)
+	// Identity, and the sender's holdings.
+	c.applyMergedIdentitiesLocked(ctx, commit)
 	commit.steps.done("identities")
 
-	// Retention: an engine's retention edge, or the Cloud's stored root,
-	// but for a root the caller left unretained (Unretained).
+	// Retention, but for a root the caller left unretained (Unretained).
 	for i, root := range commit.prep.bundle.Roots {
 		if commit.roots[i].Expired || commit.prep.unretained[root.Ordinal] {
 			continue
@@ -3337,7 +3099,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 	}
 	commit.steps.done("retention")
 
-	// Parts: an engine admits the incoming offers by what each target kept.
+	// Parts: the incoming offers are admitted by what each target kept.
 	released, err := c.applyMergedOffersLocked(ctx, commit)
 	queue = append(queue, released...)
 	errs = errors.Join(errs, err)
@@ -3354,27 +3116,18 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 			}
 		}
 	}
+	for _, row := range commit.rows {
+		if len(commit.newOffers[row.res]) > 0 {
+			c.completeLandedRunLocked(ctx, row.res)
+		}
+		// The row may have installed a run whose files aren't offered, a
+		// dependency on one, or the image's holding.
+		c.noteAwaitingLocked(row.res)
+	}
 	commit.steps.done("parts")
-	// A restore's commit holds every entry it lands on, before anything
-	// unowned is collected: a root it leaves unretained lives through the
-	// hold alone.
 	var held []*sharedResult
 	if commit.hold && errs == nil {
-		seen := map[*sharedResult]bool{}
-		hold := func(res *sharedResult) {
-			if res == nil || seen[res] || res.noValueLocked() {
-				return
-			}
-			seen[res] = true
-			c.incrementIncomingOwnershipLocked(ctx, res)
-			held = append(held, res)
-		}
-		for _, row := range commit.rows {
-			hold(row.res)
-		}
-		for _, res := range commit.heldAt {
-			hold(res)
-		}
+		held = c.holdMergedEntriesLocked(ctx, commit)
 	}
 	commit.steps.done("hold")
 	// An entry the merge created that nothing owns, such as a dependency
@@ -3389,8 +3142,6 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 	commit.steps.done("collect")
 
 	reply, parts := c.mergeReplyLocked(commit)
-	c.takeChangesLocked(&change)
-	reply.Change = change
 	if commit.hold {
 		reply.Release = c.releaseHeld(held)
 	}
@@ -3406,46 +3157,88 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 	return reply, parts, finish
 }
 
-// applyMergedIdentitiesLocked gives every row's entry the record's identity
-// and the sender's holding: on an engine its Cloud or image holding, on the
-// Cloud the sending engine's holding, adding to change. A held row teaches
-// its entry nothing but, on an engine, the sender's holding. Requires
-// egraphMu for writing.
-func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMergeCommit, change *RemoteChange) {
-	var cloudState *remoteCacheState
-	if c.blobBacked {
-		cloudState = c.remoteCacheLocked(commit.from)
+// holdMergedEntriesLocked holds every entry that commit lands on, once each, and
+// returns them. A restore's commit does so before anything unowned is collected: a
+// root it leaves unretained lives through the hold alone. Requires egraphMu for
+// writing.
+func (c *Cache) holdMergedEntriesLocked(ctx context.Context, commit *valueMergeCommit) []*sharedResult {
+	var held []*sharedResult
+	seen := map[*sharedResult]bool{}
+	hold := func(res *sharedResult) {
+		if res == nil || seen[res] {
+			return
+		}
+		seen[res] = true
+		c.incrementIncomingOwnershipLocked(ctx, res)
+		held = append(held, res)
 	}
+	for _, row := range commit.rows {
+		hold(row.res)
+	}
+	for _, res := range commit.heldAt {
+		hold(res)
+	}
+	return held
+}
+
+// teachMergedRowLocked gives the entry of row, a record of commit, the
+// identity of its record, and the value and term of the run a record it
+// installs brings. Requires egraphMu for writing.
+func (c *Cache) teachMergedRowLocked(ctx context.Context, row *mergeRow) {
+	frame := row.plan.frame
+	if row.action.installs() {
+		frame = row.res.loadResultCall()
+	}
+	taught := graphCall(row.key, frame.ExtraDigests, row.plan.self, row.inputs, row.plan.provenance, callCanDifferLocked(frame, row.res, nil))
+	if row.action.installs() {
+		taught.Own, taught.Value = true, row.v
+	}
+	c.teachGraphLocked(ctx, row.res, taught)
+}
+
+// rowsByEntry are the commit's rows in the order of their entries' numbers, once
+// each has its entry. The records' calls are answered in that order: where two
+// answer one call, the lowest numbered is first, and is the call's current entry.
+func (commit *valueMergeCommit) rowsByEntry() []*mergeRow {
+	rows := commit.rows
+	if byEntry := func(a, b *mergeRow) int { return cmp.Compare(a.res.id, b.res.id) }; !slices.IsSortedFunc(rows, byEntry) {
+		rows = slices.Clone(rows)
+		slices.SortStableFunc(rows, byEntry)
+	}
+	return rows
+}
+
+// applyMergedIdentitiesLocked gives every row's entry the record's identity,
+// and notes the sender's copy, as its Cloud or image holding. A held row teaches
+// its entry nothing but the sender's copy. Requires egraphMu for writing.
+func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMergeCommit) {
 	// A held row that merge only keeps teaches its entry nothing but the
 	// sender's holding, and what the calls that returned it read. Held rows of
-	// one recipe land on one entry, whose one holding takes the number of the
+	// one value land on one entry, whose one holding takes the number of the
 	// row noted last, so the rows go in the order of the bundle's closure, as
-	// the rows that merge decides do below.
+	// the rows that merge decides do below. Where both land on one entry,
+	// noteKeptHeldAfterRecordsLocked restores that order between them.
 	if commit.kept > 0 {
 		for _, id := range commit.prep.order {
 			if res := commit.keptHeldEntry(id); res != nil {
 				value := commit.prep.index[id]
 				c.takeReturnedReadsLocked(ctx, res, commit.prep.returned[id], value.ExpiresAtUnix, commit.now)
-				res.noteSenderCopyLocked(commit.from, value.SenderNumber, value.ExpiresAtUnix)
+				res.noteSenderCopyLocked(commit.from, value.Number, value.ExpiresAtUnix)
 				c.noteSavedEntryLocked(res.id)
 			}
 		}
 	}
-	for _, row := range commit.rows {
+	rows := commit.rowsByEntry()
+	for _, row := range rows {
 		// What the calls that returned the entry read is indexed for every
 		// row, held and unchanged ones too, as the calls are taught for every
 		// row: these records change while the entry's record doesn't.
 		c.takeReturnedReadsLocked(ctx, row.res, commit.prep.returned[row.ordinal], row.value.ExpiresAtUnix, commit.now)
 		if commit.prep.held[row.ordinal] {
 			// A held row teaches its entry nothing else: it is the entry's own
-			// value. On the Cloud, it teaches the sender's holding of it
-			// when the Cloud has none yet (mergeHeldSenderHoldingLocked).
-			if !c.blobBacked {
-				row.res.noteSenderCopyLocked(commit.from, row.value.SenderNumber, row.value.ExpiresAtUnix)
-				c.noteSavedEntryLocked(row.res.id)
-			} else {
-				c.mergeHeldSenderHoldingLocked(ctx, cloudState, commit, row, change)
-			}
+			// value.
+			row.res.noteSenderCopyLocked(commit.from, row.value.Number, row.value.ExpiresAtUnix)
+			c.noteSavedEntryLocked(row.res.id)
 			continue
 		}
 		if c.unchangedCloudRowLocked(commit, row) {
@@ -3457,45 +3250,39 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			row.unchanged = true
 			continue
 		}
-		frame := row.plan.frame
-		if row.action.installs() {
-			frame = row.res.loadResultCall()
-		}
-		// A kept record whose sender's holding is here already teaches its
-		// entry only what the holding didn't: counted, for the reply.
-		var mark identityMark
-		if c.blobBacked && row.action == mergeKeep {
-			if _, h := c.holdingLocked(HolderKey{Cache: commit.from, Number: row.value.SenderNumber}); h != nil {
-				row.keptWithHolding = true
-				mark = c.identityMarkLocked(row.res)
-			}
-		}
-		c.applyPreparedResultIdentityLocked(ctx, row.res, frame, row.plan.recipe, row.plan.self, row.plan.inputs, row.plan.provenance, row.plan.recipe)
-		if row.keptWithHolding {
-			row.keptTaught = c.identityMarkLocked(row.res) != mark
-		}
-		if !c.blobBacked {
-			// The entry's reads come before the note of the merge: they move
-			// the entry's transfer revision, which the note keeps.
-			if !row.expired && !row.keptExpired {
-				for _, read := range commit.prep.reads[row.ordinal] {
-					c.indexMergedReadLocked(ctx, row.res, read, true)
-				}
-			}
-			// The sender's entry stores the record: the Cloud's, with the
-			// record's expiry, or the engine image's.
-			row.res.noteSenderCopyLocked(commit.from, row.value.SenderNumber, row.value.ExpiresAtUnix)
-			c.noteSavedEntryLocked(row.res.id)
-			c.noteCloudMergeLocked(commit, row)
-			continue
-		}
-		c.mergeSenderHoldingLocked(ctx, cloudState, commit, row, change)
+		c.teachMergedRowLocked(ctx, row)
+		// The entry's reads come before the note of the merge: they move
+		// the entry's transfer revision, which the note keeps.
 		if !row.expired && !row.keptExpired {
-			c.keepMergedReadsLocked(row.res, commit.prep.reads[row.ordinal])
+			for _, read := range commit.prep.reads[row.ordinal] {
+				c.indexMergedReadLocked(ctx, row.res, read, true)
+			}
+		}
+		// The sender's entry stores the record: the Cloud's, with the
+		// record's expiry, or the engine image's.
+		row.res.noteSenderCopyLocked(commit.from, row.value.Number, row.value.ExpiresAtUnix)
+		// An expired record can be of an older run than a value that hasn't
+		// expired, so it says nothing of the value's operation. Nor does a
+		// record say anything of a value that this engine computed.
+		if row.value.Completed && !row.action.installs() && !row.expired && row.res.imported {
+			row.res.completeElsewhere()
+		}
+		c.noteSavedEntryLocked(row.res.id)
+		c.noteCloudMergeLocked(commit, row)
+	}
+	c.noteKeptHeldAfterRecordsLocked(commit)
+	// Unrun entries take the runs the records bring, and the records that
+	// haven't run take the runs their calls' entries hold.
+	for _, row := range rows {
+		if row.canDiffer && row.action.installs() {
+			c.joinRunsOfLocked(ctx, row.res)
 		}
 	}
-	// Whether each list of the inputs' digests is one class yet, by place.
+	// Whether each list of the inputs' digests is one class yet, by place. Each
+	// class stays until the calls that take it are told of.
 	joined := make([]bool, len(commit.prep.bundle.InputDigests))
+	var pins []egraph.PinID
+	defer func() { c.unpinLocked(pins...) }()
 	for _, merged := range commit.prep.calls {
 		res, value, ok := c.mergedCallValueLocked(commit, merged)
 		if !ok {
@@ -3515,7 +3302,7 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		for _, place := range merged.inputs {
 			if !joined[place-1] {
 				joined[place-1] = true
-				c.classForDigestsLocked(ctx, commit.prep.bundle.InputDigests[place-1])
+				pins = append(pins, c.pinEqualDigestsLocked(ctx, commit.prep.bundle.InputDigests[place-1]))
 			}
 		}
 		c.teachCallIdentityLocked(ctx, res, merged.id)
@@ -3544,8 +3331,8 @@ func (c *Cache) takeReturnedReadsLocked(ctx context.Context, res *sharedResult, 
 // call returns an existing entry, the entry takes the earliest expiry of its
 // calls, though the entry was here before. Requires egraphMu for writing.
 func (c *Cache) takeMergedExpiryLocked(res *sharedResult, expiresAtUnix int64) {
-	c.setExpiryLocked(res, mergeSharedResultExpiryUnix(res.expiresAtUnix, expiresAtUnix))
-	c.markEntryClassLocked(res.id, StampMergeExpiry)
+	res.expiresAtUnix = mergeSharedResultExpiryUnix(res.expiresAtUnix, expiresAtUnix)
+	c.noteSavedEntryLocked(res.id)
 }
 
 // mergedCallValueLocked returns the entry merged's value lands on, the one the
@@ -3560,83 +3347,82 @@ func (c *Cache) mergedCallValueLocked(commit *valueMergeCommit, merged mergedCal
 	return res, commit.prep.index[merged.value], res != nil
 }
 
-// unchangedCloudRowLocked reports whether row, a record of the Cloud's an
-// engine keeps on an entry it has, would teach the entry nothing again: the
-// entry's Cloud holding is the row's Cloud entry, storing a record at the
-// row's expiry, and the engine last merged it from the same start of the
-// same Cloud cache at the change stamp the row carries (cloudMergeNote),
-// with the entry's own transfer
+// unchangedCloudRowLocked reports whether row, a record of the Cloud's kept on
+// an entry the engine has, would teach the entry nothing again: the entry's
+// Cloud holding is the row's Cloud entry, storing a record at the row's expiry,
+// and the engine last merged it from the same start of the Cloud's store at the
+// change stamp the row carries (cloudMergeNote), with the entry's own transfer
 // revision unchanged since, so that neither side changed what the record
 // teaches; and neither the row nor the value it lands on has expired. A
 // pruned entry isn't kept, a replaced or re-run one has moved its revision,
 // and a Cloud change has moved the stamp: each takes the commit's whole path.
 // Requires egraphMu.
 func (c *Cache) unchangedCloudRowLocked(commit *valueMergeCommit, row *mergeRow) bool {
-	if c.blobBacked || c.testNoUnchangedRows || commit.from != cloudCacheID || row.action != mergeKeep || row.expired || row.keptExpired {
+	if c.testNoUnchangedRows || commit.from != cloudCacheID || row.action != mergeKeep || row.expired || row.keptExpired {
 		return false
 	}
-	key, h := row.res.cloudHoldingLocked()
-	if h == nil {
+	h := row.res.cloudHoldingLocked()
+	if h == nil || h.merged == nil || h.number != row.value.Number || h.unstored || h.expiresAtUnix != row.value.ExpiresAtUnix {
 		return false
 	}
-	note := h.cloudMergeLocked()
-	if note == nil || key.Number != row.value.SenderNumber || h.is(heldUnstored) || h.expiresAtUnix != row.value.ExpiresAtUnix {
-		return false
-	}
-	return commit.prep.bundle.SenderCache != "" && note.cache == commit.prep.bundle.SenderCache && note.stamp == row.value.SenderStamp && note.revision == row.res.transferRevision
+	note := h.merged
+	return commit.prep.bundle.Store != "" && note.cache == commit.prep.bundle.Store && note.stamp == row.value.Stamp && note.revision == row.res.transferRevision
 }
 
-// noteCloudMergeLocked records, on an engine, what row merged of its Cloud
-// entry onto the entry's Cloud holding (cloudMergeNote), once its identity
-// and the Cloud's copy are taught. Requires egraphMu for writing.
+// noteCloudMergeLocked records what row merged of its Cloud entry onto the
+// entry's Cloud holding (cloudMergeNote), once its identity and the Cloud's copy
+// are taught. Requires egraphMu for writing.
 func (c *Cache) noteCloudMergeLocked(commit *valueMergeCommit, row *mergeRow) {
 	if commit.from != cloudCacheID {
 		return
 	}
-	key, h := row.res.cloudHoldingLocked()
-	if h == nil || key.Number != row.value.SenderNumber {
+	h := row.res.cloudHoldingLocked()
+	if h == nil || h.number != row.value.Number {
 		return
 	}
-	if commit.prep.bundle.SenderCache == "" {
-		// A Cloud cache with no identity: its stamps compare with none.
-		h.setCloudMergeLocked(nil)
+	if commit.prep.bundle.Store == "" {
+		// The bundle names no store: its stamps compare with none.
+		h.merged = nil
 		return
 	}
-	h.setCloudMergeLocked(&cloudMergeNote{cache: commit.prep.bundle.SenderCache, stamp: row.value.SenderStamp, revision: row.res.transferRevision})
+	h.merged = &cloudMergeNote{cache: commit.prep.bundle.Store, stamp: row.value.Stamp, revision: row.res.transferRevision}
 }
 
-// identityMark is what teaching an entry its identity can change, read
-// before and after: the cache's unions of classes and terms made, and the
-// entry's terms, digests and its classes' extra digests. Teaching that
-// leaves it equal taught the entry nothing.
-type identityMark struct {
-	unions          uint64
-	nextTerm        egraphTermID
-	terms, postings int
-	extras          int
-}
+// A call that returns an existing entry, such as a module function returning
+// a container its body built, makes no entry of its own: the cache that runs
+// it teaches the entry the call's recipe digest and term
+// (indexWaitResultInEgraphLocked). A record carries only its entry's own call,
+// so another engine that gets the entry wouldn't know the call returned it.
+//
+// The remote cache learns the call from its span, keeps it on the entry, and
+// sends it with the entry, naming the call's inputs by digests of their classes
+// (TransferredCall). The receiving engine teaches the entry the call
+// (teachCallIdentityLocked), as its own cache would have when the call
+// completed. It knows the call's inputs by their digests alone: a call brings no
+// record of an input.
 
-// identityMarkLocked reads res's identity mark. Requires egraphMu.
-func (c *Cache) identityMarkLocked(res *sharedResult) identityMark {
-	mark := identityMark{unions: c.egraphUnions, nextTerm: c.nextEgraphTermID, terms: c.resultTerms.Size(res.id), postings: len(c.resultIndexedDigests[res.id])}
-	for id := range c.resultOutputEqClasses.All(res.id) {
-		mark.extras += len(c.eqClassExtraDigests[c.eqClassRootLocked(id)])
-	}
-	return mark
+// callIdentity is the identity a cache gives a call that returned an
+// existing entry: the call's K, and its structural term's self
+// digest and input digests, as indexWaitResultInEgraphLocked derives them
+// from the call's frame when it completes.
+type callIdentity struct {
+	key    digest.Digest
+	self   digest.Digest
+	inputs []digest.Digest
+	extras []call.ExtraDigest
 }
 
 // teachCallIdentityLocked teaches res a call that returned it, as
-// indexWaitResultInEgraphLocked does when the call completes: the call's
-// recipe digest joins res's class, and the call's term, over its inputs'
-// classes, outputs that class. The call's inputs are known by digest only.
+// indexWaitResultInEgraphLocked does when the call completes: the call's K
+// finds res, and the call's term, over its inputs' classes, outputs res's class.
+// The call's inputs are known by digest only. Nothing says whether the call can
+// give another value each time it runs, whatever the step that made res does: a
+// module function can return a directory that follows from the text the function
+// made up. So it is taken as a call that can, and joins res with nothing that
+// another run of it returned.
 // Requires egraphMu for writing.
 func (c *Cache) teachCallIdentityLocked(ctx context.Context, res *sharedResult, id callIdentity) {
-	provenance := make([]egraphInputProvenanceKind, len(id.inputs))
-	for i := range provenance {
-		provenance[i] = egraphInputProvenanceKindDigest
-	}
-	frame := &ResultCall{Kind: ResultCallKindField, Field: id.field, ExtraDigests: id.extras}
-	c.applyPreparedResultIdentityLocked(ctx, res, frame, id.recipe, id.self, id.inputs, provenance, id.recipe)
+	c.teachGraphLocked(ctx, res, graphCall(id.key, id.extras, id.self, id.inputs, nil, true))
 }
 
 // mergeReplacement is a replacement in place that a merge made, for the work
@@ -3646,54 +3432,50 @@ type mergeReplacement struct {
 	old replacedValue
 }
 
+// completeElsewhere notes that the operation of res's value has completed
+// (completedElsewhere).
+func (res *sharedResult) completeElsewhere() {
+	res.payloadMu.Lock()
+	defer res.payloadMu.Unlock()
+	res.completedElsewhere = true
+}
+
 // installMergedRecordLocked gives res the row's relocated record as its
-// value: stored and not decoded, from the merge of origin, nil on the Cloud.
-// res is a new entry, an entry with no value, or the fresh value of a
-// replacement. Requires egraphMu for writing.
+// value: stored and not decoded, from the merge of origin. res is a new entry,
+// or the fresh value of a replacement. Requires egraphMu for writing.
 func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, origin *mergeOrigin) {
 	rec := row.rec
-	before := c.holderBeforeLocked(res)
-	// On the Cloud, the stored record names the row's run, which goes with
-	// it, and whether that run ran its step as far as the Cloud knows yet.
-	res.run, res.runRan = nil, runNotRan
-	// A record whose run isn't known names none (mergeRunLocked).
-	if c.blobBacked && row.run != (RunName{}) {
-		run := row.run
-		res.run, res.runRan = &run, row.runRan
+	// The entry keeps the run a record of a step that can differ names, which
+	// its own records name in turn.
+	res.run, res.runOfImage = nil, false
+	if row.canDiffer && row.value.Run != nil {
+		run := *row.value.Run
+		res.run, res.runOfImage = &run, row.runOfImage
+	}
+	// The entry's V is what the merge landed it by (cache_merge_landing.go).
+	if row.v == row.recipe {
+		res.setValue("")
+	} else {
+		res.setValue(row.v)
 	}
 	// The record's own parts and offers decide its value's sources now.
 	res.unavailableParts = nil
 	res.merged = origin
-	c.setStoredRecordBytesLocked(res, row.recordBytes)
 	res.expiresAtUnix = row.value.ExpiresAtUnix
 	// A capture reads these with the value (loadPayloadState).
 	res.payloadMu.Lock()
-	res.imported = true
+	res.imported, res.completedElsewhere = true, row.value.Completed
 	res.sessionResourceHandle = rec.Envelope.SessionResourceHandle
 	res.boundSession = rec.Envelope.BoundSession
 	res.payloadMu.Unlock()
 	res.description = row.plan.description
 	res.recordType = row.plan.recordType
-	// The frame's recipe is the one the merge derived as it prepared the
-	// record, which it lands the record by. The relocated frame is a copy
+	// The frame's recipe is the one the merge derived over the entries the
+	// record's inputs landed on (recipeOf). The relocated frame is a copy
 	// without it, and deriving it again reads each input's entry under
-	// egraphMu: on the Cloud an input's frame is held in its stored body,
-	// and the body worker derives the recipe of every frame it compresses.
-	rec.Call.knowRecipeDigest(row.plan.recipe)
+	// egraphMu.
+	rec.Call.knowRecipeDigest(row.recipe)
 	c.storeResultCallLocked(res, rec.Call)
-	// The record's frame has taken none of the content digests spans taught
-	// the entry before it arrived (an entry known only through holdings,
-	// say): they go on it too. A prune took those taught for the value it
-	// dropped (dropValueLocked).
-	if res.taughtDropped {
-		res.taughtDropped = false
-		c.taughtContentRefilled.Add(1)
-	}
-	if t := res.taughtContent; t != nil {
-		t.given = 0
-		t.frame++
-	}
-	c.queueTaughtContentLocked(res)
 	res.payloadMu.Lock()
 	res.isObject = rec.Envelope.Kind == persistedResultKindObject
 	res.hasValue = false
@@ -3704,66 +3486,41 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	rec.Envelope.PendingOffers = nil
 	res.persistedEnvelope = &rec.Envelope
 	res.firstUse = row.firstUse
-	// The body worker compresses it after the merge (queueStoredBodies). Its
-	// parts are its preparation's, on the Cloud.
-	res.stored = nil
-	res.partFacts = row.parts
 	res.payloadRevision++
 	c.setResultPayloadBytesLocked(res, persistedEnvelopePayloadBytes(&rec.Envelope))
 	if res.createdAtUnixNano == 0 {
 		res.createdAtUnixNano = time.Now().UnixNano()
 	}
 	res.payloadMu.Unlock()
-	if c.blobBacked {
-		// On the Cloud, an export that stores a value uses it.
-		touchSharedResultLastUsed(res, time.Now().UnixNano())
-	}
 	res.transferRevision++
 	if c.resultsByID[res.id] == res {
-		c.markEntryClassLocked(res.id, StampMergeInstall)
-		c.holderChangedLocked(res, before)
+		c.noteSavedEntryLocked(res.id)
 	}
-	c.poolSettleLocked(res)
 }
 
-// mergeSenderHoldingLocked records, on the Cloud, the sending engine's holding
-// of the row's entry: created if absent, with its dependencies from the
-// record's, named by the sender's numbers, at the record's replacement count.
-// An export reports no parts and no expiry; the sender's rows do. Requires
-// egraphMu for writing.
-func (c *Cache) mergeSenderHoldingLocked(ctx context.Context, state *remoteCacheState, commit *valueMergeCommit, row *mergeRow, change *RemoteChange) {
-	key := HolderKey{Cache: commit.from, Number: row.value.SenderNumber}
-	entry, h := c.holdingLocked(key)
-	if h == nil {
-		entry, h = c.newHoldingLocked(ctx, state, key, RemoteHolding{Recipe: row.plan.recipe, Field: handleString(row.res.description)})
-		change.Candidates = append(change.Candidates, key)
-	}
-	deps := make([]uint64, 0, len(row.value.DependencyIDs))
-	for _, dep := range row.value.DependencyIDs {
-		deps = append(deps, commit.prep.index[dep].SenderNumber)
-	}
-	candidates := c.applyHeldValueStateLocked(ctx, state, key, entry, h, HeldValueState{Replacements: row.value.SenderReplacements, Deps: deps}, nil, nil)
-	change.Candidates = append(change.Candidates, candidates...)
-}
-
-// mergeHeldSenderHoldingLocked records, on the Cloud, the sending engine's
-// holding of a held row's entry when the Cloud has none: an engine sends a
-// row the Cloud has from another engine as a held row, often before its
-// telemetry names the row, and the rows above it name it as a dependency.
-// The holding starts at the row's replacement count with no dependencies:
-// the row carries none, and the engine's telemetry adds them, as it does
-// for any holding. A holding the Cloud has already is left as it is: a held
-// row with no dependencies has nothing to add to it. Requires egraphMu for
-// writing.
-func (c *Cache) mergeHeldSenderHoldingLocked(ctx context.Context, state *remoteCacheState, commit *valueMergeCommit, row *mergeRow, change *RemoteChange) {
-	key := HolderKey{Cache: commit.from, Number: row.value.SenderNumber}
-	if _, h := c.holdingLocked(key); h != nil {
+// noteKeptHeldAfterRecordsLocked notes again the sender's copy of a held row
+// merge only keeps that is, in the bundle's closure, the last row of an entry
+// that records land on too: theirs are noted after all the kept rows'.
+// Requires egraphMu for writing.
+func (c *Cache) noteKeptHeldAfterRecordsLocked(commit *valueMergeCommit) {
+	if commit.kept == 0 || len(commit.rows) == 0 {
 		return
 	}
-	entry, h := c.newHoldingLocked(ctx, state, key, RemoteHolding{Recipe: row.plan.recipe, Field: handleString(row.res.description)})
-	change.Candidates = append(change.Candidates, key)
-	candidates := c.applyHeldValueStateLocked(ctx, state, key, entry, h, HeldValueState{Replacements: row.value.SenderReplacements}, nil, nil)
-	change.Candidates = append(change.Candidates, candidates...)
+	// The entries whose last row is still to be found: going through the
+	// closure backwards meets it first.
+	landed := make(map[*sharedResult]bool, len(commit.rows))
+	for _, row := range commit.rows {
+		landed[row.res] = true
+	}
+	for _, id := range slices.Backward(commit.prep.order) {
+		if row := commit.byOrdinal[id]; row != nil {
+			delete(landed, row.res)
+		} else if res := commit.keptHeldEntry(id); res != nil && landed[res] {
+			delete(landed, res)
+			value := commit.prep.index[id]
+			res.noteSenderCopyLocked(commit.from, value.Number, value.ExpiresAtUnix)
+		}
+	}
 }
 
 // selectMergedOffersLocked decides, before anything changes, which offers
@@ -3899,7 +3656,9 @@ func (c *Cache) applyMergedOffersLocked(ctx context.Context, commit *valueMergeC
 				continue
 			}
 			offer.held.Owner = owner.record
-			if err := c.attachPartOfferLocked(res, commit.from, offer.held.Address, &partOffer{layeredOffer: offer, owner: owner}); err != nil {
+			freed, err := c.attachPartOfferLocked(ctx, res, commit.from, offer.held.Address, &partOffer{layeredOffer: offer, owner: owner})
+			queue = append(queue, freed...)
+			if err != nil {
 				more, releaseErr := c.releaseOfferOwnerLocked(ctx, owner)
 				queue = append(queue, more...)
 				errs = errors.Join(errs, err, releaseErr)
@@ -3924,25 +3683,35 @@ func (c *Cache) mergedCompletePartKeysLocked(commit *valueMergeCommit, res *shar
 	return commit.prep.completeParts[row.ordinal]
 }
 
-// memoRecordCompletePartKeys returns the part keys record proves complete: the
-// part probe's LocalComplete over it, sorted, or none if the record doesn't
-// describe its parts.
-func memoRecordCompletePartKeys(record PersistedRecord, memos payloadMemos) []string {
+// memoRecordPartKeys returns the part keys record proves complete: the part
+// probe's LocalComplete over it, sorted, or none if the record doesn't describe
+// its parts. copied are the keys of the parts that record's step doesn't make, and
+// only copies (PartProbe.Copies).
+func memoRecordPartKeys(record PersistedRecord, memos payloadMemos) (complete []string, copied map[string]bool) {
 	probes, err := describeMemoPartRecord(record, memos)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	var keys []string
 	for _, probe := range probes {
-		if !probe.LocalComplete {
+		if !probe.LocalComplete && !probe.Copies {
 			continue
 		}
-		if key, err := partAddressKey(probe.Descriptor.Address); err == nil {
-			keys = append(keys, key)
+		key, err := partAddressKey(probe.Descriptor.Address)
+		if err != nil {
+			continue
+		}
+		if probe.LocalComplete {
+			complete = append(complete, key)
+		}
+		if probe.Copies {
+			if copied == nil {
+				copied = map[string]bool{}
+			}
+			copied[key] = true
 		}
 	}
-	slices.Sort(keys)
-	return slices.Compact(keys)
+	slices.Sort(complete)
+	return slices.Compact(complete), copied
 }
 
 // completePartKeysLocked returns res's complete parts as far as they are known
@@ -3978,33 +3747,15 @@ func completePartKeysCoverageLocked(res *sharedResult) ([]string, bool) {
 }
 
 // failMergedEntryLocked takes back an entry whose merged value met an
-// invariant violation. An engine entry leaves the recipe index and loses its
+// invariant violation. The entry leaves the recipe index and loses its
 // retention edge, as a failed replacement does, and is collected once nothing
-// owns it: an engine entry with no value would read as a cached nil result.
-// A Cloud entry goes back to no value and keeps its holdings. Requires
+// owns it: an entry with no value would read as a cached nil result. Requires
 // egraphMu for writing.
 func (c *Cache) failMergedEntryLocked(ctx context.Context, res *sharedResult, queue collectionQueue) collectionQueue {
-	if c.blobBacked {
-		before := c.holderBeforeLocked(res)
-		c.markEntryClassLocked(res.id, StampMergeFailed)
-		c.setStoredRecordBytesLocked(res, 0)
-		res.storedTransfer.Store(nil)
-		res.payloadMu.Lock()
-		res.persistedEnvelope = nil
-		res.stored = nil
-		res.hasValue = false
-		res.payloadRevision++
-		res.payloadMu.Unlock()
-		c.setResultPayloadBytesLocked(res, 0)
-		c.poolSettleLocked(res)
-		c.holderChangedLocked(res, before)
-		return queue
-	}
 	c.unindexRecipesLocked(res)
 	if _, retained := c.persistedEdgesByResult[res.id]; retained {
 		deleteCounted(c.persistedEdgesByResult, res.id, &c.graphSlack.persistedEdgesByResult)
 		c.noteSavedEntryLocked(res.id)
-		c.poolRootLocked(res, -1)
 		queue, _ = c.decrementIncomingOwnershipLocked(ctx, res, queue)
 	}
 	return append(queue, res)
@@ -4020,8 +3771,6 @@ func (c *Cache) finishMergedReplacement(ctx context.Context, r mergeReplacement)
 		c.lockGraphForCtx(ctx, workMerge)
 		queue := c.failMergedEntryLocked(ctx, r.res, nil)
 		releases, collectErr := c.collectUnownedResultsLocked(ctx, queue)
-		// This write hands back no marks: the entry taken back is stamped now.
-		c.stampPendingLocked()
 		c.egraphMu.Unlock()
 		err = errors.Join(err, collectErr, runOnReleaseFuncs(ctx, releases))
 	}
@@ -4029,16 +3778,24 @@ func (c *Cache) finishMergedReplacement(ctx context.Context, r mergeReplacement)
 	if r.res.endAttachment(err) {
 		c.busyEnded(r.res.id)
 	}
+	if err == nil {
+		// The old value's state is gone and the new one is attached: the
+		// entry can take the run its record brought, and give it.
+		c.lockGraphForCtx(ctx, workMerge)
+		c.completeLandedRunLocked(ctx, r.res)
+		c.joinRunsOfLocked(ctx, r.res)
+
+		c.egraphMu.Unlock()
+	}
 	return err
 }
 
 // bindMergedFrameLocked binds the references of the frame a merge installed
 // on res to the entries they name. published says whether res was in the
-// cache before the merge: an entry that took a record, or whose value the
-// merge replaced in place. Such an entry's frame is already published, and on
-// the Cloud a capture outside egraphMu, a prepared merge's warming, can be
-// cloning it: the references are bound on a copy, which then replaces it.
-// Requires egraphMu for writing.
+// cache before the merge: an entry whose value the merge replaced in place.
+// Such an entry's frame is already published, and a capture outside egraphMu, a
+// prepared merge's warming, can be cloning it: the references are bound on a
+// copy, which then replaces it. Requires egraphMu for writing.
 func (c *Cache) bindMergedFrameLocked(res *sharedResult, published bool) error {
 	frame := res.loadResultCall()
 	if published && frame != nil {
@@ -4071,10 +3828,9 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 	var parts []mergeReplyParts
 	if rows := len(commit.rows) + commit.kept; rows > 0 {
 		reply.Values = make([]MergedValue, 0, rows)
-		if !c.blobBacked {
-			parts = make([]mergeReplyParts, 0, rows)
-		}
+		parts = make([]mergeReplyParts, 0, rows)
 	}
+	unbound, others := map[sharedResultID]bool{}, map[uint64]bool{}
 	add := func(row *TransferredValue, res *sharedResult, stored bool) {
 		if c.resultsByID[res.id] != res {
 			// The commit's collection removed an entry the merge created
@@ -4088,20 +3844,23 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 				value.Deps = append(value.Deps, uint64(dep))
 			}
 		}
-		// A blob-backed cache, the Cloud's, holds no local completion or
-		// offer of a part (SetStoredPart keeps its parts), and its merge's
-		// caller, the remote cache service, reads none from the reply.
-		if !c.blobBacked {
-			read := mergeReplyParts{complete: c.mergedCompletePartKeysLocked(commit, res)}
-			for key := range res.partOffersLocked() {
-				read.offered = append(read.offered, key)
-			}
-			parts = append(parts, read)
+		// Where the commit had an entry take a run, the steps above it are named
+		// again once renamed (nameAdopted).
+		value.Name = c.nameLocked(res, unbound)
+		value.Held = row.Held != nil
+		if commit.otherValue(row, value.Name, others) {
+			others[uint64(row.Ordinal)] = true
+			value.setOtherLocked(res)
 		}
+		read := mergeReplyParts{complete: c.mergedCompletePartKeysLocked(commit, res)}
+		for key := range res.partOffersLocked() {
+			read.offered = append(read.offered, key)
+		}
+		parts = append(parts, read)
 		reply.Values = append(reply.Values, value)
 	}
 	stored := func(row *mergeRow) bool {
-		return row.value.Held == "" && (row.action == mergeCreate || row.action == mergeStore || row.action == mergeReplace || row.action == mergeRetire)
+		return row.value.Held == nil && row.action.installs()
 	}
 	if commit.kept == 0 {
 		for _, row := range commit.rows {
@@ -4140,6 +3899,33 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 	return reply, parts
 }
 
+// otherValue reports whether the target of row, which name calls, may not hold
+// the value of row's record (MergedValue.Other). others are the ordinals of
+// the rows below it that are reported so.
+func (commit *valueMergeCommit) otherValue(row *TransferredValue, name RowName, others map[uint64]bool) bool {
+	switch {
+	case row.Held != nil:
+		return commit.prep.heldOther[uint64(row.Ordinal)]
+	case name.Unbound || name.Mixed:
+		return true
+	}
+	if merged := commit.byOrdinal[uint64(row.Ordinal)]; merged != nil && merged.canDiffer {
+		return row.Run == nil || name.Value != merged.plan.runValue
+	}
+	return slices.ContainsFunc(row.Deps, func(dep TransferOrdinal) bool {
+		return others[uint64(dep)] || commit.prep.heldOther[uint64(dep)]
+	})
+}
+
+// setOtherLocked marks value, which res is the target of, as reported to hold
+// another value than its record's may be. Requires egraphMu.
+func (value *MergedValue) setOtherLocked(res *sharedResult) {
+	value.Other, value.V = true, ""
+	if !value.Name.Unbound {
+		value.V = namedValueDigest(res)
+	}
+}
+
 // mergeReplyParts are a reply value's part keys as its commit read them under
 // egraphMu: the parts its entry has complete, and the parts it is offered.
 type mergeReplyParts struct {
@@ -4168,8 +3954,7 @@ func (c *Cache) finishMergeReply(reply *MergeReply, parts []mergeReplyParts) {
 			value.Parts = appendPartAddress(value.Parts, key)
 		}
 		offered := slices.DeleteFunc(read.offered, func(key string) bool { return complete[key] })
-		// A part's key is its address's encoding (partAddressKey), so keys
-		// sort as their addresses do (comparePartAddresses).
+		// A part's key is its address's encoding (partAddressKey).
 		slices.Sort(offered)
 		for _, key := range offered {
 			value.OfferedParts = appendPartAddress(value.OfferedParts, key)
@@ -4185,28 +3970,13 @@ func appendPartAddress(addresses []PersistedPartAddress, key string) []Persisted
 	return append(addresses, address)
 }
 
-func comparePartAddresses(a, b PersistedPartAddress) int {
-	ka, _ := partAddressKey(a)
-	kb, _ := partAddressKey(b)
-	switch {
-	case ka < kb:
-		return -1
-	case ka > kb:
-		return 1
-	}
-	return 0
-}
-
-// markUnprepared marks, on an engine, each record whose value carries its
-// parts (TransferredValue.Parts) unprepared, with the complete parts it
-// carries (valueMergePrep.unprepared). A blob-backed cache marks none.
-func (prep *valueMergePrep) markUnprepared(c *Cache) {
-	if c.blobBacked {
-		return
-	}
-	for i := range prep.bundle.Values {
-		row := &prep.bundle.Values[i]
-		if row.Parts == nil || row.Held != "" {
+// markUnprepared marks each record whose value carries its parts
+// (TransferredValue.Parts) unprepared, with the complete parts it carries
+// (valueMergePrep.unprepared).
+func (prep *valueMergePrep) markUnprepared() {
+	for i := range prep.bundle.Rows {
+		row := &prep.bundle.Rows[i]
+		if row.Parts == nil || row.Held != nil {
 			continue
 		}
 		if prep.unprepared == nil {
@@ -4214,23 +3984,21 @@ func (prep *valueMergePrep) markUnprepared(c *Cache) {
 		}
 		prep.unprepared[uint64(row.Ordinal)] = true
 		prep.completeParts[uint64(row.Ordinal)] = partAddressKeys(row.Parts.Complete)
+		prep.landed[uint64(row.Ordinal)] = carriedLandedParts(row)
 	}
 }
 
-// carriedDeclaredParts returns, on an engine, the parts each row of bundle
-// declares, for the rows whose values carry their parts
+// carriedDeclaredParts returns the parts each row of bundle declares, for the
+// rows whose values carry their parts
 // (TransferredValue.Parts): the bundle's outputs are checked against those,
 // without mapping them from the payloads. A row whose carried part has no
 // valid address is left out, and checked by mapping its payload, which
-// refuses the address as a merge always has. Nil on a blob-backed cache, or
-// for a bundle whose values carry none.
-func carriedDeclaredParts(c *Cache, bundle ValueBundle) map[uint64][]declaredPart {
-	if c.blobBacked {
-		return nil
-	}
+// refuses the address as a merge always has. Nil for a bundle whose values carry
+// none.
+func carriedDeclaredParts(bundle ValueBundle) map[uint64][]declaredPart {
 	var declared map[uint64][]declaredPart
-	for _, value := range bundle.Values {
-		if value.Parts == nil || value.Held != "" {
+	for _, value := range bundle.Rows {
+		if value.Parts == nil || value.Held != nil {
 			continue
 		}
 		parts, ok := carriedDeclared(value.Parts.Declared)

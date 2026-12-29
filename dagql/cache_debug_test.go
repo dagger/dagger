@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
 )
@@ -314,7 +315,7 @@ func TestDebugCacheSnapshotReportsMergedParts(t *testing.T) {
 		t.Parallel()
 		bundle := mergeTestOffered(t, "root")
 		ctx, c, _ := transferTestCache(t)
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 
 		entry := debugSnapshotEntry(t, c, reply.Imported()[0].ResultID)
@@ -322,7 +323,7 @@ func TestDebugCacheSnapshotReportsMergedParts(t *testing.T) {
 		assert.DeepEqual(t, []string{snapshotKey}, entry.OfferedParts)
 		assert.Assert(t, !slices.Contains(entry.CompleteParts, snapshotKey), "an offered part is not complete")
 		assert.Assert(t, !entry.CompletePartsPartial)
-		assert.DeepEqual(t, &CacheDebugCloudHolding{Number: bundle.Values[0].SenderNumber, Stored: true, ExpiresAtUnix: bundle.Values[0].ExpiresAtUnix}, entry.CloudHolding)
+		assert.DeepEqual(t, &CacheDebugCloudHolding{Number: protocoltest.Number(bundle.Rows[0].Number), Stored: true, ExpiresAtUnix: bundle.Rows[0].ExpiresAtUnix}, entry.CloudHolding)
 	})
 
 	t.Run("complete", func(t *testing.T) {
@@ -334,7 +335,7 @@ func TestDebugCacheSnapshotReportsMergedParts(t *testing.T) {
 		bundle := exportTestBundle(t, actx, a, persistedListTestResult(t, actx, a, asrv, "eager", value))
 		ctx, c, _ := statePartCache(t, filepath.Join(t.TempDir(), "b.db"))
 		t.Cleanup(func() { assert.NilError(t, c.CloseDiscardingPersistence()) })
-		reply, err := c.MergeValues(ctx, cloudCacheID, bundle)
+		reply, err := c.MergeValues(ctx, cloudCacheID, protocoltest.Download(bundle))
 		assert.NilError(t, err)
 
 		entry := debugSnapshotEntry(t, c, reply.Imported()[0].ResultID)
@@ -343,6 +344,6 @@ func TestDebugCacheSnapshotReportsMergedParts(t *testing.T) {
 		assert.Assert(t, !entry.CompletePartsPartial)
 		assert.Equal(t, 0, len(entry.OfferedParts))
 		assert.Assert(t, entry.CloudHolding != nil)
-		assert.Equal(t, bundle.Values[0].SenderNumber, entry.CloudHolding.Number)
+		assert.Equal(t, protocoltest.Number(bundle.Rows[0].Number), entry.CloudHolding.Number)
 	})
 }

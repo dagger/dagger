@@ -1,13 +1,16 @@
 package dagql
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
@@ -45,7 +48,7 @@ func (f *exhaustionFixture) attachImage(t *testing.T, row AnyResult, offer Persi
 	row.cacheSharedResult().noteImageCopyLocked(1)
 	owner, err := f.cache.newOfferOwnerLocked(f.ctx, offer.Owner)
 	if err == nil {
-		err = f.cache.attachPartOfferLocked(row.cacheSharedResult(), imageCacheID, offer.Address, &partOffer{layeredOffer: f.cache.storedLayers.hold(offer), owner: owner})
+		_, err = f.cache.attachPartOfferLocked(f.ctx, row.cacheSharedResult(), imageCacheID, offer.Address, &partOffer{layeredOffer: f.cache.storedLayers.hold(offer), owner: owner})
 	}
 	f.cache.egraphMu.Unlock()
 	require.NoError(t, err)
@@ -67,8 +70,8 @@ func TestImageOfferInstallsFromTheImage(t *testing.T) {
 	require.Positive(t, installs[0].int(t, "bytes"), "the install read the layers from the image")
 	require.Zero(t, f.cache.PartPrefetchCounts().Demand, "reading the image downloads nothing")
 	f.cache.egraphMu.RLock()
-	_, cloud := f.receiver.cacheSharedResult().cloudHoldingLocked()
-	_, image := f.receiver.cacheSharedResult().imageHoldingLocked()
+	cloud := f.receiver.cacheSharedResult().cloudHoldingLocked()
+	image := f.receiver.cacheSharedResult().imageHoldingLocked()
 	f.cache.egraphMu.RUnlock()
 	require.Nil(t, cloud, "no Cloud holding")
 	require.NotNil(t, image, "the image holds the entry")
@@ -139,18 +142,16 @@ func TestMergeValuesFromTheImage(t *testing.T) {
 	require.True(t, reply.Roots[0].Retained)
 	b.egraphMu.RLock()
 	row := b.resultsByID[sharedResultID(reply.Imported()[0].ResultID)]
-	_, cloud := row.cloudHoldingLocked()
-	_, image := row.imageHoldingLocked()
+	cloud := row.cloudHoldingLocked()
+	image := row.imageHoldingLocked()
 	offers := len(row.testPartOffers())
 	saved, savedErr := row.pendingOffersLocked()
-	noValue := row.noValueLocked()
 	b.egraphMu.RUnlock()
 	require.Nil(t, cloud, "no Cloud holding")
 	require.NotNil(t, image, "an image holding")
 	require.Equal(t, 1, offers, "the image's offer")
 	require.NoError(t, savedErr)
 	require.Empty(t, saved, "the image's offers aren't saved")
-	require.False(t, noValue, "the image holding owns nothing and leaves the record its value")
 	require.True(t, b.FromImage(Result[Typed]{shared: row}))
 }
 
@@ -171,7 +172,7 @@ func TestMergeValuesChecksTheSendersAddresses(t *testing.T) {
 		bundle := mergeTestImageOffered(t, "root", imageTestLayerOffer(ImageBlobAddress))
 		bundle.Addresses = map[digest.Digest]BlobAddress{digest.FromString("x"): ImageBlobAddress(digest.FromString("x"))}
 		ctx, b, _ := transferTestCache(t)
-		_, err := b.MergeValues(ctx, CloudCacheID, bundle)
+		_, err := b.MergeValues(ctx, CloudCacheID, protocoltest.Download(bundle))
 		require.ErrorContains(t, err, "in the engine image")
 	})
 }
@@ -193,7 +194,7 @@ func TestCloudOfferOfAnImageEntryIsLeftOut(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferUnavailable, out[0].Outcome)
 	b.egraphMu.RLock()
-	_, cloud := row.cloudHoldingLocked()
+	cloud := row.cloudHoldingLocked()
 	offers := row.testPartOffers()
 	b.egraphMu.RUnlock()
 	require.Nil(t, cloud, "no Cloud holding")
@@ -250,7 +251,7 @@ func TestCloudMergeGivesAnImageRecordWithoutAPartItsPart(t *testing.T) {
 		return cloudTestBundle(t, ctx, c, root)
 	}
 	image := bundle(t, ImageBlobAddress, false)
-	require.Len(t, image.Values, 2, "the root and its closure's record")
+	require.Len(t, image.Rows, 2, "the root and its closure's record")
 	require.Len(t, image.Outputs, 1, "a part for the root alone")
 	cloud := bundle(t, func(digest.Digest) BlobAddress { return BlobAddress{URL: "https://fixed.invalid/blob"} }, true)
 	require.Len(t, cloud.Outputs, 2, "a part for each")
@@ -274,11 +275,11 @@ func TestCloudMergeGivesAnImageRecordWithoutAPartItsPart(t *testing.T) {
 	require.NotNil(t, root, "the image ships the root's part")
 	require.NotNil(t, dep, "the image ships the dependency's record without a part")
 
-	_, err = b.MergeValues(ctx, CloudCacheID, cloud)
+	_, err = b.MergeValues(ctx, CloudCacheID, protocoltest.Download(cloud))
 	require.NoError(t, err)
 	b.egraphMu.RLock()
 	rootOffers, depOffers := root.testPartOffers(), dep.testPartOffers()
-	_, depCloud := dep.cloudHoldingLocked()
+	depCloud := dep.cloudHoldingLocked()
 	saved, savedErr := dep.pendingOffersLocked()
 	b.egraphMu.RUnlock()
 	require.Len(t, rootOffers, 1)
@@ -385,7 +386,7 @@ func TestImageEntries(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OfferAccepted, out[0].Outcome)
 	bundle := cloudTestBundle(t, ctx, c, root)
-	require.Len(t, bundle.Values, 2, "the root and its closure's record")
+	require.Len(t, bundle.Rows, 2, "the root and its closure's record")
 	require.Len(t, bundle.Outputs, 1, "a part for the root alone")
 
 	bctx, b, bsrv := transferTestCache(t)
@@ -403,4 +404,27 @@ func TestImageEntries(t *testing.T) {
 	entries := b.ImageEntries()
 	require.Equal(t, merged, entries)
 	require.NotContains(t, entries, uint64(own.cacheSharedResult().id), "the engine made the entry")
+}
+
+// The file of an engine image's bundle says its version, and one of another version is
+// refused for that, whatever else of it can't be read.
+func TestAnImageBundleOfAnotherVersionIsRefused(t *testing.T) {
+	t.Parallel()
+	ctx, c, srv := transferTestCache(t)
+	bundle := exportTestBundle(t, ctx, c, persistedListTestResult(t, ctx, c, srv, "shipped", String("shipped")))
+	file, err := EncodeImageBundle(bundle)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(file, fmt.Appendf(nil, `{"version":%d,`, ValueBundleVersion)))
+	got, err := DecodeImageBundle(file)
+	require.NoError(t, err)
+	require.Equal(t, mustTransferJSON(t, bundle), mustTransferJSON(t, got))
+
+	for _, other := range []string{`{"version":18,"roots":[],"values":[]}`, `{"version":18,"values":{"of":"another kind"}}`} {
+		_, err = DecodeImageBundle([]byte(other))
+		require.EqualError(t, err, "unsupported value bundle version 18")
+	}
+	_, err = DecodeImageBundle([]byte(`{"roots":[]}`))
+	require.EqualError(t, err, "unsupported value bundle version 0")
+	_, err = DecodeImageBundle([]byte(`{`))
+	require.ErrorContains(t, err, "JSON")
 }

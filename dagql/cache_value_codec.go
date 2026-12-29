@@ -4,10 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/dagger/dagger/dagql/call"
-	"github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -211,26 +210,6 @@ func normalizeTransferRecord(rec PersistedRecord) (PersistedRecord, error) {
 	return rec, err
 }
 
-// normalizeTransferCall is normalizeTransferRecord's call alone: a copy with
-// the extra digests and recipe digests another cache takes.
-func normalizeTransferCall(frame *ResultCall) (*ResultCall, error) {
-	frame = frame.clone()
-	if err := walkTransferCalls(frame, func(frame *ResultCall) error { frame.ExtraDigests = transferExtras(frame.ExtraDigests); return nil }, func(ref *ResultCallRef) error { ref.shared = nil; return nil }); err != nil {
-		return nil, err
-	}
-	if err := visitResultCallReferences(frame, func(ref *PersistedRef) error {
-		if ref.RecipeID != nil {
-			copied, err := ref.RecipeID.FilterTransferDigests()
-			ref.RecipeID = copied
-			return err
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return frame, nil
-}
-
 // normalizeTransferRecordRefs is normalizeTransferRecord, and returns too
 // the entries the record's child and call references name, sorted and once
 // each, which its last walk finds.
@@ -257,8 +236,9 @@ func normalizeTransferRecordRefs(rec PersistedRecord) (PersistedRecord, []uint64
 // family's visitor, as validation's own walks would. A record it refuses
 // for a reference is refused with validateTransferRecord's error. A record
 // with offers is validated by validateTransferRecord, which leaves its
-// offers out.
-func normalizeCheckedTransferRecord(rec PersistedRecord, deps []uint64) (PersistedRecord, error) {
+// offers out. Validation decodes the normalized record's payloads through
+// memos, for a caller that reads them again.
+func normalizeCheckedTransferRecord(rec PersistedRecord, deps []uint64, memos payloadMemos) (PersistedRecord, error) {
 	if len(rec.Envelope.PendingOffers) != 0 {
 		normalized, err := normalizeTransferRecord(rec)
 		if err != nil {
@@ -275,7 +255,7 @@ func normalizeCheckedTransferRecord(rec PersistedRecord, deps []uint64) (Persist
 	if err != nil {
 		return PersistedRecord{}, err
 	}
-	direct, err := validateMemoTransferRecordContent(normalized, deps, payloadMemos{})
+	direct, err := validateMemoTransferRecordContent(normalized, deps, memos)
 	if err != nil {
 		return PersistedRecord{}, err
 	}
@@ -407,35 +387,6 @@ func validateRecordShape(rec PersistedRecord, deps []uint64, payloads bool) erro
 		return err
 	}
 	return visitResultCallReferences(rec.Call, directTransferReferences(direct))
-}
-
-// validateStoredRecordShape checks a record a blob-backed cache sends as it
-// holds it, compressed: its call, its dependencies, and its call's
-// references against them. Its envelope was checked when it was compressed
-// (newStoredBody).
-func validateStoredRecordShape(rec PersistedRecord, deps []uint64) error {
-	if rec.ResultID == 0 || rec.Call == nil || rec.Call.Type == nil || rec.Call.Type.NamedType == "Query" {
-		return fmt.Errorf("missing transferable result call")
-	}
-	direct, err := validateTransferDependencies(rec, deps)
-	if err != nil {
-		return err
-	}
-	return visitResultCallReferences(rec.Call, directTransferReferences(direct))
-}
-
-// validateStoredFrameRecordShape checks a record a blob-backed cache sends
-// with its call frame as it holds it too, compressed: its dependencies. Its
-// call was checked as validateStoredRecordShape checks it when the body took
-// it (storedBody.withFrame), and its call's references, which the body's
-// facts list, against the entry's dependencies as the bundle took the
-// record (addStoredValue).
-func validateStoredFrameRecordShape(rec PersistedRecord, deps []uint64) error {
-	if rec.ResultID == 0 {
-		return fmt.Errorf("missing transferable result call")
-	}
-	_, err := validateTransferDependencies(rec, deps)
-	return err
 }
 
 // validateTransferRecordHeader checks a transferred record's identity, call,
@@ -595,24 +546,24 @@ func validateTransferOffer(offer PersistedPartOffer, part CapturedCodecOutput) e
 	}
 	blobs := map[digest.Digest]bool{}
 	for _, layer := range offer.Chain.Layers {
-		if err := validateExportLayer(layer); err != nil {
+		if err := protocol.ValidateExportLayer(layer); err != nil {
 			return err
 		}
 		blobs[layer.Descriptor.Digest] = true
 	}
-	return validateChainBlobs(offer.Chain, func(blob digest.Digest) bool { return blobs[blob] })
+	return protocol.ValidateChainBlobs(offer.Chain, func(blob digest.Digest) bool { return blobs[blob] })
 }
 
 // validateListedOffer checks an offer as validateTransferOffer does, whose
 // chain names its layers by their places in a bundle's list, listed, as an
-// output of a bundle a blob-backed cache builds does: checkListedLayers
+// output of a bundle the Cloud builds does: checkListedLayers
 // checked those layers, so only the chain's addresses and packs are checked
 // against the layers it names.
 func validateListedOffer(offer PersistedPartOffer, part CapturedCodecOutput, places []int, listed []BundleLayer) error {
 	if err := validateOfferDescriptor(offer, part); err != nil {
 		return err
 	}
-	return validateChainBlobs(offer.Chain, func(blob digest.Digest) bool {
+	return protocol.ValidateChainBlobs(offer.Chain, func(blob digest.Digest) bool {
 		return slices.ContainsFunc(places, func(place int) bool { return listed[place].Layer.Descriptor.Digest == blob })
 	})
 }
@@ -633,65 +584,6 @@ func validateOfferDescriptor(offer PersistedPartOffer, part CapturedCodecOutput)
 		return fmt.Errorf("metadata cannot carry a chain")
 	}
 	return nil
-}
-
-// validateExportLayer checks a layer of an offer's chain: its digest, size
-// and media type.
-func validateExportLayer(layer snapshots.ExportLayer) error {
-	if err := validateLayerDigest(layer.Descriptor.Digest); err != nil {
-		return fmt.Errorf("invalid layer digest: %w", err)
-	}
-	if layer.Descriptor.Size < 0 || layer.Descriptor.MediaType == "" {
-		return fmt.Errorf("invalid layer descriptor")
-	}
-	return nil
-}
-
-// validateChainBlobs checks that a chain's addresses and packs are each for
-// a blob of its own layers (own), and that each pack is a digest.
-func validateChainBlobs(chain OfferedChain, own func(blob digest.Digest) bool) error {
-	for dig := range chain.Addresses {
-		if !own(dig) {
-			return fmt.Errorf("address for unknown layer %s", dig)
-		}
-	}
-	for dig, pack := range chain.Packs {
-		if !own(dig) {
-			return fmt.Errorf("pack for unknown layer %s", dig)
-		}
-		if err := pack.Validate(); err != nil {
-			return fmt.Errorf("invalid pack of layer %s: %w", dig, err)
-		}
-	}
-	return nil
-}
-
-// validateLayerDigest validates d as digest.Digest.Validate does, with the
-// same errors. Validate checks a SHA-2 digest's encoding with a regular
-// expression, a large share of a merge's validation, which carries a digest
-// for every layer of every chain: for those, the same check, lowercase hex
-// of the algorithm's length, is made directly.
-func validateLayerDigest(d digest.Digest) error {
-	i := strings.IndexByte(string(d), ':')
-	if i > 0 {
-		switch alg := digest.Algorithm(d[:i]); alg {
-		case digest.SHA256, digest.SHA384, digest.SHA512:
-			encoded := string(d[i+1:])
-			if encoded == "" {
-				return digest.ErrDigestInvalidFormat
-			}
-			if len(encoded) != alg.Size()*2 {
-				return digest.ErrDigestInvalidLength
-			}
-			for j := 0; j < len(encoded); j++ {
-				if c := encoded[j]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-					return digest.ErrDigestInvalidFormat
-				}
-			}
-			return nil
-		}
-	}
-	return d.Validate()
 }
 
 // A result_ref selects the separately owned row. Inline list paths keep the

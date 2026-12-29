@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -45,8 +46,8 @@ func TestAGoneRowWithNoOfferLeavesAHealthyRowSharingItsBaseLayerItsInstall(t *te
 	// What a restore does with a gone chain: its output is pending, with no
 	// chain, and keeps its owner.
 	var goneOrdinal TransferOrdinal
-	for _, value := range bundle.Values {
-		if value.SenderNumber == uint64(goneRow.cacheSharedResult().id) {
+	for _, value := range bundle.Rows {
+		if value.Number == uint64(goneRow.cacheSharedResult().id) {
 			goneOrdinal = value.Ordinal
 		}
 	}
@@ -73,15 +74,15 @@ func TestAGoneRowWithNoOfferLeavesAHealthyRowSharingItsBaseLayerItsInstall(t *te
 	b.snapshotManager = testutil.NewStore(t).Manager
 	b.partContentSource = NewPartContentSource(transport)
 	taken := renewalConsumer(t, attachTestBridge(t, b.PartContentSource()), renewChain(healthy))
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err, "a gone part's output with its owner and no chain is a valid output")
 	numbers := map[TransferOrdinal]uint64{}
 	for _, merged := range reply.Values {
 		numbers[merged.Ordinal] = merged.Number
 	}
 	var healthyOrdinal TransferOrdinal
-	for _, value := range bundle.Values {
-		if value.SenderNumber == uint64(healthyRow.cacheSharedResult().id) {
+	for _, value := range bundle.Rows {
+		if value.Number == uint64(healthyRow.cacheSharedResult().id) {
 			healthyOrdinal = value.Ordinal
 		}
 	}

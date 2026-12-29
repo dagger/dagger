@@ -36,12 +36,12 @@ func (prov cachePersistInputProvenance) validate() error {
 // encodes it.
 type persistResultSnapshot struct {
 	imported              bool
+	completedElsewhere    bool
 	persistDeclined       bool
 	boundSession          SessionResourceHandle
 	run                   *RunName
-	runRan                runRanBy
+	runOfImage            bool
 	pendingOffers         []PersistedPartOffer
-	storedParts           []storedPart
 	resultID              sharedResultID
 	frame                 *ResultCall
 	self                  Typed
@@ -49,15 +49,10 @@ type persistResultSnapshot struct {
 	hasValue              bool
 	sessionResourceHandle SessionResourceHandle
 	persistedEnvelope     *PersistedResultEnvelope
-	stored                *storedBody
-	partFacts             *partFacts
 	snapshotOwnerLinks    []PersistedSnapshotRefLink
 	row                   persistdb.MirrorResult
 	resultDeps            []persistdb.MirrorResultDep
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
-	calls                 []persistdb.MirrorResultCall
-	reads                 []persistdb.MirrorResultRead
-	taught                []persistdb.MirrorResultTaught
 	edge                  *persistdb.MirrorPersistedEdge
 	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
 	write                 persistEntryWrites
@@ -83,9 +78,6 @@ const (
 	persistWriteRecord
 	persistWriteDeps
 	persistWriteClasses
-	persistWriteCalls
-	persistWriteReads
-	persistWriteTaught
 	persistWriteEdge
 )
 
@@ -131,16 +123,8 @@ type persistStateSnapshot struct {
 	importedLayerByBlob   []persistdb.MirrorImportedLayerBlobIndex
 	importedLayerByDiff   []persistdb.MirrorImportedLayerDiffIndex
 	next                  persistKept
-	// walk is how the save's read of the store went (readStore).
-	walk persistWalk
-	// writes is, on a blob-backed cache, its write count (Cache.writes),
-	// read in the save's last hold, after every row's change stamp.
-	writes uint64
 	// written is how many entries the save wrote, once it has committed.
 	written int
-	// clearedSaveLog says the save deleted the save log (writeSaveLog), which
-	// its commit then makes the store's.
-	clearedSaveLog bool
 	// full is, while a test checks saves (testPersistFullSave), the
 	// snapshot of a full save taken in the save's last hold.
 	full *persistStateSnapshot

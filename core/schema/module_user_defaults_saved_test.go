@@ -14,6 +14,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 )
 
@@ -40,7 +41,7 @@ func TestModuleSourceDotEnvValueIsNotSaved(t *testing.T) {
 	// bundle WithExportedValues hands the remote cache's export.
 	bundle := e.export(t, ctx, mod)
 	var sentSource bool
-	for _, value := range bundle.Values {
+	for _, value := range bundle.Rows {
 		if value.Record.Envelope.TypeName != "ModuleSource" {
 			continue
 		}
@@ -83,7 +84,7 @@ func TestModuleWithDotEnvLinesIsSharedOnlyWithTheSameLines(t *testing.T) {
 	require.True(t, load(a, a.session(t, "a2"), "MYMOD_GREETING=hello\n").HitCache(),
 		"a second session on the same engine with the same lines loads nothing again")
 
-	_, err := b.cache.MergeValues(b.session(t, "b0"), dagql.CloudCacheID, a.export(t, a1, first))
+	_, err := b.cache.MergeValues(b.session(t, "b0"), dagql.CloudCacheID, protocoltest.Download(a.export(t, a1, first)))
 	require.NoError(t, err)
 	same := load(b, b.session(t, "b1"), "MYMOD_GREETING=hello\n")
 	require.True(t, same.HitCache(), "a session with the same lines on the other engine loads nothing again")
@@ -153,7 +154,7 @@ func moduleSourceWithCallerDotEnv(t *testing.T, e *transferTestEngine, ctx conte
 		},
 	})
 	require.NoError(t, err)
-	identity, ok, err := withDefaults.ContentIdentity(ctx)
+	identity, ok, err := withDefaults.ContentIdentity(ctx, new(dagql.HeldDigests))
 	require.NoError(t, err)
 	require.True(t, ok)
 	inst, err = inst.WithContentDigest(ctx, identity)

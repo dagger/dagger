@@ -72,7 +72,7 @@ func (s *httpSchema) Install(srv *dagql.Server) {
 				dagql.Arg("authHeader").Doc(`Secret used to populate the Authorization HTTP header`),
 				dagql.Arg("experimentalServiceHost").Doc(`A service which must be started before the URL is fetched.`),
 			),
-		dagql.NodeFunc("_httpState", s.httpState).
+		dagql.NodeFunc("_httpState", s.httpState).FollowsFromInputs().
 			View(AfterVersion("v0.21.0")).
 			IsPersistable().
 			Doc(`(Internal-only) Returns a persistent HTTP state object.`).

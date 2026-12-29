@@ -203,6 +203,7 @@ func TestGitFixedCommitAndLockFrames(t *testing.T) {
 			srv.InstallObject(dagql.NewClass[*core.GitCommit](srv))
 			s := &gitSchema{}
 			dagql.Fields[*core.GitRepository]{dagql.NodeFunc("__resolvedRef", s.resolvedRef).View(AllVersion).IsPersistable(), dagql.NodeFunc("branch", s.branch).View(AllVersion), dagql.NodeFunc("ref", s.ref).View(AllVersion), dagql.NodeFunc("commit", s.commit).View(AllVersion)}.Install(srv)
+			// Fixed and locked paths must not resolve the remote: listing it fails.
 			u, err := gitutil.ParseURL("https://unreachable.invalid/repository.git")
 			require.NoError(t, err)
 			repo := &core.GitRepository{Backend: &core.RemoteGitRepository{URL: u}, URL: dagql.NonNull(dagql.String(u.Remote()))}
@@ -238,7 +239,6 @@ func TestGitFixedCommitAndLockFrames(t *testing.T) {
 				wantField = "__resolvedRef"
 			}
 			require.Equal(t, wantField, record.Call.Field)
-			require.Nil(t, repo.Remote, "fixed and locked paths must not resolve the remote")
 			require.Empty(t, server.manager.outputs)
 			parentID, err := cache.PersistedResultID(parent)
 			require.NoError(t, err)

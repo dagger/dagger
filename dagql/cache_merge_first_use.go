@@ -50,10 +50,11 @@ func (c *Cache) takeBackRefused(ctx context.Context, hit *sharedResult, err erro
 // (TransferredValue.Parts), so a merge installs such a record from its call
 // and offers, relocated to the cache's numbers, without decoding its payload,
 // as a restart imports a saved row: the payload stays as the Cloud sent it,
-// naming the rows it references by the Cloud's numbers.
+// naming the rows it references by the numbers of the engine that made it
+// (TransferredValue.DepNumbers).
 type mergedFirstUse struct {
-	// numbers are the entries the payload's references name, by the Cloud's
-	// number: the record's direct dependencies.
+	// numbers are the entries the payload's references name, by the number
+	// that the payload has for each: the record's direct dependencies.
 	numbers map[uint64]sharedResultID
 	// deps are the entry's direct dependencies, which every reference of the
 	// prepared record must be among.
@@ -169,12 +170,8 @@ func (c *Cache) prepareMerged(ctx context.Context, res *sharedResult, atSave boo
 // record merged unprepared that nothing has used, so the save writes each
 // one naming the cache's numbers; a record refused here is left out of the
 // save, with all that owns it (snapshotPersistedRootClosureLocked). The
-// preparations run in parallel: at an engine's close nothing else runs. The
-// Cloud merges no record unprepared (markUnprepared).
+// preparations run in parallel: at an engine's close nothing else runs.
 func (c *Cache) prepareMergedPayloadsForSave(ctx context.Context) {
-	if c.blobBacked {
-		return
-	}
 	step := c.readLockGraphAs(ctx, "dagql.persist.prepare", workUpkeep)
 	var pending []*sharedResult
 	for _, res := range c.resultsByID {
@@ -205,8 +202,8 @@ func (c *Cache) prepareMergedPayloadsForSave(ctx context.Context) {
 // prepareFirstUseRecord returns rec, a record merged unprepared, with its
 // payload's references relocated to the cache's numbers and checked by its
 // codecs. rec's identity, call and offers are already the cache's; only its
-// payload names rows by the Cloud's numbers, each of which must be one of
-// its direct dependencies.
+// payload names rows by the numbers of the engine that made it, each of which
+// must be of one of its direct dependencies.
 func prepareFirstUseRecord(rec PersistedRecord, use *mergedFirstUse) (PersistedRecord, error) {
 	bare := rec
 	bare.Envelope.PendingOffers = nil
@@ -248,7 +245,6 @@ func (c *Cache) takeBackRefusedMerged(ctx context.Context, res *sharedResult) {
 	res.payloadRefused = true
 	queue := c.failMergedEntryLocked(ctx, res, nil)
 	releases, collectErr := c.collectUnownedResultsLocked(ctx, queue)
-	c.stampPendingLocked()
 	c.egraphMu.Unlock()
 	if err := errors.Join(collectErr, runOnReleaseFuncs(ctx, releases)); err != nil {
 		slog.WarnContext(ctx, "remote cache record taken back: collecting what it left unowned failed", "entry", uint64(res.id), "error", err)

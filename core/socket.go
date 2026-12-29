@@ -94,8 +94,8 @@ func (*Socket) TypeDefinition(view call.View) *ast.Definition {
 	return &ast.Definition{Kind: ast.Object, Name: "Socket", Description: description}
 }
 
-func HostUnixSocketHandle(ctx context.Context, query *Query, path string) (dagql.SessionResourceHandle, error) {
-	accessor, err := GetClientResourceAccessor(ctx, query, path)
+func HostUnixSocketHandle(ctx context.Context, digests dagql.InputDigests, query *Query, path string) (dagql.SessionResourceHandle, error) {
+	accessor, err := GetClientResourceAccessor(ctx, digests, query, path)
 	if err != nil {
 		return "", err
 	}

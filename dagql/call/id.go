@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dagger/dagger/dagql/call/callpbv1"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -60,6 +61,10 @@ type ID struct {
 	module         *Module
 	typ            *Type
 	engineResultID uint64
+
+	// valueKey is RecipeValueKey where a value is named at or below the call,
+	// and empty where none is. It is derived as the ID is built (setValueKey).
+	valueKey string
 }
 
 type idMode uint8
@@ -69,23 +74,17 @@ const (
 	idModeHandle
 )
 
+// The remote cache sends extra digests, so its protocol package declares them
+// and their labels.
 const (
-	ExtraDigestLabelContent = "content"
-	// ExtraDigestLabelReplacedContent keeps a content digest that a later
-	// one replaced: it still names the result.
-	ExtraDigestLabelReplacedContent = "replaced-content"
-	// ExtraDigestLabelManifest names a result by the list of files a call
-	// reads, with the mode and object ID of each, which its field knows before
-	// it runs. Two calls that read the same list read the same files, so one
-	// finds the other's result by this digest whatever their receivers are. A
-	// content digest, by contrast, is known only after the call has run.
-	ExtraDigestLabelManifest = "manifest"
+	ExtraDigestLabelContent         = protocol.ExtraDigestLabelContent
+	ExtraDigestLabelReplacedContent = protocol.ExtraDigestLabelReplacedContent
+	ExtraDigestLabelManifest        = protocol.ExtraDigestLabelManifest
+	ExtraDigestLabelLookupOnly      = protocol.ExtraDigestLabelLookupOnly
+	ExtraDigestLabelValue           = protocol.ExtraDigestLabelValue
 )
 
-type ExtraDigest struct {
-	Digest digest.Digest
-	Label  string
-}
+type ExtraDigest = protocol.ExtraDigest
 
 type View string
 
@@ -250,6 +249,97 @@ func (id *ID) ExtraDigests() []ExtraDigest {
 		})
 	}
 	return out
+}
+
+// ValueDigests returns the value digests the ID names: none where its recipe
+// digest names its value, and more than one only where an encoded ID held two
+// runs of one call, which it keeps as the one call its recipe digest names.
+func (id *ID) ValueDigests() []digest.Digest {
+	id.mustBeRecipe("ValueDigests")
+	if id == nil {
+		return nil
+	}
+	var values []digest.Digest
+	for _, extra := range id.pb.ExtraDigests {
+		if extra != nil && extra.Label == ExtraDigestLabelValue && extra.Digest != "" {
+			values = append(values, digest.Digest(extra.Digest))
+		}
+	}
+	return values
+}
+
+// RecipeValueKey tells apart what the recipe digest does not: two runs of one
+// call have one recipe digest and two values, and so do two calls over them,
+// whether or not they name values of their own. It is the recipe digest where
+// no value is named at or below the call.
+func (id *ID) RecipeValueKey() string {
+	if id != nil && id.valueKey != "" {
+		return id.valueKey
+	}
+	return id.Digest().String()
+}
+
+// setValueKey derives valueKey, once id's digest and every ID it refers to are
+// built.
+func (id *ID) setValueKey() {
+	values := id.ValueDigests()
+	named := len(values) > 0
+	id.references(func(ref *ID) {
+		named = named || ref.valueKey != ""
+	})
+	if !named {
+		id.valueKey = ""
+		return
+	}
+	// The values in one order, however the ID was put together.
+	slices.Sort(values)
+	parts := []string{id.pb.Digest}
+	for _, value := range values {
+		parts = append(parts, value.String())
+	}
+	id.references(func(ref *ID) {
+		parts = append(parts, ref.RecipeValueKey())
+	})
+	id.valueKey = digest.FromString(strings.Join(parts, " ")).String()
+}
+
+// references calls f with each recipe ID that id refers to: its receiver, its
+// module's, and those its arguments and implicit inputs name, in an order that
+// id's recipe sets.
+func (id *ID) references(f func(*ID)) {
+	ref := func(ref *ID) {
+		if ref != nil && !ref.IsHandle() {
+			f(ref)
+		}
+	}
+	ref(id.receiver)
+	if id.module != nil {
+		ref(id.module.id)
+	}
+	for _, args := range [...][]*Argument{id.args, id.implicitInputs} {
+		for _, arg := range args {
+			if arg != nil && !arg.isSensitive {
+				literalReferences(arg.value, ref)
+			}
+		}
+	}
+}
+
+func literalReferences(lit Literal, f func(*ID)) {
+	switch lit := lit.(type) {
+	case *LiteralID:
+		f(lit.id)
+	case *LiteralList:
+		for _, item := range lit.values {
+			literalReferences(item, f)
+		}
+	case *LiteralObject:
+		for _, field := range lit.values {
+			if field != nil && !field.isSensitive {
+				literalReferences(field.value, f)
+			}
+		}
+	}
 }
 
 // EffectIDs returns the effect IDs directly attached to this call.
@@ -482,6 +572,16 @@ func WithContentDigest(dig digest.Digest) IDOpt {
 	}
 }
 
+// WithValueDigest makes dig the value digest the ID names
+// (ExtraDigestLabelValue).
+func WithValueDigest(dig digest.Digest) IDOpt {
+	return func(id *ID) {
+		id.mustBeRecipe("WithValueDigest")
+		extras := removeExtraDigestsByLabel(id.pb.ExtraDigests, ExtraDigestLabelValue)
+		id.pb.ExtraDigests = appendExtraDigest(extras, dig.String(), ExtraDigestLabelValue)
+	}
+}
+
 func WithExtraDigest(extra ExtraDigest) IDOpt {
 	return func(id *ID) {
 		id.mustBeRecipe("WithExtraDigest")
@@ -625,6 +725,7 @@ func (id *ID) ToProto() (*callpbv1.DAG, error) {
 		CallsByDigest: map[string]*callpbv1.Call{},
 	}
 	id.gatherCalls(recipePB.CallsByDigest)
+	id.gatherValueDigests(recipePB.CallsByDigest, map[*callpbv1.Call]struct{}{})
 	recipePB.RootDigest = id.pb.Digest
 	return &callpbv1.DAG{
 		Value: &callpbv1.DAG_Recipe{
@@ -678,22 +779,27 @@ func (id *ID) shallowClone() *ID {
 		typ:            id.typ,
 		engineResultID: id.engineResultID,
 	}
+	cp.pb = shallowCloneCall(id.pb)
+	return cp
+}
+
+// shallowCloneCall copies pb, sharing what is never written in place.
+func shallowCloneCall(pb *callpbv1.Call) *callpbv1.Call {
 	// NB: this is finnicky, but shouldn't change much, seems worth avoiding
 	// reflection in proto.CloneOf
-	cp.pb = &callpbv1.Call{
-		ReceiverDigest: id.pb.ReceiverDigest,
-		Type:           id.pb.Type,
-		Field:          id.pb.Field,
-		Args:           id.pb.Args, // NOTE: no slices.Clone here - ALWAYS use WithArgs
-		ImplicitInputs: id.pb.ImplicitInputs,
-		Nth:            id.pb.Nth,
-		Module:         id.pb.Module,
-		Digest:         id.pb.Digest,
-		View:           id.pb.View,
-		EffectIds:      id.pb.EffectIds,
-		ExtraDigests:   cloneExtraDigests(id.pb.ExtraDigests),
+	return &callpbv1.Call{
+		ReceiverDigest: pb.ReceiverDigest,
+		Type:           pb.Type,
+		Field:          pb.Field,
+		Args:           pb.Args, // NOTE: no slices.Clone here - ALWAYS use WithArgs
+		ImplicitInputs: pb.ImplicitInputs,
+		Nth:            pb.Nth,
+		Module:         pb.Module,
+		Digest:         pb.Digest,
+		View:           pb.View,
+		EffectIds:      pb.EffectIds,
+		ExtraDigests:   cloneExtraDigests(pb.ExtraDigests),
 	}
-	return cp
 }
 
 func (id *ID) apply(opts ...IDOpt) *ID {
@@ -710,6 +816,7 @@ func (id *ID) apply(opts ...IDOpt) *ID {
 		// marshal proto and hash the bytes
 		panic(err)
 	}
+	id.setValueKey()
 
 	return id
 }
@@ -721,7 +828,14 @@ func (id *ID) gatherCalls(callsByDigest map[string]*callpbv1.Call) {
 	}
 
 	if existing, ok := callsByDigest[id.pb.Digest]; ok {
-		MergeGatheredCall(existing, id.pb)
+		if existing != id.pb {
+			// The gathered call is still the ID's own, which another
+			// occurrence's digests must not be written to: two runs of one
+			// call are two IDs with one recipe digest.
+			merged := shallowCloneCall(existing)
+			MergeGatheredCall(merged, id.pb)
+			callsByDigest[id.pb.Digest] = merged
+		}
 		return
 	}
 	NormalizeGatheredCall(id.pb)
@@ -734,6 +848,35 @@ func (id *ID) gatherCalls(callsByDigest map[string]*callpbv1.Call) {
 	for _, input := range id.implicitInputs {
 		input.gatherCalls(callsByDigest)
 	}
+}
+
+// gatherValueDigests adds to the gathered calls the values that every
+// occurrence of each names. gatherCalls goes below a recipe digest's first
+// occurrence only, and another can be over another run of an input.
+func (id *ID) gatherValueDigests(callsByDigest map[string]*callpbv1.Call, seen map[*callpbv1.Call]struct{}) {
+	if _, ok := seen[id.pb]; ok || id.RecipeValueKey() == id.pb.Digest {
+		return
+	}
+	seen[id.pb] = struct{}{}
+	if gathered := callsByDigest[id.pb.Digest]; gathered != nil && gathered != id.pb {
+		for _, value := range id.ValueDigests() {
+			if slices.ContainsFunc(gathered.ExtraDigests, func(extra *callpbv1.ExtraDigest) bool {
+				return extra.Label == ExtraDigestLabelValue && extra.Digest == value.String()
+			}) {
+				continue
+			}
+			// The gathered call may be an ID's own, which is not written to.
+			gathered = shallowCloneCall(gathered)
+			gathered.ExtraDigests = appendExtraDigest(gathered.ExtraDigests, value.String(), ExtraDigestLabelValue)
+			// In the order a decoded ID would be gathered in, so that it
+			// encodes to these bytes again.
+			NormalizeGatheredCall(gathered)
+			callsByDigest[id.pb.Digest] = gathered
+		}
+	}
+	id.references(func(ref *ID) {
+		ref.gatherValueDigests(callsByDigest, seen)
+	})
 }
 
 // NormalizeGatheredCall puts the first occurrence of a recipe digest into the
@@ -781,6 +924,7 @@ func (id *ID) decode(
 		id.module = existingID.module
 		id.typ = existingID.typ
 		id.engineResultID = existingID.engineResultID
+		id.valueKey = existingID.valueKey
 		return nil
 	}
 	memo[dgst] = id
@@ -831,6 +975,7 @@ func (id *ID) decode(
 	if id.pb.Type != nil {
 		id.typ = &Type{pb: id.pb.Type}
 	}
+	id.setValueKey()
 
 	return nil
 }

@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/engine/snapshots"
@@ -57,7 +59,7 @@ func keepTestParts(rows ...AnyResult) []SelectedValueOutput {
 func keepTestExport(t *testing.T, ctx context.Context, c *Cache, known *KnownRows, roots []AnyResult, outputs []SelectedValueOutput) *ExportedValues {
 	t.Helper()
 	var values *ExportedValues
-	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: roots, Outputs: outputs, Known: known}, config.RefConfig{Builds: config.LayerBuilds{Workers: 4}}, func(_ context.Context, v *ExportedValues) error {
+	require.NoError(t, c.WithExportedValues(ctx, ValueSelection{Roots: roots, Outputs: outputs, Known: known, ForStore: true}, config.RefConfig{Builds: config.LayerBuilds{Workers: 4}}, func(_ context.Context, v *ExportedValues) error {
 		values = v
 		return nil
 	}))
@@ -82,58 +84,53 @@ func keepTestBoth(t *testing.T, ctx context.Context, c *Cache, known *KnownRows,
 	return kept, exact, whole
 }
 
-// keepTestLanding merges the exports that made rows known into a new Cloud,
-// and then bundle, and describes what landed: each entry of the Cloud with its
-// dependencies, holdings, value and retention, and what each output is.
-func keepTestLanding(t *testing.T, firsts []ValueBundle, bundle ValueBundle) (state, outputs map[string]string) {
+// storeTestLanding has a new store merge the exports that made rows known, and then
+// bundle, and describes what the store has after: the dependencies of each entry, and
+// what each of bundle's outputs is, by its entry's V and the key of its address.
+func storeTestLanding(t *testing.T, firsts []ValueBundle, bundle ValueBundle) (state map[digest.Digest][]digest.Digest, outputs map[string]string) {
 	t.Helper()
-	cctx, cloud := storedPartTestCache(t, WithBlobStore())
+	store := newTestStore(t)
 	for _, first := range firsts {
-		reply, err := cloud.MergeValues(cctx, "engine", first)
-		require.NoError(t, err)
-		require.True(t, reply.Committed)
+		store.merge(first)
 	}
-	storedTestCompress(cloud)
-	reply, err := cloud.MergeValues(cctx, "engine", bundle)
-	require.NoError(t, err)
-	require.True(t, reply.Committed)
-	require.Empty(t, reply.Stale)
-	number := map[TransferOrdinal]uint64{}
-	for _, v := range reply.Values {
-		number[v.Ordinal] = v.Number
+	store.merge(bundle)
+	values := map[TransferOrdinal]digest.Digest{}
+	for _, row := range bundle.Rows {
+		switch {
+		case row.Held != nil:
+			values[row.Ordinal] = row.Held.V
+		case row.Run != nil:
+			values[row.Ordinal] = row.Run.Value()
+		default:
+			values[row.Ordinal] = cmp.Or(row.About.Key, row.About.Recipe)
+		}
 	}
-	cloud.egraphMu.RLock()
-	recipeOf := map[sharedResultID]string{}
-	for recipe, id := range cloud.entriesByRecipe {
-		recipeOf[id] = recipe.String()
-	}
-	cloud.egraphMu.RUnlock()
 	outputs = map[string]string{}
 	for _, o := range bundle.Outputs {
 		key, err := partAddressKey(o.Address)
 		require.NoError(t, err)
-		outputs[recipeOf[sharedResultID(number[o.Ordinal])]+" "+key] = fmt.Sprintf("%s chain=%v prefix=%v", o.State, o.Chain != nil, o.Prefix != nil)
+		outputs[values[o.Ordinal].String()+" "+key] = fmt.Sprintf("%s chain=%v prefix=%v", o.State, o.Chain != nil, o.Prefix != nil)
 	}
-	return cloudStateOf(t, cloud), outputs
+	return store.state(), outputs
 }
 
-// requireLandsAs checks that bundle, merged into a Cloud that merged firsts,
-// lands what want does: the same entries with the same dependencies,
-// holdings, values and stored roots, and each output on the same entry.
+// requireLandsAs checks that bundle, merged by a store that merged firsts, lands what
+// want does: the same entries with the same dependencies, and each output on the same
+// entry.
 func requireLandsAs(t *testing.T, firsts []ValueBundle, bundle, want ValueBundle) {
 	t.Helper()
-	state, outputs := keepTestLanding(t, firsts, bundle)
-	wantState, wantOutputs := keepTestLanding(t, firsts, want)
+	state, outputs := storeTestLanding(t, firsts, bundle)
+	wantState, wantOutputs := storeTestLanding(t, firsts, want)
 	require.NotEmpty(t, wantOutputs)
 	require.Equal(t, wantOutputs, outputs, "each output lands on the same entry")
-	require.Equal(t, wantState, state, "the same entries, dependencies, holdings, values and stored roots")
+	require.Equal(t, wantState, state, "the same entries and dependencies")
 }
 
 // heldRowOf is the bundle's held row of the entry res, or nil.
 func heldRowOf(bundle ValueBundle, res AnyResult) *TransferredValue {
-	for i, v := range bundle.Values {
-		if v.SenderNumber == knownRowsTestNumber(res) && v.Held != "" {
-			return &bundle.Values[i]
+	for i, v := range bundle.Rows {
+		if v.Number == knownRowsTestNumber(res) && v.Held != nil {
+			return &bundle.Rows[i]
 		}
 	}
 	return nil
@@ -188,7 +185,7 @@ func TestExportReleasesTheRowsItLeavesOutBeforeItBuildsChains(t *testing.T) {
 
 	values := keepTestExport(t, ctx, c, known, []AnyResult{root}, keepTestParts(top))
 	require.Equal(t, len(left), values.LeftOutHeld)
-	require.Len(t, values.Bundle.Values, len(kept))
+	require.Len(t, values.Bundle.Rows, len(kept))
 	require.Positive(t, began, "a chain began")
 	require.Empty(t, wrong)
 	for _, res := range append(slices.Clone(kept), left...) {
@@ -375,7 +372,7 @@ func TestExportKeepsAHeldRowOnASnapshotNoLayerIsBuiltAt(t *testing.T) {
 	require.Nil(t, heldRowOf(exact.Bundle, e), "the bundle of the built chain leaves the row out")
 	require.NotNil(t, heldRowOf(kept.Bundle, e), "the export keeps it, as it can't tell")
 	require.Nil(t, heldRowOf(kept.Bundle, base), "nothing below it is kept")
-	require.Len(t, kept.Bundle.Values, len(exact.Bundle.Values)+1)
+	require.Len(t, kept.Bundle.Rows, len(exact.Bundle.Rows)+1)
 	require.Len(t, kept.Bundle.Outputs, 1, "the row's part is no prefix: the chain has no layer at its snapshot")
 	require.Equal(t, exact.LeftOutHeld-1, kept.LeftOutHeld, "one row more is kept")
 	requireLandsAs(t, firsts, kept.Bundle, exact.Bundle)
@@ -408,7 +405,7 @@ func TestExportKeepsAHeldRowWhosePartADelegationServes(t *testing.T) {
 	require.Nil(t, heldRowOf(exact.Bundle, child), "delegation serves its part")
 	require.NotNil(t, heldRowOf(kept.Bundle, child), "the export keeps it, as p's prefix isn't offered yet")
 	require.Len(t, kept.Bundle.Outputs, 2)
-	require.Len(t, kept.Bundle.Values, len(exact.Bundle.Values)+1)
+	require.Len(t, kept.Bundle.Rows, len(exact.Bundle.Rows)+1)
 	require.Equal(t, exact.LeftOutHeld-1, kept.LeftOutHeld, "one row more is kept")
 	requireLandsAs(t, firsts, kept.Bundle, exact.Bundle)
 	requireLandsAs(t, firsts, kept.Bundle, whole)

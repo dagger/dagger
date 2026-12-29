@@ -3411,6 +3411,11 @@ pub struct ContainerWithExecOpts<'a> {
     /// Redirect the command's standard output to a file in the container. The redirected output is not logged. Example: "./stdout.txt"
     #[builder(setter(into, strip_option), default)]
     pub redirect_stdout: Option<&'a str>,
+    /// Promise that the command is reproducible: run again on the same inputs, it gives the same result, both the files it writes and what it prints.
+    /// Dagger doesn't check the promise. It takes your word for it, and may use the results of different runs of the command together. If the promise is false, you can get a mix of them, such as the files one run wrote with the output another run printed.
+    /// It is part of the exec's cache key: adding or removing it runs the command again.
+    #[builder(setter(into, strip_option), default)]
+    pub reproducible: Option<bool>,
     /// Content to write to the command's standard input. Example: "Hello world")
     #[builder(setter(into, strip_option), default)]
     pub stdin: Option<&'a str>,
@@ -5532,6 +5537,9 @@ impl Container {
         }
         if let Some(transparent_huge_pages) = opts.transparent_huge_pages {
             query = query.arg("transparentHugePages", transparent_huge_pages);
+        }
+        if let Some(reproducible) = opts.reproducible {
+            query = query.arg("reproducible", reproducible);
         }
         Container {
             proc: self.proc.clone(),

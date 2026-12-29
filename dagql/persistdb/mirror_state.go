@@ -18,7 +18,7 @@ type MirrorResult struct {
 	OutputEffectIDs string
 	ExpiresAtUnix   int64
 	Replacements    int64
-	Indexed         bool
+
 	// CloudHoldingNumber, CloudHoldingStored and CloudHoldingExpiresAtUnix
 	// are the entry's Cloud holding: the counterpart the latest message
 	// named, whether it stores a record, and that record's expiry. A number
@@ -30,9 +30,17 @@ type MirrorResult struct {
 	LastUsedAtUnixNano        int64
 	RecordType                string
 	Description               string
-	// ChangeStamp is, on a blob-backed cache, the entry's change stamp
-	// (dagql's sharedResult.changedAt), 0 on any other.
-	ChangeStamp int64
+	// Value is the entry's value digest (dagql's sharedResult.value), empty
+	// where it is its recipe's.
+	Value string
+	// Postings are the digests that find the entry and that its class doesn't
+	// say all of, or that find it before any other (dagql's
+	// savedPostingsLocked).
+	Postings string
+	// RunState and RunTerm are what the entry holds of a run (dagql's
+	// sharedResult.runState), and the term of the call that made its value.
+	RunState int64
+	RunTerm  int64
 }
 
 type MirrorEqClass struct {
@@ -50,6 +58,8 @@ type MirrorTerm struct {
 	SelfDigest      string
 	TermDigest      string
 	OutputEqClassID int64
+	// CanDiffer marks the term of a call that can differ.
+	CanDiffer bool
 }
 
 type MirrorTermInput struct {
@@ -102,31 +112,6 @@ type MirrorResultOutputEqClass struct {
 type MirrorResultDep struct {
 	ParentResultID int64
 	DepResultID    int64
-}
-
-type MirrorResultCall struct {
-	ResultID      int64
-	RequestDigest string
-	Call          string
-	Reported      int64
-}
-
-// MirrorResultRead is a read record kept on an entry (the Cloud's): of the
-// calls that made it when CallRequest is empty, else of the call it names.
-type MirrorResultRead struct {
-	ResultID   int64
-	Inputs     string
-	ReadKey    string
-	PlanDigest string
-	Reads      []byte
-	Reported   int64
-}
-
-type MirrorResultTaught struct {
-	ResultID int64
-	Position int64
-	Digest   string
-	Given    bool
 }
 
 type MirrorPersistedEdge struct {
@@ -182,9 +167,6 @@ const (
 	mirrorInsertReadTermInput
 	mirrorInsertResultOutputEqClass
 	mirrorInsertResultDep
-	mirrorInsertResultCall
-	mirrorInsertResultRead
-	mirrorInsertResultTaught
 	mirrorInsertPersistedEdge
 	mirrorInsertResultSnapshotLink
 	mirrorInsertSnapshotContentLink
@@ -203,9 +185,6 @@ const (
 	mirrorDeleteReadTermInputs
 	mirrorDeleteResultOutputEqClasses
 	mirrorDeleteResultDeps
-	mirrorDeleteResultCalls
-	mirrorDeleteResultReads
-	mirrorDeleteResultTaught
 	mirrorDeletePersistedEdge
 	mirrorDeleteResultSnapshotLinks
 	mirrorWrites
@@ -224,9 +203,6 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorInsertReadTermInput:          insertMirrorReadTermInput,
 	mirrorInsertResultOutputEqClass:    insertMirrorResultOutputEqClass,
 	mirrorInsertResultDep:              insertMirrorResultDep,
-	mirrorInsertResultCall:             insertMirrorResultCall,
-	mirrorInsertResultRead:             insertMirrorResultRead,
-	mirrorInsertResultTaught:           insertMirrorResultTaught,
 	mirrorInsertPersistedEdge:          insertMirrorPersistedEdge,
 	mirrorInsertResultSnapshotLink:     insertMirrorResultSnapshotLink,
 	mirrorInsertSnapshotContentLink:    insertMirrorSnapshotContentLink,
@@ -245,9 +221,6 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorDeleteReadTermInputs:         `DELETE FROM read_term_inputs WHERE read_term_id = ?`,
 	mirrorDeleteResultOutputEqClasses:  `DELETE FROM result_output_eq_classes WHERE result_id = ?`,
 	mirrorDeleteResultDeps:             `DELETE FROM result_deps WHERE parent_result_id = ?`,
-	mirrorDeleteResultCalls:            `DELETE FROM result_calls WHERE result_id = ?`,
-	mirrorDeleteResultReads:            `DELETE FROM result_reads WHERE result_id = ?`,
-	mirrorDeleteResultTaught:           `DELETE FROM result_taught WHERE result_id = ?`,
 	mirrorDeletePersistedEdge:          `DELETE FROM persisted_edges WHERE result_id = ?`,
 	mirrorDeleteResultSnapshotLinks:    `DELETE FROM result_snapshot_links WHERE result_id = ?`,
 }
@@ -285,8 +258,7 @@ func (q *Queries) execWrite(ctx context.Context, which mirrorWrite, args ...any)
 
 // ClearMirrorSnapshotMetadata deletes the rows of an engine's snapshot
 // metadata, which a save writes whole (snapshot_content_links,
-// snapshot_content_hashes and the imported layer indexes). A blob-backed
-// cache has none.
+// snapshot_content_hashes and the imported layer indexes).
 func (q *Queries) ClearMirrorSnapshotMetadata(ctx context.Context) error {
 	for _, stmt := range []string{
 		`DELETE FROM imported_layer_diff_index`,
@@ -353,18 +325,6 @@ func (q *Queries) DeleteMirrorResultDeps(ctx context.Context, parentResultID int
 	return q.execWrite(ctx, mirrorDeleteResultDeps, parentResultID)
 }
 
-func (q *Queries) DeleteMirrorResultCalls(ctx context.Context, resultID int64) error {
-	return q.execWrite(ctx, mirrorDeleteResultCalls, resultID)
-}
-
-func (q *Queries) DeleteMirrorResultReads(ctx context.Context, resultID int64) error {
-	return q.execWrite(ctx, mirrorDeleteResultReads, resultID)
-}
-
-func (q *Queries) DeleteMirrorResultTaught(ctx context.Context, resultID int64) error {
-	return q.execWrite(ctx, mirrorDeleteResultTaught, resultID)
-}
-
 func (q *Queries) DeleteMirrorPersistedEdge(ctx context.Context, resultID int64) error {
 	return q.execWrite(ctx, mirrorDeletePersistedEdge, resultID)
 }
@@ -376,16 +336,16 @@ func (q *Queries) DeleteMirrorResultSnapshotLinks(ctx context.Context, resultID 
 const upsertMirrorResult = `
 INSERT INTO results (
 	id, output_effect_ids_json,
-	expires_at_unix, replacements, indexed, cloud_holding_number,
+	expires_at_unix, replacements, cloud_holding_number,
 	cloud_holding_stored, cloud_holding_expires_at_unix,
 	created_at_unix_nano, last_used_at_unix_nano, record_type, description,
-	change_stamp
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	value, postings, run_state, run_term
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
 	output_effect_ids_json = excluded.output_effect_ids_json,
 	expires_at_unix = excluded.expires_at_unix,
 	replacements = excluded.replacements,
-	indexed = excluded.indexed,
+
 	cloud_holding_number = excluded.cloud_holding_number,
 	cloud_holding_stored = excluded.cloud_holding_stored,
 	cloud_holding_expires_at_unix = excluded.cloud_holding_expires_at_unix,
@@ -393,7 +353,11 @@ ON CONFLICT (id) DO UPDATE SET
 	last_used_at_unix_nano = excluded.last_used_at_unix_nano,
 	record_type = excluded.record_type,
 	description = excluded.description,
-	change_stamp = excluded.change_stamp
+
+	value = excluded.value,
+	postings = excluded.postings,
+	run_state = excluded.run_state,
+	run_term = excluded.run_term
 `
 
 // UpsertMirrorResult writes an entry's results row, all but its record
@@ -403,10 +367,10 @@ ON CONFLICT (id) DO UPDATE SET
 func (q *Queries) UpsertMirrorResult(ctx context.Context, arg MirrorResult) error {
 	return q.execWrite(ctx, mirrorUpsertResult,
 		arg.ID, arg.OutputEffectIDs,
-		arg.ExpiresAtUnix, arg.Replacements, arg.Indexed, arg.CloudHoldingNumber,
+		arg.ExpiresAtUnix, arg.Replacements, arg.CloudHoldingNumber,
 		arg.CloudHoldingStored, arg.CloudHoldingExpiresAtUnix,
 		arg.CreatedAtUnixNano, arg.LastUsedAtUnixNano, arg.RecordType,
-		arg.Description, arg.ChangeStamp,
+		arg.Description, arg.Value, arg.Postings, arg.RunState, arg.RunTerm,
 	)
 }
 
@@ -438,15 +402,16 @@ func (q *Queries) InsertMirrorEqClassDigest(ctx context.Context, arg MirrorEqCla
 }
 
 const upsertMirrorTerm = `
-INSERT INTO terms (id, self_digest, term_digest, output_eq_class_id) VALUES (?, ?, ?, ?)
+INSERT INTO terms (id, self_digest, term_digest, output_eq_class_id, can_differ) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
 	self_digest = excluded.self_digest,
 	term_digest = excluded.term_digest,
-	output_eq_class_id = excluded.output_eq_class_id
+	output_eq_class_id = excluded.output_eq_class_id,
+	can_differ = excluded.can_differ
 `
 
 func (q *Queries) UpsertMirrorTerm(ctx context.Context, arg MirrorTerm) error {
-	return q.execWrite(ctx, mirrorUpsertTerm, arg.ID, arg.SelfDigest, arg.TermDigest, arg.OutputEqClassID)
+	return q.execWrite(ctx, mirrorUpsertTerm, arg.ID, arg.SelfDigest, arg.TermDigest, arg.OutputEqClassID, arg.CanDiffer)
 }
 
 const insertMirrorTermInput = `
@@ -524,30 +489,6 @@ func (q *Queries) InsertMirrorResultDep(ctx context.Context, arg MirrorResultDep
 	return q.execWrite(ctx, mirrorInsertResultDep, arg.ParentResultID, arg.DepResultID)
 }
 
-const insertMirrorResultCall = `
-INSERT INTO result_calls (result_id, request_digest, call, reported) VALUES (?, ?, ?, ?)
-`
-
-func (q *Queries) InsertMirrorResultCall(ctx context.Context, arg MirrorResultCall) error {
-	return q.execWrite(ctx, mirrorInsertResultCall, arg.ResultID, arg.RequestDigest, arg.Call, arg.Reported)
-}
-
-const insertMirrorResultRead = `
-INSERT INTO result_reads (result_id, inputs, read_key, plan_digest, reads, reported) VALUES (?, ?, ?, ?, ?, ?)
-`
-
-func (q *Queries) InsertMirrorResultRead(ctx context.Context, arg MirrorResultRead) error {
-	return q.execWrite(ctx, mirrorInsertResultRead, arg.ResultID, arg.Inputs, arg.ReadKey, arg.PlanDigest, arg.Reads, arg.Reported)
-}
-
-const insertMirrorResultTaught = `
-INSERT INTO result_taught (result_id, position, digest, given) VALUES (?, ?, ?, ?)
-`
-
-func (q *Queries) InsertMirrorResultTaught(ctx context.Context, arg MirrorResultTaught) error {
-	return q.execWrite(ctx, mirrorInsertResultTaught, arg.ResultID, arg.Position, arg.Digest, arg.Given)
-}
-
 const insertMirrorPersistedEdge = `
 INSERT INTO persisted_edges (result_id, created_at_unix_nano, expires_at_unix, unpruneable) VALUES (?, ?, ?, ?)
 `
@@ -602,10 +543,10 @@ func (q *Queries) InsertMirrorImportedLayerDiffIndex(ctx context.Context, arg Mi
 const listMirrorResults = `
 SELECT
 	r.id, COALESCE(rr.call_frame_json, ''), COALESCE(rr.self_payload, X''), r.output_effect_ids_json,
-	r.expires_at_unix, r.replacements, r.indexed, r.cloud_holding_number,
+	r.expires_at_unix, r.replacements, r.cloud_holding_number,
 	r.cloud_holding_stored, r.cloud_holding_expires_at_unix,
 	r.created_at_unix_nano, r.last_used_at_unix_nano, r.record_type, r.description,
-	r.change_stamp
+	r.value, r.postings, r.run_state, r.run_term
 FROM results r LEFT JOIN result_records rr ON rr.result_id = r.id
 ORDER BY r.id
 `
@@ -643,7 +584,7 @@ func (q *Queries) eachMirrorResult(ctx context.Context, query string, fn func(Mi
 			&row.OutputEffectIDs,
 			&row.ExpiresAtUnix,
 			&row.Replacements,
-			&row.Indexed,
+
 			&row.CloudHoldingNumber,
 			&row.CloudHoldingStored,
 			&row.CloudHoldingExpiresAtUnix,
@@ -651,7 +592,11 @@ func (q *Queries) eachMirrorResult(ctx context.Context, query string, fn func(Mi
 			&row.LastUsedAtUnixNano,
 			&row.RecordType,
 			&row.Description,
-			&row.ChangeStamp,
+
+			&row.Value,
+			&row.Postings,
+			&row.RunState,
+			&row.RunTerm,
 		); err != nil {
 			return err
 		}
@@ -674,69 +619,6 @@ func (q *Queries) ListMirrorEqClasses(ctx context.Context) ([]MirrorEqClass, err
 	for rows.Next() {
 		var row MirrorEqClass
 		if err := rows.Scan(&row.ID); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
-}
-
-const listMirrorResultCalls = `
-SELECT result_id, request_digest, call, reported FROM result_calls
-`
-
-func (q *Queries) ListMirrorResultCalls(ctx context.Context) ([]MirrorResultCall, error) {
-	rows, err := q.db.QueryContext(ctx, listMirrorResultCalls)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []MirrorResultCall
-	for rows.Next() {
-		var row MirrorResultCall
-		if err := rows.Scan(&row.ResultID, &row.RequestDigest, &row.Call, &row.Reported); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
-}
-
-const listMirrorResultReads = `
-SELECT result_id, inputs, read_key, plan_digest, reads, reported FROM result_reads
-`
-
-func (q *Queries) ListMirrorResultReads(ctx context.Context) ([]MirrorResultRead, error) {
-	rows, err := q.db.QueryContext(ctx, listMirrorResultReads)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []MirrorResultRead
-	for rows.Next() {
-		var row MirrorResultRead
-		if err := rows.Scan(&row.ResultID, &row.Inputs, &row.ReadKey, &row.PlanDigest, &row.Reads, &row.Reported); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
-}
-
-const listMirrorResultTaught = `
-SELECT result_id, position, digest, given FROM result_taught ORDER BY result_id, position
-`
-
-func (q *Queries) ListMirrorResultTaught(ctx context.Context) ([]MirrorResultTaught, error) {
-	rows, err := q.db.QueryContext(ctx, listMirrorResultTaught)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []MirrorResultTaught
-	for rows.Next() {
-		var row MirrorResultTaught
-		if err := rows.Scan(&row.ResultID, &row.Position, &row.Digest, &row.Given); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
@@ -784,7 +666,7 @@ func (q *Queries) ListMirrorEqClassDigests(ctx context.Context) ([]MirrorEqClass
 	return out, rows.Err()
 }
 
-const listMirrorTerms = `SELECT id, self_digest, term_digest, output_eq_class_id FROM terms`
+const listMirrorTerms = `SELECT id, self_digest, term_digest, output_eq_class_id, can_differ FROM terms`
 
 func (q *Queries) ListMirrorTerms(ctx context.Context) ([]MirrorTerm, error) {
 	rows, err := q.db.QueryContext(ctx, listMirrorTerms)
@@ -795,7 +677,7 @@ func (q *Queries) ListMirrorTerms(ctx context.Context) ([]MirrorTerm, error) {
 	var out []MirrorTerm
 	for rows.Next() {
 		var row MirrorTerm
-		if err := rows.Scan(&row.ID, &row.SelfDigest, &row.TermDigest, &row.OutputEqClassID); err != nil {
+		if err := rows.Scan(&row.ID, &row.SelfDigest, &row.TermDigest, &row.OutputEqClassID, &row.CanDiffer); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

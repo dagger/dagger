@@ -27,9 +27,6 @@ var persistCompareTables = []string{
 	"read_term_inputs",
 	"result_output_eq_classes",
 	"result_deps",
-	"result_calls",
-	"result_reads",
-	"result_taught",
 	"persisted_edges",
 	"result_snapshot_links",
 	"snapshot_content_links",
@@ -41,14 +38,14 @@ var persistCompareTables = []string{
 // checkPersistFullSave writes full, the snapshot of a full save taken under a
 // save's own hold, into an empty database, and compares it table by table with
 // the database that save left: they must hold the same rows, and the same
-// next entry number and write count.
+// next entry number.
 func checkPersistFullSave(ctx context.Context, c *Cache, full *persistStateSnapshot) error {
 	dir, err := os.MkdirTemp("", "dagql-full-save-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	db, pdb, err := prepareCacheDBs(ctx, filepath.Join(dir, "full.db"), c.blobBacked)
+	db, pdb, err := prepareCacheDBs(ctx, filepath.Join(dir, "full.db"))
 	if err != nil {
 		return err
 	}
@@ -69,18 +66,16 @@ func checkPersistFullSave(ctx context.Context, c *Cache, full *persistStateSnaps
 			return fmt.Errorf("table %s: the save left %d rows, a full save %d, differing: %s", table, len(saved), len(whole), persistRowsDiff(saved, whole))
 		}
 	}
-	for _, key := range []string{persistdb.MetaKeyNextResultID, persistdb.MetaKeyBundleWrites} {
-		saved, _, err := c.pdb.SelectMetaValue(ctx, key)
-		if err != nil {
-			return err
-		}
-		whole, _, err := pdb.SelectMetaValue(ctx, key)
-		if err != nil {
-			return err
-		}
-		if saved != whole {
-			return fmt.Errorf("meta %s: the save left %q, a full save %q", key, saved, whole)
-		}
+	saved, _, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID)
+	if err != nil {
+		return err
+	}
+	whole, _, err := pdb.SelectMetaValue(ctx, persistdb.MetaKeyNextResultID)
+	if err != nil {
+		return err
+	}
+	if saved != whole {
+		return fmt.Errorf("next entry number: the save left %q, a full save %q", saved, whole)
 	}
 	return nil
 }

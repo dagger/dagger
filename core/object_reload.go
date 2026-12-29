@@ -66,19 +66,12 @@ func RebindModuleObjectState(ctx context.Context, srv *dagql.Server, initial, pr
 // Equivalent implementation-scoped modules may still have distinct cache result
 // handles. Compare their canonical content identities, including module variants.
 func sameModuleImplementation(ctx context.Context, left, right dagql.ObjectResult[*Module]) (bool, error) {
-	leftScoped, err := ImplementationScopedModule(ctx, left)
+	digests := new(dagql.HeldDigests)
+	leftDigest, err := ModuleCodeDigest(ctx, digests, left)
 	if err != nil {
 		return false, err
 	}
-	rightScoped, err := ImplementationScopedModule(ctx, right)
-	if err != nil {
-		return false, err
-	}
-	leftDigest, err := leftScoped.ContentPreferredDigest(ctx)
-	if err != nil {
-		return false, err
-	}
-	rightDigest, err := rightScoped.ContentPreferredDigest(ctx)
+	rightDigest, err := ModuleCodeDigest(ctx, digests, right)
 	if err != nil {
 		return false, err
 	}
@@ -116,7 +109,9 @@ func (obj *ModuleObject) stateRebindField(srv *dagql.Server) (dagql.Field[*Modul
 			Module:         module,
 			ModuleProvider: moduleProvider,
 			IsPersistable:  true,
-			Args:           dagql.NewInputSpecs(dagql.InputSpec{Name: "previous", Type: dagql.AnyID{}}),
+			// It overlays the previous receiver's state on the receiver's.
+			FollowsFromInputs: true,
+			Args:              dagql.NewInputSpecs(dagql.InputSpec{Name: "previous", Type: dagql.AnyID{}}),
 		},
 		Func: func(ctx context.Context, self dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
 			id, ok := args["previous"].(dagql.AnyID)

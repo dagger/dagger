@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -34,7 +35,7 @@ func TestPartWholeOperationWithoutAddressesRunsItsOperation(t *testing.T) {
 	var logs partSourceLogs
 	bctx := logs.into(b.ctx)
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		loaded, err := b.cache.LoadResultByResultID(bctx, "", b.srv, reply.Imported()[0].ResultID)
 		require.NoError(t, err)
@@ -65,7 +66,7 @@ func TestPartRecordWithoutAddressesRunAgainIsLoggedOnce(t *testing.T) {
 	var logs partSourceLogs
 	bctx := logs.into(b.ctx)
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		entry := reply.Imported()[0].ResultID
 		loaded, err := b.cache.LoadResultByResultID(bctx, "", b.srv, entry)
@@ -123,7 +124,7 @@ func TestPartRecordRunAgainIsMarkedOnItsLazySpan(t *testing.T) {
 		return out
 	}
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		loaded, err := b.cache.LoadResultByResultID(bctx, "", b.srv, reply.Imported()[0].ResultID)
 		require.NoError(t, err)
@@ -160,7 +161,7 @@ func TestPartRecordMetadataDemandIsNotLoggedAsRunAgain(t *testing.T) {
 	original := attachTransferObject(t, actx, a, asrv, "a", "from", child)
 	require.NoError(t, a.EvaluateParts(actx, original, ContainerPartMetadata))
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, reply.Imported()[0].ResultID)
 		require.NoError(t, err)
@@ -189,7 +190,7 @@ func TestPartPendingImageMetadataStaysSelective(t *testing.T) {
 	child.Lazy = &ContainerFromImageRefLazy{LazyState: NewLazyState(), Parent: parent, CanonicalRef: "example.invalid/image@sha256:" + strings.Repeat("a", 64), Config: child.Config, Platform: platform}
 	original := attachTransferObject(t, actx, a, asrv, "a", "from", child)
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		importedReply, err := b.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		imported := importedReply.Imported()
 		require.NoError(t, err)
 		loaded, err := b.LoadResultByResultID(bctx, "", bsrv, imported[0].ResultID)

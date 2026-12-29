@@ -22,7 +22,7 @@ func (Impl) PrebuildRuntime(ctx context.Context, src dagql.ObjectResult[*core.Mo
 	// A module is loaded again in every session that uses it, and its load
 	// waits for this prebuild to end. Once this engine has parsed a source,
 	// later loads of it don't mount it again only to find it parsed.
-	contextDigest, err := modCtx.ContentPreferredDigest(ctx)
+	contextDigest, err := dagql.HeldDigest(ctx, modCtx)
 	if err != nil {
 		return err
 	}

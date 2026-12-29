@@ -87,25 +87,25 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("asChecks", s.asChecks).View(AllVersion).DoNotCache("Each selection gets checks that run per their own cache policy.").Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
 		dagql.NodeFunc("asChangesets", s.asChangesets).View(AllVersion).Doc("Convert the selection to Changesets. Fail if any artifact is not a Changeset; a module load failure fails with its load error. Does not apply command filters."),
 		dagql.NodeFunc("asServices", s.asServices).View(AllVersion).Doc("Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services."),
-		dagql.Func("dimensionDefinitions", s.dimensionDefinitions).View(AllVersion).Doc("List dimensions on the selected schema paths, including empty collections. Does not read runtime values."),
+		dagql.Func("dimensionDefinitions", s.dimensionDefinitions).FollowsFromInputs().View(AllVersion).Doc("List dimensions on the selected schema paths, including empty collections. Does not read runtime values."),
 		dagql.Func("modules", s.modules).Doc("List the modules represented in this selection without evaluating artifact values."),
 		dagql.Func("types", s.types).Doc("List concrete type definitions represented in this selection, sorted by name with no duplicates."),
-		dagql.Func("filterDirectives", s.filterDirectives).Doc("Keep artifacts with any listed directive. Does not filter by type or workspace settings.").Args(dagql.Arg("directives"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
-		dagql.Func("filterParentTypes", s.filterParentTypes).Doc("Keep artifacts whose immediate parent has any listed object type. Artifacts without a typed parent do not match.").Args(dagql.Arg("types"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
-		dagql.Func("filterParentDirectives", s.filterParentDirectives).Doc("Keep artifacts whose immediate parent has any listed directive. Artifacts without a parent do not match.").Args(dagql.Arg("directives"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
-		dagql.Func("withoutUri", s.withoutURI).Doc("Remove artifacts selected by a DAG address. Retain the collection view."),
-		dagql.Func("filterTypes", s.filterTypes).Doc("Keep artifacts of any listed concrete GraphQL type.").Args(dagql.Arg("types"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
-		dagql.Func("filterPath", s.filterPath).Doc("Match one complete, ordered field sequence exactly."),
-		dagql.Func("filterPathPattern", s.filterPathPattern).Doc("Keep paths that match a glob pattern. A literal path matches exactly. Both module-qualified and workspace main paths match."),
-		dagql.Func("filterDimensions", s.filterDimensions).View(AllVersion).Doc("Keep artifacts selected through any listed dimension.").Args(dagql.Arg("dimensions"), dagql.Arg("exclude").Doc("Remove artifacts with any listed dimension.")),
-		dagql.Func("filterDimensionKeys", s.filterDimensionKeys).View(AllVersion).Doc("Keep artifacts with any listed key in this dimension. Replace collection references with matching subsets. Skip absent keys and leave the source view unchanged."),
-		dagql.Func("filterUri", s.filterURI).View(AllVersion).
+		dagql.Func("filterDirectives", s.filterDirectives).FollowsFromInputs().Doc("Keep artifacts with any listed directive. Does not filter by type or workspace settings.").Args(dagql.Arg("directives"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
+		dagql.Func("filterParentTypes", s.filterParentTypes).FollowsFromInputs().Doc("Keep artifacts whose immediate parent has any listed object type. Artifacts without a typed parent do not match.").Args(dagql.Arg("types"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
+		dagql.Func("filterParentDirectives", s.filterParentDirectives).FollowsFromInputs().Doc("Keep artifacts whose immediate parent has any listed directive. Artifacts without a parent do not match.").Args(dagql.Arg("directives"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
+		dagql.Func("withoutUri", s.withoutURI).FollowsFromInputs().Doc("Remove artifacts selected by a DAG address. Retain the collection view."),
+		dagql.Func("filterTypes", s.filterTypes).FollowsFromInputs().Doc("Keep artifacts of any listed concrete GraphQL type.").Args(dagql.Arg("types"), dagql.Arg("exclude").Doc("Remove the matching artifacts instead.")),
+		dagql.Func("filterPath", s.filterPath).FollowsFromInputs().Doc("Match one complete, ordered field sequence exactly."),
+		dagql.Func("filterPathPattern", s.filterPathPattern).FollowsFromInputs().Doc("Keep paths that match a glob pattern. A literal path matches exactly. Both module-qualified and workspace main paths match."),
+		dagql.Func("filterDimensions", s.filterDimensions).FollowsFromInputs().View(AllVersion).Doc("Keep artifacts selected through any listed dimension.").Args(dagql.Arg("dimensions"), dagql.Arg("exclude").Doc("Remove artifacts with any listed dimension.")),
+		dagql.Func("filterDimensionKeys", s.filterDimensionKeys).FollowsFromInputs().View(AllVersion).Doc("Keep artifacts with any listed key in this dimension. Replace collection references with matching subsets. Skip absent keys and leave the source view unchanged."),
+		dagql.Func("filterUri", s.filterURI).FollowsFromInputs().View(AllVersion).
 			Doc("Select artifacts by matrix, field path, type, and dimension keys.").Args(dagql.Arg("uri").Doc("A matrix link or a path selector.")),
 		dagql.NodeFunc("dimensions", s.matrixDimensions).View(AllVersion).
 			Doc("List the dimensions of the selected matrix rows.").
 			Args(dagql.Arg("all").Doc("Include dimensions of selected matrices with no rows.")),
 		dagql.Func("dimensionKeys", s.dimensionKeys).View(AllVersion).Doc("List keys represented in this selection for the given dimension, sorted with no duplicates."),
-		dagql.NodeFunc("matrices", s.matrices).View(AllVersion).Doc("List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix."),
+		dagql.NodeFunc("matrices", s.matrices).FollowsFromInputs().View(AllVersion).Doc("List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix."),
 		keptFromContent(dagql.Func("items", s.items).View(AllVersion), artifactsFromContent).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		dagql.NodeFunc("one", s.selectionOne).View(AllVersion).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
 		dagql.Func("uri", s.uri).Doc("The DAG address that selects this whole selection: filterUri(uri) selects the same set."),
@@ -113,9 +113,9 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Artifact]{
 		dagql.Func("__expertise", func(_ context.Context, a *core.Artifact, _ struct{}) (*core.Expertise, error) {
 			return core.NewExpertise(a)
-		}),
-		dagql.NodeFunc("__remoteCheck", s.remoteCheck).View(AllVersion),
-		dagql.Func("__failedCheck", s.failedCheck),
+		}).FollowsFromInputs(),
+		dagql.NodeFunc("__remoteCheck", s.remoteCheck).FollowsFromInputs().View(AllVersion),
+		dagql.Func("__failedCheck", s.failedCheck).FollowsFromInputs(),
 		dagql.Func("typeName", func(_ context.Context, a *core.Artifact, _ struct{}) (string, error) {
 			return a.TypeName, nil
 		}).View(AllVersion).Doc("The GraphQL type name of the artifact value.").DoNotCacheRead(readsArtifact),
@@ -136,7 +136,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		}),
 		dagql.Func("dimensionKeys", func(_ context.Context, a *core.Artifact, _ struct{}) ([]*core.ArtifactDimensionKey, error) {
 			return a.MatrixDimensionKeys(), nil
-		}).
+		}).FollowsFromInputs().
 			View(AllVersion).
 			Doc("The keys that select this row in its matrix."),
 	}.Install(srv)
@@ -1132,22 +1132,15 @@ func (inputs *artifactDiscoveryInputs) profiledDigest(ctx context.Context) (stri
 // which is the same wherever the same module is loaded, as a workspace
 // records its client's modules (see Server.CurrentClientModules).
 func (inputs *artifactDiscoveryInputs) digest(ctx context.Context) (string, error) {
-	dag, err := core.CurrentDagqlServer(ctx)
-	if err != nil {
-		return "", err
-	}
 	cfg, err := json.Marshal(inputs.cfg)
 	if err != nil {
 		return "", err
 	}
 	parts := []string{artifactDiscoveryInput + "/v11", "config", string(cfg)}
 	mods := make([]string, 0, len(inputs.mods))
+	digests := new(dagql.HeldDigests)
 	for _, mod := range inputs.mods {
-		var scoped dagql.ObjectResult[*core.Module]
-		if err := dag.Select(ctx, mod, &scoped, dagql.Selector{Field: "_implementationScoped"}); err != nil {
-			return "", fmt.Errorf("module %s: %w", mod.Self().Name(), err)
-		}
-		dgst, err := scoped.ContentPreferredDigest(ctx)
+		dgst, err := core.ModuleCodeDigest(ctx, digests, mod)
 		if err != nil {
 			return "", fmt.Errorf("module %s: %w", mod.Self().Name(), err)
 		}

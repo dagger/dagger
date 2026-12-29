@@ -8,6 +8,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -54,7 +55,7 @@ func TestDirectorySyncOfACompletedRecordComputesNothing(t *testing.T) {
 	recordsOnly := a.export(t, a1, dirA)
 
 	b1 := dagql.ContextWithServer(b.session(t, "b1"), b.dag)
-	_, err = b.cache.MergeValues(b1, dagql.CloudCacheID, recordsOnly)
+	_, err = b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(recordsOnly))
 	require.NoError(t, err)
 	dirB := directoryExistsTestDir(t, b, b1, contents)
 	require.True(t, dirB.HitCache(), "the other engine hits the merged directory")
@@ -66,7 +67,7 @@ func TestDirectorySyncOfACompletedRecordComputesNothing(t *testing.T) {
 	// it computes nothing either.
 	c := newTransferTestEngine(t, salt)
 	c1 := dagql.ContextWithServer(c.session(t, "c1"), c.dag)
-	_, err = c.cache.MergeValues(c1, dagql.CloudCacheID, b.export(t, b1, dirB))
+	_, err = c.cache.MergeValues(c1, dagql.CloudCacheID, protocoltest.Download(b.export(t, b1, dirB)))
 	require.NoError(t, err)
 	dirC := directoryExistsTestDir(t, c, c1, contents)
 	require.True(t, dirC.HitCache(), "the third engine hits the second engine's record")
@@ -116,7 +117,7 @@ func TestDirectorySyncLeavesOfferedSnapshotAndFileKeepsContentKey(t *testing.T) 
 		require.Len(t, exported.Chains.Entries, 1, "the directory's chain is offered")
 		provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 		b.cache.SetPartContentSource(directoryExistsTestSource{provider})
-		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+		_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 		require.NoError(t, err)
 
 		dirB := directoryExistsTestDir(t, b, b1, contents)
@@ -149,7 +150,7 @@ func TestDirectorySyncOfAPendingRecordComputesIt(t *testing.T) {
 	pending := a.export(t, a1, dirA)
 
 	b1 := dagql.ContextWithServer(b.session(t, "b1"), b.dag)
-	_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, pending)
+	_, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(pending))
 	require.NoError(t, err)
 	dirB := directoryExistsTestDir(t, b, b1, contents)
 	require.True(t, dirB.HitCache(), "the other engine hits the merged directory")

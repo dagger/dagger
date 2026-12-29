@@ -42,7 +42,7 @@ func heldPartsRun(t *testing.T, ctx context.Context, cache *dagql.Cache, selecti
 	t.Helper()
 	var got heldPartsExport
 	require.NoError(t, cache.WithExportedValues(ctx, selection, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, ex *dagql.ExportedValues) error {
-		number := func(o uint64) uint64 { return ex.Bundle.Values[o-1].SenderNumber }
+		number := func(o uint64) uint64 { return ex.Bundle.Rows[o-1].Number }
 		for _, out := range ex.Bundle.Outputs {
 			value, err := json.Marshal(out.Value)
 			require.NoError(t, err)

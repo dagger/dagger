@@ -128,6 +128,93 @@ func TestCacheResolverBorrowedSessionResources(t *testing.T) {
 	cacheTestReleaseSession(t, c, ctx)
 }
 
+// A run that lost the race for its call's entry leaves the entry requiring
+// nothing of what its resolver borrowed: the entry holds the other run's value,
+// which was not computed with it.
+func TestAnAdoptedEntryRequiresNothingTheDiscardedRunBorrowed(t *testing.T) {
+	t.Parallel()
+
+	baseCtx := cacheTestContext(t.Context())
+	c, err := NewCache(baseCtx, "", nil, nil)
+	assert.NilError(t, err)
+	srv := cacheTestServer(t)
+	handle := cacheTestVolatileSessionResourceHandle("DISCARDED")
+	var runs atomic.Int32
+	started, finish := make(chan struct{}), make(chan struct{})
+	Fields[cacheTestQuery]{
+		NodeFunc("holder", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
+			leaf, err := cacheTestSessionResourceLeaf(ctx, handle)
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1, dependencyResults: []AnyResult{leaf}})
+		}),
+		// The first run borrows the holder and lands after the second, which
+		// borrows nothing. The second session would otherwise join the first's
+		// run, so the call stays with its session.
+		NodeFuncWithDynamicInputs("raced", func(ctx context.Context, self ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
+			run := runs.Add(1)
+			if run == 1 {
+				close(started)
+				<-finish
+				var held Result[*cacheTestObject]
+				if err := srv.Select(ctx, self, &held, Selector{Field: "holder"}); err != nil {
+					return Result[*cacheTestObject]{}, err
+				}
+				if err := RequireSessionResourcesOf(ctx, held); err != nil {
+					return Result[*cacheTestObject]{}, err
+				}
+			}
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: int(run)})
+		}, func(_ context.Context, _ ObjectResult[cacheTestQuery], _ struct{}, req *CallRequest) error {
+			req.CrossSessionJoin = false
+			return nil
+		}),
+	}.Install(srv)
+
+	session := func(name string) context.Context {
+		sctx := ContextWithCache(engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{
+			ClientID:  name + "-client",
+			SessionID: name,
+		}), c)
+		t.Cleanup(func() { _ = c.ReleaseSession(context.WithoutCancel(sctx), name) })
+		return sctx
+	}
+	raced := func(ctx context.Context) (int, error) {
+		var res Result[*cacheTestObject]
+		if err := srv.Select(ctx, srv.Root(), &res, Selector{Field: "raced"}); err != nil {
+			return 0, err
+		}
+		return res.Self().Value, nil
+	}
+
+	loser := session("loser")
+	assert.NilError(t, c.BindSessionResource(loser, "loser", "loser-client", handle, "bound"))
+	type outcome struct {
+		value int
+		err   error
+	}
+	lost := make(chan outcome, 1)
+	go func() {
+		value, err := raced(loser)
+		lost <- outcome{value, err}
+	}()
+	<-started
+	value, err := raced(session("winner"))
+	close(finish)
+	out := <-lost
+	assert.NilError(t, err)
+	assert.Equal(t, 2, value)
+	assert.NilError(t, out.err)
+	assert.Equal(t, 2, out.value)
+
+	// A session that holds no resource is served the winner's value.
+	value, err = raced(session("without"))
+	assert.NilError(t, err)
+	assert.Equal(t, 2, value)
+	assert.Equal(t, int32(2), runs.Load())
+}
+
 // A borrowed result must be attached, so the cache can say what it requires.
 func TestRequireSessionResourcesOfRefusesDetachedResult(t *testing.T) {
 	t.Parallel()

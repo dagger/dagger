@@ -28,6 +28,18 @@ func (c *Cache) LoadResultByResultIDForSchema(ctx context.Context, sessionID str
 	return result, err
 }
 
+// sameImplementation reports whether two module rows have one implementation
+// digest. Two loads of a module do, and are still two runs, whose classes that
+// digest doesn't join (call.ExtraDigestLabelLookupOnly). A call that takes the
+// module as its code answers for both (keyDerivation.codeOfRef).
+func sameImplementation(a, b *sharedResult) bool {
+	implementation := a.loadResultCall().ContentDigest()
+	return implementation != "" && implementation == b.loadResultCall().ContentDigest()
+}
+
+// schemaModuleLookup selects what the session uses for the recorded module: the
+// installed module that it is a scoped copy of, or else the first installed one of
+// its implementation, or else the recorded one itself.
 func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, recordedID uint64, installed []SchemaModuleCandidate) (sharedResultLookup, error) {
 	if recordedID == 0 {
 		return sharedResultLookup{}, fmt.Errorf("resolve result: zero result ID")
@@ -41,16 +53,11 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 	if recorded == nil {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: missing shared result", recordedID)
 	}
-	if recorded.noValueLocked() {
-		return sharedResultLookup{}, fmt.Errorf("resolve result %d: %w", recordedID, errEntryHasNoValue)
-	}
-	classes := c.outputEqClassesForResultLocked(recorded.id)
-	var selected *sharedResult
+	var selected, sameCode *sharedResult
 	for _, candidate := range installed {
 		operational := c.resultsByID[sharedResultID(candidate.ModuleResultID)]
 		scoped := c.resultsByID[sharedResultID(candidate.ScopedResultID)]
-		if operational == nil || scoped == nil || operational.noValueLocked() || scoped.noValueLocked() ||
-			operational.attachmentState() != resultAttachmentClean || scoped.attachmentState() != resultAttachmentClean {
+		if operational == nil || scoped == nil || operational.attachmentState() != resultAttachmentClean || scoped.attachmentState() != resultAttachmentClean {
 			continue
 		}
 		// An inaccessible installed candidate does not suppress the recorded
@@ -58,22 +65,24 @@ func (c *Cache) schemaModuleLookup(ctx context.Context, sessionID string, record
 		if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, operational) || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, scoped) {
 			continue
 		}
-		for scopedClass := range c.outputEqClassesForResultLocked(scoped.id) {
-			if _, ok := classes[c.findEqClassLocked(scopedClass)]; ok {
-				selected = operational
-				break
-			}
-		}
-		if selected != nil {
+		if c.sharesClassLocked(recorded.id, scoped.id) {
+			selected = operational
 			break
 		}
+		if sameCode == nil && sameImplementation(recorded, scoped) {
+			sameCode = operational
+		}
+	}
+	if selected == nil {
+		selected = sameCode
 	}
 	if selected == nil {
 		now := c.clockNow().Unix()
 		if (recorded.expiresAtUnix == 0 || recorded.expiresAtUnix > now) && c.sessionSatisfiesResourceRequirementsLocked(sessionID, recorded) {
 			selected = recorded
 		} else {
-			selected = c.canonicalEquivalentSharedResultLocked(sessionID, recorded, now, true)
+			// The module is taken as code, which every entry of its class is.
+			selected = c.canonicalEquivalentSharedResultLocked(sessionID, recorded, now, true, false)
 		}
 	}
 	if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, selected) {

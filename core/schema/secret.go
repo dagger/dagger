@@ -218,11 +218,17 @@ func (s *secretSchema) setSecret(
 		NameVal:      args.Name,
 		PlaintextVal: []byte(args.Plaintext),
 	}
-	accessor, err := core.GetClientResourceAccessor(ctx, parent.Self(), args.Name)
-	if err != nil {
-		return dagql.ObjectResult[*core.Secret]{}, fmt.Errorf("failed to get client resource accessor: %w", err)
+	handleOver := func(digests dagql.InputDigests) (dagql.SessionResourceHandle, error) {
+		accessor, err := core.GetClientResourceAccessor(ctx, digests, parent.Self(), args.Name)
+		if err != nil {
+			return "", fmt.Errorf("failed to get client resource accessor: %w", err)
+		}
+		return core.SetSecretHandle(args.Name, accessor), nil
 	}
-	handle := core.SetSecretHandle(args.Name, accessor)
+	handle, err := handleOver(new(dagql.HeldDigests))
+	if err != nil {
+		return dagql.ObjectResult[*core.Secret]{}, err
+	}
 	if handle == "" {
 		return dagql.ObjectResult[*core.Secret]{}, fmt.Errorf("setSecret must have a session resource handle")
 	}
@@ -234,7 +240,10 @@ func (s *secretSchema) setSecret(
 	if err != nil {
 		return dagql.ObjectResult[*core.Secret]{}, fmt.Errorf("failed to create handle setSecret result: %w", err)
 	}
-	handleRes, err = handleRes.WithContentDigest(ctx, digest.Digest(handle))
+	handleRes, err = handleRes.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		handle, err := handleOver(digests)
+		return digest.Digest(handle), err
+	})
 	if err != nil {
 		return dagql.ObjectResult[*core.Secret]{}, err
 	}

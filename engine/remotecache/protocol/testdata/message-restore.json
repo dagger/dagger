@@ -1,0 +1,86 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "restore",
+  "body": {
+    "sets": [
+      {
+        "check": "test-base",
+        "head": {
+          "digest": "sha256:9f2e6d33a3717ee826353a404ba4618d1aeeb6879ad7936bce8ed5f46814924d",
+          "size": 100,
+          "segments": [
+            {
+              "digest": "sha256:71f3ce765450f33776fba57eb4e8c0b02710dbefc16819ce929e9f93c2ef1067",
+              "size": 100,
+              "address": {
+                "url": "https://blobs.test/head",
+                "expiresAtUnix": 1800000000
+              },
+              "role": "first"
+            }
+          ],
+          "table": {
+            "blobs": {
+              "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": {
+                "url": "https://blobs.test/base",
+                "expiresAtUnix": 1800000000
+              }
+            },
+            "packs": {
+              "sha256:4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226": {
+                "url": "https://blobs.test/pack",
+                "expiresAtUnix": 1800000000
+              }
+            },
+            "gone": {
+              "blobs": [
+                "sha256:283bb9deef02e6843abfb538efa1eca70801bd8a701c3f98191e123496339247"
+              ],
+              "packs": [
+                "sha256:f1f3d1d0545b8f6320f783bf41bdc7ed456b2b1214a35f69c2220a20b2c2d55a"
+              ]
+            }
+          }
+        },
+        "whole": {
+          "digest": "sha256:5d5766cf2d78701614200418ee1450690d9af12c84d52545e4802f001ad53099",
+          "size": 100,
+          "segments": [
+            {
+              "digest": "sha256:b6cae75266b71ff9eaae18871d2590db7054f0b8d487e0f7ebf12076eab56739",
+              "size": 100,
+              "address": {
+                "url": "https://blobs.test/whole",
+                "expiresAtUnix": 1800000000
+              },
+              "role": "first"
+            }
+          ],
+          "table": {
+            "blobs": {
+              "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": {
+                "url": "https://blobs.test/base",
+                "expiresAtUnix": 1800000000
+              }
+            },
+            "packs": {
+              "sha256:4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226": {
+                "url": "https://blobs.test/pack",
+                "expiresAtUnix": 1800000000
+              }
+            },
+            "gone": {
+              "blobs": [
+                "sha256:283bb9deef02e6843abfb538efa1eca70801bd8a701c3f98191e123496339247"
+              ],
+              "packs": [
+                "sha256:f1f3d1d0545b8f6320f783bf41bdc7ed456b2b1214a35f69c2220a20b2c2d55a"
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+}

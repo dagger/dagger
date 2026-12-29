@@ -11,11 +11,22 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 )
+
+// downloadUnstored is what a store sends of a bundle none of whose files it has: it
+// names no run, for an engine takes one only with the files that the run made.
+func downloadUnstored(bundle dagql.ValueBundle) dagql.ValueBundle {
+	sent := protocoltest.Download(bundle)
+	for i := range sent.Rows {
+		sent.Rows[i].Run = nil
+	}
+	return sent
+}
 
 // A Directory made without a recipe of its own, whose record another engine
 // sent without its content and with no offer of it, has no source on the
@@ -57,7 +68,7 @@ func TestUnbackedDirectoryRunsItsCall(t *testing.T) {
 			require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{saved}}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
 				require.Empty(t, exported.Chains.Entries, "the directory's content is not sent")
 				require.Empty(t, exported.Bundle.Outputs, "nor offered")
-				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+				reply, err := b.MergeValues(bctx, dagql.CloudCacheID, downloadUnstored(exported.Bundle))
 				require.NoError(t, err)
 				imported := reply.Imported()
 				require.Len(t, imported, 1)
@@ -146,10 +157,10 @@ func TestUnbackedInlineDirectoryRunsItsCall(t *testing.T) {
 	require.NoError(t, err)
 	var listRow uint64
 	require.NoError(t, a.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{original}}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(_ context.Context, exported *dagql.ExportedValues) error {
-		require.Len(t, exported.Bundle.Values, 1, "the list is one record, its Directory inline")
+		require.Len(t, exported.Bundle.Rows, 1, "the list is one record, its Directory inline")
 		require.Empty(t, exported.Chains.Entries, "the Directory's content is not sent")
 		require.Empty(t, exported.Bundle.Outputs, "nor offered")
-		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, exported.Bundle)
+		reply, err := b.MergeValues(bctx, dagql.CloudCacheID, downloadUnstored(exported.Bundle))
 		require.NoError(t, err)
 		imported := reply.Imported()
 		require.Len(t, imported, 1)

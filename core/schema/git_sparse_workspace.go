@@ -60,7 +60,7 @@ func (s *gitSchema) sparseWorkspaceLists(ctx context.Context, parent dagql.Objec
 	}
 	// The same key as the tree's, apart from its first word, which is the
 	// lists': the two builds are not one.
-	refDigest, err := parent.ContentPreferredDigest(ctx)
+	refDigest, err := dagql.HeldDigest(ctx, parent)
 	if err != nil {
 		return inst, err
 	}
@@ -98,7 +98,7 @@ func (s *gitSchema) sparseWorkspaceTree(ctx context.Context, parent dagql.Object
 	// content digest is the same in every session that holds the same
 	// credentials for the same commit, which its recipe is not: a secret's call
 	// carries a nonce of its own in each session.
-	refDigest, err := parent.ContentPreferredDigest(ctx)
+	refDigest, err := dagql.HeldDigest(ctx, parent)
 	if err != nil {
 		return inst, err
 	}

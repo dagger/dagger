@@ -270,7 +270,7 @@ const (
 )
 
 // The bits of sharedResult.atomicBits. A read mark is the bit that its
-// readMark constant is, and entryRecipeRunLogged is above them.
+// readMark constant is, and the others are above them.
 const (
 	// entryRecipeRunLogged is set once the entry's value, a record from another
 	// engine with no download address for any part, has been logged as run
@@ -404,6 +404,9 @@ type callReads struct {
 	// returned. A call that joined the call never ran it: if it is released, it
 	// makes the call itself, into the same callReads.
 	reuseDeclined bool
+	// overMixed is whether the run of the call computed over a mixed run
+	// (cache_mixed_run.go), which every call that took its outcome learns.
+	overMixed bool
 }
 
 // callMarks are what the call's planning, and its resolver when it is not
@@ -522,9 +525,11 @@ type ReadCollector struct {
 	field string
 	hook  ReadPlanHook
 	base  digest.Digest
-	// request is the recipe digest of the call the collector is for, which the
-	// entry of a call that made its own has as its recipe (ReadRecord.OwnCall).
+	// request is the recipe digest of the call the collector is for, which a
+	// report of its record names. key is the call's K, which the entry of a
+	// call that made its own is indexed under (ReadRecord.OwnCall).
 	request digest.Digest
+	key     digest.Digest
 	// call is what the hook said of the call: the slots and inputs a plan is
 	// made again from.
 	call *ReadPlanCall
@@ -587,6 +592,7 @@ func newReadCollector(req *CallRequest, request digest.Digest, call *ReadPlanCal
 		hook:    req.ReadMetadata.PlanHook,
 		base:    call.BaseSelfDigest,
 		request: request,
+		key:     request,
 		call:    call,
 		nonRev:  nonRev,
 		refs:    make(map[sharedResultID]ReadStepRef, len(slots)),
@@ -666,9 +672,9 @@ func resultCallRefIDs(ref *ResultCallRef) [2]sharedResultID {
 // ResultOfRef is the result of the cache that a reference of a call request
 // names, such as its receiver or an argument, loaded for the session of ctx
 // on srv. A hook uses it to give the inputs of a call that are results
-// (ReadPlanCall). It is the result of the reference itself, and not of the
-// class's pick for its number: the collector finds a slot by the number the
-// call's reference resolved to (nameAs), and a second pick can differ.
+// (ReadPlanCall). It is the result of the reference itself, and never one
+// standing in for its number: the collector finds a slot by the number the
+// call's reference resolved to (nameAs), and a second load can differ.
 func ResultOfRef(ctx context.Context, srv *Server, ref *ResultCallRef) (AnyResult, error) {
 	id := resultCallRefID(ref)
 	if id == 0 {
@@ -993,7 +999,7 @@ func (c *Cache) standaloneReadRef(ctx context.Context, rc *ReadCollector, ref *R
 	if err := c.checkReachesNoPlace(rc, frame); err != nil {
 		return nil, err
 	}
-	recipe, err := frame.recipeID(ctx, c)
+	recipe, err := frame.recipeIDAlone(ctx, c)
 	if err != nil {
 		return nil, err
 	}
@@ -1168,9 +1174,8 @@ func (c *Cache) readRefDigest(ref *ResultCallRef) (digest.Digest, error) {
 
 var errReadAnswerHoldsResult = errors.New("the value holds a result")
 
-// readResultsAgree is whether two entries are of one class of the graph: one
-// of the classes each is the output of is the same class, which the cache holds
-// as interchangeable. Two calls of one step that ran together each made an entry
+// readResultsAgree is whether two entries are of one class of the graph, which
+// the cache holds as interchangeable. Two calls of one step that ran together each made an entry
 // of their own, which the graph has joined by the time the second returned.
 func (c *Cache) readResultsAgree(a, b sharedResultID) bool {
 	if a == 0 || b == 0 {
@@ -1178,18 +1183,8 @@ func (c *Cache) readResultsAgree(a, b sharedResultID) bool {
 	}
 	read := c.readGraphAs(workOther)
 	defer read.Unlock()
-	for id := range c.resultOutputEqClasses.All(a) {
-		root := c.eqClassRootLocked(id)
-		if root == 0 {
-			continue
-		}
-		for other := range c.resultOutputEqClasses.All(b) {
-			if c.eqClassRootLocked(other) == root {
-				return true
-			}
-		}
-	}
-	return false
+	class := c.classOfEntryLocked(a)
+	return class != 0 && class == c.classOfEntryLocked(b)
 }
 
 // readNullAnswer is the answer of a call that returns no value.
@@ -1197,11 +1192,11 @@ var readNullAnswer = digest.FromString("dagger.read-null").String()
 
 // readAnswer is the digest of the class a result stands for as the answer of a
 // read. An object stands for the class its entry is in, named by the entry's
-// recipe digest, as a term of the cache names an input: a content digest, a
-// manifest digest or the recipe digest of another result of the class is the
-// same class, whichever of them a record names it by. A value stands for what
-// it is, as a class that every call that returns it joins. A value that is
-// neither has no answer: an error.
+// V, as a term of the cache names an input: two runs of one call have one
+// recipe digest and two values. A content digest or a manifest digest of the
+// class is the same class, whichever of them a record names it by. A value
+// stands for what it is, as a class that every call that returns it joins. A
+// value that is neither has no answer: an error.
 func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
 	if res == nil {
 		return readNullAnswer, nil
@@ -1216,6 +1211,10 @@ func (c *Cache) readAnswer(ctx context.Context, res AnyResult) (string, error) {
 		if shared.id == 0 {
 			return "", errors.New("the object has no entry")
 		}
+		if value := shared.storedValue(); value != "" {
+			return value.String(), nil
+		}
+		// its V is its recipe digest
 		dig, err := recipeDigestForCachedResult(c, shared.id, map[sharedResultID]struct{}{})
 		if err != nil {
 			return "", err
@@ -1566,8 +1565,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// the cache holds as interchangeable. A frontier read agrees when its
 		// answers are equal, and a read that returned an object, or a call that
 		// derives or hands one through, agrees when the entries of the two are
-		// one class in the graph: the answer of an object is the recipe digest
-		// of its entry, and two entries of a class have two. A value that was
+		// one class in the graph: the answer of an object is the V of its
+		// entry, and two entries of a class can have two. A value that was
 		// read differently is two reads, whatever the graph says of the entries
 		// (two calls with one step key take results of one class, so their
 		// entries are of one whatever they returned), and so is an effect whose
@@ -1707,11 +1706,10 @@ func (rc *ReadCollector) setStandingLocked(id sharedResultID, st readStanding) {
 
 // handThrough gives the result a call that hands a handle through returned the
 // standing of the result its ID named. A function loads a result from an ID it
-// was given, and is handed the result of the ID's class that the cache picks,
-// which is the one the ID named only when no older result of the class
-// can be served: what it reads through that result is a read through the one
-// it named. A result the plan holds in another way already is two things, and
-// the function has no record.
+// was given, and where that one can't be served is handed one that stands in
+// for it (canonicalEquivalentSharedResultLocked): what it reads through that
+// result is a read through the one it named. A result the plan holds in
+// another way already is two things, and the function has no record.
 func (rc *ReadCollector) handThrough(req *CallRequest, to *sharedResult) {
 	var from readStanding
 	rc.mu.Lock()
@@ -2012,7 +2010,7 @@ func (c *StaticReadCheck) OnlyStaticAndWorkspaceLock(res AnyResult) bool {
 // beginReadRecord asks the field's hook about a call that is about to run,
 // and returns the collector for the function it runs, or nil, with why, for a
 // call that can leave no record. Nothing here fails the call.
-func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request digest.Digest) (*ReadCollector, readUnrecorded) {
+func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request, key digest.Digest) (*ReadCollector, readUnrecorded) {
 	// What the hook selects to answer is the cache's planning of this call,
 	// not a read of the function above it.
 	call, err := req.ReadMetadata.PlanHook.Prepare(WithoutReadState(ctx), req)
@@ -2063,6 +2061,9 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request d
 		}
 	}
 	rc := newReadCollector(req, request, call, slots, inputs, nonRev)
+	if rc != nil {
+		rc.key = key
+	}
 	if rc == nil {
 		return notKeyable()
 	}
@@ -2146,6 +2147,16 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	rc := oc.readCollector
 	switch {
 	case rc == nil:
+	case oc.overMixed:
+		// What the function computed over a mixed run is its session's own,
+		// which no call of another session is given.
+		slog.Debug("a module function's call leaves no read record: it computed over a mixed run", "field", rc.field)
+		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedBoundToSession}
+	case oc.adopted:
+		// The function that ran lost the race for the entry, which holds
+		// another run's value: what this one read says nothing of that value.
+		// The records the entry has stay.
+		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedAdopted}
 	case oc.readServed != nil:
 		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
 	case oc.persistDecline.isReuseDeclined():
@@ -2238,23 +2249,19 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	if c.resultsByID[target.id] != target {
 		return readUnrecorded{}, nil, 0
 	}
-	classes := func(digests []string) []eqClassID {
-		ids := make([]eqClassID, len(digests))
-		for i, dig := range digests {
-			ids[i] = c.ensureEqClassForDigestLocked(ctx, dig)
-		}
-		return ids
-	}
+	pin := c.pinDigestsLocked(ctx, slices.Concat(rc.nonRev, answers))
+	defer c.unpinLocked(pin)
+	classes := c.graph.Pinned(pin, nil)
 	term, evicted, err := c.indexReadRecordLocked(ReadRecord{
 		BaseSelfDigest:   rc.base,
 		Plan:             plan,
-		NonRevInputEqIDs: classes(rc.nonRev),
-		AnswerEqIDs:      classes(answers),
+		NonRevInputEqIDs: classes[:len(rc.nonRev)],
+		AnswerEqIDs:      classes[len(rc.nonRev):],
 		Return:           ret,
-		// The target is the call's own entry when its recipe is the call's: a
+		// The target is the call's own entry when its key is the call's: a
 		// call another call's entry answered, or one that returned an entry
-		// of another call, has a recipe of its own.
-		OwnCall: slices.Contains(target.recipeKeys, rc.request),
+		// of another call, has a key of its own.
+		OwnCall: c.currentEntryForRecipeLocked(rc.key) == target,
 	}, target, time.Now().UnixNano())
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)
@@ -2266,6 +2273,6 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	return readUnrecorded{}, &callReadReport{
 		read:    c.captureReadTermLocked(term, c.clockNow().Unix()),
 		request: rc.request,
-		entry:   target.entryFrameLocked(),
+		entry:   target.loadResultCall(),
 	}, evicted
 }

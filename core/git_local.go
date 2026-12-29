@@ -118,9 +118,10 @@ type GitCheckoutBase struct {
 	Tree dagql.ObjectResult[*Directory]
 }
 
-// validateTree checks the producer recipe, not filesystem equality. Completed
-// Directories may retain only snapshot-backed evaluation state after restart;
-// their call frame still proves the exact parent and source-only tree selector.
+// validateTree checks which parent made the tree, not filesystem equality.
+// Completed Directories may retain only snapshot-backed evaluation state after
+// restart; their call frame still proves the exact parent and source-only tree
+// selector.
 func (base *GitCheckoutBase) validateTree(ctx context.Context) error {
 	if base == nil || base.Tree.Self() == nil {
 		return nil
@@ -146,30 +147,23 @@ func (base *GitCheckoutBase) validateTree(ctx context.Context) error {
 	if !discard {
 		return fmt.Errorf("git checkout base tree must discard Git metadata")
 	}
-	receiver, err := frame.ReceiverCall(ctx)
+	got, err := frame.ReceiverValueDigest(ctx)
 	if err != nil {
 		return err
 	}
-	if receiver == nil {
-		return fmt.Errorf("git checkout base tree has no parent recipe")
-	}
-	got, err := receiver.RecipeDigest(ctx)
-	if err != nil {
-		return err
-	}
-	want, err := base.Parent.RecipeDigest(ctx)
+	want, err := dagql.ValueDigest(ctx, base.Parent)
 	if err != nil {
 		return err
 	}
 	if got != want {
-		return fmt.Errorf("git checkout base tree has a different parent recipe")
+		return fmt.Errorf("git checkout base tree has a different parent")
 	}
 	return nil
 }
 
 // provenTree returns Tree only when validateTree accepts it. The engine cache
 // may answer tree() on a content-equivalent GitRef (keepGitDir, service hosts
-// and known hosts are outside its content digest) with another recipe's result
+// and known hosts are outside its content digest) with another ref's result
 // and frame. Such a tree cannot prove this parent, so it is dropped rather than
 // failing the repository: the parent provenance stays, and only the incremental
 // checkout of a remote parent, which needs the pinned tree, falls back to a

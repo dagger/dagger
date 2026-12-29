@@ -1,0 +1,16 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "settle",
+  "body": {
+    "period": 2,
+    "sessions": [
+      {
+        "id": "session",
+        "marker": true
+      }
+    ],
+    "idleSince": "2026-01-02T03:04:05.000000006Z",
+    "bound": 60000000000
+  }
+}

@@ -71,7 +71,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
 		dagql.Func("host", func(ctx context.Context, parent *core.Query, args struct{}) (*core.Host, error) {
 			return parent.NewHost(), nil
-		}).Doc(`Queries the host environment.`),
+		}).FollowsFromInputs().Doc(`Queries the host environment.`),
 
 		dagql.NodeFunc("__bundledDirectory", s.bundledDirectory).
 			Doc("The directory with this content digest that the engine image's entries hold, such as a built-in SDK's files. Fails when the image ships none: no other result answers, since a content digest is not a secret."),
@@ -132,7 +132,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("remote").Doc(`The remote the socket authenticates to, if known. A caller without an SSH agent of its own, on an agent's behalf, asks its owner to lend theirs, prepared for this remote when the owner has no SSH_AUTH_SOCK.`),
 			),
 
-		dagql.Func("tunnel", s.tunnelEndpoints).
+		dagql.Func("tunnel", s.tunnelEndpoints).FollowsFromInputs().
 			View(AfterVersion(engine.ServiceEndpointsVersion)).
 			WithInput(dagql.PerClientInput).
 			Doc(`Make the TCP endpoints of a service available on the host, at their TCP ports.`,
@@ -143,7 +143,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("allInterfaces").Doc(`Listen on all host interfaces (0.0.0.0). Other machines can then connect to the TCP endpoints.`),
 			),
 
-		dagql.Func("tunnel", s.tunnel).
+		dagql.Func("tunnel", s.tunnel).FollowsFromInputs().
 			View(BeforeVersion(engine.ServiceEndpointsVersion)).
 			WithInput(dagql.PerClientInput).
 			Doc(`Creates a tunnel that forwards traffic from the host to a service.`).
@@ -542,19 +542,26 @@ func (s *hostSchema) socket(ctx context.Context, host dagql.ObjectResult[*core.H
 		SourceClientID: source,
 	}
 
-	handle, err := core.HostUnixSocketHandle(ctx, query, args.Path)
+	handleOver := func(digests dagql.InputDigests) (dagql.SessionResourceHandle, error) {
+		handle, err := core.HostUnixSocketHandle(ctx, digests, query, args.Path)
+		if err != nil {
+			return "", fmt.Errorf("failed to derive unix socket handle: %w", err)
+		}
+		if handle == "" {
+			return "", fmt.Errorf("failed to derive unix socket handle")
+		}
+		if owner != nil {
+			// An approval lends the owner's socket now, to this client: not the
+			// owner's results cached under its own handle, from this or any
+			// other session, which the owner was not asked about. The approved
+			// socket gets a handle of its own, unguessable and per client.
+			handle = dagql.SessionResourceHandle(hashutil.HashStrings(string(handle), "owner-approved", clientMetadata.ClientID))
+		}
+		return handle, nil
+	}
+	handle, err := handleOver(new(dagql.HeldDigests))
 	if err != nil {
-		return inst, fmt.Errorf("failed to derive unix socket handle: %w", err)
-	}
-	if handle == "" {
-		return inst, fmt.Errorf("failed to derive unix socket handle")
-	}
-	if owner != nil {
-		// An approval lends the owner's socket now, to this client: not the
-		// owner's results cached under its own handle, from this or any
-		// other session, which the owner was not asked about. The approved
-		// socket gets a handle of its own, unguessable and per client.
-		handle = dagql.SessionResourceHandle(hashutil.HashStrings(string(handle), "owner-approved", clientMetadata.ClientID))
+		return inst, err
 	}
 
 	handleVal := &core.Socket{
@@ -565,7 +572,10 @@ func (s *hostSchema) socket(ctx context.Context, host dagql.ObjectResult[*core.H
 	if err != nil {
 		return inst, fmt.Errorf("failed to create unix socket handle result: %w", err)
 	}
-	inst, err = inst.WithContentDigest(ctx, digest.Digest(handle))
+	inst, err = inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
+		handle, err := handleOver(digests)
+		return digest.Digest(handle), err
+	})
 	if err != nil {
 		return inst, err
 	}

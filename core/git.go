@@ -30,23 +30,29 @@ import (
 )
 
 type GitRepository struct {
-	URL      dagql.Nullable[dagql.String] `field:"true" doc:"The URL of the git repository."`
-	Backend  GitRepositoryBackend
+	URL     dagql.Nullable[dagql.String] `field:"true" doc:"The URL of the git repository."`
+	Backend GitRepositoryBackend
+	// Remote is what the call that made the repository says of its refs: for a
+	// remote repository the HEAD that the call pins, if any, and for a local one
+	// the listing of its storage. It doesn't change once the repository is
+	// shared, so that it can be read and saved while a session lists the refs,
+	// which LoadStorageRemote keeps in listed.
 	Remote   *gitutil.Remote
 	remoteMu sync.Mutex
-	// remoteSession is the session whose ls-remote populated Remote's refs.
-	// A remote repository result is shared across sessions, but its refs are
-	// only fresh for the session that listed them (RemoteGitRepository.Remote
-	// caches ls-remote per session): a later session must list again rather
-	// than be answered from an earlier session's tags. Empty for backends
-	// whose refs never move, and for restored results, which reload once.
+	// listed is the listing that LoadStorageRemote read last, and remoteSession
+	// the session that read it. A remote repository result is shared across
+	// sessions, but its refs are only fresh for the session that listed them
+	// (RemoteGitRepository.Remote caches ls-remote per session): a later session
+	// must list again rather than be answered from an earlier session's tags.
+	// remoteSession is empty for backends whose refs never move.
+	listed        *gitutil.Remote
 	remoteSession string
 	// completeRemote is the listing of the complete repository of a scoped
 	// local repository (LocalGitRepository.Scoped), whose own storage lists
 	// HEAD alone. It is read once per owner, under remoteMu, when a resolver
 	// first needs a ref that storage does not hold (see LoadRemote), and
 	// completeRemoteOwner is the client whose checkout it lists, as
-	// remoteSession is the session for Remote.
+	// remoteSession is the session for listed.
 	completeRemote      *gitutil.Remote
 	completeRemoteOwner scopedOwner
 
@@ -389,8 +395,8 @@ func NewGitRepository(ctx context.Context, backend GitRepositoryBackend) (*GitRe
 
 	// A scoped repository is read here from its own storage, which holds what
 	// a read of HEAD needs; the rest of its listing is read when it is needed.
-	_, err := repo.LoadStorageRemote(ctx)
-	if err != nil {
+	var err error
+	if repo.Remote, err = backend.Remote(ctx); err != nil {
 		return nil, err
 	}
 	if local, ok := backend.(*LocalGitRepository); ok {
@@ -482,25 +488,25 @@ func (repo *GitRepository) LoadStorageRemote(ctx context.Context) (*gitutil.Remo
 			session = clientMetadata.SessionID
 		}
 	}
+	held := repo.listed
+	if held == nil && !isRemote {
+		held = repo.Remote
+	}
 	live := isRemote && liveGitRemoteFromContext(ctx) != nil
-	if !live && repo.Remote != nil && (repo.Remote.Refs != nil || repo.Remote.Symrefs != nil) && repo.remoteSession == session {
+	if !live && held != nil && (held.Refs != nil || held.Symrefs != nil) && repo.remoteSession == session {
 		wcprof.Fact(ctx, 0, factRemoteCached, 0)
-		return repo.Remote, nil
+		return held, nil
 	}
-	wcprof.Fact(ctx, 0, listRemoteFact(live, repo.Remote, repo.remoteSession, session), 0)
+	wcprof.Fact(ctx, 0, listRemoteFact(live, held, repo.remoteSession, session), 0)
 
-	var head *gitutil.Ref
-	if repo.Remote != nil {
-		head = repo.Remote.Head
-	}
 	remote, err := repo.Backend.Remote(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if head != nil {
-		remote.Head = head
+	if repo.Remote != nil && repo.Remote.Head != nil {
+		remote.Head = repo.Remote.Head
 	}
-	repo.Remote = remote
+	repo.listed = remote
 	repo.remoteSession = session
 	return remote, nil
 }
@@ -563,9 +569,6 @@ const maxRevisionFetchDepth = 1 << 16
 // is used when changing authentication so metadata loaded with one credential
 // set cannot be reused with another.
 func (repo *GitRepository) CloneWithBackend(backend GitRepositoryBackend) *GitRepository {
-	repo.remoteMu.Lock()
-	defer repo.remoteMu.Unlock()
-
 	clone := &GitRepository{
 		URL:            repo.URL,
 		Remotes:        CloneGitRemotes(repo.Remotes),
@@ -2087,9 +2090,9 @@ func mountRefs(ctx context.Context, refs []*GitRef, fn func(ctx context.Context,
 		shas[i] = ref.Ref.SHA
 		backends[i] = ref.Backend
 
-		dgst, err := ref.Repo.RecipeDigest(ctx)
+		dgst, err := dagql.ValueDigest(ctx, ref.Repo)
 		if err != nil {
-			return fmt.Errorf("mount refs: ref %d repo ID: %w", i+1, err)
+			return fmt.Errorf("mount refs: ref %d repo value: %w", i+1, err)
 		}
 		if i == 0 {
 			repoDgst = dgst

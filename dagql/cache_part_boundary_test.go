@@ -233,7 +233,7 @@ func TestPartDecisionInlineAdmissionAndPendingSync(t *testing.T) {
 	go func() {
 		done <- c.RunLazyTask(ctx, receiver, "lazy:decision", LazyTaskSpec{OwnerSyncReady: syncReady, Body: func(ctx context.Context) error {
 			token = PartTaskFromContext(ctx)
-			drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: "execOutputs"}, []PersistedPartAddress{fs, meta}, token)
+			drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: "execOutputs"}, WriteSet: []PersistedPartAddress{fs, meta}}, token)
 			if err != nil {
 				return err
 			}
@@ -290,7 +290,7 @@ func TestPartDecisionOfferAfterRunning(t *testing.T) {
 	receiver := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 	address := PersistedPartAddress{Part: "snapshot"}
 	require.NoError(t, c.RunLazyTask(ctx, receiver, "lazy:running", LazyTaskSpec{Body: func(ctx context.Context) error {
-		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: LazyGroupWhole}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+		drain, _, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: LazyGroupWhole}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 		require.NoError(t, err)
 		require.NoError(t, drain.Wait(ctx))
 		scan, err := c.CheckPartSources(ctx, receiver, address, drain, &PartDemandState{})

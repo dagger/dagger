@@ -1,0 +1,9 @@
+kind: Fixed
+body: |
+  The cache no longer combines the results of different runs of a command
+
+  A command can give another result each time it runs. When a command had run more than once, on one engine or on several that use a remote cache, a pipeline could get one run's files together with something that was computed from another run's. Each run, and what is computed from it, now has results of its own in the cache.
+time: 2026-12-28T03:01:00Z
+custom:
+  Author: sipsma
+  PR: "15707"

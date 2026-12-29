@@ -100,7 +100,7 @@ func TestPartGateFiniteDrain(t *testing.T) {
 	go func() {
 		decisionDone <- c.RunLazyTask(ctx, receiver, "lazy:execOutputs", LazyTaskSpec{Body: func(ctx context.Context) error {
 			token := PartTaskFromContext(ctx)
-			drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyGroupAddress{Group: "execOutputs"}, []PersistedPartAddress{fs, meta}, token)
+			drain, outcome, err := c.PrepareOriginal(ctx, receiver, LazyOperationRoute{Group: LazyGroupAddress{Group: "execOutputs"}, WriteSet: []PersistedPartAddress{fs, meta}}, token)
 			require.NoError(t, err)
 			require.Equal(t, GateGranted, outcome)
 			close(decisionStarted)

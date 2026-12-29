@@ -305,8 +305,8 @@ func TestGitRepositoryCloneWithBackendResetsRemoteMetadata(t *testing.T) {
 	backend := &RemoteGitRepository{}
 	repo := &GitRepository{
 		Backend: backend,
-		Remote: &gitutil.Remote{
-			Head:    &gitutil.Ref{Name: "refs/heads/main", SHA: headCommit},
+		Remote:  &gitutil.Remote{Head: &gitutil.Ref{Name: "refs/heads/main", SHA: headCommit}},
+		listed: &gitutil.Remote{
 			Refs:    []*gitutil.Ref{{Name: "refs/tags/v1.2.3", SHA: headCommit}},
 			Symrefs: map[string]string{"HEAD": "refs/heads/main"},
 		},
@@ -325,8 +325,7 @@ func TestGitRepositoryCloneWithBackendResetsRemoteMetadata(t *testing.T) {
 	require.Equal(t, repo.Remotes, clone.Remotes)
 	clone.Remotes[0].PushURL = "ssh://git@example.test/other"
 	require.Equal(t, "ssh://git@example.test/repo", repo.Remotes[0].PushURL)
-	require.Empty(t, clone.Remote.Refs)
-	require.Empty(t, clone.Remote.Symrefs)
+	require.Nil(t, clone.listed)
 	require.Equal(t, repo.Remote.Head, clone.Remote.Head)
 	require.NotSame(t, repo.Remote.Head, clone.Remote.Head)
 }

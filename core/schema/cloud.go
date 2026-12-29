@@ -16,7 +16,7 @@ var _ SchemaResolvers = &cloudSchema{}
 
 func (s *cloudSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.Func("cloud", s.cloud).
+		dagql.Func("cloud", s.cloud).FollowsFromInputs().
 			Doc("Dagger Cloud configuration and state"),
 	}.Install(srv)
 

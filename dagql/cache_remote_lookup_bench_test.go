@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -93,7 +94,7 @@ func BenchmarkLateRemoteMisses(b *testing.B) {
 				require.Equal(b, n, logged)
 
 				var holds atomic.Int64
-				stopObserving := c.ObserveGraphReadHolds(func(wcprof.LockHolder, time.Duration, time.Duration) { holds.Add(1) })
+				stopObserving := c.egraphMu.ObserveReadHolds(func(wcprof.LockHolder, time.Duration, time.Duration) { holds.Add(1) })
 				require.Empty(b, c.LateRemoteMisses(time.Now(), landed))
 				stopObserving()
 
@@ -145,7 +146,7 @@ func BenchmarkRemoteMissLogTrim(b *testing.B) {
 	next := 0
 	miss := func() RemoteMiss {
 		next++
-		m := RemoteMiss{Recipe: digest.FromString(fmt.Sprint("recipe-", next)), Self: digest.FromString(fmt.Sprint("self-", next%64)), Inputs: [][]digest.Digest{{digest.FromString(fmt.Sprint("input-", next))}}, At: time.Now()}
+		m := RemoteMiss{Recipe: digest.FromString(fmt.Sprint("recipe-", next)), Self: digest.FromString(fmt.Sprint("self-", next%64)), Inputs: []digest.Digest{digest.FromString(fmt.Sprint("input-", next))}, At: time.Now()}
 		if next%4 == 0 {
 			m.Extra = []digest.Digest{digest.FromString(fmt.Sprint("content-", next))}
 		}
@@ -211,23 +212,39 @@ func BenchmarkRemoteMiss(b *testing.B) {
 					require.NoError(b, err)
 					items[i] = &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: uint64(res.cacheSharedResult().id)}}
 				}
-				req := &CallRequest{CacheReported: true, ResultCall: &ResultCall{
-					Kind: ResultCallKindField, Type: NewResultCallType(Int(0).Type()), Field: "link",
-					Args: []*ResultCallArg{{Name: "objects", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindList, ListItems: items}}},
-				}}
-				recipe, err := req.deriveRecipeDigest(c)
-				require.NoError(b, err)
-				self, refs, err := req.selfDigestAndInputRefs(c)
-				require.NoError(b, err)
+				// The calls missed, each with a key of its own: a call is asked
+				// for once. They are made over the same inputs.
+				type call struct {
+					req          *CallRequest
+					recipe, self digest.Digest
+				}
+				calls := make([]call, 256)
+				var refs []ResultCallStructuralInputRef
+				for i := range calls {
+					req := &CallRequest{CacheReported: true, ResultCall: &ResultCall{
+						Kind: ResultCallKindField, Type: NewResultCallType(Int(0).Type()), Field: "link",
+						Args: []*ResultCallArg{
+							{Name: "objects", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindList, ListItems: items}},
+							{Name: "output", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: fmt.Sprint(i)}},
+						},
+					}}
+					recipe, err := req.deriveRecipeDigest(c)
+					require.NoError(b, err)
+					var self digest.Digest
+					self, refs, err = req.selfDigestAndInputRefs(c)
+					require.NoError(b, err)
+					calls[i] = call{req: req, recipe: recipe, self: self}
+				}
 				inputs := make([]digest.Digest, len(refs))
 				for i, ref := range refs {
-					inputs[i], err = ref.inputDigest(c)
+					inputs[i], err = ref.inputValue(c)
 					require.NoError(b, err)
 				}
 				require.Len(b, inputs, n)
 				lookups := &bridge.lookups
-				miss := func(missed digest.Digest, inputs []digest.Digest) {
-					if did := benchRemoteMiss(b, c, ctx, req, missed, self, inputs, refs); did != RemoteLookupQueued {
+				miss := func(i int, inputs []digest.Digest) {
+					m := calls[i]
+					if did := benchRemoteMiss(b, c, ctx, m.req, m.recipe, m.self, inputs, refs); did != telemetryattrs.CacheMissRemoteLookupQueued {
 						b.Fatal(did)
 					}
 				}
@@ -245,22 +262,18 @@ func BenchmarkRemoteMiss(b *testing.B) {
 				}
 				before := heap()
 				for i := range kept {
-					miss(recipe+digest.Digest(fmt.Sprint("-kept-", i)), slices.Clone(inputs))
+					miss(i, slices.Clone(inputs))
 				}
 				lookups.mu.Lock()
 				first := lookups.queue[0]
 				lookups.queue = nil
 				lookups.mu.Unlock()
 				perMiss := float64(heap()-before) / kept
-				wire, err := json.Marshal(first.Inputs)
+				wire, err := json.Marshal(first.Named)
 				require.NoError(b, err)
 
-				// Misses of distinct calls, in batches: between batches the
-				// connection forgets them and keeps its room.
-				missed := make([]digest.Digest, 256)
-				for i := range missed {
-					missed[i] = recipe + digest.Digest(fmt.Sprint("-", i))
-				}
+				// Misses in batches: between batches the connection forgets
+				// them and keeps its room.
 				forget := func() {
 					lookups.mu.Lock()
 					defer lookups.mu.Unlock()
@@ -271,26 +284,32 @@ func BenchmarkRemoteMiss(b *testing.B) {
 					clear(lookups.missedBySelf)
 				}
 				bridge.StartRemoteLookups()
-				for _, m := range missed {
-					miss(m, inputs)
+				for i := range calls {
+					miss(i, inputs)
 				}
 				forget()
 
-				var held atomic.Int64
-				stopObserving := c.ObserveGraphReadHolds(func(_ wcprof.LockHolder, _, hold time.Duration) { held.Add(int64(hold)) })
-				defer stopObserving()
 				next := 0
 				for b.Loop() {
-					if next == len(missed) {
+					if next == len(calls) {
 						b.StopTimer()
 						forget()
 						next = 0
 						b.StartTimer()
 					}
-					miss(missed[next], inputs)
+					miss(next, inputs)
 					next++
 				}
-				b.ReportMetric(float64(held.Load())/float64(b.N), "lock-ns/op")
+				// The lock's hold is taken from a batch of its own, so that
+				// the loop times a miss with no observer on the lock.
+				forget()
+				var held atomic.Int64
+				stopObserving := c.egraphMu.ObserveReadHolds(func(_ wcprof.LockHolder, _, hold time.Duration) { held.Add(int64(hold)) })
+				for i := range calls {
+					miss(i, inputs)
+				}
+				stopObserving()
+				b.ReportMetric(float64(held.Load())/float64(len(calls)), "lock-ns/op")
 				b.ReportMetric(perMiss, "kept-B/miss")
 				b.ReportMetric(float64(len(wire)), "wire-B/miss")
 			})
@@ -301,10 +320,10 @@ func BenchmarkRemoteMiss(b *testing.B) {
 // benchRemoteMiss looks a call up that misses and queues its miss, as
 // getOrInitCall does, and returns what the miss did.
 func benchRemoteMiss(tb testing.TB, c *Cache, ctx context.Context, req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, refs []ResultCallStructuralInputRef) string {
-	var named [][]digest.Digest
-	_, hit, err := c.lookupCacheForRequest(ctx, "test-session", noopTypeResolver{}, req, recipe, self, inputs, refs, &named)
+	var classes [][]digest.Digest
+	_, hit, err := c.lookupCacheForRequest(ctx, "test-session", noopTypeResolver{}, req, recipe, "", self, inputs, refs, &classes)
 	if err != nil || hit {
 		tb.Fatalf("lookup: hit %v, err %v, want a miss", hit, err)
 	}
-	return c.noteRemoteMiss(req, recipe, self, inputs, named, 0)
+	return c.noteRemoteMiss(ctx, req, recipe, self, inputs, refs, classes, 0)
 }

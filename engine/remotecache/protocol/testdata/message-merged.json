@@ -1,0 +1,93 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "merged",
+  "body": {
+    "generation": 4,
+    "engineTime": 1800000000000000000,
+    "values": [
+      {
+        "ordinal": 1,
+        "number": 201,
+        "replacements": 1,
+        "expiresAtUnix": 1800000001,
+        "deps": [
+          202
+        ],
+        "complete": [
+          {
+            "outputPath": [
+              {
+                "field": "mounts"
+              },
+              {
+                "index": 2,
+                "isIndex": true
+              }
+            ],
+            "part": "rootfs"
+          }
+        ],
+        "offered": [
+          {
+            "part": "meta"
+          }
+        ],
+        "stored": true,
+        "value": "sha256:93e920328ad57bfc91d05116ddc665be68546e21d86d6e3826a24f1d81e7f08f",
+        "was": "sha256:811a86e2c137397542fb56643597be95aeaff50eee0d8256a9571f70cdcd8900",
+        "run": {
+          "cache": "0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0+r20",
+          "number": 101,
+          "replacements": 2
+        }
+      },
+      {
+        "ordinal": 3,
+        "number": 203,
+        "replacements": 0,
+        "expiresAtUnix": 0,
+        "deps": null,
+        "complete": null,
+        "offered": null,
+        "unbound": true,
+        "mixed": true
+      }
+    ],
+    "retained": [
+      {
+        "ordinal": 1,
+        "expiresAtUnix": 1800000001
+      }
+    ],
+    "skipped": [
+      {
+        "ordinal": 2,
+        "reason": "expired"
+      }
+    ],
+    "stale": [
+      3
+    ],
+    "adopted": [
+      {
+        "number": 201,
+        "replacements": 1,
+        "value": "sha256:93e920328ad57bfc91d05116ddc665be68546e21d86d6e3826a24f1d81e7f08f",
+        "was": "sha256:811a86e2c137397542fb56643597be95aeaff50eee0d8256a9571f70cdcd8900",
+        "run": {
+          "cache": "0b7c4c52-1a7a-4d0e-9d38-6f5cbb7f2f1a@v1.0.0+r20",
+          "number": 101,
+          "replacements": 2
+        }
+      },
+      {
+        "number": 202,
+        "replacements": 0,
+        "value": "sha256:bb03207ee903477ef6677474a97896cf11dee632022765d25245d538b622458a",
+        "was": "sha256:3e503f125ccaf22965edb17adc95c2e954275c6301fb1a339410ce532b947280",
+        "unbound": true
+      }
+    ]
+  }
+}

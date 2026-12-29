@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -25,6 +26,15 @@ type transferTestServer struct {
 	manager bkcache.SnapshotManager
 	leases  *bkcache.LeaseManager
 	salt    []byte
+	// module is the module that the engine's clients belong to, if they do.
+	module dagql.ObjectResult[*core.Module]
+}
+
+func (s *transferTestServer) CurrentModule(ctx context.Context) (dagql.ObjectResult[*core.Module], error) {
+	if s.module.Self() == nil {
+		return s.llmAuthSchemaServer.CurrentModule(ctx)
+	}
+	return s.module, nil
 }
 
 func (s *transferTestServer) SnapshotManager() bkcache.SnapshotManager { return s.manager }
@@ -137,6 +147,7 @@ func withSecret(selectors ...dagql.Selector) transferTestBuild {
 		t.Helper()
 		var secret dagql.ObjectResult[*core.Secret]
 		require.NoError(t, e.dag.Select(ctx, e.dag.Root(), &secret, selectors...))
+		requireJoinedByHandle(t, secret, secret.Self().Handle)
 		secretID, err := secret.ID()
 		require.NoError(t, err)
 		var ctr dagql.ObjectResult[*core.Container]
@@ -160,6 +171,7 @@ func withHostSocket(t *testing.T, e *transferTestEngine, ctx context.Context, _ 
 		dagql.Selector{Field: "unixSocket", Args: []dagql.NamedInput{
 			{Name: "path", Value: dagql.NewString("/tmp/transfer.sock")},
 		}}))
+	requireJoinedByHandle(t, socket, socket.Self().Handle)
 	socketID, err := socket.ID()
 	require.NoError(t, err)
 	var ctr dagql.ObjectResult[*core.Container]
@@ -170,6 +182,17 @@ func withHostSocket(t *testing.T, e *transferTestEngine, ctx context.Context, _ 
 			{Name: "source", Value: dagql.NewID[*core.Socket](socketID)},
 		}}))
 	return ctr
+}
+
+// requireJoinedByHandle checks that the content digest of a secret or socket, by
+// which the cache takes it for another one, is the handle that its session has the
+// value under.
+func requireJoinedByHandle(t *testing.T, res dagql.AnyResult, handle dagql.SessionResourceHandle) {
+	t.Helper()
+	call, err := res.ResultCall()
+	require.NoError(t, err)
+	require.NotEmpty(t, handle)
+	require.Equal(t, digest.Digest(handle), call.ContentDigest())
 }
 
 // withVolatile is container().withVolatileVariable("CI_RUN_ID", variant)
@@ -285,7 +308,7 @@ func TestEquivalentResultHitsAfterMergeIntoAnotherEngine(t *testing.T) {
 
 			bundle := a.export(t, actx, first)
 			bctx := b.session(t, "b1")
-			reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, bundle)
+			reply, err := b.cache.MergeValues(bctx, dagql.CloudCacheID, protocoltest.Download(bundle))
 			require.NoError(t, err)
 			require.Len(t, reply.Imported(), 1, "the root lands on the other engine")
 			onB := tc.build(t, b, bctx, tc.then)

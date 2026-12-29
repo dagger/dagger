@@ -80,7 +80,7 @@ func setupPersistCodecTest(t *testing.T) context.Context {
 	Fields[*persistCodecRoot]{
 		NodeFunc("obj", func(ctx context.Context, _ ObjectResult[*persistCodecRoot], _ struct{}) (ObjectResult[*persistCodecObj], error) {
 			return NewObjectResultForCurrentCall(ctx, srv, &persistCodecObj{Name: "x"})
-		}),
+		}).FollowsFromInputs(),
 	}.Install(srv)
 
 	ctx := ContextWithCall(cacheTestContext(t.Context()), &ResultCall{

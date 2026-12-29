@@ -793,14 +793,14 @@ LiveInClass(k) ==
 \* Lookup and canonical selection exclude an entry after dependency
 \* attachment closes with an error. An open barrier remains eligible because
 \* a reader may wait for its eventual outcome. An expired entry is never a
-\* candidate (appendDigestResultsLocked, cache_egraph.go:628-633).
+\* candidate (servableCandidateLocked, cache_egraph.go).
 LookupEligibleInClass(k) ==
     {r \in LiveInClass(k) : res[r].barrier # "closedErr" /\ ~res[r].expired}
 
 (***************************************************************************)
 (* ONE CURRENT ENTRY PER RECIPE (D1, D9).                                  *)
 (*                                                                         *)
-(* The recipe index (Cache.entriesByRecipe) names each call's current      *)
+(* The recipe index (egraph.Graph.Current) names each call's current       *)
 (* entry: a registered entry of the call that the index names (indexed)    *)
 (* and whose attachment has not failed. A failed publication               *)
 (* leaves the index in the critical section that drops its handoff hold    *)
@@ -1428,9 +1428,9 @@ LookupHit(i) ==
     /\ SharedSections = "atomic"
     /\ invocations[i].phase = "lookup"
     /\ \E r \in LookupEligibleInClass(ClassOf[invocations[i].call]) :
-        \* Session-resource filter (selectLookupCandidateForSessionLocked,
-        \* cache_egraph.go:708 via sessionSatisfiesResourceRequirementsLocked,
-        \* :671): a candidate is eligible only if its STORED required set is a
+        \* Session-resource filter (lookupPick.offerLocked, cache_egraph.go,
+        \* via sessionSatisfiesResourceRequirementsLocked):
+        \* a candidate is eligible only if its STORED required set is a
         \* subset of the session's bound handles. The direction is
         \* required subset-of bound (available.Subset(required),
         \* required subset-of available), confirmed by the extra-handle-still-
@@ -5298,7 +5298,7 @@ LiveSpec ==
 (* kinds of guard follow. SELECTION-TIME checks test current               *)
 (* satisfaction, exactly as the code does at candidate selection:          *)
 (* LookupHit and CanonicalPick's candidate set                             *)
-(* (selectLookupCandidateForSessionLocked). HELD-RESULT choices consume    *)
+(* (lookupPick.offerLocked). HELD-RESULT choices consume                   *)
 (* possession the inner-load machinery established: FnComplete's reuse,    *)
 (* PubIndexFresh's structural deps, PubAttachAddDep's attachment deps,     *)
 (* and AddDepLate's caller loads. Held-result choices never consult        *)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -109,7 +110,7 @@ func TestDirectoryExistsPersists(t *testing.T) {
 				require.Len(t, exported.Chains.Entries, 1, "the directory's chain is offered")
 				provider := &testutil.Provider{InfoReaderProvider: exported.Chains.Entries[0].Provider}
 				b.cache.SetPartContentSource(directoryExistsTestSource{provider})
-				reply, err := b.cache.MergeValues(b1, dagql.CloudCacheID, exported.Bundle)
+				reply, err := b.cache.MergeValues(b1, dagql.CloudCacheID, protocoltest.Download(exported.Bundle))
 				require.NoError(t, err)
 				require.Len(t, reply.Imported(), 1, "the answer lands on the other engine")
 

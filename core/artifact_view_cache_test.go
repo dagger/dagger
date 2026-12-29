@@ -2,13 +2,16 @@ package core
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // A filtered view holds concrete installed objects, even when two installations
@@ -45,9 +48,11 @@ func TestArtifactViewCacheSeparatesInstalledTypes(t *testing.T) {
 	require.Equal(t, keys[0], keys[2], "the same installed type must retain a stable cache key")
 }
 
-// Two routes can hold equal collections and select different keys of them.
-// Equal content must not give one route the other's subset.
-func TestArtifactViewCacheSeparatesSelections(t *testing.T) {
+// artifactViewRoutes returns a server with a field for each route, which all
+// return a collection of the same content, and the view that keeps the keys. It
+// calls applying, if there is one, before it applies the view to a collection.
+func artifactViewRoutes(t *testing.T, applying func(), keys []string, routes ...string) (context.Context, *dagql.Server, *ModuleObject, *ArtifactView) {
+	t.Helper()
 	ctx := t.Context()
 	cache, err := dagql.NewCache(ctx, "", nil, nil)
 	require.NoError(t, err)
@@ -67,11 +72,15 @@ func TestArtifactViewCacheSeparatesSelections(t *testing.T) {
 	viewField, err := obj.artifactViewField()
 	require.NoError(t, err)
 	viewField.Spec.Module, viewField.Spec.ModuleProvider = nil, nil
+	if apply := viewField.Func; applying != nil {
+		viewField.Func = func(ctx context.Context, self dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, view call.View) (dagql.AnyResult, error) {
+			applying()
+			return apply(ctx, self, args, view)
+		}
+	}
 	class.Install(viewField)
 	srv.InstallObject(class)
 
-	// One field per route, all returning the same content.
-	routes := []string{"unit", "integration", "e2e"}
 	for _, route := range routes {
 		dagql.Fields[*Query]{{
 			Spec: &dagql.FieldSpec{Name: route, Type: obj},
@@ -84,12 +93,19 @@ func TestArtifactViewCacheSeparatesSelections(t *testing.T) {
 			},
 		}}.Install(srv)
 	}
-	state := artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: obj.TypeDef.Name, Keys: []string{"unit.a", "integration.c", "e2e.a"}, UniqueType: true}}}
+	state := artifactViewState{Rules: []artifactViewRule{{Dimension: "/cases", Type: obj.TypeDef.Name, Keys: keys, UniqueType: true}}}
 	for _, route := range routes {
 		state.Paths = append(state.Paths, artifactViewPath{Dimension: "/cases", CollectionType: obj.TypeDef.Name, Route: []string{route}, Fields: []artifactViewPathField{{Name: route, Type: obj.TypeDef.Name}}})
 	}
 	view, err := newArtifactView(state)
 	require.NoError(t, err)
+	return ctx, srv, obj, view
+}
+
+// Two routes can hold equal collections and select different keys of them.
+// Equal content must not give one route the other's subset.
+func TestArtifactViewCacheSeparatesSelections(t *testing.T) {
+	ctx, srv, obj, view := artifactViewRoutes(t, nil, []string{"unit.a", "integration.c", "e2e.a"}, "unit", "integration", "e2e")
 	input, err := view.input()
 	require.NoError(t, err)
 
@@ -223,6 +239,47 @@ func TestArtifactViewAppliesToTypeOutsideSchema(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Two checks can filter equal collections at the same moment. Each then gets a
+// result of its own, and what one computes over its result still answers for the
+// other: the two results hold the same.
+func TestArtifactViewsAppliedAtOnceHoldTheSame(t *testing.T) {
+	routes, both := []string{"unit", "e2e"}, make(chan struct{})
+	var arrived atomic.Int32
+	ctx, srv, _, view := artifactViewRoutes(t, func() {
+		if int(arrived.Add(1)) == len(routes) {
+			close(both)
+		}
+		select {
+		case <-both:
+		case <-time.After(10 * time.Second):
+			t.Error("one view waits for the other")
+		}
+	}, []string{"unit.a", "e2e.a"}, routes...)
+	input, err := view.input()
+	require.NoError(t, err)
+
+	filtered := make([]dagql.AnyObjectResult, len(routes))
+	var group errgroup.Group
+	for i, route := range routes {
+		group.Go(func() error {
+			return srv.Select(ctx, srv.Root(), &filtered[i], dagql.Selector{Field: route},
+				dagql.Selector{Field: artifactViewField, Args: []dagql.NamedInput{{Name: "view", Value: input}}})
+		})
+	}
+	require.NoError(t, group.Wait())
+	results, held := map[uint64]bool{}, map[digest.Digest]bool{}
+	for _, result := range filtered {
+		id, err := result.ID()
+		require.NoError(t, err)
+		results[id.EngineResultID()] = true
+		dig, err := dagql.HeldDigest(ctx, result)
+		require.NoError(t, err)
+		held[dig] = true
+	}
+	require.Len(t, results, 2)
+	require.Len(t, held, 1)
 }
 
 func TestArtifactViewLazyReferenceDefersProducerAndRetainsSelection(t *testing.T) {

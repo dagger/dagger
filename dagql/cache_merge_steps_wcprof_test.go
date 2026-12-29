@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/wcprof"
 )
 
@@ -21,13 +22,13 @@ import (
 // as the commit lets it go, so that a long hold can be told by its steps.
 func TestMergeCommitRecordsItsSteps(t *testing.T) {
 	bundle := splitTestSource(t)
-	ctx, cloud := storedPartTestCache(t, WithBlobStore())
-	p, err := cloud.PrepareValueMerge(ctx, "cache-a", bundle)
+	ctx, engine := bareTestCache(t)
+	p, err := engine.PrepareValueMerge(ctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 
 	rec := wcprof.NewRecorder(1 << 16)
 	t.Cleanup(wcprof.SetActiveForTest(rec, true))
-	reply, err := cloud.CommitValueMerge(ctx, p)
+	reply, err := engine.CommitValueMerge(ctx, p)
 	require.NoError(t, err)
 	require.True(t, reply.Committed)
 
@@ -50,7 +51,7 @@ func TestMergeCommitRecordsItsSteps(t *testing.T) {
 		}
 	}
 	require.NotNil(t, commit, "the commit is recorded as an op")
-	require.Equal(t, fmt.Sprintf("rows=%d installs=%d", len(bundle.Values), len(bundle.Values)), header.Strings[commit.IdentID])
+	require.Equal(t, fmt.Sprintf("rows=%d installs=%d", len(bundle.Rows), len(bundle.Rows)), header.Strings[commit.IdentID])
 
 	slices.SortFunc(steps, func(a, b wcprof.DumpEvent) int { return int(a.StartNS - b.StartNS) })
 	var names []string
@@ -64,7 +65,7 @@ func TestMergeCommitRecordsItsSteps(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{
-		"targets", "attachments", "plan.stale", "plan.decide", "plan.maps", "plan.relocate", "plan.offers", "plan.check",
+		"decide", "attachments", "plan.stale", "plan.maps", "plan.relocate", "plan.offers", "plan.check",
 		"values", "dependencies", "requirements",
 		"identities", "retention", "parts", "hold", "collect", "reply", "after",
 	}, names)

@@ -87,7 +87,7 @@ func (a *RemoteCacheAdapter) exportConfig() config.RefConfig {
 // CacheIdentity returns the engine cache's identity and generation, which the
 // remote cache integration says in hello.
 func (a *RemoteCacheAdapter) CacheIdentity() (string, uint64) {
-	identity := a.cache.Identity()
+	identity := a.cache.ReportedIdentity()
 	return identity.ID, identity.Generation
 }
 
@@ -177,7 +177,7 @@ func (a *RemoteCacheAdapter) Export(ctx context.Context, req protocol.Export, kn
 		logExport(req, skipped, nil, time.Since(start), local, busyReport{})
 		return consume(ctx, remotecache.Export{Skipped: skipped})
 	}
-	selection := dagql.ValueSelection{Outputs: outputs, LeaveOutOutputsOutsideClosure: true, Known: known}
+	selection := dagql.ValueSelection{Outputs: outputs, LeaveOutOutputsOutsideClosure: true, Known: known, ForStore: true}
 	for _, root := range roots {
 		selection.Roots = append(selection.Roots, root.result)
 	}
@@ -206,9 +206,9 @@ func (a *RemoteCacheAdapter) Export(ctx context.Context, req protocol.Export, kn
 	err := a.cache.WithExportedValues(captureCtx, selection, a.exportConfig(), func(captureCtx context.Context, values *dagql.ExportedValues) error {
 		captured = true
 		leftOut(values.LeftOut)
-		carried := make([]uint64, len(values.Bundle.Values))
-		for i, value := range values.Bundle.Values {
-			carried[i] = value.SenderNumber
+		carried := make([]uint64, len(values.Bundle.Rows))
+		for i, value := range values.Bundle.Rows {
+			carried[i] = value.Number
 		}
 		logExport(req, skipped, values, time.Since(start), local, a.reportBusy(values.LeftOut, carried))
 		captureOp.End(wcprof.OutcomeOK)
@@ -360,7 +360,7 @@ func countCarriedContentPreferred(values []dagql.TransferredValue) carriedConten
 // carries nothing it reads, since the held row above stands for its
 // closure. One pass over the bundle's roots, outputs and rows, by ordinal.
 func countHeldUnneeded(bundle dagql.ValueBundle) int {
-	stood := make([]bool, len(bundle.Values)+1)
+	stood := make([]bool, len(bundle.Rows)+1)
 	stand := func(ordinal uint64) {
 		if ordinal < uint64(len(stood)) {
 			stood[ordinal] = true
@@ -378,21 +378,21 @@ func countHeldUnneeded(bundle dagql.ValueBundle) int {
 		}
 		if output.Value != nil {
 			for _, service := range output.Value.Services {
-				stand(service.ServiceResultID)
+				stand(service)
 			}
 		}
 	}
-	for _, value := range bundle.Values {
-		if value.Held != "" {
+	for _, value := range bundle.Rows {
+		if value.Held != nil {
 			continue
 		}
-		for _, dep := range value.DependencyIDs {
-			stand(dep)
+		for _, dep := range value.Deps {
+			stand(uint64(dep))
 		}
 	}
 	unneeded := 0
-	for _, value := range bundle.Values {
-		if value.Held != "" && (uint64(value.Ordinal) >= uint64(len(stood)) || !stood[value.Ordinal]) {
+	for _, value := range bundle.Rows {
+		if value.Held != nil && (uint64(value.Ordinal) >= uint64(len(stood)) || !stood[value.Ordinal]) {
 			unneeded++
 		}
 	}
@@ -400,19 +400,20 @@ func countHeldUnneeded(bundle dagql.ValueBundle) int {
 }
 
 func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values *dagql.ExportedValues, capture time.Duration, local exportCapture, busy busyReport) []any {
-	var records, held, heldUnneeded, heldLeftOut, outputs, copied, unpredicted, lateMoved int
+	var records, held, heldUnneeded, heldLeftOut, walkedAgain, outputs, copied, unpredicted, lateMoved int
 	var keptEveryRow string
 	var chains time.Duration
 	var phases dagql.ExportPhases
 	var stats snapshots.ExportStats
 	var carried carriedContentPreferred
 	if values != nil {
-		records, held, outputs, chains = len(values.Bundle.Values), len(values.Rows.Held), len(values.Bundle.Outputs), values.ChainTime
+		records, held, outputs, chains = len(values.Bundle.Rows), len(values.Rows.Held), len(values.Bundle.Outputs), values.ChainTime
 		heldUnneeded = countHeldUnneeded(values.Bundle)
 		heldLeftOut = values.LeftOutHeld
+		walkedAgain = values.WalkedAgain
 		keptEveryRow = values.KeptEveryRow
 		copied, unpredicted, lateMoved = values.CopiedRows, values.UnpredictedLinks, values.LateMoved
-		carried = countCarriedContentPreferred(values.Bundle.Values)
+		carried = countCarriedContentPreferred(values.Bundle.Rows)
 		phases = values.Phases
 		if values.Chains != nil {
 			stats = values.Chains.Stats
@@ -439,7 +440,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 	attrs = append(attrs, busy.attrs()...)
 	attrs = append(attrs, execOutputAttrs()...)
 	// Why the export left out none of the known rows nothing stands on,
-	// though it could have: only ever a bug (dagql's keepNeededRows).
+	// though it could have: only ever a bug (dagql's keepRows).
 	if keptEveryRow != "" {
 		attrs = append(attrs, "held_kept_every_row", keptEveryRow)
 	}
@@ -448,6 +449,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		"held", held,
 		"held_unneeded", heldUnneeded,
 		"held_left_out", heldLeftOut,
+		"walked_again", walkedAgain,
 		"outputs", outputs,
 		"capture", capture,
 		"chains", chains,
@@ -522,7 +524,7 @@ func execOutputAttrs() []any {
 // install of the part logs, and what the engine did with it. Then the offered
 // chain's layers and size, the time to its earliest address's expiry, and the
 // time from the offer's arrival to its admission. Never an address.
-func offerLogAttrs(number uint64, offer dagql.PersistedPartOffer, disposition dagql.OfferDisposition, outcome protocol.OfferOutcome, admit time.Duration, now time.Time) []any {
+func offerLogAttrs(number uint64, offer protocol.PartOffer, disposition dagql.OfferDisposition, outcome protocol.OfferOutcome, admit time.Duration, now time.Time) []any {
 	address := disposition.TargetAddress
 	if disposition.Target == 0 {
 		address = disposition.Address
@@ -602,7 +604,7 @@ type readerAtCloser struct {
 // release after the commit failed: the cache changed, and the service must
 // learn how. The release's error is logged instead. A merge refused for stale
 // held rows committed nothing, and is answered with them.
-func (a *RemoteCacheAdapter) Merge(ctx context.Context, id uint64, req protocol.Merge, known *dagql.KnownRows) (protocol.Merged, error) {
+func (a *RemoteCacheAdapter) Merge(ctx context.Context, id uint64, req protocol.Merge[dagql.PersistedRecord], known *dagql.KnownRows) (protocol.Merged, error) {
 	if a.stopped.Load() {
 		return protocol.Merged{}, ErrRemoteCacheAdapterClosed
 	}
@@ -617,13 +619,13 @@ func (a *RemoteCacheAdapter) Merge(ctx context.Context, id uint64, req protocol.
 		return a.mergeValues(ctx, req.Bundle, source)
 	})
 	held := 0
-	for _, value := range req.Bundle.Values {
-		if value.Held != "" {
+	for _, value := range req.Bundle.Rows {
+		if value.Held != nil {
 			held++
 		}
 	}
 	slog.Info("remote cache merge",
-		"records", len(req.Bundle.Values),
+		"records", len(req.Bundle.Rows),
 		"held", held,
 		"roots", len(req.Bundle.Roots),
 		"committed", reply.Committed,
@@ -677,17 +679,13 @@ func (a *RemoteCacheAdapter) merge(ctx context.Context, name, ident string, look
 	return reply, priorityWait, err
 }
 
-// knowMerged adds the rows a committed merge landed on to known: the
-// service holds the records it sent.
+// knowMerged adds to known the rows a committed merge shows the service to
+// hold (dagql.KnownRows.Received).
 func knowMerged(known *dagql.KnownRows, reply dagql.MergeReply) {
 	if known == nil {
 		return
 	}
-	rows := dagql.ExportedRows{Full: make(map[uint64]dagql.RowRevision, len(reply.Values))}
-	for _, value := range reply.Values {
-		rows.Full[value.Number] = value.Revision
-	}
-	known.Merged(rows)
+	known.Received(reply)
 }
 
 // CheckRestorePart checks a part of a set file for its merge ahead of it
@@ -720,7 +718,7 @@ func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBu
 		return a.restoreValues(ctx, checked, unretained, source)
 	})
 	slog.Info("remote cache restore merge",
-		"records", len(part.Values),
+		"records", len(part.Rows),
 		"roots", len(part.Roots),
 		"committed", reply.Committed,
 		"stale", len(reply.Stale),
@@ -752,14 +750,14 @@ const staleRowsNamed = 3
 
 // staleRowsError is the error of a restore's part refused for stale held
 // rows. It says how many rows are stale, and names the first few by their
-// ordinal in the part and the recipe the part holds them for, with the check
+// ordinal in the part and what the part names them by (heldRowName), with the check
 // that found each stale (dagql.MergeReply.StaleWhy): the count alone doesn't
 // say which of the engine's entries a row stands for, or what it lacks.
 func staleRowsError(part dagql.ValueBundle, reply dagql.MergeReply) error {
-	recipes := map[dagql.TransferOrdinal]digest.Digest{}
-	for _, value := range part.Values {
-		if value.Held != "" {
-			recipes[value.Ordinal] = value.Held
+	names := map[dagql.TransferOrdinal]string{}
+	for _, value := range part.Rows {
+		if value.Held != nil {
+			names[value.Ordinal] = heldRowName(*value.Held)
 		}
 	}
 	named := min(len(reply.Stale), staleRowsNamed)
@@ -769,13 +767,22 @@ func staleRowsError(part dagql.ValueBundle, reply dagql.MergeReply) error {
 		if i < len(reply.StaleWhy) {
 			why = reply.StaleWhy[i]
 		}
-		rows[i] = fmt.Sprintf("row %d, recipe %s: %s", ordinal, recipes[ordinal], why)
+		rows[i] = fmt.Sprintf("row %d, %s: %s", ordinal, names[ordinal], why)
 	}
 	msg := fmt.Sprintf("%d held rows are stale: %s", len(reply.Stale), strings.Join(rows, "; "))
 	if more := len(reply.Stale) - named; more > 0 {
 		msg += fmt.Sprintf("; and %d more", more)
 	}
 	return errors.New(msg)
+}
+
+// heldRowName says which entry a held row names: by the engine's number for
+// it, or by its value.
+func heldRowName(held dagql.HeldRow) string {
+	if held.Number != 0 {
+		return fmt.Sprintf("entry %d", held.Number)
+	}
+	return "value " + held.V.String()
 }
 
 // Landing marks a whole set landing on the cache (dagql.Cache.Landing).
@@ -844,8 +851,15 @@ func mergedReply(reply dagql.MergeReply) protocol.Merged {
 		EngineTime: reply.EngineTimeUnixNano,
 		Values:     make([]protocol.MergedValue, 0, len(reply.Values)),
 		Retained:   []protocol.RetainedRoot{},
+		Adopted:    reply.Adopted,
 	}
 	for _, value := range reply.Values {
+		name := value.Name.EntryName
+		if value.Other {
+			// The service isn't left to take the entry for one that holds the
+			// row's value.
+			name.Value = value.V
+		}
 		merged.Values = append(merged.Values, protocol.MergedValue{
 			Ordinal:       value.Ordinal,
 			Number:        value.Number,
@@ -855,6 +869,7 @@ func mergedReply(reply dagql.MergeReply) protocol.Merged {
 			Complete:      nonNilAddresses(value.Parts),
 			Offered:       nonNilAddresses(value.OfferedParts),
 			Stored:        value.Stored,
+			EntryName:     name,
 		})
 	}
 	for _, root := range reply.Roots {
@@ -934,14 +949,14 @@ func (a *RemoteCacheAdapter) offerItem(ctx context.Context, item protocol.OfferI
 	}
 	answer := protocol.OfferedItem{Number: item.Number, Parts: make([]protocol.OfferedPart, 0, len(dispositions))}
 	for i, disposition := range dispositions {
-		outcome, err := protocol.OfferOutcomeOf(disposition.Outcome)
+		outcome, err := offerOutcomeOf(disposition.Outcome)
 		if err != nil {
 			return protocol.OfferedItem{}, err
 		}
 		// OfferParts answers each offer at its index.
-		var offer dagql.PersistedPartOffer
+		var offer protocol.PartOffer
 		if len(dispositions) == len(item.Offers) {
-			offer = item.Offers[i].Offer
+			offer = offers[i].Offer
 		}
 		level := slog.LevelInfo
 		if outcome == protocol.OfferInvalid {
@@ -961,6 +976,23 @@ func (a *RemoteCacheAdapter) offerItem(ctx context.Context, item protocol.OfferI
 		answer.Replacements, answer.Deps = dispositions[n-1].Replacements, dispositions[n-1].Deps
 	}
 	return answer, nil
+}
+
+// offerOutcomeOf is the protocol's name of an offer's outcome.
+func offerOutcomeOf(outcome dagql.OfferOutcome) (protocol.OfferOutcome, error) {
+	switch outcome {
+	case dagql.OfferAccepted:
+		return protocol.OfferAccepted, nil
+	case dagql.OfferAlreadyComplete:
+		return protocol.OfferAlreadyComplete, nil
+	case dagql.OfferExecutionStarted:
+		return protocol.OfferExecutionStarted, nil
+	case dagql.OfferUnavailable:
+		return protocol.OfferUnavailable, nil
+	case dagql.OfferInvalid:
+		return protocol.OfferInvalid, nil
+	}
+	return "", fmt.Errorf("unknown offer outcome %d", outcome)
 }
 
 // profOffer records an offered part's decision, from the offer's arrival to

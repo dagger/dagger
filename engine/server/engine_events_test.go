@@ -127,7 +127,7 @@ func TestEngineEventsCarryKindCacheAndBody(t *testing.T) {
 	ctx := boundedContext(t)
 	cache := openEngineEventTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
 	srv, exporter := engineEventTestServer(cache)
-	identity := cache.Identity()
+	named := fmt.Sprintf("%s/%d", reportedID(cache), cache.Identity().Generation)
 
 	srv.startEngineEvents()
 	first, second := time.Unix(100, 1), time.Unix(100, 2)
@@ -137,13 +137,14 @@ func TestEngineEventsCarryKindCacheAndBody(t *testing.T) {
 		{ResultID: 12, Part: `{"part":"snapshot"}`, Deps: []uint64{3, 4}},
 		{ResultID: 13, Part: `{"part":"snapshot"}`, Deps: []uint64{3}, Replacements: 2},
 	})
+	srv.emitReadEvent([]dagql.PartRead{{ResultID: 12, Part: "snapshot", Session: "session"}})
 	require.NoError(t, cache.Close(ctx))
 	srv.stopEngineEvents(ctx, true)
 
 	events := exporter.events(t)
-	require.Len(t, events, 4)
+	require.Len(t, events, 5)
 	for _, event := range events {
-		require.Equal(t, identity.String(), event.cache)
+		require.Equal(t, named, event.cache)
 	}
 	require.Equal(t, telemetryattrs.EngineEventStart, events[0].kind)
 	require.Equal(t, telemetryattrs.EngineStartEvent{EngineVersion: engine.Version, EngineName: "engine-a"}, decodeEngineEvent[telemetryattrs.EngineStartEvent](t, events[0]))
@@ -166,8 +167,11 @@ func TestEngineEventsCarryKindCacheAndBody(t *testing.T) {
 	require.NotContains(t, shareParts[0], "replacements")
 	require.Equal(t, json.RawMessage("2"), shareParts[1]["replacements"])
 
-	require.Equal(t, telemetryattrs.EngineEventStop, events[3].kind)
-	require.Equal(t, telemetryattrs.EngineStopEvent{Clean: true}, withoutPeak(t, decodeEngineEvent[telemetryattrs.EngineStopEvent](t, events[3])))
+	require.Equal(t, telemetryattrs.EngineEventRead, events[3].kind)
+	require.Equal(t, telemetryattrs.EngineReadEvent{Reads: []telemetryattrs.EngineRead{{ResultID: 12, Part: "snapshot", Session: "session"}}}, decodeEngineEvent[telemetryattrs.EngineReadEvent](t, events[3]))
+
+	require.Equal(t, telemetryattrs.EngineEventStop, events[4].kind)
+	require.Equal(t, telemetryattrs.EngineStopEvent{Clean: true}, withoutPeak(t, decodeEngineEvent[telemetryattrs.EngineStopEvent](t, events[4])))
 	require.Zero(t, srv.engineEvents.Dropped())
 }
 
@@ -202,10 +206,9 @@ func TestEngineEventsAcrossRestart(t *testing.T) {
 	require.NoError(t, srv.engineEvents.Close(ctx))
 	events = exporter.events(t)
 	require.Len(t, events, 1)
-	identity := cache.Identity()
-	require.Equal(t, uint64(2), identity.Generation)
-	require.Equal(t, firstIdentity, identity.ID+"/1", "the same identity as the first process's")
-	require.Equal(t, identity.String(), events[0].cache)
+	require.Equal(t, uint64(2), cache.Identity().Generation)
+	require.Equal(t, reportedID(cache)+"/1", firstIdentity, "the same identity as the first process's")
+	require.Equal(t, reportedID(cache)+"/2", events[0].cache)
 	require.Equal(t, telemetryattrs.EngineStartEvent{EngineVersion: engine.Version, EngineName: "engine-a", Restored: true, RestoredEntries: 1}, decodeEngineEvent[telemetryattrs.EngineStartEvent](t, events[0]))
 }
 
@@ -235,7 +238,7 @@ func TestEngineStartNamesWipedCache(t *testing.T) {
 		events := exporter.events(t)
 		require.Len(t, events, 1)
 		require.Equal(t, telemetryattrs.EngineStartEvent{EngineVersion: engine.Version, EngineName: "engine-a", WipedCache: wiped}, decodeEngineEvent[telemetryattrs.EngineStartEvent](t, events[0]))
-		require.NotEqual(t, wiped+"/1", events[0].cache, "under a new identity")
+		require.NotContains(t, events[0].cache, wiped, "under a new identity")
 	})
 
 	t.Run("local cache reset", func(t *testing.T) {

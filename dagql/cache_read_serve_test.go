@@ -302,6 +302,18 @@ func (h *serveHook) Rebind(context.Context, *ReadPlanCall, ReadReturn, AnyResult
 	return nil, errors.New("the hook rebuilds nothing")
 }
 
+// serveFields declares that the fields standing for the engine's own follow
+// from their inputs. Those standing for a module's, which have a plan hook,
+// can differ.
+func serveFields[T Typed](fields Fields[T]) Fields[T] {
+	for i := range fields {
+		if fields[i].Spec.ReadMetadata.PlanHook == nil {
+			fields[i].Spec.FollowsFromInputs = true
+		}
+	}
+	return fields
+}
+
 func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture that sets up one step after another
 	t.Helper()
 	w := &serveWorld{
@@ -535,12 +547,10 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		return asked.Unwrap().(Int), nil
 	}).WithInput(PerSessionInput)
 
-	Fields[cacheTestQuery]{
+	serveFields(Fields[cacheTestQuery]{
 		current,
 		workspace,
 		pin,
-		asksPlain,
-		viaSession,
 		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
 			return commitOf(ctx, int(args.N))
 		}),
@@ -560,7 +570,10 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			}
 			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1, dependencyResults: []AnyResult{leaf}})
 		}),
-	}.Install(w.srv)
+	}).Install(w.srv)
+	// Every run of these gives another answer, so neither follows from its
+	// inputs.
+	Fields[cacheTestQuery]{asksPlain, viaSession}.Install(w.srv)
 
 	sub := NodeFunc("sub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ pathed) (Result[*cacheTestObject], error) {
 		w.hold("sub")
@@ -705,7 +718,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 	})
 	gridKids.Spec.Type = DynamicResultArrayOutput{Elem: DynamicResultArrayOutput{Elem: &cacheTestObject{}}}
 
-	Fields[*cacheTestObject]{
+	serveFields(Fields[*cacheTestObject]{
 		manifested,
 		manifestedObj,
 		// functions that return a list of strings, a list of them, and a
@@ -1307,7 +1320,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 			}
 			return NewInt(run*1000000 + p*10000 + int(child.Unwrap().(Int))), nil
 		})),
-	}.Install(w.srv)
+	}).Install(w.srv)
 	return w
 }
 
@@ -3362,4 +3375,52 @@ func TestAStepThatReadsTheLockIsMadeAgainOnlyByAPlanThatHasTheLockStep(t *testin
 	plans, terms := w2.plans(base)
 	require.Len(t, plans, 2, "the plan with no step for the lock, and the one the run at the second commit recorded")
 	require.ElementsMatch(t, []int{1, 2}, terms, "the call answered at the third commit is a term of the plan that answered it")
+}
+
+// A record is of the run of an object input that the function was given. A call
+// on another run of the same call is another call, also where the input is a
+// step that follows from the run.
+func TestACallOnAnotherRunOfItsInputIsNotAnsweredByTheRecordOfTheFirst(t *testing.T) {
+	t.Parallel()
+	for name, follow := range map[string]bool{"the run": false, "a step over the run": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			var rolls atomic.Int32
+			Fields[cacheTestQuery]{
+				NodeFunc("roll", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
+					return NewResultForCurrentCall(ctx, &cacheTestObject{Value: int(rolls.Add(1))})
+				}),
+			}.Install(w.srv)
+			serveFields(Fields[*cacheTestObject]{
+				NodeFunc("follow", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
+					return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value})
+				}),
+			}).Install(w.srv)
+			// take runs the step that can differ, or finds it, and calls a
+			// function of a module on it
+			take := func() (int, AnyResult, AnyResult) {
+				run, err := w.srv.Root().Select(w.ctx, w.srv, Selector{Field: "roll"})
+				require.NoError(t, err)
+				input := run.(AnyObjectResult)
+				if follow {
+					followed, err := input.Select(w.ctx, w.srv, Selector{Field: "follow"})
+					require.NoError(t, err)
+					input = followed.(AnyObjectResult)
+				}
+				res, err := input.Select(w.ctx, w.srv, Selector{Field: "take", Args: []NamedInput{{Name: "tag", Value: NewString("t")}}})
+				require.NoError(t, err)
+				return int(res.Unwrap().(Int)), res, run
+			}
+
+			first, _, run := take()
+			require.Equal(t, 1, first)
+
+			mergeTestExpire(w.c, run.cacheSharedResult())
+			second, res, other := take()
+			require.NotEqual(t, resultID(run), resultID(other), "the step ran again")
+			require.Equal(t, 2, second, "the function was given the second run")
+			require.False(t, res.HitCache())
+		})
+	}
 }

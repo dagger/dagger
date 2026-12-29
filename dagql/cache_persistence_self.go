@@ -47,25 +47,26 @@ type PersistedResultEnvelope struct {
 	// carries it: restore takes it back onto the entry, and no record sent
 	// to another cache carries it.
 	PersistDeclined bool `json:"persistDeclined,omitempty"`
+	// CompletedElsewhere is the entry's mark that the operation of its record,
+	// pending as the record was made, has completed since where the record came
+	// from (sharedResult.completedElsewhere). Only a saved envelope carries it,
+	// as it does PersistDeclined.
+	CompletedElsewhere bool `json:"completedElsewhere,omitempty"`
 	// BoundSession is the handle of the session the entry's value is bound
 	// to (sharedResult.boundSession). Restore puts it back on the entry, and
 	// any record of the entry carries it, so that no later session is served
 	// the value, after a restart or in a cache a record reaches. A transfer
 	// leaves bound values out (holdTransferClosure).
 	BoundSession SessionResourceHandle `json:"boundSession,omitempty"`
-	// StoredParts are a blob-backed cache's stored parts of the value, which
-	// only its saved envelope carries: in memory they stay on the entry, so
-	// no record sent to an engine carries them.
-	StoredParts []PersistedPartOffer `json:"storedParts,omitempty"`
-	// Run and RunRan are, in the Cloud's saved records, the run its stored
-	// record names and how the Cloud learned that run ran (sharedResult.run
-	// and runRan): restore takes them back onto the entry. An engine saves
-	// neither, and no record sent to another cache carries them
-	// (lightStoredEnvelope).
-	Run     *RunName `json:"run,omitempty"`
-	RunRan  uint8    `json:"runRan,omitempty"`
-	Version int      `json:"version"`
-	Kind    string   `json:"kind"`
+	// Run is, in a saved record, the run the entry holds that isn't its own
+	// (sharedResult.run): restore takes it back onto the entry. No record sent to
+	// another cache carries it here, since a bundle names a run beside the record
+	// (protocol.Row.Run).
+	Run *RunName `json:"run,omitempty"`
+	// RunOfImage is sharedResult.runOfImage, saved beside Run.
+	RunOfImage bool   `json:"runOfImage,omitempty"`
+	Version    int    `json:"version"`
+	Kind       string `json:"kind"`
 	// TypeName identifies the GraphQL value type of object and scalar
 	// envelopes.
 	TypeName string `json:"typeName,omitempty"`
@@ -414,8 +415,7 @@ func encodePersistedAbsentValue(enc *PersistEncodeContext, resultID uint64, hand
 // persistedListItemCall derives the recorded call of the i-th (1-based) item
 // of a list from its parent's recorded call.
 func persistedListItemCall(parentCall *ResultCall, nth int) *ResultCall {
-	itemCall := parentCall.fork()
-	itemCall.Nth = int64(nth)
+	itemCall := parentCall.forkItem(nth)
 	if itemCall.Type != nil {
 		itemCall.Type = itemCall.Type.Elem
 	}

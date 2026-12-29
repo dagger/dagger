@@ -147,9 +147,11 @@ func (file *File) LazyEvalFunc() dagql.LazyEvalFunc {
 		if lazy == nil {
 			return file.transferPending != nil, nil
 		}
+		_, opens := lazy.(*FileRestoreLazy)
 		return file.transferPending != nil, &lazyEvalBody{
 			evaluated: lazy.IsEvaluated,
 			evaluate:  func(ctx context.Context) error { return lazy.Evaluate(ctx, file) },
+			opens:     opens,
 		}
 	})
 }

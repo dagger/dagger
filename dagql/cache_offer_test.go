@@ -23,7 +23,7 @@ func TestOfferDeliveredAgainIsKept(t *testing.T) {
 	ctx, c, srv := transferTestCache(t)
 	r := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 	row := r.cacheSharedResult()
-	data, err := json.Marshal(storedBenchPart(1))
+	data, err := json.Marshal(storeTestPart(1))
 	require.NoError(t, err)
 	deliver := func() OfferDisposition {
 		t.Helper()
@@ -83,7 +83,7 @@ func TestOfferPartsInvalidatesSourceCheck(t *testing.T) {
 	r := persistedListTestResult(t, ctx, c, srv, "receiver", &transferTestValue{Text: "pending"})
 	address := testLiveOffer().Address
 	require.NoError(t, c.RunLazyTask(ctx, r, "lazy:offer", LazyTaskSpec{Body: func(ctx context.Context) error {
-		drain, outcome, err := c.PrepareOriginal(ctx, r, LazyGroupAddress{Group: "exec"}, []PersistedPartAddress{address}, PartTaskFromContext(ctx))
+		drain, outcome, err := c.PrepareOriginal(ctx, r, LazyOperationRoute{Group: LazyGroupAddress{Group: "exec"}, WriteSet: []PersistedPartAddress{address}}, PartTaskFromContext(ctx))
 		require.NoError(t, err)
 		require.Equal(t, GateGranted, outcome)
 		require.NoError(t, drain.Wait(ctx))
@@ -220,7 +220,9 @@ func TestOfferPartsInlineAndReferencedRows(t *testing.T) {
 		}
 		offer := testLiveOffer()
 		offer.Address.OutputPath = PersistedRefPath{}.Field("items").Index(0)
-		out, err := c.testOfferParts(ctx, list, []PersistedPartOffer{offer})
+		item := CloudPartOffer{Offer: WirePartOffer(offer), CloudNumber: testCloudNumber}
+		item.Offer.Address = clonePartAddress(offer.Address)
+		out, err := c.OfferParts(ctx, list, []CloudPartOffer{item})
 		require.NoError(t, err)
 		require.Equal(t, OfferAccepted, out[0].Outcome)
 		require.Equal(t, offer.Address, out[0].Address)
@@ -238,9 +240,32 @@ func TestOfferPartsInlineAndReferencedRows(t *testing.T) {
 		targetKey, err := partAddressKey(out[0].TargetAddress)
 		require.NoError(t, err)
 		require.Equal(t, key, targetKey)
+		// The cache keeps an address of its own: neither the caller's nor the answer's.
+		item.Offer.Address.OutputPath[1].Index = 7
+		for i := range out[0].TargetAddress.OutputPath {
+			out[0].TargetAddress.OutputPath[i].Index = 7
+		}
+		held := row.testPartOffers()[key]
+		for _, address := range []PersistedPartAddress{held.record().Address, held.owner.address} {
+			heldKey, err := partAddressKey(address)
+			require.NoError(t, err)
+			require.Equal(t, key, heldKey)
+		}
+
+		// The answer to an offer that can't be read names the row too.
+		unread := CloudPartOffer{Offer: WirePartOffer(testLiveOffer()), CloudNumber: testCloudNumber}
+		unread.Offer.Address.OutputPath = PersistedRefPath{}.Field("items").Index(0)
+		unread.Offer.Value.Record = nil
+		refused, err := c.OfferParts(ctx, list, []CloudPartOffer{unread})
+		require.Error(t, err)
+		require.Equal(t, OfferInvalid, refused[0].Outcome)
+		require.Equal(t, uint64(row.id), refused[0].Target)
+		targetKey, err = partAddressKey(refused[0].TargetAddress)
+		require.NoError(t, err)
+		require.Equal(t, key, targetKey)
 
 		// An offer refused before its address resolves names no row.
-		refused, err := c.OfferParts(ctx, list, []CloudPartOffer{{Offer: offer}})
+		refused, err = c.OfferParts(ctx, list, []CloudPartOffer{{Offer: WirePartOffer(offer)}})
 		require.Error(t, err)
 		require.Equal(t, OfferInvalid, refused[0].Outcome)
 		require.Zero(t, refused[0].Target)

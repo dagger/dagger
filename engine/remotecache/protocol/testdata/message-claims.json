@@ -1,0 +1,14 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "claims",
+  "body": {
+    "sessions": [
+      {
+        "id": "session",
+        "claim": "claim",
+        "started": "2026-01-02T03:04:05.000000006Z"
+      }
+    ]
+  }
+}

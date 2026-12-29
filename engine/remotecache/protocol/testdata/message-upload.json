@@ -1,0 +1,27 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "upload",
+  "body": {
+    "exportID": "export-1",
+    "urls": {
+      "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2": "https://put.test/base"
+    },
+    "packs": [
+      {
+        "pack": "sha256:4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226",
+        "url": "https://put.test/pack",
+        "members": [
+          {
+            "digest": "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2",
+            "size": 3
+          }
+        ]
+      }
+    ],
+    "merged": true,
+    "stale": [
+      102
+    ]
+  }
+}

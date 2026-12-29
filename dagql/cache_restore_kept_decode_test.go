@@ -11,8 +11,7 @@ import (
 )
 
 // restoreKeptDecodeBundle is protocol.decodeBundle
-// (engine/remotecache/protocol/setfile_json.go), which this package's tests
-// can't import: it imports this package. It has json.Unmarshal's options but
+// (engine/remotecache/protocol/setfile_json.go), which isn't exported. It has json.Unmarshal's options but
 // not the legacy way of reporting errors, which validates the whole JSON before
 // it unmarshals any.
 func restoreKeptDecodeBundle(dec *zstd.Decoder, part []byte, bundle *ValueBundle) error {

@@ -191,6 +191,13 @@ func (container *Container) lockLazyForPersistence(lazy Lazy[*Container], quiesc
 		// Bodies may consult LazyMu. A busy group must release every lock
 		// immediately, rather than waiting with LazyMu held.
 		if !group.mu.TryLock() {
+			// A copy writes only its own part, which is encoded as pending
+			// until the copy is done, so a read needs no exclusion from it.
+			// Excluding it would hide every part for as long as one copy
+			// waits for its parent.
+			if containerGroupCopies(key) {
+				continue
+			}
 			unlock()
 			return nil, fmt.Errorf("%w: container group %q in use", dagql.ErrPersistStateNotReady, key)
 		}
@@ -210,6 +217,7 @@ func containerStoredOpenGroup(part dagql.PartKey) dagql.LazyGroupKey {
 }
 
 var _ dagql.HasLazyEvaluationReporting = (*Container)(nil)
+var _ dagql.HasPendingOwnStep = (*Container)(nil)
 
 func (container *Container) LazyGroupStoredPart(group dagql.LazyGroupKey) dagql.PartKey {
 	if container == nil {
@@ -223,10 +231,25 @@ func (container *Container) LazyGroupStoredPart(group dagql.LazyGroupKey) dagql.
 }
 
 func (container *Container) HasPendingLazyComputation() bool {
+	return container.pendingPart(false)
+}
+
+// HasPendingOwnStep implements dagql.HasPendingOwnStep: a part the op copies
+// from the parent says nothing of whether the op's step has run.
+func (container *Container) HasPendingOwnStep() bool {
+	return container.pendingPart(true)
+}
+
+// pendingPart reports whether some part has yet to be computed, leaving aside
+// with ownOnly those the op only copies from the parent.
+func (container *Container) pendingPart(ownOnly bool) bool {
 	if container == nil {
 		return false
 	}
-	if container.acquiredOutput.Load() != nil {
+	if view := container.acquiredOutput.Load(); view != nil {
+		if ownOnly {
+			return view.pendingOwnPart()
+		}
 		_, err := container.resolveTransferParts(nil)
 		return err != nil
 	}
@@ -241,11 +264,23 @@ func (container *Container) HasPendingLazyComputation() bool {
 		return true
 	}
 	for _, part := range containerSnapshotParts(container) {
-		if !container.containerPartComputed(ctx, lazy, part) {
-			return true
+		if container.containerPartComputed(ctx, lazy, part) || ownOnly && container.copiesPart(ctx, lazy, part) {
+			continue
 		}
+		return true
 	}
 	return false
+}
+
+// copiesPart reports whether lazy fills part by a delegation group. The
+// container's metadata is settled.
+func (container *Container) copiesPart(ctx context.Context, lazy Lazy[*Container], part dagql.PartKey) bool {
+	op, ok := lazy.(LazyContainerParts)
+	if !ok {
+		return false
+	}
+	groups, err := op.ContainerLazyGroups(ctx, container, []dagql.PartKey{part})
+	return err == nil && len(groups) == 1 && groups[0] == containerDelegationGroup(part)
 }
 
 // containerPartComputed consults saved descriptors before the live recipe.

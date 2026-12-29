@@ -13,6 +13,7 @@ It is intentionally focused on the basics:
 For details on specific subsystems, see the other docs:
 
 - `egraph.md`
+- `runs.md`
 - `cache_persistence.md`
 - `cache_pruning.md`
 - `session_resources.md`
@@ -66,6 +67,15 @@ So when we say "cache key" here, what we really mean is "the identity derived fr
 
 This is also why module inputs are worth mentioning explicitly: the module associated with a call is itself represented as another result reference inside `ResultCall.Module`, so it participates in both identity and dependency tracking.
 
+### What a call is named by
+
+Two digests of a call have different uses:
+
+- The **recipe digest** names the call as it was asked. IDs and telemetry go by it.
+- The **call key** is what the cache looks a call up by. It is the same digest, except that each result the call takes is named by what that result holds, and not by how it was asked for.
+
+For many calls the two are equal. They differ if a step below the call can give another result each time it runs, such as `Container.withExec`. Two runs of such a step have one recipe, but the cache keeps their results apart. So a call over the first run doesn't get what was computed over the second. They also differ for a function of a module, because the key names the module by its implementation. `runs.md` describes both.
+
 ## What `GetOrInitCall` does
 
 `Cache.GetOrInitCall(ctx, sessionID, resolver, req, fn)` is the basic call path.
@@ -74,7 +84,7 @@ High level flow:
 
 1. Validate the request.
 2. If `DoNotCache` is set, just run `fn` directly and return an uncached detached result, unless `fn` returned an already attached result.
-3. Otherwise derive the request's recipe identity from `req.ResultCall`.
+3. Otherwise derive the request's call key from `req.ResultCall`.
 4. Look for a matching cached result.
 5. If there is a hit, return the attached result and add a session ownership edge.
 6. If there is a miss, maybe dedupe against an in-flight equivalent call using `ConcurrencyKey`.
@@ -99,6 +109,8 @@ The most important parts of `sharedResult` are:
   The actual typed payload.
 - `resultCall`
   The authoritative call/provenance metadata for how this result was produced.
+- `value`
+  The digest that names what this result holds, where that isn't its recipe digest.
 - `deps`
   The exact child result dependencies that this result owns.
 - `incomingOwnershipCount`
@@ -318,17 +330,24 @@ In other words, TTL affects cache-hit eligibility and persisted-edge expiry. It 
 
 The concurrency key controls in-flight deduplication, not general cache hits.
 
-Two calls can be deduped while they are actively running only if they share:
+Within one session, two calls can be deduped while they are actively running
+only if they share:
 
-- the same call identity
+- the same recipe digest
+- the same call key
 - the same `ConcurrencyKey`
 
 In normal dagql field execution, the default concurrency key is the session ID
 from the current client metadata.
 
-That lets equivalent in-flight calls from different clients in the same session
-be deduped together. Calls from different sessions have different default
-concurrency keys.
+That lets in-flight calls from different clients in the same session be deduped
+together if the clients asked for them in the same way. Calls from different
+sessions have different default concurrency keys.
+
+The call key alone isn't enough, because the output of a run goes to the client that
+made the run. Two clients that each load a module call its functions with one key and
+two recipes. Each runs its own call, so it shows what the function prints. The run
+that ends last takes the entry of the other.
 
 ### Joining a run of another session
 
@@ -351,19 +370,18 @@ call may join unless something keeps it with its session:
 - the call is not cached (`DoNotCache`), which runs inline and joins no run, or
   it reads an item of a list (`ListItem`).
 
-A run that takes joins is indexed by its recipe digest and by its self digest,
-which is its call's field and arguments without the results it takes as inputs:
-the runs of one self digest are the same call on all the receivers and inputs it
-is made on. A call joins a run only
-if the cache finds nothing against it among what is known before the run ends:
-the call's session holds every session resource that the run's input results (as
-they are now) and the results its resolver borrowed through require, and, for a
-run found by its self digest, the run's e-graph term is the call's own. Both
-terms are formed when the call looks, from the equivalence classes that the
-inputs are in then. A run keeps no term from the time it started, because
-joining classes moves an input to another class, and a freed class's number can
-be reused. That does not say that the run's result will be usable, which only
-the result tells.
+A run that takes joins is indexed by its call key and by its self digest, which
+is its call's field and arguments without the results it takes as inputs: the
+runs of one self digest are the same call on all the receivers and inputs it is
+made on. A call joins a run only if the cache finds nothing against it among
+what is known before the run ends: the call's session holds every session
+resource that the run's input results (as they are now) and the results its
+resolver borrowed through require, and, for a run found by its self digest, the
+run's e-graph term is the call's own. Both terms are formed when the call looks,
+from the equivalence classes that the inputs are in then. A run keeps no term
+from the time it started, because joining classes moves an input to another
+class, and a freed class's number can be reused. That does not say that the
+run's result will be usable, which only the result tells.
 
 The run belongs to the session that started it (its producer session), so it
 goes on, publishes and is released on that session's behalf even when other
@@ -377,6 +395,9 @@ session joins. A waiter that already holds a successful result keeps it,
 whatever happens to the producer's session afterwards. `SharedCallStats` counts
 the joins, and the calls that had to run themselves by reason, with how long
 they had waited.
+
+Nor does a call join a run of a session that a mixed run has tainted, because what
+such a session computes is its own (`runs.md`).
 
 When the producer's session begins closing (its scope authority raises
 `Closing`, as the main client's shutdown or the session's removal does), the run
@@ -549,6 +570,7 @@ If you just need the shortest usable mental model, it is:
 
 - `GetOrInitCall` is the basic cache operation
 - `ResultCall` is the semantic description of the operation
+- two runs of an operation can have two results, and the cache keeps them apart
 - `sharedResult` is the real cache entry
 - `Result` / `ObjectResult` are wrappers over that cache entry
 - dependencies form a DAG and drive retention

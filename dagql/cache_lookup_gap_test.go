@@ -17,13 +17,30 @@ import (
 // before the indexing waits for no lock that the indexing holds, so it still
 // finds the run in ongoingCalls and joins it. If it waited for the graph lock,
 // the run would have ended when it got through, and it would run the call
-// again.
+// again. That holds too where its miss is asked of the remote cache, which
+// names the miss under the graph lock.
 func TestCacheCallJoinsRunThatIsWaitingToIndex(t *testing.T) {
 	t.Parallel()
+	for name, asked := range map[string]bool{"a miss kept here": false, "a miss asked of the remote cache": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testCacheCallJoinsRunThatIsWaitingToIndex(t, asked)
+		})
+	}
+}
 
+func testCacheCallJoinsRunThatIsWaitingToIndex(t *testing.T, asked bool) {
 	f := newCacheTestShare(t, "join-while-indexing")
 	gate := newCacheTestGate(t)
 	aReq, bReq := f.request("a"), f.request("a")
+	var bridge *RemoteCacheBridge
+	if asked {
+		var err error
+		bridge, _, err = f.cache.AttachRemoteCacheBridge()
+		require.NoError(t, err)
+		bridge.StartRemoteLookups()
+		aReq.CacheReported, bReq.CacheReported = true, true
+	}
 
 	// The second call stops once its lookup missed, and the run of the first
 	// call stops before it indexes.
@@ -84,6 +101,9 @@ func TestCacheCallJoinsRunThatIsWaitingToIndex(t *testing.T) {
 	assert.Equal(t, 7, cacheTestShareInt(t, a.res))
 	assert.Equal(t, 7, cacheTestShareInt(t, b.res))
 	assert.Equal(t, int32(1), f.callbacks.Load(), "the call ran once")
+	if asked {
+		require.Len(t, queuedMisses(t, bridge), 1, "the miss is asked for, once")
+	}
 }
 
 // awaitReached waits for a test hook to say that it was reached.

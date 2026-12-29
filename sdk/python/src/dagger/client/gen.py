@@ -5201,6 +5201,7 @@ class Container(Type):
         expand: bool | None = False,
         no_init: bool | None = False,
         transparent_huge_pages: bool | None = False,
+        reproducible: bool | None = False,
     ) -> Self:
         """Execute a command in the container, and return a new snapshot of the
         container state after execution.
@@ -5277,6 +5278,16 @@ class Container(Type):
             It isn't part of the exec's cache key: an exec that differs from a
             cached one only in this setting reuses the cached result,
             whichever setting produced it.
+        reproducible:
+            Promise that the command is reproducible: run again on the same
+            inputs, it gives the same result, both the files it writes and
+            what it prints.
+            Dagger doesn't check the promise. It takes your word for it, and
+            may use the results of different runs of the command together. If
+            the promise is false, you can get a mix of them, such as the files
+            one run wrote with the output another run printed.
+            It is part of the exec's cache key: adding or removing it runs the
+            command again.
         """
         _args = [
             Arg("args", args),
@@ -5295,6 +5306,7 @@ class Container(Type):
             Arg("expand", expand, False),
             Arg("noInit", no_init, False),
             Arg("transparentHugePages", transparent_huge_pages, False),
+            Arg("reproducible", reproducible, False),
         ]
         _ctx = self._select("withExec", _args)
         return Container(_ctx)

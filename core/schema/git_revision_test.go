@@ -36,6 +36,7 @@ type gitRevisionWalk struct {
 // newGitRevisionFixture serves GitRepository.ref for a remote repository whose
 // commit walk is stubbed: walking any revision yields walked. A non-nil remote
 // is seeded into the session's ls-remote cache, standing in for the network.
+// Without one, a call that lists the remote fails.
 func newGitRevisionFixture(t *testing.T, remote *gitutil.Remote, walked string, walkErr error) *gitRevisionFixture {
 	t.Helper()
 	ctx, srv, cache, _ := resolverOutputFixture(t)
@@ -113,7 +114,6 @@ func TestGitRefRevisionUsesLockedBase(t *testing.T) {
 	require.Equal(t, pinned, f.walks[0].base.SHA, "the base resolves through the HEAD pin, like head")
 	require.Equal(t, "HEAD", f.walks[0].base.Name)
 	require.Equal(t, []gitutil.RevisionStep{{Op: '~', N: 3}}, f.walks[0].rev.Steps)
-	require.Nil(t, f.repo.Remote, "a pinned base must not list the remote")
 	require.Equal(t, []string{"HEAD"}, gitLockNames(t, lock), "no entry for the full expression")
 }
 
@@ -162,7 +162,6 @@ func TestGitRefRevisionFullSHABase(t *testing.T) {
 	require.Equal(t, walked, ref.Self().Ref.SHA)
 	require.Len(t, f.walks, 1)
 	require.Equal(t, base, f.walks[0].base.SHA)
-	require.Nil(t, f.repo.Remote, "a full SHA base needs no remote listing")
 	require.Empty(t, lock.Entries(), "a full SHA base is never locked")
 
 	scope, err := gitLockScopedInput("name").Resolver(ctx, map[string]dagql.Input{"name": dagql.String(base + "~2^2")})
@@ -179,7 +178,6 @@ func TestGitRefRevisionPinnedCommit(t *testing.T) {
 	require.Equal(t, pinned, ref.Self().Ref.SHA)
 	require.Equal(t, pinned, ref.Self().Ref.Name)
 	require.Empty(t, f.walks)
-	require.Nil(t, f.repo.Remote)
 }
 
 func TestGitRefRevisionErrors(t *testing.T) {

@@ -216,7 +216,7 @@ func TestCachePayloadBytesTrackTheHeapOfTypeDefinitionsAndGitValues(t *testing.T
 			}
 			return &GitRepository{
 				URL:           dagql.NonNull(dagql.String(fmt.Sprintf("https://github.com/example/repository-%d", i))),
-				Remote:        remote,
+				listed:        remote,
 				remoteSession: fmt.Sprintf("session-%d", i),
 			}
 		})

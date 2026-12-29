@@ -100,7 +100,9 @@ func followsID[T dagql.Typed](t *testing.T, res dagql.ObjectResult[T]) dagql.ID[
 // followsResults runs every Directory, File, Changeset and Container field core
 // declares to follow from its inputs (dagql.FieldSpec.FollowsFromInputs) on
 // e, over inputs it makes itself, and returns what core's content digest
-// gives for each result, or the result itself for a scalar.
+// gives for each result, or the result itself for a scalar. File.withReplaced
+// declares it and isn't run: it finds its matches with ripgrep, which the unit
+// test's container doesn't have.
 func followsResults(t *testing.T, e *followsTestEngine) map[string]string {
 	t.Helper()
 	root := e.srv.Root()
@@ -143,7 +145,13 @@ func followsResults(t *testing.T, e *followsTestEngine) map[string]string {
 	out["Directory.glob"] = e.value(base, "glob", followsArg("pattern", dagql.NewString("**")))
 	out["Directory.digest"] = e.digest(base)
 	out["Directory.name"] = e.value(base, "name")
-	out["Directory.stat"] = e.value(base, "stat", followsArg("path", dagql.NewString("a.txt")))
+	configured := e.dir(e.dir(base, "withNewFile", followsArg("path", dagql.NewString("dagger.toml")), followsArg("contents", dagql.NewString(""))),
+		"withNewFile", followsArg("path", dagql.NewString("d/dagger.lock")), followsArg("contents", dagql.NewString("")))
+	var ws dagql.ObjectResult[*core.Workspace]
+	require.NoError(t, e.srv.Select(e.ctx, configured, &ws, dagql.Selector{Field: "asWorkspace", Args: []dagql.NamedInput{followsArg("cwd", dagql.NewString("d"))}}))
+	require.Equal(t, "dagger.toml", ws.Self().ConfigFile)
+	require.Equal(t, "d/dagger.lock", ws.Self().LockFile)
+	out["Directory.asWorkspace"] = strings.Join([]string{ws.Self().Address, ws.Self().Cwd, ws.Self().ConfigFile, ws.Self().LockFile}, " ")
 	made := e.file(root, "file", followsArg("name", dagql.NewString("q.txt")), followsArg("contents", dagql.NewString("Q")))
 	out["Query.file"] = e.digest(made)
 	out["Query.blob"] = e.digest(e.file(root, "blob", followsArg("name", dagql.NewString("q.bin")), followsArg("contents", dagql.Bytes("Q"))))
@@ -208,8 +216,25 @@ func followsResults(t *testing.T, e *followsTestEngine) map[string]string {
 	out["Container.withAnnotation"] = e.ctrState(e.ctr(c, "withAnnotation", followsArg("name", str("a")), followsArg("value", str("v"))))
 	out["Container.withoutAnnotation"] = e.ctrState(e.ctr(e.ctr(c, "withAnnotation", followsArg("name", str("a")), followsArg("value", str("v"))), "withoutAnnotation", followsArg("name", str("a"))))
 	out["Container.withRootfs"] = e.ctrState(e.ctr(c, "withRootfs", followsArg("directory", followsID(t, base))))
+	// A directory below its snapshot's root is copied.
+	out["Container.withRootfs of a subdirectory"] = e.ctrState(e.ctr(c, "withRootfs", followsArg("directory", followsID(t, e.dir(base, "directory", followsArg("path", str("d")))))))
 	service := e.service(root)
 	out["Container.withServiceBinding"] = e.ctrState(e.ctr(c, "withServiceBinding", followsArg("alias", str("svc")), followsArg("service", followsID(t, service))))
+	out["Directory.withPatchFile"] = e.digest(e.dir(base, "withPatchFile", followsArg("patch", followsID(t, e.file(root, "file", followsArg("name", str("a.patch")), followsArg("contents", str("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-A\n\\ No newline at end of file\n+C\n\\ No newline at end of file\n")))))))
+	out["Directory.chown"] = e.digest(e.dir(base, "chown", followsArg("path", str("/")), followsArg("owner", str("1000:1000"))))
+	out["File.chown"] = e.digest(e.file(a, "chown", followsArg("owner", str("1000:1000"))))
+	object := e.file(root, "file", followsArg("name", str("o.json")), followsArg("contents", str(`{"b":1,"a":[2]}`)))
+	out["File.asJson"] = e.value(object, "asJson")
+	withH := e.ctr(c, "withDockerHealthcheck", followsArg("args", strs("true")))
+	out["Container.withDockerHealthcheck"] = e.value(withH, "dockerHealthcheck")
+	withoutH := e.ctr(withH, "withoutDockerHealthcheck")
+	var none dagql.AnyResult
+	require.NoError(t, e.srv.Select(e.ctx, withoutH, &none, dagql.Selector{Field: "dockerHealthcheck"}))
+	require.Nil(t, none)
+	out["Container.withoutDockerHealthcheck"] = e.ctrState(withoutH)
+	// Not "sh", which shell answers where no command is set.
+	out["Container.withShell"] = e.value(e.ctr(c, "withShell", followsArg("interactive", strs("bash"))), "shell")
+	out["Container.withDefaultTerminalCmd"] = e.value(e.ctr(c, "withDefaultTerminalCmd", followsArg("args", strs("bash"))), "shell")
 	out["Container.directory"] = e.digest(e.dir(withD, "directory", followsArg("path", str("/d"))))
 	out["Container.file"] = e.digest(e.file(c, "file", followsArg("path", str("/n.txt"))))
 	out["Container.rootfs"] = e.digest(e.dir(c, "rootfs"))
@@ -253,7 +278,9 @@ func TestDeclaredFieldsFollowFromTheirInputs(t *testing.T) {
 
 // The fields that place a value without running a process, and read from
 // outside the engine only content a hash in their key addresses, say so in
-// every call core makes of them. Mounting a cache volume follows from its
+// every call core makes of them. So do the fields that read an exec's output,
+// which their container's value holds, the fields that name a handle and the
+// labels of a planned check or generator. Mounting a cache volume follows from its
 // inputs, but a process run over that mount reads the volume's contents,
 // which no call holds, so it doesn't. Inheriting a system variable only names
 // it; the process that reads the engine's value doesn't follow either. A git
@@ -273,13 +300,67 @@ func TestFieldsThatFollowFromInputsDeclareIt(t *testing.T) {
 		{"GitRef", "__sparseWorkspaceLists", true},
 		{"GitRef", "__sparseWorkspaceTree", true},
 		{"Query", "__httpFile", true},
+		{"Query", "cacheVolume", true},
+		{"Query", "_httpState", true},
+		{"Query", "_remoteGitMirror", true},
+		{"Query", "__gitRepository", true},
+		{"GitRepository", "__resolvedRef", true},
+		{"Directory", "asWorkspace", true},
+		// Looks a ref up by name, or HEAD, in the checkout of the client that asks.
+		{"GitRef", "asWorkspace", false},
+		{"GitRepository", "asWorkspace", false},
+		// Read out of the refs that the remote has when a session lists them.
+		{"GitRepository", "head", false},
+		{"GitRepository", "ref", false},
+		{"GitRepository", "latest", false},
+		{"GitRepository", "branches", false},
+		{"GitRepository", "tags", false},
+		{"Query", "_clientFilesyncMirror", true},
+		{"Container", "stdout", true},
+		{"Container", "stderr", true},
+		{"Container", "combinedOutput", true},
+		{"Container", "exitCode", true},
+		{"Check", "__withAddress", true},
+		{"Generator", "__withWorkspace", true},
+		// Cheap steps an exec is commonly built over: an engine that names its
+		// own run of one misses every exec cached over another engine's.
+		{"Container", "withMountedVolume", true},
+		{"Container", "withUnixSocket", true},
+		{"Container", "withServiceEndpointVariable", true},
+		{"Container", "import", true},
+		{"Container", "asService", true},
+		// A struct field's accessor reads its receiver.
+		{"Module", "sdk", true},
 		{"Container", "withExec", false},
+		// Reads the engine's own name.
+		{"Query", "engine", false},
+		// Expanded with the host's environment, and listed in map order.
+		{"Container", "withEnvFileVariables", false},
+		{"Container", "labels", false},
+		// A directory's stat gives the size its filesystem keeps for it, and,
+		// at the root of a mount, the name the engine mounted it at.
+		{"Directory", "stat", false},
+		{"Container", "stat", false},
+		// Images are resized for the model the session's LLM configuration
+		// routes to.
+		{"LLM", "withContent", false},
+		{"LLM", "withToolResult", false},
 	} {
 		typ, ok := e.srv.ObjectType(tc.typ)
 		require.True(t, ok, tc.typ)
 		spec, ok := typ.FieldSpec(tc.field, "")
 		require.True(t, ok, tc.typ+"."+tc.field)
 		require.Equal(t, tc.follows, spec.FollowsFromInputs, tc.typ+"."+tc.field)
+	}
+	// An older view's stdout and stderr run the container's default command
+	// where no command ran, and its asService replays on the command's
+	// receiver the calls made after the command.
+	ctrClass, ok := e.srv.ObjectType("Container")
+	require.True(t, ok)
+	for _, field := range []string{"stdout", "stderr", "asService"} {
+		spec, ok := ctrClass.FieldSpec(field, "v0.11.0")
+		require.True(t, ok, field)
+		require.False(t, spec.FollowsFromInputs, field)
 	}
 
 	root := e.srv.Root()
@@ -295,6 +376,26 @@ func TestFieldsThatFollowFromInputsDeclareIt(t *testing.T) {
 		require.NoError(t, err, name)
 		require.True(t, frame.FollowsFromInputs, name)
 	}
+}
+
+// Files read by their object IDs from a remote repository are one value on every
+// engine: the repository each engine makes to read them from is one too.
+func TestFilesOfARemoteRepositoryAreOneValueOnEveryEngine(t *testing.T) {
+	t.Parallel()
+	salt := transferTestSalt(t)
+	read := func(session string) string {
+		t.Helper()
+		e := newFollowsTestEngine(t, salt, session)
+		var repo dagql.ObjectResult[*core.GitRepository]
+		require.NoError(t, e.srv.Select(e.ctx, e.srv.Root(), &repo, dagql.Selector{Field: "__gitRepository", Args: []dagql.NamedInput{
+			followsArg("url", dagql.NewString("https://unreachable.invalid/repository.git")),
+		}}))
+		files := e.dir(repo, "__sparseFiles", followsArg("files", dagql.ArrayInput[dagql.String](dagql.NewStringArray("100644 "+strings.Repeat("a", 40)+" a.txt"))))
+		value, err := dagql.ValueDigest(e.ctx, files)
+		require.NoError(t, err)
+		return value.String()
+	}
+	require.Equal(t, read("files-a"), read("files-b"))
 }
 
 // A git tree's call says it follows from its inputs, as the engine's own
@@ -314,6 +415,7 @@ func TestGitTreeFollowsFromItsInputsUnlessItKeepsTags(t *testing.T) {
 		spec, ok := class.FieldSpec("tree", "")
 		require.True(t, ok, typ)
 		require.True(t, spec.FollowsFromInputs, typ+".tree")
+		require.NotNil(t, spec.FollowsWithdrawn, typ+".tree")
 	}
 	refClass, ok := e.srv.ObjectType("GitRef")
 	require.True(t, ok)
@@ -378,6 +480,14 @@ func TestGitTreeFollowsFromItsInputsUnlessItKeepsTags(t *testing.T) {
 			frame, err := tree.ResultCall()
 			require.NoError(t, err, name)
 			require.Equal(t, tc.follows, frame.FollowsFromInputs, name)
+			// Written from the tree's ID, the call says the same. A full
+			// history that keeps .git is another field's entry, which
+			// declares nothing.
+			id, err := tree.RecipeID(ctx)
+			require.NoError(t, err, name)
+			if id.Field() == "tree" {
+				require.Equal(t, !tc.follows, gitTreeIDMayDiffer(id), name)
+			}
 		}
 	}
 }

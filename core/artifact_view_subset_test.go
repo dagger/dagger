@@ -221,7 +221,8 @@ func TestArtifactViewRecordsWhatHelpersCollectionsHold(t *testing.T) {
 		t.Helper()
 		frame.Receiver = ref(bound)
 		value := object(frame)
-		require.NoError(t, cache.TeachContentDigest(ctx, value, digest.FromString(frame.Field)))
+		_, err := value.WithContentAloneAny(ctx, func(dagql.InputDigests) (digest.Digest, error) { return digest.FromString(frame.Field), nil })
+		require.NoError(t, err)
 		return value
 	}
 	direct := declared(&dagql.ResultCall{Field: "direct"})
@@ -358,7 +359,7 @@ func TestArtifactViewSelectionSkipsUnloadableContent(t *testing.T) {
 	})
 	require.NoError(t, err)
 	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
-	require.Error(t, typ.CollectContent(ctx, value, NewCollectedContent()))
+	require.Error(t, typ.CollectContent(ctx, value, NewCollectedContent(new(dagql.HeldDigests))))
 
 	frame, err := value.ResultCall()
 	require.NoError(t, err)

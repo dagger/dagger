@@ -6,6 +6,7 @@ import (
 	"testing"
 	"weak"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,7 +20,7 @@ func TestCompletePartsDoNotPinADecodedEnvelope(t *testing.T) {
 	bundle := exportTestBundle(t, ctx, a, root)
 
 	bctx, b, bsrv := transferTestCache(t)
-	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	reply, err := b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	id := reply.Imported()[0].ResultID
 	b.egraphMu.RLock()
@@ -29,7 +30,7 @@ func TestCompletePartsDoNotPinADecodedEnvelope(t *testing.T) {
 	require.NotNil(t, envelope.Value(), "the merged entry is an undecoded envelope")
 
 	// The second merge targets the same entry and reads its parts.
-	_, err = b.MergeValues(bctx, cloudCacheID, bundle)
+	_, err = b.MergeValues(bctx, cloudCacheID, protocoltest.Download(bundle))
 	require.NoError(t, err)
 	require.NotNil(t, row.completeParts.Load(), "the merge cached the entry's parts")
 

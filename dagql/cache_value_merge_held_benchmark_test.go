@@ -11,115 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
-// BenchmarkCloudMergeHeldRows merges into a Cloud an engine's export that is
-// almost all held rows, the shape of a stopping engine's last export: one
-// root over n leaves the Cloud already holds from the engine, each leaf sent
-// as a held row. With outputs, each held row carries an output at its
-// pending part, which the commit checks against the Cloud's compressed copy
-// of the row, as exports that select parts do; the leaves' records are
-// about the size of a module's. It reports the prepare's and the commit's
-// time a merge, and of the commit, its warming and its hold of the graph
-// lock (MergeReply.Warm, CommitHold), each per held row.
-func BenchmarkCloudMergeHeldRows(b *testing.B) {
-	for _, outputs := range []bool{false, true} {
-		for _, n := range []int{1_000, 10_000, 48_800} {
-			name := fmt.Sprint(n)
-			if outputs {
-				name += "/outputs"
-			}
-			b.Run(name, func(b *testing.B) {
-				ctx := cacheTestContext(context.Background())
-				engine, err := NewCache(ctx, "", nil, nil)
-				require.NoError(b, err)
-				b.Cleanup(func() { require.NoError(b, engine.CloseDiscardingPersistence()) })
-				srv := newDagqlServerForTest(b, &persistCodecRoot{})
-				srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
-				ectx := srvToContext(ContextWithCache(ctx, engine), srv)
-				publishValue := func(field string, value *transferTestValue) AnyResult {
-					frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
-					res, err := engine.GetOrInitCall(ectx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
-						return NewResultForCall(value, frame)
-					})
-					require.NoError(b, err)
-					return res
-				}
-				publish := func(field string) AnyResult {
-					return publishValue(field, &transferTestValue{Text: field})
-				}
-				root := publish("root")
-				held := map[uint64]digest.Digest{}
-				var leaves []AnyResult
-				for i := range n {
-					var leaf AnyResult
-					if outputs {
-						leaf = publishValue(fmt.Sprintf("leaf-%d", i), &transferTestValue{Text: "pending", Fields: mergeBenchBody(fmt.Sprintf("leaf-%d", i), 10)})
-					} else {
-						leaf = publish(fmt.Sprintf("leaf-%d", i))
-					}
-					transferTestDependency(engine, ectx, root, leaf)
-					recipe, err := leaf.cacheSharedResult().loadResultCall().deriveRecipeDigest(engine)
-					require.NoError(b, err)
-					held[uint64(leaf.cacheSharedResult().id)] = recipe
-					leaves = append(leaves, leaf)
-				}
-				full := benchExportBundle(b, ectx, engine, root)
-				leavesOnly := benchExportBundle(b, ectx, engine, leaves...)
-				heldBundle := full
-				heldBundle.Values = append([]TransferredValue(nil), full.Values...)
-				for i, row := range heldBundle.Values {
-					if recipe, ok := held[row.SenderNumber]; ok {
-						heldBundle.Values[i] = TransferredValue{Ordinal: row.Ordinal, SenderNumber: row.SenderNumber, SenderReplacements: row.SenderReplacements, Record: PersistedRecord{ResultID: row.SenderNumber}, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}
-						if outputs {
-							heldBundle.Outputs = append(heldBundle.Outputs, TransferredOutput{Ordinal: row.Ordinal, Address: PersistedPartAddress{Part: "snapshot"}, State: "pending"})
-						}
-					}
-				}
-
-				cctx := cacheTestContext(context.Background())
-				cloud, err := NewCache(cctx, "", nil, nil, WithBlobStore())
-				require.NoError(b, err)
-				b.Cleanup(func() { require.NoError(b, cloud.CloseDiscardingPersistence()) })
-				_, err = cloud.MergeValues(cctx, "engine", leavesOnly)
-				require.NoError(b, err)
-				// The Cloud's copies are compressed, as a busy Cloud's are by
-				// the time an engine's later exports hold them.
-				storedTestCompress(cloud)
-				first, err := cloud.MergeValues(cctx, "engine", heldBundle)
-				require.NoError(b, err)
-				require.Equal(b, n, first.Rows.Held)
-
-				var prepared, committed, warm, hold time.Duration
-				b.ResetTimer()
-				for range b.N {
-					start := time.Now()
-					p, err := cloud.PrepareValueMerge(cctx, "engine", heldBundle)
-					require.NoError(b, err)
-					mid := time.Now()
-					reply, err := cloud.CommitValueMerge(cctx, p)
-					require.NoError(b, err)
-					committed += time.Since(mid)
-					prepared += mid.Sub(start)
-					warm += reply.Warm
-					hold += reply.CommitHold
-				}
-				per := func(d time.Duration) float64 { return float64(d) / float64(b.N) }
-				b.ReportMetric(per(prepared)/1e6, "prepare-ms/op")
-				b.ReportMetric(per(committed)/1e6, "commit-ms/op")
-				b.ReportMetric(per(warm)/1e6, "warm-ms/op")
-				b.ReportMetric(per(hold)/1e6, "hold-ms/op")
-				b.ReportMetric(per(committed)/float64(n)/1e3, "commit-us/held-row")
-				b.ReportMetric(per(hold)/float64(n)/1e3, "hold-us/held-row")
-			})
-		}
-	}
-}
-
-// benchExportBundle is the bundle an export of roots carries.
+// benchExportBundle is the bundle an export of roots carries, as the service
+// sends it on.
 func benchExportBundle(b *testing.B, ctx context.Context, c *Cache, roots ...AnyResult) ValueBundle {
 	b.Helper()
 	var bundle ValueBundle
@@ -127,7 +26,7 @@ func benchExportBundle(b *testing.B, ctx context.Context, c *Cache, roots ...Any
 		bundle = values.Bundle
 		return nil
 	}))
-	return bundle
+	return protocoltest.Download(bundle)
 }
 
 const (
@@ -207,13 +106,13 @@ func BenchmarkMergeValuesHeldRows(b *testing.B) {
 func benchWithoutJudges(b *testing.B) {
 	b.Helper()
 	notesAlways, shared := testPersistNotesAlways, verifySharedValues
-	notes, bodies, closing, fullSave, recipes := testPersistNotes, testPreparedBodies, testCacheClosing, testPersistFullSave, testMergedRecipes
+	notes, fullSave, recipes := testPersistNotes, testPersistFullSave, testMergedRecipes
 	judge := mergeGraphJudge.Swap(nil)
 	testPersistNotesAlways, verifySharedValues = false, false
-	testPersistNotes, testPreparedBodies, testCacheClosing, testPersistFullSave, testMergedRecipes = nil, nil, nil, nil, nil
+	testPersistNotes, testPersistFullSave, testMergedRecipes = nil, nil, nil
 	b.Cleanup(func() {
 		testPersistNotesAlways, verifySharedValues = notesAlways, shared
-		testPersistNotes, testPreparedBodies, testCacheClosing, testPersistFullSave, testMergedRecipes = notes, bodies, closing, fullSave, recipes
+		testPersistNotes, testPersistFullSave, testMergedRecipes = notes, fullSave, recipes
 		mergeGraphJudge.Store(judge)
 	})
 }
@@ -244,9 +143,12 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 		srv.InstallObject(NewClass(srv, ClassOpts[*transferTestValue]{}))
 		return srvToContext(ContextWithCache(ctx, c), srv), c, srv
 	}
+	// The senders publish the same leaves, and a held row names a value by
+	// its V, so the calls follow from their inputs: each cache's V of a leaf is
+	// its recipe.
 	publish := func(ctx context.Context, c *Cache, srv *Server, field string, body []transferTestField) AnyResult {
 		value := &transferTestValue{Text: field, Fields: body}
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type())}
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(value.Type()), FollowsFromInputs: true}
 		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
 			return NewResultForCall(value, frame)
 		})
@@ -265,7 +167,7 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 	}
 	hot := make(map[uint64]bool, waveHot)
 	for i := range waveHot {
-		hot[uint64(entries[i].cacheSharedResult().id)] = true
+		hot[protocoltest.Number(uint64(entries[i].cacheSharedResult().id))] = true
 		for j := range waveHotDeps {
 			transferTestDependency(a, actx, entries[i], entries[waveHot+i*waveHotDeps+j])
 		}
@@ -275,13 +177,13 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 	var base []ValueBundle
 	addBase := func(roots []AnyResult) {
 		bundle := benchExportBundle(b, actx, a, roots...)
-		bundle.Values = slices.Clone(bundle.Values)
-		for i := range bundle.Values {
+		bundle.Rows = slices.Clone(bundle.Rows)
+		for i := range bundle.Rows {
 			parts := &TransferredRecordParts{}
-			if hot[bundle.Values[i].SenderNumber] {
+			if hot[bundle.Rows[i].Number] {
 				parts.Complete = []PersistedPartAddress{{Part: "snapshot"}}
 			}
-			bundle.Values[i].Parts = parts
+			bundle.Rows[i].Parts = parts
 		}
 		base = append(base, bundle)
 	}
@@ -303,7 +205,7 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 		hotEntries[i] = publish(bctx, bc, bsrv, leaf(i), nil)
 		recipe, err := hotEntries[i].cacheSharedResult().loadResultCall().deriveRecipeDigest(bc)
 		require.NoError(b, err)
-		recipes[uint64(hotEntries[i].cacheSharedResult().id)] = recipe
+		recipes[protocoltest.Number(uint64(hotEntries[i].cacheSharedResult().id))] = recipe
 	}
 	heldPerMerge := 0
 	wave := make([]ValueBundle, waveMerges)
@@ -329,17 +231,20 @@ func benchMergeHeldWave(b *testing.B, shape string) {
 			}
 		}
 		bundle := benchExportBundle(b, bctx, bc, nodes[0])
-		bundle.Values = slices.Clone(bundle.Values)
+		bundle.Rows = slices.Clone(bundle.Rows)
 		held := 0
-		for i, row := range bundle.Values {
-			if recipe, ok := recipes[row.SenderNumber]; ok {
-				bundle.Values[i] = TransferredValue{Ordinal: row.Ordinal, SenderNumber: row.SenderNumber, SenderReplacements: row.SenderReplacements, Record: PersistedRecord{ResultID: row.SenderNumber}, ExpiresAtUnix: row.ExpiresAtUnix, Held: recipe}
+		for i, row := range bundle.Rows {
+			if recipe, ok := recipes[row.Number]; ok {
+				bundle.Rows[i] = TransferredValue{Ordinal: row.Ordinal, Number: row.Number, Replacements: row.Replacements, ExpiresAtUnix: row.ExpiresAtUnix, Held: &HeldRow{V: recipe}}
 				held++
 			} else {
-				bundle.Values[i].Parts = &TransferredRecordParts{}
+				// The service has one numbering for both senders' entries: a
+				// new record's number is none of a set file's.
+				bundle.Rows[i].Number = protocoltest.Number(row.Number)
+				bundle.Rows[i].Parts = &TransferredRecordParts{}
 			}
 		}
-		require.Equal(b, waveChain, len(bundle.Values)-held, "the new records of a merge")
+		require.Equal(b, waveChain, len(bundle.Rows)-held, "the new records of a merge")
 		heldPerMerge = held
 		wave[m] = bundle
 	}

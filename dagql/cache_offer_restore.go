@@ -18,11 +18,9 @@ type restoredFinalOffer struct {
 // (validateStoredOwnershipLocked, through ValidateSnapshotScope). Rows map
 // their outputs on all cores: mapping decodes one row's payload and reads only
 // that row.
-func (c *Cache) restoredFinalOffersLocked(only map[sharedResultID]struct{}) ([]restoredFinalOffer, error) {
+func (c *Cache) restoredFinalOffersLocked() ([]restoredFinalOffer, error) {
 	rows := make([]*sharedResult, 0, len(c.resultsByID))
-	for row := range c.restoredResultsLocked(only) {
-		// A record a blob-backed cache holds compressed has no offers: the
-		// Cloud drops every offer a merge carries.
+	for _, row := range c.resultsByID {
 		if row.persistedEnvelope != nil && row.hasPartOffersLocked() {
 			rows = append(rows, row)
 		}

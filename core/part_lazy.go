@@ -13,6 +13,8 @@ type privateLazyOperation struct {
 	run     func(context.Context) error
 	capture func(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error)
 	release func(context.Context) error
+	// copiesFrom is what StepCopiesFrom answers.
+	copiesFrom dagql.AnyResult
 }
 
 func (p *privateLazyOperation) Run(ctx context.Context) error { return p.run(ctx) }
@@ -20,6 +22,9 @@ func (p *privateLazyOperation) Capture(ctx context.Context, enc *dagql.PersistEn
 	return p.capture(ctx, enc)
 }
 func (p *privateLazyOperation) Release(ctx context.Context) error { return p.release(ctx) }
+
+// StepCopiesFrom implements dagql.LazyOperationStepInput.
+func (p *privateLazyOperation) StepCopiesFrom() dagql.AnyResult { return p.copiesFrom }
 func (family foreignFamilyCodec) PrepareLazyOperation(ctx context.Context, dec *dagql.PersistDecodeContext, record dagql.PersistedRecord, route dagql.LazyOperationRoute) (dagql.LazyOperationInvocation, error) {
 	if !route.HasLazyOperation {
 		return nil, fmt.Errorf("missing saved operation")
@@ -121,7 +126,11 @@ func (family foreignFamilyCodec) PrepareLazyOperation(ctx context.Context, dec *
 			}
 			return nil
 		}
-		return &privateLazyOperation{run: run, capture: ctr.EncodePersistedObject, release: ctr.OnRelease}, nil
+		var copiesFrom dagql.AnyResult
+		if op, ok := lazy.(LazyContainerParts); ok {
+			copiesFrom = containerStepCopiesFrom(op)
+		}
+		return &privateLazyOperation{run: run, capture: ctr.EncodePersistedObject, release: ctr.OnRelease, copiesFrom: copiesFrom}, nil
 	default:
 		return nil, fmt.Errorf("no saved operation for %s", family)
 	}

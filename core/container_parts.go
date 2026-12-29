@@ -55,6 +55,58 @@ func containerDelegationGroup(part dagql.PartKey) dagql.LazyGroupKey {
 	return dagql.LazyGroupKey(part)
 }
 
+// containerGroupCopies reports whether group only copies what the container
+// has from elsewhere: a delegation group, named by the snapshot part it fills,
+// copies the parent's, and an opening group loads a saved one. Neither runs
+// any of the op's step, and neither writes more than its own part.
+func containerGroupCopies(group dagql.LazyGroupKey) bool {
+	switch group {
+	case containerDelegationGroup(ContainerPartFS), containerDelegationGroup(ContainerPartExecMeta):
+		return true
+	default:
+		return strings.HasPrefix(string(group), containerPartMountPrefix) || strings.HasPrefix(string(group), containerStoredOpenPrefix)
+	}
+}
+
+// containerSnapshotWriter marks the refined ops whose step writes snapshot
+// parts (template B). The metadata group of one follows from the parent's
+// metadata and the op, so it runs none of the step. The step of any other
+// refined op is its metadata group: its snapshot parts are all the parent's.
+type containerSnapshotWriter interface{ writesSnapshotParts() }
+
+var (
+	_ containerSnapshotWriter = (*ContainerExecLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithRootFSLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerFromImageRefLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithMountedDirectoryLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithMountedFileLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithMountedPathDockerfileCompatLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithDirectoryLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithFileLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithoutPathLazy)(nil)
+	_ containerSnapshotWriter = (*ContainerWithSymlinkLazy)(nil)
+)
+
+func (*ContainerExecLazy) writesSnapshotParts()                            {}
+func (*ContainerWithRootFSLazy) writesSnapshotParts()                      {}
+func (*ContainerFromImageRefLazy) writesSnapshotParts()                    {}
+func (*ContainerWithMountedDirectoryLazy) writesSnapshotParts()            {}
+func (*ContainerWithMountedFileLazy) writesSnapshotParts()                 {}
+func (*ContainerWithMountedPathDockerfileCompatLazy) writesSnapshotParts() {}
+func (*ContainerWithDirectoryLazy) writesSnapshotParts()                   {}
+func (*ContainerWithFileLazy) writesSnapshotParts()                        {}
+func (*ContainerWithoutPathLazy) writesSnapshotParts()                     {}
+func (*ContainerWithSymlinkLazy) writesSnapshotParts()                     {}
+
+// containerGroupRunsStep reports whether group runs any of an op's step, given
+// whether that step writes snapshot parts.
+func containerGroupRunsStep(writes bool, group dagql.LazyGroupKey) bool {
+	if group == ContainerLazyGroupMetadata {
+		return !writes
+	}
+	return !containerGroupCopies(group)
+}
+
 // LazyContainerParts is implemented by refined container lazy ops.
 // Unrefined ops implement only Lazy[*Container] and keep whole-result
 // behavior byte-for-byte.
@@ -434,9 +486,42 @@ func (container *Container) runLazyGroup(ctx context.Context, op LazyContainerPa
 			return err
 		}
 		container.dependOnPartServicesOf(host, op)
-		return host.RunNative(ctx, group, parts, func(ctx context.Context) error { return container.runLazyGroupAdmitted(ctx, op, group) })
+		recipe := op
+		if restore, ok := op.(*ContainerRestoreLazy); ok {
+			recipe = restore.recipe
+		}
+		_, writes := recipe.(containerSnapshotWriter)
+		run := host.RunNative
+		switch {
+		case !containerGroupRunsStep(writes, group):
+			run = host.RunCopy
+		case host.Admitted(ctx):
+			// Before the gate takes the step, so that the entry can still
+			// take a run while its parent runs.
+			if parent := containerStepCopiesFrom(recipe); parent != nil {
+				if err := host.SettleStepInput(ctx, parent); err != nil {
+					return err
+				}
+			}
+		}
+		return run(ctx, group, parts, func(ctx context.Context) error { return container.runLazyGroupAdmitted(ctx, op, group) })
 	}
 	return container.runLazyGroupAdmitted(ctx, op, group)
+}
+
+// containerStepCopiesFrom is the parent that op's step copies parts from
+// without evaluating it, or nil. A step that can differ has that parent run, or
+// take a run, before it runs (dagql.PartHost.SettleStepInput): a container
+// whose step has run stands on one filesystem and one environment from then
+// on. A withExec evaluates what its command runs on itself.
+func containerStepCopiesFrom(op LazyContainerParts) dagql.AnyResult {
+	if _, exec := op.(*ContainerExecLazy); exec {
+		return nil
+	}
+	if parent := op.ContainerLazyParent(); parent.Self() != nil {
+		return parent
+	}
+	return nil
 }
 
 func (container *Container) runLazyGroupAdmitted(ctx context.Context, op LazyContainerParts, group dagql.LazyGroupKey) error {

@@ -1,0 +1,12 @@
+{
+  "id": 3,
+  "re": 2,
+  "type": "lookedUp",
+  "body": {
+    "misses": [
+      {
+        "status": "deferred"
+      }
+    ]
+  }
+}
