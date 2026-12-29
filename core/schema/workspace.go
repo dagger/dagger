@@ -629,9 +629,10 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFuncWithDynamicInputs("artifacts", s.artifacts, s.artifactsCacheKey).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Discover static object artifacts from workspace modules without evaluating their values.",
-				"Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip.").
+				"Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip unless skipped is true.").
 			Args(
 				dagql.Arg("include").Doc("Include whole matrix addresses or path patterns. A path selects itself and its children."),
+				dagql.Arg("skipped").Doc("Return only artifacts excluded by workspace skip settings."),
 			),
 		dagql.NodeFunc("__doctor", s.workspaceDoctor).
 			WithInput(dagql.PerClientInput).

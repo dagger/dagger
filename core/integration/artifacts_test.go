@@ -1801,6 +1801,154 @@ up.skip = ["skipped-service", "skipped-unmarked-service"]
 	}
 }
 
+func (ArtifactsSuite) TestWorkspaceSkippedArtifacts(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	type artifactItem struct {
+		URI         string
+		Description string
+		Directives  []string
+	}
+	queryItems := func(t *testctx.T, selection *core.Artifacts) []artifactItem {
+		t.Helper()
+		id, err := selection.ID(ctx)
+		require.NoError(t, err)
+		got, err := testutil.QueryWithClient[struct {
+			Node struct {
+				Items []artifactItem
+			}
+		}](c, t, `query($id: ID!) {
+			node(id: $id) {
+				... on Artifacts {
+					items {
+						uri
+						description
+						directives
+					}
+				}
+			}
+		}`, &testutil.QueryOptions{Variables: map[string]any{"id": id}})
+		require.NoError(t, err)
+		return got.Node.Items
+	}
+
+	probeMod := `type Probe {
+		"""Verify app health."""
+		pub verify: Void @check { raise "must not run" }
+		"""Skipped database check."""
+		pub testDatabase: Void @check { raise "must not run" }
+		"""Skipped cache check."""
+		pub testCache: Void @check { raise "must not run" }
+		"""Generate config."""
+		pub gen: Changeset! @generate { raise "must not run" }
+		"""Skipped generator."""
+		pub skippedGenerate: Changeset! @generate { raise "must not run" }
+		"""Serve API."""
+		pub serve: Service! @up { raise "must not run" }
+		"""Skipped Redis service."""
+		pub redis: Service! @up { raise "must not run" }
+	}`
+	auxMod := `type Aux {
+		"""Aux check."""
+		pub auxCheck: Void @check { raise "must not run" }
+		"""Skipped aux check."""
+		pub auxSkipped: Void @check { raise "must not run" }
+	}`
+
+	base := core.NewQuery(c).Directory().
+		WithNewFile("probe/dagger-module.toml", "name = \"probe\"\nengineVersion = \"latest\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("probe/main.dang", probeMod).
+		WithNewFile("aux/dagger-module.toml", "name = \"aux\"\nengineVersion = \"latest\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("aux/main.dang", auxMod)
+
+	t.Run("no skip patterns returns empty skipped selection", func(ctx context.Context, t *testctx.T) {
+		ws := base.WithNewFile("dagger.toml", "[modules.probe]\nsource = \"./probe\"\nmain = true\n").AsWorkspace()
+		require.NotEmpty(t, queryItems(t, ws.Artifacts()))
+		require.Empty(t, queryItems(t, ws.Artifacts(core.WorkspaceArtifactsOpts{Skipped: true})))
+	})
+
+	t.Run("skipped returns excluded artifacts across categories with metadata and cache separation", func(ctx context.Context, t *testctx.T) {
+		ws := base.WithNewFile("dagger.toml", `[modules.probe]
+source = "./probe"
+main = true
+check.skip = ["test-database", "test-cache"]
+generate.skip = ["skipped-generate"]
+up.skip = ["redis"]
+
+[modules.aux]
+source = "./aux"
+check.skip = ["aux-skipped"]
+`).AsWorkspace()
+
+		// Normal and skipped selections must not share cached results.
+		normal := queryItems(t, ws.Artifacts())
+		skipped := queryItems(t, ws.Artifacts(core.WorkspaceArtifactsOpts{Skipped: true}))
+		normalAgain := queryItems(t, ws.Artifacts(core.WorkspaceArtifactsOpts{Skipped: false}))
+		require.Equal(t, normal, normalAgain)
+
+		var normalURIs []string
+		for _, item := range normal {
+			normalURIs = append(normalURIs, item.URI)
+		}
+		require.Equal(t, []string{
+			"dag://#Aux.auxCheck",
+			"dag://#Probe.gen",
+			"dag://#Probe.gen.stale",
+			"dag://#Probe.serve",
+			"dag://#Probe.verify",
+		}, normalURIs)
+
+		require.Equal(t, []artifactItem{
+			{URI: "dag://#Aux.auxSkipped", Description: "Skipped aux check.", Directives: []string{"check"}},
+			{URI: "dag://#Probe.redis", Description: "Skipped Redis service.", Directives: []string{"up"}},
+			{URI: "dag://#Probe.skippedGenerate", Description: "Skipped generator.", Directives: []string{"generate"}},
+			{URI: "dag://#Probe.skippedGenerate.stale", Description: "staleness check: skipped generator.", Directives: []string{"check"}},
+			{URI: "dag://#Probe.testCache", Description: "Skipped cache check.", Directives: []string{"check"}},
+			{URI: "dag://#Probe.testDatabase", Description: "Skipped database check.", Directives: []string{"check"}},
+		}, skipped)
+
+		// Include combines with skipped: true.
+		auxSkipped := queryItems(t, ws.Artifacts(core.WorkspaceArtifactsOpts{
+			Include: []string{"aux"},
+			Skipped: true,
+		}))
+		require.Equal(t, []artifactItem{
+			{URI: "dag://#Aux.auxSkipped", Description: "Skipped aux check.", Directives: []string{"check"}},
+		}, auxSkipped)
+
+		// Empty skipped selection when include matches nothing skipped.
+		emptySkipped := queryItems(t, ws.Artifacts(core.WorkspaceArtifactsOpts{
+			Include: []string{"verify"},
+			Skipped: true,
+		}))
+		require.Empty(t, emptySkipped)
+	})
+
+	t.Run("module load failure is not classified as skipped", func(ctx context.Context, t *testctx.T) {
+		ws := base.WithNewFile("dagger.toml", `[modules.probe]
+source = "./probe"
+main = true
+check.skip = ["test-database"]
+
+[modules.broken]
+source = "./does-not-exist"
+check.skip = ["load", "anything"]
+`).AsWorkspace()
+
+		normal := queryItems(t, ws.Artifacts())
+		skipped := queryItems(t, ws.Artifacts(core.WorkspaceArtifactsOpts{Skipped: true}))
+
+		var normalURIs []string
+		for _, item := range normal {
+			normalURIs = append(normalURIs, item.URI)
+		}
+		require.Contains(t, normalURIs, "dag://#Broken.load")
+		require.Equal(t, []artifactItem{
+			{URI: "dag://#Probe.testDatabase", Description: "Skipped database check.", Directives: []string{"check"}},
+		}, skipped)
+	})
+}
+
 func (ArtifactsSuite) TestParentFilters(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	source := artifactSource(c)

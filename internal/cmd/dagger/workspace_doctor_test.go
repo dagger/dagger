@@ -85,6 +85,24 @@ func TestWorkspaceDoctorWarnings(t *testing.T) {
 	require.Contains(t, doctorStatuses(report), "FAIL Engine")
 }
 
+func TestWorkspaceDoctorModuleDiagnostics(t *testing.T) {
+	report := &doctorReport{}
+	reportDoctorModuleDiagnostics(t.Context(), report, []doctorModuleDiagnostic{
+		{Name: "broken", Check: "Module loading", Error: "failed to load"},
+		{Name: "database", Check: "Module loading"},
+		{Name: "database", Check: "Module settings"},
+		{Name: "database", Check: "Skip pattern", Warning: `check.skip "testRedis" matched no artifacts`},
+	})
+	require.Len(t, report.errs, 1)
+	require.Equal(t, []string{
+		`FAIL Module loading "broken"`,
+		`PASS Module loading "database"`,
+		`PASS Module settings "database"`,
+		`WARN Skip pattern "database"`,
+	}, doctorStatuses(report))
+	require.Equal(t, `check.skip "testRedis" matched no artifacts`, report.results[3].Detail)
+}
+
 func TestWorkspaceDoctorRemoteFiles(t *testing.T) {
 	for _, cwd := range []string{"/", "/src"} {
 		t.Run(cwd, func(t *testing.T) {

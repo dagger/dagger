@@ -270,13 +270,15 @@ func doctorWorkspaceFilesInRoot(ctx context.Context, report *doctorReport, cwd s
 	})
 }
 
+type doctorModuleDiagnostic struct {
+	Name    string
+	Check   string
+	Warning string
+	Error   string
+}
+
 func doctorWorkspaceModules(ctx context.Context, report *doctorReport, dag *dagger.Client) {
-	type diagnostic struct {
-		Name  string
-		Check string
-		Error string
-	}
-	var diagnostics []diagnostic
+	var diagnostics []doctorModuleDiagnostic
 	// Module loading failures are reported per module below, so keep the
 	// engine's loading spans out of the way.
 	err := report.check(ctx, "Workspace modules", false, func(ctx context.Context) (string, error) {
@@ -300,11 +302,20 @@ func doctorWorkspaceModules(ctx context.Context, report *doctorReport, dag *dagg
 	if err != nil {
 		return
 	}
+	reportDoctorModuleDiagnostics(ctx, report, diagnostics)
+}
+
+func reportDoctorModuleDiagnostics(ctx context.Context, report *doctorReport, diagnostics []doctorModuleDiagnostic) {
 	for _, diagnostic := range diagnostics {
 		var err error
-		if diagnostic.Error != "" {
+		var warning bool
+		switch {
+		case diagnostic.Error != "":
 			err = errors.New(diagnostic.Error)
+		case diagnostic.Warning != "":
+			err = errors.New(diagnostic.Warning)
+			warning = true
 		}
-		report.result(ctx, fmt.Sprintf("%s %q", diagnostic.Check, diagnostic.Name), "valid", err, false)
+		report.result(ctx, fmt.Sprintf("%s %q", diagnostic.Check, diagnostic.Name), "valid", err, warning)
 	}
 }

@@ -153,3 +153,81 @@ func doctorLine(want string) string {
 	}
 	return want
 }
+
+func (WorkspaceSuite) TestDoctorStaleSkipPatterns(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := core.NewQuery(c).Container().From(alpineImage).
+		WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+		WithEnvVariable("DAGGER_NO_UPDATE_CHECK", "1").
+		WithEnvVariable("DAGGER_CLOUD_TOKEN", "").
+		WithWorkdir("/work").
+		WithDirectory("/work", core.NewQuery(c).Directory().
+			WithNewDirectory(".git").
+			WithNewFile("probe/dagger-module.toml", "name = \"probe\"\nengineVersion = \"latest\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("probe/main.dang", `type Probe {
+				pub testDatabase: Void @check { raise "must not run" }
+				pub testCache: Void @check { raise "must not run" }
+				pub gen: Changeset! @generate { raise "must not run" }
+				pub serve: Service! @up { raise "must not run" }
+			}`).
+			WithNewFile("aux/dagger-module.toml", "name = \"aux\"\nengineVersion = \"latest\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("aux/main.dang", `type Aux {
+				pub lint: Void @check { raise "must not run" }
+			}`))
+
+	t.Run("stale patterns warn without failing", func(ctx context.Context, t *testctx.T) {
+		ctr := base.WithNewFile("/work/dagger.toml", `[modules.probe]
+source = "./probe"
+check.skip = ["test-database", "test-cache", "test-redis"]
+generate.skip = ["gen:stale", "missing-gen"]
+up.skip = ["serve", "missing-up"]
+
+[modules.aux]
+source = "./aux"
+check.skip = ["lint", "removed-check"]
+`)
+		out, err := ctr.WithExec([]string{"dagger", "--progress=plain", "workspace", "doctor"}).Stderr(ctx)
+		require.NoError(t, err)
+		out = ansi.Strip(out)
+		require.Contains(t, out, `Skip pattern "probe": check.skip "test-redis" matched no artifacts`)
+		require.Contains(t, out, `Skip pattern "probe": generate.skip "missing-gen" matched no artifacts`)
+		require.Contains(t, out, `Skip pattern "probe": up.skip "missing-up" matched no artifacts`)
+		require.Contains(t, out, `Skip pattern "aux": check.skip "removed-check" matched no artifacts`)
+		require.NotContains(t, out, `"test-database" matched no artifacts`)
+		require.NotContains(t, out, `"test-cache" matched no artifacts`)
+		require.NotContains(t, out, `"gen:stale" matched no artifacts`)
+		require.NotContains(t, out, `"serve" matched no artifacts`)
+		require.NotContains(t, out, `"lint" matched no artifacts`)
+	})
+
+	t.Run("unloadable module does not produce stale skip warnings", func(ctx context.Context, t *testctx.T) {
+		ctr := base.WithNewFile("/work/dagger.toml", `[modules.broken]
+source = "./does-not-exist"
+check.skip = ["anything"]
+`)
+		out, err := ctr.WithExec([]string{"dagger", "--progress=plain", "workspace", "doctor"}, core.ContainerWithExecOpts{
+			Expect: core.ReturnTypeFailure,
+		}).Stderr(ctx)
+		require.NoError(t, err)
+		out = ansi.Strip(out)
+		require.Contains(t, out, doctorLine(`FAIL Module loading "broken"`))
+		require.NotContains(t, out, `Skip pattern "broken"`)
+	})
+
+	t.Run("contextual module inherits generate.skip without duplicate warnings", func(ctx context.Context, t *testctx.T) {
+		ctr := base.WithNewFile("/work/dagger.toml", `[modules.raw]
+source = "./probe"
+generate.skip = ["gen", "missing-inherited"]
+
+[modules.project]
+source = "./probe"
+legacy-default-path = true
+`)
+		out, err := ctr.WithExec([]string{"dagger", "--progress=plain", "workspace", "doctor"}).Stderr(ctx)
+		require.NoError(t, err)
+		out = ansi.Strip(out)
+		require.Contains(t, out, `Skip pattern "raw": generate.skip "missing-inherited" matched no artifacts`)
+		require.NotContains(t, out, `Skip pattern "project"`)
+		require.NotContains(t, out, `"gen" matched no artifacts`)
+	})
+}

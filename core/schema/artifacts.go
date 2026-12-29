@@ -745,6 +745,7 @@ func (*artifactsSchema) withoutURI(_ context.Context, parent *core.Artifacts, ar
 
 type workspaceArtifactsArgs struct {
 	Include dagql.Optional[dagql.ArrayInput[dagql.String]]
+	Skipped bool `default:"false"`
 }
 
 func (s *workspaceSchema) artifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], args workspaceArtifactsArgs) (*core.Artifacts, error) {
@@ -754,9 +755,9 @@ func (s *workspaceSchema) artifacts(ctx context.Context, parent dagql.ObjectResu
 		return nil, err
 	}
 	if len(matrices) == 0 {
-		return s.collectArtifacts(ctx, parent, include, nil)
+		return s.collectArtifacts(ctx, parent, include, nil, args.Skipped)
 	}
-	all, err := s.collectArtifacts(ctx, parent, paths, matrices)
+	all, err := s.collectArtifacts(ctx, parent, paths, matrices, args.Skipped)
 	if err != nil {
 		return nil, err
 	}
@@ -1155,7 +1156,7 @@ func artifactModuleIncludes(include []string) []string {
 // matrices, which only decide the modules loaded: the listing selects every
 // entry of the modules loaded, and the matrices select among them afterwards
 // (Artifacts.IncludeMatrices).
-func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*core.Artifacts, error) {
+func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string, onlySkipped bool) (*core.Artifacts, error) {
 	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
 	if err != nil {
 		return nil, err
@@ -1167,12 +1168,12 @@ func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.Obj
 	if len(matrices) > 0 {
 		include = nil
 	}
-	return s.listArtifacts(ctx, parent, include, inputs)
+	return s.listArtifacts(ctx, parent, include, inputs, onlySkipped)
 }
 
 // sessionArtifacts is collectArtifacts with its listing shared in a session by
 // the calls that read the same discovery inputs for the same workspace.
-func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string) (*core.Artifacts, error) {
+func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include, matrices []string, onlySkipped bool) (*core.Artifacts, error) {
 	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
 	if err != nil {
 		return nil, err
@@ -1185,7 +1186,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 		include = nil
 	}
 	list := func(ctx context.Context) (*core.Artifacts, error) {
-		return s.listArtifacts(ctx, parent, include, inputs)
+		return s.listArtifacts(ctx, parent, include, inputs, onlySkipped)
 	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
@@ -1211,7 +1212,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 		client = clientMD.ClientID
 	}
 	// The arbitrary cache's keys are not scoped by session, so the key is.
-	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%#v:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(), include, matrices, discovery)
+	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%#v:%#v:%t:%s", clientMD.SessionID, client, wsID.EngineResultID(), include, matrices, onlySkipped, discovery)
 	res, err := cache.GetOrInitArbitrary(ctx, clientMD.SessionID, key, func(ctx context.Context) (any, error) {
 		return list(ctx)
 	})
@@ -1227,7 +1228,32 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 
 // listArtifacts lists the artifacts that the include patterns match, from what
 // discovery read for them (see artifactDiscoveryInputs).
-func (s *workspaceSchema) listArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string, inputs *artifactDiscoveryInputs) (*core.Artifacts, error) {
+func (s *workspaceSchema) listArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string, inputs *artifactDiscoveryInputs, onlySkipped bool) (*core.Artifacts, error) {
+	result, err := s.buildArtifactsSelection(ctx, parent, include, inputs)
+	if err != nil {
+		return nil, err
+	}
+	skipped, err := workspaceSkippedPaths(ctx, result, inputs.mods, inputs.cfg)
+	if err != nil {
+		return nil, err
+	}
+	if onlySkipped {
+		result.Entries = slices.DeleteFunc(result.Entries, func(entry *core.Artifact) bool {
+			return entry.LoadFailure != nil || !skipped[strings.Join(entry.Path, "/")]
+		})
+	} else {
+		result.Entries = slices.DeleteFunc(result.Entries, func(entry *core.Artifact) bool {
+			return entry.LoadFailure == nil && skipped[strings.Join(entry.Path, "/")]
+		})
+	}
+	slices.SortFunc(result.Entries, func(a, b *core.Artifact) int { return slices.Compare(a.Path, b.Path) })
+	if err := validateArtifactPaths(result.Entries); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *workspaceSchema) buildArtifactsSelection(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string, inputs *artifactDiscoveryInputs) (*core.Artifacts, error) {
 	result := &core.Artifacts{Entries: []*core.Artifact{}}
 	if include != nil {
 		result.Selector.Paths = make([]string, 0, len(include))
@@ -1299,17 +1325,6 @@ func (s *workspaceSchema) listArtifacts(ctx context.Context, parent dagql.Object
 	}
 	result.CompleteSchema = len(failures) == 0
 	if err := result.SetSchema(ctx, loaded); err != nil {
-		return nil, err
-	}
-	skipped, err := workspaceSkippedPaths(ctx, result, mods, cfg)
-	if err != nil {
-		return nil, err
-	}
-	result.Entries = slices.DeleteFunc(result.Entries, func(entry *core.Artifact) bool {
-		return entry.LoadFailure == nil && skipped[strings.Join(entry.Path, "/")]
-	})
-	slices.SortFunc(result.Entries, func(a, b *core.Artifact) int { return slices.Compare(a.Path, b.Path) })
-	if err := validateArtifactPaths(result.Entries); err != nil {
 		return nil, err
 	}
 	return result, nil
