@@ -1,0 +1,6 @@
+kind: Fixed
+body: An exec that reaches a service by hostname right after the service starts no longer fails with "no such host"
+time: 2026-12-29T17:35:00Z
+custom:
+    Author: sipsma
+    PR: "15720"
