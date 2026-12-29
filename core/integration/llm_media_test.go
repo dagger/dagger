@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -245,6 +246,107 @@ type Browser {
 	// Assert frontend output, NOT transcript: history already contained the
 	// image when emitNewMessageSpans stopped scanning at the tool result.
 	require.Contains(t, logs, caption+"[image: image/png]")
+}
+
+// strictAnthropicServer asks for two tool calls at once, and then, like the
+// real API, rejects a request that doesn't answer them first. It serves the
+// kinds of the blocks that followed the calls in each request.
+const strictAnthropicServer = `
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+CALLS = [("check", "runCheck"), ("shots", "viewScreenshots")]
+seen = []
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_GET(self):
+        self.reply(200, "application/json", json.dumps(seen))
+
+    def do_POST(self):
+        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+        calls = [i for i, m in enumerate(messages) if any(b["type"] == "tool_use" for b in m["content"])]
+        blocks = [{"type": "text", "text": "done"}]
+        if not calls:
+            blocks = [{"type": "tool_use", "id": id, "name": name, "input": {}} for id, name in CALLS]
+        else:
+            answer = messages[calls[0] + 1]["content"]
+            seen.append([b.get("tool_use_id", b["type"]) + (" failed" if b.get("is_error") else "") for b in answer])
+            if [b.get("tool_use_id") for b in answer[:len(CALLS)]] != [id for id, _ in CALLS]:
+                self.reply(400, "application/json", json.dumps({"type": "error", "error": {
+                    "type": "invalid_request_error",
+                    "message": "tool_use ids were found without tool_result blocks immediately after"}}))
+                return
+        events = [{"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-6", "content": [], "usage": {"input_tokens": 1, "output_tokens": 0}}}]
+        for i, block in enumerate(blocks):
+            events += [{"type": "content_block_start", "index": i, "content_block": block},
+                       {"type": "content_block_stop", "index": i}]
+        events += [{"type": "message_delta", "delta": {"stop_reason": "end_turn" if calls else "tool_use"},
+                    "usage": {"output_tokens": 1}}, {"type": "message_stop"}]
+        self.reply(200, "text/event-stream",
+                   "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events))
+
+HTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+`
+
+// Of two parallel calls, one fails and the other returns the conversation with
+// four images added, which are thus recorded before both results.
+func (LLMSuite) TestMediaReturnedConversationToolOrder(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	fake, err := core.NewQuery(c).Container().From("python:3.13-alpine").
+		WithNewFile("/server.py", strictAnthropicServer).
+		WithEnvVariable("TEST_INSTANCE", rand.Text()).
+		WithDefaultArgs([]string{"python", "/server.py"}).
+		WithExposedPort(8000).AsService().Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = fake.Stop(ctx) })
+	devEngine, err := devEngineContainerAsService(devEngineContainer(c, func(ctr *core.Container) *core.Container {
+		return ctr.WithServiceBinding("fake-anthropic", fake)
+	})).Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = devEngine.Stop(ctx) })
+
+	ran := engineClientContainer(ctx, t, c, devEngine).
+		WithServiceBinding("fake-anthropic", fake).
+		WithEnvVariable("DAGGER_CONFIG", "/config.toml").
+		WithNewFile("/config.toml", `[llm.providers.anthropic]
+enabled = true
+api_key = "fake-key"
+base_url = "http://fake-anthropic:8000"
+`).
+		WithWorkdir("/work").
+		WithNewFile("dagger.toml", "[modules.browser]\nsource = \"browser\"\n").
+		WithNewFile("browser/dagger.json", `{"name":"browser","engineVersion":"v1.0.0-0","sdk":"dang"}`).
+		WithNewFile("browser/shot.b64", mediaPNG).
+		WithExec([]string{"sh", "-c", "base64 -d browser/shot.b64 > browser/shot.png"}).
+		WithNewFile("browser/main.dang", `
+type Browser {
+  viewScreenshots(llm: LLM!): LLM! {
+    let shot = currentModule.source.file("shot.png")
+    llm.withContentFile(shot).withContentFile(shot).withContentFile(shot).withContentFile(shot)
+  }
+
+  runCheck: String! {
+    raise "check failed"
+  }
+}
+`).
+		WithExec([]string{"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN", "dagger", "script"}, core.ContainerWithExecOpts{
+			Stdin: `llm --model=claude-sonnet-4-6 | with-tools $(browser) | with-prompt "show me" | loop | with-prompt "go on" | loop | last-reply`,
+		})
+	out, err := ran.Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "done", strings.TrimSpace(out))
+	seen, err := ran.WithExec([]string{"wget", "-qO-", "http://fake-anthropic:8000"}).Stdout(ctx)
+	require.NoError(t, err)
+	answered := `["check failed", "shots", "image", "image", "image", "image"]`
+	require.JSONEq(t, "["+answered+","+answered+"]", seen)
 }
 
 // llmContentBlocks reads a built content's blocks.

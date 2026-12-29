@@ -964,6 +964,9 @@ type LLMMessage struct {
 	Compacted bool `json:"compacted,omitempty"`
 	// One-based position at the last compaction. New messages have no position yet.
 	position int
+	// Set only while rendering, on the last message of a request, if it was
+	// stored ahead of a tool result (see orderToolResultsFirst).
+	beforeToolResult bool
 
 	TokenUsage *LLMTokenUsage `json:"token_usage,omitempty"`
 
@@ -1908,13 +1911,19 @@ func (llm *LLM) LastReply() (string, bool) {
 	return "(no reply)", false
 }
 
-// renderMessagesForModel applies each message's recorded origin as a
-// model-facing attribution header (hack/designs/agent-messaging.md §4.1):
-// the model must be able to tell another agent's words from the user's, so
-// non-user origins render as a deterministic header line prepended to the
-// message text at request-build time. The stored history keeps clean text
-// plus structured origin; only the wire form carries the header.
+// renderMessagesForModel builds the wire form of the history at request-build
+// time. The stored history is untouched, and keeps its clean text, structured
+// origins and order. The wire form has a message for each stored one, so
+// recordings, which are matched by index, still line up.
 func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
+	return orderToolResultsFirst(renderAttribution(messages))
+}
+
+// renderAttribution applies each message's recorded origin as a model-facing
+// attribution header (hack/designs/agent-messaging.md §4.1): the model must
+// be able to tell another agent's words from the user's, so non-user origins
+// render as a deterministic header line prepended to the message text.
+func renderAttribution(messages []*LLMMessage) []*LLMMessage {
 	var rendered []*LLMMessage
 	for i, msg := range messages {
 		header := msg.Origin.AttributionHeader()
@@ -1948,6 +1957,115 @@ func renderMessagesForModel(messages []*LLMMessage) []*LLMMessage {
 		return messages
 	}
 	return rendered
+}
+
+// orderToolResultsFirst moves the tool results answering an assistant message
+// ahead of everything else between it and the next one.
+//
+// Every provider requires tool calls to be answered directly: by the leading
+// blocks of the next user message (Anthropic, for which consecutive ones are
+// merged), by the messages right after the call (OpenAI), or by the next
+// content (Gemini). The history doesn't always have that shape. A tool can
+// return a conversation with a prompt, media or a system prompt appended to
+// it, which then precede the results of the very turn that called the tool.
+// Sent like that, the provider rejects the history on every later step.
+//
+// Results and other content each keep their order, and a history that is
+// already in order is returned as is.
+func orderToolResultsFirst(messages []*LLMMessage) []*LLMMessage {
+	var ordered []*LLMMessage
+	for i := 0; i < len(messages); i++ {
+		if messages[i].Role != LLMMessageRoleAssistant || len(messages[i].ToolCalls()) == 0 {
+			continue
+		}
+		start, end := i+1, i+1
+		for end < len(messages) && messages[end].Role != LLMMessageRoleAssistant {
+			end++
+		}
+		i = end - 1
+		turn := toolResultsFirst(messages[start:end])
+		if turn == nil {
+			continue
+		}
+		if end == len(messages) && messages[end-1].IsToolResult() && !turn[len(turn)-1].IsToolResult() {
+			last := *turn[len(turn)-1]
+			last.beforeToolResult = true
+			turn[len(turn)-1] = &last
+		}
+		if ordered == nil {
+			ordered = slices.Clone(messages)
+		}
+		copy(ordered[start:end], turn)
+	}
+	if ordered == nil {
+		return messages
+	}
+	return ordered
+}
+
+// toolResultsFirst reorders the messages following a turn's tool calls,
+// without changing how many there are. It returns nil if they are in order.
+func toolResultsFirst(turn []*LLMMessage) []*LLMMessage {
+	var results, rest []*LLMMessage
+	var mixed int
+	ordered := true
+	for _, msg := range turn {
+		if msg.Role != LLMMessageRoleUser || !msg.IsToolResult() {
+			rest = append(rest, msg)
+			continue
+		}
+		ordered = ordered && len(rest) == 0
+		result, other := msg.splitToolResults()
+		results = append(results, result)
+		if other != nil {
+			rest = append(rest, other)
+			mixed++
+		}
+	}
+	if mixed == 0 {
+		if ordered {
+			return nil
+		}
+		return append(results, rest...)
+	}
+
+	// Each mixed message became two. Make up for that by merging as many
+	// result messages, which no provider tells apart.
+	merge := min(mixed+1, len(results))
+	lead := &LLMMessage{Role: LLMMessageRoleUser}
+	for _, msg := range results[:merge] {
+		lead.Content = append(lead.Content, msg.Content...)
+	}
+	results = append([]*LLMMessage{lead}, results[merge:]...)
+	if merge == mixed {
+		// Every result message was mixed, so there is one message too many
+		// still: the first user content has to share the results' message.
+		i := slices.IndexFunc(rest, func(msg *LLMMessage) bool { return msg.Role == LLMMessageRoleUser })
+		shared := *rest[i]
+		shared.Content = slices.Concat(lead.Content, shared.Content)
+		results[0] = &shared
+		rest = slices.Delete(rest, i, i+1)
+	}
+	return append(results, rest...)
+}
+
+// splitToolResults separates a message's tool results from its other content,
+// which keeps the message's origin. The latter is nil if there is none.
+func (m *LLMMessage) splitToolResults() (results, other *LLMMessage) {
+	var resultBlocks, otherBlocks []*LLMContentBlock
+	for _, block := range m.Content {
+		if block.Kind == LLMContentToolResult {
+			resultBlocks = append(resultBlocks, block)
+		} else {
+			otherBlocks = append(otherBlocks, block)
+		}
+	}
+	if len(otherBlocks) == 0 {
+		return m, nil
+	}
+	rest := *m
+	rest.Content = otherBlocks
+	return &LLMMessage{Role: m.Role, Content: resultBlocks}, &rest
 }
 
 // unfinishedResponse is a ModelFinishedError.Reason; see
