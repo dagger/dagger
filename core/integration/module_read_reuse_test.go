@@ -146,210 +146,7 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 	fixture := func(name string) *core.Directory {
 		return core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", name))
 	}
-	// The repository whose tags the workspace's lock pins, if the test has a
-	// lock: tag t is the live commit, and p1 and p3 are the commits the lock
-	// pins it at. The probe's code names it.
-	var target string
-	targetSHA := map[string]string{}
-	if options.lock {
-		targetDir := core.NewQuery(c).Container().From(alpineImage).
-			WithExec([]string{"apk", "add", "git"}).
-			With(gitUserConfig).
-			WithWorkdir("/work").
-			WithNewFile("README.md", "1\n").
-			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm c1 && git tag p1"}).
-			WithNewFile("README.md", "2\n").
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm c2 && git tag t && git tag u"}).
-			WithNewFile("README.md", "3\n").
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm c3 && git tag p3"}).
-			Directory("/work")
-		target = workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, targetDir, "main"))
-		for _, tag := range []string{"p1", "t", "u", "p3"} {
-			var err error
-			targetSHA[tag], err = core.NewQuery(c).Git(target).Tag(tag).CommitSHA(ctx)
-			require.NoError(t, err)
-		}
-	}
-	lockPinning := func(commit string) string {
-		lock := workspace.NewLock()
-		require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, []any{target, "refs/tags/t"}, commit))
-		data, err := lock.Marshal()
-		require.NoError(t, err)
-		return string(data)
-	}
-	// Commit a is the modules and a note. Commit a2 adds notes/other.md beside
-	// the note, a file that no module reads, commit b edits the note, commit c adds a
-	// file to the probe, commit d adds one to its dependency, commit e adds a
-	// file to the repository that no module reads, and commit f edits two modules
-	// of the tree that the probe serves.
-	work := core.NewQuery(c).Container().From(alpineImage).
-		WithExec([]string{"apk", "add", "git"}).
-		With(gitUserConfig).
-		WithWorkdir("/work").
-		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\nmain = true\n\n[modules.marked]\nsource = \".dagger/modules/marked\"\n\n[modules.unmarked]\nsource = \".dagger/modules/unmarked\"\n\n[modules.test]\nsource = \".dagger/modules/cache-random\"\n\n[modules.holder]\nsource = \".dagger/modules/holder\"\n").
-		WithDirectory(".dagger/modules/probe", fixture("module-read-reuse")).
-		WithDirectory(".dagger/modules/dep", fixture("module-read-reuse-dep")).
-		WithDirectory(".dagger/modules/ctor", fixture("module-read-reuse-ctor")).
-		WithDirectory(".dagger/modules/holder", fixture("module-read-reuse-holder")).
-		// the modules are this test's own, so what they return is not shared
-		// with another test's
-		WithNewFile(".dagger/modules/probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
-		WithNewFile(".dagger/modules/dep/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
-		WithNewFile(".dagger/modules/ctor/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
-		WithNewFile(".dagger/modules/holder/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
-		WithNewFile(".dagger/modules/probe/target.go", "package main\n\nconst lockTarget = \""+target+"\"\n\nconst lockImage = \""+alpineImage+"\"\n").
-		// a module with the entrypoint the engine generates for a Go module,
-		// as the modules of dagger/dagger have, and so a module the Go module
-		// it depends on builds
-		WithDirectory(".dagger/modules/cache-random", fixture("cache-random").WithoutFile("dagger.toml")).
-		WithNewFile(".dagger/modules/cache-random/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
-		// modules that run their functions in a process their entrypoint
-		// starts, one whose entrypoint declares a callDigest and one whose
-		// does not
-		WithNewFile(".dagger/modules/marked/dagger-module.toml", "name = \"marked\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n\n[[dependencies]]\nname = \"dep\"\nsource = \"../dep\"\n").
-		WithDirectory(".dagger/modules/marked/entrypoint", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "dang", "module-read-reuse-marked"))).
-		WithNewFile(".dagger/modules/unmarked/dagger-module.toml", "name = \"unmarked\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n").
-		WithDirectory(".dagger/modules/unmarked/entrypoint", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "dang", "module-read-reuse-unmarked"))).
-		// a module of the tree that the workspace does not load, which a function
-		// serves, so that no client of the workspace is served it
-		WithExec([]string{"sh", "-c", "cp -r .dagger/modules/unmarked .dagger/modules/aux && grep -rl -i unmarked .dagger/modules/aux | xargs sed -i 's/Unmarked/Aux/g; s/unmarked/aux/g'"}).
-		WithNewFile("notes/unrelated.md", "a\n").
-		WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm a && git tag a"}).
-		WithNewFile("notes/other.md", "x\n").
-		WithExec([]string{"sh", "-c", "git add -A && git commit -qm a2 && git tag a2"}).
-		WithNewFile("notes/unrelated.md", "b\n").
-		WithExec([]string{"sh", "-c", "git add -A && git commit -qm b && git tag b"}).
-		WithNewFile(".dagger/modules/probe/edited.go", "package main\n\n// edited at c\n").
-		WithExec([]string{"sh", "-c", "git add -A && git commit -qm c && git tag c"}).
-		WithNewFile(".dagger/modules/dep/edited.go", "package main\n\n// edited at d\n").
-		WithExec([]string{"sh", "-c", "git add -A && git commit -qm d && git tag d"}).
-		WithNewFile("README.md", "e\n").
-		WithExec([]string{"sh", "-c", "git add -A && git commit -qm e && git tag e"}).
-		WithExec([]string{"sh", "-c", "for m in marked aux; do echo '# edited at f' >> .dagger/modules/$m/entrypoint/main.dang; done && git add -A && git commit -qm f && git tag f"})
-	tags := []string{"a", "a2", "b", "c", "d", "e", "f"}
-	if options.lock {
-		work = work.
-			WithNewFile("dagger.lock", lockPinning(targetSHA["p1"])).
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm g && git tag g"}).
-			WithNewFile("notes/unrelated.md", "h\n").
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm h && git tag h"}).
-			WithNewFile("dagger.lock", lockPinning(targetSHA["p3"])).
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm i && git tag i"}).
-			WithExec([]string{"sh", "-c", "git rm -q dagger.lock && git commit -qm j && git tag j"}).
-			WithNewFile("notes/unrelated.md", "k\n").
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm k && git tag k"}).
-			WithNewFile("dagger.lock", lockPinning(targetSHA["p1"])).
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm l && git tag l"}).
-			WithNewFile("dagger.lock", lockPinning(targetSHA["p3"])).
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm m && git tag m"})
-		tags = append(tags, "g", "h", "i", "j", "k", "l", "m")
-	}
-	if options.python {
-		// The Go modules above are not built: the container is a plan that
-		// nothing evaluates.
-		work = core.NewQuery(c).Container().From(alpineImage).
-			WithExec([]string{"apk", "add", "git"}).
-			With(gitUserConfig).
-			WithWorkdir("/work").
-			WithNewFile("dagger.toml", "[modules.pyprobe]\nsource = \".dagger/modules/pyprobe\"\nmain = true\n").
-			WithDirectory(".dagger/modules/pyprobe", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "python", "module-read-reuse-python"))).
-			// the module is this test's own, so what it returns is not shared
-			// with another test's
-			WithNewFile(".dagger/modules/pyprobe/src/pyprobe/nonce.py", "NONCE = \""+rand.Text()+"\"\n").
-			WithNewFile("sub/x.txt", "one\n").
-			WithNewFile("notes/unrelated.md", "p1\n").
-			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm p1 && git tag p1"}).
-			WithNewFile("notes/unrelated.md", "p2\n").
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p2 && git tag p2"}).
-			WithNewFile("sub/x.txt", "three\n").
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p3 && git tag p3"})
-		tags = []string{"p1", "p2", "p3"}
-	}
-	// The lock that pins the tag alpine:latest at the image of an address.
-	imagePinning := func(address string) string {
-		imageRef, err := core.NewQuery(c).Container().From(address).ImageRef(ctx)
-		require.NoError(t, err)
-		_, digest, found := strings.Cut(imageRef, "@")
-		require.True(t, found, imageRef)
-		return mustMarshalOCISHALock(t, digest)
-	}
-	if options.runtime {
-		entrypoint := fmt.Sprintf(runtimeEntrypoint,
-			`container
-      .from("alpine:latest")
-      .withExec(["sh", "-c", "tr -d '\\n' < /etc/alpine-release > /built"])`,
-			runtimeCallArgs,
-			`(if (runtime == null) { "no runtime" } else { runtime.file("/built").contents })`)
-		commit := func(tag string) []string {
-			return []string{"sh", "-c", "git add -A && git commit -qm " + tag + " && git tag " + tag}
-		}
-		work = core.NewQuery(c).Container().From(alpineImage).
-			WithExec([]string{"apk", "add", "git"}).
-			With(gitUserConfig).
-			WithWorkdir("/work").
-			WithNewFile("dagger.toml", "[modules.shared]\nsource = \".dagger/modules/shared\"\nmain = true\n").
-			WithNewFile(".dagger/modules/shared/dagger-module.toml", runtimeModuleManifest).
-			WithNewFile(".dagger/modules/shared/entrypoint/main.dang", entrypoint).
-			// the module is this test's own, so what it returns is not shared
-			// with another test's
-			WithNewFile(".dagger/modules/shared/nonce", rand.Text()).
-			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.19")).
-			WithNewFile("notes/unrelated.md", "r1\n").
-			WithExec([]string{"sh", "-c", "git init -q -b main"}).
-			WithExec(commit("r1")).
-			WithNewFile("notes/unrelated.md", "r2\n").
-			WithExec(commit("r2")).
-			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.20")).
-			WithExec(commit("r3")).
-			WithNewFile("notes/unrelated.md", "r4\n").
-			WithExec(commit("r4"))
-		tags = []string{"r1", "r2", "r3", "r4"}
-	}
-	if options.runtimeReads {
-		// The module of each name has an object of its own, which its
-		// entrypoint's types name.
-		module := func(ctr *core.Container, name, api, runtime string) *core.Container {
-			object := strings.ToUpper(name[:1]) + name[1:]
-			entrypoint := strings.ReplaceAll(fmt.Sprintf(runtimeEntrypoint, runtime, runtimeCallArgs,
-				`(if (runtime == null) { "no runtime" } else { runtime.file("/built").contents })`), "Shared", object)
-			dir := ".dagger/modules/" + name
-			return ctr.
-				WithNewFile(dir+"/dagger-module.toml", strings.Replace(runtimeModuleManifest, `name = "shared"`, "name = "+strconv.Quote(name), 1)).
-				WithNewFile(dir+"/entrypoint/main.dang", entrypoint).
-				WithNewFile(dir+"/entrypoint/dang.toml", runtimeModuleDangToml("2.1", api)).
-				// the module is this test's own, so what it returns is not shared
-				// with another test's
-				WithNewFile(dir+"/nonce", rand.Text())
-		}
-		work = core.NewQuery(c).Container().From(alpineImage).
-			WithExec([]string{"apk", "add", "git"}).
-			With(gitUserConfig).
-			WithWorkdir("/work").
-			WithNewFile("dagger.toml", "[modules.pyshape]\nsource = \".dagger/modules/pyshape\"\nmain = true\n").
-			// a runtime that reads only static fields of its module, built on the
-			// image its tag pins
-			With(func(ctr *core.Container) *core.Container {
-				return module(ctr, "pyshape", namingCut, `container
-      .from("alpine:latest")
-      .withMountedDirectory("/context", currentModule.contextDirectory)
-      .withMountedDirectory("/source", currentModule.source)
-      .withNewFile("/subpath", currentModule.sourceSubpath)
-      .withNewFile("/names", currentModule.naming.typeNames(names: ["Thing"]).join(","))
-      .withNewFile("/built", Random.string)`)
-			}).
-			// the commit its module is served at, which is in what it builds: a
-			// module loaded from the repository by an address, which a call
-			// names with the commit
-			With(func(ctr *core.Container) *core.Container {
-				return module(ctr, "stamp", gitRefVersion, `container.withNewFile("/built", currentModule.gitRef!.commitSha + "-" + Random.string)`)
-			}).
-			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.19")).
-			WithNewFile("notes/unrelated.md", "s1\n").
-			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm s1 && git tag s1"}).
-			WithNewFile("notes/unrelated.md", "s2\n").
-			WithExec([]string{"sh", "-c", "git add -A && git commit -qm s2 && git tag s2"})
-		tags = []string{"s1", "s2"}
-	}
+	work, tags, target, targetSHA := newModuleReadReuseRepo(ctx, t, c, fixture, options)
 	repoDir := work.Directory("/work")
 	repo := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, repoDir, "main"))
 	sha := map[string]string{}
@@ -596,6 +393,221 @@ func newModuleReadReuse(ctx context.Context, t *testctx.T, c *dagger.Client, opt
 		h.client = client
 	}
 	return h
+}
+
+// newModuleReadReuseRepo builds the repository container and commit tags for
+// newModuleReadReuse, plus any lock-target repository when options.lock is set.
+func newModuleReadReuseRepo(
+	ctx context.Context,
+	t *testctx.T,
+	c *dagger.Client,
+	fixture func(string) *core.Directory,
+	options moduleReadReuseOptions,
+) (work *core.Container, tags []string, target string, targetSHA map[string]string) {
+	// The repository whose tags the workspace's lock pins, if the test has a
+	// lock: tag t is the live commit, and p1 and p3 are the commits the lock
+	// pins it at. The probe's code names it.
+	targetSHA = map[string]string{}
+	if options.lock {
+		targetDir := core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("README.md", "1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm c1 && git tag p1"}).
+			WithNewFile("README.md", "2\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm c2 && git tag t && git tag u"}).
+			WithNewFile("README.md", "3\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm c3 && git tag p3"}).
+			Directory("/work")
+		target = workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, targetDir, "main"))
+		for _, tag := range []string{"p1", "t", "u", "p3"} {
+			var err error
+			targetSHA[tag], err = core.NewQuery(c).Git(target).Tag(tag).CommitSHA(ctx)
+			require.NoError(t, err)
+		}
+	}
+	lockPinning := func(commit string) string {
+		lock := workspace.NewLock()
+		require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, []any{target, "refs/tags/t"}, commit))
+		data, err := lock.Marshal()
+		require.NoError(t, err)
+		return string(data)
+	}
+	// Commit a is the modules and a note. Commit a2 adds notes/other.md beside
+	// the note, a file that no module reads, commit b edits the note, commit c adds a
+	// file to the probe, commit d adds one to its dependency, commit e adds a
+	// file to the repository that no module reads, and commit f edits two modules
+	// of the tree that the probe serves.
+	work = core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		With(gitUserConfig).
+		WithWorkdir("/work").
+		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\nmain = true\n\n[modules.marked]\nsource = \".dagger/modules/marked\"\n\n[modules.unmarked]\nsource = \".dagger/modules/unmarked\"\n\n[modules.test]\nsource = \".dagger/modules/cache-random\"\n\n[modules.holder]\nsource = \".dagger/modules/holder\"\n").
+		WithDirectory(".dagger/modules/probe", fixture("module-read-reuse")).
+		WithDirectory(".dagger/modules/dep", fixture("module-read-reuse-dep")).
+		WithDirectory(".dagger/modules/ctor", fixture("module-read-reuse-ctor")).
+		WithDirectory(".dagger/modules/holder", fixture("module-read-reuse-holder")).
+		// the modules are this test's own, so what they return is not shared
+		// with another test's
+		WithNewFile(".dagger/modules/probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		WithNewFile(".dagger/modules/dep/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		WithNewFile(".dagger/modules/ctor/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		WithNewFile(".dagger/modules/holder/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		WithNewFile(".dagger/modules/probe/target.go", "package main\n\nconst lockTarget = \""+target+"\"\n\nconst lockImage = \""+alpineImage+"\"\n").
+		// a module with the entrypoint the engine generates for a Go module,
+		// as the modules of dagger/dagger have, and so a module the Go module
+		// it depends on builds
+		WithDirectory(".dagger/modules/cache-random", fixture("cache-random").WithoutFile("dagger.toml")).
+		WithNewFile(".dagger/modules/cache-random/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+		// modules that run their functions in a process their entrypoint
+		// starts, one whose entrypoint declares a callDigest and one whose
+		// does not
+		WithNewFile(".dagger/modules/marked/dagger-module.toml", "name = \"marked\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n\n[[dependencies]]\nname = \"dep\"\nsource = \"../dep\"\n").
+		WithDirectory(".dagger/modules/marked/entrypoint", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "dang", "module-read-reuse-marked"))).
+		WithNewFile(".dagger/modules/unmarked/dagger-module.toml", "name = \"unmarked\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n").
+		WithDirectory(".dagger/modules/unmarked/entrypoint", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "dang", "module-read-reuse-unmarked"))).
+		// a module of the tree that the workspace does not load, which a function
+		// serves, so that no client of the workspace is served it
+		WithExec([]string{"sh", "-c", "cp -r .dagger/modules/unmarked .dagger/modules/aux && grep -rl -i unmarked .dagger/modules/aux | xargs sed -i 's/Unmarked/Aux/g; s/unmarked/aux/g'"}).
+		WithNewFile("notes/unrelated.md", "a\n").
+		WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm a && git tag a"}).
+		WithNewFile("notes/other.md", "x\n").
+		WithExec([]string{"sh", "-c", "git add -A && git commit -qm a2 && git tag a2"}).
+		WithNewFile("notes/unrelated.md", "b\n").
+		WithExec([]string{"sh", "-c", "git add -A && git commit -qm b && git tag b"}).
+		WithNewFile(".dagger/modules/probe/edited.go", "package main\n\n// edited at c\n").
+		WithExec([]string{"sh", "-c", "git add -A && git commit -qm c && git tag c"}).
+		WithNewFile(".dagger/modules/dep/edited.go", "package main\n\n// edited at d\n").
+		WithExec([]string{"sh", "-c", "git add -A && git commit -qm d && git tag d"}).
+		WithNewFile("README.md", "e\n").
+		WithExec([]string{"sh", "-c", "git add -A && git commit -qm e && git tag e"}).
+		WithExec([]string{"sh", "-c", "for m in marked aux; do echo '# edited at f' >> .dagger/modules/$m/entrypoint/main.dang; done && git add -A && git commit -qm f && git tag f"})
+	tags = []string{"a", "a2", "b", "c", "d", "e", "f"}
+	if options.lock {
+		work = work.
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p1"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm g && git tag g"}).
+			WithNewFile("notes/unrelated.md", "h\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm h && git tag h"}).
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p3"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm i && git tag i"}).
+			WithExec([]string{"sh", "-c", "git rm -q dagger.lock && git commit -qm j && git tag j"}).
+			WithNewFile("notes/unrelated.md", "k\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm k && git tag k"}).
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p1"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm l && git tag l"}).
+			WithNewFile("dagger.lock", lockPinning(targetSHA["p3"])).
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm m && git tag m"})
+		tags = append(tags, "g", "h", "i", "j", "k", "l", "m")
+	}
+	if options.python {
+		// The Go modules above are not built: the container is a plan that
+		// nothing evaluates.
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.pyprobe]\nsource = \".dagger/modules/pyprobe\"\nmain = true\n").
+			WithDirectory(".dagger/modules/pyprobe", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "python", "module-read-reuse-python"))).
+			// the module is this test's own, so what it returns is not shared
+			// with another test's
+			WithNewFile(".dagger/modules/pyprobe/src/pyprobe/nonce.py", "NONCE = \""+rand.Text()+"\"\n").
+			WithNewFile("sub/x.txt", "one\n").
+			WithNewFile("notes/unrelated.md", "p1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm p1 && git tag p1"}).
+			WithNewFile("notes/unrelated.md", "p2\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p2 && git tag p2"}).
+			WithNewFile("sub/x.txt", "three\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm p3 && git tag p3"})
+		tags = []string{"p1", "p2", "p3"}
+	}
+	// The lock that pins the tag alpine:latest at the image of an address.
+	imagePinning := func(address string) string {
+		imageRef, err := core.NewQuery(c).Container().From(address).ImageRef(ctx)
+		require.NoError(t, err)
+		_, digest, found := strings.Cut(imageRef, "@")
+		require.True(t, found, imageRef)
+		return mustMarshalOCISHALock(t, digest)
+	}
+	if options.runtime {
+		entrypoint := fmt.Sprintf(runtimeEntrypoint,
+			`container
+      .from("alpine:latest")
+      .withExec(["sh", "-c", "tr -d '\\n' < /etc/alpine-release > /built"])`,
+			runtimeCallArgs,
+			`(if (runtime == null) { "no runtime" } else { runtime.file("/built").contents })`)
+		commit := func(tag string) []string {
+			return []string{"sh", "-c", "git add -A && git commit -qm " + tag + " && git tag " + tag}
+		}
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.shared]\nsource = \".dagger/modules/shared\"\nmain = true\n").
+			WithNewFile(".dagger/modules/shared/dagger-module.toml", runtimeModuleManifest).
+			WithNewFile(".dagger/modules/shared/entrypoint/main.dang", entrypoint).
+			// the module is this test's own, so what it returns is not shared
+			// with another test's
+			WithNewFile(".dagger/modules/shared/nonce", rand.Text()).
+			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.19")).
+			WithNewFile("notes/unrelated.md", "r1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main"}).
+			WithExec(commit("r1")).
+			WithNewFile("notes/unrelated.md", "r2\n").
+			WithExec(commit("r2")).
+			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.20")).
+			WithExec(commit("r3")).
+			WithNewFile("notes/unrelated.md", "r4\n").
+			WithExec(commit("r4"))
+		tags = []string{"r1", "r2", "r3", "r4"}
+	}
+	if options.runtimeReads {
+		// The module of each name has an object of its own, which its
+		// entrypoint's types name.
+		module := func(ctr *core.Container, name, api, runtime string) *core.Container {
+			object := strings.ToUpper(name[:1]) + name[1:]
+			entrypoint := strings.ReplaceAll(fmt.Sprintf(runtimeEntrypoint, runtime, runtimeCallArgs,
+				`(if (runtime == null) { "no runtime" } else { runtime.file("/built").contents })`), "Shared", object)
+			dir := ".dagger/modules/" + name
+			return ctr.
+				WithNewFile(dir+"/dagger-module.toml", strings.Replace(runtimeModuleManifest, `name = "shared"`, "name = "+strconv.Quote(name), 1)).
+				WithNewFile(dir+"/entrypoint/main.dang", entrypoint).
+				WithNewFile(dir+"/entrypoint/dang.toml", runtimeModuleDangToml("2.1", api)).
+				// the module is this test's own, so what it returns is not shared
+				// with another test's
+				WithNewFile(dir+"/nonce", rand.Text())
+		}
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.pyshape]\nsource = \".dagger/modules/pyshape\"\nmain = true\n").
+			// a runtime that reads only static fields of its module, built on the
+			// image its tag pins
+			With(func(ctr *core.Container) *core.Container {
+				return module(ctr, "pyshape", namingCut, `container
+      .from("alpine:latest")
+      .withMountedDirectory("/context", currentModule.contextDirectory)
+      .withMountedDirectory("/source", currentModule.source)
+      .withNewFile("/subpath", currentModule.sourceSubpath)
+      .withNewFile("/names", currentModule.naming.typeNames(names: ["Thing"]).join(","))
+      .withNewFile("/built", Random.string)`)
+			}).
+			// the commit its module is served at, which is in what it builds: a
+			// module loaded from the repository by an address, which a call
+			// names with the commit
+			With(func(ctr *core.Container) *core.Container {
+				return module(ctr, "stamp", gitRefVersion, `container.withNewFile("/built", currentModule.gitRef!.commitSha + "-" + Random.string)`)
+			}).
+			WithNewFile(workspace.LockFileName, imagePinning("alpine:3.19")).
+			WithNewFile("notes/unrelated.md", "s1\n").
+			WithExec([]string{"sh", "-c", "git init -q -b main && git add -A && git commit -qm s1 && git tag s1"}).
+			WithNewFile("notes/unrelated.md", "s2\n").
+			WithExec([]string{"sh", "-c", "git add -A && git commit -qm s2 && git tag s2"})
+		tags = []string{"s1", "s2"}
+	}
+	return work, tags, target, targetSHA
 }
 
 // A function that reads nothing of its commit is answered at another commit
