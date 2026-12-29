@@ -1,0 +1,300 @@
+package server
+
+import (
+	"context"
+	"runtime"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+	"weak"
+
+	telemetry "github.com/dagger/otel-go"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/dagger/dagger/analytics"
+	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/clientdb"
+	"github.com/dagger/dagger/engine/engineutil"
+)
+
+// retentionCase is something of a session's that can outlive it: work and
+// cache entries that live as long as the engine keep contexts, spans and the
+// Query of the client that made them.
+type retentionCase struct {
+	name string
+	hold func(ctx context.Context, srv *Server, client *clientRuntime, scope engine.ClientScope) any
+}
+
+var retentionCases = []retentionCase{
+	{"nothing", func(context.Context, *Server, *clientRuntime, engine.ClientScope) any { return nil }},
+	{"client scope", func(_ context.Context, _ *Server, _ *clientRuntime, scope engine.ClientScope) any { return scope }},
+	{"query root", func(_ context.Context, _ *Server, client *clientRuntime, _ engine.ClientScope) any {
+		return client.dagqlRoot
+	}},
+	{"logger provider", func(_ context.Context, _ *Server, client *clientRuntime, _ engine.ClientScope) any {
+		return client.daggerSession.loggerProvider
+	}},
+	{"meter provider", func(_ context.Context, _ *Server, client *clientRuntime, _ engine.ClientScope) any {
+		return client.meterProvider
+	}},
+	{"tracer provider", func(_ context.Context, _ *Server, client *clientRuntime, _ engine.ClientScope) any {
+		return client.daggerSession.tracerProvider
+	}},
+	// Everything serveQuery puts in the context of a client's calls.
+	{"request context", func(ctx context.Context, srv *Server, client *clientRuntime, _ engine.ClientScope) any {
+		ctx, span := client.daggerSession.tracerProvider.Tracer("test").Start(ctx, "request")
+		defer span.End()
+		return context.WithoutCancel(srv.clientRequestContext(ctx, client))
+	}},
+}
+
+// A session that has ended, and its closed telemetry store, are garbage,
+// whatever of the session is still held.
+func TestRetiredSessionIsCollected(t *testing.T) {
+	keepTimerHeapsFull(t)
+	for _, teardown := range []struct {
+		name    string
+		expired bool
+	}{
+		{name: "clean teardown"},
+		// The deadline has passed before the telemetry shuts down, so
+		// OpenTelemetry's providers give up on their processors.
+		{name: "teardown out of time", expired: true},
+	} {
+		t.Run(teardown.name, func(t *testing.T) {
+			for _, tc := range retentionCases {
+				t.Run(tc.name, func(t *testing.T) {
+					srv := newTeardownTestServer(t)
+					srv.clientDBs = clientdb.NewDBs(t.TempDir())
+					srv.telemetryPubSub = NewPubSub(srv)
+
+					held, sess, db := retireHeldSession(t, srv, tc, teardown.expired)
+					require.Empty(t, srv.daggerSessions)
+					// A processor that ran out of time is still finishing.
+					require.Eventually(t, func() bool { return srv.clientDBs.OpenStats().Stores == 0 }, 10*time.Second, time.Millisecond)
+					requireCollected(t, sess, "session")
+					requireCollected(t, db, "telemetry store")
+					runtime.KeepAlive(held)
+					runtime.KeepAlive(srv)
+				})
+			}
+		})
+	}
+}
+
+func requireCollected[T any](t *testing.T, ptr weak.Pointer[T], what string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return ptr.Value() == nil
+	}, 10*time.Second, 10*time.Millisecond, "the retired %s is still reachable", what)
+}
+
+// keepTimerHeapsFull gives the runtime enough pending timers to put off
+// dropping stopped ones, as a busy engine's do: a stopped timer then keeps what
+// its function reaches.
+func keepTimerHeapsFull(t *testing.T) {
+	t.Helper()
+	var mu sync.Mutex
+	var timers []*time.Timer
+	var wg sync.WaitGroup
+	for range 4 * runtime.GOMAXPROCS(0) {
+		wg.Go(func() {
+			for range 64 {
+				timer := time.AfterFunc(time.Hour, func() {})
+				mu.Lock()
+				timers = append(timers, timer)
+				mu.Unlock()
+				runtime.Gosched()
+			}
+		})
+	}
+	wg.Wait()
+	t.Cleanup(func() {
+		for _, timer := range timers {
+			timer.Stop()
+		}
+	})
+}
+
+// retireHeldSession runs a session that publishes to Cloud from its start to
+// its removal, as the engine does, and returns what tc holds of it. It is a
+// function of its own so that its frame keeps nothing else alive.
+func retireHeldSession(t *testing.T, srv *Server, tc retentionCase, expired bool) (any, weak.Pointer[daggerSession], weak.Pointer[clientdb.DB]) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx = dagql.ContextWithCache(ctx, srv.engineCache)
+
+	receiver := newCloudReceiver(t, false)
+	md := &engine.ClientMetadata{
+		SessionID:               "session",
+		ClientID:                "main",
+		ClientVersion:           engine.Version,
+		CloudAuth:               basicCloudAuth("dummy"),
+		CloudURL:                receiver.URL,
+		CloudTelemetryPublisher: engine.CloudTelemetryPublisherEngine,
+	}
+	client := &clientRuntime{
+		clientRecord: &clientRecord{
+			clientID:       md.ClientID,
+			clientVersion:  md.ClientVersion,
+			clientMetadata: md,
+			metadataSealed: true,
+			accepting:      true,
+			shutdownCh:     make(chan struct{}),
+		},
+		lifecycleLeases: make(map[uint64]clientLifecycleLeaseRecord),
+	}
+
+	srv.daggerSessionsMu.Lock()
+	sess, created, err := srv.getOrCreateSessionLocked(md.SessionID, md.ClientID)
+	srv.daggerSessionsMu.Unlock()
+	require.NoError(t, err)
+	require.True(t, created)
+	sess.clientRuntimes[client.clientID] = client
+	sess.services = core.NewServices()
+	sess.analytics = analytics.New(analytics.Config{DoNotTrack: true})
+	sess.shutdownCh = make(chan struct{})
+	sess.telemetryPubSub = srv.telemetryPubSub
+	sess.engineUtilClient = new(engineutil.Client)
+	client.daggerSession = sess
+	installTestClientRecords(sess)
+	sess.dagqlCond = sync.NewCond(&sess.dagqlMu)
+	sess.closingCtx, sess.cancelClosing = context.WithCancelCause(context.Background())
+	sess.state.Store(sessionStateInitialized)
+	srv.initializeSessionTelemetry(sess, md)
+	require.NotNil(t, sess.cloudForwarder)
+
+	scope, err := sess.acquireRootClientScope(client, engine.ClientLeaseRequest, "test")
+	require.NoError(t, err)
+	ctx = engine.ContextWithClientMetadata(ctx, md)
+	ctx, err = engine.ContextWithClientScope(ctx, scope)
+	require.NoError(t, err)
+	client.stateMu.Lock()
+	err = srv.initializeClientRuntime(ctx, client, &ClientInitOpts{ClientMetadata: md})
+	client.stateMu.Unlock()
+	require.NoError(t, err)
+
+	emitCloudTestTelemetry(t, sess, client)
+	store := &callPayloadDeliveryStore{session: sess, targets: []string{"main"}}
+	store.ClaimCallPayloadRoot("digest")
+	store.CoverCallPayloadClosures([]string{"digest"}, 0)
+	sess.LoadOrStoreTelemetrySeenKey("digest")
+
+	held := tc.hold(ctx, srv, client, scope)
+	db := weak.Make(sess.cloudForwarder.db)
+
+	scope.Lease().Release()
+	teardownCtx := context.Background()
+	if expired {
+		var cancel context.CancelFunc
+		teardownCtx, cancel = context.WithDeadline(teardownCtx, time.Now().Add(-time.Second))
+		defer cancel()
+	}
+	err = srv.removeDaggerSession(teardownCtx, sess)
+	sess.lifecycleMu.Unlock()
+	if !expired {
+		require.NoError(t, err)
+	}
+	srv.retireSession(sess)
+	require.NoError(t, sess.cloudForwarder.waitReleased(ctx))
+	require.NoError(t, sess.cloudMetrics.waitReleased(ctx))
+	return held, weak.Make(sess), db
+}
+
+// What a session kept to deliver call payloads is dropped with it, and
+// callers that outlive it can't start it over, not even while it is dropped.
+func TestRetiredSessionKeepsNoDeliveryState(t *testing.T) {
+	sess := &daggerSession{}
+	store := &callPayloadDeliveryStore{session: sess, targets: []string{"main", "nested"}}
+	use := func(digest string) {
+		sess.LoadOrStoreTelemetrySeenKey("seen:" + digest)
+		sess.StoreTelemetrySeenKey("stored:" + digest)
+		store.ClaimCallPayloadRoot(digest)
+		store.ClaimCallPayload("frame:" + digest)
+		store.CoverCallPayloadClosures([]string{digest}, store.CallPayloadReleaseEpoch())
+		// The frame is lost, and then claimed for repair.
+		sess.settleCallPayload("frame:"+digest, sess.takeCallPayloadForWrite("frame:"+digest, store.targets), false, true)
+		store.ClaimCallPayloadRoot(digest)
+		store.ClaimCallPayloadForRepair("frame:" + digest)
+	}
+	use("before")
+	require.NotEmpty(t, sess.callPayloadTargets)
+	require.NotEmpty(t, sess.callPayloadLost)
+	require.True(t, sess.LoadOrStoreTelemetrySeenKey("seen:before"))
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range 4 {
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				use(strconv.Itoa(worker) + ":" + strconv.Itoa(i))
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		})
+	}
+	time.Sleep(10 * time.Millisecond)
+	sess.retireDeliveryState()
+	time.Sleep(10 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	require.Empty(t, sess.callPayloadTargets)
+	require.Empty(t, sess.callPayloadCovered)
+	require.Empty(t, sess.callPayloadLost)
+	require.Empty(t, sess.callPayloadLostTargets)
+	require.Empty(t, sess.callPayloadRepaired)
+	require.Zero(t, sess.callPayloadLostCount)
+	sess.seenKeys.Range(func(key, _ any) bool {
+		t.Errorf("%v is still kept as seen", key)
+		return true
+	})
+
+	// Late work finds nothing to emit, so it walks no recipe.
+	require.True(t, sess.LoadOrStoreTelemetrySeenKey("late"))
+	claimed, repair := store.ClaimCallPayloadRoot("late")
+	require.False(t, claimed)
+	require.False(t, repair)
+	require.True(t, store.CallPayloadClosureCovered("late"))
+	require.True(t, store.CoverCallPayloadClosures([]string{"late"}, 0), "a walk under way doesn't start over")
+}
+
+// A provider that a context keeps past its session still serves late callers.
+func TestRetiredSessionProvidersStayUsable(t *testing.T) {
+	srv := newTeardownTestServer(t)
+	sess, client := newCloudTestSession(t, srv, &engine.ClientMetadata{})
+	ctx := engine.ContextWithClientMetadata(t.Context(), client.clientMetadata)
+	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
+	meter := client.meterProvider.Meter("test")
+	logger := sess.loggerProvider.Logger("test")
+	tracer := sess.tracerProvider.Tracer("test")
+	_, open := tracer.Start(ctx, "open")
+	require.NoError(t, sess.shutdownTelemetry(ctx))
+
+	require.NotPanics(t, func() {
+		open.End()
+		_, late := tracer.Start(trace.ContextWithSpan(ctx, open), "late")
+		late.End()
+		var record otellog.Record
+		record.SetBody(attribute.StringValue("late"))
+		logger.Emit(ctx, record)
+		telemetry.Logger(ctx, "other").Emit(ctx, record)
+		gauge, err := meter.Int64Gauge("late")
+		require.NoError(t, err)
+		gauge.Record(ctx, 1)
+		counter, err := meter.Int64Counter("late.count")
+		require.NoError(t, err)
+		counter.Add(ctx, 1)
+	})
+}

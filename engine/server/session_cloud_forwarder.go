@@ -559,8 +559,12 @@ func (f *cloudForwarder) finish() {
 	f.finishOnce.Do(func() {
 		f.timerMu.Lock()
 		if f.ctx.Err() == nil {
+			// The runtime can keep a stopped timer, and all its function
+			// reaches, until the timer would have fired: don't give it the
+			// forwarder, whose store may be closed long before that.
+			cancel := f.cancel
 			f.deadline = time.AfterFunc(f.tuning.backgroundTimeout, func() {
-				f.stop(errCloudForwardDeadline)
+				cancel(errCloudForwardDeadline)
 			})
 		}
 		// The deadline must exist before caught-up lanes can release it.

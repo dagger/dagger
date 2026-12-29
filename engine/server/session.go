@@ -93,8 +93,11 @@ type daggerSession struct {
 	schemaBuilderMemo atomic.Pointer[core.SchemaBuilderMemo]
 
 	// checkoutRepos records the repositories made of the clients' own
-	// checkouts, which the Query of every client shares.
-	checkoutRepos core.CheckoutRegistry
+	// checkouts, which the Query of every client shares. It is allocated on
+	// its own: the engine's cached modules keep the Query of the client that
+	// loaded them, and a pointer into this struct would keep the whole
+	// session with it.
+	checkoutRepos *core.CheckoutRegistry
 
 	// wcprofEnabled means this session opted into wall-clock profiling
 	// (ClientMetadata.Profile); work for all its clients (including nested
@@ -185,6 +188,9 @@ type daggerSession struct {
 	// Session-owned trace and log pipelines capture an origin client ID from
 	// each emission context and resolve the immutable ancestry graph at export.
 	tracerProvider *sdktrace.TracerProvider
+	// spanProcessors are tracerProvider's processors, for its shutdown to
+	// shut down when the provider can't (enginetel.ShutdownTracerProvider).
+	spanProcessors []sdktrace.SpanProcessor
 	// spanQueue counts the spans of the bounded live span lane, to report
 	// those it dropped when the session's telemetry shuts down.
 	spanQueue enginetel.SpanQueueCounts
@@ -226,6 +232,8 @@ type daggerSession struct {
 	// informed when a client goes away to prevent hanging on drain
 	telemetryPubSub *PubSub
 	seenKeys        sync.Map
+	// seenKeysRetired says seenKeys is dropped (see retireDeliveryState).
+	seenKeysRetired atomic.Bool
 
 	// callPayloadTargets tracks, per immutable call payload digest, where each
 	// client delivery target stands in the payload pipeline (see
@@ -260,6 +268,10 @@ type daggerSession struct {
 	// started a repair walk since the last loss, so each root walks at most
 	// once per loss.
 	callPayloadRepaired map[string]map[string]struct{}
+	// callPayloadsRetired says the session has ended and its state above is
+	// dropped (see retireDeliveryState): nothing is claimed, taken or recorded
+	// any more.
+	callPayloadsRetired bool
 
 	services    *core.Services
 	agents      *core.AgentRuntimes
@@ -630,10 +642,10 @@ func (client *clientRuntime) closeCloudArtifactClients(ctx context.Context) erro
 }
 
 // releaseHeavyState drops every execution-only edge after the runtime has been
-// atomically unpublished. Released lease handles may remain in stale contexts,
-// and their callbacks intentionally still point at this small shell, so clearing
-// the fields here ensures those harmless handles cannot retain a DagQL/schema
-// graph. Zero typed leases proves no legitimate execution can race these writes.
+// atomically unpublished. Released leases let go of the session, but anything
+// else that still reaches this small shell cannot retain a DagQL/schema graph
+// through the fields cleared here. Zero typed leases proves no legitimate
+// execution can race these writes.
 func (client *clientRuntime) releaseHeavyState() {
 	if err := client.closeCloudArtifactClients(context.Background()); err != nil {
 		slog.Error("close cloud artifact clients", "error", err)
@@ -969,7 +981,9 @@ func (sess *daggerSession) shutdownTelemetry(ctx context.Context) error {
 	}
 	if sess.tracerProvider != nil {
 		var shutdownErr error
-		traceDur += timedProviderOp(ctx, &shutdownErr, sess.tracerProvider.Shutdown)
+		traceDur += timedProviderOp(ctx, &shutdownErr, func(ctx context.Context) error {
+			return enginetel.ShutdownTracerProvider(ctx, sess.tracerProvider, sess.spanProcessors...)
+		})
 		errs = errors.Join(errs, shutdownErr)
 		// The bounded lane drops spans rather than stall the session; report
 		// how many.
@@ -1033,12 +1047,48 @@ func (sess *daggerSession) getMainClientCaller(ctx context.Context) (engineutil.
 }
 
 func (sess *daggerSession) LoadOrStoreTelemetrySeenKey(key string) bool {
+	if sess.seenKeysRetired.Load() {
+		return true
+	}
 	_, seen := sess.seenKeys.LoadOrStore(key, struct{}{})
+	sess.dropRetiredSeenKey(key)
 	return seen
 }
 
 func (sess *daggerSession) StoreTelemetrySeenKey(key string) {
+	if sess.seenKeysRetired.Load() {
+		return
+	}
 	sess.seenKeys.Store(key, struct{}{})
+	sess.dropRetiredSeenKey(key)
+}
+
+// dropRetiredSeenKey takes back a key stored while retireDeliveryState ran:
+// either its Clear or this sees the key.
+func (sess *daggerSession) dropRetiredSeenKey(key string) {
+	if sess.seenKeysRetired.Load() {
+		sess.seenKeys.Delete(key)
+	}
+}
+
+// retireDeliveryState drops what the session kept to deliver each call payload
+// once per client and to show each call once. Both grow with every distinct
+// call, and mean nothing once the session's telemetry has shut down. A caller
+// that outlives the session finds every key seen and nothing to deliver, and
+// cannot start the state over.
+func (sess *daggerSession) retireDeliveryState() {
+	sess.seenKeysRetired.Store(true)
+	sess.seenKeys.Clear()
+
+	sess.callPayloadMu.Lock()
+	defer sess.callPayloadMu.Unlock()
+	sess.callPayloadsRetired = true
+	sess.callPayloadTargets = nil
+	sess.callPayloadCovered = nil
+	sess.callPayloadLost = nil
+	sess.callPayloadLostTargets = nil
+	sess.callPayloadLostCount = 0
+	sess.callPayloadRepaired = nil
 }
 
 // inflightSessionTelemetryFlushes counts engine-wide concurrent session-level
@@ -1119,7 +1169,9 @@ func (srv *Server) initializeClientMetrics(client *clientRuntime) {
 		sdkmetric.WithResource(telemetry.Resource),
 		sdkmetric.WithView(engineutil.ResourceMetricsView()),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(
-			exporter,
+			// Contexts keep the meter provider, and so this exporter, past
+			// the session.
+			enginetel.ReleaseMetricExporter(exporter),
 			sdkmetric.WithInterval(metricReaderInterval),
 		)),
 	}
@@ -1128,7 +1180,7 @@ func (srv *Server) initializeClientMetrics(client *clientRuntime) {
 		// Each client's reader shuts its exporter down with the client; the
 		// session owns the Cloud exporter.
 		meterOpts = append(meterOpts, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(
-			enginetel.SharedMetricExporter{Exporter: cloudMetrics},
+			enginetel.ReleaseMetricExporter(enginetel.SharedMetricExporter{Exporter: cloudMetrics}),
 			sdkmetric.WithInterval(metricReaderInterval),
 		)))
 		readers++
@@ -1174,13 +1226,13 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 	spanLimits := sdktrace.NewSpanLimits()
 	spanLimits.LinkCountLimit = 16384
 	sess.cacheSpans = &cacheSpanCounter{}
-	tracerOpts := []sdktrace.TracerProviderOption{
-		sdktrace.WithRawSpanLimits(spanLimits),
-		sdktrace.WithSpanProcessor(dagql.NewWcprofLazyParentProcessor()),
-		sdktrace.WithSpanProcessor(wcprofSpanMarker{counter: srv.wcprofSpanCount, sess: sess}),
-		sdktrace.WithSpanProcessor(sess.cacheSpans),
+	tracerOpts := []sdktrace.TracerProviderOption{sdktrace.WithRawSpanLimits(spanLimits)}
+	spanProcessors := []sdktrace.SpanProcessor{
+		dagql.NewWcprofLazyParentProcessor(),
+		wcprofSpanMarker{counter: srv.wcprofSpanCount, sess: sess},
+		sess.cacheSpans,
 		// Stamp origin before the live processors freeze their start snapshots.
-		sdktrace.WithSpanProcessor(telemetryOriginSpanProcessor{sessionID: sess.sessionID}),
+		telemetryOriginSpanProcessor{sessionID: sess.sessionID},
 	}
 	// Every session span and log record names this engine instance, the
 	// session, the engine's cache and whether the engine runs with the remote
@@ -1202,9 +1254,9 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 	// overflow.
 	protectedSpans := enginetel.NewProtectedSpanProcessor(spanExporter)
 	sess.protectedSpans = protectedSpans
-	tracerOpts = append(tracerOpts,
-		sdktrace.WithSpanProcessor(protectedSpans),
-		sdktrace.WithSpanProcessor(enginetel.WithoutProtectedSpans(enginetel.NewCountedLargeQueueLiveSpanProcessor(spanExporter, &sess.spanQueue))),
+	spanProcessors = append(spanProcessors,
+		protectedSpans,
+		enginetel.WithoutProtectedSpans(enginetel.NewCountedLargeQueueLiveSpanProcessor(spanExporter, &sess.spanQueue)),
 	)
 	loggerResource, err := withSessionResource(telemetry.Resource, resourceAttrs)
 	if err != nil {
@@ -1218,7 +1270,7 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 	// bursts never evict ordinary logs (exec output) from the bounded queue;
 	// the ordinary 250ms batch processor carries everything else. Agent
 	// control records follow the call frames queued before them.
-	sess.logProcessors = []sdklog.Processor{
+	logProcessors := []sdklog.Processor{
 		telemetryOriginLogProcessor{sessionID: sess.sessionID},
 		callPayloads,
 		enginetel.NewControlBatchProcessor(controlAfterCallsExporter{
@@ -1228,7 +1280,13 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 		enginetel.WithoutCallPayloads(enginetel.NewLogBatchProcessor(logExporter)),
 	}
 	loggerOpts := []sdklog.LoggerProviderOption{sdklog.WithResource(loggerResource)}
-	for _, processor := range sess.logProcessors {
+	// The exporters below the providers hold the session, and contexts and
+	// spans hold the providers past its end. Each processor is let go of once
+	// it has shut down, so they don't keep the session.
+	sess.logProcessors = make([]sdklog.Processor, 0, len(logProcessors))
+	for _, processor := range logProcessors {
+		processor = enginetel.ReleaseLogProcessor(processor)
+		sess.logProcessors = append(sess.logProcessors, processor)
 		loggerOpts = append(loggerOpts, sdklog.WithProcessor(processor))
 	}
 	// Span: wcprof lazy parent, wcprof count, cache spans, origin, call
@@ -1236,25 +1294,29 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 	// Log: origin, call payloads, controls, ordinary.
 	// A session that publishes to Cloud does so from the main client's
 	// store (see cloudForwarder), so Cloud adds no processor here.
-	spanProcessors, logProcessors := 6, 4
 	if processor := srv.workloadExport.SpanProcessor(sess.sessionID); processor != nil {
+		spanProcessors = append(spanProcessors, processor)
+	}
+	sess.spanProcessors = make([]sdktrace.SpanProcessor, 0, len(spanProcessors))
+	for _, processor := range spanProcessors {
+		processor = enginetel.ReleaseSpanProcessor(processor)
+		sess.spanProcessors = append(sess.spanProcessors, processor)
 		tracerOpts = append(tracerOpts, sdktrace.WithSpanProcessor(processor))
-		spanProcessors++
 	}
 	sess.tracerProvider = sdktrace.NewTracerProvider(tracerOpts...)
 	sess.workloadTracerProvider = srv.workloadExport.WorkloadTracerProvider(sess.sessionID, dagql.NewWcprofLazyParentProcessor())
-	tracerProviders := 1
+	tracerProviders, configuredSpanProcessors := 1, len(sess.spanProcessors)
 	if sess.workloadTracerProvider != nil {
 		tracerProviders++
-		spanProcessors++
+		configuredSpanProcessors++
 		sess.workloadUses = enginetel.NewWorkloadUses()
 	}
 	sess.loggerProvider = sdklog.NewLoggerProvider(loggerOpts...)
 	sess.telemetryDebug = LifecycleTelemetryCounts{
 		TracerProviders:          tracerProviders,
 		LoggerProviders:          1,
-		ConfiguredSpanProcessors: spanProcessors,
-		ConfiguredLogProcessors:  logProcessors,
+		ConfiguredSpanProcessors: configuredSpanProcessors,
+		ConfiguredLogProcessors:  len(sess.logProcessors),
 		ConfiguredSpanQueueSlots: enginetel.LargeSpanQueueSize,
 		ConfiguredLogQueueSlots:  enginetel.LogQueueSize,
 	}
@@ -1559,6 +1621,7 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 	archiveErrs = errors.Join(archiveErrs, telemetryErr)
 	errs = errors.Join(errs, srv.finalizeSessionArchive(telemetryCtx, sess, archiveErrs))
 	srv.retireSessionTelemetryStores(sess)
+	sess.retireDeliveryState()
 	step.end()
 
 	// ensure this chan is closed even if the client never explicitly called the /shutdown endpoint
@@ -1646,6 +1709,7 @@ func (srv *Server) getOrCreateSessionLocked(sessionID, clientID string) (*dagger
 		// The authority exists from the start, so that beginClosing reaches it
 		// without a lock, whatever lease was issued before.
 		scopeAuthority: engine.NewClientScopeAuthority(),
+		checkoutRepos:  &core.CheckoutRegistry{},
 	}
 	sess.schemaBuilderMemo.Store(core.NewSchemaBuilderMemo())
 	sess.lifecycleMu.Lock()
@@ -1849,7 +1913,7 @@ func (srv *Server) initializeClientRuntime(
 
 	// setup the graphql server + module/function state for the client
 	client.dagqlRoot = core.NewRoot(srv)
-	client.dagqlRoot.UseCheckoutRegistry(&client.daggerSession.checkoutRepos)
+	client.dagqlRoot.UseCheckoutRegistry(client.daggerSession.checkoutRepos)
 	ctx = dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
 		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
 			return ctx, func(context.Context) error { return nil }, nil
@@ -4655,6 +4719,9 @@ func (s *callPayloadDeliveryStore) ClaimCallPayloadRoot(digest string) (claimed,
 	}
 	sess.callPayloadMu.Lock()
 	defer sess.callPayloadMu.Unlock()
+	if sess.callPayloadsRetired {
+		return false, false
+	}
 	// claimCallPayload's loop, without collecting the claimed targets.
 	states := sess.callPayloadStates(digest, true)
 	for _, target := range s.targets {
@@ -4679,7 +4746,7 @@ func (s *callPayloadDeliveryStore) CallPayloadReleaseEpoch() uint64 {
 func (s *callPayloadDeliveryStore) CallPayloadClosureCovered(digest string) bool {
 	s.session.callPayloadMu.Lock()
 	defer s.session.callPayloadMu.Unlock()
-	return coversTargets(s.session.callPayloadCovered[digest], s.targets)
+	return s.session.callPayloadsRetired || coversTargets(s.session.callPayloadCovered[digest], s.targets)
 }
 
 func (s *callPayloadDeliveryStore) ClaimCallPayloadForRepair(digest string) (claimed, refused bool) {
@@ -4740,6 +4807,10 @@ func (s *callPayloadDeliveryStore) CoverCallPayloadClosures(digests []string, ep
 	sess := s.session
 	sess.callPayloadMu.Lock()
 	defer sess.callPayloadMu.Unlock()
+	if sess.callPayloadsRetired {
+		// The walk has nothing left to claim over again.
+		return true
+	}
 	if epoch != sess.callPayloadEpoch {
 		return false
 	}
@@ -4808,6 +4879,9 @@ func (sess *daggerSession) claimCallPayload(digest string, targets []string) []s
 	}
 	sess.callPayloadMu.Lock()
 	defer sess.callPayloadMu.Unlock()
+	if sess.callPayloadsRetired {
+		return nil
+	}
 
 	states := sess.callPayloadStates(digest, true)
 	claimed := make([]string, 0, len(targets))
@@ -4848,6 +4922,9 @@ func (sess *daggerSession) claimCallPayloadForRepair(digest string, targets []st
 	}
 	sess.callPayloadMu.Lock()
 	defer sess.callPayloadMu.Unlock()
+	if sess.callPayloadsRetired {
+		return nil, false
+	}
 
 	states := sess.callPayloadStates(digest, true)
 	claimed = make([]string, 0, len(targets))
@@ -4929,6 +5006,9 @@ func (sess *daggerSession) takeCallPayloadForWrite(digest string, targets []stri
 	}
 	sess.callPayloadMu.Lock()
 	defer sess.callPayloadMu.Unlock()
+	if sess.callPayloadsRetired {
+		return nil
+	}
 
 	states := sess.callPayloadStates(digest, true)
 	taken := make([]string, 0, len(targets))
@@ -4957,6 +5037,9 @@ func (sess *daggerSession) settleCallPayload(digest string, targets []string, de
 	}
 	sess.callPayloadMu.Lock()
 	defer sess.callPayloadMu.Unlock()
+	if sess.callPayloadsRetired {
+		return
+	}
 
 	states := sess.callPayloadStates(digest, true)
 	for _, target := range targets {
