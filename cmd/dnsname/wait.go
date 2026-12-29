@@ -80,6 +80,7 @@ func lookupAt(ctx context.Context, server, name string, qtype dnsmessage.Type) (
 	if err != nil {
 		return nil, err
 	}
+	//nolint:gosec // the ID only matches dnsmasq's reply to this query, so it needs no strong randomness
 	id := uint16(rand.Uint32())
 	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
 	if err := b.StartQuestions(); err != nil {
