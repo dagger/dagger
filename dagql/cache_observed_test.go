@@ -575,6 +575,80 @@ func TestCacheObservedRecordsPerKeyAreBounded(t *testing.T) {
 	require.Equal(t, ids[len(ids)-1], observedTestIDs(ctx, c)[0])
 }
 
+// Results that hold one record are found by it for as long as any of them
+// lives: the lookup finds one of them, and when that one goes, another takes its
+// place, as it does when the cache is made of what a restart reads back. Two
+// sessions that run one call before either has a record make such results, and
+// so does a record that the first lookup declined to use.
+func TestCacheObservedRecordOutlivesTheResultIndexedForIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, c, srv := persistedListTestCache(t, path)
+	s1 := currentEntryTestSession(ctx, c, "session-1")
+	var all []uint64
+	for _, field := range []string{"first", "second", "third"} {
+		res := observedTestRun(t, s1, c, srv, "session-1", field, observedTestRecord("go.mod"))
+		all = append(all, uint64(res.cacheSharedResult().id))
+	}
+	require.NoError(t, c.ReleaseSession(s1, "session-1"))
+	require.NoError(t, c.WaitSessionRelease(s1, "session-1"))
+
+	// dropIndexed removes the result that the lookup finds, and returns it.
+	dropIndexed := func(c *Cache) uint64 {
+		t.Helper()
+		found := observedTestIDs(ctx, c)
+		require.Len(t, found, 1, "one record is found once")
+		_, removed, err := c.removePersistedEdge(ctx, sharedResultID(found[0]))
+		require.NoError(t, err)
+		require.True(t, removed)
+		return found[0]
+	}
+
+	dropped := dropIndexed(c)
+	require.NotContains(t, observedTestIDs(ctx, c), dropped)
+	require.Len(t, observedTestIDs(ctx, c), 1, "one of the two left finds the record")
+	require.Contains(t, all, observedTestIDs(ctx, c)[0])
+	require.NoError(t, c.Close(ctx))
+
+	ctx, c, _ = persistedListTestCache(t, path)
+	left := observedTestIDs(ctx, c)
+	require.Len(t, left, 1, "a restart finds the record of what is left")
+	require.NotContains(t, left, dropped)
+	next := dropIndexed(c)
+	require.Len(t, observedTestIDs(ctx, c), 1, "the last of them is found after the restart took the one before")
+	require.NotContains(t, observedTestIDs(ctx, c), next)
+	require.NotContains(t, observedTestIDs(ctx, c), dropped)
+
+	dropIndexed(c)
+	require.Empty(t, observedTestIDs(ctx, c))
+	require.Empty(t, c.observedByKey)
+}
+
+// Results that hold one record and are not the one a lookup finds are bounded,
+// with the ones least recently used going first, so a call that runs again and
+// again adds no more than maxObservedRecords of them to its record.
+func TestCacheObservedSparesOfARecordAreBounded(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	ctx = currentEntryTestSession(ctx, c, "session")
+	var ids []uint64
+	for i := range 3 * maxObservedRecords {
+		res := observedTestRun(t, ctx, c, srv, "session", fmt.Sprintf("same%d", i), observedTestRecord("go.mod"))
+		ids = append(ids, uint64(res.cacheSharedResult().id))
+	}
+	slots := c.observedByKey[observedTestKey]
+	require.Len(t, slots, 1)
+	require.Equal(t, ids[len(ids)-1], uint64(slots[0].res.id))
+	require.Len(t, slots[0].spares, maxObservedRecords)
+	var kept []uint64
+	for _, spare := range slots[0].spares {
+		kept = append(kept, uint64(spare.id))
+	}
+	require.ElementsMatch(t, ids[len(ids)-1-maxObservedRecords:len(ids)-1], kept)
+	// Every result keeps its record, spare or not.
+	for _, id := range ids {
+		require.NotNil(t, c.observedByResult[sharedResultID(id)], "result %d", id)
+	}
+}
+
 // Records that don't hold all that was read of a directory are told apart by
 // the directory, which they alone hold for.
 func TestCacheObservedIncompleteRecordsKeptByDirectory(t *testing.T) {

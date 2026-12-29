@@ -3489,7 +3489,7 @@ type Cache struct {
 	// observed, and observedByKey indexes the entries a lookup may find by
 	// their record's key (cache_observed.go). Guarded by egraphMu.
 	observedByResult map[sharedResultID]*observedEntry
-	observedByKey    map[digest.Digest][]*sharedResult
+	observedByKey    map[digest.Digest][]observedIndexed
 	// observedLists holds the paths those records name, each list once.
 	// observedListsDropped are the lists no record names any more, which the
 	// database may still hold, each by the number of its drop

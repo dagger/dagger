@@ -1085,7 +1085,9 @@ of them (`ObservedRecord`, `dagql/cache_observed.go`): a later call that is the
 same but for those directories reuses the result when the paths hold what they
 held. The records are in four maps on the cache: `observedByResult` holds each
 result's record (`observedEntry`), `observedByKey` indexes, under a key, at most
-`maxObservedRecords` of the results a lookup may find, `observedLists` holds the
+`maxObservedRecords` of the results a lookup may find, each with as many spares
+(the other results of the same record, one of which takes its place when it
+goes), `observedLists` holds the
 lists of paths that records name, each once, and `observedListsDropped` holds the
 lists that a save still has to delete from the database. Many records name the
 same list, as every check of one package does, so the lists are most of what the

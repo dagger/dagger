@@ -27,7 +27,7 @@ var (
 	}{}))}
 	observedByKeyLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
 		key     digest.Digest
-		indexed []*sharedResult
+		indexed []observedIndexed
 	}{}))}
 	observedListsLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
 		name digest.Digest
@@ -53,8 +53,11 @@ const observedDroppedKeyBytes = 2 * int64(unsafe.Sizeof(struct {
 }{}))
 
 // observedIndexSlotBytes is what a record takes of the index of its key, when it
-// has one: a pointer in the slice of the results under the key.
-const observedIndexSlotBytes = int64(unsafe.Sizeof((*sharedResult)(nil)))
+// has one: the place of a result that a lookup finds in the slice of them under
+// the key, with the slice of its spares. A spare takes a pointer of that, but the
+// count is the same for each record, so the index moving a spare into the place
+// of the result a lookup finds changes no count.
+const observedIndexSlotBytes = int64(unsafe.Sizeof(observedIndexed{}))
 
 // stringBytes is what a string takes as an allocation of its own.
 func stringBytes[S ~string](s S) int64 {

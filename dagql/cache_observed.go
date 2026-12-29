@@ -677,10 +677,21 @@ func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, als
 	c.noteSavedEntryLocked(res.id)
 }
 
+// observedIndexed is the result a lookup finds for one distinct record under a
+// key. The others that hold the same record, which the lookup doesn't find, are
+// its spares: the one used last of them takes its place when it goes.
+type observedIndexed struct {
+	res    *sharedResult
+	spares []*sharedResult
+}
+
 // holdObservedLocked keeps the entry's record and, when it has a key, indexes
 // it. The index holds, under a key, one result for each distinct record, the
-// one used last, and at most maxObservedRecords of them. A result left out of
-// it keeps its record: what its run read is still true.
+// one used last, and at most maxObservedRecords of them. The other results of a
+// record are its spares, at most maxObservedRecords of them, the ones used
+// least recently going first: they keep the record found when the result
+// indexed for it goes (dropObservedLocked). A result left out of the index
+// keeps its record: what its run read is still true.
 func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 	if c.observedByResult == nil {
 		c.observedByResult = make(map[sharedResultID]*observedEntry)
@@ -696,30 +707,91 @@ func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 		return
 	}
 	if c.observedByKey == nil {
-		c.observedByKey = make(map[digest.Digest][]*sharedResult)
+		c.observedByKey = make(map[digest.Digest][]observedIndexed)
 	}
-	lastUsed := func(res *sharedResult) int64 { return res.loadPayloadState().lastUsedAtUnixNano }
 	indexed := c.observedByKey[key]
-	same := slices.IndexFunc(indexed, func(other *sharedResult) bool {
-		return c.observedByResult[other.id].identity == entry.identity
+	slot := observedIndexed{res: res}
+	same := slices.IndexFunc(indexed, func(other observedIndexed) bool {
+		return c.observedByResult[other.res.id].identity == entry.identity
 	})
 	if same >= 0 {
-		if lastUsed(indexed[same]) > lastUsed(res) {
+		held := indexed[same]
+		if observedLastUsed(held.res) > observedLastUsed(res) {
+			indexed[same].spares = addObservedSpare(held.spares, res)
 			return
 		}
+		slot.spares = addObservedSpare(held.spares, held.res)
 		indexed = slices.Delete(indexed, same, same+1)
 	}
-	indexed = append(indexed, res)
+	indexed = append(indexed, slot)
 	if len(indexed) > maxObservedRecords {
 		oldest := 0
 		for i, other := range indexed {
-			if lastUsed(other) < lastUsed(indexed[oldest]) {
+			if observedLastUsed(other.res) < observedLastUsed(indexed[oldest].res) {
 				oldest = i
 			}
 		}
 		indexed = slices.Delete(indexed, oldest, oldest+1)
 	}
 	c.observedByKey[key] = indexed
+}
+
+// observedLastUsed is when res was used last.
+func observedLastUsed(res *sharedResult) int64 {
+	return res.loadPayloadState().lastUsedAtUnixNano
+}
+
+// addObservedSpare returns spares with res among them, the one used least
+// recently left out if they are more than maxObservedRecords.
+func addObservedSpare(spares []*sharedResult, res *sharedResult) []*sharedResult {
+	spares = append(spares, res)
+	if len(spares) <= maxObservedRecords {
+		return spares
+	}
+	oldest := 0
+	for i, other := range spares {
+		if observedLastUsed(other) < observedLastUsed(spares[oldest]) {
+			oldest = i
+		}
+	}
+	return slices.Delete(spares, oldest, oldest+1)
+}
+
+// releaseObservedIndexLocked takes res out of the index of its record's key.
+// When res is the one a lookup finds, its most recently used spare takes its
+// place, so the record is found for as long as a result holds it. A scan of the
+// results under the key does it, at most maxObservedRecords of them, each with
+// at most as many spares. Requires egraphMu for writing.
+func (c *Cache) releaseObservedIndexLocked(res *sharedResult, key digest.Digest) {
+	indexed := c.observedByKey[key]
+	for i := range indexed {
+		slot := &indexed[i]
+		if at := slices.Index(slot.spares, res); at >= 0 {
+			slot.spares = slices.Delete(slot.spares, at, at+1)
+			return
+		}
+		if slot.res != res {
+			continue
+		}
+		if len(slot.spares) > 0 {
+			next := 0
+			for j, spare := range slot.spares {
+				if cmp.Or(
+					cmp.Compare(observedLastUsed(spare), observedLastUsed(slot.spares[next])),
+					cmp.Compare(spare.id, slot.spares[next].id),
+				) > 0 {
+					next = j
+				}
+			}
+			slot.res = slot.spares[next]
+			slot.spares = slices.Delete(slot.spares, next, next+1)
+		} else if len(indexed) == 1 {
+			deleteCounted(c.observedByKey, key, &c.graphSlack.observedByKey)
+		} else {
+			c.observedByKey[key] = slices.Delete(indexed, i, i+1)
+		}
+		return
+	}
 }
 
 // dropObservedLocked takes res's record, as when its value goes. Requires
@@ -746,12 +818,7 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 	if !entry.record.indexed() {
 		return
 	}
-	left := slices.DeleteFunc(c.observedByKey[key], func(other *sharedResult) bool { return other == res })
-	if len(left) == 0 {
-		deleteCounted(c.observedByKey, key, &c.graphSlack.observedByKey)
-	} else {
-		c.observedByKey[key] = left
-	}
+	c.releaseObservedIndexLocked(res, key)
 }
 
 // byIDReads returns those of reads that are marked ByID.
@@ -810,9 +877,9 @@ func (c *Cache) ObservedCandidates(ctx context.Context, key digest.Digest) []Obs
 	read := c.readLockGraphGathered(ctx, workOther)
 	defer read.Unlock()
 	var results []*sharedResult
-	for _, res := range c.observedByKey[key] {
-		if eligibleObservedLocked(res, now) {
-			results = append(results, res)
+	for _, slot := range c.observedByKey[key] {
+		if eligibleObservedLocked(slot.res, now) {
+			results = append(results, slot.res)
 		}
 	}
 	slices.SortFunc(results, func(a, b *sharedResult) int {
