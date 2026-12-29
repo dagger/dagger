@@ -150,7 +150,12 @@ func (c *Cache) reconcileEmptyOwnerLeases(ctx context.Context) error {
 	if c.snapshotManager == nil {
 		return nil
 	}
-	if err := c.snapshotManager.DeleteStaleDaggerOwnerLeases(ctx, map[string]struct{}{}); err != nil {
+	// No result owns a snapshot, so every result lease is stale.
+	_, stale, err := c.snapshotManager.RestoreOwnerLeases(ctx, nil)
+	if err == nil {
+		err = c.snapshotManager.RemoveLeases(ctx, stale)
+	}
+	if err != nil {
 		return fmt.Errorf("%w: %w", errOwnerLeaseReconciliation, err)
 	}
 	return nil

@@ -204,10 +204,12 @@ func TestImportChainsFinishWithOneDecodeSlot(t *testing.T) {
 	}
 }
 
-// A listing layer takes a decode slot to read the contents its listing names,
-// and gives it back before it waits for any of them, and another for its
-// apply: two waits for a slot, one after the other, which the profile
-// records. A layer that is no listing takes one, for its apply.
+// A listing layer read for the contents its listing names takes a decode slot
+// for that, and gives it back before it waits for any of them, and another for
+// its apply: two waits for a slot, one after the other, which the profile
+// records. A layer applied apart whose blobs the import already has in is not
+// read for them, and takes one, for its apply, as a layer that is no listing
+// does.
 func TestImportChainTakesASlotToReadAListingAndOneToApplyIt(t *testing.T) {
 	t.Parallel()
 	for _, mode := range decodeStores {
@@ -219,11 +221,15 @@ func TestImportChainTakesASlotToReadAListingAndOneToApplyIt(t *testing.T) {
 			tar := exportChain(t, plain)
 			require.Equal(t, []string{"tar"}, chainKinds(tar))
 			consumer := newDecodeStore(t, mode.apart, 1)
+			listingSlots := 2
+			if mode.apart {
+				listingSlots = 1
+			}
 			for _, test := range []struct {
 				name  string
 				chain *bkcache.ExportChain
 				slots int
-			}{{"listing", listing, 2}, {"tar", tar, 1}} {
+			}{{"listing", listing, listingSlots}, {"tar", tar, 1}} {
 				ctx, root := profiledOp(context.Background(), "test.import")
 				ref, err := consumer.Manager.ImportChain(ctx, supplied(test.chain, test.chain.Provider))
 				require.NoError(t, err)

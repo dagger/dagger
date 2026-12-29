@@ -74,21 +74,20 @@ func containerKeepsEveryPart(call *dagql.ResultCall) bool {
 }
 
 // DelegatedParts is, by a Container's call alone, the receiver whose parts it
-// keeps, every one of them unchanged but its metadata, its own: the calls
-// containerKeepsEveryPart names, made on an exact receiver. A call that drops
-// or covers a mount is not one: a sync of its receiver would make the mount
-// it no longer holds.
-func (family foreignFamilyCodec) DelegatedParts(call *dagql.ResultCall) (uint64, []dagql.PartKey, bool) {
-	if family != "Container" || !containerKeepsEveryPart(call) {
-		return 0, nil, false
+// holds, each one unchanged but its metadata, its own: the calls
+// containerDelegatingCall names, made on an exact receiver. every says that it
+// holds all of them, as the calls containerKeepsEveryPart names do.
+func (family foreignFamilyCodec) DelegatedParts(call *dagql.ResultCall) (receiver uint64, own []dagql.PartKey, every, ok bool) {
+	if family != "Container" || !containerDelegatingCall(call) {
+		return 0, nil, false, false
 	}
 	if call.Type == nil || call.Type.NamedType != "Container" || call.Type.Elem != nil {
-		return 0, nil, false
+		return 0, nil, false, false
 	}
 	if call.Receiver == nil || call.Receiver.ResultID == 0 || call.Receiver.Call != nil {
-		return 0, nil, false
+		return 0, nil, false, false
 	}
-	return call.Receiver.ResultID, []dagql.PartKey{ContainerPartMetadata}, true
+	return call.Receiver.ResultID, []dagql.PartKey{ContainerPartMetadata}, containerKeepsEveryPart(call), true
 }
 
 // RouteParts describes the saved operation without resolving references or

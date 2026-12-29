@@ -739,8 +739,8 @@ type PersistedSnapshotRefLink struct {
 	// of a result it depends on, which owns it: that result outlives this
 	// one (a dependency is kept while its dependents keep their values), so
 	// its owner lease keeps the snapshot, and the owner lease sync attaches
-	// none for this result. It isn't persisted: after a restart, the copy's
-	// imported links attach leases of their own again.
+	// none for this result. It isn't persisted: a restart marks the imported
+	// links again from the dependencies (markImportedBorrowedLocked).
 	Borrowed bool `json:"borrowed,omitempty"`
 }
 
