@@ -1256,9 +1256,15 @@ func (c *Cache) trackSessionResult(ctx context.Context, sessionID string, res An
 
 	read := c.readGraph(ctx, workDependency)
 	trackedCount, err := c.acquireAttachmentClaimLocked(ctx, sessionID, shared)
-	read.Unlock()
 	if err != nil {
+		read.Unlock()
 		return err
+	}
+	// Under the same hold as the claim, so no closing comes between them.
+	tainted := c.giveMixedHandles(sessionID, shared)
+	read.Unlock()
+	if tainted {
+		c.logTaintedSessions(ctx, mixedByClaim, shared, []string{sessionID})
 	}
 
 	if c.traceEnabled() {

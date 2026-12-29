@@ -21,9 +21,11 @@ import (
 // part no source of its value has (rerunsStepLocked).
 //
 // The sessions that hold the receiver, or anything computed from it, already
-// have its answers, so they go on. No other session is served any of them: each
-// requires a handle that only those sessions hold, as it requires a session
-// resource, and none is kept, exported, or lends a part to another.
+// have its answers, so they go on, and so does a session that is being answered
+// with one and claims it only after (giveMixedHandles). No other session is
+// served any of them: each requires a handle that only those sessions hold,
+// as it requires a session resource, and none is kept, exported, or lends a
+// part to another.
 //
 // What a session computes over one of them after that is its own. A call's run
 // computes over one when it is an input of the call, when its result depends on
@@ -260,7 +262,8 @@ func rerunsStepLocked(res *sharedResult) bool {
 	return res.runState == entryRan || res.runState == entryAdopted
 }
 
-// mixedCause is what made a mixed run of a closed entry, as its log line says.
+// mixedCause is what made a mixed run of a closed entry, or else what tainted a
+// session, as a log line says.
 type mixedCause string
 
 const (
@@ -269,6 +272,9 @@ const (
 	// mixedByTaint is a tainted session running a step for an entry others can
 	// be served (sessionTainted).
 	mixedByTaint mixedCause = "tainted_session"
+	// mixedByClaim is a session that claimed an entry after it closed
+	// (giveMixedHandles). It made no mixed run.
+	mixedByClaim mixedCause = "claimed_after_closing"
 )
 
 // closedForMix is what was closed at once for a mixed run.
@@ -302,19 +308,7 @@ func (c *Cache) finishClosing(ctx context.Context, closed closedForMix) {
 		"source", closed.source,
 		"closed", closed.count)
 	if len(closed.tainted) > 0 {
-		var recipe digest.Digest
-		if frame := closed.row.loadResultCall(); frame != nil {
-			recipe, _ = frame.deriveRecipeDigest(c)
-		}
-		for _, session := range closed.tainted {
-			slog.InfoContext(ctx, "remote cache session tainted by a mixed run",
-				"cache", c.ReportedIdentity().ID,
-				"cause", string(closed.cause),
-				"entry", closed.entry,
-				"field", closed.field,
-				"recipe", recipe.String(),
-				"session", session)
-		}
+		c.logTaintedSessions(ctx, closed.cause, closed.row, closed.tainted)
 	}
 	for _, id := range closed.retained {
 		if _, _, err := c.removePersistedEdge(context.WithoutCancel(ctx), id); err != nil {
@@ -323,11 +317,36 @@ func (c *Cache) finishClosing(ctx context.Context, closed closedForMix) {
 	}
 }
 
+// logTaintedSessions logs the sessions tainted over row, the entry that closed
+// or the one claimed. It takes the graph lock.
+func (c *Cache) logTaintedSessions(ctx context.Context, cause mixedCause, row *sharedResult, sessions []string) {
+	var (
+		field  string
+		recipe digest.Digest
+	)
+	if frame := row.loadResultCall(); frame != nil {
+		field = frame.Field
+		recipe, _ = frame.deriveRecipeDigest(c)
+	}
+	for _, session := range sessions {
+		slog.InfoContext(ctx, "remote cache session tainted by a mixed run",
+			"cache", c.ReportedIdentity().ID,
+			"cause", string(cause),
+			"entry", uint64(row.id),
+			"field", field,
+			"recipe", recipe.String(),
+			"session", session)
+	}
+}
+
 // closeMixedLocked closes row, whose parts come of more than one run for cause,
 // and everything computed from it, to the sessions that don't hold any of them.
-// sessionID is the session whose demand made it so. Where row's files mix, each
-// session given its handle is tainted. The caller finishes with finishClosing
-// once it has unlocked. Requires egraphMu for writing; nests sessionMu.
+// sessionID is the session whose demand made it so. It gives row's handle to
+// that session and to each with a claim on an entry it closes; a caller that
+// claims the result of its call only after is given it then
+// (giveMixedHandles). Where row's files mix, each session given its handle is
+// tainted. The caller finishes with finishClosing once it has unlocked.
+// Requires egraphMu for writing; nests sessionMu.
 func (c *Cache) closeMixedLocked(row *sharedResult, sessionID string, cause mixedCause) closedForMix {
 	if row.ownMixedHandle() != "" {
 		return closedForMix{}
@@ -398,8 +417,51 @@ func (c *Cache) closeMixedLocked(row *sharedResult, sessionID string, cause mixe
 	return out
 }
 
+// giveMixedHandles gives sessionID, which has claimed res, the handles of the
+// closed entries that res is or was computed from, and reports whether that
+// tainted the session. A closing gives its handle to the sessions whose claim it
+// finds, and this to a claim made after: a caller claims the result of the run
+// it waited for only once it wakes, and another session can have closed it by
+// then. Only trackSessionResult calls it. A load of a call frame
+// (ResultCallByResultID) claims too, without checking the handles and without
+// serving the value, so a claim on its own gives none.
+//
+// A new handle taints. A client can read a value from the closed result and put
+// it in a call that doesn't depend on the result, which the cache can't see, so
+// all the session computes from here on stays its own. It taints whatever closed
+// the entry: closeMixedLocked spares the sessions when a tainted session's run
+// was the cause, but the entry doesn't record its cause, and to taint all the
+// same only costs caching.
+//
+// The handle of one session's own results goes to no other, and a released
+// session is given nothing. Requires egraphMu; takes sessionMu.
+func (c *Cache) giveMixedHandles(sessionID string, res *sharedResult) bool {
+	if !c.anyClosedForMix.Load() || !mixedBeyond(res, nil) {
+		return false
+	}
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	state := c.sessionLifecycle(sessionID)
+	if state.lifecycle.Load()&cacheSessionReleasedBit != 0 {
+		return false
+	}
+	held := c.sessionHandlesBySession[sessionID]
+	given := false
+	for handle := range res.requiredSessionResources.Items() {
+		name := string(handle)
+		if !strings.HasPrefix(name, mixedHandlePrefix) || strings.HasPrefix(name, mixedSessionHandlePrefix) {
+			continue
+		}
+		if held == nil || !held.Contains(handle) {
+			c.addSessionHandleLocked(sessionID, handle)
+			given = true
+		}
+	}
+	return given && state.tainted.CompareAndSwap(false, true)
+}
+
 // sessionTainted reports whether sessionID was given the handle of an entry that
-// closed for a mixed run (closeMixedLocked).
+// closed for a mixed run (closeMixedLocked, giveMixedHandles).
 func (c *Cache) sessionTainted(sessionID string) bool {
 	if sessionID == "" || !c.anyClosedForMix.Load() {
 		return false
