@@ -258,6 +258,32 @@ func LoadGitSparseFiles(
 	return root, err
 }
 
+// loadGitSparseFilesWritten is LoadGitSparseFiles with the files written before
+// it returns, so that fetching and writing them is the load's time and failing to
+// is the load's failure. A read whose files another engine's record offers is
+// left to be downloaded by its first use. One another engine wrote and offers no
+// files of is left too: its first use fetches them, and none does if the
+// record's answers are enough.
+func loadGitSparseFilesWritten(
+	ctx context.Context,
+	dag *dagql.Server,
+	repo dagql.ObjectResult[*GitRepository],
+	files []string,
+) (dagql.ObjectResult[*Directory], error) {
+	root, err := LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+	if err != nil {
+		return root, err
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return root, err
+	}
+	if !cache.HasPartOffer(root, "snapshot") {
+		err = cache.Sync(dagql.ContextWithServer(ctx, dag), root)
+	}
+	return root, err
+}
+
 // GitFilesLoaderOf loads the files a workspace's plan reads from repo, its
 // workspace's repository without the head it pins it to, as reads by object ID
 // (LoadGitSparseFiles). A read is identified by its objects and not by a
@@ -265,7 +291,7 @@ func LoadGitSparseFiles(
 // that holds the record reads it without the mirror.
 func GitFilesLoaderOf(dag *dagql.Server, repo dagql.ObjectResult[*GitRepository]) GitFilesLoader {
 	return func(ctx context.Context, files []string) (GitFileReader, error) {
-		root, err := LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+		root, err := loadGitSparseFilesWritten(ctx, dag, repo, files)
 		if err != nil {
 			return nil, err
 		}
@@ -285,7 +311,7 @@ func GitSparseFilesMountOf(dag *dagql.Server, repo dagql.ObjectResult[*GitReposi
 	return func(ctx context.Context, files []string, use func(dir string) error) error {
 		root, err := ProfStepValue(ctx, "git.sparse.tree.load", "", func(ctx context.Context, op *wcprof.Op) (dagql.ObjectResult[*Directory], error) {
 			SetProfIdentf(op, "files=%d", len(files))
-			return LoadGitSparseFiles(ctx, dag, repo, &GitSparseReadFiles{Files: files})
+			return loadGitSparseFilesWritten(ctx, dag, repo, files)
 		})
 		if err != nil {
 			return err
