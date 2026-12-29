@@ -286,6 +286,23 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			AmbientHandle().
 			Doc(`The module currently being served in the session, if any.`),
 
+		// The module whose code it runs is an argument and not the receiver, so
+		// that it can be declared to be code. A module's calls then share the
+		// container across the sessions that load it, though each load can hold
+		// a build of its own. The container outlives them as the runtime a module
+		// SDK builds does.
+		dagql.NodeFuncWithDynamicInputs("_moduleEntrypointRuntime", s.moduleEntrypointRuntime, s.moduleEntrypointRuntimeInputs).
+			WithInput(core.EngineDefaultPlatformImplicitInput).
+			IsPersistable().
+			Doc(`The container every call of a module runs its process in, with the module installed, built, when its entrypoint declares one.`).
+			Args(
+				// Both are set by core.ModuleEntrypointRuntime alone, from one
+				// module, for a call whose entrypoint declares and takes the
+				// runtime: nothing here checks that again.
+				dagql.Arg("implementation").Code().Internal().Doc(`The module, scoped to its implementation.`),
+				dagql.Arg("module").Volatile().Internal().Doc(`The module as loaded, which the entrypoint runs as. A module of the same implementation can be loaded under another name, by another client. What the two can differ in that the container can depend on is in the call's key.`),
+			),
+
 		dagql.Func("currentTypeDefs", s.currentTypeDefs).
 			WithInput(dagql.CurrentSchemaInput).
 			Args(
@@ -447,21 +464,6 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Doc(`The image every call of the module runs its process in, when its SDK declares one: the same result its calls start from.`).
 			Args(
 				dagql.Arg("platform").Doc(`The platform of the engine whose calls start from it, when not this engine's, such as an engine image's of another platform.`),
-			),
-
-		// Selected on the implementation-scoped module, so a module's calls
-		// share the container across sessions. It outlives them as the
-		// runtime a module SDK builds does.
-		dagql.NodeFuncWithDynamicInputs("_entrypointRuntime", s.moduleEntrypointRuntime, s.moduleEntrypointRuntimeInputs).
-			WithInput(core.EngineDefaultPlatformImplicitInput).
-			IsPersistable().
-			Doc(`The container every call of the module runs its process in, with the module installed, built, when its entrypoint declares one.`).
-			Args(
-				// Set by core.ModuleEntrypointRuntime alone, which selects the
-				// field on this very module's implementation, for a call whose
-				// entrypoint declares and takes the runtime: nothing here
-				// checks that again.
-				dagql.Arg("module").Volatile().Internal().Doc(`The module as loaded, which the entrypoint runs as. The receiver can be the same implementation loaded under another name, by another client. What the two can differ in that the container can depend on is in the call's key.`),
 			),
 	}.Install(dag)
 
@@ -3565,6 +3567,8 @@ func (s *moduleSchema) moduleRuntimeImage(
 }
 
 type moduleEntrypointRuntimeArgs struct {
+	// Implementation only names the call.
+	Implementation dagql.Optional[core.ModuleID]
 	// Module is required (see load), but optional to dagql, which rebuilds a
 	// call's arguments from a frame that holds no volatile one.
 	Module dagql.Optional[core.ModuleID]
@@ -3586,7 +3590,7 @@ func (args moduleEntrypointRuntimeArgs) load(ctx context.Context) (inst dagql.Ob
 
 func (s *moduleSchema) moduleEntrypointRuntimeInputs(
 	ctx context.Context,
-	_ dagql.ObjectResult[*core.Module],
+	_ dagql.ObjectResult[*core.Query],
 	args moduleEntrypointRuntimeArgs,
 	req *dagql.CallRequest,
 ) error {
@@ -3599,7 +3603,7 @@ func (s *moduleSchema) moduleEntrypointRuntimeInputs(
 
 func (s *moduleSchema) moduleEntrypointRuntime(
 	ctx context.Context,
-	_ dagql.ObjectResult[*core.Module],
+	_ dagql.ObjectResult[*core.Query],
 	args moduleEntrypointRuntimeArgs,
 ) (inst dagql.ObjectResult[*core.Container], _ error) {
 	mod, err := args.load(ctx)
@@ -3622,7 +3626,7 @@ func (s *moduleSchema) moduleEntrypointRuntime(
 	// workspace's lock, which the record covers.
 	var check *dagql.StaticReadCheck
 	if src.CarriesRevision() {
-		ctx, check = dagql.WithStaticReadCheck(ctx, "Module._entrypointRuntime")
+		ctx, check = dagql.WithStaticReadCheck(ctx, "Query._moduleEntrypointRuntime")
 	}
 	inst, declared, err := prebuilder.RuntimeContainer(ctx, mod)
 	if err != nil {

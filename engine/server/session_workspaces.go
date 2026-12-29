@@ -1727,6 +1727,7 @@ func isCoreRootField(field string) bool {
 		"__bundledDirectory",
 		"_clientFilesyncMirror",
 		"_httpState",
+		"_moduleEntrypointRuntime",
 		"_remoteGitMirror",
 		"address",
 		"blob",

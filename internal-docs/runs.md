@@ -109,6 +109,8 @@ it by its implementation digest where it has one (`codeOfRef`). That is the modu
 the call's field, or an argument that is declared to be one (`Argument.Code`), as
 `Container.withExec` has for the command that is a module's process. So a module that
 is loaded twice gives one call of its process, although its two loads are two runs.
+`Query._moduleEntrypointRuntime`, which builds the container that these processes run
+in, takes its module in the same way.
 
 ## Runs In The E-Graph
 

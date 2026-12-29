@@ -1607,7 +1607,7 @@ func (ModuleSuite) TestGitModuleRuntimeReadsOfTheCommit(ctx context.Context, t *
 		// declined reuse.
 		require.NotEqual(t, runtimeOne, runtimeTwo, "each call built its runtime")
 		for _, s := range []span{spanOne, spanAt2, spanTwo} {
-			h.ranUnrecorded(t, s, "reuse_declined", "Module._entrypointRuntime")
+			h.ranUnrecorded(t, s, "reuse_declined", "Query._moduleEntrypointRuntime")
 		}
 	}()
 }

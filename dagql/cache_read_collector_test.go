@@ -2778,7 +2778,7 @@ func TestAStaticReadCheckAcceptsOnlyWhatTheImplementationFixesAndTheWorkspaceLoc
 			t.Parallel()
 			h := newCollectorTest(t)
 			other := h.published("other", 2)
-			ctx, check := WithStaticReadCheck(h.ctx, "Module._entrypointRuntime")
+			ctx, check := WithStaticReadCheck(h.ctx, "Query._moduleEntrypointRuntime")
 			returned := tc.work(h, ctx, other)
 			require.Equal(t, tc.want, check.OnlyStaticAndWorkspaceLock(returned))
 		})
