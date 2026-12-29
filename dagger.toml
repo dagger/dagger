@@ -164,7 +164,7 @@ source = "dagger.io/sdk/dang@main"
 check.skip = ["generate/stale"]
 
 [modules.go-sdk]
-source = "github.com/dagger/go-sdk@a5b87b524fe11e7ed1654f39c812fa3e570ccc0b"
+source = "github.com/dagger/go-sdk@6ec76dbbbf3efc02106f8859f40806e53f326423"
 
 [modules.go-sdk.settings]
 lock = true
@@ -266,7 +266,7 @@ is-module = true
 
 [sdks.dang.scopes.".dagger/modules/go-client-dev"]
 is-module = true
-clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.7.0", "github.com/dagger/go-sdk/helpers/core-codegen@a5b87b524fe11e7ed1654f39c812fa3e570ccc0b"]
+clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.7.0", "github.com/dagger/go-sdk/helpers/core-codegen@6ec76dbbbf3efc02106f8859f40806e53f326423"]
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true

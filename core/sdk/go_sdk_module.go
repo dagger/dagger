@@ -12,16 +12,14 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/distconsts"
-	"github.com/dagger/dagger/engine/engineutil"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 const (
-	// goSDKDefaultGoProxy is the GOPROXY of Go module downloads when the
-	// engine sets none (_DAGGER_ENGINE_SYSTEMENV_GOPROXY). It is spelled as
-	// dagger/go's retryingGoProxy spells it: a download's key holds it, so the
-	// engine image's downloads match only that spelling.
+	// goSDKDefaultGoProxy is the GOPROXY of the Go SDK's own container when the
+	// engine sets none (_DAGGER_ENGINE_SYSTEMENV_GOPROXY). It retries a failed
+	// download on the proxy, as dagger/go's retryingGoProxy does.
 	goSDKDefaultGoProxy = "https://proxy.golang.org|https://proxy.golang.org/|direct"
 
 	// goSDKLibVersion is the dagger.io/dagger version module codegen pins in
@@ -196,10 +194,6 @@ func goSDKConstructorArgs(ctx context.Context, root *core.Query, config map[stri
 	if err != nil {
 		return nil, err
 	}
-	goProxy, ok := engineutil.SystemEnvValue("GOPROXY")
-	if !ok {
-		goProxy = goSDKDefaultGoProxy
-	}
 	if err := dag.Select(ctx, base, &base,
 		dagql.Selector{Field: "withMountedCache", Args: []dagql.NamedInput{
 			{Name: "path", Value: dagql.String("/go/pkg/mod")},
@@ -207,14 +201,12 @@ func goSDKConstructorArgs(ctx context.Context, root *core.Query, config map[stri
 			{Name: "sharing", Value: core.CacheSharingModeShared},
 			{Name: "source", Value: dagql.Opt(dagql.NewID[*core.Directory](modCacheBaseID))},
 		}},
-		// GOPROXY is an ordinary variable: dagger/go downloads modules in the
-		// golang image with the settings of the downloads container's
-		// environment, which doesn't list system variables. It has the value
-		// a system variable would, so an engine with another GOPROXY
-		// downloads apart, under its own keys.
-		dagql.Selector{Field: "withEnvVariable", Args: []dagql.NamedInput{
+		// GOPROXY is a system variable, not an ordinary one: dagger/go keys a
+		// download by the ordinary ones of this container, and the engine
+		// image's downloads, like those of go-sdk's modules, have none.
+		dagql.Selector{Field: "__withSystemEnvVariable", Args: []dagql.NamedInput{
 			{Name: "name", Value: dagql.String("GOPROXY")},
-			{Name: "value", Value: dagql.String(goProxy)},
+			{Name: "default", Value: dagql.Opt(dagql.String(goSDKDefaultGoProxy))},
 		}},
 		dagql.Selector{Field: "__withSystemEnvVariable", Args: []dagql.NamedInput{
 			{Name: "name", Value: dagql.String("GODEBUG")},
