@@ -2,11 +2,72 @@ package engine
 
 import (
 	"context"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 )
+
+// A context keeps its lease for as long as it lives, so a released lease lets
+// go of the session behind its callbacks. A clone or delegation that races the
+// release gets a lease or an error, never a panic.
+func TestReleasedLeaseLetsGoOfItsSession(t *testing.T) {
+	t.Parallel()
+	type session struct {
+		mu       sync.Mutex
+		released int
+	}
+	release := func() (ClientScope, weak.Pointer[session]) {
+		sess := &session{}
+		onRelease := func() {
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			sess.released++
+		}
+		derived := func() *ClientLifecycleLease {
+			return NewClientLifecycleLease(ClientLeaseSharedWork, "derived", onRelease, nil)
+		}
+		scope, err := NewClientScope(
+			&ClientMetadata{SessionID: "session", ClientID: "client"},
+			NewClientLifecycleLeaseWithDelegation(ClientLeaseRequest, "test", onRelease,
+				func(ClientLeaseKind, string) (*ClientLifecycleLease, error) { return derived(), nil },
+				func(string, string, ClientLeaseKind, string) (*ClientLifecycleLease, error) { return derived(), nil },
+				nil))
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		for range 4 {
+			for _, derive := range []func(ClientLeaseKind, string) (ClientScope, error){scope.Clone, scope.Delegate} {
+				wg.Go(func() {
+					for range 100 {
+						if derived, err := derive(ClientLeaseSharedWork, "derived"); err == nil {
+							derived.Lease().Release()
+						}
+					}
+				})
+			}
+			wg.Go(scope.Lease().Release)
+		}
+		wg.Wait()
+		require.Positive(t, sess.released)
+		return scope, weak.Make(sess)
+	}
+	scope, sess := release()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return sess.Value() == nil
+	}, 10*time.Second, 10*time.Millisecond, "a released lease still reaches its session")
+
+	require.False(t, scope.Lease().Held())
+	_, err := scope.Clone(ClientLeaseSharedWork, "late")
+	require.Error(t, err)
+	_, err = scope.Delegate(ClientLeaseSharedWork, "late")
+	require.Error(t, err)
+	scope.Lease().Release()
+}
 
 func closingTestLease(authority *ClientScopeAuthority) *ClientLifecycleLease {
 	return NewClientLifecycleLeaseWithDelegation(ClientLeaseRequest, "test", func() {}, nil, nil, authority)
