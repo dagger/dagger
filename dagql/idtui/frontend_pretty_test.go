@@ -138,6 +138,7 @@ func TestTelemetryDataRecordsExcludedFromFrontendLogs(t *testing.T) {
 
 		require.NoError(t, fe.LogExporter().Export(context.Background(), records))
 		require.NotContains(t, output.String(), "reserved malformed payload")
+		fe.logs.loadReportLogs(func(dagui.SpanID) bool { return true })
 		knownLogs := fe.logs.testLogs[dagui.SpanID{SpanID: knownSpanID}]
 		require.NotNil(t, knownLogs)
 		require.Equal(t, "before\nafter\n", knownLogs.rawBuf.String())

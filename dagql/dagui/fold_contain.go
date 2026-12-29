@@ -427,9 +427,10 @@ func (f *Fold) waitStandIn(carrier, target SpanID, exec bool) waitStandIn {
 }
 
 // holdsWaitTarget reports whether the stubs hold carrier's wait on target
-// in the DB's stead (waitStandIn).
+// in the DB's stead (waitStandIn). Until something folds they hold none: the
+// DB registers every target, as one that folds nothing does.
 func (f *Fold) holdsWaitTarget(carrier, target SpanID, reason string) bool {
-	return f.waitStandIn(carrier, target, isExecWait(reason)) != standInNone
+	return f != nil && !f.idle() && f.waitStandIn(carrier, target, isExecWait(reason)) != standInNone
 }
 
 func isExecWait(reason string) bool {

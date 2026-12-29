@@ -1,0 +1,11 @@
+kind: Fixed
+body: |
+  `dagger trace` with `--progress=logs`, `dots` or `plain` needs much less memory on large traces.
+  `dots` on a failed run is the exception, and at `-vv` the savings are smaller
+  or none, because either one can show any part of the trace.
+  `--progress=plain -vv` now also keeps up with a large trace instead of
+  falling further and further behind.
+time: 2026-12-23T18:58:01Z
+custom:
+    Author: sipsma
+    PR: "15682"

@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,6 +167,76 @@ func testTraceLoader(t *testing.T) (*traceLoader, *dagui.DB, *[]dagui.SpanID) {
 		MetricExporterFunc: func() sdkmetric.Exporter { return db.MetricExporter() },
 	}
 	return newTraceLoader(context.Background(), nil, "trace-id"), db, primaries
+}
+
+// The logs and dots frontends discard metrics, so a whole-trace fetch into them
+// leaves that stream unread. Plain keeps it.
+func TestTraceLoaderSkipsMetricsForFrontendsThatDiscardThem(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fe   idtui.Frontend
+		want bool
+	}{
+		"logs":  {idtui.NewLogs(io.Discard), false},
+		"dots":  {idtui.NewDots(io.Discard), false},
+		"plain": {idtui.NewPlain(io.Discard), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sink := newTraceLoaderFor(t.Context(), nil, "", tc.fe).sink()
+			require.Equal(t, tc.want, cloud.WantsMetrics(sink))
+		})
+	}
+}
+
+type replayRecorder struct {
+	*idtui.FrontendMock
+	folded  dagui.TraceID
+	batches int
+}
+
+func (r *replayRecorder) FoldReplay(id dagui.TraceID) func([]*tracepb.ResourceSpans) {
+	r.folded = id
+	return func([]*tracepb.ResourceSpans) { r.batches++ }
+}
+
+// A frontend that can fold a trace read back is given it to fold, ahead of its
+// exporters.
+func TestTraceRunSourceFoldsTheTraceItReads(t *testing.T) {
+	const traceID = "2f123ba77bf7bd2d4db2f70ed20613e8"
+	spans, err := proto.Marshal(spanExport(&tracepb.Span{
+		SpanId:            []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		StartTimeUnixNano: 1,
+		EndTimeUnixNano:   2,
+	}))
+	require.NoError(t, err)
+	cloudServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", otlpstream.ContentType)
+		stream := otlpstream.NewFrameWriter(w)
+		if strings.HasPrefix(r.URL.Path, "/v1/traces/") {
+			_ = stream.WriteData(spans)
+		}
+		_ = stream.WriteTerminal()
+	}))
+	t.Cleanup(cloudServer.Close)
+	t.Setenv("DAGGER_CLOUD_URL", cloudServer.URL)
+	t.Setenv("DAGGER_CLOUD_TOKEN", "test")
+
+	prevFrontend := Frontend
+	t.Cleanup(func() { Frontend = prevFrontend })
+	db := dagui.NewDB()
+	fe := &replayRecorder{FrontendMock: &idtui.FrontendMock{
+		SetPrimaryFunc:     func(dagui.SpanID) {},
+		SpanExporterFunc:   func() sdktrace.SpanExporter { return db },
+		LogExporterFunc:    func() sdklog.Exporter { return db.LogExporter() },
+		MetricExporterFunc: func() sdkmetric.Exporter { return db.MetricExporter() },
+	}}
+	Frontend = fe
+
+	cleanup, err := traceRunSource(t.Context(), nil, traceID, spanSelector{}, &traceViewOptions{}, new(atomic.Pointer[cloud.OTLPClient]))
+	require.NoError(t, err)
+	require.NoError(t, cleanup())
+	require.Equal(t, traceID, fe.folded.String())
+	require.Equal(t, 1, fe.batches)
+	require.Len(t, db.Spans.Map, 1)
 }
 
 // ingest reads the loader's bookkeeping off Cloud's dagui-view attributes --

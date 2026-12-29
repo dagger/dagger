@@ -315,6 +315,23 @@ func TestFetchStreamsTheWholeTraceIntoTheLiveDB(t *testing.T) {
 	require.Equal(t, int64(4200), points[0].Value)
 }
 
+type discardsMetricsSink struct{ *recordingSink }
+
+func (discardsMetricsSink) DiscardsMetrics() bool { return true }
+
+// A sink that has no use for metrics doesn't have them fetched.
+func TestFetchSkipsDiscardedMetrics(t *testing.T) {
+	srv := cannedCloud(true)
+	_, sink := fetchTargets(t)
+	srv.start(t)
+	require.NoError(t, fetchClient(t).FetchTrace(t.Context(), srv.traceID, discardsMetricsSink{sink}))
+	require.ElementsMatch(t, []string{
+		"GET /v1/traces/" + fetchTraceIDHex,
+		"GET /v1/logs/" + fetchTraceIDHex,
+	}, srv.paths())
+	require.Equal(t, "seal", sink.calls[len(sink.calls)-1])
+}
+
 // TestFetchSealsOnceAfterAllStreams pins the seal's place: the three streams
 // overlap, so their payloads may reach the sink in any order, but Seal happens
 // exactly once, after the last of them.
