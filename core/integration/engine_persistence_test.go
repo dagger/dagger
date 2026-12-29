@@ -724,6 +724,50 @@ COPY src /app/src
 		require.NotEqual(t, before, nonce(b), "the run before the restart doesn't answer the call after it: the function runs again")
 	})
 
+	// The container that an entrypoint's runtime member builds is kept for the
+	// module, and not only the execs that built it: the member's random string
+	// would differ if it were evaluated again.
+	t.Run("a module entrypoint's runtime survives restart", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		stateKey := "entrypoint-runtime-" + rand.Text()
+		entrypoint := takesRuntime(fmt.Sprintf(`container
+      .from(%q)
+      .withNewFile("/random", Random.string)
+      .withExec(["cp", "/random", "/built"])`, alpineImage))
+		built := func(client *dagger.Client, nonce string) string {
+			t.Helper()
+			mod := core.NewQuery(client).Directory().
+				WithNewFile("dagger-module.toml", runtimeModuleManifest).
+				WithNewFile("entrypoint/main.dang", entrypoint).
+				WithNewFile("nonce", nonce)
+			require.NoError(t, mod.AsModuleSource().AsModule().Serve(ctx))
+			res, err := testutil.QueryWithClient[struct{ Shared struct{ Built string } }](client, t, fmt.Sprintf(`{shared{built(tag: %q)}}`, rand.Text()), nil)
+			require.NoError(t, err)
+			runtime, _, ok := strings.Cut(res.Shared.Built, "@")
+			require.True(t, ok, res.Shared.Built)
+			require.NotEqual(t, "no runtime", runtime)
+			return runtime
+		}
+		nonce := rand.Text()
+
+		upA, tunnelA, a := startEngine(c, ctx, t, stateKey, engineWithPersistenceTestGC(ctx, t))
+		t.Cleanup(func() { stopEngine(ctx, t, upA, tunnelA, a) })
+		before := built(a, nonce)
+		stopEngine(ctx, t, upA, tunnelA, a)
+		upA, tunnelA, a = nil, nil, nil
+
+		upB, tunnelB, b := startEngine(c, ctx, t, stateKey, engineWithPersistenceTestGC(ctx, t))
+		t.Cleanup(func() { stopEngine(ctx, t, upB, tunnelB, b) })
+		require.Equal(t, before, built(b, nonce), "the module's runtime is the one built before the restart")
+
+		addr, err := tunnelB.Address(ctx, "tcp-1234")
+		require.NoError(t, err)
+		other, err := dagger.Connect(ctx, dagger.WithRunnerHost("tcp://"+addr), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
+		require.NoError(t, err)
+		defer other.Close()
+		require.NotEqual(t, before, built(other, rand.Text()), "a changed module has a runtime of its own")
+	})
+
 	t.Run("module core metadata returns survive restart", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		stateKey := "core-metadata-returns-" + rand.Text()

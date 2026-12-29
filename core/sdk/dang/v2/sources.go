@@ -40,11 +40,17 @@ func DeclaresEntrypointSources(ctx context.Context, dir string, dangVersion stri
 		return false, fmt.Errorf("read module entrypoint source: %w", err)
 	}
 	defer staged.release()
-	key := preparedDangKey(staged.dir, staged.version.String())
+	return stagedEntrypointDeclaresSources(ctx, staged.dir)
+}
+
+// stagedEntrypointDeclaresSources is DeclaresEntrypointSources for an
+// entrypoint staged in dir, at the Dang version on ctx.
+func stagedEntrypointDeclaresSources(ctx context.Context, dir string) (bool, error) {
+	key := preparedDangKey(dir, dang.VersionFromContext(ctx).String())
 	if declared, ok := sourcesDeclarations.Get(key); ok {
 		return declared, nil
 	}
-	declared, err := declaresEntrypointMember(ctx, staged.dir, EntrypointSourcesMember)
+	declared, err := declaresEntrypointMember(ctx, dir, EntrypointSourcesMember)
 	// A negative scan may be a parse failure; let the next load retry it.
 	if declared {
 		sourcesDeclarations.Add(key, true)

@@ -442,6 +442,21 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Args(
 				dagql.Arg("platform").Doc(`The platform of the engine whose calls start from it, when not this engine's, such as an engine image's of another platform.`),
 			),
+
+		// Selected on the implementation-scoped module, so a module's calls
+		// share the container across sessions. It outlives them as the
+		// runtime a module SDK builds does.
+		dagql.NodeFuncWithDynamicInputs("_entrypointRuntime", s.moduleEntrypointRuntime, s.moduleEntrypointRuntimeInputs).
+			WithInput(core.EngineDefaultPlatformImplicitInput).
+			IsPersistable().
+			Doc(`The container every call of the module runs its process in, with the module installed, built, when its entrypoint declares one.`).
+			Args(
+				// Set by core.ModuleEntrypointRuntime alone, which selects the
+				// field on this very module's implementation, for a call whose
+				// entrypoint declares and takes the runtime: nothing here
+				// checks that again.
+				dagql.Arg("module").Volatile().Internal().Doc(`The module as loaded, which the entrypoint runs as. The receiver can be the same implementation loaded under another name, by another client. What the two can differ in that the container can depend on is in the call's key.`),
+			),
 	}.Install(dag)
 
 	dagql.Fields[*core.CurrentModule]{
@@ -3457,6 +3472,66 @@ func (s *moduleSchema) moduleRuntimeImage(
 		return none, err
 	}
 	return dagql.NonNull(image), nil
+}
+
+type moduleEntrypointRuntimeArgs struct {
+	// Module is required (see load), but optional to dagql, which rebuilds a
+	// call's arguments from a frame that holds no volatile one.
+	Module dagql.Optional[core.ModuleID]
+}
+
+func (args moduleEntrypointRuntimeArgs) load(ctx context.Context) (inst dagql.ObjectResult[*core.Module], _ error) {
+	if !args.Module.Valid {
+		return inst, errors.New("a module's entrypoint runtime is built only for a call of the module")
+	}
+	dag, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get dag server: %w", err)
+	}
+	if inst, err = args.Module.Value.Load(ctx, dag); err != nil {
+		return inst, fmt.Errorf("failed to load module for its entrypoint runtime: %w", err)
+	}
+	return inst, nil
+}
+
+func (s *moduleSchema) moduleEntrypointRuntimeInputs(
+	ctx context.Context,
+	_ dagql.ObjectResult[*core.Module],
+	args moduleEntrypointRuntimeArgs,
+	req *dagql.CallRequest,
+) error {
+	mod, err := args.load(ctx)
+	if err != nil {
+		return err
+	}
+	return core.SetEntrypointRuntimeInputs(ctx, mod.Self(), req)
+}
+
+func (s *moduleSchema) moduleEntrypointRuntime(
+	ctx context.Context,
+	_ dagql.ObjectResult[*core.Module],
+	args moduleEntrypointRuntimeArgs,
+) (inst dagql.ObjectResult[*core.Container], _ error) {
+	mod, err := args.load(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if !mod.Self().Source.Valid {
+		return inst, fmt.Errorf("module %q has no source", mod.Self().Name())
+	}
+	src := mod.Self().Source.Value.Self()
+	prebuilder, ok := modulePrebuilder(src)
+	if !ok {
+		return inst, fmt.Errorf("module %q has no entrypoint that declares a runtime", src.ModuleName)
+	}
+	inst, declared, err := prebuilder.RuntimeContainer(ctx, mod)
+	if err != nil {
+		return inst, err
+	}
+	if !declared {
+		return inst, fmt.Errorf("module %q has no entrypoint that declares a runtime", src.ModuleName)
+	}
+	return inst, nil
 }
 
 // modulePrebuilder is src's SDK runtime, when it declares a file that every

@@ -379,7 +379,9 @@ When the producer's session begins closing (its scope authority raises
 takes no more joins, and the work that needs the session's client stops: the
 runtime of a module function, whichever it is (a container's exec or a Dang
 evaluation), runs under a context that `ModuleFunction.Call` derives with
-`engine.StopWhenSessionCloses`, which cancels it. Callers that joined before keep
+`engine.StopWhenSessionCloses`, which cancels it. The build of a module
+entrypoint's runtime container (`EvalEntrypointRuntime`), which the module's
+calls in every session share, stops the same way. Callers that joined before keep
 waiting. If the run then succeeds they get its result. If it fails, they make the
 call themselves, and the release counts as `producer_closed`.
 

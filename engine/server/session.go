@@ -325,8 +325,11 @@ type workspaceLockState struct {
 	lockPath string
 	lock     *workspace.Lock
 	delta    *workspace.Lock
-	loaded   bool
-	dirty    bool
+	// readDigest is the digest of the lock as it was read, without the lookups
+	// staged since.
+	readDigest string
+	loaded     bool
+	dirty      bool
 }
 
 // daggerSessionState is the lifecycle state of a session. It is intentionally
@@ -3812,6 +3815,40 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 	return cloned, true, nil
 }
 
+func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (string, error) {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	sess := client.daggerSession
+	// Nothing is staged in a remote workspace's lock.
+	lock, ok, err := sess.remoteWorkspaceLock(ctx, client.workspace)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return lock.Digest()
+	}
+
+	ws, key, lockPath, ok, err := srv.currentWorkspaceLockBinding(client)
+	if err != nil || !ok {
+		return "", err
+	}
+	sess.lockFileMu.RLock()
+	state, ok := sess.lockFiles[key]
+	loaded := ok && state.loaded
+	sess.lockFileMu.RUnlock()
+	if !loaded {
+		sess.lockFileMu.Lock()
+		state, err = srv.loadWorkspaceLockStateLocked(ctx, client, ws, key, lockPath)
+		sess.lockFileMu.Unlock()
+		if err != nil {
+			return "", err
+		}
+	}
+	return state.readDigest, nil
+}
+
 func (srv *Server) SetCurrentWorkspaceLookup(
 	ctx context.Context,
 	namespace string,
@@ -3888,13 +3925,18 @@ func (srv *Server) loadWorkspaceLockStateLocked(
 	if err != nil {
 		return nil, err
 	}
+	readDigest, err := lock.Digest()
+	if err != nil {
+		return nil, err
+	}
 
 	state := &workspaceLockState{
-		ws:       ws.Clone(),
-		lockPath: lockPath,
-		lock:     lock,
-		delta:    workspace.NewLock(),
-		loaded:   true,
+		ws:         ws.Clone(),
+		lockPath:   lockPath,
+		lock:       lock,
+		delta:      workspace.NewLock(),
+		readDigest: readDigest,
+		loaded:     true,
 	}
 	sess.lockFiles[key] = state
 	return state, nil
