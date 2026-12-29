@@ -53,6 +53,7 @@ func (r EngineDev) MarshalJSON() ([]byte, error) {
 		EnvVariables       []string
 		ServiceBindings    []serviceBinding
 		ImageEntries       bool
+		LegacyEntries      bool
 		ClientDockerConfig *dagger.Secret
 		GoSDK              *dagger.Directory
 		VCSCommit          string
@@ -65,6 +66,7 @@ func (r EngineDev) MarshalJSON() ([]byte, error) {
 	concrete.EnvVariables = r.EnvVariables
 	concrete.ServiceBindings = r.ServiceBindings
 	concrete.ImageEntries = r.ImageEntries
+	concrete.LegacyEntries = r.LegacyEntries
 	concrete.ClientDockerConfig = r.ClientDockerConfig
 	concrete.GoSDK = r.GoSDK
 	concrete.VCSCommit = r.VCSCommit
@@ -81,6 +83,7 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 		EnvVariables       []string
 		ServiceBindings    []serviceBinding
 		ImageEntries       bool
+		LegacyEntries      bool
 		ClientDockerConfig *dagger.Secret
 		GoSDK              *dagger.Directory
 		VCSCommit          string
@@ -97,6 +100,7 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 	r.EnvVariables = concrete.EnvVariables
 	r.ServiceBindings = concrete.ServiceBindings
 	r.ImageEntries = concrete.ImageEntries
+	r.LegacyEntries = concrete.LegacyEntries
 	r.ClientDockerConfig = concrete.ClientDockerConfig
 	r.GoSDK = concrete.GoSDK
 	r.VCSCommit = concrete.VCSCommit
