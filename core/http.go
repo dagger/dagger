@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -234,6 +235,14 @@ func (*HTTPState) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 	return state, nil
 }
 
+// HTTPURLHasCredentials reports whether a request for rawURL carries
+// credentials from the URL itself: net/http sends its userinfo as basic auth.
+// A URL that doesn't parse counts, as nothing shows that it has none.
+func HTTPURLHasCredentials(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	return err != nil || parsed.User != nil
+}
+
 func (state *HTTPState) Resolve(
 	ctx context.Context,
 	query *Query,
@@ -243,17 +252,6 @@ func (state *HTTPState) Resolve(
 ) (_ *HTTPFetchResult, rerr error) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-
-	// Encapsulated like the resolver's "pulling" span: hidden unless it
-	// fails, surfacing as a labeled progress row only when bytes actually
-	// move (a 304 revalidation emits no progress).
-	span, ctx := tracing.StartSpan(ctx, "fetching "+state.URL, telemetry.Encapsulated(), telemetry.Encapsulate())
-	ctx, input := enginetelemetry.StartWorkloadInput(ctx, enginetelemetry.WorkloadTransferHTTP)
-	var identity string
-	defer func() {
-		input.End(identity, rerr)
-		tracing.FinishWithError(span, rerr)
-	}()
 
 	expectedChecksum, err := parseOptionalChecksum(checksum)
 	if err != nil {
@@ -267,6 +265,24 @@ func (state *HTTPState) Resolve(
 		}
 		state.snapshot = snapshot
 	}
+
+	// The stored body is the one the checksum names: there is nothing to ask
+	// the origin, and nothing is fetched. Credentials in the URL are still the
+	// origin's to accept.
+	if expectedChecksum != "" && state.snapshot != nil && state.ContentDigest == expectedChecksum && !HTTPURLHasCredentials(state.URL) {
+		return state.fileResult(ctx, query, name, permissions)
+	}
+
+	// Encapsulated like the resolver's "pulling" span: hidden unless it
+	// fails, surfacing as a labeled progress row only when bytes actually
+	// move (a 304 revalidation emits no progress).
+	span, ctx := tracing.StartSpan(ctx, "fetching "+state.URL, telemetry.Encapsulated(), telemetry.Encapsulate())
+	ctx, input := enginetelemetry.StartWorkloadInput(ctx, enginetelemetry.WorkloadTransferHTTP)
+	var identity string
+	defer func() {
+		input.End(identity, rerr)
+		tracing.FinishWithError(span, rerr)
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, state.URL, nil)
 	if err != nil {
@@ -341,6 +357,9 @@ func (state *HTTPState) Resolve(
 		state.snapshot = newCanonical
 		state.snapshotID = newCanonical.SnapshotID()
 		state.ContentDigest = newDigest
+		// A state imported from another engine has a body of its own from here
+		// on, which pinHTTPBody hands to the files made from it.
+		state.foreignUninitialized = false
 	} else {
 		_ = newCanonical.Release(context.WithoutCancel(ctx))
 	}

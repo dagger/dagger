@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,6 +338,73 @@ func (HTTPSuite) TestHTTPETag(ctx context.Context, t *testctx.T) {
 	contents, err = cacheF.Contents(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "cache: 1", contents)
+}
+
+// A call that names a checksum is answered from the bytes the engine already
+// holds: later sessions, and the engine after a restart, never ask the origin.
+func (HTTPSuite) TestHTTPChecksumReuse(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	const body = "pinned body\n"
+	var requests atomic.Int64
+	var pruned atomic.Bool
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if pruned.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(origin.Close)
+
+	const hostname = "testhttpchecksumreuse"
+	port := origin.Listener.Addr().(*net.TCPAddr).Port
+	source := core.NewQuery(c).Host().Service([]core.PortForward{{Backend: port, Frontend: port}}).WithHostname(hostname)
+	url := fmt.Sprintf("http://%s:%d/pinned", hostname, port)
+	opts := core.HTTPOpts{Checksum: digest.FromString(body).String()}
+
+	stateKey := "http-checksum-reuse-" + rand.Text()
+	startEngine := func() (*core.Service, *core.HostTunnel, string) {
+		ctr := devEngineContainerWithStateKey(c, stateKey, func(ctr *core.Container) *core.Container {
+			return ctr.WithServiceBinding(hostname, source)
+		})
+		engineSvc := devEngineContainerAsService(ctr)
+		tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), engineSvc, 0, "tcp")
+		require.NoError(t, err)
+		return engineSvc, tunnel, endpoint
+	}
+	stopEngine := func(engineSvc *core.Service, tunnel *core.HostTunnel) {
+		_, err := engineSvc.Stop(ctx)
+		require.NoError(t, err)
+		require.NoError(t, tunnel.Stop(ctx))
+	}
+	fetchInNewSession := func(endpoint string) {
+		t.Helper()
+		session, err := dagger.Connect(ctx,
+			dagger.WithRunnerHost(endpoint),
+			dagger.WithLogOutput(testutil.ClientLogOutput(t)),
+		)
+		require.NoError(t, err)
+		defer session.Close()
+		contents, err := core.NewQuery(session).HTTP(url, opts).Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, body, contents)
+	}
+
+	engineSvc, tunnel, endpoint := startEngine()
+	fetchInNewSession(endpoint)
+	require.EqualValues(t, 1, requests.Load())
+
+	pruned.Store(true)
+	fetchInNewSession(endpoint)
+	require.EqualValues(t, 1, requests.Load(), "a later session asked the origin")
+
+	stopEngine(engineSvc, tunnel)
+	engineSvc, tunnel, endpoint = startEngine()
+	t.Cleanup(func() { stopEngine(engineSvc, tunnel) })
+	fetchInNewSession(endpoint)
+	require.EqualValues(t, 1, requests.Load(), "the restarted engine asked the origin")
 }
 
 func (HTTPSuite) TestHTTPServiceStableDigest(ctx context.Context, t *testctx.T) {

@@ -247,6 +247,13 @@ var persistedDirectoryLazyVisitors = map[string]persistedLazyVisitor{
 		return nil
 	}),
 
+	persistedDirectoryLazyKindGitSparseFiles: persistedLazyStructVisitor(func(p *persistedDirectoryGitSparseFilesLazy, w *persistedRefWalker) error {
+		if err := p.validate(); err != nil {
+			return err
+		}
+		return w.child("repoResultID", &p.RepoResultID)
+	}),
+
 	persistedDirectoryLazyKindGitCleaned: persistedLazyStructVisitor(func(p *persistedDirectoryGitCleanedLazy, w *persistedRefWalker) error {
 		if err := p.validate(); err != nil {
 			return err
