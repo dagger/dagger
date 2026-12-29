@@ -18,7 +18,7 @@ const (
 
 // NamespaceJob represents a job to be executed in a specific namespace context
 type NamespaceJob struct {
-	PID        int                    // PID whose namespaces to enter
+	Container  string                 // Container whose namespaces to enter
 	Namespaces []specs.LinuxNamespace // Namespaces to enter (e.g., network, mount, etc.)
 	Fn         func() error           // Function to execute
 	ResultCh   chan error             // Channel to send result back
@@ -40,15 +40,15 @@ func GetGlobalNamespaceWorkerPool() *GlobalNamespaceWorkerPool {
 	panic("implemented only on linux")
 }
 
-func (gwp *GlobalNamespaceWorkerPool) Start() error {
+func (gwp *GlobalNamespaceWorkerPool) Start() {
 	panic("implemented only on linux")
 }
 
-func (gwp *GlobalNamespaceWorkerPool) Stop() error {
+func (gwp *GlobalNamespaceWorkerPool) Stop() {
 	panic("implemented only on linux")
 }
 
-func (gwp *GlobalNamespaceWorkerPool) RunInNamespaces(ctx context.Context, pid int, namespaces []specs.LinuxNamespace, fn func() error) error {
+func (gwp *GlobalNamespaceWorkerPool) RunInNamespaces(ctx context.Context, containerID string, namespaces []specs.LinuxNamespace, fn func() error) error {
 	panic("implemented only on linux")
 }
 
@@ -62,9 +62,8 @@ func runInNetNS[T any](
 
 // ShutdownGlobalNamespaceWorkerPool gracefully shuts down the global namespace worker pool
 // This should be called during application shutdown
-func ShutdownGlobalNamespaceWorkerPool() error {
+func ShutdownGlobalNamespaceWorkerPool() {
 	// No-op on non-Linux platforms
-	return nil
 }
 
 // getContainerPID retrieves the PID of a container using libcontainer

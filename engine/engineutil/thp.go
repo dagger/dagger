@@ -1,10 +1,7 @@
 package engineutil
 
 import (
-	"errors"
 	"sync"
-
-	"golang.org/x/sys/unix"
 )
 
 // Transparent huge pages per exec.
@@ -19,8 +16,6 @@ import (
 // runtime starts, under a lock, and puts its own mode back once the runtime
 // has started. Kernels before 6.18 don't have the mode; there nothing is
 // changed.
-
-const prTHPDisableExceptAdvised = 1 << 1
 
 var thpLaunch struct {
 	sync.Mutex
@@ -43,7 +38,7 @@ func startWithTHP(hugePages bool, started chan<- int, start func(started chan<- 
 	l := &thpLaunch
 	l.Lock()
 	l.once.Do(func() {
-		own, err := unix.PrctlRetInt(unix.PR_GET_THP_DISABLE, 0, 0, 0, 0)
+		own, err := getTHPMode()
 		if err != nil {
 			return
 		}
@@ -84,17 +79,4 @@ func startWithTHP(hugePages bool, started chan<- int, start func(started chan<- 
 	err := start(runtimeStarted)
 	release()
 	return err
-}
-
-// setTHPMode sets the engine's mode, as PR_GET_THP_DISABLE reads it.
-func setTHPMode(mode int) error {
-	switch mode {
-	case 0:
-		return unix.Prctl(unix.PR_SET_THP_DISABLE, 0, 0, 0, 0)
-	case 1:
-		return unix.Prctl(unix.PR_SET_THP_DISABLE, 1, 0, 0, 0)
-	case 3:
-		return unix.Prctl(unix.PR_SET_THP_DISABLE, 1, prTHPDisableExceptAdvised, 0, 0)
-	}
-	return errors.New("unknown transparent huge page mode")
 }

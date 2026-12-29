@@ -212,7 +212,7 @@ func (v containerSelectionTargets) Open(name string, parent *os.Root) (*os.File,
 	if err != nil {
 		return nil, err
 	}
-	return stub.root.OpenFile(".", unix.O_PATH|unix.O_NOFOLLOW, 0)
+	return openSelectionPath(stub.root, ".")
 }
 
 func (containerSelectionTargets) Children(_ string, names []string) ([]string, error) {
@@ -239,7 +239,7 @@ func (s *containerSelectionSource) opaqueMountRoot(mnt *containerSelectionMount)
 		}
 		mnt.backing = backing
 	}
-	return mnt.backing.root.OpenFile(mnt.backing.path, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	return openSelectionPath(mnt.backing.root, mnt.backing.path)
 }
 
 func selectionPathUnder(name, parent string) bool {
@@ -274,7 +274,7 @@ func (s *containerSelectionSource) open(name string, parent *os.Root, selected *
 	var f *os.File
 	var err error
 	if parent != nil && name != selected.target {
-		f, err = parent.OpenFile(filepath.Base(name), unix.O_PATH|unix.O_NOFOLLOW, 0)
+		f, err = openSelectionPath(parent, filepath.Base(name))
 	} else {
 		backing, loadErr := selected.get()
 		if loadErr != nil {
@@ -284,7 +284,7 @@ func (s *containerSelectionSource) open(name string, parent *os.Root, selected *
 		if relErr != nil {
 			return nil, relErr
 		}
-		f, err = backing.root.OpenFile(filepath.Join(backing.path, rel), unix.O_PATH|unix.O_NOFOLLOW, 0)
+		f, err = openSelectionPath(backing.root, filepath.Join(backing.path, rel))
 	}
 	if !errors.Is(err, os.ErrNotExist) || !s.hasChildren(name) {
 		return f, err
@@ -293,7 +293,7 @@ func (s *containerSelectionSource) open(name string, parent *os.Root, selected *
 	if err != nil {
 		return nil, err
 	}
-	return stub.root.OpenFile(".", unix.O_PATH|unix.O_NOFOLLOW, 0)
+	return openSelectionPath(stub.root, ".")
 }
 
 func (s *containerSelectionSource) hasChildren(name string) bool {

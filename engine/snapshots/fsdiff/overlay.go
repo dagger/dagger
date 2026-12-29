@@ -50,3 +50,24 @@ func VolatileIncompatDirs(mounts []mount.Mount) []string {
 	}
 	return out
 }
+
+// LayerDelta is what separates two overlay snapshots of one lineage: the
+// layers each has above the layers they share, bottom first. Every
+// difference between the two trees is recorded in those layers: on top of
+// the same shared layers, a path can only differ where one side's own
+// layers hold an entry for it.
+type LayerDelta struct {
+	// Lower are the layers only the lower snapshot has.
+	Lower []string
+	// Upper are the layers only the upper snapshot has.
+	Upper []string
+	// Same reports that both snapshots have exactly the same layers: their
+	// trees are identical.
+	Same bool
+}
+
+// Empty reports whether there is nothing to go by: no layers to walk, nor
+// the knowledge that there are none because both sides are the same.
+func (d *LayerDelta) Empty() bool {
+	return d == nil || !d.Same && len(d.Lower) == 0 && len(d.Upper) == 0
+}
