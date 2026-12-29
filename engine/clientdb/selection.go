@@ -385,6 +385,15 @@ func newSpanTopologyCache() *spanTopologyCache {
 	return &spanTopologyCache{entries: map[spanTopologyKey]*spanTopologyEntry{}}
 }
 
+// release drops every cached topology. A build in flight still completes for
+// the callers already waiting on it.
+func (c *spanTopologyCache) release() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+	c.lru = nil
+}
+
 // touchLocked marks key most recently used, evicting the least recently used
 // keys beyond the bound. An evicted in-flight build still completes for the
 // callers already waiting on it.

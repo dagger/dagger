@@ -244,6 +244,16 @@ func decodeCausalLinkTargets(row Span) []string {
 // and map kept every span ID three times over.
 type logLookup struct {
 	mu sync.RWMutex
+	logIndex
+
+	// memoMu guards attrMemo, which caches attribute classes by their bytes.
+	memoMu   sync.Mutex
+	attrMemo map[string]logAttrClassResult
+}
+
+// logIndex is what a logLookup holds under its lock: what grows with the
+// store's log rows.
+type logIndex struct {
 	// rowsBySpan holds, by interned span, the rows with a valid span ID.
 	rowsBySpan [][]int64
 	// meta holds one logMeta per log row, indexed by row ID - 1, for
@@ -269,20 +279,29 @@ type logLookup struct {
 	// and leaves when the snapshot arrives (spansStored).
 	unplaced  map[uint32]struct{}
 	spanKnown func(spanID string) bool
-
-	// memoMu guards attrMemo, which caches attribute classes by their bytes.
-	memoMu   sync.Mutex
-	attrMemo map[string]logAttrClassResult
 }
 
 func newLogLookup() *logLookup {
-	l := &logLookup{
+	return &logLookup{logIndex: newLogIndex(), attrMemo: make(map[string]logAttrClassResult)}
+}
+
+// release drops everything indexed, leaving an empty index.
+func (l *logLookup) release() {
+	l.mu.Lock()
+	l.logIndex = newLogIndex()
+	l.mu.Unlock()
+	l.memoMu.Lock()
+	clear(l.attrMemo)
+	l.memoMu.Unlock()
+}
+
+func newLogIndex() logIndex {
+	l := logIndex{
 		metaErrs:        make(map[int64]error),
 		traceIndex:      make(map[string]uint32),
 		digests:         idTable{prefix: "xxh3:"},
 		displayByDigest: make(map[uint32][]int64),
 		unplaced:        make(map[uint32]struct{}),
-		attrMemo:        make(map[string]logAttrClassResult),
 	}
 	l.digests.intern("") // 0: no digest
 	return l
@@ -877,7 +896,22 @@ func (s *DB) closeStreams() error {
 	for err := range errs {
 		result = errors.Join(result, err)
 	}
+	s.releaseIndexes()
 	return result
+}
+
+// releaseIndexes drops what the store kept in memory for its readers, which
+// for a large session is most of what the store holds. Every reader has a
+// reference to the store, so a closed store has none left, but something may
+// still reach it: a forwarder reports its high water after it has let go of
+// the store. What stays is what that takes, and what reopening it takes (see
+// position).
+func (s *DB) releaseIndexes() {
+	s.lookup.release()
+	s.logIdx.release()
+	s.callIdx.release()
+	s.archiveIdx.release()
+	s.spanTopos.release()
 }
 
 func storeLimit(limit int64) int {

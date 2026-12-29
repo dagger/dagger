@@ -448,7 +448,9 @@ func (s *spillFile[Row]) readBounds(id int64) (offset, committed int64, ok bool)
 }
 
 func (s *spillFile[Row]) close() error {
-	return errors.Join(s.writer.Flush(), s.file.Close())
+	err := errors.Join(s.writer.Flush(), s.file.Close())
+	s.writer = nil // its buffer is large, and nothing writes any more
+	return err
 }
 
 type frameScanner struct {

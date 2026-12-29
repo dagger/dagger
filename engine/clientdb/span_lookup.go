@@ -24,6 +24,12 @@ type spanLookup struct {
 	// when gen moves. Written under mu; read without it.
 	gen atomic.Uint64
 
+	spanIndex
+}
+
+// spanIndex is what a spanLookup holds, apart from its locks: what grows with
+// the store's spans.
+type spanIndex struct {
 	ids idTable
 	// Interned trace IDs, for firstRow's trace + span key.
 	traceIDs   map[string]uint32
@@ -133,7 +139,19 @@ type causalLinkSet struct {
 }
 
 func newSpanLookup() *spanLookup {
-	return &spanLookup{
+	return &spanLookup{spanIndex: newSpanIndex()}
+}
+
+// release drops everything indexed, leaving an empty index.
+func (l *spanLookup) release() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.spanIndex = newSpanIndex()
+	l.gen.Add(1)
+}
+
+func newSpanIndex() spanIndex {
+	return spanIndex{
 		traceIDs:       make(map[string]uint32),
 		otherFirstRows: make(map[spanTraceKey]int64),
 		extraChildren:  make(map[uint32][]uint32),
