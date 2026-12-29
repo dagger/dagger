@@ -96,17 +96,17 @@ func (q *Queries) ListMirrorTermInputsFor(ctx context.Context, ids []int64) ([]M
 
 // ListMirrorResultCallsFor reads the kept calls of the entries numbered ids.
 func (q *Queries) ListMirrorResultCallsFor(ctx context.Context, ids []int64) ([]MirrorResultCall, error) {
-	return selectFor(ctx, q, `SELECT result_id, request_digest, call FROM result_calls WHERE result_id IN `+inList, jsonArray(ids),
+	return selectFor(ctx, q, `SELECT result_id, request_digest, call, reported FROM result_calls WHERE result_id IN `+inList, jsonArray(ids),
 		func(r *sql.Rows, row *MirrorResultCall) error {
-			return r.Scan(&row.ResultID, &row.RequestDigest, &row.Call)
+			return r.Scan(&row.ResultID, &row.RequestDigest, &row.Call, &row.Reported)
 		})
 }
 
 // ListMirrorResultReadsFor reads the kept read records of the entries numbered ids.
 func (q *Queries) ListMirrorResultReadsFor(ctx context.Context, ids []int64) ([]MirrorResultRead, error) {
-	return selectFor(ctx, q, `SELECT result_id, call_request, read_key, plan_digest, reads FROM result_reads WHERE result_id IN `+inList, jsonArray(ids),
+	return selectFor(ctx, q, `SELECT result_id, inputs, read_key, plan_digest, reads, reported FROM result_reads WHERE result_id IN `+inList, jsonArray(ids),
 		func(r *sql.Rows, row *MirrorResultRead) error {
-			return r.Scan(&row.ResultID, &row.CallRequest, &row.ReadKey, &row.PlanDigest, &row.Reads)
+			return r.Scan(&row.ResultID, &row.Inputs, &row.ReadKey, &row.PlanDigest, &row.Reads, &row.Reported)
 		})
 }
 

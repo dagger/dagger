@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -320,6 +321,49 @@ func TestMergeHeldRootRenewsRetention(t *testing.T) {
 	require.Len(t, reply.Roots, 1)
 	require.Equal(t, pb, reply.Roots[0].Number)
 	require.True(t, reply.Roots[0].Retained)
+}
+
+// Held rows of one recipe land on one entry, which has one holding of the
+// Cloud's: the number of the row the merge notes last, in the order of the
+// bundle's closure, whatever the rows' ordinals. The reply is in that order
+// too.
+func TestMergeHeldRowsOfOneEntryKeepTheLastRowsNumber(t *testing.T) {
+	t.Parallel()
+	ctx, cloud, _, p := storedBundleTestCloud(t, "root")
+	bctx, b, pb := heldTestEngineWithP(t, ctx, cloud, p)
+	heldTestHold(t, ctx, cloud, "cache-b", pb, p, 0)
+	got, err := cloud.StoredBundle(ctx, []uint64{p}, time.Now().Unix(), &HeldBy{Cache: "cache-b"})
+	require.NoError(t, err)
+	bundle := got.Bundle
+	require.Len(t, bundle.Values, 1)
+	require.Len(t, bundle.Roots, 1)
+	first := bundle.Values[0]
+	require.NotEmpty(t, first.Held)
+	// A second held row of the recipe, with a number of its own, that the
+	// bundle's roots name before the first.
+	second := first
+	second.Ordinal = first.Ordinal + 1
+	second.SenderNumber = first.SenderNumber + 1<<20
+	second.Record.ResultID = second.SenderNumber
+	bundle.Values = append(slices.Clone(bundle.Values), second)
+	firstRoot, secondRoot := bundle.Roots[0], bundle.Roots[0]
+	secondRoot.Ordinal = second.Ordinal
+	bundle.Roots = []TransferredRoot{secondRoot, firstRoot}
+
+	reply, err := b.MergeValues(bctx, cloudCacheID, bundle)
+	require.NoError(t, err)
+	require.True(t, reply.Committed)
+	require.Len(t, reply.Values, 2)
+	require.Equal(t, []TransferOrdinal{second.Ordinal, first.Ordinal}, []TransferOrdinal{reply.Values[0].Ordinal, reply.Values[1].Ordinal}, "the reply is in the bundle's order")
+	for _, value := range reply.Values {
+		require.Equal(t, pb, value.Number, "both rows land on the entry the engine has")
+		require.False(t, value.Stored)
+	}
+	b.egraphMu.RLock()
+	defer b.egraphMu.RUnlock()
+	key, holding := b.resultsByID[sharedResultID(pb)].cloudHoldingLocked()
+	require.NotNil(t, holding)
+	require.Equal(t, HolderKey{Cache: cloudCacheID, Number: first.SenderNumber}, key, "the entry's holding names the row noted last")
 }
 
 // A held row holds only where the recipient has its recipe's value: another

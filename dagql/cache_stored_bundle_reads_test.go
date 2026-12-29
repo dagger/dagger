@@ -36,14 +36,18 @@ func storedReadsTestReadReturning(t *testing.T, name string) TransferredRead {
 	return read
 }
 
-// storedReadsTestKeep keeps reads on entry for the calls that made it, or for
-// call, a call that returned it.
-func storedReadsTestKeep(t *testing.T, cloud *Cache, entry *sharedResult, call *keptCall, reads ...TransferredRead) {
+// storedReadsTestKeep keeps reads on entry for the calls that made it, or, if
+// returned, for calls that returned it.
+func storedReadsTestKeep(t *testing.T, cloud *Cache, entry *sharedResult, returned bool, reads ...TransferredRead) {
 	t.Helper()
 	for _, read := range reads {
 		prepared := keptReadsTestPrepared(t, cloud, read)
 		cloud.egraphMu.Lock()
-		kept := cloud.keepReadLocked(entry, call, prepared)
+		keep := cloud.keepReadLocked
+		if returned {
+			keep = cloud.keepReturnedReadLocked
+		}
+		kept := keep(entry, prepared)
 		cloud.egraphMu.Unlock()
 		require.True(t, kept)
 	}
@@ -71,22 +75,9 @@ func storedReadsTestJSON(t *testing.T, reads []TransferredRead) []string {
 	return out
 }
 
-// storedReadsTestOnlyCall is the one call kept on the entry of number.
-func storedReadsTestOnlyCall(t *testing.T, cloud *Cache, number uint64) *keptCall {
-	t.Helper()
-	entry := storedBundleTestEntry(cloud, number)
-	cloud.egraphMu.RLock()
-	defer cloud.egraphMu.RUnlock()
-	require.Len(t, entry.keptCallsLocked(), 1)
-	for _, call := range entry.keptCallsLocked() {
-		return call
-	}
-	return nil
-}
-
 // A stored bundle carries the read records the Cloud keeps of an entry with
-// the entry, and those it keeps of a call that returned an entry with the call,
-// as an engine sent them and in the order an engine's export has: a bundle of
+// the entry, apart those of the calls that made it and of those that returned
+// it, as an engine sent them and in the order an engine's export has: a bundle of
 // records an engine sent is the bundle that engine's export was. A record that
 // can't be read is left out with the others sent, and what the bundle is
 // priced at has no more than they.
@@ -109,21 +100,21 @@ func TestAStoredBundleCarriesTheReadRecordsTheCloudKeeps(t *testing.T) {
 	require.Len(t, built.Bundle.Values, 1)
 	require.Equal(t, storedReadsTestJSON(t, exported.Values[0].Reads), storedReadsTestJSON(t, built.Bundle.Values[0].Reads), "the records the engine sent, in its export's order")
 
-	// A call that returned an entry has the records of its own, which go with
-	// the call and not the entry.
+	// The records of the calls that returned an entry go with the entry, apart
+	// from those of the calls that made it.
 	test := newCallRecordTest(t, ctx, cloud)
 	test.attach(t, ctx, test.span(t, true, 0))
 	// They are kept in the reverse of the order a bundle sends them in.
 	callReads := []TransferredRead{storedReadsTestRead(t, "of the call", 0), storedReadsTestRead(t, "of the call, too", 0), storedReadsTestRead(t, "of the call, as well", 0)}
 	sortTransferredReads(callReads)
 	for i := len(callReads) - 1; i >= 0; i-- {
-		storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, test.number), storedReadsTestOnlyCall(t, cloud, test.number), callReads[i])
+		storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, test.number), true, callReads[i])
 	}
 	builtCall, err := cloud.StoredBundle(ctx, []uint64{test.number}, now, nil)
 	require.NoError(t, err)
 	require.Len(t, builtCall.Bundle.Calls, 1)
-	require.Equal(t, storedReadsTestJSON(t, callReads), storedReadsTestJSON(t, builtCall.Bundle.Calls[0].Reads), "in one order, whatever order they were kept in")
-	require.Empty(t, builtCall.Bundle.Values[0].Reads, "the entry's own calls read nothing: the call's record is the call's")
+	require.Equal(t, storedReadsTestJSON(t, callReads), storedReadsTestJSON(t, builtCall.Bundle.Values[0].ReturnedReads), "in one order, whatever order they were kept in")
+	require.Empty(t, builtCall.Bundle.Values[0].Reads, "the calls that made the entry read nothing")
 
 	// A record that can't be read is left out, with the others.
 	cloud.egraphMu.Lock()
@@ -159,7 +150,7 @@ func TestStoredSizesPriceTheReadRecordsAStoredBundleCarries(t *testing.T) {
 	ctx, cloud, _, number := storedReadsTestCloud(t)
 	now := time.Now().Unix()
 	reads := []TransferredRead{storedReadsTestRead(t, "small", 0), storedReadsTestRead(t, "wide", 7), storedReadsTestReadReturning(t, "returns")}
-	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, number), nil, reads...)
+	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, number), false, reads...)
 
 	built, err := cloud.StoredBundle(ctx, []uint64{number}, now, nil)
 	require.NoError(t, err)
@@ -200,41 +191,45 @@ func TestStoredSizesPriceTheReadRecordsAStoredBundleCarries(t *testing.T) {
 	}
 	require.Greater(t, want[0].Bytes, wire, "the bundle carries the records")
 
-	// A call's records are priced with the call, as the split of a message
-	// counts it.
+	// So are the records of the calls that returned an entry, which are a list
+	// of the entry's value of their own.
 	test := newCallRecordTest(t, ctx, cloud)
 	test.attach(t, ctx, test.span(t, true, 0))
-	call := storedReadsTestOnlyCall(t, cloud, test.number)
-	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, test.number), call, reads...)
+	called := storedBundleTestEntry(cloud, test.number)
+	storedReadsTestKeep(t, cloud, called, true, reads...)
 	builtCall, err := cloud.StoredBundle(ctx, []uint64{test.number}, now, nil)
 	require.NoError(t, err)
-	require.Len(t, builtCall.Bundle.Calls, 1)
-	sent := builtCall.Bundle.Calls[0]
-	require.Len(t, sent.Reads, 3)
-	withCall, err := json.Marshal(sent)
+	returned := builtCall.Bundle.Values[0]
+	require.Len(t, returned.ReturnedReads, 3)
+	with, err = json.Marshal(returned)
 	require.NoError(t, err)
-	sent.Reads = nil
-	withoutCall, err := json.Marshal(sent)
+	returned.ReturnedReads = nil
+	without, err = json.Marshal(returned)
 	require.NoError(t, err)
 	cloud.egraphMu.RLock()
-	callReads := call.reads
+	priced := storedReturnedReadsSize(called)
 	cloud.egraphMu.RUnlock()
-	require.Equal(t, int64(len(withCall)-len(withoutCall)), storedReadsSize(callReads), "a call's list of records")
-	lower, err := cloud.StoredLowerPart(ctx, test.number, now, nil, 1<<30)
+	require.Equal(t, int64(len(with)-len(without)), priced, "a value's list of returned records")
+	want = storedSizesTestMeasure(t, builtCall.Bundle)
+	sizes, err := cloud.StoredSizes(ctx, []uint64{test.number}, now, nil)
 	require.NoError(t, err)
-	require.InDelta(t, len(withCall), lower.CallBytes, 12, "the call and its records, with the digits of the rows it names")
-	require.Greater(t, lower.CallBytes-int64(len(withoutCall)), wire)
+	storedSizesTestClose(t, want, sizes)
+	alone, err := cloud.StoredSizesAlone(ctx, []uint64{test.number}, now, nil)
+	require.NoError(t, err)
+	storedSizesTestClose(t, want, alone)
 }
 
-// A row the recipient holds goes as a held row, which carries no records: an
-// engine that holds an entry keeps the records it was taught, and is not
-// taught them again. The same entry goes with its records to a recipient that
-// doesn't hold it, and the prices say the same.
-func TestAStoredBundleDoesNotTeachAHeldRowItsReadsAgain(t *testing.T) {
+// A row the recipient holds goes as a held row, which carries no records of the
+// calls that made it: an engine that holds an entry keeps the records it was
+// taught, and is not taught them again. The same entry goes with its records to
+// a recipient that doesn't hold it, and the prices say the same. The records of
+// the calls that returned the entry change while its record doesn't, so a held
+// row carries them.
+func TestAHeldRowCarriesOnlyTheReturnedReads(t *testing.T) {
 	t.Parallel()
 	ctx, cloud, h, number := storedReadsTestCloud(t)
 	now := time.Now().Unix()
-	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, number), nil, storedReadsTestRead(t, "one", 0), storedReadsTestRead(t, "two", 3))
+	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, number), false, storedReadsTestRead(t, "one", 0), storedReadsTestRead(t, "two", 3))
 
 	full, err := cloud.StoredBundle(ctx, []uint64{number}, now, &HeldBy{Cache: "someone else"})
 	require.NoError(t, err)
@@ -279,55 +274,55 @@ func TestAStoredBundleDoesNotTeachAHeldRowItsReadsAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, reply.Stale)
 	require.Equal(t, 1, count(), "its record is not taught again")
+
+	// A record a call that returned the entry reports after that reaches the
+	// engine with the held row, as a term the engine sends nowhere.
+	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, number), true, storedReadsTestRead(t, "returned", 0))
+	later, err := cloud.StoredBundle(ctx, []uint64{number}, now, holds)
+	require.NoError(t, err)
+	require.Len(t, later.Bundle.Values[0].ReturnedReads, 1)
+	sizes, err = cloud.StoredSizes(ctx, []uint64{number}, now, holds)
+	require.NoError(t, err)
+	storedSizesTestClose(t, storedSizesTestMeasure(t, later.Bundle), sizes)
+	raw, err = json.Marshal(later.Bundle)
+	require.NoError(t, err)
+	var laterSent ValueBundle
+	require.NoError(t, json.Unmarshal(raw, &laterSent))
+	reply, err = b.MergeValues(bctx, cloudCacheID, laterSent)
+	require.NoError(t, err)
+	require.Empty(t, reply.Stale)
+	b.egraphMu.RLock()
+	defer b.egraphMu.RUnlock()
+	terms := b.readTermsForDigestsLocked(h.base, h.plan.Digest, []string{h.inputDigest}, []string{readTransferAnswer("returned")})
+	require.Len(t, terms, 1)
+	require.False(t, terms[0].ownCall)
 }
 
-// Two functions that return one entry each keep their own records: the
-// records of the function that made the entry go with the entry, and those of
-// each function that returned it with its call, so a bundle for the calls of
-// one function carries nothing of the other's reads, and an engine that lands
-// the bundles of both answers each function's calls by its own.
+// An entry carries the records of the function that made it and, apart, those
+// of each function that returned it: the engine that is sent them answers each
+// function's calls by its own, and sends on only the maker's.
 func TestTwoFunctionsReturningTheSameContainerKeepSeparateReads(t *testing.T) {
 	t.Parallel()
 	ctx, cloud := storedPersistenceTestCloud(t, filepath.Join(t.TempDir(), "cloud.db"))
 	t.Cleanup(func() { require.NoError(t, cloud.CloseDiscardingPersistence()) })
 	a := newCallRecordTestOf(t, ctx, cloud, callRecordTestFrame("outer-a"))
-	b := newCallRecordTestOf(t, ctx, cloud, callRecordTestFrame("outer-b"))
-	require.Equal(t, a.number, b.number, "both calls return the one Cloud entry")
 	a.attach(t, ctx, a.span(t, true, 0))
-	_, err := cloud.AttachRemoteHolding(ctx, HolderKey{Cache: "cache-b", Number: uint64(b.inner.cacheSharedResult().id)}, b.span(t, true, 0))
-	require.NoError(t, err)
-	requestA, err := a.frame.deriveRecipeDigest(a.producer)
-	require.NoError(t, err)
-	requestB, err := b.frame.deriveRecipeDigest(b.producer)
-	require.NoError(t, err)
 
 	entry := storedBundleTestEntry(cloud, a.number)
-	cloud.egraphMu.RLock()
-	callA, callB := entry.keptCallsLocked()[requestA], entry.keptCallsLocked()[requestB]
-	cloud.egraphMu.RUnlock()
-	require.NotNil(t, callA)
-	require.NotNil(t, callB)
 	made, readA, readB := storedReadsTestRead(t, "of the function that made it", 0), storedReadsTestRead(t, "of a", 0), storedReadsTestRead(t, "of b", 0)
-	storedReadsTestKeep(t, cloud, entry, nil, made)
-	storedReadsTestKeep(t, cloud, entry, callA, readA)
-	storedReadsTestKeep(t, cloud, entry, callB, readB)
+	storedReadsTestKeep(t, cloud, entry, false, made)
+	storedReadsTestKeep(t, cloud, entry, true, readA, readB)
 
-	only := func(request digest.Digest) *HeldBy {
-		return &HeldBy{Calls: func(r digest.Digest) bool { return r == request }}
-	}
-	fileA := unchangedRowsTestBuild(t, ctx, cloud, only(requestA), a.number)
-	fileB := unchangedRowsTestBuild(t, ctx, cloud, only(requestB), a.number)
-	require.Len(t, fileA.Calls, 1)
-	require.Len(t, fileB.Calls, 1)
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{readA}), storedReadsTestJSON(t, fileA.Calls[0].Reads))
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{readB}), storedReadsTestJSON(t, fileB.Calls[0].Reads))
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{made}), storedReadsTestJSON(t, fileA.Values[0].Reads))
-	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{made}), storedReadsTestJSON(t, fileB.Values[0].Reads))
+	file := unchangedRowsTestBuild(t, ctx, cloud, &HeldBy{}, a.number)
+	returned := []TransferredRead{readA, readB}
+	sortTransferredReads(returned)
+	require.Equal(t, storedReadsTestJSON(t, returned), storedReadsTestJSON(t, file.Values[0].ReturnedReads))
+	require.Equal(t, storedReadsTestJSON(t, []TransferredRead{made}), storedReadsTestJSON(t, file.Values[0].Reads))
 
 	engineCtx, engine, _ := transferTestCache(t)
-	unchangedRowsTestLand(t, engineCtx, engine, fileA)
-	second := unchangedRowsTestLand(t, engineCtx, engine, fileB)
-	require.Equal(t, 1, second.Rows.Unchanged, "the second file's record is the one the engine merged, and its call still brings its records")
+	unchangedRowsTestLand(t, engineCtx, engine, file)
+	second := unchangedRowsTestLand(t, engineCtx, engine, file)
+	require.Equal(t, 1, second.Rows.Unchanged)
 	h := newReadTransferTest(t)
 	var target sharedResultID
 	for answer, own := range map[string]bool{"of the function that made it": true, "of a": false, "of b": false} {
@@ -359,12 +354,12 @@ func TestTheReadsOfAnEngineReachAnotherEngineThroughARestartedCloud(t *testing.T
 	ctx, cloud := storedPersistenceTestCloud(t, path)
 	number := keptReadsTestMerge(t, ctx, cloud, exported)
 
-	// The Cloud keeps, for a call that returned another entry, the records of
-	// what the call read.
+	// The Cloud keeps, on an entry that a call returned, the records of what
+	// the call read.
 	test := newCallRecordTest(t, ctx, cloud)
 	test.attach(t, ctx, test.span(t, true, 0))
 	callReads := []TransferredRead{storedReadsTestRead(t, "of the call", 0), storedReadsTestReadReturning(t, "of the call, returning")}
-	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, test.number), storedReadsTestOnlyCall(t, cloud, test.number), callReads...)
+	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, test.number), true, callReads...)
 	require.NoError(t, cloud.Close(ctx))
 
 	ctx, cloud = storedPersistenceTestCloud(t, path)
@@ -372,7 +367,11 @@ func TestTheReadsOfAnEngineReachAnotherEngineThroughARestartedCloud(t *testing.T
 	built, err := cloud.StoredBundle(ctx, []uint64{number, test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
 	require.Len(t, built.Bundle.Calls, 1)
-	require.Len(t, built.Bundle.Calls[0].Reads, 2)
+	returnedBy := 0
+	for _, value := range built.Bundle.Values {
+		returnedBy += len(value.ReturnedReads)
+	}
+	require.Equal(t, 2, returnedBy)
 
 	raw, err := json.Marshal(built.Bundle)
 	require.NoError(t, err)
@@ -434,7 +433,7 @@ func TestAStoredBundleDecompressesAPlanOnce(t *testing.T) {
 	t.Parallel()
 	_, cloud, _, number := storedReadsTestCloud(t)
 	reads := []TransferredRead{storedReadsTestRead(t, "one", 0), storedReadsTestRead(t, "two", 0)}
-	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, number), nil, reads...)
+	storedReadsTestKeep(t, cloud, storedBundleTestEntry(cloud, number), false, reads...)
 	require.Len(t, keptReadsTestPlanRefs(cloud), 1, "the two records read by one plan")
 
 	cloud.egraphMu.RLock()

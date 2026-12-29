@@ -147,23 +147,30 @@ func TestCallRecordOutlivesItsEngine(t *testing.T) {
 	require.True(t, test.freshHits(t, built.Bundle))
 }
 
-// The call is saved with the Cloud's pool and sent after a restore.
+// The call is saved with the Cloud's pool and sent after a restore, as it was
+// sent before.
 func TestCallRecordSurvivesARestore(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cloud.db")
 	ctx, cloud := storedPersistenceTestCloud(t, path)
-	test := newCallRecordTest(t, ctx, cloud)
+	frame := callRecordTestFrame("outer")
+	frame.ExtraDigests = []call.ExtraDigest{{Digest: digest.FromString("outer content"), Label: call.ExtraDigestLabelContent}}
+	test := newCallRecordTestOf(t, ctx, cloud, frame)
 	test.attach(t, ctx, test.span(t, true, 0))
 	stored, _, err := cloud.SetStoredPart(ctx, test.number, storedBenchPart(1), 0)
 	require.NoError(t, err)
 	require.True(t, stored)
+	before, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
+	require.NoError(t, err)
+	require.Len(t, before.Bundle.Calls, 1)
+	require.Equal(t, frame.ExtraDigests, before.Bundle.Calls[0].Extras)
 	require.NoError(t, cloud.Close(ctx))
 
 	ctx, cloud = storedPersistenceTestCloud(t, path)
 	defer func() { require.NoError(t, cloud.Close(ctx)) }()
 	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
+	require.Equal(t, before.Bundle.Calls, built.Bundle.Calls)
 	test.cloud = cloud
 	require.True(t, test.freshHits(t, built.Bundle))
 }
@@ -277,12 +284,14 @@ func TestCallRecordKeyedToItsClientIsNotKept(t *testing.T) {
 	ctx, cloud := storedPartTestCache(t, WithBlobStore())
 	test := newCallRecordTestOf(t, ctx, cloud, perClientTestFrame("a"))
 	expires := time.Now().Add(time.Hour).Unix()
-	test.attach(t, ctx, test.span(t, true, expires))
+	desc := test.span(t, true, expires)
+	desc.Reads, _ = callReadsTestRecord(t, "answer")
+	test.attach(t, ctx, desc)
 	require.Zero(t, keptCallCount(cloud, test.number))
+	require.Empty(t, keptReadsTestState(t, cloud), "nor what it read")
 	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
 	require.Empty(t, built.Bundle.Calls)
-	require.Zero(t, built.UnsendableCalls)
 	require.Empty(t, built.Partial)
 	var got int64
 	for _, value := range built.Bundle.Values {
@@ -291,39 +300,6 @@ func TestCallRecordKeyedToItsClientIsNotKept(t *testing.T) {
 		}
 	}
 	require.Equal(t, expires, got)
-}
-
-// A store saved while the Cloud still kept calls keyed to their client is
-// restored without them.
-func TestCallRecordKeyedToItsClientIsDroppedOnRestore(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "cloud.db")
-	ctx, cloud := storedPersistenceTestCloud(t, path)
-	test := newCallRecordTestOf(t, ctx, cloud, perClientTestFrame("a"))
-	stored, _, err := cloud.SetStoredPart(ctx, test.number, storedBenchPart(1), 0)
-	require.NoError(t, err)
-	require.True(t, stored)
-	require.NoError(t, cloud.Close(ctx))
-
-	// The row such a Cloud saved.
-	request, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	pb, err := test.frame.callPB(test.producer)
-	require.NoError(t, err)
-	encoded, err := pb.Encode()
-	require.NoError(t, err)
-	db, _, err := prepareCacheDBs(ctx, path, true)
-	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, `INSERT INTO result_calls (result_id, request_digest, call) VALUES (?, ?, ?)`, test.number, request.String(), encoded)
-	require.NoError(t, err)
-	require.NoError(t, db.Close())
-
-	ctx, cloud = storedPersistenceTestCloud(t, path)
-	defer func() { require.NoError(t, cloud.Close(ctx)) }()
-	require.Zero(t, keptCallCount(cloud, test.number))
-	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Empty(t, built.Bundle.Calls)
 }
 
 // A span whose encoded call isn't the call it reports attaches its holding,
@@ -348,7 +324,7 @@ func TestCallRecordLeavesOutAMismatchedCall(t *testing.T) {
 }
 
 // A call whose input is a digest-witnessed string's digest, which no entry
-// stands for, is sent: the recipient's own call reproduces the digest.
+// stands for, is sent, and names the input by a list as any other.
 func TestCallRecordWithAWitnessInputIsSent(t *testing.T) {
 	t.Parallel()
 	frame := callRecordTestFrame("outer")
@@ -363,20 +339,9 @@ func TestCallRecordWithAWitnessInputIsSent(t *testing.T) {
 	built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
 	require.Len(t, built.Bundle.Calls, 1)
-	require.Zero(t, built.UnsendableCalls)
+	require.Equal(t, []int{1}, built.Bundle.Calls[0].Inputs)
+	require.Equal(t, [][]string{{digest.FromString("exec metadata").String()}}, built.Bundle.InputDigests)
 	require.True(t, test.freshHits(t, built.Bundle))
-}
-
-// bundleRowOf returns the row of the bundle whose sender number is number.
-func bundleRowOf(t *testing.T, bundle ValueBundle, number uint64) TransferOrdinal {
-	t.Helper()
-	for _, v := range bundle.Values {
-		if v.SenderNumber == number {
-			return v.Ordinal
-		}
-	}
-	t.Fatalf("no row of entry %d", number)
-	return 0
 }
 
 // receiverTestFrame is a receiver's call as client makes it: its recipe is
@@ -469,17 +434,17 @@ func (test *receiverCallTest) freshReceiverHits(t *testing.T, bundle ValueBundle
 	return !ran
 }
 
-// A bundle for a recipient whose check made a term sends a call of that term
-// it can place, though the check's own call can't be. Check A made outer on
+// A bundle for a recipient whose check made a term sends the call the entry
+// keeps of the term, though another check's run made it. Check A made outer on
 // its receiver, which the Cloud stores. Check B made outer on its own
 // receiver, equal in content: the Cloud knows B's receiver's recipe, in the
 // same class as A's by their content, but stores no record of it, as it
-// stores one record of a class. So B's own call can't be placed, and the two
-// calls are one term, of which the entry keeps A's call alone. B's bundle,
-// naming B's call and its term, sends A's call with A's receiver, and a
-// fresh engine whose client makes a receiver of its own, under a recipe no
-// run made before, hits outer by its term and runs nothing.
-func TestACallOfATermItsCheckMadeIsSentThoughItsOwnCantBePlaced(t *testing.T) {
+// stores one record of a class. The two calls are one term, of which the entry
+// keeps A's call alone. B's bundle, naming B's call and its term, sends A's
+// call with the digests of A's receiver's class and no row of it, and a fresh
+// engine whose client makes a receiver of its own, under a recipe no run made
+// before, hits outer by its term and runs nothing.
+func TestACallOfATermItsCheckMadeIsSentAsTheCallTheEntryKeeps(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
 	cloudCtx := context.Background()
@@ -522,8 +487,9 @@ func TestACallOfATermItsCheckMadeIsSentThoughItsOwnCantBePlaced(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
 	require.Len(t, built.Bundle.Calls, 1, "one call of B's term")
-	require.Equal(t, []uint64{test.receiverNumber}, built.CallInputs, "with A's receiver, which the Cloud stores")
-	require.Zero(t, built.UnsendableCalls)
+	require.Len(t, built.Bundle.Values, 1, "no row of a receiver")
+	require.Equal(t, []int{1}, built.Bundle.Calls[0].Inputs)
+	require.Contains(t, built.Bundle.InputDigests[0], digest.FromString("receiver content").String())
 
 	ctx, fresh, srv := transferTestCache(t)
 	_, err = fresh.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: receiverTestFrame("c"), IsPersistable: true},
@@ -543,18 +509,17 @@ func TestACallOfATermItsCheckMadeIsSentThoughItsOwnCantBePlaced(t *testing.T) {
 	require.False(t, ran, "a fresh engine's client hits outer on its own receiver by its term")
 }
 
-// A call whose input the Cloud knows only by its class is sent, placed by a
-// stored entry of that class. Check A made its receiver, which the Cloud
-// stores, and no call on it. Check B made outer on its own receiver, equal in
-// content: the Cloud knows B's receiver's recipe, in the same class as A's by
-// their content, but stores no record of it, as it stores one record of a
-// class, and keeps B's call alone on inner. B's bundle sends B's call with A's
-// receiver standing for B's, and a fresh engine whose client makes a receiver
-// of its own, under a recipe no run made before, puts B's receiver in A's
-// class, hits outer by its term and runs nothing. A workspace derived in
-// every session, which takes its content's identity, is such a receiver: the
-// Cloud stores one of a class, and every other session's read on it was
-// carried without its call.
+// A call whose input the Cloud knows only by its class is sent with that
+// class's digests. Check A made its receiver, which the Cloud stores, and no
+// call on it. Check B made outer on its own receiver, equal in content: the
+// Cloud knows B's receiver's recipe, in the same class as A's by their
+// content, but stores no record of it, and keeps B's call alone on inner. B's
+// bundle sends B's call, naming its input by B's receiver's recipe, A's and
+// their content, and a fresh engine whose client makes a receiver of its own,
+// under a recipe no run made before, puts it in that class, hits outer by its
+// term and runs nothing. A workspace derived in every session, which takes its
+// content's identity, is such a receiver: the Cloud stores one of a class, and
+// every other session's read on it was carried without its call.
 func TestACallWhoseInputTheCloudKnowsOnlyByItsClassIsSent(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTestKeeping(t, false)
@@ -592,12 +557,15 @@ func TestACallWhoseInputTheCloudKnowsOnlyByItsClassIsSent(t *testing.T) {
 	sizes, err := test.cloud.StoredSizes(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
 	require.NoError(t, err)
 	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
-	require.Zero(t, built.UnsendableCalls)
 	require.Empty(t, built.Partial, "inner goes with its call")
 	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, encodedB, built.Bundle.Calls[0].Call, "B's own call")
-	require.Equal(t, []uint64{test.receiverNumber}, built.CallInputs, "with A's receiver, standing for B's")
-	require.Equal(t, []TransferOrdinal{bundleRowOf(t, built.Bundle, test.receiverNumber)}, built.Bundle.Calls[0].Inputs, "B's receiver is placed by A's row")
+	require.Equal(t, requestB, built.Bundle.Calls[0].Recipe, "B's own call")
+	require.Len(t, built.Bundle.Values, 1, "no row of a receiver")
+	require.Equal(t, []int{1}, built.Bundle.Calls[0].Inputs)
+	recipeA, err := receiverTestFrame("a").deriveRecipeDigest(test.producer)
+	require.NoError(t, err)
+	require.Equal(t, receiverB.String(), built.Bundle.InputDigests[0][0], "the digest B's call names its input by")
+	require.Subset(t, built.Bundle.InputDigests[0], []string{recipeA.String(), digest.FromString("receiver content").String()})
 
 	ctx, fresh, srv := transferTestCache(t)
 	_, err = fresh.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: receiverTestFrame("c"), IsPersistable: true},
@@ -615,41 +583,6 @@ func TestACallWhoseInputTheCloudKnowsOnlyByItsClassIsSent(t *testing.T) {
 		})
 	require.NoError(t, err)
 	require.False(t, ran, "a fresh engine's client hits outer on its own receiver by its term")
-}
-
-// Keeping a call and sending it judge its inputs by one rule
-// (callPlacementLocked). A call whose input the Cloud knows only by its class
-// is one a bundle can send, placed by a stored entry of the class, so keeping
-// it stamps its entry with a new term a bundle can send, not with one it
-// can't. Check A made its receiver, which the Cloud stores; check B made
-// outer on its own receiver, equal in content, which the Cloud knows only by
-// its recipe in A's class.
-func TestAKeptCallPlacedThroughItsInputsClassIsStampedSendable(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTestKeeping(t, false)
-	cloudCtx := context.Background()
-	inner, err := test.inner.cacheSharedResult().loadResultCall().deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	receiverB, err := receiverTestFrame("b").deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	callB := receiverTestCall("b")
-	requestB, err := callB.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	selfB, _, err := callB.selfDigestAndInputRefs(test.producer)
-	require.NoError(t, err)
-	pb, err := callB.callPB(test.producer)
-	require.NoError(t, err)
-	encodedB, err := pb.Encode()
-	require.NoError(t, err)
-	_, err = test.cloud.AttachRemoteHolding(cloudCtx, HolderKey{Cache: "cache-b", Number: 1},
-		RemoteHolding{Recipe: receiverB, Field: "receiver", ContentDigest: digest.FromString("receiver content")})
-	require.NoError(t, err)
-	_, err = test.cloud.AttachRemoteHolding(cloudCtx, HolderKey{Cache: "cache-b", Number: 2},
-		RemoteHolding{Recipe: inner, Request: requestB, Field: "outer", Call: encodedB, Term: &RemoteTerm{Self: selfB}})
-	require.NoError(t, err)
-	require.Equal(t, []digest.Digest{requestB}, keptCallRequests(test.cloud, test.number))
-	require.Equal(t, map[string]int{StampKeptCallNewTerm.String(): 1}, test.cloud.StampCauses([]uint64{test.number}),
-		"B's call is placed by A's receiver, a stored entry of its class")
 }
 
 // attachCallOnB has cache-b report outer on its own receiver B, equal in
@@ -737,88 +670,11 @@ func TestACallOfAKeptTermIsNotKeptAgain(t *testing.T) {
 	require.Equal(t, expires, got, "the entry takes B's call's expiry")
 }
 
-// A kept call the Cloud can't place, its receiver stored under no recipe of
-// its own and in no class, so that no stored entry stands for it, gives way
-// to a call of its term whose receiver the Cloud stores: the one call the
-// entry keeps of the term is then one a bundle can send, with the receiver
-// it names.
-func TestAnUnplaceableKeptCallGivesWayToAPlaceableOneOfItsTerm(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	cloud := test.cloud
-	cloud.egraphMu.Lock()
-	cloud.unindexRecipesLocked(cloud.resultsByID[sharedResultID(test.receiverNumber)])
-	cloud.removeResultOutputEqClassesLocked(sharedResultID(test.receiverNumber))
-	cloud.egraphMu.Unlock()
-	built, err := cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Empty(t, built.Bundle.Calls, "A's call can't be placed")
-
-	requestB, encodedB := test.attachCallOnB(t, true, 0)
-	require.Equal(t, []digest.Digest{requestB}, keptCallRequests(cloud, test.number), "B's call replaces A's")
-	built, err = cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, encodedB, built.Bundle.Calls[0].Call)
-	require.Len(t, built.CallInputs, 1, "with B's receiver")
-	require.Zero(t, built.UnsendableCalls)
-}
-
-// A call of a kept term whose receiver the Cloud stores only after the call
-// came is sent once a receiver of its class is stored, though no call of the
-// term could be placed when it came. A call often comes before its receiver
-// is exported. The Cloud stores A's receiver under no recipe of its
-// own and in no class, and B's call comes while the Cloud knows B's receiver
-// only by its content, in A's class: neither call can be placed, and the
-// entry keeps A's, the term's first. cache-b's export then stores B's
-// receiver, which places A's call by its class. A bundle for a recipient
-// whose check made B's call, naming B's call and its term as a set does,
-// sends A's call with B's receiver standing for A's, and a fresh engine hits
-// it.
-func TestACallOfAKeptTermIsSentOnceAReceiverOfItsClassIsStored(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	cloud := test.cloud
-	cloud.egraphMu.Lock()
-	cloud.unindexRecipesLocked(cloud.resultsByID[sharedResultID(test.receiverNumber)])
-	cloud.removeResultOutputEqClassesLocked(sharedResultID(test.receiverNumber))
-	cloud.egraphMu.Unlock()
-	requestA, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	requestB, _ := test.attachCallOnB(t, false, 0)
-	require.Equal(t, []digest.Digest{requestA}, keptCallRequests(cloud, test.number), "the term's first call, A's")
-	selfB, _, err := receiverTestCall("b").selfDigestAndInputRefs(test.producer)
-	require.NoError(t, err)
-	recipeB, err := receiverTestFrame("b").deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	held := &HeldBy{Calls: func(request digest.Digest) bool { return request == requestB }, Terms: []RemoteTerm{{Self: selfB, Inputs: []digest.Digest{recipeB}}}}
-	built, err := cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-	require.NoError(t, err)
-	require.Empty(t, built.Bundle.Calls, "no receiver of the class is stored yet")
-
-	bctx, b, bsrv := transferTestCache(t)
-	receiverB, err := b.GetOrInitCall(bctx, "test-session", bsrv, &CallRequest{ResultCall: receiverTestFrame("b"), IsPersistable: true},
-		func(context.Context) (AnyResult, error) {
-			return NewResultForCall(&transferTestValue{Text: "receiver"}, receiverTestFrame("b"))
-		})
-	require.NoError(t, err)
-	_, err = cloud.MergeValues(test.ctx, "cache-b", exportTestBundle(t, bctx, b, receiverB))
-	require.NoError(t, err)
-
-	built, err = cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1, "A's call, placed by B's receiver")
-	require.Len(t, built.CallInputs, 1, "with B's receiver")
-	require.Zero(t, built.UnsendableCalls)
-	require.True(t, test.freshReceiverHits(t, built.Bundle))
-}
-
 // Two calls kept on an entry as two terms become one term when their inputs'
 // classes are joined: B's call was kept while the Cloud knew no class of B's
 // receiver, and B's receiver then joined A's class by its content. The next
-// call kept on the entry leaves one call of the joined term, A's, whose
-// receiver the Cloud stores, as the entry would have kept one had the
-// classes been one when B's call came.
+// call kept on the entry leaves one call of the joined term, the first by
+// request digest.
 func TestAKeptCallLeavesOneCallOfATermAUnionJoined(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
@@ -862,14 +718,14 @@ func TestAKeptCallLeavesOneCallOfATermAUnionJoined(t *testing.T) {
 	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-a", Number: 99},
 		RemoteHolding{Recipe: inner, Request: requestOther, Field: "other", Call: encodedOther, Term: &RemoteTerm{Self: selfOther}})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []digest.Digest{requestA, requestOther}, keptCallRequests(cloud, test.number), "one call of the joined term, A's")
+	require.ElementsMatch(t, []digest.Digest{min(requestA, requestB), requestOther}, keptCallRequests(cloud, test.number), "one call of the joined term")
 }
 
 // A bundle for a recipient that names a term none of whose kept calls is
 // one its check made, as when the Cloud keeps another run's call of a term
-// the check made, sends that term as a call the recipient can place, and a
-// fresh engine with a receiver of its own hits it. A recipient that names
-// neither the term nor any of its calls gets no call of it.
+// the check made, sends that term's call, and a fresh engine with a receiver
+// of its own hits it. A recipient that names neither the term nor any of its
+// calls gets no call of it.
 func TestABundleSendsATermItsRecipientNamed(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
@@ -898,14 +754,14 @@ func TestABundleSendsATermItsRecipientNamed(t *testing.T) {
 			require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
 			closure, err := test.cloud.StoredClosure(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
 			require.NoError(t, err)
-			require.Equal(t, built.CallInputs, closure.CallInputs, "listed as built")
+			require.Equal(t, storedClosureTestOf(built.Bundle), closure.Entries, "listed as built")
 			if terms == nil {
 				require.Empty(t, built.Bundle.Calls)
-				require.Empty(t, built.CallInputs)
+				require.Empty(t, built.Bundle.InputDigests)
 				return
 			}
 			require.Len(t, built.Bundle.Calls, 1, "the named term's call")
-			require.Equal(t, []uint64{test.receiverNumber}, built.CallInputs, "with the receiver the Cloud stores")
+			require.Len(t, built.Bundle.Calls[0].Inputs, 1)
 			require.True(t, test.freshReceiverHits(t, built.Bundle))
 		})
 	}
@@ -915,8 +771,9 @@ func TestABundleSendsATermItsRecipientNamed(t *testing.T) {
 // roots it prices: a set's file prices thousands of roots and names
 // thousands of terms, and an index built for each root made each of its
 // price reads take 6 to 13 s, against 0.2 to 0.3 s for a file that names
-// none. Pricing two roots, building their bundle and listing their closure
-// for one recipient builds its index once.
+// none. Pricing two roots, building their bundle, listing their closure and
+// asking which of them it sends a call on for one recipient builds its index
+// once.
 func TestPricingBuildsARecipientsNamedTermsOnce(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
@@ -931,6 +788,8 @@ func TestPricingBuildsARecipientsNamedTermsOnce(t *testing.T) {
 	_, err = test.cloud.StoredBundle(test.ctx, roots, time.Now().Unix(), held)
 	require.NoError(t, err)
 	_, err = test.cloud.StoredClosure(test.ctx, roots, time.Now().Unix(), held)
+	require.NoError(t, err)
+	_, err = test.cloud.StoredCalls(test.ctx, roots, time.Now().Unix(), held)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), held.namedBuilds.Load(), "one index for the recipient")
 }
@@ -997,12 +856,11 @@ func TestABundleKeysARecipientsTermsOnceInAHold(t *testing.T) {
 	require.LessOrEqual(t, keyed-checked, n+groups, "each of the recipient's terms keyed once, and each kept term once")
 }
 
-// A walk that lets egraphMu go between entries prices and lists the call of
-// a term the recipient names as the bundle sends it, though the class of the
-// call's input is merged into another while the walk has let the lock go:
-// the term's key and the call's are both taken over the classes as they
-// stand.
-func TestANamedTermsCallIsPricedThoughItsInputsClassMergesDuringTheWalk(t *testing.T) {
+// A build that lets egraphMu go between entries sends the call of a term the
+// recipient names though the class of the call's input is merged into another
+// while the build has let the lock go: the term's key and the call's are both
+// taken over the classes as they stand.
+func TestANamedTermsCallIsSentThoughItsInputsClassMergesDuringTheBuild(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
 	cloud := test.cloud
@@ -1019,7 +877,7 @@ func TestANamedTermsCallIsPricedThoughItsInputsClassMergesDuringTheWalk(t *testi
 	require.NoError(t, err)
 	require.Len(t, built.Bundle.Calls, 1)
 
-	// Each time the walk lets the lock go, the input's class is merged into
+	// Each time the build lets the lock go, the input's class is merged into
 	// another class of a higher rank, which keeps its own root: the input's
 	// class root moves, as it does when a write unions it with a larger class.
 	cloud.readPieceSize = 1
@@ -1036,68 +894,70 @@ func TestANamedTermsCallIsPricedThoughItsInputsClassMergesDuringTheWalk(t *testi
 			merges++
 		}
 	}
-	sizes, err := cloud.StoredSizes(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
+	built, err = cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
 	require.NoError(t, err)
-	require.Positive(t, merges, "the input's class root moved while the walk had let the lock go")
-	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
-	closure, err := cloud.StoredClosure(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-	require.NoError(t, err)
-	require.Equal(t, built.CallInputs, closure.CallInputs, "the closure lists the call's input")
+	require.Positive(t, merges, "the input's class root moved while the build had let the lock go")
+	require.Zero(t, cloud.StoredBundlesBuiltAgain(), "built in pieces")
+	require.Len(t, built.Bundle.Calls, 1)
 }
 
-// A walk in pieces takes its recipient's term keys again once it has let
+// A build in pieces takes its recipient's term keys again once it has let
 // egraphMu go, as a key taken before a union names a class root that has
-// moved. Inner keeps two calls of outer, on receivers A and C of two
-// classes, and the recipient names both terms, which share outer's self
-// digest. Pricing in pieces of one step, with each receiver's class merged
-// into a new one each time the walk lets the lock go, matches one term,
-// lets the lock go as it places that call's input, and then matches the
-// other: it prices and lists both calls' inputs, as the bundle, read in one
-// hold, sends them.
-func TestANamedTermsKeysAreTakenAgainOnceAWalkLetsTheLockGo(t *testing.T) {
+// moved. Inner keeps a call of outer on receiver A and other one on receiver C,
+// of two classes, and the recipient names both terms, which share outer's self
+// digest. Building in pieces of one step, with each receiver's class merged
+// into a new one each time the build lets the lock go, matches inner's term,
+// lets the lock go before other's entry and then matches its term: it sends
+// both calls, as a build in one hold does.
+func TestANamedTermsKeysAreTakenAgainOnceABuildLetsTheLockGo(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
 	cloud := test.cloud
 	// cache-c's outer on its own receiver C, of other content than A's,
-	// returning inner: a second term of outer's self digest on inner.
+	// returning other: a second term of outer's self digest, on an entry of
+	// its own.
 	cctx, c, csrv := transferTestCache(t)
 	frameC := receiverTestFrame("c")
 	frameC.ExtraDigests = []call.ExtraDigest{{Digest: digest.FromString("other receiver content"), Label: call.ExtraDigestLabelContent}}
 	callC := callRecordTestFrame("outer")
 	callC.Receiver = &ResultCallRef{Call: frameC}
-	inner := persistedListTestResult(t, cctx, c, csrv, "inner", &transferTestValue{Text: "inner"})
+	other := persistedListTestResult(t, cctx, c, csrv, "other", &transferTestValue{Text: "other"})
 	receiverC, err := c.GetOrInitCall(cctx, "test-session", csrv, &CallRequest{ResultCall: frameC, IsPersistable: true},
 		func(context.Context) (AnyResult, error) {
 			return NewResultForCall(&transferTestValue{Text: "other receiver"}, frameC)
 		})
 	require.NoError(t, err)
 	_, err = c.GetOrInitCall(cctx, "test-session", csrv, &CallRequest{ResultCall: callC, IsPersistable: true},
-		func(context.Context) (AnyResult, error) { return inner, nil })
+		func(context.Context) (AnyResult, error) { return other, nil })
 	require.NoError(t, err)
-	_, err = cloud.MergeValues(test.ctx, "cache-c", exportTestBundle(t, cctx, c, inner, receiverC))
-	require.NoError(t, err)
-	cTest := &callRecordTest{ctx: cctx, producer: c, frame: callC, inner: inner, cloud: cloud}
-	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-c", Number: uint64(inner.cacheSharedResult().id)}, cTest.span(t, true, 0))
+	var numberC uint64
+	for _, number := range storedPersistenceTestMerge(t, test.ctx, cloud, exportTestBundle(t, cctx, c, other, receiverC)) {
+		if storedTestFrame(t, cloud, storedBundleTestEntry(cloud, number)).Field == "other" {
+			numberC = number
+		}
+	}
+	require.NotZero(t, numberC)
+	cTest := &callRecordTest{ctx: cctx, producer: c, frame: callC, inner: other, cloud: cloud}
+	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-c", Number: uint64(other.cacheSharedResult().id)}, cTest.span(t, true, 0))
 	require.NoError(t, err)
 
-	entry := storedBundleTestEntry(cloud, test.number)
-	cloud.egraphMu.RLock()
+	roots := []uint64{test.number, numberC}
 	var terms []RemoteTerm
-	for _, kept := range entry.keptCallsLocked() {
-		terms = append(terms, RemoteTerm{Self: kept.id.self, Inputs: slices.Clone(kept.id.inputs)})
+	cloud.egraphMu.RLock()
+	for _, number := range roots {
+		for _, kept := range storedBundleTestEntryLocked(cloud, number).keptCallsLocked() {
+			terms = append(terms, RemoteTerm{Self: kept.id.self, Inputs: slices.Clone(kept.id.inputs)})
+		}
 	}
-	groups := len(cloud.keptCallTermsLocked(entry))
 	cloud.egraphMu.RUnlock()
-	require.Len(t, terms, 2)
-	require.Equal(t, 2, groups, "inner keeps a call of each of two terms")
+	require.Len(t, terms, 2, "a call kept on each entry")
 	require.Equal(t, terms[0].Self, terms[1].Self, "of one self digest")
 	held := &HeldBy{Calls: func(digest.Digest) bool { return false }, Terms: terms}
-	built, err := cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
+	built, err := cloud.StoredBundle(test.ctx, roots, time.Now().Unix(), held)
 	require.NoError(t, err)
 	require.Len(t, built.Bundle.Calls, 2, "both named terms' calls")
-	require.Len(t, built.CallInputs, 2, "with both receivers, which the Cloud stores")
 
-	// Each time the walk lets the lock go, each receiver's class is merged
+	// Each time the build lets the lock go, each receiver's class is merged
 	// into another of a higher rank, which keeps its own root.
 	cloud.readPieceSize = 1
 	merges := 0
@@ -1115,25 +975,24 @@ func TestANamedTermsKeysAreTakenAgainOnceAWalkLetsTheLockGo(t *testing.T) {
 			}
 		}
 	}
-	sizes, err := cloud.StoredSizes(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
+	built, err = cloud.StoredBundle(test.ctx, roots, time.Now().Unix(), held)
 	require.NoError(t, err)
-	require.Positive(t, merges, "the receivers' class roots moved while the walk had let the lock go")
-	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
-	closure, err := cloud.StoredClosure(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-	require.NoError(t, err)
-	require.ElementsMatch(t, built.CallInputs, closure.CallInputs, "the closure lists both calls' inputs")
+	require.Positive(t, merges, "the receivers' class roots moved while the build had let the lock go")
+	require.Zero(t, cloud.StoredBundlesBuiltAgain(), "built in pieces")
+	require.Len(t, built.Bundle.Calls, 2)
 }
 
 // A call on a receiver whose recipe is per client hits on a fresh engine with
-// a receiver of its own, by its term: the bundle carries the call and the
-// producer's receiver, whose content joins the fresh engine's.
+// a receiver of its own, by its term: the bundle carries the call with the
+// digests of the producer's receiver's class, whose content joins the fresh
+// engine's, whether or not it carries the receiver's record.
 func TestCallRecordHitsOverAnEquivalentReceiver(t *testing.T) {
 	t.Parallel()
 	for name, roots := range map[string]func(*receiverCallTest) []uint64{
 		// The bundle carries the receiver already.
 		"carried": func(test *receiverCallTest) []uint64 { return []uint64{test.number, test.receiverNumber} },
-		// The bundle adds the stored receiver for the call.
-		"added": func(test *receiverCallTest) []uint64 { return []uint64{test.number} },
+		// The bundle carries no row of the receiver.
+		"named only": func(test *receiverCallTest) []uint64 { return []uint64{test.number} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1141,21 +1000,16 @@ func TestCallRecordHitsOverAnEquivalentReceiver(t *testing.T) {
 			built, err := test.cloud.StoredBundle(test.ctx, roots(test), time.Now().Unix(), nil)
 			require.NoError(t, err)
 			require.Len(t, built.Bundle.Calls, 1)
-			if name == "added" {
-				require.Equal(t, []uint64{test.receiverNumber}, built.CallInputs)
-			} else {
-				require.Empty(t, built.CallInputs)
-			}
+			require.Len(t, built.Bundle.Values, len(roots(test)))
 			require.True(t, test.freshReceiverHits(t, built.Bundle))
 		})
 	}
 }
 
 // A bundle for a recipient whose check didn't make a kept call sends neither
-// the call nor the inputs it would add, and doesn't count it unsendable: an
-// engine that ran the check itself would hold neither. For one whose check
-// made it, it goes with its input as before, and hits. StoredSizes prices
-// each as it is built.
+// the call nor its input's digests: an engine that ran the check itself would
+// not hold the call. For one whose check made it, both go, and it hits.
+// StoredSizes prices each as it is built.
 func TestCallRecordOfAnotherCheckIsNotSent(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
@@ -1169,25 +1023,142 @@ func TestCallRecordOfAnotherCheckIsNotSent(t *testing.T) {
 			sizes, err := test.cloud.StoredSizes(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
 			require.NoError(t, err)
 			require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
-			require.Zero(t, built.UnsendableCalls)
 			require.Empty(t, built.Partial)
+			require.Len(t, built.Bundle.Values, 1)
 			if !made {
 				require.Empty(t, built.Bundle.Calls)
-				require.Empty(t, built.CallInputs, "the call's receiver isn't carried")
-				require.Len(t, built.Bundle.Values, 1)
+				require.Empty(t, built.Bundle.InputDigests)
 				return
 			}
 			require.Len(t, built.Bundle.Calls, 1)
-			require.Equal(t, []uint64{test.receiverNumber}, built.CallInputs)
+			require.Len(t, built.Bundle.Calls[0].Inputs, 1)
 			require.True(t, test.freshReceiverHits(t, built.Bundle))
 		})
 	}
 }
 
-// A call whose input the Cloud stores no entry of, under its recipe or in
-// its class, and the recipient doesn't hold, is not sent: the recipient
-// couldn't place it. It is counted, and its entry goes without it.
-func TestCallRecordWithAnUnplaceableInputIsNotSent(t *testing.T) {
+// newUnexportedReceiverCallTest is a fill engine's call outer, on receiver,
+// that returned an entry it already had, inner, and a Cloud that stored inner
+// and kept the call. The fill never exported receiver, as a
+// Directory.asWorkspace result is never exported, so the Cloud has no entry of
+// its recipe or of its class.
+func newUnexportedReceiverCallTest(t *testing.T, receiver, outer *ResultCall) *callRecordTest {
+	t.Helper()
+	cloudCtx, cloud := storedPartTestCache(t, WithBlobStore())
+	ctx, producer, srv := transferTestCache(t)
+	test := &callRecordTest{ctx: ctx, producer: producer, frame: outer, cloud: cloud}
+	test.inner = persistedListTestResult(t, ctx, producer, srv, "inner", &transferTestValue{Text: "inner"})
+	_, err := producer.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: receiver.clone()},
+		func(context.Context) (AnyResult, error) {
+			return NewResultForCall(&transferTestValue{Text: "receiver"}, receiver)
+		})
+	require.NoError(t, err)
+	got, err := producer.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: outer.clone(), IsPersistable: true},
+		func(context.Context) (AnyResult, error) { return test.inner, nil })
+	require.NoError(t, err)
+	require.Equal(t, test.inner.cacheSharedResult().id, got.cacheSharedResult().id, "outer returned inner's entry")
+	numbers := storedPersistenceTestMerge(t, cloudCtx, cloud, exportTestBundle(t, ctx, producer, test.inner))
+	require.Len(t, numbers, 1, "the receiver is not exported")
+	test.number = numbers[0]
+	test.attach(t, cloudCtx, test.span(t, true, 0))
+	require.Equal(t, 1, keptCallCount(cloud, test.number), "the Cloud keeps the call")
+	return test
+}
+
+// freshOuterRuns merges the bundle into a new engine cache, whose client then
+// makes receiver and outer, and reports whether outer's function ran.
+func freshOuterRuns(t *testing.T, bundle ValueBundle, receiver, outer *ResultCall) bool {
+	t.Helper()
+	ctx, fresh, srv := transferTestCache(t)
+	_, err := fresh.MergeValues(ctx, CloudCacheID, bundle)
+	require.NoError(t, err)
+	_, err = fresh.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: receiver.clone()},
+		func(context.Context) (AnyResult, error) {
+			return NewResultForCall(&transferTestValue{Text: "receiver"}, receiver)
+		})
+	require.NoError(t, err)
+	ran := false
+	_, err = fresh.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: outer.clone(), IsPersistable: true},
+		func(context.Context) (AnyResult, error) {
+			ran = true
+			return NewResultForCall(&transferTestValue{Text: "ran again"}, outer)
+		})
+	require.NoError(t, err)
+	return ran
+}
+
+// A call whose receiver the Cloud stores no record of is sent with the
+// digests of the receiver's class, and its recipient is taught it by them
+// alone. Check A made outer on a receiver of a call that every engine makes
+// (Directory.asWorkspace) and that no engine exports, and outer returned an
+// entry that existed. A fresh engine merges A's bundle, makes the same
+// receiver and hits outer by its recipe, as an engine restarted on A's state
+// does.
+func TestAFreshEngineHitsACallOnAReceiverNoEntryPlaces(t *testing.T) {
+	t.Parallel()
+	receiver := callRecordTestFrame("asWorkspace")
+	outer := callRecordTestFrame("outer")
+	outer.Receiver = &ResultCallRef{Call: receiver}
+	test := newUnexportedReceiverCallTest(t, receiver, outer)
+	now := time.Now().Unix()
+	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, now, nil)
+	require.NoError(t, err)
+	require.Len(t, built.Bundle.Calls, 1, "the call is sent")
+	require.Len(t, built.Bundle.Calls[0].Inputs, 1)
+	receiverRecipe, err := receiver.deriveRecipeDigest(test.producer)
+	require.NoError(t, err)
+	require.Contains(t, built.Bundle.InputDigests[built.Bundle.Calls[0].Inputs[0]-1], receiverRecipe.String(), "its receiver is named by its digests")
+	require.Empty(t, built.Partial, "a later build would add nothing")
+	sizes, err := test.cloud.StoredSizes(test.ctx, []uint64{test.number}, now, nil)
+	require.NoError(t, err)
+	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
+	require.False(t, freshOuterRuns(t, built.Bundle, receiver, outer), "outer hits on the fresh engine")
+}
+
+// The same, for a call keyed to the client that made it, whose receiver is
+// keyed to it too (a Git workspace read of a client's workspace), and which
+// carries the extra digest that names the files it read. The fresh engine's
+// client is another, so the receiver's digest and the call's recipe are not
+// A's, and the term over A's receiver never matches. The call hits by its
+// extra digest, as the cache's own rule says, and a call of the other client
+// with no such digest runs.
+func TestAFreshEnginesCallKeyedToItsClientHitsByItsExtraDigest(t *testing.T) {
+	t.Parallel()
+	manifest := []call.ExtraDigest{{Digest: digest.FromString("files the call read"), Label: call.ExtraDigestLabelManifest}}
+	clientFrames := func(client string, extras []call.ExtraDigest) (receiver, outer *ResultCall) {
+		receiver = callRecordTestFrame("withWorkdir")
+		receiver.ImplicitInputs = []*ResultCallArg{{Name: PerClientInput.Name, Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: client}}}
+		outer = callRecordTestFrame("outer")
+		outer.Receiver = &ResultCallRef{Call: receiver}
+		outer.ImplicitInputs = receiver.ImplicitInputs
+		outer.ExtraDigests = extras
+		return receiver, outer
+	}
+	receiverA, outerA := clientFrames("a", manifest)
+	test := newUnexportedReceiverCallTest(t, receiverA, outerA)
+	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
+	require.NoError(t, err)
+	require.Len(t, built.Bundle.Calls, 1, "the call is sent")
+	require.Len(t, built.Bundle.Calls[0].Inputs, 1)
+	require.Empty(t, built.Partial)
+
+	t.Run("another client's call with the extra digest", func(t *testing.T) {
+		t.Parallel()
+		receiverB, outerB := clientFrames("b", manifest)
+		require.False(t, freshOuterRuns(t, built.Bundle, receiverB, outerB))
+	})
+	t.Run("another client's call with none", func(t *testing.T) {
+		t.Parallel()
+		receiverB, outerB := clientFrames("b", nil)
+		require.True(t, freshOuterRuns(t, built.Bundle, receiverB, outerB))
+	})
+}
+
+// A call whose receiver's value a prune took, the only entry of its class, is
+// still sent with the digests of the receiver's class. Another client's
+// receiver of equal content is in that class, so a fresh engine whose client
+// makes one hits.
+func TestCallRecordWithAPrunedInputIsSent(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
 	cloud := test.cloud
@@ -1200,19 +1171,20 @@ func TestCallRecordWithAnUnplaceableInputIsNotSent(t *testing.T) {
 	require.NoError(t, err)
 	built, err := cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
-	require.Empty(t, built.Bundle.Calls)
-	require.Equal(t, 1, built.UnsendableCalls)
-	require.Equal(t, []uint64{test.number}, built.Partial)
+	require.Len(t, built.Bundle.Calls, 1)
+	require.Len(t, built.Bundle.Calls[0].Inputs, 1)
+	require.Len(t, built.Bundle.Values, 1, "the receiver isn't carried")
+	require.Empty(t, built.Partial)
+	require.True(t, test.freshReceiverHits(t, built.Bundle), "another client's receiver of that content hits")
 }
 
-// A call whose input's class holds no stored entry is not placed, and the
-// recipient is taught nothing of it. Check A made its receiver, which the
-// Cloud stores, and no call on it. Check B made outer on its own receiver of
-// other content, which the Cloud knows only as B's engine reported it, in a
-// class of its own: no entry of that class is stored. B's bundle carries
-// inner without the call, and a fresh engine whose client makes a receiver
-// of that other content runs outer.
-func TestACallWhoseInputsClassHoldsNoStoredEntryIsNotSent(t *testing.T) {
+// A call whose input the Cloud stores no record of, under its recipe or in
+// its class, is sent with the digests of its input's class, which is all a
+// local cache knows of a call's input: a fresh engine whose client makes a
+// receiver of that content hits outer. Check B made outer on its own receiver,
+// which the Cloud knows only as B's engine reported it, in a class no entry
+// holds.
+func TestACallWhoseInputHasNoStoredEntryIsSent(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTestKeeping(t, false)
 	cloudCtx := context.Background()
@@ -1249,13 +1221,9 @@ func TestACallWhoseInputsClassHoldsNoStoredEntryIsNotSent(t *testing.T) {
 	held := &HeldBy{Calls: func(r digest.Digest) bool { return r == requestB }}
 	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
 	require.NoError(t, err)
-	sizes, err := test.cloud.StoredSizes(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-	require.NoError(t, err)
-	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
-	require.Empty(t, built.Bundle.Calls)
-	require.Empty(t, built.CallInputs, "A's receiver, of another class, doesn't go")
-	require.Equal(t, 1, built.UnsendableCalls)
-	require.Equal(t, []uint64{test.number}, built.Partial)
+	require.Len(t, built.Bundle.Calls, 1)
+	require.Len(t, built.Bundle.Values, 1, "no row of a receiver")
+	require.Empty(t, built.Partial)
 
 	ctx, fresh, srv := transferTestCache(t)
 	_, err = fresh.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: other("c"), IsPersistable: true},
@@ -1265,142 +1233,48 @@ func TestACallWhoseInputsClassHoldsNoStoredEntryIsNotSent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = fresh.MergeValues(ctx, CloudCacheID, built.Bundle)
 	require.NoError(t, err)
-	ran := false
 	_, err = fresh.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: otherCall("c"), IsPersistable: true},
 		func(context.Context) (AnyResult, error) {
-			ran = true
-			return NewResultForCall(&transferTestValue{Text: "ran"}, otherCall("c"))
-		})
-	require.NoError(t, err)
-	require.True(t, ran, "nothing placed outer for the fresh engine")
-}
-
-// Two engines made the same call on their own equivalent receivers, A and B,
-// and the Cloud stores both. It keeps A's call alone, the term's first, so a
-// recipient that holds B gets A's call with A's receiver added, and still
-// hits it by its term: one call of a term costs such a recipient A's record,
-// where keeping a call for each stored receiver would grow the entry with
-// every session's.
-func TestCallRecordOfATermIsSentWithItsOwnInputToARecipientHoldingAnother(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	cloud := test.cloud
-	test.attachCallOnB(t, true, 0)
-	requestA, err := test.frame.deriveRecipeDigest(test.producer)
-	require.NoError(t, err)
-	require.Equal(t, []digest.Digest{requestA}, keptCallRequests(cloud, test.number))
-
-	// The recipient holds B.
-	recipeB, err := receiverTestFrame("b").deriveRecipeDigest(nil)
-	require.NoError(t, err)
-	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-fresh", Number: 1}, RemoteHolding{Recipe: recipeB, Request: recipeB, Field: "receiver"})
-	require.NoError(t, err)
-	built, err := cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), &HeldBy{Cache: "cache-fresh"})
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	require.Equal(t, []uint64{test.receiverNumber}, built.CallInputs, "with A's receiver")
-	require.True(t, test.freshReceiverHits(t, built.Bundle))
-}
-
-// A call a bundle places by a row its recipient holds names that row and
-// carries no copy of its record, and the row is no root. A recipient that no
-// longer holds the input, as when a set file is restored after the input
-// expired, merges the bundle all the same: the call goes untaught, and the
-// entry lands. The recipient holds A, the kept call's own receiver.
-func TestACallPlacedByARowItsRecipientNoLongerHoldsGoesUntaught(t *testing.T) {
-	t.Parallel()
-	test := newReceiverCallTest(t)
-	cloud := test.cloud
-	recipeA, err := receiverTestFrame("a").deriveRecipeDigest(nil)
-	require.NoError(t, err)
-	_, err = cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-fresh", Number: 1}, RemoteHolding{Recipe: recipeA, Request: recipeA, Field: "receiver"})
-	require.NoError(t, err)
-	built, err := cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), &HeldBy{Cache: "cache-fresh"})
-	require.NoError(t, err)
-	require.Len(t, built.Bundle.Calls, 1)
-	heldA := built.Bundle.Calls[0].Inputs
-	require.Len(t, heldA, 1, "the call names the row that places its receiver")
-	require.NotEmpty(t, built.Bundle.Values[heldA[0]-1].Held, "a held row: the recipient's own A, no copy of its record")
-	for _, root := range built.Bundle.Roots {
-		require.NotEqual(t, heldA[0], root.Ordinal, "a held row a call alone names is no root")
-	}
-	require.Empty(t, built.CallInputs)
-
-	fctx, fresh, fsrv := transferTestCache(t)
-	_, err = fresh.MergeValues(fctx, CloudCacheID, built.Bundle)
-	require.NoError(t, err, "a held row the call alone names is never stale")
-	landed, err := fresh.GetOrInitCall(fctx, "test-session", fsrv, &CallRequest{ResultCall: callRecordTestFrame("inner"), IsPersistable: true},
-		func(context.Context) (AnyResult, error) {
-			t.Fatal("inner did not land")
+			t.Fatal("outer ran")
 			return nil, nil
 		})
 	require.NoError(t, err)
-	require.True(t, landed.HitCache())
 }
 
-// A call's input the bundle carries below another call's input still travels
-// as a root of its own, so that it lands if the other expires first. inner
-// was returned by f on X and by g on Y, and X depends on Y: whichever call
-// the bundle places first carries Y, and both X and Y are roots. StoredClosure
-// lists the same call inputs as the bundle.
-func TestACallInputBelowAnotherCallsInputIsARootOfItsOwn(t *testing.T) {
+// Calls on the same input share one list of its digests. An engine refuses a
+// bundle that names an input of a call by no list.
+func TestCallsOnOneInputShareItsList(t *testing.T) {
 	t.Parallel()
-	cloudCtx, cloud := storedPartTestCache(t, WithBlobStore())
-	ctx, producer, srv := transferTestCache(t)
-	receiver := func(field, content string) *ResultCall {
-		frame := callRecordTestFrame(field)
-		frame.ExtraDigests = []call.ExtraDigest{{Digest: digest.FromString(content), Label: call.ExtraDigestLabelContent}}
-		return frame
-	}
-	on := func(field string, recv *ResultCall) *ResultCall {
-		frame := callRecordTestFrame(field)
-		frame.Receiver = &ResultCallRef{Call: recv}
-		return frame
-	}
-	made := func(frame *ResultCall, text string) AnyResult {
-		res, err := producer.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true},
-			func(context.Context) (AnyResult, error) {
-				return NewResultForCall(&transferTestValue{Text: text}, frame)
-			})
-		require.NoError(t, err)
-		return res
-	}
-	inner := persistedListTestResult(t, ctx, producer, srv, "inner", &transferTestValue{Text: "inner"})
-	x := made(receiver("x", "x content"), "x")
-	y := made(receiver("y", "y content"), "y")
-	require.NoError(t, producer.AddExplicitDependency(ctx, x, y, "x reads y"))
-	f, g := on("f", receiver("x", "x content")), on("g", receiver("y", "y content"))
-	for _, frame := range []*ResultCall{f, g} {
-		_, err := producer.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true},
-			func(context.Context) (AnyResult, error) { return inner, nil })
-		require.NoError(t, err)
-	}
-	numbers := storedPersistenceTestMerge(t, cloudCtx, cloud, exportTestBundle(t, ctx, producer, inner, x, y))
-	require.Len(t, numbers, 3)
-	byField := map[string]uint64{}
-	for _, number := range numbers {
-		byField[storedTestFrame(t, cloud, storedBundleTestEntry(cloud, number)).Field] = number
-	}
-	for _, frame := range []*ResultCall{f, g} {
-		test := &callRecordTest{ctx: ctx, producer: producer, frame: frame, inner: inner, cloud: cloud}
-		test.attach(t, cloudCtx, test.span(t, true, 0))
-	}
+	test := newReceiverCallTest(t)
+	inner, err := test.inner.cacheSharedResult().loadResultCall().deriveRecipeDigest(test.producer)
+	require.NoError(t, err)
+	second := callRecordTestFrame("second")
+	second.Receiver = &ResultCallRef{Call: receiverTestFrame("a")}
+	request, err := second.deriveRecipeDigest(test.producer)
+	require.NoError(t, err)
+	self, _, err := second.selfDigestAndInputRefs(test.producer)
+	require.NoError(t, err)
+	pb, err := second.callPB(test.producer)
+	require.NoError(t, err)
+	encoded, err := pb.Encode()
+	require.NoError(t, err)
+	_, err = test.cloud.AttachRemoteHolding(test.ctx, HolderKey{Cache: "cache-a", Number: 99},
+		RemoteHolding{Recipe: inner, Request: request, Field: "second", Call: encoded, Term: &RemoteTerm{Self: self}})
+	require.NoError(t, err)
 
-	built, err := cloud.StoredBundle(ctx, []uint64{byField["inner"]}, time.Now().Unix(), nil)
+	built, err := test.cloud.StoredBundle(test.ctx, []uint64{test.number}, time.Now().Unix(), nil)
 	require.NoError(t, err)
 	require.Len(t, built.Bundle.Calls, 2)
-	require.Equal(t, []uint64{byField["x"], byField["y"]}, built.CallInputs, "f(X) is placed first, carrying Y below X, and Y is still a root of its own")
-	roots := map[TransferOrdinal]bool{}
-	for _, root := range built.Bundle.Roots {
-		roots[root.Ordinal] = true
-	}
-	require.True(t, roots[bundleRowOf(t, built.Bundle, byField["y"])], "Y is a root, though X's closure carries it")
-	closure, err := cloud.StoredClosure(ctx, []uint64{byField["inner"]}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Equal(t, built.CallInputs, closure.CallInputs, "StoredClosure lists the bundle's call inputs")
-	sizes, err := cloud.StoredSizes(ctx, []uint64{byField["inner"]}, time.Now().Unix(), nil)
-	require.NoError(t, err)
-	require.Equal(t, len(built.Bundle.Values), sizes[0].Records, "priced as built")
+	require.Equal(t, []int{1}, built.Bundle.Calls[0].Inputs)
+	require.Equal(t, []int{1}, built.Bundle.Calls[1].Inputs)
+	require.True(t, test.freshReceiverHits(t, built.Bundle))
+
+	unnamed := built.Bundle
+	unnamed.Calls = slices.Clone(unnamed.Calls)
+	unnamed.Calls[1].Inputs = []int{0}
+	ctx, fresh, _ := transferTestCache(t)
+	_, err = fresh.MergeValues(ctx, CloudCacheID, unnamed)
+	require.ErrorContains(t, err, "call 1: input 0's list 0 is no list")
 }
 
 // Keeping a call on a stored entry, or giving it a call's expiry, is a change
@@ -1656,4 +1530,139 @@ func TestCallRecordExpiredCallIsNotTaughtOnAValueTheEngineKept(t *testing.T) {
 		})
 	require.NoError(t, err)
 	require.True(t, ran, "a call whose TTL passed must not be taught onto the original never-expiring copy")
+}
+
+// An entry keeps no more calls than its limit, and drops the one reported
+// longest ago. Every report of a call that returned the entry counts: a span
+// that carries the call, a span that carries none (a hit), and a hit of the
+// same term under a recipe of its own.
+func TestAnEntryDropsTheCallReportedLongestAgo(t *testing.T) {
+	t.Parallel()
+	for name, refresh := range map[string]func(t *testing.T, a *callRecordTest) RemoteHolding{
+		"not reported again": nil,
+		"a span with the call": func(t *testing.T, a *callRecordTest) RemoteHolding {
+			return a.span(t, true, 0)
+		},
+		"a span without the call": func(t *testing.T, a *callRecordTest) RemoteHolding {
+			return a.span(t, false, 0)
+		},
+		"a span of the term under another recipe": func(t *testing.T, a *callRecordTest) RemoteHolding {
+			desc := a.span(t, false, 0)
+			desc.Request = digest.FromString("another recipe")
+			return desc
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cloud := storedPartTestCache(t, WithBlobStore())
+			now := time.Now()
+			cloud.clock = func() time.Time { return now }
+			a := newCallRecordTestOf(t, ctx, cloud, callRecordTestFrame("outer-a"))
+			b := newCallRecordTestOf(t, ctx, cloud, callRecordTestFrame("outer-b"))
+			require.Equal(t, a.number, b.number, "both calls return the one Cloud entry")
+			a.attach(t, ctx, a.span(t, true, 0))
+			now = now.Add(time.Second)
+			_, err := cloud.AttachRemoteHolding(ctx, HolderKey{Cache: "cache-b", Number: uint64(b.inner.cacheSharedResult().id)}, b.span(t, true, 0))
+			require.NoError(t, err)
+			requestA, err := a.frame.deriveRecipeDigest(a.producer)
+			require.NoError(t, err)
+			requestB, err := b.frame.deriveRecipeDigest(b.producer)
+			require.NoError(t, err)
+
+			entry := storedBundleTestEntry(cloud, a.number)
+			filler := func(i int) callIdentity {
+				return callIdentity{field: "f", recipe: digest.FromString(fmt.Sprint("filler ", i)), self: digest.FromString(fmt.Sprint("self ", i))}
+			}
+			// Fill the entry to its limit directly: keeping thousands of calls
+			// one by one would check the grouping of them all after each
+			// (verifyKeptCallTerms).
+			cloud.egraphMu.Lock()
+			calls := entry.callsStateLocked()
+			for i := range maxKeptCallsPerEntry - 2 {
+				now = now.Add(time.Second)
+				calls.byRequest[filler(i).recipe] = &keptCall{id: filler(i), reported: now.UnixNano()}
+			}
+			calls.termIndex = nil
+			cloud.egraphMu.Unlock()
+			require.Len(t, keptCallRequests(cloud, a.number), maxKeptCallsPerEntry)
+
+			if refresh != nil {
+				now = now.Add(time.Second)
+				a.attach(t, ctx, refresh(t, a))
+			}
+			one := filler(maxKeptCallsPerEntry)
+			cloud.egraphMu.Lock()
+			now = now.Add(time.Second)
+			cloud.keepCallLocked(entry, RemoteHolding{Recipe: digest.FromString("entry"), Request: one.recipe}, &keptCall{id: one}, nil)
+			cloud.egraphMu.Unlock()
+			kept := keptCallRequests(cloud, a.number)
+			require.Len(t, kept, maxKeptCallsPerEntry)
+			dropped, stays := requestA, requestB
+			if refresh != nil {
+				dropped, stays = requestB, requestA
+			}
+			require.NotContains(t, kept, dropped)
+			require.Contains(t, kept, stays)
+		})
+	}
+}
+
+// A prepared merge keeps no list of its input's: a caller that writes into the
+// input once the merge is prepared changes no class the commit joins.
+func TestAPreparedMergeKeepsNoListOfItsInput(t *testing.T) {
+	t.Parallel()
+	h := newReadTransferTest(t)
+	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
+	name := digest.FromString
+	bundle.Calls = []TransferredCall{{
+		Value:  bundle.Values[0].Ordinal,
+		Self:   name("self"),
+		Recipe: name("recipe"),
+		Inputs: []int{1},
+		Extras: []call.ExtraDigest{{Digest: name("extra"), Label: call.ExtraDigestLabelContent}},
+	}}
+	bundle.InputDigests = [][]string{{name("input").String()}}
+	bundle.Values[0].ReturnedReads = []TransferredRead{storedReadsTestRead(t, "returned", 0)}
+	bundle.Values[0].Reads = []TransferredRead{storedReadsTestRead(t, "made", 0)}
+
+	ctx, b, _ := transferTestCache(t)
+	prepared, err := b.PrepareValueMerge(ctx, cloudCacheID, bundle)
+	require.NoError(t, err)
+	bundle.Calls[0].Extras[0].Digest = name("reused extra")
+	bundle.InputDigests[0][0] = name("reused input").String()
+	bundle.Values[0].ReturnedReads[0].Answers[0][0] = name("reused returned").String()
+	bundle.Values[0].Reads[0].Answers[0][0] = name("reused made").String()
+	_, err = b.CommitValueMerge(ctx, prepared)
+	require.NoError(t, err)
+
+	b.egraphMu.RLock()
+	defer b.egraphMu.RUnlock()
+	for _, dig := range []string{name("extra").String(), name("input").String(), readTransferAnswer("returned"), readTransferAnswer("made")} {
+		require.NotZero(t, b.egraphDigestToClass[dig], dig)
+	}
+	for _, reused := range []string{"reused extra", "reused input", "reused returned", "reused made"} {
+		require.Zero(t, b.egraphDigestToClass[name(reused).String()], reused)
+	}
+}
+
+// A built bundle owns its calls' extra digests: writing into one leaves what
+// the Cloud keeps and sends.
+func TestABundlesExtraDigestsAreItsOwn(t *testing.T) {
+	t.Parallel()
+	ctx, cloud := storedPartTestCache(t, WithBlobStore())
+	frame := callRecordTestFrame("outer")
+	content := digest.FromString("content")
+	frame.ExtraDigests = []call.ExtraDigest{{Digest: content, Label: call.ExtraDigestLabelContent}}
+	test := newCallRecordTestOf(t, ctx, cloud, frame)
+	test.attach(t, ctx, test.span(t, true, 0))
+	extras := func() []call.ExtraDigest {
+		built, err := cloud.StoredBundle(ctx, []uint64{test.number}, time.Now().Unix(), nil)
+		require.NoError(t, err)
+		require.Len(t, built.Bundle.Calls, 1)
+		return built.Bundle.Calls[0].Extras
+	}
+	first := extras()
+	require.Len(t, first, 1)
+	first[0].Digest = digest.FromString("written into")
+	require.Equal(t, content, extras()[0].Digest)
 }

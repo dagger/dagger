@@ -15,7 +15,9 @@ import (
 // answers them in holds of their own.
 type remoteReadOps interface {
 	EquivalentEntries(string) []uint64
+	HasEquivalentEntries(string) bool
 	TermEntries(digest.Digest, []digest.Digest) []uint64
+	TermOutput(digest.Digest, []digest.Digest) ([]uint64, digest.Digest)
 	EntriesHeld([]uint64, int) []EntryHeld
 	CacheHoldings(CacheID, []uint64) []RemoteHeldEntry
 	EntryInfo(uint64) (RemoteEntryInfo, bool)
@@ -41,9 +43,13 @@ func remoteReadsScript(ops remoteReadOps) []string {
 		field := fmt.Sprintf("writes-%d", i)
 		note("class "+field, ops.EquivalentEntries(testDigest(field).String()))
 		note("term "+field, ops.TermEntries(testDigest(field+"-self"), nil))
+		entries, output := ops.TermOutput(testDigest(field+"-self"), nil)
+		note("term output "+field, entries, output)
 	}
 	note("class content", ops.EquivalentEntries(testDigest("writes-content").String()))
 	note("class unknown", ops.EquivalentEntries(testDigest("reads-unknown").String()))
+	note("has content", ops.HasEquivalentEntries(testDigest("writes-content").String()))
+	note("has unknown", ops.HasEquivalentEntries(testDigest("reads-unknown").String()))
 	note("term unknown input", ops.TermEntries(testDigest("writes-1-self"), []digest.Digest{testDigest("reads-unknown")}))
 	note("term no self", ops.TermEntries("", nil))
 	note("held", ops.EntriesHeld(numbers, 0))

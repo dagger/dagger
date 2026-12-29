@@ -594,6 +594,8 @@ const (
 	LookupMisses = 32
 	// LookupExtras is the most extra digests one miss names.
 	LookupExtras = 8
+	// LookupInputDigests is the most digests a miss names one input by.
+	LookupInputDigests = 8
 )
 
 // Lookup asks the service for the Cloud's values of calls the engine's cache
@@ -607,14 +609,16 @@ type Lookup struct {
 // LookupMiss is one call the engine's cache missed: its recipe digest, its
 // extra digests, which the engine's own lookup tries after the recipe, and
 // its term, which that lookup tries last: the call's self digest over its
-// input digests, matched by the inputs' classes. Field names the call, for
-// logs.
+// input digests, matched by the inputs' classes. Each input is named by
+// digests of its class, at most LookupInputDigests: the one the term takes
+// first, then others the engine knows the class by, such as a content digest.
+// Field names the call, for logs.
 type LookupMiss struct {
-	Recipe digest.Digest   `json:"recipe"`
-	Extra  []digest.Digest `json:"extra,omitempty"`
-	Field  string          `json:"field,omitempty"`
-	Self   digest.Digest   `json:"self,omitempty"`
-	Inputs []digest.Digest `json:"inputs,omitempty"`
+	Recipe digest.Digest     `json:"recipe"`
+	Extra  []digest.Digest   `json:"extra,omitempty"`
+	Field  string            `json:"field,omitempty"`
+	Self   digest.Digest     `json:"self,omitempty"`
+	Inputs [][]digest.Digest `json:"inputs,omitempty"`
 }
 
 // LookedUp answers Lookup, one item per miss, in order, as soon as the

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -49,12 +50,14 @@ const (
 // RemoteMiss is a call the cache missed, as a remote lookup names it: its
 // recipe digest, then the extra digests the cache's own lookup tries, then
 // its term, the self digest and input digests its structural lookup tries.
+// Each input is named by digests of its class, its own first
+// (missInputDigestsLocked).
 type RemoteMiss struct {
 	Recipe digest.Digest
 	Extra  []digest.Digest
 	Field  string
 	Self   digest.Digest
-	Inputs []digest.Digest
+	Inputs [][]digest.Digest
 	// At is when the lookup missed.
 	At time.Time
 	// OpID is the profile op of the call that missed, or 0 when the call isn't
@@ -236,13 +239,70 @@ func (l *remoteLookups) close() {
 	close(l.done)
 }
 
-// noteRemoteMiss queues a call's lookup miss for the remote cache service,
-// when a connection serves lookups and telemetry reports the call
-// (CacheReported): the service learns calls only from what telemetry
-// reports, so it can't know any other. It returns what it did
-// (RemoteLookup*), or "". self and inputs are the term the lookup tried. It
-// runs after the lookup, with no lock held. opID is the call's profile op, 0
-// when it isn't recorded.
+// remoteMissBridge returns the bridge a miss of req is queued on, or nil when
+// it is asked of no one: no connection serves lookups, or telemetry doesn't
+// report the call (CacheReported). The service learns calls only from what
+// telemetry reports, so it can't know any other.
+func (c *Cache) remoteMissBridge(req *CallRequest) *RemoteCacheBridge {
+	b := c.partContentSource.attachedBridge()
+	if b == nil || !b.lookups.on.Load() || req.ListItem || !req.CacheReported {
+		return nil
+	}
+	return b
+}
+
+// missInputDigestsLocked names each input of a missed call's term by digests of
+// its class, as a lookup sends it: the input's own first, then the labeled
+// digests of the class, such as a content digest, at most maxClassDigests. A
+// call made over a value whose recipe no other engine has, such as a directory
+// of a changed tree, is still found by the content the value shares with
+// theirs. Requires egraphMu.
+func (c *Cache) missInputDigestsLocked(inputs []digest.Digest) [][]digest.Digest {
+	out := make([][]digest.Digest, len(inputs))
+	// The inputs' names share one array, sized for all of them before it is
+	// filled, so a call over a thousand inputs misses under the graph lock
+	// with a few allocations rather than thousands.
+	extras := make([][]call.ExtraDigest, len(inputs))
+	size := len(inputs)
+	for i, input := range inputs {
+		if class, ok := c.egraphDigestToClass[input.String()]; ok {
+			extras[i] = c.eqClassExtraDigests[c.eqClassRootLocked(class)]
+			size += min(len(extras[i]), maxClassDigests-1)
+		}
+	}
+	all := make([]digest.Digest, 0, size)
+	for i, input := range inputs {
+		first := len(all)
+		all = append(all, input)
+		for _, extra := range rankedExtraDigests(extras[i]) {
+			if len(all)-first == maxClassDigests {
+				break
+			}
+			if extra.Digest != "" && !slices.Contains(all[first:], extra.Digest) {
+				all = append(all, extra.Digest)
+			}
+		}
+		out[i] = all[first:len(all):len(all)]
+	}
+	return out
+}
+
+// nameMissLocked names into out the inputs of a missed call's term
+// (missInputDigestsLocked), when out isn't nil and the miss is asked of the
+// service (remoteMissBridge). Requires egraphMu.
+func (c *Cache) nameMissLocked(req *CallRequest, inputs []digest.Digest, out *[][]digest.Digest) {
+	if out != nil && c.remoteMissBridge(req) != nil {
+		*out = c.missInputDigestsLocked(inputs)
+	}
+}
+
+// noteRemoteMiss queues a call's lookup miss for the remote cache service
+// (remoteMissBridge). It returns what it did (RemoteLookup*), or "". self and
+// inputs are the term the lookup tried, and named the inputs as the lookup that
+// missed named them (nameMissLocked). With none, as for a hit that turned into
+// a miss after its lookup, each input goes by its own digest. It runs after the
+// lookup, with no lock held. opID is the call's profile op, 0 when it isn't
+// recorded.
 //
 // A call keyed to its session, one of its clients or itself
 // (ResultCall.SessionBound) names that key in its recipe and in its term,
@@ -250,15 +310,21 @@ func (l *remoteLookups) close() {
 // extra digest, such as the content digest of a call loaded from its ID,
 // can find another engine's value of it: without one, nothing is asked
 // (ResultCall.onlyItsSessionMatches).
-func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, opID uint64) string {
-	b := c.partContentSource.attachedBridge()
-	if b == nil || !b.lookups.on.Load() || recipe == "" || req.ListItem || !req.CacheReported {
+func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, named [][]digest.Digest, opID uint64) string {
+	b := c.remoteMissBridge(req)
+	if b == nil || recipe == "" {
 		return ""
 	}
 	if req.ResultCall.onlyItsSessionMatches() {
 		return ""
 	}
-	miss := RemoteMiss{Recipe: recipe, Field: req.ResultCall.Field, Self: self, Inputs: inputs, At: time.Now(), OpID: opID}
+	if named == nil {
+		named = make([][]digest.Digest, len(inputs))
+		for i, input := range inputs {
+			named[i] = []digest.Digest{input}
+		}
+	}
+	miss := RemoteMiss{Recipe: recipe, Field: req.ResultCall.Field, Self: self, Inputs: named, At: time.Now(), OpID: opID}
 	for _, extra := range req.ResultCall.ExtraDigests {
 		if len(miss.Extra) == remoteLookupMaxExtras {
 			break
@@ -268,6 +334,15 @@ func (c *Cache) noteRemoteMiss(req *CallRequest, recipe, self digest.Digest, inp
 		}
 	}
 	return b.noteRemoteMiss(miss)
+}
+
+// inputDigests are the input digests of the miss's term, each the input's own.
+func (m RemoteMiss) inputDigests() []digest.Digest {
+	inputs := make([]digest.Digest, len(m.Inputs))
+	for i, names := range m.Inputs {
+		inputs[i] = names[0]
+	}
+	return inputs
 }
 
 // loggedMiss is a miss kept for LateRemoteMisses: its number on the
@@ -454,7 +529,7 @@ func (c *Cache) lateMissCandidates(l *remoteLookups, before time.Time, generatio
 	}
 	l.mu.Unlock()
 	for _, m := range byTerm {
-		ids, missing := c.termInputClassesLocked(m.miss.Inputs)
+		ids, missing := c.termInputClassesLocked(m.miss.inputDigests())
 		if missing >= 0 {
 			continue
 		}

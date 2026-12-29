@@ -31,8 +31,8 @@ func checkTestBundle(t *testing.T) (ValueBundle, map[uint64][]declaredPart) {
 }
 
 // A stored bundle's check finds each fault it is given, one at a time, and
-// passes the bundle without it: its rows by ordinal, its calls' and its
-// outputs' services' rows, a compressed record's declared parts, where the
+// passes the bundle without it: its rows by ordinal, its calls' values and
+// input lists, its outputs' services' rows, a compressed record's declared parts, where the
 // last part declared at an address is the one an output is checked
 // against, and its closure.
 func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
@@ -47,12 +47,21 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 	}{
 		{"an ordinal past the rows", func(b *ValueBundle, _ map[uint64][]declaredPart) { b.Values[1].Ordinal = 3 }, "invalid ordinal 3"},
 		{"two rows of one ordinal", func(b *ValueBundle, _ map[uint64][]declaredPart) { b.Values[1].Ordinal = 2 }, "duplicate ordinal 2"},
+		{"a call with no self digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.Calls = []TransferredCall{{Recipe: "call", Value: 1}}
+		}, "call 0: no self digest"},
 		{"a call on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Call: "call", Value: 5}}
+			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 5}}
 		}, "call 0: value 5 is no row"},
-		{"a call's input on no row", func(b *ValueBundle, _ map[uint64][]declaredPart) {
-			b.Calls = []TransferredCall{{Call: "call", Value: 1, Inputs: []TransferOrdinal{5}}}
-		}, "call 0: input 0's row 5 is no row"},
+		{"a call's input in no list", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 1, Inputs: []int{5}}}
+		}, "call 0: input 0's list 5 is no list"},
+		{"a list with no digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.InputDigests = [][]string{{}}
+		}, "input list 1: a class has 0 digests"},
+		{"a list with what is no digest", func(b *ValueBundle, _ map[uint64][]declaredPart) {
+			b.InputDigests = [][]string{{"nothing"}}
+		}, `input list 1: a class has "nothing", which is not a digest`},
 		{"a held row that carries reads", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			b.Values[0].Reads = []TransferredRead{{Base: "base"}}
 		}, "row 2: held row carries reads"},
@@ -75,12 +84,12 @@ func TestAStoredBundlesCheckFindsEachFault(t *testing.T) {
 		{"a row outside the roots' closure", func(b *ValueBundle, _ map[uint64][]declaredPart) {
 			b.Values = append(b.Values, TransferredValue{Ordinal: 3, SenderNumber: 9, Record: PersistedRecord{ResultID: 9}, Held: "xxh3:fedcba9876543210"})
 		}, "outside its root closure"},
-		{"a call's value outside the roots' closure, not held", func(b *ValueBundle, s map[uint64][]declaredPart) {
+		{"a row only a call names as its value", func(b *ValueBundle, s map[uint64][]declaredPart) {
 			frame := &ResultCall{Kind: ResultCallKindField, Field: "outside", Type: NewResultCallType((&transferTestValue{}).Type())}
 			b.Values = append(b.Values, TransferredValue{Ordinal: 3, SenderNumber: 9, Record: PersistedRecord{ResultID: 9, Call: frame}})
 			s[3] = []declaredPart{}
-			b.Calls = []TransferredCall{{Call: "call", Value: 3}}
-		}, "call 0: its value's row 3 is outside the roots' closure and not held"},
+			b.Calls = []TransferredCall{{Self: "self", Recipe: "call", Value: 3}}
+		}, "outside its root closure"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

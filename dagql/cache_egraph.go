@@ -1326,6 +1326,10 @@ type claimedHit struct {
 	persistedEdgeExpiresAtUnix int64
 }
 
+// lookupCacheForRequest looks a call up. missInputs, when not nil, takes the
+// inputs of a missed call's term as a remote lookup names them
+// (missInputDigestsLocked), in the hold of the graph that found the miss; a
+// hit that turns into a miss after it leaves it as it was.
 func (c *Cache) lookupCacheForRequest(
 	ctx context.Context,
 	sessionID string,
@@ -1335,6 +1339,7 @@ func (c *Cache) lookupCacheForRequest(
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
+	missInputs *[][]digest.Digest,
 ) (AnyResult, bool, error) {
 	if sessionID == "" {
 		return nil, false, errors.New("lookup cache for request: empty session ID")
@@ -1342,7 +1347,7 @@ func (c *Cache) lookupCacheForRequest(
 	if resolver == nil {
 		return nil, false, errors.New("lookup cache for request: type resolver is nil")
 	}
-	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs)
+	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, missInputs)
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -1361,6 +1366,7 @@ func (c *Cache) selectAndClaim(
 	requestSelf digest.Digest,
 	requestInputs []digest.Digest,
 	requestInputRefs []ResultCallStructuralInputRef,
+	missInputs *[][]digest.Digest,
 ) (claimedHit, bool, error) {
 	if sessionID == "" {
 		return claimedHit{}, false, errors.New("lookup cache for request: empty session ID")
@@ -1376,6 +1382,8 @@ func (c *Cache) selectAndClaim(
 	readHold := c.lookupReadLockGraph(ctx)
 	retRes, hit, persistedEdgeExpiresAtUnix, needsWrite, err := c.lookupCacheForRequestLocked(ctx, sessionID, req, requestDigest, requestSelf, requestInputs, requestInputRefs, true)
 	if err != nil || (!hit && !needsWrite) {
+		// A lookup that failed asks no miss, so its names go unread.
+		c.nameMissLocked(req, requestInputs, missInputs)
 		readHold.Unlock()
 		return claimedHit{}, false, err
 	}
@@ -1395,10 +1403,12 @@ func (c *Cache) selectAndClaim(
 		if err == nil && hit {
 			hitShared, trackedCount, requiredGenAtSelection, err = c.claimLookupHitLocked(ctx, sessionID, retRes)
 		}
-		c.egraphMu.Unlock()
 		if err == nil && !hit {
+			c.nameMissLocked(req, requestInputs, missInputs)
+			c.egraphMu.Unlock()
 			return claimedHit{}, false, nil
 		}
+		c.egraphMu.Unlock()
 	}
 	if err != nil {
 		return claimedHit{}, false, err

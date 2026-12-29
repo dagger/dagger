@@ -706,7 +706,7 @@ func appendRemoteMissAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) 
 // decided: the plans a call that missed made again, why a call that ran has no
 // record, and the record of what a function read that a call of it made or was
 // answered by, when the call returned the entry of another call, which the
-// remote cache keeps with the call it learns from this span.
+// remote cache keeps on that entry.
 func appendReadEvidenceAttrs(attrs []attribute.KeyValue, ev *dagql.CacheDecision) []attribute.KeyValue {
 	if ev.ReadPlansChecked > 0 {
 		attrs = append(attrs,

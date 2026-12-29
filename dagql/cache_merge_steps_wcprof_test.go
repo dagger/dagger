@@ -78,5 +78,5 @@ func TestMergeStepsAreNotTimedWithoutARecorder(t *testing.T) {
 	steps := beginMergeSteps(context.Background(), time.Now())
 	require.Nil(t, steps)
 	steps.done("targets")
-	steps.record(context.Background(), time.Now(), time.Second, nil)
+	steps.record(context.Background(), time.Now(), time.Second, nil, 0)
 }

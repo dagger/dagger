@@ -29,6 +29,35 @@ func (sr *immutableRef) ExportChain(ctx context.Context, refCfg config.RefConfig
 	return chains[0], nil
 }
 
+// ChainSnapshotIDs are the snapshots ExportChain walks for the ref, root
+// first, as exportChains plans them (chainSnapshotIDs).
+func (sr *immutableRef) ChainSnapshotIDs(ctx context.Context) ([]string, error) {
+	if sr == nil {
+		return nil, nil
+	}
+	ids, _, err := sr.cm.chainSnapshotIDs(ctx, sr.SnapshotID())
+	return ids, err
+}
+
+// chainSnapshotIDs are the snapshots a chain of snapshotID walks, root first:
+// snapshotID and its parents. merged marks those that carry the merge-usage
+// label. It builds and pins nothing, as the snapshots of a ref that is held
+// keep their parents.
+func (cm *snapshotManager) chainSnapshotIDs(ctx context.Context, snapshotID string) (ids []string, merged map[string]bool, _ error) {
+	merged = map[string]bool{}
+	for snapshotID != "" {
+		ids = append(ids, snapshotID)
+		info, err := cm.Snapshotter.Stat(ctx, snapshotID)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, merged[snapshotID], _ = mergeUsageOf(info)
+		snapshotID = info.Parent
+	}
+	slices.Reverse(ids)
+	return ids, merged, nil
+}
+
 // ChainWork marks the span of each chain's own work in an export, for a
 // profile: the builds of the layers the chain is the first to have. Begin
 // is called when chain i's first build starts and returns the context its
@@ -192,25 +221,17 @@ func (cm *snapshotManager) exportChains(ctx context.Context, refs []*immutableRe
 			return nil, err
 		}
 		export := &chainExport{
-			chain:  &ExportChain{Provider: cm.ContentStore, pin: pin},
-			ctx:    pinCtx,
-			index:  i,
-			merged: map[string]bool{},
+			chain: &ExportChain{Provider: cm.ContentStore, pin: pin},
+			ctx:   pinCtx,
+			index: i,
 		}
 		exports = append(exports, export)
 		if err := cm.AttachLease(pinCtx, pin.id, sr.SnapshotID()); err != nil {
 			return nil, err
 		}
-		for snapshotID := sr.SnapshotID(); snapshotID != ""; {
-			export.snapshotIDs = append(export.snapshotIDs, snapshotID)
-			info, err := cm.Snapshotter.Stat(pinCtx, snapshotID)
-			if err != nil {
-				return nil, err
-			}
-			_, export.merged[snapshotID], _ = mergeUsageOf(info)
-			snapshotID = info.Parent
+		if export.snapshotIDs, export.merged, err = cm.chainSnapshotIDs(pinCtx, sr.SnapshotID()); err != nil {
+			return nil, err
 		}
-		slices.Reverse(export.snapshotIDs)
 		export.chain.Layers = make([]ExportLayer, 0, len(export.snapshotIDs))
 		export.chain.Prefixes = make(map[string]int, len(export.snapshotIDs))
 		for i, snapshotID := range export.snapshotIDs {

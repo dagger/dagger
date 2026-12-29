@@ -186,15 +186,11 @@ func (c *Cache) installResultCallLocked(row persistdb.MirrorResultCall) error {
 	if res == nil {
 		return fmt.Errorf("import result_call %d: missing result", row.ResultID)
 	}
-	kept, err := decodeKeptCall(row.Call, digest.Digest(row.RequestDigest))
+	kept, err := loadKeptCall(row.Call, digest.Digest(row.RequestDigest))
 	if err != nil {
 		return fmt.Errorf("import result_call %d: %w", row.ResultID, err)
 	}
-	if kept == nil {
-		// A call the Cloud doesn't keep, saved before it stopped
-		// keeping them: a save writes the calls kept in memory.
-		return nil
-	}
+	kept.reported = row.Reported
 	calls := res.callsStateLocked()
 	if calls.byRequest == nil {
 		calls.byRequest = make(map[digest.Digest]*keptCall)

@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
-	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -451,25 +450,20 @@ func TestAFollowerCatchesUpToTheCallsAndReadRecordsTheCloudKeeps(t *testing.T) {
 	called := storedBundleTestEntry(w.leader, calledNumber)
 	foreign := bundle.Values[0].Reads[0]
 	foreign.Answers = [][]string{{readTransferAnswer("the call's")}}
-	var request digest.Digest
 	w.leader.egraphMu.Lock()
-	for dig, call := range called.keptCallsLocked() {
-		request = dig
-		require.True(t, w.leader.keepReadLocked(called, call, keptReadsTestPrepared(t, w.leader, foreign)))
-	}
+	require.True(t, w.leader.keepReturnedReadLocked(called, keptReadsTestPrepared(t, w.leader, foreign)))
 	w.leader.egraphMu.Unlock()
-	require.NotEmpty(t, request)
 	w.roots = append(w.roots, calledNumber)
 	w.save()
 	w.catchUp()
 	require.Equal(t, keptReadsTestState(t, w.leader), keptReadsTestState(t, w.follower), "and those of the call")
-	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprintf("%d/%s", calledNumber, request)], 1)
+	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprintf("%d/returned", calledNumber)], 1)
 
 	// One more record of the first entry.
 	more := bundle.Values[0].Reads[0]
 	more.Answers = [][]string{{readTransferAnswer("one more")}}
 	w.leader.egraphMu.Lock()
-	require.True(t, w.leader.keepReadLocked(storedBundleTestEntryLocked(w.leader, number), nil, keptReadsTestPrepared(t, w.leader, more)))
+	require.True(t, w.leader.keepReadLocked(storedBundleTestEntryLocked(w.leader, number), keptReadsTestPrepared(t, w.leader, more)))
 	w.leader.egraphMu.Unlock()
 	w.save()
 	w.catchUp()

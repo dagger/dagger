@@ -13,8 +13,8 @@ import (
 
 // bundleCallsOf is what StoredBundle(roots, now, held) decides of the calls
 // kept on each root, read off the bundle it builds: the roots a call it
-// sends has as its value, and the roots it counts partial.
-func bundleCallsOf(t *testing.T, c *Cache, roots []uint64, now int64, held *HeldBy) (sent, partial []uint64) {
+// sends has as its value.
+func bundleCallsOf(t *testing.T, c *Cache, roots []uint64, now int64, held *HeldBy) (sent []uint64) {
 	t.Helper()
 	built, err := c.StoredBundle(t.Context(), roots, now, held)
 	require.NoError(t, err)
@@ -26,11 +26,8 @@ func bundleCallsOf(t *testing.T, c *Cache, roots []uint64, now int64, held *Held
 		if slices.ContainsFunc(built.Bundle.Calls, func(call TransferredCall) bool { return number[call.Value] == root }) {
 			sent = append(sent, root)
 		}
-		if slices.Contains(built.Partial, root) {
-			partial = append(partial, root)
-		}
 	}
-	return sent, partial
+	return sent
 }
 
 // heldRoots is a recipient that holds the entries numbered roots, whatever
@@ -45,22 +42,22 @@ func heldRoots(calls func(digest.Digest) bool, roots ...uint64) *HeldBy {
 }
 
 // StoredCalls answers, for a root the recipient holds, what a bundle of it
-// decides of the calls kept on it: Sent when the recipient's check made a
-// call it can place, Partial when it made one no entry can place, neither
-// when its check made none, by its calls or by the terms it names.
+// decides of the calls kept on it: Sent when the recipient's check made one,
+// by its calls or by the terms it names, whether or not the Cloud stores a
+// record of the call's input.
 func TestStoredCallsAnswersWhatABundleDecidesOfAHeldRoot(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name          string
-		calls         func(request digest.Digest) bool
-		terms         bool
-		dropReceiver  bool
-		sent, partial bool
+		name         string
+		calls        func(request digest.Digest) bool
+		terms        bool
+		dropReceiver bool
+		sent         bool
 	}{
 		{name: "a call its check made", calls: func(digest.Digest) bool { return true }, sent: true},
 		{name: "a call another check made", calls: func(digest.Digest) bool { return false }},
 		{name: "a term its check made", calls: func(digest.Digest) bool { return false }, terms: true, sent: true},
-		{name: "a call its check made that nothing can place", calls: func(digest.Digest) bool { return true }, dropReceiver: true, partial: true},
+		{name: "a call its check made whose input's record was pruned", calls: func(digest.Digest) bool { return true }, dropReceiver: true, sent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -89,11 +86,8 @@ func TestStoredCallsAnswersWhatABundleDecidesOfAHeldRoot(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, got.NotHeld, "the recipient holds the root")
 			require.Equal(t, tc.sent, slices.Contains(got.Sent, test.number), "sent")
-			require.Equal(t, tc.partial, slices.Contains(got.Partial, test.number), "partial")
 
-			sent, partial := bundleCallsOf(t, cloud, []uint64{test.number}, now, held)
-			require.Equal(t, sent, got.Sent, "sent as the bundle sends it")
-			require.Equal(t, partial, got.Partial, "partial as the bundle counts it")
+			require.Equal(t, bundleCallsOf(t, cloud, []uint64{test.number}, now, held), got.Sent, "sent as the bundle sends it")
 		})
 	}
 }
@@ -109,7 +103,6 @@ func TestStoredCallsLeavesARootTheRecipientDoesntHoldToABundle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []uint64{test.number}, got.NotHeld)
 	require.Empty(t, got.Sent)
-	require.Empty(t, got.Partial)
 }
 
 // A recipient whose bundles decide a root's calls from what the rest of the
@@ -117,14 +110,8 @@ func TestStoredCallsLeavesARootTheRecipientDoesntHoldToABundle(t *testing.T) {
 func TestStoredCallsRefusesARecipientABundleAloneAnswers(t *testing.T) {
 	t.Parallel()
 	test := newReceiverCallTest(t)
-	for name, held := range map[string]*HeldBy{
-		"parts":   {Parts: func(uint64) bool { return false }},
-		"through": {Through: func(uint64) bool { return false }},
-		"whole":   {Whole: true},
-	} {
-		_, err := test.cloud.StoredCalls(test.ctx, []uint64{test.number}, time.Now().Unix(), held)
-		require.Error(t, err, name)
-	}
+	_, err := test.cloud.StoredCalls(test.ctx, []uint64{test.number}, time.Now().Unix(), &HeldBy{Whole: true})
+	require.Error(t, err)
 }
 
 // StoredCalls takes its recipient's term keys again once it has let the
