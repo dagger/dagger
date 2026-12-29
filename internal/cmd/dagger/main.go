@@ -48,6 +48,7 @@ import (
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/internal/cloud/auth"
+	iversion "github.com/dagger/dagger/internal/version"
 	telemetry "github.com/dagger/otel-go"
 )
 
@@ -542,6 +543,10 @@ func execXRelease(ctx context.Context) error {
 	}
 	ref := strings.TrimSpace(xRelease)
 	downloadRef, engineRef, release := xReleaseReleaseRef(ref)
+	if release && isRunningRelease(engineRef, engine.Version, engine.Tag, iversion.Dirty) {
+		keepRunningXRelease(engineRef)
+		return nil
+	}
 	resolved := false
 	if !release {
 		commit, wasResolved, err := resolveXReleaseRef(ctx, ref)
@@ -580,18 +585,70 @@ func execXRelease(ctx context.Context) error {
 
 	args := xReleaseProcessArgs(os.Args[1:])
 	env, engineEnvs := xReleaseProcessEnv(os.Environ())
-	if len(engineEnvs) > 0 {
-		fmt.Fprintln(stderr, xReleaseLogLine(fmt.Sprintf(
-			"warning: --x-release or %s is being used with %s",
-			daggerXReleaseEnv,
-			strings.Join(engineEnvs, " and "),
-		)))
-	}
+	warnXReleaseEngineEnvs(engineEnvs)
 	execArgs := append([]string{binPath}, args...)
 	if err := execCLI(binPath, execArgs, env); err != nil {
 		return fmt.Errorf("exec experimental release CLI: %w", err)
 	}
 	return errors.New("internal error: experimental release exec returned without replacing the current process")
+}
+
+// isRunningRelease reports whether a CLI with this version, default engine
+// tag and dirty state is the release itself, so that running that release
+// means running this CLI.
+//
+// Its version and its default engine tag must both be the release, and its
+// source must have no uncommitted changes. The version alone is not enough:
+// main names the next, unreleased, version in its VERSION file, so a build of
+// main reports it. A commit build pins its engine tag to the commit, so the
+// tag tells it from the release. The release is compared as written: v1.0 is
+// not v1.0.0, so a ref that fails to download today still fails.
+func isRunningRelease(release, version, tag string, dirty bool) bool {
+	return version == release && tag == release && !dirty
+}
+
+// xReleaseDroppedEnv are the variables that the CLI execXRelease starts does
+// not inherit. A CLI that keeps running as its own release drops them too, so
+// that it behaves as that CLI does, and so that a dagger it starts does not
+// apply the release again.
+var xReleaseDroppedEnv = []string{daggerXReleaseEnv, RunnerImageLoaderEnv}
+
+// xReleaseRunning is the release that execXRelease has kept running. Main
+// calls execXRelease again after it discovers the SDK commands, and the
+// release must not be announced twice.
+var xReleaseRunning string
+
+// keepRunningXRelease continues this process as the release it already is,
+// in place of downloading that release and running it. It does not clean up
+// the old engines, which execXRelease does before it runs another release:
+// this CLI's own engine provisioning removes the engines of other versions,
+// and the version to keep is the same one.
+func keepRunningXRelease(release string) {
+	if xReleaseRunning == release {
+		return
+	}
+	xReleaseRunning = release
+	fmt.Fprintln(stderr, xReleaseLogLine(fmt.Sprintf("release %s is already running; not downloading it", release)))
+	_, engineEnvs := xReleaseProcessEnv(os.Environ())
+	warnXReleaseEngineEnvs(engineEnvs)
+	for _, name := range xReleaseDroppedEnv {
+		_ = os.Unsetenv(name)
+	}
+	// engine.go has read the image store variable already.
+	RunnerImageLoader = ""
+}
+
+// warnXReleaseEngineEnvs warns about the variables that select an engine,
+// which may not match the release.
+func warnXReleaseEngineEnvs(engineEnvs []string) {
+	if len(engineEnvs) == 0 {
+		return
+	}
+	fmt.Fprintln(stderr, xReleaseLogLine(fmt.Sprintf(
+		"warning: --x-release or %s is being used with %s",
+		daggerXReleaseEnv,
+		strings.Join(engineEnvs, " and "),
+	)))
 }
 
 func xReleaseReleaseRef(ref string) (downloadRef string, engineRef string, ok bool) {
@@ -661,9 +718,10 @@ func xReleaseProcessEnv(environ []string) (env []string, engineEnvs []string) {
 	hasLeaveOldEngine := false
 	for _, kv := range environ {
 		key, _, _ := strings.Cut(kv, "=")
-		switch key {
-		case daggerXReleaseEnv, RunnerImageLoaderEnv:
+		if slices.Contains(xReleaseDroppedEnv, key) {
 			continue
+		}
+		switch key {
 		case engineEnv, RunnerHostEnv:
 			engineEnvs = append(engineEnvs, key)
 		}
