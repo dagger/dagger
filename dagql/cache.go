@@ -463,6 +463,9 @@ type cacheSessionLifecycle struct {
 	// tainted is set for good once a mixed run taints the session
 	// (sessionTainted).
 	tainted atomic.Bool
+	// worldReads are what the runs of the calls keyed to the session read of the
+	// world.
+	worldReads sessionWorldReads
 
 	releaseMu      sync.Mutex
 	releasePlan    *cacheSessionReleasePlan
@@ -2279,6 +2282,7 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	c.unlockGraphAs(step)
 
 	rerr = errors.Join(rerr, runOnReleaseFuncs(ctx, onReleases))
+	c.sessionLifecycle(plan.sessionID).worldReads.drop()
 	for callKey := range plan.arbitraryCallKeys {
 		var onRelease OnReleaseFunc
 		c.callsMu.Lock()
@@ -3858,9 +3862,9 @@ type sharedResult struct {
 	// atomicBits are the entry's flags that are set once it is shared, by code
 	// that holds no lock for writing: entryRecipeRunLogged, and what the resolver
 	// that made the entry's value read of the commit its caller ran at from
-	// outside its inputs, and of its world, when its call was keyed to its session
-	// (entryReadMarksMask, entryWorldReadsMask): a later call in that session that
-	// this entry answers did the same reads. The reads are set at publication.
+	// outside its inputs, when its call was keyed to its session
+	// (entryReadMarksMask): a later call in that session that this entry answers
+	// did the same reads. The reads are set at publication.
 	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
@@ -7989,7 +7993,7 @@ func (c *Cache) GetOrInitCall(
 		}
 	}
 	if req != nil {
-		reads.world.add(cr.worldReadsOf(req, res, callErr != nil))
+		reads.world.add(cr.worldReadsOf(req, callErr != nil))
 	}
 	switch {
 	case reads.collector != nil:
@@ -8214,8 +8218,11 @@ func (c *Cache) getOrInitCallInner(
 
 		// An uncached call runs whenever the call above it does: its reads
 		// count as that call's do.
+		world := readStateFrom(ctx).world
+		worldBefore := world.count()
 		val, err := fn(uncachedReadContext(ctx, req, cr))
 		if err != nil {
+			cr.failedAfter = world.count().since(worldBefore)
 			return nil, err
 		}
 		if val == nil {
@@ -8372,6 +8379,9 @@ func (c *Cache) getOrInitCallInner(
 		}
 		c.captureSessionLazySpanContext(ctx, sessionID, hitRes)
 		c.captureSessionResultInstallSpan(ctx, sessionID, hitRes)
+		if req.ResultCall.SessionBound() {
+			cr.world |= c.sessionLifecycle(sessionID).worldReads.of(requestKey, hitRes.cacheSharedResult())
+		}
 		return hitRes, nil
 	}
 	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook == nil {
@@ -8682,6 +8692,13 @@ func (c *Cache) runCall(
 	}
 
 	if err != nil {
+		if oc.facts.worldReadCount() != (worldReadCount{}) {
+			// What it failed for can be of its own world alone, though its result
+			// would have been for the callers of others: a TTL says how long a
+			// result stands, and a read that the resolver left out said nothing of
+			// one.
+			c.keepRunToItsScope(oc)
+		}
 		wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
 		// A failed call takes no more joiners: a caller that arrives now runs
 		// the call itself, not the failure of the one that ended.
@@ -9140,6 +9157,9 @@ func (c *Cache) wait(
 		if !joined || completed {
 			cr.resolver |= oc.facts.marks.load()
 			cr.world |= oc.facts.worldReads()
+			if completed && oc.err != nil {
+				cr.failedAfter |= oc.facts.worldReadCount().since(worldReadCount{})
+			}
 		}
 		// A call that failed or was published has its resolver's own report
 		// and what publication found.
@@ -10058,6 +10078,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				c.postKeyLocked(ctx, oc.res, entryOwn)
 			}
 		}
+	}
+	if indexErr == nil && req.ResultCall.SessionBound() {
+		// In the hold that has the key find the result, so that every call it
+		// answers finds what was read as well.
+		c.sessionLifecycle(sessionID).worldReads.keep(requestDigest, oc.res, oc.facts.worldReads())
 	}
 	ofRun := !resWasCacheBacked && c.graph.Made(egraph.EntryID(oc.res.id)) != 0
 	// Indexing registers the fresh result and makes it lookup-visible, but

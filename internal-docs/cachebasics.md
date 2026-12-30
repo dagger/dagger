@@ -381,7 +381,9 @@ ends when the run's resolver first reads something of its world
 - callers of the run's own scope keep joining it.
 
 A call with a TTL is the exception: its author says how long its result stands,
-whatever it read, so its run keeps every caller.
+whatever it read, so its run keeps every caller. A failure is no result. When a run
+that read something of its world fails, it releases the callers of other scopes that
+it still has, and each makes the call itself.
 
 A join of another world that would close a cycle is refused, and doesn't fail (see
 [Cycles between sessions](#cycles-between-sessions)).
@@ -408,8 +410,9 @@ cached, says what a call of it tells its caller (`Field.World`,
 | Role | The caller is told | Example |
 |---|---|---|
 | `WorldExternal` | that the call read the world | a file of a workspace on a host |
-| `WorldUnverifiable` | that, and that nothing can compare it | `Host.file`, the time |
-| `WorldInherited` | what the resolver, and the calls it makes, read | a Git branch, `Check.sync` |
+| `WorldUnverifiable` | that, and that nothing can compare it | the time, an agent's state |
+| `WorldInherited` | what the resolver, and the calls it makes, read | a Git branch, `Check.sync`, a module function |
+| `WorldByPolicy` | what a `WorldUnverifiable` field tells, and what a `WorldInherited` one does | a function with `+cache="session"` or `"never"` |
 | `WorldNeutral` | nothing | a registry login, a publish, a getter |
 
 `AmbientHandle`, `PinCaller`, `ClientEffect`, `HandleIdentity` and `CallIdentity`
@@ -418,22 +421,47 @@ that, that its inputs decide what it returns, so its field tells nothing and its
 caller is told what its resolver read. So a file of a workspace that holds its own
 content is no read of the world, and a file of one on a host is.
 
+A call that reads back what the run itself did tells it nothing, whatever the field's
+role (`Field.ReadsOwnWork`). The host of a module function's process is the container
+that the function runs in, so `Host.file` and `CurrentModule.workdir` are no reads of
+the world to the function (`readsOwnContainer`). To a function that it calls, and that
+reads the same host, they are.
+
 Where the field can't say, the engine notes the read where it makes it
 (`MarkExternalRead`, `MarkUnverifiableRead`, `MarkLiveRead`, `MarkBindingRead`):
 
 - the listing of a remote Git repository, the workspace lock's pin of one of its
   refs, and the refs of a scoped checkout. The branch of a local repository is no
   read of the world, so the fields of a repository inherit;
-- an HTTP fetch that no checksum names;
+- which remote a Git URL without a scheme names, since each candidate is tried. A
+  whole URL names its remote, and nothing is read to make its repository;
+- an HTTP fetch that no checksum names, and one that the origin may refuse whatever
+  its checksum: with an `authHeader`, a service host, or a URL that has userinfo or a
+  query (`core.HTTPURLMayAuthorize`);
 - each read of a client's host (`engineutil.Client`), an `env://` setting included;
+- the conversation of an agent, which keys the call that reads it
+  (`agentConversationCacheKey`);
 - the bound workspace (`core.WorkspaceFromContext`), and the client's own.
 
-Some reads say nothing of the result, and are left out (`WithoutWorldReads`): a
-listing that only checks access, or that finds the full name of a ref whose commit
-the caller gave, and what building a function's runtime read, since the function's
-key names its module. What the session loads once and keeps, as a client's
-workspace, its modules and its lock, is no read of the function that needed it
-first (`WithoutReadState`).
+A resolver can leave out what says nothing of its result:
+
+- `WithoutWorldReads`: reads that decide only whether it may go on, as a listing that
+  checks access does, or that return what its key names, as the full name of a ref
+  whose commit the caller gave, or the body that a checksum names;
+- `WithRepeatableReads`: that a read is unverifiable, where a later call of the
+  resolver's own field makes it again, as a file of a workspace reads its host;
+- `WithoutDeclinedReuse`: that a result it uses stands alone, for a reason that its key
+  covers.
+
+What the session loads once and keeps, as a client's workspace, its modules and its
+lock, is no read of the function that needed it first (`WithoutReadState`).
+
+A failure is an observation, and nothing speaks for it: no TTL keeps one, and a read
+that said nothing of a result can be what the call failed for. So a call that read the
+world and failed tells its caller that it did, with `readUnverifiable`, whatever its
+field says and whatever it left out. The run counts its reads (`worldReadCount`), so
+that a call which is not cached, or whose planning fails, is told apart from what its
+caller had read before.
 
 These are not noted yet: the tag of a container image, the redirect of a module's
 vanity URL, and the lock's pin of either.
@@ -445,9 +473,11 @@ that comes from a path, is the caller's. What a nested client of a module functi
 reads is the function's (`RunContext`), and what lazy work or an exec's own nested
 client reads is nobody's.
 
-The result of a call that is keyed to its session keeps what its run read
-(`runFacts.entryBits`), and a call of the session that the result answers is told
-the same. A hit on any other result tells its caller nothing.
+The session keeps what the run of each call that is keyed to it read, by the key of
+the call (`sessionWorldReads`), and a later call of the session that is answered with
+the result is told the same. The entry doesn't keep it: calls of other keys can return
+the same entry, in this session and in others, that read nothing. A hit on any other
+result tells its caller nothing.
 
 Today the reads decide only who may join a run. The result is still found by the
 call's key alone, and the engine logs each run whose key does not name all it read

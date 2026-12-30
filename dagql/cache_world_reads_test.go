@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -57,6 +58,18 @@ func newWorldReadsTest(t *testing.T) *worldReadsTest {
 		})
 	}
 	readsBranch := func(ctx context.Context) error { return s.sel(ctx, "branch") }
+	fetch := func(name string, work func(context.Context) error) Field[*persistCodecRoot] {
+		return NodeFunc(name, func(ctx context.Context, _ ObjectResult[*persistCodecRoot], _ struct{}) (res ObjectResult[*persistCodecObj], err error) {
+			s.noteRun(name)
+			if work != nil {
+				if err := work(ctx); err != nil {
+					return res, err
+				}
+			}
+			return res, s.srv.Select(ctx, s.srv.Root(), &res, Selector{Field: "fetched"})
+		}).WithInput(PerSessionInput).World(WorldInherited)
+	}
+	srv.InstallObject(NewClass(srv, ClassOpts[*persistCodecObj]{}))
 	Fields[*persistCodecRoot]{
 		// a field like those of a Git repository, which reads the remote
 		Func("branch", func(context.Context, *persistCodecRoot, worldReadsTestArgs) (String, error) {
@@ -70,7 +83,10 @@ func newWorldReadsTest(t *testing.T) *worldReadsTest {
 		field("hostFile", nil).WithInput(PerClientInput).World(WorldUnverifiable),
 		field("time", nil).DoNotCache("another answer each time").World(WorldUnverifiable),
 		field("everySession", func(ctx context.Context) error { return s.sel(ctx, "time") }).
-			WithInput(PerSessionInput).World(WorldUnverifiable),
+			WithInput(PerSessionInput).World(WorldByPolicy),
+		field("everySessionFails", func(ctx context.Context) error {
+			return errors.Join(s.sel(ctx, "time"), errors.New("the function failed"))
+		}).WithInput(PerSessionInput).World(WorldByPolicy),
 		field("handle", nil).WithInput(PerCallInput).AmbientHandle(),
 
 		// fields that say nothing
@@ -87,6 +103,17 @@ func newWorldReadsTest(t *testing.T) *worldReadsTest {
 		field("inheritsUncached", readsBranch).DoNotCache("routing").World(WorldInherited),
 		field("runsFunctions", readsBranch).DoNotCache("reads the latest").PinCaller(),
 		field("login", readsBranch).WithInput(PerSessionInput).World(WorldNeutral),
+		// a file that two fields keyed to the session return: one looks whether it is
+		// the latest, and one was given its checksum
+		Func("fetched", func(context.Context, *persistCodecRoot, struct{}) (*persistCodecObj, error) {
+			s.noteRun("fetched")
+			return &persistCodecObj{Name: "fetched"}, nil
+		}),
+		fetch("fetch", func(ctx context.Context) error {
+			MarkExternalRead(ctx)
+			return nil
+		}),
+		fetch("fetchChecked", nil),
 		field("publish", readsBranch).DoNotCache("a side effect").World(WorldNeutral),
 		field("asks", func(ctx context.Context) error { return s.sel(ctx, "alone") }).
 			DoNotCache("a side effect").World(WorldNeutral),
@@ -109,7 +136,7 @@ func newWorldReadsTest(t *testing.T) *worldReadsTest {
 }
 
 func (s *worldReadsTest) sel(ctx context.Context, field string, args ...NamedInput) error {
-	var out String
+	var out AnyResult
 	return s.srv.Select(ctx, s.srv.Root(), &out, Selector{Field: field, Args: args})
 }
 
@@ -150,7 +177,7 @@ func TestARunLearnsWhatItsCallsReadOfTheWorld(t *testing.T) {
 		{"the same, where its inputs decide what it returns", "ownContent", nil, 0},
 		{"a field that nothing can compare", "hostFile", nil, readExternal | readUnverifiable},
 		{"a field with another answer each time", "time", nil, fresh},
-		{"a field that speaks for what it calls", "everySession", nil, readExternal | readUnverifiable},
+		{"a field that runs in every session, of what it calls", "everySession", nil, fresh},
 		{"a handle that the context gives", "handle", nil, readBinding},
 
 		{"a field that says nothing, whose inputs decide what it returns", "plain", nil, 0},
@@ -185,6 +212,8 @@ func TestARunLearnsWhatItsCallsReadOfTheWorld(t *testing.T) {
 		{"inherits", readExternal},
 		{"inheritsAlone", readStandsAlone},
 		{"login", 0},
+		{"fetch", readExternal},
+		{"fetchChecked", 0},
 	} {
 		t.Run("a hit of "+tc.field, func(t *testing.T) {
 			call := func(ctx context.Context) error { return s.sel(ctx, tc.field) }
@@ -194,6 +223,33 @@ func TestARunLearnsWhatItsCallsReadOfTheWorld(t *testing.T) {
 			got = s.readsOf(t.Name()+" again", 0, call)
 			assert.Equal(t, tc.want, got, "read %q, want %q", got, tc.want)
 			require.Equal(t, ran, s.runs(tc.field), "the second call is answered with the result of the first")
+		})
+	}
+}
+
+// Two calls that are keyed to the session can return one entry, of which one read
+// the world and the other did not. Each tells its caller what it read itself, when
+// it runs and when the entry answers it, whichever of them ran first.
+func TestCallsThatReturnOneEntryEachKeepWhatTheyRead(t *testing.T) {
+	t.Parallel()
+	for name, order := range map[string][]string{
+		"the one that read nothing first": {"fetchChecked", "fetch"},
+		"the one that read first":         {"fetch", "fetchChecked"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newWorldReadsTest(t)
+			want := map[string]worldReads{"fetch": readExternal, "fetchChecked": 0}
+			for _, round := range []string{"runs", "is answered", "is answered again"} {
+				for _, field := range order {
+					got := s.readsOf(field+" "+round, 0, func(ctx context.Context) error { return s.sel(ctx, field) })
+					assert.Equal(t, want[field], got, "%s %s: read %q, want %q", field, round, got, want[field])
+				}
+			}
+			require.Equal(t, int64(1), s.runs("fetched"), "both return the entry of one call")
+			for _, field := range order {
+				require.Equal(t, int64(1), s.runs(field))
+			}
 		})
 	}
 }
@@ -230,6 +286,13 @@ func TestARunLeavesOutReadsThatSayNothingOfItsResult(t *testing.T) {
 		{"a cached call left out", without(field("wrapper")), 0},
 		{"a call that is not cached left out", without(field("inheritsUncached")), 0},
 		{"a result that stands alone", without(field("alone")), readStandsAlone},
+		{"one that does for a reason that is nothing to the run", func(ctx context.Context) error {
+			return errors.Join(s.sel(WithoutDeclinedReuse(ctx), "alone"), s.sel(WithoutDeclinedReuse(ctx), "branch"))
+		}, readExternal},
+		{"a read that is made again with the call", func(ctx context.Context) error {
+			return s.sel(WithRepeatableReads(ctx), "hostFile")
+		}, readExternal},
+		{"a live one", func(ctx context.Context) error { return s.sel(WithRepeatableReads(ctx), "time") }, readExternal | readPerCall},
 		{"a read beside what is left out", func(ctx context.Context) error {
 			return errors.Join(without(field("time"))(ctx), s.sel(ctx, "branch"))
 		}, readExternal},
@@ -287,35 +350,127 @@ func TestACallWithATTLHidesWhatItReadOfTheWorld(t *testing.T) {
 }
 
 // A run that catches the failure of a read of the world came to its result by an
-// answer that nothing can compare. The failure of a call that read nothing of the
-// world is what its inputs decide.
+// answer that nothing can compare, whatever else it read and whatever the call that
+// failed says of its results. The failure of a call that read nothing of the world is
+// what its inputs decide.
 func TestACaughtFailureToReadTheWorldIsUnverifiable(t *testing.T) {
 	t.Parallel()
 	s := newWorldReadsTest(t)
-	catch := func(field string) func(context.Context) error {
-		return func(ctx context.Context) error {
-			if s.sel(ctx, field) == nil {
-				return errors.New("the call did not fail")
-			}
-			return nil
-		}
+	failure := errors.New("not what it wants")
+	field := func(name string, work func(context.Context) error) Field[*persistCodecRoot] {
+		return Func(name, func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
+			return "", errors.Join(work(ctx), failure)
+		})
+	}
+	planned := func(name string, plan func(context.Context) error) Field[*persistCodecRoot] {
+		return FuncWithDynamicInputs(name, func(context.Context, *persistCodecRoot, struct{}) (String, error) {
+			return "", errors.New("it can't be planned")
+		}, func(ctx context.Context, _ ObjectResult[*persistCodecRoot], _ struct{}, _ *CallRequest) error {
+			return errors.Join(plan(ctx), failure)
+		})
+	}
+	nothing := func(context.Context) error { return nil }
+	branch := func(ctx context.Context) error { return s.sel(ctx, "branch") }
+	itself := func(ctx context.Context) error {
+		MarkExternalRead(ctx)
+		return nil
+	}
+	leftOut := func(work func(context.Context) error) func(context.Context) error {
+		return func(ctx context.Context) error { return work(WithoutWorldReads(ctx)) }
 	}
 	Fields[*persistCodecRoot]{
-		Func("failsAfterReading", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
-			return "", errors.Join(s.sel(ctx, "branch"), errors.New("the branch is not what it wants"))
-		}),
-		Func("failsAfterReadingUncached", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
-			return "", s.sel(ctx, "missingBranch")
-		}).DoNotCache("routing").World(WorldInherited),
-		Func("fails", func(context.Context, *persistCodecRoot, struct{}) (String, error) {
-			return "", errors.New("bad input")
+		field("fails", nothing),
+		field("failsOverBranch", branch),
+		field("failsOverItself", itself),
+		field("failsOverLeftOut", leftOut(branch)),
+		field("failsOverItselfLeftOut", leftOut(itself)),
+		field("loginFails", itself).WithInput(PerSessionInput).World(WorldNeutral),
+		field("uncachedFails", nothing).DoNotCache("routing").World(WorldInherited),
+		field("uncachedFailsOverBranch", branch).DoNotCache("routing").World(WorldInherited),
+		field("uncachedFailsOverItself", itself).DoNotCache("routing").World(WorldInherited),
+		field("publishFails", nothing).DoNotCache("a side effect").World(WorldNeutral),
+		field("publishFailsOverItself", itself).DoNotCache("a side effect").World(WorldNeutral),
+		planned("unplanned", nothing),
+		planned("unplannedOverBranch", branch),
+		planned("unplannedOverItself", itself),
+		planned("unplannedOverLeftOut", leftOut(itself)),
+	}.Install(s.srv)
+
+	const unverifiable = readExternal | readUnverifiable
+	for field, want := range map[string]worldReads{
+		"fails":                   0,
+		"uncachedFails":           0,
+		"publishFails":            0,
+		"unplanned":               0,
+		"missingBranch":           unverifiable,
+		"failsOverBranch":         unverifiable,
+		"failsOverItself":         unverifiable,
+		"failsOverLeftOut":        unverifiable,
+		"failsOverItselfLeftOut":  unverifiable,
+		"loginFails":              unverifiable,
+		"uncachedFailsOverBranch": unverifiable,
+		"uncachedFailsOverItself": unverifiable,
+		"publishFailsOverItself":  unverifiable,
+		"unplannedOverBranch":     unverifiable,
+		"unplannedOverItself":     unverifiable,
+		"unplannedOverLeftOut":    unverifiable,
+		"everySessionFails":       unverifiable | readPerCall,
+	} {
+		t.Run(field, func(t *testing.T) {
+			catch := func(ctx context.Context) error {
+				if s.sel(ctx, field) == nil {
+					return errors.New("the call did not fail")
+				}
+				return nil
+			}
+			got := s.readsOf(field+" alone", 0, catch)
+			assert.Equal(t, want, got, "read %q, want %q", got, want)
+			// The run read something that can be compared before it, of the same kind.
+			got = s.readsOf(field+" after a branch", 0, func(ctx context.Context) error {
+				return errors.Join(s.sel(ctx, "branch"), catch(ctx))
+			})
+			assert.Equal(t, want|readExternal, got, "after a branch: read %q, want %q", got, want|readExternal)
+		})
+	}
+}
+
+// A run that reads back what it did itself reads nothing of the world, and learns
+// nothing of it by failing to. To a call that it makes, which reads the same, it is
+// the work of another.
+func TestARunThatReadsBackItsOwnWorkReadsNothingOfTheWorld(t *testing.T) {
+	t.Parallel()
+	s := newWorldReadsTest(t)
+	var function RunContext
+	own := func(ctx context.Context) bool { return function.IsOfRun(ctx) }
+	read := func(name string, err error) Field[*persistCodecRoot] {
+		return Func(name, func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
+			MarkExternalRead(ctx)
+			return "", err
+		}).WithInput(PerClientInput).World(WorldUnverifiable).ReadsOwnWork(own)
+	}
+	missing := errors.New("no such file")
+	catch := func(ctx context.Context, field string) error {
+		if err := s.sel(ctx, field); !errors.Is(err, missing) {
+			return fmt.Errorf("the read did not fail as it does: %w", err)
+		}
+		return nil
+	}
+	Fields[*persistCodecRoot]{
+		read("container", nil),
+		read("missingFile", missing),
+		Func("callee", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
+			return "", errors.Join(s.sel(ctx, "container"), catch(ctx, "missingFile"))
 		}),
 	}.Install(s.srv)
 
-	assert.Equal(t, readExternal|readUnverifiable, s.readsOf("a", 0, catch("missingBranch")))
-	assert.Equal(t, readExternal|readUnverifiable, s.readsOf("b", 0, catch("failsAfterReading")))
-	assert.Equal(t, readExternal|readUnverifiable, s.readsOf("c", 0, catch("failsAfterReadingUncached")))
-	assert.Equal(t, worldReads(0), s.readsOf("d", 0, catch("fails")))
+	assert.Equal(t, worldReads(0), s.readsOf("own", 0, func(ctx context.Context) error {
+		function = CurrentRunContext(ctx)
+		return errors.Join(s.sel(ctx, "container"), catch(ctx, "missingFile"))
+	}))
+	assert.Equal(t, readExternal|readUnverifiable, s.readsOf("through a call", 0, func(ctx context.Context) error {
+		function = CurrentRunContext(ctx)
+		return s.sel(ctx, "callee")
+	}))
 }
 
 // The work of a run can go through a client of its own, whose requests carry the

@@ -758,11 +758,11 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	// the call's own read, when a function is recording its calls. A call that
 	// fails to be planned never reaches the cache, so the function hears of
 	// the failure here.
-	callerCtx := ctx
+	callerCtx, worldBefore := ctx, readStateFrom(ctx).world.count()
 	ctx, marks := planningReadMarks(ctx)
 	defer func() {
 		if rerr != nil {
-			planFailed(callerCtx, r.class.TypeName()+"."+sel.Field)
+			planFailed(callerCtx, r.class.TypeName()+"."+sel.Field, worldBefore)
 		}
 	}()
 	if sel.Nth != 0 {
@@ -917,7 +917,11 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	}) {
 		req.ReadVerifyNoExec = true
 	}
-	req.worldReads = field.Spec.worldReads(req)
+	if field.Spec.OwnWork != nil && field.Spec.OwnWork(ctx) {
+		req.ownWork = true
+	} else {
+		req.worldReads = field.Spec.worldReads(req)
+	}
 
 	return r, &preselectResult{
 		inputArgs: inputArgs,
@@ -1226,6 +1230,9 @@ type FieldSpec struct {
 	// If set, this GetDynamicInput will be called before cache evaluation to
 	// make any dynamic adjustments to the call request or its policy.
 	GetDynamicInput GenericDynamicInputFunc
+	// OwnWork, if set, reports whether a call made under the context reads back what
+	// the run that makes it did itself (Field.ReadsOwnWork).
+	OwnWork func(context.Context) bool
 
 	// ImplicitInputs are engine-computed inputs that are attached to the call
 	// identity but are not explicit GraphQL field args.
@@ -2106,6 +2113,18 @@ func (field Field[T]) World(role WorldRole) Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.ReadMetadata.World = role
+	return field
+}
+
+// ReadsOwnWork declares that a call of the field reads back what the run that makes it
+// did itself, if own reports so of the call's context, as a module function does that
+// reads the container it runs in. Nothing of it is a read of the world to that run
+// then, whatever the field's role (World).
+func (field Field[T]) ReadsOwnWork(own func(context.Context) bool) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.OwnWork = own
 	return field
 }
 

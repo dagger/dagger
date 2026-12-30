@@ -85,6 +85,12 @@ func (rc RunContext) WithWorkOf(ctx context.Context) RunContext {
 	return rc
 }
 
+// IsOfRun reports whether the work under ctx is that of the run whose requests rc is
+// for, and not of a call that the run made.
+func (rc RunContext) IsOfRun(ctx context.Context) bool {
+	return rc.world.run != nil && rc.world.run == readStateFrom(ctx).world.run
+}
+
 // WithReadsOf returns rc for requests whose reads are those of fn, the run
 // context of a function call, as the requests of the process that runs the
 // function's own code are.

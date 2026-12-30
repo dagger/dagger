@@ -60,7 +60,7 @@ func (f *cacheTestShare) observing(before, after *cacheTestGate, req *CallReques
 	return func(ctx context.Context) (AnyResult, error) {
 		before.once.Do(func() { close(before.started) })
 		<-before.proceed
-		runFactsFrom(ctx).observe(readExternal)
+		MarkExternalRead(ctx)
 		return f.gated(after, req, v, err)(ctx)
 	}
 }
@@ -269,6 +269,55 @@ func TestCacheRunWithATTLKeepsTheCallersOfOtherWorlds(t *testing.T) {
 	}
 	assert.Equal(t, int32(1), f.callbacks.Load())
 	f.releaseSessions("a", "b")
+}
+
+// A TTL says how long a result stands, and a failure is none. The callers of other
+// worlds that a run with a TTL kept while it read its own are released when it
+// fails, and each makes the call in its world. Those of its own world fail with it.
+func TestCacheFailedRunWithATTLIsForItsOwnWorldOnly(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		observe func(context.Context)
+	}{
+		{"what it read", MarkExternalRead},
+		{"what it read and left out of its result", func(ctx context.Context) { MarkExternalRead(WithoutWorldReads(ctx)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestWorlds(t, "worlds-ttl-fails-"+tc.name)
+			gate := newCacheTestGate(t)
+			failure := errors.New("no such file")
+			request := func(session string) *CallRequest {
+				req := f.request(session)
+				req.TTL = 3600
+				return req
+			}
+			req := request("a")
+			runDone := f.call(f.world("a", "one"), "a", req, func(ctx context.Context) (AnyResult, error) {
+				tc.observe(ctx)
+				return f.gated(gate, req, 0, failure)(ctx)
+			})
+			gate.awaitStarted(t)
+			sameDone := f.call(f.world("a", "one"), "a", request("a"), f.mustNotRun)
+			other, session := request("a"), request("b")
+			otherDone := f.call(f.world("a", "two"), "a", other, f.immediate(other, 2))
+			sessionDone := f.call(f.world("b", "one"), "b", session, f.immediate(session, 2))
+			f.awaitWaiters(f.world("a", "one"), "a", 4)
+			gate.release()
+
+			assert.ErrorIs(t, f.receive(runDone, "the run's own call").err, failure)
+			assert.ErrorIs(t, f.receive(sameDone, "a call of the run's world").err, failure)
+			for what, done := range map[string]<-chan cacheTestCallOutcome{"the call of another world": otherDone, "the call of another session": sessionDone} {
+				got := f.receive(done, what)
+				assert.NilError(t, got.err, what)
+				assert.Equal(t, 2, cacheTestShareInt(t, got.res), what)
+			}
+			f.releaseSessions("a", "b")
+		})
+	}
 }
 
 // A caller that the run released runs its call itself even if the run ended before

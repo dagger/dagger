@@ -281,26 +281,21 @@ const (
 const (
 	// entryReadMarksMask is the bits that are the entry's read marks.
 	entryReadMarksMask = readMarkAmbientRevision | readMarkUncheckable | readMarkWorkspaceLock
-	// entryWorldReadsShift is where the bits of what the entry's run read of its
-	// world begin (worldReads), and entryWorldReadsMask those bits.
-	entryWorldReadsShift = 8
-	entryWorldReadsMask  = uint32(readStandsAlone<<1-1) << entryWorldReadsShift
 	// entryRecipeRunLogged is set once the entry's value, a record from another
 	// engine with no download address for any part, has been logged as run
 	// again (logRecordRunForWantOfOffers).
 	entryRecipeRunLogged uint32 = 1 << 31
 )
 
-// entryBits is what the resolver of the run read that the result of a call keyed to
-// its session keeps, for the calls of the session that it answers (readMarksOf,
-// worldReadsKept). A result that other sessions are answered with keeps neither:
-// the key of its call must name what it reads of the commit, and what it read of
-// the world was of the world its run was made in.
+// entryBits is what the resolver of the run read of the commit that the result of a
+// call keyed to its session keeps, for the calls of the session that it answers
+// (readMarksOf). A result that other sessions are answered with keeps none: the key
+// of its call must name what it reads of the commit.
 func (f *runFacts) entryBits(req *CallRequest) uint32 {
 	if !req.ResultCall.SessionBound() {
 		return 0
 	}
-	return f.marks.load()&entryReadMarksMask | uint32(f.worldReads())<<entryWorldReadsShift&entryWorldReadsMask
+	return f.marks.load() & entryReadMarksMask
 }
 
 func (m *readMarks) load() uint32 {
@@ -442,6 +437,9 @@ type callReads struct {
 	// took its outcome learns. What the resolver of a call that is not cached
 	// reads is noted on the run above it as it is read.
 	world worldReads
+	// failedAfter is the kinds of what the call's run read of its world before it
+	// failed, or the call's resolver when it is not cached, with what they left out.
+	failedAfter worldReads
 	// overMixed is whether the run of the call computed over a mixed run
 	// (cache_mixed_run.go), which every call that took its outcome learns.
 	overMixed bool
@@ -475,7 +473,7 @@ func uncachedReadContext(ctx context.Context, req *CallRequest, cr *callReads) c
 	st := readStateFrom(ctx)
 	world := st.world
 	if world.run != nil && req.speaksForWorld() {
-		world.spokenFor = true
+		world.leftOut |= ^readStandsAlone
 	}
 	switch {
 	case st.collector != nil:
@@ -1202,8 +1200,15 @@ func (rc *ReadCollector) ofPlanIDLocked(id sharedResultID) bool {
 
 // planFailed is what a call that failed to be planned tells the function that
 // made it. The call never reached the cache, so the collector did not see it,
-// and nothing says what it would have read: the function has no record.
-func planFailed(ctx context.Context, call string) {
+// and nothing says what it would have read: the function has no record. If its
+// planning, which began at the count before, read the world, the failure is an
+// answer that nothing compares, as that of a call that ran is
+// (callReads.worldReadsOf).
+func planFailed(ctx context.Context, call string, before worldReadCount) {
+	world := readStateFrom(ctx).world
+	if reads := world.count().since(before); reads != 0 {
+		world.add(reads | readUnverifiable)
+	}
 	if rc := CurrentReadCollector(ctx); rc != nil {
 		rc.pin(ReadUnrecordedPlanFailed, "a call failed to be planned", call)
 	}
@@ -1214,19 +1219,6 @@ func (c *Cache) readMarksOf(ctx context.Context, shared *sharedResult) uint32 {
 	read := c.readLockGraphGathered(ctx, workPublication)
 	defer read.Unlock()
 	return shared.atomicBits.Load() & entryReadMarksMask
-}
-
-// worldReadsKept is what the run of a call keyed to its session read of its world,
-// as res, the result of a call of req, keeps it.
-func worldReadsKept(req *CallRequest, res AnyResult) worldReads {
-	if res == nil || !req.ResultCall.SessionBound() {
-		return 0
-	}
-	shared := res.cacheSharedResult()
-	if shared == nil {
-		return 0
-	}
-	return worldReads(shared.atomicBits.Load() & entryWorldReadsMask >> entryWorldReadsShift)
 }
 
 // readRefDigest is the digest a plan takes a result a literal refers to by.
