@@ -214,10 +214,10 @@ func TestTheCallsAClientEffectMakesAreNoStepsAndPinNothing(t *testing.T) {
 	require.Equal(t, "serve", decided.ReadUnrecordedCall)
 }
 
-// The steps that change what the client is served, and those that follow them, are each
-// made again in an order that doesn't depend on that of the function's calls, so that one
-// set of reads is one plan.
-func TestClientEffectsAreMadeAgainInAnOrderThatDoesNotDependOnTheCalls(t *testing.T) {
+// The steps that change what the client is served, where the function made them together,
+// and those that follow them, are each made again in an order that doesn't depend on that
+// of the function's calls, so that one set of reads is one plan.
+func TestClientEffectsMadeTogetherAreMadeAgainInAnOrderThatDoesNotDependOnTheCalls(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
 	ws := h.published("ws", 1)
@@ -225,19 +225,19 @@ func TestClientEffectsAreMadeAgainInAnOrderThatDoesNotDependOnTheCalls(t *testin
 
 	const reads = 12
 	hook := newReadHook("fn", ws)
-	run := func(tag string, names []string, order func(i int) int) {
+	run := func(tag, first, second string, order func(i int) int) {
 		h.function(hook, "fn", func(ctx context.Context) AnyResult {
-			for _, name := range names {
-				h.effect(ctx, name, answer(name), nil)
-			}
+			h.effect(ctx, first, answer(first), func(context.Context) {
+				h.effect(ctx, second, answer(second), nil)
+			})
 			for i := range reads {
 				h.call(ctx, h.request(fmt.Sprintf("r%d", order(i)), ws), order(i))
 			}
 			return nil
 		}, strArg("tag", tag))
 	}
-	run("one", []string{"a", "b"}, func(i int) int { return i })
-	run("two", []string{"b", "a"}, func(i int) int { return reads - 1 - i })
+	run("one", "a", "b", func(i int) int { return i })
+	run("two", "b", "a", func(i int) int { return reads - 1 - i })
 
 	plans, terms := h.plans(hook.base)
 	require.Len(t, plans, 1, "the same reads, whatever order the calls were made in")
@@ -246,6 +246,28 @@ func TestClientEffectsAreMadeAgainInAnOrderThatDoesNotDependOnTheCalls(t *testin
 	require.Len(t, steps, 2+reads)
 	for i, step := range steps {
 		require.Equal(t, i < 2, step.Field == "serve", "step %d is %s", i, step.Field)
+	}
+}
+
+// A call that changes what the client is served, made after another had returned, is made
+// again after it: the function makes no other call where the first one fails.
+func TestClientEffectsMadeInTurnAreMadeAgainInTurn(t *testing.T) {
+	t.Parallel()
+	for _, names := range [][]string{{"a", "b", "c"}, {"c", "b", "a"}, {"b", "c", "a"}} {
+		h := newCollectorTest(t)
+		hook := newReadHook("fn", h.published("ws", 1))
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			for _, name := range names {
+				h.effect(ctx, name, digest.FromString("served:"+name).String(), nil)
+			}
+			return nil
+		})
+		var served []string
+		for _, step := range h.onlyPlan(hook).Steps {
+			require.Len(t, step.Args, 1)
+			served = append(served, step.Args[0].Value.Lit.StringValue)
+		}
+		require.Equal(t, names, served)
 	}
 }
 

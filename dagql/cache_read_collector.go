@@ -2051,8 +2051,7 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 //
 // So does a step that changes what the client is served, whatever it read: it loads what
 // it serves. Every step whose call had not returned when that one was made comes after it,
-// since a call of what it served says nothing of it. The calls that serve are in no order
-// among themselves, as none says what another did.
+// since a call of what it served says nothing of it.
 func (rc *ReadCollector) orderLocked(needed []bool) []int {
 	// Each step's digest and depth are found after those of the steps that it comes
 	// after: one that serves comes before what returned after it was made, and any other
@@ -2093,7 +2092,7 @@ func (rc *ReadCollector) orderLocked(needed []bool) []int {
 		if recorded.world || recorded.effect {
 			for _, at := range order[:n] {
 				before := rc.steps[at]
-				if (before.world || before.canFail || before.step.Frontier) && before.ended < recorded.began && !(before.effect && recorded.effect) {
+				if (before.world || before.canFail || before.step.Frontier) && before.ended < recorded.began {
 					after(i, at)
 				}
 			}
