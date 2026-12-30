@@ -2,6 +2,8 @@ package schema
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,6 +52,22 @@ func TestArtifactChangesVersionGate(t *testing.T) {
 			require.Equal(t, tc.has, schema.Types.Get(name) != nil, "%s of %s", name, tc.version)
 		}
 	}
+}
+
+// TestRecoverPanic checks that a panic on a comparison's goroutine is that
+// part's error, and not the end of the process.
+func TestRecoverPanic(t *testing.T) {
+	ctx := context.Background()
+	var listing sync.WaitGroup
+	var err error
+	listing.Go(func() {
+		err = recoverPanic(ctx, func() error { panic("broken artifact") })
+	})
+	listing.Wait()
+	require.ErrorContains(t, err, "broken artifact")
+
+	failed := errors.New("failed")
+	require.ErrorIs(t, recoverPanic(ctx, func() error { return failed }), failed)
 }
 
 // TestMatchArtifacts checks which artifacts of two selections are paired for

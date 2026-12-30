@@ -2,8 +2,8 @@ package schema
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"sync"
 
@@ -145,7 +145,10 @@ func compareArtifacts(
 	var listing sync.WaitGroup
 	for side, selection := range []dagql.ObjectResult[*core.Artifacts]{baselineSide: from, comparedSide: parent} {
 		listing.Go(func() {
-			items[side], errs[side] = listArtifactItems(ctx, srv, selection, view)
+			errs[side] = recoverPanic(ctx, func() (err error) {
+				items[side], err = listArtifactItems(ctx, srv, selection, view)
+				return err
+			})
 		})
 	}
 	listing.Wait()
@@ -173,7 +176,10 @@ func compareArtifacts(
 		}
 		for side, item := range []*core.Artifact{baselineSide: v.baseline, comparedSide: v.artifact} {
 			evaluating.Go(func() error {
-				v.values[side].result, v.values[side].err = evaluateForComparison(evalCtx, item)
+				v.values[side].err = recoverPanic(ctx, func() (err error) {
+					v.values[side].result, err = evaluateForComparison(evalCtx, item)
+					return err
+				})
 				return nil
 			})
 		}
@@ -240,6 +246,19 @@ func compareArtifacts(
 		})
 	}
 	return result, nil
+}
+
+// recoverPanic runs fn, a part of a comparison, giving a panic in it as its
+// error. A resolver recovers what panics in it, but not what panics on another
+// goroutine: that ends the engine.
+func recoverPanic(ctx context.Context, fn func() error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.ErrorContext(ctx, "panic while comparing artifacts", "panic", p, "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return fn()
 }
 
 // listArtifactItems lists a selection's items as the one result its items field
@@ -349,9 +368,6 @@ func evaluateForComparison(ctx context.Context, item *core.Artifact) (dagql.AnyO
 	if err := evaluateArtifact(ctx, item, &value); err != nil {
 		return nil, err
 	}
-	if value == nil {
-		return nil, errors.New("it has no value")
-	}
 	return value, nil
 }
 
@@ -393,7 +409,9 @@ func readComparedChecks(ctx context.Context, srv *dagql.Server, verdicts []*arti
 		for side := range v.values {
 			reading.Go(func() error {
 				value := &v.values[side]
-				if err := srv.Select(ctx, value.result, &value.reads, dagql.Selector{Field: "__reads"}); err != nil {
+				if err := recoverPanic(ctx, func() error {
+					return srv.Select(ctx, value.result, &value.reads, dagql.Selector{Field: "__reads"})
+				}); err != nil {
 					// The checks are then compared themselves.
 					slog.WarnContext(ctx, "could not tell what a check reads", "error", err)
 					value.reads = dagql.Null[dagql.ObjectResult[*core.Directory]]()

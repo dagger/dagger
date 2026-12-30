@@ -428,6 +428,39 @@ query($after: ID!, $before: ID!) { node(id: $after) { ... on Artifacts {
 	})
 }
 
+// What is a nil object, or is under one, cannot be compared. A selection that
+// cannot be listed because of one fails the comparison.
+func (ArtifactChangesSuite) TestNilObjects(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	before := nilObjectsWorkspace(c).AsWorkspace()
+	after := before.WithNewFile("README.md", "readme")
+	compare := func(ctx context.Context, t *testctx.T, path ...string) (comparison, error) {
+		t.Helper()
+		return compareArtifactSelections(ctx, t, c, after.Artifacts().FilterPath(path), before.Artifacts().FilterPath(path))
+	}
+
+	for name, tc := range map[string]struct {
+		uri  string
+		path []string
+	}{
+		"a check under a nil object": {"dag://#App.sub.verify", []string{"app", "sub", "verify"}},
+		"an artifact that is nil":    {"dag://#App.missing", []string{"app", "missing"}},
+	} {
+		t.Run(name, func(ctx context.Context, t *testctx.T) {
+			got, err := compare(ctx, t, tc.path...)
+			require.NoError(t, err)
+			entry := got.entries()[tc.uri]
+			require.Equal(t, "UNCOMPARABLE", entry[0], "%v", got.entries())
+			require.Contains(t, entry[1], "is null")
+		})
+	}
+
+	t.Run("a nil collection", func(ctx context.Context, t *testctx.T) {
+		_, err := compare(ctx, t, "app", "cases", "seen")
+		require.ErrorContains(t, err, "is null")
+	})
+}
+
 // A comparison cut short says nothing of its artifacts, so it is made again when
 // it is asked again.
 func (ArtifactChangesSuite) TestCanceled(ctx context.Context, t *testctx.T) {
