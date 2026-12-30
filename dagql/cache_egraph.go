@@ -633,13 +633,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 	if ev := req.CacheEvidence; ev != nil {
 		ev.HitFoundOnly = foundOnly
 	}
-	// Nor does a tainted session's hit (cache_mixed_run.go), or a hit on an
-	// entry still attaching: until it has attached, it can turn out to be over a
-	// mixed run, and what is taught of it stays.
-	// Nor is a digest that names a value, taught on a session's own answer:
-	// it would join that answer's run with the one that any session is given.
-	teachesNoIdentity := foundOnly || c.sessionTainted(sessionID) || hitRes.attachmentState() != resultAttachmentClean ||
-		match.preferred && len(req.ResultCall.ExtraDigests) > 0
+	teachesNoIdentity := c.hitTeachesNoIdentity(sessionID, match, req.ResultCall, foundOnly)
 	if readOnly {
 		// A repeat hit usually finds its identity already taught: then the
 		// write path below would change nothing, and the hit is answered
@@ -686,6 +680,18 @@ func (c *Cache) lookupCacheForRequestLocked(
 	}
 	c.traceLookupHit(ctx, requestKey.String(), res)
 	return retRes, true, persistedEdgeExpiresAtUnix, false, nil
+}
+
+// hitTeachesNoIdentity reports whether the hit of match teaches nothing of the
+// identity of the call of frame: only a digest that only finds results reaches
+// it (foundOnly), or the session is tainted (cache_mixed_run.go), or the entry
+// is still attaching (until it has attached, it can turn out to be over a mixed
+// run, and what is taught of it stays). Nor is a digest that names a value
+// taught on a session's own answer: it would join that answer's run with the
+// one that any session is given.
+func (c *Cache) hitTeachesNoIdentity(sessionID string, match lookupMatch, frame *ResultCall, foundOnly bool) bool {
+	return foundOnly || c.sessionTainted(sessionID) || match.hit.attachmentState() != resultAttachmentClean ||
+		match.preferred && len(frame.ExtraDigests) > 0
 }
 
 // foundOnlyLocked reports whether, of the digests of frame's call of key
