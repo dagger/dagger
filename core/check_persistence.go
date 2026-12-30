@@ -14,6 +14,7 @@ import (
 type persistedCheck struct {
 	Assertion       *string               `json:"assertion,omitempty"`
 	Report          uint64                `json:"report,omitempty"`
+	Changes         uint64                `json:"changes,omitempty"`
 	RemoteArtifact  uint64                `json:"remoteArtifact,omitempty"`
 	RemoteArguments json.RawMessage       `json:"remoteArguments,omitempty"`
 	Unaddressed     uint64                `json:"unaddressed,omitempty"`
@@ -43,6 +44,7 @@ var persistedCheckVisitor = persistedStructVisitor("", func(p *persistedCheck, w
 		id    *uint64
 	}{
 		{"report", &p.Report},
+		{"changes", &p.Changes},
 		{"remoteArtifact", &p.RemoteArtifact},
 		{"unaddressed", &p.Unaddressed},
 		{"receiver", &p.Receiver},
@@ -106,6 +108,11 @@ func (c *Check) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncod
 	}
 	if c.Report.Valid {
 		if payload.Report, err = encodePersistedObjectRef(enc, c.Report.Value, "check report"); err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
+	if c.Changes.Valid {
+		if payload.Changes, err = encodePersistedObjectRef(enc, c.Changes.Value, "check changes"); err != nil {
 			return dagql.PersistedObjectEncoding{}, err
 		}
 	}
@@ -290,6 +297,13 @@ func (*Check) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecod
 			return nil, err
 		}
 		c.Report = dagql.NonNull(report)
+	}
+	if payload.Changes != 0 {
+		changes, err := loadPersistedObjectResultByResultID[*Changeset](ctx, dec, payload.Changes, "check changes")
+		if err != nil {
+			return nil, err
+		}
+		c.Changes = dagql.NonNull(changes)
 	}
 	if payload.Error != 0 {
 		checkErr, err := loadPersistedObjectResultByResultID[*Error](ctx, dec, payload.Error, "check error")

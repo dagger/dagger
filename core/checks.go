@@ -21,8 +21,9 @@ import (
 // Check.__withAddress) holds the workspace that caller planned it in, and the
 // plan under it as Unaddressed.
 type Check struct {
-	Assertion       dagql.Nullable[dagql.String]                   `field:"true" doc:"The assertion that is false when this check fails."`
-	Report          dagql.Nullable[dagql.ObjectResult[*Directory]] `field:"true" doc:"An optional report produced by the check."`
+	Assertion       dagql.Nullable[dagql.String] `field:"true" doc:"The assertion that is false when this check fails."`
+	Report          dagql.Nullable[dagql.ObjectResult[*Directory]]
+	Changes         dagql.Nullable[dagql.ObjectResult[*Changeset]]
 	RemoteArtifact  dagql.ObjectResult[*Artifact]
 	RemoteArguments JSON
 	Unaddressed     dagql.ObjectResult[*Check]
@@ -62,7 +63,7 @@ var CheckRunSpanName = (*Check)(nil).Type().NamedType + "." + CheckRunField
 
 func (*Check) Type() *ast.Type { return &ast.Type{NamedType: "Check", NonNull: true} }
 func (*Check) TypeDescription() string {
-	return "One deferred check. Reading pass, error, or sync runs it."
+	return "One deferred check. Reading pass, error, report, changes, or sync runs it."
 }
 
 func (c *Check) Clone() *Check {

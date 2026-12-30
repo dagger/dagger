@@ -16,12 +16,16 @@ import (
 
 type checksSchema struct{}
 
+// First API version where a check can return a CheckResult.
+const checkResultVersion = "v1.0.1-0"
+
 // First API version with collection reporting metadata. Keep this boundary
 // fixed once released so older callers retain their original schema.
 const checkCollectionMetadataVersion = "v1.0.0-beta.26"
 
 func (s checksSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.Check](srv).View(AfterVersion("v1.0.0-0")))
+	srv.InstallObject(dagql.NewClass[*core.CheckResult](srv).View(AfterVersion(checkResultVersion)))
 	run := keptFromContent(dagql.NodeFuncWithDynamicInputs(core.CheckRunField, s.run, s.cachePolicy), runFromContent)
 	// The check's own span, which sync starts, is the one frontends show, so
 	// a call of __run shows none of its own. It is cached, so it still reports
@@ -42,7 +46,76 @@ func (s checksSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("__reads", s.reads).Doc("What the check reads, as a directory of files of its workspace, where that is known apart from the check's identity: two checks of a workspace before and after a change with the same one are the same check. Null for every check but an SDK's staleness check, and for that one where it can't be said. It does not hold for a workspace given by a Git URL, whose Git metadata generation can read: don't ask there."),
 		dagql.NodeFunc("pass", s.pass).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return whether it passes."),
 		dagql.NodeFunc("error", s.error).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return its failure, if any."),
+		dagql.NodeFunc("report", s.report).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return the reports it gave, passed or failed, if any."),
+		dagql.NodeFunc("changes", s.changes).View(AfterVersion(checkResultVersion)).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return the changes that would fix it, if it gave any."),
 	}.Install(srv)
+	dagql.Fields[*core.Query]{
+		dagql.Func("checkResult", s.checkResult).View(AfterVersion(checkResultVersion)).FollowsFromInputs().
+			Doc("Create the outcome of a check, for a check function to return.").
+			Args(
+				dagql.Arg("exitCode").Doc("The status of the check: 0 passes, anything else fails."),
+				dagql.Arg("message").Doc("Why the check failed. Default: the exit code."),
+			),
+	}.Install(srv)
+	dagql.Fields[*core.CheckResult]{
+		dagql.Func("withReport", s.withReport).FollowsFromInputs().
+			Doc("Add a report to the outcome.").
+			Args(
+				dagql.Arg("name").Doc("The name of the report, and of its subdirectory."),
+				dagql.Arg("directory").Doc("The files of the report."),
+			),
+		dagql.Func("withChanges", s.withChanges).FollowsFromInputs().
+			Doc("Set the changes that would fix the check.").
+			Args(dagql.Arg("changes").Doc("The changes to retain.")),
+	}.Install(srv)
+}
+
+func (s checksSchema) checkResult(_ context.Context, _ *core.Query, args struct {
+	ExitCode int    `default:"0"`
+	Message  string `default:""`
+}) (*core.CheckResult, error) {
+	return &core.CheckResult{ExitCode: args.ExitCode, Message: args.Message}, nil
+}
+
+func (s checksSchema) withReport(ctx context.Context, result *core.CheckResult, args struct {
+	Name      string
+	Directory dagql.ID[*core.Directory]
+}) (*core.CheckResult, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	report := result.Report.Value
+	if !result.Report.Valid {
+		if err := srv.Select(ctx, srv.Root(), &report, dagql.Selector{Field: "directory"}); err != nil {
+			return nil, err
+		}
+	}
+	if err := srv.Select(ctx, report, &report, dagql.Selector{Field: "withDirectory", Args: []dagql.NamedInput{
+		{Name: "path", Value: dagql.String(args.Name)},
+		{Name: "source", Value: args.Directory},
+	}}); err != nil {
+		return nil, err
+	}
+	result = result.Clone()
+	result.Report = dagql.NonNull(report)
+	return result, nil
+}
+
+func (s checksSchema) withChanges(ctx context.Context, result *core.CheckResult, args struct {
+	Changes dagql.ID[*core.Changeset]
+}) (*core.CheckResult, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := args.Changes.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	result = result.Clone()
+	result.Changes = dagql.NonNull(changes)
+	return result, nil
 }
 
 type checkLabelArgs struct {
@@ -280,4 +353,20 @@ func (s checksSchema) error(ctx context.Context, check dagql.ObjectResult[*core.
 		return dagql.Null[dagql.ObjectResult[*core.Error]](), err
 	}
 	return result.Error, nil
+}
+
+func (s checksSchema) report(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) (dagql.Nullable[dagql.ObjectResult[*core.Directory]], error) {
+	result, err := s.result(ctx, check)
+	if err != nil {
+		return dagql.Null[dagql.ObjectResult[*core.Directory]](), err
+	}
+	return result.Report, nil
+}
+
+func (s checksSchema) changes(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) (dagql.Nullable[dagql.ObjectResult[*core.Changeset]], error) {
+	result, err := s.result(ctx, check)
+	if err != nil {
+		return dagql.Null[dagql.ObjectResult[*core.Changeset]](), err
+	}
+	return result.Changes, nil
 }

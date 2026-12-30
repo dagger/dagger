@@ -35,10 +35,21 @@ func (c *Check) runFunction(ctx context.Context) error {
 		args = append(args, dagql.NamedInput{Name: input.Name, Value: value})
 	}
 	var result dagql.AnyResult
-	return srv.Select(ctx, c.Receiver, &result, dagql.Selector{
+	if err := srv.Select(ctx, c.Receiver, &result, dagql.Selector{
 		Field: checkRunFieldName(c.Function),
 		Args:  args,
-	})
+	}); err != nil {
+		return err
+	}
+	if result == nil {
+		return nil
+	}
+	outcome, ok := dagql.UnwrapAs[*CheckResult](result)
+	if !ok {
+		return nil
+	}
+	c.Report, c.Changes = outcome.Report, outcome.Changes
+	return outcome.Failure()
 }
 
 // FunctionBodyFields are the fields of mod's API that run fn's body as it is
@@ -116,6 +127,14 @@ func (c *Check) AttachDependencyResults(ctx context.Context, _ dagql.AnyResult, 
 			return nil, err
 		}
 		c.Report.Value = result.(dagql.ObjectResult[*Directory])
+		owned = append(owned, result)
+	}
+	if c.Changes.Valid {
+		result, err := attach(c.Changes.Value)
+		if err != nil {
+			return nil, err
+		}
+		c.Changes.Value = result.(dagql.ObjectResult[*Changeset])
 		owned = append(owned, result)
 	}
 	if c.Error.Valid {

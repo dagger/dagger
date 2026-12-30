@@ -2,8 +2,11 @@ package daggercmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +33,7 @@ var (
 	checksSkip      []string
 	checksScaleOut  bool
 	checksParallel  int
+	checksReports   string
 )
 
 // checksParallelEnv sets the default for 'dagger check --parallel'.
@@ -40,6 +44,7 @@ func init() {
 	registerAffectedFlags(checksCmd)
 	checksCmd.Flags().BoolVarP(&checksListMode, "list", "l", false, "List available checks")
 	checksCmd.Flags().BoolVar(&checksFailFast, "fail-fast", false, "Cancel remaining checks on first failure")
+	checksCmd.Flags().StringVar(&checksReports, "export-reports", "", "Export the reports of the checks to `DIR`, one subdirectory for each check")
 	checksCmd.Flags().BoolVar(&checksGenerated, "generated", true, "Include staleness checks for 'dagger generate'")
 	checksCmd.Flags().StringArrayVar(&checksSkip, "skip", nil, "Exclude checks that match this `selector`")
 	checksCmd.Flags().BoolVar(&checksScaleOut, "scale-out", false, "Enable scale-out to cloud engines for each check executed")
@@ -161,10 +166,39 @@ func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, chec
 	if err := validateCheckSelection(include, len(results)); err != nil {
 		return err
 	}
-	if err := artifactResultErrors(results); err != nil {
+	return finishChecks(ctx, dag, results)
+}
+
+// finishChecks exports the reports of the checks that ran, if asked to, and
+// fails if a check or an export did.
+func finishChecks(ctx context.Context, dag *dagger.Client, results []artifactValueResult) error {
+	err := artifactResultErrors(results)
+	if checksReports != "" {
+		err = errors.Join(err, exportCheckReports(ctx, dag, results, checksReports))
+	}
+	if err != nil {
 		return idtui.ExitError{OriginalCode: 1, Original: err}
 	}
 	return nil
+}
+
+// exportCheckReports writes the report of each check, passed or failed, to its
+// own subdirectory of dir.
+func exportCheckReports(ctx context.Context, dag *dagger.Client, results []artifactValueResult, dir string) error {
+	var failures []error
+	for _, result := range results {
+		if result.Report == "" {
+			continue
+		}
+		dest := filepath.Join(dir, url.PathEscape(dagaddress.SpanLabel(result.Artifact.URI)))
+		if err := dag.Do(ctx, &dagger.Request{
+			Query:     `query($id: ID!, $path: String!) { node(id: $id) { ... on Directory { export(path: $path) } } }`,
+			Variables: map[string]any{"id": result.Report, "path": dest},
+		}, &dagger.Response{}); err != nil {
+			failures = append(failures, fmt.Errorf("export report of %s: %w", result.Artifact.URI, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func validateParallel(n int) error {

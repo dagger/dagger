@@ -16,6 +16,7 @@ import (
 // persistedVisitorCoverageExempt, so a new family is covered when it is added.
 var persistedVisitorPayloadTypes = map[string]any{
 	"core.Check":                         persistedCheck{},
+	"core.CheckResult":                   persistedCheckResult{},
 	"core.Container":                     persistedContainerPayload{},
 	"core.Directory":                     persistedDirectoryPayload{},
 	"core.File":                          persistedFilePayload{},

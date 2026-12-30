@@ -1651,8 +1651,9 @@ func (mod *Module) validateObjectFunction(ctx context.Context, obj *ObjectTypeDe
 	}
 	if fn.IsCheck && fn.AuthoredReturnType.Self() == nil && fn.ReturnType.Self().Kind != TypeDefKindVoid &&
 		mod.sourceEngineVersionAfter("v1.0.0-0") {
-		if obj.SourceModuleName == "" || fn.ReturnType.Self().ToType().Name() != "Check" {
-			return fmt.Errorf("check %s.%s must return Void", obj.Name, fn.Name)
+		projected := obj.SourceModuleName != "" && fn.ReturnType.Self().ToType().Name() == "Check"
+		if !projected && !returnsCoreObject(fn, "CheckResult") {
+			return fmt.Errorf("check %s.%s must return Void or CheckResult!", obj.Name, fn.Name)
 		}
 	}
 	if fn.IsUp {

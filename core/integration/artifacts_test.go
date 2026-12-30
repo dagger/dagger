@@ -1606,6 +1606,72 @@ source = "dang"
 	}
 }
 
+// A check that returns a CheckResult keeps its reports whether it passes or
+// fails, and 'dagger check' exports them.
+func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	module := func(version string) *core.Container {
+		return nativeWorkspaceBase(t, c).
+			WithNewFile("dagger.toml", "[modules.probe]\nsource = \"./probe\"\n").
+			WithNewFile("probe/dagger-module.toml", "name = \"probe\"\n").
+			WithNewFile("probe/dang.toml", "dang = \"2.5\"\n\n[imports.Dagger]\ndagger = \""+version+"\"\n").
+			WithNewFile("probe/main.dang", `type Probe {
+ let dir(content: String!): Directory! { directory.withNewFile("report.txt", content) }
+ pub failing: CheckResult! @check {
+   checkResult(exitCode: 3, message: "2 tests failed")
+     .withReport("junit", dir("junit"))
+     .withReport("coverage", dir("coverage"))
+     .withChanges(dir("fixed").changes(directory))
+ }
+ pub unexplained: CheckResult! @check { checkResult(exitCode: 3) }
+ pub passing: CheckResult! @check { checkResult.withReport("junit", dir("passed")) }
+}
+`)
+	}
+	base := module("v1.0.1")
+
+	t.Run("API", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerQuery(`{
+	 currentWorkspace { artifacts { filterTypes(types: ["Check"]) { items { uri value { ... on Check {
+	  pass error { message } report { entries } changes { addedPaths }
+	 } } } } } }
+	}`)).Stdout(ctx)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[
+	 {"uri":"dag://#Probe.failing","value":{"pass":false,"error":{"message":"2 tests failed"},"report":{"entries":["coverage/","junit/"]},"changes":{"addedPaths":["report.txt"]}}},
+	 {"uri":"dag://#Probe.passing","value":{"pass":true,"error":null,"report":{"entries":["junit/"]},"changes":null}},
+	 {"uri":"dag://#Probe.unexplained","value":{"pass":false,"error":{"message":"check failed with exit code 3"},"report":null,"changes":null}}
+	]}}}}`, out)
+	})
+
+	t.Run("export", func(ctx context.Context, t *testctx.T) {
+		for _, args := range [][]string{
+			{"check", "--export-reports=out"},
+			{"check", "--export-reports=out", "--changed=probe"},
+		} {
+			ran := base.With(daggerExecFail(args...))
+			for path, content := range map[string]string{
+				"out/Probe.failing/junit/report.txt":    "junit",
+				"out/Probe.failing/coverage/report.txt": "coverage",
+				"out/Probe.passing/junit/report.txt":    "passed",
+			} {
+				actual, err := ran.File(path).Contents(ctx)
+				require.NoError(t, err, "%v", args)
+				require.Equal(t, content, actual)
+			}
+			entries, err := ran.Directory("out").Entries(ctx)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{"Probe.failing/", "Probe.passing/"}, entries)
+		}
+	})
+
+	t.Run("older module", func(ctx context.Context, t *testctx.T) {
+		out, err := module("v1.0.0").With(daggerExecFail("check", "--progress=report")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `type "CheckResult" not found`)
+	})
+}
+
 func (ArtifactsSuite) TestCheckProjection(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	src := core.NewQuery(c).Directory().WithNewFile("dagger.toml", `[modules.example]

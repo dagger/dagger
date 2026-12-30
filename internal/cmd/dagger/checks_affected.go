@@ -18,7 +18,6 @@ import (
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
-	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/cobra"
@@ -1441,10 +1440,7 @@ func runSelectedChecks(ctx context.Context, dag *dagger.Client, items []artifact
 	if err != nil {
 		return err
 	}
-	if err := artifactResultErrors(results); err != nil {
-		return idtui.ExitError{OriginalCode: 1, Original: err}
-	}
-	return nil
+	return finishChecks(ctx, dag, results)
 }
 
 // listAffected lists the checks that are affected, each with why, in the
