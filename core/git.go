@@ -761,6 +761,19 @@ func (repo *LocalGitRepository) attachDependencyResults(
 		repo.HistorySource = source
 		owned = append(owned, source)
 	}
+	if repo.Checkout != nil {
+		if err := repo.Checkout.validate(); err != nil {
+			return nil, err
+		}
+		git, err := attachLazyInput(attach, repo.Checkout.Git, "git checkout workspace")
+		if err != nil {
+			return nil, err
+		}
+		checkout := *repo.Checkout
+		checkout.Git = git
+		repo.Checkout = &checkout
+		owned = append(owned, git)
+	}
 	if repo.Upstream.Self() != nil {
 		if err := repo.validateUpstream(); err != nil {
 			return nil, err
@@ -867,6 +880,16 @@ type persistedLocalGitRepositoryPayload struct {
 	Edited                bool                      `json:"edited,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
 	Scoped                bool                      `json:"scoped,omitempty"`
+	Checkout              *persistedLiveGitCheckout `json:"checkout,omitempty"`
+}
+
+type persistedLiveGitCheckout struct {
+	GitResultID uint64 `json:"gitResultID"`
+	SessionID   string `json:"sessionID,omitempty"`
+	ClientID    string `json:"clientID"`
+	Epoch       string `json:"epoch,omitempty"`
+	StateDigest string `json:"stateDigest"`
+	HeadSHA     string `json:"headSHA"`
 }
 
 type persistedGitCheckoutBase struct {
@@ -1014,6 +1037,23 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 			}
 			payload.Local.CommittedResultID = committedID
 		}
+		if checkout := backend.Checkout; checkout != nil {
+			if err := checkout.validate(); err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			gitID, err := encodePersistedObjectRef(enc, checkout.Git, "git checkout workspace")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			payload.Local.Checkout = &persistedLiveGitCheckout{
+				GitResultID: gitID,
+				SessionID:   checkout.SessionID,
+				ClientID:    checkout.ClientID,
+				Epoch:       checkout.Epoch,
+				StateDigest: checkout.StateDigest,
+				HeadSHA:     checkout.HeadSHA,
+			}
+		}
 		if backend.HistorySource.Self() != nil {
 			if err := backend.validateHistorySource(ctx); err != nil {
 				return dagql.PersistedObjectEncoding{}, err
@@ -1107,6 +1147,23 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 				return nil, err
 			}
 			backend.Committed = committed
+		}
+		if checkout := persisted.Local.Checkout; checkout != nil {
+			git, err := loadPersistedObjectResultByResultID[*WorkspaceGit](ctx, dec, checkout.GitResultID, "git checkout workspace")
+			if err != nil {
+				return nil, err
+			}
+			backend.Checkout = &LiveGitCheckout{
+				Git:         git,
+				SessionID:   checkout.SessionID,
+				ClientID:    checkout.ClientID,
+				Epoch:       checkout.Epoch,
+				StateDigest: checkout.StateDigest,
+				HeadSHA:     checkout.HeadSHA,
+			}
+			if err := backend.Checkout.validate(); err != nil {
+				return nil, err
+			}
 		}
 		if persisted.Local.HistorySourceResultID != 0 {
 			source, err := loadPersistedObjectResultByResultID[*GitRef](ctx, dec, persisted.Local.HistorySourceResultID, "git history source")

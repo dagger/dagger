@@ -60,3 +60,9 @@ func (m *Lister) OfRepository(repo *dagger.GitRepository) string {
 func (m *Lister) OfDirectory(dir *dagger.Directory) string {
 	return rand.Text()
 }
+
+// UncommittedFile returns a file as repo's working tree has it. Calls with the
+// same inputs are reused, so what it returns must follow from repo.
+func (m *Lister) UncommittedFile(ctx context.Context, repo *dagger.GitRepository, path string) (string, error) {
+	return repo.Uncommitted().After().File(path).Contents(ctx)
+}

@@ -66,12 +66,29 @@ func MaterializeHostGitCheckout(
 	hostPath string,
 	cacheKey string,
 ) (dagql.ObjectResult[*Directory], error) {
-	var (
-		gitDir dagql.ObjectResult[*Directory]
-		err    error
-	)
+	gitDir, _, err := PinnedHostGitDir(ctx, dag, hostPath, cacheKey)
+	if errors.Is(err, engineutil.ErrGitPackUnsupported) {
+		return tree, nil
+	}
+	if err != nil {
+		return tree, err
+	}
+	return withCanonicalGitDir(ctx, dag, tree, gitDir)
+}
+
+// PinnedHostGitDir returns the canonical .git directory that
+// MaterializeHostGitCheckout puts in a tree, by itself, and the digest of the
+// checkout's ref state it is of. cacheKey selects the state as it does there. A
+// checkout that is not a git repository reports ErrNoGitContext, and a client
+// that cannot pack checkouts engineutil.ErrGitPackUnsupported.
+func PinnedHostGitDir(
+	ctx context.Context,
+	dag *dagql.Server,
+	hostPath string,
+	cacheKey string,
+) (gitDir dagql.ObjectResult[*Directory], state string, err error) {
 	if cacheKey == "" {
-		gitDir, _, err = SelectHostGitDir(ctx, dag, hostPath)
+		gitDir, state, err = SelectHostGitDir(ctx, dag, hostPath)
 	} else {
 		// The session's slot pins the state it first read; the
 		// reconstruction itself is shared by every session that reads that
@@ -88,18 +105,17 @@ func MaterializeHostGitCheckout(
 			},
 		)
 		if err == nil {
-			gitDir, err = selectHostGitDirAt(ctx, dag, hostPath, pinned.String())
+			state = pinned.String()
+			gitDir, err = selectHostGitDirAt(ctx, dag, hostPath, state)
 		}
 	}
 	switch {
 	case errors.Is(err, gitutil.ErrGitNoRepo):
-		return tree, ErrNoGitContext
-	case errors.Is(err, engineutil.ErrGitPackUnsupported):
-		return tree, nil
+		return gitDir, "", ErrNoGitContext
 	case err != nil:
-		return tree, fmt.Errorf("materialize git dir for %q: %w", hostPath, err)
+		return gitDir, "", fmt.Errorf("materialize git dir for %q: %w", hostPath, err)
 	}
-	return withCanonicalGitDir(ctx, dag, tree, gitDir)
+	return gitDir, state, nil
 }
 
 // MaterializeHostGitTrees is MaterializeHostGitCheckout for a scoped read: the

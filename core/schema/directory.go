@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/util/hashutil"
+	telemetry "github.com/dagger/otel-go"
 	"github.com/moby/patternmatcher/ignorefile"
 	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -2247,7 +2248,9 @@ func (s *directorySchema) withGitUncommitted(
 	if err != nil {
 		return dagql.ObjectResult[*core.Directory]{}, fmt.Errorf("buildkit: %w", err)
 	}
-	pack, err := bk.PackGitUncommitted(ctx, args.CheckoutPath, args.ExpectedHeadSHA)
+	packCtx, packSpan := core.Tracer(ctx).Start(ctx, "pack host git uncommitted changes", telemetry.Internal())
+	pack, err := bk.PackGitUncommitted(packCtx, args.CheckoutPath, args.ExpectedHeadSHA)
+	packSpan.End()
 	if err != nil {
 		return dagql.ObjectResult[*core.Directory]{}, err
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/ripgrep"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
 	"github.com/opencontainers/go-digest"
@@ -663,6 +664,9 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("commits").Doc("Full names of the commits, besides HEAD, whose trees the repository holds: sorted, without repeats. Empty for HEAD's tree alone. Unset for the whole repository."),
 			),
+		dagql.NodeFunc("__refs", s.workspaceGitRefs).
+			Doc("(Internal-only) The git repository of this workspace's refs, commits and trees.",
+				"For a local checkout it is read from the checkout's .git alone, and its working tree only when something asks for what is uncommitted. Any other workspace has one repository, the one __repository returns."),
 		// The checkout and its HEAD are the workspace's, seen as a repository: a
 		// function that only reads the tags at HEAD, say, is not one that reads
 		// which commit HEAD is.
@@ -4757,6 +4761,108 @@ func (s *workspaceSchema) workspaceGitRepository(
 	return inst, nil
 }
 
+// workspaceGitRefs is the repository that the workspace's refs, commits and
+// trees are read from. That of a local checkout is made of the checkout's .git,
+// without the working tree: making the tree takes a checkout of HEAD and the
+// client's uncommitted changes, which none of those reads needs.
+//
+// The checkout is read once in a read epoch, apart from the repository that holds
+// the working tree (__repository). Each is one moment of the checkout, and the
+// two can be of different ones when the host commits in between: a read that
+// combines them checks that they aren't (see core.LiveGitCheckout).
+func (s *workspaceSchema) workspaceGitRefs(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.WorkspaceGit],
+	_ struct{},
+) (inst dagql.ObjectResult[*core.GitRepository], _ error) {
+	ws := parent.Self().Workspace.Self()
+	if ref, ok := ws.SourceGitRef(); ok {
+		return ref.Self().Repo, nil
+	}
+	if err := s.ensureWorkspaceGitDirectory(ctx, ws); err != nil {
+		return inst, err
+	}
+	repo, err := s.liveCheckoutRepository(ctx, parent)
+	if err != nil {
+		return inst, fmt.Errorf("workspace git refs: %w", err)
+	}
+	if repo == nil {
+		return s.selectWorkspaceGitRepository(ctx, parent)
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, repo)
+	if err != nil {
+		return inst, err
+	}
+	recordCheckoutRepository(ctx, ws, inst)
+	return inst, nil
+}
+
+// liveCheckoutRepository is the repository of the .git of the host checkout that
+// the workspace is read from. It is nil where the workspace's repository can't be
+// told from that: the workspace isn't a host checkout, its own edits change .git,
+// the checkout has no commit yet, or its client can't pack it.
+func (s *workspaceSchema) liveCheckoutRepository(
+	ctx context.Context,
+	workspaceGit dagql.ObjectResult[*core.WorkspaceGit],
+) (*core.GitRepository, error) {
+	ws := workspaceGit.Self().Workspace.Self()
+	if ws.HostPath() == "" || !ws.ClientLocalBase() {
+		return nil, nil
+	}
+	if changes, ok := ws.OverlayChanges(); ok && overlayEditsGitDir(ctx, changes) {
+		return nil, nil
+	}
+	clientCtx, err := s.withWorkspaceClientContext(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := engine.ClientMetadataFromContext(clientCtx)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	epoch, err := core.WorkspaceReadEpoch(clientCtx)
+	if err != nil {
+		return nil, err
+	}
+	gitDir, state, err := core.PinnedHostGitDir(clientCtx, srv, ws.HostPath(), "refs:"+epoch)
+	if errors.Is(err, engineutil.ErrGitPackUnsupported) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	backend := &core.LocalGitRepository{Directory: gitDir}
+	repo, err := core.NewGitRepository(ctx, backend)
+	if err != nil {
+		return nil, err
+	}
+	head, err := repo.Remote.Lookup("HEAD")
+	var unborn *gitutil.RefNotFoundError
+	if errors.As(err, &unborn) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	backend.Checkout = &core.LiveGitCheckout{
+		Git:         workspaceGit,
+		SessionID:   owner.SessionID,
+		ClientID:    owner.ClientID,
+		Epoch:       epoch,
+		StateDigest: state,
+		HeadSHA:     head.SHA,
+	}
+	return repo, nil
+}
+
 // recordCheckoutRepository remembers a repository made of the calling client's
 // own checkout, so that a workspace of one of its commits can be told apart
 // (see withWorkspaceDotEnv). One that can't be remembered only loses that, so it
@@ -4837,29 +4943,25 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	if err != nil {
 		return nil, err
 	}
-	var scratch dagql.ObjectResult[*core.Directory]
-	if err := srv.Select(clientCtx, srv.Root(), &scratch, dagql.Selector{Field: "directory"}); err != nil {
-		return nil, err
-	}
+	// canonical holds the checkout's .git, and no working tree.
 	var canonical dagql.ObjectResult[*core.Directory]
 	scoped := false
 	if scope != nil {
-		canonical, err = core.MaterializeHostGitTrees(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch, *scope)
-		if errors.Is(err, engineutil.ErrGitPackUnsupported) {
-			canonical, err = core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
-		} else {
-			scoped = err == nil
+		var scratch dagql.ObjectResult[*core.Directory]
+		if err := srv.Select(clientCtx, srv.Root(), &scratch, dagql.Selector{Field: "directory"}); err != nil {
+			return nil, err
 		}
-	} else {
-		canonical, err = core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
+		canonical, err = core.MaterializeHostGitTrees(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch, *scope)
+		scoped = err == nil
+	}
+	if scope == nil || errors.Is(err, engineutil.ErrGitPackUnsupported) {
+		canonical, _, err = core.PinnedHostGitDir(clientCtx, srv, ws.HostPath(), "epoch:"+epoch)
+		if errors.Is(err, engineutil.ErrGitPackUnsupported) {
+			return nil, nil // fall back to the full-directory path
+		}
 	}
 	if err != nil {
 		return nil, err
-	}
-	if _, err := canonical.Self().Stat(clientCtx, canonical, srv, ".git", true); err != nil {
-		// MaterializeHostGitCheckout leaves scratch unchanged for clients that
-		// do not implement checkout packing.
-		return nil, nil //nolint:nilerr // fall back to the full-directory path
 	}
 
 	var repoResult dagql.ObjectResult[*core.GitRepository]
@@ -4888,14 +4990,7 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	if scoped {
 		clean, err = scopedHeadCheckout(clientCtx, srv, canonical, headObject)
 	} else {
-		err = srv.Select(clientCtx, headObject, &clean, dagql.Selector{
-			Field: "tree",
-			Args: []dagql.NamedInput{
-				{Name: "discardGitDir", Value: dagql.NewBoolean(false)},
-				{Name: "depth", Value: dagql.NewInt(0)},
-				{Name: "includeTags", Value: dagql.NewBoolean(true)},
-			},
-		})
+		err = srv.Select(clientCtx, headObject, &clean, treeSelector(treeArgs{Depth: 0, IncludeTags: true}))
 	}
 	if err != nil {
 		return nil, err
@@ -5016,15 +5111,11 @@ func (s *workspaceSchema) workspaceGitHead(
 	if ref, ok := parent.Self().Workspace.Self().SourceGitRef(); ok {
 		return ref, nil
 	}
-	repo, err := s.selectWorkspaceGitRepository(ctx, parent)
-	if err != nil {
-		return inst, err
-	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
 	}
-	if err := srv.Select(ctx, repo, &inst, dagql.Selector{Field: "head"}); err != nil {
+	if err := srv.Select(ctx, parent, &inst, dagql.Selector{Field: "__refs"}, dagql.Selector{Field: "head"}); err != nil {
 		return inst, err
 	}
 	return inst, nil

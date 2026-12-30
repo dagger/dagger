@@ -2399,6 +2399,11 @@ func repositoryBackendDigestInputs(ctx context.Context, digests dagql.InputDiges
 // at the same commit can differ in tags and remotes, which refs, releaseTag and
 // ancestorReleaseTag depend on.
 func localRepositoryDigestInputs(ctx context.Context, digests dagql.InputDigests, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
+	if local.Checkout != nil {
+		// Its directory lacks the uncommitted changes, which a ref of it leads
+		// to all the same (asRepository.uncommitted).
+		return local.Checkout.DigestInputs(ctx, digests)
+	}
 	if local.CommittedCheckout {
 		// Its directory also differs with the checked-out branch and where
 		// HEAD is, which say nothing about another commit: take its tags alone.
@@ -2648,6 +2653,14 @@ func (s *gitSchema) cleaned(ctx context.Context, parent dagql.ObjectResult[*core
 	if err != nil {
 		return inst, err
 	}
+	whole, err := local.WorktreeRepository(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if whole.Self() != nil {
+		err := srv.Select(ctx, whole, &inst, dagql.Selector{Field: "__cleaned"})
+		return inst, err
+	}
 	// A checkout read apart from its changes already has the tree they were
 	// applied to: nothing needs cleaning. Untracked nested repositories are
 	// not changes, and Git keeps them as it cleans, so a checkout with some is
@@ -2851,47 +2864,140 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 	}
 	repo := ref.Self().Repo.Self()
 	local, ok := repo.Backend.(*core.LocalGitRepository)
-	if !ok || local.Committed.Self() == nil {
+	if !ok || (local.Committed.Self() == nil && local.Checkout == nil) {
 		return none, nil
 	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return none, err
 	}
-	committed, err := committedRepository(ctx, srv, local)
+	want := ref.Self().Ref
+	checkout := local.Committed
+	if local.Checkout != nil {
+		checkout, err = committedCheckout(ctx, srv, local, want)
+		if err != nil || checkout.Self() == nil {
+			return none, err
+		}
+	}
+	committed, err := committedRepository(ctx, srv, checkout, local.Scoped)
 	if err != nil {
 		return none, err
 	}
-	want := ref.Self().Ref
-	found, err := sameNamedRef(ctx, srv, committed, want)
-	if err != nil {
-		return none, fmt.Errorf("committed repository ref %q: %w", want.Name, err)
-	}
-	if got := found.Self().Ref; got == nil || got.Name != want.Name || got.SHA != want.SHA {
-		return none, nil
-	}
-	return found, nil
+	return resolvedSameRef(ctx, srv, committed, want)
 }
 
-// committedRepository is local's repository without the uncommitted changes of
-// the checkout it was read from, which local.Committed holds.
-func committedRepository(
+// committedCheckout is the clean checkout of a ref of a live checkout's
+// repository, with its full history: what LocalGitRepository.Committed is for a
+// checkout whose working tree was read. The only branch it holds is ref, if it is
+// one, since a ref of the repository made of it is identified apart from the
+// checkout's other branches and HEAD.
+func committedCheckout(
 	ctx context.Context,
 	srv *dagql.Server,
 	local *core.LocalGitRepository,
+	want *gitutil.Ref,
+) (checkout dagql.ObjectResult[*core.Directory], _ error) {
+	repo, err := checkoutRepository(ctx, srv, local)
+	if err != nil {
+		return checkout, err
+	}
+	ref, err := resolvedSameRef(ctx, srv, repo, want)
+	if err != nil || ref.Self() == nil {
+		return checkout, err
+	}
+	// Full history, and the tags that point into it.
+	if err := srv.Select(ctx, ref, &checkout, treeSelector(treeArgs{Depth: 0, IncludeTags: true})); err != nil {
+		return checkout, fmt.Errorf("checkout of ref %q: %w", want.Name, err)
+	}
+	return checkout, nil
+}
+
+// committedRepository is the repository of a clean checkout that was read apart
+// from the uncommitted changes of the one it was made from
+// (core.LocalGitRepository.Committed). It is as scoped as that one is.
+func committedRepository(
+	ctx context.Context,
+	srv *dagql.Server,
+	checkout dagql.ObjectResult[*core.Directory],
+	scoped bool,
 ) (committed dagql.ObjectResult[*core.GitRepository], _ error) {
 	asGitArgs := []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}}
-	if local.Scoped {
-		// The committed repository is as scoped as the one it is read from.
+	if scoped {
 		asGitArgs = append(asGitArgs, dagql.NamedInput{Name: "scoped", Value: dagql.NewBoolean(true)})
 	}
-	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{
+	if err := srv.Select(ctx, checkout, &committed, dagql.Selector{
 		Field: "asGit",
 		Args:  asGitArgs,
 	}); err != nil {
 		return committed, fmt.Errorf("committed repository: %w", err)
 	}
 	return committed, nil
+}
+
+// checkoutRepository is the repository of the .git directory that the
+// repository of a live checkout reads its refs from, and of nothing else: what is
+// uncommitted in the checkout is no part of it. Its refs are identified by the
+// directory, so what is made of one is found by every reader of the checkout
+// while its refs stay as they are.
+func checkoutRepository(ctx context.Context, srv *dagql.Server, local *core.LocalGitRepository) (repo dagql.ObjectResult[*core.GitRepository], _ error) {
+	if err := srv.Select(ctx, local.Directory, &repo, dagql.Selector{Field: "asGit"}); err != nil {
+		return repo, fmt.Errorf("repository of the checkout's refs: %w", err)
+	}
+	return repo, nil
+}
+
+// sharedCheckoutRepository is checkoutRepository for a tree of a ref or commit of
+// repo: a tree doesn't lead back to what is uncommitted, so it is made of a ref
+// that is shared, and not again for each reader. It is zero for a repository that
+// isn't a live checkout's, and for one whose trees differ from the checkout's,
+// having other remotes.
+func sharedCheckoutRepository(ctx context.Context, srv *dagql.Server, repo *core.GitRepository) (none dagql.ObjectResult[*core.GitRepository], _ error) {
+	local, ok := repo.Backend.(*core.LocalGitRepository)
+	if !ok || local.Checkout == nil {
+		return none, nil
+	}
+	shared, err := checkoutRepository(ctx, srv, local)
+	if err != nil {
+		return none, err
+	}
+	same := shared.Self()
+	if repo.DiscardGitDir != same.DiscardGitDir || repo.URL != same.URL || !slices.Equal(repo.Remotes, same.Remotes) ||
+		!ptrEqual(repo.UpstreamRemote, same.UpstreamRemote) {
+		return none, nil
+	}
+	return shared, nil
+}
+
+// sharedCheckoutRef is ref in its repository's sharedCheckoutRepository.
+func sharedCheckoutRef(ctx context.Context, srv *dagql.Server, ref dagql.ObjectResult[*core.GitRef]) (none dagql.ObjectResult[*core.GitRef], _ error) {
+	if ref.Self().Ref == nil || ref.Self().Repo.Self() == nil {
+		return none, nil
+	}
+	repo, err := sharedCheckoutRepository(ctx, srv, ref.Self().Repo.Self())
+	if err != nil || repo.Self() == nil {
+		return none, err
+	}
+	return resolvedSameRef(ctx, srv, repo, ref.Self().Ref)
+}
+
+func ptrEqual[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// resolvedSameRef is the ref of repo that has want's name and commit, or zero
+// where that name is of another one there.
+func resolvedSameRef(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], want *gitutil.Ref) (none dagql.ObjectResult[*core.GitRef], _ error) {
+	found, err := sameNamedRef(ctx, srv, repo, want)
+	if err != nil {
+		return none, fmt.Errorf("ref %q of the checkout: %w", want.Name, err)
+	}
+	if got := found.Self().Ref; got == nil || got.Name != want.Name || got.SHA != want.SHA {
+		return none, nil
+	}
+	return found, nil
 }
 
 // sameNamedRef selects from repo the ref that has want's name, which may be of
@@ -3063,6 +3169,14 @@ func (s *gitSchema) fullCheckout(ctx context.Context, parent dagql.ObjectResult[
 	if err != nil {
 		return inst, err
 	}
+	shared, err := sharedCheckoutRef(ctx, srv, parent)
+	if err != nil {
+		return inst, err
+	}
+	if shared.Self() != nil {
+		err := srv.Select(ctx, shared, &inst, dagql.Selector{Field: "__fullCheckout"})
+		return inst, err
+	}
 	dir, err := evaluatedDirectory(ctx, query, &core.DirectoryGitTreeLazy{LazyState: core.NewLazyState(), Ref: parent, KeepGitDir: true})
 	if err != nil {
 		return inst, err
@@ -3175,6 +3289,15 @@ func (s *gitSchema) tree(ctx context.Context, parent dagql.ObjectResult[*core.Gi
 		return inst, fmt.Errorf("sshAuthSocket is no longer supported on `tree`")
 	}
 
+	shared, err := sharedCheckoutRef(ctx, srv, parent)
+	if err != nil {
+		return inst, err
+	}
+	if shared.Self() != nil {
+		err := srv.Select(ctx, shared, &inst, treeSelector(args))
+		return inst, err
+	}
+
 	// Trees without .git are content-addressed independently of the ref name.
 	// Record a pinned recipe before publishing that equivalence: otherwise a
 	// later SHA-based selection (such as Workspace.snapshot) can reuse the
@@ -3237,13 +3360,18 @@ func pinnedGitTree(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResu
 		dagql.Selector{Field: "ref", Args: []dagql.NamedInput{
 			{Name: "name", Value: dagql.NewString(sha)},
 		}},
-		dagql.Selector{Field: "tree", Args: []dagql.NamedInput{
-			{Name: "discardGitDir", Value: dagql.NewBoolean(args.DiscardGitDir)},
-			{Name: "depth", Value: dagql.NewInt(args.Depth)},
-			{Name: "includeTags", Value: dagql.NewBoolean(args.IncludeTags)},
-		}},
+		treeSelector(args),
 	)
 	return inst, err
+}
+
+// treeSelector selects the tree of a ref or commit with args.
+func treeSelector(args treeArgs) dagql.Selector {
+	return dagql.Selector{Field: "tree", Args: []dagql.NamedInput{
+		{Name: "discardGitDir", Value: dagql.NewBoolean(args.DiscardGitDir)},
+		{Name: "depth", Value: dagql.NewInt(args.Depth)},
+		{Name: "includeTags", Value: dagql.NewBoolean(args.IncludeTags)},
+	}}
 }
 
 func (s *gitSchema) targetCommit(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args struct{}) (inst dagql.Result[*core.GitCommit], _ error) {
@@ -3304,9 +3432,21 @@ func (s *gitSchema) commitTree(ctx context.Context, parent dagql.ObjectResult[*c
 		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
 	}
 
+	commit := parent.Self()
+	shared, err := sharedCheckoutRepository(ctx, srv, commit.Repo.Self())
+	if err != nil {
+		return inst, err
+	}
+	if shared.Self() != nil {
+		err := srv.Select(ctx, shared, &inst,
+			dagql.Selector{Field: "commit", Args: []dagql.NamedInput{{Name: "id", Value: dagql.NewString(commit.Ref.SHA)}}},
+			treeSelector(treeArgs{DiscardGitDir: args.DiscardGitDir, Depth: args.Depth, IncludeTags: args.IncludeTags}),
+		)
+		return inst, err
+	}
+
 	// Share the pinned recipe with GitRef.tree, even when this commit was
 	// originally selected through a mutable ref's targetCommit.
-	commit := parent.Self()
 	if commit.Repo.Self().DiscardGitDir || args.DiscardGitDir {
 		return pinnedGitTree(ctx, srv, commit.Repo, commit.Ref.SHA, treeArgs{
 			DiscardGitDir: args.DiscardGitDir,

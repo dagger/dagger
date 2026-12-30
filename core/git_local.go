@@ -62,6 +62,10 @@ type LocalGitRepository struct {
 	// that checkout's repository, never from this storage (see
 	// scopedFullHistory).
 	Scoped bool
+	// Checkout is set when Directory is the .git of a checkout on a client's
+	// host, read without the working tree around it. Reads of the working tree
+	// go through it, to the repository that holds both (WorktreeRepository).
+	Checkout *LiveGitCheckout
 
 	// complete is the repository of the checkout of completeOwner, read once for
 	// that owner, under completeMu. This repository is shared by sessions, so
@@ -320,10 +324,24 @@ func (repo *LocalGitRepository) File(ctx context.Context, filename string) (*Fil
 }
 
 func (repo *LocalGitRepository) Dirty(ctx context.Context) (inst dagql.ObjectResult[*Directory], rerr error) {
+	whole, err := repo.WorktreeRepository(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if whole.Self() != nil {
+		return whole.Self().Backend.Dirty(ctx)
+	}
 	return repo.Directory, nil
 }
 
 func (repo *LocalGitRepository) Cleaned(ctx context.Context) (inst dagql.ObjectResult[*Directory], rerr error) {
+	whole, err := repo.WorktreeRepository(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if whole.Self() != nil {
+		return whole.Self().Backend.Cleaned(ctx)
+	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {

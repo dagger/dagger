@@ -587,6 +587,11 @@ var persistedGitRepositoryVisitor = persistedStructVisitor("", func(p *persisted
 		if err := w.at("local").child("committedResultID", &p.Local.CommittedResultID); err != nil {
 			return err
 		}
+		if p.Local.Checkout != nil {
+			if err := w.at("local").at("checkout").child("gitResultID", &p.Local.Checkout.GitResultID); err != nil {
+				return err
+			}
+		}
 		if p.Local.CheckoutBase != nil {
 			if err := w.at("local").at("checkoutBase").child("parentResultID", &p.Local.CheckoutBase.ParentResultID); err != nil {
 				return err

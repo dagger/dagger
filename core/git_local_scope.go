@@ -138,7 +138,7 @@ func (repo *LocalGitRepository) readCheckout(ctx context.Context, query *Query, 
 	if err := srv.Select(ownerCtx, srv.Root(), &whole,
 		dagql.Selector{Field: "currentWorkspace"},
 		dagql.Selector{Field: "git"},
-		dagql.Selector{Field: "__repository"},
+		dagql.Selector{Field: "__refs"},
 	); err != nil {
 		return nil, fmt.Errorf("read the history of a scoped repository: %w", err)
 	}
