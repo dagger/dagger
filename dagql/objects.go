@@ -2060,6 +2060,26 @@ func (field Field[T]) PinCaller() Field[T] {
 	return field
 }
 
+// Repeatable marks the field as one that a plan may call again to compare what it
+// returns, or to have its result. See ReadMetadata.Repeatable.
+func (field Field[T]) Repeatable() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.Repeatable = true
+	return field
+}
+
+// PassthroughHandle marks the field as one whose result carries the commit that its
+// receiver does. See ReadMetadata.PassthroughHandle.
+func (field Field[T]) PassthroughHandle() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.PassthroughHandle = true
+	return field
+}
+
 // AmbientHandle marks the field as returning a handle to the commit the
 // function runs at, without taking it. See ReadMetadata.AmbientHandle.
 func (field Field[T]) AmbientHandle() Field[T] {

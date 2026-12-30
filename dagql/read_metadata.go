@@ -51,6 +51,19 @@ type ReadMetadata struct {
 	// returns the result has a record.
 	StaticImplementationField bool
 
+	// Repeatable marks a field whose call a plan may make again whatever it takes,
+	// as a lookup of a Git ref is: it does nothing but read, runs no one's code, and
+	// is given nothing by the client that makes it but the workspace the client is
+	// at. A plan makes the call as a client of its own (ReadPlanCall.Client), so a
+	// field that finds credentials for its client finds none.
+	//
+	// A call of one that the function makes itself, and that read the world outside the
+	// function's key, is a step whose answer the plan compares, whether or not it takes
+	// anything that carries the commit. A result that a plan holds by its recipe is
+	// made again where the cache has lost it, if every call of the recipe is of such a
+	// field.
+	Repeatable bool
+
 	// HandleIdentity marks a field that hands a handle through: a handle's ID
 	// (<Type>.id), and loading a result from its ID (load<Type>FromID,
 	// Query.node). A call of it that the function makes itself is no step, and
@@ -94,7 +107,7 @@ type ReadMetadata struct {
 // the call sets no pin by it. It is the one rule for the two places that
 // make the call: the collector, for a call the function makes itself and that
 // returned (recordRead), and a plan made again for another commit, where the
-// call is a step (replayReadStep).
+// call is a step (planReplay.step).
 func (m ReadMetadata) readsCovered() bool {
 	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect
 }

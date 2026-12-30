@@ -6,7 +6,8 @@ package dagql
 // chance of a record, and no value of the call.
 const (
 	// ReadUnrecordedHookDeclined: the field's hook said the call can leave no
-	// record (ReadPlanHook.Prepare returned nothing).
+	// record (ReadPlanHook.Prepare returned nothing), or has no use for one, as
+	// it read no commit and nothing of the world (ReadPlanCall.OnlyWorld).
 	ReadUnrecordedHookDeclined = "hook_declined"
 	// ReadUnrecordedHookFailed: the hook failed, and the call ran without a
 	// collector.

@@ -311,7 +311,7 @@ func (st readState) unplanned(reads worldReads, failed bool, call string) {
 	case st.world.run == nil || reads == 0:
 	case st.world.call != nil:
 		st.world.call.world.Or(uint32(reads))
-	case st.collector != nil && !st.collector.timed:
+	case st.collector != nil && !st.collector.commitOnly:
 		st.collector.pin(ReadUnrecordedWorldRead, "a read of the world that no step makes again: "+reads.String(), call)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"maps"
 	"slices"
 	"sync/atomic"
@@ -366,9 +367,16 @@ type ReadRecord struct {
 	// ExpiresAtUnix is when the call stops being answered with the target, or 0 for
 	// never. The target can expire before.
 	ExpiresAtUnix int64
+	// madeFor is the call that the entry was made for (hashOfCall), if this one made it.
+	madeFor uint64
 }
 
 type readTermID uint64
+
+var readCallSeed = maphash.MakeSeed()
+
+// hashOfCall is a hash of a call's recipe digest, for this process only.
+func hashOfCall(recipe digest.Digest) uint64 { return maphash.String(readCallSeed, string(recipe)) }
 
 // ReadTerm is one call's reads, indexed: its target, the result that call
 // returned, the plan and the classes.
@@ -391,6 +399,9 @@ type ReadTerm struct {
 	// expiresAtUnix is when the term stops answering calls with its target (0:
 	// never): the latest that a call which read it said (ReadRecord.ExpiresAtUnix).
 	expiresAtUnix int64
+	// madeFor is ReadRecord.madeFor, or 0 for a term that this process didn't record. It
+	// only says which term to try first (planReplay.claimTerm).
+	madeFor uint64
 }
 
 // readPlanSlot is a plan as one base holds it for one set of non-revision
@@ -691,6 +702,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 		targetID:       target.id,
 		ownCall:        rec.OwnCall,
 		expiresAtUnix:  rec.ExpiresAtUnix,
+		madeFor:        rec.madeFor,
 	}
 	if rec.Return.Rebind {
 		ret := rec.Return
@@ -740,6 +752,7 @@ func (t *ReadTerm) returnsAs(ret ReadReturn) bool {
 func (c *Cache) renewReadTermLocked(term *ReadTerm, rec ReadRecord, target *sharedResult) {
 	expiresAtUnix := latestExpiryUnix(term.expiresAtUnix, rec.ExpiresAtUnix)
 	ownCall := term.ownCall || rec.OwnCall
+	term.madeFor = cmp.Or(rec.madeFor, term.madeFor)
 	if expiresAtUnix == term.expiresAtUnix && ownCall == term.ownCall {
 		return
 	}

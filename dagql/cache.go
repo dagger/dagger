@@ -8019,6 +8019,9 @@ func (c *Cache) GetOrInitCall(
 		return nil, fmt.Errorf("get or init call: %w", err)
 	}
 	var cr callReads
+	if reads.collector != nil {
+		cr.began = reads.collector.tick()
+	}
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
 	if report != nil {
 		// So does every call of a tainted session (cache_mixed_run.go), and every one
@@ -8049,7 +8052,7 @@ func (c *Cache) GetOrInitCall(
 		world = cr.worldReadsOf(req, callErr != nil)
 		reads.world.observe(ctx, world, callErr != nil, readCallName(req))
 		reads.world.expireBy(cr.expiresAtFor(req, callErr != nil), callErr != nil)
-		world |= req.worldReads | cr.callMarks(req).worldReads()
+		cr.told = world | req.worldReads | cr.callMarks(req).worldReads()
 	}
 	planned := false
 	switch {
@@ -8060,8 +8063,8 @@ func (c *Cache) GetOrInitCall(
 	}
 	// A plan that makes the call again compares nothing of a read that has no answer to
 	// compare, whichever step the call is.
-	if !planned || world&(readUnverifiable|readPerCall) != 0 {
-		reads.unplanned(world, callErr != nil, readCallName(req))
+	if !planned || cr.told&(readUnverifiable|readPerCall) != 0 {
+		reads.unplanned(cr.told, callErr != nil, readCallName(req))
 	}
 	if callErr != nil {
 		return nil, callErr

@@ -41,9 +41,12 @@ import (
 // asked to be answered from the cache alone (Selector.ReadVerifyNoExec), and
 // so is a step that is a module function's call, which may be answered by a
 // record of its own. When either is not answered, the plan is dropped and
-// nothing ran for it. A step that no later step takes and that reads files by
+// nothing ran for it. A step that reads the world, as a lookup of a Git ref does,
+// runs whatever it takes, and so does one that only leads to such a step
+// (ReadMetadata.Repeatable), by a client of the replay's own
+// (ReadPlanCall.Client). A step that no later step takes and that reads files by
 // a manifest digest is answered by the digest when no result holds it, as the
-// class of the digest is what the record compares (replayReadPlan).
+// class of the digest is what the record compares (planReplay.plan).
 //
 // A term answers the call when its target can be served: it has not expired,
 // the call's session has the resources it requires, and its value can be given
@@ -62,7 +65,7 @@ var ErrReadVerifyMiss = errors.New("the call is not answered by what the cache h
 // readVerifyMiss is the miss of a call that named its result by a manifest
 // digest (call.ExtraDigestLabelManifest), and says which. It is
 // ErrReadVerifyMiss to errors.Is, and a plan that is made again reads the
-// digest off it (replayReadPlan).
+// digest off it (planReplay.plan).
 type readVerifyMiss struct {
 	manifest digest.Digest
 }
@@ -85,10 +88,9 @@ func readVerifyMissFor(req *CallRequest) error {
 // commit read, and got. The call is indexed as that record, so a call at a
 // third commit finds it too.
 type readServed struct {
-	// val is what the call is given, and copied whether that is a value of the
-	// call's own, made from the target's, and not the target.
+	// val is what the call is given: the target, or a value of the call's own that is
+	// made from the target's.
 	val     AnyResult
-	copied  bool
 	plan    *ReadPlan
 	answers []string
 	// ret is how the call's value was made, which the call is indexed with.
@@ -182,6 +184,75 @@ func stripReadPlanScopes(ctx context.Context) context.Context {
 	return context.WithValue(ctx, borrowedResultsKey{}, (*borrowedResults)(nil))
 }
 
+// maxRepeatedSteps is how many steps that run (ReadMetadata.Repeatable) the plans of
+// one call may come to in all, since each can ask something outside the engine.
+const maxRepeatedSteps = 256
+
+// planReplay is the work of making the plans of one call again.
+type planReplay struct {
+	c         *Cache
+	sessionID string
+	call      *ReadPlanCall
+	// as is ctx for a step that runs by the replay's own client, and done closes the
+	// client. Both are nil until a plan comes to such a step (ReadPlanCall.Client).
+	as   func(context.Context) (context.Context, error)
+	done func() error
+	// repeated is how many steps have run, and over whether no plan is made again after
+	// this one: too many have, or one failed. The answers before a step fix that the
+	// function made its call next, so where the call fails now no other plan with the
+	// same answers can be the function's.
+	repeated int
+	over     bool
+}
+
+// close ends the replay.
+func (r *planReplay) close() {
+	if r.done == nil {
+		return
+	}
+	if err := r.done(); err != nil {
+		slog.Warn("the client that a read plan was made again by is not closed", "err", err)
+	}
+}
+
+// repeat is ctx for a step that runs, whatever it takes.
+func (r *planReplay) repeat(ctx context.Context) (context.Context, error) {
+	if r.repeated++; r.repeated > maxRepeatedSteps {
+		r.over = true
+		return nil, fmt.Errorf("the plans of a call have more than %d steps that run", maxRepeatedSteps)
+	}
+	if r.call.Client == nil {
+		return ctx, nil
+	}
+	if r.as == nil {
+		as, done, err := r.call.Client(ctx)
+		if err != nil {
+			r.over = true
+			return nil, fmt.Errorf("the client that the step is made by: %w", err)
+		}
+		r.as, r.done = as, done
+	}
+	req, err := r.as(ctx)
+	if err != nil {
+		r.over = true
+		return nil, fmt.Errorf("the client that the step is made by: %w", err)
+	}
+	return requestOfStep(req, ctx), nil
+}
+
+// requestOfStep is req, the context of a request of another client, for a step that is
+// made under ctx: with the work that the step is of, what is noted of its reads, and
+// how it shows in telemetry.
+func requestOfStep(req, ctx context.Context) context.Context {
+	req = ContextWithRunContext(req, CurrentRunContext(ctx))
+	for _, key := range []any{readStateKey{}, resultScopeKey{}, srvCtx{}, internalKey{}, skipKey{}, telemetrySuppressedKey{}, seenKeysCtxKey{}} {
+		if value := ctx.Value(key); value != nil {
+			req = context.WithValue(req, key, value)
+		}
+	}
+	return req
+}
+
 // serveFromReads answers the call of oc from the record of a call at another
 // commit, if a plan the base has makes the same reads there and gets the
 // answers of a term whose target the call can be given. It runs in the call's
@@ -195,13 +266,15 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 	}
 	// What a step declares is what the replay runs without (stripReadPlanScopes).
 	// What the call's own work declares is that of the target that answers it
-	// (claimReadTerm).
+	// (planReplay.claimTerm).
 	ctx := stripReadPlanScopes(oc.sharedWorkCtx)
 	hold := c.lookupReadLockGraph(ctx)
 	slots := c.readPlansForDigestsLocked(rc.base, rc.nonRev)
 	hold.Unlock()
+	replay := &planReplay{c: c, sessionID: sessionID, call: rc.call}
+	defer replay.close()
 	for _, slot := range slots {
-		if err := ctx.Err(); err != nil {
+		if ctx.Err() != nil || replay.over {
 			return nil, false
 		}
 		// Each plan is made again as the module of the call sees it as it
@@ -215,11 +288,11 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 		// Only the plan that answers the call says what the call read of the world, and
 		// how long what its steps returned stands.
 		var world runFacts
-		answers, results, ok := c.replayReadPlan(planCtx, sessionID, rc, slot.plan, &world, &oc.readStepsChecked, &oc.readStepsByManifest)
+		answers, results, ok := replay.plan(planCtx, rc, slot.plan, &world, &oc.readStepsChecked, &oc.readStepsByManifest)
 		if !ok {
 			continue
 		}
-		served, ok := c.claimReadTerm(planCtx, oc, sessionID, resolver, rc, slot, answers, results)
+		served, ok := replay.claimTerm(planCtx, oc, resolver, rc, slot, answers, results)
 		if !ok {
 			continue
 		}
@@ -232,7 +305,7 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 	return nil, false
 }
 
-// replayReadPlan makes the steps of the plan again at the commit of the call
+// plan makes the steps of the plan again at the commit of the call
 // and returns the answers they got, one for each frontier step, and the
 // results of the steps, or false if no term of the plan can have them: a step
 // that cannot be made again, or answers that no term has.
@@ -243,10 +316,11 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 // it, and a call that carries a digest returns a result of its class whether it
 // hits or runs (indexWaitResultInEgraphLocked). The step has no result, which
 // nothing needs: a record that names it as a place of what the function
-// returned is not served (replayReadRef). stepsChecked counts the steps made,
+// returned is not served (planReplay.ref). stepsChecked counts the steps made,
 // and byManifest those of them that a manifest digest answered. What the steps read
 // of the world is noted on world.
-func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCollector, plan *ReadPlan, world *runFacts, stepsChecked, byManifest *int) ([]string, []AnyResult, bool) {
+func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan, world *runFacts, stepsChecked, byManifest *int) ([]string, []AnyResult, bool) {
+	c := r.c
 	if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, nil) {
 		return nil, nil, false
 	}
@@ -278,7 +352,7 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 			}
 			continue
 		}
-		res, resultTainted, noted, err := c.replayReadStep(stepCtx, sessionID, rc.call, step, results, step.takesTainted(tainted))
+		res, resultTainted, noted, err := r.step(stepCtx, step, results, step.takesTainted(tainted))
 		var manifest *readVerifyMiss
 		answeredByManifest := err != nil && plan.isLeaf(i) && errors.As(err, &manifest)
 		if answeredByManifest {
@@ -341,7 +415,7 @@ func (c *Cache) replayWorkspaceLock(ctx context.Context, call *ReadPlanCall) (st
 	return answer, nil
 }
 
-// replayReadStep makes a step again: the call of its field on its receiver,
+// step makes a step again: the call of its field on its receiver,
 // with the arguments the caller wrote, taking each result it names from the
 // place of the plan.
 //
@@ -352,11 +426,11 @@ func (c *Cache) replayWorkspaceLock(ctx context.Context, call *ReadPlanCall) (st
 // returns the answer the call reported when its field changes what the client
 // is served (ReadMetadata.ClientEffect), which the plan compares in place of
 // the result.
-func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *ReadPlanCall, step ReadStep, results []AnyResult, takes bool) (AnyResult, bool, string, error) {
+func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResult, takes bool) (_ AnyResult, _ bool, _ string, rerr error) {
 	if step.Kind != ReadStepCall || step.Nth != 0 {
 		return nil, false, "", errors.New("not a call that can be made again")
 	}
-	receiver, err := c.replayReadRef(ctx, sessionID, call, step.Receiver, results)
+	receiver, err := r.ref(ctx, step.Receiver, results)
 	if err != nil {
 		return nil, false, "", fmt.Errorf("receiver: %w", err)
 	}
@@ -366,7 +440,7 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 	}
 	frame := &ResultCall{Kind: ResultCallKindField, Field: step.Field, View: step.View}
 	for _, arg := range step.Args {
-		lit, err := c.replayReadArg(ctx, sessionID, call, arg.Value, results)
+		lit, err := r.arg(ctx, arg.Value, results)
 		if err != nil {
 			return nil, false, "", fmt.Errorf("argument %q: %w", arg.Name, err)
 		}
@@ -376,39 +450,54 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 	if err != nil {
 		return nil, false, "", err
 	}
-	srv, err := call.Server(ctx)
+	srv, err := r.call.Server(ctx)
 	if err != nil {
 		return nil, false, "", fmt.Errorf("the server of the step: %w", err)
 	}
-	// Only a step that takes what the commit changes runs, unless it is a
-	// module function's call: that is answered from the cache, or by a record
-	// of its own, as any call of its kind is.
+	// Only a step that takes what the commit changes runs, or one that is declared to
+	// (ReadMetadata.Repeatable), unless it is a module function's call: that is
+	// answered from the cache, or by a record of its own, as any call of its kind is.
 	var meta ReadMetadata
 	if spec, ok := object.ObjectType().FieldSpec(step.Field, step.View); ok {
 		meta = spec.ReadMetadata
 	}
 	takes = takes || meta.AmbientHandle || meta.ClientEffect
-	sel.ReadVerifyNoExec = !takes || meta.PlanHook != nil
+	sel.ReadVerifyNoExec = (!takes && !meta.Repeatable) || meta.PlanHook != nil
 	// A step whose field gave it a manifest digest is answered from the cache
 	// alone, even where it takes what the commit changes. One that finds no
 	// result does not read the files itself. The miss says the digest, for the
-	// plan to answer a leaf step with it (replayReadPlan), and the plan is not
+	// plan to answer a leaf step with it (planReplay.plan), and the plan is not
 	// made again unless a record has that answer (readPrefixHeld): files that
 	// no read the cache knows has are not one, and the function reads them
 	// itself if it needs them.
 	sel.ReadVerifyManifest = true
-	if meta.readsCovered() {
+	if meta.Repeatable {
+		if ctx, err = r.repeat(ctx); err != nil {
+			return nil, false, "", err
+		}
+		defer func() {
+			if rerr != nil && !errors.Is(rerr, ErrReadVerifyMiss) {
+				r.over = true
+			}
+		}()
+	}
+	if meta.readsCovered() || (meta.Repeatable && step.Frontier) {
 		// What the field reads of the commit from outside its inputs is what
 		// it declares, which the plan holds as its step. It leaves no mark,
 		// as the call of it that was recorded left none (recordRead covers
 		// the same fields). What it reads that no declaration covers, as the
-		// host's workspace is, is a mark of the plan's step all the same.
+		// host's workspace is, is a mark of the plan's step all the same. A step that
+		// makes a read of the world again covers more (repeatedReadMarks).
+		covers := readMarkAmbientRevision
+		if meta.Repeatable && step.Frontier {
+			covers = repeatedReadMarks
+		}
 		st := readStateFrom(ctx)
 		caller, covered := st.marks, &readMarks{}
 		st.marks = covered
 		ctx = withReadState(ctx, st)
 		res, err := object.Select(ctx, srv, sel)
-		caller.add(covered.load() &^ readMarkAmbientRevision)
+		caller.add(covered.load() &^ covers)
 		var noted string
 		if meta.ClientEffect && err == nil {
 			// The call did what the plan compares, which only its resolver
@@ -447,11 +536,11 @@ func (step ReadStep) takesTainted(tainted []bool) bool {
 	return false
 }
 
-// replayReadRef is the result a reference of a step names, at the commit of
+// ref is the result a reference of a step names, at the commit of
 // the call: its slot or input, the result of an earlier step, the root of the
-// schema, or a result that carries nothing of the commit, which must be in the
-// cache already (a literal is not made again).
-func (c *Cache) replayReadRef(ctx context.Context, sessionID string, call *ReadPlanCall, ref ReadStepRef, results []AnyResult) (AnyResult, error) {
+// schema, or a result that carries nothing of the commit (literalResult).
+func (r *planReplay) ref(ctx context.Context, ref ReadStepRef, results []AnyResult) (AnyResult, error) {
+	call := r.call
 	switch ref.Kind {
 	case ReadRefSlot:
 		if int(ref.Index) >= len(call.Slots) {
@@ -478,27 +567,19 @@ func (c *Cache) replayReadRef(ctx context.Context, sessionID string, call *ReadP
 		if ref.Lit == nil || ref.Lit.Kind != ResultCallLiteralKindResultRef {
 			return nil, errors.New("a literal is not a result")
 		}
-		id, err := c.cachedResultIDForRef(ctx, sessionID, ref.Lit.ResultRef)
-		if err != nil {
-			return nil, err
-		}
-		srv, err := call.Server(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("the server of the step: %w", err)
-		}
-		return c.loadResultByResultID(ctx, sessionID, srv, uint64(id))
+		return r.literalResult(ctx, ref.Lit.ResultRef)
 	default:
 		return nil, fmt.Errorf("unknown reference kind %d", ref.Kind)
 	}
 }
 
-// replayReadArg is the literal that gives a step's argument at the commit of
+// arg is the literal that gives a step's argument at the commit of
 // the call.
-func (c *Cache) replayReadArg(ctx context.Context, sessionID string, call *ReadPlanCall, ref ReadStepRef, results []AnyResult) (*ResultCallLiteral, error) {
+func (r *planReplay) arg(ctx context.Context, ref ReadStepRef, results []AnyResult) (*ResultCallLiteral, error) {
 	if ref.Kind == ReadRefLiteral {
-		return c.cachedLiteral(ctx, sessionID, ref.Lit)
+		return r.literal(ctx, ref.Lit)
 	}
-	res, err := c.replayReadRef(ctx, sessionID, call, ref, results)
+	res, err := r.ref(ctx, ref, results)
 	if err != nil {
 		return nil, err
 	}
@@ -509,36 +590,72 @@ func (c *Cache) replayReadArg(ctx context.Context, sessionID string, call *ReadP
 	return &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: resRef}, nil
 }
 
-// cachedResultIDForRef is the result of the cache that a recipe a plan holds
-// names, for the session. It names none that is not there: making the recipe
-// again here could run what it names, which no one asked for, and which
-// is no part of checking a plan.
-func (c *Cache) cachedResultIDForRef(ctx context.Context, sessionID string, ref *ResultCallRef) (sharedResultID, error) {
+// literalResult is the result that a recipe a plan holds names, for the session. It is
+// the one the cache has. One that the cache doesn't have is made again if every call
+// of its recipe is of a field that a plan may call (ReadMetadata.Repeatable), as the
+// calls are that make a Git repository from its URL. Making any other again here could
+// run what it names, which no one asked for, and which is no part of checking a plan.
+func (r *planReplay) literalResult(ctx context.Context, ref *ResultCallRef) (AnyResult, error) {
 	if ref == nil || ref.Call == nil {
-		return 0, errors.New("a literal is not a recipe")
+		return nil, errors.New("a literal is not a recipe")
 	}
-	return c.resultIDForCall(ctx, sessionID, ref.Call)
+	srv, err := r.call.Server(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("the server of the step: %w", err)
+	}
+	id, missing := r.c.resultIDForCall(ctx, r.sessionID, ref.Call)
+	if missing == nil {
+		return r.c.loadResultByResultID(ctx, r.sessionID, srv, uint64(id))
+	}
+	frame := ref.Call
+	if frame.Kind != ResultCallKindField || frame.Nth != 0 || frame.Module != nil || frame.SessionBound() {
+		return nil, missing
+	}
+	step := ReadStep{Kind: ReadStepCall, Field: frame.Field, View: frame.View, Receiver: ReadStepRef{Kind: ReadRefRoot}}
+	receiver := AnyResult(srv.Root())
+	if frame.Receiver != nil {
+		if receiver, err = r.literalResult(ctx, frame.Receiver); err != nil {
+			return nil, err
+		}
+		step.Receiver = ReadStepRef{Kind: ReadRefStep}
+	}
+	object, ok := receiver.(AnyObjectResult)
+	if !ok {
+		return nil, missing
+	}
+	if spec, ok := object.ObjectType().FieldSpec(frame.Field, frame.View); !ok || !spec.ReadMetadata.Repeatable {
+		return nil, missing
+	}
+	for _, arg := range frame.Args {
+		if arg != nil {
+			step.Args = append(step.Args, ReadStepArg{Name: arg.Name, Value: ReadStepRef{Kind: ReadRefLiteral, Lit: arg.Value}})
+		}
+	}
+	res, _, _, err := r.step(ctx, step, []AnyResult{receiver}, false)
+	return res, err
 }
 
-// cachedLiteral is the literal with each recipe in it a result of the cache,
-// by its number.
-func (c *Cache) cachedLiteral(ctx context.Context, sessionID string, lit *ResultCallLiteral) (*ResultCallLiteral, error) {
+// literal is the literal with each recipe in it a result of the cache, by its number
+// (literalResult).
+func (r *planReplay) literal(ctx context.Context, lit *ResultCallLiteral) (*ResultCallLiteral, error) {
 	if lit == nil {
 		return nil, nil
 	}
 	out := *lit
 	if lit.Kind == ResultCallLiteralKindResultRef {
-		id, err := c.cachedResultIDForRef(ctx, sessionID, lit.ResultRef)
+		res, err := r.literalResult(ctx, lit.ResultRef)
 		if err != nil {
 			return nil, err
 		}
-		out.ResultRef = &ResultCallRef{ResultID: uint64(id)}
+		if out.ResultRef, err = resultCallRefFromResult(ctx, res); err != nil {
+			return nil, err
+		}
 	}
 	if lit.ListItems != nil {
 		out.ListItems = make([]*ResultCallLiteral, len(lit.ListItems))
 		for i, item := range lit.ListItems {
 			var err error
-			if out.ListItems[i], err = c.cachedLiteral(ctx, sessionID, item); err != nil {
+			if out.ListItems[i], err = r.literal(ctx, item); err != nil {
 				return nil, err
 			}
 		}
@@ -549,7 +666,7 @@ func (c *Cache) cachedLiteral(ctx context.Context, sessionID string, lit *Result
 			if field == nil {
 				continue
 			}
-			value, err := c.cachedLiteral(ctx, sessionID, field.Value)
+			value, err := r.literal(ctx, field.Value)
 			if err != nil {
 				return nil, err
 			}
@@ -561,20 +678,28 @@ func (c *Cache) cachedLiteral(ctx context.Context, sessionID string, lit *Result
 	return &out, nil
 }
 
-// claimReadTerm gives the call the target of a term of the plan that has the
+// claimTerm gives the call the target of a term of the plan that has the
 // answers, if there is one it can be given, with what the call's callback
 // returns for it: the target itself for an object or any value made
 // of results, which a call at another commit is given as it is, and a copy of
 // the value that is the call's own for a scalar or a list of scalars, so that
-// it keeps nothing of the call it was made by, and no value for a null. Terms
-// are tried the newest first, and a target that fails to be given leaves the
+// it keeps nothing of the call it was made by, and no value for a null. The term
+// whose target was made for the same call is tried first, so that the call has no
+// copy more, and then the newest, and a target that fails to be given leaves the
 // next. The call's session owns the target before the graph lock is let go, as
 // it does for a hit, and the call expires when the target or the term does.
-func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string, results []AnyResult) (*readServed, bool) {
+func (r *planReplay) claimTerm(ctx context.Context, oc *ongoingCall, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string, results []AnyResult) (*readServed, bool) {
+	c := r.c
 	hold := c.lookupReadLockGraph(ctx)
 	terms := c.readTermsForDigestsLocked(rc.base, slot.plan.Digest, rc.nonRev, answers)
 	// the target indexed last is the one the cache has had the longest use of
 	slices.SortFunc(terms, func(a, b *ReadTerm) int { return cmp.Compare(b.id, a.id) })
+	madeFor := hashOfCall(rc.request)
+	if at := slices.IndexFunc(terms, func(term *ReadTerm) bool { return term.madeFor == madeFor }); at > 0 {
+		own := terms[at]
+		copy(terms[1:], terms[:at])
+		terms[0] = own
+	}
 	claims := make([]readClaim, len(terms))
 	for i, term := range terms {
 		claims[i] = readClaim{term: term.id, target: term.targetID, rebuild: term.rebuild}
@@ -585,7 +710,7 @@ func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID st
 		if ctx.Err() != nil {
 			break
 		}
-		if served, ok := c.claimReadTarget(ctx, oc, sessionID, resolver, rc, slot, claim, results); ok {
+		if served, ok := r.claimTarget(ctx, oc, resolver, rc, slot, claim, results); ok {
 			served.plan, served.answers = slot.plan, answers
 			if claim.rebuild != nil {
 				served.ret = *claim.rebuild
@@ -617,9 +742,10 @@ func (c *Cache) claimableLocked(claim readClaim, nowUnix int64) (*sharedResult, 
 	return c.servableCandidateLocked(claim.target, nowUnix, nil), term.expiresAtUnix
 }
 
-// claimReadTarget gives the call the target of a term, as claimReadTerm does,
+// claimTarget gives the call the target of a term, as claimTerm does,
 // if it can.
-func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, claim readClaim, results []AnyResult) (*readServed, bool) {
+func (r *planReplay) claimTarget(ctx context.Context, oc *ongoingCall, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, claim readClaim, results []AnyResult) (*readServed, bool) {
+	c, sessionID := r.c, r.sessionID
 	hold := c.lookupReadLockGraph(ctx)
 	now, nowUnix := time.Now(), c.clockNow().Unix()
 	candidate, termExpiresAtUnix := c.claimableLocked(claim, nowUnix)
@@ -652,20 +778,23 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 		val    AnyResult
 		copied bool
 	)
-	if claim.rebuild != nil {
+	// What the same call returned, in another session say, is what the call is given, as
+	// a lookup by its key would be.
+	same := c.isOfCall(target, rc.request)
+	if claim.rebuild != nil && !same {
 		// The call is given a value of its own, made again from the places of
 		// the call, and the target stands only for what the function returned.
 		// The hook makes it as the function's own call would have, in the
 		// context of the caller and not of the replay.
 		copied = true
 		val, err = rc.hook.Rebind(WithoutReadState(oc.sharedWorkCtx), rc.call, *claim.rebuild, loaded, func(ref ReadStepRef) (AnyResult, error) {
-			return c.replayReadRef(ctx, sessionID, rc.call, ref, results)
+			return r.ref(ctx, ref, results)
 		})
 		if err == nil && val == nil {
 			err = errors.New("the hook rebuilt no value")
 		}
 	} else {
-		val, copied, err = c.readServedValue(ctx, target, loaded)
+		val, copied, err = c.readServedValue(ctx, target, loaded, same)
 	}
 	if err != nil {
 		slog.Debug("a read term's target is not given", "field", rc.field, "err", err)
@@ -687,7 +816,7 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 	}
 	touchSharedResultLastUsed(target, now.UnixNano())
 	slot.touch(now.UnixNano())
-	return &readServed{val: val, copied: copied, origin: origin}, true
+	return &readServed{val: val, origin: origin}, true
 }
 
 // readServedValue is what a call is given for target, whose value is loaded,
@@ -698,15 +827,19 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 // nothing of the commit it was made at. A scalar and a list of scalars are
 // copied, as values of the call's own, so that the call does not keep the
 // other commit's inputs alive: the copy is the value the call's own resolver
-// would have returned (copyReadServedValue). A null is no value at all, as a
+// would have returned (copyReadServedValue). same is whether the target is what the
+// same call returned, whose inputs are the call's own. A null is no value at all, as a
 // resolver that returned none returns it.
-func (c *Cache) readServedValue(ctx context.Context, target *sharedResult, loaded AnyResult) (AnyResult, bool, error) {
+func (c *Cache) readServedValue(ctx context.Context, target *sharedResult, loaded AnyResult, same bool) (AnyResult, bool, error) {
 	if target.isObject {
 		return loaded, false, nil
 	}
 	deref, ok := loaded.DerefValue()
 	if !ok || deref == nil || deref.Unwrap() == nil {
 		return nil, true, nil
+	}
+	if same {
+		return loaded, false, nil
 	}
 	val := deref.Unwrap()
 	if _, err := readAnswerLiteral(ctx, val); err != nil {

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -52,10 +54,7 @@ const scopedInputName = "cacheRun"
 // the call, and would answer it. The frame is a copy.
 func scopedResultFrame(frame *ResultCall) *ResultCall {
 	content := frame.JoinableContentDigest()
-	stamped := frame.cloneDetached()
-	stamped.ImplicitInputs = slices.DeleteFunc(stamped.ImplicitInputs, func(input *ResultCallArg) bool {
-		return input == nil || input.Name == scopedInputName
-	})
+	stamped := unstampedFrame(frame)
 	stamped.ImplicitInputs = append(stamped.ImplicitInputs, &ResultCallArg{
 		Name:  scopedInputName,
 		Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: rand.Text()},
@@ -70,6 +69,26 @@ func scopedResultFrame(frame *ResultCall) *ResultCall {
 	stamped.ContentPreferred = nil
 	stamped.sealBytes()
 	return stamped
+}
+
+// unstampedFrame is a copy of frame without what scopedResultFrame gave it.
+func unstampedFrame(frame *ResultCall) *ResultCall {
+	of := frame.cloneDetached()
+	of.ImplicitInputs = slices.DeleteFunc(of.ImplicitInputs, func(input *ResultCallArg) bool {
+		return input == nil || input.Name == scopedInputName
+	})
+	return of
+}
+
+// isOfCall reports whether res is what a run of the call with the recipe digest returned,
+// whichever scope the run was made in.
+func (c *Cache) isOfCall(res *sharedResult, recipe digest.Digest) bool {
+	frame := res.loadResultCall()
+	if frame == nil {
+		return false
+	}
+	of, err := unstampedFrame(frame).deriveRecipeDigest(c)
+	return err == nil && of == recipe
 }
 
 // keptToScope reports whether the result of a call is good only in the scope that
@@ -105,18 +124,11 @@ func (req *CallRequest) keyedToItself() bool {
 
 // findable reports whether a call of a later session can be answered with the result
 // of the run, so that keeping it for one is of use: by its key, or where that says
-// nothing of the result, by the record of what the run read. The value that a call
-// of its own scope was given by the record of another call is found by neither: that
-// record has a target already.
+// nothing of the result, by the record of what the run read, or of what the call that
+// answered it had read.
 func (oc *ongoingCall) findable() bool {
-	switch {
-	case !oc.scoped:
-		return true
-	case oc.readServed != nil:
-		return !oc.readServed.copied
-	default:
-		return oc.readCollector != nil && oc.readUnrecorded == (readUnrecorded{})
-	}
+	return !oc.scoped || oc.readServed != nil ||
+		oc.readCollector != nil && oc.readUnrecorded == (readUnrecorded{})
 }
 
 // claimScopedAnswer gives the session of the run its claim on the run's result, and

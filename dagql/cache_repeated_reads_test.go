@@ -1,0 +1,311 @@
+package dagql
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+)
+
+// remoteWorld is a serveWorld with a remote outside the engine, whose head the test
+// moves and whose files never change, as those of a Git commit don't. Its fields are
+// ones that a plan may call again (ReadMetadata.Repeatable), and each counts the calls
+// that a replay's client made apart from the others.
+type remoteWorld struct {
+	*serveWorld
+
+	head atomic.Int32
+	down atomic.Bool
+
+	repos, heads, fetches       atomic.Int32
+	replayHeads, replayFetches  atomic.Int32
+	clientsOpened, clientsEnded atomic.Int32
+}
+
+// replayClient is the context value that says a step is made by the client of a replay.
+type replayClient struct{}
+
+// remoteHook is the serveHook of a function whose replay has a client of its own.
+type remoteHook struct {
+	serveHook
+	remote *remoteWorld
+}
+
+func (h *remoteHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCall, error) {
+	call, err := h.serveHook.Prepare(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	call.Client = func(context.Context) (func(context.Context) (context.Context, error), func() error, error) {
+		h.remote.clientsOpened.Add(1)
+		as := func(ctx context.Context) (context.Context, error) {
+			return context.WithValue(ctx, replayClient{}, true), nil
+		}
+		done := func() error {
+			h.remote.clientsEnded.Add(1)
+			return nil
+		}
+		return as, done, nil
+	}
+	return call, nil
+}
+
+func newRemoteWorld(t *testing.T) *remoteWorld {
+	t.Helper()
+	w := &remoteWorld{serveWorld: newServeWorld(t)}
+	type tagged struct{ Tag string }
+	type at struct{ N Int }
+
+	noted := func(ctx context.Context, runs, replays *atomic.Int32) {
+		runs.Add(1)
+		if ctx.Value(replayClient{}) != nil {
+			replays.Add(1)
+		}
+	}
+	readRemote := func(ctx context.Context, runs, replays *atomic.Int32, read func() int) (Int, error) {
+		noted(ctx, runs, replays)
+		if w.down.Load() {
+			return 0, errors.New("the remote is down")
+		}
+		return NewInt(read()), nil
+	}
+
+	Fields[cacheTestQuery]{
+		NodeFunc("remote", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
+			w.repos.Add(1)
+			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1})
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return res.WithContentDigest(ctx, digest.FromString("remote"))
+		}).Repeatable(),
+	}.Install(w.srv)
+
+	selInt := func(ctx context.Context, sels ...Selector) (int, error) {
+		var out Int
+		err := w.srv.Select(ctx, w.srv.Root(), &out, sels...)
+		return int(out), err
+	}
+	remote := Selector{Field: "remote"}
+	fetch := func(n int) Selector {
+		return Selector{Field: "fetch", Args: []NamedInput{{Name: "n", Value: NewInt(n)}}}
+	}
+	functionOf := func(name string, run func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error)) Field[*cacheTestObject] {
+		field := NodeFuncWithDynamicInputs(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			runs := int(w.fns.Add(1))
+			n, err := run(ctx, self)
+			return NewInt(runs*1000 + n), err
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})
+		field.Spec.ReadMetadata.PlanHook = &remoteHook{serveHook: serveHook{w: w.serveWorld, base: digest.FromString(name)}, remote: w}
+		return field
+	}
+	function := func(name string, run func(ctx context.Context) (int, error)) Field[*cacheTestObject] {
+		return functionOf(name, func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) { return run(ctx) })
+	}
+	Fields[*cacheTestObject]{
+		NodeFunc("head", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		NodeFunc("fetch", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (Int, error) {
+			return readRemote(ctx, &w.fetches, &w.replayFetches, func() int { return int(args.N) * 10 })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+
+		function("version", func(ctx context.Context) (int, error) {
+			return selInt(ctx, remote, Selector{Field: "head"})
+		}),
+		// reads the head, and then the files there: which files it reads follows from
+		// what the first call returned, and the calls take nothing of each other
+		function("versionFiles", func(ctx context.Context) (int, error) {
+			n, err := selInt(ctx, remote, Selector{Field: "head"})
+			if err != nil {
+				return 0, err
+			}
+			return selInt(ctx, remote, fetch(n))
+		}),
+		// has what another function found, and reads nothing of the remote itself
+		functionOf("nextVersion", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			var n Int
+			err := w.srv.Select(ctx, self, &n, Selector{Field: "version", Args: []NamedInput{{Name: "tag", Value: NewString("inner")}}})
+			return int(n)%1000 + 1, err
+		}),
+		// makes nothing of the head but one more read, for a head that is even
+		function("evenFiles", func(ctx context.Context) (int, error) {
+			n, err := selInt(ctx, remote, Selector{Field: "head"})
+			if err != nil || n%2 != 0 {
+				return n, err
+			}
+			return selInt(ctx, remote, fetch(n))
+		}),
+	}.Install(w.srv)
+	return w
+}
+
+// A function that read where a remote is runs again in another session only when it is
+// somewhere else: the plan of what it read makes the read again and compares the
+// answer, though the read takes nothing that the function was called on. The read is
+// made by a client of the replay's own, which is opened for it.
+func TestAFunctionThatReadARemoteIsAnsweredWhileItReadsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(1)
+
+	first, _ := w.valueIn(w.session("a", false), 1, "version", "t")
+	require.Equal(t, 1001, first)
+	require.Zero(t, w.clientsOpened.Load(), "there was no plan to make again")
+
+	same, res := w.valueIn(w.session("b", false), 1, "version", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.replayHeads.Load(), "the head was read again")
+	require.EqualValues(t, 1, w.clientsOpened.Load())
+	require.EqualValues(t, 1, w.clientsEnded.Load())
+
+	w.head.Store(2)
+	moved, res := w.valueIn(w.session("c", false), 1, "version", "t")
+	require.Equal(t, 2002, moved)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+
+	w.head.Store(1)
+	back, res := w.valueIn(w.session("d", false), 1, "version", "t")
+	require.Equal(t, first, back, "what it returned when the head was last there")
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// A function that called another one is answered while that one is, though the read is not
+// its own: the plan calls the other function again, whose own plan makes the read again.
+func TestAFunctionIsAnsweredWhileTheFunctionItCalledReadsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(1)
+
+	first, _ := w.valueIn(w.session("a", false), 1, "nextVersion", "t")
+	require.EqualValues(t, 2, w.fns.Load())
+
+	same, res := w.valueIn(w.session("b", false), 1, "nextVersion", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+	require.EqualValues(t, 1, w.replayHeads.Load())
+
+	w.head.Store(2)
+	moved, _ := w.valueIn(w.session("c", false), 1, "nextVersion", "t")
+	require.NotEqual(t, first, moved)
+	require.EqualValues(t, 4, w.fns.Load())
+	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// A call that is answered by what the same call read in an earlier session has the entry
+// that one returned, as it would by its key: the cache doesn't get one more for each
+// session. A call on another commit has a value of its own, since the entry keeps the
+// commit it was made at, and that value answers the call from then on.
+func TestACallAnsweredByItsOwnRecordHasTheEntryItReturned(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(1)
+
+	first, res := w.valueIn(w.session("a", false), 1, "version", "t")
+	made := res.cacheSharedResult()
+	entryOf := func(session string, commit int) sharedResultID {
+		t.Helper()
+		again, res := w.valueIn(w.session(session, false), commit, "version", "t")
+		require.Equal(t, first, again)
+		require.True(t, res.HitCache())
+		return res.cacheSharedResult().id
+	}
+	require.Equal(t, made.id, entryOf("b", 1))
+	require.Equal(t, made.id, entryOf("c", 1))
+
+	other := entryOf("d", 2)
+	require.NotEqual(t, made.id, other)
+	require.Equal(t, other, entryOf("e", 2))
+	require.Equal(t, made.id, entryOf("f", 1), "the other commit's entry is newer")
+	mergeTestExpire(w.c, made)
+	require.Equal(t, other, entryOf("g", 2), "the first commit's entry isn't needed")
+	require.EqualValues(t, 1, w.fns.Load())
+}
+
+// A read that was made after another came back is made again after it, and not at all
+// where the first gets another answer: the function can have made it for that answer.
+func TestAReadIsMadeAgainAfterThoseThatHadReturnedBeforeIt(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+
+	first, _ := w.valueIn(w.session("a", false), 1, "versionFiles", "t")
+	require.Equal(t, 1030, first)
+	same, res := w.valueIn(w.session("b", false), 1, "versionFiles", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.replayFetches.Load())
+	require.EqualValues(t, 1, w.clientsOpened.Load(), "one client makes both reads")
+
+	w.head.Store(4)
+	moved, _ := w.valueIn(w.session("c", false), 1, "versionFiles", "t")
+	require.Equal(t, 2040, moved)
+	require.EqualValues(t, 1, w.replayFetches.Load(), "the files of the old head were not asked for")
+}
+
+// Where a read of a plan fails, the function runs, and no other plan makes the read
+// once more before it does.
+func TestAReadThatFailsAsItIsMadeAgainIsMadeOnce(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	for i, head := range []int32{1, 2} {
+		w.head.Store(head)
+		w.valueIn(w.session(string(rune('a'+i)), false), 1, "evenFiles", "t")
+	}
+	plans, _ := w.plans(digest.FromString("evenFiles"))
+	require.Len(t, plans, 2, "a head that is even leads to one more read")
+	replayed := w.replayHeads.Load()
+
+	w.down.Store(true)
+	_, err := w.callWith(w.session("c", false), 1, "evenFiles", "t")
+	require.ErrorContains(t, err, "the remote is down")
+	require.EqualValues(t, 3, w.fns.Load(), "the function ran, and says what is wrong")
+	require.Equal(t, replayed+1, w.replayHeads.Load())
+	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// The handle that a read goes through is made again when the cache has lost it, since
+// it is made of nothing but calls that a plan may make.
+func TestAReadIsMadeAgainThroughAHandleTheCacheHasLost(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(1)
+	first, _ := w.valueIn(w.session("a", false), 1, "version", "t")
+
+	repo, err := w.srv.Root().Select(w.ctx, w.srv, Selector{Field: "remote"})
+	require.NoError(t, err)
+	require.True(t, repo.HitCache())
+	mergeTestExpire(w.c, repo.cacheSharedResult())
+
+	same, res := w.valueIn(w.session("b", false), 1, "version", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.repos.Load(), "the handle was made again")
+	require.EqualValues(t, 1, w.fns.Load())
+}
+
+// The plans of one call run no more steps than a bound, whatever they hold.
+func TestAReplayRunsABoundedNumberOfSteps(t *testing.T) {
+	t.Parallel()
+	replay := &planReplay{call: &ReadPlanCall{}}
+	for range maxRepeatedSteps {
+		_, err := replay.repeat(t.Context())
+		require.NoError(t, err)
+	}
+	require.False(t, replay.over)
+	_, err := replay.repeat(t.Context())
+	require.Error(t, err)
+	require.True(t, replay.over)
+}

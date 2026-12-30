@@ -482,12 +482,12 @@ func TestAClientEffectStepIsMadeAgainWithTheAnswerItReports(t *testing.T) {
 		},
 	}
 	results := make([]AnyResult, len(plan.Steps))
-	_, tainted, noted, err := w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, false)
+	_, tainted, noted, err := w.replay(call).step(call.Context(w.ctx), step, results, false)
 	require.NoError(t, err)
 	require.True(t, tainted, "what the call served is the commit's")
 	require.Equal(t, digest.FromString("serve:m:1").String(), noted)
 
 	w.silent.Store(true)
-	_, _, _, err = w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, false) //nolint:dogsled // only the refusal is checked
+	_, _, _, err = w.replay(call).step(call.Context(w.ctx), step, results, false) //nolint:dogsled // only the refusal is checked
 	require.ErrorContains(t, err, "reported no answer")
 }

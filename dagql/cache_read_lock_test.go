@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -44,26 +45,28 @@ func (h *collectorTest) lockLookup(ctx context.Context, name string, other AnyRe
 
 // A function that read the workspace lock has one step that reads it, whatever
 // the number of lookups the lock pinned, and whatever else it read: the step's
-// answer is the identity of the lock, told once, and the term the function's
-// result has is that lock's.
+// answer is the identity of the lock after the last of them, which can have added
+// its pin, and the term the function's result has is that lock's.
 func TestAFunctionThatReadTheWorkspaceLockHasOneStepThatReadsIt(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
 	ws := h.published("ws", 1)
 	other := h.published("other", 2)
 	var asked atomic.Int32
-	lock := digest.FromString("lock-a").String()
+	lock := digest.FromString("lock").String()
 	hook := lockHook("fn", ws, &asked, func(context.Context) (string, error) { return lock, nil })
 
 	res, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
 		h.call(ctx, h.request("contents", ws, strArg("path", "ok")), 7)
 		h.lockLookup(ctx, "first", other)
-		h.lockLookup(ctx, "second", other)
+		h.lockLookup(ctx, "second", other, func(context.Context) {
+			lock = digest.FromString("lock-a").String()
+		})
 		return nil
 	})
 
 	require.Empty(t, decided.ReadUnrecorded)
-	require.EqualValues(t, 1, asked.Load(), "the lock was told once, for two lookups")
+	require.EqualValues(t, 2, asked.Load(), "each lookup told the lock as it left it")
 	plan := h.onlyPlan(hook)
 	require.Len(t, plan.Steps, 2, "the file and the lock")
 	// the answers of the steps, in the order the plan has them, for a lock
@@ -127,7 +130,7 @@ func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *test
 			asked:    1,
 		},
 		{
-			name:     "a lock that is a file of a host",
+			name:     "a lock read by what also reads what no plan can check",
 			identity: identity(digest.FromString("lock").String()),
 			also:     []func(context.Context){MarkUncheckableRead},
 			code:     ReadUnrecordedUncheckableRead,
@@ -277,4 +280,57 @@ func TestAnUncachedCallThatReadTheWorkspaceLockGivesTheFunctionTheStep(t *testin
 	require.Len(t, plan.Steps, 1)
 	require.Equal(t, ReadStepWorkspaceLock, plan.Steps[0].Kind)
 	require.EqualValues(t, 1, asked.Load())
+}
+
+// A call that a plan makes again covers what it read of the lock, so it gives the function
+// no step for it. It can have added its pin there, though, which a later session starts
+// with: where another lookup gave the function the step, its answer has that pin too.
+func TestACallThatIsMadeAgainBringsTheLockUpToDate(t *testing.T) {
+	t.Parallel()
+	for _, other := range []bool{false, true} {
+		t.Run(fmt.Sprintf("another lookup %t", other), func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			ws := h.published("ws", 1)
+			recv := h.published("other", 2)
+			var asked atomic.Int32
+			lock := digest.FromString("one pin").String()
+			hook := lockHook("fn", ws, &asked, func(context.Context) (string, error) { return lock, nil })
+
+			res, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
+				if other {
+					h.lockLookup(ctx, "image", recv)
+				}
+				req := sessionKeyed(h.request("ref", recv))
+				req.ReadMetadata.Repeatable = true
+				_, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
+					MarkExternalRead(ctx)
+					MarkWorkspaceLockRead(ctx)
+					lock = digest.FromString("two pins").String()
+					return cacheTestIntResult(req.ResultCall, 3), nil
+				})
+				require.NoError(t, err)
+				return nil
+			})
+
+			require.Empty(t, decided.ReadUnrecorded, decided.ReadUnrecordedCall)
+			plan := h.onlyPlan(hook)
+			require.Equal(t, other, plan.lock)
+			if !other {
+				require.Len(t, plan.Steps, 1)
+				require.Zero(t, asked.Load())
+				return
+			}
+			require.Len(t, plan.Steps, 2)
+			var answers []string
+			for _, step := range plan.Steps {
+				if step.Kind == ReadStepWorkspaceLock {
+					answers = append(answers, lock)
+				} else {
+					answers = append(answers, h.answer(3))
+				}
+			}
+			require.Equal(t, []sharedResultID{resultID(res)}, h.find(hook.base, plan, answers...))
+		})
+	}
 }

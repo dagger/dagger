@@ -107,6 +107,11 @@ type serveWorld struct {
 	readHook func(path string, value int) int
 }
 
+// replay is the replay of the plans of a call.
+func (w *serveWorld) replay(call *ReadPlanCall) *planReplay {
+	return &planReplay{c: w.c, sessionID: "test-session", call: call}
+}
+
 // readGate holds the first n calls that reach it until all n are in, as calls
 // that a function makes together on a cold cache are when the scheduler lets
 // them overlap: each of them has missed, and none has returned. A call after
@@ -2489,7 +2494,8 @@ func TestACallAnsweredByARecordSaysSo(t *testing.T) {
 
 // A plan holds a recipe for each result it names that is no place of the plan,
 // and a replay does not make it: a recipe is the result of the cache that has
-// it, or none, and nothing runs for a recipe that is not held.
+// it, or none, and nothing runs for a recipe that is not held, unless its field says
+// that a plan may call it (Repeatable).
 func TestAReplayTakesALiteralOnlyFromWhatTheCacheHolds(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
@@ -2500,24 +2506,27 @@ func TestAReplayTakesALiteralOnlyFromWhatTheCacheHolds(t *testing.T) {
 		return len(h.c.resultsByID)
 	}
 	before := entries()
+	replay := &planReplay{c: h.c, sessionID: "test-session", call: &ReadPlanCall{
+		Server: func(context.Context) (*Server, error) { return h.srv, nil },
+	}}
 
-	id, err := h.c.cachedResultIDForRef(h.ctx, "test-session", &ResultCallRef{Call: cacheTestIntCall("held")})
+	res, err := replay.literalResult(h.ctx, &ResultCallRef{Call: cacheTestIntCall("held")})
 	require.NoError(t, err)
-	require.Equal(t, resultID(held), id)
+	require.Equal(t, resultID(held), resultID(res))
 
-	_, err = h.c.cachedResultIDForRef(h.ctx, "test-session", &ResultCallRef{Call: cacheTestIntCall("absent")})
+	_, err = replay.literalResult(h.ctx, &ResultCallRef{Call: cacheTestIntCall("absent")})
 	require.Error(t, err)
-	_, err = h.c.cachedResultIDForRef(h.ctx, "test-session", nil)
+	_, err = replay.literalResult(h.ctx, nil)
 	require.Error(t, err)
 	require.Equal(t, before, entries(), "nothing was made")
 
-	lit, err := h.c.cachedLiteral(h.ctx, "test-session", &ResultCallLiteral{
+	lit, err := replay.literal(h.ctx, &ResultCallLiteral{
 		Kind:      ResultCallLiteralKindList,
 		ListItems: []*ResultCallLiteral{{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: cacheTestIntCall("held")}}},
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(id), lit.ListItems[0].ResultRef.ResultID, "a recipe inside a list is the result as well")
-	_, err = h.c.cachedLiteral(h.ctx, "test-session", &ResultCallLiteral{
+	require.Equal(t, uint64(resultID(held)), lit.ListItems[0].ResultRef.ResultID, "a recipe inside a list is the result as well")
+	_, err = replay.literal(h.ctx, &ResultCallLiteral{
 		Kind:      ResultCallLiteralKindList,
 		ListItems: []*ResultCallLiteral{{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: cacheTestIntCall("absent")}}},
 	})
@@ -3293,7 +3302,7 @@ func TestTheResultOfAFieldTheImplementationFixesIsNotWhatTheCommitChanges(t *tes
 		if step.Field != "current" && step.Field != "fixed" {
 			continue
 		}
-		res, resultTainted, _, err := w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, step.takesTainted(tainted))
+		res, resultTainted, _, err := w.replay(call).step(call.Context(w.ctx), step, results, step.takesTainted(tainted))
 		require.NoError(t, err, step.Field)
 		results[i], tainted[i] = res, resultTainted
 		seen = append(seen, step.Field)
