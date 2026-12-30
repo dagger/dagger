@@ -1,0 +1,7 @@
+kind: Fixed
+body: |-
+  A module function that returns nil for an object or collection it declares no longer stops the engine when something under it, or its keys, are read. The call fails with an error that names what is null.
+time: 2026-12-30T09:00:00Z
+custom:
+  Author: sipsma
+  PR: "15703"

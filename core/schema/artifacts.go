@@ -677,8 +677,7 @@ func evaluateArtifact(ctx context.Context, artifact *core.Artifact, dest any, in
 	if err != nil {
 		return err
 	}
-	var value dagql.AnyObjectResult
-	err = artifact.Evaluate(ctx, &value, inputs...)
+	value, err := artifact.EvaluateObject(ctx, inputs...)
 	if artifact.LoadFailure != nil {
 		err = fmt.Errorf("%s", artifact.LoadFailure.Message)
 	}

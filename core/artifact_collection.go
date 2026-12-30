@@ -493,8 +493,8 @@ func artifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjec
 	if err != nil {
 		return nil, nil, err
 	}
-	var value dagql.AnyObjectResult
-	if err := artifact.Evaluate(ctx, &value); err != nil {
+	value, err := artifact.EvaluateObject(ctx)
+	if err != nil {
 		return nil, nil, err
 	}
 	obj, ok := dagql.UnwrapAs[*ModuleObject](value)
@@ -672,7 +672,7 @@ func (r *artifactReceivers) fill(ctx context.Context, a *Artifact) error {
 		fill.once.Do(func() {
 			receiver := &Artifact{Node: node, Workspace: a.Workspace, ContextWorkspace: a.ContextWorkspace, View: a.View}
 			var value dagql.AnyObjectResult
-			if fill.err = receiver.Evaluate(ctx, &value); fill.err == nil {
+			if value, fill.err = receiver.EvaluateObject(ctx); fill.err == nil {
 				r.store(receiver, value)
 			}
 		})

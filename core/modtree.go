@@ -252,6 +252,10 @@ func (node *ModTreeNode) dagqlValue(ctx context.Context, dest any, leafArgs []da
 		if err := node.Parent.dagqlValue(ctx, &parentObjValue, parentArgs); err != nil {
 			return err
 		}
+		// A function can return null for an object it declares.
+		if parentObjValue == nil {
+			return fmt.Errorf("%q: get value: %q is null", node.PathString(), node.Parent.PathString())
+		}
 		fn, _ := parentObjType.FunctionByName(node.Name)
 		args, err := node.boundArtifactArgs(ctx, srv, fn, leafArgs)
 		if err != nil {

@@ -1114,6 +1114,19 @@ func (a *Artifact) Evaluate(ctx context.Context, dest any, inputs ...dagql.Named
 	return artifact.Node.dagqlValue(ctx, dest, inputs)
 }
 
+// EvaluateObject evaluates the artifact and gives the object that it is. A
+// function can return null for an object it declares, which is an error here.
+func (a *Artifact) EvaluateObject(ctx context.Context, inputs ...dagql.NamedInput) (dagql.AnyObjectResult, error) {
+	var value dagql.AnyObjectResult
+	if err := a.Evaluate(ctx, &value, inputs...); err != nil {
+		return nil, err
+	}
+	if value == nil {
+		return nil, fmt.Errorf("%q: get value: it is null", a.Node.PathString())
+	}
+	return value, nil
+}
+
 // ModuleArtifactNodes discovers object fields without evaluating their values.
 // Module fields are artifacts; core fields are artifacts only with a target
 // directive. Both can lead to further artifacts.
