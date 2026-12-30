@@ -2052,7 +2052,8 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 // compares, when its call was made, though it takes no result of theirs: the function can
 // have made the call for what they returned, as it fetches a URL that has the version in it
 // that it read, or looks up a remote for one commit only. A plan that has another answer
-// there needn't ask the remote.
+// there needn't ask the remote. A step that changes what the client is served still goes
+// first: the calls that the plan makes of what it serves say nothing of it.
 func (rc *ReadCollector) orderLocked(needed []bool) []int {
 	// A step takes the results of the steps before it, so each one's digest
 	// and depth are found in the order the steps were made.
@@ -2078,7 +2079,7 @@ func (rc *ReadCollector) orderLocked(needed []bool) []int {
 			h = h.WithString(canonical[at])
 			after(i, int(at))
 		}
-		if recorded.world {
+		if recorded.world && !recorded.effect {
 			for _, at := range order {
 				if before := rc.steps[at]; (before.world || before.step.Frontier) && before.ended < recorded.began {
 					after(i, at)

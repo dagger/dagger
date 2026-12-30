@@ -31,6 +31,32 @@ func (h *collectorTest) effect(ctx context.Context, name, answer string, resolve
 	require.NoError(h.t, err)
 }
 
+// A call that changes what the client is served is made again before any other, though it
+// read the world, and came after a read that the plan compares. A call of what it served
+// takes no result of its, so nothing else would have the plan make that call later.
+func TestAClientEffectThatReadTheWorldIsMadeAgainFirst(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	ws := h.published("ws", 1)
+	var asked atomic.Int32
+	hook := lockHook("fn", ws, &asked, func(context.Context) (string, error) { return "lock", nil })
+	_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
+		h.call(ctx, h.request("read", ws, strArg("path", "before")), 7)
+		h.effect(ctx, "a", digest.FromString("served:a").String(), func(ctx context.Context) {
+			MarkExternalRead(ctx)
+			MarkWorkspaceLockRead(ctx)
+		})
+		for i := range 5 {
+			h.call(ctx, h.request("ofWhatIsServed", ws, strArg("name", fmt.Sprint(i))), 8+i)
+		}
+		return nil
+	})
+	require.Empty(t, decided.ReadUnrecorded, decided.ReadUnrecordedCall)
+	plan := h.onlyPlan(hook)
+	require.Len(t, plan.Steps, 8)
+	require.Equal(t, "serve", plan.Steps[0].Field)
+}
+
 // A call that changes what the client is served is a step with the answer its
 // resolver reported, whatever it read of the commit and although it is not
 // cached and returns no result of the cache. A call that reports no answer has

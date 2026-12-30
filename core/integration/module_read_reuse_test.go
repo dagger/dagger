@@ -1339,11 +1339,10 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 		[]string{"-m", "/mods/probe"}, "serve-sibling")
 	ranUnrecorded(t, spans["Probe.serveSibling"], "uncheckable_read", "Query.serveModule")
 
-	// A module that is loaded from a checkout on the client's disk has no commit,
-	// whatever it serves.
+	// So is one that is served from a checkout on the client's disk, by a module of it.
 	checkout := client.WithDirectory("/checkout", h.repoDir)
 	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk", "Probe", nil, "serve-then-read")
-	ranUnrecorded(t, spans["Probe.serveThenRead"], "hook_declined", "")
+	ranUnrecorded(t, spans["Probe.serveThenRead"], "uncheckable_read", "Query.serveModule")
 
 	// A function of a module the probe depends on, called by a function that
 	// served a module before, is answered as it is where nothing was served: the
