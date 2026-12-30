@@ -346,57 +346,76 @@ func TestTelemetryStoresOnlyForClientsThatCanSubscribe(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, refused.code, "a refused subscription must not be retried")
 }
 
-func TestNestedTransportRegistrationWaitsForExpectedAttachables(t *testing.T) {
+// A logical client of a nested exec, such as a CLI, registers without waiting
+// for the exec's session helper, which starts alongside the command: the
+// CLI's /init has a 10 s deadline that a slow helper would use up. Its
+// queries wait for the helper's attachables instead, until the helper
+// connects or fails.
+func TestNestedTransportRegistrationDoesNotWaitForTheSessionHelper(t *testing.T) {
 	t.Parallel()
 
 	srv, sess, parent, ctx, requestScope := newNestedTransportTestFixture(t)
 	defer requestScope.Lease().Release()
 	sess.attachables = newSessionAttachableManager()
 
-	// The exec's session helper starts alongside its command, so a logical
-	// client can register before the helper has connected.
-	bootstrapMetadata := nestedTransportTestMetadata("bootstrap")
-	_, done := sess.attachables.Expect(bootstrapMetadata.ClientID)
-	defer done()
-	logicalMetadata := nestedTransportTestMetadata("logical")
-	logicalMetadata.ClientSecretToken = bootstrapMetadata.ClientSecretToken
-	type result struct {
-		transport *engine.NestedClientTransport
-		err       error
+	register := func(t *testing.T, name string) (fail func(error), logicalID string) {
+		t.Helper()
+		bootstrapMetadata := nestedTransportTestMetadata(name + "-bootstrap")
+		fail, done, err := srv.ExpectNestedExecAttachables(sess.sessionID, bootstrapMetadata.ClientID)
+		require.NoError(t, err)
+		t.Cleanup(done)
+		bootstrap, err := srv.RegisterNestedClientTransportForExec(ctx, bootstrapMetadata, parent.clientID, bootstrapMetadata.ClientID, true)
+		require.NoError(t, err)
+		t.Cleanup(bootstrap.Close)
+
+		logicalMetadata := nestedTransportTestMetadata(name + "-logical")
+		logicalMetadata.ClientSecretToken = bootstrapMetadata.ClientSecretToken
+		type result struct {
+			transport *engine.NestedClientTransport
+			err       error
+		}
+		registered := make(chan result, 1)
+		go func() {
+			transport, err := srv.RegisterNestedClientTransportForExec(ctx, logicalMetadata, parent.clientID, bootstrapMetadata.ClientID, true)
+			registered <- result{transport, err}
+		}()
+		select {
+		case got := <-registered:
+			require.NoError(t, got.err)
+			t.Cleanup(got.transport.Close)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the logical client's registration waited for the session helper")
+		}
+		return fail, logicalMetadata.ClientID
 	}
-	registered := make(chan result, 1)
-	go func() {
-		transport, err := srv.RegisterNestedClientTransportForExec(ctx, logicalMetadata, parent.clientID, bootstrapMetadata.ClientID, true)
-		registered <- result{transport, err}
-	}()
-	waitForAttachablesWaiter(t, sess.attachables, bootstrapMetadata.ClientID)
+	lookup := func(clientID string) <-chan error {
+		got := make(chan error, 1)
+		go func() {
+			_, err := srv.clientAttachableCaller(t.Context(), sess.sessionID, clientID, false)
+			got <- err
+		}()
+		return got
+	}
 
-	bootstrap, err := srv.RegisterNestedClientTransport(ctx, bootstrapMetadata, parent.clientID)
-	require.NoError(t, err)
-	defer bootstrap.Close()
-	sess.attachables.mu.Lock()
-	sess.attachables.callers[bootstrapMetadata.ClientID] = &sessionAttachableCaller{ctx: context.Background(), supported: map[string]struct{}{}}
-	sess.attachables.wakeWaitersLocked(bootstrapMetadata.ClientID)
-	sess.attachables.mu.Unlock()
+	t.Run("the helper connects", func(t *testing.T) {
+		_, logicalID := register(t, "connects")
+		got := lookup(logicalID)
+		bootstrapID := nestedTransportTestMetadata("connects-bootstrap").ClientID
+		waitForAttachablesWaiter(t, sess.attachables, bootstrapID)
+		sess.attachables.mu.Lock()
+		sess.attachables.callers[bootstrapID] = &sessionAttachableCaller{ctx: context.Background(), supported: map[string]struct{}{}}
+		sess.attachables.wakeWaitersLocked(bootstrapID)
+		sess.attachables.mu.Unlock()
+		require.NoError(t, <-got)
+	})
 
-	got := <-registered
-	require.NoError(t, got.err)
-	defer got.transport.Close()
-
-	// A helper that fails fails the waiting registration.
-	failedMetadata := nestedTransportTestMetadata("failed-bootstrap")
-	fail, failedDone := sess.attachables.Expect(failedMetadata.ClientID)
-	defer failedDone()
-	orphan := nestedTransportTestMetadata("orphan")
-	orphan.ClientSecretToken = failedMetadata.ClientSecretToken
-	failed := make(chan error, 1)
-	go func() {
-		_, err := srv.RegisterNestedClientTransportForExec(ctx, orphan, parent.clientID, failedMetadata.ClientID, true)
-		failed <- err
-	}()
-	waitForAttachablesWaiter(t, sess.attachables, failedMetadata.ClientID)
-	fail(errors.New("the Dagger session helper in this container exited with status 1"))
-	require.ErrorContains(t, <-failed, "exited with status 1")
+	t.Run("the helper fails", func(t *testing.T) {
+		fail, logicalID := register(t, "fails")
+		got := lookup(logicalID)
+		waitForAttachablesWaiter(t, sess.attachables, nestedTransportTestMetadata("fails-bootstrap").ClientID)
+		fail(errors.New("the Dagger session helper in this container exited with status 1"))
+		require.ErrorContains(t, <-got, "exited with status 1")
+	})
 }
 
 // Secret and socket lookups can name a nested exec's client after the exec has

@@ -194,14 +194,12 @@ func (srv *Server) registerNestedClientTransportWith(
 	if !scope.CanDelegateTo(authority) {
 		return nil, fmt.Errorf("parent client scope does not belong to the current session %q", metadata.SessionID)
 	}
-	// A logical client is bound to its exec's bootstrap client, whose session
-	// helper starts alongside the exec's command: wait for the helper to
-	// connect, as queries do.
-	if fromExecHelper && attachablesClientID != metadata.ClientID && sess.attachables != nil {
-		if _, err := sess.attachables.Wait(ctx, attachablesClientID, true); err != nil {
-			return nil, fmt.Errorf("attachables client %q for nested client %q: %w", attachablesClientID, metadata.ClientID, err)
-		}
-	}
+	// A logical client is bound to its exec's bootstrap client, which must be
+	// registered first, but not to the bootstrap's attachables: the exec's
+	// session helper registers them alongside the exec's command, and the
+	// client's queries wait for them. The registration doesn't wait, because
+	// the client's first request, such as a CLI's /init, can have a deadline
+	// that a slow helper would use up.
 
 	sess.clientMu.RLock()
 	_, recordExists := sess.clientRecords[metadata.ClientID]
