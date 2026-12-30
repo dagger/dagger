@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
@@ -2895,6 +2896,18 @@ func IsModuleDependencyResolution(ctx context.Context) bool {
 	return allowed && !ofPlanClient(ctx)
 }
 
+// loadContext is ctx for the load of p, the ref of a dependency of parent. An SDK that is
+// built into the engine, and pins the dependency to a commit in the ref or by pin, is made of
+// the files at the commit. Those are the same whichever remote they come from, so its load
+// leaves out that it read which one answers. Any other module can tell which that was, since
+// a checkout names its remote.
+func (p *ParsedGitRefString) loadContext(ctx context.Context, parent *ModuleSource, pin string) context.Context {
+	if ofBuiltinSDK(ctx) && parent != nil && parent.Kind == ModuleSourceKindDir && gitutil.IsCommitSHA(cmp.Or(pin, p.ModVersion)) {
+		return dagql.WithoutWorldReads(ctx)
+	}
+	return ctx
+}
+
 // ResolveDepToSource given a parent module source, load a dependency of it
 // from the given depSrcRef, depPin and depName.
 func ResolveDepToSource(
@@ -3077,6 +3090,7 @@ func ResolveDepToSource(
 		// core/schema/git.go); without it the resolver only authenticates for the
 		// main client and private dependency resolution fails.
 		ctx = WithModuleDependencyResolution(ctx)
+		ctx = parsedDepRef.Git.loadContext(ctx, parentSrc, depPin)
 
 		selectors := []dagql.Selector{{
 			Field: "moduleSource",

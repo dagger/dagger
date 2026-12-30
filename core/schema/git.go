@@ -815,7 +815,8 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			}
 		}
 
-		// Which candidate it is depends on what the remotes answer.
+		// Which candidate it is depends on what the remotes answer. A commit says
+		// what files there are, but a checkout of it names its remote.
 		dagql.MarkExternalRead(ctx)
 		// Each candidate is a different transport, often on a different
 		// server: one that refuses the connection, or that speaks another

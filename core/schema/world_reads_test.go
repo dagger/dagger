@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/util/gitutil"
 )
 
 // A call that every session finds by its key, as a module function's is, runs again
@@ -18,6 +20,7 @@ import (
 func TestACallRunsAgainForWhatItsCallsReadOfTheWorld(t *testing.T) {
 	t.Parallel()
 	checksum := httpChecksumArg(digest.FromString(httpChecksumBody).String())
+	atCommit := dagql.NamedInput{Name: "commit", Value: dagql.String(strings.Repeat("a", 40))}
 
 	for name, tc := range map[string]struct {
 		// read is what the call does, and returns.
@@ -67,17 +70,20 @@ func TestACallRunsAgainForWhatItsCallsReadOfTheWorld(t *testing.T) {
 			},
 			first: "fallback", then: "fallback",
 		},
+		"a Git URL with no scheme": {
+			read:  gitWithNoScheme(answeredGitURL),
+			first: "repository", then: "repository", again: true,
+		},
+		"a Git URL with no scheme, at a commit": {
+			read:  gitWithNoScheme(answeredGitURL, atCommit),
+			first: "repository", then: "repository", again: true,
+		},
 		"a Git URL with no scheme, which no remote answers": {
-			read: func(ctx context.Context, e *transferTestEngine, _ *httpChecksumOrigin) (string, error) {
-				var repo dagql.ObjectResult[*core.GitRepository]
-				if err := e.dag.Select(ctx, e.dag.Root(), &repo, dagql.Selector{
-					Field: "git",
-					Args:  []dagql.NamedInput{{Name: "url", Value: dagql.String("127.0.0.1:1/owner/repo")}},
-				}); err != nil {
-					return "fallback", nil //nolint:nilerr // the run makes do without
-				}
-				return "repository", nil
-			},
+			read:  gitWithNoScheme("127.0.0.1:1/owner/repo"),
+			first: "fallback", then: "fallback", again: true,
+		},
+		"a Git URL with no scheme, at a commit, which no remote answers": {
+			read:  gitWithNoScheme("127.0.0.1:1/owner/repo", atCommit),
 			first: "fallback", then: "fallback", again: true,
 		},
 	} {
@@ -112,6 +118,32 @@ func TestACallRunsAgainForWhatItsCallsReadOfTheWorld(t *testing.T) {
 				require.Equal(t, 1, runs, "another session is answered with it")
 			}
 		})
+	}
+}
+
+// answeredGitURL is a Git URL with no scheme, whose first candidate each session of
+// gitWithNoScheme has a listing of.
+const answeredGitURL = "example.com/owner/repo"
+
+// gitWithNoScheme makes a repository of the URL.
+func gitWithNoScheme(url string, args ...dagql.NamedInput) func(context.Context, *transferTestEngine, *httpChecksumOrigin) (string, error) {
+	return func(ctx context.Context, e *transferTestEngine, _ *httpChecksumOrigin) (string, error) {
+		answered, err := gitutil.ParseURL("https://" + answeredGitURL)
+		if err != nil {
+			return "", err
+		}
+		listing := &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "HEAD", SHA: strings.Repeat("b", 40)}}}
+		if err := (&core.RemoteGitRepository{URL: answered}).PrimeRemote(ctx, listing); err != nil {
+			return "", err
+		}
+		var repo dagql.ObjectResult[*core.GitRepository]
+		if err := e.dag.Select(ctx, e.dag.Root(), &repo, dagql.Selector{
+			Field: "git",
+			Args:  append([]dagql.NamedInput{{Name: "url", Value: dagql.String(url)}}, args...),
+		}); err != nil {
+			return "fallback", nil //nolint:nilerr // the run makes do without
+		}
+		return "repository", nil
 	}
 }
 

@@ -30,6 +30,8 @@ type moduleOwnershipRuntime struct {
 	// runtime was called with. It stands for a function that takes as long as
 	// its caller lets it.
 	during func(ctx context.Context) error
+	// building, if set, is what the build of the runtime does for a call.
+	building func(ctx context.Context)
 	// newResult, if set, is what the constructor returns.
 	newResult JSON
 
@@ -42,7 +44,10 @@ func (sdk *moduleOwnershipRuntime) AlwaysEnablesSelfCalls() bool { return sdk.se
 
 func (sdk *moduleOwnershipRuntime) AsRuntime() (Runtime, bool)             { return sdk, true }
 func (sdk *moduleOwnershipRuntime) CloneForModuleSource(*ModuleSource) SDK { return sdk }
-func (sdk *moduleOwnershipRuntime) Runtime(context.Context, *SchemaBuilder, dagql.ObjectResult[*ModuleSource]) (ModuleRuntime, error) {
+func (sdk *moduleOwnershipRuntime) Runtime(ctx context.Context, _ *SchemaBuilder, _ dagql.ObjectResult[*ModuleSource]) (ModuleRuntime, error) {
+	if sdk.building != nil {
+		sdk.building(ctx)
+	}
 	return sdk, nil
 }
 

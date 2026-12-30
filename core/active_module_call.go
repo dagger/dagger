@@ -83,7 +83,7 @@ type planClientKey struct{}
 // run what a module declares. What an SDK built into the engine declares may run
 // (WithBuiltinSDK).
 func RefusePlanClient(ctx context.Context, why string) error {
-	if builtin, _ := ctx.Value(builtinSDKKey{}).(bool); builtin || !ofPlanClient(ctx) {
+	if ofBuiltinSDK(ctx) || !ofPlanClient(ctx) {
 		return nil
 	}
 	return RefuseReplay(ctx, why)
@@ -95,6 +95,12 @@ type builtinSDKKey struct{}
 // it is made of are the engine's own code, whoever asks for the SDK.
 func WithBuiltinSDK(ctx context.Context) context.Context {
 	return context.WithValue(ctx, builtinSDKKey{}, true)
+}
+
+// ofBuiltinSDK reports whether ctx is of the load of such an SDK.
+func ofBuiltinSDK(ctx context.Context) bool {
+	builtin, _ := ctx.Value(builtinSDKKey{}).(bool)
+	return builtin
 }
 
 // ofPlanClient reports whether ctx is of a call that such a client makes, or of the work of
