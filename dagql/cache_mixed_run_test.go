@@ -519,6 +519,102 @@ func TestCacheReleasedSessionsResultOverAClosedEntryIsNobodys(t *testing.T) {
 	require.NotEqual(t, published, w.id(got.res))
 }
 
+// beforeItsClaim runs ask, and runs meanwhile once the run that ask starts has
+// published its result and before ask's caller claims it. It returns what ask
+// is answered with.
+func (w *adoptTest) beforeItsClaim(ask func() (AnyResult, error), meanwhile func()) AnyResult {
+	w.t.Helper()
+	published, claim := make(chan struct{}), make(chan struct{})
+	w.c.testAfterForeignDecisions = func(*ongoingCall) {
+		w.c.testAfterForeignDecisions = nil
+		close(published)
+		<-claim
+	}
+	var (
+		res AnyResult
+		err error
+	)
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		res, err = ask()
+	}()
+	select {
+	case <-published:
+	case <-answered:
+		require.FailNow(w.t, "answered with no publication", "%v", err)
+	}
+	func() {
+		defer close(claim)
+		meanwhile()
+	}()
+	<-answered
+	require.NoError(w.t, err)
+	return res
+}
+
+// A session is given the handle of an entry that another closed between the
+// publication of its call's run and its claim, so it can load the entry by its
+// ID, and it is tainted as a holder is. A session that was answered with nothing
+// is still not served the entry.
+func TestCacheEntryClosedBeforeItsCallerClaimsIt(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	second, third := w.session("second"), w.session("third")
+	y := w.sel(nil, "y")
+	// What lazy makes has run its step, which a loss makes it run again.
+	w.ran = true
+	u := w.beforeItsClaim(func() (AnyResult, error) {
+		return y.(AnyObjectResult).Select(w.ctx, w.srv, Selector{Field: "lazy"})
+	}, func() {
+		held := w.made(second, "y")
+		w.losePart(held)
+		require.Equal(t, "run-2", w.snapshotIn(second, held))
+	})
+
+	loaded, err := w.c.LoadResultByResultID(w.ctx, "test-session", w.srv, uint64(w.id(u)))
+	require.NoError(t, err)
+	require.Equal(t, w.id(u), w.id(loaded))
+	require.True(t, w.c.sessionTainted("test-session"))
+
+	// To load the entry's call frame claims it, and gives no handle.
+	_, err = w.c.ResultCallByResultID(third, "third", uint64(w.id(u)))
+	require.NoError(t, err)
+	_, err = w.c.LoadResultByResultID(third, "third", w.srv, uint64(w.id(u)))
+	require.ErrorContains(t, err, "has not bound the session resources this result requires")
+	require.False(t, w.c.sessionTainted("third"))
+	require.NotEqual(t, w.id(u), w.id(w.made(third, "y")))
+}
+
+// So is a session whose call's run adopted an entry computed from one that
+// closed before the claim.
+func TestCacheAdoptedEntryClosedBeforeItsCallerClaimsIt(t *testing.T) {
+	t.Parallel()
+
+	w := newAdoptTest(t, "")
+	second := w.session("second")
+	w.ran = true
+	held := w.made(second, "y")
+	over := w.selectIn(second, held, "step")
+	frame := &ResultCall{Kind: ResultCallKindField, Type: NewResultCallType((&cacheTestObject{}).Type()), Field: "found"}
+	u := w.beforeItsClaim(func() (AnyResult, error) {
+		return w.c.GetOrInitCall(w.ctx, "test-session", w.srv, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) {
+			// The value of the other session's call, which the run found.
+			return NewObjectResultForCall(&cacheTestObject{Value: 1}, w.srv, over.cacheSharedResult().loadResultCall().clone())
+		})
+	}, func() {
+		w.losePart(held)
+		require.Equal(t, "run-2", w.snapshotIn(second, held))
+	})
+	require.Equal(t, w.id(over), w.id(u))
+
+	loaded, err := w.c.LoadResultByResultID(w.ctx, "test-session", w.srv, uint64(w.id(u)))
+	require.NoError(t, err)
+	require.Equal(t, w.id(u), w.id(loaded))
+	require.True(t, w.c.sessionTainted("test-session"))
+}
+
 // callerTest is a closedTest whose fields are functions of a module, or calls
 // of core whose resolvers make calls.
 type callerTest struct {
