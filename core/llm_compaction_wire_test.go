@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,8 @@ func TestHandoffKeepsRequestPrefix(t *testing.T) {
 	busy := handoffTestHistory()
 	idle := append(handoffTestHistory(), newTextMessage(LLMMessageRoleAssistant, "looks fine"))
 	steered := append(handoffTestHistory(), newTextMessage(LLMMessageRoleUser, "also check the docs"))
+	reordered := handoffTestHistory()
+	reordered = renderMessagesForModel(slices.Insert(reordered, 3, newTextMessage(LLMMessageRoleUser, "from the tool")))
 
 	for _, tc := range []struct {
 		name     string
@@ -151,7 +154,7 @@ func TestHandoffKeepsRequestPrefix(t *testing.T) {
 				return s
 			}
 
-			for name, history := range map[string][]*LLMMessage{"busy": busy, "idle": idle, "steered": steered} {
+			for name, history := range map[string][]*LLMMessage{"busy": busy, "idle": idle, "steered": steered, "reordered": reordered} {
 				if name == "idle" && tc.endpoint.Provider == Google {
 					continue // no such ordinary request: the SDK makes the last message the user's
 				}

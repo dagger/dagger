@@ -112,12 +112,10 @@ func (endpoint *LLMEndpoint) copilotRequestOptions(history []*LLMMessage) []opti
 	// https://github.com/badlogic/pi-mono/blob/main/packages/ai/src/api/github-copilot-headers.ts
 	if len(history) > 0 {
 		// The agent loop puts tool results in user-role messages. Earlier tool
-		// turns must not turn a new user prompt into an agent request.
-		for _, block := range history[len(history)-1].Content {
-			if block.Kind == LLMContentToolResult {
-				initiator = "agent"
-				break
-			}
+		// turns must not turn a new user prompt into an agent request. What a
+		// tool added to the conversation can follow its result on the wire.
+		if last := history[len(history)-1]; last.IsToolResult() || last.beforeToolResult {
+			initiator = "agent"
 		}
 	}
 	return []option.RequestOption{option.WithHeader("X-Initiator", initiator)}
