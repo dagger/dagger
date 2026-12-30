@@ -236,7 +236,7 @@ func (s *session) settles() {
 			s.opened = state.Period
 			continue
 		case len(claims) > 0:
-			if _, err := s.request(s.ctx, protocol.TypeClaims, protocol.Claims{Sessions: claims}); err != nil {
+			if err := s.reportClaims(claims); err != nil {
 				if s.ctx.Err() != nil {
 					return
 				}
@@ -259,6 +259,23 @@ func (s *session) settles() {
 			return
 		}
 	}
+}
+
+// reportClaims tells the service of sessions' claims, and takes from its reply
+// whose answers their sessions take first (protocol.ClaimSets).
+func (s *session) reportClaims(claims []protocol.SessionClaim) error {
+	env, err := s.request(s.ctx, protocol.TypeClaims, protocol.Claims{Sessions: claims})
+	if err != nil {
+		return err
+	}
+	var claimed protocol.Claimed
+	if err := env.Decode(&claimed); err != nil {
+		return err
+	}
+	if len(claimed.Claims) > 0 {
+		s.adapter.PreferSets(claimed.Claims)
+	}
+	return nil
 }
 
 // unclaimed returns the sessions' claims the service wasn't told of on this

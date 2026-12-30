@@ -189,7 +189,15 @@ func TestClaimsTellTheServiceEachSessionsClaim(t *testing.T) {
 	claims := conn.next(t)
 	require.Equal(t, protocol.TypeClaims, claims.Type)
 	require.Equal(t, protocol.Claims{Sessions: []protocol.SessionClaim{first}}, decode[protocol.Claims](t, claims))
-	s.dispatch(reply(claims.ID, protocol.TypeClaimed, protocol.Claimed{}))
+	// The reply says whose answers the claim's sessions take first.
+	sets := []protocol.ClaimSets{{Claim: "claim-1", Sets: []string{"own", "default"}}}
+	s.dispatch(reply(claims.ID, protocol.TypeClaimed, protocol.Claimed{Claims: sets}))
+	select {
+	case preferred := <-adapter.preferred:
+		require.Equal(t, sets, preferred)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the claim's sets didn't reach the engine")
+	}
 	conn.none(t)
 
 	second := protocol.SessionClaim{ID: "sess-2", Claim: "claim-2"}

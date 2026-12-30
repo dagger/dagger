@@ -153,6 +153,15 @@ type Adapter interface {
 	// held rows it doesn't hold, committed nothing: its error is a
 	// RefusedError.
 	RestorePart(ctx context.Context, part dagql.ValueBundle, checked *dagql.CheckedValues, unretained []dagql.TransferOrdinal, known *dagql.KnownRows, source string) (dagql.MergeReply, time.Duration, error)
+	// PreferSets has the sessions of claims take first what the files of
+	// their sets answered (protocol.ClaimSets), those live and those to
+	// come.
+	PreferSets(claims []protocol.ClaimSets)
+	// RecordAnswers has the merge of a checked part of a set's file record
+	// what the part answers as the set's (protocol.RestoreSet.Set), as of
+	// the set's build that was made at built
+	// (dagql.CheckedValues.RecordAnswers). It is called before RestorePart.
+	RecordAnswers(checked *dagql.CheckedValues, set string, built time.Time)
 	// PlanPartFetch plans a fetch ahead of entry number's part, or the whole
 	// entry when part is empty (dagql.Cache.PlanPartFetch).
 	PlanPartFetch(ctx context.Context, number uint64, part dagql.PartKey)

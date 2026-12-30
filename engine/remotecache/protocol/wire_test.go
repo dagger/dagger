@@ -850,6 +850,10 @@ func wireVolume() protocol.VolumeCopy {
 	}
 }
 
+func wireClaimSets() protocol.ClaimSets {
+	return protocol.ClaimSets{Claim: "claim", Sets: []string{"set-own", "set-default"}}
+}
+
 func wireSetFile(name string) *protocol.SetFile {
 	return &protocol.SetFile{
 		Digest:   dgst(name),
@@ -877,7 +881,7 @@ func wireMessages() []wireSample {
 		{protocol.TypeSettle, protocol.Settle{Period: 2, Sessions: []protocol.SettleSession{{ID: "session", Marker: true}}, IdleSince: wireTime, Bound: time.Minute}},
 		{protocol.TypeSettled, protocol.Settled{}},
 		{protocol.TypeClaims, protocol.Claims{Sessions: []protocol.SessionClaim{{ID: "session", Claim: "claim", Started: wireTime}}}},
-		{protocol.TypeClaimed, protocol.Claimed{}},
+		{protocol.TypeClaimed, protocol.Claimed{Claims: []protocol.ClaimSets{wireClaimSets()}}},
 		{protocol.TypeReady, protocol.Ready{Roots: []uint64{101, 103}}},
 		{protocol.TypeReadied, protocol.Readied{}},
 		{protocol.TypeExport, protocol.Export{Roots: []uint64{101}, Outputs: []protocol.ExportOutput{{Number: 101, Address: wireAddress()}}}},
@@ -919,7 +923,10 @@ func wireMessages() []wireSample {
 			Inputs: []protocol.LookupInput{{Digests: digests}, {Digests: []digest.Digest{dgst("open")}, Unbound: true}},
 		}}}},
 		{protocol.TypeLookedUp, protocol.LookedUp{Misses: []protocol.LookedUpMiss{{Status: protocol.LookupDeferred}}}},
-		{protocol.TypeRestore, protocol.Restore{Sets: []protocol.RestoreSet{{Check: "test-base", Head: wireSetFile("head"), Whole: wireSetFile("whole")}}}},
+		{protocol.TypeRestore, protocol.Restore{
+			Sets:   []protocol.RestoreSet{{Check: "test-base", Set: "set-own", Head: wireSetFile("head"), Whole: wireSetFile("whole")}},
+			Claims: []protocol.ClaimSets{wireClaimSets()},
+		}},
 		{protocol.TypeRestored, protocol.Restored{
 			Generation: 4,
 			EngineTime: 1800000000000000000,
@@ -973,7 +980,11 @@ func wireEmptyElements() []wireSample {
 		}},
 		{protocol.TypeOffer, protocol.Offer{Items: []protocol.OfferItem{{Offers: []protocol.CloudPart{{}}}}}},
 		{protocol.TypeOffered, protocol.Offered{Items: []protocol.OfferedItem{{Parts: []protocol.OfferedPart{{}}}}}},
-		{protocol.TypeRestore, protocol.Restore{Sets: []protocol.RestoreSet{{Head: &protocol.SetFile{Segments: []protocol.SetFileSegment{{}}}}}}},
+		{protocol.TypeRestore, protocol.Restore{
+			Sets:   []protocol.RestoreSet{{Head: &protocol.SetFile{Segments: []protocol.SetFileSegment{{}}}}},
+			Claims: []protocol.ClaimSets{{}},
+		}},
+		{protocol.TypeClaimed, protocol.Claimed{Claims: []protocol.ClaimSets{{}}}},
 		{protocol.TypeRestored, protocol.Restored{Files: []protocol.RestoredFile{{PartsTable: []protocol.PersistedPartAddress{{}}, Adopted: []protocol.Adoption{{}}, Others: []protocol.OtherValue{{}}}}}},
 		{protocol.TypeLookup, protocol.Lookup{Misses: []protocol.LookupMiss{{Inputs: []protocol.LookupInput{{}}}}}},
 		{protocol.TypeFillVolumes, protocol.FillVolumes{Copies: []protocol.VolumeCopy{{Objects: []protocol.VolumeObject{{}}}}}},

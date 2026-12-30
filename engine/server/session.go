@@ -1489,6 +1489,9 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 	var marker bool
 	defer func() {
 		srv.sessionLedger.sessionEnded(sess.sessionID, sess.mainClientCallerID, sess.cloudClaimID, marker)
+		if srv.remoteCacheAdapter != nil {
+			srv.remoteCacheAdapter.sets.sessionEnded(sess.sessionID)
+		}
 	}()
 
 	// check if the local cache needs pruning after session is removed, prune if so
@@ -2612,6 +2615,9 @@ func (srv *Server) getOrInitClient(
 		}
 		sess.phase = srv.beginSessionPhase(phaseCtx, sess.sessionID)
 		srv.sessionLedger.sessionStarted(sess.sessionID, sess.mainClientCallerID, sess.cloudClaimID)
+		if srv.remoteCacheAdapter != nil {
+			srv.remoteCacheAdapter.sets.sessionStarted(sess.sessionID, sess.cloudClaimID)
+		}
 	}
 	if opts.requestLeaseOut != nil {
 		*opts.requestLeaseOut = requestLease

@@ -2,5 +2,15 @@
   "id": 3,
   "re": 2,
   "type": "claimed",
-  "body": {}
+  "body": {
+    "claims": [
+      {
+        "claim": "claim",
+        "sets": [
+          "set-own",
+          "set-default"
+        ]
+      }
+    ]
+  }
 }

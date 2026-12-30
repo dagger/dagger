@@ -6,6 +6,7 @@
     "sets": [
       {
         "check": "test-base",
+        "set": "set-own",
         "head": {
           "digest": "sha256:9f2e6d33a3717ee826353a404ba4618d1aeeb6879ad7936bce8ed5f46814924d",
           "size": 100,
@@ -80,6 +81,15 @@
             }
           }
         }
+      }
+    ],
+    "claims": [
+      {
+        "claim": "claim",
+        "sets": [
+          "set-own",
+          "set-default"
+        ]
       }
     ]
   }

@@ -311,8 +311,20 @@ type SessionClaim struct {
 	Started time.Time `json:"started"`
 }
 
-// Claimed is the service's reply to Claims.
-type Claimed struct{}
+// Claimed is the service's reply to Claims. Claims are of those of the
+// reported sessions' claims that the service knows the job of.
+type Claimed struct {
+	Claims []ClaimSets `json:"claims,omitempty"`
+}
+
+// ClaimSets says whose answers the sessions of a claim take, where an engine
+// holds several that a call can get: those of the files of Sets
+// (RestoreSet.Set), the first of the sets first. An engine keeps it for as
+// long as its process runs.
+type ClaimSets struct {
+	Claim string   `json:"claim"`
+	Sets  []string `json:"sets"`
+}
 
 // Ready tells the service that roots an export left out busy (SkipBusy) can
 // be captured now, by number: what kept each out has ended, as an
@@ -670,14 +682,20 @@ const (
 // a restore fails it: a file that can't be fetched, read or merged is
 // reported in Restored, and leaves the engine as it was without it, but for
 // the parts that merged.
+//
+// Claims say whose answers claims' sessions take first (ClaimSets). A restore
+// can name no set, to say that alone.
 type Restore struct {
-	Sets []RestoreSet `json:"sets"`
+	Sets   []RestoreSet `json:"sets"`
+	Claims []ClaimSets  `json:"claims,omitempty"`
 }
 
 // RestoreSet is one claim's set: its head, its whole, or both. Check names
-// the set's check, for logs only.
+// the set's check, for logs only. Set names the set, as ClaimSets does; the
+// engine records what the set's files answer under it (dagql.AnswerIndex).
 type RestoreSet struct {
 	Check string   `json:"check"`
+	Set   string   `json:"set,omitempty"`
 	Head  *SetFile `json:"head,omitempty"`
 	Whole *SetFile `json:"whole,omitempty"`
 }
