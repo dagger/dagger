@@ -42,6 +42,8 @@ func TestContainerExecRunMetadataLeavesTheStoredMetadataAsItWas(t *testing.T) {
 		plain          *engineutil.ExecutionMetadata
 		own            *engineutil.ExecutionMetadata
 		nothing        *engineutil.ExecutionMetadata
+		madeUnder      dagql.RunContext
+		runBy          context.Context
 	}
 	var got runs
 	dagql.Fields[*Query]{
@@ -57,7 +59,9 @@ func TestContainerExecRunMetadataLeavesTheStoredMetadataAsItWas(t *testing.T) {
 			}
 			got.before = *stored
 			got.stored = *stored
-			state := &ContainerExecState{callerRecipe: "xxh3:caller"}
+			got.runBy = ctx
+			got.madeUnder = dagql.CurrentRunContext(dagql.ContextWithCallerRecipe(ctx, "xxh3:caller")).WithoutWork()
+			state := &ContainerExecState{madeUnder: got.madeUnder}
 			args := []string{"echo", "hi"}
 			got.run = state.runMetadata(ctx, query, stored, processEnv, args, mounts)
 			got.again = state.runMetadata(ctx, query, stored, processEnv, args, mounts)
@@ -84,8 +88,10 @@ func TestContainerExecRunMetadataLeavesTheStoredMetadataAsItWas(t *testing.T) {
 		require.Equal(t, "/out", got.run.RedirectStdoutPath)
 		require.Equal(t, []string{"echo", "hi"}, got.run.ProfArgs)
 		require.Equal(t, 1, got.run.CacheMounts, "the cache mount, not the tmpfs")
-		require.Equal(t, "xxh3:caller", got.run.CallerRecipe.String())
-		require.False(t, got.run.WaitNode.IsZero(), "the work that runs the exec")
+		request := got.run.ContextForRequests(t.Context())
+		require.Equal(t, "xxh3:caller", dagql.CallerRecipe(request).String())
+		require.False(t, got.run.RunContext == got.madeUnder, "the call that made the exec has no work left")
+		require.True(t, got.run.RunContext == got.madeUnder.WithWorkOf(got.runBy), "the work that runs the exec")
 		require.NotNil(t, got.run.ContentPreferredDigest, "the digest of the call that owns the exec")
 	})
 

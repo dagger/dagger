@@ -14,11 +14,11 @@ import (
 // others, would wait forever, so each join looks for the cycle it would close.
 //
 // A wait is made from a context: the node it belongs to is the one the context
-// runs the work of (CurrentWaitNode). A request that a module function's
-// runtime, or a process in an exec, makes through its nested client is a new
-// request that carries nothing of the context it was started from, so the
-// engine hands the node over beside the call's recipe (ContextWithWaitNode),
-// and the request's waits are recorded under it.
+// runs the work of (waitNodeOf). A request that a module function's runtime, or
+// a process in an exec, makes through its nested client is a new request that
+// carries nothing of the context it was started from, so the engine hands the
+// node over beside the call's recipe (RunContext), and the request's waits are
+// recorded under it.
 //
 // Every edge is guarded by callsMu, as the graph of runs always was.
 
@@ -217,40 +217,14 @@ func waitPathLocked(from, to waitNode, usable func(*waitEdge) bool) ([]waitStep,
 	return nil, false
 }
 
-// WaitNode is the run of a call or the attempt of a lazy evaluation whose work
-// a context runs, for the cache's wait graph. The engine hands it from a call
-// to the requests of the nested client the call starts, which carry nothing of
-// its context otherwise. Its zero value is no node.
-type WaitNode struct {
-	node waitNode
-}
-
-// IsZero reports whether the value is no node.
-func (w WaitNode) IsZero() bool { return w.node == nil }
-
 type waitNodeContextKey struct{}
-
-// CurrentWaitNode returns the node whose work ctx runs, or the zero value for a
-// context that runs no cached work.
-func CurrentWaitNode(ctx context.Context) WaitNode {
-	node, _ := ctx.Value(waitNodeContextKey{}).(waitNode)
-	return WaitNode{node: node}
-}
-
-// ContextWithWaitNode returns ctx running the work of the node, as a context
-// that does not belong to the work itself, such as a nested client's request,
-// is made to. A zero node leaves ctx as it is.
-func ContextWithWaitNode(ctx context.Context, w WaitNode) context.Context {
-	if w.node == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, waitNodeContextKey{}, w.node)
-}
 
 func withWaitNode(ctx context.Context, node waitNode) context.Context {
 	return context.WithValue(ctx, waitNodeContextKey{}, node)
 }
 
+// waitNodeOf returns the node whose work ctx runs, or nil for a context that
+// runs no cached work.
 func waitNodeOf(ctx context.Context) waitNode {
 	node, _ := ctx.Value(waitNodeContextKey{}).(waitNode)
 	return node

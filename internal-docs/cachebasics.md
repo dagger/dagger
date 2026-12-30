@@ -541,11 +541,11 @@ does not show it. The cache keeps a wait graph for this
 (`dagql/cache_wait_graph.go`). Its nodes are the runs of calls and the attempts
 of lazy evaluations, and an edge says that the work of one node waits on another
 for as long as the wait lasts. The node a context runs the work of is
-`CurrentWaitNode(ctx)`. A module function's runtime and a process in an exec
+`waitNodeOf(ctx)`. A module function's runtime and a process in an exec
 make their calls through a nested client, and those are new requests that carry
 nothing of the context they were started from, so the engine hands the node
-over, as it does the caller's recipe (`ContextWithWaitNode`, taken from
-`FunctionCall.ContextForRequests` and `ExecutionMetadata.ContextForRequests`).
+over with the caller's recipe (`RunContext`, which `FunctionCall` and
+`ExecutionMetadata` install in each request with their `ContextForRequests`).
 A node whose work is over records no wait, since what it left running, such as a
 service, makes its requests under it after its end, and the search follows no
 wait it recorded before: a run that is publishing waits on nothing, whatever a

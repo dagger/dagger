@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
 	"go.opentelemetry.io/otel/trace"
 
@@ -2620,29 +2619,12 @@ type FunctionCall struct {
 	// function body inside the entrypoint's plumbing.
 	processSpan trace.SpanContext
 
-	// callerRecipe is the recipe digest of this function call, carried
-	// engine-side only like processSpan: the calls the module makes to answer
-	// it are made under it (dagql.CallerRecipe), across the module client's
-	// boundary, which a Go context value doesn't cross.
-	callerRecipe digest.Digest
-
-	// readScope is what the part reads made under this function call count
-	// as (dagql.CurrentReadScope), carried engine-side only like
-	// callerRecipe, for the same reason: the module's requests to answer it
-	// count as reads made under it.
-	readScope dagql.ReadScope
-
-	// waitNode is the run whose work is this function call
-	// (dagql.CurrentWaitNode), carried engine-side only like callerRecipe, for
-	// the same reason: the cache's wait graph puts the waits of the module's
-	// requests under it, to find a cycle between sessions.
-	waitNode dagql.WaitNode
-
-	// readCollector collects what this function call reads of the commit it
-	// runs at, when the cache records it (dagql.CurrentReadCollector), carried
-	// engine-side only like readScope: the calls the module's requests make
-	// are the function's direct calls.
-	readCollector *dagql.ReadCollector
+	// runContext is what the module's requests to answer this function call are
+	// made under (dagql.RunContext), carried engine-side only like processSpan:
+	// the function call as their caller, what their part reads count as, the run
+	// whose work the function call is, and the collector of what the function
+	// reads when the cache records it.
+	runContext dagql.RunContext
 
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
@@ -2829,50 +2811,15 @@ func (fnCall *FunctionCall) SetCallerAgent(agent dagql.ObjectResult[*Agent]) {
 	fnCall.callerAgent = agent
 }
 
-// CallerRecipe returns the recipe digest of this function call, which the
-// calls its module makes name as their caller (dagql.CallerRecipe).
-func (fnCall *FunctionCall) CallerRecipe() digest.Digest {
-	if fnCall == nil {
-		return ""
-	}
-	return fnCall.callerRecipe
-}
-
-// ReadScope returns what the part reads made under this function call count
-// as, which the requests its module makes carry (dagql.ContextWithReadScope).
-func (fnCall *FunctionCall) ReadScope() dagql.ReadScope {
-	if fnCall == nil {
-		return dagql.ReadScope{}
-	}
-	return fnCall.readScope
-}
-
-// WaitNode returns the run whose work this function call is, which the requests
-// its module makes carry (dagql.ContextWithWaitNode).
-func (fnCall *FunctionCall) WaitNode() dagql.WaitNode {
-	if fnCall == nil {
-		return dagql.WaitNode{}
-	}
-	return fnCall.waitNode
-}
-
 // ContextForRequests returns ctx carrying what the requests this function
-// call's module makes are made under: the function call as their caller, what
-// their part reads count as, the collector of what they read when the cache
-// records it, and the run whose work the function call is. A function call that
-// has none of them, such as the nil one of an ordinary exec's client, leaves ctx
+// call's module makes are made under (dagql.RunContext). A function call that
+// has none of it, such as the nil one of an ordinary exec's client, leaves ctx
 // as it is, so what the exec's own requests carry stays.
 func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Context {
-	if caller := fnCall.CallerRecipe(); caller != "" {
-		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
+	if fnCall == nil {
+		return ctx
 	}
-	ctx = dagql.ContextWithReadScope(ctx, fnCall.ReadScope())
-	// The calls the module makes are the function's direct calls, which the
-	// cache records what it reads from.
-	if rc := fnCall.ReadCollector(); rc != nil {
-		ctx = dagql.ContextWithReadCollector(ctx, rc)
-	}
-	return dagql.ContextWithWaitNode(ctx, fnCall.WaitNode())
+	return dagql.ContextWithRunContext(ctx, fnCall.runContext)
 }
 
 // MarkOwnerSecretRead records that the call read a secret through its
@@ -2952,16 +2899,6 @@ func (fnCall *FunctionCall) declineReuseWhenPrompted(ctx context.Context) {
 // Prompted reports whether MarkPrompted was called.
 func (fnCall *FunctionCall) Prompted() bool {
 	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.marked.Load()
-}
-
-// ReadCollector returns the collector of what this function call reads, which
-// the requests its module makes carry (dagql.ContextWithReadCollector), or nil
-// for a call that is not being recorded.
-func (fnCall *FunctionCall) ReadCollector() *dagql.ReadCollector {
-	if fnCall == nil {
-		return nil
-	}
-	return fnCall.readCollector
 }
 
 // EngineWork reports whether the call was made as the engine's own work
@@ -3046,20 +2983,10 @@ func (fnCall *FunctionCall) runUnder(ctx context.Context) {
 	}
 	fnCall.composingAgentHandle = composingAgentHandle(ctx)
 	fnCall.inheritedAgentHandle = inheritedAgentHandle(ctx)
-	// The cached call, which the cache installed as the caller of what runs
-	// under it, is the caller of the calls the module makes.
-	fnCall.callerRecipe = dagql.CallerRecipe(ctx)
-	// The part reads they make count as reads made under the cached call,
-	// which the recipe alone doesn't say: a session-bound call's own reads
-	// count, under the call above it.
-	fnCall.readScope = dagql.CurrentReadScope(ctx)
-	// The waits of those calls are the waits of this one's run, in the cache's
-	// wait graph: that is how a cycle between sessions through the module's
-	// requests is found.
-	fnCall.waitNode = dagql.CurrentWaitNode(ctx)
-	// The calls the module makes are the direct calls of the cached call that
-	// the cache records what it reads from.
-	fnCall.readCollector = dagql.CurrentReadCollector(ctx)
+	// The calls the module makes are the direct calls of the cached call: it is
+	// their caller, their part reads and their waits are its own, and the cache
+	// records what it reads from them.
+	fnCall.runContext = dagql.CurrentRunContext(ctx)
 	// A call made as the engine's own work, such as an SDK building a
 	// module's runtime, carries that to everything its module does to answer
 	// it: its calls are internal in telemetry, as the engine's own selects
