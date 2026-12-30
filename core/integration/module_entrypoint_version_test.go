@@ -196,6 +196,54 @@ func (ModuleSuite) TestDangModuleEntrypointDeclaredAPIView(ctx context.Context, 
 	})
 }
 
+// An entrypoint that declares no sources is given the workspace for each call, with its
+// working directory at the module. A function of one is answered in a later session all the
+// same, for as long as the files are that it read of the workspace.
+func (ModuleSuite) TestDangModuleEntrypointCallsFollowTheirWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	ctr := entrypointVersionModule(t, c, `type Entrypoint implements ModuleEntrypoint {
+  pub types(workspace: Workspace!): [TypeDef!]! {
+    let str = typeDef.withKind(TypeDefKind.STRING_KIND)
+    [
+      typeDef
+        .withObject("Tiny")
+        .withConstructor(function("", typeDef.withObject("Tiny")))
+        .withFunction(function("Nothing", str))
+        .withFunction(function("Note", str)),
+    ]
+  }
+
+  pub call(workspace: Workspace!, receiverType: String!, receiverValue: JSON, fnName: String!, fnArgs: JSON!): JSON! {
+    if (fnName == "") {
+      ("{}" :: JSON!)
+    } else if (fnName == "Note") {
+      (JSON.encode(workspace.file("/note.txt").contents + "@" + Random.string) :: JSON!)
+    } else {
+      (JSON.encode(Random.string) :: JSON!)
+    }
+  }
+}
+`, nil)
+	call := func(function, note string) string {
+		t.Helper()
+		out, err := ctr.
+			WithNewFile("note.txt", note).
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"dagger", "call", "-m", "tiny", function}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return strings.TrimSpace(out)
+	}
+
+	nothing, one := call("nothing", "one"), call("note", "one")
+	require.True(t, strings.HasPrefix(one, "one@"), one)
+	require.Equal(t, one, call("note", "one"), "the file is as it was")
+	require.Equal(t, nothing, call("nothing", "two"), "the function reads nothing of the workspace")
+	two := call("note", "two")
+	require.True(t, strings.HasPrefix(two, "two@"), two)
+	require.Equal(t, one, call("note", "one"), "the file is what the first run read")
+}
+
 // sources runs while the module source loads, with no module to serve its
 // client at the module's view. It must still run at the declared view, the
 // one it was type checked against: Workspace.path exists only before v1.0.0.

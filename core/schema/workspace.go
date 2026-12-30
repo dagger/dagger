@@ -344,7 +344,8 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("onConflict").
 					Doc(`How to handle hunks that no longer apply to the target content: fail (default), or apply what fits and leave git-style conflict markers where it doesn't.`),
 			),
-		dagql.NodeFunc("withWorkdir", s.withWorkdir).
+		// It is the same workspace, and what is read through it is that one's.
+		dagql.NodeFunc("withWorkdir", s.withWorkdir).PassthroughHandle().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with its working directory pointed at the given workspace-relative path.").
 			Args(

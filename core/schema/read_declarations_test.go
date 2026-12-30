@@ -82,6 +82,8 @@ func TestCoreFieldsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 		// session keys to itself: a call at another commit makes it again in
 		// its own session
 		require.Equal(t, dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}, spec(t, dag, "Query", "currentWorkspace"))
+		// the same workspace, seen from one of its directories
+		require.Equal(t, dagql.ReadMetadata{PassthroughHandle: true}, spec(t, dag, "Workspace", "withWorkdir"))
 	})
 
 	t.Run("what the call's own key fixes", func(t *testing.T) {
