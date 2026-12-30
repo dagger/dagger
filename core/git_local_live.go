@@ -267,10 +267,16 @@ type GitTreeShape struct {
 }
 
 // TreeManifest names a tree of ref in repo, a repository of the checkout, by what
-// shapes the tree. That says nothing of whose checkout it is, where it is, what
-// else it holds or what is uncommitted in it, so a checkout that names it the same
-// gives the same tree. Without .git the tree is the files of the commit, whichever ref
-// has it, and the remotes, since the URL of a submodule can be relative to one.
+// shapes the tree. That says nothing of where the checkout is, what else it holds or
+// what is uncommitted in it, so a checkout that names it the same gives the same tree.
+// Without .git the tree is the files of the commit, whichever ref has it, and the
+// remotes, since the URL of a submodule can be relative to one.
+//
+// A tree with .git and the whole history is made on a copy of the .git of its checkout,
+// which can have more in it than the history of the ref, such as the objects of another
+// branch or of a commit that was amended. So its name says whose checkout it is
+// (Owner), and no other owner is given it. The checkouts of one owner share it, whatever
+// else they hold. A tree of a limited depth is a pack of what it shows, for any owner.
 func (checkout *LiveGitCheckout) TreeManifest(repo *GitRepository, ref *gitutil.Ref, shape GitTreeShape) digest.Digest {
 	inputs := []string{"liveCheckoutFiles", GitCheckoutTimesDigestEntry, ref.SHA}
 	if !shape.DiscardGitDir {
@@ -282,6 +288,13 @@ func (checkout *LiveGitCheckout) TreeManifest(repo *GitRepository, ref *gitutil.
 			"shallow",
 		}
 		inputs = append(inputs, slices.Sorted(slices.Values(checkout.State.Shallow))...)
+		if shape.Depth <= 0 {
+			owner := checkout.Owner
+			if owner == "" {
+				owner = "client:" + checkout.ClientID
+			}
+			inputs = append(inputs, "owner", owner)
+		}
 	}
 	inputs = append(inputs, "remotes")
 	for _, remote := range repo.Remotes {

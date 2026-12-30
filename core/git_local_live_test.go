@@ -161,7 +161,9 @@ func TestLiveGitCheckoutDigestInputs(t *testing.T) {
 }
 
 // A checkout names a tree of a ref by what shapes the tree, so another client's
-// checkout of the same commits, with other work in it, names it the same.
+// checkout of the same commits, with other work in it, names it the same. One with the
+// whole history is made on a copy of the checkout's .git, so only a checkout of the same
+// owner does.
 func TestLiveGitCheckoutTreeManifest(t *testing.T) {
 	ref := &gitutil.Ref{Name: "refs/heads/main", SHA: strings.Repeat("a", 40)}
 	tags := GitTags{{Name: "refs/tags/v1", Object: strings.Repeat("b", 40), Peeled: ref.SHA}}
@@ -185,7 +187,7 @@ func TestLiveGitCheckoutTreeManifest(t *testing.T) {
 	upstream := "origin"
 	for name, change := range map[string]func(*tree){
 		"client and session": func(tree *tree) {
-			tree.checkout.ClientID, tree.checkout.SessionID, tree.checkout.Epoch, tree.checkout.Owner = "other", "other", "2", "host:elsewhere"
+			tree.checkout.ClientID, tree.checkout.SessionID, tree.checkout.Epoch = "other", "other", "2"
 		},
 		"other refs": func(tree *tree) {
 			tree.checkout.State.StateDigest, tree.checkout.State.Refs = strings.Repeat("e", 64), nil
@@ -209,11 +211,23 @@ func TestLiveGitCheckoutTreeManifest(t *testing.T) {
 		"push URL":        func(tree *tree) { tree.repo.Remotes[0].PushURL = "https://example.com/fork" },
 		"upstream remote": func(tree *tree) { tree.repo.UpstreamRemote = &upstream },
 		"no .git":         func(tree *tree) { tree.DiscardGitDir = true },
+		"owner":           func(tree *tree) { tree.checkout.Owner = "host:elsewhere" },
+		"no known owner":  func(tree *tree) { tree.checkout.Owner = "" },
+		"no known owner, and another client": func(tree *tree) {
+			tree.checkout.Owner, tree.checkout.ClientID = "", "other"
+		},
 	} {
 		got := manifest(change)
 		require.Empty(t, seen[got], name)
 		seen[got] = name
 	}
+
+	// A tree of a limited depth is a pack of what it shows, whoever it is made for.
+	limited := func(owner string) string {
+		return manifest(func(tree *tree) { tree.Depth, tree.checkout.Owner = 1, owner })
+	}
+	require.Equal(t, limited("host:here"), limited("host:elsewhere"))
+	require.Equal(t, limited("host:here"), limited(""))
 
 	// Without .git, the tree is the files of the commit.
 	files := func(change func(*tree)) string {
@@ -224,6 +238,7 @@ func TestLiveGitCheckoutTreeManifest(t *testing.T) {
 	}
 	want = files(func(*tree) {})
 	for name, change := range map[string]func(*tree){
+		"owner":      func(tree *tree) { tree.checkout.Owner = "host:elsewhere" },
 		"ref name":   func(tree *tree) { tree.ref.Name = "" },
 		"depth":      func(tree *tree) { tree.Depth = 1 },
 		"tags":       func(tree *tree) { tree.Tags = nil },

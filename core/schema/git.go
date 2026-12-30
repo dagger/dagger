@@ -3431,7 +3431,8 @@ func gitTreeTagsInput(ctx context.Context, req *dagql.CallRequest, tree gitTreeO
 //
 // A remote's ref is identified by its name, its commit and the credentials it is
 // read with. A live checkout's is identified by the client that has it, which
-// shapes nothing: core.LiveGitCheckout.TreeManifest leaves that out. A stored
+// shapes nothing: core.LiveGitCheckout.TreeManifest leaves that out, and says only for
+// a tree with the whole history whose checkout it is. A stored
 // repository's tree has no such name, and is found by its call alone. Neither has a
 // remote's tree without .git, whose call names its commit.
 func gitTreeManifest(ctx context.Context, tree gitTreeOf, tags *core.GitTags) (digest.Digest, error) {
