@@ -35,7 +35,7 @@ import (
 // bind another workspace before it selects), so a plan could not make them
 // again from the function's. They are not steps. Such a call that the
 // collector would keep, that dispatches module functions, or that reads the
-// commit from outside its inputs leaves the function with no record, and one
+// commit from outside its inputs pins the function, and one
 // that does not leaves nothing (pin-only collecting, readState.pinOnly). The
 // resolver of a cached call is shared work, which no function's reads
 // include.
@@ -56,10 +56,11 @@ import (
 // A call that takes nothing tainted and is not a module function's call reads
 // nothing of the commit: it is not kept.
 //
-// What cannot be made again leaves the function with no record, as if it had
-// no hook: the function is pinned to its commit, still cached and still
-// served to a call at that commit, and no call at another commit is answered
-// from it. A function is pinned by:
+// What cannot be made again pins the function to its commit: it is still cached, and no
+// call at another commit is answered from it. Its own key answers a call at that commit,
+// unless it read the world outside the key: then it has a record of that alone, which
+// answers no other call than the same one (ReadCollector.narrowed), or none, if no step
+// makes that read again. A function is pinned by:
 //
 //   - a call of a field that runs module functions in its resolver
 //     (ReadMetadata.PinCaller);
@@ -618,6 +619,10 @@ type recordedReadStep struct {
 	// the order of the steps is the same for the same reads whatever order
 	// the calls returned in (orderLocked).
 	base string
+	// through is whether the step takes what one of these hands on of the world, and handsOn
+	// whether the step itself does: it returned a handle, or read the world, and the plan
+	// compares nothing, or only a part, of what it returned.
+	through, handsOn bool
 	// canFail is whether the call can fail where the plan is made again though it
 	// didn't here: one that runs a module function, or one of a field that reads what
 	// the owner of its receiver has (ReadMetadata.ReadsOwner), as the Git state of a
@@ -649,16 +654,15 @@ type recordedReadStep struct {
 type ReadCollector struct {
 	field string
 	hook  ReadPlanHook
-	base  digest.Digest
+	// key is what a record of the function is kept by that can answer a call at another
+	// commit, and sameKey what one is that answers the same call alone (narrowed).
+	key, sameKey readKey
 	// request is the recipe digest of the call the collector is for, which a
 	// report of its record names.
 	request digest.Digest
 	// call is what the hook said of the call: the slots and inputs a plan is
 	// made again from.
 	call *ReadPlanCall
-	// nonRev are the answers of the call's other inputs: the digests of the
-	// classes it is keyed by, with each input's place in a plan in inputs.
-	nonRev []string
 	// commitOnly is whether the collector is only for what is read of the commit, and
 	// not for what is read of the world: how long the result of a call with a TTL stands
 	// is its author's word, and a StaticReadCheck asks nothing of the world.
@@ -668,12 +672,16 @@ type ReadCollector struct {
 
 	mu     sync.Mutex
 	closed bool
-	// pinned is why the function's call can leave no record, or "", with its
+	// pinned is why the function's call can leave no record of any kind, or "", with its
 	// fixed code (ReadUnrecorded...) and the call of the read that ended its
 	// chance of one, if one did.
 	pinned     string
 	pinnedCode string
 	pinnedCall string
+	// narrowed is why no record of the function can answer a call at another commit, if it
+	// did something with its own that no plan makes again. The key of the call says what its
+	// commit is, so a record of what it read of the world still answers the same call.
+	narrowed readUnrecorded
 	// refs name the results that carry the commit: the call's slots, and what
 	// a handle derivation returned.
 	refs map[sharedResultID]ReadStepRef
@@ -704,6 +712,23 @@ type ReadCollector struct {
 	keys map[string]int
 }
 
+// readKey is what the records of a call are kept by: the digest that they have in common,
+// and the answers of the inputs that each is for.
+type readKey struct {
+	base   digest.Digest
+	inputs []string
+}
+
+// sameCallKey keeps the records that answer a call alone: by what the cache looks the call
+// itself up by.
+func sameCallKey(identity requestIdentity) readKey {
+	key := readKey{base: hashutil.HashStrings("ReadRecordOfSameCall", identity.self.String())}
+	for _, input := range identity.inputs {
+		key.inputs = append(key.inputs, input.String())
+	}
+	return key
+}
+
 // newReadCollector is the collector of a call whose slots are the results of
 // the cache slots, and whose other inputs are nonRev, the answers of them
 // all, and inputs, the results of those that are results of the cache (0 for
@@ -719,10 +744,9 @@ func newReadCollector(req *CallRequest, request digest.Digest, call *ReadPlanCal
 	rc := &ReadCollector{
 		field:   req.Field,
 		hook:    req.ReadMetadata.PlanHook,
-		base:    call.BaseSelfDigest,
+		key:     readKey{base: call.BaseSelfDigest, inputs: nonRev},
 		request: request,
 		call:    call,
-		nonRev:  nonRev,
 		refs:    make(map[sharedResultID]ReadStepRef, len(slots)),
 		outputs: make(map[sharedResultID]uint16),
 		inputs:  make(map[sharedResultID]uint16, len(inputs)),
@@ -761,9 +785,32 @@ func (rc *ReadCollector) tick() int64 { return rc.clock.Add(1) }
 // of those given. code is the reason as a fixed code (ReadUnrecorded...), and
 // call the call that ended the chance (Type.field), or "" when no call did.
 func (rc *ReadCollector) pinLocked(code, reason, call string) {
-	if rc.pinned == "" {
-		rc.pinned, rc.pinnedCode, rc.pinnedCall = reason, code, call
+	if rc.pinned != "" {
+		return
 	}
+	if first := rc.narrowed; first.code != "" {
+		slog.Debug("a module function's call leaves no read record of the same call either", "field", rc.field, "reason", reason, "call", call)
+		reason, code, call = first.detail, first.code, first.call
+	}
+	rc.pinned, rc.pinnedCode, rc.pinnedCall = reason, code, call
+}
+
+// narrowLocked ends the function's chance of a record that answers a call at another commit,
+// for the reason, the first of those given (narrowed). For what is only a record of what was
+// read of the commit, that is its chance of any.
+func (rc *ReadCollector) narrowLocked(code, reason, call string) {
+	switch {
+	case rc.commitOnly:
+		rc.pinLocked(code, reason, call)
+	case rc.pinned == "" && rc.narrowed.code == "":
+		rc.narrowed = readUnrecorded{code: code, call: call, detail: reason, sameCall: true}
+	}
+}
+
+func (rc *ReadCollector) narrow(code, reason, call string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.narrowLocked(code, reason, call)
 }
 
 func (rc *ReadCollector) pin(code, reason, call string) {
@@ -781,7 +828,7 @@ func (rc *ReadCollector) end(code, reason string) readUnrecorded {
 	return rc.unrecordedLocked()
 }
 
-// unrecordedLocked is why the function has no record, once it is pinned.
+// unrecordedLocked is why the function has no record of any kind (pinLocked).
 func (rc *ReadCollector) unrecordedLocked() readUnrecorded {
 	return readUnrecorded{code: rc.pinnedCode, call: rc.pinnedCall, detail: rc.pinned}
 }
@@ -858,12 +905,6 @@ func (rc *ReadCollector) refTaintedLocked(ref *ResultCallRef) bool {
 	return false
 }
 
-// literalTaintedLocked reports whether the literal refers to a tainted
-// result, anywhere inside it.
-func (rc *ReadCollector) literalTaintedLocked(lit *ResultCallLiteral) bool {
-	return literalRefers(lit, rc.refTaintedLocked)
-}
-
 // literalPlacedLocked reports whether the literal refers anywhere inside it
 // to a result that has a place of its own in the plan: a tainted one, the
 // result of a frontier read, or an input of the call.
@@ -896,21 +937,31 @@ func literalRefers(lit *ResultCallLiteral, refers func(*ResultCallRef) bool) boo
 	return false
 }
 
-func (rc *ReadCollector) argsTaintedLocked(args []*ResultCallArg) bool {
-	return slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
-		return arg != nil && rc.literalTaintedLocked(arg.Value)
-	})
+// refHandedOnLocked reports whether the reference names what a step hands on of the world,
+// which no plan compares (recordedReadStep.handsOn).
+func (rc *ReadCollector) refHandedOnLocked(ref *ResultCallRef) bool {
+	for _, id := range resultCallRefIDs(ref) {
+		if place, tainted := rc.refs[id]; tainted && id != 0 && place.Kind == ReadRefStep && rc.steps[place.Index].handsOn {
+			return true
+		}
+	}
+	return false
 }
 
-// takesTaintedLocked reports whether the call is given a tainted value: as its
-// receiver, the module of its field, an argument as the caller wrote it or as
-// the field's hooks left it, or an implicit input.
-func (rc *ReadCollector) takesTaintedLocked(req *CallRequest) bool {
-	return rc.refTaintedLocked(req.Receiver) ||
-		(req.Module != nil && rc.refTaintedLocked(req.Module.ResultRef)) ||
-		rc.argsTaintedLocked(req.AuthoredArgs) ||
-		rc.argsTaintedLocked(req.Args) ||
-		rc.argsTaintedLocked(req.ImplicitInputs)
+// takes reports whether refers holds for a result that the call is given: as its receiver,
+// the module of its field, an argument as the caller wrote it or as the field's hooks left
+// it, or an implicit input.
+func (req *CallRequest) takes(refers func(*ResultCallRef) bool) bool {
+	inArgs := func(args []*ResultCallArg) bool {
+		return slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
+			return arg != nil && literalRefers(arg.Value, refers)
+		})
+	}
+	return refers(req.Receiver) ||
+		(req.Module != nil && refers(req.Module.ResultRef)) ||
+		inArgs(req.AuthoredArgs) ||
+		inArgs(req.Args) ||
+		inArgs(req.ImplicitInputs)
 }
 
 // ofPlanLocked reports whether the reference names a result that has a place in
@@ -925,23 +976,6 @@ func (rc *ReadCollector) ofPlanLocked(ref *ResultCallRef) bool {
 		}
 	}
 	return false
-}
-
-// takesPlanLocked reports whether the call is given a result of the plan: one
-// that has a place in it, tainted or not, or one made from such a result. It
-// may be the call's receiver, the module of its field, an argument as the
-// caller wrote it, or as the field's hooks left it.
-func (rc *ReadCollector) takesPlanLocked(req *CallRequest) bool {
-	argsOfPlan := func(args []*ResultCallArg) bool {
-		return slices.ContainsFunc(args, func(arg *ResultCallArg) bool {
-			return arg != nil && literalRefers(arg.Value, rc.ofPlanLocked)
-		})
-	}
-	return rc.ofPlanLocked(req.Receiver) ||
-		(req.Module != nil && rc.ofPlanLocked(req.Module.ResultRef)) ||
-		argsOfPlan(req.AuthoredArgs) ||
-		argsOfPlan(req.Args) ||
-		argsOfPlan(req.ImplicitInputs)
 }
 
 // placeLocked is where a plan takes the result a reference names from, if the
@@ -1312,17 +1346,23 @@ func (rc *ReadCollector) ofPlanIDLocked(id sharedResultID) bool {
 
 // planFailed is what a call that failed to be planned tells the function that
 // made it. The call never reached the cache, so the collector did not see it,
-// and nothing says what it would have read: the function has no record. If its
-// planning, which began at the count before, read the world, the failure is an
-// answer that nothing compares, as that of a call that ran is
-// (callReads.worldReadsOf).
+// and nothing says what it would have read: no record of the function answers a call at
+// another commit. If its planning, which began at the count before, read the world, the
+// failure is an answer that nothing compares, as that of a call that ran is
+// (callReads.worldReadsOf), and the function has no record at all. Nor has it where the
+// call can have been given what a step hands on of the world.
 func planFailed(ctx context.Context, call string, before worldReadCount) {
-	world := readStateFrom(ctx).world
-	if reads := world.count().since(before); reads != 0 {
+	world, rc := readStateFrom(ctx).world, CurrentReadCollector(ctx)
+	reads := world.count().since(before)
+	if reads != 0 {
 		world.observe(ctx, reads|readUnverifiable, true, call)
 	}
-	if rc := CurrentReadCollector(ctx); rc != nil {
-		rc.pin(ReadUnrecordedPlanFailed, "a call failed to be planned", call)
+	switch code, reason := ReadUnrecordedPlanFailed, "a call failed to be planned"; {
+	case rc == nil:
+	case reads != 0 || rc.handsOn():
+		rc.pin(code, reason, call)
+	default:
+		rc.narrow(code, reason, call)
 	}
 }
 
@@ -1483,6 +1523,10 @@ func namesRecipe(req *CallRequest, res AnyResult) bool {
 // whatever it takes, if a plan may make it again (ReadMetadata.Repeatable, or
 // PlannedReads for what its planning read).
 //
+// A call that takes the commit, or reads it, and that no plan can make again leaves the
+// function no record that answers a call at another commit (narrowed). One that read the
+// world as well, or took what a step hands on of it, leaves it none at all.
+//
 // It reports whether a plan reads again what the call read of the world, by making the call
 // again as a step. Another step, as a derivation, is answered by the cache where the
 // call was made already, whatever has changed that the first read.
@@ -1504,7 +1548,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		rc.mu.Unlock()
 		return false
 	}
-	takesTainted := rc.takesTaintedLocked(req)
+	takesTainted := req.takes(rc.refTaintedLocked)
 	// What a field declares covers a call of it that the function makes itself
 	// and that returned. It does not cover one that a resolver makes which is
 	// not cached: that call is no step, and what it reads is the reads of the
@@ -1520,12 +1564,14 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	// checks nothing of what it returns.
 	static := direct && meta.StaticImplementationField && !module && takesTainted
 	readsCommit := !identity && (module || effect || observes || meta.AmbientHandle || (takesTainted && !static))
-	derives := !identity && !readsCommit && !pinOnly && rc.takesPlanLocked(req)
+	derives := !identity && !readsCommit && !pinOnly && req.takes(rc.ofPlanLocked)
 	// A handle to the commit is made again where the function's client is bound, and reads
 	// nothing else again.
 	again := module || effect || observes || (meta.AmbientHandle && cr.told&^(readBinding|readLock) == 0) ||
 		(direct && meta.ReadsOwner && takesTainted)
 	kept := readsCommit || derives
+	// Whether the function's own key fixes neither what the call read nor what it was given.
+	ofWorld := effect || cr.reuseDeclined || cr.told&^readLock != 0 || req.takes(rc.refHandedOnLocked)
 	var (
 		step  ReadStep
 		facts stepFacts
@@ -1554,11 +1600,16 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		reads = reads.without(readMarkWorkspaceLock)
 	}
 	marks := reads.without(readMarkWorkspaceLock).bits
-	// What a call read of the workspace lock is steps of the plan, which no other
-	// pin outranks: they are kept whatever else the call is, unless the call or
-	// another read ends the function's chance of a record.
-	if reads.ofLock() && !meta.PinCaller && marks&(readMarkUncheckable|readMarkAmbientRevision) == 0 {
-		rc.noteLockReads(ctx, readCallName(req), reads)
+	// refuse is for a call that no plan makes again.
+	refuse := func(code, reason string) {
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		if ofWorld {
+			rc.pinLocked(code, reason, readCallName(req))
+			return
+		}
+		rc.narrowLocked(code, reason, readCallName(req))
+		rc.reachLocked(shared)
 	}
 
 	reason, code := "", ""
@@ -1606,7 +1657,14 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		code, reason = ReadUnrecordedNoEntry, "a call that takes the commit returned a result with no entry"
 	}
 	if reason != "" {
-		rc.pin(code, reason, readCallName(req))
+		refuse(code, reason)
+	}
+	// What a call read of the workspace lock is steps of the plan, whatever else the call is:
+	// the function's key doesn't say which lock its client has.
+	if reads.ofLock() {
+		rc.noteLockReads(ctx, readCallName(req), reads)
+	}
+	if reason != "" {
 		return false
 	}
 	if !kept {
@@ -1621,7 +1679,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 			rc.reach(shared)
 			return false
 		}
-		rc.pin(ReadUnrecordedUnrecipeableInput, fmt.Sprintf("a call takes a result that cannot be kept as a recipe: %v", err), readCallName(req))
+		refuse(ReadUnrecordedUnrecipeableInput, fmt.Sprintf("a call takes a result that cannot be kept as a recipe: %v", err))
 		return false
 	}
 	var scratch int64
@@ -1629,7 +1687,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	if err != nil {
 		h.Close()
 		if !derives {
-			rc.pin(ReadUnrecordedUnkeyableStep, fmt.Sprintf("a call's step cannot be keyed: %v", err), readCallName(req))
+			refuse(ReadUnrecordedUnkeyableStep, fmt.Sprintf("a call's step cannot be keyed: %v", err))
 		} else {
 			rc.reach(shared)
 		}
@@ -1651,7 +1709,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// What the call did is what its resolver says, and a call whose
 		// resolver said nothing has no answer a plan can compare.
 		if answer = cr.callMarks(req).answer(); answer == "" {
-			rc.pin(ReadUnrecordedUnkeepableAnswer, "a call that changes what the client is served reported no answer", readCallName(req))
+			refuse(ReadUnrecordedUnkeepableAnswer, "a call that changes what the client is served reported no answer")
 			return false
 		}
 		step.Frontier = true
@@ -1659,7 +1717,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		if part, ok := meta.readAnswer(res); ok {
 			answer, handle = part, hasEntry
 		} else if answer, err = c.readAnswer(ctx, res); err != nil {
-			rc.pin(ReadUnrecordedUnkeepableAnswer, fmt.Sprintf("the answer of a read cannot be kept: %v", err), readCallName(req))
+			refuse(ReadUnrecordedUnkeepableAnswer, fmt.Sprintf("the answer of a read cannot be kept: %v", err))
 			return false
 		}
 		step.Frontier = true
@@ -1782,7 +1840,16 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	at := len(rc.steps)
 	rc.keys[stepKey] = at
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, canFail: module || meta.ReadsOwner && !derives, effect: effect, world: cr.told&^readLock != 0, began: cr.began, ended: rc.tick(), result: result, answer: answer})
+	world := cr.told&^readLock != 0
+	through := slices.ContainsFunc(readStepRefs(step), func(at uint16) bool { return rc.steps[at].handsOn })
+	rc.steps = append(rc.steps, recordedReadStep{
+		step: step, base: base,
+		canFail: module || meta.ReadsOwner && !derives,
+		effect:  effect,
+		world:   world, began: cr.began, ended: rc.tick(),
+		through: through, handsOn: handle && (world || through),
+		result: result, answer: answer,
+	})
 	switch {
 	case result == 0:
 	case handle:
@@ -1939,11 +2006,11 @@ func readStepRefs(step ReadStep) []uint16 {
 
 // finish ends collecting, and returns what the function read. A function that
 // returned a tainted result, or one its hook says cannot be given to a call at
-// another commit, has no record: that call would be answered with a value of
+// another commit, has no record that answers one: that call would be answered with a value of
 // this one. A step that only derived a handle that no later step goes through
 // is not kept (keptLocked), and the steps are put in an order that depends on what
-// they are (orderLocked). unrecorded is why there is no record, or the zero value when
-// there is one.
+// they are (orderLocked). unrecorded is why there is no record, or none but one that answers
+// the same call (readUnrecorded.sameCall), or the zero value.
 //
 // records are the answers of each record that the function has of the steps: what they
 // returned and, unless the workspace's lock pinned all that the function looked up, what
@@ -1953,10 +2020,20 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 	defer rc.mu.Unlock()
 	rc.closed = true
 	if _, tainted := rc.refs[returned]; tainted {
-		rc.pinLocked(ReadUnrecordedReturnedCommitValue, "the function returned a value of the commit", "")
+		ret.Reusable = false
+		rc.narrowLocked(ReadUnrecordedReturnedCommitValue, "the function returned a value of the commit", "")
 	}
 	if !ret.Reusable {
-		rc.pinLocked(ReadUnrecordedReturnedHoldsCommit, "the function returned a value that holds one of the commit", "")
+		rc.narrowLocked(ReadUnrecordedReturnedHoldsCommit, "the function returned a value that holds one of the commit", "")
+	}
+	switch handedOn := rc.handsOnLocked(); {
+	case rc.narrowed.code == "":
+	case !handedOn:
+		// The plan compares all that the function had which the key of the call doesn't fix.
+		ret = ReadReturn{Reusable: true}
+	case !ret.Reusable:
+		// What it returned can be, or hold, what a step hands on of the world.
+		rc.pinLocked(rc.narrowed.code, rc.narrowed.detail, rc.narrowed.call)
 	}
 	for _, ref := range ret.Refs {
 		if ref.Kind == ReadRefStep && int(ref.Index) >= len(rc.steps) {
@@ -1970,6 +2047,12 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 
 	var answers, unpinned []string
 	order, depth := rc.orderLocked(rc.keptLocked(ret))
+	unrecorded = rc.narrowed
+	if unrecorded.sameCall && len(order) == 0 {
+		// The key of the call says all that its result was made of.
+		unrecorded.sameCall = false
+		return nil, nil, ReadReturn{}, unrecorded
+	}
 	moved := make([]uint16, len(rc.steps))
 	for place, i := range order {
 		moved[i] = uint16(place)
@@ -2015,11 +2098,24 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 	if unpinned != nil {
 		records = append(records, unpinned)
 	}
-	return steps, records, ret, readUnrecorded{}
+	return steps, records, ret, unrecorded
+}
+
+// handsOn reports whether a step hands on what it read of the world to the calls that take
+// its result, or to the function's own, and the plan doesn't compare it.
+func (rc *ReadCollector) handsOn() bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.handsOnLocked()
+}
+
+func (rc *ReadCollector) handsOnLocked() bool {
+	return slices.ContainsFunc(rc.steps, func(step recordedReadStep) bool { return step.handsOn })
 }
 
 // keptLocked reports which steps the record keeps: those that say what the function read,
-// and those that they, or the value it returned, take a result from.
+// and those that they, or the value it returned, take a result from. What it read of the
+// commit is nothing to a record that answers the same call alone (narrowed).
 func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 	needed := make([]bool, len(rc.steps))
 	for _, ref := range ret.Refs {
@@ -2032,7 +2128,11 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 		// That a read of the world came back is an answer too, where the plan keeps no
 		// other, as for a handle to a workspace's repository. Not where the plan is only of
 		// what was read of the commit: that has such a step for a step that takes its result.
-		needed[i] = needed[i] || recorded.step.Frontier || recorded.canFail || (recorded.world && !rc.commitOnly)
+		says := recorded.step.Frontier || recorded.canFail || (recorded.world && !rc.commitOnly)
+		if rc.narrowed.code != "" {
+			says = says && (recorded.world || recorded.through || recorded.effect || recorded.step.Kind == ReadStepWorkspaceLock)
+		}
+		needed[i] = needed[i] || says
 		if !needed[i] {
 			continue
 		}
@@ -2210,7 +2310,7 @@ func (c *StaticReadCheck) OnlyStaticAndWorkspaceLock(res AnyResult) bool {
 // beginReadRecord asks the field's hook about a call that is about to run,
 // and returns the collector for the function it runs, or nil, with why, for a
 // call that can leave no record. Nothing here fails the call.
-func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request digest.Digest) (*ReadCollector, readUnrecorded) {
+func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request digest.Digest, identity requestIdentity) (*ReadCollector, readUnrecorded) {
 	// What the hook selects to answer is the cache's planning of this call,
 	// not a read of the function above it.
 	call, err := req.ReadMetadata.PlanHook.Prepare(WithoutReadState(ctx), req)
@@ -2265,6 +2365,7 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request d
 	if rc == nil {
 		return notKeyable()
 	}
+	rc.sameKey = sameCallKey(identity)
 	rc.commitOnly = req.TTL > 0
 	// The function was given each reference of its call by an ID, which names
 	// a number that may differ from the one the reference resolved to, and a
@@ -2351,7 +2452,8 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		// The records the entry has stay.
 		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedAdopted}
 	case oc.readServed != nil:
-		oc.readUnrecorded, oc.readReports, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, [][]string{oc.readServed.answers}, oc.readServed.ret, oc.madeEntry, oc.expiresAtUnix)
+		served := oc.readServed
+		oc.readUnrecorded, oc.readReports, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, served.key, oc.res, served.plan, [][]string{served.answers}, served.ret, oc.madeEntry, oc.expiresAtUnix)
 	case rc.call.OnlyWorld && oc.facts.worldReads() == 0:
 		// The call's own key says all that the result was made of.
 		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedHookDeclined}
@@ -2368,6 +2470,13 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	}
 }
 
+// hasReadRecord reports whether the cache keeps a record of what the function that the call
+// ran read, or of what the call was answered by, which can answer a later call: any that
+// reads the same, or the same call alone.
+func (oc *ongoingCall) hasReadRecord() bool {
+	return oc.readCollector != nil && (oc.readUnrecorded.code == "" || oc.readUnrecorded.sameCall)
+}
+
 // noteReadOutcome says on ev what a shared call came to of the reads of its
 // function. It is every waiter's that has a span, whichever session it is of,
 // since the waiter that ran the call may have none: the record the call made or
@@ -2382,7 +2491,7 @@ func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
 		reports = append([]*callReadReport{oc.bindingReport}, reports...)
 	}
 	c.noteReadReports(ev, reports...)
-	if recorded := oc.readCollector != nil && oc.readUnrecorded == (readUnrecorded{}); recorded && len(oc.readReports) == 0 {
+	if oc.hasReadRecord() && len(oc.readReports) == 0 {
 		// The entry has the record of the call.
 		ev.ReuseRecorded = ev.ReuseRecorded || oc.scoped || oc.bound
 	}
@@ -2423,8 +2532,8 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 	}
 	ret, err := rc.hook.Returned(ctx, Result[Typed]{shared: target}, rc.holdsCommit, rc.placeOf)
 	if err != nil {
-		slog.Warn("a module function's call leaves no read record: its hook failed", "field", rc.field, "err", err)
-		rc.pin(ReadUnrecordedHookCannotReturn, "the hook cannot say whether the returned value can be given again", "")
+		slog.Warn("a module function's call leaves no read record for another commit: its hook failed", "field", rc.field, "err", err)
+		rc.narrow(ReadUnrecordedHookCannotReturn, "the hook cannot say whether the returned value can be given again", "")
 		ret = ReadReturn{}
 	}
 	if deref, ok := (Result[Typed]{shared: target}).DerefValue(); ok && rc.holdsCommit(deref) {
@@ -2432,10 +2541,14 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		// the commit: its own result stands for it.
 		ret = ReadReturn{}
 	}
-	steps, records, ret, unrecorded := rc.finish(target.id, ret)
-	if unrecorded.code != "" {
-		slog.Debug("a module function's call leaves no read record", "field", rc.field, "reason", unrecorded.detail)
-		return unrecorded, nil, 0
+	steps, records, ret, narrowed := rc.finish(target.id, ret)
+	key := rc.key
+	if narrowed.code != "" {
+		slog.Debug("a module function's call leaves no read record", "field", rc.field, "reason", narrowed.detail, "but for the same call", narrowed.sameCall)
+		if !narrowed.sameCall {
+			return narrowed, nil, 0
+		}
+		key = rc.sameKey
 	}
 	plan, err := NewReadPlan(steps, c.readRefDigest)
 	if err != nil {
@@ -2446,12 +2559,16 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		}
 		return readUnrecorded{code: code}, nil, 0
 	}
-	return c.indexReadRecord(ctx, rc, target, plan, records, ret, made, expiresAtUnix)
+	unrecorded, reports, evicted := c.indexReadRecord(ctx, rc, key, target, plan, records, ret, made, expiresAtUnix)
+	if unrecorded.code == "" {
+		unrecorded = narrowed
+	}
+	return unrecorded, reports, evicted
 }
 
 // indexReadRecord indexes target as the result of a call of the collector's
 // function that read by plan and got the answers of each of records, a digest for each
-// frontier step. The classes are taken in the hold of the graph lock that indexes them.
+// frontier step. key is that of the calls it can answer. The classes are taken in the hold of the graph lock that indexes them.
 // It says why there is no record when the cache kept none. A call that
 // returned the entry of another call has records the entry doesn't carry: they
 // are the call's, and are returned copied (callReadReport), to be reported with
@@ -2462,16 +2579,16 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 // reports: a plan the call's displaced, or the call's own when the
 // bound would not keep it. The records answer calls until expiresAtUnix (0: for
 // good).
-func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, records [][]string, ret ReadReturn, made bool, expiresAtUnix int64) (_ readUnrecorded, reports []*callReadReport, evicted int) {
+func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, key readKey, target *sharedResult, plan *ReadPlan, records [][]string, ret ReadReturn, made bool, expiresAtUnix int64) (_ readUnrecorded, reports []*callReadReport, evicted int) {
 	c.lockGraphFor(ctx, workPublication)
 	defer c.egraphMu.Unlock()
 	if c.resultsByID[target.id] != target {
 		return readUnrecorded{code: ReadUnrecordedNotKept}, nil, 0
 	}
-	pin := c.pinDigestsLocked(ctx, slices.Concat(rc.nonRev, slices.Concat(records...)))
+	pin := c.pinDigestsLocked(ctx, slices.Concat(key.inputs, slices.Concat(records...)))
 	defer c.unpinLocked(pin)
 	classes := c.graph.Pinned(pin, nil)
-	nonRev, answers := classes[:len(rc.nonRev)], classes[len(rc.nonRev):]
+	nonRev, answers := classes[:len(key.inputs)], classes[len(key.inputs):]
 	var madeFor uint64
 	if made {
 		madeFor = hashOfCall(rc.request)
@@ -2479,7 +2596,7 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	kept := false
 	for _, record := range records {
 		term, displaced, err := c.indexReadRecordLocked(ReadRecord{
-			BaseSelfDigest:   rc.base,
+			BaseSelfDigest:   key.base,
 			Plan:             plan,
 			NonRevInputEqIDs: nonRev,
 			AnswerEqIDs:      answers[:len(record)],

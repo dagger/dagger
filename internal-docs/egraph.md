@@ -837,9 +837,22 @@ collector only decides whether they leave the function a record
   (`ReadStep.WithPrevious`), since the function made none of them that read the world
   after another had returned. A step that changes what the client is served is made by
   itself.
-- Anything else the function does that a plan cannot make again pins the
-  function: it has no record, and caches as it does without a hook. The
-  reasons are listed at the top of the file.
+- Anything else the function does with its commit that a plan cannot make again pins the
+  function: it has no record that answers a call at another commit. The reasons are
+  listed at the top of the file.
+- The call's own key says what its commit is. So a function that is pinned and that read
+  its world still has a record, which answers the same call alone in a later session
+  (`ReadCollector.narrowed`). It is kept by what the cache looks the call up by
+  (`sameCallKey`), and its plan has only what the key doesn't fix: the steps that read the
+  world, those that read through what one of them returned uncompared
+  (`recordedReadStep.handsOn`), and those of the workspace's lock. A read of the world
+  that no step makes again leaves no record of either kind, and nor does something that no
+  plan makes again and that took what a step handed on.
+
+  An example: `engineDev` lists the modules of the workspace that it is given, which no
+  plan does again, and loads one of them, `github.com/dagger/go-sdk@<commit>`. At another
+  commit of the workspace it runs. In another session at the same commit, the plan loads
+  that module again, and the function is answered.
 - The collector keeps results and digests while the function runs. The class
   of each answer is taken in the hold of the cache that indexes the record
   (`finishReadRecord`), as no class number may be kept across a hold.

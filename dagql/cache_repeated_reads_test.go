@@ -35,6 +35,7 @@ type remoteWorld struct {
 	repos, heads, fetches       atomic.Int32
 	trees, replayTrees          atomic.Int32
 	statuses, replayStatuses    atomic.Int32
+	listings                    atomic.Int32
 	replayHeads, replayFetches  atomic.Int32
 	clientsOpened, clientsEnded atomic.Int32
 }
@@ -153,6 +154,22 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 	function := func(name string, run func(ctx context.Context) (int, error)) Field[*cacheTestObject] {
 		return functionOf(name, func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) { return run(ctx) })
 	}
+	// list is a read of the commit that no plan makes again.
+	list := func(ctx context.Context, on AnyObjectResult) (int, error) { return w.selectInt(ctx, on, "listing") }
+	// objectOf is a function that returns an object.
+	objectOf := func(name string, run func(ctx context.Context, self ObjectResult[*cacheTestObject]) (ObjectResult[*cacheTestObject], error)) Field[*cacheTestObject] {
+		field := NodeFuncWithDynamicInputs(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Result[*cacheTestObject], error) {
+			w.fns.Add(1)
+			res, err := run(ctx, self)
+			return res.Result, err
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence = w.evidence
+			req.CacheReported = w.evidence != nil
+			return nil
+		})
+		field.Spec.ReadMetadata.PlanHook = &remoteHook{serveHook: serveHook{w: w.serveWorld, base: digest.FromString(name)}, remote: w}
+		return field
+	}
 	hasCheckout := func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 		if _, err := self.Select(ctx, w.srv, Selector{Field: "checkout"}); err != nil {
 			return 0, nil //nolint:nilerr // what the function says
@@ -186,6 +203,11 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 			}
 			return readRemote(ctx, &w.fetches, &w.replayFetches, func() int { return int(args.N) * 10 })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// a value made from a file of the commit, whose resolver runs for each call
+		NodeFunc("listing", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			w.listings.Add(1)
+			return NewInt(w.file(self.Self().Value, "a")), nil
+		}).DoNotCache("it is listed each time").World(WorldInherited),
 		// what the owner of the receiver has, which its key says nothing of
 		NodeFunc("status", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
 			return readRemote(ctx, &w.statuses, &w.replayStatuses, func() int { return int(w.status.Load()) })
@@ -331,6 +353,53 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 				return n, err
 			}
 			return selInt(ctx, remote, Selector{Field: "head"})
+		}),
+		// lists its commit, and then reads the head
+		functionOf("listingVersion", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			n, err := list(ctx, self)
+			if err != nil {
+				return 0, err
+			}
+			head, err := selInt(ctx, remote, Selector{Field: "head"})
+			return n*10 + head, err
+		}),
+		// lists its commit, and reads something that nothing compares
+		functionOf("listingUnchecked", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			MarkUnverifiableRead(ctx)
+			return list(ctx, self)
+		}),
+		// lists its commit, and reads a file of the workspace that it finds
+		functionOf("listingAndWorkspace", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			n, err := list(ctx, self)
+			if err != nil {
+				return 0, err
+			}
+			ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+			if err != nil {
+				return 0, err
+			}
+			file, err := w.readInt(ctx, ws.(AnyObjectResult), "x")
+			return n*10 + file, err
+		}),
+		// lists the workspace that it finds
+		functionOf("listingOfWorkspace", func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) {
+			ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+			if err != nil {
+				return 0, err
+			}
+			return list(ctx, ws.(AnyObjectResult))
+		}),
+		// lists its commit, and returns the head as a checkout has it, with its edits
+		objectOf("listingCheckout", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (res ObjectResult[*cacheTestObject], err error) {
+			if _, err := list(ctx, self); err != nil {
+				return res, err
+			}
+			return res, w.srv.Select(ctx, w.srv.Root(), &res, remote, Selector{Field: "checkedOut"})
+		}),
+		// reads the head, and returns its commit
+		objectOf("commitAtHead", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (ObjectResult[*cacheTestObject], error) {
+			_, err := selInt(ctx, remote, Selector{Field: "head"})
+			return self, err
 		}),
 		// say whether their commit has a checkout, and read nothing through it
 		functionOf("hasCheckout", hasCheckout),
@@ -724,6 +793,126 @@ func TestARemoteIsNotAskedForACommitThatReadsSomethingElse(t *testing.T) {
 	require.Equal(t, 2002, other)
 	require.EqualValues(t, 1, w.replayHeads.Load(), "the remote was not asked")
 	require.EqualValues(t, 1, w.clientsOpened.Load(), "nor was a client opened to ask it")
+}
+
+// A function that does something with its commit that no plan makes again is answered in
+// another session all the same, at that commit, while what it read of the world is as it was.
+// A plan of its own keeps nothing but that. At another commit it runs, whatever it reads there.
+func TestAFunctionThatNoPlanMakesAgainAtAnotherCommitIsAnsweredAtItsOwn(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5, "other": 1})
+
+	w.evidence = NewCacheDecision()
+	first, _ := w.valueIn(w.session("a", false), 1, "listingVersion", "t")
+	require.Equal(t, 1053, first)
+	require.Equal(t, ReadUnrecordedNotCachedUnderOwnKey, w.evidence.ReadUnrecorded)
+	require.Equal(t, "CacheTestObject.listing", w.evidence.ReadUnrecordedCall)
+	require.True(t, w.evidence.ReuseRecorded)
+
+	w.evidence = NewCacheDecision()
+	same, res := w.valueIn(w.session("b", false), 1, "listingVersion", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
+	require.Equal(t, 1, w.evidence.ReadStepsChecked)
+	require.EqualValues(t, 1, w.replayHeads.Load())
+	require.EqualValues(t, 1, w.listings.Load(), "the commit is the same")
+
+	other, res := w.valueIn(w.session("c", false), 2, "listingVersion", "t")
+	require.Equal(t, 2053, other)
+	require.False(t, res.HitCache())
+
+	w.head.Store(4)
+	moved, res := w.valueIn(w.session("d", false), 1, "listingVersion", "t")
+	require.Equal(t, 3054, moved)
+	require.False(t, res.HitCache())
+
+	argument, _ := w.valueIn(w.session("e", false), 1, "listingVersion", "another")
+	require.Equal(t, 4054, argument, "a call with another argument is another one")
+	w.head.Store(3)
+	back, res := w.valueIn(w.session("f", false), 1, "listingVersion", "t")
+	require.Equal(t, first, back)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 4, w.fns.Load())
+	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// Such a function has no record where it read something that nothing compares, or listed
+// what it found and was not given, or returned what a plan compares only a part of.
+func TestAFunctionThatNoPlanMakesAgainRunsWhereNothingComparesWhatItRead(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"listingUnchecked", "listingOfWorkspace", "listingCheckout"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			w := newRemoteWorld(t)
+			w.head.Store(3)
+			w.set(1, map[string]int{"a": 5})
+			for i := range 2 {
+				w.evidence = NewCacheDecision()
+				ctx := context.WithValue(w.session(strconv.Itoa(i), false), activeCommit{}, 1)
+				res, err := w.callWith(ctx, 1, field, "t")
+				require.NoError(t, err)
+				require.False(t, res.HitCache())
+				require.NotEmpty(t, w.evidence.ReadUnrecorded)
+				require.False(t, w.evidence.ReuseRecorded)
+			}
+		})
+	}
+}
+
+// What such a function read through a workspace that it found is compared, since its key
+// says nothing of which one that is.
+func TestTheRecordOfOneCallComparesWhatWasReadThroughTheWorkspaceItFound(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.set(1, map[string]int{"a": 5, "x": 7})
+	in := func(session string) context.Context {
+		return context.WithValue(w.session(session, false), activeCommit{}, 1)
+	}
+	first, _ := w.valueIn(in("a"), 1, "listingAndWorkspace", "t")
+	require.Equal(t, 1057, first)
+	reads := w.reads.Load()
+
+	w.evidence = NewCacheDecision()
+	same, res := w.valueIn(in("b"), 1, "listingAndWorkspace", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.Equal(t, 2, w.evidence.ReadStepsChecked, "the workspace, and the file that was read of it")
+	require.Equal(t, reads, w.reads.Load())
+	require.EqualValues(t, 1, w.listings.Load())
+}
+
+// A function that returned its commit, or what holds it, is answered at that commit alone.
+func TestAFunctionThatReturnedItsCommitIsAnsweredAtThatCommit(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+	w.evidence = NewCacheDecision()
+	call := func(session string, commit int) (int, bool) {
+		t.Helper()
+		res, err := w.callWith(w.session(session, false), commit, "commitAtHead", "t")
+		require.NoError(t, err)
+		return res.Unwrap().(*cacheTestObject).Value, res.HitCache()
+	}
+	commit, _ := call("a", 1)
+	require.Equal(t, 1, commit)
+	require.Equal(t, ReadUnrecordedReturnedCommitValue, w.evidence.ReadUnrecorded)
+	require.True(t, w.evidence.ReuseRecorded || w.evidence.CallReads != "")
+	w.evidence = nil
+
+	commit, hit := call("b", 1)
+	require.True(t, hit)
+	require.Equal(t, 1, commit)
+	commit, hit = call("c", 2)
+	require.False(t, hit)
+	require.Equal(t, 2, commit)
+	w.head.Store(4)
+	_, hit = call("d", 1)
+	require.False(t, hit)
+	require.EqualValues(t, 3, w.fns.Load())
 }
 
 // Reads that a function made at once are made again at once, and waited for as long as the

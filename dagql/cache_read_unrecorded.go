@@ -1,9 +1,9 @@
 package dagql
 
-// Why a call of a module function left no record of what it read, as a fixed
-// code that a span reports (CacheDecision.ReadUnrecorded). The detail of each
-// stays in the engine's log: a code names the rule that ended the function's
-// chance of a record, and no value of the call.
+// Why a call of a module function left no record of what it read that answers a call at
+// another commit, as a fixed code that a span reports (CacheDecision.ReadUnrecorded). The
+// detail of each stays in the engine's log: a code names the rule that ended the function's
+// chance of one, and no value of the call.
 const (
 	// ReadUnrecordedHookDeclined: the field's hook said the call can leave no
 	// record (ReadPlanHook.Prepare returned nothing), or has no use for one, as
@@ -112,7 +112,7 @@ const (
 	ReadUnrecordedAdopted = "adopted_entry"
 )
 
-// readUnrecorded is why a call of a module function left no record: a fixed
+// readUnrecorded is why a call of a module function left no such record: a fixed
 // code, the call of the function that ended its chance of a record when a
 // call it made did (Type.field), and, for a function whose collector ended it,
 // the detail that goes to the log. The zero value is a function that has one.
@@ -120,6 +120,9 @@ type readUnrecorded struct {
 	code   string
 	call   string
 	detail string
+	// sameCall is whether the function has a record all the same, which answers no call but
+	// the same one (ReadCollector.narrowed).
+	sameCall bool
 }
 
 // readCallName is the call of a request as the type of its receiver and its

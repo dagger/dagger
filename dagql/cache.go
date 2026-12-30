@@ -4743,8 +4743,8 @@ type ongoingCall struct {
 	// readCollector collects what the calls of the module function this call
 	// runs read, and is nil for any other call.
 	readCollector *ReadCollector
-	// readUnrecorded is why the call has no record of what its function read,
-	// when it has none: from the hook before the function ran, or from the
+	// readUnrecorded is why the call has no record of what its function read that answers a
+	// call at another commit, when it has none: from the hook before the function ran, or from the
 	// collector when it finished (finishReadWork, in the callback's
 	// goroutine, so read after the call completes).
 	readUnrecorded readUnrecorded
@@ -8717,7 +8717,7 @@ func (c *Cache) getOrInitCallInner(
 		c.indexSharedRunLocked(oc, identity)
 	}
 
-	go c.runCall(oc, callDigest, callKey, fn, execOp, execSpan)
+	go c.runCall(oc, callDigest, identity, callKey, fn, execOp, execSpan)
 
 	c.callsMu.Unlock()
 	askMiss()
@@ -8738,6 +8738,7 @@ func (c *Cache) getOrInitCallInner(
 func (c *Cache) runCall(
 	oc *ongoingCall,
 	recipe digest.Digest,
+	identity requestIdentity,
 	callKey string,
 	fn func(context.Context) (AnyResult, error),
 	execOp *wcprof.Op,
@@ -8757,7 +8758,7 @@ func (c *Cache) runCall(
 		if req.ResultCall.SessionBound() {
 			oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
 		} else {
-			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, recipe)
+			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, recipe, identity)
 		}
 	}
 

@@ -98,6 +98,8 @@ func (req *CallRequest) manifest() digest.Digest {
 // commit read, and got. The call is indexed as that record, so a call at a
 // third commit finds it too.
 type readServed struct {
+	// key is what the record is kept by.
+	key readKey
 	// val is what the call is given: the target, or a value of the call's own that is
 	// made from the target's.
 	val     AnyResult
@@ -172,12 +174,12 @@ func (c *Cache) classesOfDigestsLocked(digests []string) []eqClassID {
 	return ids
 }
 
-// readPrefixHeld reports whether any term of the plan has these inputs and
+// readPrefixHeld reports whether any term of the plan has the key's inputs and
 // begins with these answers.
-func (c *Cache) readPrefixHeld(ctx context.Context, base digest.Digest, plan *ReadPlan, nonRev, answers []string) bool {
+func (c *Cache) readPrefixHeld(ctx context.Context, key readKey, plan *ReadPlan, answers []string) bool {
 	hold := c.lookupReadLockGraph(ctx)
 	defer hold.Unlock()
-	return len(c.readTermsForDigestsLocked(base, plan.Digest, nonRev, answers)) > 0
+	return len(c.readTermsForDigestsLocked(key.base, plan.Digest, key.inputs, answers)) > 0
 }
 
 // stripReadPlanScopes returns ctx, the shared work of a call, as the plan of
@@ -305,11 +307,11 @@ func requestOfStep(req, ctx context.Context) context.Context {
 }
 
 // serveFromReads answers the call of oc from the record of a call at another
-// commit, if a plan the base has makes the same reads there and gets the
-// answers of a term whose target the call can be given. It runs in the call's
-// shared work, in place of the callback, and returns what the callback would:
-// the result, and whether there is one. It fails nothing: whatever goes wrong,
-// the callback runs.
+// commit, or of the same call in another session, if a plan kept for either makes
+// the same reads there and gets the answers of a term whose target the call can be
+// given. It runs in the call's shared work, in place of the callback, and returns
+// what the callback would: the result, and whether there is one. It fails nothing:
+// whatever goes wrong, the callback runs.
 func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeResolver) (AnyResult, bool) {
 	rc := oc.readCollector
 	if rc == nil || rc.call == nil || rc.call.Server == nil {
@@ -319,12 +321,21 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 	// What the call's own work declares is that of the target that answers it
 	// (planReplay.claimTerm).
 	ctx := stripReadPlanScopes(oc.sharedWorkCtx)
+	type keptPlan struct {
+		key  readKey
+		slot *readPlanSlot
+	}
+	var plans []keptPlan
 	hold := c.lookupReadLockGraph(ctx)
-	slots := c.readPlansForDigestsLocked(rc.base, rc.nonRev)
+	for _, key := range []readKey{rc.key, rc.sameKey} {
+		for _, slot := range c.readPlansForDigestsLocked(key.base, key.inputs) {
+			plans = append(plans, keptPlan{key: key, slot: slot})
+		}
+	}
 	hold.Unlock()
 	replay := &planReplay{c: c, sessionID: sessionID, call: rc.call}
 	defer replay.close()
-	for _, slot := range slots {
+	for _, kept := range plans {
 		if ctx.Err() != nil || replay.isOver() {
 			return nil, false
 		}
@@ -339,11 +350,11 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 		// Only the plan that answers the call says what the call read of the world, and
 		// how long what its steps returned stands.
 		var world runFacts
-		answers, results, ok := replay.plan(planCtx, rc, slot.plan, &world, &oc.readStepsChecked, &oc.readStepsByManifest)
+		answers, results, ok := replay.plan(planCtx, rc, kept.key, kept.slot.plan, &world, &oc.readStepsChecked, &oc.readStepsByManifest)
 		if !ok {
 			continue
 		}
-		served, ok := replay.claimTerm(planCtx, oc, resolver, rc, slot, answers, results)
+		served, ok := replay.claimTerm(planCtx, oc, resolver, rc, kept.key, kept.slot, answers, results)
 		if !ok {
 			continue
 		}
@@ -367,10 +378,10 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 //
 // stepsChecked counts the steps made, and byManifest those of them that a manifest digest
 // answered. What the steps read of the world is noted on world.
-func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan, world *runFacts, stepsChecked, byManifest *int) ([]string, []AnyResult, bool) {
+func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, key readKey, plan *ReadPlan, world *runFacts, stepsChecked, byManifest *int) ([]string, []AnyResult, bool) {
 	c := r.c
 	r.ctx = ctx
-	if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, nil) {
+	if !c.readPrefixHeld(ctx, key, plan, nil) {
 		return nil, nil, false
 	}
 	results := make([]AnyResult, len(plan.Steps))
@@ -421,7 +432,7 @@ func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan
 				manifests++
 			}
 		}
-		if compared && !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, answers) {
+		if compared && !c.readPrefixHeld(ctx, key, plan, answers) {
 			return nil, nil, false
 		}
 		*byManifest += manifests
@@ -787,10 +798,10 @@ func (r *planReplay) literal(ctx context.Context, lit *ResultCallLiteral) (*Resu
 // copy more, and then the newest, and a target that fails to be given leaves the
 // next. The call's session owns the target before the graph lock is let go, as
 // it does for a hit, and the call expires when the target or the term does.
-func (r *planReplay) claimTerm(ctx context.Context, oc *ongoingCall, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string, results []AnyResult) (*readServed, bool) {
+func (r *planReplay) claimTerm(ctx context.Context, oc *ongoingCall, resolver TypeResolver, rc *ReadCollector, key readKey, slot *readPlanSlot, answers []string, results []AnyResult) (*readServed, bool) {
 	c := r.c
 	hold := c.lookupReadLockGraph(ctx)
-	terms := c.readTermsForDigestsLocked(rc.base, slot.plan.Digest, rc.nonRev, answers)
+	terms := c.readTermsForDigestsLocked(key.base, slot.plan.Digest, key.inputs, answers)
 	// the target indexed last is the one the cache has had the longest use of
 	slices.SortFunc(terms, func(a, b *ReadTerm) int { return cmp.Compare(b.id, a.id) })
 	madeFor := hashOfCall(rc.request)
@@ -810,7 +821,7 @@ func (r *planReplay) claimTerm(ctx context.Context, oc *ongoingCall, resolver Ty
 			break
 		}
 		if served, ok := r.claimTarget(ctx, oc, resolver, rc, slot, claim, results); ok {
-			served.plan, served.answers = slot.plan, answers
+			served.key, served.plan, served.answers = key, slot.plan, answers
 			if claim.rebuild != nil {
 				served.ret = *claim.rebuild
 			}

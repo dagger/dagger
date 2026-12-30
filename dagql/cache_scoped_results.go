@@ -138,8 +138,7 @@ func (req *CallRequest) keyedToSessionAlone() bool {
 // nothing of the result, by the record of what the run read, or of what the call that
 // answered it had read.
 func (oc *ongoingCall) findable() bool {
-	return !oc.scoped || oc.readServed != nil ||
-		oc.readCollector != nil && oc.readUnrecorded == (readUnrecorded{})
+	return !oc.scoped || oc.readServed != nil || oc.hasReadRecord()
 }
 
 // claimScopedAnswer gives the session of the run its claim on the run's result, and

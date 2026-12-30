@@ -94,8 +94,8 @@ func TestAFunctionThatReadTheWorkspaceLockHasOneStepThatReadsIt(t *testing.T) {
 }
 
 // A function that read the lock where nothing can tell it apart has no record.
-// What it read that the plan cannot check, and what ends the function's chance
-// of a record, outranks the step: the lock is not even asked for.
+// One that did what no plan makes again at another commit has one that answers the same
+// call alone, which reads the lock again: the call's key doesn't say which it is.
 func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *testing.T) {
 	t.Parallel()
 	identity := func(lock string) func(context.Context) (string, error) {
@@ -111,6 +111,7 @@ func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *test
 		pinCaller bool
 		code      string
 		asked     int32
+		same      bool
 	}{
 		{
 			name:  "a hook that has no way to tell it",
@@ -134,21 +135,24 @@ func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *test
 			identity: identity(digest.FromString("lock").String()),
 			also:     []func(context.Context){MarkUncheckableRead},
 			code:     ReadUnrecordedUncheckableRead,
-			asked:    0,
+			asked:    1,
+			same:     true,
 		},
 		{
 			name:     "a lock read by what also reads the commit from outside its inputs",
 			identity: identity(digest.FromString("lock").String()),
 			also:     []func(context.Context){MarkAmbientRevision},
 			code:     ReadUnrecordedAmbientRevision,
-			asked:    0,
+			asked:    1,
+			same:     true,
 		},
 		{
 			name:      "a lock read by a field that runs module functions",
 			identity:  identity(digest.FromString("lock").String()),
 			pinCaller: true,
 			code:      ReadUnrecordedPinCaller,
-			asked:     0,
+			asked:     1,
+			same:      true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,7 +180,8 @@ func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *test
 			})
 
 			plans, _ := h.plans(hook.base)
-			require.Empty(t, plans, "the function has no record")
+			require.Empty(t, plans, "the function has no record that answers a call at another commit")
+			require.Equal(t, tc.same, decided.ReuseRecorded, "whether it has one for the same call")
 			require.Equal(t, CacheOutcomeExecuted, decided.Outcome)
 			require.Equal(t, tc.code, decided.ReadUnrecorded)
 			require.Equal(t, "lookup", decided.ReadUnrecordedCall)

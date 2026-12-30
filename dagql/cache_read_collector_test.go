@@ -732,7 +732,8 @@ func TestWhatTheCallsInsideAResolverReadReachesTheFunction(t *testing.T) {
 
 // A call that fails to be planned never reaches the cache, so the function's
 // collector does not see it, and nothing says what it would have read: the
-// function has no record. With no function collecting there is nothing to tell.
+// function has no record that answers a call at another commit. With no function
+// collecting there is nothing to tell.
 func TestACallThatFailsToBePlannedPinsTheFunction(t *testing.T) {
 	t.Parallel()
 	ctx := cacheTestContext(t.Context())
@@ -763,9 +764,9 @@ func TestACallThatFailsToBePlannedPinsTheFunction(t *testing.T) {
 		rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, "", &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, nil, nil, nil)
 		var out Int
 		require.ErrorIs(t, srv.Select(ContextWithReadCollector(ctx, rc), obj, &out, Selector{Field: field}), fail)
-		require.NotEmpty(t, rc.pinned, field)
-		require.Equal(t, ReadUnrecordedPlanFailed, rc.pinnedCode, field)
-		require.Equal(t, "CacheTestObject."+field, rc.pinnedCall, "the call that failed is the one named")
+		require.Equal(t, ReadUnrecordedPlanFailed, rc.narrowed.code, field)
+		require.Equal(t, "CacheTestObject."+field, rc.narrowed.call, "the call that failed is the one named")
+		require.Empty(t, rc.pinned, "%s: it read nothing of the world", field)
 	}
 
 	var out Int
@@ -2016,7 +2017,7 @@ func TestAValueIsTheAnswerOfAReadByWhatItIs(t *testing.T) {
 
 // What the hooks of a call read of the commit, when a function is collecting,
 // is the call's own read: a selection through a server marks its request, and
-// a function that selects such a field has no record.
+// a function that selects such a field has no record that answers a call at another commit.
 func TestWhatTheHooksOfASelectionReadIsItsOwn(t *testing.T) {
 	t.Parallel()
 	ctx := cacheTestContext(t.Context())
@@ -2045,11 +2046,11 @@ func TestWhatTheHooksOfASelectionReadIsItsOwn(t *testing.T) {
 		require.NoError(t, srv.Select(ContextWithReadCollector(ctx, rc), srv.Root(), &out, Selector{Field: field}))
 		return rc
 	}
-	require.Empty(t, collecting("quiet").pinned)
+	require.Empty(t, collecting("quiet").narrowed)
 	ambient := collecting("ambient")
-	require.NotEmpty(t, ambient.pinned)
-	require.Equal(t, ReadUnrecordedAmbientRevision, ambient.pinnedCode)
-	require.Equal(t, "Query.ambient", ambient.pinnedCall, "the call that read the commit is the one named")
+	require.Equal(t, ReadUnrecordedAmbientRevision, ambient.narrowed.code)
+	require.Equal(t, "Query.ambient", ambient.narrowed.call, "the call that read the commit is the one named")
+	require.Empty(t, ambient.pinned)
 
 	// with no function collecting, nothing is marked: there is no call to mark
 	var out Int
@@ -2423,12 +2424,12 @@ func TestTheIDOfAnObjectIsAHandleThroughWhichItsRecipeIsNone(t *testing.T) {
 			var id AnyID
 			require.NoError(t, srv.Select(ContextWithReadCollector(tc.ctx, rc), obj, &id, Selector{Field: "id", Args: tc.args}))
 			require.Empty(t, rc.steps, "the call is no step")
+			require.Empty(t, rc.pinned)
 			if tc.pins {
-				require.NotEmpty(t, rc.pinned)
-				require.Equal(t, ReadUnrecordedRecipeID, rc.pinnedCode)
-				require.Equal(t, "CacheTestObject.id", rc.pinnedCall)
+				require.Equal(t, ReadUnrecordedRecipeID, rc.narrowed.code)
+				require.Equal(t, "CacheTestObject.id", rc.narrowed.call)
 			} else {
-				require.Empty(t, rc.pinned, "its handle names the result it is the ID of, which the plan takes from its place")
+				require.Empty(t, rc.narrowed, "its handle names the result it is the ID of, which the plan takes from its place")
 			}
 		})
 	}

@@ -970,7 +970,8 @@ const (
 	// none was: a
 	// fixed code, such as "uncheckable_read" or "hook_declined", for the rule
 	// that ended the function's chance of one. Without a record no call of
-	// the function at another commit is answered from this one. The detail
+	// the function at another commit is answered from this one, though the same call can be
+	// (CacheReuseRecordedAttr). The detail
 	// of the reason stays in the engine's log, and no value of the call is
 	// reported. CacheReadUnrecordedCallAttr is the call that ended the chance
 	// ("Query.currentWorkspace"), absent when the function's own result or the
