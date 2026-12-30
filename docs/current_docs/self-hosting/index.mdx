@@ -314,4 +314,4 @@ The values are not part of the cache key: a change to a value does not run a con
 
 `GOPRIVATE` also tells Go not to use the proxy for the modules that it matches. Go then downloads them from their Git repositories. If your proxy serves these modules, also set `_DAGGER_ENGINE_SYSTEMENV_GONOPROXY=none`.
 
-Some modules set `GOPROXY` themselves. The engine does not change it for them. This includes the Go modules that `dagger.io/sdk/go` generates to build with `dagger/go`. For these modules, set `daggerGo = false` in the settings of the module's scope in `dagger.toml`, and then run `dagger generate`.
+Some modules set `GOPROXY` themselves. The engine does not change it for them. This includes the Go modules that build with `dagger/go` v0.7.1 or earlier, which `dagger.io/sdk/go` v1.16.0 and earlier generate. To make these modules use the engine's value, update `dagger.io/sdk/go` to a later version, and then run `dagger generate`.

@@ -8,4 +8,4 @@ dagger = "v1.0.0"
 [imports.Dagger.modules]
 
 [imports.Dagger.modules.go]
-source = "github.com/dagger/go@f69d10fa111c67caf715581f36918ccf72bb0dc0"
+source = "github.com/dagger/go@04881e0622eb7be2dc08e40c1e5112f8a1ea18a1"

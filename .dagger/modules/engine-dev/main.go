@@ -159,6 +159,7 @@ type EngineDev struct {
 	ServiceBindings []serviceBinding // +private
 
 	ImageEntries       bool           // +private
+	LegacyEntries      bool           // +private
 	ClientDockerConfig *dagger.Secret // +private
 
 	GoSDK     *dagger.Directory // +private
@@ -228,6 +229,22 @@ func (dev *EngineDev) WithImageEntries() *EngineDev {
 	dev.ImageEntries = true
 	return dev
 }
+
+// withReleaseEntries is WithImageEntries with the entries only a release's
+// images ship: the builds of legacyDaggerGo too, which the images of tests and
+// development don't need and take longer to make.
+func (dev *EngineDev) withReleaseEntries() *EngineDev {
+	release := *dev
+	release.ImageEntries, release.LegacyEntries = true, true
+	return &release
+}
+
+// legacyDaggerGo is dagger/go v0.6.1, which go-sdk v1.11.0 to v1.16.0 write
+// into the modules they generate, where it stays until a module is generated
+// again. A release's image ships its builds beside those of the dagger/go it
+// builds with, which match none of them, so that the first call of such a
+// module doesn't build what it needs from nothing.
+const legacyDaggerGo = "github.com/dagger/go@f69d10fa111c67caf715581f36918ccf72bb0dc0"
 
 // Build the engine container
 func (dev *EngineDev) Container(
@@ -478,6 +495,9 @@ func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client 
 		WithMountedDirectory("/seed", seed).
 		WithMountedDirectory("/seed-go-sdk", seedGoSDK).
 		WithMountedDirectory("/builtin-go-sdk", dev.Source.Directory("sdk/go/runtime"))
+	if dev.LegacyEntries {
+		exporter = append(exporter, "-legacy-dagger-go", legacyDaggerGo)
+	}
 	return client, append(exporter,
 		"-seed", "/seed",
 		"-entrypoint-seed", "/seed-go-sdk",
@@ -1019,7 +1039,7 @@ func (dev *EngineDev) ReleaseDryRun(ctx context.Context) error {
 			// FIXME: why not from HEAD like the client libraries?
 			stamped := *dev
 			stamped.VCSCommit, stamped.VCSDirty = dryRunCommit, false
-			results, err := stamped.WithImageEntries().buildTargets(ctx, []string{"main"})
+			results, err := stamped.withReleaseEntries().buildTargets(ctx, []string{"main"})
 			if err != nil {
 				return err
 			}
@@ -1085,7 +1105,7 @@ func (dev *EngineDev) Publish(
 	registryPassword *dagger.Secret,
 ) error {
 	// The released image ships its entries.
-	targetResults, err := dev.WithImageEntries().buildTargets(ctx, tag)
+	targetResults, err := dev.withReleaseEntries().buildTargets(ctx, tag)
 	if err != nil {
 		return err
 	}
