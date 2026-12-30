@@ -428,26 +428,7 @@ func (c *Cache) replayWorkspaceLock(ctx context.Context, call *ReadPlanCall) (st
 // is served (ReadMetadata.ClientEffect), which the plan compares in place of
 // the result.
 func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResult, takes bool) (_ AnyResult, _ bool, _ string, rerr error) {
-	if step.Kind != ReadStepCall || step.Nth != 0 {
-		return nil, false, "", errors.New("not a call that can be made again")
-	}
-	receiver, err := r.ref(ctx, step.Receiver, results)
-	if err != nil {
-		return nil, false, "", fmt.Errorf("receiver: %w", err)
-	}
-	object, ok := receiver.(AnyObjectResult)
-	if !ok {
-		return nil, false, "", fmt.Errorf("receiver is a %T, not an object", receiver)
-	}
-	frame := &ResultCall{Kind: ResultCallKindField, Field: step.Field, View: step.View}
-	for _, arg := range step.Args {
-		lit, err := r.arg(ctx, arg.Value, results)
-		if err != nil {
-			return nil, false, "", fmt.Errorf("argument %q: %w", arg.Name, err)
-		}
-		frame.Args = append(frame.Args, &ResultCallArg{Name: arg.Name, Value: lit})
-	}
-	sel, err := selectorFromLoadedCall(ctx, frame, object, nil, nil)
+	object, sel, err := r.selection(ctx, step, results)
 	if err != nil {
 		return nil, false, "", err
 	}
@@ -515,6 +496,31 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 	}
 	res, err := object.Select(ctx, srv, sel)
 	return res, takes && !meta.StaticImplementationField, "", err
+}
+
+// selection is the object that a step's call is made on, and the selector of the call.
+func (r *planReplay) selection(ctx context.Context, step ReadStep, results []AnyResult) (AnyObjectResult, Selector, error) {
+	if step.Kind != ReadStepCall || step.Nth != 0 {
+		return nil, Selector{}, errors.New("not a call that can be made again")
+	}
+	receiver, err := r.ref(ctx, step.Receiver, results)
+	if err != nil {
+		return nil, Selector{}, fmt.Errorf("receiver: %w", err)
+	}
+	object, ok := receiver.(AnyObjectResult)
+	if !ok {
+		return nil, Selector{}, fmt.Errorf("receiver is a %T, not an object", receiver)
+	}
+	frame := &ResultCall{Kind: ResultCallKindField, Field: step.Field, View: step.View}
+	for _, arg := range step.Args {
+		lit, err := r.arg(ctx, arg.Value, results)
+		if err != nil {
+			return nil, Selector{}, fmt.Errorf("argument %q: %w", arg.Name, err)
+		}
+		frame.Args = append(frame.Args, &ResultCallArg{Name: arg.Name, Value: lit})
+	}
+	sel, err := selectorFromLoadedCall(ctx, frame, object, nil, nil)
+	return object, sel, err
 }
 
 // takesTainted is whether the step takes a slot of the call or the result of
