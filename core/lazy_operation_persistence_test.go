@@ -257,7 +257,7 @@ func TestLazyOperationCodecs(t *testing.T) {
 	}
 	t.Run("HTTP scalars", func(t *testing.T) {
 		for i, checksum := range []dagql.Optional[dagql.String]{{}, {Valid: true}, {Valid: true, Value: dagql.String("sha256:" + strings.Repeat("b", 64))}} {
-			original := &FileHTTPResolveLazy{LazyState: NewLazyState(), URL: "https://origin/data", Filename: "a/../data", Permissions: 0, Checksum: checksum, BodyDigest: digest.FromString("body")}
+			original := &FileHTTPResolveLazy{LazyState: NewLazyState(), URL: "https://origin/data", Filename: "a/../data", Permissions: 0, Checksum: checksum, BodyDigest: digest.FromString("body"), LastModified: "Wed, 21 Oct 2015 07:28:00 GMT"}
 			kind, raw, err := encodePersistedFileLazy(f.ctx, enc, original)
 			require.NoError(t, err)
 			require.Equal(t, "httpResolve", kind)
@@ -266,6 +266,7 @@ func TestLazyOperationCodecs(t *testing.T) {
 			got := decoded.(*FileHTTPResolveLazy)
 			require.Equal(t, original.Checksum, got.Checksum)
 			require.Equal(t, original.BodyDigest, got.BodyDigest)
+			require.Equal(t, original.LastModified, got.LastModified)
 			require.Equal(t, original.Filename, got.Filename)
 			require.Zero(t, got.Permissions)
 			for _, ready := range []bool{false, true} {

@@ -70,13 +70,17 @@ func (*World) Head(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	return commit + " " + rand.Text(), err
 }
 
-// Page is the file at a URL, which there may be none of.
-func (*World) Page(ctx context.Context, url string) string {
-	contents, err := dag.HTTP(url).Contents(ctx)
-	if err != nil {
-		contents = "missing"
+// Page is the file at a URL, which there may be none of, and its time as image tells it.
+func (*World) Page(ctx context.Context, url, image string) (string, error) {
+	page := dag.HTTP(url)
+	if _, err := page.Sync(ctx); err != nil {
+		return "missing " + rand.Text(), nil
 	}
-	return contents + " " + rand.Text()
+	contents, err := dag.Container().From(image).
+		WithMountedFile("/page", page).
+		WithExec([]string{"sh", "-c", "echo $(cat /page)@$(stat -c %Y /page)"}).
+		Stdout(ctx)
+	return strings.TrimSpace(contents) + " " + rand.Text(), err
 }
 
 // Release is that of the image that a tag is at.
@@ -191,8 +195,8 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 }
 
 // A function that reads a URL is answered in a later session while the file there is the
-// one that it read. One that found none runs in every session: nothing says why there was
-// none.
+// one that it read: the contents and the time. One that found none runs in every session:
+// nothing says why there was none. So does one that reads a URL which can hold a token.
 func (ModuleSuite) TestFunctionsFollowAnHTTPFile(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	mod := worldModule(t, c)
@@ -225,11 +229,13 @@ func (ModuleSuite) TestFunctionsFollowAnHTTPFile(ctx context.Context, t *testctx
 		t.Helper()
 		onSite(fmt.Sprintf("echo -n %s > /srv/next && touch -d @%d /srv/next && mv /srv/next /srv/page.txt", contents, at))
 	}
-	call := func(want string) (run string) {
+	image, err := core.NewQuery(c).Container().From(alpineImage).ImageRef(ctx)
+	require.NoError(t, err)
+	callAt := func(url, want string) (run string) {
 		t.Helper()
 		out, err := mod.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"dagger", "call", "page", "--url", url}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
+			WithExec([]string{"dagger", "call", "page", "--url", url, "--image", image}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		read, run, ok := strings.Cut(strings.TrimSpace(out), " ")
@@ -237,21 +243,32 @@ func (ModuleSuite) TestFunctionsFollowAnHTTPFile(ctx context.Context, t *testctx
 		require.Equal(t, want, read)
 		return run
 	}
+	call := func(want string) string {
+		t.Helper()
+		return callAt(url, want)
+	}
 
 	publish("one", 1000000000)
-	one := call("one")
-	require.Equal(t, one, call("one"), "the file is as it was")
+	one := call("one@1000000000")
+	require.Equal(t, one, call("one@1000000000"), "the file is as it was")
 	publish("two", 1000000060)
-	two := call("two")
+	two := call("two@1000000060")
 	require.NotEqual(t, one, two)
-	require.Equal(t, two, call("two"), "the file is as it was")
+	require.Equal(t, two, call("two@1000000060"), "the file is as it was")
 	publish("one", 1000000000)
-	require.Equal(t, one, call("one"), "the file is what the first run read")
+	require.Equal(t, one, call("one@1000000000"), "the file is what the first run read")
+	publish("one", 1000000120)
+	later := call("one@1000000120")
+	require.NotEqual(t, one, later, "the same contents have another time")
+	require.Equal(t, later, call("one@1000000120"), "the file is as it was")
 
 	onSite("rm /srv/page.txt")
 	require.NotEqual(t, call("missing"), call("missing"), "nothing tells that the file is still missing")
 	publish("one", 1000000000)
-	require.Equal(t, one, call("one"), "the file is what the first run read")
+	require.Equal(t, one, call("one@1000000000"), "the file is what the first run read")
+
+	require.NotEqual(t, callAt(url+"?token=1", "one@1000000000"), callAt(url+"?token=1", "one@1000000000"),
+		"the origin is asked by the function alone")
 }
 
 // A function that reads a Git remote is answered in a later session as long as the

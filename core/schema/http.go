@@ -275,7 +275,7 @@ func (s *httpSchema) httpFile(ctx context.Context, _ dagql.ObjectResult[*core.Qu
 		Platform: args.Platform,
 		File:     new(core.LazyAccessor[string, *core.File]),
 		Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.File]),
-		Lazy:     &core.FileHTTPResolveLazy{LazyState: core.NewLazyState(), URL: args.URL, Filename: args.Name, Permissions: args.Permissions, Checksum: args.Checksum, BodyDigest: bodyDigest},
+		Lazy:     &core.FileHTTPResolveLazy{LazyState: core.NewLazyState(), URL: args.URL, Filename: args.Name, Permissions: args.Permissions, Checksum: args.Checksum, BodyDigest: bodyDigest, LastModified: args.LastModified},
 	}
 	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, file)
 	if err != nil {

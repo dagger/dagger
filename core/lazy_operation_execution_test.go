@@ -214,6 +214,56 @@ func TestHTTPLazyOperationEvaluate(t *testing.T) {
 	})
 }
 
+// An origin can send the same bytes later with another time. Each file that is made of them
+// has the one that it was named by, whether the bytes are stored here or fetched again.
+func TestHTTPFileHasTheTimeThatItIsNamedBy(t *testing.T) {
+	ctx, _, cache, srv, _ := executionFixture(t)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	var modified atomic.Value
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if at := modified.Load().(time.Time); !at.IsZero() {
+			w.Header().Set("Last-Modified", at.UTC().Format(http.TimeFormat))
+		}
+		fmt.Fprint(w, "saved")
+	}))
+	defer origin.Close()
+	var state dagql.ObjectResult[*HTTPState]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &state, dagql.Selector{Field: "_httpState", Args: []dagql.NamedInput{{Name: "url", Value: dagql.String(origin.URL)}}}))
+
+	epoch, first, second := time.Unix(0, 0), time.Unix(1000000000, 0), time.Unix(1000000120, 0)
+	named := map[time.Time]string{}
+	for _, at := range []time.Time{first, second, {}} {
+		modified.Store(at)
+		fetched, err := state.Self().Resolve(ctx, query, dagql.Optional[dagql.String]{}, 0644, "data")
+		require.NoError(t, err)
+		_, info := producedFileContents(t, fetched.File)
+		if at.IsZero() {
+			require.Empty(t, fetched.LastModified)
+			at = epoch
+		}
+		require.True(t, at.Equal(info.ModTime()), "%s, not %s", at, info.ModTime())
+		named[at] = fetched.LastModified
+		require.NoError(t, fetched.File.OnRelease(ctx))
+	}
+	require.NoError(t, cache.SyncResultSnapshotOwnerLeases(ctx, state))
+
+	check := func(url string) {
+		t.Helper()
+		for at, lastModified := range named {
+			file := freshLazyOperationFile()
+			operation := decodedHTTPLazyOperation(t, ctx, &FileHTTPResolveLazy{URL: url, Filename: "data", Permissions: 0644, BodyDigest: digest.FromString("saved"), LastModified: lastModified})
+			require.NoError(t, operation.Evaluate(ctx, file))
+			_, info := producedFileContents(t, file)
+			require.True(t, at.Equal(info.ModTime()), "%s, not %s", at, info.ModTime())
+			require.NoError(t, file.OnRelease(ctx))
+		}
+	}
+	check(origin.URL)
+	modified.Store(time.Unix(1000000240, 0))
+	check(origin.URL + "/not-stored")
+}
+
 func TestHTTPLazyOperationWriter(t *testing.T) {
 	ctx := executionContext(t)
 	query, err := CurrentQuery(ctx)
@@ -231,7 +281,7 @@ func TestHTTPLazyOperationWriter(t *testing.T) {
 				defer state.OnRelease(ctx)
 				eager, eagerErr := state.Resolve(ctx, query, dagql.Optional[dagql.String]{}, mode, name)
 				output := freshLazyOperationFile()
-				operation := decodedHTTPLazyOperation(t, ctx, &FileHTTPResolveLazy{URL: origin.URL, Filename: name, Permissions: mode, BodyDigest: digest.FromString("saved")})
+				operation := decodedHTTPLazyOperation(t, ctx, &FileHTTPResolveLazy{URL: origin.URL, Filename: name, Permissions: mode, BodyDigest: digest.FromString("saved"), LastModified: modified})
 				restoreErr := operation.Evaluate(ctx, output)
 				if name == "sub/data.txt" {
 					require.Error(t, eagerErr)

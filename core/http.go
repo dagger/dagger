@@ -63,6 +63,15 @@ type FetchHTTPRequestOpts struct {
 	ServiceHost bool
 }
 
+// httpFileTime is the time of a file that is named by the Last-Modified of a response: that
+// one, or the Unix epoch where there was none, or none that says a time.
+func httpFileTime(lastModified string) time.Time {
+	if parsed, err := http.ParseTime(lastModified); err == nil {
+		return parsed
+	}
+	return time.Unix(0, 0)
+}
+
 type HTTPFetchResult struct {
 	File          *File
 	ContentDigest digest.Digest
@@ -399,7 +408,6 @@ func writeHTTPStateSnapshot(
 	}()
 
 	h := sha256.New()
-	lastModified := resp.Header.Get("Last-Modified")
 	err = MountRef(ctx, bkref, func(out string, _ *mount.Mount) error {
 		dest := filepath.Join(out, httpStateCanonicalPath)
 		f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(httpStateCanonicalPermissions))
@@ -413,13 +421,9 @@ func writeHTTPStateSnapshot(
 		if err := f.Close(); err != nil {
 			return err
 		}
-
-		timestamp := time.Unix(0, 0)
-		if lastModified != "" {
-			if parsed, err := http.ParseTime(lastModified); err == nil {
-				timestamp = parsed
-			}
-		}
+		// Responses with other times can have these bytes: each file made of them has its
+		// own (httpFileFromSnapshot).
+		timestamp := httpFileTime("")
 		return os.Chtimes(dest, timestamp, timestamp)
 	})
 	if err != nil {
@@ -431,7 +435,7 @@ func writeHTTPStateSnapshot(
 		return nil, "", "", "", err
 	}
 	bkref = nil
-	return snap, digest.NewDigest(digest.SHA256, h), lastModified, etagValue(resp.Header.Get("ETag")), nil
+	return snap, digest.NewDigest(digest.SHA256, h), resp.Header.Get("Last-Modified"), etagValue(resp.Header.Get("ETag")), nil
 }
 
 func (state *HTTPState) fileResult(
@@ -443,7 +447,7 @@ func (state *HTTPState) fileResult(
 	if state.snapshot == nil {
 		return nil, fmt.Errorf("http state %q has no snapshot", state.URL)
 	}
-	file, err := httpFileFromSnapshot(ctx, query, state.snapshot, name, permissions, query.Platform())
+	file, err := httpFileFromSnapshot(ctx, query, state.snapshot, name, permissions, state.LastModified, query.Platform())
 	if err != nil {
 		return nil, err
 	}
@@ -451,8 +455,8 @@ func (state *HTTPState) fileResult(
 }
 
 // httpFileFromSnapshot derives a named output while the caller owns snapshot.
-// It preserves the canonical file's timestamp and applies the selected mode.
-func httpFileFromSnapshot(ctx context.Context, query *Query, snapshot bkcache.ImmutableRef, name string, permissions int, platform Platform) (_ *File, rerr error) {
+// It applies the selected mode, and the time that lastModified says.
+func httpFileFromSnapshot(ctx context.Context, query *Query, snapshot bkcache.ImmutableRef, name string, permissions int, lastModified string, platform Platform) (_ *File, rerr error) {
 	newRef, err := query.SnapshotManager().New(
 		ctx,
 		snapshot,
@@ -482,7 +486,8 @@ func httpFileFromSnapshot(ctx context.Context, query *Query, snapshot bkcache.Im
 		if err := os.Chmod(dst, os.FileMode(permissions)); err != nil {
 			return TrimErrPathPrefix(err, root)
 		}
-		return nil
+		timestamp := httpFileTime(lastModified)
+		return TrimErrPathPrefix(os.Chtimes(dst, timestamp, timestamp), root)
 	})
 	if err != nil {
 		return nil, err
@@ -503,10 +508,12 @@ func httpFileFromSnapshot(ctx context.Context, query *Query, snapshot bkcache.Im
 }
 
 func FetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts) (*HTTPFetchResult, error) {
-	return fetchHTTPFile(ctx, query, opts, false)
+	return fetchHTTPFile(ctx, query, opts, nil)
 }
 
-func fetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts, useFileResultLayout bool) (_ *HTTPFetchResult, rerr error) {
+// fetchHTTPFile fetches a file that has the time of its response, or that is made again as
+// the one of recorded, with the time that one was named by.
+func fetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts, recorded *FileHTTPResolveLazy) (_ *HTTPFetchResult, rerr error) {
 	span, ctx := tracing.StartSpan(ctx, "fetching "+opts.URL, telemetry.Encapsulated(), telemetry.Encapsulate())
 	// A service host is inside the engine; its response is not external input.
 	var input *enginetelemetry.WorkloadTransfer
@@ -556,15 +563,19 @@ func fetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts,
 		}
 	}()
 
+	lastModified := resp.Header.Get("Last-Modified")
+	if recorded != nil {
+		lastModified = recorded.LastModified
+	}
 	h := sha256.New()
 	err = MountRef(ctx, bkref, func(out string, _ *mount.Mount) (writeErr error) {
 		defer func() {
-			if useFileResultLayout && writeErr != nil {
+			if recorded != nil && writeErr != nil {
 				writeErr = TrimErrPathPrefix(writeErr, out)
 			}
 		}()
 		dest := filepath.Join(out, opts.Filename)
-		if useFileResultLayout {
+		if recorded != nil {
 			var err error
 			dest, err = RootPathWithoutFinalSymlink(out, opts.Filename)
 			if err != nil {
@@ -583,18 +594,13 @@ func fetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts,
 			return err
 		}
 
-		if useFileResultLayout {
+		if recorded != nil {
 			if err := os.Chmod(dest, os.FileMode(opts.Permissions)); err != nil {
 				return err
 			}
 		}
 
-		timestamp := time.Unix(0, 0)
-		if lastModified := resp.Header.Get("Last-Modified"); lastModified != "" {
-			if parsed, err := http.ParseTime(lastModified); err == nil {
-				timestamp = parsed
-			}
-		}
+		timestamp := httpFileTime(lastModified)
 		return os.Chtimes(dest, timestamp, timestamp)
 	})
 	if err != nil {
@@ -624,7 +630,7 @@ func fetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts,
 	return &HTTPFetchResult{
 		File:          file,
 		ContentDigest: contentDigest,
-		LastModified:  resp.Header.Get("Last-Modified"),
+		LastModified:  lastModified,
 	}, nil
 }
 
@@ -670,6 +676,9 @@ type FileHTTPResolveLazy struct {
 	Permissions int
 	Checksum    dagql.Optional[dagql.String]
 	BodyDigest  digest.Digest
+	// LastModified is that of the response that the file was named by, and says its time. A
+	// later response can have the same body with another.
+	LastModified string
 }
 type persistedFileHTTPResolveLazy struct {
 	URL         string  `json:"url"`
@@ -677,6 +686,8 @@ type persistedFileHTTPResolveLazy struct {
 	Permissions int     `json:"permissions"`
 	Checksum    *string `json:"checksum"`
 	BodyDigest  string  `json:"bodyDigest"`
+	// LastModified is empty for a response that had none.
+	LastModified string `json:"lastModified,omitempty"`
 }
 
 func (p *persistedFileHTTPResolveLazy) validate() error {
@@ -690,7 +701,7 @@ func (p *persistedFileHTTPResolveLazy) validate() error {
 	return nil
 }
 func (lazy *FileHTTPResolveLazy) EncodePersisted(context.Context, *dagql.PersistEncodeContext) (json.RawMessage, error) {
-	p := persistedFileHTTPResolveLazy{URL: lazy.URL, Filename: lazy.Filename, Permissions: lazy.Permissions, BodyDigest: lazy.BodyDigest.String()}
+	p := persistedFileHTTPResolveLazy{URL: lazy.URL, Filename: lazy.Filename, Permissions: lazy.Permissions, BodyDigest: lazy.BodyDigest.String(), LastModified: lazy.LastModified}
 	if lazy.Checksum.Valid {
 		value := string(lazy.Checksum.Value)
 		p.Checksum = &value
@@ -708,7 +719,7 @@ func decodeFileHTTPResolveLazy(payload json.RawMessage) (Lazy[*File], error) {
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
-	lazy := &FileHTTPResolveLazy{LazyState: NewLazyState(), URL: p.URL, Filename: p.Filename, Permissions: p.Permissions, BodyDigest: digest.Digest(p.BodyDigest)}
+	lazy := &FileHTTPResolveLazy{LazyState: NewLazyState(), URL: p.URL, Filename: p.Filename, Permissions: p.Permissions, BodyDigest: digest.Digest(p.BodyDigest), LastModified: p.LastModified}
 	if p.Checksum != nil {
 		lazy.Checksum = dagql.Optional[dagql.String]{Valid: true, Value: dagql.String(*p.Checksum)}
 	}
@@ -815,14 +826,14 @@ func (lazy *FileHTTPResolveLazy) Evaluate(ctx context.Context, file *File) error
 				defer func() {
 					rerr = errors.Join(rerr, canonical.Release(context.WithoutCancel(ctx)))
 				}()
-				candidate, rerr = httpFileFromSnapshot(ctx, query, canonical, lazy.Filename, lazy.Permissions, file.Platform)
+				candidate, rerr = httpFileFromSnapshot(ctx, query, canonical, lazy.Filename, lazy.Permissions, lazy.LastModified, file.Platform)
 				return rerr
 			}()
 			if err != nil {
 				return err
 			}
 		} else {
-			fetched, err := fetchHTTPFile(ctx, query, FetchHTTPRequestOpts{URL: lazy.URL, Filename: lazy.Filename, Permissions: lazy.Permissions, Checksum: lazy.Checksum}, true)
+			fetched, err := fetchHTTPFile(ctx, query, FetchHTTPRequestOpts{URL: lazy.URL, Filename: lazy.Filename, Permissions: lazy.Permissions, Checksum: lazy.Checksum}, lazy)
 			if err != nil {
 				return err
 			}

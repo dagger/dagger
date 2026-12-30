@@ -81,8 +81,10 @@ request that the session makes anyway, and the function's own call shares it if 
 function runs. An origin that sends no validators sends the body again.
 
 A function that reads a URL which can authorize the request, or with an auth header or a
-service host, is answered in its session only. So is one that made do without a file that
-it couldn't get.
+service host, is answered in its session only, and no plan makes such a request again. A
+function that made do without a file that it couldn't get, as after a 404, runs in every
+session. The request that fails keeps no file, so the check of a plan that fails there ends,
+and the function asks the origin once more as it runs.
 
 ### Update logic
 
@@ -114,7 +116,12 @@ When a caller resolves it to a `File`, `HTTPState.fileResult`:
 - creates a new mutable layer on top of the canonical snapshot
 - renames `contents` to the requested filename
 - applies the requested permissions
+- sets the time that the response's `Last-Modified` says
 - commits that as a fresh immutable snapshot
+
+The canonical snapshot has no time of its own, since an origin can send the same bytes later
+with another `Last-Modified`. A `File` that is made from the bytes when something reads it, or
+that is fetched again, has the time that it was named by (`FileHTTPResolveLazy.LastModified`).
 
 So the internal mutable-ish state stays hidden in `HTTPState`, while callers still get ordinary immutable `File` results they can build on top of.
 
