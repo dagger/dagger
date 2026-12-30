@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -46,7 +48,8 @@ func EncodeCallReads(reads []Read) (payload string, packedBytes int, err error) 
 }
 
 // DecodeCallReads is EncodeCallReads's inverse, as far as the records go: they
-// are not checked (CheckReadClasses).
+// are not checked (CheckReadClasses). The first engines that reported what a call
+// read sent one record, and not a list.
 func DecodeCallReads(payload string) ([]Read, error) {
 	packed, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
@@ -59,6 +62,9 @@ func DecodeCallReads(payload string) ([]Read, error) {
 	raw, err := codecs.decoder.DecodeAll(packed, nil)
 	if err != nil {
 		return nil, fmt.Errorf("call reads: %w", err)
+	}
+	if bytes.HasPrefix(raw, []byte("{")) {
+		raw = slices.Concat([]byte("["), raw, []byte("]"))
 	}
 	var reads []Read
 	if err := json.Unmarshal(raw, &reads); err != nil {

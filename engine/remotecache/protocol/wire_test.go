@@ -362,6 +362,20 @@ func TestWireCallReads(t *testing.T) {
 	require.Equal(t, indented(t, raw), indented(t, unpacked), "the records written\n%s", wireChanged)
 }
 
+// The first engines that reported what a call read sent its one record by itself.
+func TestWireCallReadsOfOneRecord(t *testing.T) {
+	t.Parallel()
+	attribute := strings.TrimSpace(string(golden.Get(t, "call-reads-one.txt")))
+	sent, err := unpackCallReads(attribute)
+	require.NoError(t, err)
+	decoded, err := protocol.DecodeCallReads(attribute)
+	require.NoError(t, err)
+	require.Len(t, decoded, 1)
+	got, err := json.Marshal(decoded[0])
+	require.NoError(t, err)
+	require.JSONEq(t, string(sent), string(got))
+}
+
 // unpackCallReads returns the JSON a call-reads attribute holds, read without
 // the protocol's decoder: a zstd frame, base64 encoded.
 func unpackCallReads(attribute string) ([]byte, error) {
