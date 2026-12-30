@@ -951,9 +951,9 @@ narrowed configurations are left out of this comparison.
 
 ### The full suite on the current model
 
-The tla-check module's `expectedOutcome` map has 132 configurations. On tlx
-0.3.3, all of them gave their expected outcome. The runs were on AMD Ryzen 9
-9955HX machines. The configurations in `Quick` ran one at a time with one
+The tla-check module's `expectedOutcome` map has 148 configurations. On tlx
+0.3.3, all 148 gave their expected outcome. The runs were on AMD Ryzen 9 9955HX
+machines. The configurations in `Quick` ran one at a time with one
 worker on 2 shared CPUs, and each of the others had 4 shared CPUs. Shared
 cores make the times rough. A configuration that must fail stops at its first
 violation, so its count is where tlx stopped and can vary from run to run.
@@ -967,145 +967,161 @@ state.
 
 | Configuration | Expected outcome | Distinct states | Wall seconds |
 | --- | --- | ---: | ---: |
-| `snapshot_import` | clean | 478,905 | 11.2 |
-| `snapshot_export` | clean | 2,168,363 | 10.7 |
-| `snapshot_download` | clean | 1,116,045 | 6.5 |
-| `snapshot_download_droppin` | violates `JoinedBlobPresent` | 116 | 0.5 |
+| `snapshot_import` | clean | 478,905 | 11.3 |
+| `snapshot_export` | clean | 2,168,363 | 11.7 |
+| `snapshot_download` | clean | 1,116,045 | 5.8 |
+| `snapshot_download_droppin` | violates `JoinedBlobPresent` | 116 | 0.6 |
 | `snapshot_download_leaveearly` | violates `ApplyHasBytes` | 941 | 0.5 |
 | `snapshot_download_ownretry` | violates `NoOwnRetry` | 469 | 0.4 |
-| `snapshot_download_aheadreuse` | violates `ReuseBeforeBytes` | 44,929 | 1.6 |
-| `snapshot_download_window` | clean | 857,223 | 5.8 |
-| `snapshot_download_window_keepahead` | violates `CleanupComplete` | 72 | 0.4 |
-| `snapshot_apart` | clean | 170,309 | 3.4 |
-| `snapshot_apart_window` | clean | 39,285 | 2.0 |
-| `snapshot_apart_export` | clean | 173,580 | 3.1 |
-| `snapshot_apart_keeplater` | violates `CleanupComplete` | 930 | 0.4 |
-| `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 26,998 | 0.9 |
-| `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 61,572 | 2.1 |
-| `snapshot_prefetch` | clean | 2,708,333 | 18.8 |
-| `snapshot_prefetch_apart` | clean | 8,204,663 | 44.2 |
-| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 703 | 0.6 |
-| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 181,473 | 3.5 |
-| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 230,179 | 4.3 |
+| `snapshot_download_aheadreuse` | violates `ReuseBeforeBytes` | 44,929 | 1.4 |
+| `snapshot_download_window` | clean | 857,223 | 5.1 |
+| `snapshot_download_window_keepahead` | violates `CleanupComplete` | 72 | 0.6 |
+| `snapshot_apart` | clean | 170,309 | 4.0 |
+| `snapshot_apart_window` | clean | 39,285 | 1.8 |
+| `snapshot_apart_export` | clean | 173,580 | 4.0 |
+| `snapshot_apart_keeplater` | violates `CleanupComplete` | 930 | 0.6 |
+| `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 26,998 | 0.8 |
+| `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 61,572 | 1.8 |
+| `snapshot_prefetch` | clean | 2,708,333 | 12.5 |
+| `snapshot_prefetch_apart` | clean | 8,204,663 | 34.8 |
+| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 703 | 0.3 |
+| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 181,473 | 3.1 |
+| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 230,179 | 3.8 |
 | `snapshot_prefetch_await_underlock` | violates `AwaitHoldsNoLock` | 2,239 | 0.3 |
-| `snapshot_prefetch_await_liveness` | clean | 986,375 | 15.4 |
-| `snapshot_prefetch_await_ignoresindex` | violates `AwaitEnds` | 305,391 | 4.8 |
-| `snapshot_prefetch_await_nogiveup` | violates `AwaitEnds` | 312,909 | 4.9 |
-| `release_prune` | clean | 105,300,536 | 804.0 |
-| `liveness` | clean | 10,031 | 2.6 |
-| `liveness_release` | clean | 142,008 | 6.5 |
-| `lazy` | clean | 2,566,479 | 15.9 |
-| `lazy_liveness` | clean | 2,987 | 1.5 |
-| `lazy_stale_cancel` | clean | 11,659 | 0.7 |
-| `lazy_import` | clean | 41,968,232 | 344.0 |
-| `persist` | clean | 16,882,194 | 106.0 |
-| `persist_liveness` | clean | 3,547,629 | 43.6 |
-| `flush_roundtrip` | clean | 147,830 | 4.2 |
-| `orphan_edges` | clean | 708 | 0.8 |
-| `release_claim_race` | clean | 139,536 | 2.7 |
-| `drain_orphan` | clean | 43,709 | 1.7 |
-| `rollback` | clean | 79,141,278 | 405.0 |
-| `rollback_decode` | clean | 142,082,314 | 1,159.0 |
-| `lost_cancel` | clean | 63 | 0.2 |
-| `attach_error` | clean | 12,753 | 1.7 |
-| `attach_error_adoption` | clean | 61,525,457 | 393.0 |
-| `attach_error_restart` | clean | 69,668 | 3.7 |
-| `flush_closure` | clean | 467,382 | 10.6 |
-| `release_inflight` | clean | 139,536 | 9.1 |
-| `drain_nested_call` | clean | 43,709 | 5.3 |
-| `flush_inflight` | clean | 435,536 | 8.5 |
-| `flush_drained` | clean | 124,760 | 3.2 |
-| `lazy_release` | clean | 2,820 | 1.2 |
+| `snapshot_prefetch_await_liveness` | clean | 986,375 | 14.7 |
+| `snapshot_prefetch_await_ignoresindex` | violates `AwaitEnds` | 305,391 | 4.5 |
+| `snapshot_prefetch_await_nogiveup` | violates `AwaitEnds` | 312,909 | 4.5 |
+| `release_prune` | clean | 105,300,536 | 707.0 |
+| `liveness` | clean | 10,031 | 2.1 |
+| `liveness_release` | clean | 142,008 | 6.0 |
+| `lazy` | clean | 2,566,479 | 13.8 |
+| `lazy_liveness` | clean | 2,987 | 0.9 |
+| `lazy_stale_cancel` | clean | 11,659 | 0.5 |
+| `lazy_import` | clean | 41,968,232 | 226.0 |
+| `persist` | clean | 16,882,194 | 76.0 |
+| `persist_liveness` | clean | 3,547,629 | 41.7 |
+| `flush_roundtrip` | clean | 147,830 | 3.6 |
+| `orphan_edges` | clean | 708 | 0.2 |
+| `release_claim_race` | clean | 139,536 | 2.6 |
+| `drain_orphan` | clean | 43,709 | 1.4 |
+| `rollback` | clean | 79,141,278 | 315.0 |
+| `rollback_decode` | clean | 142,082,314 | 613.0 |
+| `lost_cancel` | clean | 63 | 0.1 |
+| `attach_error` | clean | 12,753 | 1.6 |
+| `attach_error_adoption` | clean | 61,525,457 | 283.0 |
+| `attach_error_restart` | clean | 69,668 | 2.0 |
+| `flush_closure` | clean | 467,382 | 8.9 |
+| `release_inflight` | clean | 139,536 | 8.3 |
+| `drain_nested_call` | clean | 43,709 | 5.1 |
+| `flush_inflight` | clean | 435,536 | 6.9 |
+| `flush_drained` | clean | 124,760 | 2.7 |
+| `lazy_release` | clean | 2,820 | 0.9 |
 | `release_wait` | clean | 708 | 0.2 |
-| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 176 | 0.6 |
-| `lazy_parts` | clean | 1,545,963 | 13.1 |
-| `lazy_parts_prereq` | clean | 3,319,371 | 22.7 |
-| `lazy_parts_liveness` | clean | 60,059 | 11.4 |
-| `lazy_parts_delegate` | clean | 15,498,167 | 172.0 |
-| `lazy_parts_release` | clean | 353,648 | 13.9 |
-| `container_part_restart` | clean | 49,792,174 | 429.0 |
-| `container_sweep_restart` | clean | 968,467 | 24.6 |
-| `container_joint_restore` | clean | 14,422,154 | 159.0 |
-| `decode_cancel` | clean | 3,260,977 | 14.4 |
-| `decode_cancel_liveness` | clean | 3,260,977 | 41.1 |
-| `resources` | clean | 65,042,726 | 662.0 |
-| `resources_restart` | clean | 62,604,726 | 312.0 |
-| `resources_latedep` | clean | 9,182,662 | 38.2 |
-| `resources_requirement_growth` | clean | 15,790,553 | 108.0 |
-| `resources_latedep_recheck` | clean | 84,942,329 | 555.0 |
-| `resources_latedep_cascade` | clean | 25,388,858 | 140.0 |
-| `attach_release_reader` | clean | 76,612,986 | 164.0 |
-| `recipe_adopt` | clean | 6,669,040 | 37.2 |
-| `recipe_adopt_filter` | clean | 378,979 | 7.7 |
-| `recipe_adopt_liveness` | clean | 74,833 | 7.5 |
-| `recipe_expiry` | clean | 26,440,952 | 183.0 |
-| `recipe_expiry_deps` | clean | 1,313,829 | 9.4 |
-| `recipe_expiry_restart` | clean | 226,362 | 3.9 |
-| `recipe_merge` | clean | 4,352,370 | 96.0 |
-| `recipe_merge_taught` | clean | 6,213,742 | 104.0 |
-| `shared_claims` | clean | 7,865,862 | 56.2 |
-| `shared_claims_prune` | clean | 16,253,577 | 90.0 |
-| `shared_claims_resources` | clean | 94,645,089 | 645.0 |
-| `shared_claims_stale_edge` | violates `OwnershipExact` | 5,892 | 0.9 |
-| `shared_claims_prune_stale_edge` | violates `OwnershipExact` | 10,137 | 1.2 |
-| `persist_decline_live` | clean | 14,899,960 | 128.0 |
-| `persist_decline_expiry` | clean | 28,311,680 | 238.0 |
-| `persist_decline_restart` | clean | 499,899 | 10.1 |
-| `persist_decline_hitguard` | violates `DeclinedNeverPersisted` | 20,170 | 0.8 |
-| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 469,797 | 2.9 |
-| `persist_decline_retire` | violates `DeclinedNeverPersisted` | 450,079 | 2.7 |
-| `persist_decline_flush` | violates `DeclinedNeverPersisted` | 59,122 | 1.2 |
-| `shared_runs` | clean | 77,295 | 3.2 |
-| `shared_runs_fail` | clean | 136,543 | 6.1 |
-| `shared_runs_bind` | clean | 429,543 | 12.9 |
-| `shared_runs_expire` | clean | 248,543 | 12.4 |
-| `shared_runs_hit` | clean | 4,177,638 | 34.2 |
-| `shared_runs_attach` | clean | 623,289 | 7.1 |
-| `shared_runs_borrow` | clean | 571,457 | 16.5 |
-| `shared_runs_release` | clean | 2,640,344 | 18.5 |
-| `shared_runs_live` | clean | 18,819 | 4.4 |
-| `shared_runs_live_release` | clean | 343,280 | 16.0 |
-| `shared_runs_closing` | clean | 3,239,299 | 22.2 |
-| `shared_runs_closing_live` | clean | 418,637 | 24.4 |
-| `shared_runs_closing_joins` | violates `NoJoinOnClosingRun` | 2,342 | 1.9 |
-| `probe_shared_runs_closing_served` | violates `ProbeNoServedWhileClosing` | 379,839 | 8.7 |
-| `probe_shared_runs_closing_own_run` | violates `ProbeNoOwnRunAfterClosingFail` | 926,733 | 19.4 |
-| `shared_runs_decide_under_producer` | violates `ReturnedOwned` | 37,735 | 2.0 |
-| `shared_runs_takes_failure` | violates `ForeignFailureIsOwn` | 1,643 | 0.7 |
+| `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 176 | 0.3 |
+| `lazy_parts` | clean | 1,545,963 | 12.4 |
+| `lazy_parts_prereq` | clean | 3,319,371 | 22.4 |
+| `lazy_parts_liveness` | clean | 60,059 | 7.3 |
+| `lazy_parts_delegate` | clean | 15,498,167 | 113.0 |
+| `lazy_parts_release` | clean | 353,648 | 15.4 |
+| `container_part_restart` | clean | 49,792,174 | 416.0 |
+| `container_sweep_restart` | clean | 968,467 | 29.9 |
+| `container_joint_restore` | clean | 14,422,154 | 127.0 |
+| `decode_cancel` | clean | 3,260,977 | 13.3 |
+| `decode_cancel_liveness` | clean | 3,260,977 | 37.2 |
+| `resources` | clean | 65,042,726 | 416.0 |
+| `resources_restart` | clean | 62,604,726 | 288.0 |
+| `resources_latedep` | clean | 9,182,662 | 36.5 |
+| `resources_requirement_growth` | clean | 15,790,553 | 97.0 |
+| `resources_latedep_recheck` | clean | 84,942,329 | 553.0 |
+| `resources_latedep_cascade` | clean | 25,388,858 | 129.0 |
+| `attach_release_reader` | clean | 76,612,986 | 116.0 |
+| `recipe_adopt` | clean | 6,669,040 | 33.3 |
+| `recipe_adopt_filter` | clean | 378,979 | 6.4 |
+| `recipe_adopt_liveness` | clean | 74,833 | 5.1 |
+| `recipe_expiry` | clean | 26,440,952 | 156.0 |
+| `recipe_expiry_deps` | clean | 1,313,829 | 8.2 |
+| `recipe_expiry_restart` | clean | 226,362 | 3.7 |
+| `recipe_merge` | clean | 4,352,370 | 77.0 |
+| `recipe_merge_taught` | clean | 6,213,742 | 83.0 |
+| `shared_claims` | clean | 7,865,862 | 44.8 |
+| `shared_claims_prune` | clean | 16,253,577 | 89.0 |
+| `shared_claims_resources` | clean | 94,645,089 | 524.0 |
+| `shared_claims_stale_edge` | violates `OwnershipExact` | 5,892 | 0.6 |
+| `shared_claims_prune_stale_edge` | violates `OwnershipExact` | 10,137 | 0.7 |
+| `persist_decline_live` | clean | 14,899,960 | 78.0 |
+| `persist_decline_expiry` | clean | 28,311,680 | 154.0 |
+| `persist_decline_restart` | clean | 499,899 | 10.6 |
+| `persist_decline_hitguard` | violates `DeclinedNeverPersisted` | 20,170 | 0.7 |
+| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 469,797 | 3.2 |
+| `persist_decline_retire` | violates `DeclinedNeverPersisted` | 450,079 | 3.1 |
+| `persist_decline_flush` | violates `DeclinedNeverPersisted` | 59,122 | 1.7 |
+| `shared_runs` | clean | 77,295 | 2.6 |
+| `shared_runs_fail` | clean | 136,543 | 4.2 |
+| `shared_runs_bind` | clean | 429,543 | 11.1 |
+| `shared_runs_expire` | clean | 248,543 | 7.5 |
+| `shared_runs_hit` | clean | 4,177,638 | 37.6 |
+| `shared_runs_attach` | clean | 623,289 | 5.4 |
+| `shared_runs_borrow` | clean | 571,457 | 15.1 |
+| `shared_runs_release` | clean | 2,640,344 | 17.5 |
+| `shared_runs_live` | clean | 18,819 | 3.3 |
+| `shared_runs_live_release` | clean | 343,280 | 15.2 |
+| `shared_runs_closing` | clean | 3,239,299 | 20.8 |
+| `shared_runs_closing_live` | clean | 418,637 | 16.8 |
+| `shared_runs_closing_joins` | violates `NoJoinOnClosingRun` | 2,342 | 0.4 |
+| `probe_shared_runs_closing_served` | violates `ProbeNoServedWhileClosing` | 379,839 | 7.8 |
+| `probe_shared_runs_closing_own_run` | violates `ProbeNoOwnRunAfterClosingFail` | 926,733 | 18.1 |
+| `shared_runs_decide_under_producer` | violates `ReturnedOwned` | 37,735 | 1.1 |
+| `shared_runs_takes_failure` | violates `ForeignFailureIsOwn` | 1,643 | 0.4 |
 | `shared_runs_bind_keeps` | violates `NoForeignWaiterOnBoundRun` | 1,357 | 0.4 |
-| `shared_runs_decide_ignores` | violates `ReturnedHitSatisfied` | 225,126 | 4.3 |
-| `shared_runs_served_no_persist` | violates `ForeignPersistIntentDurable` | 39,770 | 3.3 |
-| `shared_runs_attach_nohold` | violates `ReleaseRefusalNeverFailsSharedRun` | 5,034 | 1.3 |
-| `shared_runs_join_unchecked` | violates `ForeignWaitersHoldRequired` | 5,756 | 2.6 |
-| `probe_shared_runs_served` | violates `ProbeNoServed` | 23,766 | 1.3 |
-| `probe_shared_runs_live_served` | violates `ProbeNoServed` | 6,610 | 0.9 |
-| `probe_shared_runs_hit` | violates `ProbeNoHitDecision` | 59,881 | 2.9 |
-| `probe_shared_runs_not_found` | violates `ProbeNoNotFound` | 19,504 | 1.2 |
-| `probe_shared_runs_attach_held` | violates `ProbeNoAttachHeld` | 5,034 | 1.5 |
+| `shared_runs_decide_ignores` | violates `ReturnedHitSatisfied` | 225,126 | 2.7 |
+| `shared_runs_served_no_persist` | violates `ForeignPersistIntentDurable` | 39,770 | 2.0 |
+| `shared_runs_attach_nohold` | violates `ReleaseRefusalNeverFailsSharedRun` | 5,034 | 1.1 |
+| `shared_runs_join_unchecked` | violates `ForeignWaitersHoldRequired` | 5,756 | 0.8 |
+| `probe_shared_runs_served` | violates `ProbeNoServed` | 23,766 | 1.4 |
+| `probe_shared_runs_live_served` | violates `ProbeNoServed` | 6,610 | 0.8 |
+| `probe_shared_runs_hit` | violates `ProbeNoHitDecision` | 59,881 | 2.5 |
+| `probe_shared_runs_not_found` | violates `ProbeNoNotFound` | 19,504 | 1.1 |
+| `probe_shared_runs_attach_held` | violates `ProbeNoAttachHeld` | 5,034 | 0.6 |
 | `probe_shared_runs_bind_excluded` | violates `ProbeNoExcluded` | 1,357 | 0.3 |
-| `probe_shared_runs_borrow_excluded` | violates `ProbeNoExcluded` | 5,737 | 1.3 |
-| `probe_shared_runs_own_run` | violates `ProbeNoOwnRun` | 90,157 | 2.7 |
-| `probe_shared_runs_producer_left` | violates `ProbeNoFnCompleteAfterProducerLeft` | 1,214 | 0.3 |
-| `probe_shared_runs_publish_after_release` | violates `ProbeNoPublishAfterProducerRelease` | 24,762 | 1.3 |
+| `probe_shared_runs_borrow_excluded` | violates `ProbeNoExcluded` | 5,737 | 0.9 |
+| `probe_shared_runs_own_run` | violates `ProbeNoOwnRun` | 90,157 | 2.8 |
+| `probe_shared_runs_producer_left` | violates `ProbeNoFnCompleteAfterProducerLeft` | 1,214 | 0.4 |
+| `probe_shared_runs_publish_after_release` | violates `ProbeNoPublishAfterProducerRelease` | 24,762 | 1.2 |
 | `probe_shared_runs_served_during_cleanup` | violates `ProbeNoServedDuringCleanup` | 653,180 | 12.6 |
-| `part_sources_merge` | clean | 45,176 | 2.3 |
-| `part_sources_import` | clean | 19,991,666 | 406.0 |
-| `part_sources_late_offer_over_native` | violates `OnePartWriter` | 38,115 | 2.8 |
-| `part_sources_not_sticky` | clean | 47,860 | 2.4 |
-| `part_sources_imported_predicate` | violates `ManagedOnlyWithSource` | 1,085 | 0.8 |
-| `probe_part_sources_armed_native` | violates `ProbeArmedCloudNative` | 834 | 0.4 |
-| `probe_part_sources_late_offer` | violates `ProbeLateOfferInstalled` | 11,443 | 1.8 |
-| `probe_part_sources_shell` | violates `ProbeShellAcquired` | 528 | 0.3 |
-| `probe_part_sources_armed_managed` | violates `ProbeArmedWithOfferManaged` | 5,688 | 1.5 |
-| `part_sources_running_guard_off` | violates `NativeRunStaysNative` | 21,389 | 1.9 |
-| `part_sources_tryacquire_guard_only_off` | clean | 19,991,666 | 393.0 |
+| `part_sources_merge` | clean | 45,176 | 2.6 |
+| `part_sources_import` | clean | 19,991,666 | 372.0 |
+| `part_sources_late_offer_over_native` | violates `OnePartWriter` | 38,115 | 3.0 |
+| `part_sources_not_sticky` | clean | 47,860 | 2.5 |
+| `part_sources_imported_predicate` | violates `ManagedOnlyWithSource` | 1,085 | 0.3 |
+| `probe_part_sources_armed_native` | violates `ProbeArmedCloudNative` | 834 | 0.3 |
+| `probe_part_sources_late_offer` | violates `ProbeLateOfferInstalled` | 11,443 | 1.5 |
+| `probe_part_sources_shell` | violates `ProbeShellAcquired` | 528 | 0.4 |
+| `probe_part_sources_armed_managed` | violates `ProbeArmedWithOfferManaged` | 5,688 | 1.2 |
+| `part_sources_running_guard_off` | violates `NativeRunStaysNative` | 21,389 | 2.0 |
+| `part_sources_tryacquire_guard_only_off` | clean | 19,991,666 | 383.0 |
+| `mixed_keeps` | clean | 3,624,675 | 42.8 |
+| `mixed_keeps_circle` | clean | 20,907,783 | 339.0 |
+| `mixed_keeps_expiry` | clean | 15,053,388 | 234.0 |
+| `mixed_closing` | clean | 31,355,238 | 211.0 |
+| `mixed_closing_above` | clean | 56,559,286 | 475.0 |
+| `mixed_closing_restart` | clean | 1,177,894 | 8.3 |
+| `mixed_restart` | clean | 3,744,519 | 31.1 |
+| `mixed_keeps_no_circle_check` | violates `NoOwnerCircle` | 22,474 | 1.9 |
+| `mixed_keeps_no_give_way` | violates `NoOwnerCircle` | 400,295 | 14.1 |
+| `mixed_keeps_keeper_holds` | violates `OwnershipExact` | 22,546 | 2.0 |
+| `mixed_closing_not_above` | violates `RequiredExact` | 355,795 | 8.8 |
+| `mixed_closing_retains` | violates `ClosedNotRetained` | 39,276 | 1.9 |
+| `mixed_closing_forgotten` | violates `ClosedNeverServedAfterRestart` | 2,883 | 0.5 |
+| `mixed_closing_claim_no_handle` | violates `HolderHasHandle` | 216,421 | 5.6 |
+| `probe_mixed_keeps_give_way` | violates `NoKeepGivesWayAndCollects` | 2,319,037 | 54.5 |
+| `probe_mixed_keeps_expiry_replaced` | violates `NoKeeperReplaced` | 586,302 | 25.0 |
 
 Every configuration finishes within the 20-minute budget above.
 
-`Quick` runs the 87 configurations of `CacheLifecycle` and `SnapshotChain`
+`Quick` runs the 95 configurations of `CacheLifecycle` and `SnapshotChain`
 that take at most 20 seconds on one dedicated core, and the 7 of
 `ClientLifecycle`. On four dedicated CPUs with nothing cached, it took 2
-minutes 53 seconds and about 2.1 GiB of memory.
+minutes 20 seconds and about 1.7 GiB of memory.
 
 ## Shared runs
 
@@ -1337,3 +1353,151 @@ at the first violation, so their counts vary too.
 | `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,034 |
 | `probe_shared_runs_closing_served` | the run still serves a foreign waiter while its producer's session is closing (`ProbeNoServedWhileClosing`) | 379,839 |
 | `probe_shared_runs_closing_own_run` | the closing failed the run, and a foreign waiter ran the call itself and completed (`ProbeNoOwnRunAfterClosingFail`) | 926,733 |
+
+## Mixed runs
+
+A step can be run again, or an entry can take another entry's run, so the parts
+of one entry can come from more than one run. The code has two rules for that.
+An entry that takes parts from another keeps the other
+(`cache_run_adoption.go`, `cache_row_holds.go`), and an entry whose parts come
+from more than one run closes to new sessions (`cache_mixed_run.go`).
+
+The model has both under the constant `ModelMixedRuns`, which a mixed-run
+configuration turns on with `ModelMixedRuns <- MixedRunsOn`. It is `FALSE` in
+every other configuration, where the five new result fields (`keeps`,
+`closed`, `dropEdge`, `run` and `closedTruth`) each have one fixed value, so
+they add no state. `MixedKeeping <- GuardOff` leaves out the keeps, for a
+configuration about closing alone, and `MixedClosing <- GuardOff` leaves out
+the closing, for one about keeps alone.
+
+### What the actions stand for
+
+- `TakeRun(u, s)` stands for `adoptRunsLocked` and `keepRowLocked`. `u`, which
+  hasn't run, takes the run of `s`, an entry of an equivalent call, and keeps
+  `s`. `s` must be attached and unexpired (`servesRunLocked`), require no
+  handle that `u` doesn't, and not own `u` (`mayKeepLocked`). Where `s` hasn't
+  run its step, the action also stands for that run.
+- A keep is one ownership unit, so `OwnershipExact` counts keepers. A collected
+  entry releases what it keeps (`dropRowHoldsLocked`, the model's `Cascade`),
+  and so does an expired entry that is replaced in place
+  (`PubReplaceInPlace`).
+- A dependency that closes a circle of owners through a keep releases the keep
+  in the same step, and collects what that leaves unowned (`giveWayLocked`).
+  The model does so when a publication attaches a dependency
+  (`PubAttachAddDep`) and when a late one is added (`AddDepLate`).
+- `CloseMixed(r)` stands for `closeMixedLocked`. It adds the mixed handle of `r`,
+  which no session can bind, to what `r` and every result computed from it
+  require, takes them out of the recipe index, and gives the handle to every
+  session with a claim on any of them.
+- `FinishClosing(r)` stands for `finishClosing`, which removes the retention
+  edges of the closed results after `closeMixedLocked` has unlocked, one at a
+  time. A flush can come in between.
+- A waiter's claim and a publication's attachment claim give their session the
+  mixed handles that the claimed result requires (`giveMixedHandles`), because
+  a result can close while a caller waits for it. Lookups and loads of a value
+  give no handle, because they check the handles first. Loads of only a call
+  (`ResultCallByResultID`, `RecipeIDByResultID`, `resultCallRefByResultID`)
+  claim the result without checking the handles, and give no handle and no value.
+- A result that requires a mixed handle gets no retention edge
+  (`mayRetainLocked`).
+- A flush saves that a result is closed (`savedBoundSession`) and each entry's
+  run, the one `capturedRunLocked` names, and a restart restores both. It closes
+  the result again, so it and everything computed from it require its handle. A
+  flush doesn't save keeps, so a result that only a keep holds isn't saved.
+
+### What the model leaves out
+
+- Taint, and the binding of a session to what it computes over a mixed run
+  (`bindOverMixed`).
+- A closing together with expiry or late dependencies, so every configuration
+  with closings keeps `AllowExpire` and `ModelLateDeps` `FALSE`. With either
+  one, a result that already has a retention edge can come to require a mixed
+  handle. For an entry replaced in place, the code drops the inherited edge in
+  `bindOverMixed`, which the model doesn't have. For a late dependency on a
+  closed result, the code keeps the parent's edge, so `ClosedNotRetained`
+  doesn't hold there. No other session is served the parent, and a prune takes
+  it.
+- Loads of only a call. The model has only loads that check the handles.
+- Merges, offers and part installs as causes: in the code they are why a run is
+  taken or an entry closes, and in the model `TakeRun` and `CloseMixed` happen
+  at any time that their conditions allow.
+- Lazy evaluation in the same configuration. `ModelMixedRuns` requires
+  `ModelLazy`, `ModelMerge` and `ModelOffers` to be `FALSE`.
+- The value name (V) that an entry takes over with another's run, the joining
+  of their classes (`adoptRunLocked`), and the choice of the source of each
+  part.
+- Overlapping calls, in the configurations that name `CallsDontOverlap` or a
+  scenario built on it. There a call starts only once every earlier one has
+  finished, and only the last may be canceled.
+
+### Properties
+
+- `NoOwnerCircle`: no result owns itself through dependencies and keeps, which
+  would keep it from ever being collected.
+- `OwnershipExact` and `RequiredExact`, the older invariants, count keepers and
+  mixed handles too.
+- `ClosedNotRetained`: a result that requires a mixed handle has no retention
+  edge. Two are excused: one that `finishClosing` has still to remove, and after
+  a restart one that the flush saved as persisted while the result, or one it is
+  computed from, was closed.
+- `ClosedNotCurrent`: a closed result is not in the recipe index.
+- `ClosedNeverServedAfterRestart`: after a restart no session is handed a result
+  that was closed before it, nor one computed from such a result.
+- `HolderHasHandle`: a live session that was handed a result holds every mixed
+  handle that the result requires, so it can load the result by its ID.
+- `NoReplaceUnderUser` (an action property): no entry is replaced in place while
+  something uses it, a keeper included.
+
+### Configurations
+
+Sizes are tlx's distinct states, and [The full suite on the current
+model](#the-full-suite-on-the-current-model) has each configuration's time.
+
+| Configuration | What it covers | Outcome | States |
+| --- | --- | --- | ---: |
+| `mixed_keeps` | keeps alone: one session, two calls of one class and one of another, late dependencies, release and prune | clean | 3,624,675 |
+| `mixed_keeps_circle` | two sessions and a fourth call (`KeepsCircleScenario`): a keep gives way and leaves what it kept unowned | clean | 20,907,783 |
+| `mixed_keeps_expiry` | keeps and expiry (`KeepsExpiryScenario`): an expired keeper that nothing uses is replaced in place | clean | 15,053,388 |
+| `mixed_closing` | closing alone: two sessions, two calls, persistable requests and prune | clean | 31,355,238 |
+| `mixed_closing_above` | a third invocation, so that one session can hit a result while what it is computed from closes | clean | 56,559,286 |
+| `mixed_closing_restart` | a flush between a closing and `finishClosing`, then a restart | clean | 1,177,894 |
+| `mixed_restart` | keeps, closings and a restart together: one session, two calls of one class | clean | 3,744,519 |
+
+Three of these are narrower than their questions, because the wider form did not
+finish in 10 minutes:
+
+- `mixed_closing_above` has the first call finish before the others start, and
+  the others are of the other call (`ClosingAboveScenario`). So it misses a
+  closing while the first call is still attaching or unclaimed, which
+  `mixed_closing` checks, and later calls of the first one's recipe.
+- `mixed_keeps_expiry` makes its first two calls in one session and the third
+  in the other, all three from the class of two calls (`KeepsExpiryScenario`), and
+  releases the first session only. Its calls don't overlap, and it has no prune.
+- `mixed_keeps_circle` fixes the sessions and the classes of its four calls
+  (`KeepsCircleScenario`).
+
+Mutations: each drops one rule and must violate the named property. They stop at
+the first violation, so their counts vary from run to run.
+
+| Configuration | Rule dropped | Violates | States |
+| --- | --- | --- | ---: |
+| `mixed_keeps_no_circle_check` | `TakeRun` takes a run from a result that owns the taker | `NoOwnerCircle` | 22,474 |
+| `mixed_keeps_no_give_way` | a keep stays when a dependency closes a circle of owners through it | `NoOwnerCircle` | 400,295 |
+| `mixed_keeps_keeper_holds` | a collected keeper doesn't release what it keeps | `OwnershipExact` | 22,546 |
+| `mixed_closing_not_above` | a closing skips the results computed from the closed one | `RequiredExact` | 355,795 |
+| `mixed_closing_retains` | a result that requires a mixed handle gets a retention edge | `ClosedNotRetained` | 39,276 |
+| `mixed_closing_forgotten` | a restart forgets that a saved result was closed | `ClosedNeverServedAfterRestart` | 2,883 |
+| `mixed_closing_claim_no_handle` | a waiter's or an attachment's claim gives its session no handle | `HolderHasHandle` | 216,421 |
+
+Probes: each must violate its property, which shows that the scenario of a pass
+configuration reaches the path.
+
+| Probe configuration | Path reached | States |
+| --- | --- | ---: |
+| `probe_mixed_keeps_give_way` | a keep gives way and what it kept is collected, in `mixed_keeps_circle` | 2,319,037 |
+| `probe_mixed_keeps_expiry_replaced` | an entry that keeps another is replaced in place, in `mixed_keeps_expiry` | 586,302 |
+
+`mixed_restart` was also checked once, with the probe option of `tla-check
+one`, to reach two states that no configuration keeps a probe for: after a
+restart, an entry that took a run from an entry that wasn't saved, and an open
+result that keeps a closed one.
