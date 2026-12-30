@@ -96,6 +96,11 @@ type Cat implements Named { name: String! }
 		{"one generic, an interface second", box + "let one = Box(3)\nlet two: Box[Named!]! = Box(Cat(\"c\"))", false},
 		{"a parameter that no field holds", adder + "type Tag[a] {\n n: Int!\n is(x: a): Boolean! { true }\n}\nlet held: Tag[Adder!]! = Tag(1)", true},
 
+		// An extension's methods are on the rebuilt object as its own are.
+		{"extended", "n: Int! = 1\n}\nextend type Nest {\n more: Int! { n }\n plus(x: Int!): Int! { n + x }", true},
+		{"extended, holding a function", "let held = &shout\n}\nextend type Nest {\n more: Int! { 1 }", false},
+		{"holding an extended generic", box + "let held = Box(3)\n}\nextend type Nest {\n more: Int! { held.value }", true},
+
 		// Rebuilt, an object finds its type on the objects around it.
 		{"a type given to a generic beside it", "type Inner { x: Int! }\ntype Crate[a] { value: a }\ntype Mid {\n type Box[a] { crate: Crate[a] }\n let held = Box(Crate(Inner(3)))\n}\nlet mid = Mid", true},
 		{"a type given to a generic outside its owner", "type Crate[a] { value: a }\ntype Mid {\n type Inner { x: Int! }\n type Box[a] { crate: Crate[a] }\n let held = Box(Crate(Inner(3)))\n}\nlet mid = Mid", false},
