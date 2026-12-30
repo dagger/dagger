@@ -23,8 +23,15 @@ func (c *Check) runFunction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := receiver.TypeDef.FunctionByName(c.Function); !ok {
+	fn, ok := receiver.TypeDef.FunctionByName(c.Function)
+	if !ok {
 		return fmt.Errorf("check function %q is missing", c.Function)
+	}
+	if fn.derivedCachePolicy(receiver.Module.Self()) == FunctionCachePolicyNever {
+		// Each call that plans the check makes a new one, as the call of a function
+		// that must run every time has a key of its own. The function runs once for
+		// each, and every read of the check shares that run.
+		ctx = dagql.WithFreshReads(ctx)
 	}
 	args := make([]dagql.NamedInput, 0, len(c.Inputs))
 	for _, input := range c.Inputs {
