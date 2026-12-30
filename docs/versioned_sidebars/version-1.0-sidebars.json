@@ -225,6 +225,7 @@
                 "reference/api/artifact-matrix",
                 "reference/api/artifacts",
                 "reference/api/check",
+                "reference/api/check-result",
                 "reference/api/client-filesync-mirror",
                 "reference/api/cloud",
                 "reference/api/collection-delta",

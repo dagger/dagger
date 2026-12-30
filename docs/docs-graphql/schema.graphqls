@@ -1129,7 +1129,9 @@ enum ChangesetsMergeConflict {
   FAIL
 }
 
-"""One deferred check. Reading pass, error, or sync runs it."""
+"""
+One deferred check. Reading pass, error, report, changes, or sync runs it.
+"""
 type Check implements Node {
   """A unique identifier for this Check."""
   id: ID!
@@ -1143,11 +1145,53 @@ type Check implements Node {
   """Run the check and return its failure, if any."""
   error: Error
 
+  """
+  Run the check and return the reports it gave, passed or failed, if any.
+  """
+  report: Directory
+
+  """
+  Run the check and return the changes that would fix it, if it gave any.
+  """
+  changes: Changeset
+
   """The assertion that is false when this check fails."""
   assertion: String
+}
 
-  """An optional report produced by the check."""
+"""
+The outcome of a check, with what it produced whether it passed or failed.
+"""
+type CheckResult implements Node {
+  """A unique identifier for this CheckResult."""
+  id: ID!
+
+  """Add a report to the outcome."""
+  withReport(
+    """The name of the report, and of its subdirectory."""
+    name: String!
+
+    """The files of the report."""
+    directory: ID! @expectedType(name: "Directory")
+  ): CheckResult!
+
+  """Set the changes that would fix the check."""
+  withChanges(
+    """The changes to retain."""
+    changes: ID! @expectedType(name: "Changeset")
+  ): CheckResult!
+
+  """The status of the check: 0 passes, anything else fails."""
+  exitCode: Int!
+
+  """Why the check failed."""
+  message: String!
+
+  """The reports of the check, one subdirectory for each name."""
   report: Directory
+
+  """The changes that would fix the check."""
+  changes: Changeset
 }
 
 """An internal persistent filesync mirror."""
@@ -7619,6 +7663,15 @@ type Query implements Node {
 
   """Resolve external references only."""
   address(value: String!): Address!
+
+  """Create the outcome of a check, for a check function to return."""
+  checkResult(
+    """The status of the check: 0 passes, anything else fails."""
+    exitCode: Int = 0
+
+    """Why the check failed. Default: the exit code."""
+    message: String = ""
+  ): CheckResult!
 
   """Detect and return the current workspace."""
   currentWorkspace: Workspace! @experimental(reason: "Highly experimental API extracted from a more ambitious workspace implementation.") @reevaluate

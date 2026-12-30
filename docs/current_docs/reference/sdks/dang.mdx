@@ -911,6 +911,38 @@ type MyCi {
 }
 ```
 
+A check can also return a `CheckResult`, which carries reports whether the check passes or fails. Run the tool with `expect: ReturnType.ANY` so that a failure does not stop the function, and pass on its exit code. A zero `exitCode` passes the check.
+
+```dang
+type MyCi {
+  source: Directory!
+
+  new(ws: Workspace!) {
+    self.source = ws.directory("/")
+    self
+  }
+
+  """
+  Run the unit tests.
+  """
+  unitTests: CheckResult! @check {
+    let run = container
+      .from("python:3.14")
+      .withDirectory("/app", source)
+      .withWorkdir("/app")
+      .withExec(["pip", "install", "pytest"])
+      .withExec(["mkdir", "/reports"])
+      .withExec(["pytest", "--junitxml=/reports/junit.xml"], expect: ReturnType.ANY)
+    checkResult(exitCode: run.exitCode)
+      .withReport("junit", run.directory("/reports"))
+  }
+}
+```
+
+[Export the reports](../../using/checking.mdx#export-reports) with `dagger check --export-reports`.
+
+Dagger caches a command run with `expect: ReturnType.ANY` even when it fails. The check runs the command again when its inputs change. A command that reads an external system needs an input that changes with it, such as an environment variable.
+
 ### Generators {#generators}
 
 Mark a function returning a [changeset](../../using/generating.mdx) with `@generate`. In this example, `source` is the workspace root directory of a project configured for Buf. The generator compares the directory after `buf generate` with the original source.

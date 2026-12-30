@@ -193,6 +193,16 @@ By default every check runs so you see all failures at once. To cancel the rest 
 dagger check --fail-fast
 ```
 
+## Export reports
+
+Some checks produce reports, such as JUnit XML or test coverage. Save them to a directory:
+
+```shell
+dagger check --export-reports=./reports
+```
+
+Each check that has reports gets its own subdirectory, whether it passed or failed. The command still exits non-zero if a check failed.
+
 ## Checks and generators
 
 Each generator returns a `Changeset`. Its `stale` field is a `Check` that passes when the changeset is empty. For example, `dag://go/generators/generate/stale` checks `dag://go/generators/generate`.

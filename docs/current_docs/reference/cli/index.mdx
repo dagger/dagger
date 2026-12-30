@@ -349,6 +349,7 @@ dagger check [--fail-fast] [MATRIX | LINK]... [OPTIONS]
   -a, --all                  Expand matrices and list each item
       --allow-llm strings    List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
       --changed PATH         Only the checks affected by PATH, compared with the workspace without it; a directory means everything under it (repeat to name more)
+      --export-reports DIR   Export the reports of the checks to DIR, one subdirectory for each check
       --fail-fast            Cancel remaining checks on first failure
   -f, --format FORMAT        Output FORMAT: table, link, or cli (requires --list) (default "table")
       --generated            Include staleness checks for 'dagger generate' (default true)
