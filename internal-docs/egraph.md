@@ -921,7 +921,10 @@ collector only decides whether they leave the function a record
   isn't run to check a plan. Such a step comes after each one with an answer that had
   returned when its call was made (`orderLocked`), whether that one read the world or
   only what the call was given, since the first can be why the function made the second:
-  one that looks up a remote for some commits only has no lookup made for another.
+  one that looks up a remote for some commits only has no lookup made for another. So does
+  a step that serves a module (`ClientEffect`), whatever it read, since a plan loads the
+  module to compare it. The steps whose calls hadn't returned when it was made come after it:
+  a call of what it served takes no result of its.
 - A field whose hook reads all that its call reads of the world, and names the result by
   it with a manifest digest, says that a plan may plan its call again
   (`ReadMetadata.PlannedReads`). The tree of a Git ref does: its hook lists the remote's

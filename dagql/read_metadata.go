@@ -112,8 +112,8 @@ type ReadMetadata struct {
 	// cached: each call runs, whatever it did before.
 	//
 	// A call of it that the function makes itself is a step that a plan makes
-	// again, and one that is made before every step that takes no result of
-	// another, since the calls that follow it must find what it served. The
+	// again: after those that had returned when the function made it, and before
+	// all others, since the calls that follow it must find what it served. The
 	// step is kept whether or not a later step takes its result.
 	//
 	// Its resolver says what the call did, as the answer the plan compares

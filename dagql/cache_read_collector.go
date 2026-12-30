@@ -616,7 +616,7 @@ type recordedReadStep struct {
 	step ReadStep
 	// base is the digest of the step whatever its place in the plan, so that
 	// the order of the steps is the same for the same reads whatever order
-	// the calls returned in (finish).
+	// the calls returned in (orderLocked).
 	base string
 	// canFail is whether the call can fail where the plan is made again though it
 	// didn't here: one that runs a module function, or one of a field that reads what
@@ -627,11 +627,11 @@ type recordedReadStep struct {
 	canFail bool
 	// effect is whether the step changes what the function's client is served
 	// (ReadMetadata.ClientEffect), which a plan makes again before the steps
-	// that take no result of another (finish).
+	// whose calls had not returned when its call was made (orderLocked).
 	effect bool
 	// world is whether the step read the world, and began and ended when its call
 	// was made and had returned, on the collector's clock (tick). A plan makes such
-	// a step after those that had ended when it began (finish). The step that reads the
+	// a step after those that had ended when it began (orderLocked). The step that reads the
 	// workspace lock has no time, and comes before them.
 	world        bool
 	began, ended int64
@@ -2041,19 +2041,35 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 // are and not on the order the calls returned in, which a function that makes its calls
 // together does not keep: first the steps that take no result of a step, then those that
 // take only those, each depth by the digests of the steps (canonical order), so that the
-// same reads are one plan; a step that changes what the client is served goes before them
-// all.
+// same reads are one plan.
 //
 // A step that read the world comes after those that had read it, or whose answer the plan
 // compares, when its call was made, though it takes no result of theirs: the function can
 // have made the call for what they returned, as it fetches a URL that has the version in it
 // that it read, or looks up a remote for one commit only. A plan that has another answer
-// there needn't ask the remote. A step that changes what the client is served still goes
-// first: the calls that the plan makes of what it serves say nothing of it.
+// there needn't ask the remote.
+//
+// So does a step that changes what the client is served, whatever it read: it loads what
+// it serves. Every step whose call had not returned when that one was made comes after it,
+// since a call of what it served says nothing of it. The calls that serve are in no order
+// among themselves, as none says what another did.
 func (rc *ReadCollector) orderLocked(needed []bool) []int {
-	// A step takes the results of the steps before it, so each one's digest
-	// and depth are found in the order the steps were made.
+	// Each step's digest and depth are found after those of the steps that it comes
+	// after: one that serves comes before what returned after it was made, and any other
+	// after what had returned by then.
 	order := make([]int, 0, len(rc.steps))
+	for i := range rc.steps {
+		if needed[i] {
+			order = append(order, i)
+		}
+	}
+	placed := func(i int) int64 {
+		if rc.steps[i].effect {
+			return rc.steps[i].began
+		}
+		return rc.steps[i].ended
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(placed(a), placed(b)) })
 	canonical := make([]string, len(rc.steps))
 	depth := make([]int, len(rc.steps))
 	after := func(i, at int) {
@@ -2061,10 +2077,9 @@ func (rc *ReadCollector) orderLocked(needed []bool) []int {
 			depth[i] = depth[at] + 1
 		}
 	}
-	for i, recorded := range rc.steps {
-		if !needed[i] {
-			continue
-		}
+	var effects []int
+	for n, i := range order {
+		recorded := rc.steps[i]
 		h := hashutil.NewHasher().WithString("ReadStepOrder").WithString(recorded.base)
 		if recorded.step.Frontier {
 			h = h.WithByte(1)
@@ -2075,28 +2090,25 @@ func (rc *ReadCollector) orderLocked(needed []bool) []int {
 			h = h.WithString(canonical[at])
 			after(i, int(at))
 		}
-		if recorded.world && !recorded.effect {
-			for _, at := range order {
-				if before := rc.steps[at]; (before.world || before.canFail || before.step.Frontier) && before.ended < recorded.began {
+		if recorded.world || recorded.effect {
+			for _, at := range order[:n] {
+				before := rc.steps[at]
+				if (before.world || before.canFail || before.step.Frontier) && before.ended < recorded.began && !(before.effect && recorded.effect) {
 					after(i, at)
 				}
 			}
 		}
-		canonical[i] = h.DigestAndClose()
-		order = append(order, i)
-	}
-	// A step that changes what the client is served is made again before the
-	// steps that take no result of another, since the calls that follow it find
-	// what it served, whatever order they returned in. It takes no result of
-	// a step today, but one that did would keep its depth.
-	rank := func(i int) int {
-		if rc.steps[i].effect && depth[i] == 0 {
-			return -1
+		if recorded.effect {
+			effects = append(effects, i)
+		} else {
+			for _, at := range effects {
+				after(i, at)
+			}
 		}
-		return depth[i]
+		canonical[i] = h.DigestAndClose()
 	}
 	slices.SortStableFunc(order, func(a, b int) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(canonical[a], canonical[b]))
+		return cmp.Or(cmp.Compare(depth[a], depth[b]), cmp.Compare(canonical[a], canonical[b]))
 	})
 	return order
 }
