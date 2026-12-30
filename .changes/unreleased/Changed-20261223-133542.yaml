@@ -1,0 +1,7 @@
+kind: Changed
+body: |-
+  `dagger check --since`, `--uncommitted` and `--changed` are faster on workspaces with many checks
+time: 2026-12-23T13:35:42-08:00
+custom:
+  Author: sipsma
+  PR: "15688"

@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  `dagger check --env` now applies the environment to both sides of a `--since` or `--uncommitted` comparison, and of a `--changed` comparison when the workspace is given by a Git URL.
+  Before, a change to only the environment's settings in `dagger.toml` could leave the checks it affects unselected.
+time: 2026-12-23T22:15:01Z
+custom:
+  Author: sipsma
+  PR: "15688"

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/gitutil"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
@@ -78,15 +77,15 @@ func gitTreeChangesetPaths(ctx context.Context, after, before *GitRef) (_ *Chang
 
 	sameRepository := true
 	if before != nil {
-		afterRepo, err := dagql.ValueDigest(ctx, after.Repo)
+		afterRepo, err := gitRepositoryKey(ctx, after.Repo)
 		if err != nil {
 			return nil, false, err
 		}
-		beforeRepo, err := dagql.ValueDigest(ctx, before.Repo)
+		beforeRepo, err := gitRepositoryKey(ctx, before.Repo)
 		if err != nil {
 			return nil, false, err
 		}
-		sameRepository = afterRepo == beforeRepo
+		sameRepository = slices.Equal(afterRepo, beforeRepo)
 	}
 	paths, sameTree, err := gitTreeChanges(ctx, after, before, sameRepository)
 	if err != nil {

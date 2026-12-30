@@ -46,7 +46,7 @@ type artifactExecutionItem struct {
 	Workspace  *struct{ ID core.ID }
 	TypeName   string
 	// ModuleName and Coordinates are read for the commands that tell checks
-	// apart across two workspaces: see readKeyedEvaluationItems.
+	// apart across two workspaces: see readKeyedItems.
 	ModuleName  string
 	Coordinates []struct{ Dimension, Key string }
 	// StartRank is the item's place in its source list's start order.
@@ -87,19 +87,48 @@ func readEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts *cor
 const artifactOrderFields = "moduleName coordinates: dimensionKeys { dimension key }"
 
 func readArtifactItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, fields string) ([]artifactExecutionItem, error) {
-	ctx = artifactPreparationContext(ctx)
-	id, err := artifacts.ID(ctx)
+	var selection struct{ Items []artifactExecutionItem }
+	err := readSelection(ctx, dag, artifacts, "items { id path loadError "+fields+" }", &selection)
+	return selection.Items, err
+}
+
+// readKeyedItems lists the items of a selection, each with the module and
+// dimension keys that tell it apart. The keys are read from the items'
+// addresses, so that the engine is not asked for the dimensionKeys of each.
+func readKeyedItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, fields string) ([]artifactExecutionItem, error) {
+	var selection struct {
+		DimensionDefinitions artifact.Dimensions
+		Items                []artifactExecutionItem
+	}
+	err := readSelection(ctx, dag, artifacts, addressDimensionFields+" items { id path loadError uri moduleName "+fields+" }", &selection)
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Selection struct{ Items []artifactExecutionItem }
+	for i := range selection.Items {
+		item := &selection.Items[i]
+		addr, err := dagaddress.Parse(item.URI)
+		if err != nil {
+			return nil, err
+		}
+		if item.Coordinates, err = addressCoordinates(selection.DimensionDefinitions, addr); err != nil {
+			return nil, err
+		}
+	}
+	return selection.Items, nil
+}
+
+// readSelection reads fields of a selection into result.
+func readSelection(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, fields string, result any) error {
+	ctx = artifactPreparationContext(ctx)
+	id, err := artifacts.ID(ctx)
+	if err != nil {
+		return err
 	}
 	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-		items { id path loadError ` + fields + ` }
+		` + fields + `
 	} } }`
-	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	return response.Selection.Items, err
+	response := struct{ Selection any }{result}
+	return dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
 }
 
 // runArtifactItems evaluates items, as many at once as maxConcurrency says

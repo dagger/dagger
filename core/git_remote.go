@@ -451,6 +451,36 @@ func (repo *RemoteGitRepository) remoteCacheKey(ctx context.Context) (string, er
 	return hashutil.HashStrings(inputs...).String(), nil
 }
 
+// accessKey identifies how repo reaches its remote: the URL, the hosts it
+// trusts, the services it goes through and the credentials it presents.
+// Repositories with equal keys can fetch each other's commits, with no more
+// authority than either has alone. The fields are compared one by one, because
+// some are the caller's strings and could span two of them if joined. The
+// provider and the services count by what they hold: of two runs of one call,
+// one can give other credentials or serve other commits.
+func (repo *RemoteGitRepository) accessKey(ctx context.Context) ([]string, error) {
+	inputs := []string{repo.URL.Remote(), "known-hosts:" + repo.SSHKnownHosts}
+	inputs = append(inputs, repo.remoteCacheScope()...)
+	if repo.AuthProvider.Self() != nil {
+		provider, err := dagql.HeldDigest(ctx, repo.AuthProvider)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, "provider:"+provider.String())
+	}
+	for _, binding := range repo.Services {
+		service, err := dagql.HeldDigest(ctx, binding.Service)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, "service:"+service.String(), "hostname:"+binding.Hostname)
+		for _, alias := range binding.Aliases {
+			inputs = append(inputs, "alias:"+alias)
+		}
+	}
+	return inputs, nil
+}
+
 // Pipelines can query the same remote with different credentials (for example,
 // while checking a credential rotation), so scope the cache key by
 // authentication configuration rather than sharing entries across methods.
