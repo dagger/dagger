@@ -276,7 +276,6 @@ func TestACallKeyedToItsSessionRunsAgainForALiveRead(t *testing.T) {
 	require.Equal(t, "7", at(7, "a", "two", "everySessionBound"))
 	require.Equal(t, "6", at(8, "a", "one", "everySessionBound"))
 	require.Equal(t, "7", at(8, "a", "two", "everySessionBound"))
-
 }
 
 // What a session exports to a host is seen by the calls that read files there through
