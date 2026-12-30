@@ -282,8 +282,8 @@ func TestAModulesConstructorsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 	}{
 		{name: "default constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true}, expected: dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}},
 		{name: "default constructor of a module that carries no revision"},
-		{name: "explicit constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true, explicitConstructor: true}, expected: dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}, function: true},
-		{name: "explicit constructor of a module that carries no revision", opts: moduleOwnershipModuleOpts{explicitConstructor: true}, function: true},
+		{name: "explicit constructor of a Git module", opts: moduleOwnershipModuleOpts{git: true, explicitConstructor: true}, expected: dagql.ReadMetadata{World: dagql.WorldInherited, AmbientHandle: true, PassthroughHandle: true}, function: true},
+		{name: "explicit constructor of a module that carries no revision", opts: moduleOwnershipModuleOpts{explicitConstructor: true}, expected: dagql.ReadMetadata{World: dagql.WorldInherited}, function: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

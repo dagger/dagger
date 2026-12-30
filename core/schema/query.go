@@ -107,7 +107,7 @@ func (s *querySchema) Install(srv *dagql.Server) {
 
 		dagql.Func("__recipeDifferences", s.recipeDifferences).
 			View(AllVersion).
-			DoNotCache("Reads the cache as it is when asked.").
+			DoNotCache("Reads the cache as it is when asked.").World(dagql.WorldUnverifiable).
 			Doc("(Internal-only) Say where the recipes that made two objects part.",
 				"Each pair of IDs, one from a and one from b, gets one answer in the order given: the inputs where the recipes differ, each with the calls that lead to it and, for two objects, a handle to each. Nothing is evaluated, and no value an input was given is shown.").
 			Args(
@@ -117,12 +117,12 @@ func (s *querySchema) Install(srv *dagql.Server) {
 
 		dagql.Func("currentTimestamp", s.currentTimestamp).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Returns the live current time").
+			DoNotCache("Returns the live current time").World(dagql.WorldUnverifiable).
 			Doc(`The current UTC time in RFC3339 format. Never cached.`),
 
 		dagql.Func("setSessionTitle", s.setSessionTitle).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Mutates the calling session's title.").
+			DoNotCache("Mutates the calling session's title.").World(dagql.WorldNeutral).
 			Experimental("Session APIs are likely to change.").
 			Doc(`Name the current session.`,
 				`The title renames the session wherever its telemetry is shown (the

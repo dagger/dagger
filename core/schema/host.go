@@ -90,7 +90,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Host]{
 		dagql.NodeFunc("directory", s.directory).
 			NotReplayable("Reads a directory from the originating client").
-			WithInput(dagql.RequestedCacheInput("noCache")).
+			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
 			Doc(`Accesses a directory on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to access (e.g., ".").`),
@@ -102,7 +102,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("file", s.file).
 			NotReplayable("Reads a file from the originating client").
-			WithInput(dagql.RequestedCacheInput("noCache")).
+			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
 			Doc(`Accesses a file on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),
@@ -110,7 +110,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("findUp", s.findUp).
-			WithInput(dagql.RequestedCacheInput("noCache")).
+			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
 			Doc(`Search for a file or directory by walking up the tree from system workdir. Return its relative path. If no match, return null`).
 			Args(
 				dagql.Arg("name").Doc(`name of the file or directory to search for`),
@@ -118,14 +118,14 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("unixSocket", s.socket).
 			NotReplayable("Uses a socket on the originating client").
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Accesses a Unix socket on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the Unix socket (e.g., "/var/run/docker.sock").`),
 			),
 
 		dagql.NodeFunc("_sshAuthSocket", s.sshAuthSocket).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldNeutral).
 			Doc(`Accesses the SSH auth socket on the host and returns a socket scoped to SSH identities.`).
 			Args(
 				dagql.Arg("source").Doc(`Optional source socket to scope. If not set, uses the caller's SSH_AUTH_SOCK.`),
@@ -134,7 +134,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.Func("tunnel", s.tunnelEndpoints).FollowsFromInputs().
 			View(AfterVersion(engine.ServiceEndpointsVersion)).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Make the TCP endpoints of a service available on the host, at their TCP ports.`,
 				`The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.`,
 				`It fails for an endpoint at the forward level IP. It skips UDP endpoints.`).
@@ -145,7 +145,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.Func("tunnel", s.tunnel).FollowsFromInputs().
 			View(BeforeVersion(engine.ServiceEndpointsVersion)).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Creates a tunnel that forwards traffic from the host to a service.`).
 			Args(
 				dagql.Arg("service").Doc(`Service to send traffic from the tunnel.`),
@@ -163,9 +163,9 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("service", s.service).
-			WithInput(dagql.PerSessionInput).     // host services shouldn't cross sessions
-			WithInput(core.CachePerCallerModule). // services should be shared from different function calls in a module
-			WithInput(inertCallerInput).          // but never with a client that has no host of its own
+			WithInput(dagql.PerSessionInput).World(dagql.WorldNeutral). // host services shouldn't cross sessions
+			WithInput(core.CachePerCallerModule).                       // services should be shared from different function calls in a module
+			WithInput(inertCallerInput).                                // but never with a client that has no host of its own
 			Doc(`Creates a service that forwards traffic to a specified address via the host.`).
 			Args(
 				dagql.Arg("ports").Doc(
@@ -177,7 +177,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("containerImage", s.containerImage).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldUnverifiable).
 			Doc(`Accesses a container image on the host.`).
 			Args(
 				dagql.Arg("name").Doc(`Name of the image to access.`),
@@ -207,7 +207,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("commits").Doc(`Full names of the commits, besides HEAD, whose trees are packed: sorted, without repeats.`),
 			),
 		dagql.NodeFunc("__glob", s.glob).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldUnverifiable).
 			Doc(`(Internal-only) The paths under path on the client's host that match pattern.`,
 				`Cached per client, like directory: callers reading a workspace on a client's host select it as that client, so every module call shares one walk per pattern.`).
 			Args(
@@ -216,7 +216,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("__gitCheckoutPin", s.gitCheckoutPin).
 			NotReplayable("Reads a Git checkout's state from the originating client").
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldUnverifiable).
 			Doc(`(Internal-only) The ref state of the client checkout at path, read once per token: a session's stable view of a checkout that may move.`,
 				`Reading it also reconstructs that state: its .git directory (see __gitDir), or with commits its scoped .git directory (see __gitTrees).`).
 			Args(

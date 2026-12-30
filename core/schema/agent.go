@@ -53,7 +53,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		}).View(AfterVersion(crossSessionVersion)),
 		dagql.NodeFunc("agent", s.lookup).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Checks the engine's live agent runtimes on every call.").
+			DoNotCache("Checks the engine's live agent runtimes on every call.").World(dagql.WorldNeutral).
 			View(AfterVersion(crossSessionVersion)).
 			Doc(`Look up a live agent by its runtime handle, in this session or any other session of the engine.`,
 				`The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.`,
@@ -68,13 +68,13 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		// Private CLI control protocol: edits suspend at a step boundary, not
 		// by injecting a prompt or abandoning the consumed turn via reseed.
 		dagql.NodeFunc("__beginEdit", s.beginEdit).
-			DoNotCache("Reserves a live conversation edit boundary.").Reevaluate(),
+			DoNotCache("Reserves a live conversation edit boundary.").World(dagql.WorldNeutral).Reevaluate(),
 		dagql.NodeFunc("__commitEdit", s.commitEdit).
-			DoNotCache("Commits a reserved conversation edit without replacing the turn."),
+			DoNotCache("Commits a reserved conversation edit without replacing the turn.").World(dagql.WorldNeutral),
 		dagql.NodeFunc("__abortEdit", s.abortEdit).
-			DoNotCache("Releases a live conversation edit reservation."),
+			DoNotCache("Releases a live conversation edit reservation.").World(dagql.WorldNeutral),
 		dagql.NodeFunc("parent", s.parent).
-			DoNotCache("Projects lineage from the current session's runtime registry.").
+			DoNotCache("Projects lineage from the current session's runtime registry.").World(dagql.WorldNeutral).
 			Experimental("Agent APIs are likely to change.").
 			Doc("The agent that spawned this agent, or null for a root agent."),
 		dagql.Func("name", s.name).
@@ -105,13 +105,13 @@ func (s agentSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("state", s.state).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Projects live runtime state.").
+			DoNotCache("Projects live runtime state.").World(dagql.WorldNeutral).
 			Doc(`Computed lifecycle state; never stored.`,
 				`An agent that was never started reports IDLE: its mailbox is empty and no turn is open.`),
 
 		dagql.NodeFunc("error", s.loopError).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Projects live runtime state.").
+			DoNotCache("Projects live runtime state.").World(dagql.WorldNeutral).
 			Doc(`Why the loop failed, for a FAILED agent; empty otherwise.`,
 				`The snapshot holds the completed prefix — send or resume retries from it.`),
 
@@ -123,14 +123,14 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("seed", s.seed).
 			View(BeforeVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").
+			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").World(dagql.WorldNeutral).
 			Doc(`The conversation the agent was spawned from: the tools, workspace and message history its loop started with.`,
 				`Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.`,
 				`For an agent restored under a handle, this is the conversation it was restored from.`),
 		dagql.NodeFunc("seed", s.seed).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").
+			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").World(dagql.WorldNeutral).
 			Doc(`The conversation the agent was spawned from: the tools, workspace and message history its loop started with.`,
 				`Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.`,
 				`For an agent restored under a handle, this is the conversation it was restored from.`,
@@ -139,14 +139,14 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("snapshot", s.snapshot).
 			View(BeforeVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").Reevaluate().
+			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").World(dagql.WorldNeutral).Reevaluate().
 			Doc(`The conversation as of the last committed step: immutable, branchable, persistable.`,
 				`The seed conversation if the agent never stepped.`,
 				`Branching from it does not affect the agent.`),
 		dagql.NodeFunc("snapshot", s.snapshot).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").Reevaluate().
+			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").World(dagql.WorldNeutral).Reevaluate().
 			Doc(`The conversation as of the last committed step: immutable, branchable, persistable.`,
 				`The seed conversation if the agent never stepped.`,
 				`Branching from it does not affect the agent.`,
@@ -165,7 +165,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		// call: a read after a step misses, and repeated reads of an
 		// unchanged conversation share one cached result rather than
 		// piling up a copy of the history per poll.
-		dagql.NodeFuncWithDynamicInputs("messages", s.messages, agentConversationCacheKey).
+		dagql.NodeFuncWithDynamicInputs("messages", s.messages, agentConversationCacheKey).World(dagql.WorldNeutral).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			Reevaluate().
@@ -181,7 +181,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("transcript", s.transcript).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
+			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").World(dagql.WorldNeutral).
 			Doc(`The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.`,
 				`Readable from any session that holds the agent, like messages.`).
 			ViewDoc(compactionView, `The active conversation as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return. Messages are in the order they are sent to the model, without the system prompts. Compaction summaries are labeled.`,
@@ -192,13 +192,13 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("lastReply", s.lastReply).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
+			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").World(dagql.WorldNeutral).
 			Doc(`The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.`,
 				`Readable from any session that holds the agent, like messages.`).
 			ViewDoc(compactionView, `The text of the model's most recent reply as of the last committed step, even if it has been compacted since: what snapshot's lastReply would return. A compaction summary is not a reply.`,
 				`Readable from any session that holds the agent, like messages.`),
 
-		dagql.NodeFuncWithDynamicInputs("tokenUsage", s.tokenUsage, agentConversationCacheKey).
+		dagql.NodeFuncWithDynamicInputs("tokenUsage", s.tokenUsage, agentConversationCacheKey).World(dagql.WorldNeutral).
 			View(AfterVersion(crossSessionVersion)).
 			Experimental("Agent APIs are likely to change.").
 			Reevaluate().
@@ -209,7 +209,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("send", s.send).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Every send enqueues a distinct message into live runtime state.").
+			DoNotCache("Every send enqueues a distinct message into live runtime state.").World(dagql.WorldNeutral).
 			Doc(`Enqueue a message, on the record: it is consumed at a step boundary, appends to the agent's history, and steers the running turn or opens a new one.`,
 				`Never blocks, never drops; concurrent sends queue in order.`,
 				`The returned message is pinned through the message lookup field, so its handle is re-addressable from any request in the session: cancel a response request and request it again freely.`,
@@ -247,14 +247,14 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("compact", s.compact).
 			View(compactionView).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Compacts the live conversation at a step boundary.").
+			DoNotCache("Compacts the live conversation at a step boundary.").World(dagql.WorldNeutral).
 			Doc(`Summarize the agent's conversation to free up context, like LLM.compact, but in place: waits for the next step boundary, then replaces the agent's own conversation.`,
 				`Neither starts, wakes nor resumes the agent, and leaves its mailbox and an open turn as they are. Changes nothing if there is nothing to replace. Fails if the model doesn't return a usable summary, leaving the messages as they were.`,
 				`Only the session that owns the agent may compact it.`),
 
 		dagql.NodeFunc("pause", s.pause).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Imperatively mutates runtime state.").
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).
 			Doc(`Stop draining the mailbox once the in-flight step completes, or immediately with interrupt.`,
 				`Pause takes priority over pending work: a mid-turn pause suspends the turn, which resume continues. Messages sent while paused enqueue with QUEUED delivery until a resume.`,
 				`Pausing a never-started agent leaves it paused for its eventual resume; pausing a failed agent is allowed (resume decides the retry); pausing a stopped agent fails.`).
@@ -264,20 +264,20 @@ func (s agentSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("resume", s.resume).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Imperatively mutates runtime state.").
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).
 			Doc(`Resume draining the mailbox: a suspended turn continues from the last committed step, and queued messages drain.`,
 				`Resuming a never-started agent starts its evaluation loop, detached from the calling request: it steps the conversation while input is pending, then idles awaiting further lifecycle operations. Resuming a FAILED agent retries its pending step. Resuming a STOPPED agent relaunches the same instance from its last committed snapshot.`,
 				`No-op on a running or idle agent.`),
 
 		dagql.NodeFunc("wait", s.wait).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Blocks on live runtime state.").
+			DoNotCache("Blocks on live runtime state.").World(dagql.WorldNeutral).
 			Doc(`Block until the agent settles: IDLE, FAILED, or STOPPED. Read which from state afterwards.`,
 				`Unlike waiting for one exact state, this cannot hang merely because the agent settled in a different outcome.`),
 
 		dagql.NodeFunc("notify", s.notify).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Imperatively mutates runtime state.").
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).
 			Doc(`Subscribe another agent to this agent's lifecycle: each transition into one of the given states enqueues an event message to the subscriber — steering its open turn, or waking it if idle, like any other message.`,
 				`This is how a supervisor hears every completion and failure without polling or blocking: subscribe at spawn time, keep working, and events arrive as attributed messages.`,
 				`Events never relaunch a stopped subscriber, and an already-reached state fires immediately at subscribe time, so a fast agent settling before the subscription lands is not missed.`,
@@ -290,7 +290,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("stop", s.stop).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Imperatively mutates runtime state.").
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).
 			Doc(`Release the agent's runtime. The tombstone (state, snapshot) stays readable for the rest of the session.`).
 			Args(
 				dagql.Arg("kill").Doc(`Cancel the loop immediately instead of letting an in-flight step finish. Either way the completed steps are preserved in the snapshot.`),
@@ -298,7 +298,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("reseed", s.reseed).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Imperatively mutates runtime state.").
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).
 			Doc(`Replace this instance's committed conversation with the given one, keeping the entry: identity, mailbox, and lifecycle state are untouched. A paused suspended turn is abandoned and its consumed messages are resolved before replacement.`,
 				`This is the continuity verb. Compaction, a workspace rebind, a model change, or rewinding an interrupted prompt produce a new conversation value for the SAME agent; reseed swaps it in place, where a stop-and-respawn would mint a successor instance and split the agent across two roster entries. It is the client-facing form of what a continuation tool already does mid-turn: the agent adopts a new conversation without changing who it is.`,
 				`The next turn continues from the reseeded conversation, and queued messages drain onto it. A FAILED agent keeps its error — resume retries from the new conversation.`,
@@ -313,21 +313,21 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		dagql.Func("delivery", s.messageDelivery).
 			View(BeforeVersion(core.AgentNoWakeSendVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Blocks on pending delivery evidence in live runtime state.").
+			DoNotCache("Blocks on pending delivery evidence in live runtime state.").World(dagql.WorldNeutral).
 			Doc(`How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), or queued behind it (QUEUED).`,
 				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
 
 		dagql.Func("delivery", s.messageDelivery).
 			View(AfterVersion(core.AgentNoWakeSendVersion)).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Blocks on pending delivery evidence in live runtime state.").
+			DoNotCache("Blocks on pending delivery evidence in live runtime state.").World(dagql.WorldNeutral).
 			Doc(`How the message conclusively landed: opened a new turn (STARTED), was absorbed into the running turn at a step boundary (STEERED), queued behind it (QUEUED), or, for a passive send, expired without entering the model's context (EXPIRED).`,
 				`Blocks until provider or native lifecycle evidence is conclusive. Once recorded, the result or cancellation error is immutable.`),
 
 		dagql.Func("edit", s.messageEdit).
 			View(AfterVersion("v1.0.0-beta.34")).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Replaces text in the live mailbox only while pending.").
+			DoNotCache("Replaces text in the live mailbox only while pending.").World(dagql.WorldNeutral).
 			Doc(`Replace the text of a message you sent, keeping its ref, queue position and content blocks.`,
 				`Returns true if edited, false if the agent already took the message from its mailbox or discarded it. Edits never enqueue another message. Conversation history and already resolved replies are unchanged.`,
 				`Only the original sender can edit pending mail. Non-agent callers share the user identity. Lifecycle events cannot be edited.`).
@@ -340,7 +340,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 
 		dagql.Func("response", s.messageResponse).
 			Experimental("Agent APIs are likely to change.").
-			DoNotCache("Blocks on live runtime state.").
+			DoNotCache("Blocks on live runtime state.").World(dagql.WorldNeutral).
 			Doc(`Block until this message is answered, and return the answer: an explicit reply (a send whose replyTo names this message), or the final reply of the turn that consumed it, whichever comes first.`,
 				`Idempotent: cancel and request the response again freely; concurrent waiters share the result.`,
 				`Fails if the agent stops before the message resolves. On a failed agent it projects the failure — but the message stays pending, so after a resume consumes it, requesting the response again returns the real reply.`,

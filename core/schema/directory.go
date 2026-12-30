@@ -234,7 +234,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("changes").Doc(`Changes to apply to the directory`),
 			),
 		dagql.NodeFunc("export", s.export).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			View(AllVersion).
 			DoNotCache("Writes to the local host.").
 			Doc(`Writes the contents of the directory to a path on the host.`).
@@ -243,7 +243,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 				dagql.Arg("wipe").Doc(`If true, then the host directory will be wiped clean before exporting so that it exactly matches the directory being exported; this means it will delete any files on the host that aren't in the exported dir. If false (the default), the contents of the directory will be merged with any existing contents of the host directory, leaving any existing files on the host that aren't in the exported directory alone.`),
 			),
 		dagql.NodeFunc("export", s.exportLegacy).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			View(BeforeVersion("v0.12.0")).
 			Extend(),
 		dagql.NodeFuncWithDynamicInputs("dockerBuild", s.dockerBuild, s.dockerBuildDynamicInputs).
@@ -303,7 +303,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			Doc(`Converts this directory to a local git repository`),
 		dagql.NodeFunc("__withGitUncommitted", s.withGitUncommitted).
 			NotReplayable("Reads uncommitted changes from the originating client").
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldUnverifiable).
 			Doc(`(Internal-only) Apply the calling client checkout's uncommitted changes (including untracked files) to this directory, which must be a checkout of the same HEAD.`),
 		dagql.NodeFunc("asWorkspace", s.asWorkspace).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
@@ -313,7 +313,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("terminal", s.terminal).
 			View(AfterVersion("v0.12.0")).
-			DoNotCache("Only creates a temporary container for the user to interact with and then returns original parent.").Reevaluate().
+			DoNotCache("Only creates a temporary container for the user to interact with and then returns original parent.").World(dagql.WorldNeutral).Reevaluate().
 			Doc(`Opens an interactive terminal in new container with this directory mounted inside.`).
 			Args(
 				dagql.Arg("container").Doc(`If set, override the default container used for the terminal.`),
@@ -372,7 +372,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("asPatch", s.changesetAsPatch).FollowsFromInputs().
 			Doc(`Return a Git-compatible patch of the changes`),
 		dagql.NodeFunc("export", s.changesetExport).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			DoNotCache("Writes to the local host.").
 			Doc(`Applies the diff represented by this changeset to a path on the host.`).
 			Args(

@@ -84,7 +84,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Artifacts]{
 		dagql.NodeFunc("asExpertise", s.asExpertise).View(AllVersion).Doc("Convert the selection to expertise without running the functions. Each must take one LLM! argument and return LLM!; any other arguments must be optional or auto-filled. Agent arguments receive the agent that owns the conversation. A module load failure fails with its load error."),
 		dagql.NodeFunc("asGenerators", s.asGenerators).View(AllVersion).Doc("Convert the selection to Generators without running them. Fail if any artifact is not a Generator. Module load failures are skipped: generating can repair them."),
-		dagql.NodeFunc("asChecks", s.asChecks).View(AllVersion).DoNotCache("Each selection gets checks that run per their own cache policy.").Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
+		dagql.NodeFunc("asChecks", s.asChecks).View(AllVersion).DoNotCache("Each selection gets checks that run per their own cache policy.").World(dagql.WorldInherited).Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
 		dagql.NodeFunc("asChangesets", s.asChangesets).View(AllVersion).Doc("Convert the selection to Changesets. Fail if any artifact is not a Changeset; a module load failure fails with its load error. Does not apply command filters."),
 		dagql.NodeFunc("asServices", s.asServices).View(AllVersion).Doc("Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services."),
 		dagql.Func("dimensionDefinitions", s.dimensionDefinitions).FollowsFromInputs().View(AllVersion).Doc("List dimensions on the selected schema paths, including empty collections. Does not read runtime values."),
@@ -146,6 +146,9 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		Description: "Evaluate the target in the workspace that supplied this artifact.",
 		ViewFilter:  AfterVersion("v1.0.0-0"),
 		DoNotCache:  "Evaluate the field with its own cache policy.",
+		ReadMetadata: dagql.ReadMetadata{
+			World: dagql.WorldInherited,
+		},
 	}, s.value)
 }
 

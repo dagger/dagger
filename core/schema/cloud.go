@@ -22,7 +22,7 @@ func (s *cloudSchema) Install(srv *dagql.Server) {
 
 	// traceUrl is traceURL in views before engine.IdentifierCasingVersion.
 	traceURLField := dagql.Func("traceUrl", s.traceURL).
-		DoNotCache("This value changes every single run").
+		DoNotCache("This value changes every single run").World(dagql.WorldExternal).
 		Doc("The trace URL for the current session")
 	dagql.Fields[*core.Cloud]{
 		casedField(traceURLField),

@@ -2,12 +2,14 @@ package schema
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 )
 
@@ -62,8 +64,12 @@ func TestCoreFieldsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 		// what is not: the dependencies and the Git ref read the commit
 		// from outside their inputs, and the working directory is the
 		// client's own
-		for _, field := range []string{"dependencies", "gitRef", "workdir", "workdirFile"} {
+		for _, field := range []string{"dependencies", "gitRef"} {
 			require.Equal(t, dagql.ReadMetadata{}, spec(t, dag, "CurrentModule", field), field)
+		}
+		// what the call made itself is no read of the world
+		for _, field := range []string{"workdir", "workdirFile"} {
+			require.Equal(t, dagql.ReadMetadata{World: dagql.WorldNeutral}, spec(t, dag, "CurrentModule", field), field)
 		}
 	})
 
@@ -96,4 +102,87 @@ func TestCoreFieldsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, dagql.ReadMetadata{HandleIdentity: true}, spec(t, legacy, "Query", "loadDirectoryFromID"))
 	})
+}
+
+// worldHooksThatKeyByInputs are the fields whose dynamic input hook keys a call
+// by what its inputs name, and never to its session.
+var worldHooksThatKeyByInputs = []string{
+	"Container.withExec",
+	"Container.withMountedCache",
+	"CurrentModule.gitRef",
+	"Directory.dockerBuild",
+	"Directory.withPlatform",
+	"File.chown",
+	"GitCommit.tree",
+	"GitRef.__hydrateRepository",
+	"GitRef.__nativeCommitBase",
+	"GitRef.tree",
+	"LLM.withCompactionInstructions",
+	"LLM.withSkills",
+	"LLM.withSystemPrompt",
+	"LLM.withTools",
+	"Query._moduleEntrypointRuntime",
+	"Query.cacheVolume",
+	"Query.container",
+	"SourceMap.url",
+}
+
+// A field that is keyed to its session, or not cached, says what a call of it
+// tells a module function that calls it, of the world outside the function's key
+// (dagql.ReadMetadata.World). Nothing else would say why the call is made again,
+// and a function that calls a field that says nothing is taken to have read what
+// nothing can check. A field added to the core schema fails this test until it
+// says. A hook can key a call to its session too, so a field with one says as
+// well, or is listed above.
+func TestCoreFieldsSayWhatTheyReadOfTheWorld(t *testing.T) {
+	ctx := context.Background()
+	baseCache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	ctx = dagql.ContextWithCache(ctx, baseCache)
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{
+		ClientID:  "world-declarations-client",
+		SessionID: "world-declarations-session",
+	})
+	srv := &currentTypeDefsTestServer{}
+	root := core.NewRoot(srv)
+	coreSchemaBase, err := NewCoreSchemaBase(ctx, srv)
+	require.NoError(t, err)
+
+	hooks := map[string]bool{}
+	// The views that between them have every field, those that were renamed or
+	// removed included.
+	for _, view := range []call.View{"v0.11.0", "v0.12.7", "v0.18.0", "v0.20.8", "v0.21.6", "v1.0.0-beta.10", "v1.0.0-beta.26", "v1.0.0", ""} {
+		dag, err := coreSchemaBase.Fork(ctx, root, view)
+		require.NoError(t, err)
+		for name := range dag.SchemaForView(view).Types {
+			typ, ok := dag.ObjectType(name)
+			if !ok {
+				continue
+			}
+			for _, spec := range typ.FieldSpecs(view) {
+				field := name + "." + spec.Name
+				keyed := &dagql.ResultCall{}
+				for _, input := range spec.ImplicitInputs {
+					keyed.ImplicitInputs = append(keyed.ImplicitInputs, &dagql.ResultCallArg{
+						Name:  input.Name,
+						Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: "session"},
+					})
+				}
+				if spec.ReadMetadata.DeclaresWorld() {
+					require.NotContains(t, worldHooksThatKeyByInputs, field, "%s says what it reads", field)
+					continue
+				}
+				if spec.GetDynamicInput != nil {
+					hooks[field] = true
+				}
+				listed := spec.GetDynamicInput == nil || slices.Contains(worldHooksThatKeyByInputs, field)
+				if spec.DoNotCache != "" || keyed.SessionBound() || !listed {
+					t.Errorf("%s (view %q) is keyed to its session, not cached, or keyed by a hook, and does not say what it reads of the world (dagql.Field.World)", field, view)
+				}
+			}
+		}
+	}
+	for _, field := range worldHooksThatKeyByInputs {
+		require.Contains(t, hooks, field, "%s is no field with a hook", field)
+	}
 }

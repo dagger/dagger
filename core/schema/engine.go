@@ -21,7 +21,7 @@ func (s *engineSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.Engine]{
 		dagql.Func("clients", s.clients).
-			DoNotCache("Clients can connect and disconnect at any time").
+			DoNotCache("Clients can connect and disconnect at any time").World(dagql.WorldUnverifiable).
 			Doc("The list of connected client IDs"),
 	}.Install(srv)
 
@@ -32,10 +32,10 @@ func (s *engineSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.EngineCache]{
 		dagql.NodeFunc("entrySet", s.cacheEntrySet).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldUnverifiable).
 			Doc("The current set of entries in the cache"),
 		dagql.Func("prune", s.cachePrune).
-			DoNotCache("Mutates mutable state").
+			DoNotCache("Mutates mutable state").World(dagql.WorldNeutral).
 			Doc("Prune the cache of releaseable entries").
 			Args(
 				dagql.Arg("useDefaultPolicy").

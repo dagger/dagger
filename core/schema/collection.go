@@ -19,7 +19,7 @@ func installCollectionSchema(s *moduleSchema, dag *dagql.Server) {
 		dagql.Func("withCollectionDelta", s.typeDefWithCollectionDelta).FollowsFromInputs().View(AfterVersion("v1.0.0-0")).Doc("Select the field that receives changes from the original collection."),
 		dagql.Func("asCollection", s.typeDefAsCollection).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc("Collection metadata, or null if this object is not a collection."),
 	}.Install(dag)
 	dagql.Fields[*core.ObjectTypeDef]{

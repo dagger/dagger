@@ -378,14 +378,14 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 	dagql.Fields[*core.FunctionCall]{
 		dagql.Func("returnValue", s.functionCallReturnValue).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			DoNotCache("Imperatively records the active function call result.").
 			Doc(`Set the return value of the function call to the provided value.`).
 			Args(
 				dagql.Arg("value").Doc(`JSON serialization of the return value.`),
 			),
 		dagql.Func("returnError", s.functionCallReturnError).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			DoNotCache("Imperatively records the active function call result.").
 			Doc(`Return an error from the function.`).
 			Args(
@@ -440,7 +440,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Doc(`The container that runs the module's entrypoint. It will fail to execute if the module doesn't compile.`),
 
 		dagql.NodeFunc("serve", s.moduleServe).
-			DoNotCache(`Mutates the calling session's global schema.`).
+			DoNotCache(`Mutates the calling session's global schema.`).World(dagql.WorldNeutral).
 			Doc(`Serve a module's API in the current session.`,
 				`Note: this can only be called once per session. In the future, it could return a stream or service to remove the side effect.`).
 			Args(
@@ -510,7 +510,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Doc(`The path to the directory containing the module's source code, relative to the context directory.`),
 
 		dagql.NodeFunc("workdir", s.currentModuleWorkdir).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Load a directory from the module's scratch working directory, including any changes that may have been made to it during module function execution.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to access (e.g., ".").`),
@@ -520,7 +520,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			),
 
 		dagql.NodeFunc("workdirFile", s.currentModuleWorkdirFile).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Load a file from the module's scratch working directory, including any changes that may have been made to it during module function execution.Load a file from the module's scratch working directory, including any changes that may have been made to it during module function execution.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),
@@ -588,10 +588,10 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 	dagql.Fields[*core.Function]{
 		dagql.Func("args", s.functionArgs).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`Arguments accepted by the function, if any.`),
 		dagql.Func("returnType", s.functionReturnType).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			View(AllVersion).
 			Doc(`The type returned by the function.`),
 	}.Install(dag)
@@ -607,7 +607,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 	dagql.Fields[*core.FunctionArg]{
 		dagql.Func("typeDef", s.functionArgTypeDef).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`The type of the argument.`),
 	}.Install(dag)
 
@@ -712,34 +712,34 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 	dagql.Fields[*core.TypeDef]{
 		dagql.Func("asList", s.typeDefAsList).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`If kind is LIST, the list-specific type definition. If kind is not LIST, this will be null.`),
 		dagql.Func("asObject", s.typeDefAsObject).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`If kind is OBJECT, the object-specific type definition. If kind is not OBJECT, this will be null.`),
 		dagql.Func("asInterface", s.typeDefAsInterface).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`If kind is INTERFACE, the interface-specific type definition. If kind is not INTERFACE, this will be null.`),
 		dagql.Func("asInput", s.typeDefAsInput).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`If kind is INPUT, the input-specific type definition. If kind is not INPUT, this will be null.`),
 		dagql.Func("asScalar", s.typeDefAsScalar).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`If kind is SCALAR, the scalar-specific type definition. If kind is not SCALAR, this will be null.`),
 		dagql.Func("asEnum", s.typeDefAsEnum).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`If kind is ENUM, the enum-specific type definition. If kind is not ENUM, this will be null.`),
 	}.Install(dag)
 
 	dagql.Fields[*core.ObjectTypeDef]{
 		dagql.Func("fields", s.objectTypeDefFields).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`Static fields defined on this object, if any.`),
 		dagql.Func("functions", s.objectTypeDefFunctions).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`Functions defined on this object, if any.`),
 		dagql.Func("constructor", s.objectTypeDefConstructor).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`The function used to construct new instances of this object, if any.`),
 		dagql.Func("__withName", s.objectTypeDefWithName).FollowsFromInputs(),
 		dagql.Func("__withSourceMap", s.objectTypeDefWithSourceMap).FollowsFromInputs(),
@@ -751,7 +751,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 	dagql.Fields[*core.InterfaceTypeDef]{
 		dagql.Func("functions", s.interfaceTypeDefFunctions).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`Functions defined on this interface, if any.`),
 		dagql.Func("__withName", s.interfaceTypeDefWithName).FollowsFromInputs(),
 		dagql.Func("__withSourceMap", s.interfaceTypeDefWithSourceMap).FollowsFromInputs(),
@@ -761,20 +761,20 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 	dagql.Fields[*core.InputTypeDef]{
 		dagql.Func("fields", s.inputTypeDefFields).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`Static fields defined on this input object, if any.`),
 		dagql.Func("__withField", s.inputTypeDefWithField).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.FieldTypeDef]{
 		dagql.Func("typeDef", s.fieldTypeDefTypeDef).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`The type of the field.`),
 		dagql.Func("__withTypeDef", s.fieldTypeDefWithTypeDef).FollowsFromInputs(),
 		dagql.Func("__withSourceMap", s.fieldTypeDefWithSourceMap).FollowsFromInputs(),
 	}.Install(dag)
 	dagql.Fields[*core.ListTypeDef]{
 		dagql.Func("elementTypeDef", s.listElementTypeDef).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`The type of the elements in the list.`),
 		dagql.Func("__withElementTypeDef", s.listTypeDefWithElementTypeDef).FollowsFromInputs(),
 	}.Install(dag)
@@ -783,11 +783,11 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 	}.Install(dag)
 	dagql.Fields[*core.EnumTypeDef]{
 		dagql.Func("values", s.enumTypeDefValues).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Deprecated("use members instead").
 			Doc(`The members of the enum.`),
 		dagql.Func("members", s.enumTypeDefMembers).
-			DoNotCache("simple field selection").
+			DoNotCache("simple field selection").World(dagql.WorldNeutral).
 			Doc(`The members of the enum.`),
 		dagql.Func("__withName", s.enumTypeDefWithName).FollowsFromInputs(),
 		dagql.Func("__withSourceMap", s.enumTypeDefWithSourceMap).FollowsFromInputs(),

@@ -37,9 +37,10 @@ func (s *artifactsSchema) installChanges(srv *dagql.Server) {
 	core.ArtifactChangeKinds.Install(srv, artifactChangesView)
 	dagql.Fields[*core.Artifacts]{
 		// The result reads what the calling client's checkout says of the two
-		// workspaces, so one client's is not another's.
+		// workspaces, so one client's is not another's. It calls the module
+		// functions that return the artifacts it compares.
 		dagql.NodeFunc("changes", s.changes).View(artifactChangesView).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).PinCaller().
 			Experimental("Artifact comparison APIs are likely to change.").
 			Doc("Compare this selection against an earlier selection. An artifact is unchanged when nothing it is made from differs between the two selections. Today, checks and generators are built without running them, while other artifact types call the module functions that return them.").
 			Args(dagql.Arg("from").Doc("The baseline selection to compare against.")),

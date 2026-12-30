@@ -311,13 +311,23 @@ func (fn *Function) FieldSpec(ctx context.Context, mod Mod) (dagql.FieldSpec, er
 		cachePolicy = fn.derivedCachePolicy(modInst.Self())
 	}
 	spec.IsPersistable = true
+	// A function reads what its code read. One whose author said that it runs in
+	// every session, or at every call, is taken at their word, and so is no use to
+	// a caller in another one.
+	spec.ReadMetadata.World = dagql.WorldInherited
 	switch cachePolicy {
 	case FunctionCachePolicyNever:
 		spec.IsPersistable = false
 		spec.Reevaluate = true
+		spec.ReadMetadata.World = dagql.WorldUnverifiable
 
 	case FunctionCachePolicyPerSession:
 		spec.IsPersistable = false
+		// An old module's functions run in every session by default
+		// (derivedCachePolicy), which says nothing of what they read.
+		if fn.CachePolicy == FunctionCachePolicyPerSession {
+			spec.ReadMetadata.World = dagql.WorldUnverifiable
+		}
 
 	case FunctionCachePolicyDefault:
 		// Without a declared TTL, the result doesn't expire: it is kept until

@@ -73,7 +73,7 @@ func Syncer[T dagql.Typed]() dagql.Field[T] {
 			return res, err
 		}
 		return syncedID(ctx, self, args.Recipe)
-	}).DoNotCache(syncDoNotCacheReason)
+	}).DoNotCache(syncDoNotCacheReason).World(dagql.WorldNeutral)
 }
 
 const syncDoNotCacheReason = "sync is an operational boundary and each object already controls its own underlying lazy/cached state"

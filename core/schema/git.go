@@ -65,7 +65,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("git", s.git).
-			WithInput(gitPerClientInput).
+			WithInput(gitPerClientInput).World(dagql.WorldNeutral).
 			View(AllVersion).
 			Doc(`Queries a Git repository.`).
 			Args(
@@ -128,7 +128,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// noLock asks for a live resolution, which no earlier call may answer:
 		// it gets a fresh key per call (see gitLiveInput).
 		dagql.NodeFunc("head", s.head).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
 			Doc(`Returns details for HEAD.`).
 			Args(
 				dagql.Arg("noLock").
@@ -136,7 +136,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("ref", s.revision).
-			WithInput(gitLockScopedInput("name")).
+			WithInput(gitLockScopedInput("name")).World(dagql.WorldInherited).
 			Doc(`Returns details of a ref.`).
 			Args(
 				dagql.Arg("name").Doc(
@@ -149,7 +149,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("branch", s.branch).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
 			View(AllVersion).
 			Doc(`Returns details of a branch.`).
 			Args(
@@ -159,7 +159,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("tag", s.tag).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
 			View(AllVersion).
 			Doc(`Returns details of a tag.`).
 			Args(
@@ -178,7 +178,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					`May be abbreviated to an unambiguous hex prefix (4-40 characters), which is expanded to the full SHA. A remote repository that has not fetched the commit yet fetches the history of the refs it advertises to find it.`),
 			),
 		dagql.NodeFunc("commit", s.commitRef).
-			WithInput(gitLockScopedInput("id")).
+			WithInput(gitLockScopedInput("id")).World(dagql.WorldInherited).
 			View(BeforeVersion("v1.0.0-0")).
 			Doc(`Returns details of a commit.`).
 			Args(
@@ -186,7 +186,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("id").Doc(`Identifier of the commit (e.g., "b6315d8f2810962c601af73f86831f6866ea798b").`),
 			),
 		dagql.NodeFunc("latest", s.latest).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-0")).
 			Doc(
 				`Return the latest stable release tag, falling back to HEAD when no release exists.`,
@@ -207,13 +207,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// The repository result is shared across sessions, but tags and
 		// branches move: answer each session from its own listing.
 		dagql.Func("tags", s.tags).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
 			Doc(`tags that match any of the given glob patterns.`).
 			Args(
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
 			),
 		dagql.Func("branches", s.branches).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
 			Doc(`branches that match any of the given glob patterns.`).
 			Args(
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
@@ -223,7 +223,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// and hands the pinned commits to __bundleFile, which does the shared,
 		// persisted work. It must not itself be answered from another session.
 		dagql.NodeFunc("bundle", s.bundle).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-beta.10")).
 			IsPersistable().
 			Doc(`Pack the given refs and the objects needed to reconstruct them into a Git bundle.`).
@@ -352,7 +352,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		}).View(AfterVersion("v1.0.0-0")).Doc("(Internal-only) Check immutable local history for workspace export base reuse."),
 		dagql.NodeFunc("push", s.push).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Pushes to an external Git repository on each invocation.").Reevaluate().
+			DoNotCache("Pushes to an external Git repository on each invocation.").World(dagql.WorldNeutral).Reevaluate().
 			NotReplayable("Requires explicit Git push authorization from the calling client").
 			Doc("Push this ref's commit and history to a remote repository using the destination's credentials.",
 				"The source can come from a remote repository or an engine-side Git repository. To publish a workspace's commits, use Workspace.git.head.push. Pushing does not modify the calling client's checkout, and checkout hooks do not run.",
@@ -496,7 +496,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.GitRemoteHandle](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.GitRemoteHandle]{
 		dagql.NodeFunc("repository", s.remoteRepository).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("Access this remote's repository using its fetch URL and the caller's credentials, or the source's existing capability for this exact destination.",
 				"HEAD is the remote's HEAD, independent of the workspace's selected commit. Remote registration alone does not grant credentials."),
@@ -537,13 +537,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// from, the same guarantee GitRepository.tags and latest give.
 		// (selectGitReleaseTag re-resolves that snapshot for the same reason.)
 		dagql.NodeFunc("releaseTag", s.releaseTag).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
 			Doc(`The latest semver release tag that points directly at this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFunc("ancestorReleaseTag", s.ancestorReleaseTag).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
 			Doc(`The latest semver release tag reachable from this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),

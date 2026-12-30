@@ -77,7 +77,7 @@ var loadModuleSourceSDK = func(ctx context.Context, query *core.Query, cfg *core
 func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 	identifyModuleSourceResults(dagql.Fields[*core.Query]{
 		dagql.NodeFunc("moduleSource", s.moduleSource).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Create a new module source instance from a source ref string`).
 			Args(
 				dagql.Arg("refString").Doc(`The string ref representation of the module source`),
@@ -100,7 +100,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 					`If not set, the module source code is loaded from the root of the directory.`),
 			),
 		dagql.NodeFunc("asModuleSource", s.directoryAsModuleSource).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Load the directory as a Dagger module source`).
 			Args(
 				dagql.Arg("sourceRootPath").Doc(
@@ -122,7 +122,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 	// Reloads the calling client's user defaults (its .env), so it is keyed
 	// per client, as withName is.
 	withSDKField := dagql.Func("withSdk", s.moduleSourceWithSDK).
-		WithInput(dagql.PerClientInput).
+		WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 		Doc(`Update the module source with a new SDK.`).
 		Args(
 			dagql.Arg("source").Doc(`The SDK source to set.`),
@@ -176,7 +176,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 			Doc(`List of include paths from dagger.json, relative to the context directory.`),
 
 		dagql.Func("withSourceSubpath", s.moduleSourceWithSourceSubpath).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update the module source with a new source subpath.`).
 			Args(
 				dagql.Arg("path").Doc(`The path to set as the source subpath. Must be relative to the module source's source root directory.`),
@@ -185,14 +185,14 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		// Reloads the calling client's user defaults (its .env) for the new
 		// name, so it is keyed per client.
 		dagql.Func("withName", s.moduleSourceWithName).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update the module source with a new name.`).
 			Args(
 				dagql.Arg("name").Doc(`The name to set.`),
 			),
 
 		dagql.Func("withIncludes", s.moduleSourceWithIncludes).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update the module source with additional include patterns for files+directories from its context that are required for building it`).
 			Args(
 				dagql.Arg("patterns").Doc(`The new additional include patterns.`),
@@ -216,7 +216,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		// Resolves versions live, through the calling client's module-source
 		// and Git reads, so it is keyed per client.
 		dagql.NodeFunc("withUpdateDependencies", s.moduleSourceWithUpdateDependencies).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update one or more module dependencies.`).
 			Args(
 				dagql.Arg("dependencies").Doc(`The dependencies to update.`),
@@ -245,7 +245,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		// Resolves versions live, through the calling client's module-source
 		// and Git reads, so it is keyed per client.
 		dagql.NodeFunc("withUpdateToolchains", s.moduleSourceWithUpdateToolchains).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update one or more toolchains.`).
 			Deprecated("Legacy dagger.json field. Generic module loading no longer honors it; use workspace modules in `dagger.toml` instead.").
 			Args(
@@ -262,7 +262,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		// Resolves versions live, through the calling client's module-source
 		// and Git reads, so it is keyed per client.
 		dagql.NodeFunc("withUpdateBlueprint", s.moduleSourceWithUpdateBlueprint).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update the blueprint module to the latest version.`).
 			Deprecated("Legacy dagger.json field. Generic module loading no longer honors it; use workspace modules in `dagger.toml` instead."),
 
@@ -313,7 +313,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		// Keyed by its receiver, which is keyed by its content when it has
 		// one (identifiedModuleSourceResult), so equal sources share one
 		// loaded module across clients, sessions and engines.
-		dagql.NodeFuncWithDynamicInputs("asModule", s.moduleSourceAsModule, s.moduleSourceAsModuleCacheKey).
+		dagql.NodeFuncWithDynamicInputs("asModule", s.moduleSourceAsModule, s.moduleSourceAsModuleCacheKey).World(dagql.WorldInherited).
 			WithInput(eagerRuntimeInput).
 			Doc(`Load the source as a module. If this is a local source, the parent directory must have been provided during module source creation`),
 		dagql.NodeFunc("_implementationScoped", s.moduleSourceImplementationScoped).
@@ -358,7 +358,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		// Resolves the generator's module through the calling client's
 		// module-source and Git reads, so it is keyed per client.
 		dagql.Func("withClient", s.moduleSourceWithClient).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update the module source with a new client to generate.`).
 			Args(
 				dagql.Arg("generator").Doc(`The generator to use`),
@@ -368,7 +368,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		// Resolves the generator's module through the calling client's
 		// module-source and Git reads, so it is keyed per client.
 		dagql.Func("withUpdatedClients", s.moduleSourceWithUpdatedClients).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Update one or more clients.`).
 			Args(
 				dagql.Arg("clients").Doc(`The clients to update`),

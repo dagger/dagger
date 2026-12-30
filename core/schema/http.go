@@ -61,7 +61,7 @@ func httpOptionalArg(args map[string]dagql.Input, name string) (dagql.Typed, boo
 func (s *httpSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("http", s.http).
-			WithInput(httpSessionScopeInput).
+			WithInput(httpSessionScopeInput).World(dagql.WorldInherited).
 			Doc(`Returns a file containing an http remote url content.`).
 			Args(
 				dagql.Arg("url").Doc(`HTTP url to get the content from (e.g., "https://docs.dagger.io").`),
@@ -87,7 +87,7 @@ func (s *httpSchema) Install(srv *dagql.Server) {
 
 	srv.InstallObject(dagql.NewClass[*core.HTTPState](srv).View(AfterVersion("v0.21.0")))
 	dagql.Fields[*core.HTTPState]{
-		dagql.NodeFuncWithDynamicInputs("_resolve", s.httpStateResolve, s.httpStateResolveDynamicInputs).
+		dagql.NodeFuncWithDynamicInputs("_resolve", s.httpStateResolve, s.httpStateResolveDynamicInputs).World(dagql.WorldInherited).
 			View(AfterVersion("v0.21.0")).
 			IsPersistable().
 			Doc(`(Internal-only) Resolve the HTTP state, once per session unless a checksum names the body, and return the resulting file.`).
