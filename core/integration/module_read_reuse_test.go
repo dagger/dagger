@@ -1005,11 +1005,11 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	require.Equal(t, generatedA, generatedB, "the note changed, which the function did not read")
 
 	// A function of a module loaded from the checkout on the client's own disk
-	// has no commit to read: its hook has no plan for its call, and a local
-	// checkout keeps the exact keys of its calls.
+	// reads a file there, which no plan can read again: the function has no record,
+	// and its key answers only the calls of its session.
 	checkout := client.WithDirectory("/checkout", repoDir)
 	hostNote, spans := callAt(checkout, "/checkout", "a checkout on the client's disk", "Probe", nil, "note")
-	ranUnrecorded(t, spans["Probe.note"], "hook_declined", "")
+	ranUnrecorded(t, spans["Probe.note"], "uncheckable_read", "Query.currentWorkspace")
 	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file of the checkout: %s", hostNote)
 
 	// A function of a module loaded from Git, called in such a checkout, reads
