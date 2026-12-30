@@ -8,6 +8,7 @@ package core
 // - platform_test.go: platform-aware container execution.
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -17,6 +18,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,6 +36,7 @@ import (
 	sdkcore "dagger.io/dagger/core"
 	"dagger.io/dagger/core/registryauth"
 
+	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/containerd/platforms"
 	engineconfig "github.com/dagger/dagger/engine/config"
 	bkconfig "github.com/dagger/dagger/internal/buildkit/cmd/buildkitd/config"
@@ -3890,6 +3893,55 @@ func (ContainerSuite) TestAsTarballCached(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, first, second)
+}
+
+// A layer holds a file whose bytes changed, even where its size, mode, owner and
+// modification time are those of the file in the layer under it.
+func (ContainerSuite) TestAsTarballHoldsAFileRewrittenWithItsOldTime(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	// The script fails unless the time it restores has a fraction of a second,
+	// and is restored whole: without both, a changed time would give the file away.
+	const rewrite = `old=$(stat -c %y /rewritten)
+case $old in *.000000000*) exit 1 ;; esac
+echo else > /rewritten
+touch -d "$old" /rewritten
+test "$(stat -c %y /rewritten)" = "$old"`
+	ctr := sdkcore.NewQuery(c).Container().
+		From(debianImage).
+		WithExec([]string{"sh", "-c", "echo once > /rewritten"}).
+		WithExec([]string{"sh", "-ec", rewrite})
+
+	imageTar := filepath.Join(t.TempDir(), "image.tar")
+	_, err := ctr.AsTarball().Export(ctx, imageTar)
+	require.NoError(t, err)
+
+	// The layers are read here, in order: an import on this engine would reuse
+	// the snapshot they were made from instead of applying them.
+	index := ocispecs.Index{}
+	require.NoError(t, json.Unmarshal(readTarFile(t, imageTar, "index.json"), &index))
+	manifest := ocispecs.Manifest{}
+	require.NoError(t, json.Unmarshal(readTarFile(t, imageTar, "blobs/sha256/"+index.Manifests[0].Digest.Encoded()), &manifest))
+	var contents []byte
+	for _, layer := range manifest.Layers {
+		blob := readTarFile(t, imageTar, "blobs/sha256/"+layer.Digest.Encoded())
+		uncompressed, err := compression.DecompressStream(bytes.NewReader(blob))
+		require.NoError(t, err)
+		entries := tar.NewReader(uncompressed)
+		for {
+			hdr, err := entries.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err)
+			if path.Clean("/"+hdr.Name) == "/rewritten" {
+				contents, err = io.ReadAll(entries)
+				require.NoError(t, err)
+			}
+		}
+		require.NoError(t, uncompressed.Close())
+	}
+	require.Equal(t, "else\n", string(contents))
 }
 
 func (ContainerSuite) TestImport(ctx context.Context, t *testctx.T) {
