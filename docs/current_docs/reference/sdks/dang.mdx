@@ -911,7 +911,7 @@ type MyCi {
 }
 ```
 
-A check can also return a `CheckResult`, which carries files to write, such as reports, whether the check passes or fails. Run the tool with `expect: ReturnType.ANY` so that a failure does not stop the function, and pass on its exit code. A zero `exitCode` passes the check.
+A check can also return a `CheckResult`, which carries files to write, such as reports, whether the check passes or fails. Run the tool with `expect: ReturnType.ANY` so that a failure does not stop the function, and pass on its exit code. A zero `exitCode` passes the check. An optional `message` says why it failed, or sums up a run that passed: Dagger shows it in both cases, even when the result comes from the cache.
 
 ```dang
 type MyCi {

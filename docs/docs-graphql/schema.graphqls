@@ -1173,7 +1173,9 @@ type CheckResult implements Node {
   """The status of the check: 0 passes, anything else fails."""
   exitCode: Int!
 
-  """Why the check failed."""
+  """
+  What the check says of its run: why it failed, or a summary when it passed.
+  """
   message: String!
 
   """
@@ -7657,7 +7659,10 @@ type Query implements Node {
     """The status of the check: 0 passes, anything else fails."""
     exitCode: Int = 0
 
-    """Why the check failed. Default: the exit code."""
+    """
+    What the check says of its run, shown whether it passes or fails: why it
+    failed, or a summary. Default when it fails: the exit code.
+    """
     message: String = ""
   ): CheckResult!
 

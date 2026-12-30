@@ -42,6 +42,7 @@ type Check struct {
 	StaleGenerator  string
 	StalePatch      string
 	Stale           bool
+	Message         string // what a check that passed says of its run
 }
 
 func (c *Check) ResultScope() dagql.ResultScope {
@@ -126,6 +127,9 @@ func (c *Check) Run(ctx context.Context) (*Check, error) {
 func (c *Check) ReportResult(ctx context.Context, cached bool, generatorAddress string) {
 	if c.Stale && generatorAddress != "" {
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckGeneratorAttr, generatorAddress))
+	}
+	if c.Passed && c.Message != "" {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckMessageAttr, c.Message))
 	}
 	if cached && c.Error.Valid && ctx.Err() == nil {
 		// A fresh run's exec output rolls up into this span. A cached failure

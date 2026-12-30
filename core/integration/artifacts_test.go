@@ -1623,7 +1623,7 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
      .withChanges(file("fixed.txt", "fixed"))
  }
  pub unexplained: CheckResult! @check { checkResult(exitCode: 3) }
- pub passing: CheckResult! @check { checkResult.withChanges(file("reports/passing.xml", "passed")) }
+ pub passing: CheckResult! @check { checkResult(message: "12 tests\n3 suites").withChanges(file("reports/passing.xml", "passed")) }
 }
 `)
 	}
@@ -1689,6 +1689,17 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 		exists, err := skipped.Exists(ctx, "reports")
 		require.NoError(t, err)
 		require.False(t, exists)
+	})
+
+	t.Run("message", func(ctx context.Context, t *testctx.T) {
+		// The second run reuses the result of the first.
+		once := base.With(daggerExecFail("check", "probe/passing", "probe/failing", "--progress=report"))
+		for _, ran := range []*core.Container{once, once.WithEnvVariable("AGAIN", "1").With(daggerExecFail("check", "probe/passing", "probe/failing", "--progress=report"))} {
+			out, err := ran.CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.Regexp(t, `Probe\.passing .*OK\S*\n.* 12 tests\n.* 3 suites\n`, out)
+			require.Contains(t, out, "2 tests failed")
+		}
 	})
 
 	t.Run("conflict", func(ctx context.Context, t *testctx.T) {

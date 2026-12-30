@@ -13,7 +13,7 @@ import (
 // CheckResult is what a check function returns to pass or fail with files to write.
 type CheckResult struct {
 	ExitCode int                                            `field:"true" doc:"The status of the check: 0 passes, anything else fails."`
-	Message  string                                         `field:"true" doc:"Why the check failed."`
+	Message  string                                         `field:"true" doc:"What the check says of its run: why it failed, or a summary when it passed."`
 	Changes  dagql.Nullable[dagql.ObjectResult[*Changeset]] `field:"true" doc:"The files the check gave to write, such as its reports or the fixes of what it found."`
 }
 

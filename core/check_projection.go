@@ -48,7 +48,7 @@ func (c *Check) runFunction(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	c.Changes = outcome.Changes
+	c.Changes, c.Message = outcome.Changes, outcome.Message
 	return outcome.Failure()
 }
 

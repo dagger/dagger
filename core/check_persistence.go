@@ -31,6 +31,7 @@ type persistedCheck struct {
 	Error           uint64                `json:"error,omitempty"`
 	StaleGenerator  string                `json:"staleGenerator,omitempty"`
 	StalePatch      string                `json:"stalePatch,omitempty"`
+	Message         string                `json:"message,omitempty"`
 }
 
 type persistedCheckInput struct {
@@ -80,6 +81,7 @@ func (c *Check) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncod
 		Passed:          c.Passed,
 		StaleGenerator:  c.StaleGenerator,
 		StalePatch:      c.StalePatch,
+		Message:         c.Message,
 	}
 	if c.Assertion.Valid {
 		assertion := c.Assertion.Value.String()
@@ -274,6 +276,7 @@ func (*Check) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecod
 		Passed:          payload.Passed,
 		StaleGenerator:  payload.StaleGenerator,
 		StalePatch:      payload.StalePatch,
+		Message:         payload.Message,
 	}
 	if payload.Assertion != nil {
 		c.Assertion = dagql.NonNull(dagql.String(*payload.Assertion))

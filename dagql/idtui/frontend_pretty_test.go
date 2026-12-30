@@ -3865,3 +3865,32 @@ func TestOpenLogStreamPagesAndReopens(t *testing.T) {
 	require.Equal(t, "lint", fe.logPager.Title)
 	require.Contains(t, fe.logPager.Logs.View(), "hello from lint")
 }
+
+// TestChecksReportShowsMessage pins that a check that passed shows what it says
+// of its run, and that a failed one leaves that to its error.
+func TestChecksReportShowsMessage(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	db := dagui.NewDB()
+	start := time.Unix(100, 0)
+	span := func(id byte, name string) dagui.SpanSnapshot {
+		return dagui.SpanSnapshot{
+			ID: prettyTestSpanID(id), TraceID: prettyTestTraceID(), Name: name, CheckName: name,
+			StartTime: start, EndTime: start.Add(time.Second), Final: true,
+			CheckMessage: "Cart\n ✔ \x1b[32mAdds " + name + "\x1b[0m\n",
+		}
+	}
+	passed, failed := span(1, "unit"), span(2, "e2e")
+	passed.CheckPassed = true
+	failed.Status = sdktrace.Status{Code: codes.Error, Description: "1 test failed"}
+	db.ImportSnapshots([]dagui.SpanSnapshot{passed, failed})
+
+	fe := NewWithDB(io.Discard, db)
+	fe.recalculateViewLocked()
+	joined := strings.Join(fe.checksReport(tuist.Context{Width: 120}, newRenderer(fe.db, 0, fe.FrontendOpts, true), false), "\n")
+	if want := "unit 1.0s OK\n  ┃ Cart\n  ┃  ✔ Adds unit"; !strings.Contains(joined, want) {
+		t.Fatalf("report = %s\nwant %q", joined, want)
+	}
+	if strings.Contains(joined, "Adds e2e") {
+		t.Fatalf("a failed check shows its message twice:\n%s", joined)
+	}
+}

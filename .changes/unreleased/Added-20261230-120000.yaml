@@ -2,7 +2,7 @@ kind: Added
 body: |
   A check can return a `CheckResult`, which carries files to write whether the check passes or fails, and `dagger check -y` writes them
 
-  `checkResult(exitCode, message)` creates one, and `withChanges` adds a changeset: reports such as JUnit XML or coverage, or the fixes of what the check found. `dagger check -y` also applies the changes of the staleness checks. A check that returns `Void` works as before.
+  `checkResult(exitCode, message)` creates one. The message shows whether the check passes or fails, even from the cache, and `withChanges` adds a changeset: reports such as JUnit XML or coverage, or the fixes of what the check found. `dagger check -y` also applies the changes of the staleness checks. A check that returns `Void` works as before.
 time: 2026-12-30T12:00:00.000000000Z
 custom:
     Author: Neirda24

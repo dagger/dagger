@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 	"github.com/vito/tuist"
 
@@ -77,6 +78,12 @@ func (fe *frontendPretty) renderChecksSection(ctx tuist.Context, r *renderer) []
 func (fe *frontendPretty) renderCheckNode(ctx tuist.Context, out TermOutput, r *renderer, node *dagui.CheckNode, depth int) {
 	indent := strings.Repeat("  ", depth)
 	fmt.Fprintln(out, fe.checkStatusLine(out, r, node, indent))
+	if msg := strings.Trim(node.Span.CheckMessage, "\n"); msg != "" && !node.Failed() {
+		pipe := out.String(VertBoldBar).Foreground(termenv.ANSIGreen).String()
+		for line := range strings.SplitSeq(ansi.Strip(msg), "\n") {
+			fmt.Fprintf(out, "%s  %s %s\n", indent, pipe, dagui.SanitizeInline(line))
+		}
+	}
 
 	// A failed leaf check renders its failure inline; a failed parent check
 	// defers to the failed children that explain it. A passing leaf check that

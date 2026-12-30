@@ -254,6 +254,10 @@ const (
 	// running it would only repeat the failure. (string)
 	CheckGeneratorAttr = "dagger.io/check.generator"
 
+	// CheckMessageAttr is what a check that passed says of its run, such as a
+	// summary of its tests. A check that failed says it in its error. (string)
+	CheckMessageAttr = "dagger.io/check.message"
+
 	// CheckCollectionItemAttr marks checks selected through a collection item.
 	// Status publishers can keep these under the parent run while retaining
 	// each result in the trace. Ordinary checks explicitly report false. (bool)

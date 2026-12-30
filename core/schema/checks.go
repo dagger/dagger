@@ -54,7 +54,7 @@ func (s checksSchema) Install(srv *dagql.Server) {
 			Doc("Create the outcome of a check, for a check function to return.").
 			Args(
 				dagql.Arg("exitCode").Doc("The status of the check: 0 passes, anything else fails."),
-				dagql.Arg("message").Doc("Why the check failed. Default: the exit code."),
+				dagql.Arg("message").Doc("What the check says of its run, shown whether it passes or fails: why it failed, or a summary. Default when it fails: the exit code."),
 			),
 	}.Install(srv)
 	dagql.Fields[*core.CheckResult]{
