@@ -235,12 +235,13 @@ func (*HTTPState) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 	return state, nil
 }
 
-// HTTPURLHasCredentials reports whether a request for rawURL carries
-// credentials from the URL itself: net/http sends its userinfo as basic auth.
-// A URL that doesn't parse counts, as nothing shows that it has none.
-func HTTPURLHasCredentials(rawURL string) bool {
+// HTTPURLMayAuthorize reports whether a request for rawURL can carry what
+// authorizes it from the URL itself: net/http sends its userinfo as basic auth, and
+// its query can be a token or a signature. A URL that doesn't parse counts, as
+// nothing shows that it has neither.
+func HTTPURLMayAuthorize(rawURL string) bool {
 	parsed, err := url.Parse(rawURL)
-	return err != nil || parsed.User != nil
+	return err != nil || parsed.User != nil || parsed.RawQuery != ""
 }
 
 func (state *HTTPState) Resolve(
@@ -266,14 +267,20 @@ func (state *HTTPState) Resolve(
 		state.snapshot = snapshot
 	}
 
-	// The stored body is the one the checksum names: there is nothing to ask
-	// the origin, and nothing is fetched. Credentials in the URL are still the
-	// origin's to accept.
-	if expectedChecksum != "" && state.snapshot != nil && state.ContentDigest == expectedChecksum && !HTTPURLHasCredentials(state.URL) {
-		return state.fileResult(ctx, query, name, permissions)
-	}
-	if expectedChecksum == "" {
+	switch {
+	case HTTPURLMayAuthorize(state.URL):
+		// What authorizes the request is the origin's to accept, whatever body it
+		// answers with.
+		dagql.MarkUnverifiableRead(ctx)
+	case expectedChecksum == "":
 		dagql.MarkExternalRead(ctx)
+	case state.snapshot != nil && state.ContentDigest == expectedChecksum:
+		// The stored body is the one the checksum names: there is nothing to ask
+		// the origin, and nothing is fetched.
+		return state.fileResult(ctx, query, name, permissions)
+	default:
+		// The checksum names the body. The origin decides only whether there is one.
+		dagql.MarkExternalRead(dagql.WithoutWorldReads(ctx))
 	}
 
 	// Encapsulated like the resolver's "pulling" span: hidden unless it
@@ -515,10 +522,6 @@ func fetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts,
 	expectedChecksum, err := parseOptionalChecksum(opts.Checksum)
 	if err != nil {
 		return nil, fmt.Errorf("invalid checksum %q: %w", opts.Checksum.Value, err)
-	}
-	if expectedChecksum == "" {
-		// It takes the credentials or the service that this caller has.
-		dagql.MarkUnverifiableRead(ctx)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.URL, nil)

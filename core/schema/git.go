@@ -65,7 +65,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("git", s.git).
-			WithInput(gitPerClientInput).World(dagql.WorldNeutral).
+			WithInput(gitPerClientInput).World(dagql.WorldInherited).
 			View(AllVersion).
 			Doc(`Queries a Git repository.`).
 			Args(
@@ -795,6 +795,8 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			}
 		}
 
+		// Which candidate it is depends on what the remotes answer.
+		dagql.MarkExternalRead(ctx)
 		// Each candidate is a different transport, often on a different
 		// server: one that refuses the connection, or that speaks another
 		// protocol on the given port (an SSH port reached over HTTPS), says
@@ -1016,6 +1018,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			// the public probe and always ask for credentials.
 			var metadata *gitutil.Remote
 			if remote.Scheme != gitutil.EntireProtocol {
+				// Whether the remote is public decides who may read it, and not
+				// which repository it is.
+				dagql.MarkExternalRead(dagql.WithoutWorldReads(ctx))
 				metadata, err = cachedPublicRemote(netconfhttp.WithDNSConfig(ctx, dnsConfig), remote, len(gitServices) > 0)
 			}
 			if err != nil {

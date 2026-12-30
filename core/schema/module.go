@@ -511,6 +511,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 		dagql.NodeFunc("workdir", s.currentModuleWorkdir).
 			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
+			ReadsOwnWork(readsOwnContainer).
 			Doc(`Load a directory from the module's scratch working directory, including any changes that may have been made to it during module function execution.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to access (e.g., ".").`),
@@ -521,6 +522,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 		dagql.NodeFunc("workdirFile", s.currentModuleWorkdirFile).
 			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
+			ReadsOwnWork(readsOwnContainer).
 			Doc(`Load a file from the module's scratch working directory, including any changes that may have been made to it during module function execution.Load a file from the module's scratch working directory, including any changes that may have been made to it during module function execution.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),

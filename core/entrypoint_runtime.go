@@ -46,7 +46,10 @@ func ModuleEntrypointRuntime(
 	if err != nil {
 		return inst, fmt.Errorf("module entrypoint runtime: module ID: %w", err)
 	}
-	err = dag.Select(context.WithValue(ctx, entrypointRuntimeCallKey{}, fnCall), dag.Root(), &inst, dagql.Selector{
+	// The container can be one that no call at another commit is given, and fnCall's
+	// key names its commit.
+	selectCtx := dagql.WithoutDeclinedReuse(context.WithValue(ctx, entrypointRuntimeCallKey{}, fnCall))
+	err = dag.Select(selectCtx, dag.Root(), &inst, dagql.Selector{
 		Field: "_moduleEntrypointRuntime",
 		Args: []dagql.NamedInput{
 			{Name: "implementation", Value: dagql.Opt(dagql.NewID[*Module](scopedID))},

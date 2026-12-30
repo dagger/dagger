@@ -312,21 +312,21 @@ func (fn *Function) FieldSpec(ctx context.Context, mod Mod) (dagql.FieldSpec, er
 	}
 	spec.IsPersistable = true
 	// A function reads what its code read. One whose author said that it runs in
-	// every session, or at every call, is taken at their word, and so is no use to
-	// a caller in another one.
+	// every session, or at every call, is taken at their word as well, and so is no
+	// use to a caller in another one.
 	spec.ReadMetadata.World = dagql.WorldInherited
 	switch cachePolicy {
 	case FunctionCachePolicyNever:
 		spec.IsPersistable = false
 		spec.Reevaluate = true
-		spec.ReadMetadata.World = dagql.WorldUnverifiable
+		spec.ReadMetadata.World = dagql.WorldByPolicy
 
 	case FunctionCachePolicyPerSession:
 		spec.IsPersistable = false
 		// An old module's functions run in every session by default
 		// (derivedCachePolicy), which says nothing of what they read.
 		if fn.CachePolicy == FunctionCachePolicyPerSession {
-			spec.ReadMetadata.World = dagql.WorldUnverifiable
+			spec.ReadMetadata.World = dagql.WorldByPolicy
 		}
 
 	case FunctionCachePolicyDefault:
@@ -2974,6 +2974,12 @@ func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	fnCall.overMixedRun = &atomic.Bool{}
 	fnCall.prompted = &promptedMark{}
 	return &fnCall
+}
+
+// MakesCallsUnder reports whether what the work under ctx calls, the function's own
+// code calls, and not a call that it made.
+func (fnCall *FunctionCall) MakesCallsUnder(ctx context.Context) bool {
+	return fnCall != nil && fnCall.runContext.IsOfRun(ctx)
 }
 
 // runUnder makes the call the work of the cached call whose resolver runs under

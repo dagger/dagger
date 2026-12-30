@@ -20,8 +20,8 @@ type httpSchema struct{}
 
 // httpSessionScopeInput keys an http call, and the resolution of its HTTP
 // state, to the session, unless the call names the bytes it returns and has
-// nothing to authorize or reach: it has a checksum, no authHeader, no
-// credentials in its URL and no service host. Those bytes are the same for every
+// nothing to authorize or reach: it has a checksum, no authHeader, nothing in its
+// URL that can authorize it and no service host. Those bytes are the same for every
 // session and engine, so any of them answers such a call without asking the
 // origin.
 var httpSessionScopeInput = dagql.ImplicitInput{
@@ -31,7 +31,7 @@ var httpSessionScopeInput = dagql.ImplicitInput{
 		checksum, hasChecksum := httpOptionalArg(args, "checksum")
 		_, hasAuthHeader := httpOptionalArg(args, "authHeader")
 		_, hasServiceHost := httpOptionalArg(args, "experimentalServiceHost")
-		public := hasURL && !core.HTTPURLHasCredentials(string(rawURL)) && !hasAuthHeader && !hasServiceHost
+		public := hasURL && !core.HTTPURLMayAuthorize(string(rawURL)) && !hasAuthHeader && !hasServiceHost
 		// An empty checksum is no checksum (see core.HTTPState.Resolve).
 		if public && hasChecksum && checksum != dagql.String("") {
 			return dagql.NewString(""), nil
@@ -147,6 +147,9 @@ func (s *httpSchema) http(ctx context.Context, parent dagql.ObjectResult[*core.Q
 	permissions := int(args.Permissions.GetOr(dagql.Int(0600)))
 
 	if args.AuthHeader.Valid || args.ExperimentalServiceHost.Valid {
+		// Whether the origin answers depends on the credentials or the service that
+		// this caller has, whatever checksum the body must have.
+		dagql.MarkUnverifiableRead(ctx)
 		authHeader, detach, err := s.resolveHTTPSessionContext(ctx, parent.Self(), srv, args)
 		if err != nil {
 			return inst, err

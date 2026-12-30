@@ -5953,7 +5953,8 @@ func (s *workspaceSchema) withWorkspaceClientContext(ctx context.Context, ws *co
 // afterwards land in a fresh namespace and re-read the live host instead of
 // returning a per-client snapshot cached earlier in the same session. Use it
 // for host reads that must reflect on-disk content (Workspace.file /
-// Workspace.directory and the baseline of edits and exports).
+// Workspace.directory and the baseline of edits and exports). A later read of the
+// workspace makes the same reads of its host (dagql.WithRepeatableReads).
 func (s *workspaceSchema) withWorkspaceHostReadContext(ctx context.Context, ws *core.Workspace) (context.Context, error) {
 	ctx, err := withWorkspaceClientContext(ctx, ws)
 	if err != nil {
@@ -5963,7 +5964,7 @@ func (s *workspaceSchema) withWorkspaceHostReadContext(ctx context.Context, ws *
 	if err != nil {
 		return nil, err
 	}
-	return dagql.WithNamedPerClientCacheScope(ctx, epoch), nil
+	return dagql.WithRepeatableReads(dagql.WithNamedPerClientCacheScope(ctx, epoch)), nil
 }
 
 // withWorkspaceClientContext stamps owner metadata for host/resource routing;

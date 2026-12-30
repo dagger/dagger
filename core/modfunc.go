@@ -974,8 +974,9 @@ func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*Func
 		return fmt.Errorf("access main client: %w", err)
 	}
 	// Only the key of the call names the values, and not that of the run that
-	// makes the call.
-	dagql.MarkExternalRead(ctx)
+	// makes the call. No later call can read them again for it: the client whose
+	// environment they are of is this session's.
+	dagql.MarkUnverifiableRead(ctx)
 	mainCtx := engine.ContextWithClientMetadata(ctx, mainClient)
 	for _, arg := range envArgs {
 		name, _ := fn.envSetting(arg)
@@ -1299,9 +1300,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// hide all this internal plumbing making up the call
 	hideCtx := dagql.WithSkip(ctx)
 
-	// The call's key names the module that the runtime is made from. What its SDK
-	// read to make it is for the SDK's own calls to say.
-	runtime, err := fn.loadFunctionRuntime(dagql.WithoutWorldReads(hideCtx))
+	runtime, err := fn.loadFunctionRuntime(hideCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load runtime: %w", err)
 	}

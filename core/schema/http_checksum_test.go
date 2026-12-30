@@ -41,6 +41,8 @@ type httpChecksumOrigin struct {
 	down atomic.Bool
 	// authorization, when set, is the Authorization header a request needs.
 	authorization atomic.Value
+	// query, when set, is the query a request needs, as one signed for a URL does.
+	query atomic.Value
 }
 
 func newHTTPChecksumOrigin(t *testing.T) *httpChecksumOrigin {
@@ -53,6 +55,10 @@ func newHTTPChecksumOrigin(t *testing.T) *httpChecksumOrigin {
 			return
 		}
 		if want, _ := origin.authorization.Load().(string); want != "" && r.Header.Get("Authorization") != want {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if want, _ := origin.query.Load().(string); want != "" && r.URL.RawQuery != want {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -236,31 +242,61 @@ func TestHTTPChecksumWithAuthHeader(t *testing.T) {
 	require.ErrorContains(t, err, "401 Unauthorized")
 }
 
-// Credentials in the URL are sent as basic auth, so like an authHeader they are
-// the origin's to accept every time. The stored body is still revalidated.
+// Credentials in the URL are sent as basic auth, and its query can be a token or a
+// signature, so like an authHeader they are the origin's to accept every time. The
+// stored body is still revalidated.
 func TestHTTPChecksumWithURLCredentials(t *testing.T) {
 	t.Parallel()
-	e := newTransferTestEngine(t, transferTestSalt(t))
-	origin := newHTTPChecksumOrigin(t)
-	origin.authorization.Store("Basic " + base64.StdEncoding.EncodeToString([]byte("user:password")))
-	withCredentials, err := url.Parse(origin.url)
-	require.NoError(t, err)
-	withCredentials.User = url.UserPassword("user", "password")
-	checksum := httpChecksumArg(digest.FromString(httpChecksumBody).String())
+	for name, tc := range map[string]struct {
+		authorize func(*url.URL)
+		accept    func(origin *httpChecksumOrigin, revoked bool)
+	}{
+		"userinfo": {
+			authorize: func(u *url.URL) { u.User = url.UserPassword("user", "password") },
+			accept: func(origin *httpChecksumOrigin, revoked bool) {
+				if revoked {
+					origin.authorization.Store("Basic revoked")
+					return
+				}
+				origin.authorization.Store("Basic " + base64.StdEncoding.EncodeToString([]byte("user:password")))
+			},
+		},
+		"query": {
+			authorize: func(u *url.URL) { u.RawQuery = "signature=valid" },
+			accept: func(origin *httpChecksumOrigin, revoked bool) {
+				if revoked {
+					origin.query.Store("signature=another")
+					return
+				}
+				origin.query.Store("signature=valid")
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newTransferTestEngine(t, transferTestSalt(t))
+			origin := newHTTPChecksumOrigin(t)
+			tc.accept(origin, false)
+			withCredentials, err := url.Parse(origin.url)
+			require.NoError(t, err)
+			tc.authorize(withCredentials)
+			checksum := httpChecksumArg(digest.FromString(httpChecksumBody).String())
 
-	for i, session := range []string{"first", "second"} {
-		ctx := httpSession(t, e, session)
-		file, err := httpSelect(e, ctx, withCredentials.String(), checksum)
-		require.NoError(t, err, session)
-		httpRead(t, ctx, file)
-		require.EqualValues(t, i+1, origin.requests.Load(), "session %s asks", session)
+			for i, session := range []string{"first", "second"} {
+				ctx := httpSession(t, e, session)
+				file, err := httpSelect(e, ctx, withCredentials.String(), checksum)
+				require.NoError(t, err, session)
+				httpRead(t, ctx, file)
+				require.EqualValues(t, i+1, origin.requests.Load(), "session %s asks", session)
+			}
+			require.EqualValues(t, 1, origin.notModified.Load(), "the second session revalidates the stored body")
+
+			tc.accept(origin, true)
+			_, err = httpSelect(e, httpSession(t, e, "revoked"), withCredentials.String(), checksum)
+			require.ErrorContains(t, err, "401 Unauthorized")
+			require.EqualValues(t, 3, origin.requests.Load())
+		})
 	}
-	require.EqualValues(t, 1, origin.notModified.Load(), "the second session revalidates the stored body")
-
-	origin.authorization.Store("Basic revoked")
-	_, err = httpSelect(e, httpSession(t, e, "revoked"), withCredentials.String(), checksum)
-	require.ErrorContains(t, err, "401 Unauthorized")
-	require.EqualValues(t, 3, origin.requests.Load())
 }
 
 // Another engine answers a checksummed call from what the first engine's calls
