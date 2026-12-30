@@ -5,14 +5,13 @@ import (
 	"strings"
 
 	"github.com/dagger/dagger/util/fsxutil"
-	"github.com/dagger/dagger/util/patternmatcher"
 )
 
 type matcher struct {
 	only        map[string]struct{}
 	onlyParents map[string]struct{}
-	include     *patternmatcher.PatternMatcher
-	exclude     *patternmatcher.PatternMatcher
+	include     *patternList
+	exclude     *patternList
 	gitignore   *fsxutil.GitignoreMatcher
 	// gitignoreRoot is the directory the gitignore rules are read in: the
 	// source's boundary, so rules above it don't apply.
@@ -39,8 +38,8 @@ type matcher struct {
 }
 
 type matchState struct {
-	include patternmatcher.MatchInfo
-	exclude patternmatcher.MatchInfo
+	include patternInfo
+	exclude patternInfo
 
 	// includeMatched is whether the include patterns alone matched the path.
 	includeMatched bool
@@ -84,29 +83,29 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 		}
 	}
 	if len(filter.Include) > 0 {
-		pm, err := patternmatcher.New(filter.Include)
+		list, err := newPatternList(filter.Include, filter.DockerMatching)
 		if err != nil {
 			return nil, err
 		}
-		m.include = pm
+		m.include = list
 
 		m.onlyPrefixIncludes = true
-		for _, p := range pm.Patterns() {
+		for _, p := range list.patterns {
 			if !p.Exclusion() && strings.ContainsAny(patternWithoutTrailingGlob(p), patternChars) {
 				m.onlyPrefixIncludes = false
 				break
 			}
 		}
-		m.includeHeads = includeHeads(pm.Patterns())
+		m.includeHeads = includeHeads(list.patterns)
 	}
 	if len(filter.Exclude) > 0 {
-		pm, err := patternmatcher.New(filter.Exclude)
+		list, err := newPatternList(filter.Exclude, filter.DockerMatching)
 		if err != nil {
 			return nil, err
 		}
-		m.exclude = pm
+		m.exclude = list
 		m.excludedTrees = map[string]int{}
-		for i, p := range pm.Patterns() {
+		for i, p := range list.patterns {
 			if p.Exclusion() {
 				m.reincludes = append(m.reincludes, newReinclude(i, p.String()))
 				continue
@@ -115,6 +114,11 @@ func newMatcher(root, boundary string, filter Filter) (*matcher, error) {
 			if _, literal := literalHead(dir); ok && literal {
 				m.excludedTrees[dir] = i
 			}
+		}
+		// moby's matcher doesn't say which pattern decided, so with it an
+		// "X/**" counts for X only when no "!" pattern could be a later one.
+		if filter.DockerMatching && len(m.reincludes) > 0 {
+			m.excludedTrees = nil
 		}
 	}
 	if filter.Gitignore {
@@ -158,7 +162,7 @@ func literalHead(pattern string) (head string, whole bool) {
 // includeHeads returns the literal leading directories of the include
 // patterns. It's nil when a pattern has no such directory, so it can match
 // anywhere.
-func includeHeads(patterns []*patternmatcher.Pattern) []string {
+func includeHeads(patterns []pattern) []string {
 	var heads []string
 	for _, p := range patterns {
 		if p.Exclusion() {
@@ -178,18 +182,23 @@ func includeHeads(patterns []*patternmatcher.Pattern) []string {
 //
 // The last pattern that matches a path or a directory above it decides. The
 // last one to match rel matches everything beneath it too, so only a later "!"
-// pattern that matches there can bring a path back.
+// pattern that matches there can bring a path back. With moby's matcher
+// (Filter.DockerMatching) every "!" pattern counts as later (see
+// patternList.decision).
 //
 // "X/**" doesn't match X, but matches every path beneath a literal X, so it
 // counts for X too, and X needn't be read even when it is copied itself. A
 // wildcard X doesn't allow that: the pattern is then a regexp, whose "."
 // matches no newline in a name.
 func (m *matcher) excludesAllBeneath(rel string, state matchState) bool {
-	last := state.exclude.LastMatch()
-	if i, ok := m.excludedTrees[rel]; ok {
-		last = max(last, i)
+	if m.exclude == nil {
+		return false
 	}
-	if last < 0 || m.exclude.Patterns()[last].Exclusion() {
+	last, excluded := m.exclude.decision(state.exclude)
+	if i, ok := m.excludedTrees[rel]; ok && i > last {
+		last, excluded = i, true
+	}
+	if !excluded {
 		return false
 	}
 	for _, r := range m.reincludes {
@@ -245,7 +254,7 @@ func (m *matcher) shouldDescend(rel string, state matchState) bool {
 	// Same rule as internal/fsutil's filterFS: skip the directory unless some
 	// include pattern lies beneath it.
 	dirSlash := filepath.ToSlash(rel) + "/"
-	for _, pat := range m.include.Patterns() {
+	for _, pat := range m.include.patterns {
 		if pat.Exclusion() {
 			continue
 		}
@@ -260,7 +269,7 @@ func (m *matcher) shouldDescend(rel string, state matchState) bool {
 // patternWithoutTrailingGlob is from internal/fsutil, except that it strips
 // only one trailing glob. Stripping both would turn "a/*/**" into "a", a
 // literal prefix that does not cover a/b.
-func patternWithoutTrailingGlob(p *patternmatcher.Pattern) string {
+func patternWithoutTrailingGlob(p pattern) string {
 	patStr := p.String()
 	// We use filepath.Separator here because patternmatcher.Pattern patterns
 	// get transformed to use the native path separator:
@@ -283,7 +292,7 @@ func (m *matcher) includePath(rel string, abs string, isDir bool, parent matchSt
 		_, include = m.only[rel]
 	}
 	if m.include != nil {
-		matched, includeInfo, err := m.include.MatchesUsingParentResults(rel, parent.include)
+		matched, includeInfo, err := m.include.match(rel, parent.include)
 		if err != nil {
 			return false, state, err
 		}
@@ -292,7 +301,7 @@ func (m *matcher) includePath(rel string, abs string, isDir bool, parent matchSt
 		include = include && matched
 	}
 	if m.exclude != nil {
-		excluded, excludeInfo, err := m.exclude.MatchesUsingParentResults(rel, parent.exclude)
+		excluded, excludeInfo, err := m.exclude.match(rel, parent.exclude)
 		state.exclude = excludeInfo
 		if err != nil {
 			return false, state, err

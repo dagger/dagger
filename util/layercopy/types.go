@@ -50,6 +50,10 @@ type Filter struct {
 	Include   []string
 	Exclude   []string
 	Gitignore bool
+	// DockerMatching matches Include and Exclude with moby's matcher, as
+	// "docker build" does, for the copies of a Dockerfile build. It differs
+	// from the engine's own for some lists that mix "!" patterns with others.
+	DockerMatching bool
 }
 
 type CopyOptions struct {
