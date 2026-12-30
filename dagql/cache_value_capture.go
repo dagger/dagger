@@ -1650,6 +1650,7 @@ func (c *Cache) exportPass(ctx context.Context, selection ValueSelection, cfg co
 		return nil, err
 	}
 	defer func() { rerr = errors.Join(rerr, chains.Release(ctx)) }()
+	c.sayWrote(ctx, capture.order, bundle.Rows)
 	// withOwner gives an output with a chain the owner of its offer: the
 	// services it binds and the session resources its row's closure needs,
 	// relocated to ordinals.

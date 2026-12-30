@@ -3191,6 +3191,11 @@ func (c *Cache) teachMergedRowLocked(ctx context.Context, row *mergeRow) {
 		taught.Own, taught.Value = true, row.v
 	}
 	c.teachGraphLocked(ctx, row.res, taught)
+	// A record that names no run is of a step that hasn't run, whatever it
+	// says was written.
+	if row.value.Wrote != "" && row.value.Run != nil && row.plan.frame.canDiffer() {
+		c.teachGraphLocked(ctx, row.res, graphCall("", nil, protocol.WroteSelf(row.plan.self, row.value.Wrote), row.inputs, row.plan.provenance, false))
+	}
 }
 
 // rowsByEntry are the commit's rows in the order of their entries' numbers, once

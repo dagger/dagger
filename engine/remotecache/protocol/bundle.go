@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/dagger/dagger/util/hashutil"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -91,6 +92,14 @@ type Row[R any] struct {
 	// that first exported it shipped the result, so no export carries the run's
 	// files. The mark stays with the run in every cache that the record reaches.
 	RunOfImage bool `json:"runOfImage,omitempty"`
+	// Wrote is, on the record of a step that runs a command and can differ, or
+	// on a held row of one, a digest of what the run wrote: each output that the
+	// command wrote, by the content of its layer, and each that it left as its
+	// inputs had it. Two runs of the step over equal inputs that have one Wrote
+	// gave equal values (WroteSelf). An engine sends it once it has a hash of
+	// every written output's layer. The Cloud keeps it for the run, and sends it
+	// beside a Run.
+	Wrote digest.Digest `json:"wrote,omitempty"`
 	// About is, on a value an engine sends the Cloud, what the Cloud reads of
 	// the value's call. The Cloud sends none, since an engine learns it from
 	// the record. A held row has none.
@@ -117,6 +126,14 @@ type Row[R any] struct {
 	// doesn't. An engine sends none, and the Cloud takes none, learning them
 	// from spans.
 	ReturnedReads []Read `json:"returnedReads,omitempty"`
+}
+
+// WroteSelf is the self digest of the term that a cache teaches the entry of a
+// run whose Wrote it knows, over the inputs of the entry's call, whose self
+// digest callSelf is. The term is one of a call that follows from its inputs,
+// so that the entries it is taught over equal inputs are of one value.
+func WroteSelf(callSelf, wrote digest.Digest) digest.Digest {
+	return hashutil.HashStrings("wrote", callSelf.String(), wrote.String())
 }
 
 // HeldRow names the recipient's entry that stands for a held row. A sender that
