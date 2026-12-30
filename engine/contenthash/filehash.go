@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/dagger/dagger/engine/contenthash/tarsum"
 	fstypes "github.com/dagger/dagger/internal/fsutil/types"
 )
 
@@ -75,7 +76,7 @@ type tarsumHash struct {
 func (tsh *tarsumHash) Reset() {
 	// comply with hash.Hash and reset to the state hash had before any writes
 	tsh.Hash.Reset()
-	WriteV1TarsumHeaders(tsh.hdr, tsh.Hash)
+	tarsum.WriteV1TarsumHeaders(tsh.hdr, tsh.Hash)
 }
 
 type statInfo struct {

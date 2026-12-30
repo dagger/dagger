@@ -174,6 +174,9 @@ type splitResult struct {
 	recompressed contentsRecompressed
 	// memoized is what the split found in the memo instead of compressing.
 	memoized contentsMemoized
+	// hash is the layer's hash (layerHasher), or none where a file's digest
+	// isn't known.
+	hash digest.Digest
 }
 
 // contentsRecompressed counts the content blobs a layer's split compressed
@@ -416,6 +419,8 @@ type splitEntry struct {
 	hdr  *tar.Header
 	body []byte
 	held int64
+	// sum is the SHA-256 of body, for the layer's hash.
+	sum contentSum
 	// For a content blob: closed once desc or err is set. existed says
 	// whether the store already held the blob when the split compressed and
 	// committed it (writeCompressedBlob), and memoized that the split did not
@@ -590,6 +595,11 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 					held.Release(e.held)
 					return errors.Wrapf(err, "read %s", hdr.Name)
 				}
+				// Taken here rather than where the listing is written, whose
+				// compression is the slower of the two.
+				if !isContent {
+					e.sum = sha256.Sum256(e.body)
+				}
 				if isContent {
 					e.done = make(chan struct{})
 					select {
@@ -619,8 +629,10 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 	eg.Go(func() error {
 		seen := map[digest.Digest]bool{}
 		tw := tar.NewWriter(listing)
+		layer, unhashed := newLayerHasher(), false
 		for e := range entries {
 			if e.done == nil {
+				layer.add(e.hdr, e.sum)
 				err := tw.WriteHeader(e.hdr)
 				if err == nil {
 					err = writeSplitBody(tw, e.body)
@@ -638,6 +650,11 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 			}
 			if e.err != nil {
 				return e.err
+			}
+			if sum, ok := uncompressedOf(e.desc); ok {
+				layer.add(e.hdr, sum)
+			} else {
+				unhashed = true
 			}
 			switch {
 			case e.memoized:
@@ -662,6 +679,9 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 		}
 		if err := context.Cause(ctx); err != nil {
 			return err
+		}
+		if !unhashed {
+			res.hash = layer.digest()
 		}
 		return tw.Close()
 	})

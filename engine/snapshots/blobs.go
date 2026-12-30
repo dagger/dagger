@@ -399,6 +399,9 @@ func (cm *snapshotManager) ensureExportBlob(
 			return ensureExportBlobResult{}, errors.Errorf("unknown layer compression type")
 		}
 		info = addBlobDescToInfo(desc, info)
+		if splitRes.hash != "" {
+			info.Labels[layerHashLabel] = splitRes.hash.String()
+		}
 		if _, err := cm.ContentStore.Update(ctx, info, fieldsFromLabels(info.Labels)...); err != nil {
 			return ensureExportBlobResult{}, err
 		}
