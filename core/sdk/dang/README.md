@@ -67,6 +67,26 @@ modules only declare them (`dang.DeclareDir`).
 - `v2/` (package `dangv2`) — the implementation, importing
   `github.com/vito/dang/v2`.
 
+## What the engine can't hold
+
+A module's top-level types and their public functions are its API, which has no
+generics and gives a function no callbacks. So a module with a generic
+top-level type, or a public function that takes a named block besides its last
+one, does not load. A generic type declared in another type's body is not part
+of the API, and works.
+
+Between calls the engine keeps an object as its fields' values, from which the
+SDK rebuilds it (`dangConverter.convertObject`):
+
+- A function held in a field is lost, so encoding one is an error, unless it is
+  the field's untouched default, which rebuilding makes again (`checkRebuilt`).
+- An object of a type declared in another type's body is rebuilt as part of the
+  object it is stored in, and its methods read that object's fields.
+
+A call the engine would answer differently runs in place instead
+(`dangDispatcher`): one that takes a block, emits effects, or returns a type
+with a block field.
+
 ## A new Dang language version
 
 Bump `github.com/vito/dang/v2`. Dang reads source whose version nothing
