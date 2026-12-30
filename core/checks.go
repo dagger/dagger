@@ -33,7 +33,6 @@ type Check struct {
 	CollectionItem  bool
 	Inputs          []CallInput
 	Generator       dagql.ObjectResult[*Generator]
-	CacheTTL        int64
 	Failure         string
 	Completed       bool
 	Passed          bool

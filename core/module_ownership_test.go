@@ -166,9 +166,9 @@ type moduleOwnershipTest struct {
 	moduleCount int
 }
 
-func newModuleOwnershipTest(t testing.TB) *moduleOwnershipTest {
+func newModuleOwnershipTest(t testing.TB, opts ...dagql.CacheOption) *moduleOwnershipTest {
 	t.Helper()
-	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	cache, err := dagql.NewCache(t.Context(), "", nil, nil, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
 	root := &Query{}

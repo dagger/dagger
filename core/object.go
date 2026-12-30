@@ -2105,7 +2105,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 				// wrap it.
 				return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Check{
 					Assertion: dagql.NonNull(dagql.String(fun.Description)),
-					Receiver:  receiver, Function: fun.Name, Inputs: inputs, CacheTTL: field.Spec.TTL,
+					Receiver:  receiver, Function: fun.Name, Inputs: inputs,
 				})
 			},
 		})

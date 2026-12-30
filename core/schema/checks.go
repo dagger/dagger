@@ -119,14 +119,13 @@ func (s checksSchema) cachePolicy(ctx context.Context, check dagql.ObjectResult[
 	// returns a result bound to its session, so another session may not join
 	// the run of a check that will fail.
 	req.CrossSessionJoin = false
-	req.TTL = check.Self().CacheTTL
 	req.DoNotCache = check.Self().Completed
 	if check.Self().Completed {
 		return nil
 	}
-	// The check object carries its function's cache policy. Remote checks
-	// and generator stale checks report fresh state on every run, as does a
-	// rerun of a cached failure.
+	// The run is good for as long as the result of the check's function is, which
+	// it learns as it calls it (dagql.ExpireBy). Remote checks and generator stale
+	// checks report fresh state on every run, as does a rerun of a cached failure.
 	rerun, _ := ctx.Value(checkRerunKey{}).(bool)
 	if !rerun && check.Self().RemoteArtifact.Self() == nil && check.Self().Generator.Self() == nil {
 		return nil
