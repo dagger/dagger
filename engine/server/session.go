@@ -4440,8 +4440,13 @@ func (srv *Server) ModuleParent(ctx context.Context) (dagql.ObjectResult[*core.M
 // EnclosingFunctionCall returns the function call whose work the current
 // client does: the nearest of the client and its ancestors that a function
 // call created. A process that a call's code starts, a module entrypoint's
-// included, does that call's work.
+// included, does that call's work. A plan that is made again in place of a function
+// does no call's: what its steps borrow or read is nothing to the call that
+// the function was called by, which is told of the function's result.
 func (srv *Server) EnclosingFunctionCall(ctx context.Context) (*core.FunctionCall, error) {
+	if _, ok := core.ActiveModuleCallFromContext(ctx); ok {
+		return nil, core.ErrNoCurrentFunctionCall
+	}
 	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
