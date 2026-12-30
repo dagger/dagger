@@ -269,7 +269,10 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 		}
 		fields := map[string]any{}
 		for _, kv := range v.Bindings(dang.PrivateVisibility) {
-			if _, isFn := kv.Value.(dang.FunctionValue); isFn {
+			// What can be called is not data: the object's methods, and the
+			// constructors of the types its type declares, which evaluating
+			// its class body binds again.
+			if _, isFn := kv.Value.(dang.Callable); isFn {
 				continue
 			}
 			encoded, err := encodeDangResult(ctx, kv.Value)
@@ -301,6 +304,10 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 		return entries, nil
 	case dang.GraphQLValue:
 		return v.ID(ctx)
+	case dang.Callable:
+		// A constructor marshals its closure, which can hold the constructor
+		// again: marshaling one may never end, which kills the engine.
+		return nil, fmt.Errorf("%s is a function, which the engine cannot store", v)
 	default:
 		return v, nil
 	}

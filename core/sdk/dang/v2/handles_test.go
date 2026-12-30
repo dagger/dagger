@@ -2,6 +2,7 @@ package dangv2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -153,6 +154,55 @@ func TestHandleNotOwnIsEngineObject(t *testing.T) {
 			require.Equal(t, held, id)
 		})
 	}
+}
+
+// An object of a type that declares a type in its body holds that type's
+// constructor, whose closure holds the object. It is not data: encoding it as
+// such once recursed until the engine died of a stack overflow.
+func TestEncodeResultLeavesOutConstructors(t *testing.T) {
+	ctx := context.Background()
+	construct := func(t *testing.T, source string) (dang.ValueScope, *dang.ConstructorFunction, dang.Value) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.dang"), []byte(source), 0o600))
+		env, err := dang.RunDir(ctx, dir, false)
+		require.NoError(t, err)
+		nest, found, err := env.Lookup(ctx, "Nest")
+		require.NoError(t, err)
+		require.True(t, found)
+		constructor := nest.(*dang.ConstructorFunction)
+		val, err := constructor.Call(ctx, env, map[string]dang.Value{})
+		require.NoError(t, err)
+		return env, constructor, val
+	}
+
+	t.Run("nested type", func(t *testing.T) {
+		env, constructor, val := construct(t, "type Nest {\n  type Inner {\n    x: Int!\n  }\n  let held = Inner(3)\n  got: Int! { held.x + Inner(4).x }\n}\n")
+		encoded, err := encodeDangResult(ctx, val)
+		require.NoError(t, err)
+		data, err := json.Marshal(encoded)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"held": {"x": 3}}`, string(data))
+
+		// Received again, it still has the type.
+		received, err := decodeReceivedJSON(data)
+		require.NoError(t, err)
+		conv := dangConverter{env: constructor.Closure, objects: map[receivedObjectKey]dang.Value{}}
+		rebuilt, err := conv.convert(ctx, received, hm.NonNullType{Type: constructor.ObjectType})
+		require.NoError(t, err)
+		got, err := (&dang.Select{
+			Receiver: &dang.ValueNode{Val: rebuilt},
+			Field:    &dang.Symbol{Name: "got", AutoCall: true},
+			AutoCall: true,
+		}).Eval(ctx, env)
+		require.NoError(t, err)
+		require.Equal(t, dang.IntValue{Val: 7}, got)
+	})
+
+	t.Run("list of constructors", func(t *testing.T) {
+		_, _, val := construct(t, "type Nest {\n  type Inner {\n    x: Int!\n  }\n  let makers = [&Inner]\n}\n")
+		_, err := encodeDangResult(ctx, val)
+		require.EqualError(t, err, `field "makers": item 0: constructor:Inner is a function, which the engine cannot store`)
+	})
 }
 
 // A built object is shared for as long as anything references it, a call or an
