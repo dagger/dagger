@@ -452,7 +452,7 @@ What a resolver reads of its world is noted on the facts of its run, by kind
 - `readPerCall`: a read with another answer for each call, as the time has;
 - `readLock`: which answer the lock of the workspace pins for a lookup, or that it pins
   none yet. A run whose key names the lock, as that of an entrypoint's runtime does,
-  covers the read for its work (`WithWorkspaceLockKeyed`);
+  covers the read for its work (`WithWorkspaceLockKeyed`, `core.KeyByWorkspaceLock`);
 - `readStandsAlone`: the use of a result that declined reuse.
 
 A read is noted as it is made. A field that is keyed to its session, or not

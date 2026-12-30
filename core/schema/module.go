@@ -3620,7 +3620,7 @@ func (s *moduleSchema) moduleEntrypointRuntime(
 	if !ok {
 		return inst, fmt.Errorf("module %q has no entrypoint that declares a runtime", src.ModuleName)
 	}
-	// The workspace's lock is in the key (core.SetEntrypointRuntimeInputs).
+	// The key names it (core.SetEntrypointRuntimeInputs).
 	ctx = dagql.WithWorkspaceLockKeyed(ctx)
 	// A module served from a revision of a Git tree has the commit in its key,
 	// so the container is built again at each commit. Its calls at another

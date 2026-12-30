@@ -918,6 +918,12 @@ func (s *addressSchema) container(
 		// fall through to image interpretation when evaluation fails.
 		return inst, err
 	}
+	if call := dagql.CurrentCall(ctx); call != nil && slices.ContainsFunc(call.ImplicitInputs, func(input *dagql.ResultCallArg) bool {
+		return input != nil && input.Name == addressImagePinInput
+	}) {
+		// The key names what the lock pins the image to, which its planning looked up.
+		ctx = dagql.WithWorkspaceLockKeyed(ctx)
+	}
 	fromArgs := []dagql.NamedInput{
 		{
 			Name:  "address",

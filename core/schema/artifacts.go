@@ -106,7 +106,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("all").Doc("Include dimensions of selected matrices with no rows.")),
 		dagql.Func("dimensionKeys", s.dimensionKeys).View(AllVersion).Doc("List keys represented in this selection for the given dimension, sorted with no duplicates."),
 		dagql.NodeFunc("matrices", s.matrices).FollowsFromInputs().View(AllVersion).Doc("List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix."),
-		keptFromContent(dagql.Func("items", s.items).View(AllVersion), artifactsFromContent).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
+		keptFromContent(dagql.FuncWithDynamicInputs("items", s.items, s.itemsCacheKey).View(AllVersion), artifactsFromContent).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		dagql.NodeFunc("one", s.selectionOne).View(AllVersion).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
 		dagql.Func("uri", s.uri).Doc("The DAG address that selects this whole selection: filterUri(uri) selects the same set."),
 	}.Install(srv)
@@ -408,7 +408,15 @@ func (*artifactsSchema) matrixCount(ctx context.Context, matrix *core.ArtifactMa
 	return count, nil
 }
 
+// itemsCacheKey names the lock of the client's workspace in the key of a listing: the
+// functions of the collections that it evaluates look things up in that one, whichever
+// workspace the artifacts are of.
+func (*artifactsSchema) itemsCacheKey(ctx context.Context, _ dagql.ObjectResult[*core.Artifacts], _ struct{}, req *dagql.CallRequest) error {
+	return core.KeyByWorkspaceLock(ctx, req)
+}
+
 func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ struct{}) (core.ArtifactItems, error) {
+	ctx = dagql.WithWorkspaceLockKeyed(ctx)
 	// Items evaluates the selection's collections to list what they hold, so
 	// the list is kept only as long as each of those evaluations would give the
 	// same result: another session, even one open at the same time, lists the

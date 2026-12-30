@@ -64,8 +64,35 @@ func ModuleEntrypointRuntime(
 const (
 	entrypointRuntimeNameInput    = "moduleName"
 	entrypointRuntimeVersionInput = "engineVersion"
-	entrypointRuntimeLockInput    = "workspaceLock"
 )
+
+// workspaceLockInput is the name of the input that KeyByWorkspaceLock sets.
+const workspaceLockInput = "workspaceLock"
+
+// KeyByWorkspaceLock puts the lock of the workspace of ctx's client into the cache
+// identity of req, for a call that other sessions are answered with and whose work makes
+// lookups that the lock pins. The function that makes the call has read all of the lock
+// then, so this is for work that is worth it, and the call's resolver runs under
+// dagql.WithWorkspaceLockKeyed. It is the lock as the session read it: a lookup that the
+// session itself makes and records, for any call, would otherwise change the key of the
+// session's next call.
+func KeyByWorkspaceLock(ctx context.Context, req *dagql.CallRequest) error {
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return err
+	}
+	lockDigest, err := query.CurrentWorkspaceLockDigest(ctx)
+	if err != nil {
+		// As for declared clients: a lock that can't be read must not fail
+		// calls that look nothing up in it, nor let what is built meanwhile
+		// be reused.
+		lockDigest = "unreadable:" + rand.Text()
+	}
+	if lockDigest == "" {
+		return nil
+	}
+	return req.SetImplicitInput(ctx, workspaceLockInput, dagql.NewString(lockDigest))
+}
 
 // SetEntrypointRuntimeInputs puts into the cache identity of req, a selection
 // of Query._moduleEntrypointRuntime for the implementation of mod, what else the
@@ -78,10 +105,8 @@ const (
 //     serve them, and the config that declares them can sit outside mod's
 //     files.
 //   - The workspace's lock, whose pins decide what the images and git refs that
-//     the member names are, and which can sit outside mod's files too. It is
-//     the lock as the session read it. A lookup that the session itself makes
-//     and records, for any call, would otherwise change the key of the
-//     session's next call.
+//     the member names are, and which can sit outside mod's files too
+//     (KeyByWorkspaceLock).
 //
 // Like a function call, it is joined only by calls that the same agent makes, or
 // that none does (agentConcurrencyKey).
@@ -97,21 +122,8 @@ func SetEntrypointRuntimeInputs(ctx context.Context, mod *Module, req *dagql.Cal
 	if err := req.SetImplicitInput(ctx, entrypointRuntimeVersionInput, dagql.NewString(src.EngineVersion)); err != nil {
 		return err
 	}
-	query, err := CurrentQuery(ctx)
-	if err != nil {
+	if err := KeyByWorkspaceLock(ctx, req); err != nil {
 		return err
-	}
-	lockDigest, err := query.CurrentWorkspaceLockDigest(ctx)
-	if err != nil {
-		// As for declared clients: a lock that can't be read must not fail
-		// calls that look nothing up in it, nor let what is built meanwhile
-		// be reused.
-		lockDigest = "unreadable:" + rand.Text()
-	}
-	if lockDigest != "" {
-		if err := req.SetImplicitInput(ctx, entrypointRuntimeLockInput, dagql.NewString(lockDigest)); err != nil {
-			return err
-		}
 	}
 	return setDeclaredClientsInputs(ctx, mod, req)
 }

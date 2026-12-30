@@ -170,6 +170,7 @@ func TestCoreFieldsThatAPlanMayCallAgain(t *testing.T) {
 // worldHooksThatKeyByInputs are the fields whose dynamic input hook keys a call
 // by what its inputs name, and never to its session.
 var worldHooksThatKeyByInputs = []string{
+	"Artifacts.items",
 	"Container.withExec",
 	"Container.withMountedCache",
 	"CurrentModule.gitRef",
