@@ -35,18 +35,6 @@ func (l *workspaceLookupLock) note(ctx context.Context, operation string, inputs
 	core.NoteWorkspaceLookup(ctx, l.lock, operation, inputs, value)
 }
 
-// refuseReplay fails, for the reason why, a step of a read plan that is made again
-// (core.ActiveModuleCall), and does nothing outside of one. A resolver calls it before
-// it does more than read, as a plan may not be what the function does this time. No
-// other call that waits for the step's gets the error: it makes the call itself.
-func refuseReplay(ctx context.Context, why string) error {
-	if _, replaying := core.ActiveModuleCallFromContext(ctx); !replaying {
-		return nil
-	}
-	dagql.DeclineReuse(ctx)
-	return fmt.Errorf("a read plan is not made again: %s", why)
-}
-
 type workspaceLookupLockOverrideKey struct{}
 type workspaceLookupLockDisabledKey struct{}
 type workspaceLookupLockRefreshKey struct{}
@@ -186,8 +174,9 @@ func recordResolvedLookup(
 
 // resolveLookupFromLoadedLock is what the lock says of a lookup. A lookup that has
 // no pin there yet is recorded once it is resolved (recordResolvedLookup). A read plan that
-// is made again doesn't look up an image that has none: the session's clients share what
-// a tag was resolved to, so the function would find that and record nothing either.
+// is made again looks up a Git ref that has none only where no call that must record the
+// pin finds the result, and no image: the session's clients share what a tag was
+// resolved to.
 func resolveLookupFromLoadedLock(
 	ctx context.Context,
 	lookupLock *workspaceLookupLock,
@@ -215,9 +204,9 @@ func resolveLookupFromLoadedLock(
 		resolution.ShouldWrite = true
 		switch operation {
 		case workspace.LockOperationOCISHA, workspace.LockOperationOCILatest:
-			return resolution, refuseReplay(ctx, operation+" would record a pin in the workspace lock")
+			return resolution, core.RefuseReplay(ctx, operation+" would record a pin in the workspace lock")
 		}
-		return resolution, nil
+		return resolution, core.RefuseUnpinnedReplay(ctx, operation)
 	}
 
 	resolution.Pin = lockValue

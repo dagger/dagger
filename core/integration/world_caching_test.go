@@ -239,12 +239,13 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 		require.Equal(t, said[1], said[3], "nothing was exported between the two")
 	})
 
+	fixture := func(name string) *core.Directory {
+		return core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", name))
+	}
+
 	// It also writes to the directory that a module was loaded from by its path, where the
 	// function finds the module that it serves.
 	t.Run("a module of its own tree after an export of the session", func(ctx context.Context, t *testctx.T) {
-		fixture := func(name string) *core.Directory {
-			return core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", name))
-		}
 		out, err := committed.
 			WithDirectory("probe", fixture("module-read-reuse-local")).
 			WithNewFile("probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
@@ -259,6 +260,44 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 		require.Len(t, runs, 3, out)
 		require.Equal(t, runs[0], runs[1], "nothing was exported between the two")
 		require.NotEqual(t, runs[0], runs[2], "the module that the function serves was edited")
+	})
+
+	// Where no lock pins what the module that it serves depends on, the function is
+	// answered while that is at the same commit. Nothing is pinned to find out, and the
+	// session's own lookup of it still pins what it finds.
+	t.Run("a module of its own tree with a dependency that no lock pins", func(ctx context.Context, t *testctx.T) {
+		const dependency = "https://github.com/dagger/dagger-test-modules.git#main:llm/direct"
+		served := committed.
+			WithDirectory("probe", fixture("module-read-reuse-local")).
+			WithNewFile("probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+			WithNewFile("probe/sibling/dagger.json", `{"name":"sibling","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"direct","source":"`+dependency+`"}]}`).
+			WithNewFile("probe/sibling/main.dang", "type Sibling {\n  pub name: String! { \"sibling\" }\n}\n").
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "the probe"})
+		session := func(script string) (said []string, lock string) {
+			t.Helper()
+			ctr := served.
+				WithEnvVariable("CACHEBUSTER", rand.Text()).
+				WithExec([]string{"dagger", "-m", "./probe", "-c", script}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true})
+			out, err := ctr.Stdout(ctx)
+			require.NoError(t, err)
+			lock, err = ctr.WithExec([]string{"sh", "-c", "cat dagger.lock || true"}).Stdout(ctx)
+			require.NoError(t, err)
+			return strings.Fields(out), lock
+		}
+		const pin = `"git-sha",["github.com/dagger/dagger-test-modules","main"]`
+		first, lock := session("serve-sibling")
+		require.Len(t, first, 1)
+		require.Contains(t, lock, pin, "the function pins what it looks up")
+
+		again, lock := session("serve-sibling")
+		require.Equal(t, first, again)
+		require.NotContains(t, lock, pin, "the function did not run")
+
+		looked, lock := session("serve-sibling; .echo; module-source '" + dependency + "' | commit")
+		require.Len(t, looked, 2)
+		require.Equal(t, first[0], looked[0])
+		require.Contains(t, lock, pin, "the session pins what it looks up itself")
 	})
 
 	// The key of the function is the same whatever the lock of the workspace pins. The

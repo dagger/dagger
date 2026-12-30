@@ -147,7 +147,7 @@ func (s *httpSchema) http(ctx context.Context, parent dagql.ObjectResult[*core.Q
 	permissions := int(args.Permissions.GetOr(dagql.Int(0600)))
 	direct := args.AuthHeader.Valid || args.ExperimentalServiceHost.Valid
 	if direct || core.HTTPURLMayAuthorize(args.URL) {
-		if err := refuseReplay(ctx, "the URL is read through a service or with credentials"); err != nil {
+		if err := core.RefuseReplay(ctx, "the URL is read through a service or with credentials"); err != nil {
 			return inst, err
 		}
 	}

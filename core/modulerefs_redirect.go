@@ -85,8 +85,7 @@ func ResolveDaggerGetRedirect(ctx context.Context, refString string) (string, er
 		return sourceURLWithVersion(resolvedURL, version), nil
 	}
 	if lock != nil {
-		// A read plan that is made again records nothing.
-		if _, replaying := ActiveModuleCallFromContext(ctx); !replaying && !lockOverridden && queryErr == nil {
+		if !lockOverridden && queryErr == nil {
 			_, lockWritable, err := query.CurrentWorkspaceLock(ctx, true)
 			if err != nil {
 				return "", fmt.Errorf("vanity-url lockfile: %w", err)
@@ -139,6 +138,13 @@ func ResolveDaggerGetRedirect(ctx context.Context, refString string) (string, er
 	}
 	note(resolvedRef)
 	if setLookup == nil {
+		return sourceURLWithVersion(resolvedRef, version), nil
+	}
+	if _, replaying := ActiveModuleCallFromContext(ctx); replaying {
+		// A read plan that is made again records nothing.
+		if err := RefuseUnpinnedReplay(ctx, workspace.LockOperationVanityURL); err != nil {
+			return "", err
+		}
 		return sourceURLWithVersion(resolvedRef, version), nil
 	}
 	// Store the destination before applying the caller's version. A version in

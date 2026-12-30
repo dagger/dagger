@@ -1106,8 +1106,15 @@ The graph lock is taken for that brief look, and never while a step runs.
   than read, either. A Git ref that the workspace's lock doesn't pin is looked up, and no
   pin is recorded for it: only a function that runs pins what it looked up. An image's tag
   that would be pinned, or a remote that is reached through a service, fails the plan
-  (`refuseReplay`), and the function runs and does it. The calls that wait for such a step
-  make it themselves.
+  (`core.RefuseReplay`), and the function runs and does it. The calls that wait for such a
+  step make it themselves.
+- What a plan looked up without recording a pin must not answer a call that has to record
+  it. A step that the replay's own client makes has keys that no other client's calls have.
+  A step that is made as the client that calls the function has that client's, so there a
+  lookup that would record a pin fails the plan (`core.RefuseUnpinnedReplay`).
+  `Query.serveModule` is made as that client, and gives all that it loads the keys of
+  a scope of its own (`dagql.WithPlanCacheScope`), so it can look up what no lock pins. The
+  files that it reads of a host keep the keys that they have for the function.
   The hook of a field that has `PlannedReads` is run by that client too, whether or not the
   plan compares the step. Its resolver is run only where the hook gave the call no manifest
   digest, as for a remote's tree without `.git`, whose call names its commit. The plan

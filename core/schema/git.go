@@ -2290,14 +2290,14 @@ func (s *gitSchema) resolveShortSHA(ctx context.Context, repo *core.GitRepositor
 	return repo.ResolveShortSHA(ctx, prefix)
 }
 
-// refuseRemoteReplay fails a step of a read plan (refuseReplay) that would start the
+// refuseRemoteReplay fails a step of a read plan (core.RefuseReplay) that would start the
 // services that repo is reached through, or ask for credentials that a server gives.
 func refuseRemoteReplay(ctx context.Context, repo *core.GitRepository) error {
 	remote, ok := repo.Backend.(*core.RemoteGitRepository)
 	if !ok || len(remote.Services) == 0 && remote.AuthProvider.Self() == nil {
 		return nil
 	}
-	return refuseReplay(ctx, "the Git remote is reached through a service")
+	return core.RefuseReplay(ctx, "the Git remote is reached through a service")
 }
 
 func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], ref *gitutil.Ref) (inst dagql.Result[*core.GitRef], _ error) {

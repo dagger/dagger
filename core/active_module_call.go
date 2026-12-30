@@ -2,9 +2,11 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 )
 
 // ActiveModuleCall stands in a context for the module function a read plan is
@@ -42,6 +44,46 @@ func WithActiveModuleCall(ctx context.Context, active *ActiveModuleCall) context
 func ActiveModuleCallFromContext(ctx context.Context) (*ActiveModuleCall, bool) {
 	active, ok := ctx.Value(activeModuleCallKey{}).(*ActiveModuleCall)
 	return active, ok && active != nil
+}
+
+// RefuseReplay fails, for the reason why, a step of a read plan that is made again, and
+// does nothing outside of one. A resolver calls it before it does more than read, as a
+// plan may not be what the function does this time. No other call that waits for the
+// step's gets the error: it makes the call itself.
+func RefuseReplay(ctx context.Context, why string) error {
+	if _, replaying := ActiveModuleCallFromContext(ctx); !replaying {
+		return nil
+	}
+	dagql.DeclineReuse(ctx)
+	return fmt.Errorf("a read plan is not made again: %s", why)
+}
+
+// RefuseUnpinnedReplay is RefuseReplay for a lookup that the workspace's lock has no pin
+// for, and that would record one. A plan records none, so what it looked up must not
+// answer a call that has to. It may look it up where its calls have keys of its own:
+// those of the client that it opened, or of its scope (dagql.WithPlanCacheScope).
+func RefuseUnpinnedReplay(ctx context.Context, operation string) error {
+	if dagql.InPlanCacheScope(ctx) {
+		return nil
+	}
+	if own, ok := ctx.Value(planClientKey{}).(string); ok {
+		if md, err := engine.ClientMetadataFromContext(ctx); err == nil && md.ClientID == own {
+			return nil
+		}
+	}
+	return RefuseReplay(ctx, operation+" would record a pin in the workspace lock")
+}
+
+// planClientKey is the ID of the client that a plan opened for its calls (replayClient).
+type planClientKey struct{}
+
+// withPlanClient is ctx, a request of the client that a plan opened for its calls.
+func withPlanClient(ctx context.Context) (context.Context, error) {
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, planClientKey{}, md.ClientID), nil
 }
 
 // Module is the module of the function, at the commit the plan is made again

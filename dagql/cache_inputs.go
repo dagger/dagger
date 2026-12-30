@@ -31,6 +31,23 @@ func WithNamedPerClientCacheScope(ctx context.Context, scope string) context.Con
 	return context.WithValue(ctx, perClientCacheScopeKey{}, scope)
 }
 
+type planCacheScopeKey struct{}
+
+// WithPlanCacheScope says whether the calls made under ctx have keys per client that no
+// call outside of a read plan has, on top of the scope that ctx gives them otherwise. A
+// plan that makes a call as the client that calls the function gives it such keys where
+// the call may leave out what the client's own would do besides, so that the client's own
+// is not answered with it.
+func WithPlanCacheScope(ctx context.Context, own bool) context.Context {
+	return context.WithValue(ctx, planCacheScopeKey{}, own)
+}
+
+// InPlanCacheScope is whether ctx is of WithPlanCacheScope.
+func InPlanCacheScope(ctx context.Context) bool {
+	own, _ := ctx.Value(planCacheScopeKey{}).(bool)
+	return own
+}
+
 // PerClientInput scopes a call ID per client by mixing in the client ID as
 // an implicit call input.
 var PerClientInput = ImplicitInput{
@@ -46,6 +63,9 @@ var PerClientInput = ImplicitInput{
 		cacheKey := clientMD.ClientID
 		if scope, ok := ctx.Value(perClientCacheScopeKey{}).(string); ok && scope != "" {
 			cacheKey += ":" + scope
+		}
+		if InPlanCacheScope(ctx) {
+			cacheKey += ":read-plan"
 		}
 		return NewString(cacheKey), nil
 	},

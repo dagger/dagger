@@ -6032,10 +6032,18 @@ func (s *workspaceSchema) withWorkspaceHostReadContext(ctx context.Context, ws *
 	if err != nil {
 		return nil, err
 	}
+	return hostReadContext(ctx)
+}
+
+// hostReadContext is ctx, of the client whose host is read, for a read of its files that
+// is made again after an export (withWorkspaceHostReadContext). A read plan finds what
+// the function read, and the other way around: such a read does nothing besides.
+func hostReadContext(ctx context.Context) (context.Context, error) {
 	epoch, err := core.WorkspaceReadEpoch(ctx)
 	if err != nil {
 		return nil, err
 	}
+	ctx = dagql.WithPlanCacheScope(ctx, false)
 	return dagql.WithRepeatableReads(dagql.WithNamedPerClientCacheScope(ctx, epoch)), nil
 }
 

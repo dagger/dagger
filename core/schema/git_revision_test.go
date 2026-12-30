@@ -446,16 +446,22 @@ func TestAReadPlanOnlyReadsAGitRemote(t *testing.T) {
 	t.Run("a ref that the lock does not pin", func(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, "", nil)
 		lock := workspace.NewLock()
+		// one client, with one scope for what it looks up
+		ctx := withWorkspaceLookupLockOverride(f.ctx, lock)
 
-		ref, err := f.ref(replay(withWorkspaceLookupLockOverride(f.ctx, lock)), "main")
+		_, err := f.ref(replay(ctx), "main")
+		require.ErrorContains(t, err, "would record a pin", "the client's own lookup would find it")
+		require.Empty(t, lock.Entries())
+
+		ref, err := f.ref(dagql.WithPlanCacheScope(replay(ctx), true), "main")
 		require.NoError(t, err)
 		require.Equal(t, head, ref.Self().Ref.SHA, "the plan compares what the remote has")
 		require.Empty(t, lock.Entries())
 
-		ref, err = f.ref(withWorkspaceLookupLockOverride(f.ctx, lock), "main")
+		ref, err = f.ref(ctx, "main")
 		require.NoError(t, err)
 		require.Equal(t, head, ref.Self().Ref.SHA)
-		require.Equal(t, []string{"main"}, gitLockNames(t, lock))
+		require.Equal(t, []string{"main"}, gitLockNames(t, lock), "the client's own lookup is made, and pins it")
 
 		ref, err = f.ref(replay(withWorkspaceLookupLockOverride(f.ctx, lock)), "main")
 		require.NoError(t, err)

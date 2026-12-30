@@ -248,6 +248,9 @@ func replayClient(mod dagql.ObjectResult[*Module]) func(context.Context) (func(c
 			if err != nil {
 				return nil, err
 			}
+			if req, err = withPlanClient(req); err != nil {
+				return nil, err
+			}
 			return WithActiveModuleCall(req, active), nil
 		}, done, nil
 	}
