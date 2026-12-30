@@ -2438,7 +2438,7 @@ func (c *Cache) resultState(ctx context.Context, res *sharedResult, pendingEdge 
 		return CacheResultState{}, false
 	}
 	state := CacheResultState{
-		Name:          c.nameLocked(res, map[sharedResultID]bool{}),
+		Name:          c.nameLocked(res),
 		Deps:          sortedResultIDs(res.deps),
 		ExpiresAtUnix: res.expiresAtUnix,
 		Parts:         parts,
@@ -4015,6 +4015,13 @@ type sharedResult struct {
 	// value is registered as lazy or an evaluation of it starts
 	// (lazyState), as on every entry whose value is never lazy.
 	lazy atomic.Pointer[resultLazy]
+
+	// unboundMemo caches Cache.unboundLocked(res) at a generation of
+	// Cache.open.changes: 0 is uncached, and ((gen+1)<<1)|bit holds bit
+	// (1 = unbound, 0 = bound) for generation gen. Read and written
+	// lock-free under egraphMu (read or write); invalidated in O(1) whenever
+	// Cache.open.changes advances under egraphMu for writing.
+	unboundMemo atomic.Uint64
 }
 
 // resultSnapshots are the snapshots an entry's value owns, and the leases
@@ -5352,6 +5359,8 @@ func (c *Cache) addExplicitDependenciesLocked(
 	}
 	c.noteSavedEntryLocked(parentRes.id)
 	var added []*sharedResult
+	var unboundAdded bool
+	parentFollows := parentRes.followsLocked() && parentRes.storedValue() != ""
 	for _, depRes := range deps {
 		if depRes == nil || depRes.id == parentRes.id {
 			continue
@@ -5364,9 +5373,15 @@ func (c *Cache) addExplicitDependenciesLocked(
 		c.incrementIncomingOwnershipLocked(ctx, depRes)
 		c.traceExplicitDepAdded(ctx, parentRes.id, depRes.id, reason)
 		added = append(added, depRes)
+		if parentFollows && !unboundAdded && c.unboundLocked(depRes) {
+			unboundAdded = true
+		}
 	}
 	if len(added) == 0 {
 		return nil, nil
+	}
+	if unboundAdded {
+		c.open.changes.Add(1)
 	}
 	queue, err := c.giveWayLocked(ctx, parentRes, added)
 
@@ -7451,6 +7466,9 @@ func (c *Cache) putResultLocked(res *sharedResult) {
 func (c *Cache) deleteResultLocked(res *sharedResult) {
 	if c.resultsByID[res.id] != res {
 		return
+	}
+	if res.runState == entryUnrun {
+		c.open.changes.Add(1)
 	}
 	c.noteSavedEntryLocked(res.id)
 	delete(c.lackingParts, res.id)

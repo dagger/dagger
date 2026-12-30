@@ -131,7 +131,7 @@ type keyDerivation struct {
 	open, unbound bool
 	// walk is what the naming this derivation is part of has derived of
 	// unbound entries, or nil while it has derived none.
-	walk openWalk
+	walk *openWalk
 	// renamed is set once the derivation has taken a result that holds another
 	// V than it was made with.
 	renamed bool

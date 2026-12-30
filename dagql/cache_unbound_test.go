@@ -426,7 +426,7 @@ func TestOneNamingKeepsAnEntrysOpenName(t *testing.T) {
 	frame := w.sel(unrun, "pure").cacheSharedResult().loadResultCall()
 	// The entry's O is kept for later namings.
 	require.True(t, testRowName(t, w.ctx, w.c, unrun.cacheSharedResult()).Unbound)
-	walk := openWalk{}
+	walk := w.c.newOpenWalk()
 	input := func() (digest.Digest, bool) {
 		t.Helper()
 		derivation := &keyDerivation{c: w.c, open: true, walk: walk}
@@ -490,4 +490,152 @@ func TestANamingRunsAgainWhenAnEntryTakesARunMeanwhile(t *testing.T) {
 	}))
 	require.Len(t, named, 2)
 	require.NotEqual(t, named[0], named[1])
+}
+
+// Memoized unbound checks stay current across unrelated publishes and
+// invalidate when an unrun dependency runs, is replaced, or is attached later.
+func TestUnboundMemoTracksTransitionsWithoutThrashing(t *testing.T) {
+	t.Parallel()
+	w := newAdoptTest(t, "")
+	root := w.sel(nil, "x")
+	lazy := w.sel(root, "lazy")
+
+	// Build a deep chain of following steps above lazy.
+	cur := lazy
+	for range 64 {
+		cur = w.sel(cur, "pure")
+	}
+	top := cur.cacheSharedResult()
+
+	// Publishing unrelated non-differing entries (including lazy following
+	// steps whose value returns entryUnrun from runOfNewValue) must not
+	// advance open.changes.
+	before := w.c.open.changes.Load()
+	other := w.sel(nil, "y")
+	for range 16 {
+		other = w.sel(other, "pure")
+	}
+	otherLazy := w.sel(other, "proj")
+	for range 4 {
+		otherLazy = w.sel(otherLazy, "proj")
+	}
+	require.Equal(t, before, w.c.open.changes.Load(), "publishing fresh non-differing entries should not invalidate open names")
+
+	// Top is unbound before lazy runs; repeated queries stay consistent and
+	// openName stays cached across unrelated publishes.
+	require.True(t, testRowName(t, w.ctx, w.c, top).Unbound)
+	openBefore, err := w.c.openName(top, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, openBefore)
+	_ = w.sel(other, "pure")
+	_ = w.sel(otherLazy, "proj")
+	require.Equal(t, before, w.c.open.changes.Load())
+	cached, ok := w.c.open.get(top.id, before)
+	require.True(t, ok)
+	require.Equal(t, openBefore, cached)
+
+	// Once lazy runs, open.changes advances and top becomes bound.
+	w.evaluate(lazy)
+	require.Greater(t, w.c.open.changes.Load(), before)
+	require.False(t, testRowName(t, w.ctx, w.c, top).Unbound)
+
+	// A chain above an already-ran entry stays bound and caches cleanly.
+	aboveRan := w.sel(cur, "pure").cacheSharedResult()
+	w.c.egraphMu.RLock()
+	require.False(t, w.c.unboundLocked(aboveRan))
+	w.c.egraphMu.RUnlock()
+
+	// Attaching a fresh unrun dependency to an already-bound following entry
+	// invalidates the memo so the entry and its ancestors report unbound.
+	unrunDep := w.sel(w.sel(nil, "z"), "lazy").cacheSharedResult()
+	w.c.egraphMu.Lock()
+	_, err = w.c.addExplicitDependenciesLocked(w.ctx, top, []*sharedResult{unrunDep}, "test-late-unbound-dep")
+	require.NoError(t, err)
+	require.True(t, w.c.unboundLocked(top))
+	require.True(t, w.c.unboundLocked(aboveRan))
+	w.c.egraphMu.Unlock()
+}
+
+// A walk that started before an input ran keeps its pre-run local names (even
+// for following steps above that input), and must not publish a result derived
+// over them into the post-run shared cache.
+func TestOpenWalkDoesNotPublishUnderLaterGeneration(t *testing.T) {
+	t.Parallel()
+	w := newAdoptTest(t, "")
+	lazy := w.sel(w.sel(nil, "x"), "lazy")
+	over := w.sel(lazy, "lazy")
+	pureOver := w.sel(lazy, "pure")
+	lazyRes := lazy.cacheSharedResult()
+	overRes := over.cacheSharedResult()
+	pureOverRes := pureOver.cacheSharedResult()
+
+	walk := w.c.newOpenWalk()
+	preLazy, err := w.c.openName(lazyRes, walk)
+	require.NoError(t, err)
+	require.NotEmpty(t, preLazy)
+
+	w.evaluate(lazy)
+
+	// An unrun step above lazy derives with walk's saved pre-run O, without
+	// polluting the post-run shared cache.
+	staleOver, err := w.c.openName(overRes, walk)
+	require.NoError(t, err)
+	require.NotEmpty(t, staleOver)
+
+	freshOver, err := w.c.openName(overRes, nil)
+	require.NoError(t, err)
+	wantOver, err := w.c.callKey(overRes.loadResultCall())
+	require.NoError(t, err)
+	require.Equal(t, wantOver, freshOver)
+	require.NotEqual(t, staleOver, freshOver)
+
+	// A following step above lazy still derives over walk's saved pre-run O
+	// within the same walk, while a fresh lookup sees it bound.
+	stalePure, err := w.c.openName(pureOverRes, walk)
+	require.NoError(t, err)
+	require.NotEmpty(t, stalePure)
+
+	freshPure, err := w.c.openName(pureOverRes, nil)
+	require.NoError(t, err)
+	require.Empty(t, freshPure)
+}
+
+func BenchmarkUnboundLockedDeepChain(b *testing.B) {
+	c := &Cache{resultsByID: map[sharedResultID]*sharedResult{}}
+
+	// Build a chain of 80 following steps above a completed differing step,
+	// matching a container/directory derivation chain over a ran withExec.
+	ranFrame := &ResultCall{Field: "withExec"}
+	ran := &sharedResult{
+		id:         1,
+		resultCall: ranFrame,
+		runState:   entryRan,
+	}
+	ran.setValue(digest.FromString("ran-v"))
+	c.resultsByID[ran.id] = ran
+	prev := ran
+	for i := 2; i <= 81; i++ {
+		frame := &ResultCall{Field: "withEnv", FollowsFromInputs: true}
+		cur := &sharedResult{
+			id:         sharedResultID(i),
+			resultCall: frame,
+			deps:       resultIDSet{prev.id},
+		}
+		cur.setValue(digest.FromString(fmt.Sprintf("step-%d", i)))
+		c.resultsByID[cur.id] = cur
+		prev = cur
+	}
+
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	if c.unboundLocked(prev) {
+		b.Fatal("expected bound chain")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if c.unboundLocked(prev) {
+			b.Fatal("expected bound chain")
+		}
+	}
 }

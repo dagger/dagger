@@ -267,8 +267,6 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 		capture.blocked[id] = cause
 		return &rowBlockedError{cause}
 	}
-	// unbound memoizes unboundLocked over the walk, which holds egraphMu.
-	unbound := map[sharedResultID]bool{}
 	var walk func(sharedResultID, *sharedResult) error
 	walk = func(id sharedResultID, res *sharedResult) error {
 		if res == nil || res.id == 0 || c.resultsByID[res.id] != res {
@@ -314,7 +312,7 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 		knows, sentOverUnrun := known.lookup(uint64(res.id), RowRevision{Replacements: res.replacements, Transfer: res.transferRevision, Dependencies: res.dependencyOwnershipRevision})
 		if knows && !sentOverUnrun {
 			c.incrementIncomingOwnershipLocked(ctx, res)
-			row := &capturedTransferRow{shared: res, held: true, v: res.storedValue(), unbound: c.unboundLocked(res, unbound), imported: res.imported, frame: frame, expiry: res.expiresAtUnix, replacements: res.replacements, transferRev: res.transferRevision, dependencyRev: res.dependencyOwnershipRevision, requiredRev: res.requiredSessionResourcesGen.Load()}
+			row := &capturedTransferRow{shared: res, held: true, v: res.storedValue(), unbound: c.unboundLocked(res), imported: res.imported, frame: frame, expiry: res.expiresAtUnix, replacements: res.replacements, transferRev: res.transferRevision, dependencyRev: res.dependencyOwnershipRevision, requiredRev: res.requiredSessionResourcesGen.Load()}
 			capture.rows[res.id] = row
 			seen[res.id] = 2
 			row.ordinal = TransferOrdinal(len(capture.order) + 1)
@@ -326,7 +324,7 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 			capture.walkedAgain++
 		}
 		c.incrementIncomingOwnershipLocked(ctx, res)
-		row := &capturedTransferRow{shared: res, held: sentOverUnrun, sentOverUnrun: sentOverUnrun, overUnrun: res.runState == entryUnrun, v: res.storedValue(), unbound: c.unboundLocked(res, unbound), imported: res.imported, frame: frame, expiry: res.expiresAtUnix, replacements: res.replacements, transferRev: res.transferRevision, dependencyRev: res.dependencyOwnershipRevision, requiredRev: res.requiredSessionResourcesGen.Load()}
+		row := &capturedTransferRow{shared: res, held: sentOverUnrun, sentOverUnrun: sentOverUnrun, overUnrun: res.runState == entryUnrun, v: res.storedValue(), unbound: c.unboundLocked(res), imported: res.imported, frame: frame, expiry: res.expiresAtUnix, replacements: res.replacements, transferRev: res.transferRevision, dependencyRev: res.dependencyOwnershipRevision, requiredRev: res.requiredSessionResourcesGen.Load()}
 		capture.rows[res.id] = row
 		for _, id := range res.deps {
 			row.deps = append(row.deps, uint64(id))

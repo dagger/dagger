@@ -1330,9 +1330,10 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	c.traceResultCreated(ctx, res)
 	if newValue && !newRun {
 		// Only a run of a call that can differ is taken or given
-		// (cache_run_adoption.go).
+		// (cache_run_adoption.go). A fresh entry was not yet visible before
+		// this lock section, and an in-place replacement already bumped
+		// open.changes in replaceResultValueInPlaceLocked.
 		res.runState = entryRunNone
-		c.open.changes.Add(1)
 		c.forgetLackingLocked(res)
 	}
 	for _, call := range calls {

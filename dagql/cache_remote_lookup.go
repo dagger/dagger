@@ -357,7 +357,7 @@ func (c *Cache) nameRemoteMiss(ctx context.Context, frame *ResultCall, refs []Re
 
 // deriveRemoteMiss is one naming of miss (nameRemoteMiss).
 func (c *Cache) deriveRemoteMiss(frame *ResultCall, refs []ResultCallStructuralInputRef, classes [][]digest.Digest, miss *RemoteMiss) error {
-	walk := openWalk{}
+	walk := c.newOpenWalk()
 	miss.Key, miss.Named = "", nil
 	call := &keyDerivation{c: c, open: true, walk: walk}
 	named, err := call.of(frame)
