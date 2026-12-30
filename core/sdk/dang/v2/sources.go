@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/Khan/genqlient/graphql"
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -25,11 +26,12 @@ const EntrypointSourcesMember = "sources"
 
 // DeclaresEntrypointSources reports whether a type that implements
 // ModuleEntrypoint in the top-level Dang files of dir declares a public
-// sources member. A comment, a string, a private member or a member of another
-// type does not count. A file that does not parse declares nothing, so its
-// error surfaces when the entrypoint runs. dangVersion is the Dang version the
-// files are written in (ModuleSource.DangVersion). The files are read within
-// dir (see readConfinedDangFiles).
+// sources member, in its body or in an extension of the type. A comment, a
+// string, a private member or a member of another type does not count. A file
+// that does not parse declares nothing, so its error surfaces when the
+// entrypoint runs. dangVersion is the Dang version the files are written in
+// (ModuleSource.DangVersion). The files are read within dir (see
+// readConfinedDangFiles).
 func DeclaresEntrypointSources(ctx context.Context, dir string, dangVersion string) (bool, error) {
 	ctx, err := contextWithEntrypointVersion(ctx, dangVersion)
 	if err != nil {
@@ -64,27 +66,61 @@ var sourcesDeclarations, _ = lru.New[string, bool](maxStagedDangSources)
 
 // declaresEntrypointMember reports whether a type that implements
 // ModuleEntrypoint in the engine's copy of the entrypoint declares the
-// public member name. Parse through the engine's Dang syntax cache at the
-// same version as the run (contextWithEntrypointVersion).
+// public member name, in its body or in an extension, which can be in another
+// file. Parse through the engine's Dang syntax cache at the same version as
+// the run (contextWithEntrypointVersion).
 func declaresEntrypointMember(ctx context.Context, dir, name string) (bool, error) {
 	files, err := entrypointFiles(dir)
 	if err != nil {
 		return false, err
 	}
+	var (
+		entrypoints []*dang.ObjectDecl
+		extensions  []*dang.ExtendDecl // that declare the member
+		others      []string           // files that may declare an entrypoint, but not the member
+	)
 	for _, path := range files {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return false, fmt.Errorf("read module entrypoint file %q: %w", filepath.Base(path), err)
 		}
 		if !bytes.Contains(data, []byte(name)) {
+			if bytes.Contains(data, []byte(moduleEntrypointTypeName)) {
+				others = append(others, path)
+			}
 			continue
 		}
 		file, err := parseDangSource(ctx, path)
 		if err != nil {
 			return false, nil //nolint:nilerr
 		}
-		if declaresMember(file, name) {
-			return true, nil
+		for _, decl := range entrypointDecls(file) {
+			if declaresMember(decl.Value, name) {
+				return true, nil
+			}
+			entrypoints = append(entrypoints, decl)
+		}
+		for _, form := range file.Forms {
+			if decl, ok := form.(*dang.ExtendDecl); ok && declaresMember(decl.Value, name) {
+				extensions = append(extensions, decl)
+			}
+		}
+	}
+	if len(extensions) == 0 {
+		return false, nil
+	}
+	for _, path := range others {
+		file, err := parseDangSource(ctx, path)
+		if err != nil {
+			return false, nil //nolint:nilerr
+		}
+		entrypoints = append(entrypoints, entrypointDecls(file)...)
+	}
+	for _, extension := range extensions {
+		for _, decl := range entrypoints {
+			if extendsEveryInstance(extension, decl) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -105,20 +141,72 @@ func entrypointFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
-func declaresMember(file *dang.FileBlock, name string) bool {
+// entrypointDecls returns the types of file that implement ModuleEntrypoint.
+func entrypointDecls(file *dang.FileBlock) []*dang.ObjectDecl {
+	var decls []*dang.ObjectDecl
 	for _, form := range file.Forms {
-		decl, ok := form.(*dang.ObjectDecl)
-		if !ok || decl.Value == nil || !implementsModuleEntrypoint(decl) {
-			continue
+		if decl, ok := form.(*dang.ObjectDecl); ok && implementsModuleEntrypoint(decl) {
+			decls = append(decls, decl)
 		}
-		for _, member := range decl.Value.Forms {
-			field, ok := member.(*dang.FieldDecl)
-			if ok && field.Name != nil && field.Name.Name == name && field.Visibility >= dang.PublicVisibility {
-				return true
-			}
+	}
+	return decls
+}
+
+func declaresMember(body *dang.Block, name string) bool {
+	if body == nil {
+		return false
+	}
+	for _, member := range body.Forms {
+		field, ok := member.(*dang.FieldDecl)
+		if ok && field.Name != nil && field.Name.Name == name && field.Visibility >= dang.PublicVisibility {
+			return true
 		}
 	}
 	return false
+}
+
+// extendsEveryInstance reports whether extension adds its members to the type
+// decl itself. An extension of a generic type can ask more of the type's
+// parameters than the type does, `extend type Bag[a: Ordered]`, or name one
+// instance, `extend type Bag[Int!]`. Its members are then not the type's.
+func extendsEveryInstance(extension *dang.ExtendDecl, decl *dang.ObjectDecl) bool {
+	if extension.Name == nil || decl.Name == nil || extension.Name.Name != decl.Name.Name ||
+		len(extension.List) != len(decl.TypeParams) {
+		return false
+	}
+	for i, arg := range extension.List {
+		own, param := decl.TypeParams[i], extensionParam(arg)
+		if param == nil || param.Name != own.Name || asksNonNull(param) && !asksNonNull(own) {
+			return false
+		}
+		for _, bound := range param.Bounds {
+			if !slices.ContainsFunc(own.Bounds, func(b dang.TypeBound) bool { return b.Name == bound.Name }) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// extensionParam returns the type parameter that an extension's argument names,
+// or nil for one that is a type. A parameter without bounds parses as a type.
+func extensionParam(arg dang.ExtendArg) *dang.TypeParam {
+	if arg.Param != nil {
+		return arg.Param
+	}
+	typ := arg.Type
+	nonNull, isNonNull := typ.(dang.NonNullTypeNode)
+	if isNonNull {
+		typ = nonNull.Elem
+	}
+	if variable, ok := typ.(dang.VariableTypeNode); ok {
+		return &dang.TypeParam{Name: variable.Name, NonNull: isNonNull}
+	}
+	return nil
+}
+
+func asksNonNull(param *dang.TypeParam) bool {
+	return param.NonNull || slices.ContainsFunc(param.Bounds, func(b dang.TypeBound) bool { return b.NonNull })
 }
 
 func implementsModuleEntrypoint(decl *dang.ObjectDecl) bool {

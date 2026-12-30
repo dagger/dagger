@@ -495,6 +495,33 @@ source = "`+repoURL+`#main:entry"
 	})
 }
 
+// An extension of the entrypoint declares sources as the entrypoint's own body
+// does, in a file read before or after it.
+func (ModuleSuite) TestModuleEntrypointSourcesInExtension(ctx context.Context, t *testctx.T) {
+	for order, file := range map[string]string{"extension first": "a.dang", "type first": "z.dang"} {
+		t.Run(order, func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			call := func(extension string) (string, error) {
+				return goGitBase(t, c).
+					WithDirectory(".", sourcesModuleFixture(c, "").WithNewFile("m/entrypoint/"+file, extension)).
+					With(daggerCallAt("./m", "shared")).
+					Stdout(ctx)
+			}
+
+			out, err := call("extend type Entrypoint {\n" + sharedSourcesMember + "\n}\n")
+			require.NoError(t, err)
+			require.Equal(t, "from the shared sibling", strings.TrimSpace(out))
+
+			// Without the member, types receives a workspace, which this
+			// entrypoint refuses.
+			_, err = call("extend type Entrypoint {\n" + strings.Replace(sharedSourcesMember, "pub sources", "let sources", 1) + "\n}\n")
+			requireErrOut(t, err, "types received a workspace")
+			_, err = call("type Other {}\n\nextend type Other {\n" + sharedSourcesMember + "\n}\n")
+			requireErrOut(t, err, "types received a workspace")
+		})
+	}
+}
+
 func (ModuleSuite) TestModuleEntrypointWithoutSourcesGetsWorkspace(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	ctr := goGitBase(t, c).
