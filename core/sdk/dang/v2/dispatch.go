@@ -19,8 +19,9 @@ import (
 // A module's code calls a public function of a handle through the engine, as
 // any other caller does: cached by the function's @cache policy, traced, and
 // answered as the API answers. Calls through `self` or by bare name (which Dang
-// never asks about), calls of private functions, and calls on or with a value
-// the engine can't name run in place.
+// never asks about), calls of private functions, calls on or with a value the
+// engine can't name, and calls that take a block or emit effects, which only
+// Dang can hand to the caller, run in place.
 
 type dangDispatcher struct {
 	conv dangConverter
@@ -33,7 +34,7 @@ func newDangDispatch(conv dangConverter) dang.MethodDispatch {
 
 func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dang.FunctionValue) (dang.Callable, bool) {
 	typ, ok := receiver.Mod.(*dang.Type)
-	if !ok || !d.conv.local.contains(typ) || method.BlockParamName != "" {
+	if !ok || !d.conv.local.contains(typ) || method.BlockParamName != "" || len(method.FnType.Emits()) > 0 {
 		return nil, false
 	}
 	def, ok := d.conv.defs[typ.Named]
@@ -60,7 +61,8 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 // survivesEngine reports whether what a function returning a t returns comes
 // back from the engine as it was. An object the module built, in a slot of an
 // interface or union type, does not: the engine has only its fields, which say
-// nothing of its type. Such a function runs in place.
+// nothing of its type. Nor does one that holds a callback, which the engine
+// can't store. Such a function runs in place.
 func (d *dangDispatcher) survivesEngine(t hm.Type, seen map[*dang.Type]bool) bool {
 	// A list or map is a *dang.Type too, so what it holds is asked for first.
 	if elem, ok := dang.ListElem(t); ok {
@@ -81,9 +83,16 @@ func (d *dangDispatcher) survivesEngine(t hm.Type, seen map[*dang.Type]bool) boo
 			return true
 		}
 		seen[t] = true
-		for _, scheme := range t.Bindings(dang.PrivateVisibility) {
+		for name, scheme := range t.Bindings(dang.PrivateVisibility) {
+			if t.IsBlockField(name) {
+				return false
+			}
 			field, mono := scheme.Type()
 			if _, isFn := field.(*hm.FunctionType); isFn || !mono {
+				// A named type's is a method, but a record has none.
+				if isFn && t.Named == "" {
+					return false
+				}
 				continue
 			}
 			if !d.survivesEngine(field, seen) {
