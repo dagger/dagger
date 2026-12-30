@@ -1095,8 +1095,14 @@ func TestAReadThatFailsStopsThoseThatAreMadeAgainWithIt(t *testing.T) {
 	require.Equal(t, 2000+30+40+50, ran)
 	require.False(t, res.HitCache())
 	require.True(t, again.met())
+	late := time.After(gateWait)
 	for range filesTogether - 1 {
-		require.True(t, <-stopped)
+		select {
+		case was := <-stopped:
+			require.True(t, was, "the read was stopped")
+		case <-late:
+			t.Fatal("the read was not made again")
+		}
 	}
 	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
 }
