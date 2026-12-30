@@ -934,7 +934,10 @@ collector only decides whether they leave the function a record
   keyed to its session, and a plan makes it again as the client that calls the function:
   the owner is asked for what it reads, whoever asks, so the caller lends nothing. The
   answer is what was read. A workspace on a client's disk is a slot of the call then, as
-  the commit is that a Git workspace is of.
+  the commit is that a Git workspace is of. A plan keeps such a step even where nothing
+  was read through its result, as it does a call of a module function
+  (`recordedReadStep.canFail`): one workspace is in a Git repository and another isn't,
+  and a function can have looked only at whether the call returned.
 - A step compares the whole of what its field returned, unless the field says what a
   function that has the result knows of it (`ReadMetadata.ReadAnswer`). A ref of a
   checkout on a client's disk is identified by all of the checkout's files, since what is

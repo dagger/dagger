@@ -618,11 +618,13 @@ type recordedReadStep struct {
 	// the order of the steps is the same for the same reads whatever order
 	// the calls returned in (finish).
 	base string
-	// module is whether the step runs a module function, which a plan keeps
-	// whether or not a later step or the return takes its result: the function
-	// can fail at the commit the plan is made again for, and the call that
-	// is answered from the plan must not be.
-	module bool
+	// canFail is whether the call can fail where the plan is made again though it
+	// didn't here: one that runs a module function, or one of a field that reads what
+	// the owner of its receiver has (ReadMetadata.ReadsOwner), as the Git state of a
+	// workspace that may be in no repository. A plan keeps it whether or not a later
+	// step or the return takes its result: that it returned is something the function
+	// can have looked at.
+	canFail bool
 	// effect is whether the step changes what the function's client is served
 	// (ReadMetadata.ClientEffect), which a plan makes again before the steps
 	// that take no result of another (finish).
@@ -1780,7 +1782,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	at := len(rc.steps)
 	rc.keys[stepKey] = at
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, world: cr.told&^readLock != 0, began: cr.began, ended: rc.tick(), result: result, answer: answer})
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, canFail: module || meta.ReadsOwner && !derives, effect: effect, world: cr.told&^readLock != 0, began: cr.began, ended: rc.tick(), result: result, answer: answer})
 	switch {
 	case result == 0:
 	case handle:
@@ -2024,7 +2026,7 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 		// That a read of the world came back is an answer too, where the plan keeps no
 		// other, as for a handle to a workspace's repository. Not where the plan is only of
 		// what was read of the commit: that has such a step for a step that takes its result.
-		needed[i] = needed[i] || recorded.step.Frontier || recorded.module || (recorded.world && !rc.commitOnly)
+		needed[i] = needed[i] || recorded.step.Frontier || recorded.canFail || (recorded.world && !rc.commitOnly)
 		if !needed[i] {
 			continue
 		}
@@ -2075,7 +2077,7 @@ func (rc *ReadCollector) orderLocked(needed []bool) []int {
 		}
 		if recorded.world && !recorded.effect {
 			for _, at := range order {
-				if before := rc.steps[at]; (before.world || before.step.Frontier) && before.ended < recorded.began {
+				if before := rc.steps[at]; (before.world || before.canFail || before.step.Frontier) && before.ended < recorded.began {
 					after(i, at)
 				}
 			}

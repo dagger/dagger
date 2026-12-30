@@ -146,6 +146,12 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 	function := func(name string, run func(ctx context.Context) (int, error)) Field[*cacheTestObject] {
 		return functionOf(name, func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) { return run(ctx) })
 	}
+	hasCheckout := func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+		if _, err := self.Select(ctx, w.srv, Selector{Field: "checkout"}); err != nil {
+			return 0, nil //nolint:nilerr // what the function says
+		}
+		return 1, nil
+	}
 	// treePlus gives the files at the remote's head to a read of the commit.
 	treePlus := func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 		var files ObjectResult[*cacheTestObject]
@@ -171,6 +177,13 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		NodeFunc("status", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
 			return readRemote(ctx, &w.statuses, &w.replayStatuses, func() int { return int(w.status.Load()) })
 		}).WithInput(PerClientInput).World(WorldExternal).ReadsOwner(),
+		// a handle that some commits have and others don't
+		NodeFunc("checkout", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
+			if w.file(self.Self().Value, "checkout") != 1 {
+				return Result[*cacheTestObject]{}, errors.New("there is no checkout")
+			}
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value})
+		}).ReadsOwner().PassthroughHandle(),
 		// the head as a checkout has it, with its edits: a plan compares the head alone
 		NodeFunc("checkedOut", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Nullable[Result[*cacheTestObject]], error) {
 			head := int(w.head.Load())
@@ -298,6 +311,9 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 			}
 			return selInt(ctx, remote, Selector{Field: "head"})
 		}),
+		// say whether their commit has a checkout, and read nothing through it
+		functionOf("hasCheckout", hasCheckout),
+		timedOf("timedHasCheckout", hasCheckout),
 		// reads what the owner of its commit has
 		functionOf("statusOf", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			return w.selectInt(ctx, self, "status")
@@ -501,6 +517,27 @@ func TestAFunctionThatReadWhatAnOwnerHasIsAnsweredWhileItIsTheSame(t *testing.T)
 	require.EqualValues(t, 2, w.fns.Load())
 	require.Zero(t, w.clientsOpened.Load())
 	require.Zero(t, w.replayStatuses.Load())
+}
+
+// A function that only looked whether what an owner has is there is answered where it is, and
+// not where it isn't, though nothing was read through it and the call that found it read
+// nothing of the world.
+func TestAFunctionThatOnlyFoundAHandleRunsWhereThereIsNone(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"hasCheckout", "timedHasCheckout"} {
+		w := newRemoteWorld(t)
+		w.set(1, map[string]int{"checkout": 1})
+		w.set(2, map[string]int{"checkout": 1, "other": 1})
+		w.set(3, map[string]int{"checkout": 0})
+
+		first, _ := w.valueIn(w.session("a", false), 1, field, "t")
+		require.Equal(t, 1001, first, field)
+		same, res := w.valueIn(w.session("b", false), 2, field, "t")
+		require.Equal(t, first, same, field)
+		require.True(t, res.HitCache(), field)
+		none, _ := w.valueIn(w.session("c", false), 3, field, "t")
+		require.Equal(t, 2000, none, field)
+	}
 }
 
 // A plan compares only the part of a result that its field says (ReadMetadata.ReadAnswer).
