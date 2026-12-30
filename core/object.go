@@ -72,12 +72,8 @@ func (t *ModuleObjectType) ConvertFromSDKResult(ctx context.Context, value any) 
 		}
 		return loaded, nil
 	case map[string]any:
-		obj := &ModuleObject{
-			Module:  t.mod,
-			TypeDef: t.typeDef,
-			Fields:  maps.Clone(value),
-		}
-		if err := obj.restoreCollectionBase(ctx); err != nil {
+		obj, err := t.inlineObject(ctx, maps.Clone(value))
+		if err != nil {
 			return nil, err
 		}
 		res, err := dagql.NewResultForCurrentCall(ctx, obj)
@@ -660,6 +656,19 @@ func privateCollectionSDKInput(ctx context.Context, fields map[string]any) (any,
 	return typ.ConvertToSDKInput(ctx, value)
 }
 
+// inlineObject is the object that an SDK returned as its fields.
+func (t *ModuleObjectType) inlineObject(ctx context.Context, fields map[string]any) (*ModuleObject, error) {
+	obj := &ModuleObject{
+		Module:  t.mod,
+		TypeDef: t.typeDef,
+		Fields:  fields,
+	}
+	if err := obj.restoreCollectionBase(ctx); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
 func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyResult, content *CollectedContent) error {
 	if value == nil {
 		return content.CollectJSONable(nil)
@@ -671,30 +680,45 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 	}
 	// An object is hashed by its own digest, which is kept for the next place
 	// that holds it: with each of a chain of objects held twice by the one
-	// before, a walk of every place doubles at every step. A collection that
-	// keeps the places it meets (heldObjects) walks every one of them.
+	// before, a walk of every place doubles at every step.
 	key := collectedObject{mod: t.mod.Self(), typeName: t.typeDef.Name}
-	if id, err := value.ID(); err == nil && content.held == nil {
+	if id, err := value.ID(); err == nil {
 		key.result = id.EngineResultID()
-		if dgst, ok := content.objects[key]; ok {
-			content.hasher.WithString(dgst.String())
+		if content.collectAgain(key) {
 			return nil
 		}
 	}
-	part := content.part()
-	if err := t.collectFields(ctx, value, obj, part); err != nil {
+	collected, err := t.collectObject(ctx, obj, content)
+	if err != nil {
 		return err
 	}
-	dgst := part.Digest()
 	if key.result != 0 {
-		content.objects[key] = dgst
+		content.objects[key] = collected
 	}
-	content.hasher.WithString(dgst.String())
 	return nil
 }
 
-// collectFields collects what obj, the object value holds, is made of.
-func (t *ModuleObjectType) collectFields(ctx context.Context, value dagql.AnyResult, obj *ModuleObject, content *CollectedContent) error {
+// collectObject hashes obj into content by a digest of its own, and returns what
+// it was collected as.
+func (t *ModuleObjectType) collectObject(ctx context.Context, obj *ModuleObject, content *CollectedContent) (objectContent, error) {
+	modules := 0
+	if content.held != nil {
+		modules = len(content.held.modules)
+	}
+	part := content.part()
+	if err := t.collectFields(ctx, obj, part); err != nil {
+		return objectContent{}, err
+	}
+	collected := objectContent{digest: part.Digest()}
+	if content.held != nil {
+		collected.takesPlace = len(content.held.modules) > modules
+	}
+	content.hasher.WithString(collected.digest.String())
+	return collected, nil
+}
+
+// collectFields collects what obj is made of.
+func (t *ModuleObjectType) collectFields(ctx context.Context, obj *ModuleObject, content *CollectedContent) error {
 	if err := content.CollectObjectType(ctx, t.mod, t.typeDef.Name); err != nil {
 		return err
 	}
@@ -725,10 +749,6 @@ func (t *ModuleObjectType) collectFields(ctx context.Context, value dagql.AnyRes
 			return fmt.Errorf("failed to collect content for the artifact view: %w", err)
 		}
 	}
-	parentCall, err := value.ResultCall()
-	if err != nil {
-		return fmt.Errorf("resolve module object result call: %w", err)
-	}
 
 	// Iterate fields in sorted order to produce a deterministic hash.
 	for _, k := range slices.Sorted(maps.Keys(objFields)) {
@@ -755,16 +775,8 @@ func (t *ModuleObjectType) collectFields(ctx context.Context, value dagql.AnyRes
 			return fmt.Errorf("could not find mod type for field %q", k)
 		}
 
-		fieldCtx := ctx
-		if fieldCall := dagql.ChildFieldCall(parentCall, fieldTypeDef.Name, fieldTypeDef.TypeDef.Self().ToType()); fieldCall != nil {
-			fieldCtx = dagql.ContextWithCall(ctx, fieldCall)
-		}
-		typed, err := modType.ConvertFromSDKResult(fieldCtx, v)
-		if err != nil {
-			return fmt.Errorf("failed to convert field %q: %w", k, err)
-		}
 		if err := content.CollectKeyed(k, func() error {
-			return modType.CollectContent(fieldCtx, typed, content)
+			return content.collectSDKResult(ctx, modType, v)
 		}); err != nil {
 			return fmt.Errorf("failed to collect content for field %q: %w", k, err)
 		}

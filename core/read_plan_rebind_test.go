@@ -16,14 +16,14 @@ import (
 // rebindFixture is a module served from a Git revision that returns an object
 // of its own type, and the objects such an object can hold.
 type rebindFixture struct {
-	t    *testing.T
+	t    testing.TB
 	f    *moduleOwnershipTest
 	ctx  context.Context
 	sess string
 	n    int
 }
 
-func newRebindFixture(t *testing.T) *rebindFixture {
+func newRebindFixture(t testing.TB) *rebindFixture {
 	t.Helper()
 	f := newModuleOwnershipTest(t)
 	ctx := f.session("rebind")

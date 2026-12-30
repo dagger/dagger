@@ -132,7 +132,7 @@ func installModuleOwnershipTestClasses(dag *dagql.Server) {
 // moduleOwnershipTypeDef declares an object with a string field, a function
 // taking an argument, a function returning the object type, and optionally an
 // explicit constructor that goes through the runtime.
-func moduleOwnershipTypeDef(t *testing.T, dag *dagql.Server, objectName string, explicitConstructor bool) dagql.ObjectResult[*TypeDef] {
+func moduleOwnershipTypeDef(t testing.TB, dag *dagql.Server, objectName string, explicitConstructor bool) dagql.ObjectResult[*TypeDef] {
 	t.Helper()
 	prefix := "ownership-" + objectName
 	stringType := newTypeDefDetachedResult(t, dag, prefix+"-string", &TypeDef{Kind: TypeDefKindString})
@@ -158,7 +158,7 @@ func moduleOwnershipTypeDef(t *testing.T, dag *dagql.Server, objectName string, 
 }
 
 type moduleOwnershipTest struct {
-	t           *testing.T
+	t           testing.TB
 	cache       *dagql.Cache
 	root        *Query
 	dag         *dagql.Server
@@ -166,7 +166,7 @@ type moduleOwnershipTest struct {
 	moduleCount int
 }
 
-func newModuleOwnershipTest(t *testing.T) *moduleOwnershipTest {
+func newModuleOwnershipTest(t testing.TB) *moduleOwnershipTest {
 	t.Helper()
 	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
 	require.NoError(t, err)
@@ -253,6 +253,8 @@ type moduleOwnershipModuleOpts struct {
 	// it the source has a context directory common to the modules of a test.
 	revision            string
 	explicitConstructor bool
+	// objects are the types of the module besides its main object's.
+	objects []*ObjectTypeDef
 	// git makes the module's source a Git module's, so that its calls carry
 	// the commit it is loaded at.
 	git         bool
@@ -304,6 +306,10 @@ func (f *moduleOwnershipTest) module(ctx context.Context, name string, opts modu
 		AsModuleVariantDigest: opts.variant,
 		IncludeSelfInDeps:     opts.includeSelf,
 	}
+	for _, def := range opts.objects {
+		mod.ObjectDefs = append(mod.ObjectDefs, newTypeDefDetachedResult(f.t, f.dag, "ownership-"+name+"-"+def.Name+"-type",
+			(&TypeDef{}).WithObjectTypeDef(newTypeDefDetachedResult(f.t, f.dag, "ownership-"+name+"-"+def.Name, def))))
+	}
 	md, err := engine.ClientMetadataFromContext(ctx)
 	require.NoError(f.t, err)
 	// Each call produces a distinct operational module row, even for the same
@@ -336,7 +342,7 @@ func (f *moduleOwnershipTest) assertReleased(msg string) {
 	require.Equal(f.t, 0, f.cache.Size(), msg)
 }
 
-func resultID(t *testing.T, res dagql.AnyResult) uint64 {
+func resultID(t testing.TB, res dagql.AnyResult) uint64 {
 	t.Helper()
 	id, err := res.ID()
 	require.NoError(t, err)

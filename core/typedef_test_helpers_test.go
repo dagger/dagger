@@ -170,7 +170,7 @@ func newTypeDefTestDag(t *testing.T) *dagql.Server {
 	return dag
 }
 
-func newTypeDefDetachedResult[T dagql.Typed](t *testing.T, dag *dagql.Server, op string, self T) dagql.ObjectResult[T] {
+func newTypeDefDetachedResult[T dagql.Typed](t testing.TB, dag *dagql.Server, op string, self T) dagql.ObjectResult[T] {
 	t.Helper()
 	call := moduleObjectTestSyntheticCall(op, self)
 	res, err := dagql.NewObjectResultForCall(self, dag, call)

@@ -786,9 +786,17 @@ type CoreModScalar struct {
 	name    string
 }
 
-var _ core.ModType = (*CoreModScalar)(nil)
+var _ core.ScalarModType = (*CoreModScalar)(nil)
 
 func (obj *CoreModScalar) ConvertFromSDKResult(ctx context.Context, value any) (dagql.AnyResult, error) {
+	input, err := obj.DecodeSDKResult(ctx, value)
+	if err != nil {
+		return nil, err
+	}
+	return dagql.NewResultForCurrentCall(ctx, input)
+}
+
+func (obj *CoreModScalar) DecodeSDKResult(ctx context.Context, value any) (dagql.Input, error) {
 	state, err := obj.coreMod.viewState(ctx)
 	if err != nil {
 		return nil, err
@@ -802,7 +810,7 @@ func (obj *CoreModScalar) ConvertFromSDKResult(ctx context.Context, value any) (
 	if err != nil {
 		return nil, fmt.Errorf("CoreModScalar.ConvertFromSDKResult: failed to decode input: %w", err)
 	}
-	return dagql.NewResultForCurrentCall(ctx, input)
+	return input, nil
 }
 
 func (obj *CoreModScalar) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
@@ -981,9 +989,17 @@ type CoreModEnum struct {
 	typeDef *core.EnumTypeDef
 }
 
-var _ core.ModType = (*CoreModEnum)(nil)
+var _ core.ScalarModType = (*CoreModEnum)(nil)
 
 func (enum *CoreModEnum) ConvertFromSDKResult(ctx context.Context, value any) (dagql.AnyResult, error) {
+	input, err := enum.DecodeSDKResult(ctx, value)
+	if err != nil {
+		return nil, err
+	}
+	return dagql.NewResultForCurrentCall(ctx, input)
+}
+
+func (enum *CoreModEnum) DecodeSDKResult(ctx context.Context, value any) (dagql.Input, error) {
 	if enum, ok := value.(*core.ModuleEnum); ok {
 		value = enum.Name
 	}
@@ -1000,7 +1016,7 @@ func (enum *CoreModEnum) ConvertFromSDKResult(ctx context.Context, value any) (d
 	if err != nil {
 		return nil, fmt.Errorf("CoreModEnum.ConvertFromSDKResult: failed to decode input: %w", err)
 	}
-	return dagql.NewResultForCurrentCall(ctx, input)
+	return input, nil
 }
 
 func (enum *CoreModEnum) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {

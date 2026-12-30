@@ -16,7 +16,7 @@ type ModuleEnumType struct {
 	mod     dagql.ObjectResult[*Module]
 }
 
-var _ ModType = &ModuleEnumType{}
+var _ ScalarModType = &ModuleEnumType{}
 
 func (m *ModuleEnumType) SourceMod() Mod {
 	if m.mod.Self() == nil {
@@ -46,6 +46,10 @@ func (m *ModuleEnumType) TypeDef(ctx context.Context) (dagql.ObjectResult[*TypeD
 }
 
 func (m *ModuleEnumType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.AnyResult, error) {
+	return convertScalar(ctx, m, value)
+}
+
+func (m *ModuleEnumType) DecodeSDKResult(ctx context.Context, value any) (dagql.Input, error) {
 	if value == nil {
 		slog.Warn("%T.ConvertFromSDKResult: got nil value", m)
 		return nil, nil
@@ -65,7 +69,7 @@ func (m *ModuleEnumType) ConvertFromSDKResult(ctx context.Context, value any) (d
 			return nil, fmt.Errorf("%T.ConvertFromSDKResult: invalid enum value %q for %q: %w", m, value, m.typeDef.Name, err)
 		}
 
-		return dagql.NewResultForCurrentCall(ctx, val)
+		return val, nil
 	default:
 		return nil, fmt.Errorf("unexpected result value type %T for enum %q", value, m.typeDef.Name)
 	}
