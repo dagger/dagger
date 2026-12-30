@@ -32,26 +32,32 @@ func taggedGitRefTree(ctx context.Context, srv *dagql.Server, ref dagql.ObjectRe
 	if err != nil {
 		return nil, err
 	}
-	repo, err := sessionGitRepository(ctx, ref.Self().Repo, ref.Self().Ref, depth, tags)
-	if err != nil {
+	if ref, err = sessionGitRef(ctx, srv, ref, GitTreeShape{Depth: depth, Tags: tags}); err != nil {
 		return nil, err
-	}
-	if repo.Self() != ref.Self().Repo.Self() {
-		if err := srv.Select(ctx, repo, &ref, dagql.Selector{Field: "__resolvedRef", Args: []dagql.NamedInput{
-			{Name: "name", Value: dagql.String(ref.Self().Ref.Name)},
-			{Name: "commit", Value: dagql.String(ref.Self().Ref.SHA)},
-		}}); err != nil {
-			return nil, err
-		}
 	}
 	if depth <= 0 {
 		return fullGitTree(ctx, srv, ref, tags)
 	}
-	checkout, err := ref.Self().Backend.Tree(ctx, srv, false, depth, false, repo.Self().Remotes, repo.Self().UpstreamRemote)
+	repo := ref.Self().Repo.Self()
+	checkout, err := ref.Self().Backend.Tree(ctx, srv, false, depth, false, repo.Remotes, repo.UpstreamRemote)
 	if err != nil {
 		return nil, err
 	}
-	return withGitTags(ctx, checkout, repo.Self(), ref.Self().Ref, tags)
+	return withGitTags(ctx, checkout, repo, ref.Self().Ref, tags)
+}
+
+// sessionGitRef is ref in the repository that its tree is read from
+// (sessionGitRepository).
+func sessionGitRef(ctx context.Context, srv *dagql.Server, ref dagql.ObjectResult[*GitRef], shape GitTreeShape) (dagql.ObjectResult[*GitRef], error) {
+	repo, err := sessionGitRepository(ctx, ref.Self().Repo, ref.Self().Ref, shape)
+	if err != nil || repo.Self() == ref.Self().Repo.Self() {
+		return ref, err
+	}
+	err = srv.Select(ctx, repo, &ref, dagql.Selector{Field: "__resolvedRef", Args: []dagql.NamedInput{
+		{Name: "name", Value: dagql.String(ref.Self().Ref.Name)},
+		{Name: "commit", Value: dagql.String(ref.Self().Ref.SHA)},
+	}})
+	return ref, err
 }
 
 // fullGitTree is the tree of ref with its full history, and with those of tags
@@ -88,7 +94,7 @@ func taggedGitCommitTree(ctx context.Context, srv *dagql.Server, commit dagql.Ob
 	if err != nil {
 		return nil, err
 	}
-	repo, err := sessionGitRepository(ctx, commit.Self().Repo, commit.Self().Ref, depth, tags)
+	repo, err := sessionGitRepository(ctx, commit.Self().Repo, commit.Self().Ref, GitTreeShape{Depth: depth, Tags: tags})
 	if err != nil {
 		return nil, err
 	}

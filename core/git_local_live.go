@@ -258,19 +258,31 @@ func (checkout *LiveGitCheckout) clientConnected(ctx context.Context, query *Que
 	return state == connectivity.Ready || state == connectivity.Connecting
 }
 
-// TreeManifest names a tree of ref with .git, in repo, a repository of the
-// checkout, by what shapes the tree. That says nothing of whose checkout it is,
-// where it is, what else it holds or what is uncommitted in it, so a checkout
-// that names it the same gives the same tree.
-func (checkout *LiveGitCheckout) TreeManifest(repo *GitRepository, ref *gitutil.Ref, depth int, tags GitTags) digest.Digest {
-	inputs := []string{
-		"liveCheckoutTree", GitCheckoutTimesDigestEntry,
-		ref.Name, ref.SHA, strconv.Itoa(max(depth, 0)), tags.Digest().String(),
-		// A tree is as shallow as its checkout, whose boundaries are in no
-		// particular order.
-		"shallow",
+// GitTreeShape is what a tree of a ref is asked for with.
+type GitTreeShape struct {
+	// DiscardGitDir is whether the tree has no .git. Depth and Tags shape nothing then.
+	DiscardGitDir bool
+	Depth         int
+	Tags          GitTags
+}
+
+// TreeManifest names a tree of ref in repo, a repository of the checkout, by what
+// shapes the tree. That says nothing of whose checkout it is, where it is, what
+// else it holds or what is uncommitted in it, so a checkout that names it the same
+// gives the same tree. Without .git the tree is the files of the commit, whichever ref
+// has it, and the remotes, since the URL of a submodule can be relative to one.
+func (checkout *LiveGitCheckout) TreeManifest(repo *GitRepository, ref *gitutil.Ref, shape GitTreeShape) digest.Digest {
+	inputs := []string{"liveCheckoutFiles", GitCheckoutTimesDigestEntry, ref.SHA}
+	if !shape.DiscardGitDir {
+		inputs = []string{
+			"liveCheckoutTree", GitCheckoutTimesDigestEntry,
+			ref.Name, ref.SHA, strconv.Itoa(max(shape.Depth, 0)), shape.Tags.Digest().String(),
+			// A tree is as shallow as its checkout, whose boundaries are in no
+			// particular order.
+			"shallow",
+		}
+		inputs = append(inputs, slices.Sorted(slices.Values(checkout.State.Shallow))...)
 	}
-	inputs = append(inputs, slices.Sorted(slices.Values(checkout.State.Shallow))...)
 	inputs = append(inputs, "remotes")
 	for _, remote := range repo.Remotes {
 		inputs = append(inputs, remote.Name, remote.URL, remote.PushURL, strconv.FormatBool(remote.Implicit))
@@ -282,12 +294,12 @@ func (checkout *LiveGitCheckout) TreeManifest(repo *GitRepository, ref *gitutil.
 }
 
 // sessionGitRepository is the repository to read a tree of ref from that was
-// asked for with the tags of a listing: repo, unless that is another client's
+// asked for in a shape: repo, unless that is another client's
 // checkout. A call can be answered by a tree that such a client asked for and never
 // read, and the checkout of the client that asks now is then the one to read. One
 // that has none, having been given the tree, reads any whose client is still
 // connected.
-func sessionGitRepository(ctx context.Context, repo dagql.ObjectResult[*GitRepository], ref *gitutil.Ref, depth int, tags GitTags) (dagql.ObjectResult[*GitRepository], error) {
+func sessionGitRepository(ctx context.Context, repo dagql.ObjectResult[*GitRepository], ref *gitutil.Ref, shape GitTreeShape) (dagql.ObjectResult[*GitRepository], error) {
 	local, ok := repo.Self().Backend.(*LocalGitRepository)
 	if !ok || local.Checkout == nil {
 		return repo, nil
@@ -303,7 +315,7 @@ func sessionGitRepository(ctx context.Context, repo dagql.ObjectResult[*GitRepos
 	if reader.ClientID == local.Checkout.ClientID {
 		return repo, nil
 	}
-	known := query.liveGitTrees(local.Checkout.TreeManifest(repo.Self(), ref, depth, tags))
+	known := query.liveGitTrees(local.Checkout.TreeManifest(repo.Self(), ref, shape))
 	if own, ok := known[reader.ClientID]; ok {
 		return own, nil
 	}

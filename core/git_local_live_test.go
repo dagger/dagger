@@ -169,18 +169,17 @@ func TestLiveGitCheckoutTreeManifest(t *testing.T) {
 		checkout *LiveGitCheckout
 		repo     *GitRepository
 		ref      gitutil.Ref
-		depth    int
-		tags     GitTags
+		GitTreeShape
 	}
 	manifest := func(change func(*tree)) string {
 		tree := tree{
 			checkout: liveGitCheckoutForTest(dagql.ObjectResult[*WorkspaceGit]{}),
 			repo:     &GitRepository{Remotes: []GitRemote{{Name: "origin", URL: "https://example.com/repo"}}},
-			ref:      *ref, tags: tags,
+			ref:      *ref, GitTreeShape: GitTreeShape{Tags: tags},
 		}
 		tree.checkout.State.Shallow = []string{strings.Repeat("1", 40), strings.Repeat("2", 40)}
 		change(&tree)
-		return tree.checkout.TreeManifest(tree.repo, &tree.ref, tree.depth, tree.tags).String()
+		return tree.checkout.TreeManifest(tree.repo, &tree.ref, tree.GitTreeShape).String()
 	}
 	want := manifest(func(*tree) {})
 	upstream := "origin"
@@ -192,7 +191,7 @@ func TestLiveGitCheckoutTreeManifest(t *testing.T) {
 			tree.checkout.State.StateDigest, tree.checkout.State.Refs = strings.Repeat("e", 64), nil
 		},
 		"boundaries in another order": func(tree *tree) { slices.Reverse(tree.checkout.State.Shallow) },
-		"negative depth":              func(tree *tree) { tree.depth = -1 },
+		"negative depth":              func(tree *tree) { tree.Depth = -1 },
 	} {
 		require.Equal(t, want, manifest(change), name)
 	}
@@ -200,19 +199,43 @@ func TestLiveGitCheckoutTreeManifest(t *testing.T) {
 	for name, change := range map[string]func(*tree){
 		"commit":   func(tree *tree) { tree.ref.SHA = strings.Repeat("c", 40) },
 		"ref name": func(tree *tree) { tree.ref.Name = "" },
-		"depth":    func(tree *tree) { tree.depth = 1 },
-		"no tags":  func(tree *tree) { tree.tags = nil },
+		"depth":    func(tree *tree) { tree.Depth = 1 },
+		"no tags":  func(tree *tree) { tree.Tags = nil },
 		"tag made anew": func(tree *tree) {
-			tree.tags = GitTags{{Name: "refs/tags/v1", Object: strings.Repeat("c", 40), Peeled: ref.SHA}}
+			tree.Tags = GitTags{{Name: "refs/tags/v1", Object: strings.Repeat("c", 40), Peeled: ref.SHA}}
 		},
 		"boundaries":      func(tree *tree) { tree.checkout.State.Shallow = tree.checkout.State.Shallow[:1] },
 		"remote URL":      func(tree *tree) { tree.repo.Remotes[0].URL = "https://example.com/fork" },
 		"push URL":        func(tree *tree) { tree.repo.Remotes[0].PushURL = "https://example.com/fork" },
 		"upstream remote": func(tree *tree) { tree.repo.UpstreamRemote = &upstream },
+		"no .git":         func(tree *tree) { tree.DiscardGitDir = true },
 	} {
 		got := manifest(change)
 		require.Empty(t, seen[got], name)
 		seen[got] = name
+	}
+
+	// Without .git, the tree is the files of the commit.
+	files := func(change func(*tree)) string {
+		return manifest(func(tree *tree) {
+			tree.DiscardGitDir = true
+			change(tree)
+		})
+	}
+	want = files(func(*tree) {})
+	for name, change := range map[string]func(*tree){
+		"ref name":   func(tree *tree) { tree.ref.Name = "" },
+		"depth":      func(tree *tree) { tree.Depth = 1 },
+		"tags":       func(tree *tree) { tree.Tags = nil },
+		"boundaries": func(tree *tree) { tree.checkout.State.Shallow = nil },
+	} {
+		require.Equal(t, want, files(change), name)
+	}
+	for name, change := range map[string]func(*tree){
+		"commit":     func(tree *tree) { tree.ref.SHA = strings.Repeat("c", 40) },
+		"remote URL": func(tree *tree) { tree.repo.Remotes[0].URL = "https://example.com/fork" },
+	} {
+		require.NotEqual(t, want, files(change), name)
 	}
 }
 
@@ -345,7 +368,7 @@ func TestSessionGitRepository(t *testing.T) {
 	remember := func(query *Query, repos ...dagql.ObjectResult[*GitRepository]) {
 		for _, repo := range repos {
 			checkout := repo.Self().Backend.(*LocalGitRepository).Checkout
-			query.RememberLiveGitTree(checkout.TreeManifest(repo.Self(), ref, 0, tags), checkout.ClientID, repo)
+			query.RememberLiveGitTree(checkout.TreeManifest(repo.Self(), ref, GitTreeShape{Tags: tags}), checkout.ClientID, repo)
 		}
 	}
 	for _, tc := range []struct {
@@ -371,7 +394,7 @@ func TestSessionGitRepository(t *testing.T) {
 			reader := &engine.ClientMetadata{ClientID: tc.reader, SessionID: env.session}
 			query := &Query{Server: &liveGitClientsServer{mockServer: query.Server.(*persistedFamiliesTestQueryServer).mockServer, caller: reader, known: connected}}
 			remember(query, tc.known...)
-			got, err := sessionGitRepository(engine.ContextWithClientMetadata(ContextWithQuery(ctx, query), reader), tc.repo, ref, tc.depth, tc.tags)
+			got, err := sessionGitRepository(engine.ContextWithClientMetadata(ContextWithQuery(ctx, query), reader), tc.repo, ref, GitTreeShape{Depth: tc.depth, Tags: tc.tags})
 			require.NoError(t, err)
 			require.Same(t, tc.want.Self(), got.Self())
 		})

@@ -3349,13 +3349,15 @@ func loadGitTags(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult
 	return tags, value, err
 }
 
-// gitTreeOf is what a tree with .git is asked of: a ref or a commit, at a depth.
+// gitTreeOf is what a tree is asked of: a ref or a commit, at a depth, with .git or
+// without.
 type gitTreeOf struct {
-	source      dagql.AnyResult
-	repo        dagql.ObjectResult[*core.GitRepository]
-	ref         *gitutil.Ref
-	depth       int
-	includeTags bool
+	source        dagql.AnyResult
+	repo          dagql.ObjectResult[*core.GitRepository]
+	ref           *gitutil.Ref
+	depth         int
+	includeTags   bool
+	discardGitDir bool
 }
 
 func gitTreeOfRef(ref dagql.ObjectResult[*core.GitRef], depth int, includeTags bool) gitTreeOf {
@@ -3402,7 +3404,7 @@ func gitTreeTagsInput(ctx context.Context, req *dagql.CallRequest, tree gitTreeO
 	return gitTreeManifest(ctx, tree, &tags)
 }
 
-// gitTreeManifest names a tree with .git by all that shapes it, so that a call for
+// gitTreeManifest names a tree by all that shapes it, so that a call for
 // it is told from one for another tree before anything is checked out, even by an
 // engine that has neither the ref it was asked of nor the tree. tags is the listing
 // that its tags are chosen from, or nil for a tree that doesn't ask for any.
@@ -3410,10 +3412,14 @@ func gitTreeTagsInput(ctx context.Context, req *dagql.CallRequest, tree gitTreeO
 // A remote's ref is identified by its name, its commit and the credentials it is
 // read with. A live checkout's is identified by the client that has it, which
 // shapes nothing: core.LiveGitCheckout.TreeManifest leaves that out. A stored
-// repository's tree has no such name, and is found by its call alone.
+// repository's tree has no such name, and is found by its call alone. Neither has a
+// remote's tree without .git, whose call names its commit.
 func gitTreeManifest(ctx context.Context, tree gitTreeOf, tags *core.GitTags) (digest.Digest, error) {
 	switch backend := tree.repo.Self().Backend.(type) {
 	case *core.RemoteGitRepository:
+		if tree.discardGitDir {
+			return "", nil
+		}
 		// The cache takes trees of one manifest for one tree, so this can't be the
 		// ref's content-preferred digest, which counts two runs of what gave its
 		// credentials as one.
@@ -3428,14 +3434,18 @@ func gitTreeManifest(ctx context.Context, tree gitTreeOf, tags *core.GitTags) (d
 		return hashutil.HashStrings("remoteGitTree", core.GitCheckoutTimesDigestEntry,
 			source.String(), strconv.Itoa(max(tree.depth, 0)), taggedAs), nil
 	case *core.LocalGitRepository:
-		if backend.Checkout == nil || tags == nil {
+		if backend.Checkout == nil || (tags == nil && !tree.discardGitDir) {
 			return "", nil
+		}
+		shape := core.GitTreeShape{DiscardGitDir: tree.discardGitDir, Depth: tree.depth}
+		if tags != nil {
+			shape.Tags = *tags
 		}
 		query, err := core.CurrentQuery(ctx)
 		if err != nil {
 			return "", err
 		}
-		manifest := backend.Checkout.TreeManifest(tree.repo.Self(), tree.ref, tree.depth, *tags)
+		manifest := backend.Checkout.TreeManifest(tree.repo.Self(), tree.ref, shape)
 		query.RememberLiveGitTree(manifest, backend.Checkout.ClientID, tree.repo)
 		return manifest, nil
 	default:
@@ -3481,15 +3491,16 @@ func gitTreeCacheKey(ctx context.Context, req *dagql.CallRequest, tree gitTreeOf
 		return captureGitTreeTags(ctx, req, tree, args.Tags)
 	}
 	req.DeleteArg("tags")
-	if repo.DiscardGitDir || args.DiscardGitDir {
-		return nil
-	}
+	tree.discardGitDir = repo.DiscardGitDir || args.DiscardGitDir
 	manifest, err := gitTreeManifest(ctx, tree, nil)
 	if err != nil {
 		return err
 	}
 	if manifest != "" {
 		withManifestDigest(req, manifest)
+	}
+	if tree.discardGitDir {
+		return nil
 	}
 	withoutTags, err := core.GitCheckoutTagsInput.Resolver(ctx, nil)
 	if err != nil {

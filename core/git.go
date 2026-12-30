@@ -2561,6 +2561,13 @@ func (lazy *DirectoryGitTreeLazy) Evaluate(ctx context.Context, dir *Directory) 
 			src, err := fullGitTree(ctx, srv, lazy.Ref, nil)
 			return moveGitTree(dir, src, err)
 		}
+		if !lazy.KeepGitDir && (lazy.DiscardGitDir || input.Repo.Self().DiscardGitDir) {
+			ref, err := sessionGitRef(ctx, srv, lazy.Ref, GitTreeShape{DiscardGitDir: true})
+			if err != nil {
+				return nil, err
+			}
+			input = ref.Self()
+		}
 		return gitRefTreeInto(ctx, dir, input, srv, lazy.DiscardGitDir, lazy.KeepGitDir, lazy.Depth)
 	})
 }

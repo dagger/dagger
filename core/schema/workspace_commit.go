@@ -228,11 +228,15 @@ func (s *directorySchema) changesetMergeForWorkspaceCommit(ctx context.Context, 
 type workspaceGitDirectoryArgs struct {
 	// Tags is the listing that the directory's tags are chosen from.
 	Tags dagql.Optional[core.JSONValueID] `internal:"true"`
+	// Checkout is what names the checkout that the directory is of (gitTreeManifest),
+	// or "" for one with no such name.
+	Checkout string `internal:"true" default:""`
 }
 
 // workspaceGitDirectoryCacheKey has the call take the tags that the repository
 // lists now, and names the directory by its checkout, as captureGitTreeTags does
-// for the checkout itself.
+// for the checkout itself. The call takes that name too: the workspace of a client
+// says which checkout is its, and not what HEAD is there.
 func (s *workspaceSchema) workspaceGitDirectoryCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.WorkspaceGit], args workspaceGitDirectoryArgs, req *dagql.CallRequest) error {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -246,10 +250,11 @@ func (s *workspaceSchema) workspaceGitDirectoryCacheKey(ctx context.Context, par
 	if err != nil {
 		return err
 	}
-	if checkout != "" {
-		withManifestDigest(req, hashutil.HashStrings("directory", checkout.String(), ".git"))
+	if checkout == "" {
+		return nil
 	}
-	return nil
+	withManifestDigest(req, hashutil.HashStrings("directory", checkout.String(), ".git"))
+	return req.SetArgInput(ctx, "checkout", dagql.NewString(checkout.String()), false)
 }
 
 func (s *workspaceSchema) workspaceGitDirectory(ctx context.Context, parent dagql.ObjectResult[*core.WorkspaceGit], args workspaceGitDirectoryArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
@@ -257,13 +262,28 @@ func (s *workspaceSchema) workspaceGitDirectory(ctx context.Context, parent dagq
 	if err != nil {
 		return inst, err
 	}
-	head, err := workspaceGitCheckoutRef(ctx, srv, parent)
+	headCtx := ctx
+	if args.Checkout != "" {
+		// The key of the call names what this finds.
+		headCtx = dagql.WithoutWorldReads(ctx)
+	}
+	head, err := workspaceGitCheckoutRef(headCtx, srv, parent)
 	if err != nil {
 		return inst, err
 	}
-	_, tags, err := loadGitTags(ctx, srv, head.Self().Repo, true, args.Tags)
+	listed, tags, err := loadGitTags(ctx, srv, head.Self().Repo, true, args.Tags)
 	if err != nil {
 		return inst, err
+	}
+	if args.Checkout != "" {
+		checkout, err := gitTreeManifest(ctx, gitTreeOfRef(head, 0, true), &listed)
+		if err != nil {
+			return inst, err
+		}
+		if checkout.String() != args.Checkout {
+			// HEAD moved since the call was named by it.
+			dagql.DeclineReuse(ctx)
+		}
 	}
 	return selectTaggedCheckout(ctx, srv, head, tags,
 		dagql.Selector{Field: "directory", Args: []dagql.NamedInput{{Name: "path", Value: dagql.NewString(".git")}}},
