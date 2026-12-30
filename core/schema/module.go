@@ -3727,39 +3727,9 @@ func (s *moduleSchema) moduleImplementationScoped(
 	if !parentMod.Self().Source.Valid {
 		return inst, fmt.Errorf("failed to get source implementation digest for module: no module source available")
 	}
-	src := parentMod.Self().Source.Value.Self()
-	// What no revision decides, then the revision: StaticImplementationDigest
-	// keys the module without the second.
-	implementationInputs, err := parentMod.Self().ImplementationInputs(ctx)
+	scope, err := parentMod.Self().ImplementationScope(ctx)
 	if err != nil {
 		return inst, err
-	}
-	scopedDigestInputs := append([]string{"Module._implementationScoped"}, implementationInputs...)
-	// A git module's code can serve modules beside it in its repository, which
-	// its own files do not cover; its commit covers the whole tree.
-	var changedWorkspace *core.Workspace
-	if src.Kind == core.ModuleSourceKindGit && src.Git != nil {
-		scopedDigestInputs = append(scopedDigestInputs, "gitCommit:"+src.Git.Commit)
-		// Loaded through a workspace, it serves from the workspace's tree, which
-		// can carry edits or mounts on top of the commit; the workspace's
-		// content identity covers them. Any overlay counts as an edit, even one
-		// that changes nothing; a workspace without one keeps the commit's key.
-		if ws := src.Workspace.Self(); ws != nil {
-			_, edited := ws.OverlayChanges()
-			if _, mounted := ws.MountsDir(); edited || mounted {
-				changedWorkspace = ws
-			}
-		}
-	}
-	// A module served from a git workspace module's tree resolves contextual
-	// git to that module's repository, at a commit its own files do not cover.
-	if src.Kind == core.ModuleSourceKindDir && src.DirSrc != nil {
-		if repo := src.DirSrc.OriginGit.Self(); repo != nil && repo.Remote != nil && repo.Remote.Head != nil {
-			scopedDigestInputs = append(scopedDigestInputs, "originGitCommit:"+repo.Remote.Head.SHA)
-		}
-	}
-	if origin := parentMod.Self().OriginInput(); origin != "" {
-		scopedDigestInputs = append(scopedDigestInputs, origin)
 	}
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3770,14 +3740,6 @@ func (s *moduleSchema) moduleImplementationScoped(
 		return inst, err
 	}
 	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
-		identity, ok, err := changedWorkspace.ContentIdentity(ctx, digests)
-		if err != nil {
-			return "", fmt.Errorf("failed to get git module workspace identity: %w", err)
-		}
-		inputs := slices.Clone(scopedDigestInputs)
-		if ok {
-			inputs = append(inputs, "workspace:"+identity.String())
-		}
-		return hashutil.HashStrings(inputs...), nil
+		return scope.Digest(ctx, digests, true)
 	}, call.ExtraDigestLabelLookupOnly)
 }

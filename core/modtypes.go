@@ -38,6 +38,10 @@ type CollectedContent struct {
 	// leaveOut, if set, takes each observed directory in the value, whose
 	// contents are then no part of the digest, and returns what stands for it.
 	leaveOut func(context.Context, *call.ID) (digest.Digest, error)
+	// codeOf, if set, is asked first for the digest a module's code is counted
+	// by, and returns false for a module that has none but its
+	// _implementationScoped's.
+	codeOf func(context.Context, dagql.ObjectResult[*Module]) (digest.Digest, bool, error)
 
 	// objects are the module objects already collected, so that an object held
 	// in many places is walked once.
@@ -109,6 +113,7 @@ func (content *CollectedContent) part() *CollectedContent {
 		digests:       content.digests,
 		held:          content.held,
 		leaveOut:      content.leaveOut,
+		codeOf:        content.codeOf,
 		objects:       content.objects,
 		describer:     content.describer,
 	}
@@ -129,6 +134,16 @@ func (content *CollectedContent) Digest() digest.Digest {
 // for each other, so both the name and the module's implementation count.
 func (content *CollectedContent) CollectObjectType(ctx context.Context, mod dagql.ObjectResult[*Module], typeName string) error {
 	module, ok := content.moduleDigests[mod.Self()]
+	if !ok && content.codeOf != nil {
+		dgst, own, err := content.codeOf(ctx, mod)
+		if err != nil {
+			return fmt.Errorf("collect object type %q: module digest: %w", typeName, err)
+		}
+		if own {
+			module, ok = scopedModule{digest: dgst}, true
+			content.moduleDigests[mod.Self()] = module
+		}
+	}
 	if !ok {
 		scoped, err := ImplementationScopedModule(ctx, mod)
 		if err != nil {

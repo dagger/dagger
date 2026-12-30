@@ -15,19 +15,22 @@ import (
 
 // A part of a walk is walked as its whole is: each field of the whole but the
 // hash it accumulates is carried into a part, so that a walk that leaves
-// observed directories out, holds the places it meets or describes what it
-// hashes does the same inside each object it walks.
+// observed directories out, counts a module's code as it says, holds the places
+// it meets or describes what it hashes does the same inside each object it walks.
 func TestCollectedContentPartKeepsTheWalk(t *testing.T) {
 	t.Parallel()
 
 	// A field added to CollectedContent is carried into part, or is left out on
 	// purpose, as the hash and the digest are, and this count says so.
-	assert.Equal(t, reflect.TypeFor[CollectedContent]().NumField(), 8)
+	assert.Equal(t, reflect.TypeFor[CollectedContent]().NumField(), 9)
 
 	content := NewCollectedContent(new(dagql.HeldDigests))
 	content.held = &heldObjects{}
 	content.leaveOut = func(context.Context, *call.ID) (digest.Digest, error) { return "stand-in", nil }
 	content.describer = &contentDescriber{}
+	content.codeOf = func(context.Context, dagql.ObjectResult[*Module]) (digest.Digest, bool, error) {
+		return "code", true, nil
+	}
 
 	part := content.part()
 	assert.Assert(t, part.digests == content.digests)
@@ -37,6 +40,11 @@ func TestCollectedContentPartKeepsTheWalk(t *testing.T) {
 	standIn, err := part.leaveOut(t.Context(), nil)
 	assert.NilError(t, err)
 	assert.Equal(t, standIn, digest.Digest("stand-in"))
+	assert.Assert(t, part.codeOf != nil, "a part counts a module's code as its whole does")
+	code, own, err := part.codeOf(t.Context(), dagql.ObjectResult[*Module]{})
+	assert.NilError(t, err)
+	assert.Assert(t, own)
+	assert.Equal(t, code, digest.Digest("code"))
 	// What one part collects is what the others and the whole have collected.
 	part.objects[collectedObject{typeName: "T"}] = objectContent{digest: "collected"}
 	assert.Equal(t, content.objects[collectedObject{typeName: "T"}].digest, digest.Digest("collected"))

@@ -746,13 +746,14 @@ func observedChecksSettled(ctx context.Context, t *testctx.T, c *dagger.Client, 
 // o4, so it never serves the check at o2, and must run and list o3 and o4 as
 // the first does.
 //
-// The listing at o4 is not asserted. Where a check's directory differs, the
-// listing says which of its files the check read only from the record of a run
-// of the check. A run in a Git workspace loads the module from Git, so its key
-// counts the commit (Module._implementationScoped). The listing loads the
-// module from a directory, so its key does not, and it finds no record of the
-// run. It lists the check with "no recorded reads are available for this
-// comparison", which is a listing that is too long and never too short.
+// At o4 the module's code is the same as at o3, and so is what the exec read, so
+// the record of the run at o3 holds, and answers the check without running its
+// body. The record is found by a key that leaves out the commit: a run in a Git
+// workspace loads the module from Git, and the listing loads it from a directory,
+// which has no commit, and where a check's directory differs the listing says
+// which of its files the check read only from the record of a run of the check.
+// Were the commit in the key, the listing would find no record, and list the
+// check at o4 with "no recorded reads are available for this comparison".
 func (ChecksAffectedSuite) TestObservedChecksAcrossCommitsOfAGitWorkspace(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	changed := map[string]string{"o2": "notes/unrelated.md", "o3": "input/read", "o4": "input/unread"}
@@ -792,10 +793,12 @@ func (ChecksAffectedSuite) TestObservedChecksAcrossCommitsOfAGitWorkspace(ctx co
 
 	t.Run("an edit of a file of the directory that the exec did not read", func(ctx context.Context, t *testctx.T) {
 		step := steps["o4"]
-		require.True(t, step.ran, "the body ran, as the directory it was given is another")
-		require.False(t, step.execRan, "its exec was answered with what it printed at o3, which holds")
-		require.Equal(t, strings.Fields(steps["o3"].printed), strings.Fields(step.printed))
+		require.False(t, step.ran, "the body was answered by the record of its run at o3: its module's code and what it read of its directory are the same")
+		require.False(t, step.execRan, "so its exec did not run")
+		// The call is not a hit of the cache: it ran, and its pass is the record's.
 		executed(t, step.span)
+		require.False(t, step.since.listed, "--since: the check read none of what changed")
+		require.False(t, step.changed.listed, "--changed: the path is not one it read")
 	})
 
 	t.Run("an engine that served no commit says the same", func(ctx context.Context, t *testctx.T) {
@@ -867,9 +870,11 @@ func besideChecksRun(t *testctx.T, h *moduleReadReuse, tags []string) map[string
 // the record does not answer the check at a commit that edited what it read.
 //
 // v2 edits input/unread, which the exec of every check does not read, and the
-// module that served serves. The checks that serve a module and read the module's
-// Git ref run at v2, and so does refAgain, whose ref is the one that ref made,
-// which the cache answered.
+// module that served serves. The checks that read nothing beside their module,
+// probe and context, which reads the module's own files, are answered at v2, by a
+// record of their run at v1, which shows that records answer there. The checks that
+// serve a module and read the module's Git ref run again, and so does refAgain,
+// whose ref is the one that ref made, which the cache answered.
 func (ChecksAffectedSuite) TestObservedCheckThatReadsBesideItsModuleRunsAtAnotherCommit(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	var h *moduleReadReuse
@@ -890,6 +895,8 @@ func (ChecksAffectedSuite) TestObservedCheckThatReadsBesideItsModuleRunsAtAnothe
 	for _, check := range besideChecks {
 		require.True(t, steps["v1"].ran[check], "%s's body ran at v1", check)
 	}
+	require.False(t, steps["v2"].ran["probe"], "probe's body was answered at v2, as the record of its run at v1 holds for the directory it was given")
+	require.False(t, steps["v2"].ran["context"], "context's body was answered at v2: the module's context directory holds the module's own files, which v2 did not edit")
 	require.True(t, steps["v2"].ran["served"], "served's body ran at v2: it served a module that v2 edited, which the record of its run at v1 does not hold")
 	require.True(t, steps["v2"].ran["ref"], "ref's body ran at v2: it read the commit of the module's Git ref, which is v2's and not v1's")
 	require.True(t, steps["v2"].ran["refAgain"], "refAgain's body ran at v2: it read the Git ref that ref's call made, which the cache answered, and it is v2's and not v1's")

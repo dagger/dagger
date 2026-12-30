@@ -282,6 +282,9 @@ func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*
 		standIn, err := o.add(ctx, dir)
 		return standIn, true, err
 	}
+	if module, ok := dagql.UnwrapAs[*Module](res); ok {
+		return o.codeWithoutCommit(ctx, mod, module)
+	}
 	obj, ok := dagql.UnwrapAs[*ModuleObject](res)
 	if !ok {
 		return "", false, nil
@@ -301,11 +304,48 @@ func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*
 		}
 		return o.add(ctx, dir)
 	}
+	// The objects of the module count it by its code without the commit too.
+	content.codeOf = func(ctx context.Context, module dagql.ObjectResult[*Module]) (digest.Digest, bool, error) {
+		return o.codeWithoutCommit(ctx, mod, module.Self())
+	}
 	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 	if err := typ.CollectContent(ctx, res, content); err != nil {
 		return "", false, fmt.Errorf("collect content: %w", err)
 	}
 	return content.Digest(), true, nil
+}
+
+// codeWithoutCommit is the digest the key counts the module of the run by, as the
+// module itself and as the type of its objects, when the module was loaded at a
+// commit: what its code does without the commit (ImplementationScope). It
+// returns false for any other module, and for one that has no commit, which the
+// key counts by its own digest. A record says what a run read of the observed
+// directories it was given, and the commit changes none of that, so a record made
+// by a run at one commit holds for a run at another where the directories hold
+// the same files. The listing of the checks a commit affects loads the module
+// from a directory, which has no commit, and finds the record of a run in a Git
+// workspace by the same key.
+//
+// What the commit stood for in the key (Module._implementationScoped) is the
+// tree beside the module's own files. A run that reads that tree through a call
+// that marks it (dagql.MarkReadsContext), as serving a module of it and reading
+// the module's Git ref do, has no record that a key finds.
+func (o *checkObservation) codeWithoutCommit(ctx context.Context, mod dagql.ObjectResult[*Module], module *Module) (digest.Digest, bool, error) {
+	if same, err := sameInstalledModule(ctx, module, mod.Self()); err != nil || !same {
+		return "", false, err
+	}
+	scope, err := module.ImplementationScope(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("module implementation scope: %w", err)
+	}
+	if !scope.AtRevision() {
+		return "", false, nil
+	}
+	dgst, err := scope.Digest(ctx, new(dagql.HeldDigests), false)
+	if err != nil {
+		return "", false, err
+	}
+	return dgst, true, nil
 }
 
 // observedStandIn is what the key counts an observed directory by: that there
