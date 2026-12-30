@@ -308,7 +308,7 @@ func (WorkspaceSuite) TestWorkspaceGitHeadMovedCheckout(ctx context.Context, t *
 
 	// Applied to the first commit, the change to a.txt alone would leave the
 	// second commit's b.txt out.
-	checkout.commit(t, "b.txt", "second")
+	second := checkout.commit(t, "b.txt", "second")
 	checkout.write(t, "a.txt", "edited")
 
 	got, err = testutil.QueryWithClient[head](c, t, `{ currentWorkspace { git { head { commitSha } } } }`, nil)
@@ -318,11 +318,9 @@ func (WorkspaceSuite) TestWorkspaceGitHeadMovedCheckout(ctx context.Context, t *
 	for _, selection := range []string{
 		`asRepository { uncommitted { modifiedPaths } }`,
 		`asRepository { asWorkspace { file(path: "b.txt") { contents } } }`,
-		// Nothing needed the objects of the first commit before the host moved.
-		`tree { file(path: "b.txt") { contents } }`,
 	} {
 		_, err = testutil.QueryWithClient[map[string]any](c, t, `{ currentWorkspace { git { head { `+selection+` } } } }`, nil)
-		require.ErrorContains(t, err, "moved from commit "+first, selection)
+		require.ErrorContains(t, err, "moved from commit "+first+" to "+second, selection)
 	}
 
 	// Alone, the changes are those to the commit the host is at now.
@@ -335,6 +333,70 @@ func (WorkspaceSuite) TestWorkspaceGitHeadMovedCheckout(ctx context.Context, t *
 	}](c, t, `{ currentWorkspace { git { uncommitted { modifiedPaths } } } }`, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"a.txt"}, changes.CurrentWorkspace.Git.Uncommitted.ModifiedPaths)
+}
+
+// TestWorkspaceGitHeadObjectsOfMovedCheckout checks what a session reads of a
+// host checkout's objects when it first needs them after the host has moved on:
+// those of the HEAD that it read before, with nothing that came later beside
+// them, for as long as the host's repository has them.
+func (WorkspaceSuite) TestWorkspaceGitHeadObjectsOfMovedCheckout(ctx context.Context, t *testctx.T) {
+	for _, test := range []struct {
+		name string
+		move [][]string
+		lost bool
+	}{
+		{name: "commit", move: [][]string{{"commit", "-qam", "later"}}},
+		{name: "amend", move: [][]string{{"commit", "-qa", "--amend", "-m", "later"}}},
+		{name: "prune", lost: true, move: [][]string{
+			{"commit", "-qa", "--amend", "-m", "later"},
+			{"reflog", "expire", "--expire=now", "--all"},
+			{"gc", "-q", "--prune=now"},
+		}},
+	} {
+		t.Run(test.name, func(ctx context.Context, t *testctx.T) {
+			checkout := newHostCheckout(ctx, t)
+			checkout.commit(t, "a.txt", rand.Text())
+			earlier := rand.Text()
+			head := checkout.commit(t, "b.txt", earlier)
+
+			c := connect(ctx, t, dagger.WithWorkdir(checkout.dir))
+			read, err := testutil.QueryWithClient[struct {
+				CurrentWorkspace struct {
+					Git struct{ Head struct{ CommitSha string } }
+				}
+			}](c, t, `{ currentWorkspace { git { head { commitSha } } } }`, nil)
+			require.NoError(t, err)
+			require.Equal(t, head, read.CurrentWorkspace.Git.Head.CommitSha)
+
+			checkout.write(t, "b.txt", "later")
+			for _, args := range test.move {
+				checkout.git(args...)
+			}
+			later := checkout.git("rev-parse", "HEAD")
+
+			got, err := testutil.QueryWithClient[struct {
+				CurrentWorkspace struct {
+					Git struct {
+						Head struct {
+							CommitSha string
+							Tree      struct{ File struct{ Contents string } }
+						}
+					}
+				}
+			}](c, t, `{ currentWorkspace { git { head { commitSha tree { file(path: "b.txt") { contents } } } } } }`, nil)
+			if test.lost {
+				require.ErrorContains(t, err, "moved from commit "+head)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, head, got.CurrentWorkspace.Git.Head.CommitSha)
+			require.Equal(t, earlier, got.CurrentWorkspace.Git.Head.Tree.File.Contents)
+
+			_, err = testutil.QueryWithClient[map[string]any](c, t,
+				`{ currentWorkspace { git { head { asRepository { commit(id: "`+later[:12]+`") { sha } } } } } }`, nil)
+			require.ErrorContains(t, err, "no commit matches short SHA")
+		})
+	}
 }
 
 // TestWorkspaceGitHeadCheckoutsShared checks that a tree of a host checkout's

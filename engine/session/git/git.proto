@@ -156,6 +156,12 @@ message PackCheckoutRequest {
   // reachable from those it also has, and reports the checkout's complete
   // refs in the metadata, so the engine can extend that reconstruction.
   repeated string have_shas = 3;
+  // state is the client's own answer for the expected state, from a preceding
+  // CheckoutState request. With it, a checkout that has left that state is
+  // packed as it was then, never relative to have_shas, as long as its
+  // repository still has every object that the state names and is cut at the
+  // same commits. It is not used for a checkout that is still in that state.
+  CheckoutMetadata state = 4;
 }
 
 // A captured checkout is an optional donor for precisely this commit. The

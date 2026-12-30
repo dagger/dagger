@@ -687,7 +687,12 @@ func (pack *GitCheckoutPack) Close() error {
 // reconstruction the caller already holds, which the pack may be relative to;
 // a client that predates them sends a complete pack. A checkout that is not a
 // git repository reports gitutil.ErrGitNoRepo.
-func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStateDigest string, haves []string) (*GitCheckoutPack, error) {
+//
+// A checkout in another state than expectedStateDigest reports
+// ErrGitCheckoutStateChanged. With earlier, the client's answer from
+// GitCheckoutMetadata for the expected state, the client packs the checkout as it
+// was then, and that error means that its repository can't tell anymore.
+func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStateDigest string, haves []string, earlier *git.CheckoutMetadata) (*GitCheckoutPack, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -704,6 +709,7 @@ func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStat
 		CheckoutPath:        checkoutPath,
 		ExpectedStateDigest: expectedStateDigest,
 		HaveShas:            haves,
+		State:               earlier,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to open pack stream: %w", err)

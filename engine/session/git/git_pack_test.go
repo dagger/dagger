@@ -304,6 +304,128 @@ func TestPackCheckoutRejectsUnexpectedState(t *testing.T) {
 	require.Equal(t, CHECKOUT_STATE_MISMATCH, srv.metadata(t).GetError().GetType())
 }
 
+// TestPackCheckoutEarlierState checks that a checkout is packed as the client
+// described it once it has left that state, for as long as its repository holds
+// that state, and that the pack has nothing that came later.
+func TestPackCheckoutEarlierState(t *testing.T) {
+	skipIfNoGit(t)
+
+	for name, test := range map[string]struct {
+		format string
+		move   func(git func(args ...string) string)
+		lost   bool
+	}{
+		"commit":        {move: func(git func(args ...string) string) { git("commit", "-q", "--allow-empty", "-m", "later") }},
+		"amend":         {move: func(git func(args ...string) string) { git("commit", "-q", "--amend", "-m", "later") }},
+		"sha256":        {format: "sha256", move: func(git func(args ...string) string) { git("commit", "-q", "--amend", "-m", "later") }},
+		"other remotes": {move: func(git func(args ...string) string) { git("remote", "set-url", "origin", "https://example.com/later") }},
+		"other refs": {move: func(git func(args ...string) string) {
+			git("checkout", "-q", "--detach")
+			git("commit", "-q", "--allow-empty", "-m", "later")
+			git("branch", "-D", "main", "topic")
+			git("branch", "topic/sub")
+			git("tag", "-d", "v1")
+		}},
+		"prune": {lost: true, move: func(git func(args ...string) string) {
+			git("commit", "-q", "--amend", "-m", "later")
+			git("reflog", "expire", "--expire=now", "--all")
+			git("gc", "-q", "--prune=now")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, home := t.TempDir(), t.TempDir()
+			git := func(args ...string) string {
+				t.Helper()
+				return gitCmd(t, home, repo, args...)
+			}
+			format := test.format
+			if format == "" {
+				format = "sha1"
+			}
+			git("init", "-q", "-b", "main", "--object-format="+format)
+			git("remote", "add", "origin", "https://example.com/earlier")
+			commitFile(t, repo, home, "a.txt", "one", "first")
+			git("branch", "topic")
+			git("tag", "-a", "-m", "annotated", "v1")
+			git("tag", "tree", "HEAD^{tree}")
+			commitFile(t, repo, home, "b.txt", "two", "second")
+			earlier := checkoutMetadata(t, repo)
+			refs := git("show-ref")
+			history := git("log", "--format=%H", "main")
+
+			test.move(git)
+			later := git("rev-parse", "HEAD")
+			after := git("for-each-ref")
+			srv := &fakePackCheckoutServer{ctx: context.Background()}
+			require.NoError(t, GitAttachable{}.PackCheckout(&PackCheckoutRequest{
+				CheckoutPath:        repo,
+				ExpectedStateDigest: earlier.GetStateDigest(),
+				State:               earlier,
+			}, srv))
+			require.Equal(t, after, git("for-each-ref"), "the checkout's own refs are left alone")
+			packed := srv.metadata(t)
+			if test.lost {
+				require.Equal(t, CHECKOUT_STATE_MISMATCH, packed.GetError().GetType())
+				require.Contains(t, packed.GetError().GetMessage(), earlier.GetHeadSha())
+				return
+			}
+			require.Nil(t, packed.GetError())
+			require.Equal(t, earlier.GetStateDigest(), packed.GetStateDigest())
+			require.Equal(t, earlier.GetHeadSha(), packed.GetHeadSha())
+			require.Equal(t, earlier.GetHeadRef(), packed.GetHeadRef())
+			require.Equal(t, earlier.GetRemotes(), packed.GetRemotes())
+			require.False(t, packed.GetRelativeToHaves())
+
+			// The engine fetches the refs of the bundle, which checks that it has
+			// all they lead to.
+			dir := t.TempDir()
+			gitCmd(t, home, dir, "init", "-q", "--bare", "-b", "unborn", "--object-format="+format)
+			bundle := srv.writeBundle(t)
+			require.Equal(t, earlier.GetHeadSha()+" HEAD", gitCmd(t, home, dir, "bundle", "list-heads", bundle, "HEAD"))
+			gitCmd(t, home, dir, "fetch", "-q", bundle, "+refs/*:refs/*", "HEAD")
+			require.Equal(t, refs, gitCmd(t, home, dir, "show-ref"))
+			require.Equal(t, history, gitCmd(t, home, dir, "log", "--format=%H", "main"))
+			if later != earlier.GetHeadSha() {
+				require.Error(t, exec.Command("git", "-C", dir, "cat-file", "-e", later).Run(), "a later commit is no part of the pack")
+			}
+		})
+	}
+}
+
+// TestPackCheckoutEarlierStateRefused checks that a state is never made up: one
+// that isn't described, or whose history was cut elsewhere, is refused.
+func TestPackCheckoutEarlierStateRefused(t *testing.T) {
+	skipIfNoGit(t)
+
+	source, home := initRepo(t, "main")
+	commitFile(t, source, home, "a.txt", "one", "first")
+	commitFile(t, source, home, "b.txt", "two", "second")
+	commitFile(t, source, home, "c.txt", "three", "third")
+	repo := filepath.Join(t.TempDir(), "clone")
+	gitCmd(t, home, "", "clone", "-q", "--depth=1", "file://"+source, repo)
+	earlier := checkoutMetadata(t, repo)
+	gitCmd(t, home, repo, "fetch", "-q", "--deepen=1")
+
+	// Its history is cut where the checkout's is now, and it is of another state.
+	other := *earlier
+	other.StateDigest = checkoutDigest(t, source)
+	other.Shallow = checkoutMetadata(t, repo).GetShallow()
+	for name, state := range map[string]*CheckoutMetadata{
+		"not described":         nil,
+		"of another state":      &other,
+		"history cut elsewhere": earlier,
+	} {
+		srv := &fakePackCheckoutServer{ctx: context.Background()}
+		require.NoError(t, GitAttachable{}.PackCheckout(&PackCheckoutRequest{
+			CheckoutPath:        repo,
+			ExpectedStateDigest: earlier.GetStateDigest(),
+			State:               state,
+		}, srv), name)
+		require.Len(t, srv.responses, 1, name)
+		require.Equal(t, CHECKOUT_STATE_MISMATCH, srv.metadata(t).GetError().GetType(), name)
+	}
+}
+
 // TestPackCheckoutRelativeToHaves checks that a pack relative to what the
 // engine already holds carries only the objects the checkout gained, with the
 // checkout's complete refs, and nothing at all when it gained none.

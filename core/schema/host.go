@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/filesync"
+	gitsession "github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
@@ -196,6 +197,16 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("path").Doc(`Absolute host path of the client checkout to reconstruct a .git directory for.`),
 				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The pack must match it.`),
+			),
+		dagql.NodeFunc("__describedGitDir", s.describedGitDir).
+			NotReplayable("Reconstructs a Git checkout from the originating client").
+			WithInput(hostGitCheckoutInput).
+			IsPersistable().
+			Doc(`(Internal-only) The __gitDir directory of a client checkout in a state that its client described (see __gitCheckoutMetadata), once the checkout has left that state too.`,
+				`The client then packs the checkout as it was, by its own description, for as long as its repository holds what the state named. Nothing that the checkout gained since is part of the directory.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path of the client checkout to reconstruct a .git directory for.`),
+				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state.`),
 			),
 		dagql.NodeFunc("__gitTrees", s.gitTrees).
 			NotReplayable("Reconstructs the trees of a Git checkout from the originating client").
@@ -1274,12 +1285,47 @@ func (s *hostSchema) gitDir(ctx context.Context, host dagql.ObjectResult[*core.H
 		base, haves = nil, nil
 	}
 	dir, err := reconstructOnLastOrWhole(ctx, args.Path, base, haves, func(base bkcache.ImmutableRef, haves []string) (*core.Directory, error) {
-		return reconstructHostGitDir(ctx, bk, args, base, haves)
+		return reconstructHostGitDir(ctx, bk, args, base, haves, nil)
 	})
 	if err != nil {
 		return inst, err
 	}
 	if err := core.RecordHostGitCheckout(ctx, args.Path, args.StateDigest); err != nil {
+		return inst, err
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
+}
+
+// describedGitDir is gitDir for a state that the client described. The checkout
+// may have left it before anything needed its objects: a commit made while a
+// long run is going is enough. The client then packs that state from what it said
+// of it. The pack is of the whole checkout, because an earlier reconstruction may
+// be of a later state, whose commits are no part of this one.
+func (s *hostSchema) describedGitDir(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostGitDirArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+	inst, err = core.SelectHostGitDirAt(ctx, srv, args.Path, args.StateDigest)
+	if !errors.Is(err, engineutil.ErrGitCheckoutStateChanged) {
+		return inst, err
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get engine client: %w", err)
+	}
+	// The session holds the description. Asked again, the client would refuse to
+	// describe a state that the checkout has left.
+	earlier, err := core.SelectHostGitCheckoutAt(ctx, srv, args.Path, args.StateDigest)
+	if err != nil {
+		return inst, err
+	}
+	dir, err := reconstructHostGitDir(ctx, bk, args, nil, nil, earlier)
+	if err != nil {
 		return inst, err
 	}
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
@@ -1301,10 +1347,11 @@ func reconstructOnLastOrWhole(ctx context.Context, path string, base bkcache.Imm
 
 // reconstructHostGitDir packs the client checkout at args.Path, relative to
 // haves when there are any, and reconstructs its canonical .git directory,
-// on base for a relative pack.
-func reconstructHostGitDir(ctx context.Context, bk *engineutil.Client, args hostGitDirArgs, base bkcache.ImmutableRef, haves []string) (*core.Directory, error) {
+// on base for a relative pack. With earlier, a checkout that has left the state
+// of args is packed as it was (see engineutil.Client.PackGitCheckout).
+func reconstructHostGitDir(ctx context.Context, bk *engineutil.Client, args hostGitDirArgs, base bkcache.ImmutableRef, haves []string, earlier *gitsession.CheckoutMetadata) (*core.Directory, error) {
 	packCtx, packSpan := core.Tracer(ctx).Start(ctx, "pack host git checkout", telemetry.Internal())
-	pack, err := bk.PackGitCheckout(packCtx, args.Path, args.StateDigest, haves)
+	pack, err := bk.PackGitCheckout(packCtx, args.Path, args.StateDigest, haves, earlier)
 	if pack != nil {
 		packSpan.SetAttributes(attribute.Bool("dagger.git.checkout.pack.relative", pack.RelativeToHaves))
 	}

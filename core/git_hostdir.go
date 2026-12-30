@@ -107,7 +107,7 @@ func PinnedHostGitDir(
 			},
 		)
 		if err == nil {
-			gitDir, err = selectHostGitDirAt(ctx, dag, hostPath, pinned.String())
+			gitDir, err = SelectHostGitDirAt(ctx, dag, hostPath, pinned.String())
 		}
 	}
 	switch {
@@ -139,7 +139,7 @@ func PinnedHostGitCheckout(ctx context.Context, dag *dagql.Server, hostPath, tok
 	)
 	var state *gitsession.CheckoutMetadata
 	if err == nil {
-		state, err = selectHostGitCheckoutAt(ctx, dag, hostPath, pinned.String())
+		state, err = SelectHostGitCheckoutAt(ctx, dag, hostPath, pinned.String())
 	}
 	switch {
 	case errors.Is(err, gitutil.ErrGitNoRepo):
@@ -248,7 +248,7 @@ func withCanonicalGitDir(ctx context.Context, dag *dagql.Server, tree, gitDir da
 // whose refs move while it is packed is read again.
 func SelectHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string) (dagql.ObjectResult[*Directory], string, error) {
 	return selectLiveHostGit(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
-		return selectHostGitDirAt(ctx, dag, hostPath, state)
+		return SelectHostGitDirAt(ctx, dag, hostPath, state)
 	})
 }
 
@@ -264,7 +264,7 @@ func SelectHostGitTrees(ctx context.Context, dag *dagql.Server, hostPath string,
 // checkout (see PinnedHostGitCheckout), which it doesn't pack.
 func SelectHostGitCheckout(ctx context.Context, dag *dagql.Server, hostPath string) (*gitsession.CheckoutMetadata, string, error) {
 	return selectLiveHostGit(ctx, hostPath, func(state string) (*gitsession.CheckoutMetadata, error) {
-		return selectHostGitCheckoutAt(ctx, dag, hostPath, state)
+		return SelectHostGitCheckoutAt(ctx, dag, hostPath, state)
 	})
 }
 
@@ -296,7 +296,12 @@ func selectLiveHostGit[T any](ctx context.Context, hostPath string, selectAt fun
 	}
 }
 
-func selectHostGitDirAt(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string) (dagql.ObjectResult[*Directory], error) {
+// SelectHostGitDirAt selects the canonical .git directory of the client checkout
+// at hostPath in the state that stateDigest is the digest of (see Host.__gitDir).
+// A checkout that has left that state reports
+// engineutil.ErrGitCheckoutStateChanged, unless the engine still has the
+// directory.
+func SelectHostGitDirAt(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string) (dagql.ObjectResult[*Directory], error) {
 	var gitDir dagql.ObjectResult[*Directory]
 	err := dag.Select(ctx, dag.Root(), &gitDir,
 		dagql.Selector{Field: "host"},
@@ -311,9 +316,9 @@ func selectHostGitDirAt(ctx context.Context, dag *dagql.Server, hostPath, stateD
 	return gitDir, err
 }
 
-// selectHostGitCheckoutAt is what the client says of its checkout at hostPath in
+// SelectHostGitCheckoutAt is what the client says of its checkout at hostPath in
 // the state that stateDigest is the digest of (see Host.__gitCheckoutMetadata).
-func selectHostGitCheckoutAt(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string) (*gitsession.CheckoutMetadata, error) {
+func SelectHostGitCheckoutAt(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string) (*gitsession.CheckoutMetadata, error) {
 	var data dagql.String
 	if err := dag.Select(ctx, dag.Root(), &data,
 		dagql.Selector{Field: "host"},
@@ -424,7 +429,7 @@ func HostGitCheckoutBase(ctx context.Context, dag *dagql.Server, hostPath, state
 	if !ok || last.(string) == stateDigest {
 		return base, nil, nil, nil
 	}
-	base, err = selectHostGitDirAt(ctx, dag, hostPath, last.(string))
+	base, err = SelectHostGitDirAt(ctx, dag, hostPath, last.(string))
 	if err != nil {
 		if ctx.Err() != nil {
 			return base, nil, nil, ctx.Err()

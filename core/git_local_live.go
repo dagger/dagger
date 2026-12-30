@@ -171,9 +171,10 @@ func checkoutGitRemotes(reported []*gitsession.CheckoutRemote) []GitRemote {
 }
 
 // GitDir is the checkout's .git in the state it was described in, which the
-// client packs when a read first needs its objects (see Host.__gitDir). Every
-// reader of that state shares it. A checkout that has moved since can't be packed
-// as it was: the read fails, and is never answered from another state.
+// client packs when a read first needs its objects (see Host.__describedGitDir).
+// Every reader of that state shares it. A checkout that has moved since is packed
+// as it was. Once its repository no longer holds what it was, the read fails, and
+// is never answered from another state.
 func (checkout *LiveGitCheckout) GitDir(ctx context.Context) (dir dagql.ObjectResult[*Directory], _ error) {
 	ws := checkout.Git.Self().Workspace.Self()
 	srv, err := CurrentDagqlServer(ctx)
@@ -184,9 +185,18 @@ func (checkout *LiveGitCheckout) GitDir(ctx context.Context) (dir dagql.ObjectRe
 	if err != nil {
 		return dir, err
 	}
-	dir, err = selectHostGitDirAt(clientCtx, srv, ws.HostPath(), checkout.State.StateDigest)
+	err = srv.Select(clientCtx, srv.Root(), &dir,
+		dagql.Selector{Field: "host"},
+		dagql.Selector{
+			Field: "__describedGitDir",
+			Args: []dagql.NamedInput{
+				{Name: "path", Value: dagql.String(ws.HostPath())},
+				{Name: "stateDigest", Value: dagql.String(checkout.State.StateDigest)},
+			},
+		},
+	)
 	if errors.Is(err, engineutil.ErrGitCheckoutStateChanged) {
-		return dir, fmt.Errorf("the checkout at %s moved from commit %s, or changed its refs or remotes, after they were read and before their objects were: %w",
+		return dir, fmt.Errorf("the checkout at %s moved from commit %s after its refs were read, and can no longer be read as it was: %w",
 			ws.HostPath(), checkout.State.HeadSha, err)
 	}
 	return dir, err

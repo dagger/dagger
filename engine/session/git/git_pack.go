@@ -91,7 +91,9 @@ func (s GitAttachable) CheckoutState(ctx context.Context, req *CheckoutStateRequ
 // PackCheckout packs a local checkout's repository into a git bundle of HEAD
 // plus all branches and tags, streaming one metadata message followed by the
 // bundle's bytes in chunks. A repository with no commits yet (unborn HEAD)
-// returns metadata carrying only the branch name, with no bundle.
+// returns metadata carrying only the branch name, with no bundle. A checkout
+// that has left the expected state is packed as it was, when the request says
+// what that state is (see packEarlierCheckout).
 func (s GitAttachable) PackCheckout(req *PackCheckoutRequest, srv Git_PackCheckoutServer) error {
 	ctx, cancel := context.WithTimeout(srv.Context(), gitPackTimeout)
 	defer cancel()
@@ -133,8 +135,28 @@ func (s GitAttachable) PackCheckout(req *PackCheckoutRequest, srv Git_PackChecko
 		return sendErr(PACK_FAILED, err.Error())
 	}
 	stateDigest := state.digest()
+
+	tmpDir, err := os.MkdirTemp("", "dagger-pack-checkout")
+	if err != nil {
+		return fmt.Errorf("create pack temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	bundlePath := filepath.Join(tmpDir, "checkout.bundle")
+
 	if expected := req.GetExpectedStateDigest(); expected != "" && expected != stateDigest {
-		return sendErr(CHECKOUT_STATE_MISMATCH, fmt.Sprintf("checkout state moved from %s to %s", expected, stateDigest))
+		metadata, err := packEarlierCheckout(ctx, checkout, bundlePath, expected, req.GetState())
+		if errors.Is(err, errEarlierCheckoutUnavailable) {
+			return sendErr(CHECKOUT_STATE_MISMATCH, fmt.Sprintf("checkout state moved from %s to %s: %s", expected, stateDigest, err))
+		}
+		if err != nil {
+			return sendErr(PACK_FAILED, err.Error())
+		}
+		unlock()
+		locked = false
+		if err := srv.Send(&PackCheckoutResponse{Msg: &PackCheckoutResponse_Metadata{Metadata: metadata}}); err != nil {
+			return fmt.Errorf("send pack metadata: %w", err)
+		}
+		return sendPackChunks(srv, bundlePath)
 	}
 
 	if state.headSHA == "" {
@@ -162,13 +184,6 @@ func (s GitAttachable) PackCheckout(req *PackCheckoutRequest, srv Git_PackChecko
 			},
 		})
 	}
-
-	tmpDir, err := os.MkdirTemp("", "dagger-pack-checkout")
-	if err != nil {
-		return fmt.Errorf("create pack temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-	bundlePath := filepath.Join(tmpDir, "checkout.bundle")
 
 	// The engine names the ref targets of a reconstruction it already holds;
 	// those the checkout also has bound what it needs to receive. A shallow
@@ -281,6 +296,108 @@ func writeCheckoutBundle(ctx context.Context, checkout, bundlePath string, haves
 		return false, fmt.Errorf("checkout bundle size %d exceeds limit %d", bundleInfo.Size(), MaxGitPackBytes)
 	}
 	return true, nil
+}
+
+// errEarlierCheckoutUnavailable reports that a checkout can't be packed as it
+// was in a state that it has left.
+var errEarlierCheckoutUnavailable = errors.New("the earlier state can't be packed")
+
+// packEarlierCheckout bundles a checkout at bundlePath as it was in a state that
+// it has left since, which described is the client's own answer for. Amending a
+// commit, rebasing or deleting a branch leaves objects that nothing refers to
+// anymore, and Git keeps those for weeks: the state is packed by the names of its
+// objects, whatever the refs are by now. What the checkout gained since is no
+// part of the pack.
+//
+// Nothing of the state is made up. A state that isn't described, that has lost an
+// object, or whose history was cut elsewhere than the checkout's is now, is
+// errEarlierCheckoutUnavailable.
+func packEarlierCheckout(ctx context.Context, checkout, bundlePath, stateDigest string, described *CheckoutMetadata) (*PackCheckoutMetadata, error) {
+	if described.GetStateDigest() != stateDigest || described.GetHeadSha() == "" {
+		return nil, fmt.Errorf("%w: it is not described", errEarlierCheckoutUnavailable)
+	}
+	refs := append([]*CheckoutRef{{Name: "HEAD", Sha: described.GetHeadSha()}}, described.GetRefs()...)
+	names := make([]string, len(refs))
+	for i, ref := range refs {
+		names[i] = ref.GetSha()
+		if len(names[i]) < 40 || strings.Trim(names[i], "0123456789abcdef") != "" {
+			return nil, fmt.Errorf("%q is not an object name", names[i])
+		}
+	}
+	absent, err := absentObjects(ctx, checkout, names)
+	if err != nil {
+		return nil, err
+	}
+	if len(absent) > 0 {
+		return nil, fmt.Errorf("%w: the checkout no longer has %s", errEarlierCheckoutUnavailable, strings.Join(absent, ", "))
+	}
+	if err := writeBundleOf(ctx, checkout, bundlePath, described.GetObjectFormat(), refs); err != nil {
+		return nil, err
+	}
+	// The refs of the state name its objects, and the checkout's own boundary
+	// says where their history ends. It is read after the history was walked, and
+	// a fetch that moved it while that was going on is seen too.
+	shallow, err := checkoutShallow(ctx, checkout)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(described.GetShallow(), shallow) {
+		return nil, fmt.Errorf("%w: the history of the checkout is cut elsewhere", errEarlierCheckoutUnavailable)
+	}
+	return &PackCheckoutMetadata{
+		HeadSha:           described.GetHeadSha(),
+		HeadRef:           described.GetHeadRef(),
+		ObjectFormat:      described.GetObjectFormat(),
+		StateDigest:       stateDigest,
+		Remotes:           described.GetRemotes(),
+		UpstreamRemote:    described.GetUpstreamRemote(),
+		HasRemoteMetadata: true,
+		Shallow:           described.GetShallow(),
+	}, nil
+}
+
+// writeBundleOf bundles refs, and all they lead to, at bundlePath. git bundle
+// names the refs that the repository has. These may not be among them, so the
+// bundle is put together here (gitformat-bundle): a header that lists the refs,
+// and a pack of their objects.
+func writeBundleOf(ctx context.Context, checkout, bundlePath, objectFormat string, refs []*CheckoutRef) error {
+	var header, revs strings.Builder
+	if objectFormat == "" || objectFormat == "sha1" {
+		header.WriteString("# v2 git bundle\n")
+	} else {
+		header.WriteString("# v3 git bundle\n@object-format=" + objectFormat + "\n")
+	}
+	for _, ref := range refs {
+		header.WriteString(ref.GetSha() + " " + ref.GetName() + "\n")
+		revs.WriteString(ref.GetSha() + "\n")
+	}
+	header.WriteString("\n")
+
+	bundle, err := os.Create(bundlePath)
+	if err != nil {
+		return fmt.Errorf("create bundle: %w", err)
+	}
+	defer bundle.Close()
+	if _, err := bundle.WriteString(header.String()); err != nil {
+		return fmt.Errorf("write bundle: %w", err)
+	}
+	cmd := hostGitCommand(ctx, checkout, []string{"GIT_NO_REPLACE_OBJECTS=1"}, "pack-objects", "--revs", "--stdout", "--delta-base-offset", "--quiet")
+	var stderr bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(revs.String()), bundle, &stderr
+	if err := cmd.Run(); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return fmt.Errorf("git pack-objects: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	info, err := bundle.Stat()
+	if err != nil {
+		return fmt.Errorf("stat checkout bundle: %w", err)
+	}
+	if info.Size() > MaxGitPackBytes {
+		return fmt.Errorf("checkout bundle size %d exceeds limit %d", info.Size(), MaxGitPackBytes)
+	}
+	return bundle.Close()
 }
 
 // checkoutState is the raw material of a checkout's state digest and pack
