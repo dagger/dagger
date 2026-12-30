@@ -44,10 +44,10 @@ func (s checksSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").PinCaller().Doc("Run the check and retain its result."),
 		run,
 		dagql.NodeFunc("__reads", s.reads).Doc("What the check reads, as a directory of files of its workspace, where that is known apart from the check's identity: two checks of a workspace before and after a change with the same one are the same check. Null for every check but an SDK's staleness check, and for that one where it can't be said. It does not hold for a workspace given by a Git URL, whose Git metadata generation can read: don't ask there."),
+		dagql.NodeFunc("__stale", s.stale).DoNotCache("Read the current check result.").PinCaller().Doc("Whether the check failed because a generator has changes, which are then the changes of the check."),
 		dagql.NodeFunc("pass", s.pass).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return whether it passes."),
 		dagql.NodeFunc("error", s.error).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return its failure, if any."),
-		dagql.NodeFunc("report", s.report).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return the reports it gave, passed or failed, if any."),
-		dagql.NodeFunc("changes", s.changes).View(AfterVersion(checkResultVersion)).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return the changes that would fix it, if it gave any."),
+		dagql.NodeFunc("changes", s.changes).View(AfterVersion(checkResultVersion)).DoNotCache("Read the current check result.").PinCaller().Doc("Run the check and return the files it gave to write, passed or failed, if any: its reports, or the fixes of what it found."),
 	}.Install(srv)
 	dagql.Fields[*core.Query]{
 		dagql.Func("checkResult", s.checkResult).View(AfterVersion(checkResultVersion)).FollowsFromInputs().
@@ -58,15 +58,9 @@ func (s checksSchema) Install(srv *dagql.Server) {
 			),
 	}.Install(srv)
 	dagql.Fields[*core.CheckResult]{
-		dagql.Func("withReport", s.withReport).FollowsFromInputs().
-			Doc("Add a report to the outcome.").
-			Args(
-				dagql.Arg("name").Doc("The name of the report, and of its subdirectory."),
-				dagql.Arg("directory").Doc("The files of the report."),
-			),
 		dagql.Func("withChanges", s.withChanges).FollowsFromInputs().
-			Doc("Set the changes that would fix the check.").
-			Args(dagql.Arg("changes").Doc("The changes to retain.")),
+			Doc("Add files to write, such as the reports of the check or the fixes of what it found.").
+			Args(dagql.Arg("changes").Doc("The changes to add. Their paths start at the root of the workspace.")),
 	}.Install(srv)
 }
 
@@ -75,31 +69,6 @@ func (s checksSchema) checkResult(_ context.Context, _ *core.Query, args struct 
 	Message  string `default:""`
 }) (*core.CheckResult, error) {
 	return &core.CheckResult{ExitCode: args.ExitCode, Message: args.Message}, nil
-}
-
-func (s checksSchema) withReport(ctx context.Context, result *core.CheckResult, args struct {
-	Name      string
-	Directory dagql.ID[*core.Directory]
-}) (*core.CheckResult, error) {
-	srv, err := core.CurrentDagqlServer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	report := result.Report.Value
-	if !result.Report.Valid {
-		if err := srv.Select(ctx, srv.Root(), &report, dagql.Selector{Field: "directory"}); err != nil {
-			return nil, err
-		}
-	}
-	if err := srv.Select(ctx, report, &report, dagql.Selector{Field: "withDirectory", Args: []dagql.NamedInput{
-		{Name: "path", Value: dagql.String(args.Name)},
-		{Name: "source", Value: args.Directory},
-	}}); err != nil {
-		return nil, err
-	}
-	result = result.Clone()
-	result.Report = dagql.NonNull(report)
-	return result, nil
 }
 
 func (s checksSchema) withChanges(ctx context.Context, result *core.CheckResult, args struct {
@@ -112,6 +81,13 @@ func (s checksSchema) withChanges(ctx context.Context, result *core.CheckResult,
 	changes, err := args.Changes.Load(ctx, srv)
 	if err != nil {
 		return nil, err
+	}
+	if result.Changes.Valid {
+		if err := srv.Select(ctx, result.Changes.Value, &changes, dagql.Selector{Field: "withChangeset", Args: []dagql.NamedInput{
+			{Name: "changes", Value: args.Changes},
+		}}); err != nil {
+			return nil, err
+		}
 	}
 	result = result.Clone()
 	result.Changes = dagql.NonNull(changes)
@@ -355,12 +331,12 @@ func (s checksSchema) error(ctx context.Context, check dagql.ObjectResult[*core.
 	return result.Error, nil
 }
 
-func (s checksSchema) report(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) (dagql.Nullable[dagql.ObjectResult[*core.Directory]], error) {
+func (s checksSchema) stale(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) (dagql.Boolean, error) {
 	result, err := s.result(ctx, check)
 	if err != nil {
-		return dagql.Null[dagql.ObjectResult[*core.Directory]](), err
+		return false, err
 	}
-	return result.Report, nil
+	return dagql.Boolean(result.Stale), nil
 }
 
 func (s checksSchema) changes(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) (dagql.Nullable[dagql.ObjectResult[*core.Changeset]], error) {

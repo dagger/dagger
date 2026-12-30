@@ -197,7 +197,7 @@ func workspaceRootChanges(ctx context.Context, dag *dagger.Client, results []art
 			}
 		}
 		for i, changeset := range changes {
-			if sdkGenerators[results[i].Artifact.URI] {
+			if results[i].FromRoot || sdkGenerators[results[i].Artifact.URI] {
 				continue
 			}
 			before := core.NewQuery(dag).Directory().WithDirectory(cwd, changeset.Before())

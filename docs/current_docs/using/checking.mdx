@@ -193,27 +193,19 @@ By default every check runs so you see all failures at once. To cancel the rest 
 dagger check --fail-fast
 ```
 
-## Export reports
+## Write reports and fixes
 
-Some checks produce reports, such as JUnit XML or test coverage. Save them to a directory:
-
-```shell
-dagger check --export-reports=./reports
-```
-
-Each check that has reports gets its own subdirectory, whether it passed or failed. The command still exits non-zero if a check failed.
-
-If the directory is in your project, add it to `.gitignore`. Otherwise its files can count as inputs of the checks, which then run again.
-
-## Apply fixes
-
-Some checks also return the changes that would fix them, as every staleness check does. Apply them with `-y`:
+Some checks give files to write, whether they pass or fail: reports such as JUnit XML or test coverage, or fixes for what they found. A staleness check that fails gives its fixes. Write all these files to your project with `-y`:
 
 ```shell
 dagger check -y
 ```
 
-The command still exits non-zero: it reports the state before the fixes. Run `dagger check` again to verify them.
+If two checks give different versions of the same file, nothing is written.
+
+The command still exits non-zero if a check failed: it reports the state before the fixes. Run `dagger check` again to verify them.
+
+Add the reports to `.gitignore`. Otherwise they can count as inputs of the checks, which then run again.
 
 ## Checks and generators
 

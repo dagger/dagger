@@ -1616,15 +1616,14 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 			WithNewFile("probe/dagger-module.toml", "name = \"probe\"\n").
 			WithNewFile("probe/dang.toml", "dang = \"2.5\"\n\n[imports.Dagger]\ndagger = \""+version+"\"\n").
 			WithNewFile("probe/main.dang", `type Probe {
- let dir(content: String!): Directory! { directory.withNewFile("report.txt", content) }
+ let file(path: String!, content: String!): Changeset! { directory.withNewFile(path, content).changes(directory) }
  pub failing: CheckResult! @check {
    checkResult(exitCode: 3, message: "2 tests failed")
-     .withReport("junit", dir("junit"))
-     .withReport("coverage", dir("coverage"))
-     .withChanges(dir("fixed").changes(directory))
+     .withChanges(file("reports/junit.xml", "junit"))
+     .withChanges(file("fixed.txt", "fixed"))
  }
  pub unexplained: CheckResult! @check { checkResult(exitCode: 3) }
- pub passing: CheckResult! @check { checkResult.withReport("junit", dir("passed")) }
+ pub passing: CheckResult! @check { checkResult.withChanges(file("reports/passing.xml", "passed")) }
 }
 `)
 	}
@@ -1633,36 +1632,15 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 	t.Run("API", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerQuery(`{
 	 currentWorkspace { artifacts { filterTypes(types: ["Check"]) { items { uri value { ... on Check {
-	  pass error { message } report { entries } changes { addedPaths }
+	  pass error { message } changes { addedPaths }
 	 } } } } } }
 	}`)).Stdout(ctx)
 		require.NoError(t, err)
 		require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[
-	 {"uri":"dag://#Probe.failing","value":{"pass":false,"error":{"message":"2 tests failed"},"report":{"entries":["coverage/","junit/"]},"changes":{"addedPaths":["report.txt"]}}},
-	 {"uri":"dag://#Probe.passing","value":{"pass":true,"error":null,"report":{"entries":["junit/"]},"changes":null}},
-	 {"uri":"dag://#Probe.unexplained","value":{"pass":false,"error":{"message":"check failed with exit code 3"},"report":null,"changes":null}}
+	 {"uri":"dag://#Probe.failing","value":{"pass":false,"error":{"message":"2 tests failed"},"changes":{"addedPaths":["fixed.txt","reports/","reports/junit.xml"]}}},
+	 {"uri":"dag://#Probe.passing","value":{"pass":true,"error":null,"changes":{"addedPaths":["reports/","reports/passing.xml"]}}},
+	 {"uri":"dag://#Probe.unexplained","value":{"pass":false,"error":{"message":"check failed with exit code 3"},"changes":null}}
 	]}}}}`, out)
-	})
-
-	t.Run("export", func(ctx context.Context, t *testctx.T) {
-		for _, args := range [][]string{
-			{"check", "--export-reports=out"},
-			{"check", "--export-reports=out", "--changed=probe"},
-		} {
-			ran := base.With(daggerExecFail(args...))
-			for path, content := range map[string]string{
-				"out/Probe.failing/junit/report.txt":    "junit",
-				"out/Probe.failing/coverage/report.txt": "coverage",
-				"out/Probe.passing/junit/report.txt":    "passed",
-			} {
-				actual, err := ran.File(path).Contents(ctx)
-				require.NoError(t, err, "%v", args)
-				require.Equal(t, content, actual)
-			}
-			entries, err := ran.Directory("out").Entries(ctx)
-			require.NoError(t, err)
-			require.ElementsMatch(t, []string{"Probe.failing/", "Probe.passing/"}, entries)
-		}
 	})
 
 	t.Run("apply", func(ctx context.Context, t *testctx.T) {
@@ -1676,25 +1654,58 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 }
 `).
 			WithNewFile("sub/keep", "")
-		for dir, args := range map[string][]string{
-			".":   {"check", "--auto-apply"},
-			"sub": {"check", "-y"},
+		for _, run := range []struct {
+			dir       string
+			args      []string
+			generated string
+		}{
+			{".", []string{"check", "--auto-apply"}, "generated.txt"},
+			// A generator's changes start at the current directory, those of a check at the root.
+			{"sub", []string{"check", "-y"}, "sub/generated.txt"},
+			{".", []string{"check", "-y", "--changed=probe", "--changed=gen"}, "generated.txt"},
 		} {
-			ran := base.WithWorkdir(dir).With(daggerExecFail(args...))
-			for path, content := range map[string]string{"report.txt": "fixed", "generated.txt": "new"} {
+			ran := base.WithWorkdir(run.dir).With(daggerExecFail(run.args...)).WithWorkdir("/work")
+			for path, content := range map[string]string{
+				"fixed.txt":           "fixed",
+				"reports/junit.xml":   "junit",
+				"reports/passing.xml": "passed",
+				run.generated:         "new",
+			} {
 				actual, err := ran.File(path).Contents(ctx)
-				require.NoError(t, err, "%v in %s", args, dir)
+				require.NoError(t, err, "%v in %s", run.args, run.dir)
 				require.Equal(t, content, actual)
 			}
 		}
 
+		// A later run replaces the files of an earlier one.
+		replaced, err := base.WithNewFile("reports/junit.xml", "old").With(daggerExecFail("check", "-y")).File("reports/junit.xml").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "junit", replaced)
+
 		skipped := base.With(daggerExecFail("check", "--progress=report"))
 		out, err := skipped.CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "pass -y/--auto-apply to apply them")
-		exists, err := skipped.Exists(ctx, "report.txt")
+		require.Contains(t, out, "pass -y/--auto-apply to write them")
+		exists, err := skipped.Exists(ctx, "reports")
 		require.NoError(t, err)
 		require.False(t, exists)
+	})
+
+	t.Run("conflict", func(ctx context.Context, t *testctx.T) {
+		ran := base.WithNewFile("probe/main.dang", `type Probe {
+ let file(path: String!, content: String!): Changeset! { directory.withNewFile(path, content).changes(directory) }
+ pub one: CheckResult! @check { checkResult.withChanges(file("junit.xml", "one")).withChanges(file("one.txt", "one")) }
+ pub two: CheckResult! @check { checkResult.withChanges(file("junit.xml", "two")) }
+}
+`).With(daggerExecFail("check", "-y", "--progress=report"))
+		out, err := ran.CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `write the files that the checks gave: conflict between changesets 0 and 1: conflict between changesets at path "junit.xml"`)
+		for _, path := range []string{"junit.xml", "one.txt"} {
+			exists, err := ran.Exists(ctx, path)
+			require.NoError(t, err)
+			require.False(t, exists, path)
+		}
 	})
 
 	t.Run("older module", func(ctx context.Context, t *testctx.T) {

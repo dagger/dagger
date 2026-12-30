@@ -35,10 +35,10 @@ type artifactValueResult struct {
 	}
 	Value *artifactObjectValue
 	Error *artifactExecutionError
-	// Report is the directory a check gave as its report, if any.
-	Report core.ID
-	// Changes is the changeset that would fix a check, if it gave one.
+	// Changes are the files a check gave to write, if any.
 	Changes core.ID
+	// FromRoot says that the paths of the changes start at the workspace root.
+	FromRoot bool
 }
 
 type artifactExecutionItem struct {
@@ -310,7 +310,7 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 	if retain {
 		selection += " { id"
 		if typeName == "Check" {
-			selection += " pass report { id } changes { id } error { message values { name value } }"
+			selection += " pass changes { id } __stale error { message values { name value } }"
 		}
 		selection += " }"
 	} else if returnType.Kind == introspection.TypeKindObject || returnType.Kind == introspection.TypeKindInterface || returnType.Kind == introspection.TypeKindUnion {
@@ -327,8 +327,8 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 			Sync struct {
 				ID      core.ID
 				Pass    bool
-				Report  *struct{ ID core.ID }
 				Changes *struct{ ID core.ID }
+				Stale   bool `json:"__stale"`
 				Error   *artifactExecutionError
 			}
 		}
@@ -343,11 +343,9 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 	if completed.Node.Sync.ID != "" {
 		result.Value.ID = completed.Node.Sync.ID
 	}
-	if completed.Node.Sync.Report != nil {
-		result.Report = completed.Node.Sync.Report.ID
-	}
 	if completed.Node.Sync.Changes != nil {
 		result.Changes = completed.Node.Sync.Changes.ID
+		result.FromRoot = !completed.Node.Sync.Stale
 	}
 	if typeName == "Check" && !completed.Node.Sync.Pass {
 		result.Error = completed.Node.Sync.Error

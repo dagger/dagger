@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,7 +31,6 @@ var (
 	checksSkip      []string
 	checksScaleOut  bool
 	checksParallel  int
-	checksReports   string
 )
 
 // checksParallelEnv sets the default for 'dagger check --parallel'.
@@ -44,7 +41,6 @@ func init() {
 	registerAffectedFlags(checksCmd)
 	checksCmd.Flags().BoolVarP(&checksListMode, "list", "l", false, "List available checks")
 	checksCmd.Flags().BoolVar(&checksFailFast, "fail-fast", false, "Cancel remaining checks on first failure")
-	checksCmd.Flags().StringVar(&checksReports, "export-reports", "", "Export the reports of the checks to `DIR`, one subdirectory for each check")
 	checksCmd.Flags().BoolVar(&checksGenerated, "generated", true, "Include staleness checks for 'dagger generate'")
 	checksCmd.Flags().StringArrayVar(&checksSkip, "skip", nil, "Exclude checks that match this `selector`")
 	checksCmd.Flags().BoolVar(&checksScaleOut, "scale-out", false, "Enable scale-out to cloud engines for each check executed")
@@ -169,42 +165,19 @@ func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, chec
 	return finishChecks(ctx, dag, results)
 }
 
-// finishChecks exports the reports of the checks that ran and applies their
-// changes, if asked to, and fails if a check or one of these steps did.
+// finishChecks applies the changes that the checks gave, if asked to, and fails
+// if a check or this step did.
 func finishChecks(ctx context.Context, dag *dagger.Client, results []artifactValueResult) error {
-	err := artifactResultErrors(results)
-	if checksReports != "" {
-		err = errors.Join(err, exportCheckReports(ctx, dag, results, checksReports))
-	}
-	err = errors.Join(err, applyCheckChanges(ctx, dag, results, autoApply))
+	err := errors.Join(artifactResultErrors(results), applyCheckChanges(ctx, dag, results, autoApply))
 	if err != nil {
 		return idtui.ExitError{OriginalCode: 1, Original: err}
 	}
 	return nil
 }
 
-// exportCheckReports writes the report of each check, passed or failed, to its
-// own subdirectory of dir.
-func exportCheckReports(ctx context.Context, dag *dagger.Client, results []artifactValueResult, dir string) error {
-	var failures []error
-	for _, result := range results {
-		if result.Report == "" {
-			continue
-		}
-		dest := filepath.Join(dir, url.PathEscape(dagaddress.SpanLabel(result.Artifact.URI)))
-		if err := dag.Do(ctx, &dagger.Request{
-			Query:     `query($id: ID!, $path: String!) { node(id: $id) { ... on Directory { export(path: $path) } } }`,
-			Variables: map[string]any{"id": result.Report, "path": dest},
-		}, &dagger.Response{}); err != nil {
-			failures = append(failures, fmt.Errorf("export report of %s: %w", result.Artifact.URI, err))
-		}
-	}
-	return errors.Join(failures...)
-}
-
-// applyCheckChanges applies the changes that would fix the checks, all or none,
-// or says that there are some.
-func applyCheckChanges(ctx context.Context, dag *dagger.Client, results []artifactValueResult, apply bool) error {
+// applyCheckChanges writes the files that the checks gave, all or none, or says
+// that there are some.
+func applyCheckChanges(ctx context.Context, dag *dagger.Client, results []artifactValueResult, apply bool) (rerr error) {
 	results = slices.DeleteFunc(slices.Clone(results), func(result artifactValueResult) bool { return result.Changes == "" })
 	if len(results) == 0 {
 		return nil
@@ -212,9 +185,16 @@ func applyCheckChanges(ctx context.Context, dag *dagger.Client, results []artifa
 	stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
 	defer stdio.Close()
 	if !apply {
-		fmt.Fprintln(stdio.Stderr, "Some checks gave changes that would fix them: pass -y/--auto-apply to apply them.")
+		fmt.Fprintln(stdio.Stderr, "Some checks gave files to write: pass -y/--auto-apply to write them.")
 		return nil
 	}
+	defer func() {
+		if rerr != nil {
+			// No check failed on this, so no check shows it.
+			rerr = fmt.Errorf("write the files that the checks gave: %w", rerr)
+			fmt.Fprintln(stdio.Stderr, rerr)
+		}
+	}()
 	changes := make([]*core.Changeset, 0, len(results))
 	for _, result := range results {
 		changes = append(changes, core.Ref[*core.Changeset](core.NewQuery(dag), result.Changes))
@@ -227,10 +207,10 @@ func applyCheckChanges(ctx context.Context, dag *dagger.Client, results []artifa
 	ws := core.NewQuery(dag).CurrentWorkspace()
 	applied, err := handleWorkspaceResponseWithDisposition(ctx, dag, ws, ws.WithChanges(merged), changesetDispositionApply, nil)
 	if err != nil {
-		return fmt.Errorf("apply the changes of the checks: %w", err)
+		return err
 	}
 	if applied {
-		fmt.Fprintln(stdio.Stderr, "Applied the changes of the checks: run them again to verify.")
+		fmt.Fprintln(stdio.Stderr, "Wrote the files that the checks gave.")
 	}
 	return nil
 }

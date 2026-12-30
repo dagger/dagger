@@ -1129,9 +1129,7 @@ enum ChangesetsMergeConflict {
   FAIL
 }
 
-"""
-One deferred check. Reading pass, error, report, changes, or sync runs it.
-"""
+"""One deferred check. Reading pass, error, changes, or sync runs it."""
 type Check implements Node {
   """A unique identifier for this Check."""
   id: ID!
@@ -1146,38 +1144,29 @@ type Check implements Node {
   error: Error
 
   """
-  Run the check and return the reports it gave, passed or failed, if any.
-  """
-  report: Directory
-
-  """
-  Run the check and return the changes that would fix it, if it gave any.
+  Run the check and return the files it gave to write, passed or failed, if any: its reports, or the fixes of what it found.
   """
   changes: Changeset
 
   """The assertion that is false when this check fails."""
   assertion: String
+
+  """An optional report produced by the check."""
+  report: Directory
 }
 
 """
-The outcome of a check, with what it produced whether it passed or failed.
+The outcome of a check, with the files it gave, whether it passed or failed.
 """
 type CheckResult implements Node {
   """A unique identifier for this CheckResult."""
   id: ID!
 
-  """Add a report to the outcome."""
-  withReport(
-    """The name of the report, and of its subdirectory."""
-    name: String!
-
-    """The files of the report."""
-    directory: ID! @expectedType(name: "Directory")
-  ): CheckResult!
-
-  """Set the changes that would fix the check."""
+  """
+  Add files to write, such as the reports of the check or the fixes of what it found.
+  """
   withChanges(
-    """The changes to retain."""
+    """The changes to add. Their paths start at the root of the workspace."""
     changes: ID! @expectedType(name: "Changeset")
   ): CheckResult!
 
@@ -1187,10 +1176,9 @@ type CheckResult implements Node {
   """Why the check failed."""
   message: String!
 
-  """The reports of the check, one subdirectory for each name."""
-  report: Directory
-
-  """The changes that would fix the check."""
+  """
+  The files the check gave to write, such as its reports or the fixes of what it found.
+  """
   changes: Changeset
 }
 
