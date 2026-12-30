@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -203,6 +204,47 @@ func TestEncodeResultLeavesOutConstructors(t *testing.T) {
 		_, err := encodeDangResult(ctx, val)
 		require.EqualError(t, err, `field "makers": item 0: constructor:Inner is a function, which the engine cannot store`)
 	})
+}
+
+// A type's statics can hold themselves. A result that does is refused, as
+// following it would recurse until the engine died of a stack overflow. An
+// object held several times side by side is no cycle.
+func TestEncodeResultRefusesCycles(t *testing.T) {
+	defer debug.SetMaxStack(debug.SetMaxStack(32 << 20))
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		static string
+		want   string
+		err    string
+	}{
+		{"list", `[self]`, "", `item 0: field "held": item 0: Reg contains itself, which the engine cannot store`},
+		{"map", `["me": self]`, "", `item 0: field "held": entry "me": Reg contains itself, which the engine cannot store`},
+		{"record", `{{me: self}}`, "", `item 0: field "held": field "me": Reg contains itself, which the engine cannot store`},
+		{"no cycle", `1`, `[{"held": 1}, {"held": 1}]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// A scalar's name is its statics as a value.
+			source := "scalar Reg {\n  self {\n    let held = " + tc.static + "\n  }\n}\nlet all = [Reg, Reg]\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "main.dang"), []byte(source), 0o600))
+			env, err := dang.RunDir(ctx, dir, false)
+			require.NoError(t, err)
+			val, found, err := env.Lookup(ctx, "all")
+			require.NoError(t, err)
+			require.True(t, found)
+			encoded, err := encodeDangResult(ctx, val)
+			if tc.err != "" {
+				require.EqualError(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			data, err := json.Marshal(encoded)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, string(data))
+		})
+	}
 }
 
 // A built object is shared for as long as anything references it, a call or an

@@ -262,11 +262,29 @@ func jsonForm(val any) (any, error) {
 // that object's ID, and that an engine value's ID is asked for with the call's
 // context.
 func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
+	return dangResultEncoder{within: map[*dang.Object]struct{}{}}.encode(ctx, val)
+}
+
+// dangResultEncoder is one run of encodeDangResult.
+type dangResultEncoder struct {
+	// within are the objects around the value being encoded. A type's statics
+	// can hold themselves (`self { let all = [self] }`), and every way back to
+	// a value goes through an object. Following one would never end, which
+	// kills the engine.
+	within map[*dang.Object]struct{}
+}
+
+func (e dangResultEncoder) encode(ctx context.Context, val dang.Value) (any, error) {
 	switch v := val.(type) {
 	case *dang.Object:
 		if id, ok := dangHandleID(v); ok {
 			return id, nil
 		}
+		if _, inside := e.within[v]; inside {
+			return nil, fmt.Errorf("%s contains itself, which the engine cannot store", v.Mod)
+		}
+		e.within[v] = struct{}{}
+		defer delete(e.within, v)
 		fields := map[string]any{}
 		for _, kv := range v.Bindings(dang.PrivateVisibility) {
 			// What can be called is not data: the object's methods, and the
@@ -275,7 +293,7 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 			if _, isFn := kv.Value.(dang.Callable); isFn {
 				continue
 			}
-			encoded, err := encodeDangResult(ctx, kv.Value)
+			encoded, err := e.encode(ctx, kv.Value)
 			if err != nil {
 				return nil, fmt.Errorf("field %q: %w", kv.Key, err)
 			}
@@ -285,7 +303,7 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 	case dang.ListValue:
 		items := make([]any, len(v.Elements))
 		for i, item := range v.Elements {
-			encoded, err := encodeDangResult(ctx, item)
+			encoded, err := e.encode(ctx, item)
 			if err != nil {
 				return nil, fmt.Errorf("item %d: %w", i, err)
 			}
@@ -295,7 +313,7 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 	case dang.MapValue:
 		entries := orderedResult{keys: v.Keys, values: make(map[string]any, len(v.Keys))}
 		for _, key := range v.Keys {
-			encoded, err := encodeDangResult(ctx, v.Entries[key])
+			encoded, err := e.encode(ctx, v.Entries[key])
 			if err != nil {
 				return nil, fmt.Errorf("entry %q: %w", key, err)
 			}
@@ -305,8 +323,7 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 	case dang.GraphQLValue:
 		return v.ID(ctx)
 	case dang.Callable:
-		// A constructor marshals its closure, which can hold the constructor
-		// again: marshaling one may never end, which kills the engine.
+		// Dang refuses to marshal one too, but its error doesn't name it.
 		return nil, fmt.Errorf("%s is a function, which the engine cannot store", v)
 	default:
 		return v, nil
