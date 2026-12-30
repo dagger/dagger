@@ -132,6 +132,7 @@ var repeatableFields = []string{
 var plannedReadsFields = []string{
 	"GitCommit.tree",
 	"GitRef.tree",
+	"WorkspaceGit.directory",
 }
 
 // fieldsOfEveryView calls visit for each field of the core schema, in the views that

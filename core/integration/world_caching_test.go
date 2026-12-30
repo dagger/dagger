@@ -339,6 +339,24 @@ func (*World) Tagged(ctx context.Context, url string) (string, error) {
 	return strings.Join(tags, ",") + " " + rand.Text(), err
 }
 
+// Described are the tags that the .git of the workspace has.
+func (*World) Described(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	tags, err := ws.Git().Directory().Glob(ctx, "refs/tags/*")
+	return strings.Join(tags, ",") + " " + rand.Text(), err
+}
+
+// Noted is the object that a tag is, in a checkout of a ref.
+func (*World) Noted(ctx context.Context, ref *dagger.GitRef) (string, error) {
+	object, err := ref.Tree(dagger.GitRefTreeOpts{IncludeTags: true}).File(".git/refs/tags/noted").Contents(ctx)
+	return strings.TrimSpace(object) + " " + rand.Text(), err
+}
+
+// Manifests are files of the commit of the workspace, in a checkout without .git.
+func (*World) Manifests(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	files, err := ws.Git().Head().Tree(dagger.GitRefTreeOpts{DiscardGitDir: true}).Glob(ctx, "world/*.json")
+	return strings.Join(files, ",") + " " + rand.Text(), err
+}
+
 // Version is the release that the commit of the workspace is.
 func (*World) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	release, err := ws.Git().Head().TargetCommit().ReleaseTag(ctx)
@@ -382,6 +400,24 @@ func (*App) Tagged(ctx context.Context, url string) (string, error) {
 	return strings.ReplaceAll(tags, " ", ":") + " " + rand.Text(), err
 }
 
+// Described are the tags that the function of another module finds.
+func (*App) Described(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	tags, err := dag.World().Described(ctx, ws)
+	return strings.ReplaceAll(tags, " ", ":") + " " + rand.Text(), err
+}
+
+// Noted is the object that the function of another module finds.
+func (*App) Noted(ctx context.Context, ref *dagger.GitRef) (string, error) {
+	object, err := dag.World().Noted(ctx, ref)
+	return strings.ReplaceAll(object, " ", ":") + " " + rand.Text(), err
+}
+
+// Manifests are the files that the function of another module finds.
+func (*App) Manifests(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	files, err := dag.World().Manifests(ctx, ws)
+	return strings.ReplaceAll(files, " ", ":") + " " + rand.Text(), err
+}
+
 // Version is the release that the function of another module finds, in the workspace
 // that it is given.
 func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
@@ -396,6 +432,7 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 		WithExec([]string{"apk", "add", "git", "git-daemon"}).
 		WithDirectory("/root/srv", makeGitDir(c, mod.Directory(".").WithoutDirectory(".git"), "main")).
 		WithExec([]string{"cp", "-r", "/root/srv/repo.git", "/root/srv/tagged.git"}).
+		WithExec([]string{"cp", "-r", "/root/srv/repo.git", "/root/srv/noted.git"}).
 		WithExposedPort(daemonPort).
 		WithDefaultArgs([]string{"sh", "-c", "git daemon --verbose --export-all --enable=receive-pack --base-path=/root/srv"}).
 		AsService()
@@ -495,6 +532,60 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 
 		pushTo(ctx, t, url, ":refs/tags/v1.0.0")
 		same("the remote is back at what the first run read")
+	})
+
+	// One tag, at one commit, can say something else later. A checkout has the tag as the
+	// remote has it, also where the cache has a checkout with each of the others.
+	t.Run("a tag that says something else", func(ctx context.Context, t *testctx.T) {
+		// a repository whose tags no other test changes
+		url := strings.TrimSuffix(url, "repo.git") + "noted.git"
+		note := func(message string) {
+			t.Helper()
+			run(ctx, t, "git clone -q "+url+" /repo && cd /repo && GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git tag -f -a noted -m "+message+
+				" origin/main && git push -q -f origin refs/tags/noted")
+		}
+		type found struct{ read, inner, outer string }
+		of := func(args ...string) (f found) {
+			t.Helper()
+			_, f.read, f.inner, f.outer = call(ctx, t, mod, args...)
+			return f
+		}
+		described := []string{"-W", url + "@main", "described"}
+		noted := []string{"noted", "--ref", url + "#" + run(ctx, t, "git ls-remote "+url+" refs/heads/main | cut -f1")}
+
+		none := of(described...)
+		require.Empty(t, none.read)
+		require.Equal(t, none, of(described...), "the remote is as it was")
+
+		note("one")
+		one, objectOne := of(described...), of(noted...)
+		require.Contains(t, one.read, "noted")
+		require.Equal(t, one, of(described...), "the remote is as it was")
+		require.Equal(t, objectOne, of(noted...), "the remote is as it was")
+		pushTo(ctx, t, url, "origin/main:refs/heads/same")
+		require.Equal(t, one, of(described...), "the remote has another branch, which the checkout doesn't")
+
+		note("two")
+		two, objectTwo := of(described...), of(noted...)
+		require.Equal(t, one.read, two.read, "the tag has its name still")
+		require.NotEqual(t, one.inner, two.inner, "the .git has another object")
+		require.NotEqual(t, one.outer, two.outer)
+		require.NotEqual(t, objectOne.read, objectTwo.read)
+
+		note("one")
+		require.Equal(t, one, of(described...), "the remote is back at what an earlier run read")
+		require.Equal(t, objectOne, of(noted...), "the remote is back at what an earlier run read")
+		note("two")
+		require.Equal(t, two, of(described...), "the remote is back at what an earlier run read")
+		require.Equal(t, objectTwo, of(noted...), "the remote is back at what an earlier run read")
+
+		pushTo(ctx, t, url, ":refs/tags/noted")
+		require.Equal(t, none, of(described...), "the remote is back at what the first run read")
+
+		// A checkout without .git is that of the commit, whichever branch has it.
+		manifests := of("-W", url+"@main", "manifests")
+		require.Equal(t, "world/dagger.json", manifests.read)
+		require.Equal(t, manifests, of("-W", url+"@same", "manifests"))
 	})
 
 	// The first lookup of a tag pins its commit in the lock of the workspace, so the
