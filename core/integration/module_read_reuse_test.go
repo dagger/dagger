@@ -1017,13 +1017,13 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	// the file of the checkout too, which isn't the one of the module's commit. Its
 	// record is one more of the same function, which a call in the same checkout is
 	// answered by.
-	hostNote, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
+	hostNote, _ = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "note")
 	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file of the checkout, which the module read, and not the file of the commit: %s", hostNote)
-	hostNoteAgain, spans2 := callAt(checkout, "/checkout", "the same checkout, with a module from Git, in another session", "Probe",
+	hostNoteAgain, spans := callAt(checkout, "/checkout", "the same checkout, with a module from Git, in another session", "Probe",
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "note")
 	// the plan asks for the workspace, and then for the file in it
-	answeredByRecord(t, spans2["Probe.note"], "2")
+	answeredByRecord(t, spans["Probe.note"], "2")
 	require.Equal(t, hostNote, hostNoteAgain, "the file of the checkout didn't change")
 }
 
@@ -1106,7 +1106,7 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 		return callAt(checkout, "/checkout", title, "Probe",
 			[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "builder", "with-workspace", "note")
 	}
-	diskNote, spans := onDisk("a checkout on the client's disk, with a module from Git")
+	diskNote, _ := onDisk("a checkout on the client's disk, with a module from Git")
 	require.True(t, strings.HasSuffix(diskNote, ":b"), diskNote)
 	diskNoteAgain, spans := onDisk("the same checkout, in another session")
 	answeredByRecord(t, spans["ProbeBuilder.note"], "1")
