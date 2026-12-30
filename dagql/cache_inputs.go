@@ -113,10 +113,13 @@ var CurrentSchemaInput = ImplicitInput{
 	},
 }
 
+// requestedCacheInputPrefix begins the names of the inputs of RequestedCacheInput.
+const requestedCacheInputPrefix = "cacheAsRequested:"
+
 // RequestedCacheInput scopes a call ID according to a boolean argument:
 // false => PerClientInput, true => PerCallInput.
 func RequestedCacheInput(argName string) ImplicitInput {
-	name := "cacheAsRequested:" + argName
+	name := requestedCacheInputPrefix + argName
 	// Its value always names the client or the call.
 	SessionScopedInput(name)
 	return ImplicitInput{

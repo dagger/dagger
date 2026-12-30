@@ -1526,7 +1526,7 @@ func (srv *Server) EnsureWorkspaceModules(ctx context.Context, include []string,
 	if client.workspace != nil && !client.workspace.HasContentIdentity() {
 		// The modules are of the files on the client's host, for every call that
 		// needs them, loaded already or not.
-		dagql.MarkExternalRead(ctx)
+		dagql.MarkHostRead(ctx)
 	}
 	client.modulesMu.Lock()
 	configErr := client.configErr

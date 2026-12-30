@@ -582,10 +582,8 @@ type ReadCollector struct {
 	hook  ReadPlanHook
 	base  digest.Digest
 	// request is the recipe digest of the call the collector is for, which a
-	// report of its record names. key is the call's K, which the entry of a
-	// call that made its own is indexed under (ReadRecord.OwnCall).
+	// report of its record names.
 	request digest.Digest
-	key     digest.Digest
 	// call is what the hook said of the call: the slots and inputs a plan is
 	// made again from.
 	call *ReadPlanCall
@@ -651,7 +649,6 @@ func newReadCollector(req *CallRequest, request digest.Digest, call *ReadPlanCal
 		hook:    req.ReadMetadata.PlanHook,
 		base:    call.BaseSelfDigest,
 		request: request,
-		key:     request,
 		call:    call,
 		nonRev:  nonRev,
 		refs:    make(map[sharedResultID]ReadStepRef, len(slots)),
@@ -2091,7 +2088,7 @@ func (c *StaticReadCheck) OnlyStaticAndWorkspaceLock(res AnyResult) bool {
 // beginReadRecord asks the field's hook about a call that is about to run,
 // and returns the collector for the function it runs, or nil, with why, for a
 // call that can leave no record. Nothing here fails the call.
-func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request, key digest.Digest) (*ReadCollector, readUnrecorded) {
+func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request digest.Digest) (*ReadCollector, readUnrecorded) {
 	// What the hook selects to answer is the cache's planning of this call,
 	// not a read of the function above it.
 	call, err := req.ReadMetadata.PlanHook.Prepare(WithoutReadState(ctx), req)
@@ -2142,12 +2139,10 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request, 
 		}
 	}
 	rc := newReadCollector(req, request, call, slots, inputs, nonRev)
-	if rc != nil {
-		rc.key, rc.timed = key, req.TTL > 0
-	}
 	if rc == nil {
 		return notKeyable()
 	}
+	rc.timed = req.TTL > 0
 	// The function was given each reference of its call by an ID, which names
 	// a number that may differ from the one the reference resolved to, and a
 	// slot is found by either.
@@ -2236,7 +2231,7 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		// The record that answered the call answers every later call as well. The
 		// value the call has of its own is found by none.
 	case oc.readServed != nil:
-		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret, oc.expiresAtUnix)
+		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret, oc.madeEntry, oc.expiresAtUnix)
 	case oc.facts.alone.Load():
 		// A record answers a call at another commit with its target, a result
 		// that no call may reuse when the function declined reuse of it. The
@@ -2246,7 +2241,7 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		slog.Debug("a module function's call leaves no read record: its call declined reuse", "field", rc.field)
 		oc.readUnrecorded = rc.end(ReadUnrecordedReuseDeclined, "the function's call declined reuse")
 	default:
-		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.finishReadRecord(ctx, rc, oc.res, oc.expiresAtUnix)
+		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.finishReadRecord(ctx, rc, oc.res, oc.madeEntry, oc.expiresAtUnix)
 	}
 }
 
@@ -2274,9 +2269,10 @@ func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
 // as the term of the target, what the function read and the answers it got. It
 // says why there is none when there is none, and returns the record to report
 // with the call when the call returned the entry of another call
-// (indexReadRecord), and how many plans the bound evicted to index it. The record
-// answers calls until expiresAtUnix (0: for good).
-func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, expiresAtUnix int64) (readUnrecorded, *callReadReport, int) {
+// (indexReadRecord), and how many plans the bound evicted to index it. made is
+// whether the call made the value of target. The record answers calls until
+// expiresAtUnix (0: for good).
+func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, made bool, expiresAtUnix int64) (readUnrecorded, *callReadReport, int) {
 	if target.boundSession != "" {
 		// A value bound to its session is that session's own outcome, which no
 		// call of another session is given.
@@ -2308,7 +2304,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		}
 		return readUnrecorded{code: code}, nil, 0
 	}
-	return c.indexReadRecord(ctx, rc, target, plan, answers, ret, expiresAtUnix)
+	return c.indexReadRecord(ctx, rc, target, plan, answers, ret, made, expiresAtUnix)
 }
 
 // indexReadRecord indexes target as the result of a call of the collector's
@@ -2324,7 +2320,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 // reports: a plan the call's record displaced, or the record's own when the
 // bound would not keep it. The record answers calls until expiresAtUnix (0: for
 // good).
-func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn, expiresAtUnix int64) (readUnrecorded, *callReadReport, int) {
+func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn, made bool, expiresAtUnix int64) (readUnrecorded, *callReadReport, int) {
 	c.lockGraphFor(ctx, workPublication)
 	defer c.egraphMu.Unlock()
 	if c.resultsByID[target.id] != target {
@@ -2339,11 +2335,8 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		NonRevInputEqIDs: classes[:len(rc.nonRev)],
 		AnswerEqIDs:      classes[len(rc.nonRev):],
 		Return:           ret,
-		// The target is the call's own entry when its key is the call's: a
-		// call another call's entry answered, or one that returned an entry
-		// of another call, has a key of its own.
-		OwnCall:       c.currentEntryForRecipeLocked(rc.key) == target,
-		ExpiresAtUnix: expiresAtUnix,
+		OwnCall:          made,
+		ExpiresAtUnix:    expiresAtUnix,
 	}, target, time.Now().UnixNano())
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)

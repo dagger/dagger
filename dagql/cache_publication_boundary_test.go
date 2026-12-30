@@ -132,7 +132,7 @@ func TestCachePersistableHitWaitsForCleanAttachmentBeforePersisting(t *testing.T
 	hitTimeExpiry := shared.expiresAtUnix
 	_, persistedBeforeAttachment := c.persistedEdgesByResult[shared.id]
 	c.egraphMu.RUnlock()
-	assert.Assert(t, hitTimeExpiry != 0)
+	assert.Equal(t, int64(0), hitTimeExpiry, "the TTL of a call that hits the entry is the call's own")
 	assert.Assert(t, !persistedBeforeAttachment)
 
 	close(allowAttachment)
@@ -147,7 +147,7 @@ func TestCachePersistableHitWaitsForCleanAttachmentBeforePersisting(t *testing.T
 	edge, persistedAfterAttachment := c.persistedEdgesByResult[shared.id]
 	c.egraphMu.RUnlock()
 	assert.Assert(t, persistedAfterAttachment)
-	assert.Equal(t, hitTimeExpiry, edge.expiresAtUnix)
+	assert.Assert(t, edge.expiresAtUnix != 0, "the entry is kept for as long as the call that asked for it to be is answered")
 }
 
 func TestCacheErroredAttachmentIsSkippedAndReexecuted(t *testing.T) {

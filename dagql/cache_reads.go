@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"errors"
@@ -358,8 +359,9 @@ type ReadRecord struct {
 	// Return is how a call at another commit is given the target, when it is
 	// rebuilt (ReadReturn.Rebind). Its Refs name steps of Plan.
 	Return ReadReturn
-	// OwnCall is whether the call made its target's entry: the entry's call key
-	// (K) is the call's. A call another call's entry answered is not.
+	// OwnCall is whether the call made the value of its target's entry, so that the
+	// record is sent with it. A call that another call's entry answered didn't, nor one
+	// that returned an entry the cache held.
 	OwnCall bool
 	// ExpiresAtUnix is when the call stops being answered with the target, or 0 for
 	// never. The target can expire before.
@@ -607,7 +609,7 @@ func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now 
 // indexReadTermLocked is indexReadRecordLocked, which gives the term a number
 // of its own. A restore (restoreReadIndexLocked) gives it the number it was
 // saved under, so that what a save wrote of it is still its row.
-func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now int64, id readTermID) (_ *ReadTerm, evicted int, _ error) { //nolint:gocyclo // the record is checked, found or indexed in one hold of the graph lock
+func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now int64, id readTermID) (_ *ReadTerm, evicted int, _ error) {
 	switch {
 	case rec.BaseSelfDigest == "":
 		return nil, 0, errors.New("read record has no base")
@@ -645,7 +647,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	keys := readTermKeys(base, slot.plan.Digest, nonRev, inputs)
 	if slot.held {
 		for id := range r.termsByKey.All(keys[len(keys)-1]) {
-			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && slices.Equal(term.inputEqIDs, inputs) && term.nonRev == nonRev {
+			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && slices.Equal(term.inputEqIDs, inputs) && term.nonRev == nonRev && term.returnsAs(rec.Return) {
 				c.renewReadTermLocked(term, rec, target)
 				return term, 0, nil
 			}
@@ -713,6 +715,17 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	}
 	c.noteSavedReadTermLocked(term.id)
 	return term, evicted, nil
+}
+
+// returnsAs reports whether a call that the term answers is given its target as ret
+// says (ReadReturn).
+func (t *ReadTerm) returnsAs(ret ReadReturn) bool {
+	if t.rebuild == nil || !ret.Rebind {
+		return t.rebuild == nil && !ret.Rebind
+	}
+	own, ownErr := encodeReadReturn(t.rebuild)
+	other, err := encodeReadReturn(&ret)
+	return ownErr == nil && err == nil && bytes.Equal(own, other)
 }
 
 // renewReadTermLocked has the term of target stand for rec as well, a record of

@@ -567,7 +567,7 @@ var ErrGitUncommittedUnsupported = errors.New("client cannot pack git worktrees"
 //
 // A checkout that is not a git repository reports gitutil.ErrGitNoRepo.
 func (c *Client) GitCheckoutState(ctx context.Context, checkoutPath string) (string, error) {
-	dagql.MarkExternalRead(ctx)
+	dagql.MarkHostRead(ctx)
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return "", err
@@ -862,7 +862,7 @@ func (pack *GitUncommittedPack) Close() error {
 // report ErrGitUncommittedUnsupported so callers can retain the directory-sync
 // fallback.
 func (c *Client) PackGitUncommitted(ctx context.Context, checkoutPath, expectedHeadSHA string) (_ *GitUncommittedPack, rerr error) {
-	dagql.MarkExternalRead(ctx)
+	dagql.MarkHostRead(ctx)
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1265,7 +1265,7 @@ func (c *Client) ReadImage(
 	ctx context.Context,
 	name string,
 ) (*ImageReader, error) {
-	dagql.MarkExternalRead(ctx)
+	dagql.MarkHostRead(ctx)
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err

@@ -39,7 +39,7 @@ func (c *Client) CaptureGit(
 	policy *git.CaptureGitPolicy,
 	consume func(git.CaptureGitChunk_Kind, []byte) error,
 ) (*git.CaptureGitMetadata, error) {
-	dagql.MarkExternalRead(ctx)
+	dagql.MarkHostRead(ctx)
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err

@@ -79,14 +79,16 @@ func scopedResultFrame(frame *ResultCall) *ResultCall {
 // A call with a TTL is good for as long as its author said, whatever it read, and
 // one that is keyed to itself is no other call's. The key of a call that is keyed to
 // its session answers it nowhere else, so it names what was read of the outside, but
-// not which workspace was bound in the session, nor what is another at each call.
+// not which workspace was bound in the session, nor what is another at each call. Nor
+// does it name what the session exported to a host, unless the call is keyed to the
+// client whose host it is.
 func (req *CallRequest) keptToScope(reads worldReads) bool {
 	reads &^= readStandsAlone
 	switch {
 	case reads == 0 || req.TTL > 0 || req.keyedToItself():
 		return false
 	case req.SessionBound():
-		return reads&(readBinding|readPerCall) != 0
+		return reads&(readBinding|readPerCall) != 0 || reads&readHost != 0 && !req.keyedToClient()
 	default:
 		return true
 	}

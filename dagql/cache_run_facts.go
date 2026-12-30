@@ -29,6 +29,10 @@ type runFacts struct {
 	// alone is whether no other call is answered with the result (DeclineReuse,
 	// KeepToCaller).
 	alone atomic.Bool
+	// apart is whether the run answers its own call alone, so that no other joins it:
+	// once alone is set, or once the resolver of a run with no TTL made a read that has
+	// another answer for each call (releaseCalls).
+	apart atomic.Bool
 	// standsForCalls is whether the result is for the run's session only, once the
 	// resolver makes a call that is keyed to it (StandForCalls). The run clears it
 	// when the resolver returns: a call made after that is not the resolver's.
@@ -39,9 +43,10 @@ type runFacts struct {
 	externalReads, bindingReads atomic.Uint32
 	// releaseScopes releases the callers of other execution scopes that joined
 	// the run, once world has anything, releaseSessions those of other sessions,
-	// once bound is set, and releaseAll every caller, once alone is. Each runs at
-	// most once, and is set before the resolver runs, where the run has it.
-	releaseScopes, releaseSessions, releaseAll func()
+	// once bound is set, and releaseAll every caller, once alone is. releaseCalls does
+	// that too, once world has a read that has another answer for each call. Each runs
+	// at most once, and is set before the resolver runs, where the run has it.
+	releaseScopes, releaseSessions, releaseAll, releaseCalls func()
 }
 
 // runFactsKey carries the runFacts of the run whose resolver runs under a
@@ -81,10 +86,10 @@ func (f *runFacts) standAlone() {
 
 // observe notes what the resolver read of the world it runs in, which its call's
 // key does not name (executionScope). The callers of other scopes that joined the
-// run are released the first time, so a read is noted as it is made and not once
-// the resolver returns. A run that uses a result which stands alone does too. It
-// must not be called with the graph lock held. It returns the kinds of read that are
-// the run's first.
+// run are released the first time, and every caller when what was read has another
+// answer for each of them, so a read is noted as it is made and not once the resolver
+// returns. A run that uses a result which stands alone does too. It must not be called
+// with the graph lock held. It returns the kinds of read that are the run's first.
 func (f *runFacts) observe(reads worldReads) (first worldReads) {
 	if reads == 0 {
 		return 0
@@ -93,10 +98,14 @@ func (f *runFacts) observe(reads worldReads) (first worldReads) {
 		f.standAlone()
 	}
 	had := worldReads(f.world.Or(uint32(reads)))
-	if had == 0 && f.releaseScopes != nil {
+	first = reads &^ had
+	switch {
+	case first&readPerCall != 0 && f.releaseCalls != nil:
+		f.releaseCalls()
+	case had == 0 && f.releaseScopes != nil:
 		f.releaseScopes()
 	}
-	return reads &^ had
+	return first
 }
 
 // worldReads is what the resolver has read of its world so far.

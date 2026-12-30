@@ -784,3 +784,35 @@ func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Two calls that read the same and returned one entry are one record, which stands as
+// long as either does, only if a later call is given the entry in the same way.
+func TestARecordIsRenewedByOneThatReturnsTheSame(t *testing.T) {
+	t.Parallel()
+	h := newReadIndexTest(t)
+	target, plan := h.entry("result"), h.plan("commit")
+	index := func(expiresAt int64, ret ReadReturn) {
+		_, _, err := h.c.indexReadRecordLocked(ReadRecord{
+			BaseSelfDigest: digest.FromString("fn"), Plan: plan, AnswerEqIDs: h.classes("answer"), Return: ret, ExpiresAtUnix: expiresAt,
+		}, target, 1)
+		require.NoError(t, err)
+	}
+	rebind := func(binding string) ReadReturn { return ReadReturn{Rebind: true, Binding: []byte(binding)} }
+	index(100, ReadReturn{Reusable: true})
+	index(200, rebind("a"))
+	index(300, rebind("b"))
+	index(150, ReadReturn{Reusable: true})
+	index(250, rebind("a"))
+	index(50, rebind("b"))
+	got := map[string]int64{}
+	for _, term := range h.c.reads.terms {
+		as := "itself"
+		if term.rebuild != nil {
+			as = string(term.rebuild.Binding)
+		}
+		require.NotContains(t, got, as)
+		got[as] = term.expiresAtUnix
+	}
+	require.Equal(t, map[string]int64{"itself": 150, "a": 250, "b": 300}, got)
+	h.check()
+}

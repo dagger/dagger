@@ -534,7 +534,9 @@ names a class.
    value was replaced in place comes last then, and after a restart those behind the
    first go by number
 2. the others equal to the key, by number
-3. the results that the extra digests find, by number
+3. the result that the calls with the key are bound to for a time, if they are
+   (`takeBindingLocked`, see `cachebasics.md`)
+4. the results that the extra digests find, by number
 
 If the request is a simple pure key hit, on a result posted under the key:
 

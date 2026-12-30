@@ -44,6 +44,9 @@ const (
 	// client is at: what the run is given beside its inputs. The work that binds a
 	// workspace covers it (WithWorkspaceBound).
 	readBinding
+	// readHost goes with a read of a client of the session, such as of a file on its
+	// host, which the session itself can change: an export writes there.
+	readHost
 	// readUnverifiable goes with a read that no later call can make again to
 	// compare what it returned.
 	readUnverifiable
@@ -55,7 +58,7 @@ const (
 	readStandsAlone
 )
 
-var worldReadNames = []string{"external", "binding", "unverifiable", "per-call", "stands-alone"}
+var worldReadNames = []string{"external", "binding", "host", "unverifiable", "per-call", "stands-alone"}
 
 func (r worldReads) String() string {
 	var names []string
@@ -152,10 +155,21 @@ func (spec *FieldSpec) worldReads(req *CallRequest) worldReads {
 			reads |= readPerCall
 		}
 	}
+	if req.keyedToClient() {
+		reads |= readHost
+	}
 	if spec.keyedPerCall(req) {
 		reads |= readUnverifiable | readPerCall
 	}
 	return reads
+}
+
+// keyedToClient reports whether the request has a key of its client's
+// (PerClientInput): it reads what that client has.
+func (req *CallRequest) keyedToClient() bool {
+	return slices.ContainsFunc(req.ImplicitInputs, func(input *ResultCallArg) bool {
+		return input != nil && (input.Name == PerClientInput.Name || strings.HasPrefix(input.Name, requestedCacheInputPrefix))
+	})
 }
 
 // keyedPerCall reports whether the request, as the field's hooks left it, has a
@@ -416,6 +430,12 @@ func (s *sessionWorldReads) drop() {
 // does nothing for work that is no resolver's.
 func MarkExternalRead(ctx context.Context) {
 	markWorldRead(ctx, readExternal)
+}
+
+// MarkHostRead is MarkExternalRead for a read of what a client of the session has, as
+// a file on its host.
+func MarkHostRead(ctx context.Context) {
+	markWorldRead(ctx, readExternal|readHost)
 }
 
 // MarkUnverifiableRead is MarkExternalRead for a read that no later call can make

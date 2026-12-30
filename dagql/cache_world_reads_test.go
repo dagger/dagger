@@ -75,9 +75,11 @@ func newWorldReadsTest(t *testing.T) *worldReadsTest {
 		Func("branch", func(context.Context, *persistCodecRoot, worldReadsTestArgs) (String, error) {
 			s.noteRun("branch")
 			return "commit", nil
-		}).WithInput(PerCallWhen("live", PerClientInput)).World(WorldExternal),
+		}).WithInput(PerCallWhen("live", PerSessionInput)).World(WorldExternal),
 		field("missingBranch", func(context.Context) error { return errors.New("no such branch") }).
-			WithInput(PerClientInput).World(WorldExternal),
+			WithInput(PerSessionInput).World(WorldExternal),
+		// the same, as what is read depends on the client that asks
+		field("pinnedBranch", nil).WithInput(PerClientInput).World(WorldExternal),
 		field("uncachedConfig", nil).DoNotCache("read on every call").World(WorldExternal),
 		field("ownContent", nil).World(WorldExternal),
 		field("hostFile", nil).WithInput(PerClientInput).World(WorldUnverifiable),
@@ -184,7 +186,8 @@ func TestARunLearnsWhatItsCallsReadOfTheWorld(t *testing.T) {
 		{"the same, asked for a live answer", "branch", []NamedInput{{Name: "live", Value: Boolean(true)}}, fresh},
 		{"the same, not cached", "uncachedConfig", nil, readExternal | readUnverifiable},
 		{"the same, where its inputs decide what it returns", "ownContent", nil, 0},
-		{"a field that nothing can compare", "hostFile", nil, readExternal | readUnverifiable},
+		{"the same, where the client that asks matters", "pinnedBranch", nil, readExternal | readHost},
+		{"a field that nothing can compare", "hostFile", nil, readExternal | readUnverifiable | readHost},
 		{"a field with another answer each time", "time", nil, fresh},
 		{"a field that runs in every session, of what it calls", "everySession", nil, fresh},
 		{"a handle that the context gives", "handle", nil, readBinding},
@@ -302,7 +305,7 @@ func TestARunLeavesOutReadsThatSayNothingOfItsResult(t *testing.T) {
 		{"one that is kept to the run and was made from one that stands alone", field("keptOverAlone"), readStandsAlone},
 		{"a read that is made again with the call", func(ctx context.Context) error {
 			return s.sel(WithRepeatableReads(ctx), "hostFile")
-		}, readExternal},
+		}, readExternal | readHost},
 		{"a live one", func(ctx context.Context) error { return s.sel(WithRepeatableReads(ctx), "time") }, readExternal | readPerCall},
 		{"a read beside what is left out", func(ctx context.Context) error {
 			return errors.Join(without(field("time"))(ctx), s.sel(ctx, "branch"))
@@ -521,7 +524,7 @@ func TestARunThatReadsBackItsOwnWorkReadsNothingOfTheWorld(t *testing.T) {
 		function = CurrentRunContext(ctx)
 		return errors.Join(s.sel(ctx, "container"), catch(ctx, "missingFile"))
 	}))
-	assert.Equal(t, readExternal|readUnverifiable, s.readsOf("through a call", 0, func(ctx context.Context) error {
+	assert.Equal(t, readExternal|readUnverifiable|readHost, s.readsOf("through a call", 0, func(ctx context.Context) error {
 		function = CurrentRunContext(ctx)
 		return s.sel(ctx, "callee")
 	}))

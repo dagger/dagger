@@ -51,7 +51,7 @@ func TestACallRunsAgainForWhatItsCallsReadOfTheWorld(t *testing.T) {
 		"a URL whose checksum names the body, when it can't be had": {
 			read: func(ctx context.Context, e *transferTestEngine, origin *httpChecksumOrigin) (string, error) {
 				if _, err := httpSelect(e, ctx, origin.url, checksum); err != nil {
-					return "fallback", nil
+					return "fallback", nil //nolint:nilerr // the run makes do without
 				}
 				return "body", nil
 			},
@@ -61,7 +61,7 @@ func TestACallRunsAgainForWhatItsCallsReadOfTheWorld(t *testing.T) {
 		"a checksum that is none": {
 			read: func(ctx context.Context, e *transferTestEngine, origin *httpChecksumOrigin) (string, error) {
 				if _, err := httpSelect(e, ctx, origin.url, httpChecksumArg("not a digest")); err != nil {
-					return "fallback", nil
+					return "fallback", nil //nolint:nilerr // the run makes do without
 				}
 				return "body", nil
 			},
@@ -74,7 +74,7 @@ func TestACallRunsAgainForWhatItsCallsReadOfTheWorld(t *testing.T) {
 					Field: "git",
 					Args:  []dagql.NamedInput{{Name: "url", Value: dagql.String("127.0.0.1:1/owner/repo")}},
 				}); err != nil {
-					return "fallback", nil
+					return "fallback", nil //nolint:nilerr // the run makes do without
 				}
 				return "repository", nil
 			},

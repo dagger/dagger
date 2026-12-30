@@ -354,11 +354,14 @@ other calls return as well:
 - publication doesn't teach the entry the call's key, since the graph keeps no time
   for a key. The remote cache is told that the call declined reuse;
 - the call is bound to the entry until the call expires (`dagql/cache_call_bindings.go`).
-  The binding is a read record with no step to read again. It is found by the call's self
-  digest and the classes of its inputs, once a lookup finds nothing by the key or the
-  term, and is saved with the entry;
+  The binding is a read record with no step to read again, saved with the entry. A
+  lookup looks for it once the key finds no entry. It is by the key alone, so two calls
+  whose inputs are found to be equal later each keep what they returned;
 - the entry's retention edge lasts as long as the last of the calls that need it
   (`latestExpiryUnix`).
+
+A call with a TTL can also be answered with an entry that stands longer, as one that
+says itself what the content of its result is. It is bound to that entry in the same way.
 
 A read record has an expiry too, for the same reason: a call that another call's record
 answers stands as long as the first of the record and its target
@@ -418,6 +421,9 @@ ends when the run's resolver first reads something of its world
   one beside it, which the later callers of its own scope join;
 - callers of the run's own scope keep joining it.
 
+A read that has another answer for each call (`readPerCall`) ends more: the run releases
+every caller that joined it, those of its own scope too, and no later one joins it.
+
 A call with a TTL is the exception: its author says how long its result stands,
 whatever it read, so its run keeps every caller. A failure is no result. When a run
 that read something of its world fails, it releases the callers of other scopes that
@@ -436,6 +442,8 @@ What a resolver reads of its world is noted on the facts of its run, by kind
 - `readBinding`: the workspace that the context binds, or the client is at. Work
   that is given its workspace by a run, as a check's label gives it, covers the
   read for that run (`WithWorkspaceBound`);
+- `readHost`: goes with a read of what a client of the session has, as a file on its
+  host. The session itself can change it, by an export;
 - `readUnverifiable`: goes with a read that no later call can make again and
   compare;
 - `readPerCall`: a read with another answer for each call, as the time has;
@@ -555,8 +563,9 @@ What the run read decides which calls are kept to their scope:
 
 A TTL is its author's word on how long the result stands, so all but the last row give
 way to it. The key of a call that is keyed to its session already answers it nowhere
-else, so such a call is kept to its scope only for reading the binding, which its key
-doesn't name, or something with another answer for each call. An explicit
+else. So such a call is kept to its scope only for what that key doesn't name: the
+binding, a client's host, which an export in the session changes, or something with
+another answer for each call. An explicit
 `+cache="session"` is no word on that: a function that has it and calls one with
 `+cache="never"` runs at every call.
 

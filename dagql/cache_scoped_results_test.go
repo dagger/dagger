@@ -68,6 +68,21 @@ func newScopedTest(t *testing.T) *scopedTest {
 			MarkExternalRead(ctx)
 			return NewInt(s.branch.Load()), nil
 		}).WithInput(PerSessionInput).World(WorldByPolicy),
+		// a file on the client's host, which what the session exports there is a new read
+		// of, and a function that runs in every session and reads it
+		Func("hostFile", func(context.Context, *persistCodecRoot, struct{}) (Int, error) {
+			s.noteRun("hostFile")
+			return NewInt(s.branch.Load()), nil
+		}).WithInput(ImplicitInput{Name: PerClientInput.Name, Resolver: func(ctx context.Context, _ map[string]Input) (Input, error) {
+			world, _ := ctx.Value(cacheTestWorldKey{}).(string)
+			return NewString("client:" + world), nil
+		}}).World(WorldExternal),
+		Func("everySessionHost", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (Int, error) {
+			s.noteRun("everySessionHost")
+			var out Int
+			err := s.srv.Select(ctx, s.srv.Root(), &out, Selector{Field: "hostFile"})
+			return out, err
+		}).WithInput(PerSessionInput).World(WorldByPolicy),
 		FuncWithDynamicInputs("buildDaily", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (Int, error) {
 			s.noteRun("buildDaily")
 			return head(ctx, false)
@@ -254,6 +269,15 @@ func TestACallKeyedToItsSessionRunsAgainForALiveRead(t *testing.T) {
 	require.Equal(t, "7", at(7, "a", "two", "everySessionBound"))
 	require.Equal(t, "6", at(8, "a", "one", "everySessionBound"))
 	require.Equal(t, "7", at(8, "a", "two", "everySessionBound"))
+
+	// What the session exports to a host is seen by a function that read files there.
+	require.Equal(t, "9", at(9, "a", "one", "everySessionHost"))
+	require.Equal(t, "9", at(10, "a", "one", "everySessionHost"))
+	require.Equal(t, "10", at(10, "a", "one exports=1", "everySessionHost"))
+	require.Equal(t, 2, s.runs("everySessionHost"))
+	require.Equal(t, 2, s.runs("hostFile"))
+	require.Equal(t, "10", s.value(s.in("a", "one exports=1"), "hostFile"), "the key of the read itself names the client")
+	require.Equal(t, 2, s.runs("hostFile"))
 }
 
 // A call with a TTL has its result for that long, whatever it read.

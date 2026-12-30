@@ -2091,6 +2091,145 @@ func TestACallAnsweredByARecordExpiresWithIt(t *testing.T) {
 	require.Equal(t, expiry, second.cacheSharedResult().expiresAtUnix)
 }
 
+// addFunctions installs functions of a module on the commits of the world. Each reads
+// what run reads, reports into the world's evidence, and returns its value with the
+// number of times that a function of the world ran.
+func (w *serveWorld) addFunctions(functions map[string]func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error)) {
+	type tagged struct{ Tag string }
+	fields := make(Fields[*cacheTestObject], 0, len(functions))
+	for name, run := range functions {
+		field := NodeFuncWithDynamicInputs(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			runs := int(w.fns.Add(1))
+			v, err := run(ctx, self)
+			return NewInt(runs*1000 + v), err
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.CacheEvidence, req.CacheReported = w.evidence, w.evidence != nil
+			return nil
+		})
+		field.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString(name)}
+		fields = append(fields, field)
+	}
+	fields.Install(w.srv)
+}
+
+// selectInt is the value of a field of the object, called with the tag t if tagged.
+func (w *serveWorld) selectInt(ctx context.Context, obj AnyObjectResult, field string) (int, error) {
+	res, err := obj.Select(ctx, w.srv, Selector{Field: field, Args: []NamedInput{{Name: "tag", Value: NewString("t")}}})
+	if err != nil {
+		return 0, err
+	}
+	return int(res.Unwrap().(Int)), nil
+}
+
+// A call that a record answers stands no longer than what the plan's steps returned as
+// they were made for it. They can stand for less time there than where the record was
+// made, though they returned the same.
+func TestACallAnsweredByARecordExpiresWithTheStepsMadeForIt(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.addFunctions(map[string]func(context.Context, ObjectResult[*cacheTestObject]) (int, error){
+		"overGoodFor": func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			return w.selectInt(ctx, self, "goodFor")
+		},
+	})
+	goodFor := NodeFunc("goodFor", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{ Tag string }) (Int, error) {
+		seconds, err := w.readInt(ctx, self, "seconds")
+		ExpireBy(ctx, time.Now().Unix()+int64(seconds))
+		return NewInt(7), err
+	})
+	goodFor.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString("goodFor")}
+	Fields[*cacheTestObject]{goodFor}.Install(w.srv)
+	w.set(1, map[string]int{"seconds": 3600})
+	w.set(2, map[string]int{"seconds": 60})
+
+	first, _ := w.value(1, "overGoodFor", "t")
+	w.value(2, "goodFor", "t")
+	second, res := w.value(2, "overGoodFor", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	w.c.egraphMu.RLock()
+	defer w.c.egraphMu.RUnlock()
+	left := res.cacheSharedResult().expiresAtUnix - time.Now().Unix()
+	require.True(t, left > 0 && left <= 60, "%d seconds left", left)
+}
+
+// A function that calls another has no record if that one read what no later call can
+// compare, though a plan could make the call again: the call answers no other session,
+// and would be answered by nothing that was compared.
+func TestACallThatReadWhatNothingComparesIsNoStep(t *testing.T) {
+	t.Parallel()
+	for name, mark := range map[string]func(context.Context){"unverifiable": MarkUnverifiableRead, "live": MarkLiveRead} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			w.set(1, map[string]int{"a": 5})
+			w.set(2, map[string]int{"a": 5})
+			w.addFunctions(map[string]func(context.Context, ObjectResult[*cacheTestObject]) (int, error){
+				"unsure": func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+					mark(ctx)
+					return w.readInt(ctx, self, "a")
+				},
+				"overUnsure": func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+					n, err := w.selectInt(ctx, self, "unsure")
+					return n % 1000, err
+				},
+			})
+			w.evidence = NewCacheDecision()
+			w.value(1, "overUnsure", "t")
+			require.Equal(t, ReadUnrecordedWorldRead, w.evidence.ReadUnrecorded)
+			require.Empty(t, w.c.reads.terms)
+			_, res := w.value(2, "overUnsure", "t")
+			require.False(t, res.HitCache())
+		})
+	}
+}
+
+// The record of a call is its entry's own when the call made the entry's value, whether
+// or not the call's key finds the entry: it is sent with the entry.
+func TestTheRecordOfACallIsOfTheEntryItMade(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	for field, want := range map[string]int{
+		"fn":              1,
+		"viaWorkspace":    1, // read its session's workspace, so its key finds nothing
+		"declinesForeign": 0, // returns an entry that another call made
+	} {
+		res, err := w.call(1, field, "t")
+		require.NoError(t, err)
+		w.c.egraphMu.RLock()
+		require.Len(t, w.c.captureOwnReadsLocked(res.cacheSharedResult().id, time.Now().Unix()), want, field)
+		w.c.egraphMu.RUnlock()
+	}
+}
+
+// The target of a record is claimed only while the record is there: the entry can have
+// another value by then, which the calls that read as the record says never returned.
+func TestTheTargetOfARecordThatIsGoneIsNotClaimed(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	res, err := w.call(1, "build", "t")
+	require.NoError(t, err)
+	target := res.cacheSharedResult()
+
+	w.c.egraphMu.Lock()
+	defer w.c.egraphMu.Unlock()
+	require.Len(t, w.c.reads.terms, 1)
+	for _, term := range w.c.reads.terms {
+		claim, now := readClaim{term: term.id, target: term.targetID}, time.Now().Unix()
+		term.expiresAtUnix = now + 60
+		claimed, expiresAt := w.c.claimableLocked(claim, now)
+		require.Same(t, target, claimed)
+		require.Equal(t, now+60, expiresAt, "as the record stands now")
+		claimed, _ = w.c.claimableLocked(claim, now+60)
+		require.Nil(t, claimed)
+		w.c.removeReadTermsOfResultLocked(target.id)
+		claimed, _ = w.c.claimableLocked(claim, now)
+		require.Nil(t, claimed)
+	}
+}
+
 // A call asked to be answered from the cache alone is answered by what the
 // cache holds, or fails with a miss, and nothing runs for it: a call of a
 // field that is not cached never is.

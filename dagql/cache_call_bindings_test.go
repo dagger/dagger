@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -324,8 +326,8 @@ func TestAResultOfAScopeExpiresInIt(t *testing.T) {
 			t.Parallel()
 			e := newExpiryTest(t)
 			runs := 0
-			call := func(session string) AnyResult {
-				return e.must(e.call(e.in(session), "scoped", 0, func(ctx context.Context) (AnyResult, error) {
+			call := func(session string) {
+				e.must(e.call(e.in(session), "scoped", 0, func(ctx context.Context) (AnyResult, error) {
 					runs++
 					MarkExternalRead(ctx)
 					_, err := e.call(ctx, "timed", 1000, nil)
@@ -351,4 +353,90 @@ func TestAResultOfAScopeExpiresInIt(t *testing.T) {
 			require.Equal(t, 3, runs)
 		})
 	}
+}
+
+// Calls over inputs that turn out to be equal each keep the entry that they returned,
+// and until when, as calls that no TTL limits do (TestCacheRunReturningAnEntryIsIndexed).
+// So they do after a restart.
+func TestCallsOverInputsFoundEqualKeepTheirOwnEntries(t *testing.T) {
+	t.Parallel()
+	e := newExpiryTest(t)
+	made := func(field string) AnyResult { return e.must(e.call(e.in("a"), field, 0, nil)) }
+	// passed is a call over the input that returns the entry where it runs.
+	passed := func(over AnyResult, ttl int64, entry AnyResult) (AnyResult, error) {
+		return e.call(e.in("a"), "passed", ttl, func(context.Context) (AnyResult, error) {
+			if entry == nil {
+				return nil, errors.New("the call ran")
+			}
+			return entry, nil
+		}, func(req *CallRequest) {
+			req.ResultCall.Receiver = &ResultCallRef{ResultID: uint64(over.cacheSharedResult().id)}
+		})
+	}
+	x, y, a, b := made("x"), made("y"), made("a"), made("b")
+	e.must(passed(x, 1000, a))
+	e.must(passed(y, 2000, b))
+	for _, input := range []AnyResult{x, y} {
+		require.NoError(t, e.c.TeachContentDigest(e.ctx, input, digest.FromString("equal inputs")))
+	}
+	check := func() {
+		t.Helper()
+		e.at(999)
+		require.Equal(t, String("a"), e.must(passed(x, 1000, nil)).Unwrap())
+		require.Equal(t, String("b"), e.must(passed(y, 2000, nil)).Unwrap())
+		e.at(1000)
+		_, err := passed(x, 1000, nil)
+		require.ErrorContains(t, err, "the call ran", "the answer of the other call is not its own")
+		require.Equal(t, String("b"), e.must(passed(y, 2000, nil)).Unwrap())
+	}
+	check()
+	e.at(0)
+	require.NoError(t, e.c.ReleaseSession(e.ctx, "a"))
+	require.NoError(t, e.c.Close(e.ctx))
+	e.open()
+	check()
+}
+
+// A call with a TTL that is answered with an entry which stands for longer, because it
+// says itself what its result is, is answered with it for as long as its TTL says, and
+// leaves the entry as good as it was.
+func TestACallWithATTLIsBoundToAnEntryThatOutlivesIt(t *testing.T) {
+	t.Parallel()
+	e := newExpiryTest(t)
+	content := digest.FromString("the content")
+	shared := func(ctx context.Context) (AnyResult, error) {
+		return e.call(ctx, "shared", 0, func(ctx context.Context) (AnyResult, error) {
+			res, err := NewResultForCurrentCall(ctx, String("shared"))
+			if err != nil {
+				return nil, err
+			}
+			return res.WithContentDigest(ctx, content)
+		})
+	}
+	alias := func(ctx context.Context, fn expiryResolver) (AnyResult, error) {
+		return e.call(ctx, "alias", 3600, fn, func(req *CallRequest) {
+			req.ResultCall.ExtraDigests = []call.ExtraDigest{{Digest: content, Label: call.ExtraDigestLabelContent}}
+		})
+	}
+	never := func(context.Context) (AnyResult, error) { return nil, errors.New("the call ran") }
+
+	entry := e.must(shared(e.in("a"))).cacheSharedResult()
+	for _, at := range []int64{0, 1, 3599} {
+		e.at(at)
+		require.Same(t, entry, e.must(alias(e.in("a"), never)).cacheSharedResult())
+	}
+	made := e.must(e.call(e.in("a"), "over", 0, func(ctx context.Context) (AnyResult, error) {
+		_, err := alias(ctx, never)
+		return nil, err
+	}))
+	require.Equal(t, int64(3600), e.expiresAt(made))
+	require.Zero(t, e.expiresAt(Result[Typed]{shared: entry}))
+
+	e.at(3600)
+	_, err := alias(e.in("b"), never)
+	require.ErrorContains(t, err, "the call ran")
+	require.Same(t, entry, e.must(alias(e.in("b"), shared)).cacheSharedResult())
+	e.at(7199)
+	require.Same(t, entry, e.must(alias(e.in("c"), never)).cacheSharedResult())
+	require.Zero(t, e.expiresAt(Result[Typed]{shared: entry}))
 }

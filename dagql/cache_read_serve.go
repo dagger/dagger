@@ -212,7 +212,8 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 			planCtx = rc.call.Context(ctx)
 		}
 		oc.readPlansChecked++
-		// Only the plan that answers the call says what the call read of the world.
+		// Only the plan that answers the call says what the call read of the world, and
+		// how long what its steps returned stands.
 		var world runFacts
 		answers, results, ok := c.replayReadPlan(planCtx, sessionID, rc, slot.plan, &world, &oc.readStepsChecked, &oc.readStepsByManifest)
 		if !ok {
@@ -223,6 +224,7 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 			continue
 		}
 		oc.facts.observe(world.worldReads())
+		oc.facts.callsExpireAt.lower(world.callsExpireAt.at.Load())
 		oc.readHit = true
 		oc.readServed = served
 		return served.val, true
@@ -575,7 +577,7 @@ func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID st
 	slices.SortFunc(terms, func(a, b *ReadTerm) int { return cmp.Compare(b.id, a.id) })
 	claims := make([]readClaim, len(terms))
 	for i, term := range terms {
-		claims[i] = readClaim{target: term.targetID, rebuild: term.rebuild, expiresAtUnix: term.expiresAtUnix}
+		claims[i] = readClaim{term: term.id, target: term.targetID, rebuild: term.rebuild}
 	}
 	hold.Unlock()
 
@@ -596,9 +598,23 @@ func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID st
 
 // readClaim is what a term answers a call with, copied under the graph lock.
 type readClaim struct {
-	target        sharedResultID
-	rebuild       *ReadReturn
-	expiresAtUnix int64
+	term    readTermID
+	target  sharedResultID
+	rebuild *ReadReturn
+}
+
+// claimableLocked is the target of the claim and when the term expires, or nil if the
+// term is gone or has expired since the claim was copied. The number of a target can be
+// another value's by then (replaceResultValueInPlaceLocked), whose terms are its own.
+// Requires egraphMu.
+func (c *Cache) claimableLocked(claim readClaim, nowUnix int64) (*sharedResult, int64) {
+	term := c.reads.terms[claim.term]
+	if term == nil || expiredAt(term.expiresAtUnix, nowUnix) {
+		return nil, 0
+	}
+	// what a lookup passes by is not an answer: not an entry the session may
+	// not use, nor one with a part that no source can supply
+	return c.servableCandidateLocked(claim.target, nowUnix, nil), term.expiresAtUnix
 }
 
 // claimReadTarget gives the call the target of a term, as claimReadTerm does,
@@ -606,10 +622,8 @@ type readClaim struct {
 func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, claim readClaim, results []AnyResult) (*readServed, bool) {
 	hold := c.lookupReadLockGraph(ctx)
 	now, nowUnix := time.Now(), c.clockNow().Unix()
-	// what a lookup passes by is not an answer: not an entry the session may
-	// not use, nor one with a part that no source can supply
-	candidate := c.servableCandidateLocked(claim.target, nowUnix, nil)
-	if expiredAt(claim.expiresAtUnix, nowUnix) || candidate == nil || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
+	candidate, termExpiresAtUnix := c.claimableLocked(claim, nowUnix)
+	if candidate == nil || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
 		hold.Unlock()
 		return nil, false
 	}
@@ -619,7 +633,7 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 		slog.Debug("a read term's target is not claimed", "field", rc.field, "err", err)
 		return nil, false
 	}
-	expiresAtUnix := mergeSharedResultExpiryUnix(claim.expiresAtUnix, target.expiresAtUnix)
+	expiresAtUnix := mergeSharedResultExpiryUnix(termExpiresAtUnix, target.expiresAtUnix)
 	persistDeclined, origin := target.persistDeclined, hitOriginOf(target)
 	hold.Unlock()
 

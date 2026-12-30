@@ -489,3 +489,67 @@ func TestWaitGraphBreaksACycleAtAJoinOfAnotherWorld(t *testing.T) {
 	assert.Equal(t, sharedReleaseCycle, fw.excludedBy)
 	assert.Equal(t, uint64(0), g.cache.SharedCallStats().CycleRefusals, "the count is of joins across sessions")
 }
+
+// A call that reads what has another answer for each call answers no call that was
+// made beside it: one that waited for its result makes the call itself as soon as the
+// read is made, and so does one that comes later. A TTL is its author's word that they
+// may share it.
+func TestCacheLiveReadIsForItsOwnCallAlone(t *testing.T) {
+	t.Parallel()
+	for name, ttl := range map[string]int64{"no TTL": 0, "a TTL": 3600} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newCacheTestShare(t, "xlive")
+			request := func() *CallRequest {
+				req := f.request("a")
+				req.TTL = ttl
+				return req
+			}
+			beside := func(v int) <-chan cacheTestCallOutcome {
+				req := request()
+				if ttl != 0 {
+					return f.call(f.ctx("a"), "a", req, f.mustNotRun)
+				}
+				return f.call(f.ctx("a"), "a", req, func(ctx context.Context) (AnyResult, error) {
+					MarkLiveRead(ctx)
+					return f.value(req, v), nil
+				})
+			}
+			before, after := newCacheTestGate(t), newCacheTestGate(t)
+			req := request()
+			first := f.call(f.ctx("a"), "a", req, func(ctx context.Context) (AnyResult, error) {
+				before.once.Do(func() { close(before.started) })
+				<-before.proceed
+				MarkLiveRead(ctx)
+				after.once.Do(func() { close(after.started) })
+				<-after.proceed
+				return f.value(req, 1), nil
+			})
+			before.awaitStarted(t)
+			joined := beside(2)
+			require.Eventually(t, func() bool { return f.waitersOf("a") == 2 }, 5*time.Second, time.Millisecond, "the second call joined the first")
+			before.release()
+			after.awaitStarted(t)
+			later := beside(3)
+
+			want := []int{1, 1, 1}
+			if ttl == 0 {
+				want = []int{1, 2, 3}
+			} else {
+				require.Eventually(t, func() bool { return f.waitersOf("a") == 3 }, 5*time.Second, time.Millisecond, "the third call joined the first")
+				after.release()
+			}
+			// With no TTL the first is still at its gate as the others end.
+			for i, done := range []<-chan cacheTestCallOutcome{joined, later} {
+				got := f.receive(done, "a call beside the first")
+				require.NoError(t, got.err)
+				require.Equal(t, want[i+1], cacheTestShareInt(t, got.res))
+			}
+			after.release()
+			got := f.receive(first, "the first call")
+			require.NoError(t, got.err)
+			require.Equal(t, want[0], cacheTestShareInt(t, got.res))
+			f.releaseSessions("a")
+		})
+	}
+}

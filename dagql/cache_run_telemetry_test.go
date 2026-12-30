@@ -502,7 +502,7 @@ func TestCacheRunTelemetryIsNotFollowedByAWaiterThatTheRunLeftAlready(t *testing
 		followed bool
 	}{
 		{"excluded", func(_ *ongoingCall, fw *foreignWaiter) { fw.excludedBy = "borrowed" }, false},
-		{"reuse declined", func(oc *ongoingCall, _ *foreignWaiter) { oc.facts.alone.Store(true) }, false},
+		{"reuse declined", func(oc *ongoingCall, _ *foreignWaiter) { oc.facts.apart.Store(true) }, false},
 		{"neither", func(*ongoingCall, *foreignWaiter) {}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
