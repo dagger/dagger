@@ -239,6 +239,28 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 		require.Equal(t, said[1], said[3], "nothing was exported between the two")
 	})
 
+	// It also writes to the directory that a module was loaded from by its path, where the
+	// function finds the module that it serves.
+	t.Run("a module of its own tree after an export of the session", func(ctx context.Context, t *testctx.T) {
+		fixture := func(name string) *core.Directory {
+			return core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", name))
+		}
+		out, err := committed.
+			WithDirectory("probe", fixture("module-read-reuse-local")).
+			WithNewFile("probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
+			WithDirectory("probe/sibling", fixture("module-read-reuse-dep")).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "the probe"}).
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"dagger", "-m", "./probe", "-c", "serve-sibling; .echo; serve-sibling; .echo; current-workspace | with-new-file probe/sibling/edited.go 'package main' | export; .echo; serve-sibling"}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		runs := strings.Fields(out)
+		require.Len(t, runs, 3, out)
+		require.Equal(t, runs[0], runs[1], "nothing was exported between the two")
+		require.NotEqual(t, runs[0], runs[2], "the module that the function serves was edited")
+	})
+
 	// The key of the function is the same whatever the lock of the workspace pins. The
 	// function is answered with what it found under each lock, and not by its key.
 	t.Run("the image that its workspace pins", func(ctx context.Context, t *testctx.T) {
