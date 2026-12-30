@@ -198,7 +198,10 @@ func readRecipeArg(field string) ReadStepArg {
 	}}}
 }
 
-var readLockStep = ReadStep{Kind: ReadStepWorkspaceLock, Frontier: true}
+var (
+	readLockStep   = ReadStep{Kind: ReadStepWorkspaceLock, Frontier: true}
+	readLookupStep = ReadStep{Kind: ReadStepWorkspaceLock, Field: `["oci-sha",["docker.io/library/alpine:3"]]`, Frontier: true}
+)
 
 // Read records are back after a restart, as the calls they answer find them:
 // by the classes of their answers, under the number they were saved under,
@@ -212,7 +215,7 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 		readFileStep(ReadStepRef{Kind: ReadRefSlot}, "notes/a.md", readRecipeArg("recipe")),
 		readFileStep(ReadStepRef{Kind: ReadRefStep, Index: 0}, "notes/b.md"),
 	)
-	lock := h.plan(readLockStep)
+	lock := h.plan(readLockStep, readLookupStep)
 	rebuild := ReadReturn{
 		Reusable: true,
 		Rebind:   true,
@@ -234,7 +237,7 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 	})
 	foreignTerm := h.index("fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-c"}, foreign, 300)
 	until := time.Now().Add(time.Hour).Unix()
-	lockTerm := h.index("fn-lock", lock, nil, []string{"lock-1"}, locked, 200, func(rec *ReadRecord) { rec.ExpiresAtUnix = until })
+	lockTerm := h.index("fn-lock", lock, nil, []string{"lock-1", "pin-1"}, locked, 200, func(rec *ReadRecord) { rec.ExpiresAtUnix = until })
 	// the base used the plan last at 300, whichever term it was
 	require.EqualValues(t, 300, ownTerm.slot.lastUsedAtUnixNano.Load())
 	require.Same(t, ownTerm.slot, foreignTerm.slot)
@@ -253,7 +256,7 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 	}{
 		{ownTerm, "fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-b"}, 300, true, true, 0},
 		{foreignTerm, "fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-c"}, 300, false, false, 0},
-		{lockTerm, "fn-lock", lock, nil, []string{"lock-1"}, 200, false, false, until},
+		{lockTerm, "fn-lock", lock, nil, []string{"lock-1", "pin-1"}, 200, false, false, until},
 	} {
 		found := h.find(want.base, want.plan, want.nonRev, want.answers)
 		require.Len(t, found, 1, "the call that read %v is answered by its record", want.answers)

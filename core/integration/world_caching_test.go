@@ -95,17 +95,22 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 	c := connect(ctx, t)
 	mod := worldModule(t, c)
 
-	// call calls the function in a session of its own, and returns what it read and
-	// which run read it.
-	call := func(ctx context.Context, t *testctx.T, ctr *core.Container, function ...string) (read, run string) {
+	// callIn calls the function in a session of its own, and returns what it read, which
+	// run read it, and the container as the session left it.
+	callIn := func(ctx context.Context, t *testctx.T, ctr *core.Container, function ...string) (read, run string, _ *core.Container) {
 		t.Helper()
-		out, err := ctr.
+		ctr = ctr.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec(append([]string{"dagger", "call"}, function...), core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
-			Stdout(ctx)
+			WithExec(append([]string{"dagger", "call"}, function...), core.ContainerWithExecOpts{DaggerInDaggerNewSession: true})
+		out, err := ctr.Stdout(ctx)
 		require.NoError(t, err)
 		read, run, ok := strings.Cut(strings.TrimSpace(out), " ")
 		require.True(t, ok, out)
+		return read, run, ctr
+	}
+	call := func(ctx context.Context, t *testctx.T, ctr *core.Container, function ...string) (read, run string) {
+		t.Helper()
+		read, run, _ = callIn(ctx, t, ctr, function...)
 		return read, run
 	}
 
@@ -146,6 +151,19 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 			runs[release] = run
 		}
 		require.NotEqual(t, runs["3.19"], runs["3.20"])
+
+		// A lock that pins nothing for the image finds neither of them: the function looks
+		// the image up, and the lock pins what it found.
+		_, run, after := callIn(ctx, t, mod, "release", "--image", "alpine:latest")
+		require.NotContains(t, []string{runs["3.19"], runs["3.20"]}, run)
+		lock, err := after.File("dagger.lock").Contents(ctx)
+		require.NoError(t, err)
+		require.Contains(t, lock, `"oci-sha",["docker.io/library/alpine:latest"]`)
+		// That one answers where the lock has the pin, and where it still has none.
+		for name, ctr := range map[string]*core.Container{"with the pin": after, "without it": mod} {
+			_, again := call(ctx, t, ctr, "release", "--image", "alpine:latest")
+			require.Equal(t, run, again, name)
+		}
 	})
 
 	t.Run("the commit of its workspace", func(ctx context.Context, t *testctx.T) {

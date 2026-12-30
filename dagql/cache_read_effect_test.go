@@ -225,7 +225,7 @@ func TestAClientEffectInsideAResolverMarksTheCallThatMadeIt(t *testing.T) {
 			return cacheTestIntResult(req.ResultCall, 0), nil
 		})
 		require.NoError(t, err)
-		require.Equal(t, declared, marks.load()&readMarkAmbientRevision != 0, "declared: %v", declared)
+		require.Equal(t, declared, marks.load().bits&readMarkAmbientRevision != 0, "declared: %v", declared)
 	}
 }
 

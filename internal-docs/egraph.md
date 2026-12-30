@@ -852,24 +852,38 @@ collector only decides whether they leave the function a record
   so the call that ran the resolver and every call that joined it have it).
   The resolver of any other cached call sets none: its key must hold what it
   read.
-- The workspace lock a call looked something up in (a container's tag, a Git
-  ref, a vanity URL) is what a plan checks by a step of its own, and no pin
-  (`MarkWorkspaceLockRead`). The commit decides the lock of a Git workspace,
-  so the function keeps the one step that reads it (`ReadStepWorkspaceLock`)
-  however many lookups it made, with the identity of the lock as its answer:
-  the hook tells it as the commit gives it (`ReadPlanCall.WorkspaceLockIdentity`),
-  from the workspace's sparse tree for a Git workspace. Two commits that give
-  the same lock answer the same, so a function that read it is answered at
-  another commit with the same lock and runs at one whose lock differs, even
-  where the lookups it made would return the same. The lock of a workspace on a
-  client's disk is identified by all that it pins as the session holds it
-  (`hostWorkspaceLockIdentity`). A lookup that it doesn't pin yet adds its pin, so
-  the answer is the lock's after the function's last lookup, with which a later
-  session starts. A lock the hook cannot tell apart marks the read as uncheckable;
-  a hook that gives no way to tell it pins like a read of the commit. The mark is
-  kept on the result of a call keyed to its session as the pin is, so a function
-  that finds a lookup that the session already made has read the lock too. A
-  declaration of a field (`readsCovered`) covers none of it. It is also a read of the
+- What a call looks up that the lock of the client's workspace can pin (a container's
+  tag, a Git ref, a vanity URL) is what a plan checks by a step of its own, and no pin
+  (`dagql/cache_lock_lookups.go`). The function keeps one step for each lookup
+  (`ReadStepWorkspaceLock`), which names it, and the answer is what the lookup returned
+  (`MarkWorkspaceLookup`). A function is answered under another lock too, then, where
+  each of its lookups finds what it did, whatever else the lock pins.
+- A lookup that the lock doesn't pin is made, and the lock pins what it returns if it is
+  a file that the client has. So a function that made one has two records of one plan:
+
+  | The lock of a later call | `from("alpine")`, which the lock pinned to A | `from("alpine")`, which looked up A |
+  |---|---|---|
+  | pins A | answered | answered |
+  | pins B | runs | runs |
+  | pins nothing for it | runs, and looks it up | answered |
+
+  The last row is why it has two: a function that is cached doesn't look a tag up again to
+  see whether it moved. Whether the lock pinned a lookup is taken from the lock as the
+  session read it (`workspace.Lock.PinnedWhenRead`), so a function that finds the pin that
+  another one of its session added has the two records as well.
+- A call that takes the whole lock, as one whose key has the digest of it does, gives the
+  function one step that names no lookup (`MarkWorkspaceLockRead`). Its answer is the
+  identity of the lock as the session read it, as the hook tells it
+  (`ReadPlanCall.WorkspaceLockIdentity`): from the workspace's sparse tree for a Git
+  workspace, and by the digest of what it pins for one on a client's disk. A function whose
+  module's entrypoint declares a runtime has it, and runs where the lock differs at all.
+- A lock the hook cannot tell apart marks the read as uncheckable;
+  a hook that gives no way to tell it pins like a read of the commit. What a call keyed to
+  its session read of the lock is kept with the session (`sessionReads`), so a function
+  that finds a lookup that the session already made has made it too. It isn't kept on the
+  call's result, which a session with another lock can be answered with. A
+  declaration of a field (`readsCovered`) covers none of it, but a step that a plan makes
+  again covers its own. A lookup is also a read of the
   world (`readLock`), so the call's key answers for the session only
   ([A result that its call's key does not name](cachebasics.md#a-result-that-its-calls-key-does-not-name)):
   a call whose workspace has another lock asks the records.
@@ -1055,10 +1069,11 @@ The graph lock is taken for that brief look, and never while a step runs.
   When a step fails, no other plan of the call is made again: the answers before it are
   why the function would make that call next, and it would fail there too. So is none
   once the plans have made 256 of these steps.
-- The step that reads the workspace lock has no call to make: the plan asks the
-  hook which lock the commit gives, and the answer is compared as any other. A
-  step that reads the lock when it is made again is no read the plan did not
-  compare where the plan has that step, and fails the plan where it has none.
+- A step that reads the workspace lock has no call to make: the plan asks the
+  hook what the lock pins for the lookup (`ReadPlanCall.WorkspaceLockPin`), or which lock it
+  is, and the answer is compared as any other. A lookup that another
+  step makes when it is made again is no read the plan did not
+  compare where the plan has the step for it, and fails the plan where it has none.
 - Each step is asked for with `Selector.ReadVerifyManifest`, which has an effect
   only on a step whose call names its result by a manifest digest (see
   [Naming A Read By The Files It Selects](#naming-a-read-by-the-files-it-selects)).

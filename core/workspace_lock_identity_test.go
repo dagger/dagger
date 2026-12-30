@@ -61,37 +61,66 @@ func TestAWorkspaceTellsItsLockApartByWhatHoldsIt(t *testing.T) {
 	})
 }
 
-// The lock of a workspace on a client's disk is identified by all that it pins as the
-// session holds it: a lookup that the session pins changes it, and a session that
-// starts with the same pins has the same.
-func TestAHostsLockIsIdentifiedByWhatItPins(t *testing.T) {
+// The lock of a workspace on a client's disk is identified by what it pins, and by none
+// of the lookups that the session has added since it read it.
+func TestAHostsLockIsIdentifiedByWhatItPinned(t *testing.T) {
 	t.Parallel()
-	const tag, other = "docker.io/library/alpine:3", "docker.io/library/debian:12"
-	identity := func(lock *workspacepkg.Lock, writable bool) string {
+	identity := func(lock *workspacepkg.Lock) string {
 		t.Helper()
-		server := &mockServer{workspaceLock: lock, lockWritable: writable}
-		ctx := ContextWithQuery(t.Context(), &Query{Server: hostLockServer{mockServer: server}})
-		id, err := clientWorkspaceLockIdentity(ctx)
+		id, err := clientWorkspaceLockIdentity(hostLockContext(t, lock))
 		require.NoError(t, err)
 		require.NotEmpty(t, id)
 		return id
 	}
-	pin := func(lock *workspacepkg.Lock, ref, value string) *workspacepkg.Lock {
+	lockOf := func(ref, value string) *workspacepkg.Lock {
 		t.Helper()
+		lock := workspacepkg.NewLock()
 		require.NoError(t, lock.SetLookup(workspacepkg.CoreLockNamespace, workspacepkg.LockOperationOCISHA, []any{ref}, value))
 		return lock
 	}
+	pinned := identity(lockOf("alpine:3", "sha256:a"))
+	require.Equal(t, pinned, identity(lockOf("alpine:3", "sha256:a")), "a later session that reads the same pins")
+	for _, other := range []*workspacepkg.Lock{nil, workspacepkg.NewLock(), lockOf("alpine:3", "sha256:b"), lockOf("debian:12", "sha256:a")} {
+		require.NotEqual(t, pinned, identity(other))
+	}
+}
 
-	session := workspacepkg.NewLock()
-	empty := identity(session, true)
-	require.NotEqual(t, workspaceLockNone, empty, "a lookup writes to a lock that pins nothing yet")
-	pin(session, tag, "sha256:a")
-	pinned := identity(session, true)
-	require.NotEqual(t, empty, pinned)
-	require.Equal(t, pinned, identity(pin(workspacepkg.NewLock(), tag, "sha256:a"), true), "a later session that reads the same pins")
-	require.NotEqual(t, pinned, identity(pin(workspacepkg.NewLock(), tag, "sha256:b"), true))
-	require.NotEqual(t, pinned, identity(pin(session, other, "sha256:a"), true))
-	require.Equal(t, workspaceLockNone, identity(nil, false), "a workspace that keeps no lock")
+// What a lookup is noted by finds its pin in the lock of a later call, whichever way its
+// Git remote is written, and nothing where the lock has none.
+func TestALookupIsFoundAgainByTheNameItWasNotedBy(t *testing.T) {
+	t.Parallel()
+	options := workspacepkg.LookupInputs([]any{"registry:5000/app:1"}, workspacepkg.LookupOption{Name: "insecureSkipTLSVerify", Value: true})
+	for _, tc := range []struct {
+		operation         string
+		inputs, elsewhere []any
+	}{
+		{workspacepkg.LockOperationOCISHA, options, options},
+		{workspacepkg.LockOperationGitSHA, []any{"https://github.com/dagger/dagger.git", "main"}, []any{"git@github.com:dagger/dagger", "main"}},
+		{workspacepkg.LockOperationVanityURL, []any{"https://dagger.io/go"}, []any{"https://dagger.io/go"}},
+	} {
+		name, err := workspacepkg.LookupName(tc.operation, tc.inputs)
+		require.NoError(t, err)
+		lock := workspacepkg.NewLock()
+		_, pinned, err := clientWorkspaceLockPin(hostLockContext(t, lock), name)
+		require.NoError(t, err)
+		require.False(t, pinned, tc.operation)
+		require.NoError(t, lock.SetLookup(workspacepkg.CoreLockNamespace, tc.operation, tc.elsewhere, "found"))
+		pin, pinned, err := clientWorkspaceLockPin(hostLockContext(t, lock), name)
+		require.NoError(t, err)
+		require.True(t, pinned, tc.operation)
+		require.Equal(t, "found", pin)
+	}
+	_, pinned, err := clientWorkspaceLockPin(hostLockContext(t, nil), `["oci-sha",["alpine:3"]]`)
+	require.NoError(t, err, "a workspace that keeps no lock")
+	require.False(t, pinned)
+	_, _, err = clientWorkspaceLockPin(hostLockContext(t, workspacepkg.NewLock()), "alpine:3")
+	require.Error(t, err)
+}
+
+// hostLockContext is the context of a client whose workspace is on its disk with the lock.
+func hostLockContext(t *testing.T, lock *workspacepkg.Lock) context.Context {
+	server := &mockServer{workspaceLock: lock, lockWritable: lock != nil}
+	return ContextWithQuery(t.Context(), &Query{Server: hostLockServer{mockServer: server}})
 }
 
 // hostLockServer serves its client a workspace on the client's disk, whose lock is

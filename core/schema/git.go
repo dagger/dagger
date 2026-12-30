@@ -1706,8 +1706,9 @@ func gitRemoteHasWorkspacePin(ctx context.Context, remote string) bool {
 	if err != nil || lookupLock == nil {
 		return false
 	}
-	entries := lookupLock.lock.Entries()
-	for _, entry := range entries {
+	// Any entry of the repository's says so, whichever lookup it is of.
+	dagql.MarkWorkspaceLockRead(ctx)
+	for _, entry := range lookupLock.lock.Entries() {
 		if entry.Namespace != workspace.CoreLockNamespace ||
 			!strings.HasPrefix(entry.Operation, "git-") ||
 			len(entry.Inputs) == 0 {
@@ -2041,18 +2042,13 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 		ref.SHA = args.Commit
 	}
 
-	if args.Commit == "" && args.LockOperation != "" && lockResolution.ShouldWrite && lookupLock != nil {
+	if args.Commit == "" && args.LockOperation != "" {
 		lockInputs, err := gitLockInputs(repo, args.LockName)
 		if err != nil {
 			return inst, fmt.Errorf("%s lock inputs: %w", args.LockOperation, err)
 		}
-		if err := lookupLock.SetLookup(
-			workspace.CoreLockNamespace,
-			args.LockOperation,
-			lockInputs,
-			ref.SHA,
-		); err != nil {
-			return inst, fmt.Errorf("set lock entry for %s: %w", args.LockOperation, err)
+		if err := recordResolvedLookup(ctx, lookupLock, lockResolution, args.LockOperation, lockInputs, ref.SHA); err != nil {
+			return inst, err
 		}
 	}
 
@@ -4075,15 +4071,8 @@ func (s *gitSchema) latest(
 		}
 		selectedRef = ref.Name
 
-		if lockResolution.ShouldWrite && lookupLock != nil {
-			if err := lookupLock.SetLookup(
-				workspace.CoreLockNamespace,
-				workspace.LockOperationGitLatest,
-				lockInputs,
-				selectedRef,
-			); err != nil {
-				return inst, fmt.Errorf("set lock entry for %s: %w", workspace.LockOperationGitLatest, err)
-			}
+		if err := recordResolvedLookup(ctx, lookupLock, lockResolution, workspace.LockOperationGitLatest, lockInputs, selectedRef); err != nil {
+			return inst, err
 		}
 	}
 

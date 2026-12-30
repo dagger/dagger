@@ -1240,7 +1240,7 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	h := newModuleReadReuse(ctx, t, c)
 	fixture, repo, sha, client := h.fixture, h.repo, h.sha, h.client
 	callAt, callOn, call := h.callAt, h.callOn, h.call
-	answeredByRecord := h.answeredByRecord
+	answeredByRecord, answeredByReplayedRecord := h.answeredByRecord, h.answeredByReplayedRecord
 	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
 
 	// A function that serves a module, before or after it reads a file of the
@@ -1278,14 +1278,14 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	// A function that serves a module and calls a function of it is answered at a
 	// commit where the module is made of the same, with the call of the module
 	// answered inside the replay, and runs at e and at f, where the module differs
-	// from the one it served at e. Serving this module reads the workspace's
-	// lock, so the plan has the step that reads it besides the three that serve
-	// the module and call it.
+	// from the one it served at e. Serving this module looks up the addresses of the
+	// modules that the SDK of its dependency is made of, which the lock can pin, so the
+	// plan has a step for each besides the three that serve the module and call it.
 	siblingA, spans := call("a", "call-sibling")
 	ranKept(t, spans["Probe.callSibling"])
 	siblingA2, spans := call("a2", "call-sibling")
 	require.Equal(t, siblingA, siblingA2, "the module did not change")
-	answeredByRecord(t, spans["Probe.callSibling"], "4")
+	answeredByReplayedRecord(t, spans["Probe.callSibling"])
 	answeredByRecord(t, spans["Marked.pure"], "0")
 	siblingE, spans := call("e", "call-sibling")
 	ranKept(t, spans["Probe.callSibling"])
@@ -1298,8 +1298,7 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	spans = h.checkOn("a", "sibling-check", "Probe", "__check_siblingCheck")
 	ranKept(t, spans["Probe.__check_siblingCheck"])
 	spans = h.checkOn("a2", "sibling-check", "Probe", "__check_siblingCheck")
-	// the plan has the step that reads the lock too
-	answeredByRecord(t, spans["Probe.__check_siblingCheck"], "4")
+	answeredByReplayedRecord(t, spans["Probe.__check_siblingCheck"])
 
 	// A function whose module serves another, which serves a third and calls it,
 	// is answered at a commit where all are made of the same, at both levels, and
@@ -1309,9 +1308,8 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	ranKept(t, spans["Holder.serveMarked"])
 	viaA2, spans := call("a2", "via-holder")
 	require.Equal(t, viaA, viaA2, "none of the modules changed")
-	// both plans have the step that reads the lock
-	answeredByRecord(t, spans["Probe.viaHolder"], "4")
-	answeredByRecord(t, spans["Holder.serveMarked"], "4")
+	answeredByReplayedRecord(t, spans["Probe.viaHolder"])
+	answeredByReplayedRecord(t, spans["Holder.serveMarked"])
 	viaE, spans := call("e", "via-holder")
 	ranKept(t, spans["Probe.viaHolder"])
 	ranKept(t, spans["Holder.serveMarked"])
@@ -1368,10 +1366,9 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 
 // A function that looks up a Git ref is answered at another commit whose lock pins
 // the ref where the function found it, and runs at one whose lock pins it elsewhere.
-// One that pulls an image by its tag has read the whole lock: it is answered at
-// another commit that has the same, and runs at one that has another, whatever else
-// the commit changed. A commit with no lock has the lock that pins nothing, and is
-// answered by a record of another commit with none.
+// So is one that pulls an image by its tag. A commit with no lock has one that pins
+// nothing, and is answered by a record of another commit whose lock pins none of what
+// the function looked up.
 func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -1459,12 +1456,14 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	runH, spans := call("h", "run", "--image="+alpineImage)
 	answeredByRecord(t, spans["Probe.run"], "1")
 	require.Equal(t, runG, runH)
-	_, spans = call("i", "run", "--image="+alpineImage)
-	ranKept(t, spans["Probe.run"])
+	// Commit i changed what the lock pins for the Git ref, and no lock pins the image.
+	runI, spans := call("i", "run", "--image="+alpineImage)
+	answeredByRecord(t, spans["Probe.run"], "1")
+	require.Equal(t, runG, runI)
 	for _, tc := range []struct {
 		tag      string
 		answered bool
-	}{{"g", false}, {"h", true}, {"i", false}, {"l", true}} {
+	}{{"g", false}, {"h", true}, {"i", true}, {"l", true}} {
 		spans = h.checkOn(tc.tag, "from-check-a from-check-b", "Probe", "__check_fromCheckA")
 		for _, name := range []string{"Probe.__check_fromCheckA", "Probe.__check_fromCheckB"} {
 			if tc.answered {

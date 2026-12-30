@@ -214,12 +214,15 @@ type Server interface {
 	EnsureWorkspaceModules(ctx context.Context, include []string, mode ModuleLoadMode) (loadFailures []ModuleLoadFailure, _ error)
 
 	// A snapshot of the current workspace lockfile. When requireWritable is
-	// true, returns ok=false for read-only workspace lock sources.
+	// true, returns ok=false for read-only workspace lock sources. What the caller
+	// looks up in it is a read of the function it runs for, which the caller notes
+	// (NoteWorkspaceLookup).
 	CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspacepkg.Lock, bool, error)
 
 	// A digest of the current workspace lockfile as the session read it, empty
 	// when there is none or it has no entries. What the session's own lookups
-	// have staged since is left out, so it stays the same for the session.
+	// have staged since is left out, so it stays the same for the session. The function
+	// that the caller runs for has read all of the lock then.
 	CurrentWorkspaceLockDigest(ctx context.Context) (string, error)
 
 	// Stage a lockfile value for the current workspace's live lock state.

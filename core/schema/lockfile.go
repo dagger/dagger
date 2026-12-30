@@ -12,14 +12,27 @@ import (
 const workspaceLockingVersion = "v1.0.0-beta.10"
 
 type workspaceLookupLock struct {
-	ctx     context.Context
-	query   *core.Query
+	ctx   context.Context
+	query *core.Query
+	// lock is nil if the workspace has none.
 	lock    *workspace.Lock
 	refresh bool
 	// readOnly marks a lock with nowhere to write back to, such as the
 	// committed lock of a remote Git workspace: its pins apply, but a lookup
 	// it has no entry for resolves live without recording one.
 	readOnly bool
+	// override marks a lock that the caller gave its lookups in place of that of the
+	// client's workspace, so that they read nothing of the client's.
+	override bool
+}
+
+// note notes on the work under ctx that it looked up what the client's lock can pin, and
+// found value, or "" for nothing yet.
+func (l *workspaceLookupLock) note(ctx context.Context, operation string, inputs []any, value string) {
+	if l == nil || l.override || l.refresh {
+		return
+	}
+	core.NoteWorkspaceLookup(ctx, l.lock, operation, inputs, value)
 }
 
 // refuseReplay fails, for the reason why, a step of a read plan that is made again
@@ -71,8 +84,9 @@ func withWorkspaceLookupLockOverride(ctx context.Context, lock *workspace.Lock) 
 func loadWorkspaceLookupLock(ctx context.Context, query *core.Query) (*workspaceLookupLock, error) {
 	if lock, ok := ctx.Value(workspaceLookupLockOverrideKey{}).(*workspace.Lock); ok && lock != nil {
 		return &workspaceLookupLock{
-			lock:    lock,
-			refresh: workspaceLookupLockRefresh(ctx),
+			lock:     lock,
+			refresh:  workspaceLookupLockRefresh(ctx),
+			override: true,
 		}, nil
 	}
 
@@ -96,7 +110,7 @@ func loadWorkspaceLookupLock(ctx context.Context, query *core.Query) (*workspace
 		return nil, err
 	}
 	if !ok {
-		return nil, nil
+		lock = nil
 	}
 	return &workspaceLookupLock{
 		lock:     lock,
@@ -123,7 +137,8 @@ func (l *workspaceLookupLock) SetLookup(namespace, operation string, inputs []an
 	return nil
 }
 
-// lookupLockForAPI enables pinned locking only for API views that support it.
+// lookupLockForAPI enables pinned locking only for API views that support it. It is nil for
+// the others, whose lookups are live whatever a lock says.
 func lookupLockForAPI(
 	ctx context.Context,
 	query *core.Query,
@@ -145,9 +160,29 @@ type lookupLockResolution struct {
 	ShouldWrite bool
 }
 
+// recordResolvedLookup records in the lock what a lookup that it had no pin for was
+// resolved to, if it is one that lookups are recorded in.
+func recordResolvedLookup(
+	ctx context.Context,
+	lookupLock *workspaceLookupLock,
+	resolution lookupLockResolution,
+	operation string,
+	inputs []any,
+	value string,
+) error {
+	lookupLock.note(ctx, operation, inputs, value)
+	if !resolution.ShouldWrite || lookupLock == nil {
+		return nil
+	}
+	if err := lookupLock.SetLookup(workspace.CoreLockNamespace, operation, inputs, value); err != nil {
+		return fmt.Errorf("set lock entry for %s: %w", operation, err)
+	}
+	return nil
+}
+
 // resolveLookupFromLoadedLock is what the lock says of a lookup. A lookup that has
-// no pin there yet is recorded once it is resolved, which a read plan that is made
-// again must not do.
+// no pin there yet is recorded once it is resolved (recordResolvedLookup), which a read
+// plan that is made again must not do.
 func resolveLookupFromLoadedLock(
 	ctx context.Context,
 	lookupLock *workspaceLookupLock,
@@ -159,10 +194,15 @@ func resolveLookupFromLoadedLock(
 		return resolution, nil
 	}
 	if lookupLock.refresh {
+		// The caller reads the lock and writes it as a whole.
+		if !lookupLock.override {
+			dagql.MarkWorkspaceLockRead(ctx)
+		}
 		return resolution, nil
 	}
 
 	lockValue, ok := lookupLock.lock.GetLookup(workspace.CoreLockNamespace, operation, inputs)
+	lookupLock.note(ctx, operation, inputs, lockValue)
 	if !ok {
 		if lookupLock.readOnly {
 			return resolution, nil

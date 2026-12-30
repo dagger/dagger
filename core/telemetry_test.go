@@ -210,7 +210,10 @@ func (ms *mockServer) CurrentWorkspaceLock(_ context.Context, requireWritable bo
 }
 
 func (ms *mockServer) CurrentWorkspaceLockDigest(context.Context) (string, error) {
-	return "", nil
+	if ms.workspaceLock == nil {
+		return "", nil
+	}
+	return ms.workspaceLock.Digest()
 }
 
 func (ms *mockServer) SetCurrentWorkspaceLookup(_ context.Context, namespace, operation string, inputs []any, value string) error {

@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -126,6 +127,9 @@ func ParseLookupInputs(inputs []any) ([]any, map[string]any, error) {
 type Lock struct {
 	mu   sync.RWMutex
 	file *lockfile.Lockfile
+	// read is what file held before the first lookup was set in it, or nil if none was.
+	// It is never changed.
+	read *lockfile.Lockfile
 }
 
 // ParseLock parses dagger.lock data.
@@ -221,7 +225,7 @@ func (l *Lock) Clone() (*Lock, error) {
 	}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return &Lock{file: l.file.Clone()}, nil
+	return &Lock{file: l.file.Clone(), read: l.read}, nil
 }
 
 // Merge applies all entries from other onto l.
@@ -264,6 +268,49 @@ func (l *Lock) GetLookup(namespace, operation string, inputs []any) (string, boo
 	return value, true
 }
 
+// LookupName names a lookup in the core namespace of a lock (NamedLookup).
+func LookupName(operation string, inputs []any) (string, error) {
+	name, err := json.Marshal([]any{operation, normalizeLookupInputs(operation, inputs)})
+	if err != nil {
+		return "", fmt.Errorf("name %s lookup: %w", operation, err)
+	}
+	return string(name), nil
+}
+
+// NamedLookup retrieves the value of the lookup that LookupName named.
+func (l *Lock) NamedLookup(name string) (string, bool, error) {
+	var tuple []any
+	if err := json.Unmarshal([]byte(name), &tuple); err != nil {
+		return "", false, fmt.Errorf("lookup name %q: %w", name, err)
+	}
+	if len(tuple) != 2 {
+		return "", false, fmt.Errorf("lookup name %q is not an operation and its inputs", name)
+	}
+	operation, isOperation := tuple[0].(string)
+	inputs, isInputs := tuple[1].([]any)
+	if !isOperation || !isInputs {
+		return "", false, fmt.Errorf("lookup name %q is not an operation and its inputs", name)
+	}
+	value, ok := l.GetLookup(CoreLockNamespace, operation, inputs)
+	return value, ok, nil
+}
+
+// PinnedWhenRead reports whether the lock had a value for a lookup in the core namespace
+// before any was set in it: a later session finds that one, whichever it makes itself.
+func (l *Lock) PinnedWhenRead(operation string, inputs []any) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	read := l.read
+	if read == nil {
+		read = l.file
+	}
+	_, ok := read.Get(CoreLockNamespace, operation, normalizeLookupInputs(operation, inputs))
+	return ok
+}
+
 // SetLookup sets the value for a generic lookup tuple.
 func (l *Lock) SetLookup(namespace, operation string, inputs []any, value string) error {
 	return l.setLookup(namespace, operation, inputs, value)
@@ -280,6 +327,9 @@ func (l *Lock) setLookup(namespace, operation string, inputs []any, value string
 	defer l.mu.Unlock()
 	if l.file == nil {
 		return fmt.Errorf("nil lock")
+	}
+	if l.read == nil {
+		l.read = l.file.Clone()
 	}
 	return l.file.Set(namespace, operation, normalizeLookupInputs(operation, inputs), value)
 }

@@ -3879,14 +3879,6 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 		dagql.MarkAmbientRevision(ctx)
 		return nil, false, err
 	}
-	// The read is of the lock of the workspace the client is served, whether it
-	// is asked for with a writable binding or not, since both look at the same
-	// workspace and the binding only changes which lock they return. A plan
-	// checks it with a step of its own (dagql.ReadStepWorkspaceLock), whose
-	// answer is the identity of the lock the commit gives
-	// (core.Workspace.LockIdentity), or of the lock the session holds for a host's
-	// workspace.
-	dagql.MarkWorkspaceLockRead(ctx)
 	if !requireWritable {
 		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
@@ -3924,10 +3916,9 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 }
 
 // CurrentWorkspaceLockDigest is the digest of the lock that the client under
-// ctx is served, as the session read it. It reads the lock as
-// CurrentWorkspaceLock does, so the function that asks for it, as a module's
-// entrypoint runtime does when its cache identity is made, has read the
-// workspace's lock too.
+// ctx is served, as the session read it. The function that asks for it, as a module's
+// entrypoint runtime does when its cache identity is made, has read all of the
+// workspace's lock.
 func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (string, error) {
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
@@ -4033,7 +4024,7 @@ func (srv *Server) loadWorkspaceLockStateLocked(
 	}
 
 	// The session keeps the lock, so reading its file is no read of the function
-	// that looks it up first (MarkWorkspaceLockRead).
+	// that looks something up first.
 	workspaceCtx, bk, err := srv.workspaceOwnerAccess(dagql.WithoutReadState(ctx), sess, ws)
 	if err != nil {
 		return nil, err

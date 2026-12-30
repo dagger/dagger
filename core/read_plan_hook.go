@@ -8,6 +8,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/util/hashutil"
@@ -181,6 +182,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		// workspace is a Git ref's, which a function's lookups that the lock
 		// pins read.
 		WorkspaceLockIdentity: clientWorkspaceLockIdentity,
+		WorkspaceLockPin:      clientWorkspaceLockPin,
 	}
 	if receiver != nil && mod.Self().GetSource().CarriesRevision() {
 		call.Slots = append(call.Slots, receiver)
@@ -335,22 +337,43 @@ func clientWorkspaceLockIdentity(ctx context.Context) (string, error) {
 }
 
 // hostWorkspaceLockIdentity identifies the lock of a workspace on a client's disk
-// by all that it pins now: what its file said when the session read it, and what
-// the lookups of the session have pinned since, which the file says once the session
-// has ended. A lock that pins nothing yet is no missing lock: a lookup writes to it.
+// by what its file pinned when the session read it, as the keys that name the lock do
+// (Server.CurrentWorkspaceLockDigest).
 func hostWorkspaceLockIdentity(ctx context.Context, query *Query) (string, error) {
-	lock, ok, err := query.CurrentWorkspaceLock(ctx, true)
-	if err != nil {
-		return "", err
-	}
-	if !ok {
-		return workspaceLockNone, nil
-	}
-	pins, err := lock.Digest()
+	pins, err := query.CurrentWorkspaceLockDigest(ctx)
 	if err != nil {
 		return "", err
 	}
 	return hashutil.HashStrings("workspace-lock", "host", pins).String(), nil
+}
+
+// NoteWorkspaceLookup notes that the work under ctx looked up what lock, the one of its
+// client's workspace or nil if that has none, can pin: value is what it found, in the
+// lock or by itself, or "" if it found nothing that the lock pins or would.
+func NoteWorkspaceLookup(ctx context.Context, lock *workspace.Lock, operation string, inputs []any, value string) {
+	name, err := workspace.LookupName(operation, inputs)
+	if err != nil {
+		// Nothing tells the lookup from the others.
+		dagql.MarkWorkspaceLockRead(ctx)
+		return
+	}
+	dagql.MarkWorkspaceLookup(ctx, name, value, lock.PinnedWhenRead(operation, inputs))
+}
+
+// clientWorkspaceLockPin is what the lock of the workspace of the client of ctx pins for
+// the lookup that NoteWorkspaceLookup noted by that name, and whether it does. It reads
+// without taking the read for the function that asks.
+func clientWorkspaceLockPin(ctx context.Context, name string) (string, bool, error) {
+	ctx = dagql.WithoutReadState(ctx)
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	lock, ok, err := query.CurrentWorkspaceLock(ctx, false)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	return lock.NamedLookup(name)
 }
 
 // isEncodedCallID is whether a string is the encoded ID of a result, and

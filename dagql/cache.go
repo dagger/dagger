@@ -468,9 +468,8 @@ type cacheSessionLifecycle struct {
 	// tainted is set for good once a mixed run taints the session
 	// (sessionTainted).
 	tainted atomic.Bool
-	// worldReads are what the runs of the calls keyed to the session read of the
-	// world.
-	worldReads sessionWorldReads
+	// reads are what the runs of the calls keyed to the session read of the world.
+	reads sessionReads
 
 	releaseMu      sync.Mutex
 	releasePlan    *cacheSessionReleasePlan
@@ -2287,7 +2286,7 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	c.unlockGraphAs(step)
 
 	rerr = errors.Join(rerr, runOnReleaseFuncs(ctx, onReleases))
-	c.sessionLifecycle(plan.sessionID).worldReads.drop()
+	c.sessionLifecycle(plan.sessionID).reads.drop()
 	c.callsMu.Lock()
 	delete(c.scopedAnswers, plan.sessionID)
 	c.callsMu.Unlock()
@@ -4749,12 +4748,12 @@ type ongoingCall struct {
 	// collector when it finished (finishReadWork, in the callback's
 	// goroutine, so read after the call completes).
 	readUnrecorded readUnrecorded
-	// readReport is the record the call made, or was answered by, when the call
-	// returned the entry of another call: it travels with the call
+	// readReports are the records the call made, or the one it was answered by, when the
+	// call returned the entry of another call: they travel with the call
 	// (CacheDecision.CallReads). Set with readUnrecorded.
-	readReport *callReadReport
+	readReports []*callReadReport
 	// bindingReport is what binds the call to the entry it returned (bindCallLocked), which
-	// it reports beside it.
+	// it reports beside them.
 	bindingReport *callReadReport
 	// readServed is the record that answered the call before its callback
 	// ran, when one did (serveFromReads), and readHit is whether one did.
@@ -8454,7 +8453,9 @@ func (c *Cache) getOrInitCallInner(
 		c.captureSessionLazySpanContext(ctx, sessionID, hitRes)
 		c.captureSessionResultInstallSpan(ctx, sessionID, hitRes)
 		if req.ResultCall.SessionBound() {
-			cr.world |= c.sessionLifecycle(sessionID).worldReads.of(requestKey, hitRes.cacheSharedResult())
+			reads := c.sessionLifecycle(sessionID).reads.of(requestKey, hitRes.cacheSharedResult())
+			cr.world |= reads.world
+			cr.resolver = cr.resolver.and(reads.lock)
 		}
 		return hitRes, nil
 	}
@@ -9256,7 +9257,7 @@ func (c *Cache) wait(
 	// that is released, or whose context ends, leaves without it.
 	defer func() {
 		if !joined || completed {
-			cr.resolver |= oc.facts.marks.load()
+			cr.resolver = cr.resolver.and(oc.facts.marks.load())
 			cr.world |= oc.facts.worldReads()
 			if completed && oc.err != nil {
 				cr.failedAfter |= oc.facts.worldReadCount().since(worldReadCount{})
@@ -10205,7 +10206,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if indexErr == nil && req.ResultCall.SessionBound() {
 		// In the hold that has the key find the result, so that every call it
 		// answers finds what was read as well.
-		c.sessionLifecycle(sessionID).worldReads.keep(requestDigest, oc.res, oc.reads)
+		c.sessionLifecycle(sessionID).reads.keep(requestDigest, oc.res, runReads{world: oc.reads, lock: oc.facts.marks.load().ofLockOnly()})
 	}
 	ofRun := !resWasCacheBacked && c.graph.Made(egraph.EntryID(oc.res.id)) != 0
 	// Indexing registers the fresh result and makes it lookup-visible, but

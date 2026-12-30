@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -284,6 +285,7 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 		NonRevInputs:          inputs,
 		Server:                func(context.Context) (*Server, error) { return h.w.srv, nil },
 		WorkspaceLockIdentity: h.w.lockIdentity,
+		WorkspaceLockPin:      h.w.lockPin,
 	}
 	commit := -1
 	if slot != nil {
@@ -1358,6 +1360,18 @@ func (w *serveWorld) lockIdentity(ctx context.Context) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return lockAnswer(w.locks[commit]), nil
+}
+
+// lockPin is what the lock of the commit that is active pins for a lookup.
+func (w *serveWorld) lockPin(ctx context.Context, name string) (string, bool, error) {
+	commit, ok := ctx.Value(activeCommit{}).(int)
+	if !ok {
+		return "", false, fmt.Errorf("no commit is active")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	pin, pinned := w.pinsAt[commit][name]
+	return strconv.Itoa(pin), pinned, nil
 }
 
 // lockAnswer is what the step that reads the workspace lock answers for a lock.

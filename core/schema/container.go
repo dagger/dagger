@@ -1647,15 +1647,8 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			if err != nil {
 				return inst, fmt.Errorf("select latest image tag for %q: %w", refName.String(), err)
 			}
-			if latestResolution.ShouldWrite && lookupLock != nil {
-				if err := lookupLock.SetLookup(
-					workspace.CoreLockNamespace,
-					workspace.LockOperationOCILatest,
-					latestInputs,
-					selectedTag,
-				); err != nil {
-					return inst, fmt.Errorf("set lock entry for %s: %w", workspace.LockOperationOCILatest, err)
-				}
+			if err := recordResolvedLookup(ctx, lookupLock, latestResolution, workspace.LockOperationOCILatest, latestInputs, selectedTag); err != nil {
+				return inst, err
 			}
 		}
 		refName, err = reference.WithTag(refName, selectedTag)
@@ -1712,15 +1705,8 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			return inst, fmt.Errorf("failed to set digest on image %s: %w", refName.String(), err)
 		}
 
-		if shaResolution.ShouldWrite && lookupLock != nil {
-			if err := lookupLock.SetLookup(
-				workspace.CoreLockNamespace,
-				workspace.LockOperationOCISHA,
-				shaInputs,
-				resolvedDigest.String(),
-			); err != nil {
-				return inst, fmt.Errorf("set lock entry for %s: %w", workspace.LockOperationOCISHA, err)
-			}
+		if err := recordResolvedLookup(ctx, lookupLock, shaResolution, workspace.LockOperationOCISHA, shaInputs, resolvedDigest.String()); err != nil {
+			return inst, err
 		}
 	}
 

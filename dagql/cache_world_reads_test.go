@@ -319,7 +319,7 @@ func TestARunLeavesOutReadsThatSayNothingOfItsResult(t *testing.T) {
 	marks := &readMarks{}
 	ctx := withReadState(s.ctx, readState{marks: marks, world: worldNotes{run: &runFacts{}}})
 	MarkBindingRead(WithoutWorldReads(ctx))
-	assert.Equal(t, readMarkAmbientRevision, marks.load())
+	assert.Equal(t, readMarkAmbientRevision, marks.load().bits)
 }
 
 // What a run says of its reads it says of what they return. If one of them fails and

@@ -493,7 +493,7 @@ Where the field can't say, the engine notes the read where it makes it
 - each read of a client's host (`engineutil.Client`), an `env://` setting included;
 - the conversation of an agent, which keys the call that reads it
   (`agentConversationCacheKey`);
-- the lock of the workspace, by a lookup that it can pin (`MarkWorkspaceLockRead`): the
+- the lock of the workspace, by a lookup that it can pin (`core.NoteWorkspaceLookup`): the
   tag of a container image, a ref of a Git remote, or a module's vanity URL. A field that
   speaks for its call doesn't speak for this, since what is told is not that the lookup
   was made but which answer the workspace has for it;
@@ -526,8 +526,8 @@ caller had read before. A run that makes do without the failure of a call under
 `WithRepeatableReads` it is not: the failure is found out again with the read.
 
 These are not noted yet: what a registry has at the tag of a container image, and the
-redirect of a module's vanity URL. A call that looks up either is told apart by the
-workspace's lock only.
+redirect of a module's vanity URL. A call that looks up either is told apart by what the
+workspace's lock pins for it only.
 
 What a run read goes up to the run that made the call, when the call returns or
 fails, and on from there. A call with a TTL stops it, all but
@@ -537,7 +537,7 @@ reads is the function's (`RunContext`), and what lazy work or an exec's own nest
 client reads is nobody's.
 
 The session keeps what the run of each call that is keyed to it read, by the key of
-the call (`sessionWorldReads`), and a later call of the session that is answered with
+the call (`sessionReads`), and a later call of the session that is answered with
 the result is told the same. The entry doesn't keep it: calls of other keys can return
 the same entry, in this session and in others, that read nothing. A hit on any other
 result tells its caller nothing.

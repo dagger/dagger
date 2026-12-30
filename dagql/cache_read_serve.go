@@ -339,9 +339,9 @@ func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan
 		stepCtx := withReadState(ctx, readState{marks: marks, replaying: true, world: worldNotes{run: world}})
 		*stepsChecked++
 		if step.Kind == ReadStepWorkspaceLock {
-			// The lock the client is served at this commit is the answer, which
+			// What the lock the client is served at this commit says is the answer, which
 			// the plan compares as it does the answer of any read.
-			answer, err := c.replayWorkspaceLock(WithoutWorldReads(stepCtx), rc.call)
+			answer, err := rc.call.lockAnswer(WithoutWorldReads(stepCtx), step)
 			if err != nil {
 				slog.Debug("a read plan is not made again", "field", rc.field, "step", i, "err", err)
 				return nil, nil, false
@@ -361,13 +361,9 @@ func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan
 			// are below.
 			noted, err = manifest.manifest.String(), nil
 		}
-		// What a step reads of the workspace lock is what the plan's step that
-		// reads it compares, so a plan that has one takes no mark for it.
-		read := marks.load()
-		if plan.lock {
-			read &^= readMarkWorkspaceLock
-		}
-		if err == nil && read != 0 {
+		// What a step reads of the workspace lock is what the plan's steps that
+		// read it compare, so a plan that has them takes no mark for it.
+		if read := plan.uncompared(marks.load()); err == nil && !read.none() {
 			err = errors.New("the step read the commit from outside its inputs")
 		}
 		if err != nil {
@@ -397,23 +393,6 @@ func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan
 		}
 	}
 	return answers, results, true
-}
-
-// replayWorkspaceLock is the answer of the step that reads the workspace lock
-// at the commit of the call: which lock applies to the client the function
-// runs in, as the hook tells it.
-func (c *Cache) replayWorkspaceLock(ctx context.Context, call *ReadPlanCall) (string, error) {
-	if call.WorkspaceLockIdentity == nil {
-		return "", errors.New("the call has no way to tell the workspace lock")
-	}
-	answer, err := call.WorkspaceLockIdentity(ctx)
-	switch {
-	case err != nil:
-		return "", fmt.Errorf("the workspace lock cannot be told apart: %w", err)
-	case answer == "":
-		return "", errors.New("the workspace lock has no identity")
-	}
-	return answer, nil
 }
 
 // step makes a step again: the call of its field on its receiver,
@@ -483,7 +462,7 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 		st.marks = covered
 		ctx = withReadState(ctx, st)
 		res, err := object.Select(ctx, srv, sel)
-		caller.add(covered.load() &^ covers)
+		caller.add(covered.load().without(covers))
 		var noted string
 		if meta.ClientEffect && err == nil {
 			// The call did what the plan compares, which only its resolver

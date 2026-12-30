@@ -341,7 +341,7 @@ func (req *CallRequest) speaksForWorld() bool {
 
 // worldReadsOf is what a call that ended tells the run that made it, beside what
 // its field said when it was made (CallRequest.worldReads): what its own run read,
-// or the run of the session whose result it was answered with (sessionWorldReads),
+// or the run of the session whose result it was answered with (sessionReads),
 // unless the call speaks for that, and whether its result stands alone
 // (DeclineReuse).
 //
@@ -380,43 +380,51 @@ func (cr *callReads) expiresAtFor(req *CallRequest, failed bool) int64 {
 	return cr.expiresAtUnix
 }
 
-// sessionWorldReads are what the runs of the calls keyed to one session read of the
+// runReads are what a run read of its world, and of the lock of its workspace, which is
+// a part of that.
+type runReads struct {
+	world worldReads
+	lock  commitReads
+}
+
+// sessionReads are what the runs of the calls keyed to one session read of the
 // world. A later call of the session that the result of such a run answers did the
 // same reads, and tells its caller so (callReads.worldReadsOf).
 //
 // They are not kept on the result. It can be an entry that calls of other keys
 // return as well, in this session and others, and that read nothing.
-type sessionWorldReads struct {
+type sessionReads struct {
 	mu      sync.Mutex
 	dropped bool
 	// byKey are the reads by the key of the call. byEntry are those of all the runs
 	// that returned an entry, for a call whose own key never ran in the session and
 	// that the entry answers for the inputs it takes.
-	byKey   map[digest.Digest]worldReads
-	byEntry map[sharedResultID]worldReads
+	byKey   map[digest.Digest]runReads
+	byEntry map[sharedResultID]runReads
 }
 
 // keep notes the reads of the run of the key's call, which returned res. That there
 // are none is noted too, since another call that returns res can have some. That the
 // result of one call stands alone is nothing to the others.
-func (s *sessionWorldReads) keep(key digest.Digest, res *sharedResult, reads worldReads) {
+func (s *sessionReads) keep(key digest.Digest, res *sharedResult, reads runReads) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dropped {
 		return
 	}
 	if s.byKey == nil {
-		s.byKey = make(map[digest.Digest]worldReads)
-		s.byEntry = make(map[sharedResultID]worldReads)
+		s.byKey = make(map[digest.Digest]runReads)
+		s.byEntry = make(map[sharedResultID]runReads)
 	}
 	s.byKey[key] = reads
-	if ofEntry := reads &^ readStandsAlone; ofEntry != 0 {
-		s.byEntry[res.id] |= ofEntry
+	if ofEntry := reads.world &^ readStandsAlone; ofEntry != 0 {
+		had := s.byEntry[res.id]
+		s.byEntry[res.id] = runReads{world: had.world | ofEntry, lock: had.lock.and(reads.lock)}
 	}
 }
 
 // of is what a call of the session with the key, which res answers, read.
-func (s *sessionWorldReads) of(key digest.Digest, res *sharedResult) worldReads {
+func (s *sessionReads) of(key digest.Digest, res *sharedResult) runReads {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if reads, ran := s.byKey[key]; ran {
@@ -426,7 +434,7 @@ func (s *sessionWorldReads) of(key digest.Digest, res *sharedResult) worldReads 
 }
 
 // drop ends the session's.
-func (s *sessionWorldReads) drop() {
+func (s *sessionReads) drop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dropped, s.byKey, s.byEntry = true, nil, nil

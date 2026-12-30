@@ -260,14 +260,22 @@ func TestAPlanThatReadsTheWorkspaceLockHasOneStepForIt(t *testing.T) {
 	require.NotEqual(t, plan(read, lock(nil)).Digest, plan(lock(nil), read).Digest, "the order is part of the plan")
 	require.Greater(t, withLock.bytes, plan(read).bytes, "the step is in the plan's size")
 
+	lookup := func(name string) ReadStep { return lock(func(s *ReadStep) { s.Field = name }) }
+	lookups := plan(read, lookup("image a"), lookup("image b"))
+	require.False(t, lookups.lock, "it reads the lock for these two only")
+	require.Equal(t, 3, lookups.frontier)
+	require.NotEqual(t, plan(lock(nil)).Digest, plan(lookup("image a")).Digest)
+	require.NotEqual(t, plan(lookup("image b")).Digest, plan(lookup("image a")).Digest)
+	require.Greater(t, plan(lookup("image a")).bytes, plan(lookup("a")).bytes, "the name is in the plan's size")
+
 	for _, tc := range []struct {
 		name  string
 		steps []ReadStep
 		err   string
 	}{
 		{"twice", []ReadStep{lock(nil), lock(nil)}, "twice"},
+		{"for one lookup twice", []ReadStep{lookup("a"), lookup("a")}, "twice"},
 		{"not a frontier step", []ReadStep{lock(func(s *ReadStep) { s.Frontier = false })}, "frontier step"},
-		{"with a field", []ReadStep{lock(func(s *ReadStep) { s.Field = "file" })}, "frontier step"},
 		{"with an argument", []ReadStep{lock(func(s *ReadStep) { s.Args = []ReadStepArg{{Name: "a", Value: ReadStepRef{Kind: ReadRefRoot}}} })}, "frontier step"},
 		{"with a receiver", []ReadStep{lock(func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefRoot} })}, "frontier step"},
 	} {

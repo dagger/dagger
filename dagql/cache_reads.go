@@ -77,11 +77,12 @@ const (
 	// ReadStepCall selects a field of its receiver, with the arguments the
 	// caller wrote, and returns the result.
 	ReadStepCall ReadStepKind = iota + 1
-	// ReadStepWorkspaceLock reads which workspace lock applies to the client the
-	// function runs in at the commit (ReadPlanCall.WorkspaceLockIdentity). It
-	// has no receiver, field or arguments, and is always a frontier step: the
-	// lock a function's lookups were pinned by is what it read of the commit,
-	// and a call at another commit that reads the same lock reads the same.
+	// ReadStepWorkspaceLock reads what the workspace lock that applies to the client the
+	// function runs in at the commit says of a lookup, which the step names as its field
+	// (ReadPlanCall.WorkspaceLockPin), or with no field, which lock that is
+	// (ReadPlanCall.WorkspaceLockIdentity). It has no receiver or arguments, and is
+	// always a frontier step: what a lookup returned is what the function read of the
+	// commit, and a call at another commit whose lock pins the same reads the same.
 	ReadStepWorkspaceLock
 )
 
@@ -153,10 +154,12 @@ type ReadPlan struct {
 	// estimated size in memory.
 	frontier int
 	bytes    int64
-	// lock is whether the plan has a step that reads the workspace lock
+	// lock is whether the plan has a step that reads all of the workspace lock
 	// (ReadStepWorkspaceLock), which covers the reads of the lock that the
-	// steps made again at another commit make.
-	lock bool
+	// steps made again at another commit make, and lookups are those that a step
+	// reads it for.
+	lock    bool
+	lookups map[string]struct{}
 	// leaf is for each step whether it is a leaf: a call that is a frontier
 	// step, whose answer the plan compares, and that no later step takes. What
 	// the call returned has no other place in the plan, though a record's
@@ -188,10 +191,18 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 			plan.frontier++
 		}
 		if step.Kind == ReadStepWorkspaceLock {
-			if plan.lock {
+			_, twice := plan.lookups[step.Field]
+			if step.Field == "" {
+				twice, plan.lock = plan.lock, true
+			} else {
+				if plan.lookups == nil {
+					plan.lookups = map[string]struct{}{}
+				}
+				plan.lookups[step.Field] = struct{}{}
+			}
+			if twice {
 				return fail(fmt.Errorf("read plan step %d: the plan reads the workspace lock twice", i))
 			}
-			plan.lock = true
 		}
 		plan.Steps[i].Args = slices.Clone(step.Args)
 		var err error
@@ -225,12 +236,16 @@ func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDig
 	switch step.Kind {
 	case ReadStepCall:
 	case ReadStepWorkspaceLock:
-		// It takes nothing and names no field: what it returns is the answer.
-		if !step.Frontier || step.Field != "" || len(step.Args) != 0 || step.Receiver != (ReadStepRef{}) {
-			return h, errors.New("a step that reads the workspace lock is a frontier step with no receiver, field or arguments")
+		// It takes nothing: what it returns is the answer.
+		if !step.Frontier || len(step.Args) != 0 || step.Receiver != (ReadStepRef{}) {
+			return h, errors.New("a step that reads the workspace lock is a frontier step with no receiver or arguments")
 		}
-		*bytes += cacheMetadataReadStepEstimatedBytes
-		return h.WithByte(byte(step.Kind)).WithByte(1), nil
+		*bytes += cacheMetadataReadStepEstimatedBytes + int64(len(step.Field))
+		h = h.WithByte(byte(step.Kind)).WithByte(1)
+		if step.Field != "" {
+			h = h.WithString(step.Field)
+		}
+		return h, nil
 	default:
 		return h, fmt.Errorf("unknown kind %d", step.Kind)
 	}

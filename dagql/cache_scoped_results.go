@@ -37,7 +37,7 @@ type scopedAnswer struct {
 	// reads and marks are what the run read of its world, and of the commit it ran
 	// at.
 	reads worldReads
-	marks uint32
+	marks commitReads
 	// expiresAtUnix is when the scope stops being answered with it (0: never),
 	// which can be before the entry expires.
 	expiresAtUnix int64
@@ -177,7 +177,7 @@ func (c *Cache) keepScopedAnswerLocked(oc *ongoingCall) {
 		world:         oc.producerWorld,
 		result:        oc.res,
 		reads:         oc.reads,
-		marks:         oc.facts.marks.load() & entryReadMarksMask,
+		marks:         oc.facts.marks.load(),
 		expiresAtUnix: oc.expiresAtUnix,
 	})
 }
@@ -240,7 +240,7 @@ func (c *Cache) serveScopedAnswer(ctx context.Context, sessionID string, resolve
 		return nil, false, err
 	}
 	cr.world |= answer.reads
-	cr.resolver |= answer.marks
+	cr.resolver = cr.resolver.and(answer.marks)
 	cr.scoped = true
 	if ev := req.CacheEvidence; ev != nil {
 		ev.HitRoute = CacheHitRouteScope
