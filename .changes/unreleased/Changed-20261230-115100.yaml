@@ -1,0 +1,7 @@
+kind: Changed
+body: |-
+  `dagger check --since` can reuse a filtered read of the workspace root when it selects only unchanged files.
+time: 2026-12-30T11:51:00-08:00
+custom:
+  Author: sipsma
+  PR: "15735"
