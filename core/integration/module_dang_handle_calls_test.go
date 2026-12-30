@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"time"
 
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,14 @@ type View {
 
   outer: Outer! { Outer }
 
+  grow: Grow! { Grow }
+
+  # Each result is stored apart from the other calls'.
+  reports: Reports! {
+    let files = directory.withNewFile("f", "hello")
+    Reports(Report("a", files), Report("b", files), Report("c", directory.withNewFile("f", "bye")))
+  }
+
   # What an object holds that the engine would lose or change is as it is when
   # nothing goes through the engine.
   heldCalls: Void {
@@ -140,6 +149,15 @@ type View {
     let outer = me.outer
     if (outer.mint != outer.mint) { raise "a call returning a type with a self-contained nested type ran in place" }
     if (outer.got != 6) { raise "wrong nested object: " + toString(outer.got) }
+    null
+  }
+
+  growCalls: Void {
+    let me = self
+    let grow = me.grow
+    if (grow.mint != grow.mint) { raise "a call returning a type with a growing generic ran in place" }
+    if (grow.got != 1) { raise "called on a handle: " + toString(grow.got) }
+    if (Grow.got != 1) { raise "called directly: " + toString(Grow.got) }
     null
   }
 
@@ -321,6 +339,51 @@ type Outer {
   got: Int! { held.scaled }
 }
 
+# Its nested type has no end of instances.
+type Grow {
+  type Tree[a] {
+    value: a
+    more: Tree[[a]] = null
+    depth: Int! { if (more == null) { 1 } else { 1 + more.depth } }
+  }
+
+  let held = Tree(3)
+
+  mint: String! { UUID.v7 }
+  got: Int! { held.depth }
+}
+
+# Its sections read its files.
+type Report {
+  title: String!
+  let files: Directory!
+
+  type Section {
+    title: String!
+    text: String! { title + " " + files.file("f").contents }
+  }
+
+  let sections = [Section(title)]
+
+  merge(other: Report!): Report! { sections += other.sections; self }
+  got: String! { sections.map { section => section.text }.join(",") }
+}
+
+type Reports {
+  let a: Report!
+  let b: Report!
+  let c: Report!
+
+  got: String! { a.merge(b).got }
+  gotOther: String! { a.merge(c).got }
+  merged: Report! { a.merge(b) }
+  mergedOther: Report! { a.merge(c) }
+  mergedAtOnce: Report! {
+    let files = directory.withNewFile("f", "hello")
+    Report("a", files).merge(Report("b", files))
+  }
+}
+
 type Pick {
   let loud = false
   let label = ""
@@ -420,18 +483,24 @@ func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
 	  hooked { show }
 	  nest { got withLabel(label: "y") { got } }
 	  pick { show withLabel { show } }
+	  reports { got gotOther mergedAtOnce { got } }
 	}`)).Stdout(ctx)
 	require.NoError(t, err, out)
 	require.JSONEq(t, `{
 	  "hooked": {"show": "h!"},
 	  "nest": {"got": 6, "withLabel": {"got": 6}},
-	  "pick": {"show": "x?", "withLabel": {"show": "x?"}}
+	  "pick": {"show": "x?", "withLabel": {"show": "x?"}},
+	  "reports": {"got": "a hello,b hello", "gotOther": "a hello,c bye", "mergedAtOnce": {"got": "a hello,b hello"}}
 	}`, out)
 	for query, refused := range map[string]string{
 		`{ hooked { asking { show } } }`:   `is a function, which the engine cannot store`,
 		`{ hold { total } }`:               `is a function, which the engine cannot store`,
 		`{ nest { withN(n: 5) { got } } }`: `reads "n", which has changed since the object was made, so the engine cannot store it`,
 		`{ pick { withLoud { show } } }`:   `reads "loud", which has changed since the object was made, so the engine cannot store it`,
+		// Reports stored apart may hold the same directory, which isn't
+		// known without asking the engine.
+		`{ reports { merged { got } } }`:      `it belongs to another Report, whose "files" its methods read, so the engine cannot store it here`,
+		`{ reports { mergedOther { got } } }`: `it belongs to another Report, whose "files" its methods read, so the engine cannot store it here`,
 	} {
 		out, err := base.With(daggerQuery(query)).Stdout(ctx)
 		require.Error(t, err, "%s: %s", query, out)
@@ -455,6 +524,22 @@ func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
 	out, err = base.
 		WithNewFile("view/dagger-module.toml", "name = \"view\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
 		With(daggerQuery(`{ generatorCalls }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+}
+
+// Whether a call goes through the engine is settled in the end for a type with
+// no end of instances. It once wasn't, so this has a time to finish in.
+func (DangSuite) TestModuleObjectCallsGrowingGeneric(ctx context.Context, t *testctx.T) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, handleCallsSource)
+
+	out, err := base.With(daggerQuery(`{ grow { got } }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{"grow":{"got":1}}`, out)
+
+	out, err = base.With(daggerQuery(`{ growCalls }`)).Stdout(ctx)
 	require.NoError(t, err, out)
 }
 
