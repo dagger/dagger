@@ -232,6 +232,11 @@ func (w *lookupWorld) image(ctx context.Context, tag string) (int, error) {
 // itself. A function that calls it has a step for the call, which makes it again with both.
 // Another cached call that makes it has none, and the function above that one compares the
 // whole lock, whatever else it is told of it.
+//
+// So does a function have a step for the call that also lists its commit, which no plan
+// makes again: its own key says nothing of what the lock pins for the function it calls.
+// If the call can't be a step, as one with a sensitive argument, the function runs in each
+// session.
 func TestAFunctionIsAnsweredWhereThoseItCallsFindTheSameInTheLock(t *testing.T) {
 	t.Parallel()
 	w := newLookupWorld(t)
@@ -251,7 +256,35 @@ func TestAFunctionIsAnsweredWhereThoseItCallsFindTheSameInTheLock(t *testing.T) 
 		return req.SetArgInput(ctx, "image", NewInt(image), false)
 	})
 	callee.Spec.ReadMetadata.PlanHook = &serveHook{w: w.serveWorld, base: digest.FromString("callee")}
-	Fields[*cacheTestObject]{callee}.Install(w.srv)
+	type secretArgs struct {
+		Tag string `sensitive:"true"`
+	}
+	secret := NodeFunc("secretCallee", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ secretArgs) (Int, error) {
+		looked, err := w.image(ctx, "looked up")
+		return NewInt(looked), err
+	})
+	secret.Spec.ReadMetadata.PlanHook = &serveHook{w: w.serveWorld, base: digest.FromString("secretCallee")}
+	Fields[*cacheTestObject]{
+		callee, secret,
+		NodeFunc("listing", func(context.Context, ObjectResult[*cacheTestObject], struct{ Tag string }) (Int, error) {
+			return NewInt(0), nil
+		}).DoNotCache("it is listed each time").World(WorldInherited),
+	}.Install(w.srv)
+	// listsAndCalls lists the commit, calls the function, and looks up a pin of its own.
+	listsAndCalls := func(called string) func(context.Context, ObjectResult[*cacheTestObject]) (int, error) {
+		return func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			listed, err := w.selectInt(ctx, self, "listing")
+			if err != nil {
+				return 0, err
+			}
+			n, err := w.selectInt(ctx, self, called)
+			if err != nil {
+				return 0, err
+			}
+			own, err := w.image(ctx, "own")
+			return listed + n*10 + own, err
+		}
+	}
 	Fields[cacheTestQuery]{
 		NodeFunc("wraps", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Int, error) {
 			called, err := w.selectInt(ctx, w.commitIn(ctx, 1), "callee")
@@ -271,6 +304,8 @@ func TestAFunctionIsAnsweredWhereThoseItCallsFindTheSameInTheLock(t *testing.T) 
 			err := w.srv.Select(context.WithValue(ctx, activeCommit{}, 1), w.srv.Root(), &out, Selector{Field: "wraps"})
 			return int(out), err
 		},
+		"listsAndCalls":       listsAndCalls("callee"),
+		"listsAndCallsSecret": listsAndCalls("secretCallee"),
 	})
 
 	for i, tc := range []struct {
@@ -300,6 +335,12 @@ func TestAFunctionIsAnsweredWhereThoseItCallsFindTheSameInTheLock(t *testing.T) 
 			got, res = w.valueIn(session, 1, "callsWrapped", "t")
 			require.Equal(t, tc.wrapped, got%1000, name)
 			require.Equal(t, tc.wrappedHit || calleeFirst, res.HitCache(), name)
+			got, res = w.valueIn(session, 1, "listsAndCalls", "t")
+			require.Equal(t, tc.wrapped, got%1000, name)
+			require.Equal(t, tc.callsHit || calleeFirst, res.HitCache(), name)
+			got, res = w.valueIn(session, 1, "listsAndCallsSecret", "t")
+			require.Equal(t, tc.wrapped%100, got%1000, name)
+			require.False(t, res.HitCache(), name)
 		}
 	}
 }

@@ -845,9 +845,11 @@ collector only decides whether they leave the function a record
   (`ReadCollector.narrowed`). It is kept by what the cache looks the call up by
   (`sameCallKey`), and its plan has only what the key doesn't fix: the steps that read the
   world, those that read through what one of them returned uncompared
-  (`recordedReadStep.handsOn`), and those of the workspace's lock. A read of the world
+  (`recordedReadStep.handsOn`), and those that say what the workspace's lock pins, for the
+  function itself or for one that it calls (`recordedReadStep.ofLock`). A read of the world
   that no step makes again leaves no record of either kind, and nor does something that no
-  plan makes again and that took what a step handed on.
+  plan makes again and that took what a step handed on, or read the lock in a function that
+  it called.
 
   An example: `engineDev` lists the modules of the workspace that it is given, which no
   plan does again, and loads one of them, `github.com/dagger/go-sdk@<commit>`. At another

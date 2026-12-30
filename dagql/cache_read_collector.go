@@ -640,6 +640,9 @@ type recordedReadStep struct {
 	// workspace lock has no time, and comes before them.
 	world        bool
 	began, ended int64
+	// ofLock is whether the step says what the workspace's lock pins: one that reads the
+	// lock, or one of a call that did, which makes the lookups of the call again.
+	ofLock bool
 	// result is the result the call returned, if it has an entry, and answer
 	// the digest of the class a frontier step must return.
 	result sharedResultID
@@ -1570,8 +1573,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	again := module || effect || observes || (meta.AmbientHandle && cr.told&^(readBinding|readLock) == 0) ||
 		(direct && meta.ReadsOwner && takesTainted)
 	kept := readsCommit || derives
-	// Whether the function's own key fixes neither what the call read nor what it was given.
-	ofWorld := effect || cr.reuseDeclined || cr.told&^readLock != 0 || req.takes(rc.refHandedOnLocked)
+	takesHandedOn := req.takes(rc.refHandedOnLocked)
 	var (
 		step  ReadStep
 		facts stepFacts
@@ -1594,12 +1596,16 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	if direct && meta.readsCovered(readsCommit) && (static || !meta.StaticImplementationField) {
 		reads = reads.without(readMarkAmbientRevision)
 	}
-	if observes || module && direct {
-		// The step makes the read again, and with it what the lock pins there: a lookup
-		// compares its answer, and a function is answered by a record of its own.
+	// The step makes the read again, and with it what the lock pins there: a lookup
+	// compares its answer, and a function is answered by a record of its own.
+	stepOfLock := (observes || module && direct) && reads.ofLock()
+	if stepOfLock {
 		reads = reads.without(readMarkWorkspaceLock)
 	}
 	marks := reads.without(readMarkWorkspaceLock).bits
+	// Whether the function's own key fixes neither what the call read nor what it was given,
+	// and no step says it but the one of the call.
+	ofWorld := effect || cr.reuseDeclined || cr.told&^readLock != 0 || takesHandedOn || stepOfLock
 	// refuse is for a call that no plan makes again.
 	refuse := func(code, reason string) {
 		rc.mu.Lock()
@@ -1847,6 +1853,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		canFail: module || meta.ReadsOwner && !derives,
 		effect:  effect,
 		world:   world, began: cr.began, ended: rc.tick(),
+		ofLock:  stepOfLock,
 		through: through, handsOn: handle && (world || through),
 		result: result, answer: answer,
 	})
@@ -2130,7 +2137,7 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 		// what was read of the commit: that has such a step for a step that takes its result.
 		says := recorded.step.Frontier || recorded.canFail || (recorded.world && !rc.commitOnly)
 		if rc.narrowed.code != "" {
-			says = says && (recorded.world || recorded.through || recorded.effect || recorded.step.Kind == ReadStepWorkspaceLock)
+			says = says && (recorded.world || recorded.ofLock || recorded.through || recorded.effect)
 		}
 		needed[i] = needed[i] || says
 		if !needed[i] {
