@@ -178,7 +178,7 @@ func TestEncodeResultLeavesOutConstructors(t *testing.T) {
 
 	t.Run("nested type", func(t *testing.T) {
 		env, constructor, val := construct(t, "type Nest {\n  type Inner {\n    x: Int!\n  }\n  let held = Inner(3)\n  got: Int! { held.x + Inner(4).x }\n}\n")
-		encoded, err := encodeDangResult(ctx, val)
+		encoded, err := encodeDangResult(ctx, env, val)
 		require.NoError(t, err)
 		data, err := json.Marshal(encoded)
 		require.NoError(t, err)
@@ -200,10 +200,204 @@ func TestEncodeResultLeavesOutConstructors(t *testing.T) {
 	})
 
 	t.Run("list of constructors", func(t *testing.T) {
-		_, _, val := construct(t, "type Nest {\n  type Inner {\n    x: Int!\n  }\n  let makers = [&Inner]\n}\n")
-		_, err := encodeDangResult(ctx, val)
+		env, _, val := construct(t, "type Nest {\n  type Inner {\n    x: Int!\n  }\n  let makers = [&Inner]\n}\n")
+		_, err := encodeDangResult(ctx, env, val)
 		require.EqualError(t, err, `field "makers": item 0: constructor:Inner is a function, which the engine cannot store`)
 	})
+}
+
+// Encoding an object and rebuilding it leaves what it answers as it was, or
+// encoding fails: nothing the object holds is lost without a word.
+func TestResultRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	const wrapper = `
+type Wrapper {
+  text: String!
+  prefix: String! = "p"
+  &render(t: String!): String! = { t => prefix + t }
+  got: String! { render(text) }
+  withRender(&fn(t: String!): String!): Wrapper! { render = &fn; self }
+  withText(text: String!): Wrapper! { self.text = text; self }
+  withPrefix(prefix: String!): Wrapper! { self.prefix = prefix; self }
+}
+`
+	for _, tc := range []struct {
+		name, source string
+		// subject is the object, whose got is compared.
+		subject string
+		err     string
+	}{
+		{"default block", wrapper, `Wrapper("x")`, ""},
+		{"default block, another field changed", wrapper, `Wrapper("x").withText("y")`, ""},
+		{"default block, a field it reads given", wrapper, `Wrapper("x", "q")`, ""},
+		{"default block, a field it reads changed", wrapper, `Wrapper("x").withPrefix("q")`,
+			`field "render": its default block reads "prefix", which has changed since the object was made, so the engine cannot store it`},
+		{"block given", wrapper, `Wrapper("x") { t => "<" + t + ">" }`,
+			`field "render": function([t]) is a function, which the engine cannot store`},
+		{"block written", wrapper, `Wrapper("x").withRender { t => "<" + t + ">" }`,
+			`field "render": function([t]) is a function, which the engine cannot store`},
+		{"block of an object held", wrapper + "type Outer {\n  held: Wrapper!\n  got: String! { held.got }\n}\n", `Outer(Wrapper("x") { t => t })`,
+			`field "held": field "render": function([t]) is a function, which the engine cannot store`},
+		{"required block", "type W {\n  &render(t: String!): String!\n  got: String! { render(\"x\") }\n}\n", `W { t => t }`,
+			`field "render": function([t]) is a function, which the engine cannot store`},
+		{"function default", "let shout(s: String!): String! { s + \"!\" }\ntype W {\n  let hook = &shout\n  got: String! { hook(\"x\") }\n}\n", `W`, ""},
+		{"function written", "let shout(s: String!): String! { s + \"!\" }\nlet ask(s: String!): String! { s + \"?\" }\ntype W {\n  let hook = &shout\n  got: String! { hook(\"x\") }\n  asking: W! { hook = &ask; self }\n}\n", `W.asking`,
+			`field "hook": function([s]) is a function, which the engine cannot store`},
+		{"method written", "let shout(s: String!): String! { s + \"!\" }\ntype P {\n  name: String!\n  join(s: String!): String! { name + s }\n}\ntype W {\n  let hook = &shout\n  got: String! { hook(\"x\") }\n  joining(p: P!): W! { hook = &p.join; self }\n}\n", `W.joining(P("p"))`,
+			`is a function, which the engine cannot store`},
+		{"record of functions", "let shout(s: String!): String! { s + \"!\" }\ntype W {\n  let hooks = {{shout: &shout}}\n  got: String! { hooks.shout(\"x\") }\n}\n", `W`,
+			`field "hooks": field "shout": function([s]) is a function, which the engine cannot store`},
+
+		{"methods of a type declared in another", `
+type Nest {
+  type Inner {
+    x: Int!
+    double: Int! { x * 2 }
+  }
+  let held = Inner(3)
+  let more = [Inner(4)]
+  let keyed = ["k": Inner(5)]
+  let record = {{inner: Inner(6)}}
+  got: [Int]! { [held.double, more[0].double, keyed["k"].double, record.inner.double] }
+}
+`, `Nest`, ""},
+		{"beside a type of the same name", `
+type Inner {
+  x: Int!
+  double: Int! { x * 100 }
+}
+type Nest {
+  type Inner {
+    x: Int!
+    double: Int! { x * 2 }
+  }
+  let held = Inner(3)
+  got: Int! { held.double }
+}
+`, `Nest`, ""},
+		{"nested types using each other", `
+type Nest {
+  type Inner {
+    x: Int!
+    pair: Pair! { Pair(self, Inner(x + 1)) }
+  }
+  type Pair {
+    a: Inner!
+    b: Inner!
+    sum: Int! { a.x + b.x }
+  }
+  let held = Inner(3).pair
+  got: Int! { held.sum + 10 * held.b.pair.sum }
+}
+`, `Nest`, ""},
+		{"nested type reading its object", `
+type Nest {
+  n: Int!
+  type Inner {
+    x: Int!
+    scaled: Int! { x * n }
+  }
+  let held = Inner(3)
+  got: Int! { held.scaled }
+}
+type Both {
+  a: Nest!
+  b: Nest!
+  got: Int! { a.got + 1000 * b.got }
+}
+`, `Both(Nest(2), Nest(5))`, ""},
+		{"nested two deep", `
+type Nest {
+  type Mid {
+    n: Int!
+    type Leaf {
+      x: Int!
+      scaled: Int! { x * n }
+    }
+    let leaf = Leaf(3)
+    got: Int! { leaf.scaled }
+  }
+  let mids = [Mid(2), Mid(5)]
+  got: [Int]! { [mids[0].got, mids[1].got] }
+}
+`, `Nest`, ""},
+		{"nested enum and scalar", `
+type Nest {
+  enum Mode { ON OFF }
+  scalar Reg {
+    self {
+      let size: Int! = 4
+    }
+  }
+  let mode = Mode.OFF
+  got: [String!]! { [toString(mode), toString(Mode.values), toString(Reg.size)] }
+}
+`, `Nest`, ""},
+		{"nested generic type", `
+type Nest {
+  type Box[a] {
+    value: a
+    twice: [a]! { [value, value] }
+  }
+  let held = Box(3)
+  got: Int! { held.twice.length * 10 + held.value }
+}
+`, `Nest`, ""},
+		{"nested type with statics", `
+type Nest {
+  let base = 7
+  type Inner {
+    self {
+      let start: Int! = 1
+    }
+    x: Int!
+    total: Int! { x + base + Inner.start }
+  }
+  let held = Inner(3)
+  got: Int! { held.total }
+}
+`, `Nest`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "main.dang"), []byte(tc.source+"\nlet subject = "+tc.subject+"\n"), 0o600))
+			env, err := dang.RunDir(ctx, dir, false)
+			require.NoError(t, err)
+			subject, found, err := env.Lookup(ctx, "subject")
+			require.NoError(t, err)
+			require.True(t, found)
+			got := func(val dang.Value) dang.Value {
+				out, err := (&dang.Select{
+					Receiver: &dang.ValueNode{Val: val},
+					Field:    &dang.Symbol{Name: "got", AutoCall: true},
+					AutoCall: true,
+				}).Eval(ctx, env)
+				require.NoError(t, err)
+				return out
+			}
+			want := got(subject)
+
+			encoded, err := encodeDangResult(ctx, env, subject)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			data, err := json.Marshal(encoded)
+			require.NoError(t, err)
+			received, err := decodeReceivedJSON(data)
+			require.NoError(t, err)
+			conv := dangConverter{env: env, objects: map[receivedObjectKey]dang.Value{}}
+			rebuilt, err := conv.convert(ctx, received, subject.Type())
+			require.NoError(t, err)
+			require.Equal(t, want, got(rebuilt))
+
+			// Rebuilt, it can be stored again.
+			again, err := encodeDangResult(ctx, env, rebuilt)
+			require.NoError(t, err)
+			require.Equal(t, encoded, again)
+		})
+	}
 }
 
 // A type's statics can hold themselves. A result that does is refused, as
@@ -234,7 +428,7 @@ func TestEncodeResultRefusesCycles(t *testing.T) {
 			val, found, err := env.Lookup(ctx, "all")
 			require.NoError(t, err)
 			require.True(t, found)
-			encoded, err := encodeDangResult(ctx, val)
+			encoded, err := encodeDangResult(ctx, env, val)
 			if tc.err != "" {
 				require.EqualError(t, err, tc.err)
 				return
