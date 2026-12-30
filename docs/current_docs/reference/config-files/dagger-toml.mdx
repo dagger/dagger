@@ -18,6 +18,7 @@ The adjacent [`dagger.lock`](./dagger-lock.mdx) records the resolved references 
 | --- | --- | --- |
 | `modules` | table | Installed modules, keyed by install name. See [`[modules.<name>]`](#modulesname). |
 | `sdks` | table | Installed SDK providers and their generation scopes. See [`[sdks.<name>]`](#sdksname). |
+| `forwards` | table | Host ports, keyed by service. See [`[forwards]`](#forwards). |
 | `ports` | table | Host port mappings for services, keyed by host port. See [`[ports.<port>]`](#portsport). |
 | `env` | table | Named environment overlays. See [`[env.<name>]`](#envname). |
 | `ignore` | array | Path patterns excluded when loading the workspace. |
@@ -139,6 +140,22 @@ explicit scope name. The inferred name is not written to this field.
 Use `dagger sdk scope name -u` to remove an override. An unnamed scope that
 contains only clients passes an empty name to the SDK.
 
+## `[forwards]`
+
+Set default host ports for [`dagger start`](../../using/services.mdx#choose-a-host-port). Each key is a service path in the form `<module>:<service>`. Give each service one or more `HOST_PORT:ENDPOINT` rules.
+
+```toml
+[forwards]
+"shop:web" = ["3000:http", "9090:metrics"]
+"shop:db" = ["5433:5432"]
+```
+
+Use an endpoint name or a TCP port after the colon. Use the name if the endpoint has no TCP port. Set the host port to `0` for a free port.
+
+Dagger forwards only the listed endpoints for each configured service. For one run, `--forward 4000:http` moves `http` to port 4000 and keeps `metrics` on port 9090.
+
+Use either `[forwards]` or `[ports.<port>]` for each service.
+
 ## `[ports.<port>]`
 
 Each table is keyed by the host port it opens, such as `[ports.3000]`. `dagger start` forwards that port to the service.
@@ -157,6 +174,8 @@ backendPort = 8080
 ```
 
 The endpoint can have any name. `dagger start` skips UDP and IP-only endpoints. Exactly one remaining endpoint must expose TCP port `8080`. If none does, expose the port in the module or change `backendPort` to a port the service exposes.
+
+To change the host port for one run, use [`dagger start --forward`](../../using/services.mdx#choose-a-host-port).
 
 ## `[env.<name>]`
 

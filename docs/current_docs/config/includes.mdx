@@ -59,7 +59,7 @@ Merging is per key, so a module entry may omit `source` and override only a sett
 goVersion = "1.24"
 ```
 
-Module settings merge key by key; a `source` you set replaces the inherited one and its pin travels with it; an explicit `false` or `[]` overrides an inherited value, and an absent key inherits. `[ports.<host>]` replaces the inherited mapping as a unit. An included config's `[sdks.*]` declarations and its modules' `legacy-default-path` flags are never inherited: they describe the tree that config came from. Your own `[sdks.*]` declarations must name a module installed in your `dagger.toml`, not one the include provides.
+Module settings merge key by key; a `source` you set replaces the inherited one and its pin travels with it; an explicit `false` or `[]` overrides an inherited value, and an absent key inherits. `[ports.<host>]` replaces the inherited mapping as a unit. Each entry in `[forwards]` replaces the inherited list for that service. An included config's `[sdks.*]` declarations and its modules' `legacy-default-path` flags are never inherited: they describe the tree that config came from. Your own `[sdks.*]` declarations must name a module installed in your `dagger.toml`, not one the include provides.
 
 ## Reads are effective, writes are local
 

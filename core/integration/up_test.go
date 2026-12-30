@@ -834,3 +834,38 @@ source = "../%s"
 		})
 	}
 }
+
+func (UpSuite) TestStartForward(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	env, err := upTestEnv(t, c)
+	require.NoError(t, err)
+
+	web := env.WithWorkdir("hello-with-services-dang").
+		WithNewFile("dagger.json", `{"name":"hello-with-services-dang","engineVersion":"latest","sdk":{"source":"dang"}}`).
+		WithNewFile("main.dang", `type HelloWithServicesDang {
+  @up
+  pub web: Service! {
+    service.withEndpoint("preview", container.from("nginx:alpine")
+      .withExposedPort(80).asService.endpointByName("tcp-80").withoutTcpPort)
+  }
+}`)
+	_, err = web.With(daggerUpVerify("web --forward 8080:preview", "http://127.0.0.1:8080", "nginx", "OK", 120)).Sync(ctx)
+	require.NoError(t, err)
+
+	workspace := env.WithNewFile("dagger.toml", `[modules.hello-with-services-dang]
+source = "hello-with-services-dang"
+up.skip = ["redis", "infra/database"]
+
+[forwards]
+"hello-with-services-dang:web" = ["3000:80"]
+`)
+	for _, tc := range []struct{ name, args, port string }{
+		{"use the configured listener", "", "3000"},
+		{"override the listener by name", "--forward 4000:tcp-80", "4000"},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			_, err := workspace.With(daggerUpVerify(tc.args, "http://127.0.0.1:"+tc.port, "nginx", "OK: forwarded", 120)).Sync(ctx)
+			require.NoError(t, err)
+		})
+	}
+}

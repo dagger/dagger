@@ -1,0 +1,6 @@
+kind: Added
+body: Use `dagger start --forward` to forward a service endpoint to a host TCP port. Set defaults per service in the `[forwards]` table in `dagger.toml`.
+time: 2026-12-22T22:55:34.4838-08:00
+custom:
+    Author: shykes
+    PR: "15677"

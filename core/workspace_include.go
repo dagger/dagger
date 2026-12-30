@@ -586,12 +586,18 @@ func includedModulePath(configDir, source string) (string, bool) {
 // module that no longer exists here. BackendService is a colon-joined service
 // path whose first segment is the module's CLI-cased name.
 func dropPortsForDroppedModules(cfg *workspace.Config, droppedNames map[string]bool) {
-	if len(cfg.Ports) == 0 || len(droppedNames) == 0 {
+	if len(droppedNames) == 0 {
 		return
 	}
 	kebab := make(map[string]bool, len(droppedNames))
 	for name := range droppedNames {
 		kebab[strcase.ToKebab(name)] = true
+	}
+	for service := range cfg.Forwards {
+		module, _, _ := strings.Cut(service, ":")
+		if kebab[strcase.ToKebab(module)] {
+			delete(cfg.Forwards, service)
+		}
 	}
 	for host, mapping := range cfg.Ports {
 		module, _, _ := strings.Cut(mapping.BackendService, ":")
