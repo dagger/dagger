@@ -1218,7 +1218,6 @@ func prepareMounts(
 		if i < len(mountOutputs) {
 			if output := mountOutputs[i]; output != nil && !mountState.Readonly {
 				mountState.ApplyOutput = output
-				mountState.Part = ContainerPartMount(ctrMount.Target)
 			}
 		}
 		if err := materializeState(mountState); err != nil {
@@ -2038,6 +2037,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				Dest:      ctrMount.Target,
 				MountType: pb.MountType_BIND,
 				Readonly:  ctrMount.Readonly,
+				Part:      ContainerPartMount(ctrMount.Target),
 			}
 
 			switch {

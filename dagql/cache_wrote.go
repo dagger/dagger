@@ -24,6 +24,12 @@ import (
 // output that it wrote, since a layer's hash is taken as the layer is made
 // (snapshots.SnapshotManager.LayerHash). Its export then says so, and another
 // cache learns it with the record.
+//
+// A step that writes a mounted regular file has no Wrote. An export of a File
+// makes a layer of a copy of the file alone (snapshots.ImmutableRef
+// .ExportFileChain), so the layer of the step's own output is never made and
+// has no hash. Its runs stay apart, which finds less than it could and nothing
+// wrong.
 
 // StepOutputs are the outputs of a step that ran here, by their parts: those
 // that its command wrote, and those that it left as its inputs had them.
