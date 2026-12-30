@@ -2251,7 +2251,7 @@ func (src *ModuleSource) loadContextFromSource(
 		if err != nil {
 			return inst, fmt.Errorf("failed to get client metadata: %w", err)
 		}
-		localSourceCtx := engine.ContextWithClientMetadata(ctx, localSourceClientMetadata)
+		localSourceCtx := dagql.WithFreshReads(engine.ContextWithClientMetadata(ctx, localSourceClientMetadata))
 
 		// Retrieve the absolute path to the context directory (.git or module config)
 		// and the module root directory (module config)
@@ -2511,7 +2511,7 @@ func (src *ModuleSource) loadSourceFile(
 		if err != nil {
 			return inst, fmt.Errorf("failed to get client metadata: %w", err)
 		}
-		localSourceCtx := engine.ContextWithClientMetadata(ctx, localSourceClientMetadata)
+		localSourceCtx := dagql.WithFreshReads(engine.ContextWithClientMetadata(ctx, localSourceClientMetadata))
 
 		err = dag.Select(localSourceCtx, dag.Root(), &inst,
 			dagql.Selector{

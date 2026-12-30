@@ -480,7 +480,7 @@ func checkoutIgnores(ctx context.Context, root, p string) (bool, error) {
 		include[i] = dagql.String(rule)
 	}
 	var dir dagql.ObjectResult[*core.Directory]
-	if err := srv.Select(ctx, srv.Root(), &dir,
+	if err := srv.Select(dagql.WithFreshReads(ctx), srv.Root(), &dir,
 		dagql.Selector{Field: "host"},
 		dagql.Selector{Field: "directory", Args: []dagql.NamedInput{
 			{Name: "path", Value: dagql.NewString(root)},

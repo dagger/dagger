@@ -210,7 +210,7 @@ type worldNotes struct {
 	// alone is the run's, and the read of the workspace's lock.
 	spokenFor bool
 	// leftOut is what of the work's reads the run says is nothing to its result
-	// (WithoutWorldReads, WithRepeatableReads, WithKeyedReads).
+	// (WithoutWorldReads, WithRepeatableReads, WithKeyedReads, WithFreshReads).
 	leftOut worldReads
 }
 
@@ -515,6 +515,14 @@ func WithRepeatableReads(ctx context.Context) context.Context {
 // makes the call, it is a read of the host like any other of its session.
 func WithKeyedReads(ctx context.Context) context.Context {
 	return withReadsLeftOut(ctx, readUnverifiable|readPerCall)
+}
+
+// WithFreshReads is ctx for work that asks what the host has now (MarkLiveRead) only so
+// that nothing the session read before stands in for it, as the load of a module's source
+// does. The run that the work is of has read the host then, like any run that reads it:
+// a later call that has its key and its world needn't read it once more.
+func WithFreshReads(ctx context.Context) context.Context {
+	return withReadsLeftOut(ctx, readPerCall)
 }
 
 // WithoutWorldReads is ctx for work of a run whose reads of the world say nothing
