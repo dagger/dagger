@@ -877,8 +877,9 @@ collector only decides whether they leave the function a record
   though it would return the same, since a record for each part of what a function looked up
   would double their number with each lookup.
 - A lock that can't be had, as one that a newer Dagger wrote or that has a conflict, says
-  nothing of a lookup. What a function does then answers its session only, and it has no
-  record (`MarkUnverifiableRead`, in `Server.CurrentWorkspaceLock`).
+  nothing of a lookup. What a function does then answers only its session, and only the
+  clients that are at the same workspace, and it has no record (`MarkWorkspaceLockRead` and
+  `MarkUnverifiableRead`, in `Server.CurrentWorkspaceLock`).
 - A call that takes the whole lock, as one whose key has the digest of it does, gives the
   function one step that names no lookup (`MarkWorkspaceLockRead`). Its answer is the
   identity of the lock as the session read it, as the hook tells it

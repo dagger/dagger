@@ -3958,11 +3958,13 @@ func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (_ string, re
 }
 
 // noteFailedLockRead notes that the work under ctx asked for the lock of its client's
-// workspace and got err, if that is one. What a function returns when it can't have the lock
-// is no answer once the lock can be read, and nothing looked up says that it read it
-// (core.NoteWorkspaceLookup). A plan can't compare a failure.
+// workspace and got err, if that is one. No lookup says so then (core.NoteWorkspaceLookup).
+// What a function returns when it can't have the lock is no answer for another client of the
+// session, which can have a lock of its own, nor for any once the lock can be read. A plan
+// can't compare a failure.
 func noteFailedLockRead(ctx context.Context, err error) {
 	if err != nil {
+		dagql.MarkWorkspaceLockRead(ctx)
 		dagql.MarkUnverifiableRead(ctx)
 	}
 }
