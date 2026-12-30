@@ -83,6 +83,8 @@ func TestPathTreeSelectsWhatCopySelects(t *testing.T) {
 		{"/", Filter{Include: []string{"links/dirlink"}}},
 		{"/", Filter{Include: []string{"links/dirlink/file.txt"}}},
 		{"/", Filter{Include: []string{"nothing"}}},
+		// The regexp drops the byte order mark, and so matches under a/.
+		{"/", Filter{Include: []string{"\ufeffa/*.tx?"}}},
 		{"/a", Filter{Include: []string{"keep.txt"}}},
 		{"/a", Filter{Include: []string{"b/**"}}},
 		{"/a/b", Filter{Exclude: []string{"c"}}},
@@ -99,6 +101,13 @@ func TestPathTreeSelectsWhatCopySelects(t *testing.T) {
 		{"/", Filter{Include: []string{"."}}},
 		{"/", Filter{Include: []string{"/a/*.txt"}}},
 		{"/a", Filter{Include: []string{"b/c/*.go"}}},
+		// Excludes that leave whole directories unread.
+		{"/", Filter{Exclude: []string{"a/**"}}},
+		{"/", Filter{Exclude: []string{"**", "!a/b/c/deep.txt"}}},
+		{"/", Filter{Exclude: []string{".dagger", "!.dagger/modules/one/main.go"}}},
+		{"/", Filter{Exclude: []string{"*", "!a", "**/c"}}},
+		{"/", Filter{Include: []string{"**/*.go"}, Exclude: []string{".dagger/modules/one/**", "a/b/**"}}},
+		{"/a", Filter{Exclude: []string{"b/**"}}},
 	} {
 		dstRoot := filepath.Join(t.TempDir(), "dst")
 		require.NoError(t, os.Mkdir(dstRoot, 0o755))

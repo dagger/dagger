@@ -3152,6 +3152,9 @@ func (dir *Directory) WithDirectoryDockerfileCompat(
 				Include:   filter.Include,
 				Exclude:   filter.Exclude,
 				Gitignore: filter.Gitignore,
+				// These are a Dockerfile's patterns (.dockerignore and COPY),
+				// so they select what "docker build" selects.
+				DockerMatching: true,
 			},
 			Chown:             layercopyOwnership(ownership),
 			Mode:              layercopyMode(permissions),

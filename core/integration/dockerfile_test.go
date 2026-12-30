@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1502,4 +1504,121 @@ COPY present.txt /present.txt
 	exists, err := ctr.Exists(ctx, "/out")
 	require.NoError(t, err)
 	require.False(t, exists, "unmatched wildcard COPY should not create the destination")
+}
+
+// TestDockerBuildPatternsSelectAsDockerDoes checks that .dockerignore and
+// COPY --exclude keep the files "docker build" keeps, on lists where Docker's
+// matching differs from the one Directory.filter uses.
+func (DockerfileSuite) TestDockerBuildPatternsSelectAsDockerDoes(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	files := func(t *testctx.T, d *sdkcore.Directory) []string {
+		entries, err := d.Glob(ctx, "**/*")
+		require.NoError(t, err)
+		return slices.DeleteFunc(entries, func(e string) bool { return strings.HasSuffix(e, "/") })
+	}
+
+	for _, tc := range []struct {
+		name     string
+		patterns []string
+		files    []string
+		// docker is what "docker build" keeps of files, and filter what
+		// Directory.filter keeps of them.
+		docker, filter []string
+	}{
+		{
+			name:     "a re-included directory keeps its excluded files out",
+			patterns: []string{"**/.env", "!config"},
+			files:    []string{".env", "app.txt", "config/.env", "config/app.yaml"},
+			docker:   []string{"app.txt", "config/app.yaml"},
+			filter:   []string{"app.txt", "config/.env", "config/app.yaml"},
+		},
+		{
+			name:     "a re-included file type survives an excluded directory",
+			patterns: []string{"**", "!**/*.webp", "**/node_modules"},
+			files:    []string{"app/main.js", "app/node_modules/image.webp", "app/node_modules/index.js", "app/photo.webp"},
+			docker:   []string{"app/node_modules/image.webp", "app/photo.webp"},
+			filter:   []string{"app/photo.webp"},
+		},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			// Whether the patterns keep the files the build is made of too.
+			keepsBuildFiles := tc.patterns[0] != "**"
+			for _, mode := range []struct {
+				name       string
+				dockerfile string
+				ignore     string
+			}{
+				{
+					name:       "dockerignore",
+					dockerfile: "FROM " + alpineImage + "\nCOPY . /ctx\n",
+					ignore:     strings.Join(tc.patterns, "\n") + "\n",
+				},
+				{
+					name:       "COPY --exclude",
+					dockerfile: "FROM " + alpineImage + "\nCOPY --exclude=" + strings.Join(tc.patterns, " --exclude=") + " . /ctx\n",
+				},
+			} {
+				t.Run(mode.name, func(ctx context.Context, t *testctx.T) {
+					tmp := t.TempDir()
+					contents := map[string]string{"Dockerfile": mode.dockerfile}
+					if mode.ignore != "" {
+						contents[".dockerignore"] = mode.ignore
+					}
+					var buildFiles []string
+					if keepsBuildFiles {
+						buildFiles = slices.Collect(maps.Keys(contents))
+					}
+					for _, name := range tc.files {
+						contents[name] = name
+					}
+					for name, content := range contents {
+						require.NoError(t, os.MkdirAll(filepath.Join(tmp, filepath.Dir(name)), 0o755))
+						require.NoError(t, os.WriteFile(filepath.Join(tmp, name), []byte(content), 0o600))
+					}
+					dir := sdkcore.NewQuery(c).Host().Directory(tmp)
+
+					// Directory.filter first: the build must not be given its
+					// result for the same patterns.
+					filtered := dir.Filter(sdkcore.DirectoryFilterOpts{Exclude: tc.patterns})
+					require.ElementsMatch(t, append(slices.Clone(tc.filter), buildFiles...), files(t, filtered))
+
+					built := dir.DockerBuild().Directory("/ctx")
+					require.ElementsMatch(t, append(slices.Clone(tc.docker), buildFiles...), files(t, built))
+				})
+			}
+		})
+	}
+}
+
+// TestDockerBuildIgnoredFileKeepsContextCache verifies that a step that takes
+// the whole build context keeps its cache when only a file that .dockerignore
+// leaves out changes, and loses it when another file does.
+func (DockerfileSuite) TestDockerBuildIgnoredFileKeepsContextCache(ctx context.Context, t *testctx.T) {
+	dir := t.TempDir()
+	writeFile := func(name, contents string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o644))
+	}
+	writeFile("kept.txt", "v1")
+	writeFile("ignored.txt", "v1")
+	writeFile(".dockerignore", "ignored.txt\n")
+	writeFile("Dockerfile", `FROM `+alpineImage+`
+RUN --mount=type=bind,target=/ctx head -c16 /dev/urandom | sha256sum > /stamp
+`)
+
+	// A fresh client per build: host.directory is cached per session.
+	stamp := func() string {
+		c := connect(ctx, t)
+		defer c.Close()
+		contents, err := sdkcore.NewQuery(c).Host().Directory(dir).DockerBuild().File("/stamp").Contents(ctx)
+		require.NoError(t, err)
+		return contents
+	}
+
+	first := stamp()
+	writeFile("ignored.txt", "v2")
+	require.Equal(t, first, stamp(), "change to an ignored file invalidated the layer cache")
+	writeFile("kept.txt", "v2")
+	require.NotEqual(t, first, stamp(), "change to a file in the context did not invalidate the layer cache")
 }

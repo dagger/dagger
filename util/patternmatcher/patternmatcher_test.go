@@ -191,6 +191,11 @@ func TestMatches(t *testing.T) {
 		{[]string{"**", "!util/docker/web", "util/docker/web/foo"}, "util/docker/web/foo", true},
 		{[]string{"**", "!dist/proxy.py-2.4.0rc3.dev36+g08acad9-py3-none-any.whl"}, "dist/proxy.py-2.4.0rc3.dev36+g08acad9-py3-none-any.whl", false},
 		{[]string{"**", "!dist/*.whl"}, "dist/proxy.py-2.4.0rc3.dev36+g08acad9-py3-none-any.whl", false},
+		// The last pattern matching the path or a parent decides, even one that
+		// changed nothing for the parent.
+		{[]string{"**", "!**/*.webp", "**/node_modules"}, "app/node_modules/image.webp", true},
+		{[]string{"**", "!**/*.webp", "**/node_modules", "!**/*.png"}, "app/node_modules/deep/image.webp", true},
+		{[]string{"a/**", "!a"}, "a/f", false},
 	}
 
 	if runtime.GOOS != "windows" {
@@ -560,7 +565,9 @@ func testCompile(sl string) func(*testing.T) {
 
 // TestGlobSuffixMatchesRegexp checks that each pattern matched without a
 // regexp matches exactly the paths that the regexp compile gave it before
-// matched.
+// matched. Patterns with "{", "|", "}", a leading byte order mark or U+FFFD are
+// the exception, and aren't among these: their text is compared as it is, while
+// the regexp can read it another way.
 func TestGlobSuffixMatchesRegexp(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the regexps are written with / separators")
@@ -610,5 +617,84 @@ func TestGlobSuffixMatchesRegexp(t *testing.T) {
 				t.Errorf("pattern %q, path %q: match = %v, regexp %s = %v", tt.pattern, path, got, tt.regexp, want)
 			}
 		}
+	}
+}
+
+// Matching a tree from the top down with MatchesUsingParentResults answers as
+// MatchesOrParentMatches does for each path by itself, for every list of up to
+// three patterns. So does matching a path with nothing known about its parents.
+func TestMatchesUsingParentResultsAgrees(t *testing.T) {
+	var patterns []string
+	for _, form := range []string{"a", "a/b", "a/**", "a/*", "**", "**/b", "a/**/b", "*/b/**"} {
+		patterns = append(patterns, form, "!"+form)
+	}
+	var lists [][]string
+	for _, a := range patterns {
+		lists = append(lists, []string{a})
+		for _, b := range patterns {
+			lists = append(lists, []string{a, b})
+			for _, c := range patterns {
+				lists = append(lists, []string{a, b, c})
+			}
+		}
+	}
+
+	for _, list := range lists {
+		pm, err := New(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var walk func(dir string, level int, parent MatchInfo, parentLast int)
+		walk = func(dir string, level int, parent MatchInfo, parentLast int) {
+			for _, name := range []string{"a", "b"} {
+				file := path.Join(dir, name)
+				want, err := pm.MatchesOrParentMatches(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, info, err := pm.MatchesUsingParentResults(file, parent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				alone, _, err := pm.MatchesUsingParentResults(file, MatchInfo{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != want || alone != want {
+					t.Fatalf("patterns %q, path %q: walking %v, alone %v, want %v", list, file, got, alone, want)
+				}
+				last := parentLast
+				for i, p := range pm.Patterns() {
+					if p.match(filepath.FromSlash(file)) {
+						last = max(last, i)
+					}
+				}
+				if pm.Exclusions() && info.LastMatch() != last {
+					t.Fatalf("patterns %q, path %q: last match %d, want %d", list, file, info.LastMatch(), last)
+				}
+				if level < 3 {
+					walk(file, level+1, info, last)
+				}
+			}
+		}
+		walk("", 1, MatchInfo{}, -1)
+	}
+}
+
+func TestMatchesUsingParentResultsRejectsAnotherMatchersInfo(t *testing.T) {
+	two, err := New([]string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := two.MatchesUsingParentResults("b", MatchInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := New([]string{"a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := one.MatchesUsingParentResults("b/c", info); err == nil {
+		t.Fatal("expected an error")
 	}
 }

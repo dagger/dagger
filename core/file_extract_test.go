@@ -592,8 +592,9 @@ func TestExtractZipFilter(t *testing.T) {
 }
 
 // Each path is matched with its directory's results, as Directory.filter
-// matches it: a negated directory pattern doesn't undo a match of the
-// files in it.
+// matches it: the last pattern that matches a path or a directory above it
+// decides, so a negated directory pattern takes back what an earlier pattern
+// matched in it.
 func TestExtractFilterMatchesWithParents(t *testing.T) {
 	archive := writeTestZip(t,
 		testZipEntry{name: "a.go", body: "a"},
@@ -609,12 +610,17 @@ func TestExtractFilterMatchesWithParents(t *testing.T) {
 		{
 			name:    "exclude",
 			exclude: []string{"**/*_test.go", "!sub"},
-			want:    []string{"a.go -rw-r--r--", "sub drwxr-xr-x", "sub/x.go -rw-r--r--"},
+			want:    []string{"a.go -rw-r--r--", "sub drwxr-xr-x", "sub/x.go -rw-r--r--", "sub/x_test.go -rw-r--r--"},
 		},
 		{
 			name:    "include",
 			include: []string{"**/*.go", "!sub"},
-			want:    []string{"a.go -rw-r--r--", "a_test.go -rw-r--r--", "sub drwxr-xr-x", "sub/x.go -rw-r--r--", "sub/x_test.go -rw-r--r--"},
+			want:    []string{"a.go -rw-r--r--", "a_test.go -rw-r--r--"},
+		},
+		{
+			name:    "later include",
+			include: []string{"**", "!**/*.go", "sub"},
+			want:    []string{"sub drwxr-xr-x", "sub/x.go -rw-r--r--", "sub/x_test.go -rw-r--r--"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

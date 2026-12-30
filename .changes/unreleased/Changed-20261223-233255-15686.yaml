@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  In `include`, `exclude` and `ignore` lists, the last pattern that matches a file or one of its parent directories now always decides
+  Lists that mix `!` patterns with others can select different files than before, leaving files out or bringing them back. For example, `exclude: ["**", "!**/*.webp", "**/node_modules"]` no longer keeps `.webp` files in `node_modules`, and `exclude: ["**/.env", "!config"]` now keeps `config/.env`. `{`, `|` and `}` are also read literally in more patterns, such as `a{1}/*.txt`. Modules on older engine versions get the new selection too. Dockerfile builds still select what `docker build` selects, for `.dockerignore` and `COPY --exclude`.
+time: 2026-12-23T23:32:55Z
+custom:
+    Author: sipsma
+    PR: "15686"
