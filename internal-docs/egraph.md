@@ -903,8 +903,8 @@ collector only decides whether they leave the function a record
   ([What a run reads of its world](cachebasics.md#what-a-run-reads-of-its-world))
   pins the function (`world_read`), unless a plan makes the call again as a step with all
   it reads (`readState.unplanned`): a call of a module function, one of a field that is
-  declared to be `Repeatable` or a `ClientEffect`, or a handle to the commit that read
-  only which workspace its client is at. Another step, as a derivation, is answered by the
+  declared to be `Repeatable`, to have `PlannedReads` or to be a `ClientEffect`, or a
+  handle to the commit that read only which workspace its client is at. Another step, as a derivation, is answered by the
   cache where the call was made already, whatever has changed that it read. What a call's planning and
   the resolver of a call that is not cached read is kept with the call's marks until
   it ends (`worldNotes.call`), since only then is it known whether it is a step. A
@@ -919,6 +919,13 @@ collector only decides whether they leave the function a record
   returned when its call was made (`orderLocked`), whether that one read the world or
   only what the call was given, since the first can be why the function made the second:
   one that looks up a remote for some commits only has no lookup made for another.
+- A field whose hook reads all that its call reads of the world, and names the result by
+  it with a manifest digest, says that a plan may plan its call again
+  (`ReadMetadata.PlannedReads`). The tree of a Git ref does: its hook lists the remote's
+  tags where the tree has them. A call of one that the function makes itself is a step
+  with an answer, as that of a `Repeatable` field is, though making the tree is no read
+  that checking a plan may do. The step finds the result of the digest, or is answered by
+  the digest alone ([Naming A Read By The Files It Selects](#naming-a-read-by-the-files-it-selects)).
 - A function that reads no commit, as one of a module on the client's disk that is
   called on it, is answered at every commit by its own key. It has a record only if it
   read the world (`ReadPlanCall.OnlyWorld`).
@@ -1078,7 +1085,8 @@ The graph lock is taken for that brief look, and never while a step runs.
   than read, either. A lookup that would record a pin in the workspace's lock, or a
   remote that is reached through a service, fails the plan (`refuseReplay`), and the
   function runs and does it. The calls that wait for such a step make it themselves.
-  When a step fails, no other plan of the call is made again: the answers before it are
+  The hook of a field that has `PlannedReads` is run by that client too, and its resolver
+  isn't. When a step fails, no other plan of the call is made again: the answers before it are
   why the function would make that call next, and it would fail there too. So is none
   once the plans have made 256 of these steps.
 - A step that reads the workspace lock has no call to make: the plan asks the

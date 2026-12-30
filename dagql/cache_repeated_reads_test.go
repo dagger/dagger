@@ -3,11 +3,14 @@ package dagql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/dagql/call"
 )
 
 // remoteWorld is a serveWorld with a remote outside the engine, whose head the test
@@ -22,6 +25,7 @@ type remoteWorld struct {
 	url  string // of the remote, to the functions that look it up by one
 
 	repos, heads, fetches       atomic.Int32
+	trees                       atomic.Int32
 	replayHeads, replayFetches  atomic.Int32
 	clientsOpened, clientsEnded atomic.Int32
 }
@@ -94,6 +98,7 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		return int(out), err
 	}
 	remote := Selector{Field: "remote"}
+	tree := Selector{Field: "tree", Args: []NamedInput{{Name: "n", Value: NewInt(0)}}}
 	fetch := func(n int) Selector {
 		return Selector{Field: "fetch", Args: []NamedInput{{Name: "n", Value: NewInt(n)}}}
 	}
@@ -123,7 +128,34 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		NodeFunc("headOf", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ URL string }) (Int, error) {
 			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// the files at the head, which its hook reads and names the result by
+		NodeFuncWithDynamicInputs("tree", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (ObjectResult[*cacheTestObject], error) {
+			w.trees.Add(1)
+			return NewObjectResultForCurrentCall(ctx, w.srv, &cacheTestObject{Value: int(args.N)})
+		}, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ at, req *CallRequest) error {
+			var n Int
+			if err := w.srv.Select(ctx, self, &n, Selector{Field: "head"}); err != nil {
+				return err
+			}
+			req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+				Label:  call.ExtraDigestLabelManifest,
+				Digest: digest.FromString(fmt.Sprint("the tree at ", n)),
+			})
+			return req.SetArgInput(ctx, "n", n, false)
+		}).PlannedReads(),
+		Func("size", func(_ context.Context, self *cacheTestObject, _ struct{}) (Int, error) {
+			return NewInt(self.Value), nil
+		}),
 
+		// has the files at the head
+		function("treeSize", func(ctx context.Context) (int, error) {
+			return selInt(ctx, remote, tree, Selector{Field: "size"})
+		}),
+		// asks for the files at the head, and reads none
+		function("treeUnread", func(ctx context.Context) (int, error) {
+			var res ObjectResult[*cacheTestObject]
+			return 5, w.srv.Select(ctx, w.srv.Root(), &res, remote, tree)
+		}),
 		function("versionAt", func(ctx context.Context) (int, error) {
 			return selInt(ctx, Selector{Field: "remoteAt", Args: []NamedInput{{Name: "url", Value: NewString(w.url)}}}, Selector{Field: "head"})
 		}),
@@ -205,6 +237,42 @@ func TestAFunctionThatReadARemoteIsAnsweredWhileItReadsTheSame(t *testing.T) {
 	require.True(t, res.HitCache())
 	require.EqualValues(t, 2, w.fns.Load())
 	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// A function can read the world by a call whose planning does, and names the result by what
+// it read. A plan that is made again only plans the call, by its own client: it has the
+// result that the cache holds for the name, or, where nothing was read of it, the name.
+func TestAReadOfACallsPlanningIsMadeAgainWithoutTheCall(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"treeSize", "treeUnread"} {
+		w := newRemoteWorld(t)
+		w.head.Store(1)
+		w.evidence = NewCacheDecision()
+		first, _ := w.valueIn(w.session("a", false), 1, field, "t")
+		require.Empty(t, w.evidence.ReadUnrecorded, w.evidence.ReadUnrecordedCall)
+		w.evidence = nil
+
+		answered := func(session string) {
+			t.Helper()
+			same, res := w.valueIn(w.session(session, false), 1, field, "t")
+			require.Equal(t, first, same, field)
+			require.True(t, res.HitCache(), field)
+		}
+		answered("b")
+		require.EqualValues(t, 1, w.replayHeads.Load())
+		require.EqualValues(t, 1, w.trees.Load())
+
+		w.head.Store(2)
+		moved, _ := w.valueIn(w.session("c", false), 1, field, "t")
+		require.NotEqual(t, first, moved)
+		require.EqualValues(t, 2, w.fns.Load())
+		require.EqualValues(t, 2, w.trees.Load(), "the function's own call made it")
+
+		w.head.Store(1)
+		answered("d")
+		require.EqualValues(t, 2, w.trees.Load())
+		require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+	}
 }
 
 // A function that called another one is answered while that one is, though the read is not

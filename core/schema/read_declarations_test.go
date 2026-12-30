@@ -126,6 +126,13 @@ var repeatableFields = []string{
 	"Query.git",
 }
 
+// plannedReadsFields are the fields that a plan may plan again (dagql.ReadMetadata.PlannedReads),
+// by a hook that does no more than read.
+var plannedReadsFields = []string{
+	"GitCommit.tree",
+	"GitRef.tree",
+}
+
 // fieldsOfEveryView calls visit for each field of the core schema, in the views that
 // between them have every one, those that were renamed or removed included.
 func fieldsOfEveryView(ctx context.Context, t *testing.T, visit func(view call.View, field string, spec *dagql.FieldSpec)) {
@@ -158,13 +165,18 @@ func TestCoreFieldsThatAPlanMayCallAgain(t *testing.T) {
 		ClientID:  "repeatable-declarations-client",
 		SessionID: "repeatable-declarations-session",
 	})
-	found := map[string]struct{}{}
+	found, planned := map[string]struct{}{}, map[string]struct{}{}
 	fieldsOfEveryView(ctx, t, func(_ call.View, field string, spec *dagql.FieldSpec) {
 		if spec.ReadMetadata.Repeatable {
 			found[field] = struct{}{}
 		}
+		if spec.ReadMetadata.PlannedReads {
+			planned[field] = struct{}{}
+			require.NotNil(t, spec.GetDynamicInput, field)
+		}
 	})
 	require.Equal(t, repeatableFields, slices.Sorted(maps.Keys(found)))
+	require.Equal(t, plannedReadsFields, slices.Sorted(maps.Keys(planned)))
 }
 
 // worldHooksThatKeyByInputs are the fields whose dynamic input hook keys a call
@@ -178,8 +190,10 @@ var worldHooksThatKeyByInputs = []string{
 	"Directory.withPlatform",
 	"File.chown",
 	"GitCommit.tree",
+	"GitRef.__fullCheckout",
 	"GitRef.__hydrateRepository",
 	"GitRef.__nativeCommitBase",
+	"GitRef.__taggedCheckout",
 	"GitRef.tree",
 	"LLM.withCompactionInstructions",
 	"LLM.withSkills",
@@ -189,6 +203,7 @@ var worldHooksThatKeyByInputs = []string{
 	"Query.cacheVolume",
 	"Query.container",
 	"SourceMap.url",
+	"WorkspaceGit.directory",
 }
 
 // A field that is keyed to its session, or not cached, says what a call of it

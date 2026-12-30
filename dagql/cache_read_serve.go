@@ -76,12 +76,20 @@ func (*readVerifyMiss) Unwrap() error { return ErrReadVerifyMiss }
 // readVerifyMissFor is the miss of a call that is answered by nothing the cache
 // holds: one that names its result by a manifest digest says which.
 func readVerifyMissFor(req *CallRequest) error {
-	for _, extra := range req.ExtraDigests {
-		if extra.Label == call.ExtraDigestLabelManifest && extra.Digest != "" {
-			return &readVerifyMiss{manifest: extra.Digest}
-		}
+	if manifest := req.manifest(); manifest != "" {
+		return &readVerifyMiss{manifest: manifest}
 	}
 	return ErrReadVerifyMiss
+}
+
+// manifest is the manifest digest that the call names its result by, or "" for none.
+func (req *CallRequest) manifest() digest.Digest {
+	for _, extra := range req.ExtraDigests {
+		if extra.Label == call.ExtraDigestLabelManifest && extra.Digest != "" {
+			return extra.Digest
+		}
+	}
+	return ""
 }
 
 // readServed is the record a call was answered by: what the call at its
@@ -432,7 +440,8 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 	// no read the cache knows has are not one, and the function reads them
 	// itself if it needs them.
 	sel.ReadVerifyManifest = true
-	if meta.Repeatable && (!takes || step.Frontier) {
+	observes := (meta.Repeatable || meta.PlannedReads) && step.Frontier
+	if observes || meta.Repeatable && !takes {
 		// A handle that is only derived from the commit reads nothing.
 		if ctx, err = r.repeat(ctx); err != nil {
 			return nil, false, "", err
@@ -443,7 +452,7 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 			}
 		}()
 	}
-	compared := step.Frontier && (meta.Repeatable || meta.PlanHook != nil)
+	compared := observes || meta.PlanHook != nil && step.Frontier
 	if meta.readsCovered() || compared {
 		// What the field reads of the commit from outside its inputs is what
 		// it declares, which the plan holds as its step. It leaves no mark,

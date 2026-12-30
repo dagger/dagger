@@ -1478,7 +1478,8 @@ func namesRecipe(req *CallRequest, res AnyResult) bool {
 // no place, and its recipe reaches one that has (errReachesPlaced).
 //
 // A call that read the world outside the function's key is a frontier read as well,
-// whatever it takes, if a plan may make it again (ReadMetadata.Repeatable).
+// whatever it takes, if a plan may make it again (ReadMetadata.Repeatable, or
+// PlannedReads for what its planning read).
 //
 // It reports whether a plan reads again what the call read of the world, by making the call
 // again as a step. Another step, as a derivation, is answered by the cache where the
@@ -1507,7 +1508,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	// not cached: that call is no step, and what it reads is the reads of the
 	// call above it.
 	direct := !pinOnly && callErr == nil
-	observes := direct && meta.Repeatable && cr.told&^readLock != 0 && !rc.commitOnly
+	repeats := meta.Repeatable || meta.PlannedReads && cr.world&^readLock == 0 && req.manifest() != ""
+	observes := direct && repeats && cr.told&^readLock != 0 && !rc.commitOnly
 	// A call that hands a handle through, or says what the call's own key
 	// fixes, is no step, whatever it takes.
 	identity := direct && (meta.HandleIdentity || meta.CallIdentity)

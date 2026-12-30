@@ -243,6 +243,12 @@ func (*World) Pinned(ctx context.Context, url string) (string, error) {
 	return commit + " " + rand.Text(), err
 }
 
+// Tagged are the tags that a checkout of the main branch has.
+func (*World) Tagged(ctx context.Context, url string) (string, error) {
+	tags, err := dag.Git(url).Branch("main").Tree(dagger.GitRefTreeOpts{IncludeTags: true}).Glob(ctx, ".git/refs/tags/*")
+	return strings.Join(tags, ",") + " " + rand.Text(), err
+}
+
 // Version is the release that the commit of the workspace is.
 func (*World) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	release, err := ws.Git().Head().TargetCommit().ReleaseTag(ctx)
@@ -280,6 +286,12 @@ func (*App) Pinned(ctx context.Context, url string) (string, error) {
 	return strings.ReplaceAll(commit, " ", ":") + " " + rand.Text(), err
 }
 
+// Tagged are the tags that the function of another module finds.
+func (*App) Tagged(ctx context.Context, url string) (string, error) {
+	tags, err := dag.World().Tagged(ctx, url)
+	return strings.ReplaceAll(tags, " ", ":") + " " + rand.Text(), err
+}
+
 // Version is the release that the function of another module finds, in the workspace
 // that it is given.
 func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
@@ -293,6 +305,7 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 		From(alpineImage).
 		WithExec([]string{"apk", "add", "git", "git-daemon"}).
 		WithDirectory("/root/srv", makeGitDir(c, mod.Directory(".").WithoutDirectory(".git"), "main")).
+		WithExec([]string{"cp", "-r", "/root/srv/repo.git", "/root/srv/tagged.git"}).
 		WithExposedPort(daemonPort).
 		WithDefaultArgs([]string{"sh", "-c", "git daemon --verbose --export-all --enable=receive-pack --base-path=/root/srv"}).
 		AsService()
@@ -314,10 +327,14 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	address := run(ctx, t, "getent hosts origin | cut -d' ' -f1")
 	url := fmt.Sprintf("git://%s:%d/repo.git", address, daemonPort)
 	// push pushes the refspecs from a clone whose HEAD is a commit of its own.
-	push := func(ctx context.Context, t *testctx.T, refspecs string) {
+	pushTo := func(ctx context.Context, t *testctx.T, url, refspecs string) {
 		t.Helper()
 		run(ctx, t, "git clone -q "+url+" /repo && cd /repo && git commit -q --allow-empty -m "+rand.Text()+
 			" && git push -q origin "+refspecs)
+	}
+	push := func(ctx context.Context, t *testctx.T, refspecs string) {
+		t.Helper()
+		pushTo(ctx, t, url, refspecs)
 	}
 	push(ctx, t, "HEAD:refs/tags/v1.0.0")
 
@@ -358,6 +375,35 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 		require.NotEqual(t, outer, outerChanged)
 
 		push(ctx, t, ":refs/tags/v1.1.0")
+		same("the remote is back at what the first run read")
+	})
+
+	t.Run("a checkout with its tags", func(ctx context.Context, t *testctx.T) {
+		// a repository whose tags no other test changes
+		url := strings.TrimSuffix(url, "repo.git") + "tagged.git"
+		// The lookup of the branch pins its commit, and a function of a session that finds no
+		// pin runs.
+		mod, _, _, _ := call(ctx, t, mod, "tagged", "--url", url)
+		_, read, inner, outer := call(ctx, t, mod, "tagged", "--url", url)
+		require.Empty(t, read)
+		same := func(why string) {
+			t.Helper()
+			_, again, innerAgain, outerAgain := call(ctx, t, mod, "tagged", "--url", url)
+			require.Equal(t, read, again, why)
+			require.Equal(t, inner, innerAgain, why)
+			require.Equal(t, outer, outerAgain, why)
+		}
+		same("the remote is as it was")
+		pushTo(ctx, t, url, "HEAD:refs/heads/other")
+		same("the remote has another branch, which the checkout doesn't")
+
+		pushTo(ctx, t, url, "origin/main:refs/tags/v1.0.0")
+		_, changed, innerChanged, outerChanged := call(ctx, t, mod, "tagged", "--url", url)
+		require.Contains(t, changed, "v1.0.0")
+		require.NotEqual(t, inner, innerChanged)
+		require.NotEqual(t, outer, outerChanged)
+
+		pushTo(ctx, t, url, ":refs/tags/v1.0.0")
 		same("the remote is back at what the first run read")
 	})
 

@@ -912,9 +912,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	// The hook and the scoping can have set any of them.
 	field.Spec.markCodeArgs(req.Args)
 
-	if sel.ReadVerifyManifest && slices.ContainsFunc(req.ExtraDigests, func(extra call.ExtraDigest) bool {
-		return extra.Label == call.ExtraDigestLabelManifest && extra.Digest != ""
-	}) {
+	if sel.ReadVerifyManifest && req.manifest() != "" {
 		req.ReadVerifyNoExec = true
 	}
 	field.Spec.setWorldReads(ctx, req)
@@ -2067,6 +2065,16 @@ func (field Field[T]) Repeatable() Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.ReadMetadata.Repeatable = true
+	return field
+}
+
+// PlannedReads marks the field as one whose hook reads all that a call of it reads of the
+// world, for a plan to compare. See ReadMetadata.PlannedReads.
+func (field Field[T]) PlannedReads() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.PlannedReads = true
 	return field
 }
 

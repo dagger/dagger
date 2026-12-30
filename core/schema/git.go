@@ -215,7 +215,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
 			),
 		dagql.NodeFunc("__tagSnapshot", s.tagSnapshot).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
 			View(AllVersion).
 			Doc(`(Internal-only) Every tag as it is now, with the object it points at (core.GitTags). Equal listings are one value, in any session.`).
 			Args(
@@ -409,7 +409,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().
 			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
-			IsPersistable().
+			IsPersistable().PlannedReads().
 			View(AllVersion).
 			Doc(`The filesystem tree at this ref.`).
 			Args(
@@ -569,7 +569,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().
 			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
-			IsPersistable().
+			IsPersistable().PlannedReads().
 			Doc(`The filesystem tree at this commit.`).
 			Args(
 				dagql.Arg("discardGitDir").
@@ -2621,6 +2621,9 @@ type tagSnapshotArgs struct {
 func (s *gitSchema) tagSnapshot(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], args tagSnapshotArgs) (inst dagql.ObjectResult[*core.JSONValue], err error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
+		return inst, err
+	}
+	if err := refuseRemoteReplay(ctx, parent.Self()); err != nil {
 		return inst, err
 	}
 	remote, err := parent.Self().LoadRemote(ctx)

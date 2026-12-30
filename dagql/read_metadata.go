@@ -64,6 +64,14 @@ type ReadMetadata struct {
 	// field.
 	Repeatable bool
 
+	// PlannedReads marks a field whose hook reads all that a call of it reads of the
+	// world, and names the call's result by what it read with a manifest digest, as that
+	// of a Git tree with the tags of its remote does. A call of one that the function
+	// makes itself is a step whose answer the plan compares, as that of a Repeatable
+	// field is. But the call is only planned again, by the plan's own client: its result
+	// is what the cache has for the digest, or the digest alone.
+	PlannedReads bool
+
 	// HandleIdentity marks a field that hands a handle through: a handle's ID
 	// (<Type>.id), and loading a result from its ID (load<Type>FromID,
 	// Query.node). A call of it that the function makes itself is no step, and
