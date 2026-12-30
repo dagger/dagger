@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -199,6 +200,35 @@ func TestCowGitCheckout(t *testing.T) {
 				require.Equal(t, inherited, objectFiles(t, filepath.Join(root, ".git", "objects")))
 			})
 		}
+	}
+}
+
+// A copy-on-write checkout of the repository it is a copy of writes the .git
+// directory that the repository is read from. So no command that writes the
+// checkout has a part of it read-only, wherever the repository was opened.
+func TestCowGitCheckoutWritesTheRepositoryItIsACopyOf(t *testing.T) {
+	source, _, tip := cowTestSource(t)
+	for name, opened := range map[string]string{"at the checkout": ".", "at its .git directory": ".git"} {
+		t.Run(name, func(t *testing.T) {
+			recorder := &recordingConfiner{}
+			defer func(confiner gitutil.Confiner) { testGitConfiner = confiner }(testGitConfiner)
+			testGitConfiner = recorder
+
+			root := cowCopy(t, source)
+			src := filepath.Join(root, opened)
+			git := newConfinedGitCLI(t.Context(), gitutil.View{ReadOnly: []string{src}}, gitutil.WithDir(src))
+			require.NoError(t, cowGitCheckout(t.Context(), root, git, nil, nil, &gitutil.Ref{Name: "refs/heads/main", SHA: tip}, nil))
+
+			writes := 0
+			for _, view := range recorder.views {
+				if !slices.Contains(view.ReadWrite, root) {
+					continue
+				}
+				writes++
+				require.NotContains(t, view.ReadOnly, filepath.Join(root, ".git"))
+			}
+			require.Positive(t, writes, "no command wrote the checkout")
+		})
 	}
 }
 

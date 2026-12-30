@@ -395,7 +395,8 @@ func (WorkspaceSuite) TestWorkspaceGitDirectoryOfExitedClient(ctx context.Contex
 
 // The .git directory of a checkout is made once for every checkout that gives the
 // same one, wherever it is and whatever else it holds: nothing of the second is
-// packed.
+// packed. It is made in place of what the client packed, whose history isn't
+// copied.
 func (WorkspaceSuite) TestWorkspaceGitDirectoryShared(ctx context.Context, t *testctx.T) {
 	first := newHostCheckout(ctx, t)
 	first.commit(t, "a.txt", rand.Text())
@@ -416,5 +417,7 @@ func (WorkspaceSuite) TestWorkspaceGitDirectoryShared(ctx context.Context, t *te
 		got, spans := hostCheckoutQuery[answer](ctx, t, checkout, query)
 		require.Equal(t, first.git("rev-parse", "v1"), strings.TrimSpace(got.CurrentWorkspace.Git.Directory.File.Contents))
 		require.Equal(t, i == 0, slices.Contains(spans, "pack host git checkout"), "packed in session %d", i)
+		require.Equal(t, i == 0, slices.Contains(spans, "materialize copy-on-write git checkout"), "checked out in session %d", i)
+		require.NotContains(t, spans, "materialize local git checkout", "the history was copied")
 	}
 }

@@ -454,12 +454,12 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 		return err
 	}
 
-	checkoutGit := source.New(
-		gitutil.WithDir(root),
-		gitutil.WithWorkTree(root),
-		gitutil.WithGitDir(gitDir),
-		gitutil.WithViewReadWrite(root),
-	)
+	checkoutGit := source.New(gitCheckoutAt(root)...)
+	if _, confined := source.View(); confined && delta == nil {
+		// The source is in root itself. Its view would keep the checkout's own
+		// .git read-only, if that is the directory the source was opened at.
+		checkoutGit = newConfinedGitCLI(ctx, gitutil.View{}, gitCheckoutAt(root)...)
+	}
 	reuse := gitCheckoutInheritedObjects
 	if delta != nil {
 		reuse = gitCheckoutInheritedWorktree
