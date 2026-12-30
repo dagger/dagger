@@ -141,6 +141,20 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 	function := func(name string, run func(ctx context.Context) (int, error)) Field[*cacheTestObject] {
 		return functionOf(name, func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) { return run(ctx) })
 	}
+	// treePlus gives the files at the remote's head to a read of the commit.
+	treePlus := func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+		var files ObjectResult[*cacheTestObject]
+		if err := w.srv.Select(ctx, w.srv.Root(), &files, remote, tree); err != nil {
+			return 0, err
+		}
+		id, err := files.ID()
+		if err != nil {
+			return 0, err
+		}
+		var n Int
+		err = w.srv.Select(ctx, self, &n, Selector{Field: "plus", Args: []NamedInput{{Name: "id", Value: NewID[*cacheTestObject](id)}}})
+		return int(n), err
+	}
 	Fields[*cacheTestObject]{
 		NodeFunc("head", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
 			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
@@ -205,19 +219,18 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		timedOf("timedTreeSize", func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) {
 			return selInt(ctx, remote, tree, Selector{Field: "size"})
 		}),
-		// gives them to a read of the commit
-		timedOf("timedTreePlus", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
-			var files ObjectResult[*cacheTestObject]
-			if err := w.srv.Select(ctx, w.srv.Root(), &files, remote, tree); err != nil {
-				return 0, err
-			}
-			id, err := files.ID()
+		timedOf("timedTreePlus", treePlus),
+		// does so only on a commit whose file says so, which it reads through a handle
+		timedOf("timedTreePlusIfNamed", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			ws, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
 			if err != nil {
 				return 0, err
 			}
-			var n Int
-			err = w.srv.Select(ctx, self, &n, Selector{Field: "plus", Args: []NamedInput{{Name: "id", Value: NewID[*cacheTestObject](id)}}})
-			return int(n), err
+			if named, err := w.readInt(ctx, ws.(AnyObjectResult), "named"); err != nil || named != 1 {
+				return named, err
+			}
+			return treePlus(ctx, self)
 		}),
 
 		// has the files at the head
@@ -399,6 +412,30 @@ func TestThePlanOfAFunctionWithATTLReadsTheWorldOnlyForAReadOfTheCommit(t *testi
 		require.Equal(t, replayed, w.clientsEnded.Load(), field)
 		require.EqualValues(t, 1, w.trees.Load(), field)
 	}
+}
+
+// The plan of a function with a TTL makes a call that read the world after the reads of the
+// commit that the function made before it, as any plan does: it asks no remote for a commit
+// that the function would ask none for.
+func TestThePlanOfAFunctionWithATTLReadsTheWorldAfterWhatTheFunctionReadFirst(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(7)
+	w.set(1, map[string]int{"a": 5, "named": 1})
+	w.set(2, map[string]int{"a": 5, "named": 1, "other": 1})
+	w.set(3, map[string]int{"a": 5, "named": 0})
+	const field = "timedTreePlusIfNamed"
+	first, _ := w.valueIn(w.session("a", false), 1, field, "t")
+
+	same, res := w.valueIn(w.session("b", false), 2, field, "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.replayHeads.Load())
+
+	unnamed, _ := w.valueIn(w.session("c", false), 3, field, "t")
+	require.Equal(t, 2000, unnamed)
+	require.EqualValues(t, 1, w.replayHeads.Load(), "the function asks no remote on this commit")
+	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
 }
 
 // A function that called another one is answered while that one is, though the read is not
