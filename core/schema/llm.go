@@ -167,7 +167,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			ViewDoc(compactionView, "The active conversation as structured messages, in the order they are sent to the model.", historyOrderDoc).
 			Args(includeCompactedArg()),
 		dagql.NodeFunc("compact", func(ctx context.Context, parent dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.ObjectResult[*core.LLM], error) {
-			return parent.Self().Compact(ctx, parent)
+			return parent.Self().Compact(inConversation(ctx), parent)
 		}).
 			View(compactionView).
 			Doc("Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.",
@@ -955,17 +955,28 @@ func (s *llmSchema) withPromptFile(ctx context.Context, llm *core.LLM, args stru
 	return llm.WithPrompt(string(prompt)), nil
 }
 
+// inConversation is ctx for work that goes on with a conversation: it asks the model, and
+// runs the tools that the model calls. What came of that is the history that the field
+// returns, and no answer to look up again: a tool that has another answer at each call, or
+// that asked the user, was called once, for this conversation. So nothing that the work
+// reads of the world is the field's, and a call of it is answered with the one conversation
+// however often it is made. It would ask the model again otherwise, and run the tools again,
+// each time that something of the conversation is read.
+func inConversation(ctx context.Context) context.Context {
+	return dagql.WithoutReadState(ctx)
+}
+
 func (s *llmSchema) loop(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
 	MaxSteps  dagql.Optional[dagql.Int] `name:"maxSteps"`
 	MaxTokens dagql.Optional[dagql.Int] `name:"maxTokens"`
 }) (dagql.ObjectResult[*core.LLM], error) {
-	return parent.Self().Loop(ctx, parent, int(args.MaxSteps.Value), int(args.MaxTokens.Value))
+	return parent.Self().Loop(inConversation(ctx), parent, int(args.MaxSteps.Value), int(args.MaxTokens.Value))
 }
 
 func (s *llmSchema) step(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
 	MaxTokens dagql.Optional[dagql.Int] `name:"maxTokens"`
 }) (dagql.ObjectResult[*core.LLM], error) {
-	return parent.Self().Step(ctx, parent, int(args.MaxTokens.Value))
+	return parent.Self().Step(inConversation(ctx), parent, int(args.MaxTokens.Value))
 }
 
 // spawn creates a unique agent instance from the conversation. Instance
