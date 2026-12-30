@@ -823,15 +823,18 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 		require.Equal(t, manifests, of("-W", url+"@same", "manifests"))
 	})
 
-	// The first lookup of a tag pins its commit in the lock of the workspace, so the
-	// function of a session that finds no pin runs, and a later one compares the pin.
+	// The first lookup of a tag pins its commit in the lock of the workspace, which a later
+	// session compares. One that finds no pin, as in a checkout that nobody committed the
+	// lock of, compares the commit that the tag is at.
 	t.Run("the commit that the workspace pins", func(ctx context.Context, t *testctx.T) {
-		_, first, _, _ := call(ctx, t, mod, "pinned", "--url", url)
 		pinned, commit, inner, outer := call(ctx, t, mod, "pinned", "--url", url)
-		require.Equal(t, first, commit)
+		_, again, innerAgain, outerAgain := call(ctx, t, mod, "pinned", "--url", url)
+		require.Equal(t, commit, again)
+		require.Equal(t, inner, innerAgain, "the tag is at the commit that it was")
+		require.Equal(t, outer, outerAgain, "the tag is at the commit that it was")
 
 		push(ctx, t, "+HEAD:refs/tags/v1.0.0")
-		_, again, innerAgain, outerAgain := call(ctx, t, pinned, "pinned", "--url", url)
+		_, again, innerAgain, outerAgain = call(ctx, t, pinned, "pinned", "--url", url)
 		require.Equal(t, commit, again, "the workspace keeps the commit it pinned")
 		require.Equal(t, inner, innerAgain)
 		require.Equal(t, outer, outerAgain)

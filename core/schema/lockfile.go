@@ -161,7 +161,8 @@ type lookupLockResolution struct {
 }
 
 // recordResolvedLookup records in the lock what a lookup that it had no pin for was
-// resolved to, if it is one that lookups are recorded in.
+// resolved to, if it is one that lookups are recorded in. A read plan that is made again
+// records nothing: it looks up what an earlier run did, which this one may not.
 func recordResolvedLookup(
 	ctx context.Context,
 	lookupLock *workspaceLookupLock,
@@ -174,6 +175,9 @@ func recordResolvedLookup(
 	if !resolution.ShouldWrite || lookupLock == nil {
 		return nil
 	}
+	if _, replaying := core.ActiveModuleCallFromContext(ctx); replaying {
+		return nil
+	}
 	if err := lookupLock.SetLookup(workspace.CoreLockNamespace, operation, inputs, value); err != nil {
 		return fmt.Errorf("set lock entry for %s: %w", operation, err)
 	}
@@ -181,8 +185,9 @@ func recordResolvedLookup(
 }
 
 // resolveLookupFromLoadedLock is what the lock says of a lookup. A lookup that has
-// no pin there yet is recorded once it is resolved (recordResolvedLookup), which a read
-// plan that is made again must not do.
+// no pin there yet is recorded once it is resolved (recordResolvedLookup). A read plan that
+// is made again doesn't look up an image that has none: the session's clients share what
+// a tag was resolved to, so the function would find that and record nothing either.
 func resolveLookupFromLoadedLock(
 	ctx context.Context,
 	lookupLock *workspaceLookupLock,
@@ -208,7 +213,11 @@ func resolveLookupFromLoadedLock(
 			return resolution, nil
 		}
 		resolution.ShouldWrite = true
-		return resolution, refuseReplay(ctx, operation+" would record a pin in the workspace lock")
+		switch operation {
+		case workspace.LockOperationOCISHA, workspace.LockOperationOCILatest:
+			return resolution, refuseReplay(ctx, operation+" would record a pin in the workspace lock")
+		}
+		return resolution, nil
 	}
 
 	resolution.Pin = lockValue

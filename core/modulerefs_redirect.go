@@ -85,7 +85,8 @@ func ResolveDaggerGetRedirect(ctx context.Context, refString string) (string, er
 		return sourceURLWithVersion(resolvedURL, version), nil
 	}
 	if lock != nil {
-		if !lockOverridden && queryErr == nil {
+		// A read plan that is made again records nothing.
+		if _, replaying := ActiveModuleCallFromContext(ctx); !replaying && !lockOverridden && queryErr == nil {
 			_, lockWritable, err := query.CurrentWorkspaceLock(ctx, true)
 			if err != nil {
 				return "", fmt.Errorf("vanity-url lockfile: %w", err)

@@ -1103,9 +1103,11 @@ The graph lock is taken for that brief look, and never while a step runs.
   the function's own would be, a child of the caller that serves the module, but it has
   no host, and its request carries nothing of the caller's context: the caller can lend
   a plan neither its credentials nor a way to look things up. The step may do no more
-  than read, either. A lookup that would record a pin in the workspace's lock, or a
-  remote that is reached through a service, fails the plan (`refuseReplay`), and the
-  function runs and does it. The calls that wait for such a step make it themselves.
+  than read, either. A Git ref that the workspace's lock doesn't pin is looked up, and no
+  pin is recorded for it: only a function that runs pins what it looked up. An image's tag
+  that would be pinned, or a remote that is reached through a service, fails the plan
+  (`refuseReplay`), and the function runs and does it. The calls that wait for such a step
+  make it themselves.
   The hook of a field that has `PlannedReads` is run by that client too, whether or not the
   plan compares the step. Its resolver is run only where the hook gave the call no manifest
   digest, as for a remote's tree without `.git`, whose call names its commit. The plan

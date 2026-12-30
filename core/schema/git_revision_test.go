@@ -433,9 +433,9 @@ func TestGitRefShortSHARecordsFullSHA(t *testing.T) {
 }
 
 // A plan that is made again looks a ref up as the function that made it did, but it
-// does nothing else that the function would: it records no pin in the workspace's lock,
-// and starts no service that the remote is reached through. It fails there, and the
-// function runs.
+// does nothing else that the function would. It records no pin in the workspace's lock. It
+// starts no service that the remote is reached through: it fails there, and the function
+// runs.
 func TestAReadPlanOnlyReadsAGitRemote(t *testing.T) {
 	head := strings.Repeat("c", 40)
 	remote := &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "refs/heads/main", SHA: head}}}
@@ -446,13 +446,13 @@ func TestAReadPlanOnlyReadsAGitRemote(t *testing.T) {
 	t.Run("a ref that the lock does not pin", func(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, "", nil)
 		lock := workspace.NewLock()
-		ctx := withWorkspaceLookupLockOverride(f.ctx, lock)
 
-		_, err := f.ref(replay(ctx), "main")
-		require.ErrorContains(t, err, "would record a pin")
+		ref, err := f.ref(replay(withWorkspaceLookupLockOverride(f.ctx, lock)), "main")
+		require.NoError(t, err)
+		require.Equal(t, head, ref.Self().Ref.SHA, "the plan compares what the remote has")
 		require.Empty(t, lock.Entries())
 
-		ref, err := f.ref(ctx, "main")
+		ref, err = f.ref(withWorkspaceLookupLockOverride(f.ctx, lock), "main")
 		require.NoError(t, err)
 		require.Equal(t, head, ref.Self().Ref.SHA)
 		require.Equal(t, []string{"main"}, gitLockNames(t, lock))

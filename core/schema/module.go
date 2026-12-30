@@ -2424,6 +2424,11 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 				// config declares a dependency: resolve it with the credentials
 				// dependency resolution may use.
 				resolveCtx = core.WithModuleDependencyResolution(ctx)
+				if _, replaying := core.ActiveModuleCallFromContext(ctx); replaying {
+					// A plan records no pin for what it looks up. A call that the
+					// client makes itself must, and so not find the plan's.
+					resolveCtx = dagql.WithNamedPerClientCacheScope(resolveCtx, "read-plan")
+				}
 			}
 		}
 		if err := dag.Select(resolveCtx, dag.Root(), &src, sel); err != nil {
