@@ -407,6 +407,9 @@ type callReads struct {
 	// overMixed is whether the run of the call computed over a mixed run
 	// (cache_mixed_run.go), which every call that took its outcome learns.
 	overMixed bool
+	// answerKey is what the session's answer to the call is kept by
+	// (answerKey).
+	answerKey digest.Digest
 }
 
 // callMarks are what the call's planning, and its resolver when it is not
