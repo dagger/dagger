@@ -2,16 +2,23 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/engineutil"
+	gitsession "github.com/dagger/dagger/engine/session/git"
+	"github.com/dagger/dagger/util/gitutil"
 )
 
-// LiveGitCheckout is the checkout on a client's host that a repository was read
-// from without its working tree. The repository's Directory is then the
-// checkout's .git alone, which every read of its refs, commits and trees is
-// answered from. What is uncommitted is read from the host when something first
-// asks for it.
+// LiveGitCheckout is a checkout on a client's host, as its client described it:
+// its HEAD, refs and remotes, without the objects they lead to and without the
+// working tree. The repository made of it (NewLiveGitRepository) answers for its
+// refs from that description. Its objects are packed by the client when a read
+// first needs one (GitDir), and what is uncommitted is read from the host when
+// something first asks for it (worktreeRepository).
 //
 // What is uncommitted differs from one reader to the next whatever the refs
 // say, so a ref or commit of such a repository is identified by whose view of
@@ -21,25 +28,168 @@ type LiveGitCheckout struct {
 	// WorkspaceGit.__repository holds the working tree.
 	Git dagql.ObjectResult[*WorkspaceGit]
 	// SessionID and ClientID name the client that owns the checkout, and Epoch
-	// is its read epoch (WorkspaceReadEpoch): the uncommitted changes are read
-	// once in each.
+	// is its read epoch (WorkspaceReadEpoch): the checkout's state and the
+	// uncommitted changes are each read once in one.
 	SessionID string
 	ClientID  string
 	Epoch     string
-	// StateDigest is the state of the checkout's refs that Directory is of
-	// (see Host.__gitDir), and HeadSHA the commit that was checked out in it.
-	StateDigest string
-	HeadSHA     string
+	// State is the state of the checkout, at a commit.
+	State *gitsession.CheckoutMetadata
+}
+
+// NewLiveGitRepository returns the repository of a checkout on a client's host.
+// It is what the repository of the checkout's packed .git is, before the client
+// packs it.
+func NewLiveGitRepository(checkout *LiveGitCheckout) (*GitRepository, error) {
+	if err := checkout.validate(); err != nil {
+		return nil, err
+	}
+	upstream := checkout.State.UpstreamRemote
+	return &GitRepository{
+		Backend:        &LocalGitRepository{Checkout: checkout},
+		Remote:         checkout.listing(),
+		Remotes:        checkoutGitRemotes(checkout.State.Remotes),
+		UpstreamRemote: &upstream,
+	}, nil
 }
 
 func (checkout *LiveGitCheckout) validate() error {
 	if checkout.Git.Self() == nil || checkout.Git.Self().Workspace.Self() == nil {
 		return fmt.Errorf("live git checkout: missing workspace")
 	}
-	if checkout.ClientID == "" || checkout.StateDigest == "" || !IsFullGitSHA(checkout.HeadSHA) {
+	if checkout.ClientID == "" || checkout.State.GetStateDigest() == "" || !IsFullGitSHA(checkout.State.GetHeadSha()) {
 		return fmt.Errorf("live git checkout: expected its client, state and complete HEAD commit")
 	}
 	return nil
+}
+
+// listing is the listing that git ls-remote gives of the repository that a pack
+// of the checkout is reconstructed as.
+func (checkout *LiveGitCheckout) listing() *gitutil.Remote {
+	state := checkout.State
+	refs := slices.Clone(state.Refs)
+	// A branch checked out outside refs/heads is reconstructed at HEAD (see
+	// finishCanonicalGitHead).
+	if state.HeadRef != "" && !slices.ContainsFunc(refs, func(ref *gitsession.CheckoutRef) bool { return ref.Name == state.HeadRef }) {
+		refs = append(refs, &gitsession.CheckoutRef{Name: state.HeadRef, Sha: state.HeadSha})
+	}
+	slices.SortFunc(refs, func(a, b *gitsession.CheckoutRef) int { return strings.Compare(a.Name, b.Name) })
+
+	remote := &gitutil.Remote{
+		Refs:    []*gitutil.Ref{{Name: "HEAD", SHA: state.HeadSha}},
+		Symrefs: map[string]string{},
+	}
+	if state.HeadRef != "" {
+		remote.Symrefs["HEAD"] = state.HeadRef
+	}
+	for _, ref := range refs {
+		remote.Refs = append(remote.Refs, &gitutil.Ref{Name: ref.Name, SHA: ref.Sha})
+		if ref.PeeledSha != "" {
+			remote.Refs = append(remote.Refs, &gitutil.Ref{Name: ref.Name + "^{}", SHA: ref.PeeledSha})
+		}
+	}
+	return remote
+}
+
+type persistedLiveGitCheckout struct {
+	GitResultID uint64 `json:"gitResultID"`
+	SessionID   string `json:"sessionID,omitempty"`
+	ClientID    string `json:"clientID"`
+	Epoch       string `json:"epoch,omitempty"`
+	// State is an encoded CheckoutMetadata message, because the names of its
+	// refs need not be UTF-8. The repository's listing is made of it.
+	State []byte `json:"state"`
+	// Head is the ref that the repository is pinned at, if any (see
+	// GitRef.asRepository).
+	Head *persistedLiveGitHead `json:"head,omitempty"`
+}
+
+type persistedLiveGitHead struct {
+	Name []byte `json:"name"`
+	SHA  string `json:"sha"`
+}
+
+func (checkout *LiveGitCheckout) encodePersisted(enc *dagql.PersistEncodeContext, listing *gitutil.Remote) (*persistedLiveGitCheckout, error) {
+	if err := checkout.validate(); err != nil {
+		return nil, err
+	}
+	gitID, err := encodePersistedObjectRef(enc, checkout.Git, "git checkout workspace")
+	if err != nil {
+		return nil, err
+	}
+	state, err := checkout.State.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("encode git checkout state: %w", err)
+	}
+	persisted := &persistedLiveGitCheckout{
+		GitResultID: gitID,
+		SessionID:   checkout.SessionID,
+		ClientID:    checkout.ClientID,
+		Epoch:       checkout.Epoch,
+		State:       state,
+	}
+	if listing != nil && listing.Head != nil {
+		persisted.Head = &persistedLiveGitHead{Name: []byte(listing.Head.Name), SHA: listing.Head.SHA}
+	}
+	return persisted, nil
+}
+
+// decode returns the checkout and the listing of its repository.
+func (persisted *persistedLiveGitCheckout) decode(ctx context.Context, dec *dagql.PersistDecodeContext) (*LiveGitCheckout, *gitutil.Remote, error) {
+	git, err := loadPersistedObjectResultByResultID[*WorkspaceGit](ctx, dec, persisted.GitResultID, "git checkout workspace")
+	if err != nil {
+		return nil, nil, err
+	}
+	state := &gitsession.CheckoutMetadata{}
+	if err := state.Unmarshal(persisted.State); err != nil {
+		return nil, nil, fmt.Errorf("decode git checkout state: %w", err)
+	}
+	checkout := &LiveGitCheckout{
+		Git:       git,
+		SessionID: persisted.SessionID,
+		ClientID:  persisted.ClientID,
+		Epoch:     persisted.Epoch,
+		State:     state,
+	}
+	if err := checkout.validate(); err != nil {
+		return nil, nil, err
+	}
+	listing := checkout.listing()
+	if persisted.Head != nil {
+		listing.Head = &gitutil.Ref{Name: string(persisted.Head.Name), SHA: persisted.Head.SHA}
+	}
+	return checkout, listing, nil
+}
+
+// checkoutGitRemotes are the remotes that a client reported of its checkout.
+func checkoutGitRemotes(reported []*gitsession.CheckoutRemote) []GitRemote {
+	remotes := make([]GitRemote, 0, len(reported))
+	for _, remote := range reported {
+		remotes = append(remotes, GitRemote{Name: remote.Name, URL: remote.Url, PushURL: remote.PushUrl})
+	}
+	return remotes
+}
+
+// GitDir is the checkout's .git in the state it was described in, which the
+// client packs when a read first needs its objects (see Host.__gitDir). Every
+// reader of that state shares it. A checkout that has moved since can't be packed
+// as it was: the read fails, and is never answered from another state.
+func (checkout *LiveGitCheckout) GitDir(ctx context.Context) (dir dagql.ObjectResult[*Directory], _ error) {
+	ws := checkout.Git.Self().Workspace.Self()
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return dir, err
+	}
+	clientCtx, err := WorkspaceClientContext(ctx, ws)
+	if err != nil {
+		return dir, err
+	}
+	dir, err = selectHostGitDirAt(clientCtx, srv, ws.HostPath(), checkout.State.StateDigest)
+	if errors.Is(err, engineutil.ErrGitCheckoutStateChanged) {
+		return dir, fmt.Errorf("the checkout at %s moved from commit %s, or changed its refs or remotes, after they were read and before their objects were: %w",
+			ws.HostPath(), checkout.State.HeadSha, err)
+	}
+	return dir, err
 }
 
 // DigestInputs is what a ref or commit of the checkout's repository is
@@ -51,7 +201,7 @@ func (checkout *LiveGitCheckout) DigestInputs(ctx context.Context, digests dagql
 	inputs := []string{
 		"liveCheckout",
 		checkout.SessionID, checkout.ClientID, ws.HostPath(), checkout.Epoch,
-		checkout.StateDigest,
+		checkout.State.StateDigest,
 	}
 	if changes, ok := ws.OverlayChanges(); ok && changes.Self() != nil {
 		edits, err := digests.Of(ctx, changes)
@@ -83,11 +233,25 @@ func (checkout *LiveGitCheckout) worktreeRepository(ctx context.Context) (repo d
 	if err != nil {
 		return repo, fmt.Errorf("read the HEAD of the checkout: %w", err)
 	}
-	if head.SHA != checkout.HeadSHA {
+	if head.SHA != checkout.State.HeadSha {
 		return repo, fmt.Errorf("the checkout at %s moved from commit %s to %s after its HEAD was read, so its uncommitted changes are no longer those of the commit that was read",
-			checkout.Git.Self().Workspace.Self().HostPath(), checkout.HeadSHA, head.SHA)
+			checkout.Git.Self().Workspace.Self().HostPath(), checkout.State.HeadSha, head.SHA)
 	}
 	return repo, nil
+}
+
+// stored returns the repository that holds repo's objects: that of the packed
+// .git for a live checkout, which the client then packs if it hasn't, and repo
+// itself for any other.
+func (repo *LocalGitRepository) stored(ctx context.Context) (*LocalGitRepository, error) {
+	if repo.Checkout == nil {
+		return repo, nil
+	}
+	dir, err := repo.Checkout.GitDir(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalGitRepository{Directory: dir}, nil
 }
 
 // WorktreeRepository returns the repository that holds repo's working tree: the

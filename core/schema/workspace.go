@@ -21,7 +21,6 @@ import (
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/ripgrep"
 	"github.com/dagger/dagger/engine/slog"
-	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
 	"github.com/opencontainers/go-digest"
@@ -666,7 +665,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("__refs", s.workspaceGitRefs).
 			Doc("(Internal-only) The git repository of this workspace's refs, commits and trees.",
-				"For a local checkout it is read from the checkout's .git alone, and its working tree only when something asks for what is uncommitted. Any other workspace has one repository, the one __repository returns."),
+				"For a local checkout it holds what the client says of the checkout's refs. The client packs their objects when a read first needs one, and what is uncommitted is read when something asks for it. Any other workspace has one repository, the one __repository returns."),
 		// The checkout and its HEAD are the workspace's, seen as a repository: a
 		// function that only reads the tags at HEAD, say, is not one that reads
 		// which commit HEAD is.
@@ -4762,14 +4761,16 @@ func (s *workspaceSchema) workspaceGitRepository(
 }
 
 // workspaceGitRefs is the repository that the workspace's refs, commits and
-// trees are read from. That of a local checkout is made of the checkout's .git,
-// without the working tree: making the tree takes a checkout of HEAD and the
-// client's uncommitted changes, which none of those reads needs.
+// trees are read from. That of a local checkout is what the client says of the
+// checkout's refs, without their objects and the working tree (see
+// core.LiveGitCheckout). Reading those takes a pack of the checkout's history, a
+// checkout of HEAD and the client's uncommitted changes, and a read of a ref's
+// name, commit or release tag needs none of them.
 //
 // The checkout is read once in a read epoch, apart from the repository that holds
 // the working tree (__repository). Each is one moment of the checkout, and the
 // two can be of different ones when the host commits in between: a read that
-// combines them checks that they aren't (see core.LiveGitCheckout).
+// combines them checks that they aren't.
 func (s *workspaceSchema) workspaceGitRefs(
 	ctx context.Context,
 	parent dagql.ObjectResult[*core.WorkspaceGit],
@@ -4801,10 +4802,11 @@ func (s *workspaceSchema) workspaceGitRefs(
 	return inst, nil
 }
 
-// liveCheckoutRepository is the repository of the .git of the host checkout that
-// the workspace is read from. It is nil where the workspace's repository can't be
-// told from that: the workspace isn't a host checkout, its own edits change .git,
-// the checkout has no commit yet, or its client can't pack it.
+// liveCheckoutRepository is the repository of the host checkout that the
+// workspace is read from, as its client describes it. It is nil where the
+// workspace's repository can't be told from that: the workspace isn't a host
+// checkout, its own edits change .git, the checkout has no commit yet, or its
+// client predates describing it.
 func (s *workspaceSchema) liveCheckoutRepository(
 	ctx context.Context,
 	workspaceGit dagql.ObjectResult[*core.WorkspaceGit],
@@ -4832,35 +4834,23 @@ func (s *workspaceSchema) liveCheckoutRepository(
 	if err != nil {
 		return nil, err
 	}
-	gitDir, state, err := core.PinnedHostGitDir(clientCtx, srv, ws.HostPath(), "refs:"+epoch)
-	if errors.Is(err, engineutil.ErrGitPackUnsupported) {
+	state, err := core.PinnedHostGitCheckout(clientCtx, srv, ws.HostPath(), "epoch:"+epoch)
+	if errors.Is(err, engineutil.ErrGitPackUnsupported) || errors.Is(err, engineutil.ErrGitCheckoutMetadataUnsupported) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	backend := &core.LocalGitRepository{Directory: gitDir}
-	repo, err := core.NewGitRepository(ctx, backend)
-	if err != nil {
-		return nil, err
-	}
-	head, err := repo.Remote.Lookup("HEAD")
-	var unborn *gitutil.RefNotFoundError
-	if errors.As(err, &unborn) {
+	if state.HeadSha == "" {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	backend.Checkout = &core.LiveGitCheckout{
-		Git:         workspaceGit,
-		SessionID:   owner.SessionID,
-		ClientID:    owner.ClientID,
-		Epoch:       epoch,
-		StateDigest: state,
-		HeadSHA:     head.SHA,
-	}
-	return repo, nil
+	return core.NewLiveGitRepository(&core.LiveGitCheckout{
+		Git:       workspaceGit,
+		SessionID: owner.SessionID,
+		ClientID:  owner.ClientID,
+		Epoch:     epoch,
+		State:     state,
+	})
 }
 
 // recordCheckoutRepository remembers a repository made of the calling client's
@@ -4955,7 +4945,7 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 		scoped = err == nil
 	}
 	if scope == nil || errors.Is(err, engineutil.ErrGitPackUnsupported) {
-		canonical, _, err = core.PinnedHostGitDir(clientCtx, srv, ws.HostPath(), "epoch:"+epoch)
+		canonical, err = core.PinnedHostGitDir(clientCtx, srv, ws.HostPath(), "epoch:"+epoch)
 		if errors.Is(err, engineutil.ErrGitPackUnsupported) {
 			return nil, nil // fall back to the full-directory path
 		}

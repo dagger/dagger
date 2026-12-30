@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
+	gitsession "github.com/dagger/dagger/engine/session/git"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/util/gitutil"
@@ -66,7 +68,7 @@ func MaterializeHostGitCheckout(
 	hostPath string,
 	cacheKey string,
 ) (dagql.ObjectResult[*Directory], error) {
-	gitDir, _, err := PinnedHostGitDir(ctx, dag, hostPath, cacheKey)
+	gitDir, err := PinnedHostGitDir(ctx, dag, hostPath, cacheKey)
 	if errors.Is(err, engineutil.ErrGitPackUnsupported) {
 		return tree, nil
 	}
@@ -77,18 +79,18 @@ func MaterializeHostGitCheckout(
 }
 
 // PinnedHostGitDir returns the canonical .git directory that
-// MaterializeHostGitCheckout puts in a tree, by itself, and the digest of the
-// checkout's ref state it is of. cacheKey selects the state as it does there. A
-// checkout that is not a git repository reports ErrNoGitContext, and a client
-// that cannot pack checkouts engineutil.ErrGitPackUnsupported.
+// MaterializeHostGitCheckout puts in a tree, by itself. cacheKey selects the
+// checkout's ref state as it does there. A checkout that is not a git repository
+// reports ErrNoGitContext, and a client that cannot pack checkouts
+// engineutil.ErrGitPackUnsupported.
 func PinnedHostGitDir(
 	ctx context.Context,
 	dag *dagql.Server,
 	hostPath string,
 	cacheKey string,
-) (gitDir dagql.ObjectResult[*Directory], state string, err error) {
+) (gitDir dagql.ObjectResult[*Directory], err error) {
 	if cacheKey == "" {
-		gitDir, state, err = SelectHostGitDir(ctx, dag, hostPath)
+		gitDir, _, err = SelectHostGitDir(ctx, dag, hostPath)
 	} else {
 		// The session's slot pins the state it first read; the
 		// reconstruction itself is shared by every session that reads that
@@ -105,17 +107,47 @@ func PinnedHostGitDir(
 			},
 		)
 		if err == nil {
-			state = pinned.String()
-			gitDir, err = selectHostGitDirAt(ctx, dag, hostPath, state)
+			gitDir, err = selectHostGitDirAt(ctx, dag, hostPath, pinned.String())
 		}
 	}
 	switch {
 	case errors.Is(err, gitutil.ErrGitNoRepo):
-		return gitDir, "", ErrNoGitContext
+		return gitDir, ErrNoGitContext
 	case err != nil:
-		return gitDir, "", fmt.Errorf("materialize git dir for %q: %w", hostPath, err)
+		return gitDir, fmt.Errorf("materialize git dir for %q: %w", hostPath, err)
 	}
-	return gitDir, state, nil
+	return gitDir, nil
+}
+
+// PinnedHostGitCheckout returns the state of the client checkout at hostPath, as
+// its client describes it: the refs that PinnedHostGitDir would hold, without the
+// client packing what they lead to. token selects the state as cacheKey does
+// there, and is not empty. The two pin their states apart. A client that cannot
+// describe checkouts reports engineutil.ErrGitCheckoutMetadataUnsupported.
+func PinnedHostGitCheckout(ctx context.Context, dag *dagql.Server, hostPath, token string) (*gitsession.CheckoutMetadata, error) {
+	var pinned dagql.String
+	err := dag.Select(ctx, dag.Root(), &pinned,
+		dagql.Selector{Field: "host"},
+		dagql.Selector{
+			Field: "__gitCheckoutPin",
+			Args: []dagql.NamedInput{
+				{Name: "path", Value: dagql.String(hostPath)},
+				{Name: "token", Value: dagql.String(token)},
+				{Name: "metadata", Value: dagql.Boolean(true)},
+			},
+		},
+	)
+	var state *gitsession.CheckoutMetadata
+	if err == nil {
+		state, err = selectHostGitCheckoutAt(ctx, dag, hostPath, pinned.String())
+	}
+	switch {
+	case errors.Is(err, gitutil.ErrGitNoRepo):
+		return nil, ErrNoGitContext
+	case err != nil:
+		return nil, fmt.Errorf("describe git checkout %q: %w", hostPath, err)
+	}
+	return state, nil
 }
 
 // MaterializeHostGitTrees is MaterializeHostGitCheckout for a scoped read: the
@@ -215,7 +247,7 @@ func withCanonicalGitDir(ctx context.Context, dag *dagql.Server, tree, gitDir da
 // the client checkout at hostPath, and returns that state's digest. A checkout
 // whose refs move while it is packed is read again.
 func SelectHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string) (dagql.ObjectResult[*Directory], string, error) {
-	return selectLiveHostGitDir(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
+	return selectLiveHostGit(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
 		return selectHostGitDirAt(ctx, dag, hostPath, state)
 	})
 }
@@ -223,36 +255,43 @@ func SelectHostGitDir(ctx context.Context, dag *dagql.Server, hostPath string) (
 // SelectHostGitTrees is SelectHostGitDir for the scoped .git directory of the
 // trees of HEAD and of commits (see MaterializeHostGitTrees).
 func SelectHostGitTrees(ctx context.Context, dag *dagql.Server, hostPath string, commits []string) (dagql.ObjectResult[*Directory], string, error) {
-	return selectLiveHostGitDir(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
+	return selectLiveHostGit(ctx, hostPath, func(state string) (dagql.ObjectResult[*Directory], error) {
 		return selectHostGitTreesAt(ctx, dag, hostPath, state, commits)
 	})
 }
 
-// selectLiveHostGitDir reads the state of the client checkout at hostPath and
-// selects its directory at that state, again when the checkout moved while the
-// client packed it.
-func selectLiveHostGitDir(ctx context.Context, hostPath string, selectAt func(state string) (dagql.ObjectResult[*Directory], error)) (dagql.ObjectResult[*Directory], string, error) {
-	var gitDir dagql.ObjectResult[*Directory]
+// SelectHostGitCheckout is SelectHostGitDir for what the client says of its
+// checkout (see PinnedHostGitCheckout), which it doesn't pack.
+func SelectHostGitCheckout(ctx context.Context, dag *dagql.Server, hostPath string) (*gitsession.CheckoutMetadata, string, error) {
+	return selectLiveHostGit(ctx, hostPath, func(state string) (*gitsession.CheckoutMetadata, error) {
+		return selectHostGitCheckoutAt(ctx, dag, hostPath, state)
+	})
+}
+
+// selectLiveHostGit reads the state of the client checkout at hostPath and
+// selects something of the checkout at that state, again when the checkout moved
+// before the client answered for it.
+func selectLiveHostGit[T any](ctx context.Context, hostPath string, selectAt func(state string) (T, error)) (selected T, state string, _ error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
-		return gitDir, "", err
+		return selected, "", err
 	}
 	bk, err := query.Engine(ctx)
 	if err != nil {
-		return gitDir, "", fmt.Errorf("buildkit: %w", err)
+		return selected, "", fmt.Errorf("buildkit: %w", err)
 	}
 	const maxStateAttempts = 3
 	for attempt := 0; ; attempt++ {
-		state, err := bk.GitCheckoutState(ctx, hostPath)
+		state, err = bk.GitCheckoutState(ctx, hostPath)
 		if err != nil {
-			return gitDir, "", fmt.Errorf("git checkout state for %q: %w", hostPath, err)
+			return selected, "", fmt.Errorf("git checkout state for %q: %w", hostPath, err)
 		}
-		gitDir, err = selectAt(state)
+		selected, err = selectAt(state)
 		if err == nil {
-			return gitDir, state, nil
+			return selected, state, nil
 		}
 		if !errors.Is(err, engineutil.ErrGitCheckoutStateChanged) || attempt == maxStateAttempts-1 {
-			return gitDir, "", err
+			return selected, "", err
 		}
 	}
 }
@@ -270,6 +309,48 @@ func selectHostGitDirAt(ctx context.Context, dag *dagql.Server, hostPath, stateD
 		},
 	)
 	return gitDir, err
+}
+
+// selectHostGitCheckoutAt is what the client says of its checkout at hostPath in
+// the state that stateDigest is the digest of (see Host.__gitCheckoutMetadata).
+func selectHostGitCheckoutAt(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string) (*gitsession.CheckoutMetadata, error) {
+	var data dagql.String
+	if err := dag.Select(ctx, dag.Root(), &data,
+		dagql.Selector{Field: "host"},
+		dagql.Selector{
+			Field: "__gitCheckoutMetadata",
+			Args: []dagql.NamedInput{
+				{Name: "path", Value: dagql.String(hostPath)},
+				{Name: "stateDigest", Value: dagql.String(stateDigest)},
+			},
+		},
+	); err != nil {
+		return nil, err
+	}
+	return decodeHostGitCheckout(data)
+}
+
+// EncodeHostGitCheckout is state as the string that Host.__gitCheckoutMetadata
+// returns. Git allows bytes in a ref name that aren't UTF-8, which JSON would
+// replace: the string is the message's own encoding.
+func EncodeHostGitCheckout(state *gitsession.CheckoutMetadata) (dagql.String, error) {
+	data, err := state.Marshal()
+	if err != nil {
+		return "", fmt.Errorf("encode git checkout state: %w", err)
+	}
+	return dagql.String(base64.StdEncoding.EncodeToString(data)), nil
+}
+
+func decodeHostGitCheckout(encoded dagql.String) (*gitsession.CheckoutMetadata, error) {
+	data, err := base64.StdEncoding.DecodeString(encoded.String())
+	if err != nil {
+		return nil, fmt.Errorf("decode git checkout state: %w", err)
+	}
+	state := &gitsession.CheckoutMetadata{}
+	if err := state.Unmarshal(data); err != nil {
+		return nil, fmt.Errorf("decode git checkout state: %w", err)
+	}
+	return state, nil
 }
 
 func selectHostGitTreesAt(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string, commits []string) (dagql.ObjectResult[*Directory], error) {
@@ -846,11 +927,9 @@ func finishCanonicalGitDir(ctx context.Context, root string, pack *engineutil.Gi
 	// Preserve named routing and captured selection for consumers mounting
 	// Workspace.git.directory. Older clients supply only an origin URL.
 	if pack.HasRemoteMetadata {
-		remotes := make([]GitRemote, 0, len(pack.Remotes))
-		for _, remote := range pack.Remotes {
-			entry := GitRemote{Name: remote.Name, URL: remote.Url, PushURL: remote.PushUrl}
-			remotes = append(remotes, entry)
-			if err := writeGitCheckoutRemote(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(root)), entry); err != nil {
+		remotes := checkoutGitRemotes(pack.Remotes)
+		for _, remote := range remotes {
+			if err := writeGitCheckoutRemote(ctx, gitutil.NewEngineGitCLI(gitutil.WithDir(root)), remote); err != nil {
 				return err
 			}
 		}

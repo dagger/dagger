@@ -209,6 +209,17 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The pack must match it.`),
 				dagql.Arg("commits").Doc(`Full names of the commits, besides HEAD, whose trees are packed: sorted, without repeats.`),
 			),
+		dagql.NodeFunc("__gitCheckoutMetadata", s.gitCheckoutMetadata).
+			NotReplayable("Reads a Git checkout's state from the originating client").
+			WithInput(hostGitCheckoutInput).
+			IsPersistable().
+			Doc(`(Internal-only) What the client says of its checkout at path: its HEAD and HEAD commit, refs, remotes and shallow boundary, as an encoded CheckoutMetadata message.`,
+				`The client reads it without packing the checkout. A read that needs the objects its refs lead to gets them from __gitDir, by the same digest.`,
+				`It is shared and kept as __gitDir is: a checkout is described once for each state it is in.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path of the client checkout.`),
+				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The checkout must still be in it.`),
+			),
 		dagql.NodeFunc("__glob", s.glob).
 			WithInput(dagql.PerClientInput).World(dagql.WorldExternal).
 			Doc(`(Internal-only) The paths under path on the client's host that match pattern.`,
@@ -221,11 +232,12 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			NotReplayable("Reads a Git checkout's state from the originating client").
 			WithInput(dagql.PerClientInput).World(dagql.WorldExternal).
 			Doc(`(Internal-only) The ref state of the client checkout at path, read once per token: a session's stable view of a checkout that may move.`,
-				`Reading it also reconstructs that state: its .git directory (see __gitDir), or with commits its scoped .git directory (see __gitTrees).`).
+				`Reading it also reads that state from the client: its .git directory (see __gitDir), with commits its scoped .git directory (see __gitTrees), or with metadata only what the client says of it (see __gitCheckoutMetadata).`).
 			Args(
 				dagql.Arg("path").Doc(`Absolute host path of the client checkout.`),
 				dagql.Arg("token").Doc(`Selects the pin. A new token reads the checkout's live state again.`),
 				dagql.Arg("commits").Doc(`Reconstruct the scoped .git directory of the trees of HEAD and of these commits, not the whole checkout's. A pin is kept per list of commits.`),
+				dagql.Arg("metadata").Doc(`Read what the client says of the checkout, and reconstruct nothing. Its pin is kept apart from those of reconstructions.`),
 			),
 	}.Install(srv)
 }
@@ -1129,6 +1141,8 @@ type hostGitCheckoutPinArgs struct {
 	Path    string
 	Token   string
 	Commits dagql.Optional[dagql.ArrayInput[dagql.String]]
+	// Metadata excludes Commits.
+	Metadata bool `default:"false"`
 }
 
 func (s *hostSchema) gitCheckoutPin(ctx context.Context, _ dagql.ObjectResult[*core.Host], args hostGitCheckoutPinArgs) (dagql.String, error) {
@@ -1137,15 +1151,39 @@ func (s *hostSchema) gitCheckoutPin(ctx context.Context, _ dagql.ObjectResult[*c
 		return "", err
 	}
 	var state string
-	if args.Commits.Valid {
+	switch {
+	case args.Metadata:
+		_, state, err = core.SelectHostGitCheckout(ctx, srv, args.Path)
+	case args.Commits.Valid:
 		_, state, err = core.SelectHostGitTrees(ctx, srv, args.Path, hostGitTreesCommits(args.Commits.Value))
-	} else {
+	default:
 		_, state, err = core.SelectHostGitDir(ctx, srv, args.Path)
 	}
 	if err != nil {
 		return "", err
 	}
 	return dagql.NewString(state), nil
+}
+
+// gitCheckoutMetadata asks the client what its checkout at Path is, in the state
+// that StateDigest is the digest of. A client that can't say fails it, and an
+// error is not kept: a newer client of the same host is asked again.
+func (s *hostSchema) gitCheckoutMetadata(ctx context.Context, _ dagql.ObjectResult[*core.Host], args hostGitDirArgs) (_ dagql.String, rerr error) {
+	ctx, span := core.Tracer(ctx).Start(ctx, "read host git checkout metadata", telemetry.Internal())
+	defer telemetry.EndWithCause(span, &rerr)
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return "", err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get engine client: %w", err)
+	}
+	state, err := bk.GitCheckoutMetadata(ctx, args.Path, args.StateDigest)
+	if err != nil {
+		return "", err
+	}
+	return core.EncodeHostGitCheckout(state)
 }
 
 func hostGitTreesCommits(commits dagql.ArrayInput[dagql.String]) []string {

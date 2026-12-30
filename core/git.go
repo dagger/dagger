@@ -577,7 +577,7 @@ func (repo *GitRepository) CloneWithBackend(backend GitRepositoryBackend) *GitRe
 	if local, ok := backend.(*LocalGitRepository); ok && local.Checkout != nil {
 		// Publishing the clone writes its attached checkout to its backend,
 		// while refs of repo are identified by the checkout of theirs.
-		backend = &LocalGitRepository{Directory: local.Directory, Checkout: local.Checkout}
+		backend = &LocalGitRepository{Checkout: local.Checkout}
 	}
 	clone := &GitRepository{
 		URL:            repo.URL,
@@ -879,22 +879,13 @@ type persistedGitRemotePayload struct {
 type persistedLocalGitRepositoryPayload struct {
 	HistorySourceResultID uint64                    `json:"historySourceResultID,omitempty"`
 	UpstreamResultID      uint64                    `json:"upstreamResultID,omitempty"`
-	DirectoryResultID     uint64                    `json:"directoryResultID"`
+	DirectoryResultID     uint64                    `json:"directoryResultID,omitempty"`
 	CommittedResultID     uint64                    `json:"committedResultID,omitempty"`
 	CommittedCheckout     bool                      `json:"committedCheckout,omitempty"`
 	Edited                bool                      `json:"edited,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
 	Scoped                bool                      `json:"scoped,omitempty"`
 	Checkout              *persistedLiveGitCheckout `json:"checkout,omitempty"`
-}
-
-type persistedLiveGitCheckout struct {
-	GitResultID uint64 `json:"gitResultID"`
-	SessionID   string `json:"sessionID,omitempty"`
-	ClientID    string `json:"clientID"`
-	Epoch       string `json:"epoch,omitempty"`
-	StateDigest string `json:"stateDigest"`
-	HeadSHA     string `json:"headSHA"`
 }
 
 type persistedGitCheckoutBase struct {
@@ -1007,14 +998,17 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 	if repo == nil {
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted git repository: nil repository")
 	}
-	remoteJSON, err := json.Marshal(repo.Remote)
-	if err != nil {
-		return dagql.PersistedObjectEncoding{}, fmt.Errorf("marshal persisted git repository remote: %w", err)
-	}
 	payload := persistedGitRepositoryPayload{
 		DiscardGitDir:  repo.DiscardGitDir,
-		RemoteJSON:     remoteJSON,
 		UpstreamRemote: repo.UpstreamRemote,
+	}
+	// The state of a live checkout holds its listing.
+	if local, ok := repo.Backend.(*LocalGitRepository); !ok || local.Checkout == nil {
+		remoteJSON, err := json.Marshal(repo.Remote)
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, fmt.Errorf("marshal persisted git repository remote: %w", err)
+		}
+		payload.RemoteJSON = remoteJSON
 	}
 	for _, remote := range repo.Remotes {
 		payload.Remotes = append(payload.Remotes, persistedGitRemotePayload(remote))
@@ -1024,16 +1018,19 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 	}
 	switch backend := repo.Backend.(type) {
 	case *LocalGitRepository:
-		dirID, err := encodePersistedObjectRef(enc, backend.Directory, "git repository directory")
-		if err != nil {
-			return dagql.PersistedObjectEncoding{}, err
-		}
 		payload.Form = persistedGitRepositoryFormLocal
 		payload.Local = &persistedLocalGitRepositoryPayload{
-			DirectoryResultID: dirID,
 			CommittedCheckout: backend.CommittedCheckout,
 			Edited:            backend.Edited,
 			Scoped:            backend.Scoped,
+		}
+		// A live checkout has no directory until a read needs one.
+		if backend.Checkout == nil {
+			dirID, err := encodePersistedObjectRef(enc, backend.Directory, "git repository directory")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			payload.Local.DirectoryResultID = dirID
 		}
 		if backend.Committed.Self() != nil {
 			committedID, err := encodePersistedObjectRef(enc, backend.Committed, "git repository committed directory")
@@ -1043,21 +1040,11 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 			payload.Local.CommittedResultID = committedID
 		}
 		if checkout := backend.Checkout; checkout != nil {
-			if err := checkout.validate(); err != nil {
-				return dagql.PersistedObjectEncoding{}, err
-			}
-			gitID, err := encodePersistedObjectRef(enc, checkout.Git, "git checkout workspace")
+			live, err := checkout.encodePersisted(enc, repo.Remote)
 			if err != nil {
 				return dagql.PersistedObjectEncoding{}, err
 			}
-			payload.Local.Checkout = &persistedLiveGitCheckout{
-				GitResultID: gitID,
-				SessionID:   checkout.SessionID,
-				ClientID:    checkout.ClientID,
-				Epoch:       checkout.Epoch,
-				StateDigest: checkout.StateDigest,
-				HeadSHA:     checkout.HeadSHA,
-			}
+			payload.Local.Checkout = live
 		}
 		if backend.HistorySource.Self() != nil {
 			if err := backend.validateHistorySource(ctx); err != nil {
@@ -1141,11 +1128,14 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 		if persisted.Local == nil {
 			return nil, fmt.Errorf("decode persisted git repository: missing local payload")
 		}
-		dir, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.DirectoryResultID, "git repository directory")
-		if err != nil {
-			return nil, err
+		backend := &LocalGitRepository{CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited, Scoped: persisted.Local.Scoped}
+		if persisted.Local.Checkout == nil {
+			dir, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.DirectoryResultID, "git repository directory")
+			if err != nil {
+				return nil, err
+			}
+			backend.Directory = dir
 		}
-		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited, Scoped: persisted.Local.Scoped}
 		if persisted.Local.CommittedResultID != 0 {
 			committed, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.CommittedResultID, "git repository committed directory")
 			if err != nil {
@@ -1154,21 +1144,11 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 			backend.Committed = committed
 		}
 		if checkout := persisted.Local.Checkout; checkout != nil {
-			git, err := loadPersistedObjectResultByResultID[*WorkspaceGit](ctx, dec, checkout.GitResultID, "git checkout workspace")
+			live, listing, err := checkout.decode(ctx, dec)
 			if err != nil {
 				return nil, err
 			}
-			backend.Checkout = &LiveGitCheckout{
-				Git:         git,
-				SessionID:   checkout.SessionID,
-				ClientID:    checkout.ClientID,
-				Epoch:       checkout.Epoch,
-				StateDigest: checkout.StateDigest,
-				HeadSHA:     checkout.HeadSHA,
-			}
-			if err := backend.Checkout.validate(); err != nil {
-				return nil, err
-			}
+			backend.Checkout, repo.Remote = live, listing
 		}
 		if persisted.Local.HistorySourceResultID != 0 {
 			source, err := loadPersistedObjectResultByResultID[*GitRef](ctx, dec, persisted.Local.HistorySourceResultID, "git history source")
@@ -1384,8 +1364,14 @@ func (commit *GitCommit) Metadata(ctx context.Context) (*GitCommitMetadata, erro
 	}
 
 	var out []byte
-	if ref, ok := commit.Backend.(*RemoteGitRef); ok {
+	switch ref := commit.Backend.(type) {
+	case *RemoteGitRef:
 		out = ref.repo.mirroredCommit(ctx, commit.Ref.SHA)
+	case *LocalGitRef:
+		// A live checkout's commit came with the description of its refs.
+		if checkout := ref.repo.Checkout; checkout != nil && checkout.State.HeadSha == commit.Ref.SHA {
+			out = checkout.State.HeadCommit
+		}
 	}
 	if out == nil {
 		err := commit.Backend.mount(ctx, 1, false, func(ctx context.Context, git *gitutil.GitCLI) error {

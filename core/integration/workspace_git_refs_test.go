@@ -86,9 +86,10 @@ var workingTreeSpans = []string{
 	"materialize local git checkout",
 }
 
-// TestWorkspaceGitHeadLeavesWorkingTree checks that what the refs and commits of
-// a host checkout answer is read without its working tree, and lists every
-// branch and tag of the checkout.
+// TestWorkspaceGitHeadLeavesWorkingTree checks that what the refs and HEAD commit
+// of a host checkout answer is read without a pack of its history, and that the
+// history is read without its working tree. The checkout lists every branch and
+// tag it has.
 func (WorkspaceSuite) TestWorkspaceGitHeadLeavesWorkingTree(ctx context.Context, t *testctx.T) {
 	checkout := newHostCheckout(ctx, t)
 	checkout.commit(t, "a.txt", rand.Text())
@@ -109,7 +110,7 @@ func (WorkspaceSuite) TestWorkspaceGitHeadLeavesWorkingTree(ctx context.Context,
 					Name, CommitSha string
 					TargetCommit    struct {
 						Sha, ShortSha, MessageHeadline string
-						ReleaseTag, AncestorReleaseTag ref
+						ReleaseTag                     ref
 					}
 					AsRepository struct {
 						Branches, Tags []string
@@ -122,7 +123,7 @@ func (WorkspaceSuite) TestWorkspaceGitHeadLeavesWorkingTree(ctx context.Context,
 	}
 	const query = `{ currentWorkspace { git { head {
 		name commitSha
-		targetCommit { sha shortSha messageHeadline releaseTag { name } ancestorReleaseTag { name } }
+		targetCommit { sha shortSha messageHeadline releaseTag { name } }
 		asRepository { branches tags latest { name } branch(name: "other") { commitSha } }
 	} } } }`
 	got, spans := hostCheckoutQuery[refs](ctx, t, checkout, query)
@@ -133,17 +134,33 @@ func (WorkspaceSuite) TestWorkspaceGitHeadLeavesWorkingTree(ctx context.Context,
 	require.Equal(t, head[:7], live.TargetCommit.ShortSha)
 	require.Equal(t, "b.txt", live.TargetCommit.MessageHeadline)
 	require.Equal(t, "refs/tags/v2.0.0", live.TargetCommit.ReleaseTag.Name)
-	require.Equal(t, "refs/tags/v2.0.0", live.TargetCommit.AncestorReleaseTag.Name)
 	require.Equal(t, []string{"main", "other"}, live.AsRepository.Branches)
 	require.Equal(t, []string{"v1.0.0", "v2.0.0", "v3.0.0"}, live.AsRepository.Tags)
 	require.Equal(t, "refs/tags/v3.0.0", live.AsRepository.Latest.Name)
 	require.Equal(t, checkout.git("rev-parse", "other"), live.AsRepository.Branch.CommitSha)
-	require.Contains(t, spans, "pack host git checkout", "the checkout was read in this session")
+	require.Contains(t, spans, "read host git checkout metadata")
+	for _, name := range append([]string{"pack host git checkout"}, workingTreeSpans...) {
+		require.NotContains(t, spans, name)
+	}
+
+	// The same spans show the pack, once a read needs the history.
+	type ancestor struct {
+		CurrentWorkspace struct {
+			Git struct {
+				Head struct {
+					TargetCommit struct{ AncestorReleaseTag ref }
+				}
+			}
+		}
+	}
+	tagged, spans := hostCheckoutQuery[ancestor](ctx, t, checkout, `{ currentWorkspace { git { head { targetCommit { ancestorReleaseTag { name } } } } } }`)
+	require.Equal(t, "refs/tags/v2.0.0", tagged.CurrentWorkspace.Git.Head.TargetCommit.AncestorReleaseTag.Name)
+	require.Contains(t, spans, "pack host git checkout")
 	for _, name := range workingTreeSpans {
 		require.NotContains(t, spans, name)
 	}
 
-	// The same spans show that the working tree is read, once it is asked for.
+	// And the working tree, once a read needs what is uncommitted.
 	type uncommitted struct {
 		CurrentWorkspace struct {
 			Git struct {
@@ -159,6 +176,36 @@ func (WorkspaceSuite) TestWorkspaceGitHeadLeavesWorkingTree(ctx context.Context,
 	require.Equal(t, []string{"a.txt"}, dirty.CurrentWorkspace.Git.Head.AsRepository.Uncommitted.ModifiedPaths)
 	require.Contains(t, spans, "pack host git uncommitted changes")
 	require.Contains(t, spans, "materialize copy-on-write git checkout")
+}
+
+// TestWorkspaceGitHeadDescribedOnce checks that a session asks for a host
+// checkout's refs only when they aren't those that an earlier session read.
+func (WorkspaceSuite) TestWorkspaceGitHeadDescribedOnce(ctx context.Context, t *testctx.T) {
+	checkout := newHostCheckout(ctx, t)
+	first := checkout.commit(t, "a.txt", rand.Text())
+	read := func() (string, bool) {
+		t.Helper()
+		got, spans := hostCheckoutQuery[struct {
+			CurrentWorkspace struct {
+				Git struct{ Head struct{ CommitSha string } }
+			}
+		}](ctx, t, checkout, `{ currentWorkspace { git { head { commitSha } } } }`)
+		return got.CurrentWorkspace.Git.Head.CommitSha, slices.Contains(spans, "read host git checkout metadata")
+	}
+
+	head, described := read()
+	require.Equal(t, first, head)
+	require.True(t, described)
+
+	checkout.write(t, "a.txt", "edited")
+	head, described = read()
+	require.Equal(t, first, head)
+	require.False(t, described, "an edit moves none of the checkout's refs")
+
+	second := checkout.commit(t, "a.txt", "committed")
+	head, described = read()
+	require.Equal(t, second, head)
+	require.True(t, described)
 }
 
 // TestWorkspaceGitHeadUncommittedPerSession checks that a ref or commit of a host
@@ -261,7 +308,7 @@ func (WorkspaceSuite) TestWorkspaceGitHeadMovedCheckout(ctx context.Context, t *
 
 	// Applied to the first commit, the change to a.txt alone would leave the
 	// second commit's b.txt out.
-	second := checkout.commit(t, "b.txt", "second")
+	checkout.commit(t, "b.txt", "second")
 	checkout.write(t, "a.txt", "edited")
 
 	got, err = testutil.QueryWithClient[head](c, t, `{ currentWorkspace { git { head { commitSha } } } }`, nil)
@@ -269,11 +316,13 @@ func (WorkspaceSuite) TestWorkspaceGitHeadMovedCheckout(ctx context.Context, t *
 	require.Equal(t, first, got.CurrentWorkspace.Git.Head.CommitSha, "a session keeps the HEAD it read")
 
 	for _, selection := range []string{
-		`uncommitted { modifiedPaths }`,
-		`asWorkspace { file(path: "b.txt") { contents } }`,
+		`asRepository { uncommitted { modifiedPaths } }`,
+		`asRepository { asWorkspace { file(path: "b.txt") { contents } } }`,
+		// Nothing needed the objects of the first commit before the host moved.
+		`tree { file(path: "b.txt") { contents } }`,
 	} {
-		_, err = testutil.QueryWithClient[map[string]any](c, t, `{ currentWorkspace { git { head { asRepository { `+selection+` } } } } }`, nil)
-		require.ErrorContains(t, err, "moved from commit "+first+" to "+second, selection)
+		_, err = testutil.QueryWithClient[map[string]any](c, t, `{ currentWorkspace { git { head { `+selection+` } } } }`, nil)
+		require.ErrorContains(t, err, "moved from commit "+first, selection)
 	}
 
 	// Alone, the changes are those to the commit the host is at now.

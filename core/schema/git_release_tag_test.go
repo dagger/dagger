@@ -10,15 +10,16 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	gitsession "github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/util/gitutil"
 )
 
-func TestRemotePeeledTagRefs(t *testing.T) {
+func TestPeeledTagRefs(t *testing.T) {
 	rawAnnotatedTagSHA := strings.Repeat("a", 40)
 	peeledAnnotatedTagSHA := strings.Repeat("b", 40)
 	lightweightTagSHA := strings.Repeat("c", 40)
 
-	tags := remotePeeledTagRefs(&gitutil.Remote{
+	tags := peeledTagRefs(&gitutil.Remote{
 		Refs: []*gitutil.Ref{
 			{Name: "refs/tags/v1.0.0", SHA: rawAnnotatedTagSHA},
 			{Name: "refs/tags/v1.0.0^{}", SHA: peeledAnnotatedTagSHA},
@@ -60,11 +61,23 @@ func TestLocalPeeledTagRefs(t *testing.T) {
 
 	runGit("tag", "v1.0.0")
 	runGit("tag", "-a", "v1.1.0", "-m", "annotated")
+	runGit("tag", "tree", "HEAD^{tree}")
+	runGit("tag", "-a", "annotated-tree", "-m", "annotated", "HEAD^{tree}")
+	runGit("tag", "blob", "HEAD:file")
 
+	want := map[string]string{
+		"refs/tags/v1.0.0": commitSHA,
+		"refs/tags/v1.1.0": commitSHA,
+	}
 	tags, err := localPeeledTagRefs(ctx, git)
 	require.NoError(t, err)
-	require.Equal(t, commitSHA, tags["refs/tags/v1.0.0"])
-	require.Equal(t, commitSHA, tags["refs/tags/v1.1.0"])
+	require.Equal(t, want, tags)
+
+	// What a client says of the checkout leads to the same commits.
+	described, err := gitsession.GitAttachable{}.CheckoutState(ctx, &gitsession.CheckoutStateRequest{CheckoutPath: dir, WithMetadata: true})
+	require.NoError(t, err)
+	require.Nil(t, described.GetError())
+	require.Equal(t, want, checkoutTagCommits(described.GetMetadata().GetRefs()))
 }
 
 func TestReconcileGitTagRefs(t *testing.T) {

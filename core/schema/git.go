@@ -18,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	gitsession "github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/sources/netconfhttp"
@@ -2952,13 +2953,16 @@ func committedRepository(
 	return committed, nil
 }
 
-// checkoutRepository is the repository of the .git directory that the
-// repository of a live checkout reads its refs from, and of nothing else: what is
-// uncommitted in the checkout is no part of it. Its refs are identified by the
-// directory, so what is made of one is found by every reader of the checkout
-// while its refs stay as they are.
+// checkoutRepository is the repository of a live checkout's packed .git
+// directory, and of nothing else: what is uncommitted in the checkout is no part
+// of it. Its refs are identified by the directory, so what is made of one is
+// found by every reader of the checkout while its refs stay as they are.
 func checkoutRepository(ctx context.Context, srv *dagql.Server, local *core.LocalGitRepository) (repo dagql.ObjectResult[*core.GitRepository], _ error) {
-	if err := srv.Select(ctx, local.Directory, &repo, dagql.Selector{Field: "asGit"}); err != nil {
+	dir, err := local.Checkout.GitDir(ctx)
+	if err != nil {
+		return repo, err
+	}
+	if err := srv.Select(ctx, dir, &repo, dagql.Selector{Field: "asGit"}); err != nil {
 		return repo, fmt.Errorf("repository of the checkout's refs: %w", err)
 	}
 	return repo, nil
@@ -3728,6 +3732,10 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		return nil, fmt.Errorf("git commit release tag: missing backend")
 	}
 
+	if local, ok := commit.Repo.Self().Backend.(*core.LocalGitRepository); ok && local.Checkout != nil && !ancestor {
+		return liveCheckoutReleaseTag(ctx, commit, local.Checkout, includePreRelease)
+	}
+
 	if err := refuseRemoteReplay(ctx, commit.Repo.Self()); err != nil {
 		return nil, err
 	}
@@ -3741,7 +3749,7 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		if err != nil {
 			return nil, err
 		}
-		remoteTags = remotePeeledTagRefs(remote)
+		remoteTags = peeledTagRefs(remote)
 	}
 
 	depth := 1
@@ -3775,32 +3783,21 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 				return err
 			}
 
-			// consulting the remote is best-effort: the repository has none of
-			// the auth wiring a RemoteGitRepository carries, so a private
-			// origin, an SSH remote, or an offline machine would all fail
-			// here - answer from local tags instead
 			remoteName, err := defaultGitFetchRemote(ctx, git)
 			if err != nil {
 				return err
 			}
 			if remoteName != "" {
-				remote, err := lsRemoteOfLocalRepo(ctx, git, remoteName)
-				switch {
-				case err == nil:
-					remoteTags = remotePeeledTagRefs(remote)
-				case ctx.Err() != nil:
-					return context.Cause(ctx)
-				default:
-					slog.Warn("failed to list tags from git remote; using local tags only",
-						"remote", remoteName, "error", err)
+				remoteTags, err = bestEffortRemoteTags(ctx, remoteName, func(ctx context.Context) (*gitutil.Remote, error) {
+					return lsRemoteOfLocalRepo(ctx, git, remoteName)
+				})
+				if err != nil {
+					return err
 				}
 			}
 		}
 
-		tags := reconcileGitTagRefs(localTags, remoteTags)
-		tags = semverReleaseTags(tags, includePreRelease)
-		sortGitReleaseTags(tags)
-
+		tags := gitReleaseTags(localTags, remoteTags, includePreRelease)
 		if ancestor {
 			selected = latestReachableGitReleaseTag(ctx, git, commit.Ref.SHA, tags)
 		} else {
@@ -3812,6 +3809,64 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		return nil, err
 	}
 	return selected, nil
+}
+
+// liveCheckoutReleaseTag is selectGitReleaseTag for the tags of a live
+// checkout's commit itself. What the client says of the checkout's refs names
+// the commit of each tag, so none of the checkout's objects are read.
+//
+// The checkout's own tags are reconciled with those of its remote named origin,
+// as the ones of its packed repository are: a pack keeps the remotes of the
+// checkout and not which one a branch follows, so defaultGitFetchRemote is always
+// origin there.
+func liveCheckoutReleaseTag(ctx context.Context, commit *core.GitCommit, checkout *core.LiveGitCheckout, includePreRelease bool) (*gitReleaseTag, error) {
+	var remoteTags map[string]string
+	for _, remote := range checkout.State.Remotes {
+		if remote.Name != "origin" {
+			continue
+		}
+		if origin := networkGitRemote(remote.Url); origin != nil {
+			var err error
+			remoteTags, err = bestEffortRemoteTags(ctx, remote.Name, origin.Remote)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return latestDirectGitReleaseTag(commit.Ref.SHA, gitReleaseTags(checkoutTagCommits(checkout.State.Refs), remoteTags, includePreRelease)), nil
+}
+
+// checkoutTagCommits is localPeeledTagRefs for the refs that a client says its
+// checkout has: the commits that its tags lead to, without the tags of anything
+// else.
+func checkoutTagCommits(refs []*gitsession.CheckoutRef) map[string]string {
+	tags := map[string]string{}
+	for _, ref := range refs {
+		switch {
+		case !strings.HasPrefix(ref.Name, "refs/tags/"):
+		case ref.ObjectType == "commit":
+			tags[ref.Name] = ref.Sha
+		case ref.PeeledType == "commit":
+			tags[ref.Name] = ref.PeeledSha
+		}
+	}
+	return tags
+}
+
+// bestEffortRemoteTags lists the tags of a remote that a local repository names.
+// The repository has none of the auth wiring a RemoteGitRepository carries, so
+// a private origin, an SSH remote, or an offline machine would all fail here:
+// the caller then answers from local tags alone.
+func bestEffortRemoteTags(ctx context.Context, name string, list func(context.Context) (*gitutil.Remote, error)) (map[string]string, error) {
+	remote, err := list(ctx)
+	if err == nil {
+		return peeledTagRefs(remote), nil
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	slog.Warn("failed to list tags from git remote; using local tags only", "remote", name, "error", err)
+	return nil, nil
 }
 
 func localPeeledTagRefs(ctx context.Context, git *gitutil.GitCLI) (map[string]string, error) {
@@ -3850,7 +3905,7 @@ func localPeeledTagRefs(ctx context.Context, git *gitutil.GitCLI) (map[string]st
 	return tags, nil
 }
 
-func remotePeeledTagRefs(remote *gitutil.Remote) map[string]string {
+func peeledTagRefs(remote *gitutil.Remote) map[string]string {
 	tags := map[string]string{}
 	if remote == nil {
 		return tags
@@ -3912,14 +3967,34 @@ func defaultGitFetchRemote(ctx context.Context, git *gitutil.GitCLI) (string, er
 // what lies inside the Directory, and nothing else.
 func lsRemoteOfLocalRepo(ctx context.Context, git *gitutil.GitCLI, remoteName string) (*gitutil.Remote, error) {
 	if out, err := git.Run(ctx, "remote", "get-url", remoteName); err == nil {
-		if url, err := gitutil.ParseURL(strings.TrimSpace(string(out))); err == nil {
-			switch url.Scheme {
-			case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.GitProtocol:
-				return (&core.RemoteGitRepository{URL: url}).Remote(ctx)
-			}
+		if remote := networkGitRemote(strings.TrimSpace(string(out))); remote != nil {
+			return remote.Remote(ctx)
 		}
 	}
 	return git.LsRemote(ctx, remoteName)
+}
+
+// networkGitRemote is the engine's own remote git for a URL that is on a network
+// (see lsRemoteOfLocalRepo), and nil for any other.
+func networkGitRemote(rawURL string) *core.RemoteGitRepository {
+	url, err := gitutil.ParseURL(rawURL)
+	if err != nil {
+		return nil
+	}
+	switch url.Scheme {
+	case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.GitProtocol:
+		return &core.RemoteGitRepository{URL: url}
+	default:
+		return nil
+	}
+}
+
+// gitReleaseTags are the release tags among a repository's own tags and those of
+// its remote, the latest first.
+func gitReleaseTags(localTags, remoteTags map[string]string, includePreRelease bool) []gitReleaseTag {
+	tags := semverReleaseTags(reconcileGitTagRefs(localTags, remoteTags), includePreRelease)
+	sortGitReleaseTags(tags)
+	return tags
 }
 
 func reconcileGitTagRefs(localTags, remoteTags map[string]string) []gitReleaseTag {
