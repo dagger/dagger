@@ -70,6 +70,7 @@ type RemoteGitRef struct {
 var _ GitRefBackend = (*RemoteGitRef)(nil)
 
 func (repo *RemoteGitRepository) Remote(ctx context.Context) (result *gitutil.Remote, rerr error) {
+	markGitRemoteRead(ctx)
 	ctx, span := Tracer(ctx).Start(ctx, "git remote metadata", telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
 
@@ -237,6 +238,16 @@ func liveGitRemoteFromContext(ctx context.Context) *liveGitRemote {
 	return live
 }
 
+// markGitRemoteRead notes that the work under ctx reads what a remote's refs are
+// at, which no key names, whether or not the session has listed them already.
+func markGitRemoteRead(ctx context.Context) {
+	if liveGitRemoteFromContext(ctx) != nil {
+		dagql.MarkLiveRead(ctx)
+		return
+	}
+	dagql.MarkExternalRead(ctx)
+}
+
 // refresh runs fn once per key for this live lookup; concurrent and later
 // callers wait for and share its outcome.
 func (live *liveGitRemote) refresh(key string, fn func() error) error {
@@ -326,7 +337,11 @@ func (repo *RemoteGitRepository) Get(ctx context.Context, target *gitutil.Ref) (
 // Fetching only commits and trees keeps that affordable, and the separate
 // mirror leaves full checkouts of the remote free to proceed meanwhile
 // (sparse reads, which share the blobless mirror, wait for it).
+//
+// Which commit it finds, if any, is the remote's to say: it can gain another with
+// the same prefix.
 func (repo *RemoteGitRepository) ResolveShortSHA(ctx context.Context, prefix string) (string, error) {
+	markGitRemoteRead(ctx)
 	sha, err := repo.resolveShortSHA(ctx, prefix, false)
 	if !errors.Is(err, gitutil.ErrShortSHANotFound) || repo.Mirror.Self().Blobless {
 		return sha, err

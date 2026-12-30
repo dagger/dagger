@@ -220,6 +220,7 @@ func (m *ClientFilesyncMirror) Snapshot(
 	clientPath string,
 	opts filesync.SnapshotOpts,
 ) (bkcache.ImmutableRef, digest.Digest, error) {
+	dagql.MarkExternalRead(ctx)
 	sharedState, release, err := m.acquire(ctx, query)
 	if err != nil {
 		return nil, "", err

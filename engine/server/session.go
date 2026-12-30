@@ -4033,7 +4033,9 @@ func (srv *Server) loadWorkspaceLockStateLocked(
 		return state, nil
 	}
 
-	workspaceCtx, bk, err := srv.workspaceOwnerAccess(ctx, sess, ws)
+	// The session keeps the lock, so reading its file is no read of the function
+	// that looks it up first (MarkWorkspaceLockRead).
+	workspaceCtx, bk, err := srv.workspaceOwnerAccess(dagql.WithoutReadState(ctx), sess, ws)
 	if err != nil {
 		return nil, err
 	}

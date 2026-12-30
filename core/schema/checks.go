@@ -219,7 +219,7 @@ func labelFromContent(ctx context.Context, check dagql.ObjectResult[*core.Check]
 // (see keptFromContent): sync bound a workspace identified by its content into
 // the run, and the check is not one that is never kept (see labelFromContent).
 func runFromContent(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) bool {
-	workspace, _ := core.WorkspaceFromContext(ctx)
+	workspace, _ := core.WorkspaceFromContext(dagql.WithoutReadState(ctx))
 	return plannedAgainFromContent(check) && workspaceFromContent(workspace)
 }
 

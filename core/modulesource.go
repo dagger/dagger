@@ -2126,7 +2126,7 @@ func (src *ModuleSource) LoadContextDir(
 
 	// A bound workspace may carry edits, such as an agent's overlay, that the
 	// module source was loaded without.
-	if ws, ok := WorkspaceFromContext(ctx); ok && src.contextIsWorkspace(ws.Self()) {
+	if ws, ok := src.contextWorkspace(ctx); ok {
 		inst, err = src.loadContextFromWorkspace(ctx, dag, ws, path, filterInputs)
 	} else {
 		inst, err = NewModuleSourceFS(nil, src).directory(ctx, dag, path, filterInputs)
@@ -2135,6 +2135,17 @@ func (src *ModuleSource) LoadContextDir(
 		return inst, err
 	}
 	return KeyDirectoryByContent(ctx, inst)
+}
+
+// contextWorkspace returns the workspace bound into ctx, if its root is src's
+// context root. A source that no workspace holds doesn't ask, since the answer
+// would be a read of the binding that decides nothing.
+func (src *ModuleSource) contextWorkspace(ctx context.Context) (ws dagql.ObjectResult[*Workspace], ok bool) {
+	if src.Workspace.Self() == nil && src.Kind == ModuleSourceKindGit {
+		return ws, false
+	}
+	ws, ok = WorkspaceFromContext(ctx)
+	return ws, ok && src.contextIsWorkspace(ws.Self())
 }
 
 // contextIsWorkspace reports whether ws's root is src's context root, the only
@@ -2446,7 +2457,7 @@ func (src *ModuleSource) LoadContextFile(
 ) (inst dagql.ObjectResult[*File], err error) {
 	from := src.Workspace
 	if from.Self() == nil && src.Kind == ModuleSourceKindLocal {
-		if ws, ok := WorkspaceFromContext(ctx); ok && src.contextIsWorkspace(ws.Self()) {
+		if ws, ok := src.contextWorkspace(ctx); ok {
 			from = ws
 		}
 	}

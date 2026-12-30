@@ -808,7 +808,8 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 				View:  curCall.View,
 			})
 			if err == nil {
-				_, err = repo.Self().LoadRemote(ctx)
+				// Only whether it lists the remote is asked, and not what.
+				_, err = repo.Self().LoadRemote(dagql.WithoutWorldReads(ctx))
 			}
 			if err == nil {
 				return repo, nil
@@ -1130,7 +1131,7 @@ func (creds implicitGitCredentials) repository(ctx context.Context) (inst dagql.
 	// One ls-remote, cached for the session. A remote such as GitHub answers
 	// "Repository not found" to a token without access, not an auth error, so
 	// every error counts.
-	listing, err := backend.Remote(ctx)
+	listing, err := backend.Remote(dagql.WithoutWorldReads(ctx))
 	if err != nil {
 		slog.Debug("git credentials did not list the remote; the cache is not shared with other tokens",
 			"remote", creds.remote.RedactedRemote(), "error", err)
@@ -1963,12 +1964,19 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 			args.LockOperation = ""
 		}
 	}
+	if args.Commit != "" {
+		// The caller names the commit. The remote only says the ref's full name.
+		ctx = dagql.WithoutWorldReads(ctx)
+	}
 
 	var (
 		lockResolution lookupLockResolution
 		lookupLock     *workspaceLookupLock
 	)
 	if args.Commit == "" && args.LockOperation != "" {
+		// The commit is what the lock pins, or else what the remote is at. The
+		// call's key names neither.
+		dagql.MarkExternalRead(ctx)
 		query, err := core.CurrentQuery(ctx)
 		if err != nil {
 			return inst, err

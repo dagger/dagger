@@ -2094,8 +2094,9 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 				// cached across sessions. The check holds no workspace: equal
 				// calls share it, so it would hold the first planner's. A
 				// caller's label of it holds that caller's (see
-				// Check.__withAddress).
-				workspace, _ := WorkspaceFromContext(ctx)
+				// Check.__withAddress). What it is planned in decides how long
+				// it is kept, and not what it is.
+				workspace, _ := WorkspaceFromContext(dagql.WithoutReadState(ctx))
 				if workspace.Self() == nil || !workspace.Self().HasContentIdentity() || dagql.CurrentCall(ctx).SessionBound() {
 					dagql.DeclinePersistence(ctx)
 				}

@@ -434,6 +434,8 @@ func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, err
 // tags and branches move, that owner's client may be gone (see remoteSession),
 // and the clients of one session can have checkouts of their own.
 func (repo *GitRepository) loadCompleteRemote(ctx context.Context, local *LocalGitRepository) (*gitutil.Remote, error) {
+	// The refs are the checkout's own, on its client's host, which no key names.
+	dagql.MarkExternalRead(ctx)
 	_, owner, err := scopedSession(ctx)
 	if err != nil {
 		return nil, err
@@ -493,6 +495,9 @@ func (repo *GitRepository) LoadStorageRemote(ctx context.Context) (*gitutil.Remo
 		held = repo.Remote
 	}
 	live := isRemote && liveGitRemoteFromContext(ctx) != nil
+	if isRemote {
+		markGitRemoteRead(ctx)
+	}
 	if !live && held != nil && (held.Refs != nil || held.Symrefs != nil) && repo.remoteSession == session {
 		wcprof.Fact(ctx, 0, factRemoteCached, 0)
 		return held, nil

@@ -272,6 +272,9 @@ func (state *HTTPState) Resolve(
 	if expectedChecksum != "" && state.snapshot != nil && state.ContentDigest == expectedChecksum && !HTTPURLHasCredentials(state.URL) {
 		return state.fileResult(ctx, query, name, permissions)
 	}
+	if expectedChecksum == "" {
+		dagql.MarkExternalRead(ctx)
+	}
 
 	// Encapsulated like the resolver's "pulling" span: hidden unless it
 	// fails, surfacing as a labeled progress row only when bytes actually
@@ -512,6 +515,10 @@ func fetchHTTPFile(ctx context.Context, query *Query, opts FetchHTTPRequestOpts,
 	expectedChecksum, err := parseOptionalChecksum(opts.Checksum)
 	if err != nil {
 		return nil, fmt.Errorf("invalid checksum %q: %w", opts.Checksum.Value, err)
+	}
+	if expectedChecksum == "" {
+		// It takes the credentials or the service that this caller has.
+		dagql.MarkUnverifiableRead(ctx)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.URL, nil)

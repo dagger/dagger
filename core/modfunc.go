@@ -926,6 +926,9 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 // setDeclaredClientsInputs puts the clients declared for mod into the cache
 // identity of req, a call whose work runs mod's code.
 func setDeclaredClientsInputs(ctx context.Context, mod *Module, req *dagql.CallRequest) error {
+	// The declarations decide what mod's code may serve, whichever call runs it,
+	// and are no read of the run that makes the call.
+	ctx = dagql.WithoutWorldReads(ctx)
 	clientsDigest, err := declaredClientsDigest(ctx, mod)
 	if err != nil {
 		return err
@@ -970,6 +973,9 @@ func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*Func
 	if err != nil {
 		return fmt.Errorf("access main client: %w", err)
 	}
+	// Only the key of the call names the values, and not that of the run that
+	// makes the call.
+	dagql.MarkExternalRead(ctx)
 	mainCtx := engine.ContextWithClientMetadata(ctx, mainClient)
 	for _, arg := range envArgs {
 		name, _ := fn.envSetting(arg)
@@ -1293,7 +1299,9 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// hide all this internal plumbing making up the call
 	hideCtx := dagql.WithSkip(ctx)
 
-	runtime, err := fn.loadFunctionRuntime(hideCtx)
+	// The call's key names the module that the runtime is made from. What its SDK
+	// read to make it is for the SDK's own calls to say.
+	runtime, err := fn.loadFunctionRuntime(dagql.WithoutWorldReads(hideCtx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to load runtime: %w", err)
 	}

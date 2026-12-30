@@ -24,8 +24,12 @@ type workspaceContextKey struct{}
 // It is also threaded at LLM tool dispatch when the LLM is bound to
 // a Workspace (via LLM.withWorkspace), letting the agent operate on its own
 // (possibly overlaid) Workspace.
+//
+// What the work under the context reads of the binding is no read of the run that
+// bound it, which knows the workspace. A binding of no workspace undoes the one
+// above it.
 func WorkspaceToContext(ctx context.Context, ws dagql.ObjectResult[*Workspace]) context.Context {
-	return context.WithValue(ctx, workspaceContextKey{}, ws)
+	return context.WithValue(dagql.WithWorkspaceBound(ctx, ws.Self() != nil), workspaceContextKey{}, ws)
 }
 
 // WorkspaceFromContext returns the Workspace bound into the context by
@@ -37,8 +41,7 @@ func WorkspaceToContext(ctx context.Context, ws dagql.ObjectResult[*Workspace]) 
 // existing way (an Env, or the module source).
 func WorkspaceFromContext(ctx context.Context) (dagql.ObjectResult[*Workspace], bool) {
 	if ws, ok := ctx.Value(workspaceContextKey{}).(dagql.ObjectResult[*Workspace]); ok && ws.Self() != nil {
-		// the workspace the caller runs at is the commit's
-		dagql.MarkAmbientRevision(ctx)
+		dagql.MarkBindingRead(ctx)
 		return ws, true
 	}
 	return dagql.ObjectResult[*Workspace]{}, false

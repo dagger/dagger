@@ -55,7 +55,7 @@ func (srv *Server) invalidateClientWorkspace(ctx context.Context) error {
 
 // CurrentWorkspace returns the cached workspace for the current client.
 func (srv *Server) CurrentWorkspace(ctx context.Context) (*core.Workspace, error) {
-	dagql.MarkAmbientRevision(ctx)
+	dagql.MarkBindingRead(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -212,6 +212,9 @@ func (srv *Server) ensureWorkspaceLoaded(ctx context.Context, client *clientRunt
 	if client.workspaceLoaded {
 		return client.workspaceErr
 	}
+	// The client keeps what is loaded, so the load is no read of the function
+	// whose request comes first.
+	ctx = dagql.WithoutReadState(ctx)
 
 	// Wait for the client's session attachables to be available.
 	// Don't mark as loaded on failure — allow retry on next request.
@@ -1215,6 +1218,9 @@ func (srv *Server) ensureModulesLoadedMode(ctx context.Context, client *clientRu
 // load while modulesMu is still held. Callers use it for state transitions
 // that must be atomic with the load becoming visible to another request.
 func (srv *Server) ensureModulesLoadedModeWithSuccess(ctx context.Context, client *clientRuntime, filter func([]pendingModule) []pendingModule, mode core.ModuleLoadMode, onSuccessLocked func()) (loadFailures []core.ModuleLoadFailure, rerr error) {
+	// The client keeps what is loaded, so the load is no read of the function
+	// that needs the modules first (see EnsureWorkspaceModules).
+	ctx = dagql.WithoutReadState(ctx)
 	client.modulesMu.Lock()
 	defer client.modulesMu.Unlock()
 	defer func() {
@@ -1521,6 +1527,11 @@ func (srv *Server) EnsureWorkspaceModules(ctx context.Context, include []string,
 	client, err := srv.workspaceRuntimeFromContext(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if client.workspace != nil && !client.workspace.HasContentIdentity() {
+		// The modules are of the files on the client's host, for every call that
+		// needs them, loaded already or not.
+		dagql.MarkExternalRead(ctx)
 	}
 	client.modulesMu.Lock()
 	configErr := client.configErr
