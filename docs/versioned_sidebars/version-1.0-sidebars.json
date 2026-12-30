@@ -220,6 +220,8 @@
                 "reference/api/agent",
                 "reference/api/agent-message",
                 "reference/api/artifact",
+                "reference/api/artifact-change",
+                "reference/api/artifact-changes",
                 "reference/api/artifact-dimension",
                 "reference/api/artifact-dimension-key",
                 "reference/api/artifact-matrix",

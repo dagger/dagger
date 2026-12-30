@@ -281,6 +281,23 @@ func (a *Artifacts) filter(matches func(*Artifact) bool) *Artifacts {
 	return selected
 }
 
+// Clone returns a selection with its own writable entries (see Artifact.Clone).
+func (a *Artifacts) Clone() *Artifacts {
+	return a.filter(func(*Artifact) bool { return true })
+}
+
+// Subset returns the selection of the items kept, which are among items, all of
+// those a expands to. It keeps a's filters and collection view, and records the
+// paths of what is kept, so that its address selects nothing else (see URI).
+func (a *Artifacts) Subset(items, kept []*Artifact) *Artifacts {
+	selected := a.filter(func(*Artifact) bool { return false })
+	for _, entry := range kept {
+		selected.Entries = append(selected.Entries, entry.Clone())
+	}
+	selected.recordSelectedPaths(&Artifacts{Entries: items})
+	return selected
+}
+
 func (sel ArtifactSelector) clone() ArtifactSelector {
 	cloned := ArtifactSelector{
 		Matrix:          sel.Matrix,
@@ -1097,6 +1114,19 @@ func (a *Artifact) Evaluate(ctx context.Context, dest any, inputs ...dagql.Named
 	return artifact.Node.dagqlValue(ctx, dest, inputs)
 }
 
+// EvaluateObject evaluates the artifact and gives the object that it is. A
+// function can return null for an object it declares, which is an error here.
+func (a *Artifact) EvaluateObject(ctx context.Context, inputs ...dagql.NamedInput) (dagql.AnyObjectResult, error) {
+	var value dagql.AnyObjectResult
+	if err := a.Evaluate(ctx, &value, inputs...); err != nil {
+		return nil, err
+	}
+	if value == nil {
+		return nil, fmt.Errorf("%q: get value: it is null", a.Node.PathString())
+	}
+	return value, nil
+}
+
 // ModuleArtifactNodes discovers object fields without evaluating their values.
 // Module fields are artifacts; core fields are artifacts only with a target
 // directive. Both can lead to further artifacts.
@@ -1149,6 +1179,14 @@ type persistedArtifacts struct {
 }
 
 func encodeArtifacts(enc *dagql.PersistEncodeContext, entries, roots []*Artifact, selector ArtifactSelector, allDimensions artifact.Dimensions, allPaths artifact.Paths, completeSchema bool) (dagql.PersistedObjectEncoding, error) {
+	payload, err := persistArtifacts(enc, entries, roots, selector, allDimensions, allPaths, completeSchema)
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	return encodePersistedObjectPayload(payload)
+}
+
+func persistArtifacts(enc *dagql.PersistEncodeContext, entries, roots []*Artifact, selector ArtifactSelector, allDimensions artifact.Dimensions, allPaths artifact.Paths, completeSchema bool) (persistedArtifacts, error) {
 	tree := newPersistedModTreeEncoder(enc)
 	payload := persistedArtifacts{Version: artifactSnapshotVersion, Selector: selector, AllDimensions: allDimensions, AllPaths: allPaths, CompleteSchema: completeSchema}
 	for i, group := range [][]*Artifact{entries, roots} {
@@ -1159,18 +1197,18 @@ func encodeArtifacts(enc *dagql.PersistEncodeContext, entries, roots []*Artifact
 			var err error
 			p.Node, err = tree.Add(a.Node)
 			if err != nil {
-				return dagql.PersistedObjectEncoding{}, err
+				return persistedArtifacts{}, err
 			}
 			if a.Workspace.Self() != nil {
 				p.Workspace, err = encodePersistedObjectRef(enc, a.Workspace, "artifact workspace")
 				if err != nil {
-					return dagql.PersistedObjectEncoding{}, err
+					return persistedArtifacts{}, err
 				}
 			}
 			if a.ContextWorkspace.Self() != nil {
 				p.ContextWorkspace, err = encodePersistedObjectRef(enc, a.ContextWorkspace, "artifact context workspace")
 				if err != nil {
-					return dagql.PersistedObjectEncoding{}, err
+					return persistedArtifacts{}, err
 				}
 			}
 			if i == 0 {
@@ -1181,13 +1219,17 @@ func encodeArtifacts(enc *dagql.PersistEncodeContext, entries, roots []*Artifact
 		}
 	}
 	payload.Tree = tree.tree
-	return encodePersistedObjectPayload(payload)
+	return payload, nil
 }
 func decodeArtifacts(ctx context.Context, dec *dagql.PersistDecodeContext, raw json.RawMessage) (*Artifacts, error) {
 	var payload persistedArtifacts
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, err
 	}
+	return loadArtifacts(ctx, dec, payload)
+}
+
+func loadArtifacts(ctx context.Context, dec *dagql.PersistDecodeContext, payload persistedArtifacts) (*Artifacts, error) {
 	if payload.Version != artifactSnapshotVersion {
 		return nil, fmt.Errorf("unsupported artifact snapshot version %d", payload.Version)
 	}

@@ -2446,3 +2446,93 @@ func (*Probe) Broken() (*dagger.Changeset, error) { return nil, fmt.Errorf("gene
 	require.Contains(t, messages.B.Message, "generation ")
 	require.NotEqual(t, messages.A.Message, messages.B.Message)
 }
+
+// nilObjectsSource has functions that declare an object and return nil.
+const nilObjectsSource = `package main
+
+import "dagger/app/internal/dagger"
+
+type App struct{}
+
+func (*App) Sub() *Sub { return nil }
+
+func (*App) Missing() *dagger.Directory { return nil }
+
+func (*App) Cases() *Cases { return nil }
+
+type Sub struct{}
+
+// +check
+func (*Sub) Verify() error { return nil }
+
+func (*Sub) Cases() *Cases { return &Cases{Names: []string{"a"}} }
+
+// +collection
+type Cases struct {
+	// +keys
+	Names []string
+}
+
+// +get
+func (*Cases) Lookup(name string) *Case { return &Case{Name: name} }
+
+type Case struct{ Name string }
+
+// +check
+func (*Case) Seen() error { return nil }
+`
+
+func nilObjectsWorkspace(c *dagger.Client) *core.Directory {
+	return core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", "[modules.app]\nsource = \"./app\"\n").
+		WithNewFile("app/dagger.json", `{"name":"app","engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`).
+		WithNewFile("app/go.mod", "module dagger/app\n\ngo 1.26.6\n").
+		WithNewFile("app/main.go", nilObjectsSource)
+}
+
+// queryArtifacts asks fields of a selection of artifacts.
+func queryArtifacts(ctx context.Context, t *testctx.T, c *dagger.Client, selection *core.Artifacts, fields string, res any) error {
+	t.Helper()
+	id, err := selection.ID(ctx)
+	require.NoError(t, err)
+	return c.Do(ctx, &dagger.Request{
+		Query:     `query($id: ID!) { node(id: $id) { ... on Artifacts { ` + fields + ` } } }`,
+		Variables: map[string]any{"id": id},
+	}, &dagger.Response{Data: res})
+}
+
+// A function can return nil for an object it declares. What is that object, or
+// is under it, has no value: asking for one is an error, not the engine's end.
+func (ArtifactsSuite) TestNilObjects(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	artifacts := nilObjectsWorkspace(c).AsWorkspace().Artifacts()
+
+	t.Run("a check under a nil object", func(ctx context.Context, t *testctx.T) {
+		var res struct {
+			Node struct {
+				AsChecks []struct {
+					Sync struct{ Error *struct{ Message string } }
+				}
+			}
+		}
+		require.NoError(t, queryArtifacts(ctx, t, c, artifacts.FilterPath([]string{"app", "sub", "verify"}), `asChecks { sync { error { message } } }`, &res))
+		require.Len(t, res.Node.AsChecks, 1)
+		require.NotNil(t, res.Node.AsChecks[0].Sync.Error)
+		require.Contains(t, res.Node.AsChecks[0].Sync.Error.Message, "is null")
+	})
+
+	t.Run("an artifact that is nil", func(ctx context.Context, t *testctx.T) {
+		var res struct{}
+		require.ErrorContains(t, queryArtifacts(ctx, t, c, artifacts.FilterPath([]string{"app", "missing"}), `items { value { id } }`, &res), "is null")
+	})
+
+	t.Run("a nil collection", func(ctx context.Context, t *testctx.T) {
+		_, err := artifacts.FilterPath([]string{"app", "cases", "seen"}).Items(ctx)
+		require.ErrorContains(t, err, "is null")
+	})
+
+	t.Run("a collection under a nil object", func(ctx context.Context, t *testctx.T) {
+		_, err := artifacts.FilterPath([]string{"app", "sub", "cases", "seen"}).Items(ctx)
+		require.ErrorContains(t, err, "is null")
+	})
+}

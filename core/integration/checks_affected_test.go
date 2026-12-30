@@ -1145,6 +1145,25 @@ for state in before after tag; do echo "== $state"; cat "/tmp/$state.json" "/tmp
 	})
 }
 
+// An engine without Artifacts.changes is compared by the CLI itself.
+func (ChecksAffectedSuite) TestOlderEngine(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// A client of v1.0.0 is served the schema of that version.
+	base := affectedWorkspace(t, c).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_VERSION", "v1.0.0").
+		WithNewFile("src/a.txt", "changed")
+	out, info := affectedList(ctx, t, base, "--uncommitted")
+	require.Contains(t, out, "verifyApp")
+	require.NotContains(t, out, "verifyDocs")
+	require.Contains(t, out, "depends on `src/a.txt`")
+	require.Contains(t, info, "1 of 2 checks are affected by 1 changed file")
+
+	run, err := base.With(daggerNonNestedExec("--progress=report", "check", "--since=main")).CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Regexp(t, `verifyApp.*OK`, run)
+	require.NotContains(t, run, "verifyDocs")
+}
+
 // With scale-out a check's object is made on a cloud engine, so a change has
 // nothing to compare: the command says so, whichever way scale-out was asked for.
 func (ChecksAffectedSuite) TestScaleOutIsRefused(ctx context.Context, t *testctx.T) {

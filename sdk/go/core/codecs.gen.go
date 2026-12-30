@@ -46,6 +46,24 @@ func (r *Artifact) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *ArtifactChange) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = ArtifactChange{query: selectNode(initRoot().QueryBuilder(), id, "ArtifactChange")}
+	return nil
+}
+
+func (r *ArtifactChanges) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = ArtifactChanges{query: selectNode(initRoot().QueryBuilder(), id, "ArtifactChanges")}
+	return nil
+}
+
 func (r *ArtifactDimension) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

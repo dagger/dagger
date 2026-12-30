@@ -104,17 +104,25 @@ func readKeyedItems(ctx context.Context, dag *dagger.Client, artifacts *core.Art
 	if err != nil {
 		return nil, err
 	}
-	for i := range selection.Items {
-		item := &selection.Items[i]
-		addr, err := dagaddress.Parse(item.URI)
-		if err != nil {
-			return nil, err
-		}
-		if item.Coordinates, err = addressCoordinates(selection.DimensionDefinitions, addr); err != nil {
-			return nil, err
-		}
+	if err := setItemCoordinates(selection.Items, selection.DimensionDefinitions); err != nil {
+		return nil, err
 	}
 	return selection.Items, nil
+}
+
+// setItemCoordinates sets the dimension keys of items from their addresses.
+// defs are the dimensionDefinitions of a selection that has them.
+func setItemCoordinates(items []artifactExecutionItem, defs artifact.Dimensions) error {
+	for i := range items {
+		addr, err := dagaddress.Parse(items[i].URI)
+		if err != nil {
+			return err
+		}
+		if items[i].Coordinates, err = addressCoordinates(defs, addr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readSelection reads fields of a selection into result.

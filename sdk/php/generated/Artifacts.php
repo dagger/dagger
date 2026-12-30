@@ -267,4 +267,14 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('uri');
         return (string)$this->queryLeaf($leafQueryBuilder, 'uri');
     }
+
+    /**
+     * Compare this selection against an earlier selection. An artifact is unchanged when nothing it is made from differs between the two selections. Today, checks and generators are built without running them, while other artifact types call the module functions that return them.
+     */
+    public function changes(Artifacts $from): ArtifactChanges
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('changes');
+        $innerQueryBuilder->setArgument('from', $from);
+        return new \Dagger\ArtifactChanges($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
 }
