@@ -334,3 +334,61 @@ func TestACallThatIsMadeAgainBringsTheLockUpToDate(t *testing.T) {
 		})
 	}
 }
+
+// What a workspace's lock pins is nothing the key of a function names, so a function that
+// looked something up in one runs in a workspace whose lock is another, and is answered by
+// what it returned under each. That holds whether the lookup says that what it finds is
+// nothing of the world, as one of an image's tag does, or is made by a call that the
+// function makes and that every session shares.
+func TestAFunctionIsNotAnsweredByItsKeyUnderAnotherLock(t *testing.T) {
+	t.Parallel()
+	for _, lookup := range []string{"image", "base"} {
+		t.Run(lookup, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			var bases atomic.Int32
+			Fields[cacheTestQuery]{
+				NodeFunc("image", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Int, error) {
+					MarkWorkspaceLockRead(ctx)
+					w.mu.Lock()
+					defer w.mu.Unlock()
+					return NewInt(w.pinsAt[1]["image"]), nil
+				}).WithInput(PerSessionInput).World(WorldNeutral),
+				NodeFunc("base", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Int, error) {
+					bases.Add(1)
+					var out Int
+					err := w.srv.Select(ctx, w.srv.Root(), &out, Selector{Field: "image"})
+					return out, err
+				}),
+			}.Install(w.srv)
+			pulls := NodeFunc("pulls", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ Tag string }) (Int, error) {
+				run := int(w.fns.Add(1))
+				var out Int
+				err := w.srv.Select(context.WithValue(ctx, activeCommit{}, 1), w.srv.Root(), &out, Selector{Field: lookup})
+				return NewInt(run*1000 + int(out)), err
+			})
+			pulls.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString("pulls")}
+			Fields[*cacheTestObject]{pulls}.Install(w.srv)
+
+			for i, tc := range []struct {
+				lock      string
+				pin, want int
+				hit       bool
+			}{
+				{"one", 5, 1005, false},
+				{"one", 5, 1005, true},
+				{"two", 6, 2006, false},
+				{"two", 6, 2006, true},
+				{"one", 5, 1005, true},
+			} {
+				w.setLock(1, tc.lock, map[string]int{"image": tc.pin})
+				got, res := w.valueIn(w.session(fmt.Sprint("session-", i), false), 1, "pulls", "t")
+				require.Equal(t, tc.want, got, i)
+				require.Equal(t, tc.hit, res.HitCache(), i)
+			}
+			if lookup == "base" {
+				require.EqualValues(t, 2, bases.Load(), "the call that the function makes is not found by its key either")
+			}
+		})
+	}
+}

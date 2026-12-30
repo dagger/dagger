@@ -35,7 +35,8 @@ import (
 //   - The other inputs are the receiver's own content, collected as its module
 //     is static, and as the modules of the objects it holds are (the same
 //     fields at two commits are the same input), and the arguments that are
-//     results, which a record is keyed by as any call is.
+//     results, which a record is keyed by as any call is. A receiver whose module
+//     carries no commit is what the plan takes that input from.
 //   - The server and the context make the calls of a plan again as the
 //     function makes them, from the module as it is at the commit
 //     (ActiveModuleCall), and those that read the world again, by a client that
@@ -102,6 +103,10 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 
 	base := readBase(fn, static, req)
 	inputs := []dagql.ReadPlanInput{{Digest: content.Digest()}}
+	if !mod.Self().GetSource().CarriesRevision() {
+		// It is a slot otherwise. The function can call the object's other methods.
+		inputs[0].Result = receiver
+	}
 	base = base.WithDelim()
 	for _, arg := range req.Args {
 		if arg == nil {

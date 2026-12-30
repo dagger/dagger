@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -102,7 +104,8 @@ type ReadPlanHook interface {
 	// the record's return was to be rebuilt (ReadReturn.Rebind): it returns the
 	// value the call is given for target, the value the record holds, made again
 	// from the places of the call being answered, which at gives for each of
-	// the return's Refs. The value is the call's own, a result of its call.
+	// the return's Refs. The value is the call's own, a result of its call, or target
+	// itself if the call has the same in all those places.
 	Rebind(ctx context.Context, call *ReadPlanCall, ret ReadReturn, target AnyResult, at func(ReadStepRef) (AnyResult, error)) (AnyResult, error)
 }
 
@@ -192,10 +195,10 @@ type ReadPlanInput struct {
 	// A plan takes it from where a call is given it (ReadRefInput), as it
 	// takes a slot, since the recipe of an input a function read from the
 	// commit names that commit. The record is keyed by the input's answer
-	// (readAnswer): what it is, and not how it was made.
+	// (readAnswer), what it is and not how it was made, unless Digest says that.
 	Result AnyResult
-	// Digest is the input otherwise, a value known by its digest. A plan
-	// takes such a value as a literal, as the caller wrote it.
+	// Digest is what keys the record. An input that has no Result is a value, which
+	// a plan takes as a literal, as the caller wrote it.
 	Digest digest.Digest
 }
 
@@ -284,11 +287,6 @@ const (
 	// it by a step of its own (ReadStepWorkspaceLock), which a declaration of
 	// a field does not cover either, so a call that carries it keeps the step.
 	readMarkWorkspaceLock
-
-	// repeatedReadMarks are the marks that a step covers which makes a read of the
-	// world again and compares the answer (ReadMetadata.Repeatable): the step reads the
-	// commit it is made at, and the workspace's lock there, again as well.
-	repeatedReadMarks = readMarkAmbientRevision | readMarkWorkspaceLock
 )
 
 // The bits of sharedResult.atomicBits. A read mark is the bit that its
@@ -382,9 +380,12 @@ func MarkUncheckableRead(ctx context.Context) {
 // call has a step that reads it again at another commit
 // (ReadStepWorkspaceLock, ReadPlanCall.WorkspaceLockIdentity), so the function
 // can have a record. Where the workspace is a host's, the step reads the lock the
-// session holds.
+// session holds. The key of the function says nothing of the lock, which is why the
+// read is one of the world as well (readLock).
 func MarkWorkspaceLockRead(ctx context.Context) {
-	readStateFrom(ctx).marks.add(readMarkWorkspaceLock)
+	st := readStateFrom(ctx)
+	st.marks.add(readMarkWorkspaceLock)
+	st.world.observe(ctx, readLock, false, "")
 }
 
 // NoteReadAnswer reports what the call of a ClientEffect field did, as the
@@ -592,7 +593,8 @@ type recordedReadStep struct {
 	effect bool
 	// world is whether the step read the world, and began and ended when its call
 	// was made and had returned, on the collector's clock (tick). A plan makes such
-	// a step after those that had ended when it began (finish).
+	// a step after those that had ended when it began (finish). The step that reads the
+	// workspace lock has no time, and comes before them.
 	world        bool
 	began, ended int64
 	// result is the result the call returned, if it has an entry, and answer
@@ -931,7 +933,7 @@ type stepFacts struct {
 	// a literal: none is inside a list or an object, where a place would
 	// have to be.
 	expressible bool
-	// sensitive is whether an argument is.
+	// sensitive is whether an argument is, or holds a credential (literalSensitive).
 	sensitive bool
 	// tainted and placed are whether a result that carries the commit, or
 	// any that has a place in the plan, is taken by a place of its own: the
@@ -943,10 +945,14 @@ type stepFacts struct {
 }
 
 // literalSensitive reports whether any field of an object inside the literal
-// is sensitive.
+// is sensitive, or the literal has a URL with a credential in it, which no argument
+// says of itself.
 func literalSensitive(lit *ResultCallLiteral) bool {
 	if lit == nil {
 		return false
+	}
+	if lit.Kind == ResultCallLiteralKindString && urlHasCredential(lit.StringValue) {
+		return true
 	}
 	for _, item := range lit.ListItems {
 		if literalSensitive(item) {
@@ -959,6 +965,20 @@ func literalSensitive(lit *ResultCallLiteral) bool {
 		}
 	}
 	return false
+}
+
+// urlHasCredential reports whether a string is a URL that has a password, or a user of
+// anything but SSH, which can be a token.
+func urlHasCredential(s string) bool {
+	if !strings.Contains(s, "://") || !strings.Contains(s, "@") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.User == nil {
+		return false
+	}
+	_, password := u.User.Password()
+	return password || u.Scheme != "ssh"
 }
 
 // stepLocked is the step that makes the call again. A result is taken from
@@ -1504,7 +1524,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	// not cached: that call is no step, and what it reads is the reads of the
 	// call above it.
 	direct := !pinOnly && callErr == nil
-	observes := direct && meta.Repeatable && cr.told != 0 && !rc.commitOnly
+	observes := direct && meta.Repeatable && cr.told&^readLock != 0 && !rc.commitOnly
 	// A call that hands a handle through, or says what the call's own key
 	// fixes, is no step, whatever it takes.
 	identity := direct && (meta.HandleIdentity || meta.CallIdentity)
@@ -1538,11 +1558,16 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	if direct && meta.readsCovered() && (static || !meta.StaticImplementationField) {
 		marks &^= readMarkAmbientRevision
 	}
-	if observes {
-		if marks&readMarkWorkspaceLock != 0 {
-			rc.noteWorkspaceLock(ctx, readCallName(req), true)
-		}
-		marks &^= repeatedReadMarks
+	if cr.told&readLock != 0 {
+		// A cached call that other sessions share leaves no mark, but told what its run
+		// read.
+		marks |= readMarkWorkspaceLock
+	}
+	if marks&readMarkWorkspaceLock != 0 && (observes || module && direct) {
+		// The step makes the read again, and with it what the lock pins there: a lookup
+		// compares its answer, and a function is answered by a record of its own.
+		rc.noteWorkspaceLock(ctx, readCallName(req), true)
+		marks &^= readMarkWorkspaceLock
 	}
 	// What a call read of the workspace lock is the plan's step, which no other
 	// pin outranks: it is kept whatever else the call is, unless the call or
@@ -1773,7 +1798,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	at := len(rc.steps)
 	rc.keys[stepKey] = at
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, world: cr.told != 0, began: cr.began, ended: rc.tick(), result: result, answer: answer})
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, world: cr.told&^readLock != 0, began: cr.began, ended: rc.tick(), result: result, answer: answer})
 	switch {
 	case result == 0:
 	case handle:
@@ -1932,17 +1957,9 @@ func readStepRefs(step ReadStep) []uint16 {
 // returned a tainted result, or one its hook says cannot be given to a call at
 // another commit, has no record: that call would be answered with a value of
 // this one. A step that only derived a handle that no later step goes through
-// is not kept. The steps are put in an order that depends on what they are and
-// not on the order the calls returned in, which a function that makes its
-// calls together does not keep: first the steps that take no result of a
-// step, then those that take only those, each depth by the digests of the
-// steps (canonical order), so that the same reads are one plan; a step that
-// changes what the client is served goes before them all. A step that read the
-// world comes after those that had read it when its call was made, though it takes
-// no result of theirs: the function can have made the call for what they returned, as
-// it fetches a URL that has the version in it that it read, and a plan that has
-// another answer there needn't make the rest. unrecorded is
-// why there is no record, or the zero value when there is one.
+// is not kept (keptLocked), and the steps are put in an order that depends on what
+// they are (orderLocked). unrecorded is why there is no record, or the zero value when
+// there is one.
 func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps []ReadStep, answers []string, _ ReadReturn, unrecorded readUnrecorded) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
@@ -1963,74 +1980,7 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 		return nil, nil, ReadReturn{}, rc.unrecordedLocked()
 	}
 
-	// A step that a rebuilt value takes a result from is kept, whatever kind it
-	// is.
-	needed := make([]bool, len(rc.steps))
-	for _, ref := range ret.Refs {
-		if ref.Kind == ReadRefStep {
-			needed[ref.Index] = true
-		}
-	}
-	for i := len(rc.steps) - 1; i >= 0; i-- {
-		recorded := rc.steps[i]
-		// That a read of the world came back is an answer too, where the plan keeps no
-		// other, as for a handle to a workspace's repository.
-		needed[i] = needed[i] || recorded.step.Frontier || recorded.module || recorded.world
-		if !needed[i] {
-			continue
-		}
-		for _, at := range readStepRefs(recorded.step) {
-			needed[at] = true
-		}
-	}
-
-	// A step takes the results of the steps before it, so each one's digest
-	// and depth are found in the order the steps were made.
-	order := make([]int, 0, len(rc.steps))
-	canonical := make([]string, len(rc.steps))
-	depth := make([]int, len(rc.steps))
-	after := func(i, at int) {
-		if depth[at]+1 > depth[i] {
-			depth[i] = depth[at] + 1
-		}
-	}
-	for i, recorded := range rc.steps {
-		if !needed[i] {
-			continue
-		}
-		h := hashutil.NewHasher().WithString("ReadStepOrder").WithString(recorded.base)
-		if recorded.step.Frontier {
-			h = h.WithByte(1)
-		} else {
-			h = h.WithByte(0)
-		}
-		for _, at := range readStepRefs(recorded.step) {
-			h = h.WithString(canonical[at])
-			after(i, int(at))
-		}
-		if recorded.world {
-			for _, at := range order {
-				if before := rc.steps[at]; before.world && before.ended < recorded.began {
-					after(i, at)
-				}
-			}
-		}
-		canonical[i] = h.DigestAndClose()
-		order = append(order, i)
-	}
-	// A step that changes what the client is served is made again before the
-	// steps that take no result of another, since the calls that follow it find
-	// what it served, whatever order they returned in. It takes no result of
-	// a step today, but one that did would keep its depth.
-	rank := func(i int) int {
-		if rc.steps[i].effect && depth[i] == 0 {
-			return -1
-		}
-		return depth[i]
-	}
-	slices.SortStableFunc(order, func(a, b int) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(canonical[a], canonical[b]))
-	})
+	order := rc.orderLocked(rc.keptLocked(ret))
 	moved := make([]uint16, len(rc.steps))
 	for place, i := range order {
 		moved[i] = uint16(place)
@@ -2061,6 +2011,93 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 		}
 	}
 	return steps, answers, ret, readUnrecorded{}
+}
+
+// keptLocked reports which steps the record keeps: those that say what the function read,
+// and those that they, or the value it returned, take a result from.
+func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
+	needed := make([]bool, len(rc.steps))
+	for _, ref := range ret.Refs {
+		if ref.Kind == ReadRefStep {
+			needed[ref.Index] = true
+		}
+	}
+	for i := len(rc.steps) - 1; i >= 0; i-- {
+		recorded := rc.steps[i]
+		// That a read of the world came back is an answer too, where the plan keeps no
+		// other, as for a handle to a workspace's repository.
+		needed[i] = needed[i] || recorded.step.Frontier || recorded.module || recorded.world
+		if !needed[i] {
+			continue
+		}
+		for _, at := range readStepRefs(recorded.step) {
+			needed[at] = true
+		}
+	}
+	return needed
+}
+
+// orderLocked is the order the record has the kept steps in. It depends on what the steps
+// are and not on the order the calls returned in, which a function that makes its calls
+// together does not keep: first the steps that take no result of a step, then those that
+// take only those, each depth by the digests of the steps (canonical order), so that the
+// same reads are one plan; a step that changes what the client is served goes before them
+// all.
+//
+// A step that read the world comes after those that had read it, or whose answer the plan
+// compares, when its call was made, though it takes no result of theirs: the function can
+// have made the call for what they returned, as it fetches a URL that has the version in it
+// that it read, or looks up a remote for one commit only. A plan that has another answer
+// there needn't ask the remote.
+func (rc *ReadCollector) orderLocked(needed []bool) []int {
+	// A step takes the results of the steps before it, so each one's digest
+	// and depth are found in the order the steps were made.
+	order := make([]int, 0, len(rc.steps))
+	canonical := make([]string, len(rc.steps))
+	depth := make([]int, len(rc.steps))
+	after := func(i, at int) {
+		if depth[at]+1 > depth[i] {
+			depth[i] = depth[at] + 1
+		}
+	}
+	for i, recorded := range rc.steps {
+		if !needed[i] {
+			continue
+		}
+		h := hashutil.NewHasher().WithString("ReadStepOrder").WithString(recorded.base)
+		if recorded.step.Frontier {
+			h = h.WithByte(1)
+		} else {
+			h = h.WithByte(0)
+		}
+		for _, at := range readStepRefs(recorded.step) {
+			h = h.WithString(canonical[at])
+			after(i, int(at))
+		}
+		if recorded.world {
+			for _, at := range order {
+				if before := rc.steps[at]; (before.world || before.step.Frontier) && before.ended < recorded.began {
+					after(i, at)
+				}
+			}
+		}
+		canonical[i] = h.DigestAndClose()
+		order = append(order, i)
+	}
+	// A step that changes what the client is served is made again before the
+	// steps that take no result of another, since the calls that follow it find
+	// what it served, whatever order they returned in. It takes no result of
+	// a step today, but one that did would keep its depth.
+	rank := func(i int) int {
+		if rc.steps[i].effect && depth[i] == 0 {
+			return -1
+		}
+		return depth[i]
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(canonical[a], canonical[b]))
+	})
+	return order
 }
 
 // placeOf is the place the plan has for a result, as a hook that makes a value
@@ -2185,16 +2222,17 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request d
 	inputs := make([]sharedResultID, len(call.NonRevInputs))
 	nonRev := make([]string, len(call.NonRevInputs))
 	for i, input := range call.NonRevInputs {
-		switch id := resultID(input.Result); {
-		case id != 0:
+		inputs[i] = resultID(input.Result)
+		switch {
+		case input.Digest != "":
+			nonRev[i] = input.Digest.String()
+		case inputs[i] != 0:
 			answer, err := c.readAnswer(ctx, input.Result)
 			if err != nil {
 				slog.Warn("a module function's call leaves no read record: one of its inputs has no answer", "field", req.Field, "err", err)
 				return notKeyable()
 			}
-			inputs[i], nonRev[i] = id, answer
-		case input.Digest != "":
-			nonRev[i] = input.Digest.String()
+			nonRev[i] = answer
 		default:
 			slog.Warn("a module function's call leaves no read record: one of its inputs is neither a result nor a digest", "field", req.Field)
 			return notKeyable()

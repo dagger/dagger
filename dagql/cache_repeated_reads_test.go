@@ -19,6 +19,7 @@ type remoteWorld struct {
 
 	head atomic.Int32
 	down atomic.Bool
+	url  string // of the remote, to the functions that look it up by one
 
 	repos, heads, fetches       atomic.Int32
 	replayHeads, replayFetches  atomic.Int32
@@ -82,6 +83,9 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 			}
 			return res.WithContentDigest(ctx, digest.FromString("remote"))
 		}).Repeatable(),
+		NodeFunc("remoteAt", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{ URL string }) (Result[*cacheTestObject], error) {
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1})
+		}).Repeatable(),
 	}.Install(w.srv)
 
 	selInt := func(ctx context.Context, sels ...Selector) (int, error) {
@@ -116,7 +120,16 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		NodeFunc("fetch", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (Int, error) {
 			return readRemote(ctx, &w.fetches, &w.replayFetches, func() int { return int(args.N) * 10 })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		NodeFunc("headOf", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ URL string }) (Int, error) {
+			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
 
+		function("versionAt", func(ctx context.Context) (int, error) {
+			return selInt(ctx, Selector{Field: "remoteAt", Args: []NamedInput{{Name: "url", Value: NewString(w.url)}}}, Selector{Field: "head"})
+		}),
+		function("versionOf", func(ctx context.Context) (int, error) {
+			return selInt(ctx, remote, Selector{Field: "headOf", Args: []NamedInput{{Name: "url", Value: NewString(w.url)}}})
+		}),
 		function("version", func(ctx context.Context) (int, error) {
 			return selInt(ctx, remote, Selector{Field: "head"})
 		}),
@@ -128,6 +141,14 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 				return 0, err
 			}
 			return selInt(ctx, remote, fetch(n))
+		}),
+		// asks the remote for its head only on a commit whose file says so
+		functionOf("versionIfNamed", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			n, err := w.readInt(ctx, self, "a")
+			if err != nil || n != 1 {
+				return n, err
+			}
+			return selInt(ctx, remote, Selector{Field: "head"})
 		}),
 		// has what another function found, and reads nothing of the remote itself
 		functionOf("nextVersion", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
@@ -253,6 +274,68 @@ func TestAReadIsMadeAgainAfterThoseThatHadReturnedBeforeIt(t *testing.T) {
 	moved, _ := w.valueIn(w.session("c", false), 1, "versionFiles", "t")
 	require.Equal(t, 2040, moved)
 	require.EqualValues(t, 1, w.replayFetches.Load(), "the files of the old head were not asked for")
+}
+
+// The same goes for a read of the world that was made after one of the commit: a call at
+// a commit whose file says something else doesn't wait for a remote that it won't ask.
+func TestARemoteIsNotAskedForACommitThatReadsSomethingElse(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+	w.set(1, map[string]int{"a": 1})
+	w.set(2, map[string]int{"a": 1})
+	w.set(3, map[string]int{"a": 2})
+
+	first, _ := w.valueIn(w.session("a", false), 1, "versionIfNamed", "t")
+	require.Equal(t, 1003, first)
+	same, res := w.valueIn(w.session("b", false), 2, "versionIfNamed", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.replayHeads.Load())
+
+	other, _ := w.valueIn(w.session("c", false), 3, "versionIfNamed", "t")
+	require.Equal(t, 2002, other)
+	require.EqualValues(t, 1, w.replayHeads.Load(), "the remote was not asked")
+	require.EqualValues(t, 1, w.clientsOpened.Load(), "nor was a client opened to ask it")
+}
+
+// A plan keeps no URL with a credential in it: a password, or a user of anything but SSH,
+// which can be a token. The function that names a remote by one runs in each session,
+// whether the URL is of the call that reads the remote or of the one that made a handle to
+// it, which can be there from before.
+func TestAPlanKeepsNoCredentialOfAURL(t *testing.T) {
+	t.Parallel()
+	for url, kept := range map[string]bool{
+		"https://host.invalid/repository":                true,
+		"https://host.invalid/user@example/repository":   true,
+		"ssh://git@host.invalid/repository":              true,
+		"git@host.invalid:repository":                    true,
+		"https://token@host.invalid/repository":          false,
+		"https://user:secret@host.invalid/repository#v1": false,
+		"ssh://git:secret@host.invalid/repository":       false,
+	} {
+		for _, field := range []string{"versionAt", "versionOf"} {
+			t.Run(field+" "+url, func(t *testing.T) {
+				t.Parallel()
+				w := newRemoteWorld(t)
+				w.head.Store(1)
+				w.url = url
+				_, err := w.srv.Root().Select(w.session("a", false), w.srv, Selector{Field: "remoteAt", Args: []NamedInput{{Name: "url", Value: NewString(url)}}})
+				require.NoError(t, err)
+
+				w.evidence = NewCacheDecision()
+				first, _ := w.valueIn(w.session("b", false), 1, field, "t")
+				require.Equal(t, kept, w.evidence.ReadUnrecorded == "", w.evidence.ReadUnrecorded)
+				plans, _ := w.plans(digest.FromString(field))
+				require.Equal(t, kept, len(plans) == 1)
+
+				w.evidence = nil
+				again, res := w.valueIn(w.session("c", false), 1, field, "t")
+				require.Equal(t, kept, res.HitCache())
+				require.Equal(t, kept, first == again)
+			})
+		}
+	}
 }
 
 // Where a read of a plan fails, the function runs, and no other plan makes the read

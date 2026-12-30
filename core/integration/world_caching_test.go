@@ -37,6 +37,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"strings"
 
 	"dagger/world/internal/dagger"
 )
@@ -69,6 +70,12 @@ func (*World) Head(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	return commit + " " + rand.Text(), err
 }
 
+// Release is that of the image that a tag is at.
+func (*World) Release(ctx context.Context, image string) (string, error) {
+	release, err := dag.Container().From(image).File("/etc/alpine-release").Contents(ctx)
+	return strings.TrimSpace(release) + " " + rand.Text(), err
+}
+
 // Healthy checks the file.
 // +check
 func (*World) Healthy(ctx context.Context, ws *dagger.Workspace) error {
@@ -90,11 +97,11 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 
 	// call calls the function in a session of its own, and returns what it read and
 	// which run read it.
-	call := func(ctx context.Context, t *testctx.T, ctr *core.Container, function string) (read, run string) {
+	call := func(ctx context.Context, t *testctx.T, ctr *core.Container, function ...string) (read, run string) {
 		t.Helper()
 		out, err := ctr.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec([]string{"dagger", "call", function}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
+			WithExec(append([]string{"dagger", "call"}, function...), core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
 			Stdout(ctx)
 		require.NoError(t, err)
 		read, run, ok := strings.Cut(strings.TrimSpace(out), " ")
@@ -117,6 +124,28 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 			read, _ := call(ctx, t, ctr, "status")
 			require.Equal(t, want, read)
 		}
+	})
+
+	// The key of the function is the same whatever the lock of the workspace pins. The
+	// function is answered with what it found under each lock, and not by its key.
+	t.Run("the image that its workspace pins", func(ctx context.Context, t *testctx.T) {
+		pinning := func(address string) *core.Container {
+			ref, err := core.NewQuery(c).Container().From(address).ImageRef(ctx)
+			require.NoError(t, err)
+			_, digest, ok := strings.Cut(ref, "@")
+			require.True(t, ok, ref)
+			return mod.WithNewFile("dagger.lock", mustMarshalOCISHALock(t, digest))
+		}
+		runs := map[string]string{}
+		for _, release := range []string{"3.19", "3.20", "3.19", "3.20"} {
+			read, run := call(ctx, t, pinning("alpine:"+release), "release", "--image", "alpine:latest")
+			require.True(t, strings.HasPrefix(read, release+"."), "%s under the lock of %s", read, release)
+			if first, ok := runs[release]; ok {
+				require.Equal(t, first, run, "a function that finds the lock it read is answered")
+			}
+			runs[release] = run
+		}
+		require.NotEqual(t, runs["3.19"], runs["3.20"])
 	})
 
 	t.Run("the commit of its workspace", func(ctx context.Context, t *testctx.T) {
@@ -149,6 +178,7 @@ func (ModuleSuite) TestFunctionsFollowAGitRemote(ctx context.Context, t *testctx
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"strings"
 
 	"dagger/world/internal/dagger"
@@ -162,6 +192,31 @@ type World struct{}
 func (*World) Releases(ctx context.Context, url string) (string, error) {
 	tags, err := dag.Git(url).Tags(ctx, dagger.GitRepositoryTagsOpts{Patterns: []string{"refs/tags/v1.*"}})
 	return strings.Join(tags, ",") + " " + rand.Text(), err
+}
+
+// Kept is an object that keeps the workspace that it was made in.
+type Kept struct {
+	Workspace *dagger.Workspace // +private
+	Run string // +private
+}
+
+func (*World) Keep(ctx context.Context) (*Kept, error) {
+	var id string
+	if err := dag.QueryBuilder().Select("currentWorkspace").Select("id").Bind(&id).Execute(ctx); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(id)
+	if err != nil {
+		return nil, err
+	}
+	kept := &Kept{Workspace: &dagger.Workspace{}, Run: rand.Text()}
+	return kept, json.Unmarshal(encoded, kept.Workspace)
+}
+
+// Note is a file of the workspace that the object keeps, and which run made the object.
+func (k *Kept) Note(ctx context.Context) (string, error) {
+	note, err := k.Workspace.File("note.txt").Contents(ctx)
+	return note + ":" + k.Run, err
 }
 
 // Pinned is the commit of a tag.
@@ -306,6 +361,28 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 		lock, err := unpinned.File("dagger.lock").Contents(ctx)
 		require.NoError(t, err)
 		require.Contains(t, lock, moved, "the session that found no pin recorded one")
+	})
+
+	// A function of a module at a commit of its own is called in two workspaces, and has one
+	// key in both.
+	t.Run("the workspace that the object it returns keeps", func(ctx context.Context, t *testctx.T) {
+		run(ctx, t, "git clone -q "+url+` /repo && cd /repo && for note in one two; do
+				echo -n $note > note.txt && git add . && git commit -q -m $note && git push -q origin HEAD:refs/heads/note-$note
+			done`)
+		module := url + "/world@" + run(ctx, t, "git ls-remote "+url+" refs/heads/main | cut -f1")
+		runs := map[string]bool{}
+		for _, note := range []string{"one", "two", "one", "two"} {
+			out, err := client.
+				WithEnvVariable("CACHEBUSTER", rand.Text()).
+				WithExec([]string{"dagger", "call", "-m", module, "-W", url + "@note-" + note, "keep", "note"}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
+				Stdout(ctx)
+			require.NoError(t, err)
+			read, run, ok := strings.Cut(strings.TrimSpace(out), ":")
+			require.True(t, ok, out)
+			require.Equal(t, note, read, "the object keeps the workspace of the call that it is given to")
+			runs[run] = true
+		}
+		require.Len(t, runs, 1, "the function reads nothing of the workspace")
 	})
 
 	// A function called on a branch finds the release that the branch's commit is, which

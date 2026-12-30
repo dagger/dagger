@@ -489,6 +489,10 @@ Where the field can't say, the engine notes the read where it makes it
 - each read of a client's host (`engineutil.Client`), an `env://` setting included;
 - the conversation of an agent, which keys the call that reads it
   (`agentConversationCacheKey`);
+- the lock of the workspace, by a lookup that it can pin (`MarkWorkspaceLockRead`): the
+  tag of a container image, a ref of a Git remote, or a module's vanity URL. Neither a
+  field that speaks for its call nor a resolver leaves it out, since what is told is not
+  that the lookup was made but which answer the workspace has for it;
 - the bound workspace (`core.WorkspaceFromContext`), and the client's own.
 
 A resolver can leave out what says nothing of its result:
@@ -496,6 +500,8 @@ A resolver can leave out what says nothing of its result:
 - `WithoutWorldReads`: reads that decide only whether it may go on, as a listing that
   checks access does, or that return what its key names, as the full name of a ref
   whose commit the caller gave, or the body that a checksum names;
+- `WithWorkspaceLockKeyed`: that the lock was read, where the call's own key names it, as
+  that of an entrypoint's runtime does;
 - `WithRepeatableReads`: that a read is unverifiable, where a later call of the
   resolver's own field makes it again, as a file of a workspace reads its host.
 
@@ -517,8 +523,9 @@ caller had read before. A run that makes do without the failure of a call under
 `WithoutWorldReads` is noted as if it had left nothing out. Under
 `WithRepeatableReads` it is not: the failure is found out again with the read.
 
-These are not noted yet: the tag of a container image, the redirect of a module's
-vanity URL, and the lock's pin of either.
+These are not noted yet: what a registry has at the tag of a container image, and the
+redirect of a module's vanity URL. A call that looks up either is told apart by the
+workspace's lock only.
 
 What a run read goes up to the run that made the call, when the call returns or
 fails, and on from there. A call with a TTL stops it, all but
@@ -559,15 +566,16 @@ What the run read decides which calls are kept to their scope:
 | The run read | Its result answers |
 |---|---|
 | nothing | every call with the key |
-| its world | the calls of its session and world |
+| its world, or its workspace's lock | the calls of its session and world |
 | something that has another answer for each call (`readPerCall`) | no other call |
 | a result that declined reuse (`readStandsAlone`) | no other call |
 
 A TTL is its author's word on how long the result stands, so all but the last row give
 way to it. The key of a call that is keyed to its session already answers it nowhere
 else. So such a call is kept to its scope only for what that key doesn't name: the
-binding, a client's host, which an export in the session changes, or something with
-another answer for each call. A field that says it reads its client's host itself, as
+binding, a client's host, which an export in the session changes, something with
+another answer for each call, or, for a function with `+cache="session"`, the lock of
+its workspace, since one session can have clients of two workspaces. A field that says it reads its client's host itself, as
 `Host.directory` and `Workspace.file` do, has a key made for that, and its calls are
 not kept to their scope for it. One that has the client in its key and leaves the
 reading to the calls it makes (`WorldInherited`) is, as `Workspace.withConfigValue`,

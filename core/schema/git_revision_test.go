@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -92,31 +91,51 @@ func (remoteReadHook) Rebind(context.Context, *dagql.ReadPlanCall, dagql.ReadRet
 }
 
 // A function that asks a remote where its ref is leaves a plan that asks again, unless the
-// remote's URL has a credential in it, which no plan may keep.
+// URL that it made the repository from has a credential in it, which no plan may keep.
 func TestAPlanKeepsNoCredentialOfAGitRemote(t *testing.T) {
-	for name, tc := range map[string]struct {
-		scheme     string
-		user       *url.Userinfo
-		unrecorded string
-	}{
-		"no user":           {scheme: gitutil.HTTPSProtocol},
-		"a user of HTTPS":   {scheme: gitutil.HTTPSProtocol, user: url.User("token"), unrecorded: dagql.ReadUnrecordedWorldRead},
-		"a user of SSH":     {scheme: gitutil.SSHProtocol, user: url.User("git")},
-		"a password of SSH": {scheme: gitutil.SSHProtocol, user: url.UserPassword("git", "secret"), unrecorded: dagql.ReadUnrecordedWorldRead},
+	for name, tc := range map[string]struct{ url, unrecorded string }{
+		"no user":           {url: "https://unreachable.invalid/repository.git"},
+		"a user of HTTPS":   {url: "https://token@unreachable.invalid/repository.git", unrecorded: dagql.ReadUnrecordedUnrecipeableInput},
+		"a user of SSH":     {url: "ssh://git@unreachable.invalid/repository.git"},
+		"a password of SSH": {url: "ssh://git:secret@unreachable.invalid/repository.git", unrecorded: dagql.ReadUnrecordedUnrecipeableInput},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newGitRevisionFixture(t, nil, "", errors.New("must not walk"))
-			remote := f.repo.Backend.(*core.RemoteGitRepository)
-			remote.URL.Scheme, remote.URL.User = tc.scheme, tc.user
+			f.srv.InstallObject(dagql.NewClass[*core.RemoteGitMirror](f.srv))
+			dagql.Fields[*core.Query]{
+				dagql.NodeFunc("__gitRepository", f.schema.gitRepository).FollowsFromInputs().Repeatable().View(AllVersion),
+				dagql.Func("_remoteGitMirror", func(_ context.Context, _ *core.Query, args remoteGitMirrorArgs) (*core.RemoteGitMirror, error) {
+					return core.NewRemoteGitMirror(args.RemoteURL), nil
+				}).FollowsFromInputs().View(AllVersion),
+			}.Install(f.srv)
+			repository := func(ctx context.Context) (repo dagql.ObjectResult[*core.GitRepository], err error) {
+				err = f.srv.Select(ctx, f.srv.Root(), &repo, dagql.Selector{
+					Field: "__gitRepository",
+					View:  f.srv.View,
+					Args:  []dagql.NamedInput{{Name: "url", Value: dagql.NewString(tc.url)}},
+				})
+				return repo, err
+			}
+			// one that is there when the function asks for it
+			repo, err := repository(f.ctx)
+			require.NoError(t, err)
 			lock := workspace.NewLock()
-			inputs, err := gitLockInputs(f.repo, "main")
+			inputs, err := gitLockInputs(repo.Self(), "main")
 			require.NoError(t, err)
 			require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, inputs, strings.Repeat("a", 40)))
 
 			evidence := &dagql.CacheDecision{}
 			field := dagql.NodeFuncWithDynamicInputs("readsRemote", func(ctx context.Context, _ dagql.ObjectResult[*core.GitRepository], _ struct{}) (dagql.String, error) {
-				ref, err := f.ref(withWorkspaceLookupLockOverride(ctx, lock), "main")
+				repo, err := repository(ctx)
 				if err != nil {
+					return "", err
+				}
+				var ref dagql.ObjectResult[*core.GitRef]
+				if err := f.srv.Select(withWorkspaceLookupLockOverride(ctx, lock), repo, &ref, dagql.Selector{
+					Field: "ref",
+					View:  f.srv.View,
+					Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String("main")}},
+				}); err != nil {
 					return "", err
 				}
 				return dagql.String(ref.Self().Ref.SHA), nil

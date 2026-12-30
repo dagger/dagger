@@ -787,7 +787,9 @@ collector only decides whether they leave the function a record
   recipe of its own that holds no entry of the cache. A result made from the
   plan (`reached`), a recipe that names one or one that has a place, a recipe
   with a sensitive argument, and one with a call that is not a field's, cannot
-  be a plan's: a kept call that takes one pins the function. The collector
+  be a plan's: a kept call that takes one pins the function. An argument is
+  sensitive if its field says so, or if it is a URL that has a credential in it
+  (`urlHasCredential`), since a record is saved and sent to other engines. The collector
   decides this from the calls it saw, not from the frame of the entry a
   result has: when the cache answers a derivation, the entry it returns keeps
   the frame of the call that made it first, which names the results of that
@@ -867,7 +869,10 @@ collector only decides whether they leave the function a record
   a hook that gives no way to tell it pins like a read of the commit. The mark is
   kept on the result of a call keyed to its session as the pin is, so a function
   that finds a lookup that the session already made has read the lock too. A
-  declaration of a field (`readsCovered`) covers none of it.
+  declaration of a field (`readsCovered`) covers none of it. It is also a read of the
+  world (`readLock`), so the call's key answers for the session only
+  ([A result that its call's key does not name](cachebasics.md#a-result-that-its-calls-key-does-not-name)):
+  a call whose workspace has another lock asks the records.
 - What a call reads of the world outside its key
   ([What a run reads of its world](cachebasics.md#what-a-run-reads-of-its-world))
   pins the function (`world_read`), unless the call is itself a step, which a plan
@@ -881,8 +886,10 @@ collector only decides whether they leave the function a record
   a step with an answer, whatever it takes. Which fields say so is a list that is
   looked at one by one (`TestCoreFieldsThatAPlanMayCallAgain`), and no consequence of
   another declaration: a command can be declared to follow from its inputs, and still
-  isn't run to check a plan. Reads that were made one after the other are made again in
-  that order, since the first can be why the function made the second.
+  isn't run to check a plan. Such a step comes after each one with an answer that had
+  returned when its call was made (`orderLocked`), whether that one read the world or
+  only what the call was given, since the first can be why the function made the second:
+  one that looks up a remote for some commits only has no lookup made for another.
 - A function that reads no commit, as one of a module on the client's disk that is
   called on it, is answered at every commit by its own key. It has a record only if it
   read the world (`ReadPlanCall.OnlyWorld`).
@@ -1032,7 +1039,8 @@ The graph lock is taken for that brief look, and never while a step runs.
   `getOrInitCallInner`): it joins no run of another session, and no other
   session joins its run.
 - A step whose field a plan may call again (`ReadMetadata.Repeatable`) runs whatever
-  it takes, or its result is found as that of any call is. It is made by a client of
+  it takes, or its result is found as that of any call is. Unless it only derives a
+  handle to the commit, which reads nothing, it is made by a client of
   the replay's own (`ReadPlanCall.Client`, `Server.OpenReplayClient`), which is opened
   at the first such step and is that of all the plans of the call. The client is what
   the function's own would be, a child of the caller that serves the module, but it has
@@ -1073,7 +1081,12 @@ The graph lock is taken for that brief look, and never while a step runs.
   (`servableLocked`), the call's session has the resources it requires, and its
   value can be given. The term of an earlier run of the same call is tried first
   (`ReadTerm.madeFor`), then the newest, and a target
-  that cannot be given leaves the next. What the same call returned, as in an earlier
+  that cannot be given leaves the next. An object that holds what the plan has a place
+  for, as the commit it was called at or the workspace that was bound, is made again with
+  what is in those places now (`ReadPlanHook.Rebind`), for the same call too: its key
+  doesn't name the bound workspace. The hook returns the target itself where the cache
+  holds each place's result as interchangeable with the one the target has. Any other
+  value that the same call returned, as in an earlier
   session, is the target itself, as it would be by the call's key (`isOfCall`). Of
   another call's, an object, and a value made of results
   (a list of objects, a nullable object), is the target itself, as a hit on it

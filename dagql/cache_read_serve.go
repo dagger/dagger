@@ -346,6 +346,7 @@ func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan
 				slog.Debug("a read plan is not made again", "field", rc.field, "step", i, "err", err)
 				return nil, nil, false
 			}
+			worldNotes{run: world}.observe(ctx, readLock, false, rc.field)
 			answers = append(answers, answer)
 			if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, answers) {
 				return nil, nil, false
@@ -471,7 +472,8 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 	// no read the cache knows has are not one, and the function reads them
 	// itself if it needs them.
 	sel.ReadVerifyManifest = true
-	if meta.Repeatable {
+	if meta.Repeatable && (!takes || step.Frontier) {
+		// A handle that is only derived from the commit reads nothing.
 		if ctx, err = r.repeat(ctx); err != nil {
 			return nil, false, "", err
 		}
@@ -487,10 +489,13 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 		// as the call of it that was recorded left none (recordRead covers
 		// the same fields). What it reads that no declaration covers, as the
 		// host's workspace is, is a mark of the plan's step all the same. A step that
-		// makes a read of the world again covers more (repeatedReadMarks).
-		covers := readMarkAmbientRevision
+		// makes a read of the world again covers what the workspace's lock pins there.
+		var covers uint32
+		if meta.readsCovered() {
+			covers |= readMarkAmbientRevision
+		}
 		if meta.Repeatable && step.Frontier {
-			covers = repeatedReadMarks
+			covers |= readMarkWorkspaceLock
 		}
 		st := readStateFrom(ctx)
 		caller, covered := st.marks, &readMarks{}
@@ -779,20 +784,21 @@ func (r *planReplay) claimTarget(ctx context.Context, oc *ongoingCall, resolver 
 		copied bool
 	)
 	// What the same call returned, in another session say, is what the call is given, as
-	// a lookup by its key would be.
+	// a lookup by its key would be, unless it holds what the function was given beside the
+	// key, as the workspace that was bound then.
 	same := c.isOfCall(target, rc.request)
-	if claim.rebuild != nil && !same {
+	if claim.rebuild != nil && (!same || len(claim.rebuild.Refs) > 0) {
 		// The call is given a value of its own, made again from the places of
 		// the call, and the target stands only for what the function returned.
 		// The hook makes it as the function's own call would have, in the
 		// context of the caller and not of the replay.
-		copied = true
 		val, err = rc.hook.Rebind(WithoutReadState(oc.sharedWorkCtx), rc.call, *claim.rebuild, loaded, func(ref ReadStepRef) (AnyResult, error) {
 			return r.ref(ctx, ref, results)
 		})
 		if err == nil && val == nil {
 			err = errors.New("the hook rebuilt no value")
 		}
+		copied = err == nil && val.cacheSharedResult() != target
 	} else {
 		val, copied, err = c.readServedValue(ctx, target, loaded, same)
 	}

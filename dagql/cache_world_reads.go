@@ -56,9 +56,13 @@ const (
 	// readStandsAlone is that no other call may be answered with the result
 	// (DeclineReuse), or with one that it was made from.
 	readStandsAlone
+	// readLock is a read of the lock of the workspace that the run's client is at,
+	// which says what a lookup returns, or doesn't yet (MarkWorkspaceLockRead). A plan
+	// compares it by a step of its own (ReadStepWorkspaceLock).
+	readLock
 )
 
-var worldReadNames = []string{"external", "binding", "host", "unverifiable", "per-call", "stands-alone"}
+var worldReadNames = []string{"external", "binding", "host", "unverifiable", "per-call", "stands-alone", "lock"}
 
 func (r worldReads) String() string {
 	var names []string
@@ -85,7 +89,8 @@ const (
 	// WorldNeutral is a field whose call tells its caller nothing, whatever its
 	// resolver reads: it hands authority on or routes a request, as a secret, a
 	// socket and a registry login do, it changes something for its own sake, as a
-	// publish does, or it only reads its receiver.
+	// publish does, or it only reads its receiver. That the workspace's lock pins what
+	// it looks up is told all the same.
 	WorldNeutral
 	// WorldInherited is a field whose call reads what the calls its resolver makes
 	// read, and nothing else, as one that runs module functions does.
@@ -201,7 +206,7 @@ type worldNotes struct {
 	bound bool
 	// spokenFor is whether the work is that of a call which isn't cached and whose
 	// field speaks for it: of what it does, only the use of a result that stands
-	// alone is the run's.
+	// alone is the run's, and the read of the workspace's lock.
 	spokenFor bool
 	// leftOut is what of the work's reads the run says is nothing to its result
 	// (WithoutWorldReads, WithRepeatableReads).
@@ -218,7 +223,7 @@ func (n worldNotes) ofRun(reads worldReads, failed bool) worldReads {
 		reads &^= readBinding
 	}
 	if n.spokenFor {
-		reads &= readStandsAlone
+		reads &= readStandsAlone | readLock
 	}
 	if failed && n.leftOut&readExternal != 0 {
 		return reads
@@ -303,10 +308,11 @@ func markWorldRead(ctx context.Context, reads worldReads) {
 // unplanned notes that the work read what the reads say, and that no step of a plan
 // is a call that reads it again, unless the work is that of a step itself. The
 // function whose work it is has no record then: a plan would answer another call
-// without the read. call is the call that read it, if one did, and failed is whether
-// it did that.
+// without the read. It can have one if that is of the workspace's lock, which the plan
+// has a step for (recordRead). call is the call that read it, if one did, and failed is
+// whether it did that.
 func (st readState) unplanned(reads worldReads, failed bool, call string) {
-	reads = st.world.ofRun(reads, failed) &^ readStandsAlone
+	reads = st.world.ofRun(reads, failed) &^ (readStandsAlone | readLock)
 	switch {
 	case st.world.run == nil || reads == 0:
 	case st.world.call != nil:
@@ -318,7 +324,7 @@ func (st readState) unplanned(reads worldReads, failed bool, call string) {
 
 // speaksForWorld is whether the call's field says itself what the call is to its
 // caller, whatever its resolver read. That a result stands alone is not the
-// field's to say.
+// field's to say, nor that a lock pins what the call looked up.
 func (req *CallRequest) speaksForWorld() bool {
 	switch req.ReadMetadata.worldRole() {
 	case WorldNeutral:
@@ -350,11 +356,13 @@ func (cr *callReads) worldReadsOf(req *CallRequest, failed bool) worldReads {
 		// What the field says is noted again: a run that leaves it out of what a
 		// result tells it does not leave it out of what a failure does.
 		reads |= cr.failedAfter | req.worldReads
-		if reads&(readExternal|readBinding) != 0 {
+		if reads&(readExternal|readBinding|readLock) != 0 {
 			reads |= readUnverifiable
 		}
-	case req.speaksForWorld() || req.TTL > 0:
+	case req.TTL > 0:
 		reads &= readStandsAlone
+	case req.speaksForWorld():
+		reads &= readStandsAlone | readLock
 	}
 	return reads
 }
@@ -478,6 +486,12 @@ func WithWorkspaceBound(ctx context.Context, bound bool) context.Context {
 // finds it out again.
 func WithRepeatableReads(ctx context.Context) context.Context {
 	return withReadsLeftOut(ctx, readUnverifiable)
+}
+
+// WithWorkspaceLockKeyed is ctx for work of a run whose key names the lock of the
+// workspace, so that what the lock pins is no read of the run's.
+func WithWorkspaceLockKeyed(ctx context.Context) context.Context {
+	return withReadsLeftOut(ctx, readLock)
 }
 
 // WithoutWorldReads is ctx for work of a run whose reads of the world say nothing

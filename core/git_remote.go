@@ -239,20 +239,11 @@ func liveGitRemoteFromContext(ctx context.Context) *liveGitRemote {
 }
 
 // MarkRead notes that the work under ctx reads what the remote's refs are at, which
-// no key names, whether or not the session has listed them already. A remote whose URL
-// has a password, or a user of HTTP, which can be a token, is one that no plan may
-// keep, so nothing compares what it is at.
+// no key names, whether or not the session has listed them already.
 func (repo *RemoteGitRepository) MarkRead(ctx context.Context) {
 	if liveGitRemoteFromContext(ctx) != nil {
 		dagql.MarkLiveRead(ctx)
 		return
-	}
-	if repo.URL != nil && repo.URL.User != nil {
-		_, secret := repo.URL.User.Password()
-		if secret || repo.URL.Scheme != gitutil.SSHProtocol {
-			dagql.MarkUnverifiableRead(ctx)
-			return
-		}
 	}
 	dagql.MarkExternalRead(ctx)
 }

@@ -1631,6 +1631,19 @@ func TestAnInputOfTheCallIsTakenFromItsPlace(t *testing.T) {
 	require.Equal(t, []sharedResultID{resultID(results[0])}, h.findWith(hook.base, plans[0], []string{answer(5), flag.String()}, reply))
 	require.Equal(t, []sharedResultID{resultID(results[1])}, h.findWith(hook.base, plans[0], []string{answer(6), flag.String()}, reply))
 	require.Empty(t, h.findWith(hook.base, plans[0], []string{answer(5), digest.FromString("other").String()}, reply), "an input of another value")
+
+	// one that the hook says the key of has its place all the same
+	keyed := digest.FromString("what it is")
+	src := h.published("src-7", 7)
+	hook.nonRev = []ReadPlanInput{{Result: src, Digest: keyed}, {Digest: flag}}
+	third := h.function(hook, "fn", func(ctx context.Context) AnyResult {
+		req := h.request("build", nil, h.refArg("source", src), strArg("mode", "fast"))
+		req.ReadMetadata.PlanHook = child
+		h.call(ctx, req, 9)
+		return nil
+	}, strArg("input", "7"))
+	require.Equal(t, []sharedResultID{resultID(third)}, h.findWith(hook.base, plans[0], []string{keyed.String(), flag.String()}, reply))
+	require.Empty(t, h.findWith(hook.base, plans[0], []string{answer(7), flag.String()}, reply))
 }
 
 // An input that is not what a plan can place is no record: it has neither a
