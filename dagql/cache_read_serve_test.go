@@ -2092,8 +2092,8 @@ func TestACallAnsweredByARecordExpiresWithIt(t *testing.T) {
 }
 
 // addFunctions installs functions of a module on the commits of the world. Each reads
-// what run reads, reports into the world's evidence, and returns its value with the
-// number of times that a function of the world ran.
+// what run reads, and returns its value with the number of times that a function of the
+// world ran. One that no other function calls reports into the world's evidence.
 func (w *serveWorld) addFunctions(functions map[string]func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error)) {
 	type tagged struct{ Tag string }
 	fields := make(Fields[*cacheTestObject], 0, len(functions))
@@ -2102,8 +2102,10 @@ func (w *serveWorld) addFunctions(functions map[string]func(ctx context.Context,
 			runs := int(w.fns.Add(1))
 			v, err := run(ctx, self)
 			return NewInt(runs*1000 + v), err
-		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
-			req.CacheEvidence, req.CacheReported = w.evidence, w.evidence != nil
+		}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			if runFactsFrom(ctx) == nil {
+				req.CacheEvidence, req.CacheReported = w.evidence, w.evidence != nil
+			}
 			return nil
 		})
 		field.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString(name)}
