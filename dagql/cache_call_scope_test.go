@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -66,12 +65,6 @@ func (s *standForCallsTest) input(name, value string) *ResultCallArg {
 	arg, err := resultCallArgFromInput(s.ctx, name, NewString(value), false)
 	require.NoError(s.t, err)
 	return arg
-}
-
-func (s *standForCallsTest) expiresAt(res AnyResult) int64 {
-	s.c.egraphMu.RLock()
-	defer s.c.egraphMu.RUnlock()
-	return res.cacheSharedResult().expiresAtUnix
 }
 
 // bound is whether the result is its session's only.
@@ -177,57 +170,13 @@ func TestStandForCallsEndsWithTheResolver(t *testing.T) {
 	})
 
 	late := func(field string) {
-		s.call(withRunFacts(s.ctx, facts), field, s.input(PerSessionInput.Name, s.session), 60, func(ctx context.Context) (AnyResult, error) {
-			DeclineReuse(ctx)
-			return nil, nil
-		})
+		s.call(withRunFacts(s.ctx, facts), field, s.input(PerSessionInput.Name, s.session), 60, nil)
 	}
 	late("late")
 	require.False(t, facts.bound.Load())
-	require.False(t, facts.alone.Load())
-	require.Zero(t, facts.marks.expiresAt.Load())
 
 	// The same call, while the run stands for its calls.
 	facts.standsForCalls.Store(true)
-	facts.releaseSessions, facts.releaseAll = nil, nil
 	late("in time")
 	require.True(t, facts.bound.Load())
-	require.True(t, facts.alone.Load())
-	require.NotZero(t, facts.marks.expiresAt.Load())
-}
-
-// A result that stands for a call kept for a time expires with that call's
-// result, whose expiry a cache hit doesn't extend.
-func TestStandForCallsTakesTheExpiryOfACallsResult(t *testing.T) {
-	s := newStandForCallsTest(t)
-	first := s.call(s.ctx, "timed", nil, 3600, nil)
-	expiry := s.expiresAt(first)
-	require.NotZero(t, expiry)
-
-	time.Sleep(1100 * time.Millisecond)
-	outer := s.call(s.ctx, "standing-for-timed", nil, 0, func(ctx context.Context) (AnyResult, error) {
-		StandForCalls(ctx)
-		_, longer := s.tryCall(ctx, "longer", nil, false, 7200, nil)
-		timed := s.tryHit(ctx, "timed", nil, 3600)
-		_, untimed := s.tryCall(ctx, "untimed", nil, false, 0, nil)
-		return nil, errors.Join(longer, timed, untimed)
-	})
-	require.Equal(t, expiry, s.expiresAt(outer), "the result expires with the first of those it stands for")
-	require.False(t, s.bound(outer), "a time limit doesn't bind the result to its session")
-
-	// A resolver that doesn't stand for its calls keeps its result for as long
-	// as its own call says.
-	plain := s.call(s.ctx, "standing-for-nothing", nil, 0, func(ctx context.Context) (AnyResult, error) {
-		return nil, s.tryHit(ctx, "timed", nil, 3600)
-	})
-	require.Zero(t, s.expiresAt(plain))
-
-	// ExpireBy is the resolver's own say, and the earliest limit holds.
-	limited := s.call(s.ctx, "limited", nil, 0, func(ctx context.Context) (AnyResult, error) {
-		ExpireBy(ctx, expiry-10)
-		ExpireBy(ctx, 0)
-		ExpireBy(ctx, expiry)
-		return nil, nil
-	})
-	require.Equal(t, expiry-10, s.expiresAt(limited))
 }

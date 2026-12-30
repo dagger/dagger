@@ -723,7 +723,7 @@ func (oc *ongoingCall) finishForeignOperations() {
 // the cache has nothing for, or whose hit fails its recheck. An error of its own
 // claim or load is returned. Nothing the run owns, such as the release of its
 // value, is the waiter's error.
-func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolver TypeResolver, oc *ongoingCall, req *CallRequest, fw *foreignWaiter) (AnyResult, error) {
+func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolver TypeResolver, oc *ongoingCall, req *CallRequest, fw *foreignWaiter, cr *callReads) (AnyResult, error) {
 	var reason string
 	switch {
 	case oc.err != nil:
@@ -772,7 +772,7 @@ func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolve
 			ev.Outcome = CacheOutcomeHit
 		}
 	}
-	res, ok, err := c.finishHit(ctx, sessionID, resolver, req, hit)
+	res, ok, err := c.finishHit(ctx, sessionID, resolver, req, hit, cr)
 	c.leaveForeign(oc, fw, nil)
 	switch {
 	case err != nil:

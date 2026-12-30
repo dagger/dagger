@@ -32,7 +32,9 @@ import (
 // saved under, so that the save after it compares each with its row.
 //
 // What a term holds is fixed when it is indexed but its classes, which a union
-// of classes changes (rekeyReadTermsLocked), and what a base used last, which
+// of classes changes (rekeyReadTermsLocked), its expiry and whose record it is,
+// which another call that read the same changes (renewReadTermLocked), and what a
+// base used last, which
 // a call that is answered notes under egraphMu held for reading, as an
 // entry's last use is. A save reads each term, so it finds both, and a writer
 // notes a term it changes (noteSavedReadTermLocked), not a plan's use.
@@ -123,6 +125,7 @@ type keptReadTermRow struct {
 	NonRevCount    int64
 	HasReturn      bool
 	OwnCall        bool
+	ExpiresAtUnix  int64
 }
 
 // readTermPrint fingerprints a read term's rows: its row and its inputs. The
@@ -136,6 +139,7 @@ func readTermPrint(seed maphash.Seed, row persistdb.MirrorReadTerm, hasReturn bo
 		NonRevCount:    row.NonRevCount,
 		HasReturn:      hasReturn,
 		OwnCall:        row.OwnCall,
+		ExpiresAtUnix:  row.ExpiresAtUnix,
 	}), inputs.value(seed)})
 }
 
@@ -190,6 +194,7 @@ func (c *Cache) readReadTermLocked(rd *persistRead, id readTermID, term *ReadTer
 		PlanDigest:     term.slot.plan.Digest.String(),
 		NonRevCount:    int64(term.nonRev),
 		OwnCall:        term.ownCall,
+		ExpiresAtUnix:  term.expiresAtUnix,
 	}
 	t.fp = readTermPrint(seed, row, term.rebuild != nil, inputsPrint)
 	if rd.prints != nil {
@@ -646,6 +651,7 @@ func (c *Cache) restoreReadTermLocked(row persistdb.MirrorReadTerm, inputRows []
 		NonRevInputEqIDs: classes[:nonRev],
 		AnswerEqIDs:      classes[nonRev:],
 		OwnCall:          row.OwnCall,
+		ExpiresAtUnix:    row.ExpiresAtUnix,
 	}
 	if len(row.ReturnJSON) > 0 {
 		ret, err := decodeReadReturn(row.ReturnJSON, plan)

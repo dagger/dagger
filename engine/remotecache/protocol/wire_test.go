@@ -716,6 +716,8 @@ func wireRead(name string) protocol.Read {
 		Return:  json.RawMessage(`{"step":0}`),
 		NonRev:  [][]string{{dgst("input").String(), "content:" + dgst("content").String()}},
 		Answers: [][]string{{dgst("answer").String()}},
+
+		ExpiresAtUnix: 1800000003,
 	}
 }
 

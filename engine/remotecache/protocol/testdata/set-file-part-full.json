@@ -119,7 +119,8 @@
             [
               "sha256:0db52f4076c082518412afd3dd3576e2cb0c63703fd7fed5e23ade60efef31d9"
             ]
-          ]
+          ],
+          "expiresAtUnix": 1800000003
         }
       ],
       "returnedReads": [
@@ -147,7 +148,8 @@
             [
               "sha256:0db52f4076c082518412afd3dd3576e2cb0c63703fd7fed5e23ade60efef31d9"
             ]
-          ]
+          ],
+          "expiresAtUnix": 1800000003
         }
       ]
     },

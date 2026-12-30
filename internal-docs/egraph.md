@@ -1037,8 +1037,8 @@ The graph lock is taken for that brief look, and never while a step runs.
   lookup of that call finds it (`resultIDForCall`, a read of the graph). Nothing
   makes a recipe again: a literal the cache does not hold fails the plan, which is
   dropped.
-- A term answers the call when its target can be given to the call: it has
-  not expired, no part of it is lost and it awaits no files of its run
+- A term answers the call when neither it nor its target has expired and the
+  target can be given to the call: no part of it is lost and it awaits no files of its run
   (`servableLocked`), the call's session has the resources it requires, and its
   value can be given. The terms of a plan are tried newest first, and a target
   that cannot be given leaves the next. An object, and a value made of results
@@ -1056,7 +1056,8 @@ The graph lock is taken for that brief look, and never while a step runs.
   it requires the session resources its target does
   (`RequireSessionResourcesOf`) and is not persisted if its target was not
   (`DeclinePersistence`). The call's session owns the target before the lock is
-  let go, as it does for a hit, and the call has the target's expiry.
+  let go, as it does for a hit, and the call stands as long as the first of the
+  record and the target does.
 - The call that was answered is indexed as a record of its own, by the plan
   it matched and the answers it got, so a call at a third commit finds it as
   well. It is a hit: `HitCache()` is true, and a call with cache evidence

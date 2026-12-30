@@ -135,10 +135,12 @@ func (ev *CacheDecision) setHitOrigin(origin hitOrigin) {
 
 // readTermsForDigestsLocked is readTermsLocked for classes known by their
 // digests: the non-revision inputs and the answers so far of a call being
-// checked. A digest of no class has no term. Requires egraphMu, for reading
-// or writing.
+// checked. A digest of no class has no term, and a term that has expired answers
+// nothing. Requires egraphMu, for reading or writing.
 func (c *Cache) readTermsForDigestsLocked(base, plan digest.Digest, nonRev, answers []string) []*ReadTerm {
-	return c.readTermsLocked(base, plan, c.classesOfDigestsLocked(nonRev), c.classesOfDigestsLocked(answers))
+	nowUnix := c.clockNow().Unix()
+	terms := c.readTermsLocked(base, plan, c.classesOfDigestsLocked(nonRev), c.classesOfDigestsLocked(answers))
+	return slices.DeleteFunc(terms, func(term *ReadTerm) bool { return expiredAt(term.expiresAtUnix, nowUnix) })
 }
 
 // readPlansForDigestsLocked is readPlansLocked for the non-revision inputs of a
@@ -565,19 +567,15 @@ func (c *Cache) cachedLiteral(ctx context.Context, sessionID string, lit *Result
 // it keeps nothing of the call it was made by, and no value for a null. Terms
 // are tried the newest first, and a target that fails to be given leaves the
 // next. The call's session owns the target before the graph lock is let go, as
-// it does for a hit, and the call takes the target's expiry as its own.
+// it does for a hit, and the call expires when the target or the term does.
 func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string, results []AnyResult) (*readServed, bool) {
 	hold := c.lookupReadLockGraph(ctx)
 	terms := c.readTermsForDigestsLocked(rc.base, slot.plan.Digest, rc.nonRev, answers)
 	// the target indexed last is the one the cache has had the longest use of
 	slices.SortFunc(terms, func(a, b *ReadTerm) int { return cmp.Compare(b.id, a.id) })
-	type claim struct {
-		target  sharedResultID
-		rebuild *ReadReturn
-	}
-	claims := make([]claim, len(terms))
+	claims := make([]readClaim, len(terms))
 	for i, term := range terms {
-		claims[i] = claim{target: term.targetID, rebuild: term.rebuild}
+		claims[i] = readClaim{target: term.targetID, rebuild: term.rebuild, expiresAtUnix: term.expiresAtUnix}
 	}
 	hold.Unlock()
 
@@ -585,7 +583,7 @@ func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID st
 		if ctx.Err() != nil {
 			break
 		}
-		if served, ok := c.claimReadTarget(ctx, oc, sessionID, resolver, rc, slot, claim.target, claim.rebuild, results); ok {
+		if served, ok := c.claimReadTarget(ctx, oc, sessionID, resolver, rc, slot, claim, results); ok {
 			served.plan, served.answers = slot.plan, answers
 			if claim.rebuild != nil {
 				served.ret = *claim.rebuild
@@ -596,15 +594,22 @@ func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID st
 	return nil, false
 }
 
+// readClaim is what a term answers a call with, copied under the graph lock.
+type readClaim struct {
+	target        sharedResultID
+	rebuild       *ReadReturn
+	expiresAtUnix int64
+}
+
 // claimReadTarget gives the call the target of a term, as claimReadTerm does,
 // if it can.
-func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, id sharedResultID, rebuild *ReadReturn, results []AnyResult) (*readServed, bool) {
+func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, claim readClaim, results []AnyResult) (*readServed, bool) {
 	hold := c.lookupReadLockGraph(ctx)
-	now := time.Now()
+	now, nowUnix := time.Now(), c.clockNow().Unix()
 	// what a lookup passes by is not an answer: not an entry the session may
 	// not use, nor one with a part that no source can supply
-	candidate := c.servableCandidateLocked(id, c.clockNow().Unix(), nil)
-	if candidate == nil || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
+	candidate := c.servableCandidateLocked(claim.target, nowUnix, nil)
+	if expiredAt(claim.expiresAtUnix, nowUnix) || candidate == nil || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
 		hold.Unlock()
 		return nil, false
 	}
@@ -614,7 +619,8 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 		slog.Debug("a read term's target is not claimed", "field", rc.field, "err", err)
 		return nil, false
 	}
-	expiresAtUnix, persistDeclined, origin := target.expiresAtUnix, target.persistDeclined, hitOriginOf(target)
+	expiresAtUnix := mergeSharedResultExpiryUnix(claim.expiresAtUnix, target.expiresAtUnix)
+	persistDeclined, origin := target.persistDeclined, hitOriginOf(target)
 	hold.Unlock()
 
 	loaded, err := c.ensurePersistedHitValueLoaded(ctx, resolver, Result[Typed]{shared: target, hitCache: true})
@@ -632,13 +638,13 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 		val    AnyResult
 		copied bool
 	)
-	if rebuild != nil {
+	if claim.rebuild != nil {
 		// The call is given a value of its own, made again from the places of
 		// the call, and the target stands only for what the function returned.
 		// The hook makes it as the function's own call would have, in the
 		// context of the caller and not of the replay.
 		copied = true
-		val, err = rc.hook.Rebind(WithoutReadState(oc.sharedWorkCtx), rc.call, *rebuild, loaded, func(ref ReadStepRef) (AnyResult, error) {
+		val, err = rc.hook.Rebind(WithoutReadState(oc.sharedWorkCtx), rc.call, *claim.rebuild, loaded, func(ref ReadStepRef) (AnyResult, error) {
 			return c.replayReadRef(ctx, sessionID, rc.call, ref, results)
 		})
 		if err == nil && val == nil {

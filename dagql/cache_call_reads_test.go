@@ -255,10 +255,10 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	require.Empty(t, engine.readIndexErrorsLocked())
 }
 
-// A record can reach an engine without the call that read it. The engine's entry takes
-// the row's expiry all the same, as it does with the call, or the record would answer
-// past it.
-func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
+// A record can reach an engine without the call that read it. It answers no longer than
+// the row that brings it is good, and the engine's entry, which other calls return too,
+// is as good as it was.
+func TestAReturnedReadSentWithoutItsCallExpiresWithItsRow(t *testing.T) {
 	t.Parallel()
 	for name, held := range map[string]bool{"on a held row": true, "with the record again": false} {
 		t.Run(name, func(t *testing.T) {
@@ -271,12 +271,7 @@ func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, reply.Imported(), 1)
 			entry := entryForTest(b, reply.Imported()[0].ResultID)
-			expiry := func() int64 {
-				b.egraphMu.RLock()
-				defer b.egraphMu.RUnlock()
-				return entry.expiresAtUnix
-			}
-			require.Zero(t, expiry())
+			require.Zero(t, entry.expiresAtUnix)
 
 			// A call returns it, with an expiry and what it read.
 			expires := time.Now().Add(time.Hour).Unix()
@@ -295,7 +290,13 @@ func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 			reply, err = b.MergeValues(ctx, cloudCacheID, later)
 			require.NoError(t, err)
 			require.Empty(t, reply.Stale)
-			require.Equal(t, expires, expiry())
+			b.egraphMu.RLock()
+			defer b.egraphMu.RUnlock()
+			require.Zero(t, entry.expiresAtUnix)
+			require.Len(t, b.reads.terms, 1)
+			for _, term := range b.reads.terms {
+				require.Equal(t, expires, term.expiresAtUnix)
+			}
 		})
 	}
 }

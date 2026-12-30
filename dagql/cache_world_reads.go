@@ -233,6 +233,16 @@ func (n worldNotes) observe(ctx context.Context, reads worldReads, failed bool, 
 	}
 }
 
+// expireBy notes that a call gave the work a result, or a failure, that stands until
+// the Unix time at (0: for good). The run's result stands no longer than what it was
+// made from, unless that says nothing of it (ofRun).
+func (n worldNotes) expireBy(at int64, failed bool) {
+	if n.run == nil || n.spokenFor || !failed && n.leftOut&readExternal != 0 {
+		return
+	}
+	n.run.callsExpireAt.lower(at)
+}
+
 // count is how many reads of the world the run has made so far.
 func (n worldNotes) count() worldReadCount {
 	if n.run == nil {
@@ -333,6 +343,16 @@ func (cr *callReads) worldReadsOf(req *CallRequest, failed bool) worldReads {
 		reads &= readStandsAlone
 	}
 	return reads
+}
+
+// expiresAtFor is when the outcome of a call that ended stops standing for the run
+// that made it (0: never). What a WorldNeutral field returns is decided by its
+// inputs, and what a run did itself is there as long as the run is.
+func (cr *callReads) expiresAtFor(req *CallRequest, failed bool) int64 {
+	if req.ownWork || !failed && req.ReadMetadata.worldRole() == WorldNeutral {
+		return 0
+	}
+	return cr.expiresAtUnix
 }
 
 // sessionWorldReads are what the runs of the calls keyed to one session read of the

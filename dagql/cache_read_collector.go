@@ -249,13 +249,10 @@ func WithoutReadState(ctx context.Context) context.Context {
 }
 
 // readMarks are what the work of a call read of the commit its caller runs
-// at that no step of a plan expresses, and how long what it read is good for.
-// They are set atomically, by work that may hold the graph lock for reading.
+// at that no step of a plan expresses. They are set atomically, by work that may
+// hold the graph lock for reading.
 type readMarks struct {
 	bits atomic.Uint32
-	// expiresAt is the earliest expiry of what the work read, as a Unix time,
-	// or 0 for none (ExpireBy).
-	expiresAt atomic.Int64
 	// noted is the answer the resolver of a ClientEffect call reported
 	// (NoteReadAnswer).
 	noted atomic.Pointer[string]
@@ -321,17 +318,6 @@ func (m *readMarks) add(bits uint32) {
 		return
 	}
 	m.bits.Or(bits)
-}
-
-// expireBy lowers the marks' expiry to the Unix time at. Zero sets no limit.
-func (m *readMarks) expireBy(at int64) {
-	for {
-		cur := m.expiresAt.Load()
-		next := mergeSharedResultExpiryUnix(cur, at)
-		if next == cur || m.expiresAt.CompareAndSwap(cur, next) {
-			return
-		}
-	}
 }
 
 // noteAnswer keeps the answer a resolver reported. An empty answer is none.
@@ -456,6 +442,12 @@ type callReads struct {
 	// scoped is whether the result the call was given is good in its scope only
 	// (CallRequest.keptToScope), whichever run made it.
 	scoped bool
+	// bound is whether the call is only bound to the result, an entry that stands
+	// longer than what the call does (Cache.bindCallLocked).
+	bound bool
+	// expiresAtUnix is when the result the call was given expires for it, or when
+	// what its run computed over does, for one that failed (0: never).
+	expiresAtUnix int64
 	// overMixed is whether the run of the call computed over a mixed run
 	// (cache_mixed_run.go), which every call that took its outcome learns.
 	overMixed bool
@@ -2244,7 +2236,7 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		// The record that answered the call answers every later call as well. The
 		// value the call has of its own is found by none.
 	case oc.readServed != nil:
-		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
+		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret, oc.expiresAtUnix)
 	case oc.facts.alone.Load():
 		// A record answers a call at another commit with its target, a result
 		// that no call may reuse when the function declined reuse of it. The
@@ -2254,7 +2246,7 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		slog.Debug("a module function's call leaves no read record: its call declined reuse", "field", rc.field)
 		oc.readUnrecorded = rc.end(ReadUnrecordedReuseDeclined, "the function's call declined reuse")
 	default:
-		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.finishReadRecord(ctx, rc, oc.res)
+		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.finishReadRecord(ctx, rc, oc.res, oc.expiresAtUnix)
 	}
 }
 
@@ -2282,8 +2274,9 @@ func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
 // as the term of the target, what the function read and the answers it got. It
 // says why there is none when there is none, and returns the record to report
 // with the call when the call returned the entry of another call
-// (indexReadRecord), and how many plans the bound evicted to index it.
-func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult) (readUnrecorded, *callReadReport, int) {
+// (indexReadRecord), and how many plans the bound evicted to index it. The record
+// answers calls until expiresAtUnix (0: for good).
+func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, expiresAtUnix int64) (readUnrecorded, *callReadReport, int) {
 	if target.boundSession != "" {
 		// A value bound to its session is that session's own outcome, which no
 		// call of another session is given.
@@ -2315,7 +2308,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		}
 		return readUnrecorded{code: code}, nil, 0
 	}
-	return c.indexReadRecord(ctx, rc, target, plan, answers, ret)
+	return c.indexReadRecord(ctx, rc, target, plan, answers, ret, expiresAtUnix)
 }
 
 // indexReadRecord indexes target as the result of a call of the collector's
@@ -2329,8 +2322,9 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 // so does one whose request is the entry's recipe (encodeCallReads). It says
 // how many plans the base's bound evicted for the record, which the call
 // reports: a plan the call's record displaced, or the record's own when the
-// bound would not keep it.
-func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn) (readUnrecorded, *callReadReport, int) {
+// bound would not keep it. The record answers calls until expiresAtUnix (0: for
+// good).
+func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *sharedResult, plan *ReadPlan, answers []string, ret ReadReturn, expiresAtUnix int64) (readUnrecorded, *callReadReport, int) {
 	c.lockGraphFor(ctx, workPublication)
 	defer c.egraphMu.Unlock()
 	if c.resultsByID[target.id] != target {
@@ -2348,7 +2342,8 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		// The target is the call's own entry when its key is the call's: a
 		// call another call's entry answered, or one that returned an entry
 		// of another call, has a key of its own.
-		OwnCall: c.currentEntryForRecipeLocked(rc.key) == target,
+		OwnCall:       c.currentEntryForRecipeLocked(rc.key) == target,
+		ExpiresAtUnix: expiresAtUnix,
 	}, target, time.Now().UnixNano())
 	if err != nil {
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)

@@ -36,6 +36,9 @@ type scopedAnswer struct {
 	// at.
 	reads worldReads
 	marks uint32
+	// expiresAtUnix is when the scope stops being answered with it (0: never),
+	// which can be before the entry expires.
+	expiresAtUnix int64
 }
 
 // scopedInputName is the implicit input that tells the results of two runs of one
@@ -76,25 +79,17 @@ func scopedResultFrame(frame *ResultCall) *ResultCall {
 // A call with a TTL is good for as long as its author said, whatever it read, and
 // one that is keyed to itself is no other call's. The key of a call that is keyed to
 // its session answers it nowhere else, so it names what was read of the outside, but
-// not which workspace was bound in the session, nor what is another at each call,
-// unless its author said that it stands for the session (standsForSession).
+// not which workspace was bound in the session, nor what is another at each call.
 func (req *CallRequest) keptToScope(reads worldReads) bool {
 	reads &^= readStandsAlone
 	switch {
 	case reads == 0 || req.TTL > 0 || req.keyedToItself():
 		return false
 	case req.SessionBound():
-		return reads&readBinding != 0 || reads&readPerCall != 0 && !req.standsForSession()
+		return reads&(readBinding|readPerCall) != 0
 	default:
 		return true
 	}
-}
-
-// standsForSession reports whether the author of the call's field said that its result
-// stands for the session, as a TTL says for how long one does. What it read that has
-// another answer at each call is for its callers to know.
-func (req *CallRequest) standsForSession() bool {
-	return req.SessionBound() && req.ReadMetadata.worldRole() == WorldByPolicy
 }
 
 // keyedToItself reports whether the call is keyed per call (PerCallInput).
@@ -122,12 +117,10 @@ func (oc *ongoingCall) findable() bool {
 
 // claimScopedAnswer gives the session of the run its claim on the run's result, and
 // reports whether the session can answer the calls of the run's scope with it. It
-// can't when what the run read has another answer for each call, unless the call's
-// author said that one is enough, or when the session is gone. The caller holds
-// neither the graph lock nor callsMu.
+// can't when what the run read has another answer for each call, or when the session
+// is gone. The caller holds neither the graph lock nor callsMu.
 func (c *Cache) claimScopedAnswer(ctx context.Context, oc *ongoingCall) bool {
-	if oc.initCompletedResultErr != nil || !oc.scoped || oc.facts.alone.Load() ||
-		oc.reads&readPerCall != 0 && !oc.producerReq.standsForSession() {
+	if oc.initCompletedResultErr != nil || !oc.scoped || oc.facts.alone.Load() || oc.reads&readPerCall != 0 {
 		return false
 	}
 	if err := c.trackSessionResult(ctx, oc.producerSession, Result[Typed]{shared: oc.res}, false); err != nil {
@@ -154,10 +147,11 @@ func (c *Cache) keepScopedAnswerLocked(oc *ongoingCall) {
 	ofSession[key] = append(slices.DeleteFunc(ofSession[key], func(had scopedAnswer) bool {
 		return had.world == oc.producerWorld
 	}), scopedAnswer{
-		world:  oc.producerWorld,
-		result: oc.res,
-		reads:  oc.reads,
-		marks:  oc.facts.marks.load() & entryReadMarksMask,
+		world:         oc.producerWorld,
+		result:        oc.res,
+		reads:         oc.reads,
+		marks:         oc.facts.marks.load() & entryReadMarksMask,
+		expiresAtUnix: oc.expiresAtUnix,
 	})
 }
 
@@ -192,13 +186,15 @@ func (c *Cache) dropScopedAnswer(scope executionScope, key string, answer scoped
 // that expired can't.
 func (c *Cache) serveScopedAnswer(ctx context.Context, sessionID string, resolver TypeResolver, req *CallRequest, answer scopedAnswer, cr *callReads) (AnyResult, bool, error) {
 	hold := c.lookupReadLockGraph(ctx)
-	candidate := c.servableCandidateLocked(answer.result.id, c.clockNow().Unix(), nil)
-	if candidate != answer.result || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
+	nowUnix := c.clockNow().Unix()
+	candidate := c.servableCandidateLocked(answer.result.id, nowUnix, nil)
+	if expiredAt(answer.expiresAtUnix, nowUnix) || candidate != answer.result || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
 		hold.Unlock()
 		return nil, false, nil
 	}
 	found := Result[Typed]{shared: candidate, hitCache: true}
 	shared, trackedCount, requiredGen, err := c.claimLookupHitLocked(ctx, sessionID, found)
+	expiresAtUnix := mergeSharedResultExpiryUnix(answer.expiresAtUnix, candidate.expiresAtUnix)
 	hold.Unlock()
 	if err != nil {
 		return nil, false, err
@@ -207,11 +203,12 @@ func (c *Cache) serveScopedAnswer(ctx context.Context, sessionID string, resolve
 	own := *req
 	own.IsPersistable = false
 	res, ok, err := c.finishHit(ctx, sessionID, resolver, &own, claimedHit{
-		res:          found,
-		shared:       shared,
-		trackedCount: trackedCount,
-		requiredGen:  requiredGen,
-	})
+		res:           found,
+		shared:        shared,
+		trackedCount:  trackedCount,
+		requiredGen:   requiredGen,
+		expiresAtUnix: expiresAtUnix,
+	}, cr)
 	if err != nil || !ok {
 		return nil, false, err
 	}

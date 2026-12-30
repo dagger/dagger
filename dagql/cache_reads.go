@@ -361,6 +361,9 @@ type ReadRecord struct {
 	// OwnCall is whether the call made its target's entry: the entry's call key
 	// (K) is the call's. A call another call's entry answered is not.
 	OwnCall bool
+	// ExpiresAtUnix is when the call stops being answered with the target, or 0 for
+	// never. The target can expire before.
+	ExpiresAtUnix int64
 }
 
 type readTermID uint64
@@ -383,6 +386,9 @@ type ReadTerm struct {
 	rebuild *ReadReturn
 	// ownCall is whether a call that made the target's entry read this record.
 	ownCall bool
+	// expiresAtUnix is when the term stops answering calls with its target (0:
+	// never): the latest that a call which read it said (ReadRecord.ExpiresAtUnix).
+	expiresAtUnix int64
 }
 
 // readPlanSlot is a plan as one base holds it for one set of non-revision
@@ -640,11 +646,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	if slot.held {
 		for id := range r.termsByKey.All(keys[len(keys)-1]) {
 			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && slices.Equal(term.inputEqIDs, inputs) && term.nonRev == nonRev {
-				if rec.OwnCall && !term.ownCall {
-					term.ownCall = true
-					target.transferRevision++
-					c.noteSavedReadTermLocked(term.id)
-				}
+				c.renewReadTermLocked(term, rec, target)
 				return term, 0, nil
 			}
 		}
@@ -686,6 +688,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 		nonRev:         nonRev,
 		targetID:       target.id,
 		ownCall:        rec.OwnCall,
+		expiresAtUnix:  rec.ExpiresAtUnix,
 	}
 	if rec.Return.Rebind {
 		ret := rec.Return
@@ -710,6 +713,23 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	}
 	c.noteSavedReadTermLocked(term.id)
 	return term, evicted, nil
+}
+
+// renewReadTermLocked has the term of target stand for rec as well, a record of
+// another call that read the same and returned the same. Requires egraphMu for
+// writing.
+func (c *Cache) renewReadTermLocked(term *ReadTerm, rec ReadRecord, target *sharedResult) {
+	expiresAtUnix := latestExpiryUnix(term.expiresAtUnix, rec.ExpiresAtUnix)
+	ownCall := term.ownCall || rec.OwnCall
+	if expiresAtUnix == term.expiresAtUnix && ownCall == term.ownCall {
+		return
+	}
+	term.expiresAtUnix, term.ownCall = expiresAtUnix, ownCall
+	if ownCall {
+		// A bundle carries it with the entry (TransferredValue.Reads).
+		target.transferRevision++
+	}
+	c.noteSavedReadTermLocked(term.id)
 }
 
 // releaseReadPlanLocked ends a base's hold of a plan the bound evicted or no

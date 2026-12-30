@@ -60,11 +60,13 @@ func newScopedTest(t *testing.T) *scopedTest {
 		// one that runs a function, and a function that runs in every session, which
 		// both read the branch as it is now
 		build("runLive", true).WithInput(PerSessionInput).World(WorldInherited),
-		build("everySession", true).WithInput(PerSessionInput).World(WorldByPolicy),
+		build("everySession", false).WithInput(PerSessionInput).World(WorldByPolicy),
+		build("everySessionLive", true).WithInput(PerSessionInput).World(WorldByPolicy),
 		Func("everySessionBound", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (Int, error) {
 			s.noteRun("everySessionBound")
 			MarkBindingRead(ctx)
-			return head(ctx, true)
+			MarkExternalRead(ctx)
+			return NewInt(s.branch.Load()), nil
 		}).WithInput(PerSessionInput).World(WorldByPolicy),
 		FuncWithDynamicInputs("buildDaily", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (Int, error) {
 			s.noteRun("buildDaily")
@@ -228,17 +230,20 @@ func TestAResultOfALiveReadAnswersNoOtherCall(t *testing.T) {
 }
 
 // Being keyed to the session says nothing of a read that has another answer at each
-// call, so what made it is made again, unless its author said that once in each
-// session is enough: that is once for each workspace there, if it read which one.
-func TestAResultOfALiveReadStandsForTheSessionOnItsAuthorsWord(t *testing.T) {
+// call, so what made it is made again, though its author asked for one run in each
+// session. What reads the outside alone does run once in each, and once for each
+// workspace there if it read which one.
+func TestACallKeyedToItsSessionRunsAgainForALiveRead(t *testing.T) {
 	t.Parallel()
 	s := newScopedTest(t)
 	at := func(branch int64, session, world, field string) string {
 		s.branch.Store(branch)
 		return s.value(s.in(session, world), field)
 	}
-	require.Equal(t, "1", at(1, "a", "one", "runLive"))
-	require.Equal(t, "2", at(2, "a", "one", "runLive"))
+	for _, field := range []string{"runLive", "everySessionLive"} {
+		require.Equal(t, "1", at(1, "a", "one", field))
+		require.Equal(t, "2", at(2, "a", "one", field))
+	}
 
 	require.Equal(t, "3", at(3, "a", "one", "everySession"))
 	require.Equal(t, "3", at(4, "a", "one", "everySession"))

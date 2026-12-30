@@ -14,9 +14,12 @@ import (
 // publication reads them once the resolver has returned.
 type runFacts struct {
 	// marks are what the resolver read of the commit its caller runs at, when
-	// the call is keyed to its session (cachedReadContext), and the latest
-	// expiry it allows the result (ExpireBy).
+	// the call is keyed to its session (cachedReadContext).
 	marks readMarks
+	// expiresAt is when the resolver said that its result expires (ExpireBy), and
+	// callsExpireAt when the first of the results that it was given by its calls
+	// does, which is as long as its own stands (ongoingCall.candidateExpiryUnix).
+	expiresAt, callsExpireAt expiry
 	// noPersist is whether the result gets no retention edge
 	// (DeclinePersistence).
 	noPersist atomic.Bool
@@ -26,9 +29,9 @@ type runFacts struct {
 	// alone is whether no other call is answered with the result (DeclineReuse,
 	// KeepToCaller).
 	alone atomic.Bool
-	// standsForCalls is whether the result is reused only as far as those of the
-	// calls the resolver makes (StandForCalls). The run clears it when the
-	// resolver returns: a call made after that is not the resolver's.
+	// standsForCalls is whether the result is for the run's session only, once the
+	// resolver makes a call that is keyed to it (StandForCalls). The run clears it
+	// when the resolver returns: a call made after that is not the resolver's.
 	standsForCalls atomic.Bool
 	// world is what the resolver read of the world it runs in (worldReads).
 	world atomic.Uint32
@@ -185,35 +188,43 @@ func KeepToCaller(ctx context.Context) {
 	}
 }
 
-// ExpireBy keeps the result of the call whose resolver runs under ctx from
-// being reused after expiresAtUnix, as a TTL would, when the result stands
-// for others that expire then. Zero sets no limit. Like DeclinePersistence,
-// it must be called with the resolver's own context, and does nothing
-// outside a resolver the cache runs.
+// expiry is the earliest of the Unix times that it was given, or 0 for none.
+type expiry struct{ at atomic.Int64 }
+
+// lower lowers the expiry to the Unix time at. Zero sets no limit.
+func (e *expiry) lower(at int64) {
+	for {
+		cur := e.at.Load()
+		next := mergeSharedResultExpiryUnix(cur, at)
+		if next == cur || e.at.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// ExpireBy keeps the call whose resolver runs under ctx from being answered with
+// its result after expiresAtUnix, as a TTL would, and whatever the call's TTL is.
+// Zero sets no limit. Like DeclinePersistence, it must be called with the
+// resolver's own context, and does nothing outside a resolver the cache runs.
 //
-// A resolver returning a result the cache already holds (see CacheBacked)
-// publishes that very result as its own: the limit then applies to it, for
-// every call reaching it.
+// A resolver doesn't have to say so of the results of the calls it makes: the
+// result of a call with no TTL stands as long as they do (worldNotes.expireBy).
 func ExpireBy(ctx context.Context, expiresAtUnix int64) {
 	if f := runFactsFrom(ctx); f != nil {
-		f.marks.expireBy(expiresAtUnix)
+		f.expiresAt.lower(expiresAtUnix)
 	}
 }
 
 // StandForCalls declares that the result of the call whose resolver runs under
-// ctx stands for the calls the resolver makes from here on, and is reused only
-// as far as their results are:
+// ctx is for its session only, once the resolver makes a call that is keyed per
+// call, session or client, since another session would make that one again
+// (BindToSession). How long the results of its calls stand, and that one of them
+// declined reuse, limits the result of any call.
 //
-//   - in its own session only, once the resolver makes a call that is keyed per
-//     call, session or client, since another session would make it again
-//     (BindToSession);
-//   - not past the earliest expiry of their results (ExpireBy);
-//   - by no other call, once one of them declined reuse of its result, even if
-//     that call then failed (DeclineReuse).
-//
-// Only the calls the resolver makes itself count. A cached call's result stands
-// for the calls its own resolver makes. An uncached call runs again each time,
-// so it counts for nothing, and the calls it makes are the resolver's.
+// Only the calls the resolver makes from here on, and itself, count. A cached
+// call's result stands for the calls its own resolver makes. An uncached call runs
+// again each time, so it counts for nothing, and the calls it makes are the
+// resolver's.
 //
 // Like DeclinePersistence, it must be called with the resolver's own context,
 // and does nothing outside a resolver the cache runs.
@@ -223,18 +234,16 @@ func StandForCalls(ctx context.Context) {
 	}
 }
 
-// standsFor reports whether the run's result stands for the call of req, which
-// its resolver makes (StandForCalls).
-func (f *runFacts) standsFor(req *CallRequest) bool {
-	return f != nil && f.standsForCalls.Load() && req != nil && req.ResultCall != nil && !req.DoNotCache
-}
-
-// takeCallBinding binds a run that stands for the call of req to its session
-// when the call is keyed to it. It is told as its resolver, running under ctx,
-// makes the call, and not once the call returns, so that the callers of other
-// sessions that joined the run don't wait for a result that is not for them.
+// takeCallBinding binds a run that stands for the calls it makes (StandForCalls)
+// to its session when the call of req is keyed to it. It is told as its resolver,
+// running under ctx, makes the call, and not once the call returns, so that the
+// callers of other sessions that joined the run don't wait for a result that is
+// not for them.
 func (f *runFacts) takeCallBinding(ctx context.Context, req *CallRequest) {
-	if !f.standsFor(req) || !req.ResultCall.SessionBound() || !f.bind() {
+	if f == nil || !f.standsForCalls.Load() || req == nil || req.ResultCall == nil || req.DoNotCache {
+		return
+	}
+	if !req.ResultCall.SessionBound() || !f.bind() {
 		return
 	}
 	boundBy := req.Field
@@ -242,29 +251,4 @@ func (f *runFacts) takeCallBinding(ctx context.Context, req *CallRequest) {
 		boundBy = req.ReceiverTypeName + "." + req.Field
 	}
 	slog.Debug("result bound to its session", "caller", CallerRecipe(ctx), "boundBy", boundBy)
-}
-
-// takeCallDecline makes a run that stands for the call of req stand alone when
-// the call declined reuse of its result, which its resolver decides while it
-// runs, and whether or not the call then failed.
-func (f *runFacts) takeCallDecline(req *CallRequest, declined bool) {
-	if declined && f.standsFor(req) {
-		f.standAlone()
-	}
-}
-
-// takeCallExpiry limits the result of a run that stands for the call of req to
-// the expiry of res, which the call returned.
-func (c *Cache) takeCallExpiry(ctx context.Context, f *runFacts, req *CallRequest, res AnyResult) {
-	if res == nil || !f.standsFor(req) {
-		return
-	}
-	shared := res.cacheSharedResult()
-	if shared == nil {
-		return
-	}
-	read := c.readLockGraphGathered(ctx, workPublication)
-	expiresAt := shared.expiresAtUnix
-	read.Unlock()
-	f.marks.expireBy(expiresAt)
 }

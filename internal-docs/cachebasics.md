@@ -317,7 +317,8 @@ Examples show up in query/module provenance and persistence helper code.
 
 ## TTL
 
-TTL is currently mainly used for function caching, but in the new dagql cache it is a general mechanism on `CallRequest`.
+TTL is a general mechanism on `CallRequest`, mainly used for function caching: a call
+with one is answered with its result for so many seconds after the run that made it.
 
 The important subtlety:
 
@@ -325,6 +326,43 @@ The important subtlety:
 - TTL does not guarantee retention until the TTL
 
 In other words, TTL affects cache-hit eligibility and persisted-edge expiry. It does not mean "this result must be kept alive until then no matter what."
+
+### How long the result of a call stands
+
+A result stands no longer than what it was made from, so a call with no TTL stops
+being answered with its result once the first of the results that its resolver's calls
+gave it expires (`ongoingCall.candidateExpiryUnix`). A hit gives its caller what is left
+of its time, and doesn't renew it. An example: `check` calls `version`, which has a TTL
+of an hour and ran 50 minutes ago. The result of `check` stands for 10 minutes.
+
+| The call | Until when its result stands |
+|---|---|
+| has a TTL | its TTL from the end of its run, whatever it was made from |
+| has none | the earliest expiry of what its calls returned, or for good |
+| either, and its resolver called `ExpireBy` | that time at the latest |
+
+What a run leaves out of its reads limits nothing (`WithoutWorldReads`), and nor does a
+`WorldNeutral` field, whose inputs decide what it returns.
+
+### A call that returns an entry which stands longer
+
+A call can return an entry that the cache already held, as a function that returns a
+directory does. The entry can stand longer than the call: the function has a TTL and
+the directory has none. The expiry is then the call's own, and not the entry's, which
+other calls return as well:
+
+- publication doesn't teach the entry the call's key, since the graph keeps no time
+  for a key. The remote cache is told that the call declined reuse;
+- the call is bound to the entry until the call expires (`dagql/cache_call_bindings.go`).
+  The binding is a read record with no step to read again. It is found by the call's self
+  digest and the classes of its inputs, once a lookup finds nothing by the key or the
+  term, and is saved with the entry;
+- the entry's retention edge lasts as long as the last of the calls that need it
+  (`latestExpiryUnix`).
+
+A read record has an expiry too, for the same reason: a call that another call's record
+answers stands as long as the first of the record and its target
+(`ReadRecord.ExpiresAtUnix`). A record is sent and saved with its expiry.
 
 ## Concurrency key
 
@@ -518,9 +556,9 @@ What the run read decides which calls are kept to their scope:
 A TTL is its author's word on how long the result stands, so all but the last row give
 way to it. The key of a call that is keyed to its session already answers it nowhere
 else, so such a call is kept to its scope only for reading the binding, which its key
-doesn't name, or something with another answer for each call. For the second, an
-explicit `+cache="session"` is its author's word that one answer is enough for the
-session.
+doesn't name, or something with another answer for each call. An explicit
+`+cache="session"` is no word on that: a function that has it and calls one with
+`+cache="never"` runs at every call.
 
 An example: `build` calls `git(url).branch("main").tree`, and `main` moves. The
 session that ran `build` keeps its result to the end, and a later session runs it
