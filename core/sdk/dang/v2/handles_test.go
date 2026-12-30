@@ -260,6 +260,21 @@ type Pick {
   withLabel(label: String!): Pick! { self.label = label; self }
 }
 `
+	const report = `
+type Src { text: String! }
+let src = Src("x")
+type Report {
+  title: String!
+  src: Src!
+  type Section {
+    title: String!
+    text: String! { title + src.text }
+  }
+  let sections = [Section(title)]
+  got: String! { sections.map { s => s.text }.join(",") }
+  merge(other: Report!): Report! { sections += other.sections; self }
+}
+`
 	const loudChanged = `field "hook": its default reads "loud", which has changed since the object was made, so the engine cannot store it`
 	const nChanged = `Inner, declared in its body, reads "n", which has changed since the object was made, so the engine cannot store it`
 	for _, tc := range []struct {
@@ -485,6 +500,22 @@ type Nest {
   got: Int! { held.twice.length * 10 + held.value }
 }
 `, `Nest`, ""},
+		{"nested generic type using a larger instance of itself", `
+type Nest {
+  type Tree[a] {
+    value: a
+    more: Tree[[a]] = null
+    depth: Int! { if (more == null) { 1 } else { 1 + more.depth } }
+  }
+  let held = Tree(3, Tree([4], Tree([[5]])))
+  got: Int! { held.depth * 10 + held.value }
+}
+`, `Nest`, ""},
+		{"nested object of another object, both holding the same object", report, `Report("a", src).merge(Report("b", src))`, ""},
+		{"nested object of another object, each holding an equal one", report, `Report("a", Src("x")).merge(Report("b", Src("x")))`,
+			`it belongs to another Report, whose "src" its methods read, so the engine cannot store it here`},
+		{"nested object of another object, each holding a different one", report, `Report("a", Src("x")).merge(Report("b", Src("y")))`,
+			`it belongs to another Report, whose "src" its methods read, so the engine cannot store it here`},
 		{"nested type with statics", `
 type Nest {
   let base = 7

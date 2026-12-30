@@ -89,8 +89,16 @@ again. What would not come back as it was is an error when the object is encoded
   since, for the same reason (`checkTypesUnchanged`). It is refused whether or
   not it holds an object of that type, since its methods can make one.
 - An object of a type declared in another type's body, moved to another object
-  of the latter, if its methods read a field that differs between the two
-  (`checkOwner`). It is rebuilt as part of the object it is in.
+  of the latter, if its methods read a field that isn't certain to be the same
+  in the two (`checkOwner`). It is rebuilt as part of the object it is in.
+
+  Data, such as a string or a list of numbers, is compared. An object, a
+  `Directory` say, counts as the same only if both hold the very same value,
+  passed on from one variable (`sameValue`). Values rebuilt from two stored
+  objects don't, even if their IDs match. So where `merge` moves such objects
+  over, `Report(src).merge(Report(src))` can be stored, but storing `a.merge(b)`
+  can fail for the same two reports once they have been stored themselves. What
+  it answers within the function is right either way.
 
 A field is written by an explicit `new()` too, so what `new()` sets has changed
 from its default. Writing the value a field already has is no change. To be
@@ -102,7 +110,10 @@ type is rebuilt with its fields alone, and calling its methods is an error.
 
 A call whose answer may not survive the engine runs in place instead
 (`dangDispatcher`): one that takes a block, emits effects, or returns a type
-that `survivesEngine` can't vouch for.
+that `survivesEngine` can't vouch for. A generic type can use a larger instance
+of itself (`more: Tree[[a]]`), so anything that walks types, rather than a
+value, has to look at a generic type's fields as declared and never instantiate
+them in turn: it would not end, and nothing stops it but the engine's exit.
 
 ## A new Dang language version
 
