@@ -175,12 +175,17 @@ type EGraphDebugEqClass struct {
 type CacheDebugOngoingCall struct {
 	CallKey        string `json:"call_key"`
 	ConcurrencyKey string `json:"concurrency_key,omitempty"`
-	// Session is the one session whose callers join the run, for the run a caller
-	// of another session made to run its call itself.
+	// Session is set for a run that only calls of its own execution scope join
+	// from the start: that of a call that would not wait, or no longer waits, on
+	// a run of another scope.
 	Session string `json:"session,omitempty"`
-	// ProducerSession started the run. Shared is whether the run takes callers
+	// ProducerSession started the run, in ProducerWorld (WithExecutionWorld).
+	// OwnScopeOnly is whether the run read something of that world, so that it
+	// takes callers of its own scope only. Shared is whether the run takes callers
 	// of other sessions, and ForeignWaiters how many of them wait on it.
 	ProducerSession string `json:"producer_session,omitempty"`
+	ProducerWorld   string `json:"producer_world,omitempty"`
+	OwnScopeOnly    bool   `json:"own_scope_only,omitempty"`
 	Shared          bool   `json:"shared,omitempty"`
 	ForeignWaiters  int    `json:"foreign_waiters,omitempty"`
 	Waiters         int    `json:"waiters"`
@@ -1499,12 +1504,11 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 					return -1
 				case a.concurrencyKey > b.concurrencyKey:
 					return 1
-				case a.session < b.session:
-					return -1
-				case a.session > b.session:
-					return 1
 				default:
-					return 0
+					return cmp.Or(
+						cmp.Compare(a.scope.session, b.scope.session),
+						cmp.Compare(a.scope.world, b.scope.world),
+					)
 				}
 			})
 			for _, key := range keys {
@@ -1527,8 +1531,10 @@ func (c *Cache) writeDebugCacheSnapshot(ctx context.Context, w io.Writer) error 
 				entry := CacheDebugOngoingCall{
 					CallKey:         key.callKey,
 					ConcurrencyKey:  key.concurrencyKey,
-					Session:         key.session,
+					Session:         key.scope.session,
 					ProducerSession: call.producerSession,
+					ProducerWorld:   call.producerWorld,
+					OwnScopeOnly:    call.ownScopeOnly,
 					Shared:          c.sharedRunIndexedLocked(call),
 					ForeignWaiters:  int(call.foreignActive.Load()),
 					Waiters:         call.waiters,

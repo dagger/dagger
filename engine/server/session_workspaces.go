@@ -98,6 +98,55 @@ func (srv *Server) bumpClientWorkspaceReadEpoch(ctx context.Context) error {
 	return nil
 }
 
+// executionWorld names what a call made under ctx can read of the workspaces and
+// clients it runs with, which its key does not name (dagql.WithExecutionWorld):
+//
+//   - the workspace bound into ctx, with its edits (core.WorkspaceToContext);
+//   - the nearest client that is not a module, whose current workspace, and the
+//     lock of it, the client under ctx inherits;
+//   - the client that host reads go through, where that is another one
+//     (core.WorkspaceClientContext);
+//   - how many times a workspace was exported to the hosts of those clients and
+//     of the ones above them, since a read made after an export reads other files
+//     (bumpClientWorkspaceReadEpoch).
+//
+// It is empty when ctx has no client of a live session, whose call can read none
+// of these. It loads nothing, and takes no lock of the cache.
+func (srv *Server) executionWorld(ctx context.Context) string {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return ""
+	}
+	clients, err := client.daggerSession.ancestorRuntimes(client.clientRecord)
+	if err != nil {
+		return ""
+	}
+	var (
+		owner   string
+		exports uint64
+	)
+	// From the session's root client down, so the last owner is the nearest.
+	for _, c := range append(clients, client) {
+		if c.mod.Self() == nil {
+			owner = c.clientID
+			exports += c.workspaceReadEpoch.Load()
+		}
+	}
+	world := "client=" + owner
+	if md, err := engine.ClientMetadataFromContext(ctx); err == nil && md.ClientID != client.clientID && md.ClientID != owner {
+		world += " host=" + md.ClientID
+	}
+	if ws, ok := core.WorkspaceFromContext(ctx); ok {
+		if id, err := ws.ID(); err == nil {
+			world += " workspace=" + strconv.FormatUint(id.EngineResultID(), 10)
+		}
+	}
+	if exports > 0 {
+		world += " exports=" + strconv.FormatUint(exports, 10)
+	}
+	return world
+}
+
 func canonicalModuleReference(src *core.ModuleSource) string {
 	sourceSubpath := src.SourceSubpath
 	if sourceSubpath == "" {

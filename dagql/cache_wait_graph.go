@@ -44,16 +44,16 @@ type waitSet struct {
 }
 
 // waitEdge is the waits of one node on another. A wait that is a call of
-// another session joining a run (a foreign call join) is a breakable one: the
-// engine can release its waiter to run its call itself. Every other wait is
-// not.
+// another execution scope joining a run (a foreign call join) is a breakable
+// one: the engine can release its waiter to run its call itself. Every other
+// wait is not.
 type waitEdge struct {
 	// to is the node the edge goes to.
 	to waitNode
 	// local counts the waits that cannot be broken and that nothing releases: the
 	// call that started a run waiting on it, and the waits on lazy evaluations.
 	local int
-	// joins counts the waits of callers of the run's own session that joined it.
+	// joins counts the waits of callers of the run's own scope that joined it.
 	// They cannot be broken either, but the run releases them when it declines
 	// reuse of its result, and they count for nothing from then (held).
 	joins int
@@ -257,11 +257,12 @@ func (c *Cache) removeWait(ctx context.Context, to waitNode, joined bool, fw *fo
 }
 
 // sharedReleaseCycle is the reason a foreign waiter is released to break a cycle
-// between runs of different sessions.
+// between runs of different scopes.
 const sharedReleaseCycle = "cycle"
 
 // checkJoinCycleLocked decides whether the work ctx runs under may join the run
-// target, which would make it wait on it. A join that closes no cycle goes on.
+// target with a call of the scope, which would make it wait on it. A join that
+// closes no cycle goes on.
 //
 //   - A foreign call join that would close one is refused whole, whatever else
 //     the cycle holds: the caller runs its call itself (errRunOwnCall) and waits
@@ -273,17 +274,20 @@ const sharedReleaseCycle = "cycle"
 //     on.
 //
 // callsMu must be held.
-func (c *Cache) checkJoinCycleLocked(ctx context.Context, target *ongoingCall, foreign bool) error {
+func (c *Cache) checkJoinCycleLocked(ctx context.Context, target *ongoingCall, scope executionScope) error {
 	waiter := waitNodeOf(ctx)
 	if waiter == nil || waiter.waitEnded() {
 		return nil
 	}
-	if foreign {
+	if scope != target.scope() {
 		if _, found := waitPathLocked(target, waiter, (*waitEdge).active); found {
-			c.sharedCycleRefusals.Add(1)
-			slog.InfoContext(ctx, "a call of another session would close a cycle by joining a run, so it runs itself",
+			if scope.session != target.producerSession {
+				c.sharedCycleRefusals.Add(1)
+			}
+			slog.InfoContext(ctx, "a call of another execution scope would close a cycle by joining a run, so it runs itself",
 				"key", target.callConcurrencyKeys.callKey,
 				"producerSession", target.producerSession,
+				"session", scope.session,
 			)
 			return errRunOwnCall
 		}

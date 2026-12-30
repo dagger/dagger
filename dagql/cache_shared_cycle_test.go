@@ -41,7 +41,7 @@ func (f *cacheTestShare) awaitWaitsOf(session string, n int) {
 		f.cache.callsMu.Lock()
 		defer f.cache.callsMu.Unlock()
 		for keys, oc := range f.cache.ongoingCalls {
-			if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+			if keys.concurrencyKey == session && keys.scope == (executionScope{}) && oc.producerSession == session {
 				return len(oc.waits.edges) >= n
 			}
 		}
@@ -494,9 +494,14 @@ func (g *waitGraphTest) local(from, to waitNode) {
 // session makes it: checked for a cycle, and recorded if it closes none. It
 // returns the waiter if the call is of another session than the run's.
 func (g *waitGraphTest) join(waiter waitNode, target *ongoingCall, session string) (*foreignWaiter, error) {
+	return g.joinIn(waiter, target, executionScope{session: session})
+}
+
+// joinIn is join for a call of the scope.
+func (g *waitGraphTest) joinIn(waiter waitNode, target *ongoingCall, scope executionScope) (*foreignWaiter, error) {
 	g.cache.callsMu.Lock()
 	defer g.cache.callsMu.Unlock()
-	return g.cache.joinRunLocked(withWaitNode(context.Background(), waiter), target, session, &CallRequest{}, requestIdentity{})
+	return g.cache.joinRunLocked(withWaitNode(context.Background(), waiter), target, scope, &CallRequest{}, requestIdentity{})
 }
 
 // decline is the resolver of the run declining reuse, as it does outside
@@ -522,11 +527,16 @@ func (g *waitGraphTest) foreign(from waitNode, to *ongoingCall) *foreignWaiter {
 	return fw
 }
 
-// check is the join of the run target by the work of waiter.
+// check is the join of the run target by the work of waiter, with a call of the
+// run's own scope or, when foreign, of another session.
 func (g *waitGraphTest) check(waiter waitNode, target *ongoingCall, foreign bool) error {
+	scope := target.scope()
+	if foreign {
+		scope.session += "-other"
+	}
 	g.cache.callsMu.Lock()
 	defer g.cache.callsMu.Unlock()
-	return g.cache.checkJoinCycleLocked(withWaitNode(context.Background(), waiter), target, foreign)
+	return g.cache.checkJoinCycleLocked(withWaitNode(context.Background(), waiter), target, scope)
 }
 
 // checkLazy is the wait of the work of waiter on the lazy evaluation attempt.

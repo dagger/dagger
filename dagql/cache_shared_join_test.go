@@ -191,7 +191,7 @@ func (f *cacheTestShare) run(session string) *ongoingCall {
 	f.cache.callsMu.Lock()
 	defer f.cache.callsMu.Unlock()
 	for keys, oc := range f.cache.ongoingCalls {
-		if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+		if keys.concurrencyKey == session && keys.scope == (executionScope{}) && oc.producerSession == session {
 			return oc
 		}
 	}
@@ -204,7 +204,7 @@ func (f *cacheTestShare) waitersOf(session string) int {
 	f.cache.callsMu.Lock()
 	defer f.cache.callsMu.Unlock()
 	for keys, oc := range f.cache.ongoingCalls {
-		if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+		if keys.concurrencyKey == session && keys.scope == (executionScope{}) && oc.producerSession == session {
 			return oc.waiters
 		}
 	}
@@ -1098,7 +1098,7 @@ func TestCacheCrossSessionOwnRunIsJoinedByItsSessionOnly(t *testing.T) {
 		f.cache.callsMu.Lock()
 		defer f.cache.callsMu.Unlock()
 		for keys, oc := range f.cache.ongoingCalls {
-			if keys.session == "b" {
+			if keys.scope.session == "b" {
 				return oc.waiters == 2
 			}
 		}

@@ -30,10 +30,14 @@ type runFacts struct {
 	// calls the resolver makes (StandForCalls). The run clears it when the
 	// resolver returns: a call made after that is not the resolver's.
 	standsForCalls atomic.Bool
-	// releaseSessions releases the callers of other sessions that joined the run,
-	// once bound is set, and releaseAll every caller that joined it, once alone
-	// is. Each runs at most once. Both are set before the resolver runs.
-	releaseSessions, releaseAll func()
+	// observed is whether the resolver read something of the world it runs in
+	// (observe).
+	observed atomic.Bool
+	// releaseScopes releases the callers of other execution scopes that joined
+	// the run, once observed is set, releaseSessions those of other sessions,
+	// once bound is, and releaseAll every caller, once alone is. Each runs at
+	// most once, and is set before the resolver runs, where the run has it.
+	releaseScopes, releaseSessions, releaseAll func()
 }
 
 // runFactsKey carries the runFacts of the run whose resolver runs under a
@@ -68,6 +72,17 @@ func (f *runFacts) standAlone() {
 	f.noPersist.Store(true)
 	if f.alone.CompareAndSwap(false, true) && f.releaseAll != nil {
 		f.releaseAll()
+	}
+}
+
+// observe notes that the resolver read something of the world it runs in, which
+// its call's key does not name (executionScope). The callers of other scopes that
+// joined the run are released the first time, so the read is noted as it is made
+// and not once the resolver returns. It must not be called with the graph lock
+// held.
+func (f *runFacts) observe() {
+	if f.observed.CompareAndSwap(false, true) && f.releaseScopes != nil {
+		f.releaseScopes()
 	}
 }
 

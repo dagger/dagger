@@ -349,6 +349,42 @@ made the run. Two clients that each load a module call its functions with one ke
 two recipes. Each runs its own call, so it shows what the function prints. The run
 that ends last takes the entry of the other.
 
+### Calls of one session in different worlds
+
+A resolver can read more than its call's key names: the workspace bound into the
+context it runs in, or the files of the client that workspace is on. That is the
+call's world, and calls of one session with one key can have different ones. For
+example, two workspaces can hold the same check, and the labels of both run one
+`Check.__run`, each with its own workspace bound.
+
+A call runs in an execution scope: its session, and its world there
+(`dagql/cache_execution_scope.go`). The engine names the world
+(`WithExecutionWorld`, `Server.executionWorld`) from the bound workspace with its
+edits, the nearest client that is not a module, the client that host reads go
+through, and how many times a workspace was exported to those clients' hosts.
+Names are compared only within one session. The cache asks for the name of each
+call that misses, before it looks for a run to join.
+
+Calls of different worlds still share a run, since most runs read nothing of
+theirs, and they share its failure too, as calls of one session always did. That
+ends when the run's resolver first reads something of its world
+(`runFacts.observe`):
+
+- the run releases the callers of other scopes (its foreign waiters) at once,
+  those of other sessions included, and each makes the call itself, in a run of
+  its own scope;
+- a caller of another scope that arrives later doesn't join the run. It starts
+  one beside it, which the later callers of its own scope join;
+- callers of the run's own scope keep joining it.
+
+A call with a TTL is the exception: its author says how long its result stands,
+whatever it read, so its run keeps every caller.
+
+Nothing in the engine calls `observe` yet, so no run is kept to its scope today.
+The name of the world matters already in one place: a join of another world that
+would close a cycle is refused, and doesn't fail (see
+[Cycles between sessions](#cycles-between-sessions)).
+
 ### Joining a run of another session
 
 A call whose request sets `CrossSessionJoin`, and whose concurrency key is its
@@ -385,13 +421,13 @@ run's result will be usable, which only the result tells.
 
 The run belongs to the session that started it (its producer session), so it
 goes on, publishes and is released on that session's behalf even when other
-sessions have joined it. A caller of another session that joined it (a foreign
-waiter) gets, when the run publishes, the cache's ordinary decision for a hit,
-made with the waiter's own session and request, before any waiter wakes. A
-foreign waiter never gets the run's failure. When the run fails, or its
+sessions have joined it. A caller of another session that joined it, which is a
+foreign waiter too, gets, when the run publishes, the cache's ordinary decision
+for a hit, made with the waiter's own session and request, before any waiter
+wakes. It never gets the run's failure. When the run fails, or its
 publication fails, or the cache has nothing the waiter's session may use, the
-waiter makes the call itself, in a run of its own session, which no other
-session joins. A waiter that already holds a successful result keeps it,
+waiter makes the call itself, in a run of its own scope, which no other
+scope joins. A waiter that already holds a successful result keeps it,
 whatever happens to the producer's session afterwards. `SharedCallStats` counts
 the joins, and the calls that had to run themselves by reason, with how long
 they had waited.
@@ -411,14 +447,17 @@ waiting. If the run then succeeds they get its result. If it fails, they make th
 call themselves, and the release counts as `producer_closed`.
 
 A run can also learn, while it goes on, that its result is not for a foreign
-waiter's session. It then releases that waiter at once, in the same way: the
+waiter's scope. It then releases that waiter at once, in the same way: the
 waiter makes the call itself, and the release counts under the reason below.
 
+- `observed`: the resolver read something of the world the run is in (see
+  [Calls of one session in different worlds](#calls-of-one-session-in-different-worlds)).
+  The run releases every caller of another scope and leaves the shared indexes.
 - `session_bound`: the call is bound to its producer's session. The resolver says
   so (`BindToSession`), or it stands for the calls it makes, as module loading
   and a collection listing do (`StandForCalls`), and makes one that is keyed to
-  the session. The run releases every foreign waiter and leaves the shared
-  indexes, so no other session joins it. Callers of its own session still do.
+  the session. The run releases every waiter of another session and leaves the
+  shared indexes, so no other session joins it. Callers of its own session still do.
 - `borrowed`: the resolver borrowed session resources (`RequireSessionResourcesOf`,
   which a module function calls as its work records what it borrowed, not only
   at its end) that the waiter's session lacks. A waiter whose session holds
@@ -551,10 +590,14 @@ service, makes its requests under it after its end, and the search follows no
 wait it recorded before: a run that is publishing waits on nothing, whatever a
 request its callback left behind still waits on.
 
+Runs of one session in different worlds can wait on each other in the same way, so
+what follows about joins across sessions holds for joins across worlds too, except
+that `SharedCallStats` counts only those across sessions.
+
 Every join looks for the cycle it would close, under `callsMu`:
 
 - A call of another session whose join would close a cycle is refused. It runs
-  its call itself, in a run of its own session, and waits on nothing. The cache
+  its call itself, in a run of its own scope, and waits on nothing. The cache
   counts it in `SharedCallStats().CycleRefusals` and logs it.
 - Another join that closes a cycle that no join across sessions can end fails
   with `ErrCacheRecursiveCall`, as a call that waits on itself always did, before

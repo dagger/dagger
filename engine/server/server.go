@@ -883,6 +883,7 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 		// spans and logs beneath it.
 		dagql.WithRunTelemetry(runTelemetry{srv: srv}),
 		dagql.WithOverMixedRunHook(core.NoteCallOverMixedRun),
+		dagql.WithExecutionWorld(srv.executionWorld),
 	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
