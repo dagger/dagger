@@ -41,11 +41,16 @@ type runFacts struct {
 	world atomic.Uint32
 	// externalReads, bindingReads and lockReads count its reads (worldReadCount).
 	externalReads, bindingReads, lockReads atomic.Uint32
+	// compared is what of the world the callers of other scopes compare themselves, so
+	// that it releases none of them (ongoingCall.compareLocks). It is set before the
+	// resolver runs.
+	compared worldReads
 	// releaseScopes releases the callers of other execution scopes that joined
-	// the run, once world has anything, releaseSessions those of other sessions,
-	// once bound is set, and releaseAll every caller, once alone is. releaseCalls does
-	// that too, once world has a read that has another answer for each call. Each runs
-	// at most once, and is set before the resolver runs, where the run has it.
+	// the run, once world has anything but that, releaseSessions those of other
+	// sessions, once bound is set, and releaseAll every caller, once alone is.
+	// releaseCalls does that too, once world has a read that has another answer for
+	// each call. Each runs at most once, and is set before the resolver runs, where the
+	// run has it.
 	releaseScopes, releaseSessions, releaseAll, releaseCalls func()
 }
 
@@ -86,10 +91,11 @@ func (f *runFacts) standAlone() {
 
 // observe notes what the resolver read of the world it runs in, which its call's
 // key does not name (executionScope). The callers of other scopes that joined the
-// run are released the first time, and every caller when what was read has another
-// answer for each of them, so a read is noted as it is made and not once the resolver
-// returns. A run that uses a result which stands alone does too. It must not be called
-// with the graph lock held. It returns the kinds of read that are the run's first.
+// run are released the first time that is something they don't compare, and every
+// caller when what was read has another answer for each of them, so a read is noted as
+// it is made and not once the resolver returns. A run that uses a result which stands
+// alone does too. It must not be called with the graph lock held. It returns the kinds
+// of read that are the run's first.
 func (f *runFacts) observe(reads worldReads) (first worldReads) {
 	if reads == 0 {
 		return 0
@@ -102,7 +108,7 @@ func (f *runFacts) observe(reads worldReads) (first worldReads) {
 	switch {
 	case first&readPerCall != 0 && f.releaseCalls != nil:
 		f.releaseCalls()
-	case had == 0 && f.releaseScopes != nil:
+	case had&^f.compared == 0 && first&^f.compared != 0 && f.releaseScopes != nil:
 		f.releaseScopes()
 	}
 	return first

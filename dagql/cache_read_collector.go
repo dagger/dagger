@@ -488,6 +488,9 @@ type callReads struct {
 	// bound is whether the call is only bound to the result, an entry that stands
 	// longer than what the call does (Cache.bindCallLocked).
 	bound bool
+	// answeredBy is the entry whose value the call was given, where a record answered its
+	// run. The result it was given can be another entry with that value, as for a null.
+	answeredBy *sharedResult
 	// expiresAtUnix is when the result the call was given expires for it, or when
 	// what its run computed over does, for one that failed (0: never).
 	expiresAtUnix int64
@@ -717,6 +720,9 @@ type ReadCollector struct {
 	steps   []recordedReadStep
 	// keys are the steps' digests, so that a call made twice is one step.
 	keys map[string]int
+	// lookups is told of each step that reads the workspace's lock, if callers of other
+	// scopes can wait on the run (ongoingCall.compareLocks).
+	lookups *runLookups
 }
 
 // readKey is what the records of a call are kept by: the digest that they have in common,

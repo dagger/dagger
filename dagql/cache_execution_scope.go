@@ -14,7 +14,8 @@ import "context"
 // world. Once a run's resolver reads something of it (runFacts.observe), the run
 // is for the callers of its own scope alone: it releases the others at once, each
 // to make the call itself in a run of its own scope, and takes no more of them
-// (keepRunToItsScope).
+// (keepRunToItsScope). What the workspace's lock says is the exception: it can be the
+// same in two scopes, and the callers find out (cache_lock_waiters.go).
 type executionScope struct {
 	session string
 	// world is the name of the call's world: what the engine says of it

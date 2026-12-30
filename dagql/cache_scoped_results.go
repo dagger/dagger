@@ -38,6 +38,8 @@ type scopedAnswer struct {
 	// at.
 	reads worldReads
 	marks commitReads
+	// answeredBy is the entry whose value the run was given, where a record answered it.
+	answeredBy *sharedResult
 	// expiresAtUnix is when the scope stops being answered with it (0: never),
 	// which can be before the entry expires.
 	expiresAtUnix int64
@@ -177,6 +179,7 @@ func (c *Cache) keepScopedAnswerLocked(oc *ongoingCall) {
 		result:        oc.res,
 		reads:         oc.reads,
 		marks:         oc.facts.marks.load(),
+		answeredBy:    oc.answeredBy(),
 		expiresAtUnix: oc.expiresAtUnix,
 	})
 }
@@ -240,7 +243,7 @@ func (c *Cache) serveScopedAnswer(ctx context.Context, sessionID string, resolve
 	}
 	cr.world |= answer.reads
 	cr.resolver = cr.resolver.and(answer.marks)
-	cr.scoped = true
+	cr.scoped, cr.answeredBy = true, answer.answeredBy
 	if ev := req.CacheEvidence; ev != nil {
 		ev.HitRoute = CacheHitRouteScope
 	}

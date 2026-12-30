@@ -4820,6 +4820,9 @@ type ongoingCall struct {
 	// read after that.
 	reads  worldReads
 	scoped bool
+	// lookups are what the run looked up that the workspace's lock can pin, which the
+	// callers of other scopes that wait on the run compare (cache_lock_waiters.go).
+	lookups runLookups
 	// expiresAtUnix is when the calls that the run answers stop being answered with
 	// its result (0: never), and bound whether that is before the entry that the
 	// result is expires, which other calls returned as well: the call is only bound
@@ -4920,6 +4923,14 @@ type runPublication struct {
 	at      time.Time
 	opID    uint64
 	spanCtx trace.SpanContext
+}
+
+// answeredBy is the entry whose value the run was given, if a record answered it.
+func (oc *ongoingCall) answeredBy() *sharedResult {
+	if oc.readServed == nil {
+		return nil
+	}
+	return oc.readServed.target
 }
 
 func (oc *ongoingCall) waitEnded() bool { return oc.workEnded }
@@ -8759,6 +8770,7 @@ func (c *Cache) runCall(
 			oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
 		} else {
 			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, recipe, identity)
+			oc.compareLocks()
 		}
 	}
 
@@ -9275,6 +9287,7 @@ func (c *Cache) wait(
 		// decision that the run made for it found (finishForeignWait).
 		if completed && !otherSession {
 			cr.scoped, cr.bound = oc.scoped, oc.bound
+			cr.answeredBy = oc.answeredBy()
 			cr.expiresAtUnix = oc.expiresAtUnix
 			if oc.err != nil {
 				// It failed for what it was given, which says as much of the
@@ -9333,17 +9346,25 @@ func (c *Cache) wait(
 		sessionReleased = c.sessionLifecycle(sessionID).released
 		runCopy = c.followRun(ctx, oc, fw, req)
 	}
-	select {
-	case <-oc.waitCh:
-		completed = true
-	case <-released:
-		canceledErr = errJoinedCallDeclinedReuse
-	case <-excluded:
-		canceledErr = errRunOwnCall
-	case <-sessionReleased:
-		canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
-	case <-ctx.Done():
-		canceledErr = context.Cause(ctx)
+	var lookedUp <-chan struct{}
+	if fw != nil {
+		lookedUp = c.compareLookups(ctx, oc, fw)
+	}
+	for !completed && canceledErr == nil {
+		select {
+		case <-lookedUp:
+			lookedUp = c.compareLookups(ctx, oc, fw)
+		case <-oc.waitCh:
+			completed = true
+		case <-released:
+			canceledErr = errJoinedCallDeclinedReuse
+		case <-excluded:
+			canceledErr = errRunOwnCall
+		case <-sessionReleased:
+			canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
+		case <-ctx.Done():
+			canceledErr = context.Cause(ctx)
+		}
 	}
 	// The wait ends where the select does. What the waiter does after it, such
 	// as stopping its copy of the run's telemetry, is not a wait on the run, and
@@ -9359,6 +9380,10 @@ func (c *Cache) wait(
 		c.testAfterWaitSelect(completed)
 	}
 	c.endCallWait(ctx, oc, reason, profWait, joined, waitStart)
+	var taken takenByReads
+	if completed && fw != nil {
+		taken = c.takeByReads(ctx, sessionID, resolver, oc, req, fw, cr)
+	}
 	if runCopy != nil {
 		// The copy of the run's telemetry is complete before the call returns,
 		// so the waiter's call span ends after it. Only a waiter that takes the
@@ -9369,8 +9394,14 @@ func (c *Cache) wait(
 		// waiter, which is after the run set it, and joined is set only on a
 		// decision that found the run's result (foreignDecision).
 		takesRun := completed && ctx.Err() == nil && !c.sessionIsReleased(sessionID) &&
-			fw.decision.joined
+			(fw.decision.joined || taken.joined)
 		runCopy.Stop(ctx, takesRun)
+	}
+	if taken.res != nil {
+		// What the call read is what its own comparison did, and is in cr.
+		completed = false
+		c.leaveForeign(oc, fw, nil)
+		return taken.res, nil
 	}
 
 	if fw != nil && (completed || canceledErr == errRunOwnCall || canceledErr == errJoinedCallDeclinedReuse) {
@@ -9443,7 +9474,12 @@ func (c *Cache) wait(
 
 	if otherSession {
 		// The run's decision for a caller of another session is the caller's.
-		return c.finishForeignWait(ctx, sessionID, resolver, oc, req, fw, cr)
+		res, err := c.finishForeignWait(ctx, sessionID, resolver, oc, req, fw, cr)
+		if errors.Is(err, errRunOwnCall) {
+			// Nothing of the run is the caller's.
+			completed = false
+		}
+		return res, err
 	}
 
 	if completionErr != nil {
@@ -9497,11 +9533,7 @@ func (c *Cache) wait(
 		// waiter that isn't shares an edge another waiter asked for.
 		ev.pendingEdge = oc.pendingEdge
 		ev.Persisted = req.IsPersistable && oc.pendingEdge != nil
-		ev.Adopted = oc.adopted
-		ev.AdoptedRemote = oc.adoptedRemote
-		ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
-		ev.AdoptedMergedRoute = oc.adoptedRoute
-		c.noteReadOutcome(ev, oc)
+		c.noteRunOutcome(ev, oc)
 		if !joined {
 			// What the work cost is the caller's that did it, and a span of
 			// each waiter would count it again.

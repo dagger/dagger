@@ -95,6 +95,9 @@ type foreignWaiter struct {
 	// touches what the waiter's own caller owns.
 	req      *CallRequest
 	identity requestIdentity
+	// compared is how many of the run's lookups the waiter has compared with its
+	// workspace's lock (compareLookups). Only the waiter's own goroutine reads it.
+	compared int
 	joinedAt time.Time
 	// waited is how long the waiter waited on the run: from joinedAt to the end of
 	// its wait, which is before it stops its copy of the run's telemetry. The
@@ -760,14 +763,7 @@ func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolve
 		*ev = *fw.req.CacheEvidence
 		if fw.decision.joined {
 			ev.Outcome = CacheOutcomeJoined
-			ev.Adopted = oc.adopted
-			ev.AdoptedRemote = oc.adoptedRemote
-			ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
-			ev.AdoptedMergedRoute = oc.adoptedRoute
-			// What the shared call came to of the reads of its function is the
-			// waiter's too, not the cost of the work, which is the caller's that
-			// did it.
-			c.noteReadOutcome(ev, oc)
+			c.noteRunOutcome(ev, oc)
 		} else {
 			ev.Outcome = CacheOutcomeHit
 		}
@@ -787,6 +783,17 @@ func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolve
 	c.captureSessionLazySpanContext(ctx, sessionID, res)
 	c.captureSessionResultInstallSpan(ctx, sessionID, res)
 	return res, nil
+}
+
+// noteRunOutcome says on ev, of a call that oc answers, what the publication of oc came
+// to, and what the reads of its function did. The cost of the work is not among it: that
+// is the caller's that did it.
+func (c *Cache) noteRunOutcome(ev *CacheDecision, oc *ongoingCall) {
+	ev.Adopted = oc.adopted
+	ev.AdoptedRemote = oc.adoptedRemote
+	ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
+	ev.AdoptedMergedRoute = oc.adoptedRoute
+	c.noteReadOutcome(ev, oc)
 }
 
 // leaveForeign ends a foreign waiter's wait on a run that is over. If it is the

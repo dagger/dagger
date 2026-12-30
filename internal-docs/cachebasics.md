@@ -427,9 +427,25 @@ ends when the run's resolver first reads something of its world
 A read that has another answer for each call (`readPerCall`) ends more: the run releases
 every caller that joined it, those of its own scope too, and no later one joins it.
 
-A call with a TTL is the exception: its author says how long its result stands,
-whatever it read, so its run keeps every caller. A failure is no result. When a run
-that read something of its world fails, it releases the callers of other scopes that
+What the workspace's lock says is the exception, for a run of a module function
+(`dagql/cache_lock_waiters.go`). Two sessions of one checkout have the same lock, so the
+run keeps the callers of other scopes when it reads the lock, and each caller compares
+what the run read with its own lock:
+
+- a caller whose lock pins something else for a lookup of the run is released as the run
+  makes the lookup;
+- when the run ends, any other caller has the run's result if the run's read record
+  answers its call too, with nothing run for it (`takeByReads`). It makes the call itself
+  if not.
+
+The comparison at the end is the one that decides. A caller's session can pin something
+after the caller compared it, a run that a record answered made no lookup to compare, and
+a function that the run called has a record of its own. Which file the lock was read from
+says none of that.
+
+The run of a call with a TTL keeps every caller, and none of them compares anything: its
+author says how long its result stands, whatever it read. A failure is no result. When a
+run that read something of its world fails, it releases the callers of other scopes that
 it still has, and each makes the call itself.
 
 A join of another world that would close a cycle is refused, and doesn't fail (see

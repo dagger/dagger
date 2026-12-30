@@ -200,7 +200,9 @@ func (rc *ReadCollector) noteLockStep(call, name, answer, unpinned string) {
 		return
 	}
 	rc.keys[key] = len(rc.steps)
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, ofLock: true, answer: answer, unpinned: unpinned})
+	read := recordedReadStep{step: step, base: base, ofLock: true, answer: answer, unpinned: unpinned}
+	rc.steps = append(rc.steps, read)
+	rc.lookups.add(read)
 }
 
 // uncompared is what of the reads no step of the plan that reads the lock compares.

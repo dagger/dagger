@@ -110,6 +110,9 @@ type readServed struct {
 	// origin is where the target it was answered with came from, for the
 	// call's cache evidence.
 	origin hitOrigin
+	// target is the entry whose value val is, or nil where val was made again from the
+	// call's own places.
+	target *sharedResult
 }
 
 // hitOrigin is what a cache hit says of the entry it returned: whether a
@@ -885,6 +888,7 @@ func (r *planReplay) claimTarget(ctx context.Context, oc *ongoingCall, resolver 
 	var (
 		val    AnyResult
 		copied bool
+		given  = target
 	)
 	// What the same call returned, in another session say, is what the call is given, as
 	// a lookup by its key would be, unless it holds what the function was given beside the
@@ -902,6 +906,7 @@ func (r *planReplay) claimTarget(ctx context.Context, oc *ongoingCall, resolver 
 			err = errors.New("the hook rebuilt no value")
 		}
 		copied = err == nil && val.cacheSharedResult() != target
+		given = nil
 	} else {
 		val, copied, err = c.readServedValue(ctx, target, loaded, same)
 	}
@@ -925,7 +930,7 @@ func (r *planReplay) claimTarget(ctx context.Context, oc *ongoingCall, resolver 
 	}
 	touchSharedResultLastUsed(target, now.UnixNano())
 	slot.touch(now.UnixNano())
-	return &readServed{val: val, origin: origin}, true
+	return &readServed{val: val, origin: origin, target: given}, true
 }
 
 // readServedValue is what a call is given for target, whose value is loaded,

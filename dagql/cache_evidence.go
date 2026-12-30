@@ -85,7 +85,8 @@ type CacheDecision struct {
 	// record answered the call (HitRoute CacheHitRouteReadRecord), and how
 	// many steps those made: what a check that fails costs. They, and the
 	// facts below up to ReadUnrecordedCall, are the work of the caller that did
-	// it, and a caller that joined the call reports none of them.
+	// it, and a caller that joined the call reports none of them. One that compared
+	// what the call read with its own (Cache.takeByReads) reports that check.
 	ReadPlansChecked int
 	ReadStepsChecked int
 	// ReadStepsByManifest is how many of those steps were answered by their
