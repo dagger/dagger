@@ -83,6 +83,13 @@ func newScopedTest(t *testing.T) *scopedTest {
 			err := s.srv.Select(ctx, s.srv.Root(), &out, Selector{Field: "hostFile"})
 			return out, err
 		}).WithInput(PerSessionInput).World(WorldByPolicy),
+		// one that is keyed to its client, and leaves the reading to the call it makes
+		Func("everyClientHost", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (Int, error) {
+			s.noteRun("everyClientHost")
+			var out Int
+			err := s.srv.Select(ctx, s.srv.Root(), &out, Selector{Field: "hostFile"})
+			return out, err
+		}).WithInput(PerClientInput).World(WorldInherited),
 		FuncWithDynamicInputs("buildDaily", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (Int, error) {
 			s.noteRun("buildDaily")
 			return head(ctx, false)
@@ -270,14 +277,28 @@ func TestACallKeyedToItsSessionRunsAgainForALiveRead(t *testing.T) {
 	require.Equal(t, "6", at(8, "a", "one", "everySessionBound"))
 	require.Equal(t, "7", at(8, "a", "two", "everySessionBound"))
 
-	// What the session exports to a host is seen by a function that read files there.
-	require.Equal(t, "9", at(9, "a", "one", "everySessionHost"))
-	require.Equal(t, "9", at(10, "a", "one", "everySessionHost"))
-	require.Equal(t, "10", at(10, "a", "one exports=1", "everySessionHost"))
-	require.Equal(t, 2, s.runs("everySessionHost"))
-	require.Equal(t, 2, s.runs("hostFile"))
-	require.Equal(t, "10", s.value(s.in("a", "one exports=1"), "hostFile"), "the key of the read itself names the client")
-	require.Equal(t, 2, s.runs("hostFile"))
+}
+
+// What a session exports to a host is seen by the calls that read files there through
+// another, whether their keys name the session or the client.
+func TestAnExportEndsTheAnswersThatReadTheHostThroughACall(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"everySessionHost", "everyClientHost"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			s := newScopedTest(t)
+			before, after := s.in("a", "one"), s.in("a", "one exports=1")
+			s.branch.Store(9)
+			require.Equal(t, "9", s.value(before, field))
+			s.branch.Store(10)
+			require.Equal(t, "9", s.value(before, field))
+			require.Equal(t, "10", s.value(after, field))
+			require.Equal(t, 2, s.runs(field))
+			require.Equal(t, 2, s.runs("hostFile"))
+			require.Equal(t, "10", s.value(after, "hostFile"), "the key of the read itself says what the host is at")
+			require.Equal(t, 2, s.runs("hostFile"))
+		})
+	}
 }
 
 // A call with a TTL has its result for that long, whatever it read.

@@ -24,7 +24,9 @@ import (
 // Such a call is bound to the entry. It leaves a read record (ReadTerm) that has no
 // step, under each of its keys (callKeys), and that expires when the call does. A
 // lookup that a key finds no entry by takes the entry of an unexpired binding of the
-// key. The record is kept, saved and dropped with the entry, as the others of it are.
+// key. Once the last has expired, the call runs, whatever else would answer it
+// (lookupMatchForRequestLocked). The record is kept, saved and dropped with the entry,
+// as the others of it are.
 //
 // The records are by key and not by the call's term, as those of the graph are: two
 // calls whose inputs are found to be equal later have one term, and each still has
@@ -68,7 +70,8 @@ func (c *Cache) bindCallLocked(res *sharedResult, expiresAtUnix int64, keys ...d
 
 // takeBindingLocked has the match return the entry that the calls with the key are
 // bound to, if the session may have it: the one that the last of them to be bound
-// returned. An expired binding is noted in the match. It only reads. Requires egraphMu.
+// returned. The match says if they were bound to one and no longer are. It only reads.
+// Requires egraphMu.
 func (c *Cache) takeBindingLocked(match *lookupMatch, sessionID string, key digest.Digest, nowUnix int64) bool {
 	if key == "" || c.reads.plans[bindingPlan().Digest] == nil {
 		return false
@@ -78,7 +81,7 @@ func (c *Cache) takeBindingLocked(match *lookupMatch, sessionID string, key dige
 	pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
 	for _, term := range terms {
 		if expiredAt(term.expiresAtUnix, nowUnix) {
-			match.expired.any = true
+			match.unbound, match.expired.any = true, true
 			continue
 		}
 		pick.place++
@@ -89,6 +92,6 @@ func (c *Cache) takeBindingLocked(match *lookupMatch, sessionID string, key dige
 	}
 	// A key has one record for an entry (indexReadTermLocked).
 	at := slices.IndexFunc(terms, func(term *ReadTerm) bool { return term.targetID == match.hit.id })
-	match.binding = terms[at]
+	match.binding, match.unbound = terms[at], false
 	return true
 }

@@ -536,7 +536,8 @@ names a class.
 2. the others equal to the key, by number
 3. the result that the calls with the key are bound to for a time, if they are
    (`takeBindingLocked`, see `cachebasics.md`)
-4. the results that the extra digests find, by number
+4. the results that the extra digests find, by number, unless what the call was bound
+   to has expired (`lookupMatchForRequestLocked`). Nor does its term find it one then
 
 If the request is a simple pure key hit, on a result posted under the key:
 

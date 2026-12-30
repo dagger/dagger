@@ -80,15 +80,17 @@ func scopedResultFrame(frame *ResultCall) *ResultCall {
 // one that is keyed to itself is no other call's. The key of a call that is keyed to
 // its session answers it nowhere else, so it names what was read of the outside, but
 // not which workspace was bound in the session, nor what is another at each call. Nor
-// does it name what the session exported to a host, unless the call is keyed to the
-// client whose host it is.
+// does it name what the session exported to a host, unless the call's field says itself
+// that it reads the client that the call is keyed to: such a key is made for what it
+// reads there. One that only has the client's name in its key, and makes calls that
+// read the host, names none of it.
 func (req *CallRequest) keptToScope(reads worldReads) bool {
 	reads &^= readStandsAlone
 	switch {
 	case reads == 0 || req.TTL > 0 || req.keyedToItself():
 		return false
 	case req.SessionBound():
-		return reads&(readBinding|readPerCall) != 0 || reads&readHost != 0 && !req.keyedToClient()
+		return reads&(readBinding|readPerCall) != 0 || reads&^req.worldReads&readHost != 0
 	default:
 		return true
 	}

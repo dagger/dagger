@@ -399,44 +399,87 @@ func TestCallsOverInputsFoundEqualKeepTheirOwnEntries(t *testing.T) {
 
 // A call with a TTL that is answered with an entry which stands for longer, because it
 // says itself what its result is, is answered with it for as long as its TTL says, and
-// leaves the entry as good as it was.
+// leaves the entry as good as it was. Then it runs, whether the entry is good for less
+// than another such time or for good.
 func TestACallWithATTLIsBoundToAnEntryThatOutlivesIt(t *testing.T) {
+	t.Parallel()
+	for name, entryTTL := range map[string]int64{"for good": 0, "for a while": 5400} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newExpiryTest(t)
+			content := digest.FromString("the content")
+			shared := func(ctx context.Context) (AnyResult, error) {
+				return e.call(ctx, "shared", entryTTL, func(ctx context.Context) (AnyResult, error) {
+					res, err := NewResultForCurrentCall(ctx, String("shared"))
+					if err != nil {
+						return nil, err
+					}
+					return res.WithContentDigest(ctx, content)
+				})
+			}
+			sameContent := func(req *CallRequest) {
+				req.ResultCall.ExtraDigests = []call.ExtraDigest{{Digest: content, Label: call.ExtraDigestLabelContent}}
+			}
+			alias := func(ctx context.Context, fn expiryResolver) (AnyResult, error) {
+				return e.call(ctx, "alias", 3600, fn, sameContent)
+			}
+			never := func(context.Context) (AnyResult, error) { return nil, errors.New("the call ran") }
+
+			entry := e.must(shared(e.in("a"))).cacheSharedResult()
+			for _, at := range []int64{0, 1, 3599} {
+				e.at(at)
+				require.Same(t, entry, e.must(alias(e.in("a"), never)).cacheSharedResult())
+			}
+			made := e.must(e.call(e.in("a"), "over", 0, func(ctx context.Context) (AnyResult, error) {
+				_, err := alias(ctx, never)
+				return nil, err
+			}))
+			require.Equal(t, int64(3600), e.expiresAt(made))
+			require.Equal(t, entryTTL, e.expiresAt(Result[Typed]{shared: entry}))
+
+			e.at(3600)
+			_, err := alias(e.in("b"), never)
+			require.ErrorContains(t, err, "the call ran")
+			require.Same(t, entry, e.must(alias(e.in("b"), shared)).cacheSharedResult())
+			e.at(5399)
+			require.Same(t, entry, e.must(alias(e.in("c"), never)).cacheSharedResult())
+			require.Equal(t, entryTTL, e.expiresAt(Result[Typed]{shared: entry}))
+		})
+	}
+}
+
+// Nothing is kept of a hit on an entry that still attaches, but the caller learns all the
+// same that the call's key doesn't stand for the entry.
+func TestAnEntryThatStillAttachesIsNotNamedByACallThatItOutlives(t *testing.T) {
 	t.Parallel()
 	e := newExpiryTest(t)
 	content := digest.FromString("the content")
-	shared := func(ctx context.Context) (AnyResult, error) {
-		return e.call(ctx, "shared", 0, func(ctx context.Context) (AnyResult, error) {
-			res, err := NewResultForCurrentCall(ctx, String("shared"))
-			if err != nil {
-				return nil, err
-			}
-			return res.WithContentDigest(ctx, content)
-		})
+	entry := e.must(e.call(e.in("a"), "shared", 0, func(ctx context.Context) (AnyResult, error) {
+		res, err := NewResultForCurrentCall(ctx, String("shared"))
+		if err != nil {
+			return nil, err
+		}
+		return res.WithContentDigest(ctx, content)
+	})).cacheSharedResult()
+
+	entry.openAttachment(nil)
+	before := entry.loadPayloadState().lastUsedAtUnixNano
+	type answer struct {
+		res AnyResult
+		err error
 	}
-	alias := func(ctx context.Context, fn expiryResolver) (AnyResult, error) {
-		return e.call(ctx, "alias", 3600, fn, func(req *CallRequest) {
+	answered, report := make(chan answer, 1), NewCallReport()
+	go func() {
+		res, err := e.call(ContextWithCallReport(e.in("b"), report), "alias", 3600, func(context.Context) (AnyResult, error) {
+			return nil, errors.New("the call ran")
+		}, func(req *CallRequest) {
 			req.ResultCall.ExtraDigests = []call.ExtraDigest{{Digest: content, Label: call.ExtraDigestLabelContent}}
 		})
-	}
-	never := func(context.Context) (AnyResult, error) { return nil, errors.New("the call ran") }
-
-	entry := e.must(shared(e.in("a"))).cacheSharedResult()
-	for _, at := range []int64{0, 1, 3599} {
-		e.at(at)
-		require.Same(t, entry, e.must(alias(e.in("a"), never)).cacheSharedResult())
-	}
-	made := e.must(e.call(e.in("a"), "over", 0, func(ctx context.Context) (AnyResult, error) {
-		_, err := alias(ctx, never)
-		return nil, err
-	}))
-	require.Equal(t, int64(3600), e.expiresAt(made))
-	require.Zero(t, e.expiresAt(Result[Typed]{shared: entry}))
-
-	e.at(3600)
-	_, err := alias(e.in("b"), never)
-	require.ErrorContains(t, err, "the call ran")
-	require.Same(t, entry, e.must(alias(e.in("b"), shared)).cacheSharedResult())
-	e.at(7199)
-	require.Same(t, entry, e.must(alias(e.in("c"), never)).cacheSharedResult())
-	require.Zero(t, e.expiresAt(Result[Typed]{shared: entry}))
+		answered <- answer{res, err}
+	}()
+	require.Eventually(t, func() bool { return entry.loadPayloadState().lastUsedAtUnixNano != before }, 10*time.Second, time.Millisecond, "the call found the entry")
+	require.True(t, entry.endAttachment(nil))
+	got := <-answered
+	require.Same(t, entry, e.must(got.res, got.err).cacheSharedResult())
+	require.True(t, report.ReuseDeclined())
 }

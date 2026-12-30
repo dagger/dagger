@@ -709,6 +709,19 @@ func TestMergeAnswersWithTheLowestNumberedRunOfOneMerge(t *testing.T) {
 // the call from it either.
 func TestALookupOnlyHitSaysThatItWasFoundOnly(t *testing.T) {
 	t.Parallel()
+	for name, ttl := range map[string]int64{"for good": 0, "for a time": 73} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testLookupOnlyHit(t, ttl)
+		})
+	}
+}
+
+// testLookupOnlyHit is TestALookupOnlyHitSaysThatItWasFoundOnly for a declaration with
+// a TTL, or none, that is answered with one which has none.
+func testLookupOnlyHit(t *testing.T, ttl int64) {
+	t.Helper()
+	ttls := map[string]int64{"second": ttl}
 	a := landingTestEngine(t, "a")
 	declaration := digest.FromString("declared")
 	// declare declares command over no run, found by one digest whatever the
@@ -724,7 +737,7 @@ func TestALookupOnlyHitSaysThatItWasFoundOnly(t *testing.T) {
 		}
 		evidence := &CacheDecision{}
 		res, err := a.c.GetOrInitCall(currentEntryTestSession(a.ctx, a.c, session), session, a.srv,
-			&CallRequest{ResultCall: frame, CacheEvidence: evidence},
+			&CallRequest{ResultCall: frame, CacheEvidence: evidence, TTL: ttls[command]},
 			func(ctx context.Context) (AnyResult, error) {
 				res, err := NewResultForCall(String(command), frame)
 				if err != nil {

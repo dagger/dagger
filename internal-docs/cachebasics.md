@@ -356,7 +356,9 @@ other calls return as well:
 - the call is bound to the entry until the call expires (`dagql/cache_call_bindings.go`).
   The binding is a read record with no step to read again, saved with the entry. A
   lookup looks for it once the key finds no entry. It is by the key alone, so two calls
-  whose inputs are found to be equal later each keep what they returned;
+  whose inputs are found to be equal later each keep what they returned. Once it has
+  expired the call runs, even where another of its digests or its term would find it an
+  entry, which can be the same one (`lookupMatchForRequestLocked`);
 - the entry's retention edge lasts as long as the last of the calls that need it
   (`latestExpiryUnix`).
 
@@ -565,7 +567,11 @@ A TTL is its author's word on how long the result stands, so all but the last ro
 way to it. The key of a call that is keyed to its session already answers it nowhere
 else. So such a call is kept to its scope only for what that key doesn't name: the
 binding, a client's host, which an export in the session changes, or something with
-another answer for each call. An explicit
+another answer for each call. A field that says it reads its client's host itself, as
+`Host.directory` and `Workspace.file` do, has a key made for that, and its calls are
+not kept to their scope for it. One that has the client in its key and leaves the
+reading to the calls it makes (`WorldInherited`) is, as `Workspace.withConfigValue`,
+which edits what the config file on the host says. An explicit
 `+cache="session"` is no word on that: a function that has it and calls one with
 `+cache="never"` runs at every call.
 

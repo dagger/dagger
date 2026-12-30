@@ -647,7 +647,7 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	keys := readTermKeys(base, slot.plan.Digest, nonRev, inputs)
 	if slot.held {
 		for id := range r.termsByKey.All(keys[len(keys)-1]) {
-			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && slices.Equal(term.inputEqIDs, inputs) && term.nonRev == nonRev && term.returnsAs(rec.Return) {
+			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && term.standsFor(rec) {
 				c.renewReadTermLocked(term, rec, target)
 				return term, 0, nil
 			}
@@ -715,6 +715,12 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	}
 	c.noteSavedReadTermLocked(term.id)
 	return term, evicted, nil
+}
+
+// standsFor reports whether the record says what the term does, of its plan and target.
+func (t *ReadTerm) standsFor(rec ReadRecord) bool {
+	return slices.Equal(t.inputEqIDs[:t.nonRev], rec.NonRevInputEqIDs) &&
+		slices.Equal(t.inputEqIDs[t.nonRev:], rec.AnswerEqIDs) && t.returnsAs(rec.Return)
 }
 
 // returnsAs reports whether a call that the term answers is given its target as ret

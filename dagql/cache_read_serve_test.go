@@ -2198,8 +2198,9 @@ func TestTheRecordOfACallIsOfTheEntryItMade(t *testing.T) {
 		res, err := w.call(1, field, "t")
 		require.NoError(t, err)
 		w.c.egraphMu.RLock()
-		require.Len(t, w.c.captureOwnReadsLocked(res.cacheSharedResult().id, time.Now().Unix()), want, field)
+		reads := len(w.c.captureOwnReadsLocked(res.cacheSharedResult().id, time.Now().Unix()))
 		w.c.egraphMu.RUnlock()
+		require.Equal(t, want, reads, field)
 	}
 }
 

@@ -126,8 +126,9 @@ type lookupMatch struct {
 	// (CacheHitRouteRecipe/Digest/Structural).
 	route CacheHitRoute
 	// binding is the record that binds the call to hit, if one found it
-	// (bindCallLocked).
+	// (bindCallLocked), and unbound says that each that binds the call has expired.
 	binding *ReadTerm
+	unbound bool
 	// expired records what expiry dropped during the lookup (cache-evidence
 	// miss facts).
 	expired expirySeen
@@ -505,6 +506,34 @@ func (c *Cache) lookupMatchForCallLocked(
 	return match
 }
 
+// lookupMatchForRequestLocked looks a call up by its key over own names, and then as
+// lookupMatchForCallLocked does.
+//
+// Where the call was bound to an entry for a time that is over, only its keys find it
+// another. Its other digests and its term can find the same entry, or one as old, which
+// was good for longer than what the call was made from or than the call's TTL: the call
+// runs.
+func (c *Cache) lookupMatchForRequestLocked(
+	sessionID string,
+	frame *ResultCall,
+	requestKey digest.Digest,
+	ownKey digest.Digest,
+	requestSelf digest.Digest,
+	requestInputs []digest.Digest,
+	nowUnix int64,
+) lookupMatch {
+	own, byOwnKey := c.lookupMatchByOwnKeyLocked(sessionID, ownKey, nowUnix)
+	if byOwnKey {
+		return own
+	}
+	match := c.lookupMatchForCallLocked(sessionID, frame, requestKey, requestSelf, requestInputs, nowUnix)
+	if (own.unbound || match.unbound) && match.route != CacheHitRouteRecipe {
+		match.hit, match.route = nil, ""
+		match.expired.any = true
+	}
+	return match
+}
+
 // lostClassesLocked are the classes of the results that a lookup passed by for a
 // part that no source supplies (lostPartLocked). An entry that holds such a
 // result's value has no file of the part either, or it would have been a source,
@@ -565,19 +594,9 @@ func (c *Cache) lookupCacheForRequestLocked(
 	now := time.Now()
 	nowUnix := c.clockNow().Unix()
 	expiry.callAtUnix = candidateSharedResultExpiryUnix(nowUnix, req.TTL)
-	match, byOwnKey := c.lookupMatchByOwnKeyLocked(sessionID, ownKey, nowUnix)
-	if !byOwnKey {
-		match = c.lookupMatchForCallLocked(sessionID, req.ResultCall, requestKey, requestSelf, requestInputs, nowUnix)
-	}
+	match := c.lookupMatchForRequestLocked(sessionID, req.ResultCall, requestKey, ownKey, requestSelf, requestInputs, nowUnix)
 	c.traceLookupAttempt(ctx, requestKey.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
 	hitRes := match.hit
-	// A call with a TTL can be answered with the entry of another call, which stands
-	// for longer. The first answer is good for the TTL from now. Once an answer that the
-	// call had has expired, it runs.
-	outlived := hitRes != nil && match.binding == nil && mergeSharedResultExpiryUnix(hitRes.expiresAtUnix, expiry.callAtUnix) != hitRes.expiresAtUnix
-	if outlived && match.expired.any {
-		hitRes, outlived = nil, false
-	}
 	c.noteLookupLocked(req.CacheEvidence, sessionID, &match, hitRes, now)
 	if hitRes == nil {
 		c.traceLookupMissNoMatch(ctx, requestKey.String(), match.primaryLookupPossible, match.missingInputIndex)
@@ -611,9 +630,16 @@ func (c *Cache) lookupCacheForRequestLocked(
 		c.traceLookupHit(ctx, requestKey.String(), hitRes)
 		return retRes, true, hitExpiry{}, false, nil
 	}
+	// A call with a TTL can be answered with the entry of another call, which stands
+	// for longer. The first answer is good for the TTL from now.
+	//
+	// The call is bound to such an entry, as one that returned it is (bindCallLocked):
+	// the entry's expiry is every other call's too. The caller of one that nothing is
+	// kept of has the same time, and learns that the call's key doesn't name the entry.
+	expiry.bound = mergeSharedResultExpiryUnix(hitRes.expiresAtUnix, expiry.callAtUnix) != hitRes.expiresAtUnix
 	// A hit that only a digest that only finds results reaches answers the
 	// call and says nothing of what the call would have made, so it teaches
-	// no identity of it.
+	// no identity of it, and binds it to nothing.
 	foundOnly := match.route == CacheHitRouteDigest && c.foundOnlyLocked(hitRes, req.ResultCall, requestKey, nowUnix)
 	if ev := req.CacheEvidence; ev != nil {
 		ev.HitFoundOnly = foundOnly
@@ -622,19 +648,17 @@ func (c *Cache) lookupCacheForRequestLocked(
 	// entry still attaching: until it has attached, it can turn out to be over a
 	// mixed run, and what is taught of it stays.
 	unsettled := c.sessionTainted(sessionID) || hitRes.attachmentState() != resultAttachmentClean
-	// A call that the entry outlives is bound to it, as one that returned it is
-	// (bindCallLocked): the entry's expiry is every other call's too.
-	expiry.bound = outlived && !unsettled
-	teaches := !outlived && !unsettled && !foundOnly
+	keeps := !unsettled && !foundOnly
+	binds, teaches := keeps && expiry.bound, keeps && !expiry.bound
 	// A repeat hit usually finds its identity already taught: then there is nothing to
 	// write, and the hit is answered under the read lock too.
 	if teaches && unposted == "" && c.hitTeachesNothingLocked(hitRes, req, taughtKey, requestSelf, requestInputs, requestInputRefs) {
 		teaches = false
 	}
 	switch {
-	case readOnly && (expiry.bound || teaches):
+	case readOnly && (binds || teaches):
 		return nil, false, hitExpiry{}, true, nil
-	case expiry.bound:
+	case binds:
 		c.bindCallLocked(hitRes, expiry.callAtUnix, taughtKey, unposted)
 	case teaches:
 		// Teach this request identity onto the existing shared result so any raw ID we
@@ -1203,10 +1227,7 @@ func (c *Cache) resultIDForCall(ctx context.Context, sessionID string, frame *Re
 	read := c.readGraph(ctx, workLookup)
 	defer read.Unlock()
 	nowUnix := c.clockNow().Unix()
-	match, byOwnKey := c.lookupMatchByOwnKeyLocked(sessionID, term.ownKey, nowUnix)
-	if !byOwnKey {
-		match = c.lookupMatchForCallLocked(sessionID, frame, term.key, term.self, term.inputs, nowUnix)
-	}
+	match := c.lookupMatchForRequestLocked(sessionID, frame, term.key, term.ownKey, term.self, term.inputs, nowUnix)
 	if match.hit != nil {
 		return match.hit.id, nil
 	}
