@@ -16,6 +16,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/snapshots/config"
+	"github.com/dagger/dagger/internal/testutil/cachetest"
 )
 
 // losePart takes res's snapshot away, so that no source of res's value has it.
@@ -153,11 +154,15 @@ func TestCachePartFromAnotherRunStaysOutOfTheClass(t *testing.T) {
 	w.equate("x", "y", "z")
 	before := w.sel(u, "step")
 	aID := w.id(a)
-	cacheTestReleaseSession(t, w.c, other)
+	// The evaluation of a's step ends its operation on the session after it
+	// answers Evaluate, and a release that finds an operation active leaves the
+	// session's cleanup to it. So wait for the cleanup, or the session may still
+	// hold a when only the keeps are to.
+	cachetest.ReleaseSessionAndWait(t, other, w.c, "other")
 	_, removed, err := w.c.removePersistedEdge(w.ctx, aID)
 	require.NoError(t, err)
 	require.True(t, removed)
-	require.NotNil(t, w.c.resultsByID[aID], "those that took its run keep it")
+	require.True(t, w.cached(aID), "those that took its run keep it")
 	// A restart restores neither keep, and nothing else holds the entry.
 	w.c.egraphMu.Lock()
 	queue, err := w.c.dropRowHoldsLocked(w.ctx, u.cacheSharedResult(), nil)
@@ -168,7 +173,7 @@ func TestCachePartFromAnotherRunStaysOutOfTheClass(t *testing.T) {
 	w.c.egraphMu.Unlock()
 	require.NoError(t, err)
 	require.NoError(t, runOnReleaseFuncs(w.ctx, releases))
-	require.Nil(t, w.c.resultsByID[aID], "the entry that ran is gone")
+	require.False(t, w.cached(aID), "the entry that ran is gone")
 
 	require.Equal(t, "run-2", w.evaluate(u))
 	// v, of u's V, isn't lent what u took.
