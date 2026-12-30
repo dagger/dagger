@@ -941,6 +941,8 @@ type MyCi {
 
 [Export the reports](../../using/checking.mdx#export-reports) with `dagger check --export-reports`.
 
+If a tool can also fix what it reports, add the [changeset](../../using/generating.mdx) with `withChanges`. `dagger check -y` applies it.
+
 Dagger caches a command run with `expect: ReturnType.ANY` even when it fails. The check runs the command again when its inputs change. A command that reads an external system needs an input that changes with it, such as an environment variable.
 
 ### Generators {#generators}

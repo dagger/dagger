@@ -169,13 +169,14 @@ func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, chec
 	return finishChecks(ctx, dag, results)
 }
 
-// finishChecks exports the reports of the checks that ran, if asked to, and
-// fails if a check or an export did.
+// finishChecks exports the reports of the checks that ran and applies their
+// changes, if asked to, and fails if a check or one of these steps did.
 func finishChecks(ctx context.Context, dag *dagger.Client, results []artifactValueResult) error {
 	err := artifactResultErrors(results)
 	if checksReports != "" {
 		err = errors.Join(err, exportCheckReports(ctx, dag, results, checksReports))
 	}
+	err = errors.Join(err, applyCheckChanges(ctx, dag, results, autoApply))
 	if err != nil {
 		return idtui.ExitError{OriginalCode: 1, Original: err}
 	}
@@ -199,6 +200,39 @@ func exportCheckReports(ctx context.Context, dag *dagger.Client, results []artif
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// applyCheckChanges applies the changes that would fix the checks, all or none,
+// or says that there are some.
+func applyCheckChanges(ctx context.Context, dag *dagger.Client, results []artifactValueResult, apply bool) error {
+	results = slices.DeleteFunc(slices.Clone(results), func(result artifactValueResult) bool { return result.Changes == "" })
+	if len(results) == 0 {
+		return nil
+	}
+	stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
+	defer stdio.Close()
+	if !apply {
+		fmt.Fprintln(stdio.Stderr, "Some checks gave changes that would fix them: pass -y/--auto-apply to apply them.")
+		return nil
+	}
+	changes := make([]*core.Changeset, 0, len(results))
+	for _, result := range results {
+		changes = append(changes, core.Ref[*core.Changeset](core.NewQuery(dag), result.Changes))
+	}
+	changes, err := workspaceRootChanges(ctx, dag, results, changes)
+	if err != nil {
+		return err
+	}
+	merged := core.NewQuery(dag).Changeset().WithChangesets(changes, core.ChangesetWithChangesetsOpts{OnConflict: core.ChangesetsMergeConflictFailEarly})
+	ws := core.NewQuery(dag).CurrentWorkspace()
+	applied, err := handleWorkspaceResponseWithDisposition(ctx, dag, ws, ws.WithChanges(merged), changesetDispositionApply, nil)
+	if err != nil {
+		return fmt.Errorf("apply the changes of the checks: %w", err)
+	}
+	if applied {
+		fmt.Fprintln(stdio.Stderr, "Applied the changes of the checks: run them again to verify.")
+	}
+	return nil
 }
 
 func validateParallel(n int) error {

@@ -1665,6 +1665,38 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 		}
 	})
 
+	t.Run("apply", func(ctx context.Context, t *testctx.T) {
+		// A generator's staleness check gives the changes of the generator.
+		base := base.
+			WithNewFile("dagger.toml", "[modules.probe]\nsource = \"./probe\"\n\n[modules.gen]\nsource = \"./gen\"\n").
+			WithNewFile("gen/dagger-module.toml", "name = \"gen\"\n").
+			WithNewFile("gen/dang.toml", "dang = \"2.5\"\n\n[imports.Dagger]\ndagger = \"v1.0.1\"\n").
+			WithNewFile("gen/main.dang", `type Gen {
+ pub code: Changeset! @generate { directory.withNewFile("generated.txt", "new").changes(directory) }
+}
+`).
+			WithNewFile("sub/keep", "")
+		for dir, args := range map[string][]string{
+			".":   {"check", "--auto-apply"},
+			"sub": {"check", "-y"},
+		} {
+			ran := base.WithWorkdir(dir).With(daggerExecFail(args...))
+			for path, content := range map[string]string{"report.txt": "fixed", "generated.txt": "new"} {
+				actual, err := ran.File(path).Contents(ctx)
+				require.NoError(t, err, "%v in %s", args, dir)
+				require.Equal(t, content, actual)
+			}
+		}
+
+		skipped := base.With(daggerExecFail("check", "--progress=report"))
+		out, err := skipped.CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "pass -y/--auto-apply to apply them")
+		exists, err := skipped.Exists(ctx, "report.txt")
+		require.NoError(t, err)
+		require.False(t, exists)
+	})
+
 	t.Run("older module", func(ctx context.Context, t *testctx.T) {
 		out, err := module("v1.0.0").With(daggerExecFail("check", "--progress=report")).CombinedOutput(ctx)
 		require.NoError(t, err)

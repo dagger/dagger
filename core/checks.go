@@ -101,6 +101,7 @@ func (c *Check) Run(ctx context.Context) (*Check, error) {
 				// Stale: running the generator is what fixes this check. Not
 				// when the generator itself failed, which it would just repeat.
 				c.Stale = true
+				c.Changes = dagql.NonNull(changes)
 				c.StalePatch = summarizePatch(ctx, srv, changes, stalePatchLimits)
 				failure = fmt.Errorf("generated files are not up to date")
 			}

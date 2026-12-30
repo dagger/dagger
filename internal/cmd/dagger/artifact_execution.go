@@ -37,6 +37,8 @@ type artifactValueResult struct {
 	Error *artifactExecutionError
 	// Report is the directory a check gave as its report, if any.
 	Report core.ID
+	// Changes is the changeset that would fix a check, if it gave one.
+	Changes core.ID
 }
 
 type artifactExecutionItem struct {
@@ -308,7 +310,7 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 	if retain {
 		selection += " { id"
 		if typeName == "Check" {
-			selection += " pass report { id } error { message values { name value } }"
+			selection += " pass report { id } changes { id } error { message values { name value } }"
 		}
 		selection += " }"
 	} else if returnType.Kind == introspection.TypeKindObject || returnType.Kind == introspection.TypeKindInterface || returnType.Kind == introspection.TypeKindUnion {
@@ -323,10 +325,11 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 	var completed struct {
 		Node struct {
 			Sync struct {
-				ID     core.ID
-				Pass   bool
-				Report *struct{ ID core.ID }
-				Error  *artifactExecutionError
+				ID      core.ID
+				Pass    bool
+				Report  *struct{ ID core.ID }
+				Changes *struct{ ID core.ID }
+				Error   *artifactExecutionError
 			}
 		}
 	}
@@ -342,6 +345,9 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 	}
 	if completed.Node.Sync.Report != nil {
 		result.Report = completed.Node.Sync.Report.ID
+	}
+	if completed.Node.Sync.Changes != nil {
+		result.Changes = completed.Node.Sync.Changes.ID
 	}
 	if typeName == "Check" && !completed.Node.Sync.Pass {
 		result.Error = completed.Node.Sync.Error

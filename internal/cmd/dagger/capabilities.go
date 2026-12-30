@@ -365,6 +365,7 @@ func init() {
 	}
 
 	for _, cmd := range []*cobra.Command{
+		checksCmd,
 		generateCmd,
 		apiCallCmd.Command(),
 		callModCmd.Command(),

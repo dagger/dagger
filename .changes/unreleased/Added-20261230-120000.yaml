@@ -2,7 +2,7 @@ kind: Added
 body: |
   A check can return a `CheckResult`, which carries reports whether the check passes or fails, and `dagger check --export-reports=DIR` saves them
 
-  `checkResult(exitCode, message)` creates one, `withReport` adds a named directory such as JUnit XML or coverage, and `withChanges` keeps changes that would fix the check. A check that returns `Void` works as before.
+  `checkResult(exitCode, message)` creates one, `withReport` adds a named directory such as JUnit XML or coverage, and `withChanges` keeps changes that would fix the check. `dagger check -y` applies these changes, and those of the staleness checks. A check that returns `Void` works as before.
 time: 2026-12-30T12:00:00.000000000Z
 custom:
     Author: Neirda24
