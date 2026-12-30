@@ -150,6 +150,11 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 			}
 			return selInt(ctx, remote, Selector{Field: "head"})
 		}),
+		// reads something that nothing compares
+		function("unchecked", func(ctx context.Context) (int, error) {
+			MarkUnverifiableRead(ctx)
+			return selInt(ctx, remote, Selector{Field: "head"})
+		}),
 		// has what another function found, and reads nothing of the remote itself
 		functionOf("nextVersion", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			var n Int
@@ -253,6 +258,41 @@ func TestACallAnsweredByItsOwnRecordHasTheEntryItReturned(t *testing.T) {
 	mergeTestExpire(w.c, made)
 	require.Equal(t, other, entryOf("g", 2), "the first commit's entry isn't needed")
 	require.EqualValues(t, 1, w.fns.Load())
+}
+
+// A call whose key doesn't say all that it read says to the remote cache that its record can
+// answer a later call: when it ran, when its record answered it, and when it returned another
+// call's entry, whose record its span has. A call that the session's own answer was given to
+// says nothing, and neither does one with no record.
+func TestACallSaysThatItsRecordCanAnswerALaterOne(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(1)
+	decided := func(session, field string) *CacheDecision {
+		t.Helper()
+		w.evidence = NewCacheDecision()
+		report := NewCallReport()
+		w.valueIn(ContextWithCallReport(w.session(session, false), report), 1, field, "t")
+		require.True(t, report.ReuseDeclined())
+		return w.evidence
+	}
+	ran := decided("a", "version")
+	require.Equal(t, CacheOutcomeExecuted, ran.Outcome)
+	require.True(t, ran.ReuseRecorded)
+	require.Empty(t, ran.CallReads, "the entry carries the record")
+
+	inSession := decided("a", "version")
+	require.Equal(t, CacheHitRouteScope, inSession.HitRoute)
+	require.False(t, inSession.ReuseRecorded)
+
+	answered := decided("b", "version")
+	require.Equal(t, CacheHitRouteReadRecord, answered.HitRoute)
+	require.True(t, answered.ReuseRecorded)
+	require.Empty(t, answered.CallReads)
+
+	unrecorded := decided("a", "unchecked")
+	require.NotEmpty(t, unrecorded.ReadUnrecorded)
+	require.False(t, unrecorded.ReuseRecorded)
 }
 
 // A read that was made after another came back is made again after it, and not at all

@@ -4753,6 +4753,9 @@ type ongoingCall struct {
 	// returned the entry of another call: it travels with the call
 	// (CacheDecision.CallReads). Set with readUnrecorded.
 	readReport *callReadReport
+	// bindingReport is what binds the call to the entry it returned (bindCallLocked), which
+	// it reports if it has no record of what it read.
+	bindingReport *callReadReport
 	// readServed is the record that answered the call before its callback
 	// ran, when one did (serveFromReads), and readHit is whether one did.
 	// Set in the run, so read after the call completes.
@@ -10190,7 +10193,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		}
 	}
 	if oc.bound {
-		c.bindCallLocked(oc.res, oc.expiresAtUnix, requestDigest, requestOwn)
+		binding := c.bindCallLocked(oc.res, oc.expiresAtUnix, requestDigest, requestOwn)
+		oc.bindingReport = c.bindingReportLocked(binding, requestDigest, oc.res, nowUnix)
 	}
 	if indexErr == nil && req.ResultCall.SessionBound() {
 		// In the hold that has the key find the result, so that every call it

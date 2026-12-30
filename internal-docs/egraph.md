@@ -1144,6 +1144,16 @@ ones).
   (`dagger.io/cache.read_omitted_bytes`). The remote cache keeps the record
   with the call it keeps, and sends it with the call
   (`TransferredCall.Reads`). A call whose record is its entry's own reports none.
+- A call that is answered with another call's entry for a time, and has no record of
+  what it read, reports what binds it to the entry
+  (`dagql/cache_call_bindings.go`) in the same attribute. An engine that merges
+  the entry answers the call with it until the same time.
+- A call whose key doesn't say all that its result was made of reports
+  `dagger.io/cache.reuse_declined`, so the remote cache keeps nothing of the
+  call by its key. If a later call can be answered with the entry by its
+  record, the span also reports `dagger.io/cache.reuse_recorded`
+  (`CacheDecision.ReuseRecorded`). The remote cache then keeps the record that
+  the span has, and still nothing of the request.
 - Bundle version 16 (`ValueBundleVersion`) is the first that carries these.
   An engine merges only its own version.
 

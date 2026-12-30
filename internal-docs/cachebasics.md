@@ -352,7 +352,8 @@ the directory has none. The expiry is then the call's own, and not the entry's, 
 other calls return as well:
 
 - publication doesn't teach the entry the call's key, since the graph keeps no time
-  for a key. The remote cache is told that the call declined reuse;
+  for a key. The remote cache is told that the call declined reuse, and is given the
+  binding below, which has a time;
 - the call is bound to the entry until the call expires (`dagql/cache_call_bindings.go`).
   The binding is a read record with no step to read again, saved with the entry. A
   lookup looks for it once the key finds no entry. It is by the key alone, so two calls

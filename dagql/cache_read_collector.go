@@ -2352,8 +2352,12 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 // session only one has a span, and it may be the one that joined. It reads what
 // the run set before it woke its waiters.
 func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
-	if oc.readReport != nil {
-		ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*oc.readReport)
+	if recorded := oc.readCollector != nil && oc.readUnrecorded == (readUnrecorded{}); recorded {
+		c.noteReadReport(ev, oc.readReport)
+		ev.ReuseRecorded = (oc.scoped || oc.bound) && ev.CallReadsOmittedBytes == 0
+	} else {
+		c.noteReadReport(ev, oc.bindingReport)
+		ev.ReuseRecorded = ev.CallReads != ""
 	}
 	if oc.readHit {
 		// The call was answered by a record of another commit's, and nothing
@@ -2362,6 +2366,14 @@ func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
 		ev.Outcome = CacheOutcomeHit
 		ev.HitRoute = CacheHitRouteReadRecord
 		ev.setHitOrigin(oc.readServed.origin)
+	}
+}
+
+// noteReadReport says on ev the record that the call reports with the entry it returned,
+// if it has one.
+func (c *Cache) noteReadReport(ev *CacheDecision, report *callReadReport) {
+	if report != nil {
+		ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*report)
 	}
 }
 

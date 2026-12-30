@@ -52,20 +52,35 @@ func bindingBase(key digest.Digest) digest.Digest {
 
 // bindCallLocked has the calls with one of the keys be answered with res until
 // expiresAtUnix. An empty key is none. A binding that can't be kept is left out with a
-// log: the next call runs. Requires egraphMu for writing.
-func (c *Cache) bindCallLocked(res *sharedResult, expiresAtUnix int64, keys ...digest.Digest) {
+// log: the next call runs. It returns the binding of the first key that has one, or nil.
+// Requires egraphMu for writing.
+func (c *Cache) bindCallLocked(res *sharedResult, expiresAtUnix int64, keys ...digest.Digest) (bound *ReadTerm) {
 	for _, key := range keys {
 		if key == "" {
 			continue
 		}
-		if _, _, err := c.indexReadRecordLocked(ReadRecord{
+		term, _, err := c.indexReadRecordLocked(ReadRecord{
 			BaseSelfDigest: bindingBase(key),
 			Plan:           bindingPlan(),
 			ExpiresAtUnix:  expiresAtUnix,
-		}, res, time.Now().UnixNano()); err != nil {
+		}, res, time.Now().UnixNano())
+		if err != nil {
 			slog.Warn("a call is not bound to the entry it returned", "entry", res.id, "err", err)
 		}
+		bound = cmp.Or(bound, term)
 	}
+	return bound
+}
+
+// bindingReportLocked is the binding of the call with the key request to res, or nil for
+// none, as the call reports it: the remote cache keeps it on the entry, as it does the
+// record of what a call read, and an engine that gets the entry answers the call with it
+// until the same time. Requires egraphMu.
+func (c *Cache) bindingReportLocked(binding *ReadTerm, request digest.Digest, res *sharedResult, nowUnix int64) *callReadReport {
+	if binding == nil {
+		return nil
+	}
+	return &callReadReport{read: c.captureReadTermLocked(binding, nowUnix), request: request, entry: res.loadResultCall()}
 }
 
 // takeBindingLocked has the match return the entry that the calls with the key are

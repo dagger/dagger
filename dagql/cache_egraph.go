@@ -608,7 +608,11 @@ func (c *Cache) lookupCacheForRequestLocked(
 		match.binding.slot.touch(now.UnixNano())
 		touchSharedResultLastUsed(hitRes, now.UnixNano())
 		c.traceLookupHit(ctx, requestKey.String(), hitRes)
-		return Result[Typed]{shared: hitRes, hitCache: true}, true, hitExpiry{callAtUnix: match.binding.expiresAtUnix, bound: true}, false, nil
+		expiry = hitExpiry{callAtUnix: match.binding.expiresAtUnix, bound: true}
+		if req.CacheEvidence != nil {
+			expiry.report = c.bindingReportLocked(match.binding, requestKey, hitRes, nowUnix)
+		}
+		return Result[Typed]{shared: hitRes, hitCache: true}, true, expiry, false, nil
 	}
 
 	// A digest finds an entry only if a call with that key was answered with it,
@@ -659,7 +663,10 @@ func (c *Cache) lookupCacheForRequestLocked(
 	case readOnly && (binds || teaches):
 		return nil, false, hitExpiry{}, true, nil
 	case binds:
-		c.bindCallLocked(hitRes, expiry.callAtUnix, taughtKey, unposted)
+		binding := c.bindCallLocked(hitRes, expiry.callAtUnix, taughtKey, unposted)
+		if req.CacheEvidence != nil {
+			expiry.report = c.bindingReportLocked(binding, requestKey, hitRes, nowUnix)
+		}
 	case teaches:
 		// Teach this request identity onto the existing shared result so any raw ID we
 		// hand back is itself resolvable by the cache later.
@@ -771,8 +778,10 @@ type hitExpiry struct {
 	// binding that found the entry expires, or a TTL from now for a call that has
 	// one (0: never).
 	callAtUnix int64
-	// bound is whether a binding found the entry (bindCallLocked).
-	bound bool
+	// bound is whether a binding found the entry (bindCallLocked), and report that
+	// binding, for the call's evidence.
+	bound  bool
+	report *callReadReport
 }
 
 // claimedHit is a cache hit chosen for one session whose ownership of the hit
@@ -986,6 +995,10 @@ func (c *Cache) finishHit(
 	}
 	if cr != nil {
 		cr.bound, cr.expiresAtUnix = hit.expiry.bound, hit.expiresAtUnix
+	}
+	if ev != nil && hit.expiry.report != nil && !ev.ReuseRecorded {
+		c.noteReadReport(ev, hit.expiry.report)
+		ev.ReuseRecorded = ev.CallReads != ""
 	}
 	return loadedHit, true, nil
 }

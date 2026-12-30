@@ -10,6 +10,7 @@ import (
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
@@ -482,4 +483,60 @@ func TestAnEntryThatStillAttachesIsNotNamedByACallThatItOutlives(t *testing.T) {
 	got := <-answered
 	require.Same(t, entry, e.must(got.res, got.err).cacheSharedResult())
 	require.True(t, report.ReuseDeclined())
+}
+
+// A call that is answered with another call's entry for a time says so to the remote cache:
+// its span has the record that binds it, whether it was given the entry by its own run, by
+// a lookup, or by the binding. An engine that gets the entry with the record answers the
+// call for as long, and its entry is as good as it was.
+func TestABindingIsReportedAndAnswersTheCallOnAnotherEngine(t *testing.T) {
+	t.Parallel()
+	a, b := newExpiryTest(t), newExpiryTest(t)
+	content := digest.FromString("the content")
+	entry := a.must(a.call(a.in("a"), "shared", 0, func(ctx context.Context) (AnyResult, error) {
+		res, err := NewResultForCurrentCall(ctx, String("shared"))
+		if err != nil {
+			return nil, err
+		}
+		return res.WithContentDigest(ctx, content)
+	}))
+	never := func(context.Context) (AnyResult, error) { return nil, errors.New("the call ran") }
+
+	reported := func(session, field string, fn expiryResolver, edit ...func(*CallRequest)) TransferredRead {
+		t.Helper()
+		ev, report := NewCacheDecision(), NewCallReport()
+		res := a.must(a.call(ContextWithCallReport(a.in(session), report), field, 3600, fn, append(edit, func(req *CallRequest) { req.CacheEvidence = ev })...))
+		require.Same(t, entry.cacheSharedResult(), res.cacheSharedResult())
+		require.True(t, report.ReuseDeclined(), "nothing is kept of the call by its key")
+		require.True(t, ev.ReuseRecorded)
+		read, err := protocol.DecodeCallReads(ev.CallReads)
+		require.NoError(t, err)
+		require.Equal(t, bindingPlan().Digest, read.Plan)
+		require.Equal(t, int64(expiryTestStart+3600), read.ExpiresAtUnix)
+		return read
+	}
+	returned := reported("a", "returned", func(context.Context) (AnyResult, error) { return entry, nil })
+	require.Equal(t, returned, reported("b", "returned", never), "found by its binding")
+	found := reported("a", "found", never, func(req *CallRequest) {
+		req.ResultCall.ExtraDigests = []call.ExtraDigest{{Digest: content, Label: call.ExtraDigestLabelContent}}
+	})
+	require.NotEqual(t, returned.Base, found.Base)
+
+	bundle := exportTestBundle(t, a.in("a"), a.c, entry)
+	require.Len(t, bundle.Rows, 1)
+	require.Empty(t, bundle.Rows[0].Reads, "the entry doesn't carry them")
+	bundle.Rows[0].ReturnedReads = []TransferredRead{returned, found}
+	reply, err := b.c.MergeValues(b.in("a"), cloudCacheID, bundle)
+	require.NoError(t, err)
+	require.Len(t, reply.Imported(), 1)
+
+	b.at(3599)
+	for _, field := range []string{"returned", "found"} {
+		res := b.must(b.call(b.in("b"), field, 3600, never))
+		require.Equal(t, reply.Imported()[0].ResultID, uint64(res.cacheSharedResult().id))
+		require.Zero(t, b.expiresAt(res))
+	}
+	b.at(3600)
+	_, err = b.call(b.in("c"), "returned", 3600, never)
+	require.ErrorContains(t, err, "the call ran")
 }

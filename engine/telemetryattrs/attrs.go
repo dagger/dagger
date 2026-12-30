@@ -979,7 +979,8 @@ const (
 	CacheReadUnrecordedCallAttr = "dagger.io/cache.read.unrecorded_call"
 
 	// CallReadsAttr (calls of module functions that returned the entry of
-	// another call, absent otherwise) is the record of what the function read
+	// another call, and calls that are answered with one for a time, absent
+	// otherwise) is the record of what the function read
 	// that the call made or was answered by, for the remote cache to send
 	// with the call it keeps to an engine that runs the function at another
 	// commit: a JSON record (dagql.TransferredRead) that
@@ -1155,6 +1156,17 @@ const (
 	// content digest to the result, and must learn the result only under its
 	// own recipe (dag.output).
 	CacheReuseDeclinedAttr = "dagger.io/cache.reuse_declined"
+
+	// CacheReuseRecordedAttr ("true", absent otherwise) rides beside
+	// CacheReuseDeclinedAttr on a call whose result can answer a later call all
+	// the same, though not by the call's key: the result was made of more than
+	// the key says, such as where a Git ref was, or the call stands for a
+	// shorter time than the entry it returned. The record that says when it can
+	// is in the entry's own, or on the span as CallReadsAttr. A reader that keeps
+	// entries for later calls keeps this one with its record, and still nothing of
+	// the request. One that doesn't know the attribute keeps nothing, as for any
+	// call that declined reuse.
+	CacheReuseRecordedAttr = "dagger.io/cache.reuse_recorded"
 
 	// CacheResultIDAttr is the decimal-string engine-local result number of
 	// the call's cache-backed result, stamped for any stamped outcome that

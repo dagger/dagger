@@ -112,7 +112,8 @@ type CacheDecision struct {
 
 	// CallReads is, for a call of a module function that returned the entry of
 	// another call, the record of what the function read that the call made or
-	// was answered by, encoded as dagger.io/cache.call.reads carries it
+	// was answered by, or for a call that has none what binds it to the entry for
+	// a time (bindCallLocked), encoded as dagger.io/cache.call.reads carries it
 	// (encodeCallReads), for the remote cache to send with the entry. When the
 	// record is larger than the attribute may be it is left out, and
 	// CallReadsOmittedBytes says what it compressed to. A caller that joined
@@ -120,6 +121,12 @@ type CacheDecision struct {
 	// in a session only one has a span, and it may be the one that joined.
 	CallReads             string
 	CallReadsOmittedBytes int
+
+	// ReuseRecorded is, for a call whose key doesn't say all that its result was made of,
+	// or that stands for a shorter time than the entry it returned (CallReport.ReuseDeclined),
+	// whether a later call can be answered with the entry all the same: by the record that
+	// the entry carries, or that CallReads is. Stamped as dagger.io/cache.reuse_recorded.
+	ReuseRecorded bool
 
 	// LookupAtUnixNano is the time the lookup chose its candidates, under
 	// egraphMu; 0 when no lookup ran.
