@@ -382,8 +382,6 @@ func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan
 		if !step.Frontier {
 			continue
 		}
-		// what the plan compares is matched from here on
-		tainted[i] = false
 		answer := noted
 		if answer == "" {
 			var err error
@@ -410,10 +408,13 @@ func (r *planReplay) plan(ctx context.Context, rc *ReadCollector, plan *ReadPlan
 // takes is whether the step takes what the commit changes. It returns whether
 // the result does: a field of a handle that the implementation fixes returns
 // one that carries nothing of it, and a field that is a handle to the commit
-// the function runs at (ReadMetadata.AmbientHandle) returns one that does. It
-// returns the answer the call reported when its field changes what the client
-// is served (ReadMetadata.ClientEffect), which the plan compares in place of
-// the result.
+// the function runs at (ReadMetadata.AmbientHandle) returns one that does. A result
+// that the plan compares carries nothing of it either, as it is matched from there on.
+//
+// It returns an answer where the plan compares something else than the whole of the
+// result: what the call reported that it did, for a field that changes what the client
+// is served (ReadMetadata.ClientEffect), or the part of the result that the field
+// says (ReadMetadata.ReadAnswer), which carries the commit still.
 func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResult, takes bool) (_ AnyResult, _ bool, _ string, rerr error) {
 	object, sel, err := r.selection(ctx, step, results)
 	if err != nil {
@@ -453,40 +454,41 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 			}
 		}()
 	}
-	compared := observes || meta.PlanHook != nil && step.Frontier
-	if meta.readsCovered() || compared {
-		// What the field reads of the commit from outside its inputs is what
-		// it declares, which the plan holds as its step. It leaves no mark,
-		// as the call of it that was recorded left none (recordRead covers
-		// the same fields). What it reads that no declaration covers, as the
-		// host's workspace is, is a mark of the plan's step all the same. A step that
-		// makes a read of the world or a module's function again covers what the
-		// workspace's lock pins there, as it did when it was recorded.
-		var covers uint32
-		if meta.readsCovered() {
-			covers |= readMarkAmbientRevision
-		}
-		if compared {
-			covers |= readMarkWorkspaceLock
-		}
-		st := readStateFrom(ctx)
-		caller, covered := st.marks, &readMarks{}
-		st.marks = covered
-		ctx = withReadState(ctx, st)
-		res, err := object.Select(ctx, srv, sel)
-		caller.add(covered.load().without(covers))
-		var noted string
-		if meta.ClientEffect && err == nil {
-			// The call did what the plan compares, which only its resolver
-			// can say: one that said nothing cannot be compared.
-			if noted = covered.answer(); noted == "" {
-				err = errors.New("the call that changes what the client is served reported no answer")
-			}
-		}
-		return res, takes && !meta.StaticImplementationField, noted, err
+	// What the field reads of the commit from outside its inputs is what it
+	// declares, which the plan holds as its step. It leaves no mark, as the call of
+	// it that was recorded left none (recordRead covers the same fields). What it
+	// reads that no declaration covers is a mark of the plan's step all the same. A
+	// step that makes a read of the world or a module's function again covers what the
+	// workspace's lock pins there, as it did when it was recorded.
+	var covers uint32
+	if meta.readsCovered() {
+		covers |= readMarkAmbientRevision
 	}
-	res, err := object.Select(ctx, srv, sel)
-	return res, takes && !meta.StaticImplementationField, "", err
+	if observes || meta.PlanHook != nil && step.Frontier {
+		covers |= readMarkWorkspaceLock
+	}
+	st := readStateFrom(ctx)
+	caller, own := st.marks, &readMarks{}
+	st.marks = own
+	res, err := object.Select(withReadState(ctx, st), srv, sel)
+	caller.add(own.load().without(covers))
+	switch {
+	case err != nil:
+		return nil, false, "", err
+	case meta.ClientEffect:
+		// The call did what the plan compares, which only its resolver can say:
+		// one that said nothing cannot be compared.
+		answer := own.answer()
+		if answer == "" {
+			err = errors.New("the call that changes what the client is served reported no answer")
+		}
+		return res, false, answer, err
+	case step.Frontier:
+		answer, part := meta.readAnswer(res)
+		return res, part, answer, nil
+	default:
+		return res, takes && !meta.StaticImplementationField, "", nil
+	}
 }
 
 // selection is the object that a step's call is made on, and the selector of the call.

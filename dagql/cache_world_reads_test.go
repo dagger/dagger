@@ -307,6 +307,7 @@ func TestARunLeavesOutReadsThatSayNothingOfItsResult(t *testing.T) {
 			return s.sel(WithRepeatableReads(ctx), "hostFile")
 		}, readExternal | readHost},
 		{"a live one", func(ctx context.Context) error { return s.sel(WithRepeatableReads(ctx), "time") }, readExternal | readPerCall},
+		{"a live one for the key of a call", func(ctx context.Context) error { return s.sel(WithKeyedReads(ctx), "time") }, readExternal},
 		{"a read beside what is left out", func(ctx context.Context) error {
 			return errors.Join(without(field("time"))(ctx), s.sel(ctx, "branch"))
 		}, readExternal},

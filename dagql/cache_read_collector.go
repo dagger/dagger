@@ -1521,7 +1521,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	derives := !identity && !readsCommit && !pinOnly && rc.takesPlanLocked(req)
 	// A handle to the commit is made again where the function's client is bound, and reads
 	// nothing else again.
-	again := module || effect || observes || (meta.AmbientHandle && cr.told&^(readBinding|readLock) == 0)
+	again := module || effect || observes || (meta.AmbientHandle && cr.told&^(readBinding|readLock) == 0) ||
+		(direct && meta.ReadsOwner && takesTainted)
 	kept := readsCommit || derives
 	var (
 		step  ReadStep
@@ -1584,7 +1585,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// other value is a literal there.
 		rc.reach(shared)
 		return false
-	case (req.DoNotCache && !effect) || (sessionBound && (module || (!meta.AmbientHandle && !effect && !meta.Repeatable))):
+	case (req.DoNotCache && !effect) || (sessionBound && (module || (!meta.AmbientHandle && !effect && !meta.Repeatable && !meta.ReadsOwner))):
 		// A handle to the commit that is keyed to its session still is a step:
 		// a plan makes the call again at the other commit, in the session it
 		// is called in. A module function is not made again by a plan, but
@@ -1653,7 +1654,9 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		}
 		step.Frontier = true
 	case !handle && !derives:
-		if answer, err = c.readAnswer(ctx, res); err != nil {
+		if part, ok := meta.readAnswer(res); ok {
+			answer, handle = part, hasEntry
+		} else if answer, err = c.readAnswer(ctx, res); err != nil {
 			rc.pin(ReadUnrecordedUnkeepableAnswer, fmt.Sprintf("the answer of a read cannot be kept: %v", err), readCallName(req))
 			return false
 		}

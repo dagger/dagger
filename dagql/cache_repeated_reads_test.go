@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -23,9 +24,13 @@ type remoteWorld struct {
 	head atomic.Int32
 	down atomic.Bool
 	url  string // of the remote, to the functions that look it up by one
+	// edits is what the checkout of the remote has besides its head, and status what the
+	// owner of a commit has beside it
+	edits, status atomic.Int32
 
 	repos, heads, fetches       atomic.Int32
 	trees, replayTrees          atomic.Int32
+	statuses, replayStatuses    atomic.Int32
 	replayHeads, replayFetches  atomic.Int32
 	clientsOpened, clientsEnded atomic.Int32
 }
@@ -162,6 +167,31 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		NodeFunc("fetch", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (Int, error) {
 			return readRemote(ctx, &w.fetches, &w.replayFetches, func() int { return int(args.N) * 10 })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// what the owner of the receiver has, which its key says nothing of
+		NodeFunc("status", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return readRemote(ctx, &w.statuses, &w.replayStatuses, func() int { return int(w.status.Load()) })
+		}).WithInput(PerClientInput).World(WorldExternal).ReadsOwner(),
+		// the head as a checkout has it, with its edits: a plan compares the head alone
+		NodeFunc("checkedOut", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Nullable[Result[*cacheTestObject]], error) {
+			head := int(w.head.Load())
+			if head == 0 {
+				return Null[Result[*cacheTestObject]](), nil
+			}
+			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: head*100 + int(w.edits.Load())})
+			return NonNull(res), err
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable().ReadAnswer(func(val Typed) (string, bool) {
+			obj, ok := UnwrapAs[*cacheTestObject](val)
+			if !ok {
+				return "", false
+			}
+			return strconv.Itoa(obj.Value / 100), true
+		}),
+		NodeFunc("name", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return NewInt(self.Self().Value / 100), nil
+		}),
+		NodeFunc("dirt", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return NewInt(self.Self().Value % 100), nil
+		}),
 		NodeFunc("headOf", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ URL string }) (Int, error) {
 			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
@@ -267,6 +297,18 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 				return n, err
 			}
 			return selInt(ctx, remote, Selector{Field: "head"})
+		}),
+		// reads what the owner of its commit has
+		functionOf("statusOf", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			return w.selectInt(ctx, self, "status")
+		}),
+		// reads the head that is checked out, and its edits only for a head that is even
+		function("checkedOutHead", func(ctx context.Context) (int, error) {
+			n, err := selInt(ctx, remote, Selector{Field: "checkedOut"}, Selector{Field: "name"})
+			if err != nil || n%2 != 0 {
+				return n, err
+			}
+			return selInt(ctx, remote, Selector{Field: "checkedOut"}, Selector{Field: "dirt"})
 		}),
 		// reads something that nothing compares
 		function("unchecked", func(ctx context.Context) (int, error) {
@@ -436,6 +478,62 @@ func TestThePlanOfAFunctionWithATTLReadsTheWorldAfterWhatTheFunctionReadFirst(t 
 	require.Equal(t, 2000, unnamed)
 	require.EqualValues(t, 1, w.replayHeads.Load(), "the function asks no remote on this commit")
 	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// A function that read what the owner of its receiver has is answered in another session
+// while that is the same. The client that calls the function makes the read again, and no
+// client of the replay's own, since the owner is asked whoever makes it.
+func TestAFunctionThatReadWhatAnOwnerHasIsAnsweredWhileItIsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.status.Store(1)
+
+	first, _ := w.valueIn(w.session("a", false), 1, "statusOf", "t")
+	require.Equal(t, 1001, first)
+	same, res := w.valueIn(w.session("b", false), 2, "statusOf", "t")
+	require.Equal(t, first, same, "the commit is not what the function read")
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 2, w.statuses.Load())
+
+	w.status.Store(2)
+	changed, _ := w.valueIn(w.session("c", false), 1, "statusOf", "t")
+	require.Equal(t, 2002, changed)
+	require.EqualValues(t, 2, w.fns.Load())
+	require.Zero(t, w.clientsOpened.Load())
+	require.Zero(t, w.replayStatuses.Load())
+}
+
+// A plan compares only the part of a result that its field says (ReadMetadata.ReadAnswer).
+// What the function read of the rest is compared by itself.
+func TestAPlanComparesThePartOfAResultThatItsFieldSays(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	called := 0
+	value := func(head, edits int32) (int, bool) {
+		t.Helper()
+		w.head.Store(head)
+		w.edits.Store(edits)
+		called++
+		n, res := w.valueIn(w.session(strconv.Itoa(called), false), 1, "checkedOutHead", "t")
+		return n, res.HitCache()
+	}
+
+	odd, hit := value(1, 5)
+	require.False(t, hit)
+	require.Equal(t, 1001, odd)
+	again, hit := value(1, 6)
+	require.True(t, hit, "the function did not read the edits")
+	require.Equal(t, odd, again)
+
+	even, hit := value(2, 5)
+	require.False(t, hit, "the head is another one")
+	require.Equal(t, 2005, even)
+	again, hit = value(2, 5)
+	require.True(t, hit)
+	require.Equal(t, even, again)
+	other, hit := value(2, 6)
+	require.False(t, hit, "the function read the edits")
+	require.Equal(t, 3006, other)
 }
 
 // A function that called another one is answered while that one is, though the read is not

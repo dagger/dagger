@@ -510,7 +510,7 @@ func TestAClientEffectStepIsMadeAgainWithTheAnswerItReports(t *testing.T) {
 	results := make([]AnyResult, len(plan.Steps))
 	_, tainted, noted, err := w.replay(call).step(call.Context(w.ctx), step, results, false)
 	require.NoError(t, err)
-	require.True(t, tainted, "what the call served is the commit's")
+	require.False(t, tainted, "the plan compares what the call served")
 	require.Equal(t, digest.FromString("serve:m:1").String(), noted)
 
 	w.silent.Store(true)

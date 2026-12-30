@@ -210,7 +210,7 @@ type worldNotes struct {
 	// alone is the run's, and the read of the workspace's lock.
 	spokenFor bool
 	// leftOut is what of the work's reads the run says is nothing to its result
-	// (WithoutWorldReads, WithRepeatableReads).
+	// (WithoutWorldReads, WithRepeatableReads, WithKeyedReads).
 	leftOut worldReads
 }
 
@@ -507,6 +507,14 @@ func withWorldReadsGiven(ctx context.Context, reads worldReads, given bool) cont
 // finds it out again.
 func WithRepeatableReads(ctx context.Context) context.Context {
 	return withReadsLeftOut(ctx, readUnverifiable)
+}
+
+// WithKeyedReads is WithRepeatableReads for work that finds what goes into the key of a
+// call, as the files that a function is given by default. Each call is planned for itself,
+// so even what is read once more for each is read again by a later call. For the run that
+// makes the call, it is a read of the host like any other of its session.
+func WithKeyedReads(ctx context.Context) context.Context {
+	return withReadsLeftOut(ctx, readUnverifiable|readPerCall)
 }
 
 // WithoutWorldReads is ctx for work of a run whose reads of the world say nothing

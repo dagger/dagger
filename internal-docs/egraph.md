@@ -903,8 +903,10 @@ collector only decides whether they leave the function a record
   ([What a run reads of its world](cachebasics.md#what-a-run-reads-of-its-world))
   pins the function (`world_read`), unless a plan makes the call again as a step with all
   it reads (`readState.unplanned`): a call of a module function, one of a field that is
-  declared to be `Repeatable`, to have `PlannedReads` or to be a `ClientEffect`, or a
-  handle to the commit that read only which workspace its client is at. Another step, as a derivation, is answered by the
+  declared to be `Repeatable`, to have `PlannedReads` or to be a `ClientEffect`, one of a
+  field that is declared to read what the owner of its receiver has (`ReadsOwner`) and
+  that takes what the commit changes, or a handle to the commit that read only which
+  workspace its client is at. Another step, as a derivation, is answered by the
   cache where the call was made already, whatever has changed that it read. What a call's planning and
   the resolver of a call that is not cached read is kept with the call's marks until
   it ends (`worldNotes.call`), since only then is it known whether it is a step. A
@@ -927,6 +929,18 @@ collector only decides whether they leave the function a record
   with an answer, as that of a `Repeatable` field is, though making the tree is no read
   that checking a plan may do. The step finds the result of the digest, or is answered by
   the digest alone ([Naming A Read By The Files It Selects](#naming-a-read-by-the-files-it-selects)).
+- A field that reads what the owner of its receiver has, as the file of a workspace on a
+  client's disk, says so (`ReadMetadata.ReadsOwner`). Its call is a step though it is
+  keyed to its session, and a plan makes it again as the client that calls the function:
+  the owner is asked for what it reads, whoever asks, so the caller lends nothing. The
+  answer is what was read. A workspace on a client's disk is a slot of the call then, as
+  the commit is that a Git workspace is of.
+- A step compares the whole of what its field returned, unless the field says what a
+  function that has the result knows of it (`ReadMetadata.ReadAnswer`). A ref of a
+  checkout on a client's disk is identified by all of the checkout's files, since what is
+  read through it can be any of them, and a function that looked it up knows its name and
+  commit. The result still carries what the commit changes, so each read through it is a
+  step of its own.
 - A function that reads no commit, as one of a module on the client's disk that is
   called on it, is answered at every commit by its own key. It has a record only if it
   read the world (`ReadPlanCall.OnlyWorld`).

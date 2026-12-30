@@ -75,6 +75,20 @@ type ReadMetadata struct {
 	// that made it has no record if the hook read any.
 	PlannedReads bool
 
+	// ReadsOwner marks a field that reads what the owner of its receiver has, as the
+	// file of a workspace on a client's host does. The client that makes the call is not
+	// asked for it and lends it nothing, so a plan makes the call again as the caller of
+	// the function, on what the receiver is there. The call is a step of the plan
+	// though it is keyed to its session.
+	ReadsOwner bool
+
+	// ReadAnswer says what a plan compares of a value that the field returned, where
+	// that isn't the whole of the value: the tag that a release tag's ref is, and not the
+	// checkout that it is a ref of. Such a result carries the commit still, so the
+	// record reads through it as well (PassthroughHandle). With ok false, the result
+	// is compared as that of any other field.
+	ReadAnswer func(val Typed) (answer string, ok bool)
+
 	// HandleIdentity marks a field that hands a handle through: a handle's ID
 	// (<Type>.id), and loading a result from its ID (load<Type>FromID,
 	// Query.node). A call of it that the function makes itself is no step, and
@@ -120,5 +134,18 @@ type ReadMetadata struct {
 // returned (recordRead), and a plan made again for another commit, where the
 // call is a step (planReplay.step).
 func (m ReadMetadata) readsCovered() bool {
-	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect
+	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect || m.ReadsOwner
+}
+
+// readAnswer is what a plan compares of a result that the field returned, if the field
+// says that it isn't the whole of it (ReadAnswer).
+func (m ReadMetadata) readAnswer(res AnyResult) (string, bool) {
+	if m.ReadAnswer == nil || res == nil {
+		return "", false
+	}
+	val, ok := res.DerefValue()
+	if !ok || val.Unwrap() == nil {
+		return "", false
+	}
+	return m.ReadAnswer(val.Unwrap())
 }

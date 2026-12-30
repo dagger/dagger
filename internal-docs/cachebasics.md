@@ -505,7 +505,10 @@ A resolver can leave out what says nothing of its result:
   checks access does, or that return what its key names, as the full name of a ref
   whose commit the caller gave, or the body that a checksum names;
 - `WithRepeatableReads`: that a read is unverifiable, where a later call of the
-  resolver's own field makes it again, as a file of a workspace reads its host.
+  resolver's own field makes it again, as a file of a workspace reads its host;
+- `WithKeyedReads`: the same for the planning of a call, whose key has what it read, as
+  the files on a host that a function is given by default. They are read for each call,
+  which says nothing of the run that makes the call either.
 
 A result that stands alone (`DeclineReuse`) is never left out: a call that uses one
 stands alone too. A resolver whose reason is in its caller's key and not in its own

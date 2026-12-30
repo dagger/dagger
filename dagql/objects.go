@@ -2078,6 +2078,26 @@ func (field Field[T]) PlannedReads() Field[T] {
 	return field
 }
 
+// ReadsOwner marks the field as reading what the owner of its receiver has. See
+// ReadMetadata.ReadsOwner.
+func (field Field[T]) ReadsOwner() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.ReadsOwner = true
+	return field
+}
+
+// ReadAnswer gives the field what a plan compares of its result. See
+// ReadMetadata.ReadAnswer.
+func (field Field[T]) ReadAnswer(answer func(val Typed) (string, bool)) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.ReadAnswer = answer
+	return field
+}
+
 // PassthroughHandle marks the field as one whose result carries the commit that its
 // receiver does. See ReadMetadata.PassthroughHandle.
 func (field Field[T]) PassthroughHandle() Field[T] {
