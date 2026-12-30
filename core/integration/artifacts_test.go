@@ -1700,6 +1700,11 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 			require.Regexp(t, `Probe\.passing .*OK\S*\n.* 12 tests\n.* 3 suites\n`, out)
 			require.Contains(t, out, "2 tests failed")
 		}
+
+		// Displays that show logs, and not the report, have it too.
+		plain, err := once.With(daggerExec("check", "probe/passing", "--progress=plain")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, plain, "12 tests")
 	})
 
 	t.Run("conflict", func(ctx context.Context, t *testctx.T) {

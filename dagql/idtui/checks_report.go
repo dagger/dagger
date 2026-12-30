@@ -78,10 +78,10 @@ func (fe *frontendPretty) renderChecksSection(ctx tuist.Context, r *renderer) []
 func (fe *frontendPretty) renderCheckNode(ctx tuist.Context, out TermOutput, r *renderer, node *dagui.CheckNode, depth int) {
 	indent := strings.Repeat("  ", depth)
 	fmt.Fprintln(out, fe.checkStatusLine(out, r, node, indent))
-	if msg := strings.Trim(node.Span.CheckMessage, "\n"); msg != "" && !node.Failed() {
+	if !node.Failed() {
 		pipe := out.String(VertBoldBar).Foreground(termenv.ANSIGreen).String()
-		for line := range strings.SplitSeq(ansi.Strip(msg), "\n") {
-			fmt.Fprintf(out, "%s  %s %s\n", indent, pipe, dagui.SanitizeInline(line))
+		for _, line := range checkMessageLines(node.Span) {
+			fmt.Fprintf(out, "%s  %s %s\n", indent, pipe, line)
 		}
 	}
 
@@ -136,6 +136,19 @@ func (fe *frontendPretty) renderCheckNode(ctx tuist.Context, out TermOutput, r *
 			fe.renderCheckNode(ctx, out, r, child, depth+2)
 		}
 	}
+}
+
+// checkMessageLines is what a check that passed says of its run, safe to print.
+func checkMessageLines(span *dagui.Span) []string {
+	msg := strings.Trim(ansi.Strip(span.CheckMessage), "\r\n")
+	if msg == "" {
+		return nil
+	}
+	lines := strings.Split(msg, "\n")
+	for i, line := range lines {
+		lines[i] = dagui.SanitizeInline(line)
+	}
+	return lines
 }
 
 // checkStatusLine renders a check's one-line status: its icon (red ✘ / yellow

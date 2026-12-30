@@ -129,7 +129,12 @@ func (c *Check) ReportResult(ctx context.Context, cached bool, generatorAddress 
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckGeneratorAttr, generatorAddress))
 	}
 	if c.Passed && c.Message != "" {
+		// The attribute is for the report, which hides the logs of a check that
+		// passed. The log is for whatever shows a trace by its logs.
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckMessageAttr, c.Message))
+		stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
+		fmt.Fprintln(stdio.Stdout, strings.TrimRight(c.Message, "\n"))
+		stdio.Close()
 	}
 	if cached && c.Error.Valid && ctx.Err() == nil {
 		// A fresh run's exec output rolls up into this span. A cached failure
