@@ -39,6 +39,7 @@
             "replacements": 2
           },
           "runOfImage": true,
+          "wrote": "sha256:5a3365e9b3ecf3ea7b18782b8e3e421b2a9fd383aed7a82026ce2495411aef06",
           "about": {
             "recipe": "sha256:1b865ed3a3f854605d3dff260ca9332e4b74131e9ee946ed3eaae9e5628f43e4",
             "key": "sha256:652d0ee9badc4e431dbb72075e2a4c2b92e12b26b8f0832d3805889a07b09a1d",

@@ -738,6 +738,7 @@ func wireValues() []protocol.Row[json.RawMessage] {
 			ExpiresAtUnix: 1800000001,
 			Run:           wireRun(),
 			RunOfImage:    true,
+			Wrote:         dgst("wrote"),
 			About: &protocol.About{
 				Recipe: dgst("made-recipe"),
 				Key:    dgst("made-key"),
