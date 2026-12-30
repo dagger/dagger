@@ -37,19 +37,20 @@ func (f *cacheTestShare) checkRequest(session string) *CallRequest {
 }
 
 // awaitWaiters waits until n callers wait on the run of the session's call that
-// was started in the world, its own caller included.
-func (f *cacheTestShare) awaitWaiters(session, world string, n int) {
+// was started in the world of ctx, its own caller included.
+func (f *cacheTestShare) awaitWaiters(ctx context.Context, session string, n int) {
 	f.t.Helper()
+	scope := f.cache.scopeOfCall(ctx, session)
 	require.Eventually(f.t, func() bool {
 		f.cache.callsMu.Lock()
 		defer f.cache.callsMu.Unlock()
 		for _, oc := range f.cache.ongoingCalls {
-			if oc.scope() == (executionScope{session: session, world: world}) && oc.waiters == n {
+			if oc.scope() == scope && oc.waiters == n {
 				return true
 			}
 		}
 		return false
-	}, 5*time.Second, time.Millisecond, "the run of %s in %s did not have %d waiters", session, world, n)
+	}, 5*time.Second, time.Millisecond, "the run in %+v did not have %d waiters", scope, n)
 }
 
 // observing is a callback that reads something of its world once the test lets it
@@ -80,7 +81,7 @@ func TestCacheWorldsShareARunThatReadsNothingOfThem(t *testing.T) {
 			firstDone := f.call(f.world("a", "one"), "a", first, f.gated(gate, first, 7, failure))
 			gate.awaitStarted(t)
 			secondDone := f.call(f.world("a", "two"), "a", second, f.mustNotRun)
-			f.awaitWaiters("a", "one", 2)
+			f.awaitWaiters(f.world("a", "one"), "a", 2)
 			gate.release()
 
 			for _, done := range []<-chan cacheTestCallOutcome{firstDone, secondDone} {
@@ -126,7 +127,7 @@ func TestCacheRunThatReadsItsWorldReleasesTheCallersOfOthers(t *testing.T) {
 			otherDone := f.call(f.world("a", "two"), "a", other, f.immediate(other, 2))
 			// The names of the worlds of two sessions say nothing of each other.
 			foreignDone := f.call(f.world("b", "one"), "b", foreign, f.immediate(foreign, 2))
-			f.awaitWaiters("a", "one", 4)
+			f.awaitWaiters(f.world("a", "one"), "a", 4)
 			before.release()
 			after.awaitStarted(t)
 
@@ -156,41 +157,50 @@ func TestCacheRunThatReadsItsWorldReleasesTheCallersOfOthers(t *testing.T) {
 
 // Once a run has read something of its world, a call of another world that
 // arrives runs itself, beside the run and not in its place: later calls of each
-// world join the run of their own.
+// world join the run of their own, and those of other sessions join neither. The
+// engine's name for a world tells two apart, and so does the cache scope that the
+// context has, as work that refreshes the workspace's lock does.
 func TestCacheCallsThatArriveAfterTheReadJoinTheRunOfTheirWorld(t *testing.T) {
 	t.Parallel()
 
-	f := newCacheTestWorlds(t, "worlds-late")
-	before, afterOne, two := newCacheTestGate(t), newCacheTestGate(t), newCacheTestGate(t)
-	before.release()
-	var done []<-chan cacheTestCallOutcome
-	call := func(world string, fn func(*CallRequest) func(context.Context) (AnyResult, error)) {
-		req := f.checkRequest("a")
-		done = append(done, f.call(f.world("a", world), "a", req, fn(req)))
-	}
-	joins := func(*CallRequest) func(context.Context) (AnyResult, error) { return f.mustNotRun }
+	for name, in := range map[string]func(f *cacheTestShare, world string) context.Context{
+		"worlds": func(f *cacheTestShare, world string) context.Context { return f.world("a", world) },
+		"cache scopes": func(f *cacheTestShare, world string) context.Context {
+			return WithNamedPerClientCacheScope(f.ctx("a"), world)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	call("one", func(req *CallRequest) func(context.Context) (AnyResult, error) {
-		return f.observing(before, afterOne, req, 1, nil)
-	})
-	afterOne.awaitStarted(t)
-	call("two", func(req *CallRequest) func(context.Context) (AnyResult, error) { return f.gated(two, req, 2, nil) })
-	two.awaitStarted(t)
-	call("one", joins)
-	call("two", joins)
-	f.awaitWaiters("a", "one", 2)
-	f.awaitWaiters("a", "two", 2)
+			f := newCacheTestWorlds(t, "worlds-late")
+			one, two := in(f, "one"), in(f, "two")
+			before, inOne, inTwo := newCacheTestGate(t), newCacheTestGate(t), newCacheTestGate(t)
+			before.release()
 
-	afterOne.release()
-	two.release()
-	for _, out := range done {
-		assert.NilError(t, f.receive(out, "a call of either world").err)
+			oneReq, twoReq, foreign := f.request("a"), f.request("a"), f.request("b")
+			done := []<-chan cacheTestCallOutcome{f.call(one, "a", oneReq, f.observing(before, inOne, oneReq, 1, nil))}
+			inOne.awaitStarted(t)
+			done = append(done, f.call(two, "a", twoReq, f.gated(inTwo, twoReq, 2, nil)))
+			inTwo.awaitStarted(t)
+			keys, selves := f.sharedRuns()
+			assert.Equal(t, 0, keys+selves, "neither run takes a call of another session")
+			done = append(done, f.call(one, "a", f.request("a"), f.mustNotRun), f.call(two, "a", f.request("a"), f.mustNotRun))
+			f.awaitWaiters(one, "a", 2)
+			f.awaitWaiters(two, "a", 2)
+			assert.NilError(t, f.receive(f.call(f.ctx("b"), "b", foreign, f.immediate(foreign, 3)), "the call of another session").err)
+
+			inOne.release()
+			inTwo.release()
+			for _, out := range done {
+				assert.NilError(t, f.receive(out, "a call of either world").err)
+			}
+			assert.Equal(t, int32(3), f.callbacks.Load(), "each world ran the call once, and so did the other session")
+			f.cache.callsMu.Lock()
+			assert.Equal(t, 0, len(f.cache.ongoingCalls), "no run left its keys behind")
+			f.cache.callsMu.Unlock()
+			f.releaseSessions("a", "b")
+		})
 	}
-	assert.Equal(t, int32(2), f.callbacks.Load(), "each world ran the call once")
-	f.cache.callsMu.Lock()
-	assert.Equal(t, 0, len(f.cache.ongoingCalls), "neither run left its keys behind")
-	f.cache.callsMu.Unlock()
-	f.releaseSessions("a")
 }
 
 // What a call would read can change while it runs, as the files of a workspace do
@@ -211,7 +221,7 @@ func TestCacheCallThatArrivesAfterItsWorldChangedRunsItself(t *testing.T) {
 	runDone := f.call(f.ctx("a"), "a", req, f.observing(before, after, req, 1, nil))
 	before.awaitStarted(t)
 	joinerDone := f.call(f.ctx("a"), "a", joiner, f.mustNotRun)
-	f.awaitWaiters("a", "", 2)
+	f.awaitWaiters(f.ctx("a"), "a", 2)
 	before.release()
 	after.awaitStarted(t)
 	exported.Store(true)
@@ -244,13 +254,13 @@ func TestCacheRunWithATTLKeepsTheCallersOfOtherWorlds(t *testing.T) {
 	done := []<-chan cacheTestCallOutcome{f.call(f.world("a", "one"), "a", req, f.observing(before, after, req, 7, nil))}
 	before.awaitStarted(t)
 	done = append(done, f.call(f.world("a", "two"), "a", request("a"), f.mustNotRun))
-	f.awaitWaiters("a", "one", 2)
+	f.awaitWaiters(f.world("a", "one"), "a", 2)
 	before.release()
 	after.awaitStarted(t)
 	done = append(done,
 		f.call(f.world("a", "three"), "a", request("a"), f.mustNotRun),
 		f.call(f.world("b", "one"), "b", request("b"), f.mustNotRun))
-	f.awaitWaiters("a", "one", 4)
+	f.awaitWaiters(f.world("a", "one"), "a", 4)
 	after.release()
 	for _, out := range done {
 		got := f.receive(out, "a call of any world")
@@ -284,6 +294,55 @@ func TestCacheCallerReleasedAsTheRunEndsRunsItsCallItself(t *testing.T) {
 		assert.Equal(t, errRunOwnCall, err)
 		assert.Equal(t, 1, oc.waiters)
 	}
+}
+
+// A caller that the run released can be the last to leave it, after the run has
+// published a value that nobody took. The release of that value is the producer's,
+// and so is its failure: the caller still runs its call.
+func TestCacheReleasedCallerIsNotGivenTheProducersReleaseError(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestWorlds(t, "worlds-relerr")
+	releaseErr := errors.New("the producer's value failed to release")
+	var released atomic.Int32
+	producerCtx, cancelProducer := context.WithCancelCause(f.world("a", "one"))
+	defer cancelProducer(nil)
+	before, after := newCacheTestGate(t), newCacheTestGate(t)
+	req, other := f.request("a"), f.request("a")
+	runDone := f.call(producerCtx, "a", req, func(ctx context.Context) (AnyResult, error) {
+		before.once.Do(func() { close(before.started) })
+		<-before.proceed
+		runFactsFrom(ctx).observe()
+		<-after.proceed
+		return cacheTestIntResultWithOnRelease(req.ResultCall, 1, func(context.Context) error {
+			released.Add(1)
+			return releaseErr
+		}), nil
+	})
+	before.awaitStarted(t)
+	run := f.run("a")
+	// The caller that is released wakes only once the run is over.
+	f.cache.testAfterWaitSelect = func(completed bool) {
+		assert.Check(t, !completed)
+		after.release()
+		select {
+		case <-run.waitCh:
+		case <-time.After(10 * time.Second):
+			t.Error("timed out waiting for the run to end")
+		}
+	}
+	otherDone := f.call(f.world("a", "two"), "a", other, f.immediate(other, 2))
+	f.awaitWaiters(f.world("a", "one"), "a", 2)
+	cancelProducer(errors.New("the producer's caller left"))
+	assert.ErrorContains(t, f.receive(runDone, "the producer's call").err, "the producer's caller left")
+	before.release()
+
+	got := f.receive(otherDone, "the call of the other world")
+	assert.NilError(t, got.err, "the producer's release error is not the caller's")
+	assert.Equal(t, 2, cacheTestShareInt(t, got.res))
+	assert.Equal(t, int32(1), released.Load())
+	assert.ErrorIs(t, f.cache.releaseCleanupError(), releaseErr, "the error is kept with the producer's")
+	f.releaseSessions("a")
 }
 
 // Two worlds of a session can call each other where neither recurses. x in world
@@ -326,7 +385,7 @@ func TestCacheWorldsThatCallEachOtherEachRunTheirOwn(t *testing.T) {
 				}
 				return f.value(x1, 3), nil
 			})
-			f.awaitWaiters("a", "two", 2)
+			f.awaitWaiters(f.world("a", "two"), "a", 2)
 			yGate.release()
 
 			assert.NilError(t, f.receive(yDone, "the call of y in world two").err)

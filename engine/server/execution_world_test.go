@@ -35,7 +35,16 @@ func TestExecutionWorld(t *testing.T) {
 	execModule := newClient("exec-module", "cli", "module", "exec")
 	execModule.mod = sessionTestModuleResult(t, "module")
 	sess.clientRuntimes = map[string]*clientRuntime{}
-	for _, client := range []*clientRuntime{cli, module, dep, exec, execModule} {
+	sibling := newClient("sibling", "cli")
+	// A module that declares a workspace of its own, as a process of it can, and
+	// what runs under it.
+	declaring := newClient("declaring", "cli")
+	declaring.mod = sessionTestModuleResult(t, "module")
+	ref := "github.com/dagger/dagger"
+	declaring.clientMetadata.Workspace = &ref
+	declaringDep := newClient("declaring-dep", "cli", "declaring")
+	declaringDep.mod = sessionTestModuleResult(t, "dep")
+	for _, client := range []*clientRuntime{cli, module, dep, exec, execModule, sibling, declaring, declaringDep} {
 		sess.clientRuntimes[client.clientID] = client
 	}
 	installTestClientRecords(sess)
@@ -80,10 +89,20 @@ func TestExecutionWorld(t *testing.T) {
 	require.Equal(t, world(as(exec)), world(as(execModule)))
 	require.NotEqual(t, world(as(cli)), world(as(exec)), "a client nested in an exec has a host of its own")
 
+	// It has one when it declares it, and the modules under it inherit that one.
+	require.NotEqual(t, world(as(cli)), world(as(declaring)))
+	require.Equal(t, world(as(declaring)), world(as(declaringDep)))
+
 	// The workspace bound into the context counts with its edits.
 	require.Equal(t, world(bind(as(cli), "a")), world(bind(as(module), "a")))
 	require.NotEqual(t, world(as(cli)), world(bind(as(cli), "a")))
 	require.NotEqual(t, world(bind(as(cli), "a")), world(bind(as(cli), "b")))
+	// One that the cache holds no entry for is still not the lack of one.
+	detached, err := dagql.NewObjectResultForCall(&core.Workspace{ClientID: "cli"}, dag, &dagql.ResultCall{
+		Kind: dagql.ResultCallKindField, Field: "detachedWorkspace", Type: dagql.NewResultCallType((&core.Workspace{}).Type()),
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, world(as(cli)), world(core.WorkspaceToContext(as(cli), detached)))
 
 	// Host reads can be sent to a client above the one that runs the call.
 	require.NotEqual(t, world(as(exec)), world(engine.ContextWithClientMetadata(as(exec), cli.clientMetadata)))
@@ -105,6 +124,17 @@ func TestExecutionWorld(t *testing.T) {
 	ofCLI = world(as(cli))
 	require.NoError(t, srv.bumpClientWorkspaceReadEpoch(as(module)))
 	require.Equal(t, ofCLI, world(as(module)), "a module's export writes to no host that is read")
+
+	before := world(as(declaringDep))
+	require.NoError(t, srv.bumpClientWorkspaceReadEpoch(as(declaring)))
+	require.NotEqual(t, before, world(as(declaringDep)), "a module's export to a workspace of its own is read")
+
+	// So does an export by a client that host reads are sent to and that is not
+	// above the caller.
+	toSibling := engine.ContextWithClientMetadata(as(exec), sibling.clientMetadata)
+	before = world(toSibling)
+	require.NoError(t, srv.bumpClientWorkspaceReadEpoch(as(sibling)))
+	require.NotEqual(t, before, world(toSibling))
 
 	require.Empty(t, srv.executionWorld(t.Context()), "a context with no client")
 }

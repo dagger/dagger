@@ -17,9 +17,11 @@ import "context"
 // (keepRunToItsScope).
 type executionScope struct {
 	session string
-	// world is the name of the call's world (WithExecutionWorld). It is empty
-	// where the cache has nothing to name worlds with. A name means something
-	// only within its session.
+	// world is the name of the call's world: what the engine says of it
+	// (WithExecutionWorld), and the cache scope its context names
+	// (WithPerClientCacheScope), as the work that resolves lookups with another
+	// lock than the workspace's does. It is empty where there is neither. A name
+	// means something only within its session.
 	world string
 }
 
@@ -40,6 +42,9 @@ func (c *Cache) scopeOfCall(ctx context.Context, sessionID string) executionScop
 	scope := executionScope{session: sessionID}
 	if c.executionWorld != nil {
 		scope.world = c.executionWorld(WithoutReadState(ctx))
+	}
+	if cacheScope, _ := ctx.Value(perClientCacheScopeKey{}).(string); cacheScope != "" {
+		scope.world += " scope=" + cacheScope
 	}
 	return scope
 }

@@ -360,9 +360,12 @@ example, two workspaces can hold the same check, and the labels of both run one
 A call runs in an execution scope: its session, and its world there
 (`dagql/cache_execution_scope.go`). The engine names the world
 (`WithExecutionWorld`, `Server.executionWorld`) from the bound workspace with its
-edits, the nearest client that is not a module, the client that host reads go
-through, and how many times a workspace was exported to those clients' hosts.
-Names are compared only within one session. The cache asks for the name of each
+edits, the nearest client that is not a module, a module below it that declared a
+workspace of its own, the client that host reads go through, and how many times
+those clients exported a workspace. The
+cache adds the scope the context has for keys per client
+(`WithPerClientCacheScope`), which work that refreshes or replaces the
+workspace's lock sets. Names are compared only within one session. The cache asks for the name of each
 call that misses, before it looks for a run to join.
 
 Calls of different worlds still share a run, since most runs read nothing of

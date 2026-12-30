@@ -98,17 +98,34 @@ func (srv *Server) bumpClientWorkspaceReadEpoch(ctx context.Context) error {
 	return nil
 }
 
+// workspaceReadEpochOf is the read epoch of a client of the session, or 0 if the
+// session runs no such client.
+func (sess *daggerSession) workspaceReadEpochOf(clientID string) uint64 {
+	sess.clientMu.RLock()
+	defer sess.clientMu.RUnlock()
+	client, ok := sess.clientRuntimes[clientID]
+	if !ok {
+		return 0
+	}
+	return client.workspaceReadEpoch.Load()
+}
+
 // executionWorld names what a call made under ctx can read of the workspaces and
 // clients it runs with, which its key does not name (dagql.WithExecutionWorld):
 //
 //   - the workspace bound into ctx, with its edits (core.WorkspaceToContext);
-//   - the nearest client that is not a module, whose current workspace, and the
-//     lock of it, the client under ctx inherits;
+//   - the nearest client that is not a module, which has a host of its own;
+//   - the module below that client that declared a workspace of its own, if one
+//     did: the current workspace of the client under ctx, and its lock, are the
+//     nearest declared or detected above it (workspaceBindingMode);
 //   - the client that host reads go through, where that is another one
 //     (core.WorkspaceClientContext);
-//   - how many times a workspace was exported to the hosts of those clients and
-//     of the ones above them, since a read made after an export reads other files
+//   - how many times those clients, and the ones like them further up, exported a
+//     workspace, since a read made after an export reads other files
 //     (bumpClientWorkspaceReadEpoch).
+//
+// The lock that a context resolves lookups with in place of the workspace's is
+// not here: the cache scope that such a context has is in the world already.
 //
 // It is empty when ctx has no client of a live session, whose call can read none
 // of these. It loads nothing, and takes no lock of the cache.
@@ -122,23 +139,38 @@ func (srv *Server) executionWorld(ctx context.Context) string {
 		return ""
 	}
 	var (
-		owner   string
-		exports uint64
+		owner, declaring string
+		exports          uint64
 	)
-	// From the session's root client down, so the last owner is the nearest.
+	// From the session's root client down, so the last of each is the nearest.
 	for _, c := range append(clients, client) {
-		if c.mod.Self() == nil {
-			owner = c.clientID
-			exports += c.workspaceReadEpoch.Load()
+		_, declared := workspaceRefFromClientMetadata(c.clientMetadata)
+		switch {
+		case c.mod.Self() == nil:
+			owner, declaring = c.clientID, ""
+		case declared:
+			declaring = c.clientID
+		default:
+			continue
 		}
+		exports += c.workspaceReadEpoch.Load()
 	}
 	world := "client=" + owner
+	if declaring != "" {
+		world += " declared=" + declaring
+	}
 	if md, err := engine.ClientMetadataFromContext(ctx); err == nil && md.ClientID != client.clientID && md.ClientID != owner {
 		world += " host=" + md.ClientID
+		if !slices.ContainsFunc(clients, func(c *clientRuntime) bool { return c.clientID == md.ClientID }) {
+			exports += client.daggerSession.workspaceReadEpochOf(md.ClientID)
+		}
 	}
 	if ws, ok := core.WorkspaceFromContext(ctx); ok {
 		if id, err := ws.ID(); err == nil {
 			world += " workspace=" + strconv.FormatUint(id.EngineResultID(), 10)
+		} else {
+			// The cache holds no entry for it, so nothing but the value names it.
+			world += fmt.Sprintf(" workspace=%p", ws.Self())
 		}
 	}
 	if exports > 0 {

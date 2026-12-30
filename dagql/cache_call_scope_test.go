@@ -112,7 +112,7 @@ func TestStandForCallsBindsToTheSessionOfACallKeyedToIt(t *testing.T) {
 				return nil, failure
 			})
 			if !errors.Is(err, failure) {
-				return fmt.Errorf("the call ended with %v, not its failure", err)
+				return fmt.Errorf("the call ended with %w, not its failure", err)
 			}
 			return nil
 		}, true},

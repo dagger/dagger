@@ -8536,9 +8536,10 @@ func (c *Cache) getOrInitCallInner(
 	// per-invocation evidence.
 	producerReq := *req
 	producerReq.CacheEvidence = nil
-	// No other session waits on a tainted session's run, whose result is that
-	// session's own (cache_mixed_run.go).
-	shared := shareable && !c.sessionTainted(sessionID)
+	// No other session waits on a run that only the callers of its own scope
+	// join, or on a tainted session's run, whose result is that session's own
+	// (cache_mixed_run.go).
+	shared := shareable && callConcKeys.scope == (executionScope{}) && !c.sessionTainted(sessionID)
 	var runTelemetry RunTelemetrySource
 	if shared {
 		runTelemetry = c.beginRunTelemetry(ctx, req)
@@ -9278,7 +9279,7 @@ func (c *Cache) wait(
 		}
 		c.callsMu.Unlock()
 		if releaseHandoff {
-			if otherSession {
+			if fw != nil {
 				// What the release of the producer's value returns is the
 				// producer's, not the waiter's.
 				c.releaseHandoffForForeignWaiter(oc)
