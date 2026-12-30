@@ -631,6 +631,18 @@ func (*World) Manifests(ctx context.Context, ws *dagger.Workspace) (string, erro
 	return strings.Join(files, ",") + " " + rand.Text(), err
 }
 
+// Loaded is the commit of a module that it loads the source of, after it has listed those of
+// the workspace if it is told to.
+func (*World) Loaded(ctx context.Context, ws *dagger.Workspace, address string, list bool) (string, error) {
+	if list {
+		if _, err := ws.Modules(ctx); err != nil {
+			return "", err
+		}
+	}
+	commit, err := dag.ModuleSource(address).Commit(ctx)
+	return commit + " " + rand.Text(), err
+}
+
 // Version is the release that the commit of the workspace is.
 func (*World) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	release, err := ws.Git().Head().TargetCommit().ReleaseTag(ctx)
@@ -690,6 +702,12 @@ func (*App) Noted(ctx context.Context, ref *dagger.GitRef) (string, error) {
 func (*App) Manifests(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	files, err := dag.World().Manifests(ctx, ws)
 	return strings.ReplaceAll(files, " ", ":") + " " + rand.Text(), err
+}
+
+// Loaded is the commit of a module that the function of another module loads the source of.
+func (*App) Loaded(ctx context.Context, ws *dagger.Workspace, address string, list bool) (string, error) {
+	commit, err := dag.World().Loaded(ctx, ws, address, list)
+	return strings.ReplaceAll(commit, " ", ":") + " " + rand.Text(), err
 }
 
 // Version is the release that the function of another module finds, in the workspace
@@ -883,6 +901,46 @@ func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
 		lock, err := unpinned.File("dagger.lock").Contents(ctx)
 		require.NoError(t, err)
 		require.Contains(t, lock, moved, "the session that found no pin recorded one")
+	})
+
+	// A plan loads the module again, whichever commit the workspace is at. No plan lists the
+	// modules of the workspace again at another commit, so a function that does as well is
+	// answered at the same one only.
+	t.Run("a module that it loads", func(ctx context.Context, t *testctx.T) {
+		push(ctx, t, "origin/main:refs/heads/loaded origin/main:refs/heads/listed")
+		type found struct{ commit, inner, outer string }
+		loaded := func(module string, list bool) (f found) {
+			t.Helper()
+			_, f.commit, f.inner, f.outer = call(ctx, t, mod, "-W", url+"@listed", "loaded", "--address", url+"/world@"+module, fmt.Sprint("--list=", list))
+			return f
+		}
+		listing, alone := loaded("loaded", true), loaded("loaded", false)
+		same := func(why string) {
+			t.Helper()
+			require.Equal(t, listing, loaded("loaded", true), why)
+			require.Equal(t, alone, loaded("loaded", false), why)
+		}
+		same("the module is at the commit that it was")
+		push(ctx, t, "HEAD:refs/heads/elsewhere")
+		same("the module's repository has another branch")
+
+		push(ctx, t, "+HEAD:refs/heads/loaded")
+		for list, first := range map[bool]found{true: listing, false: alone} {
+			moved := loaded("loaded", list)
+			require.NotEqual(t, first.commit, moved.commit)
+			require.NotEqual(t, first.inner, moved.inner)
+			require.NotEqual(t, first.outer, moved.outer)
+		}
+		push(ctx, t, "+"+listing.commit+":refs/heads/loaded")
+		same("the module is back at the commit that it was")
+
+		pinned := loaded(listing.commit, true)
+		require.Equal(t, listing.commit, pinned.commit)
+		require.Equal(t, pinned, loaded(listing.commit, true), "a commit says what the module is")
+
+		push(ctx, t, "+HEAD:refs/heads/listed")
+		require.NotEqual(t, listing.inner, loaded("loaded", true).inner, "the workspace is at another commit")
+		require.Equal(t, alone, loaded("loaded", false), "the function reads nothing of the workspace")
 	})
 
 	// A function of a module at a commit of its own is called in two workspaces, and has one

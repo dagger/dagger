@@ -77,6 +77,32 @@ func RefuseUnpinnedReplay(ctx context.Context, operation string) error {
 // planClientKey is the ID of the client that a plan opened for its calls (replayClient).
 type planClientKey struct{}
 
+// RefusePlanClient is RefuseReplay for what only the client that a plan opened for its calls
+// must not do, which has no host and is given no credentials. A field that a plan calls
+// again (dagql.ReadMetadata.Repeatable) says so before it would read that client's host, or
+// run what a module declares. What an SDK built into the engine declares may run
+// (WithBuiltinSDK).
+func RefusePlanClient(ctx context.Context, why string) error {
+	if builtin, _ := ctx.Value(builtinSDKKey{}).(bool); builtin || !ofPlanClient(ctx) {
+		return nil
+	}
+	return RefuseReplay(ctx, why)
+}
+
+type builtinSDKKey struct{}
+
+// WithBuiltinSDK is ctx for loading an SDK that is built into the engine. The modules that
+// it is made of are the engine's own code, whoever asks for the SDK.
+func WithBuiltinSDK(ctx context.Context) context.Context {
+	return context.WithValue(ctx, builtinSDKKey{}, true)
+}
+
+// ofPlanClient reports whether ctx is of a call that such a client makes, or of the work of
+// one, whichever client the work goes on as.
+func ofPlanClient(ctx context.Context) bool {
+	return ctx.Value(planClientKey{}) != nil
+}
+
 // withPlanClient is ctx, a request of the client that a plan opened for its calls.
 func withPlanClient(ctx context.Context) (context.Context, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)

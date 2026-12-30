@@ -108,8 +108,9 @@ func TestCoreFieldsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 // repeatableFields are the fields that a plan may call again (dagql.ReadMetadata.Repeatable).
 // What they do besides reading is what checking a plan does, for a function that may not
 // have run, so each is here because it was looked at: it runs no command and no function,
-// and writes nothing.
+// but for those of an SDK built into the engine, and writes nothing.
 var repeatableFields = []string{
+	"Directory.asModuleSource",
 	"GitCommit.ancestorReleaseTag",
 	"GitCommit.releaseTag",
 	"GitRef.targetCommit",
@@ -125,6 +126,7 @@ var repeatableFields = []string{
 	"Query.__gitRepository",
 	"Query.git",
 	"Query.http",
+	"Query.moduleSource",
 }
 
 // plannedReadsFields are the fields that a plan may plan again (dagql.ReadMetadata.PlannedReads),

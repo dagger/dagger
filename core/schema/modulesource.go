@@ -77,7 +77,7 @@ var loadModuleSourceSDK = func(ctx context.Context, query *core.Query, cfg *core
 func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 	identifyModuleSourceResults(dagql.Fields[*core.Query]{
 		dagql.NodeFunc("moduleSource", s.moduleSource).
-			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`Create a new module source instance from a source ref string`).
 			Args(
 				dagql.Arg("refString").Doc(`The string ref representation of the module source`),
@@ -100,7 +100,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 					`If not set, the module source code is loaded from the root of the directory.`),
 			),
 		dagql.NodeFunc("asModuleSource", s.directoryAsModuleSource).
-			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`Load the directory as a Dagger module source`).
 			Args(
 				dagql.Arg("sourceRootPath").Doc(
@@ -449,6 +449,9 @@ func (s *moduleSourceSchema) moduleSource(
 
 	switch parsedRef.Kind {
 	case core.ModuleSourceKindLocal:
+		if err := core.RefusePlanClient(ctx, "the module source is on a host"); err != nil {
+			return inst, err
+		}
 		inst, err = s.localModuleSource(ctx, query, bk, parsedRef.Local.ModPath, !args.DisableFindUp, args.AllowNotExists)
 		if err != nil {
 			return inst, err
@@ -1757,6 +1760,9 @@ func (s *moduleSourceSchema) loadEntrypointSources(ctx context.Context, src *cor
 	}
 	if !declared {
 		return nil
+	}
+	if err := core.RefusePlanClient(ctx, "the module's entrypoint makes its sources"); err != nil {
+		return err
 	}
 	ctx, span := core.Tracer(ctx).Start(ctx, fmt.Sprintf("entrypoint sources: %s", src.ModuleName), telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)

@@ -2882,7 +2882,8 @@ type moduleDependencyResolutionKey struct{}
 // permitted to fall back to the session's originating client credentials when
 // the immediate caller is a nested client that doesn't hold them (e.g. a codegen
 // exec during `dagger generate`). It does NOT loosen credential handling for
-// arbitrary git access from module runtime code.
+// arbitrary git access from module runtime code. Nor does it for a read plan that is made
+// again, whose client is lent nothing.
 func WithModuleDependencyResolution(ctx context.Context) context.Context {
 	return context.WithValue(ctx, moduleDependencyResolutionKey{}, true)
 }
@@ -2891,7 +2892,7 @@ func WithModuleDependencyResolution(ctx context.Context) context.Context {
 // declared dependency or SDK source. See WithModuleDependencyResolution.
 func IsModuleDependencyResolution(ctx context.Context) bool {
 	allowed, _ := ctx.Value(moduleDependencyResolutionKey{}).(bool)
-	return allowed
+	return allowed && !ofPlanClient(ctx)
 }
 
 // ResolveDepToSource given a parent module source, load a dependency of it
