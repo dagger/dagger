@@ -425,7 +425,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Deprecated("Use withoutMain.").
 			Doc("Compatibility alias for withoutMain."),
-		dagql.NodeFunc("withInitModule", s.withSDKModuleInitialized).
+		dagql.NodeFunc("withInitModule", s.withSDKModuleInitialized).PinCaller().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with a location initialized as a module scope.",
 				"The selected SDK module records the scope and generates the module source.").
@@ -438,7 +438,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("entrypoint").View(AfterVersion("v1.0.0-0")).Deprecated("Use main.").Doc("Compatibility alias for main."),
 				dagql.Arg("settings").Doc("Explicit SDK-module constructor setting overrides for this scope."),
 			),
-		dagql.NodeFunc("detectScope", s.sdkModuleDetectScope).
+		dagql.NodeFunc("detectScope", s.sdkModuleDetectScope).PinCaller().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return the selected SDK module's current scope at this workspace location.").
 			Args(
@@ -456,7 +456,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("sdk").Doc("Optional SDK name. Inspect all installed SDKs when omitted."),
 				dagql.Arg("settings").Doc("Explicit SDK-module constructor setting overrides for this scope. Requires an explicit SDK name."),
 			),
-		dagql.NodeFunc("withoutClient", s.withoutSDKModuleClient).
+		dagql.NodeFunc("withoutClient", s.withoutSDKModuleClient).PinCaller().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with a module client removed from the deepest matching recorded scope.",
 				"Fail if several SDKs have that deepest scope. The selected SDK module regenerates the complete scope.",
@@ -700,7 +700,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		return &core.Generator{Receiver: sdk, Function: "generate"}, nil
 	}).View(AfterVersion(core.GeneratorProjectionVersion)).Doc("Generate the modules and clients managed by this SDK.")
 	sdkGenerate.Spec.Directives = append(sdkGenerate.Spec.Directives, &ast.Directive{Name: "generate"})
-	legacyGenerate := dagql.Func("generate", s.sdkGenerate).View(BeforeVersion(core.GeneratorProjectionVersion)).Doc(sdkGenerate.Spec.Description)
+	legacyGenerate := dagql.Func("generate", s.sdkGenerate).PinCaller().View(BeforeVersion(core.GeneratorProjectionVersion)).Doc(sdkGenerate.Spec.Description)
 	legacyGenerate.Spec.Directives = sdkGenerate.Spec.Directives
 	dagql.Fields[*core.WorkspaceSDK]{
 		legacyGenerate,

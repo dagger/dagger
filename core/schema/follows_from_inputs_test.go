@@ -587,10 +587,11 @@ func TestShallowTreeOfOwnedStorageAsksNoRemote(t *testing.T) {
 	}
 }
 
-// The Check and Generator fields that dispatch a module function inside their
-// resolver declare that a call of them pins the module function that makes it.
-// The fields that don't dispatch one declare nothing.
-func TestCheckAndGeneratorFieldsPinTheirCaller(t *testing.T) {
+// The fields that dispatch a module function inside their resolver, of checks,
+// generators, comparisons of artifacts and SDK modules, declare that a call of them
+// pins the module function that makes it. The fields that don't dispatch one declare
+// nothing.
+func TestFieldsThatRunModuleFunctionsPinTheirCaller(t *testing.T) {
 	t.Parallel()
 	e := newTransferTestEngine(t, transferTestSalt(t))
 	for _, tc := range []struct {
@@ -606,6 +607,11 @@ func TestCheckAndGeneratorFieldsPinTheirCaller(t *testing.T) {
 		{"Check", "__reads", false},
 		{"Check", "__withAddress", false},
 		{"Generator", "stale", false},
+		{"Workspace", "withInitModule", true},
+		{"Workspace", "detectScope", true},
+		{"Workspace", "withoutClient", true},
+		{"Workspace", "sdk", false},
+		{"Artifacts", "changes", true},
 		{"Container", "withExec", false},
 	} {
 		typ, ok := e.dag.ObjectType(tc.typ)
@@ -613,5 +619,14 @@ func TestCheckAndGeneratorFieldsPinTheirCaller(t *testing.T) {
 		spec, ok := typ.FieldSpec(tc.field, "")
 		require.True(t, ok, tc.typ+"."+tc.field)
 		require.Equal(t, tc.pins, spec.ReadMetadata.PinCaller, tc.typ+"."+tc.field)
+	}
+
+	// The field of older views generates, and that of later ones returns a generator.
+	sdk, ok := e.dag.ObjectType("WorkspaceSDK")
+	require.True(t, ok)
+	for view, pins := range map[call.View]bool{"v1.0.0-beta.20": true, "": false} {
+		spec, ok := sdk.FieldSpec("generate", view)
+		require.True(t, ok, view)
+		require.Equal(t, pins, spec.ReadMetadata.PinCaller, "WorkspaceSDK.generate at %q", view)
 	}
 }
