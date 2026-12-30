@@ -49,6 +49,14 @@ func newScopedTest(t *testing.T) *scopedTest {
 			return head(ctx, live)
 		}).IsPersistable()
 	}
+	pulls := func(name string) Field[*persistCodecRoot] {
+		return Func(name, func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
+			s.noteRun(name)
+			var out String
+			err := s.srv.Select(ctx, s.srv.Root(), &out, Selector{Field: "image"})
+			return out, err
+		}).WithInput(PerSessionInput)
+	}
 	s.srv.InstallObject(NewClass(s.srv, ClassOpts[*persistCodecObj]{}))
 	Fields[*persistCodecRoot]{
 		Func("branch", func(context.Context, *persistCodecRoot, branchArgs) (Int, error) {
@@ -83,6 +91,19 @@ func newScopedTest(t *testing.T) *scopedTest {
 			err := s.srv.Select(ctx, s.srv.Root(), &out, Selector{Field: "hostFile"})
 			return out, err
 		}).WithInput(PerSessionInput).World(WorldByPolicy),
+		// an image that the lock of the client's workspace pins, and two functions that run in
+		// every session and look it up: one as its author said, one as its module's do by default
+		Func("image", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
+			s.noteRun("image")
+			MarkWorkspaceLockRead(ctx)
+			world, _ := ctx.Value(cacheTestWorldKey{}).(string)
+			return String("pinned by " + world), nil
+		}).WithInput(ImplicitInput{Name: PerClientInput.Name, Resolver: func(ctx context.Context, _ map[string]Input) (Input, error) {
+			world, _ := ctx.Value(cacheTestWorldKey{}).(string)
+			return NewString("client:" + world), nil
+		}}).World(WorldNeutral),
+		pulls("everySessionImage").World(WorldByPolicy),
+		pulls("defaultSessionImage").World(WorldInherited),
 		// one that is keyed to its client, and leaves the reading to the call it makes
 		Func("everyClientHost", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (Int, error) {
 			s.noteRun("everyClientHost")
@@ -310,6 +331,22 @@ func TestACallWithATTLIsAnsweredInEverySessionWhateverItRead(t *testing.T) {
 	require.Equal(t, 1, s.runs("buildDaily"))
 	require.Zero(t, s.answers())
 	require.Equal(t, 1, s.retained())
+}
+
+// The key of a function that runs in every session names the session, and not the workspace
+// of the client that calls it, whether its author said so or it is the default of its
+// module. Two clients whose locks pin different images each run it, once.
+func TestAFunctionOfASessionRunsForEachLock(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"everySessionImage", "defaultSessionImage"} {
+		s := newScopedTest(t)
+		for range 2 {
+			for _, world := range []string{"one", "two"} {
+				require.Equal(t, "pinned by "+world, s.value(s.in("a", world), field), field)
+			}
+		}
+		require.Equal(t, 2, s.runs(field), field)
+	}
 }
 
 // Calls of one session with one key in two worlds each have the result of their

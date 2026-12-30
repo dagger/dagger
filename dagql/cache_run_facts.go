@@ -39,8 +39,8 @@ type runFacts struct {
 	standsForCalls atomic.Bool
 	// world is what the resolver read of the world it runs in (worldReads).
 	world atomic.Uint32
-	// externalReads and bindingReads count its reads (worldReadCount).
-	externalReads, bindingReads atomic.Uint32
+	// externalReads, bindingReads and lockReads count its reads (worldReadCount).
+	externalReads, bindingReads, lockReads atomic.Uint32
 	// releaseScopes releases the callers of other execution scopes that joined
 	// the run, once world has anything, releaseSessions those of other sessions,
 	// once bound is set, and releaseAll every caller, once alone is. releaseCalls does
@@ -115,7 +115,7 @@ func (f *runFacts) worldReads() worldReads {
 
 // worldReadCount is how many reads of its world the resolver has made so far.
 func (f *runFacts) worldReadCount() worldReadCount {
-	return worldReadCount{external: f.externalReads.Load(), binding: f.bindingReads.Load()}
+	return worldReadCount{external: f.externalReads.Load(), binding: f.bindingReads.Load(), lock: f.lockReads.Load()}
 }
 
 // DeclinePersistence asks the cache not to persist the result of the call

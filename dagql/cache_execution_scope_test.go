@@ -283,6 +283,7 @@ func TestCacheFailedRunWithATTLIsForItsOwnWorldOnly(t *testing.T) {
 	}{
 		{"what it read", MarkExternalRead},
 		{"what it read and left out of its result", func(ctx context.Context) { MarkExternalRead(WithoutWorldReads(ctx)) }},
+		{"what its workspace's lock pins", MarkWorkspaceLockRead},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

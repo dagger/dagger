@@ -103,8 +103,8 @@ func (c *Cache) isOfCall(res *sharedResult, recipe digest.Digest) bool {
 // that it reads the client that the call is keyed to: such a key is made for what it
 // reads there. One that only has the client's name in its key, and makes calls that
 // read the host, names none of it. A lookup that a workspace's lock can pin has a key
-// that says which lock that is, while a function that its author has run once in a
-// session can be called by clients of several workspaces.
+// that says which lock that is, and a client has one workspace, but the clients of a
+// session can have several, so a key that names the session alone leaves the lock out.
 func (req *CallRequest) keptToScope(reads worldReads) bool {
 	reads &^= readStandsAlone
 	switch {
@@ -112,7 +112,7 @@ func (req *CallRequest) keptToScope(reads worldReads) bool {
 		return false
 	case req.SessionBound():
 		return reads&(readBinding|readPerCall) != 0 || reads&^req.worldReads&readHost != 0 ||
-			reads&readLock != 0 && req.ReadMetadata.worldRole() == WorldByPolicy
+			reads&readLock != 0 && req.keyedToSessionAlone()
 	default:
 		return true
 	}
@@ -123,6 +123,14 @@ func (req *CallRequest) keyedToItself() bool {
 	return slices.ContainsFunc(req.ImplicitInputs, func(input *ResultCallArg) bool {
 		return input != nil && input.Name == PerCallInput.Name
 	})
+}
+
+// keyedToSessionAlone reports whether the call is keyed to its session (PerSessionInput)
+// and to nothing in it, as a function that runs in every session is.
+func (req *CallRequest) keyedToSessionAlone() bool {
+	return sessionBoundInputs(req.ImplicitInputs) && !sessionBoundInputs(slices.DeleteFunc(slices.Clone(req.ImplicitInputs), func(input *ResultCallArg) bool {
+		return input != nil && input.Name == PerSessionInput.Name
+	}))
 }
 
 // findable reports whether a call of a later session can be answered with the result

@@ -449,6 +449,9 @@ What a resolver reads of its world is noted on the facts of its run, by kind
 - `readUnverifiable`: goes with a read that no later call can make again and
   compare;
 - `readPerCall`: a read with another answer for each call, as the time has;
+- `readLock`: which answer the lock of the workspace pins for a lookup, or that it pins
+  none yet. A run whose key names the lock, as that of an entrypoint's runtime does,
+  covers the read for its work (`WithWorkspaceLockKeyed`);
 - `readStandsAlone`: the use of a result that declined reuse.
 
 A read is noted as it is made. A field that is keyed to its session, or not
@@ -490,9 +493,9 @@ Where the field can't say, the engine notes the read where it makes it
 - the conversation of an agent, which keys the call that reads it
   (`agentConversationCacheKey`);
 - the lock of the workspace, by a lookup that it can pin (`MarkWorkspaceLockRead`): the
-  tag of a container image, a ref of a Git remote, or a module's vanity URL. Neither a
-  field that speaks for its call nor a resolver leaves it out, since what is told is not
-  that the lookup was made but which answer the workspace has for it;
+  tag of a container image, a ref of a Git remote, or a module's vanity URL. A field that
+  speaks for its call doesn't speak for this, since what is told is not that the lookup
+  was made but which answer the workspace has for it;
 - the bound workspace (`core.WorkspaceFromContext`), and the client's own.
 
 A resolver can leave out what says nothing of its result:
@@ -500,8 +503,6 @@ A resolver can leave out what says nothing of its result:
 - `WithoutWorldReads`: reads that decide only whether it may go on, as a listing that
   checks access does, or that return what its key names, as the full name of a ref
   whose commit the caller gave, or the body that a checksum names;
-- `WithWorkspaceLockKeyed`: that the lock was read, where the call's own key names it, as
-  that of an entrypoint's runtime does;
 - `WithRepeatableReads`: that a read is unverifiable, where a later call of the
   resolver's own field makes it again, as a file of a workspace reads its host.
 
@@ -574,8 +575,9 @@ A TTL is its author's word on how long the result stands, so all but the last ro
 way to it. The key of a call that is keyed to its session already answers it nowhere
 else. So such a call is kept to its scope only for what that key doesn't name: the
 binding, a client's host, which an export in the session changes, something with
-another answer for each call, or, for a function with `+cache="session"`, the lock of
-its workspace, since one session can have clients of two workspaces. A field that says it reads its client's host itself, as
+another answer for each call, or, where the key names the session alone, the lock of
+the workspace: one session can have clients of two, which each call a function that runs
+in every session. A field that says it reads its client's host itself, as
 `Host.directory` and `Workspace.file` do, has a key made for that, and its calls are
 not kept to their scope for it. One that has the client in its key and leaves the
 reading to the calls it makes (`WorldInherited`) is, as `Workspace.withConfigValue`,

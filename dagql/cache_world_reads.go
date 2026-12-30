@@ -201,9 +201,10 @@ type worldNotes struct {
 	// work reads is in the plan of the function if the call is a step of it, which
 	// is known when the call ends (GetOrInitCall), so it is kept there until then.
 	call *readMarks
-	// bound is whether the run gave the work its workspace, so that what the work
-	// reads of the binding is no read of the run's (WithWorkspaceBound).
-	bound bool
+	// given is what the work reads that is no read of the run's, as the run gave it to
+	// the work or its key names it: the workspace that is bound (WithWorkspaceBound),
+	// or the workspace's lock (WithWorkspaceLockKeyed).
+	given worldReads
 	// spokenFor is whether the work is that of a call which isn't cached and whose
 	// field speaks for it: of what it does, only the use of a result that stands
 	// alone is the run's, and the read of the workspace's lock.
@@ -219,9 +220,7 @@ type worldNotes struct {
 // its result for that. A read that is made again with the run's own call is, failed or
 // not.
 func (n worldNotes) ofRun(reads worldReads, failed bool) worldReads {
-	if n.bound {
-		reads &^= readBinding
-	}
+	reads &^= n.given
 	if n.spokenFor {
 		reads &= readStandsAlone | readLock
 	}
@@ -235,9 +234,7 @@ func (n worldNotes) ofRun(reads worldReads, failed bool) worldReads {
 // about to: by itself, or by a call of the field that by names, which then failed or
 // didn't.
 func (n worldNotes) observe(ctx context.Context, reads worldReads, failed bool, by string) {
-	if n.bound {
-		reads &^= readBinding
-	}
+	reads &^= n.given
 	if n.run == nil || reads == 0 {
 		return
 	}
@@ -246,6 +243,9 @@ func (n worldNotes) observe(ctx context.Context, reads worldReads, failed bool, 
 	}
 	if reads&readBinding != 0 {
 		n.run.bindingReads.Add(1)
+	}
+	if reads&readLock != 0 {
+		n.run.lockReads.Add(1)
 	}
 	if first := n.run.observe(n.ofRun(reads, failed)); first != 0 {
 		slog.Debug("a run read its world", "caller", CallerRecipe(ctx), "by", by, "reads", first.String())
@@ -276,7 +276,7 @@ func (n worldNotes) count() worldReadCount {
 // may have read the same kind before. Work that the run does at the same time counts
 // as well, which is the safe reading.
 type worldReadCount struct {
-	external, binding uint32
+	external, binding, lock uint32
 }
 
 // since is the kinds of what was read after before was counted.
@@ -286,6 +286,9 @@ func (n worldReadCount) since(before worldReadCount) (reads worldReads) {
 	}
 	if n.binding != before.binding {
 		reads |= readBinding
+	}
+	if n.lock != before.lock {
+		reads |= readLock
 	}
 	return reads
 }
@@ -471,11 +474,21 @@ func MarkBindingRead(ctx context.Context) {
 // so what the work reads of the binding is no read of the resolver's world. With
 // bound false, the work finds the workspace it would find without the resolver.
 func WithWorkspaceBound(ctx context.Context, bound bool) context.Context {
+	return withWorldReadsGiven(ctx, readBinding, bound)
+}
+
+// WithWorkspaceLockKeyed is ctx for work of a run whose key names the lock of the
+// workspace, so that what the lock pins is no read of the run's.
+func WithWorkspaceLockKeyed(ctx context.Context) context.Context {
+	return withWorldReadsGiven(ctx, readLock, true)
+}
+
+func withWorldReadsGiven(ctx context.Context, reads worldReads, given bool) context.Context {
 	st := readStateFrom(ctx)
-	if st.world.run == nil || st.world.bound == bound {
+	if st.world.run == nil || (st.world.given&reads != 0) == given {
 		return ctx
 	}
-	st.world.bound = bound
+	st.world.given ^= reads
 	return withReadState(ctx, st)
 }
 
@@ -486,12 +499,6 @@ func WithWorkspaceBound(ctx context.Context, bound bool) context.Context {
 // finds it out again.
 func WithRepeatableReads(ctx context.Context) context.Context {
 	return withReadsLeftOut(ctx, readUnverifiable)
-}
-
-// WithWorkspaceLockKeyed is ctx for work of a run whose key names the lock of the
-// workspace, so that what the lock pins is no read of the run's.
-func WithWorkspaceLockKeyed(ctx context.Context) context.Context {
-	return withReadsLeftOut(ctx, readLock)
 }
 
 // WithoutWorldReads is ctx for work of a run whose reads of the world say nothing
