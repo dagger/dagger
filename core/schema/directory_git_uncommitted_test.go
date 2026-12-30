@@ -41,6 +41,28 @@ func TestWithGitUncommittedReadsTheCallingClient(t *testing.T) {
 		require.Contains(t, inputs, dagql.PerClientInput.Name)
 	})
 
+	// A workspace reads its checkout by these fields, for a read of its own that a
+	// later call makes again. No later call can make a read of the raw host again for
+	// the function that made it.
+	t.Run("what it is to its caller", func(t *testing.T) {
+		for _, tc := range []struct {
+			typ, field string
+			want       dagql.WorldRole
+		}{
+			{"Directory", "__withGitUncommitted", dagql.WorldExternal},
+			{"Host", "__gitCheckoutPin", dagql.WorldExternal},
+			{"Host", "__glob", dagql.WorldExternal},
+			{"Host", "directory", dagql.WorldUnverifiable},
+			{"Host", "file", dagql.WorldUnverifiable},
+		} {
+			typ, ok := srv.ObjectType(tc.typ)
+			require.True(t, ok)
+			spec, ok := typ.FieldSpec(tc.field, "v1.0.0")
+			require.True(t, ok)
+			require.Equal(t, tc.want, spec.ReadMetadata.World, "%s.%s", tc.typ, tc.field)
+		}
+	})
+
 	t.Run("not replayable", func(t *testing.T) {
 		dirType := (&core.Directory{}).Type()
 		id := call.New().Append(dirType, "directory", call.WithView("v1.0.0")).
