@@ -277,7 +277,8 @@ func (c *Cache) unboundLocked(res *sharedResult) bool {
 
 // unboundWalkLocked resolves res's unbound state recursively when the direct
 // fast path missed, memoizing acyclic nodes on sharedResult.unboundMemo at tag.
-// visiting states: 1 = active on stack, 2 = finished bound, 3 = finished unbound.
+// visiting states: 1 = active on stack, 2 = finished acyclic bound,
+// 3 = finished unbound, 4 = finished cyclic (depends on an active ancestor).
 func (c *Cache) unboundWalkLocked(res *sharedResult, tag uint64, visiting map[sharedResultID]uint8) (unbound, cyclic bool) {
 	if res.runState == entryUnrun {
 		return true, false
@@ -291,7 +292,7 @@ func (c *Cache) unboundWalkLocked(res *sharedResult, tag uint64, visiting map[sh
 		}
 	}
 	switch visiting[res.id] {
-	case 1:
+	case 1, 4:
 		return false, true
 	case 2:
 		return false, false
@@ -316,11 +317,15 @@ func (c *Cache) unboundWalkLocked(res *sharedResult, tag uint64, visiting map[sh
 			cyclic = true
 		}
 	}
+	if cyclic {
+		visiting[res.id] = 4
+		return false, true
+	}
 	visiting[res.id] = 2
-	if !cyclic && tag != 0 {
+	if tag != 0 {
 		res.unboundMemo.Store(tag)
 	}
-	return false, cyclic
+	return false, false
 }
 
 // SettleStepInput has input run, or take a run, before the host's value runs a

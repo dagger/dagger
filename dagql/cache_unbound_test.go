@@ -600,6 +600,25 @@ func TestOpenWalkDoesNotPublishUnderLaterGeneration(t *testing.T) {
 	require.Empty(t, freshPure)
 }
 
+// A node that reaches an unrun step through a shared cyclic ancestor must not
+// be memoized as bound when another branch hits that ancestor mid-walk.
+func TestUnboundMemoCycleDoesNotCacheFalseBound(t *testing.T) {
+	t.Parallel()
+	w := newAdoptTest(t, "")
+	x := w.sel(nil, "x")
+	a := w.sel(x, "pure")
+	b := w.sel(a, "pure")
+	c := w.sel(b, "pure")
+	d := w.sel(w.sel(x, "lazy"), "pure")
+	for _, dep := range []AnyResult{b, c, d} {
+		require.NoError(t, w.c.AddExplicitDependency(w.ctx, a, dep, "test"))
+	}
+	w.c.egraphMu.RLock()
+	defer w.c.egraphMu.RUnlock()
+	require.Equal(t, "unbound", w.c.heldRowStaleWhyLocked(a.cacheSharedResult(), 0, 1))
+	require.Equal(t, "unbound", w.c.heldRowStaleWhyLocked(c.cacheSharedResult(), 0, 1))
+}
+
 func BenchmarkUnboundLockedDeepChain(b *testing.B) {
 	c := &Cache{resultsByID: map[sharedResultID]*sharedResult{}}
 
