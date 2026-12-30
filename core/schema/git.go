@@ -2201,12 +2201,18 @@ func (s *gitSchema) selectResolvedRef(ctx context.Context, parent dagql.ObjectRe
 	if err != nil {
 		return dagql.Result[*core.GitRef]{}, err
 	}
-	var result dagql.ObjectResult[*core.GitRef]
-	err = srv.Select(ctx, parent, &result, dagql.Selector{Field: "__resolvedRef", Args: []dagql.NamedInput{
+	result, err := resolvedRefOf(ctx, srv, parent, ref)
+	return result.Result, err
+}
+
+// resolvedRefOf is ref in repo, by the name and commit it already has. The name
+// isn't looked up: a tag that only a remote has is a ref of repo all the same.
+func resolvedRefOf(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], ref *gitutil.Ref) (result dagql.ObjectResult[*core.GitRef], _ error) {
+	err := srv.Select(ctx, repo, &result, dagql.Selector{Field: "__resolvedRef", Args: []dagql.NamedInput{
 		{Name: "name", Value: dagql.String(ref.Name)},
 		{Name: "commit", Value: dagql.String(ref.SHA)},
 	}})
-	return result.Result, err
+	return result, err
 }
 
 // selectCommitRef returns ref(name: sha) of parent, for a name that resolved
@@ -2872,18 +2878,30 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 		return none, err
 	}
 	want := ref.Self().Ref
-	checkout := local.Committed
 	if local.Checkout != nil {
-		checkout, err = committedCheckout(ctx, srv, local, want)
-		if err != nil || checkout.Self() == nil {
+		checkout, err := committedCheckout(ctx, srv, local, want)
+		if err != nil {
 			return none, err
 		}
+		committed, err := committedRepository(ctx, srv, checkout, false)
+		if err != nil {
+			return none, err
+		}
+		// The checkout is of this ref, so it is in the repository as it is here.
+		return resolvedRefOf(ctx, srv, committed, want)
 	}
-	committed, err := committedRepository(ctx, srv, checkout, local.Scoped)
+	committed, err := committedRepository(ctx, srv, local.Committed, local.Scoped)
 	if err != nil {
 		return none, err
 	}
-	return resolvedSameRef(ctx, srv, committed, want)
+	found, err := sameNamedRef(ctx, srv, committed, want)
+	if err != nil {
+		return none, fmt.Errorf("committed repository ref %q: %w", want.Name, err)
+	}
+	if got := found.Self().Ref; got == nil || got.Name != want.Name || got.SHA != want.SHA {
+		return none, nil
+	}
+	return found, nil
 }
 
 // committedCheckout is the clean checkout of a ref of a live checkout's
@@ -2901,8 +2919,8 @@ func committedCheckout(
 	if err != nil {
 		return checkout, err
 	}
-	ref, err := resolvedSameRef(ctx, srv, repo, want)
-	if err != nil || ref.Self() == nil {
+	ref, err := resolvedRefOf(ctx, srv, repo, want)
+	if err != nil {
 		return checkout, err
 	}
 	// Full history, and the tags that point into it.
@@ -2977,7 +2995,7 @@ func sharedCheckoutRef(ctx context.Context, srv *dagql.Server, ref dagql.ObjectR
 	if err != nil || repo.Self() == nil {
 		return none, err
 	}
-	return resolvedSameRef(ctx, srv, repo, ref.Self().Ref)
+	return resolvedRefOf(ctx, srv, repo, ref.Self().Ref)
 }
 
 func ptrEqual[T comparable](a, b *T) bool {
@@ -2985,19 +3003,6 @@ func ptrEqual[T comparable](a, b *T) bool {
 		return a == b
 	}
 	return *a == *b
-}
-
-// resolvedSameRef is the ref of repo that has want's name and commit, or zero
-// where that name is of another one there.
-func resolvedSameRef(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], want *gitutil.Ref) (none dagql.ObjectResult[*core.GitRef], _ error) {
-	found, err := sameNamedRef(ctx, srv, repo, want)
-	if err != nil {
-		return none, fmt.Errorf("ref %q of the checkout: %w", want.Name, err)
-	}
-	if got := found.Self().Ref; got == nil || got.Name != want.Name || got.SHA != want.SHA {
-		return none, nil
-	}
-	return found, nil
 }
 
 // sameNamedRef selects from repo the ref that has want's name, which may be of

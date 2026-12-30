@@ -322,6 +322,73 @@ func (WorkspaceSuite) TestWorkspaceGitHeadCheckoutsShared(ctx context.Context, t
 	}
 }
 
+// TestWorkspaceGitHeadReleaseTagOfRemote checks that a release tag which only the
+// checkout's remote has can be read as any other ref of the checkout.
+func (WorkspaceSuite) TestWorkspaceGitHeadReleaseTagOfRemote(ctx context.Context, t *testctx.T) {
+	checkout := newHostCheckout(ctx, t)
+	c := connect(ctx, t, dagger.WithWorkdir(checkout.dir))
+	hostname := "git-live-release-tag-" + strings.ToLower(rand.Text()[:8])
+	serveGitDaemon(ctx, t, c, hostname, taggedRepoScript("v1.0.0", "v2.0.0"))
+	checkout.git("remote", "add", "origin", "git://"+hostname+"/repo.git")
+	// The checkout is a clone from before v2.0.0. Its Git can't reach the
+	// remote, whose name is one of the session's.
+	bundle := filepath.Join(t.TempDir(), "repo.bundle")
+	_, err := core.NewQuery(c).Container().
+		From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithExec([]string{"git", "clone", "--bare", "git://" + hostname + "/repo.git", "/repo.git"}).
+		WithExec([]string{"git", "-C", "/repo.git", "bundle", "create", "/repo.bundle", "main", "v1.0.0"}).
+		File("/repo.bundle").
+		Export(ctx, bundle)
+	require.NoError(t, err)
+	checkout.git("fetch", "-q", "--update-head-ok", bundle, "main:main", "v1.0.0:refs/tags/v1.0.0")
+	checkout.git("reset", "-q", "--hard")
+	checkout.write(t, "README.md", "edited")
+
+	type tag struct {
+		Name string
+		Tree struct{ File struct{ Contents string } }
+		Full struct {
+			File struct{ Contents string }
+		}
+		AsWorkspace struct{ File struct{ Contents string } }
+		// AsRepository leads back to what is uncommitted.
+		AsRepository struct {
+			Tags        []string
+			Uncommitted struct{ ModifiedPaths []string }
+		}
+	}
+	got, err := testutil.QueryWithClient[struct {
+		CurrentWorkspace struct {
+			Git struct {
+				Head struct {
+					TargetCommit struct{ ReleaseTag, AncestorReleaseTag tag }
+				}
+			}
+		}
+	}](c, t, `{ currentWorkspace { git { head { targetCommit {
+		releaseTag { ...tag }
+		ancestorReleaseTag { ...tag }
+	} } } } }
+	fragment tag on GitRef {
+		name
+		tree(discardGitDir: true) { file(path: "README.md") { contents } }
+		full: tree(depth: 0) { file(path: "README.md") { contents } }
+		asWorkspace { file(path: "README.md") { contents } }
+		asRepository { tags uncommitted { modifiedPaths } }
+	}`, nil)
+	require.NoError(t, err)
+	commit := got.CurrentWorkspace.Git.Head.TargetCommit
+	for _, release := range []tag{commit.ReleaseTag, commit.AncestorReleaseTag} {
+		require.Equal(t, "refs/tags/v2.0.0", release.Name)
+		require.Equal(t, "content\n", release.Tree.File.Contents)
+		require.Equal(t, "content\n", release.Full.File.Contents)
+		require.Equal(t, "content\n", release.AsWorkspace.File.Contents)
+		require.Equal(t, []string{"v1.0.0"}, release.AsRepository.Tags)
+		require.Equal(t, []string{"README.md"}, release.AsRepository.Uncommitted.ModifiedPaths)
+	}
+}
+
 // TestWorkspaceGitHeadAsWorkspaceBranches checks that a workspace of a ref of a
 // host checkout is of that ref's branch alone: the same workspace is found again
 // whatever the checkout's other branches are, so it can't list them.

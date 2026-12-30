@@ -574,6 +574,11 @@ const maxRevisionFetchDepth = 1 << 16
 // is used when changing authentication so metadata loaded with one credential
 // set cannot be reused with another.
 func (repo *GitRepository) CloneWithBackend(backend GitRepositoryBackend) *GitRepository {
+	if local, ok := backend.(*LocalGitRepository); ok && local.Checkout != nil {
+		// Publishing the clone writes its attached checkout to its backend,
+		// while refs of repo are identified by the checkout of theirs.
+		backend = &LocalGitRepository{Directory: local.Directory, Checkout: local.Checkout}
+	}
 	clone := &GitRepository{
 		URL:            repo.URL,
 		Remotes:        CloneGitRemotes(repo.Remotes),

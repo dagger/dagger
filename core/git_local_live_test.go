@@ -101,3 +101,25 @@ func TestLiveGitCheckoutDigestInputs(t *testing.T) {
 		require.Error(t, incomplete.validate(), name)
 	}
 }
+
+// A clone of a live repository, such as GitRef.asRepository makes, is published
+// while refs of the repository are read. Attaching the clone's dependencies
+// leaves the repository as it is.
+func TestLiveGitRepositoryCloneAttachment(t *testing.T) {
+	env := newPersistedFamiliesTestEnv(t, "live-checkout-clone")
+	ctx, cache, srv := env.open(t)
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*WorkspaceGit]{}))
+	ws := env.attach(t, ctx, cache, srv, "workspace", &Workspace{ClientID: "client", hostPath: "/checkout"}).(dagql.ObjectResult[*Workspace])
+	git := env.attach(t, ctx, cache, srv, "workspace-git", &WorkspaceGit{Workspace: ws}).(dagql.ObjectResult[*WorkspaceGit])
+	backend := &LocalGitRepository{Checkout: liveGitCheckoutForTest(git)}
+	repo := &GitRepository{Backend: backend, Remote: &gitutil.Remote{}}
+	before := backend.Checkout
+
+	clone := repo.CloneWithBackend(repo.Backend)
+	owned, err := clone.AttachDependencyResults(ctx, nil, func(res dagql.AnyResult) (dagql.AnyResult, error) { return res, nil })
+	require.NoError(t, err)
+	require.Len(t, owned, 1)
+	require.Same(t, before, backend.Checkout)
+	require.Equal(t, before, clone.Backend.(*LocalGitRepository).Checkout)
+}
