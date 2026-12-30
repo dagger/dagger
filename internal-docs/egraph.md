@@ -875,8 +875,11 @@ collector only decides whether they leave the function a record
   a call whose workspace has another lock asks the records.
 - What a call reads of the world outside its key
   ([What a run reads of its world](cachebasics.md#what-a-run-reads-of-its-world))
-  pins the function (`world_read`), unless the call is itself a step, which a plan
-  makes again with all it reads (`readState.unplanned`). What a call's planning and
+  pins the function (`world_read`), unless a plan makes the call again as a step with all
+  it reads (`readState.unplanned`): a call of a module function, one of a field that is
+  declared to be `Repeatable` or a `ClientEffect`, or a handle to the commit that read
+  only which workspace its client is at. Another step, as a derivation, is answered by the
+  cache where the call was made already, whatever has changed that it read. What a call's planning and
   the resolver of a call that is not cached read is kept with the call's marks until
   it ends (`worldNotes.call`), since only then is it known whether it is a step. A
   function with a TTL is not pinned: its author said how long its result stands.

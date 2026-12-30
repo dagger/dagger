@@ -2797,3 +2797,65 @@ func TestAStaticReadCheckAcceptsOnlyWhatTheImplementationFixesAndTheWorkspaceLoc
 		})
 	}
 }
+
+// A plan reads the world again only where it makes a call again: by one that is declared to
+// be (ReadMetadata.Repeatable), and by a handle to the commit, which reads where its client is.
+// A function that read the world by another call has no record, though the call is a step
+// of its plan: a derivation from an input that no commit changes, or a call that takes the
+// commit. Where the call was made already, the plan would be answered with what the first
+// read.
+func TestAReadOfTheWorldThatNoStepMakesAgainLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	const fromInput, fromCommit, fromNothing = "input", "commit", ""
+	for name, tc := range map[string]struct {
+		receiver string
+		meta     ReadMetadata
+		read     func(context.Context)
+		recorded bool
+	}{
+		"a derivation":                       {fromInput, ReadMetadata{}, MarkExternalRead, false},
+		"a derivation that reads nothing":    {fromInput, ReadMetadata{}, func(context.Context) {}, true},
+		"a read that is made again":          {fromInput, ReadMetadata{Repeatable: true}, MarkExternalRead, true},
+		"a call that takes the commit":       {fromCommit, ReadMetadata{}, MarkExternalRead, false},
+		"one that is made again":             {fromCommit, ReadMetadata{Repeatable: true}, MarkExternalRead, true},
+		"a handle through the commit":        {fromCommit, ReadMetadata{PassthroughHandle: true}, MarkExternalRead, false},
+		"a handle that is made again":        {fromCommit, ReadMetadata{PassthroughHandle: true, Repeatable: true}, MarkExternalRead, true},
+		"a handle to the client's workspace": {fromNothing, ReadMetadata{AmbientHandle: true}, MarkBindingRead, true},
+		"one that reads more than where that is": {fromNothing, ReadMetadata{AmbientHandle: true}, func(ctx context.Context) {
+			MarkBindingRead(ctx)
+			MarkExternalRead(ctx)
+		}, false},
+	} {
+		for _, times := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s, %d times", name, times), func(t *testing.T) {
+				t.Parallel()
+				h := newCollectorTest(t)
+				receivers := map[string]AnyResult{fromCommit: h.published("ws", 1), fromInput: h.published("input", 2), fromNothing: nil}
+				hook := newReadHook("fn", receivers[fromCommit])
+				hook.nonRev = []ReadPlanInput{{Result: receivers[fromInput]}}
+
+				_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
+					for range times {
+						req := h.request("tree", receivers[tc.receiver])
+						object(req)
+						req.ReadMetadata = tc.meta
+						tree, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
+							tc.read(ctx)
+							return cacheTestObjectResult(t, h.srv, req.ResultCall, 3, nil), nil
+						})
+						require.NoError(t, err)
+						h.call(ctx, h.request("contents", tree), 7)
+					}
+					return nil
+				})
+				if tc.recorded {
+					require.Empty(t, decided.ReadUnrecorded, decided.ReadUnrecordedCall)
+					h.onlyPlan(hook)
+					return
+				}
+				require.Equal(t, ReadUnrecordedWorldRead, decided.ReadUnrecorded)
+				require.Contains(t, decided.ReadUnrecordedCall, "tree")
+			})
+		}
+	}
+}

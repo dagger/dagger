@@ -1498,8 +1498,9 @@ func (rc *ReadCollector) noteWorkspaceLock(ctx context.Context, call string, cov
 // A call that read the world outside the function's key is a frontier read as well,
 // whatever it takes, if a plan may make it again (ReadMetadata.Repeatable).
 //
-// It reports whether the call is a step of the plan: whatever the call read, the
-// plan reads again when it makes the call again.
+// It reports whether a plan reads again what the call read of the world, by making the call
+// again as a step. Another step, as a derivation, is answered by the cache where the
+// call was made already, whatever has changed that the first read.
 func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool, cr *callReads) (planned bool) { //nolint:gocyclo // one decision list for the kinds of a call a plan can hold; splitting it hides the order the cases are tried in
 	if req == nil || req.ResultCall == nil {
 		return false
@@ -1534,6 +1535,9 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	static := direct && meta.StaticImplementationField && !module && takesTainted
 	readsCommit := !identity && (module || effect || observes || meta.AmbientHandle || (takesTainted && !static))
 	derives := !identity && !readsCommit && !pinOnly && rc.takesPlanLocked(req)
+	// A handle to the commit is made again where the function's client is bound, and reads
+	// nothing else again.
+	again := module || effect || observes || (meta.AmbientHandle && cr.told&^(readBinding|readLock) == 0)
 	kept := readsCommit || derives
 	var (
 		step  ReadStep
@@ -1704,7 +1708,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 				differs()
 				return false
 			}
-			return true
+			return again
 		}
 		// The call was made twice and returned two entries: calls made together,
 		// each with a recipe of its own, as a read through two handles of one
@@ -1735,7 +1739,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 			return false
 		}
 		if result == 0 {
-			return true
+			return again
 		}
 		// The result takes the place of the step, as the first took it: a call
 		// that takes either takes it from the step.
@@ -1749,11 +1753,11 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 				// again hits by its own recipe, and a call through another handle of
 				// the class hits by the lowest entry of the class, which need not be
 				// the one that was recorded first. It has the step's place already.
-				return true
+				return again
 			}
 			if taken || output {
 				rc.pinLocked(ReadUnrecordedTwoReadsOneResult, "two reads returned one result", readCallName(req))
-				return true
+				return again
 			}
 			rc.refs[result] = here
 		case taken:
@@ -1761,13 +1765,13 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		default:
 			if _, input := rc.inputs[result]; derives && (output || input) {
 				// the plan has a place for it already
-				return true
+				return again
 			}
 			if !output {
 				rc.outputs[result] = uint16(at)
 			}
 		}
-		return true
+		return again
 	}
 	if len(rc.steps) >= maxCollectedSteps {
 		// A derivation that is not kept leaves the plan as it would be without
@@ -1808,7 +1812,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 			rc.outputs[result] = uint16(at)
 		}
 	}
-	return true
+	return again
 }
 
 // readStanding is what the plan holds a result as: the place of a result that
