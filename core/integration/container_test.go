@@ -3900,16 +3900,16 @@ func (ContainerSuite) TestAsTarballCached(ctx context.Context, t *testctx.T) {
 func (ContainerSuite) TestAsTarballHoldsAFileRewrittenWithItsOldTime(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	// The script fails unless the time it restores has a fraction of a second,
-	// and is restored whole: without both, a changed time would give the file away.
+	// The time has a fraction of a second, as a file's time usually has, and the
+	// script fails unless it restores it whole: with either missing, a changed
+	// time would give the file away.
 	const rewrite = `old=$(stat -c %y /rewritten)
-case $old in *.000000000*) exit 1 ;; esac
 echo else > /rewritten
 touch -d "$old" /rewritten
 test "$(stat -c %y /rewritten)" = "$old"`
 	ctr := sdkcore.NewQuery(c).Container().
 		From(debianImage).
-		WithExec([]string{"sh", "-c", "echo once > /rewritten"}).
+		WithExec([]string{"sh", "-c", "echo once > /rewritten && touch -d @1700000000.123456789 /rewritten"}).
 		WithExec([]string{"sh", "-ec", rewrite})
 
 	imageTar := filepath.Join(t.TempDir(), "image.tar")
