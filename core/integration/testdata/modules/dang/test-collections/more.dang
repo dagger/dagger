@@ -1,0 +1,12 @@
+extend type TestCollections {
+  """
+  A method declared in another file.
+  """
+  extended(suffix: String! = "x"): String! { joined + hidden + suffix }
+
+  let hidden: String! { "-" }
+}
+
+extend type List {
+  shout: String! { name.toUpper }
+}
