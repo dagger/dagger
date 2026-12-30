@@ -467,6 +467,71 @@ func TestCacheRecursionWithinAWorldFails(t *testing.T) {
 	f.releaseSessions("a")
 }
 
+// Nor does a world of its own hide one: the process in an exec is a client of its own, so
+// a function whose exec calls the function again makes that call in another world. It fails,
+// whatever the function has read by then, and whichever other runs of the function there
+// are, and the function isn't run in a world after a world.
+func TestCacheRecursionThroughAnotherWorldFails(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		reads worldReads
+		// beside is whether a run of the function in a third world, which read that world
+		// too, was there first.
+		beside bool
+	}{
+		"x has read nothing":                               {},
+		"x has read its world":                             {reads: readExternal},
+		"x has read what is another for each call":         {reads: readPerCall},
+		"x has read its world beside another run of x":     {reads: readExternal, beside: true},
+		"x has read nothing beside another run of x":       {beside: true},
+		"x has read for its call alone beside another run": {reads: readPerCall, beside: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestWorlds(t, "worlds-nested-recursion")
+			other := newCacheTestGate(t)
+			if tc.beside {
+				req := f.callNamed("a", "x")
+				done := f.call(f.world("a", "third"), "a", req, func(ctx context.Context) (AnyResult, error) {
+					runFactsFrom(ctx).observe(readExternal)
+					return f.gated(other, req, 3, nil)(ctx)
+				})
+				other.awaitStarted(t)
+				defer func() {
+					notDone(t, done, "the run beside it")
+					other.release()
+					assert.NilError(t, f.receive(done, "the run beside it").err)
+					f.releaseSessions("a")
+				}()
+			} else {
+				defer f.releaseSessions("a")
+			}
+			nested := func(runCtx context.Context, world, name string, fn func(*CallRequest) func(context.Context) (AnyResult, error)) (AnyResult, error) {
+				req := f.callNamed("a", name)
+				return f.cache.GetOrInitCall(ContextWithRunContext(f.world("a", world), CurrentRunContext(runCtx)), "a", noopTypeResolver{}, req, fn(req))
+			}
+			x := f.callNamed("a", "x")
+			done := f.call(f.world("a", "function"), "a", x, func(ctx context.Context) (AnyResult, error) {
+				runFactsFrom(ctx).observe(tc.reads)
+				var recursion error
+				_, err := nested(ctx, "function", "exec", func(exec *CallRequest) func(context.Context) (AnyResult, error) {
+					return func(ctx context.Context) (AnyResult, error) {
+						// The process gets the failure, and ends.
+						_, recursion = nested(ctx, "process", "x", func(*CallRequest) func(context.Context) (AnyResult, error) { return f.mustNotRun })
+						return f.value(exec, 1), nil
+					}
+				})
+				assert.Check(t, err)
+				assert.Check(t, errors.Is(recursion, ErrCacheRecursiveCall), "the process's call: %v", recursion)
+				return f.value(x, 2), nil
+			})
+			assert.NilError(t, f.receive(done, "the call of the function").err)
+		})
+	}
+}
+
 // A join of another world of the run's session is one the engine can end to break
 // a cycle, as one of another session is.
 func TestWaitGraphBreaksACycleAtAJoinOfAnotherWorld(t *testing.T) {

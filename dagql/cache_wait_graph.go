@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"log/slog"
+	"slices"
 
 	"github.com/dagger/dagger/engine/wcprof"
 )
@@ -298,6 +299,52 @@ func (c *Cache) checkJoinCycleLocked(ctx context.Context, target *ongoingCall, s
 	}
 	c.breakCyclesLocked(target, waiter)
 	return nil
+}
+
+// sessionCall names a call of a session by its key, whichever scope and concurrency key
+// its runs have.
+type sessionCall struct {
+	session, callKey string
+}
+
+// beginWorkLocked and endWorkLocked keep oc among the runs of its call while its resolver
+// runs, for recursesLocked. A run that takes no more joins, as one that read what has
+// another answer for each call, is one of them all the same. callsMu must be held.
+func (c *Cache) beginWorkLocked(oc *ongoingCall) {
+	if c.workingCalls == nil {
+		c.workingCalls = make(map[sessionCall][]*ongoingCall)
+	}
+	call := sessionCall{session: oc.producerSession, callKey: oc.callConcurrencyKeys.callKey}
+	c.workingCalls[call] = append(c.workingCalls[call], oc)
+}
+
+func (c *Cache) endWorkLocked(oc *ongoingCall) {
+	oc.workEnded = true
+	call := sessionCall{session: oc.producerSession, callKey: oc.callConcurrencyKeys.callKey}
+	runs := slices.DeleteFunc(c.workingCalls[call], func(run *ongoingCall) bool { return run == oc })
+	if len(runs) == 0 {
+		delete(c.workingCalls, call)
+		return
+	}
+	c.workingCalls[call] = runs
+}
+
+// recursesLocked reports whether the call that the work under ctx makes is one that this
+// work is itself part of: whether a run of the call in the session waits for the work, by
+// waits that the engine can't end. Another run of the call would make the call again, and
+// so on, each time in another world, as a function does whose exec calls it: the process in
+// each exec is a client of its own. So the session fails such a call, as it does one made
+// in the run's own world. Several runs of the call can be there, each for a world of its
+// own, and any of them can be the one. callsMu must be held.
+func (c *Cache) recursesLocked(ctx context.Context, call sessionCall) bool {
+	waiter := waitNodeOf(ctx)
+	if waiter == nil || waiter.waitEnded() {
+		return false
+	}
+	return slices.ContainsFunc(c.workingCalls[call], func(run *ongoingCall) bool {
+		_, found := waitPathLocked(run, waiter, (*waitEdge).unbreakable)
+		return found
+	})
 }
 
 // checkLazyJoinCycleLocked is checkJoinCycleLocked for the wait of the work ctx

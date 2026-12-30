@@ -448,8 +448,8 @@ author says how long its result stands, whatever it read. A failure is no result
 run that read something of its world fails, it releases the callers of other scopes that
 it still has, and each makes the call itself.
 
-A join of another world that would close a cycle is refused, and doesn't fail (see
-[Cycles between sessions](#cycles-between-sessions)).
+A join of another world that would close a cycle is refused, and doesn't fail, unless the
+call is made by its own run (see [Cycles between sessions](#cycles-between-sessions)).
 
 ### What a run reads of its world
 
@@ -817,6 +817,14 @@ request its callback left behind still waits on.
 Runs of one session in different worlds can wait on each other in the same way, so
 what follows about joins across sessions holds for joins across worlds too, except
 that `SharedCallStats` counts only those across sessions.
+
+A call that its own run waits for fails with `ErrCacheRecursiveCall`, whichever world it
+is made in: a function whose exec calls the function again would otherwise run in a world
+after a world, since the process in each exec is a client of its own. The cache looks for
+that run among all the runs of the call in the session whose resolvers still run
+(`Cache.workingCalls`), those that take no more joins included (`recursesLocked`). Only
+waits that the engine can't end count: where one of them is a join of another scope, the
+engine releases that join instead.
 
 Every join looks for the cycle it would close, under `callsMu`:
 

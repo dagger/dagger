@@ -3381,6 +3381,10 @@ type Cache struct {
 	// calls that are in progress, keyed by a combination of the call key and the concurrency key
 	// two calls with the same call+concurrency key will be "single-flighted" (only one will actually run)
 	ongoingCalls map[callConcurrencyKeys]*ongoingCall
+	// workingCalls are the runs of each call of a session whose resolvers still run, those
+	// that take no joins included, for a call to find that it is made by its own run
+	// (recursesLocked). Guarded by callsMu.
+	workingCalls map[sessionCall][]*ongoingCall
 	// scopedAnswers are the results that each session keeps for the calls whose
 	// keys don't find them, by session and call key. Guarded by callsMu, and
 	// dropped with the session (cache_scoped_results.go).
@@ -8553,6 +8557,10 @@ func (c *Cache) getOrInitCallInner(
 				return res, nil
 			}
 		}
+		if c.recursesLocked(ctx, sessionCall{session: sessionID, callKey: callKey}) {
+			c.callsMu.Unlock()
+			return nil, ErrCacheRecursiveCall
+		}
 		if oc == nil && confirmed != nil {
 			// The run was checked with callsMu released: it joins only if it still
 			// takes joins.
@@ -8724,6 +8732,7 @@ func (c *Cache) getOrInitCallInner(
 	if req.ConcurrencyKey != "" {
 		c.ongoingCalls[callConcKeys] = oc
 	}
+	c.beginWorkLocked(oc)
 	if shared {
 		c.indexSharedRunLocked(oc, identity)
 	}
@@ -8836,7 +8845,7 @@ func (c *Cache) runCall(
 	// Whether it succeeded or failed, the call's work is over, so what the work
 	// left running, such as a service, makes requests under the call that wait on
 	// nothing the call's end depends on.
-	oc.workEnded = true
+	c.endWorkLocked(oc)
 	// The value is published only for a waiter that is still there to receive
 	// it. A waiter that leaves from now on does not stop the publication,
 	// which the run ends itself.
