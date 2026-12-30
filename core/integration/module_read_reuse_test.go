@@ -1383,14 +1383,18 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 // A module of a checkout on the client's disk has no commit, and neither has the
 // workspace. Its functions read the files as they are, committed or not: a call of a
 // later session is answered while they are what the function read, by its key where it
-// read nothing of them, and the function runs where they are not.
+// read nothing of them, and the function runs where they are not. The session can be of
+// another host, unless the function read the .git of the workspace, which can hold more
+// than the history of its commit.
 func (ModuleSuite) TestCheckoutModuleCallsAnsweredInAnotherSession(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
 	h := newModuleReadReuse(ctx, t, c)
 	// The engine reads the commit of a checkout with the git that its client has.
-	checkout := h.client.WithExec([]string{"apk", "add", "git"}).WithDirectory("/checkout", h.repoDir)
-	otherFiles := checkout.WithNewFile("/checkout/README.md", "edited\n").WithNewFile("/checkout/untracked.md", "new\n")
+	otherHost := h.client.WithExec([]string{"apk", "add", "git"}).WithDirectory("/checkout", h.repoDir)
+	sameHost := withStableClientID(rand.Text())
+	checkout := otherHost.With(sameHost)
+	otherFiles := otherHost.WithNewFile("/checkout/README.md", "edited\n").WithNewFile("/checkout/untracked.md", "new\n")
 	otherNotes := otherFiles.WithNewFile("/checkout/notes/other.md", "edited\n").WithNewFile("/checkout/notes/unrelated.md", "edited\n")
 
 	const ran, answered = "executed", "hit read-record"
@@ -1402,6 +1406,8 @@ func (ModuleSuite) TestCheckoutModuleCallsAnsweredInAnotherSession(ctx context.C
 		// what the function reads: nothing of the checkout, all of its files, or the
 		// contents of the notes
 		nothing, everything, notes bool
+		// whether it reads the .git of the checkout, which is for sessions of its host alone
+		git bool
 	}{
 		{function: "pure", nothing: true},
 		{function: "nested", nothing: true},
@@ -1422,7 +1428,7 @@ func (ModuleSuite) TestCheckoutModuleCallsAnsweredInAnotherSession(ctx context.C
 		{function: "via-holder", everything: true},
 		{function: "note-of", notes: true},
 		{function: "head"},
-		{function: "git-config"},
+		{function: "git-config", git: true},
 		{function: "through", notes: true},
 		// a workspace that the object the function is called on keeps, and that it is given too
 		{path: []string{"builder", "with-workspace"}, object: "ProbeBuilder", function: "note", notes: true},
@@ -1462,10 +1468,13 @@ func (ModuleSuite) TestCheckoutModuleCallsAnsweredInAnotherSession(ctx context.C
 		switch {
 		case tc.everything:
 			assert.NotEqual(t, first, call(otherFiles, "a session that finds other files changed", ran))
-			assert.Equal(t, first, call(checkout, "a session that finds the files as they were", answered))
+			assert.Equal(t, first, call(otherHost, "a session that finds the files as they were", answered))
 		case tc.notes:
 			assert.Equal(t, first, call(otherFiles, "a session that finds other files changed", answered))
 			assert.NotEqual(t, first, call(otherNotes, "a session that finds the notes changed", ran))
+		case tc.git:
+			assert.Equal(t, first, call(otherNotes.With(sameHost), "a session of the host that finds all of them changed", answered))
+			assert.NotEqual(t, first, call(otherHost, "a session of another host that finds the files as they were", ran))
 		default:
 			assert.Equal(t, first, call(otherNotes, "a session that finds all of them changed", answered))
 		}

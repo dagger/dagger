@@ -168,18 +168,23 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 	mod := worldModule(t, c)
 	committed := mod.WithExec([]string{"git", "add", "."}).WithExec([]string{"git", "commit", "-m", "the module"})
 
-	// callIn calls the function in a session of its own, and returns what it read, which
-	// run read it, and the container as the session left it.
-	callIn := func(ctx context.Context, t *testctx.T, ctr *core.Container, function ...string) (read, run string, _ *core.Container) {
+	// callWith calls the function in the session that the options give, and returns what it
+	// read, which run read it, and the container as the session left it.
+	callWith := func(ctx context.Context, t *testctx.T, ctr *core.Container, opts core.ContainerWithExecOpts, function ...string) (read, run string, _ *core.Container) {
 		t.Helper()
 		ctr = ctr.
 			WithEnvVariable("CACHEBUSTER", rand.Text()).
-			WithExec(append([]string{"dagger", "call"}, function...), core.ContainerWithExecOpts{DaggerInDaggerNewSession: true})
+			WithExec(append([]string{"dagger", "call"}, function...), opts)
 		out, err := ctr.Stdout(ctx)
 		require.NoError(t, err)
 		read, run, ok := strings.Cut(strings.TrimSpace(out), " ")
 		require.True(t, ok, out)
 		return read, run, ctr
+	}
+	// callIn calls it in a session of its own.
+	callIn := func(ctx context.Context, t *testctx.T, ctr *core.Container, function ...string) (read, run string, _ *core.Container) {
+		t.Helper()
+		return callWith(ctx, t, ctr, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}, function...)
 	}
 	call := func(ctx context.Context, t *testctx.T, ctr *core.Container, function ...string) (read, run string) {
 		t.Helper()
@@ -381,7 +386,16 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 		require.NotEqual(t, runs[""], runs["v1.0.0"])
 	})
 
+	// The .git can hold more than the history of the commit, so what a function found in it
+	// is for the sessions of its host alone.
 	t.Run("the .git of its workspace", func(ctx context.Context, t *testctx.T) {
+		tags := func(host string, ctr *core.Container) (read, run string) {
+			t.Helper()
+			ctr = ctr.With(nonNestedDevEngine(c)).With(withStableClientID(host))
+			read, run, _ = callWith(ctx, t, ctr, core.ContainerWithExecOpts{DisableDaggerInDagger: true}, "tags")
+			return read, run
+		}
+		host := rand.Text()
 		tagged := func(tag, message string) *core.Container {
 			return committed.
 				WithEnvVariable("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z").
@@ -400,7 +414,7 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 			{tagged("v1.0.0", "one"), "one", "[refs/tags/v1.0.0]"},
 		} {
 			for _, edit := range []string{"one", "two"} {
-				read, run := call(ctx, t, tc.ctr.WithNewFile(edit+".txt", edit), "tags")
+				read, run := tags(host, tc.ctr.WithNewFile(edit+".txt", edit))
 				require.Equal(t, tc.prefix, read, tc.state)
 				if first, ok := runs[tc.state]; ok {
 					require.Equal(t, first, run, "%s: a function that finds the .git it read is answered", tc.state)
@@ -410,6 +424,10 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 		}
 		require.NotEqual(t, runs["no tag"], runs["one"])
 		require.NotEqual(t, runs["one"], runs["two"], "the tag has its name still, and is another object")
+
+		read, run := tags(rand.Text(), committed.WithNewFile("one.txt", "one"))
+		require.Equal(t, "[]", read)
+		require.NotEqual(t, runs["no tag"], run, "the checkout of another host")
 	})
 
 	t.Run("the files of its commit", func(ctx context.Context, t *testctx.T) {
