@@ -145,8 +145,14 @@ func (s *httpSchema) http(ctx context.Context, parent dagql.ObjectResult[*core.Q
 		return inst, err
 	}
 	permissions := int(args.Permissions.GetOr(dagql.Int(0600)))
+	direct := args.AuthHeader.Valid || args.ExperimentalServiceHost.Valid
+	if direct || core.HTTPURLMayAuthorize(args.URL) {
+		if err := refuseReplay(ctx, "the URL is read through a service or with credentials"); err != nil {
+			return inst, err
+		}
+	}
 
-	if args.AuthHeader.Valid || args.ExperimentalServiceHost.Valid {
+	if direct {
 		// Whether the origin answers depends on the credentials or the service that
 		// this caller has, whatever checksum the body must have.
 		dagql.MarkUnverifiableRead(ctx)

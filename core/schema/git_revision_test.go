@@ -475,4 +475,22 @@ func TestAReadPlanOnlyReadsAGitRemote(t *testing.T) {
 		_, err := f.ref(replay(f.ctx), "main")
 		require.ErrorContains(t, err, "through a service")
 	})
+
+	// A repository that was committed to has the release tags of the remote that it was
+	// derived from, though it is stored here.
+	t.Run("a stored repository whose remote is reached through a service", func(t *testing.T) {
+		f := newGitRevisionFixture(t, remote, "", nil)
+		f.repo.Backend.(*core.RemoteGitRepository).Services = core.ServiceBindings{{Hostname: "git"}}
+		commit := &core.GitCommit{
+			Repo: resolverAttach(t, f.ctx, f.srv, f.cache, "stored", &core.GitRepository{
+				Backend: &core.LocalGitRepository{Upstream: f.parent},
+			}),
+			Ref:     &gitutil.Ref{SHA: head},
+			Backend: &core.LocalGitRef{},
+		}
+		for _, ancestor := range []bool{false, true} {
+			_, err := selectGitReleaseTag(replay(f.ctx), commit, false, ancestor)
+			require.ErrorContains(t, err, "through a service")
+		}
+	})
 }

@@ -4012,8 +4012,13 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		return liveCheckoutReleaseTag(ctx, commit, local.Checkout, includePreRelease)
 	}
 
-	if err := refuseRemoteReplay(ctx, commit.Repo.Self()); err != nil {
-		return nil, err
+	for _, repo := range []*core.GitRepository{commit.Repo.Self(), ownedUpstream(commit.Repo.Self()).Self()} {
+		if repo == nil {
+			continue
+		}
+		if err := refuseRemoteReplay(ctx, repo); err != nil {
+			return nil, err
+		}
 	}
 	var remoteTags map[string]string
 	if remoteRepo, ok := commit.Repo.Self().Backend.(*core.RemoteGitRepository); ok {
