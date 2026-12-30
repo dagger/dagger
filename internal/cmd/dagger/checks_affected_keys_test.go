@@ -281,6 +281,34 @@ func TestAffectedKeysAreReadFromAddresses(t *testing.T) {
 		require.Zero(t, conn.asked("dimensionKeys"))
 	})
 
+	t.Run("what a comparison affects and removes", func(t *testing.T) {
+		const affected = `"uri":"dag://#SitePage.verify&owner=north&page=p","moduleName":"site","path":["site","pages","verify"]`
+		const removed = `"uri":"dag://broken/load?type:Check=/broken/load","moduleName":"broken","path":["broken","load"]`
+		for name, tc := range map[string]struct {
+			reasons bool
+			changes string
+		}{
+			"of a run":     {false, `"affected":{"items":[{` + affected + `}]},"removed":{"items":[{` + removed + `}]}`},
+			"of a listing": {true, `"items":[{"kind":"MODIFIED","artifact":{` + affected + `}},{"kind":"REMOVED","artifact":{` + removed + `}}]`},
+		} {
+			t.Run(name, func(t *testing.T) {
+				conn := &engineConn{selection: `{"data":{"after":{` + definitions + `,"changes":{` + tc.changes + `}},"before":{` + definitions + `}}}`}
+				dag := conn.client(t)
+				got, err := askArtifactChanges(t.Context(), dag, selectionOf(dag), selectionOf(dag), tc.reasons)
+				require.NoError(t, err)
+				var coordinates [][]coordinate
+				for _, item := range append(got.Affected.Items, got.Removed.Items...) {
+					coordinates = append(coordinates, item.Coordinates)
+				}
+				for _, item := range got.Items {
+					coordinates = append(coordinates, item.Artifact.Coordinates)
+				}
+				require.Equal(t, keys, coordinates)
+				require.Zero(t, conn.asked("dimensionKeys"))
+			})
+		}
+	})
+
 	t.Run("rows of a listing", func(t *testing.T) {
 		conn := &engineConn{selection: `{"data":{"node":{` + definitions + `,` + items + `}}}`}
 		dag := conn.client(t)

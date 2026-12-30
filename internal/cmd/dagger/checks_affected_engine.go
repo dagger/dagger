@@ -9,6 +9,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/changereason"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/spf13/cobra"
@@ -127,8 +128,9 @@ type changesAnswer struct {
 	}
 }
 
-// changedArtifactFields is what is read of an artifact that changed.
-const changedArtifactFields = "uri path loadError " + artifactOrderFields
+// changedArtifactFields is what is read of an artifact that changed. Its
+// dimension keys are read from its address, as readKeyedItems reads them.
+const changedArtifactFields = "uri path loadError moduleName"
 
 func askArtifactChanges(ctx context.Context, dag *dagger.Client, before, after *core.Artifacts, reasons bool) (changesAnswer, error) {
 	ctx = artifactPreparationContext(ctx)
@@ -144,24 +146,50 @@ func askArtifactChanges(ctx context.Context, dag *dagger.Client, before, after *
 	if reasons {
 		fields = "items { kind reason artifact { uri typeName " + checkIdentityFields + " } }"
 	}
+	// What is affected has its address in this selection, and what is removed
+	// in the one before.
 	var response struct {
-		Selection struct{ Changes changesAnswer }
+		After struct {
+			DimensionDefinitions artifact.Dimensions
+			Changes              changesAnswer
+		}
+		Before struct{ DimensionDefinitions artifact.Dimensions }
 	}
 	err = dag.Do(ctx, &dagger.Request{
-		Query: `query($after: ID!, $before: ID!) { selection: node(id: $after) { ... on Artifacts {
-			changes(from: $before) { unchangedCount ` + fields + ` }
-		} } }`,
+		Query: `query($after: ID!, $before: ID!) {
+			after: node(id: $after) { ... on Artifacts {
+				` + addressDimensionFields + `
+				changes(from: $before) { unchangedCount ` + fields + ` }
+			} }
+			before: node(id: $before) { ... on Artifacts { ` + addressDimensionFields + ` } }
+		}`,
 		Variables: map[string]any{"after": afterID, "before": beforeID},
 	}, &dagger.Response{Data: &response})
 	if err != nil {
 		return changesAnswer{}, err
 	}
-	for i := range response.Selection.Changes.Items {
-		if _, err := setListedAddress(&response.Selection.Changes.Items[i].Artifact); err != nil {
+	changes := response.After.Changes
+	if err := setItemCoordinates(changes.Affected.Items, response.After.DimensionDefinitions); err != nil {
+		return changesAnswer{}, err
+	}
+	if err := setItemCoordinates(changes.Removed.Items, response.Before.DimensionDefinitions); err != nil {
+		return changesAnswer{}, err
+	}
+	for i := range changes.Items {
+		item := &changes.Items[i]
+		addr, err := setListedAddress(&item.Artifact)
+		if err != nil {
+			return changesAnswer{}, err
+		}
+		defs := response.After.DimensionDefinitions
+		if item.Kind == "REMOVED" {
+			defs = response.Before.DimensionDefinitions
+		}
+		if item.Artifact.Coordinates, err = addressCoordinates(defs, addr); err != nil {
 			return changesAnswer{}, err
 		}
 	}
-	return response.Selection.Changes, nil
+	return changes, nil
 }
 
 // plan is the answer as the command reads it. reasons says which of the two

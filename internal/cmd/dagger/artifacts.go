@@ -570,7 +570,7 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 	}
 	fields := ""
 	if opts.checkIdentity {
-		fields = "moduleName path loadError description"
+		fields = checkIdentityFields
 	} else if opts.descriptions {
 		fields = "description"
 	}
@@ -598,8 +598,9 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 }
 
 // checkIdentityFields is what a listing reads of a check, besides its address
-// and type, that tells it apart across two workspaces.
-const checkIdentityFields = "moduleName path loadError description coordinates: dimensionKeys { dimension key }"
+// and type, that tells it apart across two workspaces. Its dimension keys are
+// read from its address.
+const checkIdentityFields = "moduleName path loadError description"
 
 // setListedAddress sets what a row's address says of it, and gives the address.
 func setListedAddress(item *listedArtifact) (*dagaddress.Address, error) {
