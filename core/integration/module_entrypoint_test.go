@@ -519,7 +519,7 @@ func (ModuleSuite) TestModuleEntrypointCallAfterTTL(ctx context.Context, t *test
 	})
 
 	// Short and long return the same container, so they share one cached
-	// result, which expires at the earlier of their TTLs.
+	// result. Each is answered with it for as long as its own TTL says.
 	t.Run("result shared with a shorter TTL", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		require.NoError(t, core.NewQuery(c).Directory().
@@ -537,7 +537,7 @@ source = "./entrypoint"
 			_, err := testutil.QueryWithClient[struct{}](c, t, "{shared{"+fn+"{id}}}", nil)
 			require.NoError(t, err)
 		}
-		longRuns := func() string {
+		runs := func() string {
 			t.Helper()
 			res, err := testutil.QueryWithClient[struct{ Shared struct{ Runs string } }](c, t, `{shared{runs}}`, nil)
 			require.NoError(t, err)
@@ -546,17 +546,18 @@ source = "./entrypoint"
 
 		call("long")
 		call("short")
-		require.Equal(t, "1", longRuns())
+		require.Equal(t, "short: 1, long: 1", runs())
 		time.Sleep(2 * time.Second)
+		call("short")
 		call("long")
-		require.Equal(t, "2", longRuns(), "long runs again once the shared result expired")
+		require.Equal(t, "short: 2, long: 1", runs(), "short runs again once its TTL is over, and long is answered still")
 	})
 }
 
 // sharedContainerEntrypointSource returns one container from both Short and
 // Long. The container is unique to the module, so no other call recreates it
 // once it expired. Each run of a function appends its name to a cache volume,
-// and Runs counts the runs of Long.
+// and Runs counts the runs of each.
 var sharedContainerEntrypointSource = fmt.Sprintf(`type Entrypoint implements ModuleEntrypoint {
   pub types(workspace: Workspace!): [TypeDef!]! {
     [
@@ -600,7 +601,7 @@ var sharedContainerEntrypointSource = fmt.Sprintf(`type Entrypoint implements Mo
 }
 `, strconv.Quote(alpineImage), strconv.Quote(`fn=$(cat)
 [ "$fn" = Runs ] || echo "$fn" >> /runs/log
-printf '"%s"' "$(grep -cx Long /runs/log)"`), strconv.Quote(dagcore.ModuleCallDigestEnv))
+printf '"short: %s, long: %s"' "$(grep -cx Short /runs/log)" "$(grep -cx Long /runs/log)"`), strconv.Quote(dagcore.ModuleCallDigestEnv))
 
 // A function's run answers only the evaluation that made it, whatever the
 // function's cache policy: what the cache keeps and shares is the call's
