@@ -41,7 +41,8 @@ const (
 // checkout: HEAD, the symbolic HEAD, the object format, branch and tag refs,
 // named remotes and upstream selection, and where the history of a shallow
 // clone is cut. The engine uses it as a cache key:
-// a checkout is only re-packed when this state changes, not on every read.
+// a checkout is only re-packed when this state changes, not on every read. On
+// request it also reports that state itself.
 //
 // A checkout with no .git entry at its root reports NOT_A_REPO, which the
 // engine degrades to its "no git context" state; a .git that exists but is
@@ -71,9 +72,20 @@ func (s GitAttachable) CheckoutState(ctx context.Context, req *CheckoutStateRequ
 		return newCheckoutStateErrorResponse(UNKNOWN, err.Error()), nil
 	}
 
-	return &CheckoutStateResponse{
-		Result: &CheckoutStateResponse_StateDigest{StateDigest: state.digest()},
-	}, nil
+	stateDigest := state.digest()
+	if expected := req.GetExpectedStateDigest(); expected != "" && expected != stateDigest {
+		return newCheckoutStateErrorResponse(CHECKOUT_STATE_MISMATCH, fmt.Sprintf("checkout state moved from %s to %s", expected, stateDigest)), nil
+	}
+	resp := &CheckoutStateResponse{
+		Result: &CheckoutStateResponse_StateDigest{StateDigest: stateDigest},
+	}
+	if req.GetWithMetadata() {
+		resp.Metadata, err = state.metadata(ctx, req.GetCheckoutPath())
+		if err != nil {
+			return newCheckoutStateErrorResponse(UNKNOWN, err.Error()), nil
+		}
+	}
+	return resp, nil
 }
 
 // PackCheckout packs a local checkout's repository into a git bundle of HEAD
@@ -300,6 +312,70 @@ func (state checkoutState) digest() string {
 	}
 	sum := sha256.Sum256([]byte(strings.Join(fields, "\x00")))
 	return hex.EncodeToString(sum[:])
+}
+
+// metadata is what the state holds, with what its refs and HEAD resolve to in
+// checkout. Those are read from the objects that the state names, not by the
+// names of the refs, so they are of this state wherever the refs are by now.
+// Replacement objects are left out, as they are from a pack.
+func (state checkoutState) metadata(ctx context.Context, checkout string) (*CheckoutMetadata, error) {
+	metadata := &CheckoutMetadata{
+		StateDigest:    state.digest(),
+		HeadSha:        state.headSHA,
+		HeadRef:        state.headRef,
+		ObjectFormat:   state.objectFormat,
+		Refs:           state.refList(),
+		Remotes:        state.remotes,
+		UpstreamRemote: state.upstreamRemote,
+		Shallow:        state.shallow,
+	}
+	if err := resolveCheckoutRefs(ctx, checkout, metadata.Refs); err != nil {
+		return nil, err
+	}
+	if state.headSHA != "" {
+		commit, err := runHostGitBytes(ctx, checkout, []string{"GIT_NO_REPLACE_OBJECTS=1"}, nil, "cat-file", "commit", state.headSHA)
+		if err != nil {
+			return nil, fmt.Errorf("read HEAD commit: %w", err)
+		}
+		metadata.HeadCommit = commit
+	}
+	return metadata, nil
+}
+
+// resolveCheckoutRefs sets the types of the objects that refs name, and what each
+// annotated tag among them leads to. Git's own for-each-ref follows a tag of a
+// tag once or to its end, depending on its version. Resolving an object as ^{}
+// always follows it to its end, as the refs that a remote advertises do.
+func resolveCheckoutRefs(ctx context.Context, checkout string, refs []*CheckoutRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	var input strings.Builder
+	for _, ref := range refs {
+		input.WriteString(ref.Sha + "\n" + ref.Sha + "^{}\n")
+	}
+	out, err := runHostGitBytes(ctx, checkout, []string{"GIT_NO_REPLACE_OBJECTS=1"}, strings.NewReader(input.String()),
+		"cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return fmt.Errorf("resolve refs: %w", err)
+	}
+	objects := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(objects) != 2*len(refs) {
+		return fmt.Errorf("resolve refs: got %d objects for %d refs", len(objects), len(refs))
+	}
+	for i, ref := range refs {
+		_, objectType, _ := strings.Cut(objects[2*i], " ")
+		peeledSha, peeledType, _ := strings.Cut(objects[2*i+1], " ")
+		// A missing object is reported as "<name> missing".
+		if objectType == "missing" || peeledType == "missing" {
+			return fmt.Errorf("resolve ref %s: the checkout does not have its object %s", ref.Name, ref.Sha)
+		}
+		ref.ObjectType = objectType
+		if objectType == "tag" {
+			ref.PeeledSha, ref.PeeledType = peeledSha, peeledType
+		}
+	}
+	return nil
 }
 
 // collectCheckoutState gathers a checkout's git state with host git. HEAD not
