@@ -5528,14 +5528,7 @@ func (r Result[T]) RecipeID(ctx context.Context) (*call.ID, error) {
 // value and not the entry: a load by the ID of an entry that took a run gets
 // the entry that made the run (selectValueCandidateLocked).
 func (res *sharedResult) recipeID(ctx context.Context, c *Cache, frame *ResultCall) (*call.ID, error) {
-	id, err := frame.recipeID(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-	if value := res.storedValue(); value != "" {
-		id = id.With(call.WithValueDigest(value))
-	}
-	return id, nil
+	return frame.recipeIDWithValue(ctx, c, res.storedValue())
 }
 
 func (r Result[T]) RecipeDigest(ctx context.Context) (digest.Digest, error) {

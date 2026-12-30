@@ -387,7 +387,7 @@ func detachReadLiteral(lit *ResultCallLiteral, recipes *[]*call.ID, memo *recipe
 		if ref.Call == nil {
 			return nil, errReadNamesResult
 		}
-		id, err := ref.Call.recipeIDWithVisiting(context.Background(), nil, map[sharedResultID]struct{}{}, memo)
+		id, err := ref.Call.recipeIDWithVisiting(context.Background(), nil, map[sharedResultID]struct{}{}, memo, "")
 		if err != nil {
 			return nil, fmt.Errorf("its recipe: %w", err)
 		}

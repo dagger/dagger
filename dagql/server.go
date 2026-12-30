@@ -2577,6 +2577,90 @@ func idToPath(id *call.ID) ast.Path {
 	return path
 }
 
+// resultPath derives the GraphQL error path of self by walking only the
+// receiver chain of its call frames, avoiding full RecipeID reconstruction
+// (arguments, modules, digests, and value keys) on error paths.
+func resultPath(ctx context.Context, self AnyObjectResult) (ast.Path, bool) {
+	if self == nil {
+		return nil, false
+	}
+	shared := self.cacheSharedResult()
+	if shared == nil {
+		recipeID, err := self.RecipeID(ctx)
+		if err != nil {
+			return nil, false
+		}
+		return idToPath(recipeID), true
+	}
+	frame := shared.loadResultCall()
+	if frame == nil {
+		return nil, false
+	}
+	type step struct {
+		field string
+		nth   int64
+	}
+	var (
+		c     *Cache
+		seen  map[sharedResultID]struct{}
+		steps []step
+	)
+	for cur := frame; cur != nil; {
+		field := cur.Field
+		if cur.Kind == ResultCallKindSynthetic {
+			field = cur.SyntheticOp
+		}
+		if field == "" {
+			return nil, false
+		}
+		steps = append(steps, step{field: field, nth: cur.Nth})
+		if cur.Receiver == nil {
+			break
+		}
+		if err := cur.Receiver.Validate(); err != nil {
+			return nil, false
+		}
+		if cur.Receiver.Call != nil {
+			cur = cur.Receiver.Call
+			continue
+		}
+		refID := sharedResultID(cur.Receiver.ResultID)
+		if shared.id != 0 && refID == shared.id {
+			return nil, false
+		}
+		if seen == nil {
+			seen = map[sharedResultID]struct{}{}
+		}
+		if _, dup := seen[refID]; dup {
+			return nil, false
+		}
+		seen[refID] = struct{}{}
+		next := cur.Receiver.loadSharedCall()
+		if next == nil {
+			if c == nil {
+				var err error
+				c, err = EngineCache(ctx)
+				if err != nil {
+					return nil, false
+				}
+			}
+			next = c.resultCallByResultID(refID)
+		}
+		if next == nil {
+			return nil, false
+		}
+		cur = next
+	}
+	path := make(ast.Path, 0, len(steps)+1)
+	for i := len(steps) - 1; i >= 0; i-- {
+		path = append(path, ast.PathName(steps[i].field))
+		if steps[i].nth != 0 {
+			path = append(path, ast.PathIndex(steps[i].nth-1))
+		}
+	}
+	return path, true
+}
+
 func gqlErr(rerr error, path ast.Path) *gqlerror.Error {
 	var gqlErr *gqlerror.Error
 	if errors.As(rerr, &gqlErr) {
@@ -2610,9 +2694,14 @@ func (s *Server) resolvePath(ctx context.Context, self AnyObjectResult, sel Sele
 		}
 
 		if rerr != nil {
-			var queryPath ast.Path
-			if recipeID, err := self.RecipeID(ctx); err == nil {
-				queryPath = append(idToPath(recipeID), ast.PathName(sel.Name()))
+			var existing *gqlerror.Error
+			if errors.As(rerr, &existing) && len(existing.Path) > 0 {
+				rerr = existing
+				return
+			}
+			queryPath, ok := resultPath(ctx, self)
+			if ok {
+				queryPath = append(queryPath, ast.PathName(sel.Name()))
 			} else {
 				queryPath = ast.Path{ast.PathName(sel.Name())}
 			}

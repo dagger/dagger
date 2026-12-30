@@ -748,14 +748,21 @@ func newRecipeIDMemo() *recipeIDMemo {
 }
 
 func (frame *ResultCall) recipeID(ctx context.Context, c *Cache) (*call.ID, error) {
-	return frame.recipeIDWithVisiting(ctx, c, map[sharedResultID]struct{}{}, newRecipeIDMemo())
+	return frame.recipeIDWithVisiting(ctx, c, map[sharedResultID]struct{}{}, newRecipeIDMemo(), "")
+}
+
+// recipeIDWithValue is recipeID with value as the call's value digest when
+// non-empty, avoiding a redundant With(WithValueDigest) clone and callKey
+// derivation.
+func (frame *ResultCall) recipeIDWithValue(ctx context.Context, c *Cache, value digest.Digest) (*call.ID, error) {
+	return frame.recipeIDWithVisiting(ctx, c, map[sharedResultID]struct{}{}, newRecipeIDMemo(), value)
 }
 
 // recipeIDAlone is recipeID without the values its calls were taken over.
 func (frame *ResultCall) recipeIDAlone(ctx context.Context, c *Cache) (*call.ID, error) {
 	memo := newRecipeIDMemo()
 	memo.byRecipeAlone = true
-	return frame.recipeIDWithVisiting(ctx, c, map[sharedResultID]struct{}{}, memo)
+	return frame.recipeIDWithVisiting(ctx, c, map[sharedResultID]struct{}{}, memo, "")
 }
 
 func (frame *ResultCall) CallPB(ctx context.Context) (*callpbv1.Call, error) {
@@ -2038,12 +2045,15 @@ func (c *Cache) resultCallByResultID(resultID sharedResultID) *ResultCall {
 	return res.loadResultCall()
 }
 
-func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, visiting map[sharedResultID]struct{}, memo *recipeIDMemo) (*call.ID, error) {
+func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, visiting map[sharedResultID]struct{}, memo *recipeIDMemo, valueOverride digest.Digest) (*call.ID, error) {
 	if frame == nil {
 		return nil, fmt.Errorf("rebuild recipe ID: nil frame")
 	}
 	if memo != nil {
 		if cached, ok := memo.byFrame[frame]; ok {
+			if valueOverride != "" && !memo.byRecipeAlone {
+				return cached.With(call.WithValueDigest(valueOverride)), nil
+			}
 			return cached, nil
 		}
 	}
@@ -2086,10 +2096,14 @@ func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, vis
 		return nil, fmt.Errorf("implicit inputs: %w", err)
 	}
 
-	rebuilt := receiverID
-	rebuilt = rebuilt.Append(
-		frame.Type.toAST(),
-		field,
+	byRecipeAlone := memo != nil && memo.byRecipeAlone
+	valueDigest, err := frame.recipeIDValueDigest(c, byRecipeAlone, valueOverride)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := make([]call.IDOpt, 0, 6+len(frame.ExtraDigests)+1)
+	opts = append(opts,
 		call.WithView(frame.View),
 		call.WithNth(int(frame.Nth)),
 		call.WithEffectIDs(frame.EffectIDs),
@@ -2097,38 +2111,56 @@ func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, vis
 		call.WithImplicitInputs(implicitInputs...),
 		call.WithModule(mod),
 	)
+	for _, extra := range frame.ExtraDigests {
+		if extra.Digest == "" {
+			continue
+		}
+		if extra.Label == call.ExtraDigestLabelValue && (byRecipeAlone || valueDigest != "") {
+			continue
+		}
+		opts = append(opts, call.WithExtraDigest(extra))
+	}
+	if valueDigest != "" {
+		opts = append(opts, call.WithValueDigest(valueDigest))
+	}
+
+	rebuilt := receiverID.Append(frame.Type.toAST(), field, opts...)
 	if rebuilt == nil {
 		return nil, fmt.Errorf("rebuild recipe ID: append returned nil")
 	}
-	byRecipeAlone := memo != nil && memo.byRecipeAlone
-	for _, extra := range frame.ExtraDigests {
-		if extra.Digest == "" || byRecipeAlone && extra.Label == call.ExtraDigestLabelValue {
-			continue
-		}
-		rebuilt = rebuilt.With(call.WithExtraDigest(extra))
+	if memo != nil && valueOverride == "" {
+		memo.byFrame[frame] = rebuilt
+	}
+	return rebuilt, nil
+}
+
+func (frame *ResultCall) recipeIDValueDigest(c *Cache, byRecipeAlone bool, valueOverride digest.Digest) (digest.Digest, error) {
+	if byRecipeAlone {
+		return "", nil
+	}
+	if valueOverride != "" {
+		return valueOverride, nil
+	}
+	if c == nil || valueOfExtras(frame.ExtraDigests) != "" {
+		return "", nil
 	}
 	// An ID keeps one call for a recipe digest, so a call over values apart
 	// from their recipes names its K, which tells them apart, unless it was
 	// written inline with the value it names. An entry's own V takes its place
 	// (resolveRefRecipeID, Result.RecipeID). Without a cache, every call
 	// referred to is inline, and nothing is apart.
-	if c != nil && !byRecipeAlone && valueOfExtras(frame.ExtraDigests) == "" {
-		recipe, err := frame.deriveRecipeDigest(c)
-		if err != nil {
-			return nil, fmt.Errorf("rebuild recipe ID: %w", err)
-		}
-		key, err := c.callKey(frame)
-		if err != nil {
-			return nil, fmt.Errorf("rebuild recipe ID: %w", err)
-		}
-		if key != recipe {
-			rebuilt = rebuilt.With(call.WithValueDigest(key))
-		}
+	recipe, err := frame.deriveRecipeDigest(c)
+	if err != nil {
+		return "", fmt.Errorf("rebuild recipe ID: %w", err)
 	}
-	if memo != nil {
-		memo.byFrame[frame] = rebuilt
+	key, err := c.callKey(frame)
+	if err != nil {
+		return "", fmt.Errorf("rebuild recipe ID: %w", err)
 	}
-	return rebuilt, nil
+	if key == recipe {
+		return "", nil
+	}
+	return key, nil
 }
 
 func (frame *ResultCall) resolveRefRecipeID(ctx context.Context, c *Cache, ref *ResultCallRef, visiting map[sharedResultID]struct{}, memo *recipeIDMemo) (*call.ID, error) {
@@ -2136,7 +2168,7 @@ func (frame *ResultCall) resolveRefRecipeID(ctx context.Context, c *Cache, ref *
 		return nil, err
 	}
 	if ref.Call != nil {
-		return ref.Call.recipeIDWithVisiting(ctx, c, visiting, memo)
+		return ref.Call.recipeIDWithVisiting(ctx, c, visiting, memo, "")
 	}
 	if c == nil {
 		return nil, fmt.Errorf("cannot resolve result ref %d without cache", ref.ResultID)
@@ -2160,14 +2192,15 @@ func (frame *ResultCall) resolveRefRecipeID(ctx context.Context, c *Cache, ref *
 	}
 	visiting[refID] = struct{}{}
 	defer delete(visiting, refID)
-	id, err := refFrame.recipeIDWithVisiting(ctx, c, visiting, memo)
-	if err != nil {
-		return nil, err
-	}
+	var valueOverride digest.Digest
 	if memo == nil || !memo.byRecipeAlone {
 		if name := c.nameOfRef(ref); name != nil && name.v != "" {
-			id = id.With(call.WithValueDigest(name.v))
+			valueOverride = name.v
 		}
+	}
+	id, err := refFrame.recipeIDWithVisiting(ctx, c, visiting, memo, valueOverride)
+	if err != nil {
+		return nil, err
 	}
 	if memo != nil {
 		memo.byResult[refID] = id
