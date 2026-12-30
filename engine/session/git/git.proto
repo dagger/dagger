@@ -114,7 +114,9 @@ message CheckoutStateResponse {
     ErrorInfo error = 2;
   }
   // metadata is the state that state_digest is the digest of, when the request
-  // asked for it. A client that predates it answers with the digest alone.
+  // asked for it. A client that predates it answers with the digest alone, and so
+  // does one whose refs are too many to be sent, or to be sent back in a
+  // PackCheckoutRequest.
   CheckoutMetadata metadata = 3;
 }
 
@@ -135,7 +137,8 @@ message CheckoutMetadata {
   string upstream_remote = 7;
   // shallow lists the commits at which the history of a shallow clone is cut.
   repeated string shallow = 8;
-  // head_commit is the commit object of head_sha, as Git stores it.
+  // head_commit is the commit object of head_sha, as Git stores it. It is empty
+  // when the message would be too large with it.
   bytes head_commit = 9;
 }
 
@@ -157,7 +160,8 @@ message PackCheckoutRequest {
   // refs in the metadata, so the engine can extend that reconstruction.
   repeated string have_shas = 3;
   // state is the client's own answer for the expected state, from a preceding
-  // CheckoutState request. With it, a checkout that has left that state is
+  // CheckoutState request, without head_commit and what its refs lead to, which a
+  // pack is not made from. With it, a checkout that has left that state is
   // packed as it was then, never relative to have_shas, as long as its
   // repository still has every object that the state names and is cut at the
   // same commits. It is not used for a checkout that is still in that state.

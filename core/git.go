@@ -1368,8 +1368,9 @@ func (commit *GitCommit) Metadata(ctx context.Context) (*GitCommitMetadata, erro
 	case *RemoteGitRef:
 		out = ref.repo.mirroredCommit(ctx, commit.Ref.SHA)
 	case *LocalGitRef:
-		// A live checkout's commit came with the description of its refs.
-		if checkout := ref.repo.Checkout; checkout != nil && checkout.State.HeadSha == commit.Ref.SHA {
+		// A live checkout's commit came with the description of its refs, unless it
+		// was too large to.
+		if checkout := ref.repo.Checkout; checkout != nil && checkout.State.HeadSha == commit.Ref.SHA && len(checkout.State.HeadCommit) > 0 {
 			out = checkout.State.HeadCommit
 		}
 	}

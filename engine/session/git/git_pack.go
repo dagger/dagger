@@ -35,6 +35,12 @@ const (
 	// packCheckoutChunkSize bounds each streamed bundle message, keeping it
 	// well under gRPC's default 4MiB limit.
 	packCheckoutChunkSize = 1 << 20
+
+	// maxCheckoutStateResponse and maxPackCheckoutRequest are the largest
+	// messages that the engine and the client receive: the engine takes
+	// containerd's default, and the client gRPC's own.
+	maxCheckoutStateResponse = 16 << 20
+	maxPackCheckoutRequest   = 4 << 20
 )
 
 // CheckoutState reports a digest identifying the current git state of a local
@@ -42,7 +48,8 @@ const (
 // named remotes and upstream selection, and where the history of a shallow
 // clone is cut. The engine uses it as a cache key:
 // a checkout is only re-packed when this state changes, not on every read. On
-// request it also reports that state itself.
+// request it also reports that state itself, unless it is too large for a
+// message.
 //
 // A checkout with no .git entry at its root reports NOT_A_REPO, which the
 // engine degrades to its "no git context" state; a .git that exists but is
@@ -80,12 +87,48 @@ func (s GitAttachable) CheckoutState(ctx context.Context, req *CheckoutStateRequ
 		Result: &CheckoutStateResponse_StateDigest{StateDigest: stateDigest},
 	}
 	if req.GetWithMetadata() {
-		resp.Metadata, err = state.metadata(ctx, req.GetCheckoutPath())
+		described, err := state.metadata(ctx, req.GetCheckoutPath())
 		if err != nil {
 			return newCheckoutStateErrorResponse(UNKNOWN, err.Error()), nil
 		}
+		describeCheckoutState(resp, req.GetCheckoutPath(), described)
 	}
 	return resp, nil
+}
+
+// describeCheckoutState adds described, the state of checkout, to resp, as far as
+// it fits a message. The HEAD commit is left out first: the engine reads it from
+// a pack when something asks for it. The state is left out whole when the engine
+// couldn't receive its refs, or couldn't send them back for a pack of that state
+// (see EarlierCheckoutRequest). The engine then reads the state from a pack,
+// which is streamed.
+func describeCheckoutState(resp *CheckoutStateResponse, checkout string, described *CheckoutMetadata) {
+	resp.Metadata = described
+	if resp.Size() > maxCheckoutStateResponse {
+		described.HeadCommit = nil
+	}
+	if resp.Size() > maxCheckoutStateResponse || EarlierCheckoutRequest(checkout, described).Size() > maxPackCheckoutRequest {
+		resp.Metadata = nil
+	}
+}
+
+// EarlierCheckoutRequest asks for a pack of checkout as it was when it was
+// described, whether or not it has left that state since. It sends back only
+// what a pack is made from (see packEarlierCheckout).
+func EarlierCheckoutRequest(checkout string, described *CheckoutMetadata) *PackCheckoutRequest {
+	state := &CheckoutMetadata{
+		StateDigest:    described.GetStateDigest(),
+		HeadSha:        described.GetHeadSha(),
+		HeadRef:        described.GetHeadRef(),
+		ObjectFormat:   described.GetObjectFormat(),
+		Remotes:        described.GetRemotes(),
+		UpstreamRemote: described.GetUpstreamRemote(),
+		Shallow:        described.GetShallow(),
+	}
+	for _, ref := range described.GetRefs() {
+		state.Refs = append(state.Refs, &CheckoutRef{Name: ref.GetName(), Sha: ref.GetSha()})
+	}
+	return &PackCheckoutRequest{CheckoutPath: checkout, ExpectedStateDigest: state.StateDigest, State: state}
 }
 
 // PackCheckout packs a local checkout's repository into a git bundle of HEAD

@@ -1,7 +1,10 @@
 package git
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +12,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 // checkoutMetadata reads a checkout's metadata, and checks that it is of the
@@ -198,4 +204,76 @@ exit $status
 	metadata := checkoutMetadata(t, repo)
 	require.Equal(t, first, metadata.GetHeadSha())
 	require.Equal(t, first, metadata.GetRefs()[0].GetSha())
+}
+
+// TestCheckoutMetadataMessageLimits checks that a client describes a checkout only
+// when the description passes the limits of the connection between the two, there
+// and back in the request for a pack of a checkout that has moved.
+func TestCheckoutMetadataMessageLimits(t *testing.T) {
+	skipIfNoGit(t)
+
+	// The limits of engine/client.NewSessionAttachablesServer and of the engine's
+	// connection to it.
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	RegisterGitServer(server, GitAttachable{})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient("passthrough:checkout",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxCheckoutStateResponse)))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	client := NewGitClient(conn)
+
+	for name, test := range map[string]struct {
+		message, refs int
+		described     bool
+		commit        bool
+	}{
+		"large commit":                           {message: 5 << 20, described: true, commit: true},
+		"commit larger than the engine receives": {message: 17 << 20, described: true},
+		// 20,000 names of 220 bytes.
+		"refs larger than the client receives": {refs: 20_000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			repo, home := initRepo(t, "main")
+			commitFile(t, repo, home, "a.txt", "one", "first")
+			if test.message > 0 {
+				message := filepath.Join(t.TempDir(), "message")
+				require.NoError(t, os.WriteFile(message, []byte(strings.Repeat("x", test.message)), 0o600))
+				gitCmd(t, home, repo, "commit", "-q", "--allow-empty", "-F", message)
+			}
+			head := gitCmd(t, home, repo, "rev-parse", "HEAD")
+			// Not every ref name is UTF-8.
+			packed, long := new(bytes.Buffer), strings.Repeat("t", 205)
+			fmt.Fprintf(packed, "# pack-refs with: sorted\n%s refs/heads/\xe9\n", head)
+			for i := range test.refs {
+				fmt.Fprintf(packed, "%s refs/tags/%05d%s\n", head, i, long)
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(repo, ".git", "packed-refs"), packed.Bytes(), 0o600))
+
+			resp, err := client.CheckoutState(ctx, &CheckoutStateRequest{CheckoutPath: repo, WithMetadata: true})
+			require.NoError(t, err)
+			require.Nil(t, resp.GetError())
+			require.NotEmpty(t, resp.GetStateDigest())
+			if !test.described {
+				require.Nil(t, resp.GetMetadata())
+				return
+			}
+			require.Equal(t, head, resp.GetMetadata().GetHeadSha())
+			require.Equal(t, test.commit, len(resp.GetMetadata().GetHeadCommit()) > test.message)
+			require.Equal(t, "refs/heads/\xe9", resp.GetMetadata().GetRefs()[1].GetName())
+
+			commitFile(t, repo, home, "b.txt", "two", "second")
+			stream, err := client.PackCheckout(ctx, EarlierCheckoutRequest(repo, resp.GetMetadata()))
+			require.NoError(t, err)
+			pack, err := stream.Recv()
+			require.NoError(t, err)
+			require.Nil(t, pack.GetMetadata().GetError())
+			require.Equal(t, head, pack.GetMetadata().GetHeadSha())
+		})
+	}
 }

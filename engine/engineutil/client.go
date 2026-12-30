@@ -562,7 +562,8 @@ var ErrGitUncommittedUnsupported = errors.New("client cannot pack git worktrees"
 
 // ErrGitCheckoutMetadataUnsupported reports that the client answers for the
 // state of a checkout with its digest alone, because it predates
-// CheckoutMetadata. Callers may read the state from a pack of the checkout.
+// CheckoutMetadata or the state is too large for a message. Callers may read the
+// state from a pack of the checkout.
 var ErrGitCheckoutMetadataUnsupported = errors.New("client cannot describe git checkouts")
 
 // GitCheckoutState asks the client for a digest of a local checkout's current
@@ -583,8 +584,8 @@ func (c *Client) GitCheckoutState(ctx context.Context, checkoutPath string) (str
 // GitCheckoutMetadata asks the client for the git state of a local checkout that
 // stateDigest, from GitCheckoutState, is the digest of: its HEAD, refs and
 // remotes, without a pack of its objects. It reports ErrGitCheckoutStateChanged
-// when the checkout has moved since, and ErrGitCheckoutMetadataUnsupported for a
-// client that only has the digest.
+// when the checkout has moved since, and ErrGitCheckoutMetadataUnsupported when
+// the client only answers with the digest.
 func (c *Client) GitCheckoutMetadata(ctx context.Context, checkoutPath, stateDigest string) (*git.CheckoutMetadata, error) {
 	response, err := c.gitCheckoutState(ctx, &git.CheckoutStateRequest{
 		CheckoutPath:        checkoutPath,
@@ -691,7 +692,7 @@ func (pack *GitCheckoutPack) Close() error {
 // A checkout in another state than expectedStateDigest reports
 // ErrGitCheckoutStateChanged. With earlier, the client's answer from
 // GitCheckoutMetadata for the expected state, the client packs the checkout as it
-// was then, and that error means that its repository can't tell anymore.
+// was then, whole, and that error means that its repository can't tell anymore.
 func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStateDigest string, haves []string, earlier *git.CheckoutMetadata) (*GitCheckoutPack, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
@@ -705,12 +706,14 @@ func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStat
 		return nil, ErrGitPackUnsupported
 	}
 
-	stream, err := git.NewGitClient(caller.Conn()).PackCheckout(ctx, &git.PackCheckoutRequest{
-		CheckoutPath:        checkoutPath,
-		ExpectedStateDigest: expectedStateDigest,
-		HaveShas:            haves,
-		State:               earlier,
-	})
+	req := &git.PackCheckoutRequest{CheckoutPath: checkoutPath, ExpectedStateDigest: expectedStateDigest, HaveShas: haves}
+	if earlier != nil {
+		if earlier.StateDigest != expectedStateDigest {
+			return nil, fmt.Errorf("pack git checkout: described state %s is not the expected %s", earlier.StateDigest, expectedStateDigest)
+		}
+		req = git.EarlierCheckoutRequest(checkoutPath, earlier)
+	}
+	stream, err := git.NewGitClient(caller.Conn()).PackCheckout(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open pack stream: %w", err)
 	}

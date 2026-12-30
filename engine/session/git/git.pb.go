@@ -848,7 +848,9 @@ type CheckoutStateResponse struct {
 	//	*CheckoutStateResponse_Error
 	Result isCheckoutStateResponse_Result `protobuf_oneof:"result"`
 	// metadata is the state that state_digest is the digest of, when the request
-	// asked for it. A client that predates it answers with the digest alone.
+	// asked for it. A client that predates it answers with the digest alone, and so
+	// does one whose refs are too many to be sent, or to be sent back in a
+	// PackCheckoutRequest.
 	Metadata *CheckoutMetadata `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
 }
 
@@ -954,7 +956,8 @@ type CheckoutMetadata struct {
 	UpstreamRemote string            `protobuf:"bytes,7,opt,name=upstream_remote,json=upstreamRemote,proto3" json:"upstream_remote,omitempty"`
 	// shallow lists the commits at which the history of a shallow clone is cut.
 	Shallow []string `protobuf:"bytes,8,rep,name=shallow,proto3" json:"shallow,omitempty"`
-	// head_commit is the commit object of head_sha, as Git stores it.
+	// head_commit is the commit object of head_sha, as Git stores it. It is empty
+	// when the message would be too large with it.
 	HeadCommit []byte `protobuf:"bytes,9,opt,name=head_commit,json=headCommit,proto3" json:"head_commit,omitempty"`
 }
 
@@ -1071,7 +1074,8 @@ type PackCheckoutRequest struct {
 	// refs in the metadata, so the engine can extend that reconstruction.
 	HaveShas []string `protobuf:"bytes,3,rep,name=have_shas,json=haveShas,proto3" json:"have_shas,omitempty"`
 	// state is the client's own answer for the expected state, from a preceding
-	// CheckoutState request. With it, a checkout that has left that state is
+	// CheckoutState request, without head_commit and what its refs lead to, which a
+	// pack is not made from. With it, a checkout that has left that state is
 	// packed as it was then, never relative to have_shas, as long as its
 	// repository still has every object that the state names and is cut at the
 	// same commits. It is not used for a checkout that is still in that state.

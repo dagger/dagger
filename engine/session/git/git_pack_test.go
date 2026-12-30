@@ -357,11 +357,7 @@ func TestPackCheckoutEarlierState(t *testing.T) {
 			later := git("rev-parse", "HEAD")
 			after := git("for-each-ref")
 			srv := &fakePackCheckoutServer{ctx: context.Background()}
-			require.NoError(t, GitAttachable{}.PackCheckout(&PackCheckoutRequest{
-				CheckoutPath:        repo,
-				ExpectedStateDigest: earlier.GetStateDigest(),
-				State:               earlier,
-			}, srv))
+			require.NoError(t, GitAttachable{}.PackCheckout(EarlierCheckoutRequest(repo, earlier), srv))
 			require.Equal(t, after, git("for-each-ref"), "the checkout's own refs are left alone")
 			packed := srv.metadata(t)
 			if test.lost {
