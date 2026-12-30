@@ -383,10 +383,75 @@ ends when the run's resolver first reads something of its world
 A call with a TTL is the exception: its author says how long its result stands,
 whatever it read, so its run keeps every caller.
 
-Nothing in the engine calls `observe` yet, so no run is kept to its scope today.
-The name of the world matters already in one place: a join of another world that
-would close a cycle is refused, and doesn't fail (see
+A join of another world that would close a cycle is refused, and doesn't fail (see
 [Cycles between sessions](#cycles-between-sessions)).
+
+### What a run reads of its world
+
+What a resolver reads of its world is noted on the facts of its run, by kind
+(`dagql/cache_world_reads.go`):
+
+- `readExternal`: something outside the engine that can change at any time, as
+  the commit a Git branch is at;
+- `readBinding`: the workspace that the context binds, or the client is at. Work
+  that is given its workspace by a run, as a check's label gives it, covers the
+  read for that run (`WithWorkspaceBound`);
+- `readUnverifiable`: goes with a read that no later call can make again and
+  compare;
+- `readPerCall`: a read with another answer for each call, as the time has;
+- `readStandsAlone`: the use of a result that declined reuse.
+
+A read is noted as it is made. A field that is keyed to its session, or not
+cached, says what a call of it tells its caller (`Field.World`,
+`ReadMetadata.World`), and a test of the core schema fails for one that doesn't:
+
+| Role | The caller is told | Example |
+|---|---|---|
+| `WorldExternal` | that the call read the world | a file of a workspace on a host |
+| `WorldUnverifiable` | that, and that nothing can compare it | `Host.file`, the time |
+| `WorldInherited` | what the resolver, and the calls it makes, read | a Git branch, `Check.sync` |
+| `WorldNeutral` | nothing | a registry login, a publish, a getter |
+
+`AmbientHandle`, `PinCaller`, `ClientEffect`, `HandleIdentity` and `CallIdentity`
+imply a role. A call that is keyed to neither its session nor itself says, by
+that, that its inputs decide what it returns, so its field tells nothing and its
+caller is told what its resolver read. So a file of a workspace that holds its own
+content is no read of the world, and a file of one on a host is.
+
+Where the field can't say, the engine notes the read where it makes it
+(`MarkExternalRead`, `MarkUnverifiableRead`, `MarkLiveRead`, `MarkBindingRead`):
+
+- the listing of a remote Git repository, the workspace lock's pin of one of its
+  refs, and the refs of a scoped checkout. The branch of a local repository is no
+  read of the world, so the fields of a repository inherit;
+- an HTTP fetch that no checksum names;
+- each read of a client's host (`engineutil.Client`), an `env://` setting included;
+- the bound workspace (`core.WorkspaceFromContext`), and the client's own.
+
+Some reads say nothing of the result, and are left out (`WithoutWorldReads`): a
+listing that only checks access, or that finds the full name of a ref whose commit
+the caller gave, and what building a function's runtime read, since the function's
+key names its module. What the session loads once and keeps, as a client's
+workspace, its modules and its lock, is no read of the function that needed it
+first (`WithoutReadState`).
+
+These are not noted yet: the tag of a container image, the redirect of a module's
+vanity URL, and the lock's pin of either.
+
+What a run read goes up to the run that made the call, when the call returns or
+fails, and on from there. A call with a TTL stops it, all but
+`readStandsAlone`. What planning a call reads, such as the default of an argument
+that comes from a path, is the caller's. What a nested client of a module function
+reads is the function's (`RunContext`), and what lazy work or an exec's own nested
+client reads is nobody's.
+
+The result of a call that is keyed to its session keeps what its run read
+(`runFacts.entryBits`), and a call of the session that the result answers is told
+the same. A hit on any other result tells its caller nothing.
+
+Today the reads decide only who may join a run. The result is still found by the
+call's key alone, and the engine logs each run whose key does not name all it read
+(`a call read what its key does not name`).
 
 ### Joining a run of another session
 

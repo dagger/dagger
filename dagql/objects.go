@@ -917,6 +917,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	}) {
 		req.ReadVerifyNoExec = true
 	}
+	req.worldReads = field.Spec.worldReads(req)
 
 	return r, &preselectResult{
 		inputArgs: inputArgs,
@@ -1907,6 +1908,7 @@ func (fields Fields[T]) Install(server *Server) {
 		}
 		// As in DoNotCacheRead: a reflected field only reads its receiver.
 		spec.DeduplicateTelemetry = spec.DoNotCache != ""
+		spec.ReadMetadata.World = WorldNeutral
 
 		fields = append(fields, Field[T]{
 			Spec: spec,
@@ -1994,7 +1996,7 @@ func (field Field[T]) DoNotCache(reason string, paras ...string) Field[T] {
 // something new on every call, so each call shows; a read does not, and still
 // shows once per session.
 func (field Field[T]) DoNotCacheRead(reason string) Field[T] {
-	field = field.DoNotCache(reason)
+	field = field.DoNotCache(reason).World(WorldNeutral)
 	field.Spec.DeduplicateTelemetry = true
 	return field
 }
@@ -2093,6 +2095,17 @@ func (field Field[T]) ClientEffect() Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.ReadMetadata.ClientEffect = true
+	return field
+}
+
+// World says what a call of the field tells its caller of the world outside the
+// caller's key. A field that is keyed to its session, or not cached, must say. See
+// ReadMetadata.World.
+func (field Field[T]) World(role WorldRole) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.World = role
 	return field
 }
 

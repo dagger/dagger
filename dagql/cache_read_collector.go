@@ -205,6 +205,10 @@ type readState struct {
 	// of the plan, asked for from the cache alone, and not a function run by a
 	// resolver that the call above it would have to stand for.
 	replaying bool
+	// world is where the work under the context notes what it reads of the world
+	// outside its call's key. Unlike the rest, it is there for every run, whether
+	// or not a function records what it reads.
+	world worldNotes
 }
 
 type readStateKey struct{}
@@ -222,7 +226,7 @@ func withReadState(ctx context.Context, st readState) context.Context {
 // under it. A client the function's call runs carries it to the calls that
 // client makes.
 func ContextWithReadCollector(ctx context.Context, rc *ReadCollector) context.Context {
-	return withReadState(ctx, readState{collector: rc})
+	return withReadState(ctx, readState{collector: rc, world: readStateFrom(ctx).world})
 }
 
 // CurrentReadCollector is the collector of the calls made directly under ctx,
@@ -275,15 +279,29 @@ const (
 // The bits of sharedResult.atomicBits. A read mark is the bit that its
 // readMark constant is, and the others are above them.
 const (
+	// entryReadMarksMask is the bits that are the entry's read marks.
+	entryReadMarksMask = readMarkAmbientRevision | readMarkUncheckable | readMarkWorkspaceLock
+	// entryWorldReadsShift is where the bits of what the entry's run read of its
+	// world begin (worldReads), and entryWorldReadsMask those bits.
+	entryWorldReadsShift = 8
+	entryWorldReadsMask  = uint32(readStandsAlone<<1-1) << entryWorldReadsShift
 	// entryRecipeRunLogged is set once the entry's value, a record from another
 	// engine with no download address for any part, has been logged as run
 	// again (logRecordRunForWantOfOffers).
 	entryRecipeRunLogged uint32 = 1 << 31
-	// entryReadMarksMask is the bits that are the entry's read marks: every bit
-	// below entryRecipeRunLogged, so that a mark that is added later is kept on
-	// the entry without being listed here.
-	entryReadMarksMask = entryRecipeRunLogged - 1
 )
+
+// entryBits is what the resolver of the run read that the result of a call keyed to
+// its session keeps, for the calls of the session that it answers (readMarksOf,
+// worldReadsKept). A result that other sessions are answered with keeps neither:
+// the key of its call must name what it reads of the commit, and what it read of
+// the world was of the world its run was made in.
+func (f *runFacts) entryBits(req *CallRequest) uint32 {
+	if !req.ResultCall.SessionBound() {
+		return 0
+	}
+	return f.marks.load()&entryReadMarksMask | uint32(f.worldReads())<<entryWorldReadsShift&entryWorldReadsMask
+}
 
 func (m *readMarks) load() uint32 {
 	if m == nil {
@@ -388,14 +406,16 @@ func WantsReadAnswer(ctx context.Context) bool {
 // What planning selects is the cache's own work and no read of the function
 // that makes the call, so the collector is left behind: a call the hooks make
 // is no step of the function's plan. What it read of the commit reaches the
-// marks (passMarksUp), which the call's own record of reads takes.
+// marks (passMarksUp), which the call's own record of reads takes. What it read of
+// the world is the caller's: the inputs that planning settles on are in the key of
+// the call, and nothing of the caller's says that they would be settled on again.
 func planningReadMarks(ctx context.Context) (context.Context, *readMarks) {
 	st := readStateFrom(ctx)
 	if st.collector == nil {
 		return ctx, nil
 	}
 	marks := &readMarks{}
-	return withReadState(ctx, readState{marks: marks}), marks
+	return withReadState(ctx, readState{marks: marks, world: st.world}), marks
 }
 
 // callReads is what one invocation of GetOrInitCall learns of what the call it
@@ -418,6 +438,10 @@ type callReads struct {
 	// returned. A call that joined the call never ran it: if it is released, it
 	// makes the call itself, into the same callReads.
 	reuseDeclined bool
+	// world is what the run of the call read of its world, which every call that
+	// took its outcome learns. What the resolver of a call that is not cached
+	// reads is noted on the run above it as it is read.
+	world worldReads
 	// overMixed is whether the run of the call computed over a mixed run
 	// (cache_mixed_run.go), which every call that took its outcome learns.
 	overMixed bool
@@ -444,39 +468,51 @@ func (cr *callReads) callMarks(req *CallRequest) *readMarks {
 // the calls the resolver makes take no part in the function's plan, and none of
 // them pins it as a call of an uncached resolver does. What they read of the
 // commit reaches the marks of the call, as it does for planning.
+//
+// What the resolver reads of the world is noted on the run above the call, as the
+// call's own reads are, unless the field speaks for it.
 func uncachedReadContext(ctx context.Context, req *CallRequest, cr *callReads) context.Context {
-	if st := readStateFrom(ctx); st.collector != nil {
+	st := readStateFrom(ctx)
+	world := st.world
+	if world.run != nil && req.speaksForWorld() {
+		world.spokenFor = true
+	}
+	switch {
+	case st.collector != nil:
 		cr.marks = req.readMarks
 		if cr.marks == nil {
 			cr.marks = &readMarks{}
 		}
 		if req.ReadMetadata.ClientEffect && !st.pinOnly {
-			return withReadState(ctx, readState{marks: cr.marks})
+			return withReadState(ctx, readState{marks: cr.marks, world: world})
 		}
-		return withReadState(ctx, readState{collector: st.collector, pinOnly: true, marks: cr.marks})
-	}
-	if req.readMarks == nil {
+		return withReadState(ctx, readState{collector: st.collector, pinOnly: true, marks: cr.marks, world: world})
+	case req.readMarks != nil:
+		return withReadState(ctx, readState{marks: req.readMarks, world: world})
+	case world != st.world:
+		st.world = world
+		return withReadState(ctx, st)
+	default:
 		// Nothing is collecting, or the call is inside a resolver that
 		// notes its own marks, which this call's become.
 		return ctx
 	}
-	return withReadState(ctx, readState{marks: req.readMarks})
 }
 
 // cachedReadContext is ctx for the work of a cached call, which is no
 // function's reads: the calls it makes are not recorded. A call keyed to its
 // session is made again in every session, so a later one cannot tell from its
 // key what it read: its marks are noted on the facts of its run and kept on its
-// result (sharedResult.atomicBits). Any other call's key must already name
+// result (runFacts.entryBits). Any other call's key must already name
 // whatever it reads of the commit, so no mark counts.
+//
+// What the work reads of the world is the run's, whatever the call is keyed to.
 func cachedReadContext(ctx context.Context, req *CallRequest, run *runFacts) context.Context {
+	st := readState{world: worldNotes{run: run}}
 	if req.ResultCall.SessionBound() {
-		return withReadState(ctx, readState{marks: &run.marks})
+		st.marks = &run.marks
 	}
-	if st := readStateFrom(ctx); st.collector != nil || st.marks != nil {
-		return withReadState(ctx, readState{})
-	}
-	return ctx
+	return withReadState(ctx, st)
 }
 
 // passMarksUp is what a call made inside the resolver of a call keyed to its
@@ -1178,6 +1214,19 @@ func (c *Cache) readMarksOf(ctx context.Context, shared *sharedResult) uint32 {
 	read := c.readLockGraphGathered(ctx, workPublication)
 	defer read.Unlock()
 	return shared.atomicBits.Load() & entryReadMarksMask
+}
+
+// worldReadsKept is what the run of a call keyed to its session read of its world,
+// as res, the result of a call of req, keeps it.
+func worldReadsKept(req *CallRequest, res AnyResult) worldReads {
+	if res == nil || !req.ResultCall.SessionBound() {
+		return 0
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil {
+		return 0
+	}
+	return worldReads(shared.atomicBits.Load() & entryWorldReadsMask >> entryWorldReadsShift)
 }
 
 // readRefDigest is the digest a plan takes a result a literal refers to by.
@@ -2143,19 +2192,13 @@ func (rc *ReadCollector) nameAs(named, resolved sharedResultID) bool {
 }
 
 // finishReadWork is what the publication of a call's result does of what it
-// read: it keeps the marks its resolver set on the result when the call is
-// keyed to its session, and indexes the record of the function it ran, or the
+// read, once the result is indexed: it indexes the record of the function it ran, or the
 // one that answered it (serveFromReads), and notes on oc why the call has no
 // record when it has none, or the record to report with the call when the
 // call returned the entry of another call (readReport). It fails nothing.
 func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	if oc.res == nil {
 		return
-	}
-	if marks := oc.facts.marks.load(); marks != 0 {
-		c.lockGraphFor(ctx, workPublication)
-		oc.res.atomicBits.Or(marks & entryReadMarksMask)
-		c.egraphMu.Unlock()
 	}
 	rc := oc.readCollector
 	switch {

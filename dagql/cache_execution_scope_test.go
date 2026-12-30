@@ -60,7 +60,7 @@ func (f *cacheTestShare) observing(before, after *cacheTestGate, req *CallReques
 	return func(ctx context.Context) (AnyResult, error) {
 		before.once.Do(func() { close(before.started) })
 		<-before.proceed
-		runFactsFrom(ctx).observe()
+		runFactsFrom(ctx).observe(readExternal)
 		return f.gated(after, req, v, err)(ctx)
 	}
 }
@@ -312,7 +312,7 @@ func TestCacheReleasedCallerIsNotGivenTheProducersReleaseError(t *testing.T) {
 	runDone := f.call(producerCtx, "a", req, func(ctx context.Context) (AnyResult, error) {
 		before.once.Do(func() { close(before.started) })
 		<-before.proceed
-		runFactsFrom(ctx).observe()
+		runFactsFrom(ctx).observe(readExternal)
 		<-after.proceed
 		return cacheTestIntResultWithOnRelease(req.ResultCall, 1, func(context.Context) error {
 			released.Add(1)
@@ -378,7 +378,7 @@ func TestCacheWorldsThatCallEachOtherEachRunTheirOwn(t *testing.T) {
 			xDone := f.call(f.world("a", "one"), "a", x1, func(ctx context.Context) (AnyResult, error) {
 				f.callbacks.Add(1)
 				if observes {
-					runFactsFrom(ctx).observe()
+					runFactsFrom(ctx).observe(readExternal)
 				}
 				if err := nested(ctx, "one", y1, f.mustNotRun); err != nil {
 					return nil, err
@@ -407,7 +407,7 @@ func TestCacheRecursionWithinAWorldFails(t *testing.T) {
 		return f.cache.GetOrInitCall(ContextWithRunContext(f.world("a", "one"), CurrentRunContext(runCtx)), "a", noopTypeResolver{}, req, fn)
 	}
 	done := f.call(f.world("a", "one"), "a", x, func(ctx context.Context) (AnyResult, error) {
-		runFactsFrom(ctx).observe()
+		runFactsFrom(ctx).observe(readExternal)
 		return nested(ctx, y, func(ctx context.Context) (AnyResult, error) {
 			return nested(ctx, again, f.mustNotRun)
 		})

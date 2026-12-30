@@ -6,6 +6,13 @@ package dagql
 // it from the field to the request that calls it and never names a field
 // itself: the schema that installs the field decides.
 type ReadMetadata struct {
+	// World is what a call of the field tells the run that makes the call of the
+	// world outside that run's key, which can change while the key stays the
+	// same. Unlike the rest, it is about whether the caller's result can be reused
+	// at all, and not only at another commit. A field that is keyed to its session
+	// or not cached must have a role, its own or one the rest implies (worldRole).
+	World WorldRole
+
 	// PinCaller marks a field whose call dispatches module functions inside
 	// the resolver, as Check.pass and Generator.changeset do. What it
 	// returns depends on those functions' code and reads, which the calling

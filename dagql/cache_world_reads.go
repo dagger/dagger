@@ -1,0 +1,276 @@
+package dagql
+
+import (
+	"context"
+	"slices"
+	"strings"
+)
+
+// What a run reads of its world.
+//
+// The key of a call names its inputs, and a result is reused wherever the key is
+// met again. That holds only while the resolver reads nothing else. It can read
+// more: the commit a Git branch is at, a file of the client's host, the workspace
+// its caller bound. Those are the world of the call (executionScope), and what
+// the resolver reads of it is noted on the facts of its run
+// (runFacts.observe), by kind (worldReads).
+//
+// A read is noted where it is made, on the run whose resolver makes it: by the
+// call of a field that says it reads the world (ReadMetadata.World), and by the
+// engine's own reads that no field says (MarkExternalRead). It then goes up, from
+// each run to the run that made the call, since a result that comes from another
+// is good only as far as that one is. It stops where the call speaks for itself:
+// at one whose field says what it is to its caller, which may be nothing, and at
+// one with a TTL, whose author said how long its result stands.
+//
+// A read is one of the world only for a call whose key doesn't fix it. A call
+// that isn't keyed to its session says, by that, that its inputs decide what it
+// returns, so a file read from a workspace that holds its own content is no read
+// of the world, and one read from a workspace on a host is.
+
+// worldReads are the kinds of what a run read of its world, as bits.
+type worldReads uint32
+
+const (
+	// readExternal is a read of what is outside the engine and can change at any
+	// time, as a Git branch does.
+	readExternal worldReads = 1 << iota
+	// readBinding is a read of the workspace that the run's context binds, or its
+	// client is at: what the run is given beside its inputs. The work that binds a
+	// workspace covers it (WithWorkspaceBound).
+	readBinding
+	// readUnverifiable goes with a read that no later call can make again to
+	// compare what it returned.
+	readUnverifiable
+	// readPerCall is a read that has another answer for each call that makes it, as
+	// the time does.
+	readPerCall
+	// readStandsAlone is the use of a result that no other call may be answered
+	// with (DeclineReuse).
+	readStandsAlone
+)
+
+var worldReadNames = []string{"external", "binding", "unverifiable", "per-call", "stands-alone"}
+
+func (r worldReads) String() string {
+	var names []string
+	for i, name := range worldReadNames {
+		if r&(1<<i) != 0 {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ",")
+}
+
+// WorldRole is what a field says that a call of it tells the run which makes the
+// call, of the world outside that run's key. It says something only of a call that
+// is keyed to its session, or not cached: any other call's inputs decide what it
+// returns, and what its resolver reads beside them is the caller's to know, as it
+// is under WorldInherited.
+type WorldRole uint8
+
+const (
+	// WorldUndeclared is a field that says nothing. A call of it is taken for one
+	// of a WorldUnverifiable field, the safe reading. A test of the core schema
+	// keeps core's fields from being it.
+	WorldUndeclared WorldRole = iota
+	// WorldNeutral is a field whose call tells its caller nothing, whatever its
+	// resolver reads: it hands authority on or routes a request, as a secret, a
+	// socket and a registry login do, it changes something for its own sake, as a
+	// publish does, or it only reads its receiver.
+	WorldNeutral
+	// WorldInherited is a field whose call reads what the calls its resolver makes
+	// read, and nothing else, as one that runs module functions does.
+	WorldInherited
+	// WorldExternal is a field that reads what is outside the engine, with no side
+	// effect, so that a later call can make the read again and compare.
+	WorldExternal
+	// WorldUnverifiable is a field that reads what is outside the engine and can't
+	// be compared: it has another answer each time, or only its caller's own
+	// client can read it.
+	WorldUnverifiable
+)
+
+// worldRole is the role of the field: the one it declares, or the one that what
+// it declares of its caller's commit implies.
+func (m ReadMetadata) worldRole() WorldRole {
+	switch {
+	case m.World != WorldUndeclared:
+		return m.World
+	case m.CallIdentity, m.StaticImplementationField:
+		return WorldNeutral
+	case m.PinCaller, m.ClientEffect, m.HandleIdentity:
+		return WorldInherited
+	case m.AmbientHandle, m.PassthroughHandle:
+		// a handle to what can change: it is read through what it returns
+		return WorldExternal
+	default:
+		return WorldUndeclared
+	}
+}
+
+// DeclaresWorld reports whether the field says what a call of it tells its caller
+// of the world (WorldRole).
+func (m ReadMetadata) DeclaresWorld() bool {
+	return m.worldRole() != WorldUndeclared
+}
+
+// worldReads is what a call of the field reads of the world by what the field
+// says, whatever its resolver goes on to read. The request is as the field's hooks
+// left it.
+func (spec *FieldSpec) worldReads(req *CallRequest) worldReads {
+	if req.TTL > 0 || !req.DoNotCache && !req.SessionBound() {
+		return 0
+	}
+	var reads worldReads
+	switch spec.ReadMetadata.worldRole() {
+	case WorldNeutral, WorldInherited:
+		return 0
+	case WorldExternal:
+		if spec.ReadMetadata.AmbientHandle {
+			// The handle is the one the context gives, whichever call asks for it.
+			return readBinding
+		}
+		reads = readExternal
+		if req.DoNotCache {
+			// Only a call with a key of its own is made again as a step.
+			reads |= readUnverifiable
+		}
+	default:
+		reads = readExternal | readUnverifiable
+		if req.DoNotCache {
+			reads |= readPerCall
+		}
+	}
+	if spec.keyedPerCall(req) {
+		reads |= readUnverifiable | readPerCall
+	}
+	return reads
+}
+
+// keyedPerCall reports whether the request, as the field's hooks left it, has a
+// key that no other call has.
+func (spec *FieldSpec) keyedPerCall(req *CallRequest) bool {
+	if slices.ContainsFunc(req.ImplicitInputs, func(input *ResultCallArg) bool {
+		return input != nil && input.Name == PerCallInput.Name
+	}) {
+		return true
+	}
+	return slices.ContainsFunc(spec.ReevaluateArgs(), func(name string) bool {
+		arg := req.Arg(name)
+		return arg != nil && arg.Value != nil && arg.Value.Kind == ResultCallLiteralKindBool && arg.Value.BoolValue
+	})
+}
+
+// worldNotes is where the work under a context notes what it reads of the world:
+// the run it is work of. The zero value notes nothing, as for work that is no
+// run's (WithoutReadState).
+type worldNotes struct {
+	run *runFacts
+	// bound is whether the run gave the work its workspace, so that what the work
+	// reads of the binding is no read of the run's (WithWorkspaceBound).
+	bound bool
+	// spokenFor is whether what the work reads is no read of the run's: the work is
+	// a call's that isn't cached and whose field speaks for it, or the run says so
+	// (WithoutWorldReads).
+	spokenFor bool
+}
+
+func (n worldNotes) add(reads worldReads) {
+	if n.run == nil {
+		return
+	}
+	if n.bound {
+		reads &^= readBinding
+	}
+	if n.spokenFor {
+		reads &= readStandsAlone
+	}
+	n.run.observe(reads)
+}
+
+// speaksForWorld is whether the call's field says itself what the call is to its
+// caller, whatever its resolver read. That a result stands alone is not the
+// field's to say.
+func (req *CallRequest) speaksForWorld() bool {
+	return req.worldReads != 0 || req.ReadMetadata.worldRole() == WorldNeutral
+}
+
+// worldReadsOf is what a call that ended tells the run that made it, beside what
+// its field said when it was made (CallRequest.worldReads): what its own run read,
+// or the run of the session whose result it was answered with (worldReadsKept),
+// unless the call speaks for that, and whether its result stands alone. A failure
+// is no result that a TTL keeps, and one of a call that read the world is, for the
+// run that catches it, an answer that nothing compares.
+func (cr *callReads) worldReadsOf(req *CallRequest, res AnyResult, failed bool) worldReads {
+	reads := cr.world | worldReadsKept(req, res)
+	if req.speaksForWorld() || req.TTL > 0 && !failed {
+		reads &= readStandsAlone
+	}
+	if cr.reuseDeclined {
+		reads |= readStandsAlone
+	}
+	if failed && (reads|req.worldReads)&(readExternal|readBinding) != 0 {
+		reads |= readUnverifiable
+	}
+	return reads
+}
+
+// MarkExternalRead notes that the work under ctx reads what is outside the
+// engine and can change while the call's key stays the same. The engine calls it
+// where it makes such a read, so that a call whose field doesn't say so is known
+// for what it did.
+//
+// It must be called with the context of the resolver that makes the read, and
+// does nothing for work that is no resolver's.
+func MarkExternalRead(ctx context.Context) {
+	readStateFrom(ctx).world.add(readExternal)
+}
+
+// MarkUnverifiableRead is MarkExternalRead for a read that no later call can make
+// again to compare, as one that needs what only this caller has.
+func MarkUnverifiableRead(ctx context.Context) {
+	readStateFrom(ctx).world.add(readExternal | readUnverifiable)
+}
+
+// MarkLiveRead is MarkExternalRead for a read whose caller asked for what is there
+// now, which no earlier answer stands in for, not even one of its session.
+func MarkLiveRead(ctx context.Context) {
+	readStateFrom(ctx).world.add(readExternal | readUnverifiable | readPerCall)
+}
+
+// MarkBindingRead notes that the work under ctx read the workspace that the
+// context binds, or that its client is at, which the call's key doesn't name. It
+// is a read of the commit the caller runs at as well (MarkAmbientRevision).
+func MarkBindingRead(ctx context.Context) {
+	MarkAmbientRevision(ctx)
+	readStateFrom(ctx).world.add(readBinding)
+}
+
+// WithWorkspaceBound is ctx for work that is given its workspace by the resolver
+// that runs under ctx, if bound: the resolver knows it from what it read itself,
+// so what the work reads of the binding is no read of the resolver's world. With
+// bound false, the work finds the workspace it would find without the resolver.
+func WithWorkspaceBound(ctx context.Context, bound bool) context.Context {
+	st := readStateFrom(ctx)
+	if st.world.run == nil || st.world.bound == bound {
+		return ctx
+	}
+	st.world.bound = bound
+	return withReadState(ctx, st)
+}
+
+// WithoutWorldReads is ctx for work of a run whose reads of the world say nothing
+// of the run's result: the run's key names what they return, as it does the
+// module that a function's runtime is built from, or they decide only whether the
+// run may go on, as listing a remote does to check access to it. That a result
+// stands alone counts all the same, and so do the reads of the commit that a plan
+// is made of, which WithoutReadState leaves out.
+func WithoutWorldReads(ctx context.Context) context.Context {
+	st := readStateFrom(ctx)
+	if st.world.run == nil || st.world.spokenFor {
+		return ctx
+	}
+	st.world.spokenFor = true
+	return withReadState(ctx, st)
+}

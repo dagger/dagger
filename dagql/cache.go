@@ -3856,12 +3856,11 @@ type sharedResult struct {
 	// share words.
 
 	// atomicBits are the entry's flags that are set once it is shared, by code
-	// that holds no lock for writing: entryRecipeRunLogged, and in the bits of
-	// entryReadMarksMask what the resolver that made the entry's value read of
-	// the commit its caller ran at from outside its inputs, when its call was
-	// keyed to its session (readMarkAmbientRevision): a later call in that
-	// session that this entry answers did the same read. The marks are set at
-	// publication.
+	// that holds no lock for writing: entryRecipeRunLogged, and what the resolver
+	// that made the entry's value read of the commit its caller ran at from
+	// outside its inputs, and of its world, when its call was keyed to its session
+	// (entryReadMarksMask, entryWorldReadsMask): a later call in that session that
+	// this entry answers did the same reads. The reads are set at publication.
 	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
@@ -7946,6 +7945,11 @@ func (c *Cache) GetOrInitCall(
 	caller := runFactsFrom(ctx)
 	caller.takeCallBinding(ctx, req)
 	reads := readStateFrom(ctx)
+	if req != nil {
+		// Noted before the call is made, so that the callers of other scopes that
+		// wait on the run that makes it are released at once.
+		reads.world.add(req.worldReads)
+	}
 	// The call's row names the entries that took a run, of those no row has
 	// named yet, as it is written (CacheDecision.TakeRunAdoptions).
 	if req != nil && req.CacheEvidence != nil {
@@ -7983,6 +7987,9 @@ func (c *Cache) GetOrInitCall(
 		if err := c.noteOverMixedCaller(ctx); err != nil && callErr == nil {
 			res, callErr = nil, fmt.Errorf("get or init call: %w", err)
 		}
+	}
+	if req != nil {
+		reads.world.add(cr.worldReadsOf(req, res, callErr != nil))
 	}
 	switch {
 	case reads.collector != nil:
@@ -8668,6 +8675,11 @@ func (c *Cache) runCall(
 	oc.err = err
 	oc.val = val
 	EndProfSpan(execSpan, &err)
+	if reads := oc.facts.worldReads(); reads != 0 && !oc.producerReq.SessionBound() {
+		// The call's key would answer it in every session, and says nothing of
+		// what it read.
+		slog.Debug("a call read what its key does not name", "field", readCallName(oc.producerReq), "recipe", recipe, "reads", reads.String(), "ttlSeconds", oc.ttlSeconds)
+	}
 
 	if err != nil {
 		wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
@@ -9127,6 +9139,7 @@ func (c *Cache) wait(
 	defer func() {
 		if !joined || completed {
 			cr.resolver |= oc.facts.marks.load()
+			cr.world |= oc.facts.worldReads()
 		}
 		// A call that failed or was published has its resolver's own report
 		// and what publication found.
@@ -9973,6 +9986,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// call returned or adopted, and computed over a mixed run for.
 	heldOverMixed := resWasCacheBacked && oc.overMixed
 	oc.resDeclined = oc.res.persistDeclined || heldOverMixed
+	// Before the call is indexed, so that every call the entry answers finds them.
+	oc.res.atomicBits.Or(oc.facts.entryBits(req))
 	// A returned cache-backed result can already be visible to lookups.
 	// TTL merge policy for shared results:
 	// - 0 means "no TTL for this writer", not necessarily "never expire globally".

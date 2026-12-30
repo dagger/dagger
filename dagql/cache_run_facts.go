@@ -30,12 +30,11 @@ type runFacts struct {
 	// calls the resolver makes (StandForCalls). The run clears it when the
 	// resolver returns: a call made after that is not the resolver's.
 	standsForCalls atomic.Bool
-	// observed is whether the resolver read something of the world it runs in
-	// (observe).
-	observed atomic.Bool
+	// world is what the resolver read of the world it runs in (worldReads).
+	world atomic.Uint32
 	// releaseScopes releases the callers of other execution scopes that joined
-	// the run, once observed is set, releaseSessions those of other sessions,
-	// once bound is, and releaseAll every caller, once alone is. Each runs at
+	// the run, once world has anything, releaseSessions those of other sessions,
+	// once bound is set, and releaseAll every caller, once alone is. Each runs at
 	// most once, and is set before the resolver runs, where the run has it.
 	releaseScopes, releaseSessions, releaseAll func()
 }
@@ -75,15 +74,22 @@ func (f *runFacts) standAlone() {
 	}
 }
 
-// observe notes that the resolver read something of the world it runs in, which
-// its call's key does not name (executionScope). The callers of other scopes that
-// joined the run are released the first time, so the read is noted as it is made
-// and not once the resolver returns. It must not be called with the graph lock
-// held.
-func (f *runFacts) observe() {
-	if f.observed.CompareAndSwap(false, true) && f.releaseScopes != nil {
+// observe notes what the resolver read of the world it runs in, which its call's
+// key does not name (executionScope). The callers of other scopes that joined the
+// run are released the first time, so a read is noted as it is made and not once
+// the resolver returns. It must not be called with the graph lock held.
+func (f *runFacts) observe(reads worldReads) {
+	if reads == 0 {
+		return
+	}
+	if f.world.Or(uint32(reads)) == 0 && f.releaseScopes != nil {
 		f.releaseScopes()
 	}
+}
+
+// worldReads is what the resolver has read of its world so far.
+func (f *runFacts) worldReads() worldReads {
+	return worldReads(f.world.Load())
 }
 
 // DeclinePersistence asks the cache not to persist the result of the call

@@ -30,16 +30,21 @@ type RunContext struct {
 	// function's and the cache records it: the calls they make are the
 	// function's direct calls.
 	collector *ReadCollector
+	// world is the run that the requests' reads of the world are noted on, when
+	// they are a module function's.
+	world worldNotes
 }
 
 // CurrentRunContext returns the run context of the work that ctx runs.
 func CurrentRunContext(ctx context.Context) RunContext {
+	reads := readStateFrom(ctx)
 	return RunContext{
 		caller:    CallerRecipe(ctx),
 		readScope: readScope(ctx),
 		scoped:    true,
 		waitNode:  waitNodeOf(ctx),
-		collector: CurrentReadCollector(ctx),
+		collector: reads.collector,
+		world:     reads.world,
 	}
 }
 
@@ -53,8 +58,8 @@ func ContextWithRunContext(ctx context.Context, rc RunContext) context.Context {
 	if rc.scoped {
 		ctx = withReadScope(ctx, rc.readScope)
 	}
-	if rc.collector != nil {
-		ctx = ContextWithReadCollector(ctx, rc.collector)
+	if rc.collector != nil || rc.world.run != nil {
+		ctx = withReadState(ctx, readState{collector: rc.collector, world: rc.world})
 	}
 	if rc.waitNode != nil {
 		ctx = withWaitNode(ctx, rc.waitNode)
@@ -68,6 +73,7 @@ func ContextWithRunContext(ctx context.Context, rc RunContext) context.Context {
 func (rc RunContext) WithoutWork() RunContext {
 	rc.waitNode = nil
 	rc.collector = nil
+	rc.world = worldNotes{}
 	return rc
 }
 
@@ -84,5 +90,6 @@ func (rc RunContext) WithWorkOf(ctx context.Context) RunContext {
 // function's own code are.
 func (rc RunContext) WithReadsOf(fn RunContext) RunContext {
 	rc.collector = fn.collector
+	rc.world = fn.world
 	return rc
 }
