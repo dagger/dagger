@@ -1,9 +1,14 @@
 package gitutil
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/opencontainers/go-digest"
@@ -23,6 +28,98 @@ type Ref struct {
 
 	// SHA is the commit SHA the ref points to
 	SHA string
+}
+
+// encodedRemote is a Remote as JSON holds it. Git allows ref names that aren't
+// UTF-8, and a JSON string can't hold those: each is also given as bytes, which
+// the name is read from.
+type encodedRemote struct {
+	Refs    []*encodedRef
+	Symrefs map[string]string
+	// SymrefBytes are the symrefs of which either name isn't UTF-8.
+	SymrefBytes []encodedSymref `json:",omitempty"`
+	Head        *encodedRef
+}
+
+type encodedRef struct {
+	Name      string
+	NameBytes []byte `json:",omitempty"`
+	SHA       string
+}
+
+type encodedSymref struct {
+	Name, Target []byte
+}
+
+func encodeRef(ref *Ref) *encodedRef {
+	if ref == nil {
+		return nil
+	}
+	encoded := &encodedRef{Name: ref.Name, SHA: ref.SHA}
+	if !utf8.ValidString(ref.Name) {
+		encoded.NameBytes = []byte(ref.Name)
+	}
+	return encoded
+}
+
+func (encoded *encodedRef) decode() *Ref {
+	if encoded == nil {
+		return nil
+	}
+	if encoded.NameBytes != nil {
+		return &Ref{Name: string(encoded.NameBytes), SHA: encoded.SHA}
+	}
+	return &Ref{Name: encoded.Name, SHA: encoded.SHA}
+}
+
+// EncodeRemote returns remote as JSON that DecodeRemote reads back with every
+// name as it is.
+func EncodeRemote(remote *Remote) ([]byte, error) {
+	if remote == nil {
+		return []byte("null"), nil
+	}
+	encoded := encodedRemote{Symrefs: remote.Symrefs, Head: encodeRef(remote.Head)}
+	if remote.Refs != nil {
+		encoded.Refs = make([]*encodedRef, len(remote.Refs))
+		for i, ref := range remote.Refs {
+			encoded.Refs[i] = encodeRef(ref)
+		}
+	}
+	for name, target := range remote.Symrefs {
+		if !utf8.ValidString(name) || !utf8.ValidString(target) {
+			encoded.SymrefBytes = append(encoded.SymrefBytes, encodedSymref{Name: []byte(name), Target: []byte(target)})
+		}
+	}
+	if len(encoded.SymrefBytes) > 0 {
+		encoded.Symrefs = maps.Clone(remote.Symrefs)
+		for _, symref := range encoded.SymrefBytes {
+			delete(encoded.Symrefs, string(symref.Name))
+		}
+		slices.SortFunc(encoded.SymrefBytes, func(a, b encodedSymref) int { return bytes.Compare(a.Name, b.Name) })
+	}
+	return json.Marshal(encoded)
+}
+
+// DecodeRemote returns the remote that EncodeRemote encoded.
+func DecodeRemote(data []byte) (*Remote, error) {
+	var encoded encodedRemote
+	if err := json.Unmarshal(data, &encoded); err != nil {
+		return nil, err
+	}
+	remote := &Remote{Symrefs: encoded.Symrefs, Head: encoded.Head.decode()}
+	if encoded.Refs != nil {
+		remote.Refs = make([]*Ref, len(encoded.Refs))
+		for i, ref := range encoded.Refs {
+			remote.Refs[i] = ref.decode()
+		}
+	}
+	for _, symref := range encoded.SymrefBytes {
+		if remote.Symrefs == nil {
+			remote.Symrefs = map[string]string{}
+		}
+		remote.Symrefs[string(symref.Name)] = string(symref.Target)
+	}
+	return remote, nil
 }
 
 // RefNotFoundError reports that a repository advertises no ref matching a

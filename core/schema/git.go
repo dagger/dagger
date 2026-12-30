@@ -214,6 +214,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
 			),
+		dagql.NodeFunc("__tagSnapshot", s.tagSnapshot).
+			WithInput(dagql.PerSessionInput).
+			View(AllVersion).
+			Doc(`(Internal-only) Every tag as it is now, with the object it points at (core.GitTags). Equal listings are one value, in any session.`).
+			Args(
+				dagql.Arg("upstream").Doc("Also list the tags of the remote this repository's storage was derived from, if any. It is asked for them unless this session has its listing."),
+			),
 		dagql.Func("branches", s.branches).
 			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`branches that match any of the given glob patterns.`).
@@ -2593,6 +2600,52 @@ func (s *gitSchema) tags(ctx context.Context, parent *core.GitRepository, args t
 		return nil, err
 	}
 	return withUpstreamNames(ctx, parent, "tags", args.Patterns, remote.Filter(patterns).Tags().ShortNames())
+}
+
+type tagSnapshotArgs struct {
+	Upstream bool `default:"true"`
+}
+
+// tagSnapshot lists the repository's tags as a value (see core.GitTags).
+func (s *gitSchema) tagSnapshot(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], args tagSnapshotArgs) (inst dagql.ObjectResult[*core.JSONValue], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	remote, err := parent.Self().LoadRemote(ctx)
+	if err != nil {
+		return inst, err
+	}
+	tags := core.ListGitTags(remote)
+	if upstream := ownedUpstream(parent.Self()); args.Upstream && upstream.Self() != nil {
+		upstreamTags, _, err := selectGitTags(ctx, srv, upstream, true)
+		if err != nil {
+			return inst, fmt.Errorf("list tags of %s: %w", upstreamDescription(upstream), err)
+		}
+		tags = tags.WithUpstream(upstreamTags)
+	}
+	value, err := tags.JSONValue()
+	if err != nil {
+		return inst, err
+	}
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, value)
+	if err != nil {
+		return inst, err
+	}
+	return inst.WithContentDigest(ctx, tags.Digest())
+}
+
+// selectGitTags returns the tags of a repository, and the value they came in
+// (see tagSnapshot), which is what to give another call.
+func selectGitTags(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], upstream bool) (core.GitTags, dagql.ObjectResult[*core.JSONValue], error) {
+	var value dagql.ObjectResult[*core.JSONValue]
+	if err := srv.Select(ctx, repo, &value, dagql.Selector{Field: "__tagSnapshot", Args: []dagql.NamedInput{
+		{Name: "upstream", Value: dagql.NewBoolean(upstream)},
+	}}); err != nil {
+		return nil, value, err
+	}
+	tags, err := core.GitTagsFromJSONValue(value.Self())
+	return tags, value, err
 }
 
 type branchesArgs struct {

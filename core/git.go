@@ -1004,7 +1004,7 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 	}
 	// The state of a live checkout holds its listing.
 	if local, ok := repo.Backend.(*LocalGitRepository); !ok || local.Checkout == nil {
-		remoteJSON, err := json.Marshal(repo.Remote)
+		remoteJSON, err := gitutil.EncodeRemote(repo.Remote)
 		if err != nil {
 			return dagql.PersistedObjectEncoding{}, fmt.Errorf("marshal persisted git repository remote: %w", err)
 		}
@@ -1105,15 +1105,16 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 	if err := json.Unmarshal(payload, &persisted); err != nil {
 		return nil, fmt.Errorf("decode persisted git repository payload: %w", err)
 	}
-	var remote gitutil.Remote
+	remote := &gitutil.Remote{}
 	if len(persisted.RemoteJSON) > 0 && string(persisted.RemoteJSON) != "null" {
-		if err := json.Unmarshal(persisted.RemoteJSON, &remote); err != nil {
+		var err error
+		if remote, err = gitutil.DecodeRemote(persisted.RemoteJSON); err != nil {
 			return nil, fmt.Errorf("decode persisted git repository remote: %w", err)
 		}
 	}
 
 	repo := &GitRepository{
-		Remote:         &remote,
+		Remote:         remote,
 		DiscardGitDir:  persisted.DiscardGitDir,
 		UpstreamRemote: persisted.UpstreamRemote,
 	}

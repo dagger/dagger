@@ -1727,6 +1727,89 @@ func (WorkspaceSuite) TestWorkspaceWithResetRevisions(ctx context.Context, t *te
 	}
 }
 
+// A reset finds a tag in the workspace's repository: in what the workspace
+// stores, and in the remote that this was derived from.
+func (WorkspaceSuite) TestWorkspaceWithResetToTag(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	source := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithWorkdir("/repo").
+		WithEnvVariable("GIT_AUTHOR_NAME", "Test").WithEnvVariable("GIT_AUTHOR_EMAIL", "test@localhost").
+		WithEnvVariable("GIT_COMMITTER_NAME", "Test").WithEnvVariable("GIT_COMMITTER_EMAIL", "test@localhost").
+		WithExec([]string{"sh", "-e", "-c", `
+git init -q -b main
+echo one > file && git add file && git commit -q -m one
+git tag light
+git tag -a annotated -m annotated
+git tag -a nested annotated -m nested
+git tag 20240101
+echo two > file && git commit -q -a -m two
+git tag two
+git checkout -q -b other
+echo three > file && git commit -q -a -m three
+git tag unreached
+git checkout -q main
+`})
+	repoDir := source.Directory("/repo")
+	daemon, url := gitService(ctx, t, c, repoDir)
+	remote := core.NewQuery(c).Git(url, core.GitOpts{ExperimentalServiceHost: daemon})
+	oneSHA, err := remote.Tag("light").CommitSHA(ctx)
+	require.NoError(t, err)
+	twoSHA, err := remote.Branch("main").CommitSHA(ctx)
+	require.NoError(t, err)
+
+	withCommit := func(ws *core.Workspace) *core.Workspace {
+		ws = ws.WithNewFile("new.txt", "new")
+		return ws.WithCommit(ws.Git().Uncommitted(), "new", workspaceCommitDate)
+	}
+	// With .git at the root of its snapshot, this one is checked out on a copy of
+	// its storage, which holds the commit of its unreached tag. The others are
+	// checked out without it.
+	held := core.NewQuery(c).Directory().
+		WithDirectory("/", source.WithExec([]string{"git", "tag", "-d", "nested"}).Directory("/repo")).
+		AsGit().Head().AsWorkspace()
+	stored := remote.WithContents(source.
+		WithExec([]string{"git", "tag", "-a", "stored", "-m", "stored", oneSHA}).
+		WithExec([]string{"git", "tag", "-d", "light"}).
+		Directory("/repo"))
+
+	tags := map[string]string{
+		"light":           oneSHA,
+		"tags/light":      oneSHA,
+		"refs/tags/light": oneSHA,
+		"annotated":       oneSHA,
+		"nested":          oneSHA,
+		"20240101":        oneSHA,
+		"two":             twoSHA,
+		"two~1":           oneSHA,
+		oneSHA[:9]:        oneSHA,
+	}
+	for _, tc := range []struct {
+		name string
+		ws   *core.Workspace
+		tags map[string]string
+	}{
+		{"remote", remote.Branch("main").AsWorkspace(), tags},
+		{"commit on a remote", withCommit(remote.Branch("main").AsWorkspace()), tags},
+		{"storage", stored.Head().AsWorkspace(), map[string]string{"stored": oneSHA, "light": oneSHA, "20240101": oneSHA}},
+		{"commit on storage", withCommit(stored.Head().AsWorkspace()), map[string]string{"stored": oneSHA, "light": oneSHA, "20240101": oneSHA}},
+		{"directory", withCommit(repoDir.AsGit().Head().AsWorkspace()), tags},
+		{"commit of an unreached tag held", held, map[string]string{"annotated": oneSHA, "two~1": oneSHA}},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			for target, want := range tc.tags {
+				sha, err := tc.ws.WithReset(target).Git().Head().CommitSHA(ctx)
+				require.NoError(t, err, target)
+				require.Equal(t, want, sha, target)
+			}
+			for _, target := range []string{"unreached", "unreached~1", "no-such-tag"} {
+				_, err := tc.ws.WithReset(target).Git().Head().CommitSHA(ctx)
+				require.ErrorContains(t, err, "in this workspace's repository", target)
+			}
+		})
+	}
+}
+
 func (WorkspaceSuite) TestWorkspaceWithResetPreservesTree(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	daemon, url := gitService(ctx, t, c, core.NewQuery(c).Directory().

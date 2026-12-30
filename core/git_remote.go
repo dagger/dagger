@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -143,7 +142,7 @@ func newGitRemoteListing(remote *gitutil.Remote) (*gitRemoteListing, error) {
 }
 
 func (listing *gitRemoteListing) set(remote *gitutil.Remote) error {
-	payload, err := json.Marshal(remote)
+	payload, err := gitutil.EncodeRemote(remote)
 	if err != nil {
 		return err
 	}
@@ -312,11 +311,11 @@ func remoteFromCacheResult(cacheRes any) (*gitutil.Remote, error) {
 		return nil, fmt.Errorf("unexpected cache value type %T", cacheRes)
 	}
 
-	var remote gitutil.Remote
-	if err := json.Unmarshal([]byte(payload), &remote); err != nil {
+	remote, err := gitutil.DecodeRemote([]byte(payload))
+	if err != nil {
 		return nil, fmt.Errorf("decode cached remote: %w", err)
 	}
-	return &remote, nil
+	return remote, nil
 }
 
 func (repo *RemoteGitRepository) Get(ctx context.Context, target *gitutil.Ref) (GitRefBackend, error) {

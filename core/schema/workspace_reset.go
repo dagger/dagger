@@ -2,7 +2,9 @@ package schema
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -50,7 +52,11 @@ func (s *workspaceSchema) withReset(ctx context.Context, parent dagql.ObjectResu
 	if err != nil {
 		return inst, err
 	}
-	sha, err := resolveWorkspaceResetTarget(ctx, srv, base, args.Commit)
+	var head dagql.ObjectResult[*core.GitRef]
+	if err := srv.Select(ctx, frozen, &head, dagql.Selector{Field: "git"}, dagql.Selector{Field: "head"}); err != nil {
+		return inst, err
+	}
+	sha, err := resolveWorkspaceResetTarget(ctx, srv, base, head.Self().Repo, args.Commit)
 	if err != nil {
 		return inst, err
 	}
@@ -64,10 +70,6 @@ func (s *workspaceSchema) withReset(ctx context.Context, parent dagql.ObjectResu
 		dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "depth", Value: dagql.NewInt(0)}}},
 	); err != nil {
 		return inst, fmt.Errorf("commit %s is not in this workspace's repository: %w", args.Commit, err)
-	}
-	var head dagql.ObjectResult[*core.GitRef]
-	if err := srv.Select(ctx, frozen, &head, dagql.Selector{Field: "git"}, dagql.Selector{Field: "head"}); err != nil {
-		return inst, err
 	}
 	repo, err := gitRepositoryWithContents(ctx, srv, head.Self().Repo, dir)
 	if err != nil {
@@ -138,8 +140,7 @@ func (s *workspaceSchema) withReset(ctx context.Context, parent dagql.ObjectResu
 // a copy-on-write checkout shares its repository's object database, orphaned
 // commits included (see core.cowGitCheckout). Reset semantics are defined by
 // history, not by which objects happen to be stored, so a reverted commit
-// stays unreachable however the checkout was built. Every tag a checkout
-// carries is reachable from HEAD too, so HEAD alone decides.
+// stays unreachable however the checkout was built.
 func requireWorkspaceResetReachable(ctx context.Context, srv *dagql.Server, checkout dagql.ObjectResult[*core.Directory], sha string) error {
 	var repo dagql.ObjectResult[*core.GitRepository]
 	if err := srv.Select(ctx, checkout, &repo, dagql.Selector{Field: "asGit"}); err != nil {
@@ -165,24 +166,90 @@ func requireWorkspaceResetReachable(ctx context.Context, srv *dagql.Server, chec
 // resolveWorkspaceResetTarget resolves a reset target (a commit hash or
 // abbreviation, a ref name, or either followed by revision suffixes such as
 // HEAD~1) against the frozen checkout's repository, like git reset <commit>.
+// repo is the repository the checkout is of.
 //
 // Only the resolved full hash enters the recorded recipe: named targets would
 // otherwise check out that ref (e.g. switching to a branch) instead of moving
 // HEAD, and the result must not depend on how the target was spelled.
-func resolveWorkspaceResetTarget(ctx context.Context, srv *dagql.Server, checkout dagql.ObjectResult[*core.Directory], target string) (string, error) {
+func resolveWorkspaceResetTarget(ctx context.Context, srv *dagql.Server, checkout dagql.ObjectResult[*core.Directory], repo dagql.ObjectResult[*core.GitRepository], target string) (string, error) {
 	if core.IsFullGitSHA(target) {
 		return target, nil
 	}
-	var sha dagql.String
-	if err := srv.Select(ctx, checkout, &sha,
-		dagql.Selector{Field: "asGit"},
-		dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(target)}}},
-		dagql.Selector{Field: "commitSha"},
-	); err != nil {
+	sha, err := resolveWorkspaceResetName(ctx, srv, checkout, repo, target)
+	if err != nil {
 		return "", fmt.Errorf("resolve %q in this workspace's repository: %w", target, err)
 	}
-	if !core.IsFullGitSHA(sha.String()) {
+	if !core.IsFullGitSHA(sha) {
 		return "", fmt.Errorf("resolve %q in this workspace's repository: unexpected commit %q", target, sha)
 	}
-	return sha.String(), nil
+	return sha, nil
+}
+
+// resolveWorkspaceResetName resolves names in the order GitRepository.ref does:
+// HEAD and branches, tags, abbreviated hashes, and then what only the remote
+// that repo was derived from has. The checkout says what HEAD, its branch and
+// an abbreviation of a commit in its history are. It has no say in tags, which
+// are looked up in repo.
+func resolveWorkspaceResetName(ctx context.Context, srv *dagql.Server, checkout dagql.ObjectResult[*core.Directory], repo dagql.ObjectResult[*core.GitRepository], target string) (string, error) {
+	rev, err := gitutil.ParseRevision(target)
+	if err != nil {
+		return "", err
+	}
+	var checkoutRepo dagql.ObjectResult[*core.GitRepository]
+	if err := srv.Select(ctx, checkout, &checkoutRepo, dagql.Selector{Field: "asGit"}); err != nil {
+		return "", err
+	}
+	resolve := func(base string) (string, error) {
+		var sha dagql.String
+		err := srv.Select(ctx, checkoutRepo, &sha,
+			dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(base + strings.TrimPrefix(target, rev.Base))}}},
+			dagql.Selector{Field: "commitSha"},
+		)
+		return sha.String(), err
+	}
+
+	refs, err := checkoutRepo.Self().LoadRemote(ctx)
+	if err != nil {
+		return "", err
+	}
+	// The caller checks that HEAD reaches the commit that a target resolves to.
+	// Where that is walked to from a tag, HEAD must reach the tag's commit too: the
+	// checkout can hold one that it doesn't (see requireWorkspaceResetReachable),
+	// and then only some checkouts of the same HEAD could walk from it.
+	resolveTag := func(tag core.GitTag) (string, error) {
+		if !rev.HasSuffix() {
+			return tag.Peeled, nil
+		}
+		if err := requireWorkspaceResetReachable(ctx, srv, checkout, tag.Peeled); err != nil {
+			return "", fmt.Errorf("commit %s of tag %s: %w", tag.Peeled, strings.TrimPrefix(tag.Name, "refs/tags/"), err)
+		}
+		return resolve(tag.Peeled)
+	}
+	var missing *gitutil.RefNotFoundError
+	if _, err := refs.Lookup(rev.Base); !errors.As(err, &missing) {
+		return resolve(rev.Base)
+	}
+	tags, _, err := selectGitTags(ctx, srv, repo, false)
+	if err != nil {
+		return "", err
+	}
+	if tag, ok := tags.Lookup(rev.Base); ok {
+		return resolveTag(tag)
+	}
+	sha, err := resolve(rev.Base)
+	if err == nil || !errors.As(err, &missing) || ownedUpstream(repo.Self()).Self() == nil {
+		return sha, err
+	}
+	if gitutil.IsCommitSHAPrefix(rev.Base) && !errors.Is(err, gitutil.ErrShortSHANotFound) {
+		// An ambiguous abbreviation is final, as in GitRepository.ref.
+		return "", err
+	}
+	tags, _, upstreamErr := selectGitTags(ctx, srv, repo, true)
+	if upstreamErr != nil {
+		return "", fmt.Errorf("%w; %w", err, upstreamErr)
+	}
+	if tag, ok := tags.Lookup(rev.Base); ok {
+		return resolveTag(tag)
+	}
+	return "", err
 }
