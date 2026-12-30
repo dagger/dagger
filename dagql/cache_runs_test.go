@@ -257,7 +257,7 @@ func testCacheLookupOnlyHitTeachesNothing(t *testing.T, follows bool) {
 	declaration := digest.FromString("cache-runs-declared")
 	// declare declares command over no run, found by one digest whatever the
 	// command. A request of one that looks it up by that digest carries it.
-	declare := func(session, command string, byDeclaration bool) AnyResult {
+	declareSaying := func(session, command string, byDeclaration bool) (AnyResult, *CacheDecision) {
 		t.Helper()
 		frame := &ResultCall{
 			Kind: ResultCallKindField, Field: "declare", Type: NewResultCallType(String("").Type()), FollowsFromInputs: follows,
@@ -268,7 +268,8 @@ func testCacheLookupOnlyHitTeachesNothing(t *testing.T, follows bool) {
 		}
 		sctx := currentEntryTestSession(ctx, c, session)
 		c.PreferAnswers(session)
-		res, err := c.GetOrInitCall(sctx, session, srv, &CallRequest{ResultCall: frame}, func(ctx context.Context) (AnyResult, error) {
+		said := NewCacheDecision()
+		res, err := c.GetOrInitCall(sctx, session, srv, &CallRequest{ResultCall: frame, CacheEvidence: said}, func(ctx context.Context) (AnyResult, error) {
 			res, err := NewResultForCall(String(command), frame)
 			if err != nil {
 				return nil, err
@@ -276,6 +277,11 @@ func testCacheLookupOnlyHitTeachesNothing(t *testing.T, follows bool) {
 			return res.WithContentDigest(ctx, declaration, call.ExtraDigestLabelLookupOnly)
 		})
 		require.NoError(t, err)
+		return res, said
+	}
+	declare := func(session, command string, byDeclaration bool) AnyResult {
+		t.Helper()
+		res, _ := declareSaying(session, command, byDeclaration)
 		return res
 	}
 
@@ -289,6 +295,22 @@ func testCacheLookupOnlyHitTeachesNothing(t *testing.T, follows bool) {
 	require.Equal(t, String("second"), again.Unwrap(), "a request without the digest is not answered by it")
 	ran := declare("declaring-b", "second", false)
 	require.Equal(t, String("second"), ran.Unwrap(), "the call's own key was taught nothing")
+	// A session that the digest answered is answered the same again after
+	// another has made the call. A call that follows from its inputs has one
+	// value, which the made one is.
+	found, said := declareSaying("declaring-a", "third", true)
+	require.Equal(t, first.cacheSharedResult().id, found.cacheSharedResult().id)
+	require.True(t, said.HitFoundOnly)
+	made := declare("declaring-b", "third", false)
+	require.Equal(t, String("third"), made.Unwrap())
+	kept, said := declareSaying("declaring-a", "third", true)
+	if follows {
+		require.Equal(t, made.cacheSharedResult().id, kept.cacheSharedResult().id)
+		require.False(t, said.HitFoundOnly)
+	} else {
+		require.Equal(t, first.cacheSharedResult().id, kept.cacheSharedResult().id, "the session's answer")
+		require.True(t, said.HitFoundOnly, "only the digest reaches it")
+	}
 	c.egraphMu.Lock()
 	defer c.egraphMu.Unlock()
 	require.False(t, c.sharesClassLocked(first.cacheSharedResult().id, ran.cacheSharedResult().id))

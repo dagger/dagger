@@ -319,15 +319,23 @@ func TestASetsAnswerGoesWithItsValue(t *testing.T) {
 	olderStep, _ := runStepWriting(older, "older")
 	older.upload(store, olderStep)
 	store.observe(testStoreRowOf(t, older.c, olderStep, functionFrame(older)))
+	main := newAnswersTest(t, "main", files)
+	mainStep, mainCopy, mainFile := copyOfStepWriting(main, "main")
+	main.upload(store, mainStep, mainCopy)
 
 	engine := newAnswersTest(t, "engine", files)
 	set := engine.c.NewAnswerIndex()
 	restoreSet(engine, store, set, 1, nil, store.numberOf(older.c, olderStep))
-	// A recipe that names the function records the session's answer with no
-	// hold on the entry.
+	// A recipe that names a call records the session's answer with no hold on
+	// the entry.
 	engine.c.PreferAnswers("recipe", set)
 	id, err := engine.c.resultIDForCall(engine.session("recipe"), "recipe", functionFrame(engine))
 	require.NoError(t, err)
+	stepFrame := functionFrame(engine)
+	stepFrame.Field = "step"
+	stepID, err := engine.c.resultIDForCall(engine.session("recipe"), "recipe", stepFrame)
+	require.NoError(t, err)
+	require.Equal(t, id, stepID, "the function returned the step's entry")
 	recorded := len(set.byKey) + len(set.byTerm)
 	require.NotZero(t, recorded)
 	engine.c.SweepAnswers(engine.ctx, set)
@@ -349,6 +357,19 @@ func TestASetsAnswerGoesWithItsValue(t *testing.T) {
 	ctx = engine.session("claimed")
 	function := engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "function")
 	require.Equal(t, "engine ran the function", nameOf(t, function))
+
+	// The run that took the entry is a run of the step, but not the one that
+	// the set, or the session that was given the entry, was answered with: the
+	// next set's answer comes before it.
+	mains := engine.c.NewAnswerIndex()
+	restoreSet(engine, store, mains, 2, nil, store.numberOf(main.c, mainCopy))
+	for _, session := range []string{"after", "recipe"} {
+		engine.c.PreferAnswers(session, set, mains)
+		ctx = engine.session(session)
+		step = engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "step")
+		require.Equal(t, mainFile, engine.file(ctx, step), session)
+		require.Equal(t, "copy of "+mainFile, engine.file(ctx, engine.selectIn(ctx, step, "copy")), session)
+	}
 
 	engine.c.SweepAnswers(engine.ctx, set)
 	require.Empty(t, set.byKey)
