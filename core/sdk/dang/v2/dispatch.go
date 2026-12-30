@@ -51,7 +51,7 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 		return nil, false
 	}
 	id, ok := dangHandleID(receiver)
-	if !ok || !d.survivesEngine(method.FnType.Ret(false), nil, map[survivor]bool{}) {
+	if !ok || !d.survivesEngine(method.FnType.Ret(false)) {
 		return nil, false
 	}
 	return &dangEngineCall{
@@ -75,44 +75,91 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 //     once such a field has changed
 //   - one of a type declared in another's body, outside an object of the other
 //
-// around is the type whose field, or whose field's elements, are of type t.
-func (d *dangDispatcher) survivesEngine(t hm.Type, around *dang.Type, seen map[survivor]bool) bool {
+// A generic type can use a larger instance of itself (`more: Tree[[a]]`), which
+// has a larger one still, without end. So its fields are looked at as they are
+// declared, never as an instance has them, and what its parameters are given is
+// looked at apart, wherever a field holds the parameter. That ends: every type
+// looked at is part of t or of a field's declared type, and each is looked at
+// once for each type it is found within.
+func (d *dangDispatcher) survivesEngine(t hm.Type) bool {
+	return (&survival{
+		bodies:    d.bodies,
+		seen:      map[survivor]bool{},
+		instances: map[*dang.Type]bool{},
+		declared:  map[*dang.Type]bool{},
+		given:     map[hm.TypeVariable][]hm.Type{},
+		heldIn:    map[hm.TypeVariable][]*dang.Type{},
+	}).check(t, nil)
+}
+
+// survival is one run of survivesEngine.
+type survival struct {
+	bodies func() map[*dang.Type]dangTypeBody
+	// seen are the object types looked at, instances the generic ones whose
+	// arguments were, and declared the types whose declared fields were.
+	seen                map[survivor]bool
+	instances, declared map[*dang.Type]bool
+	// given are the arguments seen for a generic type's parameter, and heldIn
+	// the types with a field that holds the parameter. Each argument is
+	// checked in each of the types, whichever is found first.
+	given  map[hm.TypeVariable][]hm.Type
+	heldIn map[hm.TypeVariable][]*dang.Type
+}
+
+// survivor is an object type, and the type it was found within.
+type survivor struct {
+	typ, around *dang.Type
+}
+
+// check reports whether a value of type t survives. around is the type whose
+// field, or whose field's elements, are of type t.
+func (s *survival) check(t hm.Type, around *dang.Type) bool {
 	// A list or map is a *dang.Type too, so what it holds is asked for first.
 	if elem, ok := dang.ListElem(t); ok {
-		return d.survivesEngine(elem, around, seen)
+		return s.check(elem, around)
 	}
 	if elem, ok := dang.MapElem(t); ok {
-		return d.survivesEngine(elem, around, seen)
+		return s.check(elem, around)
 	}
 	if holdsFunction(t) {
 		return false
 	}
-	if nonNull, ok := t.(hm.NonNullType); ok {
-		return d.survivesEngine(nonNull.Type, around, seen)
+	switch t := t.(type) {
+	case hm.NonNullType:
+		return s.check(t.Type, around)
+	case hm.NullableTypeVariable:
+		return s.checkVariable(t.TypeVariable, around)
+	case hm.TypeVariable:
+		return s.checkVariable(t, around)
+	case *dang.Type:
+		switch t.Kind {
+		case dang.InterfaceKind, dang.UnionKind:
+			return false
+		case dang.ObjectKind:
+			return s.checkObject(t, around)
+		}
 	}
-	typ, ok := t.(*dang.Type)
-	if !ok {
+	return true
+}
+
+func (s *survival) checkObject(typ, around *dang.Type) bool {
+	if s.seen[survivor{typ, around}] {
 		return true
 	}
-	if typ.Kind == dang.InterfaceKind || typ.Kind == dang.UnionKind {
-		return false
-	}
-	if typ.Kind != dang.ObjectKind || seen[survivor{typ, around}] {
-		return true
-	}
-	seen[survivor{typ, around}] = true
+	s.seen[survivor{typ, around}] = true
 	if typ.Named == "" {
 		// A record.
 		for _, scheme := range typ.Bindings(dang.PrivateVisibility) {
-			if field, _ := scheme.Type(); !d.survivesEngine(field, around, seen) {
+			if field, _ := scheme.Type(); !s.check(field, around) {
 				return false
 			}
 		}
 		return true
 	}
 
-	bodies := d.bodies()
-	body, own := bodies[typ.Origin()]
+	bodies := s.bodies()
+	origin := typ.Origin()
+	body, own := bodies[origin]
 	if !own {
 		return true
 	}
@@ -127,25 +174,65 @@ func (d *dangDispatcher) survivesEngine(t hm.Type, around *dang.Type, seen map[s
 			return false
 		}
 	}
+	if !s.checkArguments(typ) {
+		return false
+	}
+	if s.declared[origin] {
+		return true
+	}
+	s.declared[origin] = true
 	for _, form := range body.forms {
 		decl, ok := form.(*dang.FieldDecl)
 		if !ok || isMethod(decl) {
 			continue
 		}
-		scheme, found := typ.SchemeOf(decl.Name.Name)
+		scheme, found := origin.SchemeOf(decl.Name.Name)
 		if !found {
 			continue
 		}
-		if field, _ := scheme.Type(); decl.BlockField || !d.survivesEngine(field, typ.Origin(), seen) {
+		if field, _ := scheme.Type(); decl.BlockField || !s.check(field, origin) {
 			return false
 		}
 	}
 	return true
 }
 
-// survivor is a type survivesEngine has looked at, and what it was within.
-type survivor struct {
-	typ, around *dang.Type
+// checkArguments checks what the instance typ of a generic type gives its
+// parameters, in the types known to hold them.
+func (s *survival) checkArguments(typ *dang.Type) bool {
+	if s.instances[typ] {
+		return true
+	}
+	s.instances[typ] = true
+	params := typ.TypeParams()
+	for i, arg := range typ.TypeArgs() {
+		s.given[params[i]] = append(s.given[params[i]], arg)
+		for _, around := range s.heldIn[params[i]] {
+			if !s.check(arg, around) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// checkVariable checks what is known to be given for the type variable tv,
+// which a field of around holds.
+func (s *survival) checkVariable(tv hm.TypeVariable, around *dang.Type) bool {
+	// One left to inference may have been settled since.
+	if settled := hm.ResolveWeak(tv); settled != hm.Type(tv) {
+		return s.check(settled, around)
+	}
+	if slices.Contains(s.heldIn[tv], around) {
+		return true
+	}
+	s.heldIn[tv] = append(s.heldIn[tv], around)
+	for _, arg := range s.given[tv] {
+		if !s.check(arg, around) {
+			return false
+		}
+	}
+	return true
 }
 
 // dangEngineField is what the module's API selects to run a function.
