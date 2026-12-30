@@ -263,6 +263,29 @@ var expectedOutcome = map[string]string{
 	"probe_part_sources_armed_managed":       "ProbeArmedWithOfferManaged",
 	"part_sources_running_guard_off":         "NativeRunStaysNative",
 	"part_sources_tryacquire_guard_only_off": "",
+
+	// green: mixed runs. A row whose value took another row's run keeps
+	// that row, unless keeping it would close a circle of owners; a row
+	// whose parts would mix runs closes, with every row above it; a closed
+	// row takes no retention edge and stays closed across a restart. Each
+	// mutation drops one rule; each probe must reach its witness. See the
+	// config headers.
+	"mixed_keeps":                       "",
+	"mixed_keeps_circle":                "",
+	"mixed_keeps_expiry":                "",
+	"mixed_closing":                     "",
+	"mixed_closing_above":               "",
+	"mixed_closing_restart":             "",
+	"mixed_restart":                     "",
+	"mixed_keeps_no_circle_check":       "NoOwnerCircle",
+	"mixed_keeps_no_give_way":           "NoOwnerCircle",
+	"mixed_keeps_keeper_holds":          "OwnershipExact",
+	"mixed_closing_not_above":           "RequiredExact",
+	"mixed_closing_retains":             "ClosedNotRetained",
+	"mixed_closing_forgotten":           "ClosedNeverServedAfterRestart",
+	"mixed_closing_claim_no_handle":     "HolderHasHandle",
+	"probe_mixed_keeps_give_way":        "NoKeepGivesWayAndCollects",
+	"probe_mixed_keeps_expiry_replaced": "NoKeeperReplaced",
 }
 
 var clientExpectedOutcome = map[string]string{
@@ -357,6 +380,13 @@ var quickConfigs = []string{
 	"liveness",
 	"liveness_release",
 	"lost_cancel",
+	"mixed_closing_claim_no_handle",
+	"mixed_closing_forgotten",
+	"mixed_closing_not_above",
+	"mixed_closing_retains",
+	"mixed_keeps_keeper_holds",
+	"mixed_keeps_no_circle_check",
+	"mixed_keeps_no_give_way",
 	"orphan_edges",
 	"orphaned_lease",
 	"part_sources_imported_predicate",
@@ -369,6 +399,7 @@ var quickConfigs = []string{
 	"persist_decline_hitguard",
 	"persist_decline_restart",
 	"persist_decline_retire",
+	"probe_mixed_keeps_expiry_replaced",
 	"probe_part_sources_armed_managed",
 	"probe_part_sources_armed_native",
 	"probe_part_sources_late_offer",
