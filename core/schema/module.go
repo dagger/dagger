@@ -2420,7 +2420,6 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 				return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 			}
 			if replayable = declared; declared {
-				ctx = dagql.WithRepeatableReads(ctx)
 				// The module's own config declares this client, as a module's
 				// config declares a dependency: resolve it with the credentials
 				// dependency resolution may use.
@@ -2448,7 +2447,6 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		// module, such as one its entrypoint starts; the nearest ancestor that
 		// is a module is the one whose tree the address names.
 		replayable = true
-		ctx = dagql.WithRepeatableReads(ctx)
 		if src, err = callerTreeModuleSource(ctx, dag, caller, args.Address); err != nil {
 			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 		}

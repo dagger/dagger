@@ -169,12 +169,13 @@ func hostTreeModuleSource(
 		return inst, err
 	}
 	// The directory is read once for the client whose host it is on, and again
-	// after that client exported a workspace, which can have written to it.
+	// after that client exported a workspace, which can have written to it. A plan
+	// reads it again by serving the module again.
 	epoch, err := core.WorkspaceReadEpoch(hostCtx)
 	if err != nil {
 		return inst, err
 	}
-	readCtx := dagql.WithNamedPerClientCacheScope(hostCtx, epoch)
+	readCtx := dagql.WithRepeatableReads(dagql.WithNamedPerClientCacheScope(hostCtx, epoch))
 	// Loaded as a directory, like a git tree: a local module source reads its
 	// files through the calling process, whose container does not hold them.
 	var tree dagql.ObjectResult[*core.Directory]
