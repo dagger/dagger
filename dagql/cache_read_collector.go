@@ -1777,7 +1777,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	at := len(rc.steps)
 	rc.keys[stepKey] = at
-	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, world: cr.told&^readLock != 0, began: cr.began, ended: rc.tick(), result: result, answer: answer})
+	rc.steps = append(rc.steps, recordedReadStep{step: step, base: base, module: module, effect: effect, world: !rc.commitOnly && cr.told&^readLock != 0, began: cr.began, ended: rc.tick(), result: result, answer: answer})
 	switch {
 	case result == 0:
 	case handle:

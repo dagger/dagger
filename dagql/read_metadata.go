@@ -69,7 +69,9 @@ type ReadMetadata struct {
 	// of a Git tree with the tags of its remote does. A call of one that the function
 	// makes itself is a step whose answer the plan compares, as that of a Repeatable
 	// field is. But the call is only planned again, by the plan's own client: its result
-	// is what the cache has for the digest, or the digest alone.
+	// is what the cache has for the digest, or the digest alone. A call that has no such
+	// digest read nothing of the world, and is made again as that of any field is that
+	// takes what the commit changes.
 	PlannedReads bool
 
 	// HandleIdentity marks a field that hands a handle through: a handle's ID

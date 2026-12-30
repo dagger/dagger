@@ -25,7 +25,7 @@ type remoteWorld struct {
 	url  string // of the remote, to the functions that look it up by one
 
 	repos, heads, fetches       atomic.Int32
-	trees                       atomic.Int32
+	trees, replayTrees          atomic.Int32
 	replayHeads, replayFetches  atomic.Int32
 	clientsOpened, clientsEnded atomic.Int32
 }
@@ -37,12 +37,21 @@ type replayClient struct{}
 type remoteHook struct {
 	serveHook
 	remote *remoteWorld
+	// given is whether the function is called with the remote as an argument.
+	given bool
 }
 
 func (h *remoteHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCall, error) {
 	call, err := h.serveHook.Prepare(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+	if h.given {
+		var remote ObjectResult[*cacheTestObject]
+		if err := h.w.srv.Select(ctx, h.w.srv.Root(), &remote, Selector{Field: "remote"}); err != nil {
+			return nil, err
+		}
+		call.NonRevInputs = append(call.NonRevInputs, ReadPlanInput{Result: remote})
 	}
 	call.Client = func(context.Context) (func(context.Context) (context.Context, error), func() error, error) {
 		h.remote.clientsOpened.Add(1)
@@ -115,6 +124,20 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		field.Spec.ReadMetadata.PlanHook = &remoteHook{serveHook: serveHook{w: w.serveWorld, base: digest.FromString(name)}, remote: w}
 		return field
 	}
+	// timedOf is a function that is given the remote, and whose author says how long its
+	// result stands.
+	timedOf := func(name string, run func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error)) Field[*cacheTestObject] {
+		field := NodeFuncWithDynamicInputs(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			runs := int(w.fns.Add(1))
+			n, err := run(ctx, self)
+			return NewInt(runs*1000 + n), err
+		}, func(_ context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			req.TTL = 3600
+			return nil
+		})
+		field.Spec.ReadMetadata.PlanHook = &remoteHook{serveHook: serveHook{w: w.serveWorld, base: digest.FromString(name)}, remote: w, given: true}
+		return field
+	}
 	function := func(name string, run func(ctx context.Context) (int, error)) Field[*cacheTestObject] {
 		return functionOf(name, func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) { return run(ctx) })
 	}
@@ -145,6 +168,56 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		}).PlannedReads(),
 		Func("size", func(_ context.Context, self *cacheTestObject, _ struct{}) (Int, error) {
 			return NewInt(self.Value), nil
+		}),
+		// the files of a commit, which its hook names only where the commit has a name for
+		// them, as it does those of a Git tree with .git
+		NodeFuncWithDynamicInputs("treeHere", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
+			noted(ctx, &w.trees, &w.replayTrees)
+			files := w.file(self.Self().Value, "a")
+			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: files})
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return res.WithContentDigest(ctx, digest.FromString(fmt.Sprint("the files ", files)))
+		}, func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}, req *CallRequest) error {
+			if w.file(self.Self().Value, "named") == 1 {
+				req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+					Label:  call.ExtraDigestLabelManifest,
+					Digest: digest.FromString(fmt.Sprint("the tree of ", w.file(self.Self().Value, "a"))),
+				})
+			}
+			return nil
+		}).PlannedReads(),
+		NodeFunc("plus", func(ctx context.Context, self ObjectResult[*cacheTestObject], args struct{ ID ID[*cacheTestObject] }) (Int, error) {
+			other, err := args.ID.Load(ctx, w.srv)
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(w.file(self.Self().Value, "a") + other.Self().Value), nil
+		}),
+
+		functionOf("treeHereSize", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			var n Int
+			err := w.srv.Select(ctx, self, &n, Selector{Field: "treeHere"}, Selector{Field: "size"})
+			return int(n), err
+		}),
+		// has the files at the remote's head
+		timedOf("timedTreeSize", func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) {
+			return selInt(ctx, remote, tree, Selector{Field: "size"})
+		}),
+		// gives them to a read of the commit
+		timedOf("timedTreePlus", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			var files ObjectResult[*cacheTestObject]
+			if err := w.srv.Select(ctx, w.srv.Root(), &files, remote, tree); err != nil {
+				return 0, err
+			}
+			id, err := files.ID()
+			if err != nil {
+				return 0, err
+			}
+			var n Int
+			err = w.srv.Select(ctx, self, &n, Selector{Field: "plus", Args: []NamedInput{{Name: "id", Value: NewID[*cacheTestObject](id)}}})
+			return int(n), err
 		}),
 
 		// has the files at the head
@@ -272,6 +345,59 @@ func TestAReadOfACallsPlanningIsMadeAgainWithoutTheCall(t *testing.T) {
 		answered("d")
 		require.EqualValues(t, 2, w.trees.Load())
 		require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+	}
+}
+
+// A call can be planned without a name for its result, as that of a Git tree without .git
+// is. A plan makes such a call, and compares what it returns. Where that is something else,
+// the function has what the plan's call made.
+func TestACallWhosePlanningNamesNothingIsMadeAgain(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.set(1, map[string]int{"a": 5, "named": 1})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 5, "other": 1})
+	w.set(4, map[string]int{"a": 6})
+
+	first, _ := w.valueIn(w.session("a", false), 1, "treeHereSize", "t")
+	require.Equal(t, 1005, first)
+	require.EqualValues(t, 1, w.trees.Load())
+
+	for i, session := range []string{"b", "c"} {
+		same, res := w.valueIn(w.session(session, false), 2+i, "treeHereSize", "t")
+		require.Equal(t, first, same)
+		require.True(t, res.HitCache())
+		require.EqualValues(t, 1+i, w.replayTrees.Load())
+	}
+	other, res := w.valueIn(w.session("d", false), 4, "treeHereSize", "t")
+	require.Equal(t, 2006, other)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 4, w.trees.Load())
+	require.EqualValues(t, 3, w.replayTrees.Load(), "the function made none of its own")
+	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// A function with a TTL is answered at another commit whatever the world says there, so its
+// plan makes no read of it. Where a read of the commit takes what a call that read the world
+// returned, the plan has to plan that call again, which its own client does.
+func TestThePlanOfAFunctionWithATTLReadsTheWorldOnlyForAReadOfTheCommit(t *testing.T) {
+	t.Parallel()
+	for field, replayed := range map[string]int32{"timedTreeSize": 0, "timedTreePlus": 1} {
+		w := newRemoteWorld(t)
+		w.head.Store(7)
+		w.set(1, map[string]int{"a": 5})
+		w.set(2, map[string]int{"a": 5, "other": 1})
+		first, _ := w.valueIn(w.session("a", false), 1, field, "t")
+		heads := w.heads.Load()
+
+		same, res := w.valueIn(w.session("b", false), 2, field, "t")
+		require.Equal(t, first, same, field)
+		require.True(t, res.HitCache(), field)
+		require.Equal(t, replayed, w.replayHeads.Load(), field)
+		require.Equal(t, heads+replayed, w.heads.Load(), "%s: no other client asked", field)
+		require.Equal(t, replayed, w.clientsOpened.Load(), field)
+		require.Equal(t, replayed, w.clientsEnded.Load(), field)
+		require.EqualValues(t, 1, w.trees.Load(), field)
 	}
 }
 

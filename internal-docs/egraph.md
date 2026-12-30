@@ -908,7 +908,8 @@ collector only decides whether they leave the function a record
   cache where the call was made already, whatever has changed that it read. What a call's planning and
   the resolver of a call that is not cached read is kept with the call's marks until
   it ends (`worldNotes.call`), since only then is it known whether it is a step. A
-  function with a TTL is not pinned: its author said how long its result stands.
+  function with a TTL is not pinned: its author said how long its result stands. Its plan
+  has no step for such a read either, unless another step takes what the call returned.
 - A field says that a plan may make its call again to compare what it read of the
   world (`ReadMetadata.Repeatable`): it only reads, and runs no command and no
   function. A call of one that the function makes itself, and that read the world, is
@@ -1085,8 +1086,11 @@ The graph lock is taken for that brief look, and never while a step runs.
   than read, either. A lookup that would record a pin in the workspace's lock, or a
   remote that is reached through a service, fails the plan (`refuseReplay`), and the
   function runs and does it. The calls that wait for such a step make it themselves.
-  The hook of a field that has `PlannedReads` is run by that client too, and its resolver
-  isn't. When a step fails, no other plan of the call is made again: the answers before it are
+  The hook of a field that has `PlannedReads` is run by that client too, whether or not the
+  plan compares the step. Its resolver is run only where the hook gave the call no manifest
+  digest, as for a tree without `.git`, whose call read nothing of the world. The plan
+  compares the directory that it returns, which nothing is checked out for.
+  When a step fails, no other plan of the call is made again: the answers before it are
   why the function would make that call next, and it would fail there too. So is none
   once the plans have made 256 of these steps.
 - A step that reads the workspace lock has no call to make: the plan asks the
