@@ -443,18 +443,20 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 			}
 		}()
 	}
-	if meta.readsCovered() || (meta.Repeatable && step.Frontier) {
+	compared := step.Frontier && (meta.Repeatable || meta.PlanHook != nil)
+	if meta.readsCovered() || compared {
 		// What the field reads of the commit from outside its inputs is what
 		// it declares, which the plan holds as its step. It leaves no mark,
 		// as the call of it that was recorded left none (recordRead covers
 		// the same fields). What it reads that no declaration covers, as the
 		// host's workspace is, is a mark of the plan's step all the same. A step that
-		// makes a read of the world again covers what the workspace's lock pins there.
+		// makes a read of the world or a module's function again covers what the
+		// workspace's lock pins there, as it did when it was recorded.
 		var covers uint32
 		if meta.readsCovered() {
 			covers |= readMarkAmbientRevision
 		}
-		if meta.Repeatable && step.Frontier {
+		if compared {
 			covers |= readMarkWorkspaceLock
 		}
 		st := readStateFrom(ctx)

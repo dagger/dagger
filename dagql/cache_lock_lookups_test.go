@@ -47,6 +47,7 @@ func TestAFunctionHasAStepForEachLookup(t *testing.T) {
 	decided, res := lookupsOf(h, hook, "fn",
 		look("pinned", "1", true),
 		look("not pinned", "2", false),
+		look("not pinned too", "5", false),
 		look("nothing", "", false),
 		// the session has the pin of the first call that made the lookup, which the lock
 		// didn't have
@@ -56,7 +57,7 @@ func TestAFunctionHasAStepForEachLookup(t *testing.T) {
 	require.Zero(t, asked.Load(), "nothing read all of the lock")
 
 	plan := h.onlyPlan(hook)
-	require.Len(t, plan.Steps, 3)
+	require.Len(t, plan.Steps, 4)
 	require.False(t, plan.lock)
 	// found is what a call is answered with that finds these pins in its lock
 	found := func(pins map[string]string) []sharedResultID {
@@ -82,11 +83,13 @@ func TestAFunctionHasAStepForEachLookup(t *testing.T) {
 		hit  bool
 	}{
 		{"the lock as it was", map[string]string{"pinned": "1"}, true},
-		{"with what the function looked up", map[string]string{"pinned": "1", "not pinned": "2"}, true},
-		{"with a pin of something else", map[string]string{"pinned": "1", "not pinned": "2", "else": "3"}, true},
-		{"with another pin", map[string]string{"pinned": "3", "not pinned": "2"}, false},
-		{"with another than what the function looked up", map[string]string{"pinned": "1", "not pinned": "3"}, false},
-		{"without the pin that the function had", map[string]string{"not pinned": "2"}, false},
+		{"with what the function looked up", map[string]string{"pinned": "1", "not pinned": "2", "not pinned too": "5"}, true},
+		{"with a pin of something else", map[string]string{"pinned": "1", "not pinned": "2", "not pinned too": "5", "else": "3"}, true},
+		// It would return the same, and has no record for each part of what it looked up.
+		{"with a part of what the function looked up", map[string]string{"pinned": "1", "not pinned": "2"}, false},
+		{"with another pin", map[string]string{"pinned": "3", "not pinned": "2", "not pinned too": "5"}, false},
+		{"with another than what the function looked up", map[string]string{"pinned": "1", "not pinned": "3", "not pinned too": "5"}, false},
+		{"without the pin that the function had", map[string]string{"not pinned": "2", "not pinned too": "5"}, false},
 		{"with none", nil, false},
 		{"with a pin where the function found nothing", map[string]string{"pinned": "1", "nothing": "4"}, false},
 	} {
@@ -187,6 +190,120 @@ func TestWhatLookupsOfOneNameReturnedIsKeptOnce(t *testing.T) {
 	require.True(t, both.without(readMarkWorkspaceLock).none())
 }
 
+// lookupWorld is a serveWorld whose functions look images up. The lock of the commit 1 pins
+// what a tag is at, or else the registry says so.
+type lookupWorld struct {
+	*serveWorld
+	// live is what the registry has for every tag.
+	live atomic.Int32
+}
+
+func newLookupWorld(t *testing.T) *lookupWorld {
+	t.Helper()
+	w := &lookupWorld{serveWorld: newServeWorld(t)}
+	type tagged struct{ Tag string }
+	Fields[cacheTestQuery]{
+		// As Container.from does, it speaks for what it reads of the world but for the lock.
+		NodeFunc("image", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args tagged) (Int, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			found, pinned := w.pinsAt[1][args.Tag]
+			if !pinned {
+				found = int(w.live.Load())
+			}
+			MarkWorkspaceLookup(ctx, args.Tag, strconv.Itoa(found), pinned)
+			return NewInt(found), nil
+		}).WithInput(PerSessionInput).World(WorldNeutral),
+	}.Install(w.srv)
+	return w
+}
+
+// image looks the tag up.
+func (w *lookupWorld) image(ctx context.Context, tag string) (int, error) {
+	var out Int
+	err := w.srv.Select(context.WithValue(ctx, activeCommit{}, 1), w.srv.Root(), &out, Selector{
+		Field: "image", Args: []NamedInput{{Name: "tag", Value: NewString(tag)}},
+	})
+	return int(out), err
+}
+
+// A call of a function tells of a lookup that its planning made, as for an argument that is
+// an image by default, and that the function read the lock, but not what it looked up
+// itself. A function that calls it has a step for the call, which makes it again with both.
+// Another cached call that makes it has none, and the function above that one compares the
+// whole lock, whatever else it is told of it.
+func TestAFunctionIsAnsweredWhereThoseItCallsFindTheSameInTheLock(t *testing.T) {
+	t.Parallel()
+	w := newLookupWorld(t)
+	type calleeArgs struct {
+		Tag   string
+		Image Optional[Int] `internal:"true"`
+	}
+	callee := NodeFuncWithDynamicInputs("callee", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args calleeArgs) (Int, error) {
+		w.fns.Add(1)
+		looked, err := w.image(ctx, "looked up")
+		return NewInt(int(args.Image.Value)*10 + looked), err
+	}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ calleeArgs, req *CallRequest) error {
+		image, err := w.image(ctx, "default")
+		if err != nil {
+			return err
+		}
+		return req.SetArgInput(ctx, "image", NewInt(image), false)
+	})
+	callee.Spec.ReadMetadata.PlanHook = &serveHook{w: w.serveWorld, base: digest.FromString("callee")}
+	Fields[*cacheTestObject]{callee}.Install(w.srv)
+	Fields[cacheTestQuery]{
+		NodeFunc("wraps", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Int, error) {
+			called, err := w.selectInt(ctx, w.commitIn(ctx, 1), "callee")
+			if err != nil {
+				return 0, err
+			}
+			own, err := w.image(ctx, "own")
+			return NewInt(called*10 + own), err
+		}),
+	}.Install(w.srv)
+	w.addFunctions(map[string]func(context.Context, ObjectResult[*cacheTestObject]) (int, error){
+		"calls": func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			return w.selectInt(ctx, self, "callee")
+		},
+		"callsWrapped": func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) {
+			var out Int
+			err := w.srv.Select(context.WithValue(ctx, activeCommit{}, 1), w.srv.Root(), &out, Selector{Field: "wraps"})
+			return int(out), err
+		},
+	})
+
+	for i, tc := range []struct {
+		name                 string
+		pins                 map[string]int
+		calls, wrapped       int
+		callsHit, wrappedHit bool
+	}{
+		{"the first session", map[string]int{"default": 1, "looked up": 2, "own": 3}, 12, 123, false, false},
+		{"the same lock", map[string]int{"default": 1, "looked up": 2, "own": 3}, 12, 123, true, true},
+		{"a pin that the called function looks up", map[string]int{"default": 1, "looked up": 4, "own": 3}, 14, 143, false, false},
+		{"a pin that its planning looks up", map[string]int{"default": 5, "looked up": 4, "own": 3}, 54, 543, false, false},
+		{"another pin", map[string]int{"default": 5, "looked up": 4, "own": 3, "else": 6}, 54, 543, true, false},
+		{"the first lock", map[string]int{"default": 1, "looked up": 2, "own": 3}, 12, 123, true, true},
+	} {
+		w.setLock(1, fmt.Sprint(tc.pins), tc.pins)
+		for _, calleeFirst := range []bool{false, true} {
+			session := w.session(fmt.Sprint("session-", i, calleeFirst), false)
+			if calleeFirst {
+				// The session has made the call then, and answers it itself.
+				w.valueIn(session, 1, "callee", "t")
+			}
+			name := fmt.Sprintf("%s, the callee first: %t", tc.name, calleeFirst)
+			got, res := w.valueIn(session, 1, "calls", "t")
+			require.Equal(t, tc.calls, got%1000, name)
+			require.Equal(t, tc.callsHit || calleeFirst, res.HitCache(), name)
+			got, res = w.valueIn(session, 1, "callsWrapped", "t")
+			require.Equal(t, tc.wrapped, got%1000, name)
+			require.Equal(t, tc.wrappedHit || calleeFirst, res.HitCache(), name)
+		}
+	}
+}
+
 // A function that looked up what the workspace's lock pins is answered in a later session
 // that finds the same: the pin that it had, what it looked up itself where it had none, or,
 // where it had none, no pin still, as a tag is not looked up again for a function that is
@@ -194,28 +311,10 @@ func TestWhatLookupsOfOneNameReturnedIsKeptOnce(t *testing.T) {
 // lock has none.
 func TestAFunctionIsAnsweredWhereItsLookupsFindTheSame(t *testing.T) {
 	t.Parallel()
-	w := newServeWorld(t)
-	var live atomic.Int32
-	Fields[cacheTestQuery]{
-		NodeFunc("image", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Int, error) {
-			w.mu.Lock()
-			defer w.mu.Unlock()
-			found, pinned := w.pinsAt[1]["image"]
-			if !pinned {
-				found = int(live.Load())
-			}
-			MarkWorkspaceLookup(ctx, "image", strconv.Itoa(found), pinned)
-			return NewInt(found), nil
-		}).WithInput(PerSessionInput).World(WorldNeutral),
-	}.Install(w.srv)
-	pulls := NodeFunc("pulls", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ Tag string }) (Int, error) {
-		run := int(w.fns.Add(1))
-		var out Int
-		err := w.srv.Select(context.WithValue(ctx, activeCommit{}, 1), w.srv.Root(), &out, Selector{Field: "image"})
-		return NewInt(run*1000 + int(out)), err
+	w := newLookupWorld(t)
+	w.addFunctions(map[string]func(context.Context, ObjectResult[*cacheTestObject]) (int, error){
+		"pulls": func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) { return w.image(ctx, "image") },
 	})
-	pulls.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString("pulls")}
-	Fields[*cacheTestObject]{pulls}.Install(w.srv)
 
 	for i, tc := range []struct {
 		name string
@@ -237,7 +336,7 @@ func TestAFunctionIsAnsweredWhereItsLookupsFindTheSame(t *testing.T) {
 		{"the first pin is back", "u", map[string]int{"image": 5}, 8, 3005, true},
 	} {
 		w.setLock(1, fmt.Sprint("lock ", i), tc.pins)
-		live.Store(int32(tc.live))
+		w.live.Store(int32(tc.live))
 		got, res := w.valueIn(w.session(fmt.Sprint("session-", i), false), 1, "pulls", tc.tag)
 		require.Equal(t, tc.want, got, tc.name)
 		require.Equal(t, tc.hit, res.HitCache(), tc.name)

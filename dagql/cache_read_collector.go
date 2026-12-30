@@ -504,6 +504,24 @@ func (cr *callReads) callMarks(req *CallRequest) *readMarks {
 	return req.readMarks
 }
 
+// readOfCommit is what the call tells its caller, which made it under ctx, of what it read
+// of the commit: by its planning, and by its resolver.
+//
+// What a module's function looked up in the workspace's lock is with the function's own
+// collector. Its caller is told that it read the lock, and takes that for all of the lock
+// unless the call is a step that a plan makes again.
+func (cr *callReads) readOfCommit(ctx context.Context, req *CallRequest) commitReads {
+	reads := cr.callMarks(req).load().and(cr.resolver)
+	if cr.told&readLock != 0 && (req.ReadMetadata.PlanHook != nil || !reads.ofLock()) {
+		reads.bits |= readMarkWorkspaceLock
+	}
+	if readStateFrom(ctx).world.given&readLock != 0 {
+		// The key of the caller's run names the lock.
+		reads = reads.without(readMarkWorkspaceLock)
+	}
+	return reads
+}
+
 // uncachedReadContext is ctx for the resolver of a call that is not cached.
 // It runs whenever the call above it does, so the marks it sets are the call's
 // own: those of its request, or when it has none and a function is collecting,
@@ -574,14 +592,11 @@ func (c *Cache) passMarksUp(ctx context.Context, caller *readMarks, req *CallReq
 	if req == nil || req.ResultCall == nil || caller.lockOnly && cr.told&readLock == 0 {
 		return
 	}
-	reads := cr.callMarks(req).load().and(cr.resolver)
+	reads := cr.readOfCommit(ctx, req)
 	if res != nil && req.ResultCall.SessionBound() {
 		if shared := res.cacheSharedResult(); shared != nil && shared.id != 0 {
 			reads = reads.and(c.readMarksOf(ctx, shared))
 		}
-	}
-	if readStateFrom(ctx).world.given&readLock != 0 {
-		reads = reads.without(readMarkWorkspaceLock)
 	}
 	if cr.reuseDeclined {
 		// What a plan made again at another commit cannot check: no call is
@@ -1519,8 +1534,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	expressible := facts.expressible && (module || effect || observes || meta.AmbientHandle || (derives && facts.placed) || (!derives && facts.tainted))
 
 	sessionBound := req.ResultCall.SessionBound()
-	callMarks := cr.callMarks(req)
-	reads := callMarks.load().and(cr.resolver)
+	reads := cr.readOfCommit(ctx, req)
 	if hasEntry && sessionBound {
 		// What a call keyed to its session read is on its result, so that a
 		// call it answers in its session reads it too.
@@ -1528,10 +1542,6 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	if direct && meta.readsCovered() && (static || !meta.StaticImplementationField) {
 		reads = reads.without(readMarkAmbientRevision)
-	}
-	if cr.told&readLock != 0 && !reads.ofLock() {
-		// The call told that it read the lock, and not what of it.
-		reads.bits |= readMarkWorkspaceLock
 	}
 	if observes || module && direct {
 		// The step makes the read again, and with it what the lock pins there: a lookup
@@ -1635,7 +1645,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	case effect:
 		// What the call did is what its resolver says, and a call whose
 		// resolver said nothing has no answer a plan can compare.
-		if answer = callMarks.answer(); answer == "" {
+		if answer = cr.callMarks(req).answer(); answer == "" {
 			rc.pin(ReadUnrecordedUnkeepableAnswer, "a call that changes what the client is served reported no answer", readCallName(req))
 			return false
 		}
@@ -1928,9 +1938,10 @@ func readStepRefs(step ReadStep) []uint16 {
 // they are (orderLocked). unrecorded is why there is no record, or the zero value when
 // there is one.
 //
-// unpinned are the answers where the workspace's lock pins no more of the function's
-// lookups than it did for the function, or nil where it pinned them all.
-func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps []ReadStep, answers, unpinned []string, _ ReadReturn, unrecorded readUnrecorded) {
+// records are the answers of each record that the function has of the steps: what they
+// returned and, unless the workspace's lock pinned all that the function looked up, what
+// they return where the lock pins no more of it than it did for the function.
+func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps []ReadStep, records [][]string, _ ReadReturn, unrecorded readUnrecorded) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	rc.closed = true
@@ -1947,9 +1958,10 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 		}
 	}
 	if rc.pinned != "" {
-		return nil, nil, nil, ReadReturn{}, rc.unrecordedLocked()
+		return nil, nil, ReadReturn{}, rc.unrecordedLocked()
 	}
 
+	var answers, unpinned []string
 	order := rc.orderLocked(rc.keptLocked(ret))
 	moved := make([]uint16, len(rc.steps))
 	for place, i := range order {
@@ -1986,7 +1998,11 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 			}
 		}
 	}
-	return steps, answers, unpinned, ret, readUnrecorded{}
+	records = [][]string{answers}
+	if unpinned != nil {
+		records = append(records, unpinned)
+	}
+	return steps, records, ret, readUnrecorded{}
 }
 
 // keptLocked reports which steps the record keeps: those that say what the function read,
@@ -2146,7 +2162,7 @@ func (c *StaticReadCheck) OnlyStaticAndWorkspaceLock(res AnyResult) bool {
 			returned = shared.id
 		}
 	}
-	steps, _, _, _, unrecorded := c.rc.finish(returned, ReadReturn{Reusable: true})
+	steps, _, _, unrecorded := c.rc.finish(returned, ReadReturn{Reusable: true})
 	if unrecorded.code != "" {
 		slog.Debug("a read of the commit that no plan can check ends the static read check",
 			"field", c.rc.field, "code", unrecorded.code, "call", unrecorded.call, "detail", unrecorded.detail)
@@ -2387,7 +2403,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 		// the commit: its own result stands for it.
 		ret = ReadReturn{}
 	}
-	steps, answers, unpinned, ret, unrecorded := rc.finish(target.id, ret)
+	steps, records, ret, unrecorded := rc.finish(target.id, ret)
 	if unrecorded.code != "" {
 		slog.Debug("a module function's call leaves no read record", "field", rc.field, "reason", unrecorded.detail)
 		return unrecorded, nil, 0
@@ -2400,10 +2416,6 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 			code = ReadUnrecordedPlanTooLarge
 		}
 		return readUnrecorded{code: code}, nil, 0
-	}
-	records := [][]string{answers}
-	if unpinned != nil {
-		records = append(records, unpinned)
 	}
 	return c.indexReadRecord(ctx, rc, target, plan, records, ret, made, expiresAtUnix)
 }

@@ -8055,25 +8055,7 @@ func (c *Cache) GetOrInitCall(
 			res, callErr = nil, fmt.Errorf("get or init call: %w", err)
 		}
 	}
-	var world worldReads
-	if req != nil {
-		world = cr.worldReadsOf(req, callErr != nil)
-		reads.world.observe(ctx, world, callErr != nil, readCallName(req))
-		reads.world.expireBy(cr.expiresAtFor(req, callErr != nil), callErr != nil)
-		cr.told = world | req.worldReads | cr.callMarks(req).worldReads()
-	}
-	planned := false
-	switch {
-	case reads.collector != nil:
-		planned = c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, &cr)
-	case reads.marks != nil:
-		c.passMarksUp(ctx, reads.marks, req, res, &cr)
-	}
-	// A plan that makes the call again compares nothing of a read that has no answer to
-	// compare, whichever step the call is.
-	if !planned || cr.told&(readUnverifiable|readPerCall) != 0 {
-		reads.unplanned(cr.told, callErr != nil, readCallName(req))
-	}
+	c.tellCaller(ctx, req, res, callErr, &cr)
 	if callErr != nil {
 		return nil, callErr
 	}
@@ -8081,6 +8063,30 @@ func (c *Cache) GetOrInitCall(
 		hit.HitServedAtUnixNano = time.Now().UnixNano()
 	}
 	return res, nil
+}
+
+// tellCaller tells the run that made the call under ctx, and the function whose reads are
+// collected there, what the call read, once it returned res or failed with callErr.
+func (c *Cache) tellCaller(ctx context.Context, req *CallRequest, res AnyResult, callErr error, cr *callReads) {
+	reads, failed := readStateFrom(ctx), callErr != nil
+	if req != nil {
+		world := cr.worldReadsOf(req, failed)
+		reads.world.observe(ctx, world, failed, readCallName(req))
+		reads.world.expireBy(cr.expiresAtFor(req, failed), failed)
+		cr.told = world | req.worldReads | cr.callMarks(req).worldReads()
+	}
+	planned := false
+	switch {
+	case reads.collector != nil:
+		planned = c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, cr)
+	case reads.marks != nil:
+		c.passMarksUp(ctx, reads.marks, req, res, cr)
+	}
+	// A plan that makes the call again compares nothing of a read that has no answer to
+	// compare, whichever step the call is.
+	if !planned || cr.told&(readUnverifiable|readPerCall) != 0 {
+		reads.unplanned(cr.told, failed, readCallName(req))
+	}
 }
 
 func (c *Cache) getOrInitCall(

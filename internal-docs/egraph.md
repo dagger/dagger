@@ -871,6 +871,11 @@ collector only decides whether they leave the function a record
   see whether it moved. Whether the lock pinned a lookup is taken from the lock as the
   session read it (`workspace.Lock.PinnedWhenRead`), so a function that finds the pin that
   another one of its session added has the two records as well.
+
+  A function that made two of them has two records too: where the lock pins all that they
+  returned, and where it pins none of it. It runs where the lock pins one of the two,
+  though it would return the same, since a record for each part of what a function looked up
+  would double their number with each lookup.
 - A lock that can't be had, as one that a newer Dagger wrote or that has a conflict, says
   nothing of a lookup. What a function does then answers its session only, and it has no
   record (`MarkUnverifiableRead`, in `Server.CurrentWorkspaceLock`).
@@ -879,7 +884,10 @@ collector only decides whether they leave the function a record
   identity of the lock as the session read it, as the hook tells it
   (`ReadPlanCall.WorkspaceLockIdentity`): from the workspace's sparse tree for a Git
   workspace, and by the digest of what it pins for one on a client's disk. A function whose
-  module's entrypoint declares a runtime has it, and runs where the lock differs at all.
+  module's entrypoint declares a runtime has it, and runs where the lock differs at all. So
+  has one that makes a cached call which isn't a step and which called a module's function
+  that read the lock: what that function looked up is with its own record, and its caller is
+  told only that it read the lock (`callReads.readOfCommit`).
 - A lock the hook cannot tell apart marks the read as uncheckable;
   a hook that gives no way to tell it pins like a read of the commit. What a call keyed to
   its session read of the lock is kept with the session (`sessionReads`), so a function

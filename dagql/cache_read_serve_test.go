@@ -266,6 +266,12 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 	h.w.mu.Unlock()
 	var slots []AnyResult
 	inputs := []ReadPlanInput{{Digest: digest.FromString(tag)}}
+	for _, arg := range req.Args {
+		// an argument that the planning of the call filled in
+		if arg.Name == "image" && arg.Value != nil {
+			inputs = append(inputs, ReadPlanInput{Digest: digest.FromString(fmt.Sprint("image:", arg.Value.IntValue))})
+		}
+	}
 	switch {
 	case slot != nil:
 		slots = []AnyResult{slot}
