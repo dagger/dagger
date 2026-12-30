@@ -251,6 +251,7 @@ func sortTransferredReads(reads []TransferredRead) {
 			cmp.Compare(a.Plan, b.Plan),
 			slices.Compare(flatReadClasses(a.NonRev), flatReadClasses(b.NonRev)),
 			slices.Compare(flatReadClasses(a.Answers), flatReadClasses(b.Answers)),
+			cmp.Compare(a.ExpiresAtUnix, b.ExpiresAtUnix),
 		)
 	})
 }

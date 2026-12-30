@@ -364,6 +364,19 @@ func TestCacheTaintedSessionTeachesNothing(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ran, "the call is not answered with what the tainted hit saw")
 
+	// Nor does its span say that a record answers a call with an entry, as it does for a
+	// call that is only bound to the entry it returns.
+	for _, session := range []string{"early", "second"} {
+		bound, ev := cacheTestIntCall("bound in "+session), NewCacheDecision()
+		res, err := w.c.GetOrInitCall(w.session(session), session, w.srv, &CallRequest{ResultCall: bound, TTL: 3600, CacheEvidence: ev}, func(context.Context) (AnyResult, error) {
+			return found, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, w.id(found), w.id(res))
+		assert.Equal(t, session == "early", ev.CallReads != "", session)
+		assert.Equal(t, session == "early", ev.ReuseRecorded, session)
+	}
+
 	// The tainted call returns p1, which another call made: a session that
 	// asks the same runs it itself.
 	require.Equal(t, w.id(p1), w.id(w.selectIn(second, z, "pass")))

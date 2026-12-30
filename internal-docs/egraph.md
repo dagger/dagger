@@ -1123,6 +1123,9 @@ The graph lock is taken for that brief look, and never while a step runs.
   call that waited for a run that executed stays joined and reports the record
   that run made (`CallReads`). What the work cost (the plans and steps made
   again) is reported by the call that did it only (`noteReadOutcome`).
+- A call says that a later one can be answered with its entry (`ReuseRecorded`) only if the
+  cache kept a record, which the entry carries or the call reports. The bound on the
+  base's plans can leave none (`record_not_kept`).
 
 Everything that goes wrong (a hook that cannot prepare, a step that fails, a
 target that cannot be loaded) fails nothing: the call runs.
@@ -1139,18 +1142,19 @@ ones).
 - An entry carries the records of the calls that made it
   (`TransferredValue.Reads`), so a cache that merges the entry indexes them
   with it.
-- A call that returned an entry another call made has a record of its own, which
-  the entry does not carry. The call's span reports it as
-  `dagger.io/cache.call.reads` (`dagql/cache_call_reads.go`): the record as JSON,
+- A call that returned an entry another call made has records of its own, which
+  the entry does not carry. The call's span reports them as
+  `dagger.io/cache.call.reads` (`dagql/cache_call_reads.go`): a JSON list,
   compressed with zstd and base64 encoded, at most `maxCallReadsBytes` (16 KiB)
-  compressed. A larger record is left out, and the span says how large it was
-  (`dagger.io/cache.read_omitted_bytes`). The remote cache keeps the record
-  with the call it keeps, and sends it with the call
-  (`TransferredCall.Reads`). A call whose record is its entry's own reports none.
-- A call that is answered with another call's entry for a time, and has no record of
-  what it read, reports what binds it to the entry
-  (`dagql/cache_call_bindings.go`) in the same attribute. An engine that merges
-  the entry answers the call with it until the same time.
+  compressed. The last records of a larger list are left out, and the span says how large
+  it was (`dagger.io/cache.read_omitted_bytes`). The remote cache keeps the records
+  with the entry that the call returned, and sends them with it
+  (`TransferredValue.ReturnedReads`). A call whose record is its entry's own reports none.
+- A call that is answered with another call's entry for a time reports what binds it to
+  the entry (`dagql/cache_call_bindings.go`) in the same attribute, before the records of
+  what it read: it answers the call whatever changed that the function read. An engine that
+  merges the entry answers the call with it until the same time.
+- The call of a tainted session reports none, whichever session made the record.
 - A call whose key doesn't say all that its result was made of reports
   `dagger.io/cache.reuse_declined`, so the remote cache keeps nothing of the
   call by its key. If a later call can be answered with the entry by its

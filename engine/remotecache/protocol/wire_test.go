@@ -332,34 +332,34 @@ func TestWireSetFile(t *testing.T) {
 // compressed and base64 encoded.
 func TestWireCallReads(t *testing.T) {
 	t.Parallel()
-	read := wireRead("call")
-	raw, err := json.Marshal(read)
+	reads := []protocol.Read{wireRead("call"), wireRead("again")}
+	raw, err := json.Marshal(reads)
 	require.NoError(t, err)
 	golden.Assert(t, indented(t, raw), "call-reads.json", wireChanged)
 	if golden.FlagUpdate() {
 		// The attribute is written again only if it no longer reads as the
-		// record does, so that a new compressor leaves it as it is.
-		writeCallReadsAttribute(t, read)
+		// records do, so that a new compressor leaves it as it is.
+		writeCallReadsAttribute(t, reads)
 	}
 
 	attribute := strings.TrimSpace(string(golden.Get(t, "call-reads.txt")))
 	unpacked, err := unpackCallReads(attribute)
 	require.NoError(t, err, wireChanged)
-	require.Equal(t, indented(t, raw), indented(t, unpacked), "the attribute's record\n%s", wireChanged)
+	require.Equal(t, indented(t, raw), indented(t, unpacked), "the attribute's records\n%s", wireChanged)
 
 	decoded, err := protocol.DecodeCallReads(attribute)
 	require.NoError(t, err)
 	got, err := json.Marshal(decoded)
 	require.NoError(t, err)
 	require.Equal(t, indented(t, raw), indented(t, got), "the attribute read\n%s", wireChanged)
-	payload, packedBytes, err := protocol.EncodeCallReads(read)
+	payload, packedBytes, err := protocol.EncodeCallReads(reads)
 	require.NoError(t, err)
 	again, err := base64.StdEncoding.DecodeString(payload)
 	require.NoError(t, err)
 	require.Len(t, again, packedBytes)
 	unpacked, err = unpackCallReads(payload)
 	require.NoError(t, err, wireChanged)
-	require.Equal(t, indented(t, raw), indented(t, unpacked), "the record written\n%s", wireChanged)
+	require.Equal(t, indented(t, raw), indented(t, unpacked), "the records written\n%s", wireChanged)
 }
 
 // unpackCallReads returns the JSON a call-reads attribute holds, read without
@@ -377,12 +377,12 @@ func unpackCallReads(attribute string) ([]byte, error) {
 	return dec.DecodeAll(packed, nil)
 }
 
-// writeCallReadsAttribute writes read's attribute sample, unless the one there
-// holds read's JSON.
-func writeCallReadsAttribute(t *testing.T, read protocol.Read) {
+// writeCallReadsAttribute writes the attribute sample of the reads, unless the one there
+// holds their JSON.
+func writeCallReadsAttribute(t *testing.T, reads []protocol.Read) {
 	t.Helper()
 	const file = "testdata/call-reads.txt"
-	raw, err := json.Marshal(read)
+	raw, err := json.Marshal(reads)
 	require.NoError(t, err)
 	if old, err := os.ReadFile(file); err == nil {
 		unpacked, err := unpackCallReads(strings.TrimSpace(string(old)))
@@ -391,7 +391,7 @@ func writeCallReadsAttribute(t *testing.T, read protocol.Read) {
 			return
 		}
 	}
-	payload, _, err := protocol.EncodeCallReads(read)
+	payload, _, err := protocol.EncodeCallReads(reads)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(file, []byte(payload+"\n"), 0o644))
 }

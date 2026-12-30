@@ -104,6 +104,9 @@ const (
 	ReadUnrecordedPlanUnmakeable = "plan_unmakeable"
 	// ReadUnrecordedRecordRefused: the cache refused the record.
 	ReadUnrecordedRecordRefused = "record_refused"
+	// ReadUnrecordedNotKept: the cache kept no record, as the function's result has left
+	// it, or the plans that it keeps of the function are others.
+	ReadUnrecordedNotKept = "record_not_kept"
 	// ReadUnrecordedAdopted: another run of the call landed first, so the
 	// function's value was discarded for that run's.
 	ReadUnrecordedAdopted = "adopted_entry"

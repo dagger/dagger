@@ -997,8 +997,7 @@ func (c *Cache) finishHit(
 		cr.bound, cr.expiresAtUnix = hit.expiry.bound, hit.expiresAtUnix
 	}
 	if ev != nil && hit.expiry.report != nil && !ev.ReuseRecorded {
-		c.noteReadReport(ev, hit.expiry.report)
-		ev.ReuseRecorded = ev.CallReads != ""
+		c.noteReadReports(ev, hit.expiry.report)
 	}
 	return loadedHit, true, nil
 }

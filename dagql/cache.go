@@ -4754,7 +4754,7 @@ type ongoingCall struct {
 	// (CacheDecision.CallReads). Set with readUnrecorded.
 	readReport *callReadReport
 	// bindingReport is what binds the call to the entry it returned (bindCallLocked), which
-	// it reports if it has no record of what it read.
+	// it reports beside it.
 	bindingReport *callReadReport
 	// readServed is the record that answered the call before its callback
 	// ran, when one did (serveFromReads), and readHit is whether one did.
@@ -8026,11 +8026,17 @@ func (c *Cache) GetOrInitCall(
 		cr.began = reads.collector.tick()
 	}
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
+	tainted := c.sessionTainted(sessionID)
 	if report != nil {
 		// So does every call of a tainted session (cache_mixed_run.go), and every one
 		// whose result is good only in its scope, or for a shorter time than the
 		// entry that it is, so that the service keeps nothing of it.
-		report.reuseDeclined.Store(cr.reuseDeclined || cr.scoped || cr.bound || c.sessionTainted(sessionID))
+		report.reuseDeclined.Store(cr.reuseDeclined || cr.scoped || cr.bound || tainted)
+	}
+	if tainted && req != nil && req.CacheEvidence != nil {
+		// Nothing a tainted session says of an entry is taught, though the record that it
+		// was answered by is one that another session made.
+		req.CacheEvidence.CallReads, req.CacheEvidence.ReuseRecorded = "", false
 	}
 	var hit *CacheDecision
 	if callErr == nil {

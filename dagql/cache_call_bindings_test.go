@@ -10,7 +10,6 @@ import (
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
-	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
@@ -509,8 +508,7 @@ func TestABindingIsReportedAndAnswersTheCallOnAnotherEngine(t *testing.T) {
 		require.Same(t, entry.cacheSharedResult(), res.cacheSharedResult())
 		require.True(t, report.ReuseDeclined(), "nothing is kept of the call by its key")
 		require.True(t, ev.ReuseRecorded)
-		read, err := protocol.DecodeCallReads(ev.CallReads)
-		require.NoError(t, err)
+		read := onlyCallRead(t, ev.CallReads)
 		require.Equal(t, bindingPlan().Digest, read.Plan)
 		require.Equal(t, int64(expiryTestStart+3600), read.ExpiresAtUnix)
 		return read

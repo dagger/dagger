@@ -278,9 +278,9 @@ func (s *testStore) keep(number uint64, row testStoreRow) *testStoreEntry {
 		entry.calls = append(entry.calls, *row.Call)
 	}
 	if row.Reads != "" {
-		read, err := protocol.DecodeCallReads(row.Reads)
+		reads, err := protocol.DecodeCallReads(row.Reads)
 		require.NoError(s.t, err)
-		entry.returned = append(entry.returned, read)
+		entry.returned = append(entry.returned, reads...)
 	}
 	entry.expiresAtUnix = mergeSharedResultExpiryUnix(entry.expiresAtUnix, row.ExpiresAtUnix)
 	s.changed(entry)

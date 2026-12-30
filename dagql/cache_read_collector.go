@@ -2356,12 +2356,18 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 // session only one has a span, and it may be the one that joined. It reads what
 // the run set before it woke its waiters.
 func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
-	if recorded := oc.readCollector != nil && oc.readUnrecorded == (readUnrecorded{}); recorded {
-		c.noteReadReport(ev, oc.readReport)
-		ev.ReuseRecorded = (oc.scoped || oc.bound) && ev.CallReadsOmittedBytes == 0
-	} else {
-		c.noteReadReport(ev, oc.bindingReport)
-		ev.ReuseRecorded = ev.CallReads != ""
+	// What binds the call to the entry goes first: it answers the call whatever changed
+	// that its function read.
+	var reports []*callReadReport
+	for _, report := range []*callReadReport{oc.bindingReport, oc.readReport} {
+		if report != nil {
+			reports = append(reports, report)
+		}
+	}
+	c.noteReadReports(ev, reports...)
+	if recorded := oc.readCollector != nil && oc.readUnrecorded == (readUnrecorded{}); recorded && oc.readReport == nil {
+		// The entry has the record of the call.
+		ev.ReuseRecorded = ev.ReuseRecorded || oc.scoped || oc.bound
 	}
 	if oc.readHit {
 		// The call was answered by a record of another commit's, and nothing
@@ -2373,12 +2379,14 @@ func (c *Cache) noteReadOutcome(ev *CacheDecision, oc *ongoingCall) {
 	}
 }
 
-// noteReadReport says on ev the record that the call reports with the entry it returned,
-// if it has one.
-func (c *Cache) noteReadReport(ev *CacheDecision, report *callReadReport) {
-	if report != nil {
-		ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(*report)
+// noteReadReports says on ev the records that the call reports with the entry it returned,
+// the most useful first, and that they answer a later call if it reports any.
+func (c *Cache) noteReadReports(ev *CacheDecision, reports ...*callReadReport) {
+	if len(reports) == 0 {
+		return
 	}
+	ev.CallReads, ev.CallReadsOmittedBytes = c.encodeCallReads(reports)
+	ev.ReuseRecorded = ev.CallReads != ""
 }
 
 // finishReadRecord indexes the record of the function that returned target:
@@ -2426,7 +2434,7 @@ func (c *Cache) finishReadRecord(ctx context.Context, rc *ReadCollector, target 
 // indexReadRecord indexes target as the result of a call of the collector's
 // function that read by plan and got answers, a digest for each frontier step.
 // The classes are taken in the hold of the graph lock that indexes the record.
-// It says why there is no record when the cache refused it. A call that
+// It says why there is no record when the cache kept none. A call that
 // returned the entry of another call has a record the entry doesn't carry: it
 // is the call's, and it is returned copied (callReadReport), to be reported with
 // the call. A call whose record is the entry's own (it made the entry, or
@@ -2440,7 +2448,7 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 	c.lockGraphFor(ctx, workPublication)
 	defer c.egraphMu.Unlock()
 	if c.resultsByID[target.id] != target {
-		return readUnrecorded{}, nil, 0
+		return readUnrecorded{code: ReadUnrecordedNotKept}, nil, 0
 	}
 	pin := c.pinDigestsLocked(ctx, slices.Concat(rc.nonRev, answers))
 	defer c.unpinLocked(pin)
@@ -2463,7 +2471,10 @@ func (c *Cache) indexReadRecord(ctx context.Context, rc *ReadCollector, target *
 		slog.Warn("a module function's call leaves no read record: its record was refused", "field", rc.field, "err", err)
 		return readUnrecorded{code: ReadUnrecordedRecordRefused}, nil, evicted
 	}
-	if term == nil || term.ownCall {
+	if term == nil {
+		return readUnrecorded{code: ReadUnrecordedNotKept}, nil, evicted
+	}
+	if term.ownCall {
 		return readUnrecorded{}, nil, evicted
 	}
 	return readUnrecorded{}, &callReadReport{

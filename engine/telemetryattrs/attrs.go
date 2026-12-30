@@ -980,14 +980,15 @@ const (
 
 	// CallReadsAttr (calls of module functions that returned the entry of
 	// another call, and calls that are answered with one for a time, absent
-	// otherwise) is the record of what the function read
+	// otherwise) is the records of what the function read
 	// that the call made or was answered by, for the remote cache to send
 	// with the call it keeps to an engine that runs the function at another
-	// commit: a JSON record (dagql.TransferredRead) that
-	// names its classes by digests, compressed with zstd and base64 encoded.
-	// The record is at most 16 KiB compressed. A larger one is left out, and
+	// commit: a JSON list of records (dagql.TransferredRead) that
+	// name their classes by digests, compressed with zstd and base64 encoded.
+	// What binds the call to the entry for a time is the first of them. They
+	// are at most 16 KiB compressed. If they are more, the last ones are left out, and
 	// CacheReadOmittedBytesAttr (a decimal string, as the other cache facts
-	// are) says how large it was compressed, so a trace shows why an engine
+	// are) says how large they all were compressed, so a trace shows why an engine
 	// that started fresh ran the function.
 	CallReadsAttr             = "dagger.io/cache.call.reads"
 	CacheReadOmittedBytesAttr = "dagger.io/cache.read_omitted_bytes"

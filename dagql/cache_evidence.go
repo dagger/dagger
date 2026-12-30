@@ -110,13 +110,13 @@ type CacheDecision struct {
 	ReadUnrecorded     string
 	ReadUnrecordedCall string
 
-	// CallReads is, for a call of a module function that returned the entry of
-	// another call, the record of what the function read that the call made or
-	// was answered by, or for a call that has none what binds it to the entry for
-	// a time (bindCallLocked), encoded as dagger.io/cache.call.reads carries it
-	// (encodeCallReads), for the remote cache to send with the entry. When the
-	// record is larger than the attribute may be it is left out, and
-	// CallReadsOmittedBytes says what it compressed to. A caller that joined
+	// CallReads is, for a call that returned the entry of another call, what a later
+	// call finds the entry by: what binds the call to it for
+	// a time (bindCallLocked), and the records of what the module function it called read,
+	// which the call made or was answered by, encoded as dagger.io/cache.call.reads carries
+	// them (encodeCallReads), for the remote cache to send with the entry. When they
+	// are larger than the attribute may be the last ones are left out, and
+	// CallReadsOmittedBytes says what they all compressed to. A caller that joined
 	// the call reports it as the caller that ran it does: of identical calls
 	// in a session only one has a span, and it may be the one that joined.
 	CallReads             string
