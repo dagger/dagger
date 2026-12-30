@@ -562,7 +562,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 		match = c.lookupMatchForCallLocked(sessionID, req.ResultCall, requestKey, requestSelf, requestInputs, nowUnix)
 	}
 	if req.ResultCall.canDiffer() {
-		c.preferAnswerLocked(&match, sessionID, requestKey, ownKey, requestSelf, requestInputs, nowUnix)
+		c.preferAnswerLocked(&match, sessionID, req.ResultCall, requestKey, ownKey, requestSelf, requestInputs, nowUnix)
 	}
 	c.traceLookupAttempt(ctx, requestKey.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
 	hitRes := match.hit
@@ -1193,7 +1193,7 @@ func (c *Cache) resultIDForCall(ctx context.Context, sessionID string, frame *Re
 		match = c.lookupMatchForCallLocked(sessionID, frame, term.key, term.self, term.inputs, nowUnix)
 	}
 	if frame.canDiffer() {
-		c.preferAnswerLocked(&match, sessionID, term.key, term.ownKey, term.self, term.inputs, nowUnix)
+		c.preferAnswerLocked(&match, sessionID, frame, term.key, term.ownKey, term.self, term.inputs, nowUnix)
 	}
 	if match.hit != nil {
 		c.noteSessionAnswer(sessionID, answerKey(frame, term.key, term.ownKey), match.hit)

@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,10 +91,13 @@ func TestASessionTakesAnEqualCallOfItsSetFirst(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// files are the looks that the pull request's set has, in its order.
-		files []string
+		files   []string
+		prFirst bool
 	}{
 		{name: "two first", files: []string{"two", "one"}},
 		{name: "one first", files: []string{"one", "two"}},
+		{name: "two first, the pull request's set lands first", files: []string{"two", "one"}, prFirst: true},
+		{name: "one first, the pull request's set lands first", files: []string{"one", "two"}, prFirst: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -124,8 +128,15 @@ func TestASessionTakesAnEqualCallOfItsSetFirst(t *testing.T) {
 			require.Equal(t, stepFiles["main"], engine.file(ctx, step))
 
 			mains, prs := engine.c.NewAnswerIndex(), engine.c.NewAnswerIndex()
-			restoreSet(engine, store, mains, 1, nil, looks["main"])
-			restoreSet(engine, store, prs, 1, nil, looks[test.files[0]], looks[test.files[1]])
+			restores := []func(){
+				func() { restoreSet(engine, store, mains, 1, nil, looks["main"]) },
+				func() { restoreSet(engine, store, prs, 1, nil, looks[test.files[0]], looks[test.files[1]]) },
+			}
+			if test.prFirst {
+				restores[0], restores[1] = restores[1], restores[0]
+			}
+			restores[0]()
+			restores[1]()
 			engine.c.PreferAnswers("early", prs, mains)
 			engine.c.PreferAnswers("late", prs, mains)
 
@@ -296,6 +307,129 @@ func TestASessionIsServedAnEqualOfItsSetsAnswer(t *testing.T) {
 	ctx := engine.session("s")
 	require.Equal(t, secondFile, engine.file(ctx, engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "step")))
 	require.Zero(t, engine.steps.runs.Load())
+}
+
+// A value that takes an expired entry's place is not what a set's files
+// answered with, nor what a session was answered with: the function that
+// returned the old value runs again, and the set's index drops the answers.
+func TestASetsAnswerGoesWithItsValue(t *testing.T) {
+	t.Parallel()
+	files, store := newAnswersTestStore(t)
+	older := newAnswersTest(t, "older", files)
+	olderStep, _ := runStepWriting(older, "older")
+	older.upload(store, olderStep)
+	store.observe(testStoreRowOf(t, older.c, olderStep, functionFrame(older)))
+
+	engine := newAnswersTest(t, "engine", files)
+	set := engine.c.NewAnswerIndex()
+	restoreSet(engine, store, set, 1, nil, store.numberOf(older.c, olderStep))
+	// A recipe that names the function records the session's answer with no
+	// hold on the entry.
+	engine.c.PreferAnswers("recipe", set)
+	id, err := engine.c.resultIDForCall(engine.session("recipe"), "recipe", functionFrame(engine))
+	require.NoError(t, err)
+	recorded := len(set.byKey) + len(set.byTerm)
+	require.NotZero(t, recorded)
+	engine.c.SweepAnswers(engine.ctx, set)
+	require.Equal(t, recorded, len(set.byKey)+len(set.byTerm), "what is there stays")
+
+	// The value expires, and a run of the step takes its place in the entry.
+	restored := entryForTest(engine.c, uint64(id))
+	engine.c.egraphMu.Lock()
+	restored.expiresAtUnix = engine.c.clockNow().Unix() - 1
+	engine.c.egraphMu.Unlock()
+	ctx := engine.session("ran")
+	step := engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "step")
+	engine.file(ctx, step)
+	require.Equal(t, id, step.cacheSharedResult().id, "the run took the entry")
+
+	_, err = engine.c.resultIDForCall(engine.session("recipe"), "recipe", functionFrame(engine))
+	require.ErrorContains(t, err, "no attached result")
+	engine.c.PreferAnswers("claimed", set)
+	ctx = engine.session("claimed")
+	function := engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "function")
+	require.Equal(t, "engine ran the function", nameOf(t, function))
+
+	engine.c.SweepAnswers(engine.ctx, set)
+	require.Empty(t, set.byKey)
+	require.Empty(t, set.byTerm)
+}
+
+// A commit that has to install a record it prepared light prepares the part
+// again, in full. What the part's held rows answered is recorded then too.
+func TestAPartPreparedAgainRecordsItsHeldRowsAnswers(t *testing.T) {
+	t.Parallel()
+	files, store := newAnswersTestStore(t)
+	older := newAnswersTest(t, "older", files)
+	olderStep, _ := runStepWriting(older, "older")
+	older.upload(store, olderStep)
+	newer := newAnswersTest(t, "newer", files)
+	newerStep, newerFile := runStepWriting(newer, "newer")
+	newerLook := newer.selectIn(newer.session("s"), newerStep, "look")
+	newer.upload(store, newerStep, newerLook)
+
+	engine := newAnswersTest(t, "engine", files)
+	held, looked := store.numberOf(newer.c, newerStep), store.numberOf(newer.c, newerLook)
+	engine.merge(store, store.numberOf(older.c, olderStep))
+	engine.merge(store, held)
+	// The engine has the record of the part's look, which the first
+	// preparation keeps and so prepares light. It expires before the commit.
+	root := store.bundle(looked).Roots[0].Ordinal
+	var look *sharedResult
+	for _, value := range engine.merge(store, looked).Values {
+		if value.Ordinal == root {
+			look = entryForTest(engine.c, value.Number)
+		}
+	}
+	require.NotNil(t, look)
+	prepared := 0
+	engine.c.testTransferPlanPrepared = func(i int) error {
+		if i == 1 {
+			prepared++
+		}
+		return nil
+	}
+
+	set := engine.c.NewAnswerIndex()
+	bundle := store.bundleFor([]uint64{held}, held, looked)
+	checked, err := engine.c.CheckRestoreValues(bundle)
+	require.NoError(t, err)
+	checked.RecordAnswers(set, time.Unix(1, 0))
+	mctx := withCacheWork(engine.ctx, workRestore)
+	p, err := engine.c.prepareCheckedMerge(mctx, cloudCacheID, checked.input, checked.prep)
+	require.NoError(t, err)
+	p.restore, p.hold = true, true
+	mergeTestExpire(engine.c, look)
+	reply, err := engine.c.CommitValueMerge(mctx, p)
+	require.NoError(t, err)
+	require.True(t, reply.Committed, "%v", reply.StaleWhy)
+	require.NoError(t, reply.Release(engine.ctx))
+	require.Equal(t, 2, prepared, "prepared light, then in full")
+
+	engine.c.PreferAnswers("claimed", set)
+	ctx := engine.session("claimed")
+	require.Equal(t, newerFile, engine.file(ctx, engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "step")))
+}
+
+// A call over a mixed run returns a result that the cache holds, and the graph
+// is told nothing of it, so the session's earlier answer doesn't answer the
+// call again.
+func TestASessionIsNotAnsweredWithWhatACallOverAMixedRunReturned(t *testing.T) {
+	t.Parallel()
+	s := newDeclineReuseTest(t)
+	ctx := s.session("s")
+	s.c.PreferAnswers("s")
+	var heldRuns, asks atomic.Int64
+	for range 2 {
+		frame := s.frame("ask")
+		s.get(ctx, "s", &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			asks.Add(1)
+			NoteOverMixedRun(ctx)
+			res, _ := s.plain(ctx, "s", "held", 0, &heldRuns)
+			return res, nil
+		})
+	}
+	require.EqualValues(t, 2, asks.Load())
 }
 
 // A set's files are built anew as its check runs again. What a later build

@@ -236,7 +236,19 @@ func TestCacheDeclarationsSharingALookupOnlyDigest(t *testing.T) {
 // value with what it was answered with.
 func TestCacheLookupOnlyHitTeachesNothing(t *testing.T) {
 	t.Parallel()
+	t.Run("a call that follows from its inputs", func(t *testing.T) {
+		t.Parallel()
+		testCacheLookupOnlyHitTeachesNothing(t, true)
+	})
+	// A session that is answered as it was before (PreferAnswers) is answered
+	// by the digest only where it asks by it.
+	t.Run("a call that can differ", func(t *testing.T) {
+		t.Parallel()
+		testCacheLookupOnlyHitTeachesNothing(t, false)
+	})
+}
 
+func testCacheLookupOnlyHitTeachesNothing(t *testing.T, follows bool) {
 	ctx := cacheTestContext(t.Context())
 	c, err := NewCache(ctx, "", nil, nil)
 	require.NoError(t, err)
@@ -248,13 +260,14 @@ func TestCacheLookupOnlyHitTeachesNothing(t *testing.T) {
 	declare := func(session, command string, byDeclaration bool) AnyResult {
 		t.Helper()
 		frame := &ResultCall{
-			Kind: ResultCallKindField, Field: "declare", Type: NewResultCallType(String("").Type()), FollowsFromInputs: true,
+			Kind: ResultCallKindField, Field: "declare", Type: NewResultCallType(String("").Type()), FollowsFromInputs: follows,
 			Args: []*ResultCallArg{{Name: "command", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: command}}},
 		}
 		if byDeclaration {
 			frame.ExtraDigests = []call.ExtraDigest{{Label: call.ExtraDigestLabelLookupOnly, Digest: declaration}}
 		}
 		sctx := currentEntryTestSession(ctx, c, session)
+		c.PreferAnswers(session)
 		res, err := c.GetOrInitCall(sctx, session, srv, &CallRequest{ResultCall: frame}, func(ctx context.Context) (AnyResult, error) {
 			res, err := NewResultForCall(String(command), frame)
 			if err != nil {
@@ -272,6 +285,8 @@ func TestCacheLookupOnlyHitTeachesNothing(t *testing.T) {
 		found := declare("declaring-a", "second", true)
 		require.Equal(t, first.cacheSharedResult().id, found.cacheSharedResult().id, "the digest finds the other declaration")
 	}
+	again := declare("declaring-a", "second", false)
+	require.Equal(t, String("second"), again.Unwrap(), "a request without the digest is not answered by it")
 	ran := declare("declaring-b", "second", false)
 	require.Equal(t, String("second"), ran.Unwrap(), "the call's own key was taught nothing")
 	c.egraphMu.Lock()

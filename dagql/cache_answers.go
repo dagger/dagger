@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,12 @@ import (
 // (CheckedValues.RecordAnswers), and a session of the check is answered as they
 // were (PreferAnswers). A session also keeps the answers it was given, so that a
 // file that arrives while it runs doesn't change them.
+//
+// An answer that was recorded or given only orders what the graph answers the
+// call with now (callAnswers). So whatever keeps the graph from saying that an
+// entry answers a call, such as DeclineReuse, NoteOverMixedRun, a hit that
+// teaches nothing or another value in the entry, keeps an earlier answer from
+// saying so too.
 
 // AnswerIndex is what the files of one set answered each call that can differ
 // with first. Its fields are under egraphMu.
@@ -34,8 +41,11 @@ type AnswerIndex struct {
 // recordedAnswer is an entry that a set's files answered a call with.
 type recordedAnswer struct {
 	entry sharedResultID
-	// built is when the build that the files are of was made: a later build's
-	// answer takes the place of an earlier one's.
+	// replacements is the entry's replacement count as the answer was
+	// recorded: the answer is of the value that it had then.
+	replacements uint64
+	// built is when the file was built: what a later build of the set
+	// answers takes the place of what an earlier one did.
 	built int64
 	// rank orders the answers of one build as its files had them.
 	rank uint64
@@ -118,23 +128,58 @@ func answerKey(frame *ResultCall, key, ownKey digest.Digest) digest.Digest {
 	return cmp.Or(ownKey, key)
 }
 
+// callAnswers is what the graph answers a call with at a moment: the entries
+// that one of the call's keys or of the request's extra digests finds, and those
+// in the class of what a call like it over equal inputs gave.
+type callAnswers struct {
+	digests []digest.Digest
+	classes []eqClassID
+	nowUnix int64
+}
+
+// callAnswersLocked returns what the graph answers the call of frame with now.
+// Requires egraphMu.
+func (c *Cache) callAnswersLocked(frame *ResultCall, key, ownKey, self digest.Digest, inputs []digest.Digest, nowUnix int64) callAnswers {
+	call := callAnswers{digests: []digest.Digest{ownKey, key}, nowUnix: nowUnix}
+	for _, extra := range frame.ExtraDigests {
+		call.digests = append(call.digests, extra.Digest)
+	}
+	for _, class := range c.graph.TermsOfCall(self, inputs) {
+		call.classes = append(call.classes, class)
+	}
+	return call
+}
+
+// answersCallLocked reports whether the graph answers call with the entry.
+// Requires egraphMu.
+func (c *Cache) answersCallLocked(call callAnswers, id sharedResultID) bool {
+	if class := c.classOfEntryLocked(id); class != 0 && slices.Contains(call.classes, class) {
+		return true
+	}
+	return slices.ContainsFunc(call.digests, func(dig digest.Digest) bool {
+		return c.digestFindsLocked(dig, id, call.nowUnix)
+	})
+}
+
 // preferAnswerLocked has match, the match of a call that can differ for any
 // session, take the answer that is sessionID's instead: the one that it was
-// given before, or else the one of the first set it prefers that has one. An
-// entry that is bound to the session stands (lookupPick). So does the match
-// where the answer of a set is equal to it, so that the engine gets no second
-// copy of a value. It only reads the e-graph: the caller holds egraphMu.
-func (c *Cache) preferAnswerLocked(match *lookupMatch, sessionID string, key, ownKey, self digest.Digest, inputs []digest.Digest, nowUnix int64) {
+// given before, or else the one of the first set it prefers that has one. Only
+// an answer that the graph gives the call now counts (callAnswers). An entry
+// that is bound to the session stands (lookupPick). So does the match where the
+// answer of a set is equal to it, so that the engine gets no second copy of a
+// value. It only reads the e-graph: the caller holds egraphMu.
+func (c *Cache) preferAnswerLocked(match *lookupMatch, sessionID string, frame *ResultCall, key, ownKey, self digest.Digest, inputs []digest.Digest, nowUnix int64) {
 	answers := c.sessionAnswersOf(sessionID)
 	if answers == nil || match.hit != nil && match.hit.boundSession != "" {
 		return
 	}
 	lost := c.lostClassesLocked(match.passed)
+	call := c.callAnswersLocked(frame, key, ownKey, self, inputs, nowUnix)
 
 	answers.mu.Lock()
 	given := answers.given[cmp.Or(ownKey, key)]
 	answers.mu.Unlock()
-	if given != 0 && !slices.Contains(lost, c.classOfEntryLocked(given)) {
+	if given != 0 && c.answersCallLocked(call, given) && !slices.Contains(lost, c.classOfEntryLocked(given)) {
 		pick := lookupPick{c: c, sessionID: sessionID, nowUnix: nowUnix}
 		pick.offerLocked(given)
 		if pick.best != nil {
@@ -145,7 +190,7 @@ func (c *Cache) preferAnswerLocked(match *lookupMatch, sessionID string, key, ow
 
 	indexes := answers.indexes.Load()
 	for _, index := range *indexes {
-		res, route := c.indexedAnswerLocked(index, sessionID, key, ownKey, self, inputs, lost, nowUnix)
+		res, route := c.indexedAnswerLocked(index, sessionID, call, key, ownKey, self, inputs, lost)
 		if res == nil {
 			continue
 		}
@@ -166,28 +211,29 @@ func (m *lookupMatch) prefer(res *sharedResult, route CacheHitRoute) {
 	m.hitRecipeDigest, m.hitOwnKey = false, false
 }
 
-// indexedAnswerLocked returns what index's files answered a call with that
-// sessionID can be served: by the call's keys, and else by its terms, the first
-// of the latest build first. nil where they have none. Requires egraphMu.
+// indexedAnswerLocked returns what index's files answered a call with that the
+// graph still answers it with and sessionID can be served: by the call's keys,
+// and else by its terms, the first of the latest build first. nil where they
+// have none. Requires egraphMu.
 func (c *Cache) indexedAnswerLocked(
 	index *AnswerIndex,
 	sessionID string,
+	call callAnswers,
 	key, ownKey, self digest.Digest,
 	inputs []digest.Digest,
 	lost []eqClassID,
-	nowUnix int64,
 ) (*sharedResult, CacheHitRoute) {
 	for _, k := range [...]digest.Digest{ownKey, key} {
-		if answer, ok := index.byKey[k]; ok && k != "" {
-			if res := c.servedAnswerLocked(answer.entry, sessionID, lost, nowUnix); res != nil {
+		if answer, ok := index.byKey[k]; ok && k != "" && c.answersCallLocked(call, answer.entry) {
+			if res := c.servedAnswerLocked(answer.entry, sessionID, lost, call.nowUnix); res != nil {
 				return res, CacheHitRouteRecipe
 			}
 		}
 	}
 	var answers []recordedAnswer
 	for term, out := range c.graph.TermsOfCall(self, inputs) {
-		// A term that is gone leaves its number to another, whose value the
-		// answer isn't.
+		// The entry's class being the term's is what makes it an answer of the
+		// call: a term that is gone leaves its number to another.
 		if answer, ok := index.byTerm[term]; ok && c.classOfEntryLocked(answer.entry) == out {
 			answers = append(answers, answer)
 		}
@@ -196,7 +242,7 @@ func (c *Cache) indexedAnswerLocked(
 		return cmp.Or(cmp.Compare(b.built, a.built), cmp.Compare(a.rank, b.rank))
 	})
 	for _, answer := range answers {
-		if res := c.servedAnswerLocked(answer.entry, sessionID, lost, nowUnix); res != nil {
+		if res := c.servedAnswerLocked(answer.entry, sessionID, lost, call.nowUnix); res != nil {
 			return res, CacheHitRouteStructural
 		}
 	}
@@ -223,6 +269,51 @@ func (c *Cache) servedAnswerLocked(id sharedResultID, sessionID string, lost []e
 	return pick.best
 }
 
+// SweepAnswers drops the answers of index whose entry is gone or holds another
+// value than it did. It is called as a file of the index's set starts to record,
+// so that an index holds no more than what is live and what one file adds.
+func (c *Cache) SweepAnswers(ctx context.Context, index *AnswerIndex) {
+	var keys []digest.Digest
+	var terms []egraph.TermID
+	// The index is read with the merges that write it held off, and the graph
+	// lock is taken for writing only to drop what was found.
+	read := c.readGraph(ctx, workRestore)
+	for key, answer := range index.byKey {
+		if c.answerGoneLocked(answer) {
+			keys = append(keys, key)
+		}
+	}
+	for term, answer := range index.byTerm {
+		if c.answerGoneLocked(answer) {
+			terms = append(terms, term)
+		}
+	}
+	read.Unlock()
+	if len(keys) == 0 && len(terms) == 0 {
+		return
+	}
+	c.lockGraphFor(ctx, workRestore)
+	defer c.egraphMu.Unlock()
+	// Another file of the set can have recorded one of them since.
+	for _, key := range keys {
+		if answer, ok := index.byKey[key]; ok && c.answerGoneLocked(answer) {
+			delete(index.byKey, key)
+		}
+	}
+	for _, term := range terms {
+		if answer, ok := index.byTerm[term]; ok && c.answerGoneLocked(answer) {
+			delete(index.byTerm, term)
+		}
+	}
+}
+
+// answerGoneLocked reports whether the value that answer was recorded with is
+// gone. Requires egraphMu.
+func (c *Cache) answerGoneLocked(answer recordedAnswer) bool {
+	res := c.resultsByID[answer.entry]
+	return res == nil || res.replacements != answer.replacements
+}
+
 // answersToRecord is where a merge of a part of a set's file records what the
 // part answers.
 type answersToRecord struct {
@@ -231,9 +322,9 @@ type answersToRecord struct {
 }
 
 // RecordAnswers has the merge of the part record in index what the part answers
-// each call that can differ with first. built is when the build of the set's
-// file was made, one time for all that one restore reads of the set. It is
-// called before the part is merged.
+// each call that can differ with first. built is when the set's file was built,
+// one time for all of the file's parts. It is called before the part is
+// merged.
 func (v *CheckedValues) RecordAnswers(index *AnswerIndex, built time.Time) {
 	if v.prep != nil {
 		v.prep.answers = &answersToRecord{index: index, built: built.UnixNano()}
@@ -280,14 +371,14 @@ func (c *Cache) recordMergedAnswersLocked(commit *valueMergeCommit) {
 }
 
 // recordAnswerLocked records that a set's file answered a call with res: the
-// call of keys, and of self over inputs. The first answer of a build stands.
-// Requires egraphMu for writing.
+// call of keys, and of self over inputs. The first answer of a build stands for
+// as long as its value does. Requires egraphMu for writing.
 func (c *Cache) recordAnswerLocked(to *answersToRecord, res *sharedResult, self digest.Digest, inputs []digest.Digest, keys ...digest.Digest) {
 	index := to.index
-	answer := recordedAnswer{entry: res.id, built: to.built, rank: index.ranks}
+	answer := recordedAnswer{entry: res.id, replacements: res.replacements, built: to.built, rank: index.ranks}
 	index.ranks++
 	gives := func(had recordedAnswer) bool {
-		return had.built < to.built || c.resultsByID[had.entry] == nil
+		return had.built < to.built || c.answerGoneLocked(had)
 	}
 	for _, key := range keys {
 		if key == "" {

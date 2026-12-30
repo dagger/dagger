@@ -475,11 +475,17 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		if errors.Is(err, errMergeNeedsFullPrep) {
 			c.egraphMu.Unlock()
 			waited, others, answers := prep.lockWaits, prep.heldOther, prep.answers
-			if prep, err = c.prepareValueMerge(ctx, from, input, false, restore); err != nil {
+			if prep, err = c.checkValueMerge(from, input, restore); err != nil {
+				return MergeReply{}, err
+			}
+			// Before the held rows are resolved, which derives the calls that
+			// they answer.
+			prep.answers = answers
+			if prep, err = c.prepareCheckedValueMerge(ctx, prep, false); err != nil {
 				return MergeReply{}, err
 			}
 			prep.lockWaits.addAll(waited)
-			prep.heldOther, prep.answers = others, answers
+			prep.heldOther = others
 			prep.unretained = p.unretained
 			prep.restore = restore
 			prep.origin = origin
