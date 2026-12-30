@@ -288,12 +288,14 @@ func TestAnUncachedCallThatReadTheWorkspaceLockGivesTheFunctionTheStep(t *testin
 }
 
 // A call that a plan makes again covers what it read of the lock, so it gives the function
-// no step for it.
-func TestACallThatIsMadeAgainCoversItsLookup(t *testing.T) {
+// no step for it. It covers what it read of the commit that the function runs at as well,
+// which the call made again reads of the commit that the plan is made again for.
+func TestACallThatIsMadeAgainCoversWhatItReads(t *testing.T) {
 	t.Parallel()
 	for name, read := range map[string]func(context.Context){
 		"all of the lock": MarkWorkspaceLockRead,
 		"a lookup":        func(ctx context.Context) { MarkWorkspaceLookup(ctx, "ref", "3", false) },
+		"the commit":      MarkAmbientRevision,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

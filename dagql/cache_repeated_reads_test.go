@@ -243,6 +243,16 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		NodeFunc("headOf", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ URL string }) (Int, error) {
 			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// the head, and with it a file of the commit that the caller runs at, which nothing
+		// that the call is given says
+		NodeFunc("headSeen", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			MarkAmbientRevision(ctx)
+			commit, ok := ctx.Value(activeCommit{}).(int)
+			if !ok {
+				return 0, errors.New("the caller runs at no commit")
+			}
+			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load())*10 + w.file(commit, "seen") })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
 		// the files at the head, which its hook reads and names the result by
 		NodeFuncWithDynamicInputs("tree", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (ObjectResult[*cacheTestObject], error) {
 			w.trees.Add(1)
@@ -425,6 +435,15 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		functionOf("nextVersion", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			var n Int
 			err := w.srv.Select(ctx, self, &n, Selector{Field: "version", Args: []NamedInput{{Name: "tag", Value: NewString("inner")}}})
+			return int(n)%1000 + 1, err
+		}),
+		functionOf("versionSeen", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			return selInt(context.WithValue(ctx, activeCommit{}, self.Self().Value), remote, Selector{Field: "headSeen"})
+		}),
+		// has what that one found
+		functionOf("nextVersionSeen", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			var n Int
+			err := w.srv.Select(ctx, self, &n, Selector{Field: "versionSeen", Args: []NamedInput{{Name: "tag", Value: NewString("inner")}}})
 			return int(n)%1000 + 1, err
 		}),
 		// makes nothing of the head but one more read, for a head that is even
@@ -684,6 +703,36 @@ func TestAFunctionIsAnsweredWhileTheFunctionItCalledReadsTheSame(t *testing.T) {
 	require.NotEqual(t, first, moved)
 	require.EqualValues(t, 4, w.fns.Load())
 	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// A read of the world can read the commit that its caller runs at as well, as loading a
+// module does that runs a function of its SDK. A plan that makes the read again for another
+// commit reads that one, and compares what it makes of both. So neither the function that
+// made the read nor one that called it, which found it answered, is kept to its commit.
+func TestAReadThatIsMadeAgainReadsTheCommitItIsMadeAgainFor(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(1)
+	for commit, seen := range map[int]int{1: 4, 2: 4, 3: 5} {
+		w.set(commit, map[string]int{"seen": seen, "commit": commit})
+	}
+
+	first, _ := w.valueIn(w.session("a", false), 1, "versionSeen", "inner")
+	require.Equal(t, 1014, first)
+	same, res := w.valueIn(w.session("b", false), 2, "versionSeen", "inner")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.replayHeads.Load())
+	other, _ := w.valueIn(w.session("c", false), 3, "versionSeen", "inner")
+	require.Equal(t, 2015, other)
+
+	next, _ := w.valueIn(w.session("d", false), 1, "nextVersionSeen", "t")
+	require.Equal(t, 3015, next)
+	require.EqualValues(t, 3, w.fns.Load(), "the function that it called is answered")
+	again, res := w.valueIn(w.session("e", false), 2, "nextVersionSeen", "t")
+	require.Equal(t, next, again)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 3, w.fns.Load())
 }
 
 // A call that is answered by what the same call read in an earlier session has the entry

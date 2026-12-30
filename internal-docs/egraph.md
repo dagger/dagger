@@ -931,7 +931,8 @@ collector only decides whether they leave the function a record
   has no step for such a read either, unless another step takes what the call returned.
 - A field says that a plan may make its call again to compare what it read of the
   world (`ReadMetadata.Repeatable`): it only reads, and runs no command and no
-  function. A call of one that the function makes itself, and that read the world, is
+  function, but for those of an SDK built into the engine, which loading a module's
+  source calls. A call of one that the function makes itself, and that read the world, is
   a step with an answer, whatever it takes. Which fields say so is a list that is
   looked at one by one (`TestCoreFieldsThatAPlanMayCallAgain`), and no consequence of
   another declaration: a command can be declared to follow from its inputs, and still
@@ -993,6 +994,10 @@ collector only decides whether they leave the function a record
     answer, and its result carries nothing of the commit.
   - `CallIdentity`: the field says what the call's own key fixes
     (`Query.currentFunctionCall`). A call of it is no step.
+  - `Repeatable`: the call is a step with an answer. Made again for another commit, it
+    reads that commit, and its answer is made of what it read there. Loading a module
+    whose SDK is built into the engine is such a call (`Query.moduleSource`): it calls
+    functions of the SDK's module, as the function's own load of it did.
 - A field that hands a handle through (`HandleIdentity`: `<Type>.id`, and
   loading a result from its ID) is no step either, and what it takes does not
   pin the function, but its reads from outside its inputs are not covered. An

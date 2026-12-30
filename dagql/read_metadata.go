@@ -52,9 +52,9 @@ type ReadMetadata struct {
 	StaticImplementationField bool
 
 	// Repeatable marks a field whose call a plan may make again whatever it takes,
-	// as a lookup of a Git ref is: it does nothing but read, runs no one's code, and
-	// is given nothing by the client that makes it but the workspace the client is
-	// at. A plan makes the call as a client of its own (ReadPlanCall.Client), so a
+	// as a lookup of a Git ref is: it does nothing but read, runs no one's code but that
+	// of an SDK built into the engine, and is given nothing by the client that makes it but
+	// the workspace the client is at. A plan makes the call as a client of its own (ReadPlanCall.Client), so a
 	// field that finds credentials for its client finds none.
 	//
 	// A call of one that the function makes itself, and that read the world outside the
@@ -62,6 +62,10 @@ type ReadMetadata struct {
 	// anything that carries the commit. A result that a plan holds by its recipe is
 	// made again where the cache has lost it, if every call of the recipe is of such a
 	// field.
+	//
+	// What such a step reads of the commit it runs at from outside its inputs, as the
+	// module that the caller is of, it reads again where a plan makes it, of the commit that
+	// the plan is made again for, and its answer is made of that. So the step covers it.
 	Repeatable bool
 
 	// PlannedReads marks a field whose hook reads all that a call of it reads of the
@@ -133,8 +137,12 @@ type ReadMetadata struct {
 // make the call: the collector, for a call the function makes itself and that
 // returned (recordRead), and a plan made again for another commit, where the
 // call is a step (planReplay.step).
-func (m ReadMetadata) readsCovered() bool {
-	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect || m.ReadsOwner
+//
+// compared is whether the call is a step whose answer the plan compares, which covers it
+// for a field that is Repeatable.
+func (m ReadMetadata) readsCovered(compared bool) bool {
+	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect || m.ReadsOwner ||
+		m.Repeatable && compared
 }
 
 // readAnswer is what a plan compares of a result that the field returned, if the field

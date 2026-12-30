@@ -567,7 +567,7 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 	// step that makes a read of the world or a module's function again covers what the
 	// workspace's lock pins there, as it did when it was recorded.
 	var covers uint32
-	if meta.readsCovered() {
+	if meta.readsCovered(step.Frontier) {
 		covers |= readMarkAmbientRevision
 	}
 	if observes || meta.PlanHook != nil && step.Frontier {

@@ -65,7 +65,7 @@ import (
 //   - a call of a field that runs module functions in its resolver
 //     (ReadMetadata.PinCaller);
 //   - a call that read the commit from outside its inputs
-//     (MarkAmbientRevision);
+//     (MarkAmbientRevision), which its step doesn't cover (ReadMetadata.readsCovered);
 //   - a call that takes a tainted value or runs a module function and is not
 //     cached under its own key, is made by a resolver that is not cached,
 //     fails, selects an item of a list, takes a tainted value inside a list
@@ -1591,7 +1591,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// call it answers in its session reads it too.
 		reads = reads.and(c.readMarksOf(ctx, shared))
 	}
-	if direct && meta.readsCovered() && (static || !meta.StaticImplementationField) {
+	if direct && meta.readsCovered(readsCommit) && (static || !meta.StaticImplementationField) {
 		reads = reads.without(readMarkAmbientRevision)
 	}
 	if observes || module && direct {
