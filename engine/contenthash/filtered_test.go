@@ -88,6 +88,7 @@ var filteredCases = []struct {
 	{"no file", layercopy.Filter{Include: []string{"nonexistent"}}},
 	{"nothing", layercopy.Filter{Exclude: []string{"**"}}},
 	{"all but a file of an excluded directory", layercopy.Filter{Exclude: []string{"pkg/**", "!pkg/y"}}},
+	{"a file that a later pattern brings back", layercopy.Filter{Exclude: []string{"pkg/x/x.go", "!pkg"}}},
 	{"a hidden file", layercopy.Filter{Include: []string{"secret/.hidden"}}},
 }
 
@@ -108,6 +109,23 @@ func TestChecksumFilteredIsTheCopysDigest(t *testing.T) {
 			assert.Equal(t, filtered[a.name] == filtered[b.name], copied[a.name] == copied[b.name], "%s and %s", a.name, b.name)
 		}
 	}
+}
+
+// A copy selects what the last matching pattern says, so a "!" pattern after a
+// match brings back what the match rejected, and a key follows it. A Dockerfile's
+// patterns keep moby's rule (Filter.DockerMatching), which rejects the file: the
+// list tells the two rules apart.
+func TestChecksumFilteredFollowsTheLastMatchingPattern(t *testing.T) {
+	src := filteredTree(t, nil)
+	exclude := []string{"pkg/x/x.go", "!pkg"}
+
+	copied, filtered := copyDigest(t, src, layercopy.Filter{Exclude: exclude})
+	assert.Equal(t, filtered, copied)
+	everything, _ := copyDigest(t, src, layercopy.Filter{})
+	assert.Equal(t, copied, everything, "the later !pkg brings back pkg/x/x.go")
+
+	moby, _ := copyDigest(t, src, layercopy.Filter{Exclude: exclude, DockerMatching: true})
+	assert.Assert(t, moby != copied, "moby's rule rejects pkg/x/x.go")
 }
 
 // What a change of the tree does to the digest of what a filter selects is
