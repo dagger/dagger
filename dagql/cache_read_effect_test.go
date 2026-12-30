@@ -246,6 +246,7 @@ func TestClientEffectsMadeTogetherAreMadeAgainInAnOrderThatDoesNotDependOnTheCal
 	require.Len(t, steps, 2+reads)
 	for i, step := range steps {
 		require.Equal(t, i < 2, step.Field == "serve", "step %d is %s", i, step.Field)
+		require.Equal(t, i > 2, step.WithPrevious, "step %d is %s: each that serves is made by itself", i, step.Field)
 	}
 }
 

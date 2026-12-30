@@ -833,6 +833,10 @@ collector only decides whether they leave the function a record
   class whatever they returned. So does an effect whose answers differ.
 - The steps are in the same order for the same reads, whatever order the calls
   returned in (`finish`): by depth, and by the digests of the steps within it.
+  A plan that is made again makes the steps of one depth at once
+  (`ReadStep.WithPrevious`), since the function made none of them that read the world
+  after another had returned. A step that changes what the client is served is made by
+  itself.
 - Anything else the function does that a plan cannot make again pins the
   function: it has no record, and caches as it does without a hook. The
   reasons are listed at the top of the file.

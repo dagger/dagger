@@ -206,11 +206,24 @@ func TestReadPlanDigestIsOfItsSteps(t *testing.T) {
 	require.Equal(t, "path", fixed.Steps[0].Args[0].Name)
 	require.Equal(t, base, fixed.Digest)
 
-	// A step takes the results of the steps before it.
-	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefStep, Index: 0} })}, refDigest)
+	// A step takes the results of the steps before it, and of those that are made at once
+	// none takes another's.
+	of := func(index uint16, withPrevious bool) ReadStep {
+		return step(func(s *ReadStep) {
+			s.Receiver, s.WithPrevious = ReadStepRef{Kind: ReadRefStep, Index: index}, withPrevious
+		})
+	}
+	_, err = NewReadPlan([]ReadStep{of(0, false)}, refDigest)
 	require.ErrorContains(t, err, "not before it")
-	_, err = NewReadPlan([]ReadStep{step(nil), step(func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefStep, Index: 0} })}, refDigest)
+	_, err = NewReadPlan([]ReadStep{step(nil), of(0, false), of(0, true), of(0, true)}, refDigest)
 	require.NoError(t, err)
+	for _, index := range []uint16{1, 2, 3} {
+		_, err = NewReadPlan([]ReadStep{step(nil), of(0, false), of(0, true), of(index, true)}, refDigest)
+		require.ErrorContains(t, err, "not before it", index)
+	}
+	require.NotEqual(t, digestOf(step(nil), of(0, false), of(0, false)), digestOf(step(nil), of(0, false), of(0, true)), "which steps are made at once is part of the plan")
+	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.WithPrevious = true })}, refDigest)
+	require.ErrorContains(t, err, "no step before it")
 	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.Args[0].Value = ReadStepRef{Kind: ReadRefLiteral} })}, refDigest)
 	require.ErrorContains(t, err, "no value")
 	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.Kind = 0 })}, refDigest)

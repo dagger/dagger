@@ -140,9 +140,15 @@ type ReadStep struct {
 	// depends on, checked when the plan is made again. A step that is not
 	// derives a handle that a later step takes as its receiver or argument.
 	Frontier bool `json:"frontier,omitempty"`
+	// WithPrevious is whether the step is made at the same time as the one before it where
+	// the plan is made again. If both read the world, the function made neither call after
+	// the other had returned. A step without it waits for all those before it, and is made
+	// only if they returned what they did for the function.
+	WithPrevious bool `json:"withPrevious,omitempty"`
 }
 
-// ReadPlan is what a function's call read: steps, made again in order. It
+// ReadPlan is what a function's call read: steps, made again in order, those
+// that go together at once (ReadStep.WithPrevious). It
 // does not change once made, so the cache and a record share it. Its Digest
 // is of the steps alone: it is the same for two calls that read the same,
 // whatever they returned.
@@ -186,9 +192,16 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 		h.Close()
 		return nil, err
 	}
+	// first is the first of the steps that step i is made with.
+	first := 0
 	for i, step := range steps {
 		if step.Frontier {
 			plan.frontier++
+		}
+		if !step.WithPrevious {
+			first = i
+		} else if i == 0 {
+			return fail(errors.New("read plan step 0: there is no step before it to be made with"))
 		}
 		if step.Kind == ReadStepWorkspaceLock {
 			_, twice := plan.lookups[step.Field]
@@ -206,7 +219,7 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 		}
 		plan.Steps[i].Args = slices.Clone(step.Args)
 		var err error
-		h, err = hashReadStep(h.WithDelim(), step, i, true, refDigest, &plan.bytes)
+		h, err = hashReadStep(h.WithDelim(), step, first, true, refDigest, &plan.bytes)
 		if err != nil {
 			return fail(fmt.Errorf("read plan step %d: %w", i, err))
 		}
@@ -226,13 +239,17 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 	return plan, nil
 }
 
-// hashReadStep writes step to h as the i'th step of a plan, and adds its
-// estimated size to bytes. A step may take only the results of the steps
-// before it. With indexed, it writes which step a reference to a result of a
+// hashReadStep writes step to h as a step of a plan, and adds its
+// estimated size to bytes. The step may take only the results of the plan's first
+// steps, of which there are before: those that have returned when it is made. With
+// indexed, it writes which step a reference to a result of a
 // step names, as a plan's digest does. Without, it writes only that the
 // reference is one, so that the digest does not depend on the place of the
 // steps in the plan.
-func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+func hashReadStep(h *hashutil.Hasher, step ReadStep, before int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+	if step.WithPrevious {
+		h = h.WithString("WithPrevious")
+	}
 	switch step.Kind {
 	case ReadStepCall:
 	case ReadStepWorkspaceLock:
@@ -257,14 +274,14 @@ func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDig
 		h = h.WithByte(0)
 	}
 	var err error
-	h, err = appendReadStepRef(h, step.Receiver, i, indexed, refDigest, bytes)
+	h, err = appendReadStepRef(h, step.Receiver, before, indexed, refDigest, bytes)
 	if err != nil {
 		return h, fmt.Errorf("receiver: %w", err)
 	}
 	h = h.WithInt64(int64(len(step.Args)))
 	for _, arg := range step.Args {
 		*bytes += cacheMetadataReadArgEstimatedBytes + int64(len(arg.Name))
-		h, err = appendReadStepRef(h.WithDelim().WithString(arg.Name), arg.Value, i, indexed, refDigest, bytes)
+		h, err = appendReadStepRef(h.WithDelim().WithString(arg.Name), arg.Value, before, indexed, refDigest, bytes)
 		if err != nil {
 			return h, fmt.Errorf("argument %q: %w", arg.Name, err)
 		}
@@ -272,9 +289,9 @@ func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDig
 	return h, nil
 }
 
-// appendReadStepRef writes ref to h, and adds its estimated size to bytes. A
-// step may take only the results of the steps before it.
-func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+// appendReadStepRef writes ref to h, and adds its estimated size to bytes. It may name
+// only one of the plan's first steps, of which there are before.
+func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, before int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
 	h = h.WithByte(byte(ref.Kind))
 	switch ref.Kind {
 	case ReadRefLiteral:
@@ -291,7 +308,7 @@ func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, indexed bo
 	case ReadRefRoot:
 		return h, nil
 	case ReadRefStep:
-		if int(ref.Index) >= step {
+		if int(ref.Index) >= before {
 			return h, fmt.Errorf("refers to step %d, which is not before it", ref.Index)
 		}
 		if !indexed {

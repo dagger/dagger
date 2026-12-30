@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -27,6 +29,8 @@ type remoteWorld struct {
 	// edits is what the checkout of the remote has besides its head, and status what the
 	// owner of a commit has beside it
 	edits, status atomic.Int32
+	// fetching, when set, is called with each file that is fetched, and may fail the call.
+	fetching func(ctx context.Context, n int) error
 
 	repos, heads, fetches       atomic.Int32
 	trees, replayTrees          atomic.Int32
@@ -34,6 +38,9 @@ type remoteWorld struct {
 	replayHeads, replayFetches  atomic.Int32
 	clientsOpened, clientsEnded atomic.Int32
 }
+
+// filesTogether is how many files the function versionFilesTogether reads.
+const filesTogether = 3
 
 // replayClient is the context value that says a step is made by the client of a replay.
 type replayClient struct{}
@@ -171,6 +178,12 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
 		NodeFunc("fetch", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (Int, error) {
+			w.hold("fetch")
+			if w.fetching != nil {
+				if err := w.fetching(ctx, int(args.N)); err != nil {
+					return 0, err
+				}
+			}
 			return readRemote(ctx, &w.fetches, &w.replayFetches, func() int { return int(args.N) * 10 })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
 		// what the owner of the receiver has, which its key says nothing of
@@ -302,6 +315,14 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 				return 0, err
 			}
 			return selInt(ctx, remote, fetch(n))
+		}),
+		// reads the head, and then some of the files there, all at once
+		function("versionFilesTogether", func(ctx context.Context) (int, error) {
+			n, err := selInt(ctx, remote, Selector{Field: "head"})
+			if err != nil {
+				return 0, err
+			}
+			return together(filesTogether, func(i int) (int, error) { return selInt(ctx, remote, fetch(n+i)) })
 		}),
 		// asks the remote for its head only on a commit whose file says so
 		functionOf("versionIfNamed", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
@@ -705,6 +726,93 @@ func TestARemoteIsNotAskedForACommitThatReadsSomethingElse(t *testing.T) {
 	require.EqualValues(t, 1, w.clientsOpened.Load(), "nor was a client opened to ask it")
 }
 
+// Reads that a function made at once are made again at once, and waited for as long as the
+// slowest of them: after the read that came back before the function made them, and not at
+// all where that one gets another answer.
+func TestReadsThatWereMadeAtOnceAreMadeAgainAtOnce(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+
+	made := w.gate("fetch", filesTogether)
+	first, _ := w.valueIn(w.session("a", false), 1, "versionFilesTogether", "t")
+	require.Equal(t, 1000+30+40+50, first)
+	require.True(t, made.met())
+	plans, _ := w.plans(digest.FromString("versionFilesTogether"))
+	require.Len(t, plans, 1)
+	var fields []string
+	var withPrevious []bool
+	for _, step := range plans[0].Steps {
+		fields, withPrevious = append(fields, step.Field), append(withPrevious, step.WithPrevious)
+	}
+	require.Equal(t, []string{"head", "fetch", "fetch", "fetch"}, fields)
+	require.Equal(t, []bool{false, false, true, true}, withPrevious)
+
+	again := w.gate("fetch", filesTogether)
+	same, res := w.valueIn(w.session("b", false), 1, "versionFilesTogether", "t")
+	require.Equal(t, first, same)
+	require.True(t, res.HitCache())
+	require.True(t, again.met())
+	require.EqualValues(t, filesTogether, w.replayFetches.Load())
+	require.EqualValues(t, 1, w.clientsOpened.Load(), "one client makes them all")
+	require.EqualValues(t, 1, w.clientsEnded.Load())
+
+	w.head.Store(4)
+	moved, _ := w.valueIn(w.session("c", false), 1, "versionFilesTogether", "t")
+	require.Equal(t, 2000+40+50+60, moved)
+	require.EqualValues(t, filesTogether, w.replayFetches.Load(), "the files of the old head were not asked for")
+}
+
+// Where one of the reads that are made again at once fails, the others are stopped, and the
+// function runs.
+func TestAReadThatFailsStopsThoseThatAreMadeAgainWithIt(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+	w.gate("fetch", filesTogether)
+	first, _ := w.valueIn(w.session("a", false), 1, "versionFilesTogether", "t")
+	require.Equal(t, 1000+30+40+50, first)
+
+	again := w.gate("fetch", filesTogether)
+	var stopped sync.WaitGroup
+	stopped.Add(filesTogether - 1)
+	w.fetching = func(ctx context.Context, n int) error {
+		switch {
+		case ctx.Value(replayClient{}) == nil:
+			return nil
+		case n == 4:
+			return errors.New("the file can't be read")
+		}
+		select {
+		case <-ctx.Done():
+			stopped.Done()
+			return context.Cause(ctx)
+		case <-time.After(gateWait):
+			return errors.New("nothing stopped the read")
+		}
+	}
+	ran, res := w.valueIn(w.session("b", false), 1, "versionFilesTogether", "t")
+	require.Equal(t, 2000+30+40+50, ran)
+	require.False(t, res.HitCache())
+	require.True(t, again.met())
+	stopped.Wait()
+	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
+}
+
+// A step that fails ends the replay, since no other plan can be the function's, and one that
+// was only stopped, or that found no answer, doesn't.
+func TestAReplayIsOverOnceAStepFailsByItself(t *testing.T) {
+	t.Parallel()
+	replay := &planReplay{call: &ReadPlanCall{}}
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	replay.failed(stopped, stopped.Err())
+	replay.failed(t.Context(), fmt.Errorf("the step: %w", ErrReadVerifyMiss))
+	require.False(t, replay.isOver())
+	replay.failed(t.Context(), errors.New("the remote is down"))
+	require.True(t, replay.isOver())
+}
+
 // A plan keeps no URL with a credential in it: a password, or a user of anything but SSH,
 // which can be a token. The function that names a remote by one runs in each session,
 // whether the URL is of the call that reads the remote or of the one that made a handle to
@@ -793,8 +901,8 @@ func TestAReplayRunsABoundedNumberOfSteps(t *testing.T) {
 		_, err := replay.repeat(t.Context())
 		require.NoError(t, err)
 	}
-	require.False(t, replay.over)
+	require.False(t, replay.isOver())
 	_, err := replay.repeat(t.Context())
 	require.Error(t, err)
-	require.True(t, replay.over)
+	require.True(t, replay.isOver())
 }

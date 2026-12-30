@@ -1969,14 +1969,20 @@ func (rc *ReadCollector) finish(returned sharedResultID, ret ReadReturn) (steps 
 	}
 
 	var answers, unpinned []string
-	order := rc.orderLocked(rc.keptLocked(ret))
+	order, depth := rc.orderLocked(rc.keptLocked(ret))
 	moved := make([]uint16, len(rc.steps))
 	for place, i := range order {
 		moved[i] = uint16(place)
 	}
-	for _, i := range order {
+	for place, i := range order {
 		recorded := rc.steps[i]
 		step := recorded.step
+		if place > 0 {
+			// A step that serves modules is made by itself: the schema of the others changes
+			// with it.
+			previous := order[place-1]
+			step.WithPrevious = depth[previous] == depth[i] && !recorded.effect && !rc.steps[previous].effect
+		}
 		step.Args = slices.Clone(step.Args)
 		if step.Receiver.Kind == ReadRefStep {
 			step.Receiver.Index = moved[step.Receiver.Index]
@@ -2052,11 +2058,15 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 // So does a step that changes what the client is served, whatever it read: it loads what
 // it serves. Every step whose call had not returned when that one was made comes after it,
 // since a call of what it served says nothing of it.
-func (rc *ReadCollector) orderLocked(needed []bool) []int {
+//
+// depth is that of each step, by its place in the collector. Of two steps of one depth
+// that read the world, neither call was made after the other had returned, so a plan can
+// make them at once (ReadStep.WithPrevious).
+func (rc *ReadCollector) orderLocked(needed []bool) (order, depth []int) {
 	// Each step's digest and depth are found after those of the steps that it comes
 	// after: one that serves comes before what returned after it was made, and any other
 	// after what had returned by then.
-	order := make([]int, 0, len(rc.steps))
+	order = make([]int, 0, len(rc.steps))
 	for i := range rc.steps {
 		if needed[i] {
 			order = append(order, i)
@@ -2070,7 +2080,7 @@ func (rc *ReadCollector) orderLocked(needed []bool) []int {
 	}
 	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(placed(a), placed(b)) })
 	canonical := make([]string, len(rc.steps))
-	depth := make([]int, len(rc.steps))
+	depth = make([]int, len(rc.steps))
 	after := func(i, at int) {
 		if depth[at]+1 > depth[i] {
 			depth[i] = depth[at] + 1
@@ -2109,7 +2119,7 @@ func (rc *ReadCollector) orderLocked(needed []bool) []int {
 	slices.SortStableFunc(order, func(a, b int) int {
 		return cmp.Or(cmp.Compare(depth[a], depth[b]), cmp.Compare(canonical[a], canonical[b]))
 	})
-	return order
+	return order, depth
 }
 
 // placeOf is the place the plan has for a result, as a hook that makes a value

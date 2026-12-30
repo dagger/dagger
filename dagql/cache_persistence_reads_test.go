@@ -215,7 +215,9 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 		readFileStep(ReadStepRef{Kind: ReadRefSlot}, "notes/a.md", readRecipeArg("recipe")),
 		readFileStep(ReadStepRef{Kind: ReadRefStep, Index: 0}, "notes/b.md"),
 	)
-	lock := h.plan(readLockStep, readLookupStep)
+	lookupWithLock := readLookupStep
+	lookupWithLock.WithPrevious = true
+	lock := h.plan(readLockStep, lookupWithLock)
 	rebuild := ReadReturn{
 		Reusable: true,
 		Rebind:   true,
