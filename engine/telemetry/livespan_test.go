@@ -207,17 +207,18 @@ func TestSpanQueueCountsShutdownCutShort(t *testing.T) {
 	shutdownErr := proc.Shutdown(ctx)
 	require.Error(t, shutdownErr)
 	var out bytes.Buffer
-	counts.LogShutdown(slog.New(slog.NewTextHandler(&out, nil)), shutdownErr)
+	counts.LogShutdown(slog.New(slog.NewTextHandler(&out, nil)), false, shutdownErr)
 	require.Contains(t, out.String(), `msg="session telemetry span count incomplete"`)
 	require.NotContains(t, out.String(), "dropped")
 
 	// The queue still hands its spans on once the exporter resumes: none of
-	// them was dropped.
+	// them was dropped. A shutdown that waited for that may have been late,
+	// but its count is final.
 	close(exp.gate)
 	require.Eventually(t, func() bool { return exp.exportedCount() == emitted }, 30*time.Second, 10*time.Millisecond)
 	require.Zero(t, counts.Dropped())
 	out.Reset()
-	counts.LogShutdown(slog.New(slog.NewTextHandler(&out, nil)), nil)
+	counts.LogShutdown(slog.New(slog.NewTextHandler(&out, nil)), true, shutdownErr)
 	require.Contains(t, out.String(), `msg="session telemetry dropped spans"`)
 	require.Contains(t, out.String(), "dropped=0")
 }

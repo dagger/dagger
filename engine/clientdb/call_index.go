@@ -34,6 +34,11 @@ import (
 // span index's per-span entries.
 type callLookup struct {
 	mu sync.RWMutex
+	callIndex
+}
+
+// callIndex is what a callLookup holds, apart from its lock.
+type callIndex struct {
 	// spanRow maps a call digest to the newest span row whose attributes
 	// carry the call's frame (dagger.io/dag.call).
 	spanRow map[string]int64
@@ -43,7 +48,18 @@ type callLookup struct {
 }
 
 func newCallLookup() *callLookup {
-	return &callLookup{
+	return &callLookup{callIndex: newCallIndex()}
+}
+
+// release drops everything indexed, leaving an empty index.
+func (l *callLookup) release() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.callIndex = newCallIndex()
+}
+
+func newCallIndex() callIndex {
+	return callIndex{
 		spanRow: make(map[string]int64),
 		logRow:  make(map[string]int64),
 	}

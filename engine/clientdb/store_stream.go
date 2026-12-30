@@ -677,7 +677,13 @@ func (s *logStream[Row]) close() error {
 
 	response := make(chan error, 1)
 	s.closeReq <- response
-	return <-response
+	err := <-response
+	// The rows are in the file, unless writing them failed for good. The
+	// arrays that held them stay as large as the tail ever was.
+	s.mu.Lock()
+	s.tail, s.tailSizes = nil, nil
+	s.mu.Unlock()
+	return err
 }
 
 const maxStreamID = int64(^uint64(0) >> 1)

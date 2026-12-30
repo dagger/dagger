@@ -138,7 +138,7 @@ func TestSessionSpansNameEngine(t *testing.T) {
 		_, span := sess.tracerProvider.Tracer("test").Start(engine.ContextWithClientMetadata(t.Context(), md), "check")
 		span.End()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		require.NoError(t, sess.shutdownTelemetry(ctx))
+		require.NoError(t, sess.shutdownTelemetry(ctx, ctx))
 		cancel()
 
 		db, err := srv.clientDBs.Open(t.Context(), client.clientID)

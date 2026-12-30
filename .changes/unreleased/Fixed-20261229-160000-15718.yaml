@@ -1,0 +1,6 @@
+kind: Fixed
+body: The engine no longer keeps ended sessions, and the telemetry they indexed, in memory for as long as a module they loaded stays cached
+time: 2026-12-29T16:00:00.000000000+00:00
+custom:
+    Author: vito
+    PR: "15718"

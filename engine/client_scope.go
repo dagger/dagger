@@ -85,10 +85,18 @@ type ClientLifecycleLease struct {
 	ownerID   string
 	held      atomic.Bool
 	once      sync.Once
-	release   func()
-	clone     func(ClientLeaseKind, string) (*ClientLifecycleLease, error)
-	delegate  func(string, string, ClientLeaseKind, string) (*ClientLifecycleLease, error)
+	callbacks atomic.Pointer[clientLeaseCallbacks]
 	authority *ClientScopeAuthority
+}
+
+// clientLeaseCallbacks are a held lease's edges to its owning session. A
+// context keeps its lease for as long as the context lives, which can be long
+// after the session is gone, so Release drops them: a released lease reaches
+// no session.
+type clientLeaseCallbacks struct {
+	release  func()
+	clone    func(ClientLeaseKind, string) (*ClientLifecycleLease, error)
+	delegate func(string, string, ClientLeaseKind, string) (*ClientLifecycleLease, error)
 }
 
 // NewClientLifecycleLease constructs a lifecycle lease. The release and clone
@@ -128,14 +136,26 @@ func newClientLifecycleLease(
 	delegate func(string, string, ClientLeaseKind, string) (*ClientLifecycleLease, error),
 ) *ClientLifecycleLease {
 	lease := &ClientLifecycleLease{
-		kind:     kind,
-		ownerID:  ownerID,
+		kind:    kind,
+		ownerID: ownerID,
+	}
+	lease.callbacks.Store(&clientLeaseCallbacks{
 		release:  release,
 		clone:    clone,
 		delegate: delegate,
-	}
+	})
 	lease.held.Store(true)
 	return lease
+}
+
+// heldCallbacks returns the lease's callbacks while it is held, and nil once
+// it is released. One loaded just before a release stays safe to call: the
+// owning session validates the source lease itself.
+func (lease *ClientLifecycleLease) heldCallbacks() *clientLeaseCallbacks {
+	if !lease.Held() {
+		return nil
+	}
+	return lease.callbacks.Load()
 }
 
 func (lease *ClientLifecycleLease) Kind() ClientLeaseKind {
@@ -188,16 +208,17 @@ func (lease *ClientLifecycleLease) Closing() <-chan struct{} {
 	return lease.authority.Closing()
 }
 
-// Release relinquishes the lease exactly once and is safe to call
-// concurrently.
+// Release relinquishes the lease exactly once, along with everything it held
+// of its session, and is safe to call concurrently.
 func (lease *ClientLifecycleLease) Release() {
 	if lease == nil {
 		return
 	}
 	lease.once.Do(func() {
 		lease.held.Store(false)
-		if lease.release != nil {
-			lease.release()
+		callbacks := lease.callbacks.Swap(nil)
+		if callbacks != nil && callbacks.release != nil {
+			callbacks.release()
 		}
 	})
 }
@@ -291,10 +312,11 @@ func (scope ClientScope) Metadata() (*ClientMetadata, error) {
 // so cloning remains valid while the client is closing but loses the race to a
 // source release or session teardown.
 func (scope ClientScope) Clone(kind ClientLeaseKind, ownerID string) (ClientScope, error) {
-	if scope.lease == nil || !scope.lease.Held() || scope.lease.clone == nil {
+	callbacks := scope.lease.heldCallbacks()
+	if callbacks == nil || callbacks.clone == nil {
 		return ClientScope{}, errors.New("client scope lease is not held")
 	}
-	lease, err := scope.lease.clone(kind, ownerID)
+	lease, err := callbacks.clone(kind, ownerID)
 	if err != nil {
 		return ClientScope{}, err
 	}
@@ -321,10 +343,11 @@ func (scope ClientScope) CanDelegateTo(authority *ClientScopeAuthority) bool {
 // boundary. It rejects synthetic, stale, released, or identity-mismatched
 // scopes instead of treating their IDs as authority.
 func (scope ClientScope) Delegate(kind ClientLeaseKind, ownerID string) (ClientScope, error) {
-	if scope.lease == nil || !scope.lease.Held() || scope.lease.delegate == nil {
+	callbacks := scope.lease.heldCallbacks()
+	if callbacks == nil || callbacks.delegate == nil {
 		return ClientScope{}, errors.New("client scope is not a held delegation capability")
 	}
-	lease, err := scope.lease.delegate(scope.sessionID, scope.clientID, kind, ownerID)
+	lease, err := callbacks.delegate(scope.sessionID, scope.clientID, kind, ownerID)
 	if err != nil {
 		return ClientScope{}, err
 	}

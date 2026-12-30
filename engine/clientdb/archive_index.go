@@ -83,7 +83,12 @@ func DecodeLogRecord(row Log) (sdklog.Record, error) {
 // subscription edge, and remembers the traces whose control records failed
 // to decode. Call payloads are found through callLookup instead.
 type archiveLookup struct {
-	mu       sync.RWMutex
+	mu sync.RWMutex
+	archiveIndex
+}
+
+// archiveIndex is what an archiveLookup holds, apart from its lock.
+type archiveIndex struct {
 	index    agentcontrol.Index
 	agents   map[agentcontrol.Key]int64
 	edges    map[agentcontrol.EdgeKey]int64
@@ -91,7 +96,18 @@ type archiveLookup struct {
 }
 
 func newArchiveLookup() *archiveLookup {
-	return &archiveLookup{agents: map[agentcontrol.Key]int64{}, edges: map[agentcontrol.EdgeKey]int64{}, failures: map[string]error{}}
+	return &archiveLookup{archiveIndex: newArchiveIndex()}
+}
+
+// release drops everything indexed, leaving an empty index.
+func (idx *archiveLookup) release() {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.archiveIndex = newArchiveIndex()
+}
+
+func newArchiveIndex() archiveIndex {
+	return archiveIndex{agents: map[agentcontrol.Key]int64{}, edges: map[agentcontrol.EdgeKey]int64{}, failures: map[string]error{}}
 }
 
 var controlVersionMarker = []byte(agentcontrol.VersionAttr)
