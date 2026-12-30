@@ -4866,11 +4866,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 	// named by ref from the caller, reads what another session may see
 	// otherwise: then the module stays in this session, and no longer than
 	// what it read.
-	resolverCtx := ctx
-	ctx, scopes := dagql.WithCallScopes(ctx)
-	// Deferred before the runtime prebuild's join below, so it runs after
-	// it and sees every call the prebuild made.
-	defer func() { keepWithWhatItRead(resolverCtx, scopes, "module "+src.Self().ModuleName, err) }()
+	dagql.StandForCalls(ctx)
 
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -5076,28 +5072,6 @@ var eagerRuntimeInput = dagql.ImplicitInput{
 		}
 		return dagql.NewBoolean(md.EagerRuntime), nil
 	},
-}
-
-// keepWithWhatItRead keeps the result of the resolver running under
-// resolverCtx no wider and no longer than the calls scopes recorded: in its
-// session when one of them was keyed per call, session or client, not past
-// their earliest expiry, and not reused at all when one of them declined
-// reuse (dagql.DeclineReuse). what names the result in the debug log. When
-// the resolver failed (err) it only declines reuse, as the call that catches
-// its error must know that it stands for a call that declined it.
-func keepWithWhatItRead(resolverCtx context.Context, scopes *dagql.CallScopes, what string, err error) {
-	if scopes.ReuseDeclined() {
-		// What is read from a result that declined reuse isn't reused either.
-		dagql.DeclineReuse(resolverCtx)
-	}
-	if err != nil {
-		return
-	}
-	if bound := scopes.SessionBound(); bound != "" {
-		slog.Debug("result bound to its session", "result", what, "boundBy", bound)
-		dagql.BindToSession(resolverCtx)
-	}
-	dagql.ExpireBy(resolverCtx, scopes.ExpiresAtUnix())
 }
 
 // runtimePrebuilds bounds the engine's runtime prebuilds in flight to one per

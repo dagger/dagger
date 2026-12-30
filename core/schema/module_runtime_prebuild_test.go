@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,6 +176,57 @@ func TestModuleRuntimePrebuildNotAwaited(t *testing.T) {
 		t.Fatal("the load waited for a build it didn't need")
 	}
 	require.True(t, buildStopped.Load(), "the build was stopped")
+}
+
+// A loaded module stands for the calls that loading it made, those that built
+// its runtime included: where one of them declined reuse of its result, the next
+// load loads the module again.
+func TestModuleLoadStandsForTheCallsItMakes(t *testing.T) {
+	t.Parallel()
+	for _, declines := range []bool{true, false} {
+		t.Run(fmt.Sprintf("declines=%t", declines), func(t *testing.T) {
+			t.Parallel()
+			ctx, cache, srv, _ := prebuildTestEnv(t, "stands-for-calls")
+			dagql.Fields[*core.Query]{
+				dagql.Func("asks", func(ctx context.Context, _ *core.Query, _ struct{}) (string, error) {
+					if declines {
+						dagql.DeclineReuse(ctx)
+					}
+					return "answer", nil
+				}),
+			}.Install(srv)
+
+			// The dependency's load keeps the module's from ending before its
+			// build has made the call.
+			asked := make(chan struct{})
+			dep := prebuildTestSource(t, ctx, cache, srv, "stands-for-calls", "dep", &prebuildTestSDK{runtime: func(ctx context.Context) error {
+				select {
+				case <-asked:
+					return nil
+				case <-time.After(30 * time.Second):
+					return errors.New("the module's build did not make its call")
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}})
+			var once sync.Once
+			src := prebuildTestSource(t, ctx, cache, srv, "stands-for-calls", "mod", &prebuildTestSDK{prebuild: func(ctx context.Context) error {
+				defer once.Do(func() { close(asked) })
+				var answer string
+				return srv.Select(ctx, srv.Root(), &answer, dagql.Selector{Field: "asks"})
+			}}, dep)
+
+			first, err := selectAsModule(ctx, srv, src)
+			require.NoError(t, err)
+			second, err := selectAsModule(ctx, srv, src)
+			require.NoError(t, err)
+			if declines {
+				require.NotEqual(t, persistedID(t, cache, first), persistedID(t, cache, second), "the module was loaded again")
+			} else {
+				require.Equal(t, persistedID(t, cache, first), persistedID(t, cache, second), "the module was loaded once")
+			}
+		})
+	}
 }
 
 var prebuildBound = flag.Int("prebuild-bound", 0, "run TestModuleRuntimePrebuildsBounded's checks in this process, expecting this bound")

@@ -755,7 +755,7 @@ the run it would have joined had ended. The collector sees each call
 the function makes directly, as it exits `GetOrInitCall`, whether the call was
 answered by the cache, joined a call that was running, or ran. It does not see
 the calls a cached call's own resolver makes: that call's result stands for
-them, as `CallScopes` treats them. A call that is not cached runs whenever
+them, as `StandForCalls` treats them. A call that is not cached runs whenever
 the function does, but from a context of its own, which a plan could not make
 its calls again from, so the calls its resolver makes are not steps: the
 collector only decides whether they leave the function a record
@@ -843,7 +843,7 @@ collector only decides whether they leave the function a record
   so a later call that the result answers has read the same, and the calls
   made inside that resolver tell it, as marks, that they ran module
   functions. What a resolver read is its call's even when the call fails
-  (`callReads.resolver`, which the run sets from `ongoingCall.resolverMarks`,
+  (`callReads.resolver`, which the run sets from its own `runFacts.marks`,
   so the call that ran the resolver and every call that joined it have it).
   The resolver of any other cached call sets none: its key must hold what it
   read.
@@ -988,8 +988,8 @@ The graph lock is taken for that brief look, and never while a step runs.
 - The steps are made under the module's context (`ReadPlanCall.Context`) but
   not under the call's own scopes: the call has declined to persist, limited
   its expiry and borrowed session resources for nothing the steps do, so the
-  steps carry none of its `persistDecline`, `expiryLimit` or `borrowedResults`,
-  and no collector. A step that reads the commit from outside its inputs, as
+  steps carry neither its `runFacts` nor its `borrowedResults`, and no
+  collector. A step that reads the commit from outside its inputs, as
   the plan did not (`MarkAmbientRevision`, or a hook or resolver that sets
   `readMarkAmbientRevision`), fails the plan. A module function's step is no
   such read, whatever its hook does at planning time to the function above it

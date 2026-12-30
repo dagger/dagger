@@ -213,9 +213,9 @@ func TestDeclineReuseLeavesAHeldResultAlone(t *testing.T) {
 	require.EqualValues(t, 1, heldRuns.Load())
 }
 
-// A call under CallScopes reports that a call it made declined reuse, so the
-// resolver that stands for such calls declines reuse too: it runs for every
-// call. A resolver over calls that didn't decline is reused as before.
+// A resolver that stands for the calls it makes (StandForCalls) declines reuse
+// when one of them did: it runs for every call, and its caller learns it. A
+// resolver over calls that didn't decline is reused as before.
 func TestDeclineReuseReachesTheCallsThatStandForTheCall(t *testing.T) {
 	s := newDeclineReuseTest(t)
 	s1 := s.session("session-1")
@@ -227,32 +227,27 @@ func TestDeclineReuseReachesTheCallsThatStandForTheCall(t *testing.T) {
 		report := NewCallReport()
 		res := s.get(ContextWithCallReport(ctx, report), "session-1", req, func(ctx context.Context) (AnyResult, error) {
 			wrapperRuns.Add(1)
-			scoped, scopes := WithCallScopes(ctx)
+			StandForCalls(ctx)
 			if decline {
-				s.ask(scoped, "session-1", "ask", &asks)
+				s.ask(ctx, "session-1", "ask", &asks)
 			} else {
-				s.plain(scoped, "session-1", "plain", 0, &asks)
-			}
-			if scopes.ReuseDeclined() {
-				DeclineReuse(ctx)
+				s.plain(ctx, "session-1", "plain", 0, &asks)
 			}
 			return NewResultForCall(String(field), frame)
 		})
 		return res, report
 	}
 
-	outer, scopes := WithCallScopes(s1)
-	wrapper(outer, "over-asks", true)
-	require.True(t, scopes.ReuseDeclined(), "the caller learns that the call it made declined reuse")
+	_, report := wrapper(s1, "over-asks", true)
+	require.True(t, report.ReuseDeclined(), "the caller learns that the call it made declined reuse")
 	second, secondReport := wrapper(s1, "over-asks", true)
 	require.EqualValues(t, 2, wrapperRuns.Load(), "a resolver over a call that declined reuse runs for every call")
 	require.False(t, second.HitCache())
 	require.True(t, secondReport.ReuseDeclined())
 
 	wrapperRuns.Store(0)
-	outer, scopes = WithCallScopes(s1)
-	wrapper(outer, "over-plain", false)
-	require.False(t, scopes.ReuseDeclined())
+	_, report = wrapper(s1, "over-plain", false)
+	require.False(t, report.ReuseDeclined())
 	again, againReport := wrapper(s1, "over-plain", false)
 	require.EqualValues(t, 1, wrapperRuns.Load(), "a resolver over calls that didn't decline is reused")
 	require.True(t, again.HitCache())
@@ -497,33 +492,38 @@ func TestDeclineReuseItemReadIsNotFoundByTheNext(t *testing.T) {
 }
 
 // A call that declined reuse and then failed, as a prompt that was cancelled
-// does, is still one that stands alone: its caller learns it, and so do the
-// scopes that record it, which a resolver that catches the error and keeps a
-// fallback reads.
+// does, is still one that stands alone: its caller learns it, and so does a
+// resolver that stands for the call, which catches the error and keeps a
+// fallback.
 func TestDeclineReuseOfAFailedCallIsKnownToItsCaller(t *testing.T) {
 	s := newDeclineReuseTest(t)
 	s1 := s.session("session-1")
-	ctx, scopes := WithCallScopes(s1)
 
-	frame := s.frame("ask")
-	req := &CallRequest{ResultCall: frame, ConcurrencyKey: "session-1", IsPersistable: true}
-	report := NewCallReport()
-	_, err := s.c.GetOrInitCall(ContextWithCallReport(ctx, report), "session-1", s.srv, req, func(ctx context.Context) (AnyResult, error) {
-		DeclineReuse(ctx)
-		return nil, errors.New("the prompt was cancelled")
-	})
-	require.ErrorContains(t, err, "the prompt was cancelled")
-	require.True(t, report.ReuseDeclined(), "the caller learns the call declined reuse")
-	require.True(t, scopes.ReuseDeclined(), "the scopes that record the call learn it")
-
-	// A call that failed without declining reuse says nothing.
-	ctx, scopes = WithCallScopes(s1)
-	plain := &CallRequest{ResultCall: s.frame("plain"), ConcurrencyKey: "session-1", IsPersistable: true}
-	plainReport := NewCallReport()
-	_, err = s.c.GetOrInitCall(ContextWithCallReport(ctx, plainReport), "session-1", s.srv, plain, func(context.Context) (AnyResult, error) {
-		return nil, errors.New("the call failed")
-	})
-	require.Error(t, err)
-	require.False(t, plainReport.ReuseDeclined())
-	require.False(t, scopes.ReuseDeclined())
+	for _, tc := range []struct {
+		name    string
+		decline bool
+	}{
+		{"declined reuse", true},
+		// A call that failed without declining reuse says nothing.
+		{"didn't decline", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &CallRequest{ResultCall: s.frame("fails, " + tc.name), ConcurrencyKey: "session-1", IsPersistable: true}
+			outer := &CallRequest{ResultCall: s.frame("catches, " + tc.name), ConcurrencyKey: "session-1", IsPersistable: true}
+			innerReport, outerReport := NewCallReport(), NewCallReport()
+			s.get(ContextWithCallReport(s1, outerReport), "session-1", outer, func(ctx context.Context) (AnyResult, error) {
+				StandForCalls(ctx)
+				_, err := s.c.GetOrInitCall(ContextWithCallReport(ctx, innerReport), "session-1", s.srv, inner, func(ctx context.Context) (AnyResult, error) {
+					if tc.decline {
+						DeclineReuse(ctx)
+					}
+					return nil, errors.New("the prompt was cancelled")
+				})
+				require.ErrorContains(t, err, "the prompt was cancelled")
+				return NewResultForCall(String("fallback"), outer.ResultCall)
+			})
+			require.Equal(t, tc.decline, innerReport.ReuseDeclined(), "the caller learns whether the call declined reuse")
+			require.Equal(t, tc.decline, outerReport.ReuseDeclined(), "what stands for the call declines reuse with it")
+		})
+	}
 }

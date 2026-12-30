@@ -4700,15 +4700,14 @@ type ongoingCall struct {
 	// pendingEdge is that edge until the last waiter creates it, shared with
 	// every waiter's cache evidence. Set with needsPersistedEdge.
 	pendingEdge *pendingRetention
-	// persistDecline is the resolver's DeclinePersistence, in sharedWorkCtx,
-	// and resDeclined the published entry's mark, read with the entry under
-	// egraphMu: a call that adopted a value another call declined doesn't
-	// persist it either.
-	persistDecline *persistDecline
-	resDeclined    bool
-	ttlSeconds     int64
-	// expiryLimit is the resolver's ExpireBy, in sharedWorkCtx.
-	expiryLimit *expiryLimit
+	// facts are what the resolver tells the run of its result, in
+	// sharedWorkCtx.
+	facts runFacts
+	// resDeclined is the published entry's DeclinePersistence mark, read with
+	// the entry under egraphMu: a call that adopted a value another call
+	// declined doesn't persist it either.
+	resDeclined bool
+	ttlSeconds  int64
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
 	borrowed *borrowedResults
@@ -4717,11 +4716,8 @@ type ongoingCall struct {
 	// it, under initCompletedResultOnce.
 	overMixed bool
 	// readCollector collects what the calls of the module function this call
-	// runs read, and is nil for any other call. resolverMarks are what the
-	// resolver of a call keyed to its session read of the commit it ran at
-	// (cachedReadContext).
+	// runs read, and is nil for any other call.
 	readCollector *ReadCollector
-	resolverMarks *readMarks
 	// readUnrecorded is why the call has no record of what its function read,
 	// when it has none: from the hook before the function ran, or from the
 	// collector when it finished (finishReadWork, in the callback's
@@ -4879,7 +4875,7 @@ type runPublication struct {
 
 func (oc *ongoingCall) waitEnded() bool { return oc.workEnded }
 
-func (oc *ongoingCall) waitReuseDeclined() bool { return oc.persistDecline.isReuseDeclined() }
+func (oc *ongoingCall) waitReuseDeclined() bool { return oc.facts.alone.Load() }
 
 // retireOngoingCallLocked closes the run oc to joins: it removes oc from
 // ongoingCalls if it is still the published call for its keys, since a
@@ -7937,13 +7933,9 @@ func (c *Cache) GetOrInitCall(
 	if report != nil {
 		ctx = withoutCallReport(ctx)
 	}
-	scopes := callScopesFrom(ctx)
-	if scopes != nil && scopes.record(req) {
-		// What stands for this call is bound to its session, so the run whose
-		// resolver made it is its session's own, whether or not the resolver says so
-		// itself at its end.
-		announceBoundRun(ctx)
-	}
+	// The run whose resolver makes the call, if it stands for it.
+	caller := runFactsFrom(ctx)
+	caller.takeCallBinding(ctx, req)
 	reads := readStateFrom(ctx)
 	// The call's row names the entries that took a run, of those no row has
 	// named yet, as it is written (CacheDecision.TakeRunAdoptions).
@@ -7969,10 +7961,10 @@ func (c *Cache) GetOrInitCall(
 			hit = ev
 			ctx = withHitLoad(ctx, ev.hitLoad)
 		}
-		c.recordCallResultExpiry(ctx, scopes, req, res)
+		c.takeCallExpiry(ctx, caller, req, res)
 	}
 	// A call that declined reuse and failed stands alone as one that didn't.
-	scopes.recordCallReuseDeclined(req, cr.reuseDeclined)
+	caller.takeCallDecline(req, cr.reuseDeclined)
 	if op.finish(callErr == nil && res != nil) {
 		res, callErr = nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
 	}
@@ -8555,14 +8547,8 @@ func (c *Cache) getOrInitCallInner(
 		}
 		return nil, fmt.Errorf("acquire shared operation lease: %w", err)
 	}
-	decline := &persistDecline{}
-	sharedWorkCtx = context.WithValue(sharedWorkCtx, persistDeclineKey{}, decline)
-	expiry := &expiryLimit{}
-	sharedWorkCtx = context.WithValue(sharedWorkCtx, expiryLimitKey{}, expiry)
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
-	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
-	sharedWorkCtx, resolverMarks := cachedReadContext(sharedWorkCtx, req)
 	// The run publishes its result with a copy of the producer's request, so
 	// what the producer's caller does with its own request after it leaves
 	// cannot reach the publication. The copy shares the request's frame, which
@@ -8587,10 +8573,7 @@ func (c *Cache) getOrInitCallInner(
 		waiters:                 1,
 		clientScopeLease:        clientScopeLease,
 		sharedWorkCtx:           sharedWorkCtx,
-		persistDecline:          decline,
-		expiryLimit:             expiry,
 		borrowed:                borrowed,
-		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		producerSession:         sessionID,
 		producerReq:             &producerReq,
@@ -8603,9 +8586,11 @@ func (c *Cache) getOrInitCallInner(
 		// joiner must not emit a wait into it. Native is unaffected (full detail).
 		profSkip: req.ResultCall.ProfileSkip,
 	}
+	oc.sharedWorkCtx = withRunFacts(oc.sharedWorkCtx, &oc.facts)
+	oc.sharedWorkCtx = cachedReadContext(oc.sharedWorkCtx, req, &oc.facts)
 	oc.sharedWorkCtx = withWaitNode(oc.sharedWorkCtx, oc)
-	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
-	decline.bindRun = func() { c.bindRunToProducer(oc) }
+	oc.facts.releaseAll = func() { c.releaseJoinersOfDeclinedReuse(oc) }
+	oc.facts.releaseSessions = func() { c.bindRunToProducer(oc) }
 	borrowed.onBorrow = func() { c.releaseWaitersLackingBorrowed(oc) }
 	// The call that starts the run waits on it, and is not one that joined it.
 	addWaitLocked(ctx, oc, false, nil)
@@ -8690,6 +8675,9 @@ func (c *Cache) runCall(
 		}
 		val, err = fn(fnCtx)
 	}
+	// The calls made from here on, as publication makes them, are not the
+	// resolver's.
+	oc.facts.standsForCalls.Store(false)
 	oc.err = err
 	oc.val = val
 	EndProfSpan(execSpan, &err)
@@ -8868,7 +8856,7 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
 		oc.res != nil &&
 		oc.isPersistable.Load() &&
-		!oc.persistDecline.isDeclined() &&
+		!oc.facts.noPersist.Load() &&
 		!oc.resDeclined
 	if oc.needsPersistedEdge {
 		oc.pendingEdge = &pendingRetention{expiresAtUnix: oc.persistedEdgeExpiresAtUnix}
@@ -8881,7 +8869,7 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	// would take an entry for a session that discards the decision.
 	c.retireOngoingCallLocked(oc)
 	var foreign []*foreignWaiter
-	if oc.initCompletedResultErr == nil && !oc.persistDecline.isReuseDeclined() {
+	if oc.initCompletedResultErr == nil && !oc.facts.alone.Load() {
 		foreign = oc.foreignWaitersLocked()
 	}
 	c.callsMu.Unlock()
@@ -9134,11 +9122,11 @@ func (c *Cache) wait(
 	defer c.removeWait(ctx, oc, joined, fw)
 	// The caller of the call reads its mark whatever the call's outcome: a call
 	// that declined reuse and then failed, as a prompt that was cancelled does,
-	// still stands alone, and so does what stands for it (CallScopes). A caller
+	// still stands alone, and so does what stands for it (StandForCalls). A caller
 	// that joined the call never ran it: it reads the mark of the call it makes
 	// itself once released (getOrInitCallTakingOver).
 	if !joined {
-		defer func() { cr.reuseDeclined = oc.persistDecline.isReuseDeclined() }()
+		defer func() { cr.reuseDeclined = oc.facts.alone.Load() }()
 	}
 	var (
 		completionErr error
@@ -9151,7 +9139,7 @@ func (c *Cache) wait(
 	// that is released, or whose context ends, leaves without it.
 	defer func() {
 		if !joined || completed {
-			cr.resolver |= oc.resolverMarks.load()
+			cr.resolver |= oc.facts.marks.load()
 		}
 		// A call that failed or was published has its resolver's own report
 		// and what publication found.
@@ -9257,7 +9245,7 @@ func (c *Cache) wait(
 			canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 		}
 	}
-	if completed && joined && oc.persistDecline.isReuseDeclined() {
+	if completed && joined && oc.facts.alone.Load() {
 		// The call finished as it declined reuse, before this caller was
 		// released: its outcome isn't this caller's either. Leaving through
 		// the path below, as a caller that stops waiting does, whatever the
@@ -9595,7 +9583,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
 	// One decision for the whole publication: whether the resolver declined
 	// reuse (DeclineReuse) is read once, so the stamp and the indexing agree.
-	reuseDeclined := oc.persistDecline.isReuseDeclined()
+	reuseDeclined := oc.facts.alone.Load()
 	var (
 		resultTermSelf   digest.Digest
 		resultTermInputs []digest.Digest
@@ -9702,8 +9690,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if !resWasCacheBacked {
 		oc.res.onRelease = joinOnRelease(c.resultSnapshotLeaseCleanup(oc.res), oc.res.onRelease)
 		// Set before the result is indexed, so every hit sees it.
-		oc.res.persistDeclined = oc.persistDecline.isDeclined()
-		if oc.persistDecline.isBound() {
+		oc.res.persistDeclined = oc.facts.noPersist.Load()
+		if oc.facts.bound.Load() {
 			handle, err := c.boundSessionHandle(sessionID)
 			if err != nil {
 				return fmt.Errorf("bind result to session: %w", err)
@@ -10459,7 +10447,7 @@ func sortedResultIDs(ids resultIDSet) []uint64 {
 // candidateExpiryUnix is the expiry the call's result gets from its TTL and
 // its resolver's ExpireBy.
 func (oc *ongoingCall) candidateExpiryUnix(nowUnix int64) int64 {
-	return mergeSharedResultExpiryUnix(candidateSharedResultExpiryUnix(nowUnix, oc.ttlSeconds), oc.expiryLimit.load())
+	return mergeSharedResultExpiryUnix(candidateSharedResultExpiryUnix(nowUnix, oc.ttlSeconds), oc.facts.marks.expiresAt.Load())
 }
 
 func candidateSharedResultExpiryUnix(nowUnix, ttlSeconds int64) int64 {

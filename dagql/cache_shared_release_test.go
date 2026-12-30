@@ -13,7 +13,7 @@ import (
 
 // readKeyedToSession makes, from the resolver that ctx belongs to, a call that
 // is keyed to the session: a later session makes it again, so what stands for it
-// is bound to its session (CallScopes).
+// is bound to its session (StandForCalls).
 func (f *cacheTestShare) readKeyedToSession(ctx context.Context, session string) error {
 	frame := cacheTestIntCall(f.frame.Field + "-keyed-" + session)
 	arg, err := resultCallArgFromInput(ctx, PerSessionInput.Name, NewString(session), false)
@@ -39,9 +39,9 @@ func notDone(t *testing.T, out <-chan cacheTestCallOutcome, what string) {
 // A run that learns it is bound to its producer's session releases the callers
 // of other sessions that joined it at once, not when it ends, and takes no more
 // joins: no other session is served its result. The run learns it when its
-// resolver binds the call (BindToSession), and as early as the resolver reads a
-// call that is keyed to its session, which binds what stands for it
-// (CallScopes).
+// resolver binds the call (BindToSession), and as early as a resolver whose
+// result stands for the calls it makes (StandForCalls) reads one that is keyed
+// to its session.
 func TestCacheCrossSessionRunBoundToItsSessionReleasesItsForeignWaiters(t *testing.T) {
 	t.Parallel()
 
@@ -59,8 +59,8 @@ func TestCacheCrossSessionRunBoundToItsSessionReleasesItsForeignWaiters(t *testi
 				if how == "BindToSession" {
 					BindToSession(ctx)
 				} else {
-					scoped, _ := WithCallScopes(ctx)
-					if err := f.readKeyedToSession(scoped, "a"); err != nil {
+					StandForCalls(ctx)
+					if err := f.readKeyedToSession(ctx, "a"); err != nil {
 						return nil, err
 					}
 				}
@@ -168,42 +168,60 @@ func TestCacheCrossSessionRunThatBorrowsReleasesOnlyTheWaitersThatLackWhatItBorr
 
 // A run whose resolver declines reuse of its result releases the callers of
 // other sessions that joined it at once, as it releases those of its own
-// session, and the cache counts them.
+// session, and the cache counts them. So does a run that stands for the calls its
+// resolver makes, as soon as one of them has declined reuse.
 func TestCacheCrossSessionRunThatDeclinesReuseReleasesItsForeignWaiters(t *testing.T) {
 	t.Parallel()
 
-	f := newCacheTestShare(t, "xdecline")
-	aReq, bReq := f.request("a"), f.request("b")
-	first, second := newCacheTestGate(t), newCacheTestGate(t)
-	produce := func(ctx context.Context) (AnyResult, error) {
-		f.callbacks.Add(1)
-		first.once.Do(func() { close(first.started) })
-		<-first.proceed
-		DeclineReuse(ctx)
-		second.once.Do(func() { close(second.started) })
-		<-second.proceed
-		return f.value(aReq, 1), nil
+	for _, how := range []string{"DeclineReuse", "a call that declined reuse"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+
+			f := newCacheTestShare(t, "xdecline")
+			aReq, bReq := f.request("a"), f.request("b")
+			first, second := newCacheTestGate(t), newCacheTestGate(t)
+			produce := func(ctx context.Context) (AnyResult, error) {
+				f.callbacks.Add(1)
+				first.once.Do(func() { close(first.started) })
+				<-first.proceed
+				if how == "DeclineReuse" {
+					DeclineReuse(ctx)
+				} else {
+					StandForCalls(ctx)
+					frame := cacheTestIntCall("xdecline-asks")
+					if _, err := f.cache.GetOrInitCall(ctx, "a", noopTypeResolver{}, &CallRequest{ResultCall: frame}, func(ctx context.Context) (AnyResult, error) {
+						DeclineReuse(ctx)
+						return cacheTestIntResult(frame, 1), nil
+					}); err != nil {
+						return nil, err
+					}
+				}
+				second.once.Do(func() { close(second.started) })
+				<-second.proceed
+				return f.value(aReq, 1), nil
+			}
+			aDone := f.call(f.ctx("a"), "a", aReq, produce)
+			first.awaitStarted(t)
+			bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
+			f.awaitForeign("a", 1)
+			first.release()
+			second.awaitStarted(t)
+
+			b := f.receive(bDone, "the waiter released while the run goes on")
+			assert.NilError(t, b.err)
+			assert.Equal(t, 2, cacheTestShareInt(t, b.res), "the released waiter ran its call itself")
+			notDone(t, aDone, "the producer's call")
+			stats := f.cache.SharedCallStats()
+			assert.Equal(t, uint64(1), stats.Joins)
+			assert.Equal(t, uint64(1), stats.Releases[sharedReleaseReuseDeclined])
+			assert.Equal(t, 1, len(stats.Releases), "no other reason")
+
+			second.release()
+			assert.NilError(t, f.receive(aDone, "the producer's call").err)
+			assert.Equal(t, int32(2), f.callbacks.Load())
+			f.releaseSessions("a", "b")
+		})
 	}
-	aDone := f.call(f.ctx("a"), "a", aReq, produce)
-	first.awaitStarted(t)
-	bDone := f.call(f.ctx("b"), "b", bReq, f.immediate(bReq, 2))
-	f.awaitForeign("a", 1)
-	first.release()
-	second.awaitStarted(t)
-
-	b := f.receive(bDone, "the waiter released while the run goes on")
-	assert.NilError(t, b.err)
-	assert.Equal(t, 2, cacheTestShareInt(t, b.res), "the released waiter ran its call itself")
-	notDone(t, aDone, "the producer's call")
-	stats := f.cache.SharedCallStats()
-	assert.Equal(t, uint64(1), stats.Joins)
-	assert.Equal(t, uint64(1), stats.Releases[sharedReleaseReuseDeclined])
-	assert.Equal(t, 1, len(stats.Releases), "no other reason")
-
-	second.release()
-	assert.NilError(t, f.receive(aDone, "the producer's call").err)
-	assert.Equal(t, int32(2), f.callbacks.Load())
-	f.releaseSessions("a", "b")
 }
 
 // A waiter that the run excluded before it decides gets no decision, whichever

@@ -172,8 +172,7 @@ func (c *Cache) readPrefixHeld(ctx context.Context, base digest.Digest, plan *Re
 // wait graph.
 func stripReadPlanScopes(ctx context.Context) context.Context {
 	ctx = withReadState(ctx, readState{})
-	ctx = context.WithValue(ctx, persistDeclineKey{}, (*persistDecline)(nil))
-	ctx = context.WithValue(ctx, expiryLimitKey{}, (*expiryLimit)(nil))
+	ctx = withRunFacts(ctx, nil)
 	return context.WithValue(ctx, borrowedResultsKey{}, (*borrowedResults)(nil))
 }
 

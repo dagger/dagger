@@ -22,7 +22,7 @@ import (
 // with a ReadCollector in the context of its function. The collector sees
 // each call the function makes directly: those made under the function's own
 // context, and not those a cached call makes for its own result, which
-// stands for them (as CallScopes does). When each of these calls returns,
+// stands for them (as StandForCalls does). When each of these calls returns,
 // whether the cache answered it, it joined a call that was running, or it ran
 // (the exit of GetOrInitCall), the collector keeps what a later call of the
 // function at another commit needs of it.
@@ -245,10 +245,13 @@ func WithoutReadState(ctx context.Context) context.Context {
 }
 
 // readMarks are what the work of a call read of the commit its caller runs
-// at that no step of a plan expresses. They are set atomically, by work that
-// may hold the graph lock for reading.
+// at that no step of a plan expresses, and how long what it read is good for.
+// They are set atomically, by work that may hold the graph lock for reading.
 type readMarks struct {
 	bits atomic.Uint32
+	// expiresAt is the earliest expiry of what the work read, as a Unix time,
+	// or 0 for none (ExpireBy).
+	expiresAt atomic.Int64
 	// noted is the answer the resolver of a ClientEffect call reported
 	// (NoteReadAnswer).
 	noted atomic.Pointer[string]
@@ -294,6 +297,17 @@ func (m *readMarks) add(bits uint32) {
 		return
 	}
 	m.bits.Or(bits)
+}
+
+// expireBy lowers the marks' expiry to the Unix time at. Zero sets no limit.
+func (m *readMarks) expireBy(at int64) {
+	for {
+		cur := m.expiresAt.Load()
+		next := mergeSharedResultExpiryUnix(cur, at)
+		if next == cur || m.expiresAt.CompareAndSwap(cur, next) {
+			return
+		}
+	}
 }
 
 // noteAnswer keeps the answer a resolver reported. An empty answer is none.
@@ -452,18 +466,17 @@ func uncachedReadContext(ctx context.Context, req *CallRequest, cr *callReads) c
 // cachedReadContext is ctx for the work of a cached call, which is no
 // function's reads: the calls it makes are not recorded. A call keyed to its
 // session is made again in every session, so a later one cannot tell from its
-// key what it read: its marks are noted and kept on its result
-// (sharedResult.atomicBits), and returned. Any other call's key must already
-// name whatever it reads of the commit, so no mark counts.
-func cachedReadContext(ctx context.Context, req *CallRequest) (context.Context, *readMarks) {
+// key what it read: its marks are noted on the facts of its run and kept on its
+// result (sharedResult.atomicBits). Any other call's key must already name
+// whatever it reads of the commit, so no mark counts.
+func cachedReadContext(ctx context.Context, req *CallRequest, run *runFacts) context.Context {
 	if req.ResultCall.SessionBound() {
-		m := &readMarks{}
-		return withReadState(ctx, readState{marks: m}), m
+		return withReadState(ctx, readState{marks: &run.marks})
 	}
 	if st := readStateFrom(ctx); st.collector != nil || st.marks != nil {
-		return withReadState(ctx, readState{}), nil
+		return withReadState(ctx, readState{})
 	}
-	return ctx, nil
+	return ctx
 }
 
 // passMarksUp is what a call made inside the resolver of a call keyed to its
@@ -2139,7 +2152,7 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 	if oc.res == nil {
 		return
 	}
-	if marks := oc.resolverMarks.load(); marks != 0 {
+	if marks := oc.facts.marks.load(); marks != 0 {
 		c.lockGraphFor(ctx, workPublication)
 		oc.res.atomicBits.Or(marks & entryReadMarksMask)
 		c.egraphMu.Unlock()
@@ -2159,7 +2172,7 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedAdopted}
 	case oc.readServed != nil:
 		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
-	case oc.persistDecline.isReuseDeclined():
+	case oc.facts.alone.Load():
 		// A record answers a call at another commit with its target, a result
 		// that no call may reuse when the function declined reuse of it. The
 		// mark is the call's, and not the target's: a result the cache already

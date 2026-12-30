@@ -415,16 +415,17 @@ waiter's session. It then releases that waiter at once, in the same way: the
 waiter makes the call itself, and the release counts under the reason below.
 
 - `session_bound`: the call is bound to its producer's session. The resolver says
-  so (`BindToSession`), or reads a call keyed to the session, as module loading
-  and a collection listing do (`CallScopes`). The run releases every foreign
-  waiter and leaves the shared indexes, so no other session joins it. Callers of
-  its own session still do.
+  so (`BindToSession`), or it stands for the calls it makes, as module loading
+  and a collection listing do (`StandForCalls`), and makes one that is keyed to
+  the session. The run releases every foreign waiter and leaves the shared
+  indexes, so no other session joins it. Callers of its own session still do.
 - `borrowed`: the resolver borrowed session resources (`RequireSessionResourcesOf`,
   which a module function calls as its work records what it borrowed, not only
   at its end) that the waiter's session lacks. A waiter whose session holds
   them keeps waiting.
-- `reuse_declined`: the resolver declined reuse of its result (`DeclineReuse`).
-  Callers of the producer's session are released too, as they always were.
+- `reuse_declined`: the resolver declined reuse of its result (`DeclineReuse`),
+  or it stands for the calls it makes, and one of them did. Callers of the
+  producer's session are released too, as they always were.
 
 The run excludes a waiter only until it begins to decide for it at its end: a
 waiter excluded before that gets no decision. The decision, once begun, is the

@@ -2727,10 +2727,8 @@ func TestTheStepsOfAPlanAreMadeWithoutTheScopesOfTheCall(t *testing.T) {
 	var made, scoped atomic.Int32
 	w.stepContext = func(ctx context.Context) {
 		made.Add(1)
-		d, _ := ctx.Value(persistDeclineKey{}).(*persistDecline)
-		e, _ := ctx.Value(expiryLimitKey{}).(*expiryLimit)
 		b, _ := ctx.Value(borrowedResultsKey{}).(*borrowedResults)
-		if d != nil || e != nil || b != nil || CurrentReadCollector(ctx) != nil {
+		if runFactsFrom(ctx) != nil || b != nil || CurrentReadCollector(ctx) != nil {
 			scoped.Add(1)
 		}
 	}

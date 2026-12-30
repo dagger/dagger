@@ -6,7 +6,6 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
-	"github.com/dagger/dagger/engine/slog"
 )
 
 // keptFromContent keeps a planning field's results past their session when
@@ -45,32 +44,4 @@ func artifactsFromContent(_ context.Context, a dagql.ObjectResult[*core.Artifact
 		}
 	}
 	return len(a.Self().Entries) > 0
-}
-
-// keptExpansion runs a resolver of a keptFromContent field that evaluates
-// the selection's collections to list their items. Its result stands for
-// those evaluations, so it is kept only as long as each of them would give
-// the same result: only for its own session when one is cached per call,
-// session or client, not past the earliest expiry of their results, and not
-// at all when one of them declined reuse of its result (dagql.DeclineReuse).
-// Another session, even one open at the same time, lists the items its own
-// evaluations return.
-func keptExpansion[R any](ctx context.Context, resolve func(context.Context) (R, error)) (R, error) {
-	scoped, scopes := dagql.WithCallScopes(ctx)
-	result, err := resolve(scoped)
-	if scopes.ReuseDeclined() {
-		// A listing over a result that declined reuse isn't reused either,
-		// and a failed one still stands for that call: the caller that
-		// catches its error must know.
-		dagql.DeclineReuse(ctx)
-	}
-	if err != nil {
-		return result, err
-	}
-	if bound := scopes.SessionBound(); bound != "" {
-		slog.Debug("listing bound to its session", "boundBy", bound)
-		dagql.BindToSession(ctx)
-	}
-	dagql.ExpireBy(ctx, scopes.ExpiresAtUnix())
-	return result, nil
 }

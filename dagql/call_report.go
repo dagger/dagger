@@ -45,9 +45,8 @@ func callReportFrom(ctx context.Context) *CallReport {
 	return report
 }
 
-// withoutCallReport returns ctx without the report in it, as withoutCallScopes
-// does for the scopes: the report is the invocation's own, and no call made
-// under its context writes it. The shared work of a call takes its context from
+// withoutCallReport returns ctx without the report in it: the report is the
+// invocation's own, and no call made under its context writes it. The shared work of a call takes its context from
 // the caller that started it, and it goes on for a caller that joined after the
 // first has returned, so a report that stayed in the context would be written
 // by calls that the caller that owns it no longer waits for.

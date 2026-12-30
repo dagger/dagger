@@ -406,7 +406,12 @@ func (*artifactsSchema) matrixCount(ctx context.Context, matrix *core.ArtifactMa
 }
 
 func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ struct{}) (core.ArtifactItems, error) {
-	items, err := keptExpansion(ctx, parent.Items)
+	// Items evaluates the selection's collections to list what they hold, so
+	// the list is kept only as long as each of those evaluations would give the
+	// same result: another session, even one open at the same time, lists the
+	// items its own evaluations return.
+	dagql.StandForCalls(ctx)
+	items, err := parent.Items(ctx)
 	return core.ArtifactItems{Array: items}, err
 }
 

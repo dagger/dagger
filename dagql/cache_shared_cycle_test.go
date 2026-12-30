@@ -491,8 +491,8 @@ func newWaitGraphTest(t *testing.T) *waitGraphTest {
 // run is a run that the session started. Its resolver can decline reuse
 // (decline), which releases the callers that joined it as the run's own does.
 func (g *waitGraphTest) run(session string) *ongoingCall {
-	oc := &ongoingCall{producerSession: session, reuseDeclinedCh: make(chan struct{}), persistDecline: &persistDecline{}}
-	oc.persistDecline.raise = func() { g.cache.releaseJoinersOfDeclinedReuse(oc) }
+	oc := &ongoingCall{producerSession: session, reuseDeclinedCh: make(chan struct{})}
+	oc.facts.releaseAll = func() { g.cache.releaseJoinersOfDeclinedReuse(oc) }
 	return oc
 }
 
@@ -515,7 +515,7 @@ func (g *waitGraphTest) join(waiter waitNode, target *ongoingCall, session strin
 // decline is the resolver of the run declining reuse, as it does outside
 // callsMu.
 func (g *waitGraphTest) decline(run *ongoingCall) {
-	DeclineReuse(context.WithValue(context.Background(), persistDeclineKey{}, run.persistDecline))
+	DeclineReuse(withRunFacts(context.Background(), &run.facts))
 }
 
 // waitsOn is how many nodes the work of from waits on, as the graph records it.

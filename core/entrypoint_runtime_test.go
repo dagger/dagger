@@ -72,14 +72,15 @@ func TestEntrypointRuntimeEvalIsTheWorkOfItsResolver(t *testing.T) {
 					return res, err
 				}),
 			}.Install(srv)
-			scoped, scopes := dagql.WithCallScopes(ctx)
+			report := dagql.NewCallReport()
 			var res dagql.ObjectResult[*Agent]
-			require.NoError(t, srv.Select(scoped, srv.Root(), &res, dagql.Selector{Field: "function"}))
-			require.Equal(t, tc.declines, scopes.ReuseDeclined(), "the function's result")
+			require.NoError(t, srv.Select(dagql.ContextWithCallReport(ctx, report), srv.Root(), &res, dagql.Selector{Field: "function"}))
+			require.Equal(t, tc.declines, report.ReuseDeclined(), "the function's result")
 
-			scoped, scopes = dagql.WithCallScopes(ctx)
-			require.NoError(t, srv.Select(context.WithValue(scoped, entrypointRuntimeCallKey{}, function), srv.Root(), &res, dagql.Selector{Field: "runtime"}))
-			require.Equal(t, tc.declines, scopes.ReuseDeclined(), "the runtime")
+			report = dagql.NewCallReport()
+			runtimeCtx := dagql.ContextWithCallReport(context.WithValue(ctx, entrypointRuntimeCallKey{}, function), report)
+			require.NoError(t, srv.Select(runtimeCtx, srv.Root(), &res, dagql.Selector{Field: "runtime"}))
+			require.Equal(t, tc.declines, report.ReuseDeclined(), "the runtime")
 			if tc.declines {
 				require.Equal(t, 2, runtimeRuns)
 			} else {

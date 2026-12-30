@@ -86,17 +86,15 @@ func (s *artifactsSchema) changes(ctx context.Context, parent dagql.ObjectResult
 	// A comparison stands for evaluations that ran module code for this session,
 	// and a later one can read more: no other session is served it.
 	dagql.BindToSession(ctx)
-	return keptExpansion(ctx, func(ctx context.Context) (*core.ArtifactChanges, error) {
-		srv, err := core.CurrentDagqlServer(ctx)
-		if err != nil {
-			return nil, err
-		}
-		from, err := args.From.Load(ctx, srv)
-		if err != nil {
-			return nil, fmt.Errorf("load the baseline selection: %w", err)
-		}
-		return compareArtifacts(ctx, srv, from, parent)
-	})
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	from, err := args.From.Load(ctx, srv)
+	if err != nil {
+		return nil, fmt.Errorf("load the baseline selection: %w", err)
+	}
+	return compareArtifacts(ctx, srv, from, parent)
 }
 
 // The two sides of a comparison, as indices.
