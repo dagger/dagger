@@ -71,6 +71,8 @@ These `ignore` lists show how the order of patterns matters:
 - `"**", "!foo"` leaves out everything except `foo`, while `"!foo"` alone has no effect, since nothing is left out yet.
 - `"**", "!**"` keeps everything, but `"!**", "**"` leaves out everything.
 
+A Dockerfile build is the exception: `dockerBuild` reads `.dockerignore` and `COPY --exclude` patterns as `docker build` does, which differs for some lists that use `!`. For example, with `"**/.env", "!config"`, `exclude` keeps `config/.env`, because `!config` matches its parent directory and comes last, while a Dockerfile build leaves it out.
+
 <Tabs groupId="language" queryString="sdk">
 <TabItem value="go" label="Go">
 
