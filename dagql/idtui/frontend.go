@@ -969,7 +969,12 @@ func (r *renderer) renderLiteral(out TermOutput, lit *callpbv1.Literal) {
 	case *callpbv1.Literal_Float:
 		fmt.Fprint(out, out.String(fmt.Sprintf("%f", val.Float)).Foreground(termenv.ANSIRed))
 	case *callpbv1.Literal_String_:
-		fmt.Fprint(out, out.String(fmt.Sprintf("%q", val.String_)).Foreground(termenv.ANSIYellow))
+		s := val.String_
+		if len(s) > 256 {
+			fmt.Fprint(out, out.String(fmt.Sprintf("<%d bytes>", len(s))).Foreground(termenv.ANSIYellow))
+		} else {
+			fmt.Fprint(out, out.String(fmt.Sprintf("%q", s)).Foreground(termenv.ANSIYellow))
+		}
 	case *callpbv1.Literal_Bytes:
 		fmt.Fprint(out, out.String(call.DisplayBytes(val.Bytes)).Foreground(termenv.ANSIYellow))
 	case *callpbv1.Literal_DigestedString:
