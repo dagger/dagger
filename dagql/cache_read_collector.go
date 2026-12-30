@@ -1573,6 +1573,8 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	again := module || effect || observes || (meta.AmbientHandle && cr.told&^(readBinding|readLock) == 0) ||
 		(direct && meta.ReadsOwner && takesTainted)
 	kept := readsCommit || derives
+	// A handle goes to the steps that take it, and the plan doesn't compare it.
+	handle := readsCommit && hasEntry && (meta.PassthroughHandle || meta.AmbientHandle)
 	takesHandedOn := req.takes(rc.refHandedOnLocked)
 	var (
 		step  ReadStep
@@ -1593,7 +1595,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// call it answers in its session reads it too.
 		reads = reads.and(c.readMarksOf(ctx, shared))
 	}
-	if direct && meta.readsCovered(readsCommit) && (static || !meta.StaticImplementationField) {
+	if direct && meta.readsCovered(readsCommit && !handle) && (static || !meta.StaticImplementationField) {
 		reads = reads.without(readMarkAmbientRevision)
 	}
 	// The step makes the read again, and with it what the lock pins there: a lookup
@@ -1708,7 +1710,6 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	stepKey := key.DigestAndClose()
 
-	handle := !derives && hasEntry && (req.ReadMetadata.PassthroughHandle || req.ReadMetadata.AmbientHandle)
 	var answer string
 	switch {
 	case effect:

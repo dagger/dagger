@@ -304,6 +304,10 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		functionOf("versionSeen", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			return selInt(context.WithValue(ctx, activeCommit{}, self.Self().Value), remote, Selector{Field: "headSeen"})
 		}),
+		functionOf("seesRepo", func(ctx context.Context, _ ObjectResult[*cacheTestObject]) (int, error) {
+			var repo ObjectResult[*cacheTestObject]
+			return 5, w.srv.Select(ctx, w.srv.Root(), &repo, remote, Selector{Field: "repoSeen"})
+		}),
 		// has what that one found
 		functionOf("nextVersionSeen", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			var n Int
@@ -418,6 +422,11 @@ func (w *remoteWorld) installReads() {
 			}
 			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load())*10 + w.file(commit, "seen") })
 		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// the same as a handle, which no plan compares
+		NodeFunc("repoSeen", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
+			MarkAmbientRevision(ctx)
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1})
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable().PassthroughHandle(),
 		// the files at the head, which its hook reads and names the result by
 		NodeFuncWithDynamicInputs("tree", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (ObjectResult[*cacheTestObject], error) {
 			w.trees.Add(1)
@@ -740,6 +749,23 @@ func TestAReadThatIsMadeAgainReadsTheCommitItIsMadeAgainFor(t *testing.T) {
 	require.Equal(t, next, again)
 	require.True(t, res.HitCache())
 	require.EqualValues(t, 3, w.fns.Load())
+}
+
+// Where the read returns a handle, the plan doesn't compare what it made of the commit. So
+// the function that made it has no record.
+func TestAHandleThatIsMadeOfTheCommitItIsReadAtLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	for i := range 2 {
+		w.evidence = NewCacheDecision()
+		got, res := w.valueIn(w.session(strconv.Itoa(i), false), 1, "seesRepo", "t")
+		require.Equal(t, (i+1)*1000+5, got)
+		require.False(t, res.HitCache())
+		require.Equal(t, ReadUnrecordedAmbientRevision, w.evidence.ReadUnrecorded)
+		require.Equal(t, "CacheTestObject.repoSeen", w.evidence.ReadUnrecordedCall)
+		require.False(t, w.evidence.ReuseRecorded)
+	}
+	require.Zero(t, w.clientsOpened.Load())
 }
 
 // A call that is answered by what the same call read in an earlier session has the entry
