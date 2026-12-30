@@ -85,6 +85,10 @@ func readVerifyMissFor(req *CallRequest) error {
 // commit read, and got. The call is indexed as that record, so a call at a
 // third commit finds it too.
 type readServed struct {
+	// val is what the call is given, and copied whether that is a value of the
+	// call's own, made from the target's, and not the target.
+	val     AnyResult
+	copied  bool
 	plan    *ReadPlan
 	answers []string
 	// ret is how the call's value was made, which the call is indexed with.
@@ -206,17 +210,20 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 			planCtx = rc.call.Context(ctx)
 		}
 		oc.readPlansChecked++
-		answers, results, ok := c.replayReadPlan(planCtx, sessionID, rc, slot.plan, &oc.readStepsChecked, &oc.readStepsByManifest)
+		// Only the plan that answers the call says what the call read of the world.
+		var world runFacts
+		answers, results, ok := c.replayReadPlan(planCtx, sessionID, rc, slot.plan, &world, &oc.readStepsChecked, &oc.readStepsByManifest)
 		if !ok {
 			continue
 		}
-		val, ret, origin, ok := c.claimReadTerm(planCtx, oc, sessionID, resolver, rc, slot, answers, results)
+		served, ok := c.claimReadTerm(planCtx, oc, sessionID, resolver, rc, slot, answers, results)
 		if !ok {
 			continue
 		}
+		oc.facts.observe(world.worldReads())
 		oc.readHit = true
-		oc.readServed = &readServed{plan: slot.plan, answers: answers, ret: ret, origin: origin}
-		return val, true
+		oc.readServed = served
+		return served.val, true
 	}
 	return nil, false
 }
@@ -233,8 +240,9 @@ func (c *Cache) serveFromReads(oc *ongoingCall, sessionID string, resolver TypeR
 // hits or runs (indexWaitResultInEgraphLocked). The step has no result, which
 // nothing needs: a record that names it as a place of what the function
 // returned is not served (replayReadRef). stepsChecked counts the steps made,
-// and byManifest those of them that a manifest digest answered.
-func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCollector, plan *ReadPlan, stepsChecked, byManifest *int) ([]string, []AnyResult, bool) {
+// and byManifest those of them that a manifest digest answered. What the steps read
+// of the world is noted on world.
+func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCollector, plan *ReadPlan, world *runFacts, stepsChecked, byManifest *int) ([]string, []AnyResult, bool) {
 	if !c.readPrefixHeld(ctx, rc.base, plan, rc.nonRev, nil) {
 		return nil, nil, false
 	}
@@ -250,12 +258,12 @@ func (c *Cache) replayReadPlan(ctx context.Context, sessionID string, rc *ReadCo
 		// no answer for the call. A field that says it reads the commit
 		// through its own step (readsCovered) leaves no such mark.
 		marks := &readMarks{}
-		stepCtx := withReadState(ctx, readState{marks: marks, replaying: true})
+		stepCtx := withReadState(ctx, readState{marks: marks, replaying: true, world: worldNotes{run: world}})
 		*stepsChecked++
 		if step.Kind == ReadStepWorkspaceLock {
 			// The lock the client is served at this commit is the answer, which
 			// the plan compares as it does the answer of any read.
-			answer, err := c.replayWorkspaceLock(stepCtx, rc.call)
+			answer, err := c.replayWorkspaceLock(WithoutWorldReads(stepCtx), rc.call)
 			if err != nil {
 				slog.Debug("a read plan is not made again", "field", rc.field, "step", i, "err", err)
 				return nil, nil, false
@@ -391,9 +399,10 @@ func (c *Cache) replayReadStep(ctx context.Context, sessionID string, call *Read
 		// as the call of it that was recorded left none (recordRead covers
 		// the same fields). What it reads that no declaration covers, as the
 		// host's workspace is, is a mark of the plan's step all the same.
-		caller := readStateFrom(ctx).marks
-		covered := &readMarks{}
-		ctx = withReadState(ctx, readState{marks: covered, replaying: true})
+		st := readStateFrom(ctx)
+		caller, covered := st.marks, &readMarks{}
+		st.marks = covered
+		ctx = withReadState(ctx, st)
 		res, err := object.Select(ctx, srv, sel)
 		caller.add(covered.load() &^ readMarkAmbientRevision)
 		var noted string
@@ -549,15 +558,15 @@ func (c *Cache) cachedLiteral(ctx context.Context, sessionID string, lit *Result
 }
 
 // claimReadTerm gives the call the target of a term of the plan that has the
-// answers, if there is one it can be given, and returns what the call's
-// callback returns for it: the target itself for an object or any value made
+// answers, if there is one it can be given, with what the call's callback
+// returns for it: the target itself for an object or any value made
 // of results, which a call at another commit is given as it is, and a copy of
 // the value that is the call's own for a scalar or a list of scalars, so that
 // it keeps nothing of the call it was made by, and no value for a null. Terms
 // are tried the newest first, and a target that fails to be given leaves the
 // next. The call's session owns the target before the graph lock is let go, as
 // it does for a hit, and the call takes the target's expiry as its own.
-func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string, results []AnyResult) (AnyResult, ReadReturn, hitOrigin, bool) {
+func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, answers []string, results []AnyResult) (*readServed, bool) {
 	hold := c.lookupReadLockGraph(ctx)
 	terms := c.readTermsForDigestsLocked(rc.base, slot.plan.Digest, rc.nonRev, answers)
 	// the target indexed last is the one the cache has had the longest use of
@@ -576,20 +585,20 @@ func (c *Cache) claimReadTerm(ctx context.Context, oc *ongoingCall, sessionID st
 		if ctx.Err() != nil {
 			break
 		}
-		if val, origin, ok := c.claimReadTarget(ctx, oc, sessionID, resolver, rc, slot, claim.target, claim.rebuild, results); ok {
-			var ret ReadReturn
+		if served, ok := c.claimReadTarget(ctx, oc, sessionID, resolver, rc, slot, claim.target, claim.rebuild, results); ok {
+			served.plan, served.answers = slot.plan, answers
 			if claim.rebuild != nil {
-				ret = *claim.rebuild
+				served.ret = *claim.rebuild
 			}
-			return val, ret, origin, true
+			return served, true
 		}
 	}
-	return nil, ReadReturn{}, hitOrigin{}, false
+	return nil, false
 }
 
 // claimReadTarget gives the call the target of a term, as claimReadTerm does,
 // if it can.
-func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, id sharedResultID, rebuild *ReadReturn, results []AnyResult) (AnyResult, hitOrigin, bool) {
+func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID string, resolver TypeResolver, rc *ReadCollector, slot *readPlanSlot, id sharedResultID, rebuild *ReadReturn, results []AnyResult) (*readServed, bool) {
 	hold := c.lookupReadLockGraph(ctx)
 	now := time.Now()
 	// what a lookup passes by is not an answer: not an entry the session may
@@ -597,13 +606,13 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 	candidate := c.servableCandidateLocked(id, c.clockNow().Unix(), nil)
 	if candidate == nil || !c.sessionSatisfiesResourceRequirementsLocked(sessionID, candidate) || !c.servableLocked(candidate) {
 		hold.Unlock()
-		return nil, hitOrigin{}, false
+		return nil, false
 	}
 	target, _, requiredGenAtSelection, err := c.claimLookupHitLocked(ctx, sessionID, Result[Typed]{shared: candidate, hitCache: true})
 	if err != nil {
 		hold.Unlock()
 		slog.Debug("a read term's target is not claimed", "field", rc.field, "err", err)
-		return nil, hitOrigin{}, false
+		return nil, false
 	}
 	expiresAtUnix, persistDeclined, origin := target.expiresAtUnix, target.persistDeclined, hitOriginOf(target)
 	hold.Unlock()
@@ -614,10 +623,10 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 			c.takeBackRefused(ctx, target, err)
 		}
 		slog.Debug("a read term's target is not loaded", "field", rc.field, "err", err)
-		return nil, hitOrigin{}, false
+		return nil, false
 	}
 	if !c.sessionStillSatisfiesResourceRequirements(ctx, sessionID, target, requiredGenAtSelection) {
-		return nil, hitOrigin{}, false
+		return nil, false
 	}
 	var (
 		val    AnyResult
@@ -640,7 +649,7 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 	}
 	if err != nil {
 		slog.Debug("a read term's target is not given", "field", rc.field, "err", err)
-		return nil, hitOrigin{}, false
+		return nil, false
 	}
 	// The call is as old as the oldest of what it was answered by.
 	ExpireBy(oc.sharedWorkCtx, expiresAtUnix)
@@ -650,7 +659,7 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 		// of the session's resources, and whether it declined to persist.
 		if err := RequireSessionResourcesOf(oc.sharedWorkCtx, loaded); err != nil {
 			slog.Debug("a read term's target is not given", "field", rc.field, "err", err)
-			return nil, hitOrigin{}, false
+			return nil, false
 		}
 		if persistDeclined {
 			DeclinePersistence(oc.sharedWorkCtx)
@@ -658,7 +667,7 @@ func (c *Cache) claimReadTarget(ctx context.Context, oc *ongoingCall, sessionID 
 	}
 	touchSharedResultLastUsed(target, now.UnixNano())
 	slot.touch(now.UnixNano())
-	return val, origin, true
+	return &readServed{val: val, copied: copied, origin: origin}, true
 }
 
 // readServedValue is what a call is given for target, whose value is loaded,

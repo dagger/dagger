@@ -79,6 +79,8 @@ type serveWorld struct {
 	// asks is how many times the call that declines reuse of its result, made
 	// by the field asksPlain, ran.
 	asks atomic.Int32
+	// branch is where the branch is that the field branch reads.
+	branch atomic.Int32
 
 	// locks is the workspace lock each commit holds, and pinsAt what that lock
 	// pins for the names a function looks up.
@@ -516,7 +518,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		return NewInt(w.pinsAt[commit][args.Tag]), nil
-	}).WithInput(PerSessionInput)
+	}).WithInput(PerSessionInput).World(WorldInherited)
 
 	pinnedFn := func(name string) Field[*cacheTestObject] {
 		return module(name, NodeFunc(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
@@ -573,7 +575,11 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 	}).Install(w.srv)
 	// Every run of these gives another answer, so neither follows from its
 	// inputs.
-	Fields[cacheTestQuery]{asksPlain, viaSession}.Install(w.srv)
+	// branch reads where a branch is, which the test moves, once a session.
+	branch := NodeFunc("branch", func(context.Context, ObjectResult[cacheTestQuery], tagged) (Int, error) {
+		return NewInt(int(w.branch.Load())), nil
+	}).WithInput(PerSessionInput).World(WorldExternal)
+	Fields[cacheTestQuery]{asksPlain, viaSession, branch}.Install(w.srv)
 
 	sub := NodeFunc("sub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ pathed) (Result[*cacheTestObject], error) {
 		w.hold("sub")
@@ -1042,6 +1048,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		// that does, and returns what it was answered
 		module("overAsksPlain", overAsks("overAsksPlain", "asksPlain")),
 		module("overViaSession", overAsks("overViaSession", "viaSession")),
+		module("overBranch", overAsks("overBranch", "branch")),
 		// a function that declines to persist what it returns, which is the entry
 		// of another call, and expires nothing: a function that read a secret
 		// through its owner's host and returned a build that the cache holds

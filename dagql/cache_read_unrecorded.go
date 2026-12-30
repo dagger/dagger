@@ -95,6 +95,9 @@ const (
 	// with such a result: not by the call's own recipe, and not by a record of
 	// what the function read, whose value can come from it.
 	ReadUnrecordedReuseDeclined = "reuse_declined"
+	// ReadUnrecordedWorldRead: the function read something outside the engine, or
+	// the workspace it was given, that no call of its plan reads again.
+	ReadUnrecordedWorldRead = "world_read"
 	// ReadUnrecordedPlanUnmakeable: what the function read cannot be made a
 	// plan.
 	ReadUnrecordedPlanUnmakeable = "plan_unmakeable"

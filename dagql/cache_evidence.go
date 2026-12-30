@@ -31,6 +31,7 @@ const (
 	CacheHitRouteDigest     CacheHitRoute = telemetryattrs.CacheHitRouteDigest
 	CacheHitRouteStructural CacheHitRoute = telemetryattrs.CacheHitRouteStructural
 	CacheHitRouteReadRecord CacheHitRoute = telemetryattrs.CacheHitRouteReadRecord
+	CacheHitRouteScope      CacheHitRoute = telemetryattrs.CacheHitRouteScope
 )
 
 // CacheDecision is the per-invocation cache-evidence carrier: a plain record of

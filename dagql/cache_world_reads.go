@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/engine/slog"
 )
 
 // What a run reads of its world.
@@ -175,6 +177,11 @@ func (spec *FieldSpec) keyedPerCall(req *CallRequest) bool {
 // run's (WithoutReadState).
 type worldNotes struct {
 	run *runFacts
+	// call is set for the work of a call that a function makes itself, beside a run
+	// of its own: its planning, and its resolver when it is not cached. What that
+	// work reads is in the plan of the function if the call is a step of it, which
+	// is known when the call ends (GetOrInitCall), so it is kept there until then.
+	call *readMarks
 	// bound is whether the run gave the work its workspace, so that what the work
 	// reads of the binding is no read of the run's (WithWorkspaceBound).
 	bound bool
@@ -187,11 +194,15 @@ type worldNotes struct {
 	leftOut worldReads
 }
 
-// ofRun is what of the reads of the work are the run's. A run that leaves out what
-// its work reads said so of what the work returns. So a call that failed is noted as
-// if nothing was left out: the run can have come to its result for that. A read that
-// is made again with the run's own call is, failed or not.
+// ofRun is what of the reads of the work are the run's: none that the run gave the
+// work. A run that leaves out what its work reads said so of what the work returns.
+// So a call that failed is noted as if nothing was left out: the run can have come to
+// its result for that. A read that is made again with the run's own call is, failed or
+// not.
 func (n worldNotes) ofRun(reads worldReads, failed bool) worldReads {
+	if n.bound {
+		reads &^= readBinding
+	}
 	if n.spokenFor {
 		reads &= readStandsAlone
 	}
@@ -201,9 +212,10 @@ func (n worldNotes) ofRun(reads worldReads, failed bool) worldReads {
 	return reads &^ n.leftOut
 }
 
-// add notes what the work reads itself, or what a call that it made did, which then
-// failed or didn't.
-func (n worldNotes) add(reads worldReads, failed bool) {
+// observe notes on the run that the work under ctx reads what the reads say, or is
+// about to: by itself, or by a call of the field that by names, which then failed or
+// didn't.
+func (n worldNotes) observe(ctx context.Context, reads worldReads, failed bool, by string) {
 	if n.bound {
 		reads &^= readBinding
 	}
@@ -216,7 +228,9 @@ func (n worldNotes) add(reads worldReads, failed bool) {
 	if reads&readBinding != 0 {
 		n.run.bindingReads.Add(1)
 	}
-	n.run.observe(n.ofRun(reads, failed))
+	if first := n.run.observe(n.ofRun(reads, failed)); first != 0 {
+		slog.Debug("a run read its world", "caller", CallerRecipe(ctx), "by", by, "reads", first.String())
+	}
 }
 
 // count is how many reads of the world the run has made so far.
@@ -252,6 +266,29 @@ func (n worldReadCount) since(before worldReadCount) (reads worldReads) {
 func (spec *FieldSpec) setWorldReads(ctx context.Context, req *CallRequest) {
 	if req.ownWork = spec.OwnWork != nil && spec.OwnWork(ctx); !req.ownWork {
 		req.worldReads = spec.worldReads(req)
+	}
+}
+
+// markWorldRead notes what the work under ctx reads itself, and not by a call.
+func markWorldRead(ctx context.Context, reads worldReads) {
+	st := readStateFrom(ctx)
+	st.world.observe(ctx, reads, false, "")
+	st.unplanned(reads, false, "")
+}
+
+// unplanned notes that the work read what the reads say, and that no step of a plan
+// is a call that reads it again, unless the work is that of a step itself. The
+// function whose work it is has no record then: a plan would answer another call
+// without the read. call is the call that read it, if one did, and failed is whether
+// it did that.
+func (st readState) unplanned(reads worldReads, failed bool, call string) {
+	reads = st.world.ofRun(reads, failed) &^ readStandsAlone
+	switch {
+	case st.world.run == nil || reads == 0:
+	case st.world.call != nil:
+		st.world.call.world.Or(uint32(reads))
+	case st.collector != nil && !st.collector.timed:
+		st.collector.pin(ReadUnrecordedWorldRead, "a read of the world that no step makes again: "+reads.String(), call)
 	}
 }
 
@@ -358,19 +395,19 @@ func (s *sessionWorldReads) drop() {
 // It must be called with the context of the resolver that makes the read, and
 // does nothing for work that is no resolver's.
 func MarkExternalRead(ctx context.Context) {
-	readStateFrom(ctx).world.add(readExternal, false)
+	markWorldRead(ctx, readExternal)
 }
 
 // MarkUnverifiableRead is MarkExternalRead for a read that no later call can make
 // again to compare, as one that needs what only this caller has.
 func MarkUnverifiableRead(ctx context.Context) {
-	readStateFrom(ctx).world.add(readExternal|readUnverifiable, false)
+	markWorldRead(ctx, readExternal|readUnverifiable)
 }
 
 // MarkLiveRead is MarkExternalRead for a read whose caller asked for what is there
 // now, which no earlier answer stands in for, not even one of its session.
 func MarkLiveRead(ctx context.Context) {
-	readStateFrom(ctx).world.add(readExternal|readUnverifiable|readPerCall, false)
+	markWorldRead(ctx, readExternal|readUnverifiable|readPerCall)
 }
 
 // MarkBindingRead notes that the work under ctx read the workspace that the
@@ -378,7 +415,7 @@ func MarkLiveRead(ctx context.Context) {
 // is a read of the commit the caller runs at as well (MarkAmbientRevision).
 func MarkBindingRead(ctx context.Context) {
 	MarkAmbientRevision(ctx)
-	readStateFrom(ctx).world.add(readBinding, false)
+	markWorldRead(ctx, readBinding)
 }
 
 // WithWorkspaceBound is ctx for work that is given its workspace by the resolver

@@ -2283,6 +2283,9 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 
 	rerr = errors.Join(rerr, runOnReleaseFuncs(ctx, onReleases))
 	c.sessionLifecycle(plan.sessionID).worldReads.drop()
+	c.callsMu.Lock()
+	delete(c.scopedAnswers, plan.sessionID)
+	c.callsMu.Unlock()
 	for callKey := range plan.arbitraryCallKeys {
 		var onRelease OnReleaseFunc
 		c.callsMu.Lock()
@@ -3366,6 +3369,10 @@ type Cache struct {
 	// calls that are in progress, keyed by a combination of the call key and the concurrency key
 	// two calls with the same call+concurrency key will be "single-flighted" (only one will actually run)
 	ongoingCalls map[callConcurrencyKeys]*ongoingCall
+	// scopedAnswers are the results that each session keeps for the calls whose
+	// keys don't find them, by session and call key. Guarded by callsMu, and
+	// dropped with the session (cache_scoped_results.go).
+	scopedAnswers map[string]map[string][]scopedAnswer
 
 	// sharedRunsByKey and sharedRunsBySelf index the runs that take callers of
 	// other sessions (indexSharedRunLocked), by the key and by the self digest of
@@ -4792,6 +4799,12 @@ type ongoingCall struct {
 	producerResolver TypeResolver
 	// producerWorld is the world of the call that started the run (scope).
 	producerWorld string
+	// reads is what the resolver read of that world, and scoped whether the call's
+	// key leaves some of it out, so that the result is good only in the scope of
+	// the run (CallRequest.keptToScope). Both are set as the resolver returns, and
+	// read after that.
+	reads  worldReads
+	scoped bool
 	// ownScopeOnly is set under callsMu when the resolver first reads something
 	// of that world: the run takes callers of its own scope only from then on
 	// (keepRunToItsScope).
@@ -7952,7 +7965,7 @@ func (c *Cache) GetOrInitCall(
 	if req != nil {
 		// Noted before the call is made, so that the callers of other scopes that
 		// wait on the run that makes it are released at once.
-		reads.world.add(req.worldReads, false)
+		reads.world.observe(ctx, req.worldReads, false, readCallName(req))
 	}
 	// The call's row names the entries that took a run, of those no row has
 	// named yet, as it is written (CacheDecision.TakeRunAdoptions).
@@ -7967,9 +7980,10 @@ func (c *Cache) GetOrInitCall(
 	var cr callReads
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
 	if report != nil {
-		// So does every call of a tainted session (cache_mixed_run.go), so that
-		// the service keeps nothing of it.
-		report.reuseDeclined.Store(cr.reuseDeclined || c.sessionTainted(sessionID))
+		// So does every call of a tainted session (cache_mixed_run.go), and every one
+		// whose result is good only in its scope, so that the service keeps nothing
+		// of it.
+		report.reuseDeclined.Store(cr.reuseDeclined || cr.scoped || c.sessionTainted(sessionID))
 	}
 	var hit *CacheDecision
 	if callErr == nil {
@@ -7992,14 +8006,21 @@ func (c *Cache) GetOrInitCall(
 			res, callErr = nil, fmt.Errorf("get or init call: %w", err)
 		}
 	}
+	var world worldReads
 	if req != nil {
-		reads.world.add(cr.worldReadsOf(req, callErr != nil), callErr != nil)
+		world = cr.worldReadsOf(req, callErr != nil)
+		reads.world.observe(ctx, world, callErr != nil, readCallName(req))
+		world |= req.worldReads | cr.callMarks(req).worldReads()
 	}
+	planned := false
 	switch {
 	case reads.collector != nil:
-		c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, &cr)
+		planned = c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, &cr)
 	case reads.marks != nil:
 		c.passMarksUp(ctx, reads.marks, req, res, &cr)
+	}
+	if !planned {
+		reads.unplanned(world, callErr != nil, readCallName(req))
 	}
 	if callErr != nil {
 		return nil, callErr
@@ -8440,6 +8461,27 @@ func (c *Cache) getOrInitCallInner(
 				}
 			}
 		}
+		if oc == nil || oc.scope() != ownScope {
+			// What the scope has for the key already comes before a run of another
+			// one, which can end up being for that one alone.
+			if answer, ok := c.scopedAnswerLocked(ownScope, callKey); ok {
+				c.callsMu.Unlock()
+				res, hit, err := c.serveScopedAnswer(ctx, sessionID, resolver, req, answer, cr)
+				if err != nil {
+					return nil, err
+				}
+				if !hit {
+					c.dropScopedAnswer(ownScope, callKey, answer)
+					continue
+				}
+				if ev != nil {
+					ev.Outcome = CacheOutcomeHit
+				}
+				c.captureSessionLazySpanContext(ctx, sessionID, res)
+				c.captureSessionResultInstallSpan(ctx, sessionID, res)
+				return res, nil
+			}
+		}
 		if oc == nil && confirmed != nil {
 			// The run was checked with callsMu released: it joins only if it still
 			// takes joins.
@@ -8685,10 +8727,9 @@ func (c *Cache) runCall(
 	oc.err = err
 	oc.val = val
 	EndProfSpan(execSpan, &err)
-	if reads := oc.facts.worldReads() &^ readStandsAlone; reads != 0 && !oc.producerReq.SessionBound() {
-		// The call's key would answer it in every session, and says nothing of
-		// what it read.
-		slog.Debug("a call read what its key does not name", "field", readCallName(oc.producerReq), "recipe", recipe, "reads", reads.String(), "ttlSeconds", oc.ttlSeconds)
+	oc.reads = oc.facts.worldReads() &^ readStandsAlone
+	if oc.scoped = err == nil && oc.producerReq.keptToScope(oc.reads); oc.scoped {
+		slog.Debug("a call read what its key does not name", "field", readCallName(oc.producerReq), "recipe", recipe, "reads", oc.reads.String())
 	}
 
 	if err != nil {
@@ -8868,12 +8909,14 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	if c.testBeforePublicationLock != nil {
 		c.testBeforePublicationLock()
 	}
+	answers := c.claimScopedAnswer(context.WithoutCancel(oc.sharedWorkCtx), oc)
 	wcprof.Lock(pubCtx, &c.callsMu, callsMuIdent)
 	oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
 		oc.res != nil &&
 		oc.isPersistable.Load() &&
 		!oc.facts.noPersist.Load() &&
-		!oc.resDeclined
+		!oc.resDeclined &&
+		oc.findable()
 	if oc.needsPersistedEdge {
 		oc.pendingEdge = &pendingRetention{expiresAtUnix: oc.persistedEdgeExpiresAtUnix}
 	}
@@ -8884,6 +8927,9 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	// already, so it decides for none: a claim made for a waiter that is gone
 	// would take an entry for a session that discards the decision.
 	c.retireOngoingCallLocked(oc)
+	if answers {
+		c.keepScopedAnswerLocked(oc)
+	}
 	var foreign []*foreignWaiter
 	if oc.initCompletedResultErr == nil && !oc.facts.alone.Load() {
 		foreign = oc.otherSessionWaitersLocked()
@@ -9164,6 +9210,7 @@ func (c *Cache) wait(
 		// A call that failed or was published has its resolver's own report
 		// and what publication found.
 		if completed {
+			cr.scoped = oc.scoped
 			cr.overMixed = oc.overMixed || oc.borrowed.sawMixed()
 		}
 	}()
@@ -9612,6 +9659,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// One decision for the whole publication: whether the resolver declined
 	// reuse (DeclineReuse) is read once, so the stamp and the indexing agree.
 	reuseDeclined := oc.facts.alone.Load()
+	// Whether the call's key says nothing of the result: other calls with the key
+	// are not answered with it, or only those of the run's scope are, which find
+	// it elsewhere (scopedAnswer).
+	untaught := reuseDeclined || oc.scoped
 	var (
 		resultTermSelf   digest.Digest
 		resultTermInputs []digest.Digest
@@ -9740,6 +9791,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			}
 			oc.res.storeResultCall(stamped)
 			c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_declined_reuse_frame", frame, stamped)
+		} else if oc.scoped {
+			frame := cmp.Or(oc.res.loadResultCall(), req.ResultCall)
+			stamped := scopedResultFrame(frame)
+			oc.res.storeResultCall(stamped)
+			c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_scoped_frame", frame, stamped)
 		}
 	}
 	requestForIndex := req
@@ -10014,11 +10070,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// - if any writer provides TTL, we keep the earliest non-zero expiry.
 	// - 0 only remains when all writers are 0.
 	//
-	// A result the cache already held, returned by a call that declined reuse,
-	// is left as it is: it is shared with every call that reaches it, so the
-	// call neither lowers its expiry nor is taught to it. So is one returned
+	// A result the cache already held, returned by a call whose key says nothing
+	// of it, is left as it is: it is shared with every call that reaches it, so
+	// the call neither lowers its expiry nor is taught to it. So is one returned
 	// or adopted by a call that computed over a mixed run.
-	leftAsHeld := (reuseDeclined && resWasCacheBacked) || heldOverMixed
+	leftAsHeld := (untaught && resWasCacheBacked) || heldOverMixed
 	if !leftAsHeld {
 		c.noteSavedEntryLocked(oc.res.id)
 		oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
@@ -10034,11 +10090,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		indexErr error
 	)
 	if !leftAsHeld {
-		// A new result that declined reuse is indexed under its own recipe
-		// alone: the request's recipe and term, which another call at the same
-		// request would find it by, are left out (requestFrame nil).
+		// A new result that the call's key says nothing of is indexed under its
+		// own recipe alone: the request's recipe and term, which another call at
+		// the same request would find it by, are left out (requestFrame nil).
 		indexedRequest := requestForIndex.ResultCall
-		if reuseDeclined {
+		if untaught {
 			indexedRequest = nil
 		}
 		if !resWasCacheBacked {
@@ -10082,7 +10138,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if indexErr == nil && req.ResultCall.SessionBound() {
 		// In the hold that has the key find the result, so that every call it
 		// answers finds what was read as well.
-		c.sessionLifecycle(sessionID).worldReads.keep(requestDigest, oc.res, oc.facts.worldReads())
+		c.sessionLifecycle(sessionID).worldReads.keep(requestDigest, oc.res, oc.reads)
 	}
 	ofRun := !resWasCacheBacked && c.graph.Made(egraph.EntryID(oc.res.id)) != 0
 	// Indexing registers the fresh result and makes it lookup-visible, but

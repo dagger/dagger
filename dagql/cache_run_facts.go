@@ -79,14 +79,21 @@ func (f *runFacts) standAlone() {
 // observe notes what the resolver read of the world it runs in, which its call's
 // key does not name (executionScope). The callers of other scopes that joined the
 // run are released the first time, so a read is noted as it is made and not once
-// the resolver returns. It must not be called with the graph lock held.
-func (f *runFacts) observe(reads worldReads) {
+// the resolver returns. A run that uses a result which stands alone does too. It
+// must not be called with the graph lock held. It returns the kinds of read that are
+// the run's first.
+func (f *runFacts) observe(reads worldReads) (first worldReads) {
 	if reads == 0 {
-		return
+		return 0
 	}
-	if f.world.Or(uint32(reads)) == 0 && f.releaseScopes != nil {
+	if reads&readStandsAlone != 0 {
+		f.standAlone()
+	}
+	had := worldReads(f.world.Or(uint32(reads)))
+	if had == 0 && f.releaseScopes != nil {
 		f.releaseScopes()
 	}
+	return reads &^ had
 }
 
 // worldReads is what the resolver has read of its world so far.

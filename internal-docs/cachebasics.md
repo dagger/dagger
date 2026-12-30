@@ -485,9 +485,46 @@ the result is told the same. The entry doesn't keep it: calls of other keys can 
 the same entry, in this session and in others, that read nothing. A hit on any other
 result tells its caller nothing.
 
-Today the reads decide only who may join a run. The result is still found by the
-call's key alone, and the engine logs each run whose key does not name all it read
-(`a call read what its key does not name`).
+The reads decide who may join a run while it goes on (above), and which calls its
+result answers once it has ended (below).
+
+### A result that its call's key does not name
+
+The key of a call finds its result for every call that has the key, in every
+session. That is right only if the key names all that the run read. A run that read
+its world has a result for the scope it ran in (`dagql/cache_scoped_results.go`,
+`CallRequest.keptToScope`), so publication says nothing of the key to the result:
+
+- The session keeps the result under the key and the world of the run
+  (`Cache.scopedAnswers`), so a call made again in that scope is answered with it
+  (hit route `scope`). A call of another session, or of another world of the same
+  one, runs.
+- The entry is stored under a recipe of its own, with an input that no other run
+  has (`scopedResultFrame`), and is taught neither the call's key nor its term. It
+  keeps its content digest, so calls on two results with one content are still
+  answered with each other's. The remote cache is told that the call declined reuse.
+- No later session would find the entry by the key, so it gets a retention edge only
+  if the function left a record that finds it (`ongoingCall.findable`).
+
+What the run read decides which calls are kept to their scope:
+
+| The run read | Its result answers |
+|---|---|
+| nothing | every call with the key |
+| its world | the calls of its session and world |
+| something that has another answer for each call (`readPerCall`) | no other call |
+| a result that declined reuse (`readStandsAlone`) | no other call |
+
+A TTL is its author's word on how long the result stands, so all but the last row give
+way to it. The key of a call that is keyed to its session already answers it nowhere
+else, so such a call is kept to its scope only for reading the binding, which its key
+doesn't name, or something with another answer for each call. For the second, an
+explicit `+cache="session"` is its author's word that one answer is enough for the
+session.
+
+An example: `build` calls `git(url).branch("main").tree`, and `main` moves. The
+session that ran `build` keeps its result to the end, and a later session runs it
+again. If the tree is the same there, what is built on it is not built again.
 
 ### Joining a run of another session
 

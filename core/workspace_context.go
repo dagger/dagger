@@ -2,9 +2,11 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
@@ -12,6 +14,13 @@ import (
 )
 
 type workspaceContextKey struct{}
+
+// workspaceBinding is a workspace that a context binds, with a name for it that no
+// other workspace has or will have (WorkspaceBindingName).
+type workspaceBinding struct {
+	ws   dagql.ObjectResult[*Workspace]
+	name string
+}
 
 // WorkspaceToContext binds a Workspace into the context so that module function
 // execution resolves against it: contextual (+defaultPath) arguments and
@@ -29,7 +38,24 @@ type workspaceContextKey struct{}
 // bound it, which knows the workspace. A binding of no workspace undoes the one
 // above it.
 func WorkspaceToContext(ctx context.Context, ws dagql.ObjectResult[*Workspace]) context.Context {
-	return context.WithValue(dagql.WithWorkspaceBound(ctx, ws.Self() != nil), workspaceContextKey{}, ws)
+	bound := workspaceBinding{ws: ws}
+	if ws.Self() != nil {
+		if id, err := ws.ID(); err == nil {
+			bound.name = strconv.FormatUint(id.EngineResultID(), 10)
+		} else {
+			// The cache holds no entry for it, so the binding is all that names it: its
+			// address is another value's once it is gone.
+			bound.name = rand.Text()
+		}
+	}
+	return context.WithValue(dagql.WithWorkspaceBound(ctx, ws.Self() != nil), workspaceContextKey{}, bound)
+}
+
+// WorkspaceBindingName names the workspace bound into the context, or is empty if
+// none is. Two contexts have the same name only for the same workspace.
+func WorkspaceBindingName(ctx context.Context) string {
+	bound, _ := ctx.Value(workspaceContextKey{}).(workspaceBinding)
+	return bound.name
 }
 
 // WorkspaceFromContext returns the Workspace bound into the context by
@@ -40,9 +66,9 @@ func WorkspaceToContext(ctx context.Context, ws dagql.ObjectResult[*Workspace]) 
 // Ordinary, non-bound calls return ok=false and continue resolving context the
 // existing way (an Env, or the module source).
 func WorkspaceFromContext(ctx context.Context) (dagql.ObjectResult[*Workspace], bool) {
-	if ws, ok := ctx.Value(workspaceContextKey{}).(dagql.ObjectResult[*Workspace]); ok && ws.Self() != nil {
+	if bound, ok := ctx.Value(workspaceContextKey{}).(workspaceBinding); ok && bound.ws.Self() != nil {
 		dagql.MarkBindingRead(ctx)
-		return ws, true
+		return bound.ws, true
 	}
 	return dagql.ObjectResult[*Workspace]{}, false
 }

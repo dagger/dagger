@@ -211,8 +211,8 @@ func TestARunLearnsWhatItsCallsReadOfTheWorld(t *testing.T) {
 		})
 	}
 
-	// A call that the cache answers reads what its field says all the same, and one
-	// that is keyed to its session what the run of its session read.
+	// A call made again in the session reads what its field says all the same, and
+	// one that is keyed to its session what the run of its session read.
 	for _, tc := range []struct {
 		field string
 		want  worldReads
@@ -231,6 +231,9 @@ func TestARunLearnsWhatItsCallsReadOfTheWorld(t *testing.T) {
 			ran := s.runs(tc.field)
 			got = s.readsOf(t.Name()+" again", 0, call)
 			assert.Equal(t, tc.want, got, "read %q, want %q", got, tc.want)
+			if tc.want&readStandsAlone != 0 {
+				ran++ // no call is answered with it
+			}
 			require.Equal(t, ran, s.runs(tc.field), "the second call is answered with the result of the first")
 		})
 	}

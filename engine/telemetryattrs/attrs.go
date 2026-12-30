@@ -821,12 +821,15 @@ const (
 	// and its inputs' equivalence classes), or CacheHitRouteReadRecord (a
 	// module function's call at another commit, which read the same as this
 	// call does: the calls the function made were made again here, and
-	// returned what they did there).
+	// returned what they did there), or CacheHitRouteScope (an earlier call of
+	// the same session, whose result depends on more than the call's key names,
+	// and is reused only there).
 	CacheHitRouteAttr       = "dagger.io/cache.hit.route"
 	CacheHitRouteRecipe     = "recipe"
 	CacheHitRouteDigest     = "digest"
 	CacheHitRouteStructural = "structural"
 	CacheHitRouteReadRecord = "read-record"
+	CacheHitRouteScope      = "scope"
 
 	// CacheHitFoundOnlyAttr ("true", hits only, absent otherwise) records that
 	// only a digest that only finds results reached the entry, so the engine

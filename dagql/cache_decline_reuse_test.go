@@ -270,10 +270,10 @@ func TestDeclineReuseReportIsOfItsOwnCall(t *testing.T) {
 					DeclineReuse(ctx)
 				}
 				// a call of the resolver that gives no report to the call, and
-				// declines reuse of its own result
+				// keeps its own result to it
 				inner := s.frame("inner")
 				s.get(ctx, "session-1", &CallRequest{ResultCall: inner, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
-					DeclineReuse(ctx)
+					KeepToCaller(ctx)
 					return NewResultForCall(String("inner"), inner)
 				})
 				return NewResultForCall(String("outer"), frame)
@@ -302,7 +302,7 @@ func TestDeclineReuseReportIsOfItsOwnCall(t *testing.T) {
 
 		// The resolver is the shared work of the call that the first caller
 		// started. It waits until it is released, and then makes a call that
-		// declines reuse and has no report.
+		// keeps its result to it and has no report.
 		first, firstDone := NewCallReport(), make(chan error, 1)
 		firstCtx, leaves := context.WithCancel(ContextWithCallReport(s1, first))
 		defer leaves()
@@ -313,7 +313,7 @@ func TestDeclineReuseReportIsOfItsOwnCall(t *testing.T) {
 				<-release
 				inner := s.frame("inner")
 				if _, err := s.c.GetOrInitCall(ctx, "session-1", s.srv, &CallRequest{ResultCall: inner, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
-					DeclineReuse(ctx)
+					KeepToCaller(ctx)
 					return NewResultForCall(String("inner"), inner)
 				}); err != nil {
 					return nil, err

@@ -165,13 +165,8 @@ func (srv *Server) executionWorld(ctx context.Context) string {
 			exports += client.daggerSession.workspaceReadEpochOf(md.ClientID)
 		}
 	}
-	if ws, ok := core.WorkspaceFromContext(ctx); ok {
-		if id, err := ws.ID(); err == nil {
-			world += " workspace=" + strconv.FormatUint(id.EngineResultID(), 10)
-		} else {
-			// The cache holds no entry for it, so nothing but the value names it.
-			world += fmt.Sprintf(" workspace=%p", ws.Self())
-		}
+	if bound := core.WorkspaceBindingName(ctx); bound != "" {
+		world += " workspace=" + bound
 	}
 	if exports > 0 {
 		world += " exports=" + strconv.FormatUint(exports, 10)

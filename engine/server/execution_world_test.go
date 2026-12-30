@@ -103,6 +103,10 @@ func TestExecutionWorld(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotEqual(t, world(as(cli)), world(core.WorkspaceToContext(as(cli), detached)))
+	bound := core.WorkspaceToContext(as(cli), detached)
+	require.Equal(t, world(bound), world(bound), "it is the same for each call it is bound for")
+	require.NotEqual(t, world(bound), world(core.WorkspaceToContext(as(cli), detached)),
+		"and has a name of its own where it is bound again, since nothing says that it is the same one")
 
 	// Host reads can be sent to a client above the one that runs the call.
 	require.NotEqual(t, world(as(exec)), world(engine.ContextWithClientMetadata(as(exec), cli.clientMetadata)))

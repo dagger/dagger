@@ -862,6 +862,13 @@ collector only decides whether they leave the function a record
   commit. The mark is kept on the result of a call keyed to its session as the
   pin is, so a function that finds a lookup that the session already made has
   read the lock too. A declaration of a field (`readsCovered`) covers none of it.
+- What a call reads of the world outside its key
+  ([What a run reads of its world](cachebasics.md#what-a-run-reads-of-its-world))
+  pins the function (`world_read`), unless the call is itself a step, which a plan
+  makes again with all it reads (`readState.unplanned`). What a call's planning and
+  the resolver of a call that is not cached read is kept with the call's marks until
+  it ends (`worldNotes.call`), since only then is it known whether it is a step. A
+  function with a TTL is not pinned: its author said how long its result stands.
 - A module function keyed to its session, and one whose result is bound to its
   session, leave no record. Neither does one that computed over a mixed run
   (`runs.md`), nor one whose call took the entry of another run in place of its own

@@ -361,7 +361,8 @@ func TestCacheReleasedCallerIsNotGivenTheProducersReleaseError(t *testing.T) {
 	runDone := f.call(producerCtx, "a", req, func(ctx context.Context) (AnyResult, error) {
 		before.once.Do(func() { close(before.started) })
 		<-before.proceed
-		runFactsFrom(ctx).observe(readExternal)
+		// what it reads now is for this call alone, so its session keeps nothing
+		runFactsFrom(ctx).observe(readExternal | readPerCall)
 		<-after.proceed
 		return cacheTestIntResultWithOnRelease(req.ResultCall, 1, func(context.Context) error {
 			released.Add(1)

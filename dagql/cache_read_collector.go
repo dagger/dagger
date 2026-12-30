@@ -259,6 +259,9 @@ type readMarks struct {
 	// noted is the answer the resolver of a ClientEffect call reported
 	// (NoteReadAnswer).
 	noted atomic.Pointer[string]
+	// world is what the work of a call that a function makes itself read of the
+	// world beside a run of its own (worldNotes.call).
+	world atomic.Uint32
 }
 
 const (
@@ -303,6 +306,14 @@ func (m *readMarks) load() uint32 {
 		return 0
 	}
 	return m.bits.Load()
+}
+
+// worldReads is what the work of the call read of the world.
+func (m *readMarks) worldReads() worldReads {
+	if m == nil {
+		return 0
+	}
+	return worldReads(m.world.Load())
 }
 
 func (m *readMarks) add(bits uint32) {
@@ -410,7 +421,9 @@ func planningReadMarks(ctx context.Context) (context.Context, *readMarks) {
 		return ctx, nil
 	}
 	marks := &readMarks{}
-	return withReadState(ctx, readState{marks: marks, world: st.world}), marks
+	world := st.world
+	world.call = marks
+	return withReadState(ctx, readState{marks: marks, world: world}), marks
 }
 
 // callReads is what one invocation of GetOrInitCall learns of what the call it
@@ -440,6 +453,9 @@ type callReads struct {
 	// failedAfter is the kinds of what the call's run read of its world before it
 	// failed, or the call's resolver when it is not cached, with what they left out.
 	failedAfter worldReads
+	// scoped is whether the result the call was given is good in its scope only
+	// (CallRequest.keptToScope), whichever run made it.
+	scoped bool
 	// overMixed is whether the run of the call computed over a mixed run
 	// (cache_mixed_run.go), which every call that took its outcome learns.
 	overMixed bool
@@ -481,6 +497,7 @@ func uncachedReadContext(ctx context.Context, req *CallRequest, cr *callReads) c
 		if cr.marks == nil {
 			cr.marks = &readMarks{}
 		}
+		world.call = cr.marks
 		if req.ReadMetadata.ClientEffect && !st.pinOnly {
 			return withReadState(ctx, readState{marks: cr.marks, world: world})
 		}
@@ -583,6 +600,9 @@ type ReadCollector struct {
 	// nonRev are the answers of the call's other inputs: the digests of the
 	// classes it is keyed by, with each input's place in a plan in inputs.
 	nonRev []string
+	// timed is whether the call has a TTL. How long its result stands is its
+	// author's word then, whatever the function reads of the world.
+	timed bool
 
 	mu     sync.Mutex
 	closed bool
@@ -685,6 +705,15 @@ func (rc *ReadCollector) pin(code, reason, call string) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	rc.pinLocked(code, reason, call)
+}
+
+// end ends the function's chance of a record, and is why it has none: what ended it
+// first.
+func (rc *ReadCollector) end(code, reason string) readUnrecorded {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.pinLocked(code, reason, "")
+	return rc.unrecordedLocked()
 }
 
 // unrecordedLocked is why the function has no record, once it is pinned.
@@ -1207,7 +1236,7 @@ func (rc *ReadCollector) ofPlanIDLocked(id sharedResultID) bool {
 func planFailed(ctx context.Context, call string, before worldReadCount) {
 	world := readStateFrom(ctx).world
 	if reads := world.count().since(before); reads != 0 {
-		world.add(reads|readUnverifiable, true)
+		world.observe(ctx, reads|readUnverifiable, true, call)
 	}
 	if rc := CurrentReadCollector(ctx); rc != nil {
 		rc.pin(ReadUnrecordedPlanFailed, "a call failed to be planned", call)
@@ -1371,7 +1400,8 @@ func (rc *ReadCollector) noteWorkspaceLock(ctx context.Context, call string) {
 		rc.pin(ReadUnrecordedAmbientRevision, "a call read the workspace lock, and the function's hook gives no way to tell it", call)
 		return
 	}
-	answer, err := identity(ctx)
+	// The step stands for the lock and for nothing else of the call's world.
+	answer, err := identity(WithoutWorldReads(ctx))
 	if err != nil || answer == "" {
 		rc.pin(ReadUnrecordedUncheckableRead, fmt.Sprintf("the workspace lock a call read cannot be told apart (%q): %v", answer, err), call)
 		return
@@ -1419,9 +1449,12 @@ func (rc *ReadCollector) noteWorkspaceLock(ctx context.Context, call string) {
 // place of its own in the plan. A derivation that cannot be made again leaves
 // no step and pins nothing: a later call that takes its result finds it has
 // no place, and its recipe reaches one that has (errReachesPlaced).
-func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool, cr *callReads) { //nolint:gocyclo // one decision list for the kinds of a call a plan can hold; splitting it hides the order the cases are tried in
+//
+// It reports whether the call is a step of the plan: whatever the call read, the
+// plan reads again when it makes the call again.
+func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequest, res AnyResult, callErr error, pinOnly bool, cr *callReads) (planned bool) { //nolint:gocyclo // one decision list for the kinds of a call a plan can hold; splitting it hides the order the cases are tried in
 	if req == nil || req.ResultCall == nil {
-		return
+		return false
 	}
 	module := req.ReadMetadata.PlanHook != nil
 	effect := req.ReadMetadata.ClientEffect
@@ -1435,7 +1468,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	rc.mu.Lock()
 	if rc.closed || rc.pinned != "" {
 		rc.mu.Unlock()
-		return
+		return false
 	}
 	takesTainted := rc.takesTaintedLocked(req)
 	// What a field declares covers a call of it that the function makes itself
@@ -1511,7 +1544,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// Only an object is taken by a later call as a result of the plan: any
 		// other value is a literal there.
 		rc.reach(shared)
-		return
+		return false
 	case (req.DoNotCache && !effect) || (sessionBound && (module || (!meta.AmbientHandle && !effect))):
 		// A handle to the commit that is keyed to its session still is a step:
 		// a plan makes the call again at the other commit, in the session it
@@ -1532,22 +1565,22 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	}
 	if reason != "" {
 		rc.pin(code, reason, readCallName(req))
-		return
+		return false
 	}
 	if !kept {
 		if identity && meta.HandleIdentity && hasEntry && shared.isObject {
 			rc.handThrough(req, shared)
 		}
-		return
+		return false
 	}
 
 	if err := c.standaloneStep(ctx, rc, &step); err != nil {
 		if derives {
 			rc.reach(shared)
-			return
+			return false
 		}
 		rc.pin(ReadUnrecordedUnrecipeableInput, fmt.Sprintf("a call takes a result that cannot be kept as a recipe: %v", err), readCallName(req))
-		return
+		return false
 	}
 	var scratch int64
 	h, err := hashReadStep(hashutil.NewHasher().WithString("ReadStep"), step, maxCollectedSteps, false, c.readRefDigest, &scratch)
@@ -1558,7 +1591,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		} else {
 			rc.reach(shared)
 		}
-		return
+		return false
 	}
 	base := h.DigestAndClose()
 	// A call made twice is one step, which takes the same results: the key
@@ -1577,13 +1610,13 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		// resolver said nothing has no answer a plan can compare.
 		if answer = callMarks.answer(); answer == "" {
 			rc.pin(ReadUnrecordedUnkeepableAnswer, "a call that changes what the client is served reported no answer", readCallName(req))
-			return
+			return false
 		}
 		step.Frontier = true
 	case !handle && !derives:
 		if answer, err = c.readAnswer(ctx, res); err != nil {
 			rc.pin(ReadUnrecordedUnkeepableAnswer, fmt.Sprintf("the answer of a read cannot be kept: %v", err), readCallName(req))
-			return
+			return false
 		}
 		step.Frontier = true
 	}
@@ -1595,7 +1628,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	if rc.closed || rc.pinned != "" {
-		return
+		return false
 	}
 	if at, seen := rc.keys[stepKey]; seen {
 		prev := rc.steps[at]
@@ -1605,12 +1638,13 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		switch {
 		case prev.step.Frontier != step.Frontier:
 			differs()
-			return
+			return false
 		case prev.result == result:
 			if prev.answer != answer {
 				differs()
+				return false
 			}
-			return
+			return true
 		}
 		// The call was made twice and returned two entries: calls made together,
 		// each with a recipe of its own, as a read through two handles of one
@@ -1633,15 +1667,15 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 			agree = c.readResultsAgree(prev.result, result)
 			rc.mu.Lock()
 			if rc.closed || rc.pinned != "" {
-				return
+				return false
 			}
 		}
 		if !agree {
 			differs()
-			return
+			return false
 		}
 		if result == 0 {
-			return
+			return true
 		}
 		// The result takes the place of the step, as the first took it: a call
 		// that takes either takes it from the step.
@@ -1655,11 +1689,11 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 				// again hits by its own recipe, and a call through another handle of
 				// the class hits by the lowest entry of the class, which need not be
 				// the one that was recorded first. It has the step's place already.
-				return
+				return true
 			}
 			if taken || output {
 				rc.pinLocked(ReadUnrecordedTwoReadsOneResult, "two reads returned one result", readCallName(req))
-				return
+				return true
 			}
 			rc.refs[result] = here
 		case taken:
@@ -1667,13 +1701,13 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		default:
 			if _, input := rc.inputs[result]; derives && (output || input) {
 				// the plan has a place for it already
-				return
+				return true
 			}
 			if !output {
 				rc.outputs[result] = uint16(at)
 			}
 		}
-		return
+		return true
 	}
 	if len(rc.steps) >= maxCollectedSteps {
 		// A derivation that is not kept leaves the plan as it would be without
@@ -1683,7 +1717,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		} else {
 			rc.reachLocked(shared)
 		}
-		return
+		return false
 	}
 	if result != 0 {
 		_, taken := rc.refs[result]
@@ -1695,11 +1729,11 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 			// a frontier read returned may be returned by another: both answers
 			// are checked, and they are the same class.
 			rc.pinLocked(ReadUnrecordedTwoReadsOneResult, "two reads returned one result", readCallName(req))
-			return
+			return false
 		case derives && (output || input):
 			// The plan has a place for it already, and a call that takes it
 			// takes it from there.
-			return
+			return false
 		}
 	}
 	at := len(rc.steps)
@@ -1714,6 +1748,7 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 			rc.outputs[result] = uint16(at)
 		}
 	}
+	return true
 }
 
 // readStanding is what the plan holds a result as: the place of a result that
@@ -2116,7 +2151,7 @@ func (c *Cache) beginReadRecord(ctx context.Context, req *CallRequest, request, 
 	}
 	rc := newReadCollector(req, request, call, slots, inputs, nonRev)
 	if rc != nil {
-		rc.key = key
+		rc.key, rc.timed = key, req.TTL > 0
 	}
 	if rc == nil {
 		return notKeyable()
@@ -2205,6 +2240,9 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		// another run's value: what this one read says nothing of that value.
 		// The records the entry has stay.
 		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedAdopted}
+	case oc.readServed != nil && oc.readServed.copied && oc.scoped:
+		// The record that answered the call answers every later call as well. The
+		// value the call has of its own is found by none.
 	case oc.readServed != nil:
 		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.indexReadRecord(ctx, rc, oc.res, oc.readServed.plan, oc.readServed.answers, oc.readServed.ret)
 	case oc.facts.alone.Load():
@@ -2212,8 +2250,9 @@ func (c *Cache) finishReadWork(ctx context.Context, oc *ongoingCall) {
 		// that no call may reuse when the function declined reuse of it. The
 		// mark is the call's, and not the target's: a result the cache already
 		// held, which the call returned, is not marked, and is the target.
+		// It is so by itself, or by a call it made, which the collector named.
 		slog.Debug("a module function's call leaves no read record: its call declined reuse", "field", rc.field)
-		oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedReuseDeclined}
+		oc.readUnrecorded = rc.end(ReadUnrecordedReuseDeclined, "the function's call declined reuse")
 	default:
 		oc.readUnrecorded, oc.readReport, oc.readPlansEvicted = c.finishReadRecord(ctx, rc, oc.res)
 	}
