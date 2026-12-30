@@ -61,20 +61,33 @@ The public `Query.http` API has two paths:
 
 `Query.http` and `HTTPState._resolve` are keyed to the session, so an origin is
 asked again in each new session. The exception is a call that names its bytes: a
-non-empty `checksum` with no auth header, no service host and no credentials in
-the URL. It has no session in its key, so later sessions, and engines that get it
-from the remote cache, match it without running it.
+non-empty `checksum` with no auth header, no service host and nothing in the URL
+that can authorize the request (`HTTPURLMayAuthorize`). It has no session in its key,
+so later sessions, and engines that get it from the remote cache, match it without
+running it.
 
 Credentials in the URL (`https://user:password@host/file`) are sent as basic
-auth, so like an auth header they are the origin's to accept every time. Such a
-call still goes through `HTTPState`, and so still revalidates the stored body. A
-URL that doesn't parse counts as one with credentials. A token in the query
-string can't be told apart from any other query, so it doesn't count.
+auth, and a query can hold a token or a signature, so like an auth header they are
+the origin's to accept every time. Such a call still goes through `HTTPState`, and so
+still revalidates the stored body. A URL that doesn't parse counts as one of these.
+
+### What a function that reads one is answered by
+
+`Query.http` is `Repeatable` ([Recording What A Function
+Read](egraph.md#recording-what-a-function-read)), so a function that reads a URL is
+answered in a later session while the origin has the same file there: the same body, name,
+permissions and `Last-Modified`, which is the time of the file. Checking that is the
+request that the session makes anyway, and the function's own call shares it if the
+function runs. An origin that sends no validators sends the body again.
+
+A function that reads a URL which can authorize the request, or with an auth header or a
+service host, is answered in its session only. So is one that made do without a file that
+it couldn't get.
 
 ### Update logic
 
 When the stored body already has the digest the caller's `checksum` names, and
-the URL has no credentials, `HTTPState.Resolve` returns it without a request.
+nothing in the URL can authorize the request, `HTTPState.Resolve` returns it without one.
 This covers a caller whose key differs from the one that fetched the body, such
 as one with another `name`.
 

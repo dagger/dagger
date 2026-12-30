@@ -61,7 +61,7 @@ func httpOptionalArg(args map[string]dagql.Input, name string) (dagql.Typed, boo
 func (s *httpSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("http", s.http).
-			WithInput(httpSessionScopeInput).World(dagql.WorldInherited).
+			WithInput(httpSessionScopeInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`Returns a file containing an http remote url content.`).
 			Args(
 				dagql.Arg("url").Doc(`HTTP url to get the content from (e.g., "https://docs.dagger.io").`),

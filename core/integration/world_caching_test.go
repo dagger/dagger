@@ -70,6 +70,15 @@ func (*World) Head(ctx context.Context, ws *dagger.Workspace) (string, error) {
 	return commit + " " + rand.Text(), err
 }
 
+// Page is the file at a URL, which there may be none of.
+func (*World) Page(ctx context.Context, url string) string {
+	contents, err := dag.HTTP(url).Contents(ctx)
+	if err != nil {
+		contents = "missing"
+	}
+	return contents + " " + rand.Text()
+}
+
 // Release is that of the image that a tag is at.
 func (*World) Release(ctx context.Context, image string) (string, error) {
 	release, err := dag.Container().From(image).File("/etc/alpine-release").Contents(ctx)
@@ -179,6 +188,70 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 			require.Equal(t, strings.TrimSpace(want), read)
 		}
 	})
+}
+
+// A function that reads a URL is answered in a later session while the file there is the
+// one that it read. One that found none runs in every session: nothing says why there was
+// none.
+func (ModuleSuite) TestFunctionsFollowAnHTTPFile(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	mod := worldModule(t, c)
+
+	site := core.NewQuery(c).CacheVolume("site-" + rand.Text())
+	origin, err := core.NewQuery(c).Container().
+		From(busyboxImage).
+		WithMountedCache("/srv", site).
+		WithExposedPort(80).
+		WithDefaultArgs([]string{"httpd", "-v", "-f", "-h", "/srv"}).
+		AsService().
+		Start(ctx)
+	require.NoError(t, err)
+	onSite := func(script string) string {
+		t.Helper()
+		out, err := core.NewQuery(c).Container().
+			From(alpineImage).
+			WithServiceBinding("origin", origin).
+			WithMountedCache("/srv", site).
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"sh", "-ec", script}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return strings.TrimSpace(out)
+	}
+	// The sessions of the test have no binding of the service, so they ask for it by
+	// its address, as they would for one of the internet.
+	url := "http://" + onSite("getent hosts origin | cut -d' ' -f1") + "/page.txt"
+	publish := func(contents string, at int) {
+		t.Helper()
+		onSite(fmt.Sprintf("echo -n %s > /srv/next && touch -d @%d /srv/next && mv /srv/next /srv/page.txt", contents, at))
+	}
+	call := func(want string) (run string) {
+		t.Helper()
+		out, err := mod.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"dagger", "call", "page", "--url", url}, core.ContainerWithExecOpts{DaggerInDaggerNewSession: true}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		read, run, ok := strings.Cut(strings.TrimSpace(out), " ")
+		require.True(t, ok, out)
+		require.Equal(t, want, read)
+		return run
+	}
+
+	publish("one", 1000000000)
+	one := call("one")
+	require.Equal(t, one, call("one"), "the file is as it was")
+	publish("two", 1000000060)
+	two := call("two")
+	require.NotEqual(t, one, two)
+	require.Equal(t, two, call("two"), "the file is as it was")
+	publish("one", 1000000000)
+	require.Equal(t, one, call("one"), "the file is what the first run read")
+
+	onSite("rm /srv/page.txt")
+	require.NotEqual(t, call("missing"), call("missing"), "nothing tells that the file is still missing")
+	publish("one", 1000000000)
+	require.Equal(t, one, call("one"), "the file is what the first run read")
 }
 
 // A function that reads a Git remote is answered in a later session as long as the

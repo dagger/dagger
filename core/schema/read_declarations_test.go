@@ -124,6 +124,7 @@ var repeatableFields = []string{
 	"GitRepository.tags",
 	"Query.__gitRepository",
 	"Query.git",
+	"Query.http",
 }
 
 // plannedReadsFields are the fields that a plan may plan again (dagql.ReadMetadata.PlannedReads),
