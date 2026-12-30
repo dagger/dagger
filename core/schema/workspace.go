@@ -1853,12 +1853,24 @@ func workspaceFilterWithDirectoryArgs(dirID *call.ID, filter core.CopyFilter, gi
 //
 // Any other workspace reads a client's host, whose files can change between
 // clients and after an export (see invalidateExportedWorkspace), so its reads
-// stay keyed per client, with the same input dagql.PerClientInput gives.
+// stay keyed per client, with the same input dagql.PerClientInput gives, and per
+// read epoch of the workspace's client, so that a client that exported reads what
+// it wrote.
 func workspaceReadCacheKey[A any](ctx context.Context, parent dagql.ObjectResult[*core.Workspace], _ A, req *dagql.CallRequest) error {
 	if !parent.Self().HasContentIdentity() {
 		client, err := dagql.PerClientInput.Resolver(ctx, nil)
 		if err != nil {
 			return err
+		}
+		// A workspace whose client is gone can't be read. Its read says so.
+		if hostCtx, err := core.WorkspaceClientContext(ctx, parent.Self()); err == nil {
+			epoch, err := core.WorkspaceReadEpoch(hostCtx)
+			if err != nil {
+				return err
+			}
+			if epoch != "" {
+				client = dagql.NewString(fmt.Sprintf("%s:exports=%s", client, epoch))
+			}
 		}
 		return req.SetImplicitInput(ctx, dagql.PerClientInput.Name, client)
 	}
