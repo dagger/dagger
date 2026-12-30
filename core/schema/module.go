@@ -511,7 +511,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 		dagql.NodeFunc("workdir", s.currentModuleWorkdir).
 			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
-			ReadsOwnWork(readsOwnContainer).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Load a directory from the module's scratch working directory, including any changes that may have been made to it during module function execution.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to access (e.g., ".").`),
@@ -522,7 +522,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 		dagql.NodeFunc("workdirFile", s.currentModuleWorkdirFile).
 			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
-			ReadsOwnWork(readsOwnContainer).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Load a file from the module's scratch working directory, including any changes that may have been made to it during module function execution.Load a file from the module's scratch working directory, including any changes that may have been made to it during module function execution.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),
@@ -3639,8 +3639,9 @@ func (s *moduleSchema) moduleEntrypointRuntime(
 	}
 	if check != nil && !check.OnlyStaticAndWorkspaceLock(inst) {
 		// Built again for each call, and no function that is given it has a
-		// record that another commit's call can be answered from.
-		dagql.DeclineReuse(ctx)
+		// record that another commit's call can be answered from. The key of the
+		// call that it is built for names its commit.
+		dagql.KeepToCaller(ctx)
 	}
 	return inst, nil
 }

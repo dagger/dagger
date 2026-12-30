@@ -139,6 +139,7 @@ func (req *CallRequest) Clone() *CallRequest {
 		ReadVerifyNoExec:          req.ReadVerifyNoExec,
 		readMarks:                 req.readMarks,
 		worldReads:                req.worldReads,
+		ownWork:                   req.ownWork,
 		ListItem:                  req.ListItem,
 		DeduplicateTelemetry:      req.DeduplicateTelemetry,
 		PassthroughTelemetry:      req.PassthroughTelemetry,

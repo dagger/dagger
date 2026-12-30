@@ -429,7 +429,7 @@ type callReads struct {
 	// resolver and every call that joined it get them.
 	resolver uint32
 	// reuseDeclined is whether the resolver of the call declined reuse of its
-	// result (DeclineReuse), which the call that ran it learns whatever it
+	// result (DeclineReuse, KeepToCaller), which the call that ran it learns whatever it
 	// returned. A call that joined the call never ran it: if it is released, it
 	// makes the call itself, into the same callReads.
 	reuseDeclined bool
@@ -473,7 +473,7 @@ func uncachedReadContext(ctx context.Context, req *CallRequest, cr *callReads) c
 	st := readStateFrom(ctx)
 	world := st.world
 	if world.run != nil && req.speaksForWorld() {
-		world.leftOut |= ^readStandsAlone
+		world.spokenFor = true
 	}
 	switch {
 	case st.collector != nil:
@@ -1207,7 +1207,7 @@ func (rc *ReadCollector) ofPlanIDLocked(id sharedResultID) bool {
 func planFailed(ctx context.Context, call string, before worldReadCount) {
 	world := readStateFrom(ctx).world
 	if reads := world.count().since(before); reads != 0 {
-		world.add(reads | readUnverifiable)
+		world.add(reads|readUnverifiable, true)
 	}
 	if rc := CurrentReadCollector(ctx); rc != nil {
 		rc.pin(ReadUnrecordedPlanFailed, "a call failed to be planned", call)

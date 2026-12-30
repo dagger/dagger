@@ -2976,9 +2976,9 @@ func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	return &fnCall
 }
 
-// MakesCallsUnder reports whether what the work under ctx calls, the function's own
+// makesCallsUnder reports whether what the work under ctx calls, the function's own
 // code calls, and not a call that it made.
-func (fnCall *FunctionCall) MakesCallsUnder(ctx context.Context) bool {
+func (fnCall *FunctionCall) makesCallsUnder(ctx context.Context) bool {
 	return fnCall != nil && fnCall.runContext.IsOfRun(ctx)
 }
 

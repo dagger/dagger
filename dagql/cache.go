@@ -7952,7 +7952,7 @@ func (c *Cache) GetOrInitCall(
 	if req != nil {
 		// Noted before the call is made, so that the callers of other scopes that
 		// wait on the run that makes it are released at once.
-		reads.world.add(req.worldReads)
+		reads.world.add(req.worldReads, false)
 	}
 	// The call's row names the entries that took a run, of those no row has
 	// named yet, as it is written (CacheDecision.TakeRunAdoptions).
@@ -7993,7 +7993,7 @@ func (c *Cache) GetOrInitCall(
 		}
 	}
 	if req != nil {
-		reads.world.add(cr.worldReadsOf(req, callErr != nil))
+		reads.world.add(cr.worldReadsOf(req, callErr != nil), callErr != nil)
 	}
 	switch {
 	case reads.collector != nil:
@@ -8685,7 +8685,7 @@ func (c *Cache) runCall(
 	oc.err = err
 	oc.val = val
 	EndProfSpan(execSpan, &err)
-	if reads := oc.facts.worldReads(); reads != 0 && !oc.producerReq.SessionBound() {
+	if reads := oc.facts.worldReads() &^ readStandsAlone; reads != 0 && !oc.producerReq.SessionBound() {
 		// The call's key would answer it in every session, and says nothing of
 		// what it read.
 		slog.Debug("a call read what its key does not name", "field", readCallName(oc.producerReq), "recipe", recipe, "reads", reads.String(), "ttlSeconds", oc.ttlSeconds)

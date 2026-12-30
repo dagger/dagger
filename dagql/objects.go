@@ -917,11 +917,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	}) {
 		req.ReadVerifyNoExec = true
 	}
-	if field.Spec.OwnWork != nil && field.Spec.OwnWork(ctx) {
-		req.ownWork = true
-	} else {
-		req.worldReads = field.Spec.worldReads(req)
-	}
+	field.Spec.setWorldReads(ctx, req)
 
 	return r, &preselectResult{
 		inputArgs: inputArgs,

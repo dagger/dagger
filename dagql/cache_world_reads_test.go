@@ -121,6 +121,15 @@ func newWorldReadsTest(t *testing.T) *worldReadsTest {
 			MarkExternalRead(ctx)
 			return nil
 		}),
+		field("kept", func(ctx context.Context) error {
+			KeepToCaller(ctx)
+			return nil
+		}),
+		field("keptOverAlone", func(ctx context.Context) error {
+			err := s.sel(ctx, "alone")
+			KeepToCaller(ctx)
+			return err
+		}),
 		field("alone", func(ctx context.Context) error {
 			DeclineReuse(ctx)
 			return nil
@@ -286,9 +295,8 @@ func TestARunLeavesOutReadsThatSayNothingOfItsResult(t *testing.T) {
 		{"a cached call left out", without(field("wrapper")), 0},
 		{"a call that is not cached left out", without(field("inheritsUncached")), 0},
 		{"a result that stands alone", without(field("alone")), readStandsAlone},
-		{"one that does for a reason that is nothing to the run", func(ctx context.Context) error {
-			return errors.Join(s.sel(WithoutDeclinedReuse(ctx), "alone"), s.sel(WithoutDeclinedReuse(ctx), "branch"))
-		}, readExternal},
+		{"one that is kept to the run, for a reason that is nothing to it", field("kept"), 0},
+		{"one that is kept to the run and was made from one that stands alone", field("keptOverAlone"), readStandsAlone},
 		{"a read that is made again with the call", func(ctx context.Context) error {
 			return s.sel(WithRepeatableReads(ctx), "hostFile")
 		}, readExternal},
@@ -306,6 +314,49 @@ func TestARunLeavesOutReadsThatSayNothingOfItsResult(t *testing.T) {
 	ctx := withReadState(s.ctx, readState{marks: marks, world: worldNotes{run: &runFacts{}}})
 	MarkBindingRead(WithoutWorldReads(ctx))
 	assert.Equal(t, readMarkAmbientRevision, marks.load())
+}
+
+// What a run says of its reads it says of what they return. If one of them fails and
+// the run makes do without, it can have come to its result for that, but for a read
+// that is made again with the run's own call: that one fails again then, or doesn't.
+func TestACaughtFailureOfAReadThatIsLeftOutCounts(t *testing.T) {
+	t.Parallel()
+	s := newWorldReadsTest(t)
+	Fields[*persistCodecRoot]{
+		FuncWithDynamicInputs("unplanned", func(context.Context, *persistCodecRoot, struct{}) (String, error) {
+			return "", errors.New("it can't be planned")
+		}, func(ctx context.Context, _ ObjectResult[*persistCodecRoot], _ struct{}, _ *CallRequest) error {
+			MarkExternalRead(ctx)
+			return errors.New("no plan")
+		}),
+		// a side effect that makes do without what it could not read
+		Func("publishes", func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
+			if s.sel(ctx, "missingBranch") == nil {
+				return "", errors.New("the branch is there")
+			}
+			return "published", nil
+		}).DoNotCache("a side effect").World(WorldNeutral),
+	}.Install(s.srv)
+	catch := func(ctx context.Context, field string) error {
+		if s.sel(ctx, field) == nil {
+			return errors.New("the call did not fail")
+		}
+		return nil
+	}
+	for _, field := range []string{"missingBranch", "unplanned"} {
+		for name, tc := range map[string]struct {
+			leaveOut func(context.Context) context.Context
+			want     worldReads
+		}{
+			"left out":   {WithoutWorldReads, readExternal | readUnverifiable},
+			"repeatable": {WithRepeatableReads, readExternal},
+		} {
+			got := s.readsOf(field+" "+name, 0, func(ctx context.Context) error { return catch(tc.leaveOut(ctx), field) })
+			assert.Equal(t, tc.want, got, "%s, %s: read %q, want %q", field, name, got, tc.want)
+		}
+	}
+	got := s.readsOf("publishes", 0, func(ctx context.Context) error { return s.sel(ctx, "publishes") })
+	assert.Equal(t, worldReads(0), got, "the field speaks for what its resolver caught: read %q", got)
 }
 
 // A call with a TTL says how long its result stands, so what it read is nothing
@@ -441,7 +492,7 @@ func TestARunThatReadsBackItsOwnWorkReadsNothingOfTheWorld(t *testing.T) {
 	t.Parallel()
 	s := newWorldReadsTest(t)
 	var function RunContext
-	own := func(ctx context.Context) bool { return function.IsOfRun(ctx) }
+	own := func(ctx context.Context) bool { return function != (RunContext{}) && function.IsOfRun(ctx) }
 	read := func(name string, err error) Field[*persistCodecRoot] {
 		return Func(name, func(ctx context.Context, _ *persistCodecRoot, _ struct{}) (String, error) {
 			MarkExternalRead(ctx)

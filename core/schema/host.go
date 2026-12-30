@@ -91,7 +91,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("directory", s.directory).
 			NotReplayable("Reads a directory from the originating client").
 			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
-			ReadsOwnWork(readsOwnContainer).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Accesses a directory on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to access (e.g., ".").`),
@@ -104,7 +104,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("file", s.file).
 			NotReplayable("Reads a file from the originating client").
 			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
-			ReadsOwnWork(readsOwnContainer).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Accesses a file on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),
@@ -113,7 +113,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("findUp", s.findUp).
 			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
-			ReadsOwnWork(readsOwnContainer).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Search for a file or directory by walking up the tree from system workdir. Return its relative path. If no match, return null`).
 			Args(
 				dagql.Arg("name").Doc(`name of the file or directory to search for`),
@@ -264,20 +264,6 @@ type hostDirectoryArgs struct {
 	GitIgnoreOverrides string   `internal:"true" default:""`
 	FollowPaths        []string `internal:"true" default:"[]"`
 	Gitignore          bool     `default:"false"`
-}
-
-// readsOwnContainer reports whether the host that a call made under ctx reads is the
-// container of the module function that makes the call: the function's process is the
-// client, and what its container holds is what the function was given and what it
-// wrote. A function that this one calls can read the same host, and it is another's
-// to it.
-func readsOwnContainer(ctx context.Context) bool {
-	query, err := core.CurrentQuery(ctx)
-	if err != nil {
-		return false
-	}
-	call, err := query.EnclosingFunctionCall(dagql.WithoutReadState(ctx))
-	return err == nil && call.MakesCallsUnder(ctx)
 }
 
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity

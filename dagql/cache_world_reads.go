@@ -48,8 +48,8 @@ const (
 	// readPerCall is a read that has another answer for each call that makes it, as
 	// the time does.
 	readPerCall
-	// readStandsAlone is the use of a result that no other call may be answered
-	// with (DeclineReuse).
+	// readStandsAlone is that no other call may be answered with the result
+	// (DeclineReuse), or with one that it was made from.
 	readStandsAlone
 )
 
@@ -178,15 +178,32 @@ type worldNotes struct {
 	// bound is whether the run gave the work its workspace, so that what the work
 	// reads of the binding is no read of the run's (WithWorkspaceBound).
 	bound bool
-	// leftOut is what of the work's reads says nothing of the result that the run
-	// comes to: all but the use of a result that stands alone, for the work of a
-	// call that isn't cached and whose field speaks for it, or for what the run says
-	// (WithoutWorldReads, WithRepeatableReads, WithoutDeclinedReuse). It says
-	// something of a failure all the same (worldReadCount).
+	// spokenFor is whether the work is that of a call which isn't cached and whose
+	// field speaks for it: of what it does, only the use of a result that stands
+	// alone is the run's.
+	spokenFor bool
+	// leftOut is what of the work's reads the run says is nothing to its result
+	// (WithoutWorldReads, WithRepeatableReads).
 	leftOut worldReads
 }
 
-func (n worldNotes) add(reads worldReads) {
+// ofRun is what of the reads of the work are the run's. A run that leaves out what
+// its work reads said so of what the work returns. So a call that failed is noted as
+// if nothing was left out: the run can have come to its result for that. A read that
+// is made again with the run's own call is, failed or not.
+func (n worldNotes) ofRun(reads worldReads, failed bool) worldReads {
+	if n.spokenFor {
+		reads &= readStandsAlone
+	}
+	if failed && n.leftOut&readExternal != 0 {
+		return reads
+	}
+	return reads &^ n.leftOut
+}
+
+// add notes what the work reads itself, or what a call that it made did, which then
+// failed or didn't.
+func (n worldNotes) add(reads worldReads, failed bool) {
 	if n.bound {
 		reads &^= readBinding
 	}
@@ -199,7 +216,7 @@ func (n worldNotes) add(reads worldReads) {
 	if reads&readBinding != 0 {
 		n.run.bindingReads.Add(1)
 	}
-	n.run.observe(reads &^ n.leftOut)
+	n.run.observe(n.ofRun(reads, failed))
 }
 
 // count is how many reads of the world the run has made so far.
@@ -230,6 +247,14 @@ func (n worldReadCount) since(before worldReadCount) (reads worldReads) {
 	return reads
 }
 
+// setWorldReads says on req, a call of the field made under ctx, what it reads of the
+// world by itself, or that it reads back the work of the run that makes it.
+func (spec *FieldSpec) setWorldReads(ctx context.Context, req *CallRequest) {
+	if req.ownWork = spec.OwnWork != nil && spec.OwnWork(ctx); !req.ownWork {
+		req.worldReads = spec.worldReads(req)
+	}
+}
+
 // speaksForWorld is whether the call's field says itself what the call is to its
 // caller, whatever its resolver read. That a result stands alone is not the
 // field's to say.
@@ -247,7 +272,8 @@ func (req *CallRequest) speaksForWorld() bool {
 // worldReadsOf is what a call that ended tells the run that made it, beside what
 // its field said when it was made (CallRequest.worldReads): what its own run read,
 // or the run of the session whose result it was answered with (sessionWorldReads),
-// unless the call speaks for that, and whether its result stands alone.
+// unless the call speaks for that, and whether its result stands alone
+// (DeclineReuse).
 //
 // Nothing speaks for a failure: it is no result, so no TTL keeps it, and the field
 // or the run that left a read out said so of what it returns. For the run that
@@ -260,15 +286,14 @@ func (cr *callReads) worldReadsOf(req *CallRequest, failed bool) worldReads {
 	case req.ownWork:
 		reads &= readStandsAlone
 	case failed:
-		reads |= cr.failedAfter
-		if (reads|req.worldReads)&(readExternal|readBinding) != 0 {
+		// What the field says is noted again: a run that leaves it out of what a
+		// result tells it does not leave it out of what a failure does.
+		reads |= cr.failedAfter | req.worldReads
+		if reads&(readExternal|readBinding) != 0 {
 			reads |= readUnverifiable
 		}
 	case req.speaksForWorld() || req.TTL > 0:
 		reads &= readStandsAlone
-	}
-	if cr.reuseDeclined {
-		reads |= readStandsAlone
 	}
 	return reads
 }
@@ -290,7 +315,8 @@ type sessionWorldReads struct {
 }
 
 // keep notes the reads of the run of the key's call, which returned res. That there
-// are none is noted too, since another call that returns res can have some.
+// are none is noted too, since another call that returns res can have some. That the
+// result of one call stands alone is nothing to the others.
 func (s *sessionWorldReads) keep(key digest.Digest, res *sharedResult, reads worldReads) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -302,8 +328,8 @@ func (s *sessionWorldReads) keep(key digest.Digest, res *sharedResult, reads wor
 		s.byEntry = make(map[sharedResultID]worldReads)
 	}
 	s.byKey[key] = reads
-	if reads != 0 {
-		s.byEntry[res.id] |= reads
+	if ofEntry := reads &^ readStandsAlone; ofEntry != 0 {
+		s.byEntry[res.id] |= ofEntry
 	}
 }
 
@@ -332,19 +358,19 @@ func (s *sessionWorldReads) drop() {
 // It must be called with the context of the resolver that makes the read, and
 // does nothing for work that is no resolver's.
 func MarkExternalRead(ctx context.Context) {
-	readStateFrom(ctx).world.add(readExternal)
+	readStateFrom(ctx).world.add(readExternal, false)
 }
 
 // MarkUnverifiableRead is MarkExternalRead for a read that no later call can make
 // again to compare, as one that needs what only this caller has.
 func MarkUnverifiableRead(ctx context.Context) {
-	readStateFrom(ctx).world.add(readExternal | readUnverifiable)
+	readStateFrom(ctx).world.add(readExternal|readUnverifiable, false)
 }
 
 // MarkLiveRead is MarkExternalRead for a read whose caller asked for what is there
 // now, which no earlier answer stands in for, not even one of its session.
 func MarkLiveRead(ctx context.Context) {
-	readStateFrom(ctx).world.add(readExternal | readUnverifiable | readPerCall)
+	readStateFrom(ctx).world.add(readExternal|readUnverifiable|readPerCall, false)
 }
 
 // MarkBindingRead notes that the work under ctx read the workspace that the
@@ -352,7 +378,7 @@ func MarkLiveRead(ctx context.Context) {
 // is a read of the commit the caller runs at as well (MarkAmbientRevision).
 func MarkBindingRead(ctx context.Context) {
 	MarkAmbientRevision(ctx)
-	readStateFrom(ctx).world.add(readBinding)
+	readStateFrom(ctx).world.add(readBinding, false)
 }
 
 // WithWorkspaceBound is ctx for work that is given its workspace by the resolver
@@ -370,27 +396,22 @@ func WithWorkspaceBound(ctx context.Context, bound bool) context.Context {
 
 // WithRepeatableReads is ctx for work whose reads the run makes for the call it is
 // of, as a workspace reads the host that it is on: a later call can't make one of
-// them again by itself, but it reads the same by making the run's call again.
+// them again by itself, but it reads the same by making the run's call again. That
+// holds for a read that fails and that the run makes do without: the run's call
+// finds it out again.
 func WithRepeatableReads(ctx context.Context) context.Context {
 	return withReadsLeftOut(ctx, readUnverifiable)
 }
 
 // WithoutWorldReads is ctx for work of a run whose reads of the world say nothing
 // of the run's result: they decide only whether the run may go on, as listing a
-// remote does to check access to it, or the run's key names what they return. They
-// say something of a failure, and that a result stands alone counts all the same.
+// remote does to check access to it, or the run's key names what they return. A call
+// among them that fails says something all the same, and so does a result that
+// stands alone.
 // So do the reads of the commit that a plan is made of, which WithoutReadState
 // leaves out.
 func WithoutWorldReads(ctx context.Context) context.Context {
 	return withReadsLeftOut(ctx, ^readStandsAlone)
-}
-
-// WithoutDeclinedReuse is ctx for work of a run that uses results which stand alone
-// (DeclineReuse) for a reason that is nothing to it, as one does that is no use at
-// another commit to a run whose key names its commit. The run doesn't stand alone
-// for them.
-func WithoutDeclinedReuse(ctx context.Context) context.Context {
-	return withReadsLeftOut(ctx, readStandsAlone)
 }
 
 func withReadsLeftOut(ctx context.Context, reads worldReads) context.Context {

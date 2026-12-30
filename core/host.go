@@ -30,6 +30,30 @@ func (*Host) TypeDescription() string {
 	return "Information about the host environment."
 }
 
+// ReadsOwnContainer reports whether the host that a call made under ctx reads is the
+// container of the module function that makes the call: the function's process is the
+// client whose host it is, and what its container holds is what the function was given
+// and what it wrote. It is not when the call is routed to another client, as a read of
+// a workspace is to the client whose host the workspace is on (WorkspaceClientContext).
+// Nor is it when a function that this one called makes the call: the same host is
+// another's to that one.
+func ReadsOwnContainer(ctx context.Context) bool {
+	client, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return false
+	}
+	scope, ok := engine.ClientScopeFromContext(ctx)
+	if !ok || scope.ClientID() != client.ClientID {
+		return false
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return false
+	}
+	call, err := query.EnclosingFunctionCall(dagql.WithoutReadState(ctx))
+	return err == nil && call.makesCallsUnder(ctx)
+}
+
 func (*Host) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
 	return dagql.PersistedObjectEncoding{JSON: json.RawMessage(`{}`)}, nil
 }

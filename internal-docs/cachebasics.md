@@ -424,7 +424,7 @@ content is no read of the world, and a file of one on a host is.
 A call that reads back what the run itself did tells it nothing, whatever the field's
 role (`Field.ReadsOwnWork`). The host of a module function's process is the container
 that the function runs in, so `Host.file` and `CurrentModule.workdir` are no reads of
-the world to the function (`readsOwnContainer`). To a function that it calls, and that
+the world to the function (`core.ReadsOwnContainer`). To a function that it calls, and that
 reads the same host, they are.
 
 Where the field can't say, the engine notes the read where it makes it
@@ -449,9 +449,13 @@ A resolver can leave out what says nothing of its result:
   checks access does, or that return what its key names, as the full name of a ref
   whose commit the caller gave, or the body that a checksum names;
 - `WithRepeatableReads`: that a read is unverifiable, where a later call of the
-  resolver's own field makes it again, as a file of a workspace reads its host;
-- `WithoutDeclinedReuse`: that a result it uses stands alone, for a reason that its key
-  covers.
+  resolver's own field makes it again, as a file of a workspace reads its host.
+
+A result that stands alone (`DeclineReuse`) is never left out: a call that uses one
+stands alone too. A resolver whose reason is in its caller's key and not in its own
+calls `KeepToCaller`, which says nothing to the caller. The runtime of a module that
+was built from more of a commit than the module fixes is kept to the function call
+that it was built for, whose key names the commit.
 
 What the session loads once and keeps, as a client's workspace, its modules and its
 lock, is no read of the function that needed it first (`WithoutReadState`).
@@ -461,7 +465,9 @@ that said nothing of a result can be what the call failed for. So a call that re
 world and failed tells its caller that it did, with `readUnverifiable`, whatever its
 field says and whatever it left out. The run counts its reads (`worldReadCount`), so
 that a call which is not cached, or whose planning fails, is told apart from what its
-caller had read before.
+caller had read before. A run that makes do without the failure of a call under
+`WithoutWorldReads` is noted as if it had left nothing out. Under
+`WithRepeatableReads` it is not: the failure is found out again with the read.
 
 These are not noted yet: the tag of a container image, the redirect of a module's
 vanity URL, and the lock's pin of either.

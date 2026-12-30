@@ -23,8 +23,8 @@ type runFacts struct {
 	// bound is whether only the session of the run is served the result
 	// (BindToSession).
 	bound atomic.Bool
-	// alone is whether no other call is answered with the result
-	// (DeclineReuse).
+	// alone is whether no other call is answered with the result (DeclineReuse,
+	// KeepToCaller).
 	alone atomic.Bool
 	// standsForCalls is whether the result is reused only as far as those of the
 	// calls the resolver makes (StandForCalls). The run clears it when the
@@ -68,7 +68,7 @@ func (f *runFacts) bind() bool {
 	return true
 }
 
-// standAlone is DeclineReuse for the run.
+// standAlone is KeepToCaller for the run.
 func (f *runFacts) standAlone() {
 	f.noPersist.Store(true)
 	if f.alone.CompareAndSwap(false, true) && f.releaseAll != nil {
@@ -155,9 +155,24 @@ func BindToSession(ctx context.Context) {
 // resolver that waits for an answer declines before it asks, so the callers
 // don't wait for an answer that isn't theirs.
 //
+// The call that made it uses a result that no other call may, and so may none use its
+// own (readStandsAlone).
+//
 // Like DeclinePersistence, it must be called with the resolver's own context,
 // and does nothing outside a resolver the cache runs.
 func DeclineReuse(ctx context.Context) {
+	if f := runFactsFrom(ctx); f != nil {
+		f.world.Or(uint32(readStandsAlone))
+		f.standAlone()
+	}
+}
+
+// KeepToCaller keeps the result of the call whose resolver runs under ctx to the
+// call that made it. No other call is answered with it, as DeclineReuse has it, but
+// the reason is nothing to that one: it is something that the key of the resolver's
+// call doesn't name and the key of its caller does, as the commit is at which the
+// runtime of a module was built for one call of its functions.
+func KeepToCaller(ctx context.Context) {
 	if f := runFactsFrom(ctx); f != nil {
 		f.standAlone()
 	}
