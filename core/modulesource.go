@@ -3082,6 +3082,9 @@ func ResolveDepToSource(
 			Args: []dagql.NamedInput{
 				{Name: "refString", Value: dagql.String(depSrcRef)},
 				{Name: "refPin", Value: dagql.String(depPin)},
+				// The parent's files have said that it is no path of them. The
+				// caller's own disk doesn't decide what the module depends on.
+				{Name: "requireKind", Value: dagql.Opt(ModuleSourceKindGit)},
 			},
 		}}
 		if depName != "" {
