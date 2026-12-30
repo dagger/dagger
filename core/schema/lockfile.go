@@ -22,6 +22,18 @@ type workspaceLookupLock struct {
 	readOnly bool
 }
 
+// refuseReplay fails, for the reason why, a step of a read plan that is made again
+// (core.ActiveModuleCall), and does nothing outside of one. A resolver calls it before
+// it does more than read, as a plan may not be what the function does this time. No
+// other call that waits for the step's gets the error: it makes the call itself.
+func refuseReplay(ctx context.Context, why string) error {
+	if _, replaying := core.ActiveModuleCallFromContext(ctx); !replaying {
+		return nil
+	}
+	dagql.DeclineReuse(ctx)
+	return fmt.Errorf("a read plan is not made again: %s", why)
+}
+
 type workspaceLookupLockOverrideKey struct{}
 type workspaceLookupLockDisabledKey struct{}
 type workspaceLookupLockRefreshKey struct{}
@@ -133,25 +145,32 @@ type lookupLockResolution struct {
 	ShouldWrite bool
 }
 
+// resolveLookupFromLoadedLock is what the lock says of a lookup. A lookup that has
+// no pin there yet is recorded once it is resolved, which a read plan that is made
+// again must not do.
 func resolveLookupFromLoadedLock(
+	ctx context.Context,
 	lookupLock *workspaceLookupLock,
 	operation string,
 	inputs []any,
-) lookupLockResolution {
+) (lookupLockResolution, error) {
 	resolution := lookupLockResolution{}
 	if lookupLock == nil {
-		return resolution
+		return resolution, nil
 	}
 	if lookupLock.refresh {
-		return resolution
+		return resolution, nil
 	}
 
 	lockValue, ok := lookupLock.lock.GetLookup(workspace.CoreLockNamespace, operation, inputs)
 	if !ok {
-		resolution.ShouldWrite = !lookupLock.readOnly
-		return resolution
+		if lookupLock.readOnly {
+			return resolution, nil
+		}
+		resolution.ShouldWrite = true
+		return resolution, refuseReplay(ctx, operation+" would record a pin in the workspace lock")
 	}
 
 	resolution.Pin = lockValue
-	return resolution
+	return resolution, nil
 }

@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"testing"
 
@@ -104,6 +105,68 @@ func TestCoreFieldsDeclareWhatTheyReadOfTheCommit(t *testing.T) {
 	})
 }
 
+// repeatableFields are the fields that a plan may call again (dagql.ReadMetadata.Repeatable).
+// What they do besides reading is what checking a plan does, for a function that may not
+// have run, so each is here because it was looked at: it runs no command and no function,
+// and writes nothing.
+var repeatableFields = []string{
+	"GitCommit.ancestorReleaseTag",
+	"GitCommit.releaseTag",
+	"GitRef.targetCommit",
+	"GitRepository.__resolvedRef",
+	"GitRepository.branch",
+	"GitRepository.branches",
+	"GitRepository.commit",
+	"GitRepository.head",
+	"GitRepository.latest",
+	"GitRepository.ref",
+	"GitRepository.tag",
+	"GitRepository.tags",
+	"Query.__gitRepository",
+	"Query.git",
+}
+
+// fieldsOfEveryView calls visit for each field of the core schema, in the views that
+// between them have every one, those that were renamed or removed included.
+func fieldsOfEveryView(ctx context.Context, t *testing.T, visit func(view call.View, field string, spec *dagql.FieldSpec)) {
+	t.Helper()
+	srv := &currentTypeDefsTestServer{}
+	root := core.NewRoot(srv)
+	coreSchemaBase, err := NewCoreSchemaBase(ctx, srv)
+	require.NoError(t, err)
+	for _, view := range []call.View{"v0.11.0", "v0.12.7", "v0.18.0", "v0.20.8", "v0.21.6", "v1.0.0-beta.10", "v1.0.0-beta.26", "v1.0.0", ""} {
+		dag, err := coreSchemaBase.Fork(ctx, root, view)
+		require.NoError(t, err)
+		for name := range dag.SchemaForView(view).Types {
+			typ, ok := dag.ObjectType(name)
+			if !ok {
+				continue
+			}
+			for _, spec := range typ.FieldSpecs(view) {
+				visit(view, name+"."+spec.Name, &spec)
+			}
+		}
+	}
+}
+
+func TestCoreFieldsThatAPlanMayCallAgain(t *testing.T) {
+	ctx := context.Background()
+	baseCache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	ctx = dagql.ContextWithCache(ctx, baseCache)
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{
+		ClientID:  "repeatable-declarations-client",
+		SessionID: "repeatable-declarations-session",
+	})
+	found := map[string]struct{}{}
+	fieldsOfEveryView(ctx, t, func(_ call.View, field string, spec *dagql.FieldSpec) {
+		if spec.ReadMetadata.Repeatable {
+			found[field] = struct{}{}
+		}
+	})
+	require.Equal(t, repeatableFields, slices.Sorted(maps.Keys(found)))
+}
+
 // worldHooksThatKeyByInputs are the fields whose dynamic input hook keys a call
 // by what its inputs name, and never to its session.
 var worldHooksThatKeyByInputs = []string{
@@ -143,45 +206,27 @@ func TestCoreFieldsSayWhatTheyReadOfTheWorld(t *testing.T) {
 		ClientID:  "world-declarations-client",
 		SessionID: "world-declarations-session",
 	})
-	srv := &currentTypeDefsTestServer{}
-	root := core.NewRoot(srv)
-	coreSchemaBase, err := NewCoreSchemaBase(ctx, srv)
-	require.NoError(t, err)
-
 	hooks := map[string]bool{}
-	// The views that between them have every field, those that were renamed or
-	// removed included.
-	for _, view := range []call.View{"v0.11.0", "v0.12.7", "v0.18.0", "v0.20.8", "v0.21.6", "v1.0.0-beta.10", "v1.0.0-beta.26", "v1.0.0", ""} {
-		dag, err := coreSchemaBase.Fork(ctx, root, view)
-		require.NoError(t, err)
-		for name := range dag.SchemaForView(view).Types {
-			typ, ok := dag.ObjectType(name)
-			if !ok {
-				continue
-			}
-			for _, spec := range typ.FieldSpecs(view) {
-				field := name + "." + spec.Name
-				keyed := &dagql.ResultCall{}
-				for _, input := range spec.ImplicitInputs {
-					keyed.ImplicitInputs = append(keyed.ImplicitInputs, &dagql.ResultCallArg{
-						Name:  input.Name,
-						Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: "session"},
-					})
-				}
-				if spec.ReadMetadata.DeclaresWorld() {
-					require.NotContains(t, worldHooksThatKeyByInputs, field, "%s says what it reads", field)
-					continue
-				}
-				if spec.GetDynamicInput != nil {
-					hooks[field] = true
-				}
-				listed := spec.GetDynamicInput == nil || slices.Contains(worldHooksThatKeyByInputs, field)
-				if spec.DoNotCache != "" || keyed.SessionBound() || !listed {
-					t.Errorf("%s (view %q) is keyed to its session, not cached, or keyed by a hook, and does not say what it reads of the world (dagql.Field.World)", field, view)
-				}
-			}
+	fieldsOfEveryView(ctx, t, func(view call.View, field string, spec *dagql.FieldSpec) {
+		keyed := &dagql.ResultCall{}
+		for _, input := range spec.ImplicitInputs {
+			keyed.ImplicitInputs = append(keyed.ImplicitInputs, &dagql.ResultCallArg{
+				Name:  input.Name,
+				Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: "session"},
+			})
 		}
-	}
+		if spec.ReadMetadata.DeclaresWorld() {
+			require.NotContains(t, worldHooksThatKeyByInputs, field, "%s says what it reads", field)
+			return
+		}
+		if spec.GetDynamicInput != nil {
+			hooks[field] = true
+		}
+		listed := spec.GetDynamicInput == nil || slices.Contains(worldHooksThatKeyByInputs, field)
+		if spec.DoNotCache != "" || keyed.SessionBound() || !listed {
+			t.Errorf("%s (view %q) is keyed to its session, not cached, or keyed by a hook, and does not say what it reads of the world (dagql.Field.World)", field, view)
+		}
+	})
 	for _, field := range worldHooksThatKeyByInputs {
 		require.Contains(t, hooks, field, "%s is no field with a hook", field)
 	}

@@ -484,7 +484,7 @@ func (repo *GitRepository) LoadStorageRemote(ctx context.Context) (*gitutil.Remo
 	defer repo.remoteMu.Unlock()
 
 	var session string
-	_, isRemote := repo.Backend.(*RemoteGitRepository)
+	remoteRepo, isRemote := repo.Backend.(*RemoteGitRepository)
 	if isRemote {
 		if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil {
 			session = clientMetadata.SessionID
@@ -496,7 +496,7 @@ func (repo *GitRepository) LoadStorageRemote(ctx context.Context) (*gitutil.Remo
 	}
 	live := isRemote && liveGitRemoteFromContext(ctx) != nil
 	if isRemote {
-		markGitRemoteRead(ctx)
+		remoteRepo.MarkRead(ctx)
 	}
 	if !live && held != nil && (held.Refs != nil || held.Symrefs != nil) && repo.remoteSession == session {
 		wcprof.Fact(ctx, 0, factRemoteCached, 0)

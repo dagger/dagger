@@ -65,7 +65,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("git", s.git).
-			WithInput(gitPerClientInput).World(dagql.WorldInherited).
+			WithInput(gitPerClientInput).World(dagql.WorldInherited).Repeatable().
 			View(AllVersion).
 			Doc(`Queries a Git repository.`).
 			Args(
@@ -104,6 +104,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			// refresh or override): those callers need fresh remote metadata,
 			// and this result keeps the listing that their session made.
 			WithInput(dagql.CacheScopeInput).
+			Repeatable().
 			View(AllVersion).
 			Doc(`(Internal-only) Construct a remote Git repository from fully explicit inputs.`),
 	}.Install(srv)
@@ -118,7 +119,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("files").Doc(`Each file as "mode oid path".`),
 				dagql.Arg("dirs").Doc("Directories to write, even when empty."),
 			),
-		dagql.NodeFunc("__resolvedRef", s.resolvedRef).FollowsFromInputs().
+		dagql.NodeFunc("__resolvedRef", s.resolvedRef).FollowsFromInputs().Repeatable().
 			View(AllVersion).
 			IsPersistable().
 			Doc(`(Internal-only) Returns a Git ref identified by its resolved name and commit.`),
@@ -128,7 +129,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// noLock asks for a live resolution, which no earlier call may answer:
 		// it gets a fresh key per call (see gitLiveInput).
 		dagql.NodeFunc("head", s.head).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
 			Doc(`Returns details for HEAD.`).
 			Args(
 				dagql.Arg("noLock").
@@ -136,7 +137,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("ref", s.revision).
-			WithInput(gitLockScopedInput("name")).World(dagql.WorldInherited).
+			WithInput(gitLockScopedInput("name")).World(dagql.WorldInherited).Repeatable().
 			Doc(`Returns details of a ref.`).
 			Args(
 				dagql.Arg("name").Doc(
@@ -149,7 +150,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("branch", s.branch).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
 			View(AllVersion).
 			Doc(`Returns details of a branch.`).
 			Args(
@@ -159,7 +160,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("tag", s.tag).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
 			View(AllVersion).
 			Doc(`Returns details of a tag.`).
 			Args(
@@ -168,7 +169,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					View(AfterVersion("v1.0.0-beta.15")).
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
-		dagql.NodeFunc("commit", s.commit).
+		dagql.NodeFunc("commit", s.commit).Repeatable().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Returns details of a commit.`).
 			Args(
@@ -178,7 +179,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					`May be abbreviated to an unambiguous hex prefix (4-40 characters), which is expanded to the full SHA. A remote repository that has not fetched the commit yet fetches the history of the refs it advertises to find it.`),
 			),
 		dagql.NodeFunc("commit", s.commitRef).
-			WithInput(gitLockScopedInput("id")).World(dagql.WorldInherited).
+			WithInput(gitLockScopedInput("id")).World(dagql.WorldInherited).Repeatable().
 			View(BeforeVersion("v1.0.0-0")).
 			Doc(`Returns details of a commit.`).
 			Args(
@@ -186,7 +187,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("id").Doc(`Identifier of the commit (e.g., "b6315d8f2810962c601af73f86831f6866ea798b").`),
 			),
 		dagql.NodeFunc("latest", s.latest).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(
 				`Return the latest stable release tag, falling back to HEAD when no release exists.`,
@@ -207,13 +208,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// The repository result is shared across sessions, but tags and
 		// branches move: answer each session from its own listing.
 		dagql.Func("tags", s.tags).
-			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`tags that match any of the given glob patterns.`).
 			Args(
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
 			),
 		dagql.Func("branches", s.branches).
-			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`branches that match any of the given glob patterns.`).
 			Args(
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
@@ -362,7 +363,9 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("branch").Doc("Destination branch; a refs/ prefix is used verbatim. Defaults to this ref's branch name. Required for detached and non-branch refs."),
 				casedArg(expectedRemoteSHAArg),
 				legacyArg(expectedRemoteSHAArg, "expectedRemoteSHA")),
-		dagql.NodeFunc("targetCommit", s.targetCommit).
+		// The commit is of the ref's repository, so where the ref is that of the
+		// commit a function runs at, so is what is read of the commit.
+		dagql.NodeFunc("targetCommit", s.targetCommit).PassthroughHandle().Repeatable().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The commit this ref resolves to.`),
 		casedField(commitSHAField),
@@ -537,13 +540,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// from, the same guarantee GitRepository.tags and latest give.
 		// (selectGitReleaseTag re-resolves that snapshot for the same reason.)
 		dagql.NodeFunc("releaseTag", s.releaseTag).
-			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`The latest semver release tag that points directly at this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFunc("ancestorReleaseTag", s.ancestorReleaseTag).
-			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`The latest semver release tag reachable from this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
@@ -809,6 +812,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 				Args:  selectArgs,
 				View:  curCall.View,
 			})
+			if err == nil {
+				err = refuseRemoteReplay(ctx, repo.Self())
+			}
 			if err == nil {
 				// Only whether it lists the remote is asked, and not what.
 				_, err = repo.Self().LoadRemote(dagql.WithoutWorldReads(ctx))
@@ -1932,6 +1938,9 @@ func (s *gitSchema) revision(ctx context.Context, parent dagql.ObjectResult[*cor
 	walk := s.walkRevision
 	if walk == nil {
 		walk = func(ctx context.Context, repo *core.GitRepository, base *gitutil.Ref, rev gitutil.Revision) (string, error) {
+			if err := refuseRemoteReplay(ctx, repo); err != nil {
+				return "", err
+			}
 			return repo.WalkRevision(ctx, base, rev)
 		}
 	}
@@ -1981,7 +1990,7 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 	if args.Commit == "" && args.LockOperation != "" {
 		// The commit is what the lock pins, or else what the remote is at. The
 		// call's key names neither.
-		dagql.MarkExternalRead(ctx)
+		repo.Backend.(*core.RemoteGitRepository).MarkRead(ctx)
 		query, err := core.CurrentQuery(ctx)
 		if err != nil {
 			return inst, err
@@ -1994,11 +2003,15 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 		if err != nil {
 			return inst, fmt.Errorf("%s lock inputs: %w", args.LockOperation, err)
 		}
-		lockResolution = resolveLookupFromLoadedLock(
+		lockResolution, err = resolveLookupFromLoadedLock(
+			ctx,
 			lookupLock,
 			args.LockOperation,
 			lockInputs,
 		)
+		if err != nil {
+			return inst, err
+		}
 		if lockResolution.Pin != "" {
 			lockedSHA := lockResolution.Pin
 			if !gitutil.IsCommitSHA(lockedSHA) {
@@ -2248,7 +2261,20 @@ func (s *gitSchema) resolveShortSHA(ctx context.Context, repo *core.GitRepositor
 	if s.shortSHA != nil {
 		return s.shortSHA(ctx, repo, prefix)
 	}
+	if err := refuseRemoteReplay(ctx, repo); err != nil {
+		return "", err
+	}
 	return repo.ResolveShortSHA(ctx, prefix)
+}
+
+// refuseRemoteReplay fails a step of a read plan (refuseReplay) that would start the
+// services that repo is reached through, or ask for credentials that a server gives.
+func refuseRemoteReplay(ctx context.Context, repo *core.GitRepository) error {
+	remote, ok := repo.Backend.(*core.RemoteGitRepository)
+	if !ok || len(remote.Services) == 0 && remote.AuthProvider.Self() == nil {
+		return nil
+	}
+	return refuseReplay(ctx, "the Git remote is reached through a service")
 }
 
 func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], ref *gitutil.Ref) (inst dagql.Result[*core.GitRef], _ error) {
@@ -2330,6 +2356,9 @@ func loadRefListing(ctx context.Context, repo *core.GitRepository, name string) 
 		if _, err := storage.Lookup(name); err == nil {
 			return storage, nil
 		}
+	}
+	if err := refuseRemoteReplay(ctx, repo); err != nil {
+		return nil, err
 	}
 	return repo.LoadRemote(ctx)
 }
@@ -2548,6 +2577,9 @@ func (s *gitSchema) tags(ctx context.Context, parent *core.GitRepository, args t
 			patterns = append(patterns, pattern.String())
 		}
 	}
+	if err := refuseRemoteReplay(ctx, parent); err != nil {
+		return nil, err
+	}
 	remote, err := parent.LoadRemote(ctx)
 	if err != nil {
 		return nil, err
@@ -2565,6 +2597,9 @@ func (s *gitSchema) branches(ctx context.Context, parent *core.GitRepository, ar
 		for _, pattern := range args.Patterns.Value {
 			patterns = append(patterns, pattern.String())
 		}
+	}
+	if err := refuseRemoteReplay(ctx, parent); err != nil {
+		return nil, err
 	}
 	remote, err := parent.LoadRemote(ctx)
 	if err != nil {
@@ -3552,6 +3587,9 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		return nil, fmt.Errorf("git commit release tag: missing backend")
 	}
 
+	if err := refuseRemoteReplay(ctx, commit.Repo.Self()); err != nil {
+		return nil, err
+	}
 	var remoteTags map[string]string
 	if remoteRepo, ok := commit.Repo.Self().Backend.(*core.RemoteGitRepository); ok {
 		// Commits are content-addressed by URL and SHA, so this commit may
@@ -4000,11 +4038,15 @@ func (s *gitSchema) latest(
 		return inst, err
 	}
 
-	lockResolution := resolveLookupFromLoadedLock(
+	lockResolution, err := resolveLookupFromLoadedLock(
+		ctx,
 		lookupLock,
 		workspace.LockOperationGitLatest,
 		lockInputs,
 	)
+	if err != nil {
+		return inst, err
+	}
 	var selectedRef string
 	if lockResolution.Pin != "" {
 		selectedRef = lockResolution.Pin
@@ -4016,6 +4058,9 @@ func (s *gitSchema) latest(
 			return inst, fmt.Errorf("%s lock value: %w", workspace.LockOperationGitLatest, err)
 		}
 	} else {
+		if err := refuseRemoteReplay(ctx, repo); err != nil {
+			return inst, err
+		}
 		remote, err := repo.LoadRemote(ctx)
 		if err != nil {
 			return inst, err

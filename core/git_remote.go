@@ -70,7 +70,7 @@ type RemoteGitRef struct {
 var _ GitRefBackend = (*RemoteGitRef)(nil)
 
 func (repo *RemoteGitRepository) Remote(ctx context.Context) (result *gitutil.Remote, rerr error) {
-	markGitRemoteRead(ctx)
+	repo.MarkRead(ctx)
 	ctx, span := Tracer(ctx).Start(ctx, "git remote metadata", telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
 
@@ -238,12 +238,21 @@ func liveGitRemoteFromContext(ctx context.Context) *liveGitRemote {
 	return live
 }
 
-// markGitRemoteRead notes that the work under ctx reads what a remote's refs are
-// at, which no key names, whether or not the session has listed them already.
-func markGitRemoteRead(ctx context.Context) {
+// MarkRead notes that the work under ctx reads what the remote's refs are at, which
+// no key names, whether or not the session has listed them already. A remote whose URL
+// has a password, or a user of HTTP, which can be a token, is one that no plan may
+// keep, so nothing compares what it is at.
+func (repo *RemoteGitRepository) MarkRead(ctx context.Context) {
 	if liveGitRemoteFromContext(ctx) != nil {
 		dagql.MarkLiveRead(ctx)
 		return
+	}
+	if repo.URL != nil && repo.URL.User != nil {
+		_, secret := repo.URL.User.Password()
+		if secret || repo.URL.Scheme != gitutil.SSHProtocol {
+			dagql.MarkUnverifiableRead(ctx)
+			return
+		}
 	}
 	dagql.MarkExternalRead(ctx)
 }
@@ -341,7 +350,7 @@ func (repo *RemoteGitRepository) Get(ctx context.Context, target *gitutil.Ref) (
 // Which commit it finds, if any, is the remote's to say: it can gain another with
 // the same prefix.
 func (repo *RemoteGitRepository) ResolveShortSHA(ctx context.Context, prefix string) (string, error) {
-	markGitRemoteRead(ctx)
+	repo.MarkRead(ctx)
 	sha, err := repo.resolveShortSHA(ctx, prefix, false)
 	if !errors.Is(err, gitutil.ErrShortSHANotFound) || repo.Mirror.Self().Blobless {
 		return sha, err

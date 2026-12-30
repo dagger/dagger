@@ -859,12 +859,15 @@ collector only decides whether they leave the function a record
   from the workspace's sparse tree for a Git workspace. Two commits that give
   the same lock answer the same, so a function that read it is answered at
   another commit with the same lock and runs at one whose lock differs, even
-  where the lookups it made would return the same. A lock that is a file of a
-  client's disk marks the read as uncheckable, and so does a lock the hook
-  cannot tell apart; a hook that gives no way to tell it pins like a read of the
-  commit. The mark is kept on the result of a call keyed to its session as the
-  pin is, so a function that finds a lookup that the session already made has
-  read the lock too. A declaration of a field (`readsCovered`) covers none of it.
+  where the lookups it made would return the same. The lock of a workspace on a
+  client's disk is identified by all that it pins as the session holds it
+  (`hostWorkspaceLockIdentity`). A lookup that it doesn't pin yet adds its pin, so
+  the answer is the lock's after the function's last lookup, with which a later
+  session starts. A lock the hook cannot tell apart marks the read as uncheckable;
+  a hook that gives no way to tell it pins like a read of the commit. The mark is
+  kept on the result of a call keyed to its session as the pin is, so a function
+  that finds a lookup that the session already made has read the lock too. A
+  declaration of a field (`readsCovered`) covers none of it.
 - What a call reads of the world outside its key
   ([What a run reads of its world](cachebasics.md#what-a-run-reads-of-its-world))
   pins the function (`world_read`), unless the call is itself a step, which a plan
@@ -872,6 +875,17 @@ collector only decides whether they leave the function a record
   the resolver of a call that is not cached read is kept with the call's marks until
   it ends (`worldNotes.call`), since only then is it known whether it is a step. A
   function with a TTL is not pinned: its author said how long its result stands.
+- A field says that a plan may make its call again to compare what it read of the
+  world (`ReadMetadata.Repeatable`): it only reads, and runs no command and no
+  function. A call of one that the function makes itself, and that read the world, is
+  a step with an answer, whatever it takes. Which fields say so is a list that is
+  looked at one by one (`TestCoreFieldsThatAPlanMayCallAgain`), and no consequence of
+  another declaration: a command can be declared to follow from its inputs, and still
+  isn't run to check a plan. Reads that were made one after the other are made again in
+  that order, since the first can be why the function made the second.
+- A function that reads no commit, as one of a module on the client's disk that is
+  called on it, is answered at every commit by its own key. It has a record only if it
+  read the world (`ReadPlanCall.OnlyWorld`).
 - A module function keyed to its session, and one whose result is bound to its
   session, leave no record. Neither does one that computed over a mixed run
   (`runs.md`), nor one whose call took the entry of another run in place of its own
@@ -1017,6 +1031,19 @@ The graph lock is taken for that brief look, and never while a step runs.
   not share their work. Across sessions it is not shareable (`shareable` in
   `getOrInitCallInner`): it joins no run of another session, and no other
   session joins its run.
+- A step whose field a plan may call again (`ReadMetadata.Repeatable`) runs whatever
+  it takes, or its result is found as that of any call is. It is made by a client of
+  the replay's own (`ReadPlanCall.Client`, `Server.OpenReplayClient`), which is opened
+  at the first such step and is that of all the plans of the call. The client is what
+  the function's own would be, a child of the caller that serves the module, but it has
+  no host, and its request carries nothing of the caller's context: the caller can lend
+  a plan neither its credentials nor a way to look things up. The step may do no more
+  than read, either. A lookup that would record a pin in the workspace's lock, or a
+  remote that is reached through a service, fails the plan (`refuseReplay`), and the
+  function runs and does it. The calls that wait for such a step make it themselves.
+  When a step fails, no other plan of the call is made again: the answers before it are
+  why the function would make that call next, and it would fail there too. So is none
+  once the plans have made 256 of these steps.
 - The step that reads the workspace lock has no call to make: the plan asks the
   hook which lock the commit gives, and the answer is compared as any other. A
   step that reads the lock when it is made again is no read the plan did not
@@ -1033,18 +1060,22 @@ The graph lock is taken for that brief look, and never while a step runs.
   where the cache holds no class for the digest, the files differ from every
   read it knows, and the plan is not made again. Such a step has no result,
   which nothing needs, except to name it as a place of what the function
-  returned: `replayReadRef` refuses that, and a record that does is not served.
+  returned: `planReplay.ref` refuses that, and a record that does is not served.
   A call reports how many steps a digest answered this way as
   `ReadStepsByManifest`, summed over the plans it checked.
 - A literal in a step is the result of the cache that its recipe is, found as a
-  lookup of that call finds it (`resultIDForCall`, a read of the graph). Nothing
-  makes a recipe again: a literal the cache does not hold fails the plan, which is
-  dropped.
+  lookup of that call finds it (`resultIDForCall`, a read of the graph). A literal that
+  the cache does not hold is made again if each call of its recipe is of a field that a
+  plan may call again, as a Git repository is made from its URL
+  (`planReplay.literalResult`). Any other fails the plan, which is dropped.
 - A term answers the call when neither it nor its target has expired and the
   target can be given to the call: no part of it is lost and it awaits no files of its run
   (`servableLocked`), the call's session has the resources it requires, and its
-  value can be given. The terms of a plan are tried newest first, and a target
-  that cannot be given leaves the next. An object, and a value made of results
+  value can be given. The term of an earlier run of the same call is tried first
+  (`ReadTerm.madeFor`), then the newest, and a target
+  that cannot be given leaves the next. What the same call returned, as in an earlier
+  session, is the target itself, as it would be by the call's key (`isOfCall`). Of
+  another call's, an object, and a value made of results
   (a list of objects, a nullable object), is the target itself, as a hit on it
   is. A scalar or a list of scalars is a copy, published under the call's own
   frame, so that the call keeps nothing of the commit it was recorded at. The

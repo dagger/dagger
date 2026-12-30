@@ -1602,11 +1602,15 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			[]any{refName.String()},
 			latestOptions...,
 		)
-		latestResolution := resolveLookupFromLoadedLock(
+		latestResolution, err := resolveLookupFromLoadedLock(
+			ctx,
 			lookupLock,
 			workspace.LockOperationOCILatest,
 			latestInputs,
 		)
+		if err != nil {
+			return inst, err
+		}
 
 		var selectedTag string
 		if latestResolution.Pin != "" {
@@ -1664,11 +1668,15 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		[]any{refName.String()},
 		registryLockOptions()...,
 	)
-	shaResolution := resolveLookupFromLoadedLock(
+	shaResolution, err := resolveLookupFromLoadedLock(
+		ctx,
 		lookupLock,
 		workspace.LockOperationOCISHA,
 		shaInputs,
 	)
+	if err != nil {
+		return inst, err
+	}
 	if shaResolution.Pin != "" {
 		pin := shaResolution.Pin
 		resolvedDigest, err := digest.Parse(pin)

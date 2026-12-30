@@ -134,6 +134,209 @@ func (ModuleSuite) TestFunctionsFollowWhatTheyRead(ctx context.Context, t *testc
 	})
 }
 
+// A function that reads a Git remote is answered in a later session as long as the
+// remote says the same there, and so is a function that calls it. It runs when the
+// remote says something else, and is answered again by its first run when the remote
+// is back at what that one read.
+func (ModuleSuite) TestFunctionsFollowAGitRemote(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	mod := goGitBase(t, c).
+		WithNewFile("dagger.toml", "[modules.app]\nsource = \"./app\"\nmain = true\n").
+		WithNewFile("world/dagger.json", `{"name":"world","engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":"."}`).
+		WithNewFile("world/main.go", `package main
+
+import (
+	"context"
+	"crypto/rand"
+	"strings"
+
+	"dagger/world/internal/dagger"
+)
+
+const nonce = "`+rand.Text()+`"
+
+type World struct{}
+
+// Releases are the tags of the remote that name a first version.
+func (*World) Releases(ctx context.Context, url string) (string, error) {
+	tags, err := dag.Git(url).Tags(ctx, dagger.GitRepositoryTagsOpts{Patterns: []string{"refs/tags/v1.*"}})
+	return strings.Join(tags, ",") + " " + rand.Text(), err
+}
+
+// Pinned is the commit of a tag.
+func (*World) Pinned(ctx context.Context, url string) (string, error) {
+	commit, err := dag.Git(url).Tag("v1.0.0").Commit(ctx)
+	return commit + " " + rand.Text(), err
+}
+
+// Version is the release that the commit of the workspace is.
+func (*World) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	release, err := ws.Git().Head().TargetCommit().ReleaseTag(ctx)
+	if err != nil || release == nil {
+		return "none " + rand.Text(), err
+	}
+	name, err := release.Name(ctx)
+	return name + " " + rand.Text(), err
+}
+`).
+		WithNewFile("app/dagger.json", `{"name":"app","engineVersion":"v1.0.0-beta.20","sdk":{"source":"go"},"source":".","dependencies":[{"name":"world","source":"../world"}]}`).
+		WithNewFile("app/main.go", `package main
+
+import (
+	"context"
+	"crypto/rand"
+	"strings"
+
+	"dagger/app/internal/dagger"
+)
+
+const nonce = "`+rand.Text()+`"
+
+type App struct{}
+
+// Releases are those that the function of another module finds.
+func (*App) Releases(ctx context.Context, url string) (string, error) {
+	releases, err := dag.World().Releases(ctx, url)
+	return strings.ReplaceAll(releases, " ", ":") + " " + rand.Text(), err
+}
+
+// Pinned is the commit that the function of another module finds.
+func (*App) Pinned(ctx context.Context, url string) (string, error) {
+	commit, err := dag.World().Pinned(ctx, url)
+	return strings.ReplaceAll(commit, " ", ":") + " " + rand.Text(), err
+}
+
+// Version is the release that the function of another module finds, in the workspace
+// that it is given.
+func (*App) Version(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	version, err := dag.World().Version(ctx, ws)
+	return strings.ReplaceAll(version, " ", ":") + " " + rand.Text(), err
+}
+`)
+
+	const daemonPort = 9418
+	daemon := core.NewQuery(c).Container().
+		From(alpineImage).
+		WithExec([]string{"apk", "add", "git", "git-daemon"}).
+		WithDirectory("/root/srv", makeGitDir(c, mod.Directory(".").WithoutDirectory(".git"), "main")).
+		WithExposedPort(daemonPort).
+		WithDefaultArgs([]string{"sh", "-c", "git daemon --verbose --export-all --enable=receive-pack --base-path=/root/srv"}).
+		AsService()
+	daemon, err := daemon.Start(ctx)
+	require.NoError(t, err)
+
+	client := goGitBase(t, c).WithServiceBinding("origin", daemon)
+	run := func(ctx context.Context, t *testctx.T, script string) string {
+		t.Helper()
+		out, err := client.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec([]string{"sh", "-ec", script}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return strings.TrimSpace(out)
+	}
+	// The sessions of the test have no binding of the service, so they ask for it by
+	// its address, as they would for a remote of the internet.
+	address := run(ctx, t, "getent hosts origin | cut -d' ' -f1")
+	url := fmt.Sprintf("git://%s:%d/repo.git", address, daemonPort)
+	// push pushes the refspecs from a clone whose HEAD is a commit of its own.
+	push := func(ctx context.Context, t *testctx.T, refspecs string) {
+		t.Helper()
+		run(ctx, t, "git clone -q "+url+" /repo && cd /repo && git commit -q --allow-empty -m "+rand.Text()+
+			" && git push -q origin "+refspecs)
+	}
+	push(ctx, t, "HEAD:refs/tags/v1.0.0")
+
+	// call calls the function in a session of its own. It returns what the remote said,
+	// and which runs of the two functions said it.
+	call := func(ctx context.Context, t *testctx.T, ctr *core.Container, args ...string) (_ *core.Container, read, inner, outer string) {
+		t.Helper()
+		ctr = ctr.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec(append([]string{"dagger", "call"}, args...), core.ContainerWithExecOpts{DaggerInDaggerNewSession: true})
+		out, err := ctr.Stdout(ctx)
+		require.NoError(t, err)
+		found, outer, ok := strings.Cut(strings.TrimSpace(out), " ")
+		require.True(t, ok, out)
+		read, inner, ok = strings.Cut(found, ":")
+		require.True(t, ok, out)
+		return ctr, read, inner, outer
+	}
+
+	t.Run("its tags", func(ctx context.Context, t *testctx.T) {
+		_, read, inner, outer := call(ctx, t, mod, "releases", "--url", url)
+		require.Equal(t, "v1.0.0", read)
+		same := func(why string) {
+			t.Helper()
+			_, again, innerAgain, outerAgain := call(ctx, t, mod, "releases", "--url", url)
+			require.Equal(t, read, again, why)
+			require.Equal(t, inner, innerAgain, why)
+			require.Equal(t, outer, outerAgain, why)
+		}
+		same("the remote is as it was")
+		push(ctx, t, "HEAD:refs/heads/other HEAD:refs/tags/nightly")
+		same("the remote has another tag, which the function did not ask for")
+
+		push(ctx, t, "HEAD:refs/tags/v1.1.0")
+		_, changed, innerChanged, outerChanged := call(ctx, t, mod, "releases", "--url", url)
+		require.Equal(t, "v1.0.0,v1.1.0", changed)
+		require.NotEqual(t, inner, innerChanged)
+		require.NotEqual(t, outer, outerChanged)
+
+		push(ctx, t, ":refs/tags/v1.1.0")
+		same("the remote is back at what the first run read")
+	})
+
+	// The first lookup of a tag pins its commit in the lock of the workspace, so the
+	// function of a session that finds no pin runs, and a later one compares the pin.
+	t.Run("the commit that the workspace pins", func(ctx context.Context, t *testctx.T) {
+		_, first, _, _ := call(ctx, t, mod, "pinned", "--url", url)
+		pinned, commit, inner, outer := call(ctx, t, mod, "pinned", "--url", url)
+		require.Equal(t, first, commit)
+
+		push(ctx, t, "+HEAD:refs/tags/v1.0.0")
+		_, again, innerAgain, outerAgain := call(ctx, t, pinned, "pinned", "--url", url)
+		require.Equal(t, commit, again, "the workspace keeps the commit it pinned")
+		require.Equal(t, inner, innerAgain)
+		require.Equal(t, outer, outerAgain)
+
+		unpinned, moved, _, _ := call(ctx, t, mod, "pinned", "--url", url)
+		require.NotEqual(t, commit, moved, "a workspace with no pin finds the commit that the tag is at")
+		lock, err := unpinned.File("dagger.lock").Contents(ctx)
+		require.NoError(t, err)
+		require.Contains(t, lock, moved, "the session that found no pin recorded one")
+	})
+
+	// A function called on a branch finds the release that the branch's commit is, which
+	// the commit doesn't say: it can be given its tag later.
+	t.Run("the release that a workspace of the remote is at", func(ctx context.Context, t *testctx.T) {
+		version := func(want string) (inner, outer string) {
+			t.Helper()
+			_, read, inner, outer := call(ctx, t, mod, "-W", url+"@main", "version")
+			require.Equal(t, want, read)
+			return inner, outer
+		}
+		inner, outer := version("none")
+		same := func(want, wantInner, wantOuter, why string) {
+			t.Helper()
+			gotInner, gotOuter := version(want)
+			require.Equal(t, wantInner, gotInner, why)
+			require.Equal(t, wantOuter, gotOuter, why)
+		}
+		same("none", inner, outer, "the commit has no tag still")
+
+		push(ctx, t, "origin/main:refs/tags/v3.0.0")
+		innerReleased, outerReleased := version("refs/tags/v3.0.0")
+		require.NotEqual(t, inner, innerReleased)
+		require.NotEqual(t, outer, outerReleased)
+		same("refs/tags/v3.0.0", innerReleased, outerReleased, "the commit has its tag still")
+
+		push(ctx, t, "HEAD:refs/heads/main")
+		same("none", inner, outer, "the branch is at another commit with no tag")
+	})
+}
+
 // A check of a module that two workspaces have runs in each, with the files of
 // that one, whether the two are asked for together or one after the other.
 func (ChecksSuite) TestCheckOfTwoWorkspaces(ctx context.Context, t *testctx.T) {

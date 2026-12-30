@@ -33,7 +33,8 @@ func TestResolveLookupFromLock(t *testing.T) {
 	t.Run("disabled without a lock", func(t *testing.T) {
 		t.Parallel()
 
-		res := resolveLookupFromLoadedLock(nil, operation, inputs)
+		res, err := resolveLookupFromLoadedLock(t.Context(), nil, operation, inputs)
+		require.NoError(t, err)
 		require.Empty(t, res.Pin)
 		require.False(t, res.ShouldWrite)
 	})
@@ -42,7 +43,8 @@ func TestResolveLookupFromLock(t *testing.T) {
 		t.Parallel()
 
 		loaded := &workspaceLookupLock{lock: makeLock(t, "sha256:abc123")}
-		res := resolveLookupFromLoadedLock(loaded, operation, inputs)
+		res, err := resolveLookupFromLoadedLock(t.Context(), loaded, operation, inputs)
+		require.NoError(t, err)
 		require.Equal(t, "sha256:abc123", res.Pin)
 		require.False(t, res.ShouldWrite)
 	})
@@ -51,7 +53,8 @@ func TestResolveLookupFromLock(t *testing.T) {
 		t.Parallel()
 
 		loaded := &workspaceLookupLock{lock: workspace.NewLock()}
-		res := resolveLookupFromLoadedLock(loaded, operation, inputs)
+		res, err := resolveLookupFromLoadedLock(t.Context(), loaded, operation, inputs)
+		require.NoError(t, err)
 		require.Empty(t, res.Pin)
 		require.True(t, res.ShouldWrite)
 	})
@@ -63,7 +66,8 @@ func TestResolveLookupFromLock(t *testing.T) {
 			lock:    makeLock(t, "sha256:abc123"),
 			refresh: true,
 		}
-		res := resolveLookupFromLoadedLock(loaded, operation, inputs)
+		res, err := resolveLookupFromLoadedLock(t.Context(), loaded, operation, inputs)
+		require.NoError(t, err)
 		require.Empty(t, res.Pin)
 		require.False(t, res.ShouldWrite)
 	})

@@ -1367,12 +1367,12 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	ranKept(t, spans["Dep.note"])
 }
 
-// A function whose lookups the workspace's lock pins has read the lock, and is
-// answered at another commit that has the same lock and runs at one that has
-// another, whatever else the commit changed. A commit with no lock has the lock
-// that pins nothing, and is answered by a record of another commit with none.
-// The lock of a workspace that is a checkout on the client's disk is a file no
-// commit decides, so a function that reads it keeps no record.
+// A function that looks up a Git ref is answered at another commit whose lock pins
+// the ref where the function found it, and runs at one whose lock pins it elsewhere.
+// One that pulls an image by its tag has read the whole lock: it is answered at
+// another commit that has the same, and runs at one that has another, whatever else
+// the commit changed. A commit with no lock has the lock that pins nothing, and is
+// answered by a record of another commit with none.
 func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -1380,7 +1380,7 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	repo, sha, client := h.repo, h.sha, h.client
 	callAt, call := h.callAt, h.call
 	answeredByRecord := h.answeredByRecord
-	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
+	ranKept := h.ranKept
 	// pinned is the commit a call returned: the part of its value after the
 	// random one.
 	pinned := func(out string) string {
@@ -1428,17 +1428,21 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	answeredByRecord(t, spans["Probe.locked"], "1")
 	require.Equal(t, atI, atM)
 
-	// Checks run in one session, which reads the lock of the workspace once: the
-	// check that looks up the tag after another has read it is not answered by
-	// the record of a commit with another lock. Each of them reads the lock.
+	// Checks run in one session, which reads the lock of the workspace once. Each is
+	// answered where its own lookup finds what it did: the check of the tag that the
+	// lock pins as the function above is, and the one of a tag that no lock pins at
+	// every commit after the first.
 	const checks = "locked-check-t locked-check-u"
 	for _, tc := range []struct {
-		tag      string
-		answered bool
-	}{{"g", false}, {"h", true}, {"i", false}, {"j", false}, {"k", true}, {"l", true}, {"m", true}} {
+		tag                      string
+		answered, answeredNoPins bool
+	}{{"g", false, false}, {"h", true, true}, {"i", false, true}, {"j", false, true}, {"k", true, true}, {"l", true, true}, {"m", true, true}} {
 		spans = h.checkOn(tc.tag, checks, "Probe", "__check_lockedCheckT")
-		for _, name := range []string{"Probe.__check_lockedCheckT", "Probe.__check_lockedCheckU"} {
-			if tc.answered {
+		for name, answered := range map[string]bool{
+			"Probe.__check_lockedCheckT": tc.answered,
+			"Probe.__check_lockedCheckU": tc.answeredNoPins,
+		} {
+			if answered {
 				answeredByRecord(t, spans[name], "1")
 			} else {
 				ranKept(t, spans[name])
@@ -1474,12 +1478,11 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 
 	// A module loaded from Git and called in a checkout on the client's disk
 	// reads a lock that is the client's file, and not the commit's: the
-	// function has no record, and its span says which call ended its chance of
-	// one.
+	// function has a record of what the lock pinned there.
 	checkout := client.WithDirectory("/checkout", h.repoDir)
 	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["g"]}, "locked")
-	ranUnrecorded(t, spans["Probe.locked"], "uncheckable_read", "GitRepository.tag")
+	ranKept(t, spans["Probe.locked"])
 }
 
 // A function of a module whose entrypoint declares a runtime has read the

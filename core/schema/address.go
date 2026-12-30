@@ -899,9 +899,9 @@ func lockedImagePin(ctx context.Context, address string, args AddressLookupArgs,
 	if err != nil {
 		return "", err
 	}
-	resolution := resolveLookupFromLoadedLock(lookupLock, workspace.LockOperationOCISHA,
+	resolution, err := resolveLookupFromLoadedLock(ctx, lookupLock, workspace.LockOperationOCISHA,
 		workspace.LookupInputs([]any{reference.TagNameOnly(ref).String()}))
-	return resolution.Pin, nil
+	return resolution.Pin, err
 }
 
 func (s *addressSchema) container(
