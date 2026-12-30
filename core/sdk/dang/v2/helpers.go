@@ -1527,11 +1527,13 @@ func dangTypeToTypeDef(ctx context.Context, srv *dagql.Server, dangType hm.Type,
 		Args:  []dagql.NamedInput{{Name: "optional", Value: dagql.Boolean(true)}},
 	})
 
-	switch t := dangType.(type) {
-	case dang.MapType:
-		return res, fmt.Errorf("%s cannot be exposed via GraphQL; store maps in private (let) fields instead", t)
-	case dang.ListType:
-		elemTypeDef, err := dangTypeToTypeDef(ctx, srv, t.Type, localTypes)
+	// Lists and maps are types named List and Map, which a module can declare
+	// types of its own under, so they are told apart by identity, before names.
+	if _, isMap := dang.MapElem(dangType); isMap {
+		return res, fmt.Errorf("%s cannot be exposed via GraphQL; store maps in private (let) fields instead", dangType)
+	}
+	if elemType, isList := dang.ListElem(dangType); isList {
+		elemTypeDef, err := dangTypeToTypeDef(ctx, srv, elemType, localTypes)
 		if err != nil {
 			return res, fmt.Errorf("failed to convert list element type: %w", err)
 		}
@@ -1545,6 +1547,13 @@ func dangTypeToTypeDef(ctx context.Context, srv *dagql.Server, dangType hm.Type,
 				{Name: "elementType", Value: dagql.NewID[*core.TypeDef](elemTypeDefID)},
 			},
 		})
+		if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+			return res, fmt.Errorf("failed to select typedef: %w", err)
+		}
+		return res, nil
+	}
+
+	switch t := dangType.(type) {
 	case *dang.Type:
 		switch t.Named {
 		case "String":
@@ -1813,6 +1822,8 @@ func (c dangConverter) convertString(ctx context.Context, val string, fieldType 
 	}
 
 	switch modType.Kind {
+	case dang.CollectionKind:
+		return nil, fmt.Errorf("expected %s, got a string", modType)
 	case dang.EnumKind:
 		return c.convertEnum(ctx, val, modType)
 	case dang.ScalarKind:
@@ -1924,14 +1935,14 @@ func (c dangConverter) schemaTypeName(schema *introspection.Schema, typ *dang.Ty
 }
 
 func (c dangConverter) convertList(ctx context.Context, vals []any, fieldType hm.Type) (dang.Value, error) {
-	listT, isList := fieldType.(dang.ListType)
+	elemType, isList := dang.ListElem(fieldType)
 	if !isList {
-		return nil, fmt.Errorf("expected list type, got %T", fieldType)
+		return nil, fmt.Errorf("expected list type, got %s", fieldType)
 	}
 
-	listVal := dang.ListValue{ElemType: listT.Type}
+	listVal := dang.ListValue{ElemType: elemType}
 	for _, item := range vals {
-		itemVal, err := c.convert(ctx, item, listT.Type)
+		itemVal, err := c.convert(ctx, item, elemType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert list item: %w", err)
 		}
@@ -1940,17 +1951,17 @@ func (c dangConverter) convertList(ctx context.Context, vals []any, fieldType hm
 	return listVal, nil
 }
 
-// convertMap rehydrates a Map-typed field from its serialized JSON object.
+// convertMap rehydrates a map of valType from its serialized JSON object.
 // JSON decoding does not preserve key order, so keys are sorted to keep
 // rehydrated maps deterministic.
-func (c dangConverter) convertMap(ctx context.Context, vals map[string]any, mapT dang.MapType) (dang.Value, error) {
+func (c dangConverter) convertMap(ctx context.Context, vals map[string]any, valType hm.Type) (dang.Value, error) {
 	mapVal := dang.MapValue{
 		Keys:    make([]string, 0, len(vals)),
 		Entries: make(map[string]dang.Value, len(vals)),
-		ValType: mapT.Type,
+		ValType: valType,
 	}
 	for _, key := range slices.Sorted(maps.Keys(vals)) {
-		entryVal, err := c.convert(ctx, vals[key], mapT.Type)
+		entryVal, err := c.convert(ctx, vals[key], valType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert map entry %q: %w", key, err)
 		}
@@ -1961,8 +1972,12 @@ func (c dangConverter) convertMap(ctx context.Context, vals map[string]any, mapT
 }
 
 func (c dangConverter) convertObject(ctx context.Context, obj *receivedObject, fieldType hm.Type) (dang.Value, error) {
-	if mapT, isMap := fieldType.(dang.MapType); isMap {
-		return c.convertMap(ctx, obj.fields, mapT)
+	if valType, isMap := dang.MapElem(fieldType); isMap {
+		return c.convertMap(ctx, obj.fields, valType)
+	}
+	// A list type is a scope as an object type is, holding List's methods.
+	if _, isList := dang.ListElem(fieldType); isList {
+		return nil, fmt.Errorf("expected %s, got an object", fieldType)
 	}
 
 	mod, isMod := fieldType.(dang.TypeScope)

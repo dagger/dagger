@@ -1,0 +1,15 @@
+kind: Changed
+body: |
+  The embedded Dang is now v2.6. The language version stays 2.5, so these
+  changes reach every module: null passed for a non-null field with a default
+  (`n: Int! = 3`) now takes the default; a method can no longer be assigned
+  over (declare a block field instead); `assert` takes a `Boolean!`; a bare
+  type-variable parameter (`x: a`) is required; interpolating a function is an
+  error; and list types are inferred more precisely. It adds generic types,
+  typed effects (`emit` and `handle`), several named blocks per call, indexed
+  assignment (`xs[0] = y`), and list methods such as `compact`, `min` and
+  `max`. The upgrade guide is at https://danglang.org/v2.6.
+time: 2026-12-30T01:15:00Z
+custom:
+  Author: vito
+  PR: ""

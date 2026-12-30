@@ -62,12 +62,15 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 // interface or union type, does not: the engine has only its fields, which say
 // nothing of its type. Such a function runs in place.
 func (d *dangDispatcher) survivesEngine(t hm.Type, seen map[*dang.Type]bool) bool {
+	// A list or map is a *dang.Type too, so what it holds is asked for first.
+	if elem, ok := dang.ListElem(t); ok {
+		return d.survivesEngine(elem, seen)
+	}
+	if elem, ok := dang.MapElem(t); ok {
+		return d.survivesEngine(elem, seen)
+	}
 	switch t := t.(type) {
 	case hm.NonNullType:
-		return d.survivesEngine(t.Type, seen)
-	case dang.ListType:
-		return d.survivesEngine(t.Type, seen)
-	case dang.MapType:
 		return d.survivesEngine(t.Type, seen)
 	case *dang.Type:
 		if t.Kind == dang.InterfaceKind || t.Kind == dang.UnionKind {
@@ -320,14 +323,14 @@ func (d *dangDispatcher) result(ctx context.Context, def *core.TypeDef, t hm.Typ
 	switch def.Kind {
 	case core.TypeDefKindList:
 		items, ok := raw.([]any)
-		listType, isList := t.(dang.ListType)
+		elemType, isList := dang.ListElem(t)
 		if !ok || !isList || !def.AsList.Valid {
 			return nil, fmt.Errorf("expected a list of %s, got %T", t, raw)
 		}
-		list := dang.ListValue{ElemType: listType.Type, Elements: make([]dang.Value, len(items))}
+		list := dang.ListValue{ElemType: elemType, Elements: make([]dang.Value, len(items))}
 		elem := def.AsList.Value.Self().ElementTypeDef.Self()
 		for i, item := range items {
-			val, err := d.result(ctx, elem, listType.Type, item)
+			val, err := d.result(ctx, elem, elemType, item)
 			if err != nil {
 				return nil, fmt.Errorf("item %d: %w", i, err)
 			}

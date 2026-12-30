@@ -91,7 +91,14 @@ may now be unreachable (an error), and a string holding `${` displays with the
 shape satisfies it, a module can `raise` a `Dagger.Error!`: the function then
 fails with that Error, values and all, as with `FunctionCall.returnError`, and
 a rescued GraphQL error raised again as it was keeps its extensions (see
-`v2/errors.go`).
+`v2/errors.go`). From vito/dang v2.6.0, which is still language version 2.5,
+null passed for a field such as `n: Int! = 3` takes the default, methods can no
+longer be assigned over, and `assert` takes a `Boolean!`.
+
+In Go, a list or map is a `*dang.Type` from v2.6.0 on, as an object type is, and
+a module can declare types of its own named `List` and `Map`. Ask
+`dang.ListElem` and `dang.MapElem` before a `case *dang.Type`, and never go by
+the name.
 
 The Dang tools (`DangEval`, `DangCheck`) parse a snippet in the workspace
 scope as `dang.CurrentVersion`, so their language moves with every bump; a
