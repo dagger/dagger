@@ -251,29 +251,42 @@ func TestASessionKeepsItsAnswerOverALateHeldRow(t *testing.T) {
 }
 
 // A session that ran a step itself keeps its own run, when the set's run of it
-// arrives after.
+// arrives after with its files and a result over them: what the session then
+// computes over the step is computed over its own run. A later session is given
+// the set's run and the result over it.
 func TestASessionKeepsTheRunItMade(t *testing.T) {
 	t.Parallel()
 	files, store := newAnswersTestStore(t)
 	other := newAnswersTest(t, "other", files)
 	otherStep, otherFile := runStepWriting(other, "other")
-	other.upload(store, otherStep)
+	otherLook := other.selectIn(other.session("s"), otherStep, "look")
+	other.upload(store, otherStep, otherLook)
 
 	engine := newAnswersTest(t, "engine", files)
-	answered := func(session string) string {
+	stepOf := func(session string) (context.Context, AnyResult) {
 		ctx := engine.session(session)
-		return engine.file(ctx, engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "step"))
+		return ctx, engine.selectIn(ctx, engine.selectIn(ctx, nil, "source"), "step")
 	}
 	engine.c.PreferAnswers("ran")
-	own := answered("ran")
+	ctx, step := stepOf("ran")
+	own := engine.file(ctx, step)
 	require.EqualValues(t, 1, engine.steps.runs.Load())
 
 	set := engine.c.NewAnswerIndex()
-	restoreSet(engine, store, set, 1, nil, store.numberOf(other.c, otherStep))
+	restoreSet(engine, store, set, 1, nil, store.numberOf(other.c, otherLook))
 	engine.c.PreferAnswers("ran", set)
-	require.Equal(t, own, answered("ran"))
+	ctx, step = stepOf("ran")
+	require.Equal(t, own, engine.file(ctx, step))
+	looked := nameOf(t, engine.selectIn(ctx, step, "look"))
+	require.NotEqual(t, nameOf(t, otherLook), looked)
+	require.Contains(t, looked, own)
+	require.EqualValues(t, 2, engine.steps.runs.Load(), "the look ran over the session's own run")
+
 	engine.c.PreferAnswers("next", set)
-	require.Equal(t, otherFile, answered("next"))
+	ctx, step = stepOf("next")
+	require.Equal(t, otherFile, engine.file(ctx, step))
+	require.Equal(t, nameOf(t, otherLook), nameOf(t, engine.selectIn(ctx, step, "look")))
+	require.EqualValues(t, 2, engine.steps.runs.Load())
 }
 
 // Where a session can't be served the entry that its set answered with, as it
