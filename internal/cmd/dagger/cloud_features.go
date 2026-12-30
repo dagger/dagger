@@ -69,7 +69,11 @@ func ensureCloudFeatures(cmd *cobra.Command, client *cloudapi.Client, orgName st
 	if len(features) == 0 {
 		return nil
 	}
-	details, err := client.OrgDetails(cmd.Context(), orgName)
+	lookup := client.OrgDetails
+	if cloudTokenOrg(cmd.Context()) != "" {
+		lookup = client.OrgFeatures
+	}
+	details, err := lookup(cmd.Context(), orgName)
 	if err != nil {
 		return fmt.Errorf("lookup Cloud org %q: %w", orgName, err)
 	}

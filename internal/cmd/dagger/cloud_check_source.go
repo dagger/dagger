@@ -181,22 +181,23 @@ func setWorkspaceAutocheckState(cmd *cobra.Command, remote workspaceRemoteAddres
 // the current one when the installation is not mapped yet.
 func findGitHubCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *workspaceAutocheckState) error {
 	ctx := cmd.Context()
-	sources, err := client.Sources(ctx)
+	sources, err := cloudGitHubSources(ctx, client)
 	if err != nil {
 		return fmt.Errorf("lookup Cloud sources: %w", err)
 	}
 	source, ok := workspaceSourceForRepo(sources, state.Repo)
 	if !ok {
-		// No source for the repo's owner means the Dagger Cloud GitHub App is
-		// not installed on that user/org yet.
+		if name := cloudTokenOrg(ctx); name != "" {
+			return fmt.Errorf("no GitHub installation for %s is connected to Cloud organization %q", state.Repo, name)
+		}
 		return gitHubAppNotInstalledError(state.Repo)
 	}
 	var org *cloudauth.Org
 	if source.OrgName != nil {
-		// Check membership first for a clear ownership error instead of an
-		// opaque "unauthorized" from the org-scoped mutation.
-		if err := ensureUserInOrg(ctx, client, *source.OrgName, state.Repo); err != nil {
-			return err
+		if cloudTokenOrg(ctx) == "" {
+			if err := ensureUserInOrg(ctx, client, *source.OrgName, state.Repo); err != nil {
+				return err
+			}
 		}
 		org = &cloudauth.Org{Name: *source.OrgName}
 		if source.OrgID != nil {
@@ -249,7 +250,7 @@ func findGitLabCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 	}
 	source, found := gitLabSourceForRepo(sources, state.Repo)
 	needsGrant := false
-	if !found {
+	if !found && cloudTokenOrg(ctx) == "" {
 		available, err := client.GitLabSources(ctx, org.ID)
 		if err != nil {
 			return fmt.Errorf("lookup your GitLab accounts for organization %q: %w", org.Name, err)
@@ -362,6 +363,9 @@ func findEntireCheckSource(cmd *cobra.Command, client *cloudapi.Client, state *w
 			return nil
 		}
 	}
+	if cloudTokenOrg(ctx) != "" {
+		return fmt.Errorf("no Entire installation for %s is connected to Cloud organization %q", state.Repo, org.Name)
+	}
 	return &entirePluginNotInstalledError{repo: state.Repo, orgID: org.ID, orgName: org.Name}
 }
 
@@ -385,7 +389,7 @@ func (e *entirePluginNotInstalledError) Unwrap() error { return errCloudSourceNo
 // plus Entire support for Entire repositories.
 func ensureCloudCheckFeatures(cmd *cobra.Command, client *cloudapi.Client, provider cloudCheckProvider, orgName string) error {
 	features := commandCloudFeatures(cmd)
-	if provider == cloudCheckEntire {
+	if provider == cloudCheckEntire && cloudTokenOrg(cmd.Context()) == "" {
 		features = append(features, featureCloudEntireForge)
 	}
 	if orgName == "" {
@@ -397,8 +401,8 @@ func ensureCloudCheckFeatures(cmd *cobra.Command, client *cloudapi.Client, provi
 // currentCloudOrg resolves the org to claim an unclaimed repository for: the
 // --org flag when set, otherwise the currently selected Cloud org.
 func currentCloudOrg(ctx context.Context, client *cloudapi.Client) (*cloudauth.Org, error) {
-	if cloudOrgFlag != "" {
-		org, err := client.OrgByName(ctx, cloudOrgFlag)
+	if name := cloudChecksOrg(); name != "" {
+		org, err := client.OrgByName(ctx, name)
 		if err != nil {
 			return nil, err
 		}
@@ -522,12 +526,18 @@ func findWorkspaceAutocheckState(ctx context.Context, client *cloudapi.Client, r
 		return workspaceAutocheckState{}, false, err
 	}
 	state := workspaceAutocheckState{Provider: provider, Repo: repo}
-	repositories, err := client.UserRepositories(ctx, repo)
+	var repository cloudapi.Repository
+	if org := cloudTokenOrg(ctx); org != "" {
+		repository, err = client.OrgCheckRepository(ctx, org, repo)
+	} else {
+		var repositories []cloudapi.Repository
+		repositories, err = client.UserRepositories(ctx, repo)
+		repository, _ = workspaceRepositoryForRef(repositories, provider, repo)
+	}
 	if err != nil {
 		return workspaceAutocheckState{}, false, fmt.Errorf("lookup Cloud repository %s: %w", repo, err)
 	}
-	repository, ok := workspaceRepositoryForRef(repositories, provider, repo)
-	if !ok || repository.MappedSource == nil || repository.MappedSource.Org == nil {
+	if repository.MappedSource == nil || repository.MappedSource.Org == nil {
 		return state, false, nil
 	}
 	// Later writes must name the repository exactly as Cloud stores it.

@@ -75,6 +75,90 @@ type OrgDetails struct {
 	Features     []Feature        `json:"features"`
 }
 
+func (c *Client) OrgGitHubSources(ctx context.Context, name string) ([]Source, error) {
+	const query = `query GetOrgGitHubSources($org: String!) {
+	org(name: $org) {
+		id
+		name
+		mappedSources {
+			provider
+			id: installationId
+			name: sourceName
+			type
+			configuredAt: mappedAt
+			configUrl
+		}
+	}
+}`
+	var data struct {
+		Org *struct {
+			ID            string
+			Name          string
+			MappedSources []struct {
+				Source
+				Provider string
+			}
+		}
+	}
+	if err := c.doGraphQL(ctx, "GetOrgGitHubSources", query, map[string]any{"org": name}, &data); err != nil {
+		return nil, err
+	}
+	if data.Org == nil {
+		return nil, fmt.Errorf("org %q not found", name)
+	}
+	var sources []Source
+	for _, mapped := range data.Org.MappedSources {
+		if mapped.Provider == "GITHUB" {
+			source := mapped.Source
+			source.OrgID = &data.Org.ID
+			source.OrgName = &data.Org.Name
+			sources = append(sources, source)
+		}
+	}
+	return sources, nil
+}
+
+func (c *Client) OrgCheckRepository(ctx context.Context, org, repo string) (Repository, error) {
+	const query = `query GetOrgCheckRepository($org: String!, $repo: String!) {
+	org(name: $org) {
+		id
+		name
+		checkSource(repo: $repo) {
+			provider
+			sourceName
+			installationId
+			configUrl
+		}
+		repoSettings(repo: $repo) {
+			repo
+			effectiveRunChecksOnDefaultBranch
+			effectiveRunChecksOnPullRequest
+		}
+	}
+}`
+	var data struct {
+		Org *struct {
+			Org
+			CheckSource  *MappedSource
+			RepoSettings []RepoSetting
+		}
+	}
+	if err := c.doGraphQL(ctx, "GetOrgCheckRepository", query, map[string]any{"org": org, "repo": repo}, &data); err != nil {
+		return Repository{}, err
+	}
+	if data.Org == nil {
+		return Repository{}, fmt.Errorf("org %q not found", org)
+	}
+	result := Repository{Ref: repo, MappedSource: data.Org.CheckSource}
+	if result.MappedSource != nil {
+		result.MappedSource.Org = &data.Org.Org
+	}
+	if len(data.Org.RepoSettings) > 0 {
+		result.Settings = &data.Org.RepoSettings[0]
+	}
+	return result, nil
+}
+
 const getSourcesOperation = `
 query GetSources {
 	sources {
@@ -264,10 +348,23 @@ query GetOrgDetails($org: String!) {
 `
 
 func (c *Client) OrgDetails(ctx context.Context, orgName string) (*OrgDetails, error) {
+	return c.orgDetails(ctx, orgName, "GetOrgDetails", getOrgDetailsOperation)
+}
+
+func (c *Client) OrgFeatures(ctx context.Context, orgName string) (*OrgDetails, error) {
+	return c.orgDetails(ctx, orgName, "GetOrgFeatures", `query GetOrgFeatures($org: String!) {
+	org(name: $org) {
+		name
+		features { name status }
+	}
+}`)
+}
+
+func (c *Client) orgDetails(ctx context.Context, orgName, operation, query string) (*OrgDetails, error) {
 	var data struct {
 		Org *OrgDetails `json:"org"`
 	}
-	if err := c.doGraphQL(ctx, "GetOrgDetails", getOrgDetailsOperation, map[string]any{
+	if err := c.doGraphQL(ctx, operation, query, map[string]any{
 		"org": orgName,
 	}, &data); err != nil {
 		return nil, err

@@ -136,7 +136,7 @@ func runCloudCheckSet(enabled bool) func(cmd *cobra.Command, args []string) erro
 			}
 		}
 		var accessErr *repoAccessError
-		if enabled && errors.As(err, &accessErr) {
+		if enabled && cloudTokenOrg(cmd.Context()) == "" && errors.As(err, &accessErr) {
 			// The installation exists but does not grant access to this
 			// repository: offer to open the installation settings page, then
 			// retry once the user has granted access.
@@ -617,15 +617,12 @@ func loadWorkspaceModuleCheckRows(ctx context.Context, remote workspaceRemoteAdd
 	if err != nil {
 		return nil, err
 	}
-	// When --org is set, query just that org. Otherwise we'd probe every org
-	// the user belongs to with a serial request each, which is pathologically
-	// slow for accounts in thousands of orgs.
-	if cloudOrgFlag != "" {
-		commits, err := client.ModuleChecks(ctx, cloudOrgFlag, remote.BaseAddress, remote.Version)
+	if org := cloudChecksOrg(); org != "" {
+		commits, err := client.ModuleChecks(ctx, org, remote.BaseAddress, remote.Version)
 		if err != nil {
 			return nil, err
 		}
-		return cloudCheckRows(cloudOrgFlag, commits), nil
+		return cloudCheckRows(org, commits), nil
 	}
 	user, err := client.User(ctx)
 	if err != nil {

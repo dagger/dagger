@@ -19,6 +19,21 @@ var (
 
 var errCloudNotAuthenticated = errors.New("not authenticated; run 'dagger login' or set DAGGER_CLOUD_TOKEN")
 
+type cloudTokenOrgKey struct{}
+
+func cloudTokenOrg(ctx context.Context) string {
+	org, _ := ctx.Value(cloudTokenOrgKey{}).(string)
+	return org
+}
+
+func cloudChecksOrg() string {
+	if cloudOrgFlag != "" {
+		return cloudOrgFlag
+	}
+	token, _ := cloudauth.ParseDaggerToken(os.Getenv("DAGGER_CLOUD_TOKEN"))
+	return token.OrgName()
+}
+
 func (cli *CloudCLI) cloudClient(ctx context.Context) (*cloudapi.Client, *cloudauth.Cloud, error) {
 	return cli.cloudClientWithLogin(ctx, true)
 }
@@ -108,6 +123,9 @@ func cloudAuthFromLocalTokenWithoutOrg(ctx context.Context, err error) (*cloudau
 }
 
 func (cli *CloudCLI) resolveCloudOrg(ctx context.Context, client *cloudapi.Client, cloudAuth *cloudauth.Cloud) (*cloudapi.OrgResponse, error) {
+	if org := cloudTokenOrg(ctx); org != "" {
+		return client.OrgByName(ctx, org)
+	}
 	orgName := cloudOrgFlag
 	if orgName == "" && cloudAuth.Org != nil {
 		orgName = cloudAuth.Org.Name

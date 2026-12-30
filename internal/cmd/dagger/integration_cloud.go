@@ -189,6 +189,13 @@ func gitLabIntegrationSetup(ctx context.Context, client *cloudapi.Client, org *c
 	return "Connect a GitLab.com account, then rerun with --namespace <path> to grant access.", err
 }
 
+func cloudGitHubSources(ctx context.Context, client *cloudapi.Client) ([]cloudapi.Source, error) {
+	if org := cloudTokenOrg(ctx); org != "" {
+		return client.OrgGitHubSources(ctx, org)
+	}
+	return client.Sources(ctx)
+}
+
 func (cli *CloudCLI) IntegrationList(cmd *cobra.Command, args []string) error {
 	filter := ""
 	if len(args) == 1 {
@@ -215,7 +222,7 @@ func (cli *CloudCLI) IntegrationList(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	default:
-		sources, err := client.Sources(ctx)
+		sources, err := cloudGitHubSources(ctx, client)
 		if err != nil {
 			return err
 		}
