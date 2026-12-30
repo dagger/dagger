@@ -756,12 +756,25 @@ func (s *directorySchema) withDirectoryDockerfileCompat(ctx context.Context, par
 // Dockerfile stage is the whole image built so far, on every copy that runs.
 // A filtered copy (--exclude) still hashes its result: a source hash would
 // have to apply the copy's filters exactly as the copy does.
+//
+// A filtered copy of a whole source, with no SrcPath, is .dockerignore's: every
+// COPY names a path. Like Directory.filter (maintainContentHashing), it hashes
+// its result only if the source is content hashed, and stays lazy otherwise.
 func (s *directorySchema) withDirectoryDockerfileCompatContentHashed(
 	ctx context.Context,
 	parent dagql.ObjectResult[*core.Directory],
 	args WithDirectoryDockerfileCompatArgs,
 ) (dagql.ObjectResult[*core.Directory], error) {
 	if !args.CopyFilter.IsEmpty() {
+		if args.SrcPath == "" {
+			hashed, err := isContentHashedSource(ctx, args.Source)
+			if err != nil {
+				return dagql.ObjectResult[*core.Directory]{}, err
+			}
+			if !hashed {
+				return s.withDirectoryDockerfileCompat(ctx, parent, args)
+			}
+		}
 		return s.withDirectoryDockerfileCompatResultHashed(ctx, parent, args)
 	}
 
@@ -830,6 +843,28 @@ func (s *directorySchema) withDirectoryDockerfileCompatContentHashed(
 			srcHash,
 		), nil
 	})
+}
+
+// isContentHashedSource reports whether the directory has a content digest,
+// reading it first if it is a read of a tree of its own (keyedSparseRead).
+func isContentHashedSource(ctx context.Context, id core.DirectoryID) (bool, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return false, err
+	}
+	src, err := id.Load(ctx, srv)
+	if err != nil {
+		return false, err
+	}
+	src, err = keyedSparseRead(ctx, src)
+	if err != nil {
+		return false, err
+	}
+	call, err := src.ResultCall()
+	if err != nil {
+		return false, err
+	}
+	return call.ContentDigest() != "", nil
 }
 
 // withDirectoryDockerfileCompatResultHashed performs the copy and content
@@ -2047,14 +2082,20 @@ func applyDockerIgnore(ctx context.Context, srv *dagql.Server, parent dagql.Obje
 		return parent, nil
 	}
 
-	// apply the dockerignore exclusions
-	err = srv.Select(ctx, parent, &buildctxDir,
-		dagql.Selector{
-			Field: "filter",
-			Args: []dagql.NamedInput{
-				{Name: "exclude", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(excludes...))},
-			},
-		},
+	// Apply the exclusions with the Dockerfile copy, not Directory.filter: the
+	// build context must hold what "docker build" sends, and the two match some
+	// lists differently.
+	parentID, err := parent.ID()
+	if err != nil {
+		return buildctxDir, err
+	}
+	err = srv.Select(ctx, srv.Root(), &buildctxDir,
+		dagql.Selector{Field: "directory"}, // scratch
+		dagql.Selector{Field: "__withDirectoryDockerfileCompat", Args: []dagql.NamedInput{
+			{Name: "path", Value: dagql.String("/")},
+			{Name: "source", Value: dagql.NewID[*core.Directory](parentID)},
+			{Name: "exclude", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(excludes...))},
+		}},
 	)
 	if err != nil {
 		return buildctxDir, err
