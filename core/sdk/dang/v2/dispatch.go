@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/vito/dang/v2/pkg/dang"
 	"github.com/vito/dang/v2/pkg/hm"
@@ -25,11 +26,15 @@ import (
 
 type dangDispatcher struct {
 	conv dangConverter
+	// bodies finds the bodies of the module's types, once a call needs them.
+	bodies func() map[*dang.Type]dangTypeBody
 }
 
 // newDangDispatch dispatches the calls of the functions of conv's module.
-func newDangDispatch(conv dangConverter) dang.MethodDispatch {
-	return (&dangDispatcher{conv: conv}).dispatch
+func newDangDispatch(ctx context.Context, conv dangConverter) dang.MethodDispatch {
+	return (&dangDispatcher{conv: conv, bodies: sync.OnceValue(func() map[*dang.Type]dangTypeBody {
+		return collectDangTypeBodies(ctx, conv.env, conv.local)
+	})}).dispatch
 }
 
 func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dang.FunctionValue) (dang.Callable, bool) {
@@ -46,7 +51,7 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 		return nil, false
 	}
 	id, ok := dangHandleID(receiver)
-	if !ok || !d.survivesEngine(method.FnType.Ret(false), map[*dang.Type]bool{}) {
+	if !ok || !d.survivesEngine(method.FnType.Ret(false), nil, map[survivor]bool{}) {
 		return nil, false
 	}
 	return &dangEngineCall{
@@ -59,48 +64,88 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 }
 
 // survivesEngine reports whether what a function returning a t returns comes
-// back from the engine as it was. An object the module built, in a slot of an
-// interface or union type, does not: the engine has only its fields, which say
-// nothing of its type. Nor does one that holds a callback, which the engine
-// can't store. Such a function runs in place.
-func (d *dangDispatcher) survivesEngine(t hm.Type, seen map[*dang.Type]bool) bool {
+// back from the engine as it was, as can be told from the type. A function
+// whose result may not runs in place. The engine has only an object's fields,
+// so these may not:
+//
+//   - an object the module built in a slot of an interface or union type: the
+//     fields say nothing of its type
+//   - one with a field that holds a function, which can't be stored
+//   - one whose type declares a type that reads its fields: it can't be stored
+//     once such a field has changed
+//   - one of a type declared in another's body, outside an object of the other
+//
+// around is the type whose field, or whose field's elements, are of type t.
+func (d *dangDispatcher) survivesEngine(t hm.Type, around *dang.Type, seen map[survivor]bool) bool {
 	// A list or map is a *dang.Type too, so what it holds is asked for first.
 	if elem, ok := dang.ListElem(t); ok {
-		return d.survivesEngine(elem, seen)
+		return d.survivesEngine(elem, around, seen)
 	}
 	if elem, ok := dang.MapElem(t); ok {
-		return d.survivesEngine(elem, seen)
+		return d.survivesEngine(elem, around, seen)
 	}
-	switch t := t.(type) {
-	case hm.NonNullType:
-		return d.survivesEngine(t.Type, seen)
-	case *dang.Type:
-		if t.Kind == dang.InterfaceKind || t.Kind == dang.UnionKind {
+	if holdsFunction(t) {
+		return false
+	}
+	if nonNull, ok := t.(hm.NonNullType); ok {
+		return d.survivesEngine(nonNull.Type, around, seen)
+	}
+	typ, ok := t.(*dang.Type)
+	if !ok {
+		return true
+	}
+	if typ.Kind == dang.InterfaceKind || typ.Kind == dang.UnionKind {
+		return false
+	}
+	if typ.Kind != dang.ObjectKind || seen[survivor{typ, around}] {
+		return true
+	}
+	seen[survivor{typ, around}] = true
+	if typ.Named == "" {
+		// A record.
+		for _, scheme := range typ.Bindings(dang.PrivateVisibility) {
+			if field, _ := scheme.Type(); !d.survivesEngine(field, around, seen) {
+				return false
+			}
+		}
+		return true
+	}
+
+	bodies := d.bodies()
+	body, own := bodies[typ.Origin()]
+	if !own {
+		return true
+	}
+	if body.readsFields {
+		return false
+	}
+	if body.in != nil {
+		for around != nil && around != body.in {
+			around = bodies[around].in
+		}
+		if around == nil {
 			return false
 		}
-		// An object the module can build: one of its types, or a record.
-		if seen[t] || (t.Named != "" && !d.conv.local.contains(t)) || t.Kind != dang.ObjectKind {
-			return true
+	}
+	for _, form := range body.forms {
+		decl, ok := form.(*dang.FieldDecl)
+		if !ok || isMethod(decl) {
+			continue
 		}
-		seen[t] = true
-		for name, scheme := range t.Bindings(dang.PrivateVisibility) {
-			if t.IsBlockField(name) {
-				return false
-			}
-			field, mono := scheme.Type()
-			if _, isFn := field.(*hm.FunctionType); isFn || !mono {
-				// A named type's is a method, but a record has none.
-				if isFn && t.Named == "" {
-					return false
-				}
-				continue
-			}
-			if !d.survivesEngine(field, seen) {
-				return false
-			}
+		scheme, found := typ.SchemeOf(decl.Name.Name)
+		if !found {
+			continue
+		}
+		if field, _ := scheme.Type(); decl.BlockField || !d.survivesEngine(field, typ.Origin(), seen) {
+			return false
 		}
 	}
 	return true
+}
+
+// survivor is a type survivesEngine has looked at, and what it was within.
+type survivor struct {
+	typ, around *dang.Type
 }
 
 // dangEngineField is what the module's API selects to run a function.

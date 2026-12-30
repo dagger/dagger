@@ -221,6 +221,47 @@ type Wrapper {
   withPrefix(prefix: String!): Wrapper! { self.prefix = prefix; self }
 }
 `
+	// Inner's methods read the n that Nest was made with.
+	const nest = `
+type Nest {
+  n: Int!
+  label: String! = ""
+  type Inner {
+    x: Int!
+    scaled: Int! { x * n }
+  }
+  let held = Inner(3)
+  got: Int! { held.scaled }
+  withN(n: Int!): Nest! { self.n = n; self }
+  withLabel(label: String!): Nest! { self.label = label; self }
+  adopt(other: Nest!): Nest! { held = other.held; self }
+}
+`
+	// shadowing is a Nest with an unrelated n, which body's Inner doesn't read.
+	shadowing := func(inner string) string {
+		return "type Nest {" + inner + `
+  n: Int!
+  let held = Inner(3)
+  got: Int! { held.scaled }
+  withN(n: Int!): Nest! { self.n = n; self }
+  adopt(other: Nest!): Nest! { held = other.held; self }
+}
+`
+	}
+	const pick = `
+let shout(s: String!): String! { s + "!" }
+let ask(s: String!): String! { s + "?" }
+type Pick {
+  loud: Boolean! = false
+  label: String! = ""
+  let hook = if (loud) { &shout } else { &ask }
+  got: String! { hook("x") }
+  withLoud(loud: Boolean!): Pick! { self.loud = loud; self }
+  withLabel(label: String!): Pick! { self.label = label; self }
+}
+`
+	const loudChanged = `field "hook": its default reads "loud", which has changed since the object was made, so the engine cannot store it`
+	const nChanged = `Inner, declared in its body, reads "n", which has changed since the object was made, so the engine cannot store it`
 	for _, tc := range []struct {
 		name, source string
 		// subject is the object, whose got is compared.
@@ -231,7 +272,7 @@ type Wrapper {
 		{"default block, another field changed", wrapper, `Wrapper("x").withText("y")`, ""},
 		{"default block, a field it reads given", wrapper, `Wrapper("x", "q")`, ""},
 		{"default block, a field it reads changed", wrapper, `Wrapper("x").withPrefix("q")`,
-			`field "render": its default block reads "prefix", which has changed since the object was made, so the engine cannot store it`},
+			`field "render": its default reads "prefix", which has changed since the object was made, so the engine cannot store it`},
 		{"block given", wrapper, `Wrapper("x") { t => "<" + t + ">" }`,
 			`field "render": function([t]) is a function, which the engine cannot store`},
 		{"block written", wrapper, `Wrapper("x").withRender { t => "<" + t + ">" }`,
@@ -241,6 +282,19 @@ type Wrapper {
 		{"required block", "type W {\n  &render(t: String!): String!\n  got: String! { render(\"x\") }\n}\n", `W { t => t }`,
 			`field "render": function([t]) is a function, which the engine cannot store`},
 		{"function default", "let shout(s: String!): String! { s + \"!\" }\ntype W {\n  let hook = &shout\n  got: String! { hook(\"x\") }\n}\n", `W`, ""},
+		{"function default that reads a field", pick, `Pick`, ""},
+		{"function default that reads a field given", pick, `Pick(true)`, ""},
+		{"function default that reads a field changed", pick, `Pick.withLoud(true)`, loudChanged},
+		{"function default that reads a field set to what it was", pick, `Pick.withLoud(false)`, ""},
+		{"function default, another field changed", pick, `Pick.withLabel("y")`, ""},
+		{"function given to new", `let shout(s: String!): String! { s + "!" }
+type W {
+  &hook(s: String!): String! = { s => s }
+  got: String! { hook("x") }
+  new(&fn(s: String!): String!) { hook = &fn; self }
+}
+`, `W { s => shout(s) }`,
+			`field "hook": function([s]) is a function, which the engine cannot store`},
 		{"function written", "let shout(s: String!): String! { s + \"!\" }\nlet ask(s: String!): String! { s + \"?\" }\ntype W {\n  let hook = &shout\n  got: String! { hook(\"x\") }\n  asking: W! { hook = &ask; self }\n}\n", `W.asking`,
 			`field "hook": function([s]) is a function, which the engine cannot store`},
 		{"method written", "let shout(s: String!): String! { s + \"!\" }\ntype P {\n  name: String!\n  join(s: String!): String! { name + s }\n}\ntype W {\n  let hook = &shout\n  got: String! { hook(\"x\") }\n  joining(p: P!): W! { hook = &p.join; self }\n}\n", `W.joining(P("p"))`,
@@ -306,6 +360,94 @@ type Both {
   got: Int! { a.got + 1000 * b.got }
 }
 `, `Both(Nest(2), Nest(5))`, ""},
+		{"nested type, a field it reads changed", nest, `Nest(2).withN(5)`, nChanged},
+		{"nested type, a field it reads set to what it was", nest, `Nest(2).withN(2)`, ""},
+		{"nested type, another field changed", nest, `Nest(2).withLabel("y")`, ""},
+		{"nested object made after the change", `
+type Nest {
+  n: Int!
+  type Inner {
+    x: Int!
+    scaled: Int! { x * n }
+  }
+  got: Int! { Inner(3).scaled }
+  withN(n: Int!): Nest! { self.n = n; self }
+}
+`, `Nest(2).withN(5)`, nChanged},
+		{"nested object of another object", nest, `Nest(5).adopt(Nest(2))`,
+			`field "held": it belongs to another Nest, whose "n" its methods read, so the engine cannot store it here`},
+		{"nested object of an equal object", nest, `Nest(2).adopt(Nest(2))`, ""},
+		{"nested object reading nothing, of another object", shadowing(`type Inner {
+ x: Int!
+ scaled: Int! { x * 2 }
+}`), `Nest(5).adopt(Nest(2))`, ""},
+		{"nested type with a field of the same name", shadowing(`type Inner {
+ x: Int!
+ n: Int! = 2
+ scaled: Int! { x * n }
+}`), `Nest(2).withN(5)`, ""},
+		{"nested type with an argument of the same name", shadowing(`type Inner {
+ x: Int!
+ by(n: Int!): Int! { x * n }
+ scaled: Int! { by(2) }
+}`), `Nest(2).withN(5)`, ""},
+		{"nested type with a local of the same name", shadowing(`type Inner {
+ x: Int!
+ scaled: Int! {
+ let n = 2
+ [x].map { x => x * n }.length + x * n
+ }
+}`), `Nest(2).withN(5)`, ""},
+		{"nested type with a block argument of the same name", shadowing(`type Inner {
+ x: Int!
+ scaled: Int! { [x].map { n => n * 2 }.length }
+}`), `Nest(2).withN(5)`, ""},
+		{"nested type, an argument's default reads the field", shadowing(`type Inner {
+ x: Int!
+ by(k: Int! = n): Int! { x * k }
+ scaled: Int! { by }
+}`), `Nest(2).withN(5)`, nChanged},
+		{"nested type, the field read before a local of its name", shadowing(`type Inner {
+ x: Int!
+ scaled: Int! {
+ let m = n
+ let n = 1
+ x * m * n
+ }
+}`), `Nest(2).withN(5)`, nChanged},
+		{"nested object of another object, reading it through another type", `
+type Nest {
+  n: Int!
+  type Inner {
+    x: Int!
+    scaled: Int! { Scale(x).scaled }
+  }
+  type Scale {
+    x: Int!
+    scaled: Int! { x * n }
+  }
+  let held = Inner(3)
+  got: Int! { held.scaled }
+  adopt(other: Nest!): Nest! { held = other.held; self }
+}
+`, `Nest(5).adopt(Nest(2))`, `field "held": it belongs to another Nest, whose "n" its methods read, so the engine cannot store it here`},
+		{"nested two deep, a field the innermost reads changed", `
+type Nest {
+  n: Int!
+  type Mid {
+    x: Int!
+    type Leaf {
+      y: Int!
+      scaled: Int! { y * n }
+    }
+    let leaf = Leaf(3)
+    got: Int! { leaf.scaled }
+  }
+  let mid = Mid(1)
+  got: Int! { mid.got }
+  withN(n: Int!): Nest! { self.n = n; self }
+}
+`, `Nest(2).withN(5)`, `Mid, declared in its body, reads "n", which has changed since the object was made, so the engine cannot store it`},
 		{"nested two deep", `
 type Nest {
   type Mid {

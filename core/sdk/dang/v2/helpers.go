@@ -773,7 +773,7 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 	// engine objects go through the engine.
 	calling := ctx
 	if module.result.Self() != nil {
-		calling = dang.ContextWithMethodDispatch(ctx, newDangDispatch(conv))
+		calling = dang.ContextWithMethodDispatch(ctx, newDangDispatch(ctx, conv))
 	}
 
 	var fnType *hm.FunctionType
@@ -1766,6 +1766,7 @@ type dangConverter struct {
 // read its fields.
 type enclosingObject struct {
 	obj   *dang.Object
+	types []dang.Node // the declarations
 	outer *enclosingObject
 }
 
@@ -1985,7 +1986,7 @@ func (c dangConverter) convertObject(ctx context.Context, obj *receivedObject, f
 		return nil, fmt.Errorf("expected module type, got %T", fieldType)
 	}
 
-	constructor, within, err := c.constructor(ctx, mod)
+	constructor, within, err := constructorIn(ctx, c.env, c.within, mod)
 	if err != nil {
 		return nil, err
 	}
@@ -2007,7 +2008,7 @@ func (c dangConverter) convertObject(ctx context.Context, obj *receivedObject, f
 		types, members = splitTypeDeclarations(constructor.ObjectBodyForms)
 	}
 	if len(types) > 0 {
-		fields.within = &enclosingObject{obj: modVal, outer: within}
+		fields.within = &enclosingObject{obj: modVal, types: types, outer: within}
 	}
 
 	for name, val := range obj.fields {
@@ -2072,22 +2073,23 @@ func (c dangConverter) fieldConversion(mod dang.TypeScope, name string, val any)
 	}, nil
 }
 
-// constructor finds the constructor of mod, nil if it has none, and the object
-// whose type declares mod in its body, if one does. Without a constructor, the
-// value belongs to the object around it.
-func (c dangConverter) constructor(ctx context.Context, mod dang.TypeScope) (*dang.ConstructorFunction, *enclosingObject, error) {
+// constructorIn finds the constructor of mod for a value within the given
+// object, nil if it has none, and the object whose type declares mod in its
+// body, if one does. Without a constructor, the value belongs to the object
+// around it.
+func constructorIn(ctx context.Context, env dang.ValueScope, within *enclosingObject, mod dang.TypeScope) (*dang.ConstructorFunction, *enclosingObject, error) {
 	typ, ok := mod.(*dang.Type)
 	if !ok || typ.Named == "" {
-		return nil, c.within, nil
+		return nil, within, nil
 	}
-	for in := c.within; in != nil; in = in.outer {
+	for in := within; in != nil; in = in.outer {
 		if constructor, ok := boundConstructor(in.obj, typ); ok {
 			return constructor, in, nil
 		}
 	}
-	constructor, err := dangConstructor(ctx, c.env, typ)
+	constructor, err := dangConstructor(ctx, env, typ)
 	if err != nil || constructor == nil {
-		return nil, c.within, err
+		return nil, within, err
 	}
 	return constructor, nil, nil
 }

@@ -275,6 +275,9 @@ type dangResultEncoder struct {
 	// every way back to a value goes through an object. Following one would
 	// never end, which kills the engine.
 	within []*dang.Object
+	// enclosing is the nearest of them whose type declares types in its body,
+	// as rebuilding the value will find it.
+	enclosing *enclosingObject
 }
 
 func (e dangResultEncoder) encode(ctx context.Context, val dang.Value) (any, error) {
@@ -286,27 +289,36 @@ func (e dangResultEncoder) encode(ctx context.Context, val dang.Value) (any, err
 		if slices.Contains(e.within, v) {
 			return nil, fmt.Errorf("%s contains itself, which the engine cannot store", v.Mod)
 		}
-		constructor, err := e.constructor(ctx, v)
+		constructor, enclosing, err := constructorIn(ctx, e.env, e.enclosing, v.Mod)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkOwner(ctx, v, constructor, enclosing); err != nil {
 			return nil, err
 		}
 		var types []dang.Node
 		if constructor != nil {
 			types, _ = splitTypeDeclarations(constructor.ObjectBodyForms)
 		}
+		writes := writesTo(v)
+		if err := checkTypesUnchanged(types, writes); err != nil {
+			return nil, err
+		}
 		inner := e
 		inner.within = append(slices.Clip(e.within), v)
+		inner.enclosing = enclosing
+		if len(types) > 0 {
+			inner.enclosing = &enclosingObject{obj: v, types: types, outer: enclosing}
+		}
 		fields := map[string]any{}
 		for _, kv := range v.Bindings(dang.PrivateVisibility) {
 			// Evaluating the class body declares the types in it again, and
 			// binds the object's methods. Neither is data.
-			if slices.ContainsFunc(types, func(decl dang.Node) bool {
-				return slices.Contains(decl.DeclaredSymbols(), kv.Key)
-			}) {
+			if declaresName(types, kv.Key) {
 				continue
 			}
 			if fn, isFn := kv.Value.(dang.Callable); isFn {
-				if err := checkRebuilt(v, constructor, kv.Key, fn); err != nil {
+				if err := checkRebuilt(v, writes, constructor, kv.Key, fn); err != nil {
 					return nil, fmt.Errorf("field %q: %w", kv.Key, err)
 				}
 				continue
@@ -352,25 +364,10 @@ func functionNotStored(fn dang.Callable) error {
 	return fmt.Errorf("%s is a function, which the engine cannot store", fn)
 }
 
-// constructor finds the constructor of obj's type, or nil: that of a type
-// declared in another's body is bound on the object obj is in.
-func (e dangResultEncoder) constructor(ctx context.Context, obj *dang.Object) (*dang.ConstructorFunction, error) {
-	typ, ok := obj.Mod.(*dang.Type)
-	if !ok || typ.Named == "" {
-		return nil, nil
-	}
-	for _, outer := range slices.Backward(e.within) {
-		if constructor, ok := boundConstructor(outer, typ); ok {
-			return constructor, nil
-		}
-	}
-	return dangConstructor(ctx, e.env, typ)
-}
-
 // checkRebuilt reports an error unless fn, which obj's field or method name
 // holds, is what rebuilding obj from its stored fields makes again: a method,
 // or a field's default. Any other function would be lost without a word.
-func checkRebuilt(obj *dang.Object, constructor *dang.ConstructorFunction, name string, fn dang.Callable) error {
+func checkRebuilt(obj *dang.Object, writes objectWrites, constructor *dang.ConstructorFunction, name string, fn dang.Callable) error {
 	var decl *dang.FieldDecl
 	if constructor != nil {
 		for _, form := range constructor.ObjectBodyForms {
@@ -393,58 +390,35 @@ func checkRebuilt(obj *dang.Object, constructor *dang.ConstructorFunction, name 
 		return functionNotStored(fn)
 	}
 
-	value := decl.Value
-	for {
-		coerce, ok := value.(*dang.Coerce)
-		if !ok {
-			break
-		}
-		value = coerce.Expr
-	}
-	if _, isMethod := value.(*dang.FunDecl); isMethod {
+	if isMethod(decl) {
 		return nil
 	}
-
-	// Writing a field leaves the object as it was made at the root, with what
-	// was written since above it.
-	root := obj
-	var writes []*dang.Object
-	for root.Parent != nil && root.Parent.Mod == root.Mod {
-		writes = append(writes, root)
-		root = root.Parent
-	}
-	written := func(name string) bool {
-		return slices.ContainsFunc(writes, func(o *dang.Object) bool {
-			_, ok := o.LookupLocal(name)
-			return ok
-		})
-	}
-	if value == nil || written(name) {
+	if _, written := writes.written(name); decl.Value == nil || written {
 		return functionNotStored(fn)
 	}
-	if !decl.BlockField {
-		// The default, unless a caller of the constructor can give another.
-		if constructor.NewBody == nil && slices.Contains(constructor.Parameters, decl) {
+	// It is the default, unless a caller of the constructor can give another.
+	switch {
+	case constructor.NewBody != nil:
+	case !decl.BlockField:
+		if slices.Contains(constructor.Parameters, decl) {
 			return functionNotStored(fn)
 		}
-		return nil
-	}
-	if constructor.NewBody == nil {
-		block, _ := value.(*dang.BlockArg)
+	default:
+		block, _ := uncoerced(decl.Value).(*dang.BlockArg)
 		given, ok := fn.(dang.FunctionValue)
 		if !ok || block == nil || given.FnType != block.Inferred {
 			return functionNotStored(fn)
 		}
 		// Another object's default block reads that object's fields.
-		if self, _ := given.Closure.Self(); self != dang.Value(root) {
+		if self, _ := given.Closure.Self(); self != dang.Value(writes.root) {
 			return functionNotStored(fn)
 		}
 	}
-	// A default block keeps reading the fields the object was made with, where
-	// a rebuilt one would read them as they are now.
-	for _, read := range value.ReferencedSymbols() {
-		if written(read) {
-			return fmt.Errorf("its default block reads %q, which has changed since the object was made, so the engine cannot store it", read)
+	// A default is chosen by the fields the object was made with, and keeps
+	// reading those, where a rebuilt one would go by what they are now.
+	for _, read := range freeNames(decl.Value) {
+		if writes.changed(read) {
+			return fmt.Errorf("its default reads %q, which has changed since the object was made, so the engine cannot store it", read)
 		}
 	}
 	return nil
