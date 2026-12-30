@@ -1653,7 +1653,7 @@ func (mod *Module) validateObjectFunction(ctx context.Context, obj *ObjectTypeDe
 		mod.sourceEngineVersionAfter("v1.0.0-0") {
 		projected := obj.SourceModuleName != "" && fn.ReturnType.Self().ToType().Name() == "Check"
 		if !projected && !returnsCoreObject(fn, "CheckResult") {
-			return fmt.Errorf("check %s.%s must return Void or CheckResult", obj.Name, fn.Name)
+			return fmt.Errorf("check %s.%s must return Void or a non-null CheckResult", obj.Name, fn.Name)
 		}
 	}
 	if fn.IsUp {

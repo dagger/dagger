@@ -276,7 +276,12 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 		return fmt.Errorf("artifact has no value")
 	}
 	typeName := result.Value.Type
-	lookup, _ := syncFields.LoadOrStore(typeName, sync.OnceValues(func() (*introspection.Field, error) {
+	type syncInfo struct {
+		field *introspection.Field
+		// changes says that the engine has Check.changes, new in v1.0.1.
+		changes bool
+	}
+	lookup, _ := syncFields.LoadOrStore(typeName, sync.OnceValues(func() (info syncInfo, _ error) {
 		var schema struct{ Type introspection.Type }
 		err := dag.Do(ctx, &dagger.Request{
 			Query: `query($type: String!) { type: __type(name: $type) { fields {
@@ -286,18 +291,20 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 			Variables: map[string]any{"type": typeName},
 		}, &dagger.Response{Data: &schema})
 		if err != nil {
-			return nil, err
+			return info, err
 		}
 		for _, field := range schema.Type.Fields {
+			info.changes = info.changes || typeName == "Check" && field.Name == "changes"
 			if field.Name == "sync" && !slices.ContainsFunc(field.Args, func(arg introspection.InputValue) bool {
 				return arg.TypeRef.Kind == introspection.TypeKindNonNull && arg.DefaultValue == nil
 			}) {
-				return field, nil
+				info.field = field
 			}
 		}
-		return nil, nil
+		return info, nil
 	}))
-	syncField, err := lookup.(func() (*introspection.Field, error))()
+	info, err := lookup.(func() (syncInfo, error))()
+	syncField := info.field
 	if err != nil || syncField == nil {
 		return err
 	}
@@ -310,7 +317,10 @@ func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, r
 	if retain {
 		selection += " { id"
 		if typeName == "Check" {
-			selection += " pass changes { id } __stale error { message values { name value } }"
+			selection += " pass error { message values { name value } }"
+		}
+		if info.changes {
+			selection += " changes { id } __stale"
 		}
 		selection += " }"
 	} else if returnType.Kind == introspection.TypeKindObject || returnType.Kind == introspection.TypeKindInterface || returnType.Kind == introspection.TypeKindUnion {

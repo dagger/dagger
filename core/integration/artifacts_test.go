@@ -1606,8 +1606,8 @@ source = "dang"
 	}
 }
 
-// A check that returns a CheckResult keeps its reports whether it passes or
-// fails, and 'dagger check' exports them.
+// A check that returns a CheckResult keeps its files whether it passes or
+// fails, and 'dagger check -y' writes them.
 func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	module := func(version string) *core.Container {
@@ -1716,12 +1716,32 @@ func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
 `).With(daggerExecFail("check", "-y", "--progress=report"))
 		out, err := ran.CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, `write the files that the checks gave: conflict between changesets 0 and 1: conflict between changesets at path "junit.xml"`)
+		require.Contains(t, out, "some checks change the same files in different ways")
+		require.Contains(t, out, "junit.xml: dag://#Probe.one, dag://#Probe.two")
 		for _, path := range []string{"junit.xml", "one.txt"} {
 			exists, err := ran.Exists(ctx, path)
 			require.NoError(t, err)
 			require.False(t, exists, path)
 		}
+	})
+
+	t.Run("shared file", func(ctx context.Context, t *testctx.T) {
+		// Equal files, and edits of different lines of one file, are no conflict.
+		ran := base.WithNewFile("code.txt", "a\nb\nc\nd\ne\nf\ng\nh\n").WithNewFile("probe/main.dang", `type Probe {
+ let edit(ws: Workspace!, content: String!): CheckResult! {
+   let before = ws.directory("/", include: ["code.txt"])
+   checkResult.withChanges(before.withNewFile("code.txt", content).withNewFile("same.txt", "same").changes(before))
+ }
+ pub first(ws: Workspace!): CheckResult! @check { edit(ws, "A\nb\nc\nd\ne\nf\ng\nh\n") }
+ pub last(ws: Workspace!): CheckResult! @check { edit(ws, "a\nb\nc\nd\ne\nf\ng\nH\n") }
+}
+`).With(daggerExec("check", "-y"))
+		code, err := ran.File("code.txt").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "A\nb\nc\nd\ne\nf\ng\nH\n", code)
+		same, err := ran.File("same.txt").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "same", same)
 	})
 
 	t.Run("older module", func(ctx context.Context, t *testctx.T) {

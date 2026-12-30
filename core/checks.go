@@ -64,7 +64,7 @@ var CheckRunSpanName = (*Check)(nil).Type().NamedType + "." + CheckRunField
 
 func (*Check) Type() *ast.Type { return &ast.Type{NamedType: "Check", NonNull: true} }
 func (*Check) TypeDescription() string {
-	return "One deferred check. Reading pass, error, changes, or sync runs it."
+	return "One deferred check. Reading pass, error, or sync runs it."
 }
 
 func (c *Check) Clone() *Check {

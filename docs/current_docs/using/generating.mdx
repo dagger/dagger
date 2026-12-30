@@ -12,7 +12,7 @@ dagger generate
 
 Runs every generator in your workspace. A generator doesn't write to your files directly — it returns a **changeset**: a diff of the proposed changes. Dagger shows you the changed paths and line counts, and nothing is written until you approve.
 
-Functions can also return a changeset without being generators — a formatter's `fix`, called with `dagger api call`, is the common case. Checks never do; they only validate.
+Functions can also return a changeset without being generators — a formatter's `fix`, called with `dagger api call`, is the common case. Checks can give changes too, but only write them when you [ask for it](checking.mdx#write-reports-and-fixes).
 
 ## List generators
 

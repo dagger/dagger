@@ -3882,13 +3882,18 @@ func TestChecksReportShowsMessage(t *testing.T) {
 	passed, failed := span(1, "unit"), span(2, "e2e")
 	passed.CheckPassed = true
 	failed.Status = sdktrace.Status{Code: codes.Error, Description: "1 test failed"}
-	db.ImportSnapshots([]dagui.SpanSnapshot{passed, failed})
+	root := dagui.SpanSnapshot{ID: prettyTestSpanID(3), TraceID: prettyTestTraceID(), Name: "checks", StartTime: start, EndTime: start.Add(time.Second), Final: true}
+	passed.ParentID, failed.ParentID = root.ID, root.ID
+	db.ImportSnapshots([]dagui.SpanSnapshot{root, passed, failed})
 
 	fe := NewWithDB(io.Discard, db)
 	fe.recalculateViewLocked()
 	joined := strings.Join(fe.checksReport(tuist.Context{Width: 120}, newRenderer(fe.db, 0, fe.FrontendOpts, true), false), "\n")
 	if want := "unit 1.0s OK\n  ┃ Cart\n  ┃  ✔ Adds unit"; !strings.Contains(joined, want) {
 		t.Fatalf("report = %s\nwant %q", joined, want)
+	}
+	if !strings.Contains(joined, "✘ e2e 1.0s ERROR") {
+		t.Fatalf("the report must have the failed check:\n%s", joined)
 	}
 	if strings.Contains(joined, "Adds e2e") {
 		t.Fatalf("a failed check shows its message twice:\n%s", joined)

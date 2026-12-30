@@ -201,11 +201,15 @@ Some checks give files to write, whether they pass or fail: reports such as JUni
 dagger check -y
 ```
 
-If two checks give different versions of the same file, nothing is written.
+The files of a check go where the check puts them, from the root of the workspace. The fixes of a staleness check start at the current directory, as with `dagger generate`.
 
-The command still exits non-zero if a check failed: it reports the state before the fixes. Run `dagger check` again to verify them.
+If several checks change the same file, Dagger merges their changes. If the changes conflict, the command fails and names the checks, and nothing is written. Select one check to write its files.
 
-Add the reports to `.gitignore`. Otherwise they can count as inputs of the checks, which then run again.
+The command still exits non-zero if a check failed: it reports the state before the fixes. Run `dagger check` again to verify them. In CI, make the step that uploads the reports run even when this command fails.
+
+Add the reports to `.gitignore`, and keep them out of what the check reads. Otherwise each new report runs the check again. In a module, exclude their directory, such as `ws.directory("/", exclude: ["reports"])`: `ws.directory` includes the files that Git ignores unless you pass `gitignore: true`.
+
+Checks that run on cloud engines with scale-out give no files, so `-y` refuses to run with it.
 
 ## Checks and generators
 

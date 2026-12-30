@@ -1129,7 +1129,7 @@ enum ChangesetsMergeConflict {
   FAIL
 }
 
-"""One deferred check. Reading pass, error, changes, or sync runs it."""
+"""One deferred check. Reading pass, error, or sync runs it."""
 type Check implements Node {
   """A unique identifier for this Check."""
   id: ID!
