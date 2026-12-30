@@ -443,7 +443,58 @@ AcquireRunningGuard == TRUE
 TryAcquireGuard == TRUE
 ManagedStickyGuard == TRUE
 ShellPredicateGuard == TRUE
+(***************************************************************************)
+(* Mixed runs: a result keeping the result it takes parts from             *)
+(* (cache_row_holds.go, adoptRunsLocked), and a published result closing   *)
+(* to new sessions once its parts come of more than one run                *)
+(* (closeMixedLocked). ModelMixedRuns is a scenario switch: off, no result *)
+(* keeps another or is closed, and every configuration that doesn't turn   *)
+(* it on keeps its state space. A configuration turns it on with           *)
+(* ModelMixedRuns <- MixedRunsOn. MixedClosing <- GuardOff leaves out      *)
+(* CloseMixed, for a configuration about keeps alone, and MixedKeeping <-  *)
+(* GuardOff leaves out TakeRun, for one about closing alone.               *)
+(* Each guard is one rule of the code, which a mutation configuration      *)
+(* overrides with GuardOff:                                                *)
+(*   - KeepCircleGuard: a result takes no run from one that owns it        *)
+(*     (mayKeepLocked);                                                    *)
+(*   - GiveWayGuard: a keep that closes a circle of owners is released     *)
+(*     when an ordinary dependency does (giveWayLocked);                   *)
+(*   - KeeperReleaseGuard: a collected result releases what it keeps       *)
+(*     (dropRowHoldsLocked);                                               *)
+(*   - CloseAboveGuard: a closing closes everything computed from the      *)
+(*     result too (closeMixedLocked's walk up depParents);                 *)
+(*   - MayRetainGuard: a result that requires a mixed handle gets no       *)
+(*     retention edge (mayRetainLocked);                                   *)
+(*   - RestartClosedGuard: a closed result that was saved is still closed  *)
+(*     after a restart (savedBoundSession);                                *)
+(*   - ClaimHandleGuard: a waiter's or an attachment's claim gives its     *)
+(*     session the mixed handles the result requires (giveMixedHandles).   *)
+(***************************************************************************)
+ModelMixedRuns == FALSE
+MixedRunsOn == TRUE
+MixedClosing == TRUE
+MixedKeeping == TRUE
+KeepCircleGuard == TRUE
+GiveWayGuard == TRUE
+KeeperReleaseGuard == TRUE
+CloseAboveGuard == TRUE
+MayRetainGuard == TRUE
+RestartClosedGuard == TRUE
+ClaimHandleGuard == TRUE
+\* The mixed handle of result r (mixedHandle, "dagql.mixed:<id>"), which a
+\* closed result requires. It is no resource a session can bind:
+\* BindResource and a result's own handle draw from Handles.
+MixedHandle(r) == <<"mixed", r>>
+MixedHandles ==
+    IF ModelMixedRuns THEN {MixedHandle(r) : r \in 1..MaxResults} ELSE {}
+\* Mixed runs are modeled without lazy evaluation, merges or offers.
+ASSUME ModelMixedRuns => ~ModelLazy /\ ~ModelMerge /\ ~ModelOffers
 DistinctClasses == [c \in Calls |-> c]
+\* Two calls in one class and a third in another, for a configuration where a
+\* result takes a run from one like it and a third depends on them.
+PairAndOne ==
+    LET odd == CHOOSE c \in Calls : TRUE
+    IN [c \in Calls |-> IF c = odd THEN "k2" ELSE "k1"]
 EquivalenceClasses == {ClassOf[c] : c \in Calls}
 
 \* Singleton part/group shape for configurations that ask no per-part
@@ -576,6 +627,10 @@ Symm == Permutations(Sessions) \cup Permutations(Calls)
 \* Call-only symmetry, for configurations that break session
 \* interchangeability (ReleaseSessions a proper subset of Sessions).
 SymmCalls == Permutations(Calls)
+
+\* PairAndOne's two calls of one class are interchangeable. No permutation
+\* moves the third, which CHOOSE picks, as it does DeadHusk's call.
+SymmPair == Permutations({c \in Calls : PairAndOne[c] = "k1"})
 
 VARIABLES
     invocations,        \* one record per issued GetOrInitCall; its phase
@@ -710,10 +765,14 @@ AttachHoldCount(r) ==
 \* 1 if r has a persisted edge, else 0.
 PersistedCount(r) == IF res[r].persisted THEN 1 ELSE 0
 
+\* How many registered results keep r for their run (partGate.keeps).
+KeeperCount(r) ==
+    Cardinality({p \in ResultIds : res[p].registered /\ r \in res[p].keeps})
+
 \* Every ownership edge pointing at r, recounted from scratch.
 DerivedOwn(r) ==
     SessEdgeCount(r) + DepParentCount(r)
-      + HoldCount(r) + AttachHoldCount(r) + PersistedCount(r)
+      + HoldCount(r) + AttachHoldCount(r) + PersistedCount(r) + KeeperCount(r)
 
 (***************************************************************************)
 (* Recomputing session-resource requirements from scratch.                 *)
@@ -763,7 +822,9 @@ DepClosureFrom(r) == DepClosureIn(res, r)
 \* STORED set must equal (RequiredExact), because the code's recompute
 \* unions over all of sharedResult.deps.
 TrueRequiredIn(rf, r) ==
-    {rf[x].handle : x \in {y \in DepClosureIn(rf, r) : rf[y].handle # "none"}}
+    LET below == DepClosureIn(rf, r)
+    IN {rf[x].handle : x \in {y \in below : rf[y].handle # "none"}}
+         \cup {MixedHandle(x) : x \in {y \in below : rf[y].closed}}
 
 TrueRequired(r) == TrueRequiredIn(res, r)
 
@@ -832,7 +893,8 @@ Current(c) == CurrentIn(res, c)
 \* NoReplaceUnderUser judges replacements against this definition.
 InUse(r) ==
     \/ \E s \in Sessions : <<s, r>> \in sessionEdges
-    \/ \E p \in ResultIds : res[p].registered /\ r \in res[p].deps
+    \/ \E p \in ResultIds :
+         res[p].registered /\ r \in res[p].deps \cup res[p].keeps
     \/ HoldCount(r) > 0
     \/ \E g \in LazyGroups :
          \/ res[r].lazyPhase[g] # "idle"
@@ -973,6 +1035,48 @@ FirstCallFinishesAlone ==
     /\ Len(invocations) >= 1 => ~invocations[1].ownCancel
     /\ Len(invocations) >= 2 => invocations[1].phase \in TerminalPhases
 
+\* The mixed_closing_above scenario (CONSTRAINT): the first call finishes
+\* alone, and the later ones are of the other call. It names no session or
+\* call, so both symmetries stay.
+ClosingAboveScenario ==
+    /\ FirstCallFinishesAlone
+    /\ \A i \in InvocationIds :
+         i >= 2 => invocations[i].call # invocations[1].call
+
+\* A call starts only once every earlier one has finished, and only the last
+\* may be canceled (CONSTRAINT). What it gives up: two calls in flight at
+\* once, so two results still attaching, or two whose callers haven't claimed
+\* them yet, are never reached together. The last call still passes through
+\* each such state.
+CallsDontOverlap ==
+    \A i \in 1..(Len(invocations) - 1) :
+        /\ invocations[i].phase \in TerminalPhases
+        /\ ~invocations[i].ownCancel
+
+\* The mixed_keeps_circle scenario (CONSTRAINT), with PairAndOne: calls that
+\* don't overlap, the first two in one session and the rest in the other. The
+\* first makes R, of the odd call; the second and third make S and U, of the
+\* class that the two other calls share. The last only holds R and U, so it is
+\* of the odd call too. It declares no session symmetry, since CHOOSE picks
+\* the first session.
+KeepsCircleScenario ==
+    /\ CallsDontOverlap
+    /\ LET first == CHOOSE s \in Sessions : TRUE
+       IN \A i \in InvocationIds :
+            /\ (invocations[i].sess = first) = (i <= 2)
+            /\ ClassOf[invocations[i].call] =
+                 IF i \in {2, 3} THEN "k1" ELSE "k2"
+
+\* The mixed_keeps_expiry scenario (CONSTRAINT), with PairAndOne: calls that
+\* don't overlap, all of the class of two, the first two in one session and
+\* the last in the other. It declares no session symmetry, since CHOOSE picks
+\* the first session.
+KeepsExpiryScenario ==
+    /\ CallsDontOverlap
+    /\ \A i \in InvocationIds :
+         /\ (invocations[i].sess = SharedFirstSession) = (i <= 2)
+         /\ ClassOf[invocations[i].call] = "k1"
+
 \* The same three calls with the first call finishing alone
 \* (CONSTRAINT): the first call's entry is published, its
 \* session holds it and its run is over when the second call and its foreign
@@ -1027,12 +1131,74 @@ Cascade(rf) ==
             THEN [rf[r] EXCEPT !.registered = FALSE,
                                !.released = TRUE,
                                !.deps = {},
-                               !.lateDeps = {}]
+                               !.lateDeps = {},
+                               !.keeps = {},
+                               \* nothing reads the rest of its mixed-run
+                               \* state either
+                               !.run = "none",
+                               !.closed = FALSE,
+                               !.dropEdge = FALSE,
+                               !.closedTruth = FALSE,
+                               !.required = @ \ MixedHandles]
+            \* a dependency and a keep of one result are two units
             ELSE [rf[r] EXCEPT !.own = @ -
-                    Cardinality({p \in dead : r \in rf[p].deps})]])
+                    (Cardinality({p \in dead : r \in rf[p].deps})
+                       + (IF KeeperReleaseGuard
+                          THEN Cardinality({p \in dead : r \in rf[p].keeps})
+                          ELSE 0))]])
 
 \* Drop one ownership edge from r, then run the cascade.
 DecAndCascade(rf, r) == Cascade([rf EXCEPT ![r].own = @ - 1])
+
+\* Whether owned is from, or from owns it through dependencies and keeps
+\* (ownsLocked).
+OwnsIn(rf, from, owned) ==
+    LET RECURSIVE Cl(_, _)
+        Cl(frontier, seen) ==
+            LET next == UNION {rf[p].deps \cup rf[p].keeps : p \in frontier}
+                          \ seen
+            IN IF next = {} THEN seen ELSE Cl(next, seen \cup next)
+    IN owned \in Cl({from}, {from})
+
+\* Release, one at a time, the keeps of the results in below whose source
+\* owns r, each judged on what the earlier releases left, as
+\* giveWayLocked's walk does.
+RECURSIVE DropKeeps(_, _, _)
+DropKeeps(rf, r, below) ==
+    LET circle == {e \in below \X DOMAIN rf :
+                     e[2] \in rf[e[1]].keeps /\ OwnsIn(rf, e[2], r)}
+    IN IF circle = {} THEN rf
+       ELSE LET e == CHOOSE x \in circle : TRUE
+            IN DropKeeps([rf EXCEPT ![e[1]].keeps = @ \ {e[2]},
+                                    ![e[2]].own = @ - 1], r, below)
+
+\* giveWayLocked: r has just come to depend on deps. A keep that makes one
+\* of them, or something it depends on, own r back is released, and what
+\* that leaves unowned is collected in the same step. It returns early when
+\* there is no keep at all, or no result owns r: then no circle runs through
+\* r.
+GiveWay(rf, r, deps) ==
+    IF \/ ~GiveWayGuard
+       \/ \A p \in DOMAIN rf : rf[p].keeps = {}
+       \/ ~\E p \in DOMAIN rf :
+             rf[p].registered /\ r \in rf[p].deps \cup rf[p].keeps
+    THEN rf
+    ELSE LET below == UNION {DepClosureIn(rf, d) : d \in deps} \ {r}
+             dropped == DropKeeps(rf, r, below)
+         IN IF dropped = rf THEN rf ELSE Cascade(dropped)
+
+\* mayRetainLocked: a result that requires a mixed handle gets no retention
+\* edge.
+MayRetain(r) == ~MayRetainGuard \/ res[r].required \cap MixedHandles = {}
+
+\* The handles after a claim that stands for trackSessionResult, a waiter's
+\* or an attachment's: the session is given every mixed handle that the
+\* claimed result requires (giveMixedHandles). No claim that follows a
+\* lookup or a load by ID gives any: those check the handles first.
+ClaimedHandles(s, r) ==
+    [sessionRelease EXCEPT ![s].handles =
+        @ \cup (IF ClaimHandleGuard
+                THEN res[r].required \cap MixedHandles ELSE {})]
 
 ---------------------------------------------------------------------------
 \* The empty cache: no results, no calls in flight, nothing owned.
@@ -1062,6 +1228,10 @@ ImportedResult(c, persistedFlag, depsSet, ownVal, payloadVal, dirtyAtSnapshotFla
      \* a merged or initial imported value isn't declined; Restart restores
      \* a saved row's mark, and its truth, over these
      declined |-> FALSE, declinedTruth |-> FALSE,
+     \* mixed runs (ModelMixedRuns); Restart restores a saved row's run and
+     \* closing over these
+     keeps |-> {}, closed |-> FALSE, dropEdge |-> FALSE, run |-> "none",
+     closedTruth |-> FALSE,
      \* part sources (ModelOffers): none until a merge or an offer brings one
      offers |-> {}, managed |-> FALSE, shell |-> FALSE, cloudRow |-> FALSE,
      acquired |-> {}, nativeWrote |-> {},
@@ -1102,6 +1272,8 @@ DeadHusk ==
     [call |-> CHOOSE c \in Calls : TRUE, registered |-> FALSE,
      released |-> TRUE, own |-> 0, deps |-> {}, lateDeps |-> {},
      persisted |-> FALSE, declined |-> FALSE, declinedTruth |-> FALSE,
+     keeps |-> {}, closed |-> FALSE, dropEdge |-> FALSE, run |-> "none",
+     closedTruth |-> FALSE,
      offers |-> {}, managed |-> FALSE, shell |-> FALSE, cloudRow |-> FALSE,
      acquired |-> {}, nativeWrote |-> {},
      decodeArm |-> TRUE, armedWithOffer |-> FALSE,
@@ -2035,6 +2207,7 @@ PersistThenDropHold(o) ==
         persisted == IF ongoingCalls[o].needsPersistedEdge
                            /\ res[r].registered
                            /\ ~res[r].persisted
+                           /\ MayRetain(r)
                     THEN [res EXCEPT ![r].persisted = TRUE, ![r].own = @ + 1]
                     ELSE res
     IN DecAndCascade(persisted, r)
@@ -2106,6 +2279,11 @@ FreshResult(o, lazyArm, handleChoice, deps) ==
      \* property-only: whether the value was declined, which no mutation of
      \* the mark's saving touches (DeclinedNeverPersisted reads it)
      declinedTruth |-> ongoingCalls[o].declined,
+     \* mixed runs: a new value keeps nothing, is open to every session, and
+     \* its own step is still to run (TakeRun)
+     keeps |-> {}, closed |-> FALSE, dropEdge |-> FALSE,
+     run |-> IF ModelMixedRuns /\ MixedKeeping THEN "unrun" ELSE "none",
+     closedTruth |-> FALSE,
      \* a computed value has its parts: no offers, native, no writer yet
      offers |-> {}, managed |-> FALSE, shell |-> FALSE, cloudRow |-> FALSE,
      acquired |-> {}, nativeWrote |-> {},
@@ -2317,6 +2495,7 @@ PubReplaceInPlace(o) ==
         /\ \E lazyArm \in LazyArmChoices, handleChoice \in HandleChoices(o),
               deps \in DepChoices(o) :
             LET old == res[r].deps
+                oldKeeps == res[r].keeps
                 fresh == FreshResult(o, lazyArm, handleChoice, deps)
                 replaced == [fresh EXCEPT !.own = res[r].own + 1,
                                           !.persisted = res[r].persisted,
@@ -2326,7 +2505,9 @@ PubReplaceInPlace(o) ==
                         IF x = r THEN replaced
                         ELSE [res[x] EXCEPT !.own = @
                                 + (IF x \in deps /\ x \notin old THEN 1 ELSE 0)
-                                - (IF x \in old /\ x \notin deps THEN 1 ELSE 0)]]
+                                - (IF x \in old /\ x \notin deps THEN 1 ELSE 0)
+                                \* the old value's keeps go with it
+                                - (IF x \in oldKeeps THEN 1 ELSE 0)]]
             IN /\ FreshDepsFinal(lazyArm, deps)
                /\ r \notin deps
                /\ res' = Cascade(rf)
@@ -2505,11 +2686,11 @@ PubAttachAddDep(o) ==
            \* hold it as a dep yet (both edge-adding paths require a
            \* settled barrier on the dep), so no ancestor exists to go
            \* stale.
-           IN res' = [res EXCEPT
+           IN res' = GiveWay([res EXCEPT
                 ![p].deps = newDeps,
                 ![p].required = OwnHandleReq(res[p].handle)
                                   \cup UNION {res[dd].required : dd \in newDeps},
-                ![d].own = @ + 1]
+                ![d].own = @ + 1], p, {d})
     /\ UNCHANGED <<invocations, ongoingCalls, ongoingCallIndex, sessionEdges,
                    countedEdges, sessionRelease, evals, epoch, flushed>>
 
@@ -2560,8 +2741,10 @@ PubAttachTarget(o) ==
         /\ PinnedForSession(ongoingCalls[o].sess, r)
         \* the value embeds only children the fn possessed, so a selected
         \* target satisfied the session when it was acquired; the claim
-        \* below re-checks the stored set under the graph lock
-        /\ res[r].required \subseteq sessionRelease[ongoingCalls[o].sess].handles
+        \* below re-checks the stored set under the graph lock. Neither
+        \* judges mixed handles, which this claim gives (ClaimedHandles)
+        /\ res[r].required \ MixedHandles
+              \subseteq sessionRelease[ongoingCalls[o].sess].handles
         /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].attachTarget = r]
     /\ UNCHANGED <<invocations, res, ongoingCallIndex, sessionEdges, countedEdges,
                    sessionRelease, evals, epoch, flushed>>
@@ -2576,14 +2759,15 @@ PubAttachClaimOk(o) ==
     /\ LET r == ongoingCalls[o].attachTarget
            s == ongoingCalls[o].sess
            haveEdge == <<s, r>> \in sessionEdges
-       IN /\ res[r].required \subseteq sessionRelease[s].handles
+       IN /\ res[r].required \ MixedHandles \subseteq sessionRelease[s].handles
           /\ res' = IF haveEdge THEN res
                       ELSE [res EXCEPT ![r].own = @ + 1]
           /\ sessionEdges' = sessionEdges \cup {<<s, r>>}
           /\ countedEdges' = countedEdges \cup {<<s, r>>}
+          /\ sessionRelease' = ClaimedHandles(s, r)
           /\ ongoingCalls' = [ongoingCalls EXCEPT ![o].acq = @ \cup {r},
                                                   ![o].attachTarget = 0]
-    /\ UNCHANGED <<invocations, ongoingCallIndex, sessionRelease, evals, epoch, flushed>>
+    /\ UNCHANGED <<invocations, ongoingCallIndex, evals, epoch, flushed>>
 
 \* release marked the session between target selection and the claim:
 \* trackSessionResult refuses, nothing is recorded, and the attachment
@@ -3157,6 +3341,7 @@ WaiterClaim(i) ==
                              THEN res ELSE [res EXCEPT ![r].own = @ + 1]
                   /\ sessionEdges' = sessionEdges \cup {<<s, r>>}
                   /\ countedEdges' = countedEdges \cup {<<s, r>>}
+                  /\ sessionRelease' = ClaimedHandles(s, r)
                   /\ invocations' = [invocations EXCEPT
                            ![i].phase = IF dropHold THEN "releaseHold" ELSE "readBarrier",
                            ![i].resId = r]
@@ -3164,9 +3349,8 @@ WaiterClaim(i) ==
                            ![i].phase = IF dropHold THEN "refusedReleaseHold" ELSE "refusing",
                            ![i].resId = r,
                            ![i].refusedEpoch = epoch]
-                  /\ UNCHANGED <<res, sessionEdges, countedEdges>>
-    /\ UNCHANGED <<ongoingCallIndex, sessionRelease,
-                   evals, epoch, flushed>>
+                  /\ UNCHANGED <<res, sessionEdges, countedEdges, sessionRelease>>
+    /\ UNCHANGED <<ongoingCallIndex, evals, epoch, flushed>>
 
 \* WaiterReleaseHold: the last waiter drops the publication handoff hold,
 \* in its own egraphMu section - releaseOngoingCallHandoff, which first
@@ -3293,6 +3477,7 @@ PersistHit(i) ==
     /\ LET r == invocations[i].resId
            changes == res[r].registered /\ ~res[r].persisted
                       /\ ~(PersistHitGuard /\ res[r].declined)
+                      /\ MayRetain(r)
        IN /\ changes => WriteLockAvailable
           /\ res' = IF changes
                     THEN [res EXCEPT ![r].persisted = TRUE,
@@ -3893,11 +4078,109 @@ AddDepLate ==
                affected == {x \in ResultIds :
                               /\ withEdge[x].registered
                               /\ p \in DepClosureIn(withEdge, x)}
-           IN res' = [x \in DOMAIN withEdge |->
-                IF x \in affected
-                THEN [withEdge[x] EXCEPT
-                        !.required = TrueRequiredIn(withEdge, x)]
-                ELSE withEdge[x]]
+               raised == [x \in DOMAIN withEdge |->
+                    IF x \in affected
+                    THEN [withEdge[x] EXCEPT
+                            !.required = TrueRequiredIn(withEdge, x)]
+                    ELSE withEdge[x]]
+           IN res' = GiveWay(raised, p, {d})
+    /\ UNCHANGED <<invocations, ongoingCalls, ongoingCallIndex, sessionEdges,
+                   countedEdges, sessionRelease, evals, epoch, flushed>>
+
+(***************************************************************************)
+(* MIXED RUNS (ModelMixedRuns).                                            *)
+(*                                                                         *)
+(* TakeRun: an entry whose own step has not run takes the run of an entry  *)
+(* that has one to give, and keeps it for as long as it lives: one         *)
+(* egraphMu section (adoptRunsLocked, keepRowLocked). The code takes it    *)
+(* from the entries of the same term; the model from any entry of the      *)
+(* class, at any time. The source's own step running is part of the same   *)
+(* step: nothing but TakeRun reads run (Flush and Restart only carry it),  *)
+(* and a step can always run just before its run is taken.                 *)
+(*                                                                         *)
+(* CloseMixed: a published entry whose parts come of more than one run     *)
+(* closes to new sessions, with everything computed from it: one egraphMu  *)
+(* section (closeMixedLocked). Each takes the closed entry's mixed handle  *)
+(* into its required set and leaves the recipe index, and the handle goes  *)
+(* to the session whose demand made it so and to every session with a      *)
+(* claim on any of them. The model names no demanding session: it closes   *)
+(* only an entry that some session has a claim at or above, so that        *)
+(* session is among those with a claim.                                    *)
+(*                                                                         *)
+(* FinishClosing: the retention edges of the closed set are removed        *)
+(* after it unlocks, one egraphMu section each (finishClosing,             *)
+(* FinishClosing here); a flush can come in between. The code closes an    *)
+(* entry when a step of it runs again; the model at any time.              *)
+(***************************************************************************)
+TakeRun(u, s) ==
+    \* holds egraphMu for writing; see WriteLockAvailable
+    /\ WriteLockAvailable
+    /\ ModelMixedRuns
+    /\ MixedKeeping
+    /\ u # s
+    /\ res[u].registered /\ res[s].registered
+    /\ ClassOf[res[u].call] = ClassOf[res[s].call]
+    /\ res[u].run = "unrun"
+    /\ res[u].barrier # "closedErr"
+    \* servesRunLocked: s has a run of its own to give, attached cleanly
+    \* and is unexpired
+    /\ res[s].run \in {"unrun", "ran"}
+    /\ res[s].barrier \in {"none", "closedOk"}
+    /\ ~res[s].expired
+    \* mayKeepLocked: s holds nothing u may not, and doesn't own u
+    /\ res[s].required \subseteq res[u].required
+    /\ ~(KeepCircleGuard /\ OwnsIn(res, s, u))
+    /\ res' = [res EXCEPT ![u].run = "adopted",
+                          ![s].run = "ran",
+                          ![u].keeps = @ \cup {s},
+                          ![s].own = @ + 1]
+    /\ UNCHANGED <<invocations, ongoingCalls, ongoingCallIndex, sessionEdges,
+                   countedEdges, sessionRelease, evals, epoch, flushed>>
+
+\* r and every registered result that depends on it, directly or not
+AtOrAbove(r) ==
+    {x \in ResultIds : res[x].registered /\ r \in DepClosureIn(res, x)}
+
+CloseMixed(r) ==
+    \* holds egraphMu for writing; see WriteLockAvailable
+    /\ WriteLockAvailable
+    /\ ModelMixedRuns
+    /\ MixedClosing
+    /\ res[r].registered
+    /\ ~res[r].closed
+    /\ res[r].barrier \in {"none", "closedOk"}
+    \* a session has a claim on r or on a result computed from it
+    /\ \E s \in Sessions, x \in AtOrAbove(r) : <<s, x>> \in sessionEdges
+    /\ LET closedSet == IF CloseAboveGuard THEN AtOrAbove(r) ELSE {r}
+           \* the session that asked has such a claim, so it is one of
+           \* these and needs no case of its own
+           given == {t \in Sessions : \E x \in closedSet : <<t, x>> \in sessionEdges}
+       IN /\ res' = [x \in DOMAIN res |->
+                IF x \in closedSet
+                THEN [res[x] EXCEPT
+                        !.required = @ \cup {MixedHandle(r)},
+                        !.indexed = FALSE,
+                        !.dropEdge = @ \/ res[x].persisted,
+                        !.closed = @ \/ x = r,
+                        \* property-only: closed before the restart
+                        !.closedTruth = @ \/ (x = r /\ epoch = 1)]
+                ELSE res[x]]
+          /\ sessionRelease' = [t \in Sessions |->
+                IF t \in given
+                THEN [sessionRelease[t] EXCEPT !.handles = @ \cup {MixedHandle(r)}]
+                ELSE sessionRelease[t]]
+    /\ UNCHANGED <<invocations, ongoingCalls, ongoingCallIndex, sessionEdges,
+                   countedEdges, evals, epoch, flushed>>
+
+\* A collection or a prune can come first; then there is nothing to remove.
+FinishClosing(r) ==
+    \* holds egraphMu for writing; see WriteLockAvailable
+    /\ WriteLockAvailable
+    /\ res[r].dropEdge
+    /\ LET done == [res EXCEPT ![r].dropEdge = FALSE]
+       IN res' = IF res[r].registered /\ res[r].persisted
+                 THEN DecAndCascade([done EXCEPT ![r].persisted = FALSE], r)
+                 ELSE done
     /\ UNCHANGED <<invocations, ongoingCalls, ongoingCallIndex, sessionEdges,
                    countedEdges, sessionRelease, evals, epoch, flushed>>
 
@@ -4142,9 +4425,14 @@ Flush ==
           \* property-only, saved whatever happens to the mark, as
           \* dirtyAtSnapshot carries a verdict the restarted engine lacks
           declinedTruth |-> res[r].declinedTruth,
+          \* the closing and the run are saved with the row; the keeps are
+          \* not, so a row that only a keep holds isn't saved
+          closed    |-> res[r].closed,
+          run       |-> res[r].run,
+          closedTruth |-> res[r].closedTruth,
           dirty     |-> res[r].barrier \in {"open", "closedErr"},
           ownClean  |-> res[r].own =
-              PersistedCount(r) + DepParentCount(r)]]]
+              PersistedCount(r) + DepParentCount(r) + KeeperCount(r)]]]
     /\ UNCHANGED <<invocations, res, ongoingCalls, ongoingCallIndex,
                    sessionEdges, countedEdges, sessionRelease,
                    evals, epoch>>
@@ -4180,6 +4468,11 @@ Restart ==
              handleOf == [x \in kept |-> flushed.rows[x].handle]
              depsOf   == [x \in kept |-> flushed.rows[x].deps]
              required == ImportRequiredFinal(kept, handleOf, depsOf)
+             \* a saved closed row is closed again, and it and everything
+             \* computed from it require its handle
+             closedAgain(x) == RestartClosedGuard /\ flushed.rows[x].closed
+             mixedOf(x) == {MixedHandle(y) : y \in
+                 {z \in DepClosureIn(flushed.rows, x) : closedAgain(z)}}
          IN res' = [x \in 1..Len(flushed.rows) |->
              IF flushed.rows[x].keep
              \* The stored projection and independent capture observation cross
@@ -4194,12 +4487,16 @@ Restart ==
                     pm[x],
                     flushed.rows[x].dirty,
                     flushed.rows[x].handle,
-                    required[x], flushed.rows[x].parts, flushed.rows[x].absent,
+                    required[x] \cup mixedOf(x),
+                    flushed.rows[x].parts, flushed.rows[x].absent,
                     flushed.rows[x].observed),
                     flushed.rows[x].expired, flushed.rows[x].indexed,
                     flushed.rows[x].replacements)
                   EXCEPT !.declined = flushed.rows[x].declined,
-                         !.declinedTruth = flushed.rows[x].declinedTruth]
+                         !.declinedTruth = flushed.rows[x].declinedTruth,
+                         !.closed = closedAgain(x),
+                         !.run = flushed.rows[x].run,
+                         !.closedTruth = flushed.rows[x].closedTruth]
              ELSE DeadHusk]
     /\ invocations' = invocations
     /\ ongoingCalls' = [o \in OngoingCallIds |->
@@ -5143,6 +5440,9 @@ Next ==
     \/ MergeLive
     \/ BindResource
     \/ AddDepLate
+    \/ \E u, s \in 1..Len(res) : TakeRun(u, s)
+    \/ \E r \in 1..Len(res) : FinishClosing(r)
+    \/ \E r \in 1..Len(res) : CloseMixed(r)
     \/ EvalSpawn
     \/ EvalDirectMetadata
     \/ \E e \in EvalIds :
@@ -5498,7 +5798,14 @@ TypeOK ==
          \* set by a post-install finish and the install never reverts
          /\ res[r].persistSyncPending => res[r].payload = "decoded"
          /\ res[r].handle \in Handles \cup {"none"}
-         /\ res[r].required \subseteq Handles
+         /\ res[r].required \subseteq Handles \cup MixedHandles
+         /\ res[r].keeps \subseteq 1..Len(res)
+         /\ res[r].closed \in BOOLEAN
+         /\ res[r].dropEdge \in BOOLEAN
+         /\ res[r].closedTruth \in BOOLEAN
+         /\ res[r].run \in
+              (IF ModelMixedRuns THEN {"none", "unrun", "ran", "adopted"}
+               ELSE {"none"})
          /\ res[r].lateDeps \subseteq res[r].deps
          /\ res[r].attachErrRefusal \in BOOLEAN
          \* the classification exists only on an error-closed barrier
@@ -5530,7 +5837,7 @@ TypeOK ==
          /\ invocations[i].ownCancel \in BOOLEAN
          /\ invocations[i].joinedGen \in 0..MaxInvocations
          /\ invocations[i].retResourcesBound \in BOOLEAN
-         /\ invocations[i].selRequired \subseteq Handles
+         /\ invocations[i].selRequired \subseteq Handles \cup MixedHandles
          /\ invocations[i].retHitSatisfied \in BOOLEAN
          /\ invocations[i].foreign \in BOOLEAN
          /\ invocations[i].fwRun \in 0..Len(ongoingCalls)
@@ -5544,7 +5851,8 @@ TypeOK ==
          /\ invocations[i].fwOpHeld => invocations[i].fwOp
          /\ invocations[i].failedByRun \in BOOLEAN
          /\ invocations[i].fwJoinedClosing \in BOOLEAN
-    /\ \A s \in Sessions : sessionRelease[s].handles \subseteq Handles
+    /\ \A s \in Sessions :
+         sessionRelease[s].handles \subseteq Handles \cup MixedHandles
 \* Ownership accounting is exact: for every registered result, the
 \* incrementally-maintained counter equals the recount of its edges
 \* (counted session edges + dependency parents + handoff holds +
@@ -5564,6 +5872,66 @@ RequiredExact ==
 
 \* No ownership count ever goes below zero.
 NoUnderflow == \A r \in ResultIds : res[r].own >= 0
+
+\* No registered result owns itself through dependencies and keeps: a circle
+\* of owners would never be collected.
+NoOwnerCircle ==
+    \A r \in ResultIds :
+        res[r].registered =>
+            \A c \in res[r].deps \cup res[r].keeps : ~OwnsIn(res, c, r)
+
+\* A result that requires a mixed handle has no retention edge, but for one
+\* whose removal finishClosing still owes, and one a flush saved as
+\* persisted in that window: it, or a result it is computed from, was closed
+\* when it was saved.
+ClosedNotRetained ==
+    \A r \in ResultIds :
+        (/\ res[r].registered
+         /\ res[r].persisted
+         /\ res[r].required \cap MixedHandles # {})
+        => (\/ res[r].dropEdge
+            \/ /\ epoch = 2
+               /\ r <= Len(flushed.rows)
+               /\ flushed.rows[r].persisted
+               /\ \E z \in DepClosureIn(flushed.rows, r) : flushed.rows[z].closed)
+
+\* A closed result is not in the recipe index. One published later over a
+\* closed result can be, so this judges the closing, not the required set.
+ClosedNotCurrent ==
+    \A r \in ResultIds :
+        res[r].registered /\ res[r].closed => ~res[r].indexed
+
+\* After a restart no session is handed a result that was closed before it,
+\* nor one computed from such a result.
+ClosedNeverServedAfterRestart ==
+    epoch = 2 => \A e \in sessionEdges :
+        \A d \in DepClosureFrom(e[2]) : ~res[d].closedTruth
+
+\* A live session that was handed a result holds every mixed handle that the
+\* result requires, so it can load the result by its ID.
+HolderHasHandle ==
+    \A i \in InvocationIds :
+        LET s == invocations[i].sess
+            r == invocations[i].resId
+        IN (/\ invocations[i].phase = "done"
+            /\ sessionRelease[s].phase = "live"
+            /\ <<s, r>> \in countedEdges)
+           => res[r].required \cap MixedHandles \subseteq sessionRelease[s].handles
+
+\* Probe, expected to fail: no step has a keep give way and collect what it
+\* kept.
+NoKeepGivesWayAndCollects ==
+    [][~\E p, k \in 1..Len(res) :
+          /\ k \in res[p].keeps
+          /\ res'[p].registered
+          /\ k \notin res'[p].keeps
+          /\ ~res'[k].registered]_res
+
+\* Probe, expected to fail: no step replaces in place a result that keeps
+\* another.
+NoKeeperReplaced ==
+    [][\A r \in 1..Len(res) :
+          res[r].keeps # {} => res'[r].replacements = res[r].replacements]_res
 
 \* A collected result - one whose OnRelease hooks ran - is never
 \* re-registered into the cache.
