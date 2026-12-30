@@ -15,9 +15,9 @@ import (
 // its content is the place the workspace has among the places of the call's
 // plan, and not the call that made the workspace, which names the commit: the
 // receiver is the same content at two commits, and a plan makes its calls on the
-// workspace each commit has. A workspace that is identified by its content in
-// another way is the content it is collected by, and one whose files are a
-// client's makes the call no record's.
+// workspace each commit has. So is a workspace whose files are a client's, for two
+// sessions. A workspace that is identified by its content in another way is the
+// content it is collected by.
 func TestAWorkspaceThatAReceiverHoldsIsCollectedByWhatItReads(t *testing.T) {
 	t.Parallel()
 	r := newRebindFixture(t)
@@ -61,7 +61,6 @@ func TestAWorkspaceThatAReceiverHoldsIsCollectedByWhatItReads(t *testing.T) {
 	require.Len(t, atB.held.results, 1)
 	require.Equal(t, resultID(t, other), resultID(t, atB.held.results[0]), "the place is the workspace the receiver keeps")
 	require.Equal(t, atA.Digest(), atB.Digest(), "the commit a workspace is at is no part of the content")
-	require.False(t, atA.held.uncheckable)
 
 	// Without places the workspace is collected by the call that made it, as it
 	// was: another content at each commit.
@@ -81,14 +80,13 @@ func TestAWorkspaceThatAReceiverHoldsIsCollectedByWhatItReads(t *testing.T) {
 	// is no place of the plan.
 	inDirectory := collect(true, directory())
 	require.Empty(t, inDirectory.held.results)
-	require.False(t, inDirectory.held.uncheckable)
 	require.NotEqual(t, inDirectory.Digest(), atA.Digest())
 
-	// A workspace whose files are a client's decides nothing that a commit does.
-	onHost := collect(true, host())
-	require.Empty(t, onHost.held.results)
-	require.True(t, onHost.held.uncheckable)
-	require.True(t, collect(true, one, host()).held.uncheckable)
+	// A workspace whose files are a client's is a place, as one of a Git tree is.
+	onHost := host()
+	require.Equal(t, atA.Digest(), collect(true, onHost).Digest())
+	require.Equal(t, resultID(t, onHost), resultID(t, collect(true, onHost).held.results[0]))
+	require.Equal(t, distinct.Digest(), collect(true, one, onHost).Digest())
 
 	// A call that is given the workspace its receiver keeps is that place: the
 	// argument hashes the number of the place, which the content hashes as well,
@@ -99,8 +97,7 @@ func TestAWorkspaceThatAReceiverHoldsIsCollectedByWhatItReads(t *testing.T) {
 		ws, ok := dagql.UnwrapAs[*Workspace](arg)
 		require.True(t, ok)
 		base := hashutil.NewHasher()
-		inputs, slots, keyable := keyWorkspaceArg(base, nil, content.held.results, arg, ws)
-		require.True(t, keyable)
+		inputs, slots := keyWorkspaceArg(base, nil, content.held.results, arg, ws)
 		require.Empty(t, inputs)
 		return base.DigestAndClose(), len(slots)
 	}

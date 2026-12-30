@@ -158,6 +158,24 @@ func fieldsOfEveryView(ctx context.Context, t *testing.T, visit func(view call.V
 	}
 }
 
+// ownerReadFields are the fields that a plan may call again as the client that calls the
+// function (dagql.ReadMetadata.ReadsOwner): each reads the workspace or the checkout it is
+// a field of from that one's own client, whichever client asks.
+var ownerReadFields = []string{
+	"GitRepository.asWorkspace",
+	"GitRepository.uncommitted",
+	"Workspace.directory",
+	"Workspace.file",
+	"Workspace.findRoots",
+	"Workspace.findUp",
+	"Workspace.git",
+	"Workspace.glob",
+	"Workspace.search",
+	"WorkspaceGit.directory",
+	"WorkspaceGit.head",
+	"WorkspaceGit.uncommitted",
+}
+
 func TestCoreFieldsThatAPlanMayCallAgain(t *testing.T) {
 	ctx := context.Background()
 	baseCache, err := dagql.NewCache(ctx, "", nil, nil)
@@ -167,17 +185,21 @@ func TestCoreFieldsThatAPlanMayCallAgain(t *testing.T) {
 		ClientID:  "repeatable-declarations-client",
 		SessionID: "repeatable-declarations-session",
 	})
-	found, planned := map[string]struct{}{}, map[string]struct{}{}
+	repeatable, ownerReads, planned := map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
 	fieldsOfEveryView(ctx, t, func(_ call.View, field string, spec *dagql.FieldSpec) {
 		if spec.ReadMetadata.Repeatable {
-			found[field] = struct{}{}
+			repeatable[field] = struct{}{}
+		}
+		if spec.ReadMetadata.ReadsOwner {
+			ownerReads[field] = struct{}{}
 		}
 		if spec.ReadMetadata.PlannedReads {
 			planned[field] = struct{}{}
 			require.NotNil(t, spec.GetDynamicInput, field)
 		}
 	})
-	require.Equal(t, repeatableFields, slices.Sorted(maps.Keys(found)))
+	require.Equal(t, repeatableFields, slices.Sorted(maps.Keys(repeatable)))
+	require.Equal(t, ownerReadFields, slices.Sorted(maps.Keys(ownerReads)))
 	require.Equal(t, plannedReadsFields, slices.Sorted(maps.Keys(planned)))
 }
 

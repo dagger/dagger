@@ -830,7 +830,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		ctxArgVals := make([]*argInput, len(ctxArgs))
 		for i, arg := range ctxArgs {
 			eg.Go(func() error {
-				ctxVal, err := fn.loadContextualArg(ctx, srv, arg)
+				ctxVal, err := fn.loadContextualArg(dagql.WithKeyedReads(ctx), srv, arg)
 				if err != nil {
 					return fmt.Errorf("load contextual arg %q: %w", arg.Name, err)
 				}

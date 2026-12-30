@@ -130,7 +130,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// noLock asks for a live resolution, which no earlier call may answer:
 		// it gets a fresh key per call (see gitLiveInput).
 		dagql.NodeFunc("head", s.head).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`Returns details for HEAD.`).
 			Args(
 				dagql.Arg("noLock").
@@ -138,7 +138,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("ref", s.revision).
-			WithInput(gitLockScopedInput("name")).World(dagql.WorldInherited).Repeatable().
+			WithInput(gitLockScopedInput("name")).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`Returns details of a ref.`).
 			Args(
 				dagql.Arg("name").Doc(
@@ -151,7 +151,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("branch", s.branch).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			View(AllVersion).
 			Doc(`Returns details of a branch.`).
 			Args(
@@ -161,7 +161,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("tag", s.tag).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			View(AllVersion).
 			Doc(`Returns details of a tag.`).
 			Args(
@@ -188,7 +188,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("id").Doc(`Identifier of the commit (e.g., "b6315d8f2810962c601af73f86831f6866ea798b").`),
 			),
 		dagql.NodeFunc("latest", s.latest).
-			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			View(AfterVersion("v1.0.0-0")).
 			Doc(
 				`Return the latest stable release tag, falling back to HEAD when no release exists.`,
@@ -300,9 +300,11 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				"The receiver's logical routing wins over the supplied Git configuration; that configuration is not rewritten. Use Directory.asGit to open the supplied repository without retaining the receiver's routing.",
 				"When the receiver is a remote repository (or was derived from one), that remote is retained with its authentication: refs the supplied storage does not contain resolve through it.").
 			Args(dagql.Arg("directory").Doc("Existing Git storage to open. Git metadata and object dependencies must be contained in this directory.")),
-		dagql.NodeFunc("uncommitted", s.uncommitted).
+		// The changes are those of a checkout, whose files other than the ones that a
+		// function looks at can change: they are a handle to it, as its refs are.
+		dagql.NodeFunc("uncommitted", s.uncommitted).ReadsOwner().PassthroughHandle().
 			Doc("Returns the changeset of uncommitted changes in the git repository."),
-		dagql.NodeFunc("asWorkspace", s.asWorkspace).
+		dagql.NodeFunc("asWorkspace", s.asWorkspace).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Creates a synthetic workspace from this repository's HEAD and uncommitted file changes.",
 				"Pending changes are applied at the repository root. The staging split is not preserved. The source repository is not modified.").
@@ -497,7 +499,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("(Internal-only) Materialize the repository containing a new commit."),
-		dagql.NodeFunc("asRepository", s.gitRefAsRepository).FollowsFromInputs().
+		dagql.NodeFunc("asRepository", s.gitRefAsRepository).FollowsFromInputs().PassthroughHandle().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Return this ref's repository with HEAD pinned to the selected commit.",
@@ -555,13 +557,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// from, the same guarantee GitRepository.tags and latest give.
 		// (selectGitReleaseTag re-resolves that snapshot for the same reason.)
 		dagql.NodeFunc("releaseTag", s.releaseTag).
-			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`The latest semver release tag that points directly at this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFunc("ancestorReleaseTag", s.ancestorReleaseTag).
-			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`The latest semver release tag reachable from this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
@@ -2358,6 +2360,23 @@ func gitRefContentDigest(ctx context.Context, kind string, repo *core.GitReposit
 		}
 		return hashutil.HashStrings(slices.Concat(dgstInputs, backendInputs)...), nil
 	}
+}
+
+// checkoutRefAnswer is what a plan compares of a ref of a checkout that is read with its
+// uncommitted changes: its name and commit. The ref is identified by all of the
+// checkout's files (localRepositoryDigestInputs), which a function that looked it up has
+// not read. What the function reads through the ref is compared by itself
+// (dagql.ReadMetadata.ReadAnswer).
+func checkoutRefAnswer(val dagql.Typed) (string, bool) {
+	ref, ok := dagql.UnwrapAs[*core.GitRef](val)
+	if !ok || ref.Ref == nil || ref.Repo.Self() == nil {
+		return "", false
+	}
+	local, ok := ref.Repo.Self().Backend.(*core.LocalGitRepository)
+	if !ok || local.CommittedCheckout {
+		return "", false
+	}
+	return hashutil.HashStrings("GitRef", ref.Ref.Name, ref.Ref.SHA).String(), true
 }
 
 // loadRefListing returns the listing that a ref name is resolved in. A scoped

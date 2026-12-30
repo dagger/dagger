@@ -54,6 +54,20 @@ func (m *Dep) NoteOf(ctx context.Context, ws *dagger.Workspace) (string, error) 
 	return rand.Text() + ":" + strings.TrimSpace(note), nil
 }
 
+// NoteByDefault reads a file that is the same one of the workspace its module is loaded
+// from, unless its caller gives another. Its result changes whenever its body runs.
+func (m *Dep) NoteByDefault(
+	ctx context.Context,
+	// +defaultPath="/notes/unrelated.md"
+	note *dagger.File,
+) (string, error) {
+	contents, err := note.Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.TrimSpace(contents), nil
+}
+
 // WithNothing returns an object of the module, as a method that is called in a
 // chain does.
 func (m *Dep) WithNothing() *Dep {

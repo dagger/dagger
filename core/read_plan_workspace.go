@@ -5,35 +5,16 @@ import (
 	"github.com/dagger/dagger/util/hashutil"
 )
 
-// workspaceReadInput says how a call that is given a workspace is keyed.
-type workspaceReadInput int
-
-const (
-	// workspaceNotKeyable is a workspace that no plan can key a call by: its
-	// files are on a client's host, where they change between calls whatever
-	// the workspace is, so a read of them is no read of a commit.
-	workspaceNotKeyable workspaceReadInput = iota
-	// workspaceSlot is a workspace of a Git tree, or edits on one: the
-	// commit itself. A plan makes its calls on what the workspace is at the
-	// commit of the call, as it does on the receiver (ReadPlanCall.Slots).
-	workspaceSlot
-	// workspaceByContent is any other workspace identified by its content, as
-	// a directory of the engine is: an input that is the same at two commits
-	// when its content is, compared as a result argument is
-	// (ReadPlanCall.NonRevInputs).
-	workspaceByContent
-)
-
-// readInputOf is how a call that is given ws is keyed.
-func readInputOf(ws *Workspace) workspaceReadInput {
-	switch {
-	case !ws.HasContentIdentity():
-		return workspaceNotKeyable
-	case isGitBackedWorkspace(ws):
-		return workspaceSlot
-	default:
-		return workspaceByContent
-	}
+// readAsPlace is whether a call that is given ws reads it as a place: what the
+// workspace holds is no part of what keys the call, and a plan makes its reads on
+// what the workspace is at the call that it is made again for, as it does on the
+// receiver (ReadPlanCall.Slots). A workspace of a Git tree, or edits on one, is the
+// commit itself, and one on a client's host has the files that are there now.
+//
+// Any other workspace is a directory of the engine, an input that is the same where
+// its content is, compared as a result argument is (ReadPlanCall.NonRevInputs).
+func readAsPlace(ws *Workspace) bool {
+	return !ws.HasContentIdentity() || isGitBackedWorkspace(ws)
 }
 
 // isGitBackedWorkspace is whether ws reads a Git tree, with or without edits.
@@ -47,7 +28,7 @@ func isGitBackedWorkspace(ws *Workspace) bool {
 
 // keyWorkspaceArg adds an argument of a call that is the workspace ws, which
 // res is, to what keys the call: the base, the inputs and the slots of a call
-// that is made at its commit. It reports false when the call cannot be keyed.
+// that is made at its commit.
 //
 // slots are the places the call has so far: what its receiver holds, and the
 // workspaces of the arguments before this one. A workspace that is held and
@@ -61,26 +42,22 @@ func keyWorkspaceArg(
 	slots []dagql.AnyResult,
 	res dagql.AnyResult,
 	ws *Workspace,
-) ([]dagql.ReadPlanInput, []dagql.AnyResult, bool) {
-	switch readInputOf(ws) {
-	case workspaceSlot:
-		at := -1
-		for i, slot := range slots {
-			if sameAttachedResult(slot, res) {
-				at = i
-				break
-			}
-		}
-		if at < 0 {
-			at = len(slots)
-			slots = append(slots, res)
-		}
-		base.WithString("slot").WithInt64(int64(at))
-		return inputs, slots, true
-	case workspaceByContent:
+) ([]dagql.ReadPlanInput, []dagql.AnyResult) {
+	if !readAsPlace(ws) {
 		base.WithString("result")
-		return append(inputs, dagql.ReadPlanInput{Result: res}), slots, true
-	default:
-		return inputs, slots, false
+		return append(inputs, dagql.ReadPlanInput{Result: res}), slots
 	}
+	at := -1
+	for i, slot := range slots {
+		if sameAttachedResult(slot, res) {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		at = len(slots)
+		slots = append(slots, res)
+	}
+	base.WithString("slot").WithInt64(int64(at))
+	return inputs, slots
 }

@@ -73,9 +73,11 @@ func (a *ActiveModuleCall) UpdateDeps(update func(*SchemaBuilder) (*SchemaBuilde
 // ReplayContext is the context of the call at mod's commit that a plan is
 // made again in: each use makes an ActiveModuleCall of its own, serving deps,
 // so that what the steps of one plan serve is not what the next plan starts
-// from.
+// from. A workspace that the caller of the function bound is not bound in it, as it
+// isn't for the requests of the function's module: they find the one of the session.
 func ReplayContext(mod dagql.ObjectResult[*Module], deps *SchemaBuilder) func(context.Context) context.Context {
 	return func(ctx context.Context) context.Context {
+		ctx = WorkspaceToContext(ctx, dagql.ObjectResult[*Workspace]{})
 		return WithActiveModuleCall(ctx, NewActiveModuleCall(mod, deps))
 	}
 }

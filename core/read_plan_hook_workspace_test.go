@@ -65,6 +65,11 @@ func TestAClientsWorkspaceIsIdentifiedByContentWhenItsSourceIs(t *testing.T) {
 			return WorkspaceToContext(served(hostWorkspace, nil), res)
 		}
 		require.True(t, clientWorkspaceHasContentIdentity(bind(gitWorkspace, "git")))
+
+		// The function's own requests don't have it, and a plan makes them again.
+		replay := ReplayContext(dagql.ObjectResult[*Module]{}, NewSchemaBuilder(nil, nil))(bind(gitWorkspace, "replayed"))
+		_, ok := WorkspaceFromContext(replay)
+		require.False(t, ok)
 		require.False(t, clientWorkspaceHasContentIdentity(bind(localWorkspace("/src/web", "c1", ""), "host")))
 	})
 }

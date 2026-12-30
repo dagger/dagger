@@ -2402,10 +2402,10 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		return void, fmt.Errorf("serve module %q: use a module address or an explicit workspace path such as %q; installed module names are not accepted", args.Address, "./"+args.Address)
 	}
 
-	// A call that a plan made again at another commit can make again is one
-	// that serves a module of the tree the caller is a commit of: it finds the
-	// module in that commit's own tree. Any other call reads what no plan can
-	// check (reportServe).
+	// A plan can make the call again for a caller that is a module (reportServe). It
+	// finds a module of the caller's own tree there, whether that is a commit's or a
+	// host's, and one that the caller's config declares with the credentials that the
+	// session lends for it. Any other call it would make with those of its own client.
 	replayable := false
 	var src dagql.ObjectResult[*core.ModuleSource]
 	if kind == core.ModuleSourceKindGit {
@@ -2419,7 +2419,8 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 			if declared, err = callerDeclaresGitClient(ctx, dag, caller, args.Address); err != nil {
 				return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 			}
-			if declared {
+			if replayable = declared; declared {
+				ctx = dagql.WithRepeatableReads(ctx)
 				// The module's own config declares this client, as a module's
 				// config declares a dependency: resolve it with the credentials
 				// dependency resolution may use.
@@ -2446,7 +2447,8 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		// A module's code may run in a process the engine does not treat as the
 		// module, such as one its entrypoint starts; the nearest ancestor that
 		// is a module is the one whose tree the address names.
-		replayable = callerTreeIsACommit(caller)
+		replayable = true
+		ctx = dagql.WithRepeatableReads(ctx)
 		if src, err = callerTreeModuleSource(ctx, dag, caller, args.Address); err != nil {
 			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 		}

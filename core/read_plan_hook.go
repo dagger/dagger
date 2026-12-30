@@ -26,13 +26,12 @@ import (
 //   - The slots are the receiver, a module object that carries the commit
 //     through the module it holds, when the module is served from a revision
 //     of a Git tree (ModuleSource.CarriesRevision), the objects of other such
-//     modules that it holds, and the workspaces of a Git tree that it holds or
-//     that the call is given: the commit itself. A workspace that is held and
-//     given too is one slot, whose number the content and the arguments hash,
-//     and two results that are one workspace are two. A plan makes its calls on
-//     what each slot is at the commit of the call.
-//   - A workspace that is identified by its content in another way is an
-//     input, and one that is a client's host is none a record can be keyed by.
+//     modules that it holds, and the workspaces that it holds or that the call is
+//     given, of a Git tree, which are the commit itself, or of a client's host. A
+//     workspace that is held and given too is one slot, whose number the content
+//     and the arguments hash, and two results that are one workspace are two. A
+//     plan makes its calls on what each slot is at the commit of the call.
+//   - A workspace that is a directory of the engine is an input.
 //   - The other inputs are the receiver's own content, collected as its module
 //     is static, and as the modules of the objects it holds are (the same
 //     fields at two commits are the same input), and the arguments that are
@@ -56,9 +55,9 @@ func newModuleReadHook(fn *ModuleFunction) dagql.ReadPlanHook {
 // Prepare says what fixes a call of the function that is about to run, or
 // nil for a call that can leave no record, one whose inputs a plan cannot
 // take. A call of a module that carries no revision, made by a client whose
-// workspace is not identified by its content, reads no commit of a Git tree, so
-// its exact key answers it at every one, unless it read the world
-// (ReadPlanCall.OnlyWorld). dagql asks no hook for a call keyed to its session, as
+// workspace is not identified by its content and given no workspace, reads no
+// commit of a Git tree, so its exact key answers it at every one, unless it read
+// the world (ReadPlanCall.OnlyWorld). dagql asks no hook for a call keyed to its session, as
 // one of a function with a cache policy of "session" or "never" is. A call with
 // no receiver, the constructor of a module, has no slot: the module it runs in is
 // the commit, which a plan makes its calls under (ActiveModuleCall).
@@ -96,8 +95,8 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 			return nil, fmt.Errorf("collect content of the receiver: %w", err)
 		}
 		if content.held.uncheckable {
-			// the receiver keeps a workspace whose files are a client's, which a
-			// commit does not decide
+			// the receiver holds an object of another module in two places, which
+			// a plan can't tell apart
 			return nil, nil
 		}
 	}
@@ -124,13 +123,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 				return nil, fmt.Errorf("load argument %q: %w", arg.Name, err)
 			}
 			if ws, ok := dagql.UnwrapAs[*Workspace](res); ok {
-				var keyable bool
-				if inputs, content.held.results, keyable = keyWorkspaceArg(base, inputs, content.held.results, res, ws); !keyable {
-					// a workspace whose files are a client's, which a commit
-					// does not decide
-					base.Close()
-					return nil, nil
-				}
+				inputs, content.held.results = keyWorkspaceArg(base, inputs, content.held.results, res, ws)
 				continue
 			}
 			base = base.WithString("result")
@@ -159,7 +152,6 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	call := &dagql.ReadPlanCall{
 		BaseSelfDigest: digest.Digest(base.DigestAndClose()),
 		NonRevInputs:   inputs,
-		OnlyWorld:      onlyWorld,
 		// The schema is built when a plan is made again, and from the modules
 		// the replay serves at that step, which start as the module's own
 		// dependencies (ActiveModuleCall).
@@ -188,6 +180,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 		call.Slots = append(call.Slots, receiver)
 	}
 	call.Slots = append(call.Slots, content.held.results...)
+	call.OnlyWorld = onlyWorld && len(call.Slots) == 0
 	return call, nil
 }
 

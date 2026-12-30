@@ -76,6 +76,20 @@ func TestModuleParentAndItsHost(t *testing.T) {
 		require.Equal(t, want, md.ClientID, client.clientID)
 	}
 
+	// A read plan is made again by the client that calls the function, for a module that it
+	// has no client of.
+	for client, want := range map[*clientRuntime]string{
+		cli:       "cli",
+		plainExec: plainExec.clientID,
+		outer:     "cli",
+		outerExec: "outer-exec",
+	} {
+		active := core.NewActiveModuleCall(sessionTestModuleResult(t, "callee"), nil)
+		md, err := srv.ModuleParentHostClientMetadata(core.WithActiveModuleCall(clientContext(client), active))
+		require.NoError(t, err, client.clientID)
+		require.Equal(t, want, md.ClientID, client.clientID)
+	}
+
 	for _, client := range []*clientRuntime{cli, plainExec} {
 		_, err := srv.ModuleParentHostClientMetadata(clientContext(client))
 		require.ErrorIs(t, err, core.ErrNoCurrentModule, client.clientID)

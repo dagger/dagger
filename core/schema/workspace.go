@@ -219,7 +219,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.Func("initialized", s.legacyInitialized).
 			View(BeforeVersion("v1.0.0-0")).
 			Doc("Whether .dagger/config.toml exists."),
-		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceDirectoryReadCacheKey).World(dagql.WorldExternal).
+		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceDirectoryReadCacheKey).World(dagql.WorldExternal).ReadsOwner().
 			Doc(`Returns a Directory from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
@@ -228,20 +228,20 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("include").Doc(`Include only artifacts that match the given pattern (e.g., ["app/", "package.*"]).`),
 				dagql.Arg("gitignore").Doc(`Apply .gitignore filter rules inside the directory.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFileReadCacheKey).World(dagql.WorldExternal).
+		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFileReadCacheKey).World(dagql.WorldExternal).ReadsOwner().
 			Doc(`Returns a File from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve. Relative paths (e.g., "go.mod") resolve from the workspace cwd; absolute paths (e.g., "/go.mod") resolve from the workspace root.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("glob", s.glob, workspaceFilesReadCacheKey[workspaceGlobArgs]).World(dagql.WorldExternal).
+		dagql.NodeFuncWithDynamicInputs("glob", s.glob, workspaceFilesReadCacheKey[workspaceGlobArgs]).World(dagql.WorldExternal).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Returns a list of files and directories that match the given pattern.`,
 				`Patterns match paths relative to the workspace root.`).
 			Args(
 				dagql.Arg("pattern").Doc(`Pattern to match (e.g., "*.md").`),
 			),
-		dagql.NodeFuncWithDynamicInputs("search", s.search, workspaceReadCacheKey[workspaceSearchArgs]).World(dagql.WorldExternal).
+		dagql.NodeFuncWithDynamicInputs("search", s.search, workspaceReadCacheKey[workspaceSearchArgs]).World(dagql.WorldExternal).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(
 				`Searches for content matching the given regular expression or literal string.`,
@@ -256,7 +256,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				args = append(args, (core.SearchOpts{}).Args()...)
 				return args
 			})()...),
-		dagql.NodeFuncWithDynamicInputs("findUp", s.findUp, workspaceFilesReadCacheKey[workspaceFindUpArgs]).World(dagql.WorldExternal).
+		dagql.NodeFuncWithDynamicInputs("findUp", s.findUp, workspaceFilesReadCacheKey[workspaceFindUpArgs]).World(dagql.WorldExternal).ReadsOwner().
 			Doc(`Search for a file or directory by walking up from the start path within the workspace.`,
 				`Returns the absolute workspace path if found, or null if not found.`,
 				`Relative start paths resolve from the workspace cwd.`,
@@ -265,7 +265,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("name").Doc(`The name of the file or directory to search for.`),
 				dagql.Arg("from").Doc(`Path to start the search from. Relative paths resolve from the workspace cwd; absolute paths resolve from the workspace root.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("findRoots", s.findRoots, workspaceFilesReadCacheKey[workspaceFindRootsArgs]).World(dagql.WorldExternal).
+		dagql.NodeFuncWithDynamicInputs("findRoots", s.findRoots, workspaceFilesReadCacheKey[workspaceFindRootsArgs]).World(dagql.WorldExternal).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Find project roots marked by any of the given filenames, starting from a path relative to the workspace cwd.`,
 				`Returns cwd-relative directory paths for every marked directory at or below start, plus the nearest marked ancestor when start itself is not marked.`,
@@ -275,7 +275,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("markers").Doc(`File basenames that mark a project root (e.g. ["go.mod"] or ["deno.json", "deno.jsonc"]).`),
 				dagql.Arg("exclude").Doc(`Glob patterns pruning the walk below start (e.g. ["**/node_modules/**"]).`),
 			),
-		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).FollowsFromInputs().World(dagql.WorldExternal).PassthroughHandle().
+		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).FollowsFromInputs().World(dagql.WorldExternal).ReadsOwner().PassthroughHandle().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Git state for this workspace. Errors if the workspace is not in a git repository."),
 		dagql.NodeFunc("withNewFile", s.withNewFile).
@@ -669,18 +669,18 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		// The checkout and its HEAD are the workspace's, seen as a repository: a
 		// function that only reads the tags at HEAD, say, is not one that reads
 		// which commit HEAD is.
-		dagql.NodeFunc("head", s.workspaceGitHead).PassthroughHandle().
+		dagql.NodeFunc("head", s.workspaceGitHead).ReadsOwner().PassthroughHandle().
 			Doc("The checked-out HEAD of this workspace."),
 		dagql.NodeFunc("__checkout", s.workspaceGitFullCheckout).
 			WithInput(core.GitCheckoutTimesInput, core.GitCheckoutTagsInput).
 			IsPersistable().
 			Doc("(Internal-only) Materialize a clean full-history checkout with Git metadata retained, without tags."),
 		dagql.NodeFuncWithDynamicInputs("directory", s.workspaceGitDirectory, s.workspaceGitDirectoryCacheKey).
-			IsPersistable().PlannedReads().
+			IsPersistable().ReadsOwner().PlannedReads().
 			Doc("Return a self-contained Git metadata directory for this workspace's HEAD, including its full reachable history and an index matching HEAD.",
 				"Mount this directory at .git alongside workspace.directory(\"/\") to create a usable checkout. Pending workspace edits remain uncommitted; the original checkout's staging state is not preserved.",
 				"This is a snapshot: Git writes to a mounted copy do not update the workspace. The workspace must have a Git repository with a HEAD commit."),
-		dagql.NodeFunc("uncommitted", s.workspaceGitUncommitted).
+		dagql.NodeFunc("uncommitted", s.workspaceGitUncommitted).ReadsOwner().PassthroughHandle().
 			Doc("Uncommitted changes in this workspace, using the same rules as GitRepository.uncommitted."),
 	}.Install(srv)
 
@@ -846,7 +846,6 @@ func (s *workspaceSchema) currentWorkspace(
 	// workspace, so module tools observe edits the agent has applied. This
 	// mirrors loadWorkspaceArg's preference for the bound workspace.
 	if boundWS, ok := core.WorkspaceFromContext(ctx); ok {
-		markUncheckableWorkspace(ctx, boundWS.Self())
 		return boundWS, nil
 	}
 
@@ -854,7 +853,6 @@ func (s *workspaceSchema) currentWorkspace(
 	if err != nil {
 		return inst, err
 	}
-	markUncheckableWorkspace(ctx, ws)
 	// Artifact discovery also lists the modules the client served beside the
 	// workspace's own, so they are part of a workspace identified by content.
 	if ws.HasContentIdentity() {
@@ -876,17 +874,6 @@ func (s *workspaceSchema) currentWorkspace(
 	// Each call is keyed separately, since a host checkout can change between
 	// calls. A workspace that holds its own content can't.
 	return withWorkspaceContentIdentity(ctx, inst)
-}
-
-// markUncheckableWorkspace notes that a function that reads through ws reads
-// what no plan made again at another commit can check, when ws is read from a
-// client's host, where its files change between calls whatever the commit is.
-// A workspace that holds its own content is read at the commit it holds, which
-// a plan checks by what it returns.
-func markUncheckableWorkspace(ctx context.Context, ws *core.Workspace) {
-	if !ws.HasContentIdentity() {
-		dagql.MarkUncheckableRead(ctx)
-	}
 }
 
 // withWorkspaceContentIdentity identifies a workspace that holds its own

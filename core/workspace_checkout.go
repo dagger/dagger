@@ -215,7 +215,9 @@ func ExecutingClientHasHost(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, err = query.CurrentModule(ctx)
+	// Whether it is one follows from who calls. Which one it is, which a commit can
+	// decide, isn't asked.
+	_, err = query.CurrentModule(dagql.WithoutReadState(ctx))
 	if errors.Is(err, ErrNoCurrentModule) {
 		return true, nil
 	}

@@ -395,11 +395,12 @@ func (s *hostSchema) directory(ctx context.Context, host dagql.ObjectResult[*cor
 		excludePatterns = append(excludePatterns, exclude)
 	}
 
-	ws, err := query.CurrentWorkspace(ctx)
+	// Exclude the lockfile to avoid cache busts from automatic writes. Where the client's
+	// workspace is on the host says which file that is, and no commit decides it.
+	ws, err := query.CurrentWorkspace(dagql.WithoutReadState(ctx))
 	if err != nil && !errors.Is(err, core.ErrNoCurrentWorkspace) {
 		return inst, fmt.Errorf("failed to get current workspace: %w", err)
 	}
-	// Exclude the lockfile to avoid cache busts from automatic writes.
 	if lockExclude, ok := workspaceLockExcludePattern(ws, clientMetadata.ClientID, absRootCopyPath, initialAbsCopyPath); ok {
 		explicitlyIncluded := false
 		for _, include := range includePatterns {

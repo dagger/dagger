@@ -4738,7 +4738,8 @@ func (srv *Server) ModuleParentHostClientMetadata(ctx context.Context) (*engine.
 		return nil, fmt.Errorf("resolve module parent host ancestry: %w", err)
 	}
 	chain := append(slices.Clone(ancestors), client)
-	foundModule := false
+	// The module that a read plan is made again for is one that the client calls.
+	_, foundModule := core.ActiveModuleCallFromContext(ctx)
 	for i := len(chain) - 1; i >= 0; i-- {
 		switch {
 		case chain[i].mod.Self() != nil:

@@ -30,9 +30,9 @@ func overlayOn(src WorkspaceSource) WorkspaceSource {
 }
 
 // A call that is given a workspace is keyed by what the workspace is: the
-// commit itself when it reads a Git tree, which a plan makes its calls on, any
-// other content as an input that is the same where the content is, and no
-// record when its files are a client's.
+// place that a plan makes its calls on when it reads a Git tree, which is the commit
+// itself, or the files of a client's host, and any other content as an input that is
+// the same where the content is.
 func TestAWorkspaceArgumentIsKeyedByWhatItReads(t *testing.T) {
 	t.Parallel()
 	r := newRebindFixture(t)
@@ -42,60 +42,48 @@ func TestAWorkspaceArgumentIsKeyedByWhatItReads(t *testing.T) {
 
 	// key is what a call that is given the workspaces, in order, is keyed by.
 	type keyed struct {
-		digest  string
-		inputs  []dagql.ReadPlanInput
-		slots   []dagql.AnyResult
-		keyable bool
+		digest string
+		inputs []dagql.ReadPlanInput
+		slots  []dagql.AnyResult
 	}
 	key := func(args ...dagql.AnyResult) keyed {
 		t.Helper()
 		base := hashutil.NewHasher()
-		out := keyed{keyable: true}
+		var out keyed
 		for _, res := range args {
 			ws, ok := dagql.UnwrapAs[*Workspace](res)
 			require.True(t, ok)
-			if out.inputs, out.slots, out.keyable = keyWorkspaceArg(base, out.inputs, out.slots, res, ws); !out.keyable {
-				base.Close()
-				return out
-			}
+			out.inputs, out.slots = keyWorkspaceArg(base, out.inputs, out.slots, res, ws)
 		}
 		out.digest = base.DigestAndClose()
 		return out
 	}
 
 	for _, tc := range []struct {
-		name   string
-		ws     dagql.AnyResult
-		slot   bool
-		input  bool
-		reject bool
+		name string
+		ws   dagql.AnyResult
+		slot bool
 	}{
 		{name: "a Git ref", ws: git(), slot: true},
 		{name: "edits on a Git ref", ws: r.workspaceOfSource(overlayOn(&WorkspaceSourceGitRef{})), slot: true},
-		{name: "a directory of the engine", ws: directory(), input: true},
-		{name: "edits on a directory of the engine", ws: r.workspaceOfSource(overlayOn(&WorkspaceSourceDirectory{})), input: true},
-		{name: "a checkout on the client's disk", ws: host(), reject: true},
-		{name: "edits on a checkout on the client's disk", ws: r.workspaceOfSource(overlayOn(NewWorkspaceSourceClientLocal("/src"))), reject: true},
-		{name: "no source", ws: r.workspace(), reject: true},
+		{name: "a directory of the engine", ws: directory()},
+		{name: "edits on a directory of the engine", ws: r.workspaceOfSource(overlayOn(&WorkspaceSourceDirectory{}))},
+		{name: "a checkout on the client's disk", ws: host(), slot: true},
+		{name: "edits on a checkout on the client's disk", ws: r.workspaceOfSource(overlayOn(NewWorkspaceSourceClientLocal("/src"))), slot: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := key(tc.ws)
-			require.Equal(t, !tc.reject, got.keyable)
-			require.Len(t, got.slots, map[bool]int{true: 1, false: 0}[tc.slot])
-			require.Len(t, got.inputs, map[bool]int{true: 1, false: 0}[tc.input])
 			if tc.slot {
+				require.Empty(t, got.inputs)
+				require.Len(t, got.slots, 1)
 				require.Equal(t, resultID(t, tc.ws), resultID(t, got.slots[0]))
-			}
-			if tc.input {
+			} else {
+				require.Empty(t, got.slots)
+				require.Len(t, got.inputs, 1)
 				require.Equal(t, resultID(t, tc.ws), resultID(t, got.inputs[0].Result))
 			}
 		})
 	}
-
-	// A call that is given a checkout of the client's disk is no record's,
-	// whatever else it is given.
-	require.False(t, key(git(), host()).keyable)
-	require.False(t, key(host(), git()).keyable)
 
 	// One workspace given twice is one slot, and each argument hashes its
 	// number: a record made with one workspace in two arguments is not given a
