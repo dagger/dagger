@@ -76,16 +76,33 @@ one, does not load. A generic type declared in another type's body is not part
 of the API, and works.
 
 Between calls the engine keeps an object as its fields' values, from which the
-SDK rebuilds it (`dangConverter.convertObject`):
+SDK rebuilds it (`dangConverter.convertObject`), evaluating its type's body
+again. What would not come back as it was is an error when the object is encoded
+(`encodeDangResult`):
 
-- A function held in a field is lost, so encoding one is an error, unless it is
-  the field's untouched default, which rebuilding makes again (`checkRebuilt`).
-- An object of a type declared in another type's body is rebuilt as part of the
-  object it is stored in, and its methods read that object's fields.
+- A function held in a field, unless it is the field's default (`checkRebuilt`).
+- A field's default function, even one never written, once a field it reads has
+  changed. A default reads the fields its object was made with, so in
+  `let hook = if (loud) { &shout } else { &ask }`, writing `loud` later doesn't
+  change `hook`, where evaluating the default again would.
+- An object whose type declares a type that reads a field which has changed
+  since, for the same reason (`checkTypesUnchanged`). It is refused whether or
+  not it holds an object of that type, since its methods can make one.
+- An object of a type declared in another type's body, moved to another object
+  of the latter, if its methods read a field that differs between the two
+  (`checkOwner`). It is rebuilt as part of the object it is in.
 
-A call the engine would answer differently runs in place instead
+A field is written by an explicit `new()` too, so what `new()` sets has changed
+from its default. Writing the value a field already has is no change. To be
+stored, such a function or type has to be given what it needs instead of reading
+the field: as an argument, a field of its own, or in a method.
+
+An object of a type declared in another type's body that is held by an unrelated
+type is rebuilt with its fields alone, and calling its methods is an error.
+
+A call whose answer may not survive the engine runs in place instead
 (`dangDispatcher`): one that takes a block, emits effects, or returns a type
-with a block field.
+that `survivesEngine` can't vouch for.
 
 ## A new Dang language version
 
