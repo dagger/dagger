@@ -2446,18 +2446,19 @@ func (src *ModuleSource) localContextFilePath(path string) (string, error) {
 }
 
 // LoadContextFile loads the file a +defaultPath argument names. A source
-// loaded through a Workspace reads that one. A local source loaded without one
-// reads a bound workspace whose root is its context, such as a copy of its
-// checkout, which may carry edits the source was loaded without. Any other
-// source reads the tree it was loaded from.
+// loaded through a Workspace reads that one, and a local source loaded without
+// one its checkout. Either reads a bound workspace that is a copy of it instead,
+// which may carry edits the source was loaded without. Any other source reads the
+// tree it was loaded from.
 func (src *ModuleSource) LoadContextFile(
 	ctx context.Context,
 	dag *dagql.Server,
 	path string,
 ) (inst dagql.ObjectResult[*File], err error) {
 	from := src.Workspace
-	if from.Self() == nil && src.Kind == ModuleSourceKindLocal {
-		if ws, ok := src.contextWorkspace(ctx); ok {
+	if from.Self() != nil || src.Kind == ModuleSourceKindLocal {
+		ws, ok := src.contextWorkspace(ctx)
+		if ok && (from.Self() == nil || WorkspaceRelation(ctx, from.Self(), ws.Self()) == WorkspaceRelationSameBase) {
 			from = ws
 		}
 	}

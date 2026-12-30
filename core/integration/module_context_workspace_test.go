@@ -80,7 +80,8 @@ func plannedReport(ctx context.Context, t *testctx.T, c *dagger.Client, ws *core
 }
 
 // A tool object of one workspace that a conversation bound to another reads
-// its +defaultPath file from the workspace its module was loaded through.
+// its +defaultPath file from the workspace its module was loaded through. A
+// conversation that is bound to that workspace with edits reads the file with them.
 func (ModuleSuite) TestContextFileOfBoundTool(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	workspaceHolding := func(contents string) *core.Workspace {
@@ -93,37 +94,49 @@ func (ModuleSuite) TestContextFileOfBoundTool(ctx context.Context, t *testctx.T)
 			WithNewFile("input.txt", contents).
 			AsWorkspace()
 	}
-	require.NoError(t, workspaceHolding("the tool's own").ModuleSource("/reader").AsModule().Serve(ctx))
+	own := workspaceHolding("the tool's own")
+	require.NoError(t, own.ModuleSource("/reader").AsModule().Serve(ctx))
 	tool, err := testutil.QueryWithClient[struct {
 		Reader struct{ ID string }
 	}](c, t, `{ reader { id } }`, nil)
 	require.NoError(t, err)
-	bound, err := workspaceHolding("the conversation's").ID(ctx)
-	require.NoError(t, err)
 
-	res, err := testutil.QueryWithClient[struct {
-		LLM struct {
-			WithTools struct {
-				WithWorkspace struct {
-					Artifacts struct {
-						One struct {
-							Value struct {
-								Sync struct {
-									Error struct{ Message string }
+	for _, tc := range []struct {
+		name  string
+		bound *core.Workspace
+		want  string
+	}{
+		{"another workspace", workspaceHolding("the conversation's"), "the tool's own"},
+		{"its workspace with edits", own.WithNewFile("input.txt", "the conversation's edit"), "the conversation's edit"},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			bound, err := tc.bound.ID(ctx)
+			require.NoError(t, err)
+			res, err := testutil.QueryWithClient[struct {
+				LLM struct {
+					WithTools struct {
+						WithWorkspace struct {
+							Artifacts struct {
+								One struct {
+									Value struct {
+										Sync struct {
+											Error struct{ Message string }
+										}
+									}
 								}
 							}
 						}
 					}
-				}
-			}
-		} `json:"llm"`
-	}](c, t, `query($tool: ID!, $bound: ID!) { llm(model: "unused") {
+				} `json:"llm"`
+			}](c, t, `query($tool: ID!, $bound: ID!) { llm(model: "unused") {
   withTools(object: $tool) { withWorkspace(workspace: $bound) {
     artifacts(include: ["reader/report"]) { one { value { ... on Check { sync { error { message } } } } } }
   } }
 } }`, &testutil.QueryOptions{Variables: map[string]any{"tool": tool.Reader.ID, "bound": bound}})
-	require.NoError(t, err)
-	require.Contains(t, res.LLM.WithTools.WithWorkspace.Artifacts.One.Value.Sync.Error.Message, "the tool's own")
+			require.NoError(t, err)
+			require.Contains(t, res.LLM.WithTools.WithWorkspace.Artifacts.One.Value.Sync.Error.Message, tc.want)
+		})
+	}
 }
 
 // A +defaultPath file outside its module is read from the workspace a check is
@@ -317,4 +330,41 @@ func staleSDKCheck(t *testctx.T, c *dagger.Client, wsID core.ID, fields string) 
 } } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
 	require.NoError(t, err)
 	return res.Node.Artifacts.One.Value
+}
+
+// A check that reads a dependency's +defaultPath directory passed for what was there. A
+// later session of the checkout runs it again once a file of the directory was edited.
+func (ModuleSuite) TestContextDepDefaultPathEditRunsCheckAgain(ctx context.Context, t *testctx.T) {
+	workdir, commit := contextReader(ctx, t, `type Reader {
+  pub report: Void @check {
+    let v = dep.value
+    if (v != "the data") { raise v }
+  }
+}
+`)
+	commit(map[string]string{
+		"reader/dagger.json": `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"dep","source":"../dep"}]}`,
+		"dep/dagger.json":    `{"name":"dep","engineVersion":"latest","sdk":{"source":"dang"}}`,
+		"dep/main.dang": `type Dep {
+  let dir: Directory!
+
+  new(dir: Directory! @defaultPath(path: "/data")) {
+    self.dir = dir
+    self
+  }
+
+  pub value: String! { dir.file("x").contents }
+}
+`,
+		"data/x": "the data",
+	})
+	report := func() string {
+		c := connect(ctx, t, dagger.WithWorkdir(workdir))
+		_, failure := plannedReport(ctx, t, c, core.NewQuery(c).CurrentWorkspace())
+		require.NoError(t, c.Close())
+		return failure
+	}
+	require.Empty(t, report())
+	require.NoError(t, os.WriteFile(filepath.Join(workdir, "data", "x"), []byte("an edit"), 0o644))
+	require.Contains(t, report(), "an edit")
 }
