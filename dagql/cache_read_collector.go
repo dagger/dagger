@@ -636,8 +636,9 @@ type recordedReadStep struct {
 	effect bool
 	// world is whether the step read the world, and began and ended when its call
 	// was made and had returned, on the collector's clock (tick). A plan makes such
-	// a step after those that had ended when it began (orderLocked). The step that reads the
-	// workspace lock has no time, and comes before them.
+	// a step, and one that canFail, after those that had ended when it began
+	// (orderLocked). The step that reads the workspace lock has no time, and comes
+	// before them.
 	world        bool
 	began, ended int64
 	// ofLock is whether the step says what the workspace's lock pins: one that reads the
@@ -2161,15 +2162,17 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 // compares, when its call was made, though it takes no result of theirs: the function can
 // have made the call for what they returned, as it fetches a URL that has the version in it
 // that it read, or looks up a remote for one commit only. A plan that has another answer
-// there needn't ask the remote.
+// there needn't ask the remote. So does a step that can come out in another way where it is
+// made again (canFail), whatever it read here: a call of a function can be answered by any
+// plan that the function has, and another plan of it can ask a remote.
 //
-// So does a step that changes what the client is served, whatever it read: it loads what
+// And so does a step that changes what the client is served, whatever it read: it loads what
 // it serves. Every step whose call had not returned when that one was made comes after it,
 // since a call of what it served says nothing of it.
 //
 // depth is that of each step, by its place in the collector. Of two steps of one depth
-// that read the world, neither call was made after the other had returned, so a plan can
-// make them at once (ReadStep.WithPrevious).
+// that read the world or can fail, neither call was made after the other had returned, so a
+// plan can make them at once (ReadStep.WithPrevious).
 func (rc *ReadCollector) orderLocked(needed []bool) (order, depth []int) {
 	// Each step's digest and depth are found after those of the steps that it comes
 	// after: one that serves comes before what returned after it was made, and any other
@@ -2207,7 +2210,7 @@ func (rc *ReadCollector) orderLocked(needed []bool) (order, depth []int) {
 			h = h.WithString(canonical[at])
 			after(i, int(at))
 		}
-		if recorded.world || recorded.effect {
+		if recorded.world || recorded.canFail || recorded.effect {
 			for _, at := range order[:n] {
 				before := rc.steps[at]
 				if (before.world || before.canFail || before.step.Frontier) && before.ended < recorded.began {

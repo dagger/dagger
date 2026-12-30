@@ -228,6 +228,14 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 			}
 			return selInt(ctx, remote, Selector{Field: "head"})
 		}),
+		// calls that one only on a commit whose file says so
+		functionOf("versionIfEnabled", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			enabled, err := w.readInt(ctx, self, "enabled")
+			if err != nil || enabled != 1 {
+				return enabled, err
+			}
+			return w.selectInt(ctx, self, "versionIfNamed")
+		}),
 		// lists its commit, and then reads the head
 		functionOf("listingVersion", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			n, err := list(ctx, self)
@@ -875,6 +883,27 @@ func TestARemoteIsNotAskedForACommitThatReadsSomethingElse(t *testing.T) {
 	require.Equal(t, 2002, other)
 	require.EqualValues(t, 1, w.replayHeads.Load(), "the remote was not asked")
 	require.EqualValues(t, 1, w.clientsOpened.Load(), "nor was a client opened to ask it")
+}
+
+// Nor does a function that it calls ask one there, though the function asked none at the
+// commit that the plan is of: what it read at a third commit can answer it here.
+func TestAFunctionThatWouldNotBeCalledAsksNoRemote(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+	w.set(1, map[string]int{"enabled": 1, "a": 2})
+	w.set(2, map[string]int{"a": 1})
+	w.set(3, map[string]int{"enabled": 0, "a": 1})
+
+	first, _ := w.valueIn(w.session("a", false), 1, "versionIfEnabled", "t")
+	require.Equal(t, 2, first%1000)
+	asked, _ := w.valueIn(w.session("b", false), 2, "versionIfNamed", "t")
+	require.Equal(t, 3, asked%1000)
+
+	other, _ := w.valueIn(w.session("c", false), 3, "versionIfEnabled", "t")
+	require.Equal(t, 0, other%1000)
+	require.Zero(t, w.replayHeads.Load())
+	require.Zero(t, w.clientsOpened.Load())
 }
 
 // A function that does something with its commit that no plan makes again is answered in
