@@ -9,6 +9,8 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/internal/testutil/cachetest"
 )
 
 // dropEdge has only what holds res keep it.
@@ -33,10 +35,13 @@ func (w *adoptTest) requireCollected(id sharedResultID) {
 }
 
 // requireEmptied ends the server's session and prunes everything, which leaves
-// nothing but what a circle of owners holds.
+// nothing but what a circle of owners holds. The prune runs once, so it waits
+// for the session's cleanup first: a release that finds an operation of the
+// session active, such as the end of a lazy evaluation that has answered, leaves
+// the cleanup to that operation, and the session holds its entries till then.
 func (w *adoptTest) requireEmptied() {
 	w.t.Helper()
-	cacheTestReleaseSession(w.t, w.c, w.ctx)
+	cachetest.ReleaseSessionAndWait(w.t, w.ctx, w.c, cacheTestSessionID(w.t, w.ctx))
 	_, err := w.c.Prune(w.ctx, []CachePrunePolicy{{All: true}})
 	require.NoError(w.t, err)
 	require.Eventually(w.t, func() bool { return w.c.Size() == 0 }, 10*time.Second, time.Millisecond)
@@ -52,7 +57,10 @@ func newKeptTest(t *testing.T, path string) (w *adoptTest, u, source AnyResult) 
 	require.Equal(t, "run-1", w.snapshotIn(maker, source))
 	w.equate()
 	require.Equal(t, entryAdopted, landingTestEntry(t, w.c, w.id(u)).state)
-	cacheTestReleaseSession(t, w.c, maker)
+	// The run of source's step ends its operation on maker after it answers, and
+	// a release that finds it active leaves the cleanup to it, so wait for it, or
+	// maker may still hold source when the test returns.
+	cachetest.ReleaseSessionAndWait(t, maker, w.c, "maker")
 	return w, u, source
 }
 
