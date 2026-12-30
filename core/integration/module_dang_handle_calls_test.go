@@ -85,6 +85,35 @@ type View {
     null
   }
 
+  announced: String! emits Announced! {
+    let minted = UUID.v7
+    emit Announced(minted)
+    minted
+  }
+
+  # What a function emits reaches the caller's handler: it runs in place.
+  handlerCalls: Void {
+    let me = self
+    let heard: [String!]! = []
+    let got = me.announced handle {
+      a: Announced! => heard += [a.text]
+    }
+    if (heard != [got]) { raise "the handler heard " + heard.join(",") }
+    null
+  }
+
+  plainFrame: Frame! { Frame("x") }
+
+  customFrame: Frame! { Frame("x") { text => "<" + text + ">" } }
+
+  # The engine can't store a callback, so what returns one runs in place.
+  callbackCalls: Void {
+    let me = self
+    if (me.plainFrame.show != "x") { raise "wrong default: " + me.plainFrame.show }
+    if (me.customFrame.show != "<x>") { raise "the callback was lost: " + me.customFrame.show }
+    null
+  }
+
   answers: Void {
     let me = self
     if (me.paint(color: Color.GREEN) != Color.GREEN) { raise "wrong enum" }
@@ -197,6 +226,17 @@ type Thing implements Named {
   mint: String! { UUID.v7 }
 }
 
+type Announced {
+  text: String!
+}
+
+type Frame {
+  text: String!
+  &render(text: String!): String! = { text => text }
+
+  show: String! { render(text) }
+}
+
 type Boxed {
   let thing: Named!
 
@@ -266,12 +306,20 @@ func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, handleCallsSource)
 
-	out, err := base.With(daggerQuery(`{ selfCalls handleCalls blockCalls returned plainValues answers encodes failingCheck }`)).Stdout(ctx)
+	out, err := base.With(daggerQuery(`{ selfCalls handleCalls blockCalls handlerCalls callbackCalls returned plainValues answers encodes failingCheck }`)).Stdout(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "bad check")
 
 	out, err = base.With(daggerQuery(`{ keeper { stored } }`)).Stdout(ctx)
 	require.NoError(t, err, out)
+
+	// A default callback is made again for each call. One the engine would
+	// lose is an error.
+	out, err = base.With(daggerQuery(`{ plainFrame { show } }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{"plainFrame":{"show":"x"}}`, out)
+	_, err = base.With(daggerQuery(`{ customFrame { show } }`)).Stdout(ctx)
+	requireErrOut(t, err, "is a function, which the engine cannot store")
 
 	// An object the module built, holding engine values not run yet.
 	out, err = base.With(daggerQuery(`{ wrap { files { entries } inner } }`)).Stdout(ctx)

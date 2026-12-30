@@ -6,6 +6,7 @@ file.
 type TestCollections {
   type Inner {
     x: Int!
+    double: Int! { x * 2 }
   }
 
   let inner = Inner(1)
@@ -24,6 +25,9 @@ type TestCollections {
     JSON.encode({{x: inner.x + Inner(10).x, nested: nested, byName: byName}})
   }
 
+  # A stored object of the type declared here keeps its methods.
+  heldDouble: Int! { inner.double }
+
   nestedOut: [[String!]!]! { nested }
 
   empty: [String!]! { [] }
@@ -40,6 +44,12 @@ type TestCollections {
   names(ls: [List!]!): String! { ls.map { l => l.name }.join(",") }
 
   roundTrip: String! { names(lists) }
+}
+
+# Not the Inner that TestCollections declares.
+type Inner {
+  x: Int!
+  double: Int! { x * 100 }
 }
 
 type List {

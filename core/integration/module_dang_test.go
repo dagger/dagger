@@ -447,6 +447,8 @@ func (DangSuite) TestCollections(ctx context.Context, t *testctx.T) {
 		{"empty list returned", []string{"--json", "empty"}, `[]`},
 		{"state", []string{"state"}, `{"x": 11, "nested": [["x"], []], "byName": {"k": ["v", null], "none": []}}`},
 		{"state changed across calls", []string{"bump", "bump", "state"}, `{"x": 13, "nested": [["x"], ["y"]], "byName": {"k": ["v", null], "none": [], "added": ["w"]}}`},
+		{"method of a stored object of a nested type", []string{"held-double"}, `2`},
+		{"method of a changed object of a nested type", []string{"bump", "held-double"}, `4`},
 		{"list argument", []string{"--json", "joined", "--xs", "c,d"}, `"c,d"`},
 		{"list argument default", []string{"--json", "joined"}, `"a,b"`},
 		{"nullable list argument left out", []string{"count"}, `-1`},
