@@ -3873,7 +3873,8 @@ func isSameModuleReference(a *core.ModuleSource, b *core.ModuleSource) bool {
 	}
 	return a.Pin() == b.Pin()
 }
-func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspace.Lock, bool, error) {
+func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (_ *workspace.Lock, _ bool, rerr error) {
+	defer func() { noteFailedLockRead(ctx, rerr) }()
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		dagql.MarkAmbientRevision(ctx)
@@ -3919,7 +3920,8 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 // ctx is served, as the session read it. The function that asks for it, as a module's
 // entrypoint runtime does when its cache identity is made, has read all of the
 // workspace's lock.
-func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (string, error) {
+func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (_ string, rerr error) {
+	defer func() { noteFailedLockRead(ctx, rerr) }()
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		dagql.MarkAmbientRevision(ctx)
@@ -3953,6 +3955,16 @@ func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (string, erro
 		}
 	}
 	return state.readDigest, nil
+}
+
+// noteFailedLockRead notes that the work under ctx asked for the lock of its client's
+// workspace and got err, if that is one. What a function returns when it can't have the lock
+// is no answer once the lock can be read, and nothing looked up says that it read it
+// (core.NoteWorkspaceLookup). A plan can't compare a failure.
+func noteFailedLockRead(ctx context.Context, err error) {
+	if err != nil {
+		dagql.MarkUnverifiableRead(ctx)
+	}
 }
 
 func (srv *Server) SetCurrentWorkspaceLookup(

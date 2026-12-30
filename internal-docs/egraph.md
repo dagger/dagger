@@ -871,6 +871,9 @@ collector only decides whether they leave the function a record
   see whether it moved. Whether the lock pinned a lookup is taken from the lock as the
   session read it (`workspace.Lock.PinnedWhenRead`), so a function that finds the pin that
   another one of its session added has the two records as well.
+- A lock that can't be had, as one that a newer Dagger wrote or that has a conflict, says
+  nothing of a lookup. What a function does then answers its session only, and it has no
+  record (`MarkUnverifiableRead`, in `Server.CurrentWorkspaceLock`).
 - A call that takes the whole lock, as one whose key has the digest of it does, gives the
   function one step that names no lookup (`MarkWorkspaceLockRead`). Its answer is the
   identity of the lock as the session read it, as the hook tells it
