@@ -2392,6 +2392,10 @@ func (s *moduleSchema) moduleServe(ctx context.Context, modMeta dagql.ObjectResu
 }) (dagql.Nullable[core.Void], error) {
 	void := dagql.Null[core.Void]()
 
+	// What the module does once served is decided by files beside the module
+	// that serves it, which no key of the work counts (markReadsModuleTree).
+	markReadsModuleTree(ctx)
+
 	query, err := core.CurrentQuery(ctx)
 	if err != nil {
 		return void, err
@@ -2424,6 +2428,8 @@ type serveModuleArgs struct {
 // engine-side instead, leaving one call that is legitimate from a module.
 func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args serveModuleArgs) (dagql.Nullable[core.Void], error) {
 	void := dagql.Null[core.Void]()
+
+	markReadsModuleTree(ctx)
 
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -2510,6 +2516,17 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 	}
 	reportServe(ctx, mod, replayable)
 	return void, nil
+}
+
+// markReadsModuleTree says that the work of the call under ctx reads the tree
+// that its module is loaded from, beside the module's own files: it serves a
+// module of that tree, or reads the module's Git ref, whose tree is the commit's.
+// The module's own files, and so its digest, don't hold what lies beside them,
+// and a record of what the work read of its observed directories says nothing of
+// it (dagql.MarkReadsContext): no record of such a run answers a run at another
+// commit, where what lies beside the module may be other.
+func markReadsModuleTree(ctx context.Context) {
+	dagql.MarkReadsContext(ctx)
 }
 
 // reportServe says what a call of serveModule did, for the plan of the function
@@ -3283,6 +3300,12 @@ func (s *moduleSchema) currentModuleGitRef(
 	_ *core.CurrentModule,
 	args currentModuleNamingArgs,
 ) (inst dagql.Nullable[dagql.ObjectResult[*core.GitRef]], _ error) {
+	// The ref's tree is the whole repository at the commit, which is more than
+	// the module's own files (markReadsModuleTree). A later call that the cache
+	// answers with this ref doesn't run this resolver, so the ref says it too.
+	markReadsModuleTree(ctx)
+	dagql.MarkResultReadsContext(ctx)
+
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, fmt.Errorf("failed to get dag server: %w", err)

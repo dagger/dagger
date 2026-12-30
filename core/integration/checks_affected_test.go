@@ -809,6 +809,92 @@ func (ChecksAffectedSuite) TestObservedChecksAcrossCommitsOfAGitWorkspace(ctx co
 	})
 }
 
+// besideChecks are the checks of observedBesideChecksModule: probe reads only its
+// observed directory, context first reads the module's own files, and the others
+// first read what lies beside the module.
+var besideChecks = []string{"probe", "served", "context", "ref", "refAgain"}
+
+// besideStep is what one commit of a Git workspace did to the checks of
+// observedBesideChecksModule, on an engine: whether each check's body ran, and the
+// span of the call of each, which says what the cache decided for it.
+type besideStep struct {
+	ran  map[string]bool
+	span map[string]span
+}
+
+// besideChecksRun runs the checks at each commit of h's workspace in turn.
+func besideChecksRun(t *testctx.T, h *moduleReadReuse, tags []string) map[string]besideStep {
+	t.Helper()
+	runsOf := func(lines []string, check string) (n int) {
+		for _, line := range lines {
+			if strings.HasPrefix(line, check+" ") {
+				n++
+			}
+		}
+		return n
+	}
+	steps := map[string]besideStep{}
+	var recorded []string
+	for _, tag := range tags {
+		step := besideStep{ran: map[string]bool{}, span: map[string]span{}}
+		for _, check := range besideChecks {
+			step.span[check] = h.checkOn(tag, check, "Observed", "__check_"+check)["Observed.__check_"+check]
+		}
+		log, _ := h.callOn("Observed", nil, tag, "runs", "--at="+rand.Text())
+		var lines []string
+		if log != "" {
+			lines = strings.Split(log, "\n")
+		}
+		require.GreaterOrEqual(t, len(lines), len(recorded), "the log lost lines at %s", tag)
+		for _, check := range besideChecks {
+			ran := runsOf(lines, check) - runsOf(recorded, check)
+			require.LessOrEqual(t, ran, 1, "%s's body ran twice at %s", check, tag)
+			step.ran[check] = ran == 1
+			t.Logf("%s: %s's body ran %t (outcome %s, route %q)", tag, check, step.ran[check],
+				step.span[check].Attrs["dagger.io/cache.outcome"], step.span[check].Attrs["dagger.io/cache.hit.route"])
+		}
+		t.Logf("%s: the checks recorded %q", tag, lines[len(recorded):])
+		recorded = lines
+		steps[tag] = step
+	}
+	return steps
+}
+
+// A record of a check's run says what the run read of the observed directories
+// it was given, and it answers the check at another commit where they hold the
+// same files. A check that reads what lies beside its module in the tree it is
+// loaded from reads what the commit decides, and the record says nothing of it, so
+// the record does not answer the check at a commit that edited what it read.
+//
+// v2 edits input/unread, which the exec of every check does not read, and the
+// module that served serves. The checks that serve a module and read the module's
+// Git ref run at v2, and so does refAgain, whose ref is the one that ref made,
+// which the cache answered.
+func (ChecksAffectedSuite) TestObservedCheckThatReadsBesideItsModuleRunsAtAnotherCommit(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	var h *moduleReadReuse
+	var steps map[string]besideStep
+	for n := 1; ; n++ {
+		h = newModuleReadReuse(ctx, t, c, withChecksBeside)
+		steps = besideChecksRun(t, h, []string{"v1", "v2"})
+		reported := h.incomplete()
+		if reported == 0 {
+			break
+		}
+		// The engine keeps no record of an exec that it observed incompletely, so
+		// no check could be answered at v2 (see observedChecksSettled).
+		t.Logf("attempt %d of %d: the engine observed %d exec(s) incompletely, so the test starts again", n, observationAttempts, reported)
+		require.Less(t, n, observationAttempts, "the engine observed an exec incompletely in every attempt")
+	}
+
+	for _, check := range besideChecks {
+		require.True(t, steps["v1"].ran[check], "%s's body ran at v1", check)
+	}
+	require.True(t, steps["v2"].ran["served"], "served's body ran at v2: it served a module that v2 edited, which the record of its run at v1 does not hold")
+	require.True(t, steps["v2"].ran["ref"], "ref's body ran at v2: it read the commit of the module's Git ref, which is v2's and not v1's")
+	require.True(t, steps["v2"].ran["refAgain"], "refAgain's body ran at v2: it read the Git ref that ref's call made, which the cache answered, and it is v2's and not v1's")
+}
+
 // A CI checkout is a shallow clone. Its changes are read as those of any
 // checkout. --since finds the merge base in the history the clone holds, and
 // once the clone is deepened, in the history it gained.

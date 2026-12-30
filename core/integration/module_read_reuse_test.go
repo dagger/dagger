@@ -89,7 +89,7 @@ type moduleReadReuse struct {
 	ranUnrecorded            func(t *testctx.T, s span, reason, by string)
 }
 
-type moduleReadReuseOptions struct{ lock, python, restart, runtime, runtimeReads, observed bool }
+type moduleReadReuseOptions struct{ lock, python, restart, runtime, runtimeReads, observed, beside bool }
 
 type moduleReadReuseOption func(*moduleReadReuseOptions)
 
@@ -136,6 +136,18 @@ func withRuntimeReads(o *moduleReadReuseOptions) { o.runtimeReads = true }
 // check's body runs it records the line its exec printed, which is new each time
 // the exec runs (observedChecksModule).
 func withObservedChecks(o *moduleReadReuseOptions) { o.observed = true }
+
+// withChecksBeside makes the repository a workspace of one module with five
+// checks that read a file of an observed directory in an exec: probe, and four
+// that first read something else: served serves a module of the module's tree that
+// the workspace does not install, and ref and refAgain read the commit of the
+// module's Git ref, which lie beside the module in the tree it is loaded from and
+// which a commit decides, and context lists the module's context directory, which
+// holds the module's own files.
+// It has the commits v1 and v2: v1 adds the module, the served module and the
+// files input/read and input/unread, and v2 edits input/unread and the served
+// module (observedBesideChecksModule).
+func withChecksBeside(o *moduleReadReuseOptions) { o.beside = true }
 
 // runtimeCallArgs are the arguments, after fnArgs, that the entrypoint of a
 // fixture with a runtime takes: the runtime, and a callDigest that it sets on no
@@ -703,6 +715,33 @@ func newModuleReadReuseRepo(
 			WithExec(commit("o4"))
 		tags = []string{"o1", "o2", "o3", "o4"}
 	}
+	if options.beside {
+		commit := func(tag string) []string {
+			return []string{"sh", "-c", "git add -A && git commit -qm " + tag + " && git tag " + tag}
+		}
+		// The served module is not installed in dagger.toml, so nothing but the
+		// check's body serves it.
+		sibling := func(message string) string {
+			return strings.ReplaceAll(serveModuleHelloSource, "hi from hello", message)
+		}
+		work = core.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			With(gitUserConfig).
+			WithWorkdir("/work").
+			WithNewFile("dagger.toml", "[modules.observed]\nsource = \".dagger/modules/observed\"\nmain = true\n").
+			WithNewFile(".dagger/modules/observed/dagger-module.toml", "name = \"observed\"\nengineVersion = \"v1.0.2\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile(".dagger/modules/observed/main.dang", observedBesideChecksModule(rand.Text())).
+			WithNewFile(".dagger/modules/sibling/dagger-module.toml", serveModuleHelloManifest).
+			WithNewFile(".dagger/modules/sibling/main.dang", sibling("hi from v1")).
+			WithNewFile("input/read", "one").
+			WithNewFile("input/unread", "a").
+			WithExec([]string{"sh", "-c", "git init -q -b main"}).
+			WithExec(commit("v1")).
+			WithNewFile(".dagger/modules/sibling/main.dang", sibling("hi from v2")).
+			WithNewFile("input/unread", "b").
+			WithExec(commit("v2"))
+		tags = []string{"v1", "v2"}
+	}
 	return work, tags, target, targetSHA
 }
 
@@ -734,6 +773,62 @@ type Observed {
   }
 
   """Lists what the check recorded, one line each time its body ran."""
+  pub runs(at: String!): String! {
+    ` + runs + `.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
+  }
+
+  let record(line: String!): Void {
+    ` + runs + `.withEnvVariable("AT", currentTimestamp).withExec(["sh", "-c", "echo " + line + " >> /runs/log"]).sync
+    null
+  }
+}
+`
+}
+
+// observedBesideChecksModule is observedChecksModule with five checks: probe, and
+// four that read something else before they do what probe does: served serves the
+// module in .dagger/modules/sibling of its workspace, context lists the module's
+// context directory, and ref and refAgain read the commit of the module's Git ref.
+// Each check records its name, what the exec printed, and what it read.
+func observedBesideChecksModule(nonce string) string {
+	runs := `container.from("` + alpineImage + `").withMountedCache("/runs", cacheVolume("observed-` + nonce + `"))`
+	// before is what the body does first, and read the Dang expression of what it
+	// read there, which the body records beside what the exec printed.
+	check := func(name, doc, before, read string) string {
+		if read != "" {
+			read = " + \" \" + " + read
+		}
+		return `
+  """` + doc + `"""
+  pub ` + name + `: Void @check {
+` + before + `    let printed = container.from("` + alpineImage + `").
+      withEnvVariable("NONCE", "` + nonce + `").
+      withMountedObservedDirectory("/src", data).
+      withExec(["sh", "-c", "printf '%s %s' $(cat /src/read) $(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')"]).
+      stdout
+    record("` + name + ` " + printed` + read + `)
+    null
+  }
+`
+	}
+	return "# " + nonce + `
+type Observed {
+  let data: ObservedDirectory!
+
+  new(ws: Workspace!) {
+    self.data = ws.directory("input").observed
+    self
+  }
+` + check("probe", "Reads input/read in an exec, and records what it printed.", "", "") +
+		check("served", "Serves a module of its workspace, then does what probe does.", `    serveModule("/.dagger/modules/sibling")
+`, "") +
+		check("context", "Reads a file of its module's context directory, then does what probe does.", `    let beside = currentModule.contextDirectory.entries.join(",")
+`, "beside") +
+		check("ref", "Reads the commit of its module's Git ref, then does what probe does.", `    let commit = currentModule.gitRef!.commitSha
+`, "commit") +
+		check("refAgain", "Does what ref does, after ref did, so that the ref is the cache's.", `    let commit = currentModule.gitRef!.commitSha
+`, "commit") + `
+  """Lists what the checks recorded, one line each time a body ran."""
   pub runs(at: String!): String! {
     ` + runs + `.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
   }
