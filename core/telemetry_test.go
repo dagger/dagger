@@ -229,6 +229,9 @@ func (ms *mockServer) SchemaBuilderMemo(context.Context) (*SchemaBuilderMemo, er
 func (ms *mockServer) SessionSchemaBuilderMemo(context.Context) (*SchemaBuilderMemo, error) {
 	return nil, nil
 }
+func (ms *mockServer) SessionWorkspaceReadBases(context.Context) (*WorkspaceReadBases, error) {
+	return nil, nil
+}
 func (ms *mockServer) Cache(context.Context) (*dagql.Cache, error) { return nil, nil }
 func (ms *mockServer) TelemetrySeenKeyStore(context.Context) (dagql.TelemetrySeenKeyStore, error) {
 	return nil, nil

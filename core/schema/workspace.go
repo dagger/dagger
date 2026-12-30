@@ -1184,6 +1184,9 @@ func (s *workspaceSchema) resolveRootfsInner(
 		if unedited, ok := uneditedReadRoot(ctx, ws, resolvedPath, filter, gitignore); ok {
 			root, ownTree = unedited, false
 		}
+		if base, ok := comparedReadRoot(ctx, root, resolvedPath, filter, gitignore); ok {
+			root, ownTree = base, false
+		}
 		if ownTree && onUse {
 			return s.filteredCopy(ctx, srv, root, resolvedPath, filter, false)
 		}
@@ -1347,26 +1350,91 @@ func uneditedReadRoot(
 	filter core.CopyFilter,
 	gitignore bool,
 ) (none dagql.ObjectResult[*core.Directory], _ bool) {
-	if (resolvedPath != "." && resolvedPath != "") || (filter.IsEmpty() && !gitignore) {
+	if !filteredRootRead(resolvedPath, filter, gitignore) {
 		return none, false
 	}
 	changes, ok := ws.OverlayChanges()
-	if !ok || changes.Self().Before.Self() == nil {
+	if !ok || changes.Self().Before.Self() == nil || !selectsNoChange(ctx, changes.Self(), filter, gitignore) {
 		return none, false
 	}
-	touched, err := changes.Self().CopyDifferences(ctx)
+	return changes.Self().Before, true
+}
+
+// comparedReadRoot returns the tree to make a filtered read of the workspace
+// root from in place of tree, if a comparison recorded a base for tree
+// (recordWorkspaceReadBase), the two give their directories the same
+// attributes, and the read selects nothing that differs between them. It is
+// then the read made of the base. A read that follows .gitignore files stays on
+// tree: a .gitignore that is a symlink takes its rules from a file that the
+// differences don't name as one.
+func comparedReadRoot(
+	ctx context.Context,
+	tree dagql.ObjectResult[*core.Directory],
+	resolvedPath string,
+	filter core.CopyFilter,
+	gitignore bool,
+) (none dagql.ObjectResult[*core.Directory], _ bool) {
+	if gitignore || !filteredRootRead(resolvedPath, filter, gitignore) {
+		return none, false
+	}
+	changes, err := func() (*core.Changeset, error) {
+		query, err := core.CurrentQuery(ctx)
+		if err != nil {
+			return nil, err
+		}
+		bases, err := query.SessionWorkspaceReadBases(ctx)
+		if err != nil || bases == nil || bases.Empty() {
+			return nil, err
+		}
+		treeDigest, err := dagql.ValueDigest(ctx, tree)
+		if err != nil {
+			return nil, err
+		}
+		changes, _ := bases.Of(treeDigest)
+		return changes, nil
+	}()
+	if err != nil {
+		slog.Warn("looking up the base of a read's tree failed; reading the tree", "error", err)
+		return none, false
+	}
+	if changes == nil || !directoriesMatch(ctx, changes) || !selectsNoChange(ctx, changes, filter, gitignore) {
+		return none, false
+	}
+	return changes.Before, true
+}
+
+// directoriesMatch reports whether a copy gives the directories that both sides
+// of changes have the same attributes from either. It says no where that can't
+// be told. Which reads a differing directory affects isn't worked out, as two
+// full checkouts of a remote's commits don't have one.
+func directoriesMatch(ctx context.Context, changes *core.Changeset) bool {
+	differ, err := changes.DirectoryAttributesDiffer(ctx)
+	if err != nil {
+		slog.Warn("comparing the directories of a tree and its base failed; reading the tree", "error", err)
+		return false
+	}
+	return !differ
+}
+
+// filteredRootRead reports whether a read is a filtered one of the workspace
+// root.
+func filteredRootRead(resolvedPath string, filter core.CopyFilter, gitignore bool) bool {
+	return (resolvedPath == "." || resolvedPath == "") && (!filter.IsEmpty() || gitignore)
+}
+
+// selectsNoChange reports whether a copy with filter holds the same from either
+// side of changes. It says no where that can't be told.
+func selectsNoChange(ctx context.Context, changes *core.Changeset, filter core.CopyFilter, gitignore bool) bool {
+	touched, err := changes.CopyDifferences(ctx)
 	apart := false
 	if err == nil {
 		apart, err = selectsNone(touched, filter, gitignore)
 	}
 	if err != nil {
-		slog.Warn("comparing a read with the workspace's edits failed; reading the edited tree", "error", err)
-		return none, false
+		slog.Warn("comparing a read with the changes to its tree failed; reading the changed tree", "error", err)
+		return false
 	}
-	if !apart {
-		return none, false
-	}
-	return changes.Self().Before, true
+	return apart
 }
 
 // selectsNone reports whether a copy with filter selects none of paths, where a

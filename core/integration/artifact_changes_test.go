@@ -15,8 +15,11 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/dagql/call/callpbv1"
+	"github.com/dagger/dagger/dagql/dagui"
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -459,6 +462,288 @@ func (ArtifactChangesSuite) TestNilObjects(ctx context.Context, t *testctx.T) {
 		_, err := compare(ctx, t, "app", "cases", "seen")
 		require.ErrorContains(t, err, "is null")
 	})
+}
+
+// baseAndFeatureRepo is a repository whose branch main holds base, and whose branch
+// feature holds what the shell script edit makes of it.
+func baseAndFeatureRepo(c *dagger.Client, base *core.Directory, edit string) *core.Directory {
+	return core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		With(gitUserConfig).
+		WithDirectory("/src", base).
+		WithWorkdir("/src").
+		WithExec([]string{"sh", "-ec", `
+			git init -q -b main; git add -Af; git commit -qm base
+			git checkout -qb feature
+			` + edit + `
+			git add -Af; git commit -qm feature
+			git checkout -q main
+		`}).
+		Directory("/src")
+}
+
+// gitSideRefs serves repo, and gives the ref of each of its branches.
+func gitSideRefs(ctx context.Context, t *testctx.T, c *dagger.Client, repo *core.Directory) func(string) *core.GitRef {
+	svc, url := gitService(ctx, t, c, repo)
+	git := core.NewQuery(c).Git(url, core.GitOpts{ExperimentalServiceHost: svc})
+	return func(branch string) *core.GitRef { return git.Branch(branch) }
+}
+
+// sideOf is the workspace of a ref as check --since builds a side of a change
+// to a Git URL: of the tree of its commit, with no URL.
+func sideOf(ref *core.GitRef) *core.Workspace {
+	return ref.Tree().AsGit().Head().AsWorkspace()
+}
+
+// filteredCopies are the copies a session's trace shows of what include
+// selects, by the digest of their call.
+func filteredCopies(db *dagui.DB, include string) map[string]bool {
+	copies := map[string]bool{}
+	for _, span := range db.Spans.Order {
+		call := span.Call()
+		if call == nil || call.Field != "withDirectory" {
+			continue
+		}
+		for _, arg := range call.Args {
+			if arg.Name == "include" && slices.ContainsFunc(arg.GetValue().GetList().GetValues(), func(v *callpbv1.Literal) bool {
+				return v.GetString_() == include
+			}) {
+				copies[span.CallDigest] = true
+			}
+		}
+	}
+	return copies
+}
+
+// A filtered read that selects none of the files a change touches is made from
+// the baseline's tree, so comparing copies it once, and not from each tree.
+func (ArtifactChangesSuite) TestReadsFromTheBaseline(ctx context.Context, t *testctx.T) {
+	for _, side := range []struct {
+		name string
+		edit func(*core.Workspace) *core.Workspace
+	}{
+		{name: "a commit", edit: func(ws *core.Workspace) *core.Workspace { return ws }},
+		{name: "a commit with edits", edit: func(ws *core.Workspace) *core.Workspace {
+			return ws.WithNewFile("edited.txt", "e")
+		}},
+	} {
+		t.Run(side.name, func(ctx context.Context, t *testctx.T) {
+			sink := newAgentTraceSink(t)
+			c := connect(ctx, t, sink.clientOpts()...)
+
+			base := dangModuleWorkspace(c, map[string]string{"app": `type App {
+  pub kept: Directory!
+  new(ws: Workspace!) {
+    self.kept = ws.directory("/", include: ["kept/**"])
+    self
+  }
+  pub verifyKept: Void @check { kept.file("kept/a.txt").contents; null }
+}`}).
+				WithNewFile("kept/a.txt", rand.Text()).
+				WithNewFile("other.txt", "one\n")
+			ref := gitSideRefs(ctx, t, c, baseAndFeatureRepo(c, base, "echo two > other.txt"))
+
+			got, err := compareArtifactSelections(ctx, t, c, side.edit(sideOf(ref("feature"))).Artifacts(), sideOf(ref("main")).Artifacts())
+			require.NoError(t, err)
+			// The check, and the field that keeps the read.
+			require.Zero(t, got.AffectedCount)
+			require.Equal(t, 2, got.UnchangedCount)
+
+			// Closing the session flushes its telemetry.
+			require.NoError(t, c.Close())
+			var copies map[string]bool
+			require.EventuallyWithT(t, func(ct *assert.CollectT) {
+				sink.read(func(db *dagui.DB) { copies = filteredCopies(db, "kept/**") })
+				assert.NotEmpty(ct, copies, "the session's trace shows no copy of the read")
+			}, time.Minute, 100*time.Millisecond)
+			require.Len(t, copies, 1, "the read was copied from both trees")
+		})
+	}
+}
+
+// permissionsOf is the permissions of what dir holds at path.
+func permissionsOf(ctx context.Context, t *testctx.T, dir *core.Directory, path string) int {
+	t.Helper()
+	stat, err := dir.Stat(ctx, path)
+	require.NoError(t, err)
+	permissions, err := stat.Permissions(ctx)
+	require.NoError(t, err)
+	return permissions
+}
+
+// Two directories can differ in a directory's mode alone, which their changes
+// don't list, and a read still has the mode of the workspace's own.
+func (ArtifactChangesSuite) TestReadsAfterComparingDirectories(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := dangModuleWorkspace(c, map[string]string{"app": `type App {
+  pub verify: Void @check { null }
+}`}).
+		WithNewFile("private/x", "x")
+	changed := core.NewQuery(c).Container().From(alpineImage).
+		WithDirectory("/src", base).
+		WithExec([]string{"chmod", "700", "/src/private"}).
+		Directory("/src")
+	after := changed.AsWorkspace()
+
+	_, err := compareArtifactSelections(ctx, t, c, after.Artifacts(), base.AsWorkspace().Artifacts())
+	require.NoError(t, err)
+
+	for _, include := range []string{"private", "private/x"} {
+		read := after.Directory("/", core.WorkspaceDirectoryOpts{Include: []string{include}})
+		require.Equal(t, 0o700, permissionsOf(ctx, t, read, "private"), "include %q", include)
+	}
+}
+
+// The checkouts of a remote's commit and of a directory's repository don't give
+// a directory the same mode, so neither is read from the other.
+func (ArtifactChangesSuite) TestReadsAfterComparingRepositories(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := dangModuleWorkspace(c, map[string]string{"app": `type App {
+  pub verify: Void @check { null }
+}`}).
+		WithNewFile("target", "t").
+		WithSymlink("../target", "links/link")
+	ref := gitSideRefs(ctx, t, c, baseAndFeatureRepo(c, base, "echo changed > target"))
+	after := sideOf(ref("feature"))
+
+	_, err := compareArtifactSelections(ctx, t, c, after.Artifacts(), ref("main").AsWorkspace().Artifacts())
+	require.NoError(t, err)
+
+	plain := ref("feature").Tree().AsGit().Head().Tree(core.GitRefTreeOpts{DiscardGitDir: true})
+	read := after.Directory("/", core.WorkspaceDirectoryOpts{Include: []string{"links"}})
+	require.Equal(t, permissionsOf(ctx, t, plain, "links"), permissionsOf(ctx, t, read, "links"))
+}
+
+// Two commits made on one parent can check the same directory out with different
+// modes: one keeps the parent's, the other empties it and makes it again.
+func (ArtifactChangesSuite) TestReadsAfterComparingCommits(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := dangModuleWorkspace(c, map[string]string{"app": `type App {
+  pub verify: Void @check { null }
+}`}).
+		WithNewFile("src/old", "old")
+	parent := gitSideRefs(ctx, t, c, baseAndFeatureRepo(c, base, "echo unused > unused"))("main")
+	tree := parent.Tree(core.GitRefTreeOpts{DiscardGitDir: true})
+	commit := func(message string, edited *core.Directory) *core.GitRef {
+		return parent.WithCommit(edited.Changes(tree), message, workspaceCommitDate, "Author", "author@example.com")
+	}
+	keeps := commit("add", tree.WithNewFile("src/x", "x"))
+	remakes := commit("replace", tree.WithNewFile("src/x", "x").WithoutFile("src/old"))
+	plain := func(ref *core.GitRef) *core.Directory { return ref.Tree(core.GitRefTreeOpts{DiscardGitDir: true}) }
+	want := permissionsOf(ctx, t, plain(remakes), "src")
+	// The checkouts must differ in the mode of src for the test to check anything.
+	require.NotEqual(t, permissionsOf(ctx, t, plain(keeps), "src"), want)
+
+	after := remakes.AsWorkspace()
+	_, err := compareArtifactSelections(ctx, t, c, after.Artifacts(), keeps.AsWorkspace().Artifacts())
+	require.NoError(t, err)
+
+	read := after.Directory("/", core.WorkspaceDirectoryOpts{Include: []string{"src/x"}})
+	require.Equal(t, want, permissionsOf(ctx, t, read, "src"))
+}
+
+// A .gitignore can be a symlink, so its rules can change in a file that isn't
+// called one.
+func (ArtifactChangesSuite) TestGitignoreReadsAfterComparing(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := dangModuleWorkspace(c, map[string]string{"app": `type App {
+  pub verify: Void @check { null }
+}`}).
+		WithNewFile("rules", "x.txt").
+		WithSymlink("rules", ".gitignore").
+		WithNewFile("kept/x.txt", "x").
+		WithNewFile("kept/y.txt", "y")
+	ref := gitSideRefs(ctx, t, c, baseAndFeatureRepo(c, base, "echo y.txt > rules"))
+	after := sideOf(ref("feature"))
+
+	_, err := compareArtifactSelections(ctx, t, c, after.Artifacts(), sideOf(ref("main")).Artifacts())
+	require.NoError(t, err)
+
+	entries, err := after.Directory("/", core.WorkspaceDirectoryOpts{Include: []string{"kept/**"}, Gitignore: true}).
+		Glob(ctx, "kept/*")
+	require.NoError(t, err)
+	require.Equal(t, []string{"kept/x.txt"}, entries)
+}
+
+// Reading from the baseline's tree doesn't change what a read gives, or what is
+// affected.
+func (ArtifactChangesSuite) TestReadsOfAChangedWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	module := func(name, dir string) string {
+		return `type ` + name + ` {
+  pub inputs: Directory!
+  new(ws: Workspace!) {
+    self.inputs = ws.directory("/", include: ["` + dir + `/**"])
+    self
+  }
+  pub verify: Void @check { inputs.file("` + dir + `/a.txt").contents; null }
+}`
+	}
+	base := dangModuleWorkspace(c, map[string]string{
+		"kept":     module("Kept", "kept"),
+		"modified": module("Modified", "modified"),
+	}).
+		WithNewFile("kept/a.txt", rand.Text()).
+		WithNewFile("modified/a.txt", "a").
+		WithNewFile("added/a.txt", "a").
+		WithNewFile("removed/a.txt", "a").
+		WithNewFile("removed/b.txt", "b").
+		WithNewFile("link/a.txt", "a").
+		WithNewFile("link/b.txt", "b").
+		WithSymlink("a.txt", "link/link").
+		WithNewFile("mode/run.sh", "true").
+		WithNewFile("ignore/.gitignore", "x.txt").
+		WithNewFile("ignore/x.txt", "x").
+		WithNewFile("ignore/y.txt", "y")
+	ref := gitSideRefs(ctx, t, c, baseAndFeatureRepo(c, base, `
+		echo changed > modified/a.txt
+		echo b > added/b.txt
+		rm removed/b.txt
+		ln -sfn b.txt link/link
+		chmod +x mode/run.sh
+		echo y.txt > ignore/.gitignore
+	`))
+	after := sideOf(ref("feature"))
+
+	got, err := compareArtifactSelections(ctx, t, c, after.Artifacts(), sideOf(ref("main")).Artifacts())
+	require.NoError(t, err)
+	require.Equal(t, []string{"dag://#Modified.inputs", "dag://#Modified.verify"}, got.Affected.uris())
+	require.Equal(t, 2, got.UnchangedCount)
+
+	digestOf := func(ctx context.Context, t *testctx.T, dir *core.Directory) string {
+		digest, err := dir.Digest(ctx)
+		require.NoError(t, err)
+		return digest
+	}
+	// plain is the same read of a branch's tree, the one its workspace reads,
+	// which no comparison touches.
+	plain := func(branch string, opts core.DirectoryWithDirectoryOpts) *core.Directory {
+		tree := ref(branch).Tree().AsGit().Head().Tree(core.GitRefTreeOpts{DiscardGitDir: true})
+		return core.NewQuery(c).Directory().WithDirectory("/", tree, opts)
+	}
+	for _, read := range []struct {
+		name    string
+		opts    core.WorkspaceDirectoryOpts
+		changed bool
+	}{
+		{name: "unchanged", opts: core.WorkspaceDirectoryOpts{Include: []string{"kept/**"}}},
+		{name: "modified", opts: core.WorkspaceDirectoryOpts{Include: []string{"modified/**"}}, changed: true},
+		{name: "added", opts: core.WorkspaceDirectoryOpts{Include: []string{"added/**"}}, changed: true},
+		{name: "removed", opts: core.WorkspaceDirectoryOpts{Include: []string{"removed/**"}}, changed: true},
+		{name: "symlink", opts: core.WorkspaceDirectoryOpts{Include: []string{"link/**"}}, changed: true},
+		{name: "permissions", opts: core.WorkspaceDirectoryOpts{Include: []string{"mode/**"}}, changed: true},
+		{name: "gitignore", opts: core.WorkspaceDirectoryOpts{Include: []string{"ignore/**"}, Gitignore: true}, changed: true},
+		{name: "exclude", opts: core.WorkspaceDirectoryOpts{Exclude: []string{".git", "modified", "added", "removed", "link", "mode", "ignore"}}},
+	} {
+		t.Run(read.name, func(ctx context.Context, t *testctx.T) {
+			opts := core.DirectoryWithDirectoryOpts{Include: read.opts.Include, Exclude: read.opts.Exclude, Gitignore: read.opts.Gitignore}
+			want := digestOf(ctx, t, plain("feature", opts))
+			require.Equal(t, want, digestOf(ctx, t, after.Directory("/", read.opts)))
+			// Only where the two trees give different reads could one from the
+			// wrong tree be told.
+			require.Equal(t, read.changed, want != digestOf(ctx, t, plain("main", opts)))
+		})
+	}
 }
 
 // A comparison cut short says nothing of its artifacts, so it is made again when

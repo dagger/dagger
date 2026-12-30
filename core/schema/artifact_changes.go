@@ -139,6 +139,9 @@ func compareArtifacts(
 	srv *dagql.Server,
 	from, parent dagql.ObjectResult[*core.Artifacts],
 ) (*core.ArtifactChanges, error) {
+	// Listing reads the workspaces too, so this comes first.
+	recordWorkspaceReadBase(ctx, from.Self().Entries, parent.Self().Entries)
+
 	view := currentCallView(ctx)
 	var items [2][]*core.Artifact
 	var errs [2]error
@@ -462,6 +465,72 @@ func compareArtifactRecipes(ctx context.Context, srv *dagql.Server, verdicts []*
 		}
 	}
 	return nil
+}
+
+// recordWorkspaceReadBase records for the session that filtered reads of the
+// compared workspace's commit can be made from the baseline's
+// (comparedReadRoot). It only saves copying, so nothing fails for it.
+func recordWorkspaceReadBase(ctx context.Context, baseline, compared []*core.Artifact) {
+	base, ok := commitTree(soleWorkspace(baseline))
+	if !ok {
+		return
+	}
+	tree, ok := commitTree(soleWorkspace(compared))
+	if !ok {
+		return
+	}
+	err := func() error {
+		query, err := core.CurrentQuery(ctx)
+		if err != nil {
+			return err
+		}
+		bases, err := query.SessionWorkspaceReadBases(ctx)
+		if err != nil || bases == nil {
+			return err
+		}
+		baseDigest, err := dagql.ValueDigest(ctx, base)
+		if err != nil {
+			return err
+		}
+		treeDigest, err := dagql.ValueDigest(ctx, tree)
+		if err != nil || treeDigest == baseDigest {
+			return err
+		}
+		changes, err := core.NewChangeset(ctx, base, tree)
+		if err != nil {
+			return err
+		}
+		bases.Add(treeDigest, changes)
+		return nil
+	}()
+	if err != nil {
+		slog.WarnContext(ctx, "could not record the baseline's tree for workspace reads", "error", err)
+	}
+}
+
+// commitTree returns the engine's checkout of the Git commit that a workspace
+// reads, or that its edits are made to. Only such trees are read from one
+// another: a copy takes a directory's extended attributes, which comparing two
+// trees mostly doesn't look at, and Git stores none. There is none for a sparse
+// workspace without edits, whose tree would have to be checked out.
+func commitTree(ws dagql.ObjectResult[*core.Workspace]) (tree dagql.ObjectResult[*core.Directory], ok bool) {
+	if ws.Self() == nil {
+		return tree, false
+	}
+	if _, ofCommit := ws.Self().SourceGitRef(); !ofCommit {
+		return tree, false
+	}
+	switch src := ws.Self().Source().(type) {
+	case *core.WorkspaceSourceGitRef:
+		if src.Sparse == nil {
+			tree, ok = ws.Self().SourceDirectory()
+		}
+	case *core.WorkspaceSourceOverlay:
+		if changes := src.Changes.Self(); changes != nil && changes.Before.Self() != nil {
+			tree, ok = changes.Before, true
+		}
+	}
+	return tree, ok
 }
 
 // soleWorkspace is the one workspace of the artifacts, or zero if they don't
