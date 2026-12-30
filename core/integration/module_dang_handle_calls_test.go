@@ -114,6 +114,35 @@ type View {
     null
   }
 
+  hooked: Hooked! { Hooked("h") }
+
+  hold: Hold! { Hold }
+
+  nest: Nest! { Nest(n: 2) }
+
+  pick: Pick! { Pick }
+
+  outer: Outer! { Outer }
+
+  # What an object holds that the engine would lose or change is as it is when
+  # nothing goes through the engine.
+  heldCalls: Void {
+    let me = self
+    let same(what: String!, onHandle: String!, direct: String!, want: String!): Void {
+      if (direct != want) { raise what + " called directly: " + direct }
+      if (onHandle != want) { raise what + " called on a handle: " + onHandle }
+      null
+    }
+    same("a function written", me.hooked.asking.show, Hooked("h").asking.show, "h?")
+    same("a nested type's callback", toString(me.hold.total), toString(Hold.total), "1003")
+    same("a nested type reading a changed field", toString(me.nest.withN(n: 5).got), toString(Nest(n: 2).withN(n: 5).got), "6")
+    same("a default reading a changed field", me.pick.withLoud.show, Pick.withLoud.show, "x?")
+    let outer = me.outer
+    if (outer.mint != outer.mint) { raise "a call returning a type with a self-contained nested type ran in place" }
+    if (outer.got != 6) { raise "wrong nested object: " + toString(outer.got) }
+    null
+  }
+
   answers: Void {
     let me = self
     if (me.paint(color: Color.GREEN) != Color.GREEN) { raise "wrong enum" }
@@ -237,6 +266,71 @@ type Frame {
   show: String! { render(text) }
 }
 
+let shout(s: String!): String! { s + "!" }
+
+let ask(s: String!): String! { s + "?" }
+
+type Hooked {
+  text: String!
+  let hook = &shout
+
+  asking: Hooked! { hook = &ask; self }
+  show: String! { hook(text) }
+}
+
+type Hold {
+  type Adder {
+    &add(x: Int!): Int! = { x => x }
+    f: Int! { add(3) }
+  }
+
+  let held = Adder { x => x + 1000 }
+
+  total: Int! { held.f }
+}
+
+type Nest {
+  n: Int!
+  label: String! = ""
+
+  type Inner {
+    x: Int!
+    scaled: Int! { x * n }
+  }
+
+  let held = Inner(3)
+
+  withN(n: Int!): Nest! { self.n = n; self }
+  withLabel(label: String!): Nest! { self.label = label; self }
+  got: Int! { held.scaled }
+}
+
+# Its nested type reads none of its fields.
+type Outer {
+  n: Int! = 5
+
+  type Inner {
+    x: Int!
+    n: Int! = 2
+    scaled: Int! { x * n }
+  }
+
+  let held = Inner(3)
+
+  mint: String! { UUID.v7 }
+  got: Int! { held.scaled }
+}
+
+type Pick {
+  let loud = false
+  let label = ""
+  let hook = if (loud) { &shout } else { &ask }
+
+  withLoud: Pick! { loud = true; self }
+  withLabel: Pick! { label = "y"; self }
+  show: String! { hook("x") }
+}
+
 type Boxed {
   let thing: Named!
 
@@ -306,7 +400,7 @@ func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, handleCallsSource)
 
-	out, err := base.With(daggerQuery(`{ selfCalls handleCalls blockCalls handlerCalls callbackCalls returned plainValues answers encodes failingCheck }`)).Stdout(ctx)
+	out, err := base.With(daggerQuery(`{ selfCalls handleCalls blockCalls handlerCalls callbackCalls heldCalls returned plainValues answers encodes failingCheck }`)).Stdout(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "bad check")
 
@@ -320,6 +414,29 @@ func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
 	require.JSONEq(t, `{"plainFrame":{"show":"x"}}`, out)
 	_, err = base.With(daggerQuery(`{ customFrame { show } }`)).Stdout(ctx)
 	requireErrOut(t, err, "is a function, which the engine cannot store")
+
+	// Each stored between calls: as it was, or refused.
+	out, err = base.With(daggerQuery(`{
+	  hooked { show }
+	  nest { got withLabel(label: "y") { got } }
+	  pick { show withLabel { show } }
+	}`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{
+	  "hooked": {"show": "h!"},
+	  "nest": {"got": 6, "withLabel": {"got": 6}},
+	  "pick": {"show": "x?", "withLabel": {"show": "x?"}}
+	}`, out)
+	for query, refused := range map[string]string{
+		`{ hooked { asking { show } } }`:   `is a function, which the engine cannot store`,
+		`{ hold { total } }`:               `is a function, which the engine cannot store`,
+		`{ nest { withN(n: 5) { got } } }`: `reads "n", which has changed since the object was made, so the engine cannot store it`,
+		`{ pick { withLoud { show } } }`:   `reads "loud", which has changed since the object was made, so the engine cannot store it`,
+	} {
+		out, err := base.With(daggerQuery(query)).Stdout(ctx)
+		require.Error(t, err, "%s: %s", query, out)
+		requireErrOut(t, err, refused)
+	}
 
 	// An object the module built, holding engine values not run yet.
 	out, err = base.With(daggerQuery(`{ wrap { files { entries } inner } }`)).Stdout(ctx)
