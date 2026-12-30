@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -49,6 +50,16 @@ func (s *standForCallsTest) call(ctx context.Context, field string, implicit *Re
 	return res
 }
 
+// tryHit is tryCall for a call the cache must answer. A resolver runs on a
+// goroutine of its own, so it returns what is wrong for the test to fail on.
+func (s *standForCallsTest) tryHit(ctx context.Context, field string, implicit *ResultCallArg, ttl int64) error {
+	res, err := s.tryCall(ctx, field, implicit, false, ttl, nil)
+	if err == nil && !res.HitCache() {
+		return fmt.Errorf("the call of %s ran", field)
+	}
+	return err
+}
+
 // input is the implicit input name with the value.
 func (s *standForCallsTest) input(name, value string) *ResultCallArg {
 	s.t.Helper()
@@ -93,17 +104,16 @@ func TestStandForCallsBindsToTheSessionOfACallKeyedToIt(t *testing.T) {
 			return err
 		}, true},
 		{"a call keyed to its session that the cache answers", func(ctx context.Context) error {
-			res, err := s.tryCall(ctx, "warm", perSession, false, 0, nil)
-			if err == nil {
-				require.True(t, res.HitCache())
-			}
-			return err
+			return s.tryHit(ctx, "warm", perSession, 0)
 		}, true},
 		{"a call keyed to its session that fails", func(ctx context.Context) error {
+			failure := errors.New("the call failed")
 			_, err := s.tryCall(ctx, "failing-per-session", perSession, false, 0, func(context.Context) (AnyResult, error) {
-				return nil, errors.New("the call failed")
+				return nil, failure
 			})
-			require.ErrorContains(t, err, "the call failed")
+			if !errors.Is(err, failure) {
+				return fmt.Errorf("the call ended with %v, not its failure", err)
+			}
 			return nil
 		}, true},
 		// An uncached call runs again each time, so the calls it makes are the
@@ -197,11 +207,10 @@ func TestStandForCallsTakesTheExpiryOfACallsResult(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 	outer := s.call(s.ctx, "standing-for-timed", nil, 0, func(ctx context.Context) (AnyResult, error) {
 		StandForCalls(ctx)
-		s.call(ctx, "longer", nil, 7200, nil)
-		hit := s.call(ctx, "timed", nil, 3600, nil)
-		require.True(t, hit.HitCache())
-		s.call(ctx, "untimed", nil, 0, nil)
-		return nil, nil
+		_, longer := s.tryCall(ctx, "longer", nil, false, 7200, nil)
+		timed := s.tryHit(ctx, "timed", nil, 3600)
+		_, untimed := s.tryCall(ctx, "untimed", nil, false, 0, nil)
+		return nil, errors.Join(longer, timed, untimed)
 	})
 	require.Equal(t, expiry, s.expiresAt(outer), "the result expires with the first of those it stands for")
 	require.False(t, s.bound(outer), "a time limit doesn't bind the result to its session")
@@ -209,8 +218,7 @@ func TestStandForCallsTakesTheExpiryOfACallsResult(t *testing.T) {
 	// A resolver that doesn't stand for its calls keeps its result for as long
 	// as its own call says.
 	plain := s.call(s.ctx, "standing-for-nothing", nil, 0, func(ctx context.Context) (AnyResult, error) {
-		s.call(ctx, "timed", nil, 3600, nil)
-		return nil, nil
+		return nil, s.tryHit(ctx, "timed", nil, 3600)
 	})
 	require.Zero(t, s.expiresAt(plain))
 
