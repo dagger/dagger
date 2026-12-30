@@ -36,9 +36,9 @@ type CollectedContent struct {
 	// that the collected value holds (collectHeld).
 	held *heldObjects
 
-	// objects are the digests of the module objects already collected, so that
-	// an object held in many places is walked once.
-	objects map[collectedObject]digest.Digest
+	// objects are the module objects already collected, so that an object held
+	// in many places is walked once.
+	objects map[collectedObject]objectContent
 
 	digest digest.Digest
 }
@@ -51,13 +51,37 @@ type collectedObject struct {
 	typeName string
 }
 
+// objectContent is what a module object was collected as.
+type objectContent struct {
+	digest digest.Digest
+	// takesPlace is whether an object of another module that the object holds
+	// took a place of the plan (collectHeld).
+	takesPlace bool
+}
+
+// collectAgain collects the object that key names as it was collected before,
+// and reports whether it was.
+func (content *CollectedContent) collectAgain(key collectedObject) bool {
+	collected, ok := content.objects[key]
+	if !ok {
+		return false
+	}
+	content.hasher.WithString(collected.digest.String())
+	if collected.takesPlace {
+		// Another walk of the object would meet that object of another
+		// module again (collectHeld).
+		content.held.uncheckable = true
+	}
+	return true
+}
+
 // NewCollectedContent collects content that counts each result it holds by digests.
 func NewCollectedContent(digests dagql.InputDigests) *CollectedContent {
 	return &CollectedContent{
 		hasher:        hashutil.NewHasher(),
 		moduleDigests: map[*Module]digest.Digest{},
 		digests:       digests,
-		objects:       map[collectedObject]digest.Digest{},
+		objects:       map[collectedObject]objectContent{},
 	}
 }
 
@@ -130,6 +154,12 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 		return fmt.Errorf("collect ID requires handle-form ID")
 	}
 
+	// An object of own that was collected before is not loaded again.
+	if own.Self() != nil && idp.Type() != nil &&
+		content.collectAgain(collectedObject{result: idp.EngineResultID(), mod: own.Self(), typeName: idp.Type().NamedType()}) {
+		return nil
+	}
+
 	dag, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return fmt.Errorf("current dagql server: %w", err)
@@ -179,8 +209,12 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 // met: the places a plan makes its calls on them from (ReadPlanCall.Slots).
 type heldObjects struct {
 	results []dagql.AnyResult
-	// uncheckable is whether the value holds a workspace whose files are a
-	// client's, which no commit decides: a call on it is no record's.
+	// modules are the result IDs of those that are objects of other modules.
+	modules map[uint64]struct{}
+	// uncheckable is whether a call on the value is no record's: the value
+	// holds a workspace whose files are a client's, which no commit decides,
+	// or it holds an object of another module in two places, which a plan
+	// can't tell apart.
 	uncheckable bool
 }
 
@@ -202,12 +236,24 @@ func (content *CollectedContent) collectHeld(ctx context.Context, dag *dagql.Ser
 	if err != nil {
 		return fmt.Errorf("collect held module object: %w", err)
 	}
-	content.moduleDigests[obj.Module.Self()] = static
 	place, err := dagql.ResultOfRef(ctx, dag, &dagql.ResultCallRef{ResultID: idp.EngineResultID()})
 	if err != nil {
 		return fmt.Errorf("collect held module object: %w", err)
 	}
-	content.held.results = append(content.held.results, place)
+	placeID, err := place.ID()
+	if err != nil {
+		return fmt.Errorf("collect held module object: %w", err)
+	}
+	content.held.placeModuleObject(place, placeID.EngineResultID())
+	if counted, ok := content.moduleDigests[obj.Module.Self()]; ok && counted != static && !content.held.uncheckable {
+		// The module's objects count by another digest from here on, so what
+		// was collected before is collected anew where it is met again. An
+		// object whose walk this is part of is kept with a digest made under
+		// both, which no plan has: the object placed here is in it, and is
+		// met twice if it is.
+		clear(content.objects)
+	}
+	content.moduleDigests[obj.Module.Self()] = static
 	loaded, err := dag.Load(ctx, idp)
 	if err != nil {
 		return fmt.Errorf("load held module object: %w", err)
@@ -241,6 +287,21 @@ func (held *heldObjects) place(res dagql.AnyResult) int {
 	}
 	held.results = append(held.results, res)
 	return len(held.results) - 1
+}
+
+// placeModuleObject gives res, an object of another module whose result ID is id,
+// a place of the plan. A plan can't have one result in two places, so there is
+// none when res has a place already.
+func (held *heldObjects) placeModuleObject(res dagql.AnyResult, id uint64) {
+	if _, ok := held.modules[id]; ok {
+		held.uncheckable = true
+		return
+	}
+	if held.modules == nil {
+		held.modules = map[uint64]struct{}{}
+	}
+	held.modules[id] = struct{}{}
+	held.results = append(held.results, res)
 }
 
 func collectedContentInvalidID(idp *call.ID) bool {
@@ -316,14 +377,99 @@ func (content *CollectedContent) collectUnknown(ctx context.Context, value any, 
 	}
 }
 
+// collectSDKResult collects a value as an SDK returned it, which is how a module
+// object keeps its fields. The content is the one that typ.CollectContent
+// collects of the result typ.ConvertFromSDKResult makes of the value.
+//
+// A scalar, a list or an object kept inline is collected as it is. A result made
+// for each of them would copy the call frame of the object that holds it, which
+// is no part of the content, and a value holds many of them.
+func (content *CollectedContent) collectSDKResult(ctx context.Context, typ ModType, value any) error {
+	switch typ := typ.(type) {
+	case ScalarModType:
+		decoded, err := typ.DecodeSDKResult(ctx, value)
+		if err != nil {
+			return err
+		}
+		return content.CollectJSONable(decoded)
+
+	case *NullableType:
+		if value == nil {
+			content.hasher.WithString("absent")
+			return nil
+		}
+		content.hasher.WithString("present")
+		return content.collectSDKResult(ctx, typ.Inner, value)
+
+	case *ListType:
+		items, err := typ.sdkItems(value)
+		if err != nil {
+			return err
+		}
+		content.hasher.WithString("list").WithInt64(int64(len(items)))
+		for i, item := range items {
+			if item == nil && convertsNullToNothing(typ.Underlying) {
+				continue
+			}
+			if err := content.CollectIndexed(i+1, func() error {
+				return content.collectSDKResult(ctx, typ.Underlying, item)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case *ModuleObjectType:
+		if fields, ok := value.(map[string]any); ok {
+			obj, err := typ.inlineObject(ctx, fields)
+			if err != nil {
+				return err
+			}
+			_, err = typ.collectObject(ctx, obj, content)
+			return err
+		}
+	}
+
+	// The value is a result, or the ID of one: converting it makes none.
+	converted, err := typ.ConvertFromSDKResult(ctx, value)
+	if err != nil {
+		return err
+	}
+	return typ.CollectContent(ctx, converted, content)
+}
+
 // CollectJSONable content hashes a JSON-marshalble value.
 func (content *CollectedContent) CollectJSONable(value any) error {
+	if text, ok := plainText(value); ok {
+		content.hasher.WithString(`"` + text + `"`)
+		return nil
+	}
 	bytes, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("json marshal %T: %w", value, err)
 	}
 	content.hasher.WithBytes(bytes...)
 	return nil
+}
+
+// plainText returns the text of a string whose JSON is that text in quotes, with
+// nothing escaped. It is most of what objects hold, and not worth encoding.
+func plainText(value any) (string, bool) {
+	var text string
+	switch value := value.(type) {
+	case string:
+		text = value
+	case dagql.String:
+		text = string(value)
+	default:
+		return "", false
+	}
+	for i := range len(text) {
+		if c := text[i]; c < ' ' || c > '~' || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return "", false
+		}
+	}
+	return text, true
 }
 
 // CollectIndexedUnknown hashes an unknown value, preceded by its array index
@@ -376,25 +522,56 @@ type ModType interface {
 	Kind() TypeDefKind
 }
 
+// ScalarModType is a ModType of a primitive, a custom scalar or an enum, whose
+// content is the JSON of its value.
+type ScalarModType interface {
+	ModType
+
+	// DecodeSDKResult returns the value that ConvertFromSDKResult makes a
+	// result of, or nil if it makes none.
+	DecodeSDKResult(ctx context.Context, value any) (dagql.Input, error)
+}
+
+// convertScalar is ConvertFromSDKResult of a ScalarModType.
+func convertScalar(ctx context.Context, typ ScalarModType, value any) (dagql.AnyResult, error) {
+	decoded, err := typ.DecodeSDKResult(ctx, value)
+	if err != nil || decoded == nil {
+		return nil, err
+	}
+	return dagql.NewResultForCurrentCall(ctx, decoded)
+}
+
+// convertsNullToNothing is whether typ.ConvertFromSDKResult makes no result of
+// null. The other types make one that says it is null, empty or zero.
+func convertsNullToNothing(typ ModType) bool {
+	switch typ := typ.(type) {
+	case *ModuleEnumType:
+		return true
+	case *NullableType, *ListType:
+		return false
+	default:
+		return typ.Kind() == TypeDefKindObject || typ.Kind() == TypeDefKindInterface
+	}
+}
+
 // PrimitiveType are the basic types like string, int, bool, void, etc.
 type PrimitiveType struct {
 	Def *TypeDef
 }
 
-var _ ModType = &PrimitiveType{}
+var _ ScalarModType = &PrimitiveType{}
 
 func (t *PrimitiveType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.AnyResult, error) {
+	return convertScalar(ctx, t, value)
+}
+
+func (t *PrimitiveType) DecodeSDKResult(_ context.Context, value any) (dagql.Input, error) {
 	// NB: we lean on the fact that all primitive types are also dagql.Inputs
 	input := t.Def.ToInput()
 	if value == nil {
-		return dagql.NewResultForCurrentCall(ctx, input)
+		return input, nil
 	}
-
-	retVal, err := input.Decoder().DecodeInput(value)
-	if err != nil {
-		return nil, err
-	}
-	return dagql.NewResultForCurrentCall(ctx, retVal)
+	return input.Decoder().DecodeInput(value)
 }
 
 func (t *PrimitiveType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
@@ -455,14 +632,14 @@ func (t *ListType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.A
 	arr := dagql.DynamicResultArrayOutput{
 		Elem: t.Elem.Self().ToTyped(),
 	}
+	list, err := t.sdkItems(value)
+	if err != nil {
+		return nil, err
+	}
 	if value == nil {
 		slog.Debug("ListType.ConvertFromSDKResult: got nil value")
 		// return an empty array, _not_ nil
 		return dagql.NewResultForCurrentCall(ctx, arr)
-	}
-	list, ok := value.([]any)
-	if !ok {
-		return nil, fmt.Errorf("ListType.ConvertFromSDKResult: expected []any, got %T", value)
 	}
 	arr.Values = make([]dagql.AnyResult, 0, len(list))
 	for _, item := range list {
@@ -479,6 +656,18 @@ func (t *ListType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.A
 		arr.Values = append(arr.Values, converted)
 	}
 	return dagql.NewResultForCurrentCall(ctx, arr)
+}
+
+// sdkItems are the items of a list that an SDK returned, none for null.
+func (t *ListType) sdkItems(value any) ([]any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	list, ok := value.([]any)
+	if !ok {
+		return nil, fmt.Errorf("ListType.ConvertFromSDKResult: expected []any, got %T", value)
+	}
+	return list, nil
 }
 
 func (t *ListType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
@@ -529,17 +718,8 @@ func (t *ListType) CollectContent(ctx context.Context, value dagql.AnyResult, co
 			continue
 		}
 
-		itemCtx := ctx
-		itemCall, err := item.ResultCall()
-		if err != nil {
-			return err
-		}
-		if itemCall != nil {
-			itemCtx = dagql.ContextWithCall(ctx, itemCall)
-		}
-
 		if err := content.CollectIndexed(i, func() error {
-			return t.Underlying.CollectContent(itemCtx, item, content)
+			return t.Underlying.CollectContent(ctx, item, content)
 		}); err != nil {
 			return err
 		}

@@ -349,11 +349,10 @@ func (c *Cache) noteRenamesLocked(renames []stepRename) {
 	for i, rename := range renames {
 		last[rename.step] = i
 	}
-	seen := map[sharedResultID]bool{}
 	for i, rename := range renames {
 		step, adoption := rename.step, rename.adoption
 		holds := i == last[step] && c.resultsByID[step.id] == step && step.replacements == adoption.Replacements
-		adoption.Unbound = !holds || c.unboundLocked(step, seen)
+		adoption.Unbound = !holds || c.unboundLocked(step)
 		c.unreported.add(adoption)
 	}
 }

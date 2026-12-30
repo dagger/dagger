@@ -66,34 +66,71 @@ func (o *openNames) put(id sharedResultID, at uint64, name digest.Digest) {
 
 // openWalk is what one naming has derived, by entry: each entry's O, or ""
 // where it is bound. It lasts the naming, so that an entry reached by several
-// paths is derived once even while changes keep clearing what is kept.
-type openWalk map[sharedResultID]digest.Digest
+// paths is derived once even while changes keep clearing what is kept. Shared
+// open-name reads and writes are pinned to the generation at which the walk
+// started, so a walk that kept a pre-change entry locally cannot publish a
+// mixed result under a later generation.
+type openWalk struct {
+	at    uint64
+	names map[sharedResultID]digest.Digest
+}
+
+func (c *Cache) newOpenWalk() *openWalk {
+	return &openWalk{
+		at:    c.open.changes.Load(),
+		names: map[sharedResultID]digest.Digest{},
+	}
+}
 
 // openName returns res's O where res is unbound, and "" where it is bound.
 // walk is what the naming it is part of has derived, or nil at its start. It
 // takes egraphMu, so the caller holds no lock of the cache.
-func (c *Cache) openName(res *sharedResult, walk openWalk) (digest.Digest, error) {
-	if name, ok := walk[res.id]; ok {
-		return name, nil
+func (c *Cache) openName(res *sharedResult, walk *openWalk) (digest.Digest, error) {
+	if walk != nil {
+		if name, ok := walk.names[res.id]; ok {
+			return name, nil
+		}
 	}
 	at := c.open.changes.Load()
+	if walk != nil {
+		at = walk.at
+	}
 	if name, ok := c.open.get(res.id, at); ok {
 		if walk != nil {
-			walk[res.id] = name
+			walk.names[res.id] = name
 		}
 		return name, nil
 	}
 	read := c.readGraphAs(workOther)
+	curAt := c.open.changes.Load()
+	if walk == nil {
+		at = curAt
+	}
 	state, frame := res.runState, res.loadResultCall()
-	// Above an unbound entry, a step that follows stores a V: the unbound
-	// entry's own, which is not its recipe, is in it.
-	follows := res.followsLocked() && res.storedValue() != ""
+	// When this walk is still on the generation it started at, unboundLocked
+	// can short-circuit bound subtrees in O(1). If open.changes advanced
+	// mid-walk, fall back to the original eligibility check so a following
+	// entry still derives over any pre-change O already saved in walk.names.
+	var eligible bool
+	if frame != nil {
+		if walk != nil && walk.at != curAt {
+			eligible = state == entryUnrun || (res.storedValue() != "" && res.followsLocked())
+		} else {
+			eligible = c.unboundLocked(res)
+		}
+	}
 	read.Unlock()
-	if frame == nil || state != entryUnrun && !follows {
+	if !eligible {
+		if walk != nil {
+			walk.names[res.id] = ""
+		}
 		return "", nil
 	}
 	if walk == nil {
-		walk = openWalk{}
+		walk = &openWalk{
+			at:    at,
+			names: map[sharedResultID]digest.Digest{},
+		}
 	}
 	derivation := &keyDerivation{c: c, open: true, walk: walk}
 	name, err := derivation.of(frame)
@@ -103,13 +140,13 @@ func (c *Cache) openName(res *sharedResult, walk openWalk) (digest.Digest, error
 	if state != entryUnrun && !derivation.unbound {
 		name = ""
 	}
-	walk[res.id] = name
-	c.open.put(res.id, at, name)
+	walk.names[res.id] = name
+	c.open.put(res.id, walk.at, name)
 	return name, nil
 }
 
 // openNameOfRef is openName of the entry ref names by ID.
-func (c *Cache) openNameOfRef(ref *ResultCallRef, walk openWalk) (digest.Digest, error) {
+func (c *Cache) openNameOfRef(ref *ResultCallRef, walk *openWalk) (digest.Digest, error) {
 	res := c.resultOfRef(ref)
 	if res == nil {
 		return "", nil
@@ -183,9 +220,9 @@ func (c *Cache) whileRenamed(ctx context.Context, derive func() error) error {
 // unboundLocked reports whether res is unbound, going by its dependencies: it
 // hasn't run, or it follows from its inputs and one of them is unbound. It
 // derives nothing, so a merge can ask it of every entry it reports under its
-// commit's hold. seen memoizes it over one caller's questions. Requires
-// egraphMu.
-func (c *Cache) unboundLocked(res *sharedResult, seen map[sharedResultID]bool) bool {
+// commit's hold. Results are memoized per generation of c.open.changes on
+// sharedResult.unboundMemo. Requires egraphMu.
+func (c *Cache) unboundLocked(res *sharedResult) bool {
 	if res.runState == entryUnrun {
 		return true
 	}
@@ -193,19 +230,102 @@ func (c *Cache) unboundLocked(res *sharedResult, seen map[sharedResultID]bool) b
 	if res.storedValue() == "" || !res.followsLocked() {
 		return false
 	}
-	if unbound, ok := seen[res.id]; ok {
-		return unbound
-	}
-	seen[res.id] = false
-	unbound := false
-	for _, id := range res.deps {
-		if dep := c.resultsByID[id]; dep != nil && c.unboundLocked(dep, seen) {
-			unbound = true
-			break
+	tag := (c.open.changes.Load() + 1) << 1
+	if tag != 0 {
+		if packed := res.unboundMemo.Load(); packed&^1 == tag {
+			return packed&1 != 0
 		}
 	}
-	seen[res.id] = unbound
+	// Fast path: if every direct dependency is already decided (fast base case
+	// or memoized at tag), decide without allocating a visiting map.
+	allDecided := true
+	for _, id := range res.deps {
+		dep := c.resultsByID[id]
+		if dep == nil {
+			continue
+		}
+		if dep.runState == entryUnrun {
+			if tag != 0 {
+				res.unboundMemo.Store(tag | 1)
+			}
+			return true
+		}
+		if dep.storedValue() == "" || !dep.followsLocked() {
+			continue
+		}
+		if tag != 0 {
+			if packed := dep.unboundMemo.Load(); packed&^1 == tag {
+				if packed&1 != 0 {
+					res.unboundMemo.Store(tag | 1)
+					return true
+				}
+				continue
+			}
+		}
+		allDecided = false
+	}
+	if allDecided {
+		if tag != 0 {
+			res.unboundMemo.Store(tag)
+		}
+		return false
+	}
+	visiting := map[sharedResultID]uint8{}
+	unbound, _ := c.unboundWalkLocked(res, tag, visiting)
 	return unbound
+}
+
+// unboundWalkLocked resolves res's unbound state recursively when the direct
+// fast path missed, memoizing acyclic nodes on sharedResult.unboundMemo at tag.
+// visiting states: 1 = active on stack, 2 = finished acyclic bound,
+// 3 = finished unbound, 4 = finished cyclic (depends on an active ancestor).
+func (c *Cache) unboundWalkLocked(res *sharedResult, tag uint64, visiting map[sharedResultID]uint8) (unbound, cyclic bool) {
+	if res.runState == entryUnrun {
+		return true, false
+	}
+	if res.storedValue() == "" || !res.followsLocked() {
+		return false, false
+	}
+	if tag != 0 {
+		if packed := res.unboundMemo.Load(); packed&^1 == tag {
+			return packed&1 != 0, false
+		}
+	}
+	switch visiting[res.id] {
+	case 1, 4:
+		return false, true
+	case 2:
+		return false, false
+	case 3:
+		return true, false
+	}
+	visiting[res.id] = 1
+	for _, id := range res.deps {
+		dep := c.resultsByID[id]
+		if dep == nil {
+			continue
+		}
+		depUnbound, depCyclic := c.unboundWalkLocked(dep, tag, visiting)
+		if depUnbound {
+			visiting[res.id] = 3
+			if tag != 0 {
+				res.unboundMemo.Store(tag | 1)
+			}
+			return true, false
+		}
+		if depCyclic {
+			cyclic = true
+		}
+	}
+	if cyclic {
+		visiting[res.id] = 4
+		return false, true
+	}
+	visiting[res.id] = 2
+	if tag != 0 {
+		res.unboundMemo.Store(tag)
+	}
+	return false, false
 }
 
 // SettleStepInput has input run, or take a run, before the host's value runs a
@@ -228,7 +348,7 @@ func (c *Cache) settleStepInput(ctx context.Context, row *sharedResult, input An
 		return nil
 	}
 	read := c.readGraphAs(workPart)
-	unsettled := row.loadResultCall().canDiffer() && c.unboundLocked(res, map[sharedResultID]bool{})
+	unsettled := row.loadResultCall().canDiffer() && c.unboundLocked(res)
 	read.Unlock()
 	if !unsettled {
 		return nil
@@ -240,12 +360,11 @@ func (c *Cache) settleStepInput(ctx context.Context, row *sharedResult, input An
 // entry's O, which is derived with no lock held (nameUnbound). A merge reply
 // carries no O. A step above an entry that took a run is renamed before it is
 // named to anything outside (renameAboveAdopted), since until then its V is one
-// only this engine can derive: the caller has seen to that. seen is
-// unboundLocked's. Requires egraphMu.
-func (c *Cache) nameLocked(res *sharedResult, seen map[sharedResultID]bool) RowName {
+// only this engine can derive: the caller has seen to that. Requires egraphMu.
+func (c *Cache) nameLocked(res *sharedResult) RowName {
 	var name RowName
 	name.Mixed = mixedBeyond(res, nil)
-	if c.unboundLocked(res, seen) {
+	if c.unboundLocked(res) {
 		name.Unbound = true
 	} else {
 		name.Value, name.Was, name.Run = res.storedValue(), res.wasName(), res.run
@@ -301,7 +420,6 @@ func (c *Cache) nameRenamedValues(reply *MergeReply, adopters []sharedResultID) 
 	for _, res := range c.followingAboveLocked(adopters) {
 		renamed[res.id] = true
 	}
-	seen := map[sharedResultID]bool{}
 	for i := range reply.Values {
 		value := &reply.Values[i]
 		if !renamed[sharedResultID(value.Number)] {
@@ -315,7 +433,7 @@ func (c *Cache) nameRenamedValues(reply *MergeReply, adopters []sharedResultID) 
 			continue
 		}
 		// It holds another run's value than the merge landed it by.
-		value.Name = c.nameLocked(res, seen)
+		value.Name = c.nameLocked(res)
 		value.setOtherLocked(res)
 	}
 	return true

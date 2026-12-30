@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -367,6 +368,7 @@ func TestAWorkspaceFunctionReturnsWhatItCantCollect(t *testing.T) {
 
 // An object that many places hold is collected once. Each of this chain holds
 // the one before twice, which is 2^64 walks of the first for a walk per place.
+// So is one of a call's receiver, whose collection keeps places as well.
 func TestCollectContentWalksASharedObjectOnce(t *testing.T) {
 	t.Parallel()
 	r := newRebindFixture(t)
@@ -383,8 +385,12 @@ func TestCollectContentWalksASharedObjectOnce(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		content := NewCollectedContent(new(dagql.HeldDigests))
-		done <- (&ModuleObjectType{mod: mod, typeDef: def}).CollectContent(r.ctx, held, content)
+		walk := func(places *heldObjects) error {
+			content := NewCollectedContent(new(dagql.HeldDigests))
+			content.held = places
+			return (&ModuleObjectType{mod: mod, typeDef: def}).CollectContent(r.ctx, held, content)
+		}
+		done <- errors.Join(walk(nil), walk(&heldObjects{}))
 	}()
 	select {
 	case err := <-done:

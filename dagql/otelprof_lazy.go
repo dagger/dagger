@@ -259,7 +259,7 @@ func (c *Cache) lazySpanCacheState(ctx context.Context, row *sharedResult, frame
 		state.contentDigest = frame.JoinableContentDigest()
 	}
 	read := c.readRenamed(ctx, c.readGraph)
-	state.name = c.nameLocked(row, map[sharedResultID]bool{})
+	state.name = c.nameLocked(row)
 	// The frame that the name is of. frame, read before the hold, may not be
 	// it.
 	named := row.loadResultCall()

@@ -1475,8 +1475,6 @@ func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[u
 	frames := map[uint64]*ResultCall{}
 	read := c.readLockGraphGathered(ctx, workMerge)
 	now := c.clockNow().Unix()
-	// unbound memoizes unboundLocked over this hold.
-	unbound := map[sharedResultID]bool{}
 	for _, row := range prep.bundle.Rows {
 		if row.Held == nil {
 			continue
@@ -1484,7 +1482,7 @@ func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[u
 		id := uint64(row.Ordinal)
 		prep.held[id] = true
 		cur := c.heldEntryLocked(row.Held)
-		why := c.heldRowStaleWhyLocked(cur, row.ExpiresAtUnix, now, unbound)
+		why := c.heldRowStaleWhyLocked(cur, row.ExpiresAtUnix, now)
 		var frame *ResultCall
 		if why == "" {
 			if frame = cur.loadResultCall(); frame == nil {
@@ -1537,15 +1535,15 @@ func (prep *valueMergePrep) staleReasons() []string {
 // value, and the value hasn't expired or the row has. An engine stands on no
 // unbound entry: not on one that hasn't run, which the record may bring the
 // run of, nor on one that follows from such an entry, whose value isn't
-// decided yet. Nor does it stand on one closed for a mixed run. unbound is
-// unboundLocked's memo. Requires egraphMu.
-func (c *Cache) heldRowStaleWhyLocked(cur *sharedResult, expiresAtUnix, now int64, unbound map[sharedResultID]bool) string {
+// decided yet. Nor does it stand on one closed for a mixed run. Requires
+// egraphMu.
+func (c *Cache) heldRowStaleWhyLocked(cur *sharedResult, expiresAtUnix, now int64) string {
 	switch {
 	case cur == nil:
 		return "no entry"
 	case cur.runState == entryUnrun:
 		return "hasn't run"
-	case c.unboundLocked(cur, unbound):
+	case c.unboundLocked(cur):
 		return "unbound"
 	case mixedBeyond(cur, nil):
 		return "closed for a mixed run"
@@ -2186,13 +2184,12 @@ func (prep *valueMergePrep) liveClosure(now int64) (map[uint64]bool, []MergedRoo
 // with expiries judged at now. Requires egraphMu.
 func (c *Cache) staleHeldRowsLocked(prep *valueMergePrep, now int64) ([]TransferOrdinal, []string) {
 	why := map[TransferOrdinal]string{}
-	unbound := map[sharedResultID]bool{}
 	for _, id := range prep.order {
 		if !prep.held[id] {
 			continue
 		}
 		row := prep.index[id]
-		if reason := c.heldRowStaleWhyLocked(c.preparedHeldEntryLocked(prep, id), row.ExpiresAtUnix, now, unbound); reason != "" {
+		if reason := c.heldRowStaleWhyLocked(c.preparedHeldEntryLocked(prep, id), row.ExpiresAtUnix, now); reason != "" {
 			why[TransferOrdinal(id)] = reason
 		}
 	}
@@ -3830,7 +3827,7 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 		reply.Values = make([]MergedValue, 0, rows)
 		parts = make([]mergeReplyParts, 0, rows)
 	}
-	unbound, others := map[sharedResultID]bool{}, map[uint64]bool{}
+	others := map[uint64]bool{}
 	add := func(row *TransferredValue, res *sharedResult, stored bool) {
 		if c.resultsByID[res.id] != res {
 			// The commit's collection removed an entry the merge created
@@ -3846,7 +3843,7 @@ func (c *Cache) mergeReplyLocked(commit *valueMergeCommit) (MergeReply, []mergeR
 		}
 		// Where the commit had an entry take a run, the steps above it are named
 		// again once renamed (nameAdopted).
-		value.Name = c.nameLocked(res, unbound)
+		value.Name = c.nameLocked(res)
 		value.Held = row.Held != nil
 		if commit.otherValue(row, value.Name, others) {
 			others[uint64(row.Ordinal)] = true

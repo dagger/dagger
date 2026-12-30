@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
+	"sync"
+	"weak"
 
 	"github.com/opencontainers/go-digest"
 
@@ -61,7 +64,34 @@ func (mod *Module) OriginInput() string {
 // the module carries beyond its source: the name it was loaded as, which its
 // code reads from currentModule, the kind of source it is loaded from, and the
 // settings that give its constructor its defaults.
+//
+// mod is a module that nothing changes anymore, as a result of the cache is: it
+// has one digest for as long as it is held, and a call asks for it each time.
 func (mod *Module) StaticImplementationDigest(ctx context.Context) (digest.Digest, error) {
+	key := weak.Make(mod)
+	if dgst, ok := staticImplementations.Load(key); ok {
+		return dgst.(digest.Digest), nil
+	}
+	dgst, err := mod.staticImplementationDigest(ctx)
+	if err != nil {
+		return "", err
+	}
+	if sdk := mod.GetSource().SDK; sdk != nil && sdk.Debug {
+		// Its source has another digest each time, so that no call of it is
+		// answered from the cache (ModuleSource.SourceImplementationDigest).
+		return dgst, nil
+	}
+	if _, ok := staticImplementations.LoadOrStore(key, dgst); !ok {
+		runtime.AddCleanup(mod, func(key weak.Pointer[Module]) { staticImplementations.Delete(key) }, key)
+	}
+	return dgst, nil
+}
+
+// staticImplementations maps a module to its StaticImplementationDigest while
+// anything holds the module.
+var staticImplementations sync.Map // weak.Pointer[Module] -> digest.Digest
+
+func (mod *Module) staticImplementationDigest(ctx context.Context) (digest.Digest, error) {
 	inputs, err := mod.ImplementationInputs(ctx)
 	if err != nil {
 		return "", err

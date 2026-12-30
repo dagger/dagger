@@ -341,6 +341,8 @@ func (c *Cache) preparePartDependenciesLocked(receiver *sharedResult, deps []*sh
 }
 func (c *Cache) applyPartDependenciesLocked(ctx context.Context, receiver *sharedResult, deps []*sharedResult, requirements map[*sharedResult]*set.TreeSet[SessionResourceHandle]) {
 	c.noteSavedEntryLocked(receiver.id)
+	var unboundAdded bool
+	receiverFollows := receiver.followsLocked() && receiver.storedValue() != ""
 	for _, dep := range deps {
 		if !receiver.deps.add(dep.id) {
 			continue
@@ -348,6 +350,12 @@ func (c *Cache) applyPartDependenciesLocked(ctx context.Context, receiver *share
 		receiver.dependencyOwnershipRevision++
 		c.rememberDependencyEdgeLocked(receiver, dep)
 		c.incrementIncomingOwnershipLocked(ctx, dep)
+		if receiverFollows && !unboundAdded && c.unboundLocked(dep) {
+			unboundAdded = true
+		}
+	}
+	if unboundAdded {
+		c.open.changes.Add(1)
 	}
 	for row, req := range requirements {
 		if !sessionResourceSetsEqual(row.requiredSessionResources, req) {
