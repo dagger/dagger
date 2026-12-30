@@ -548,9 +548,7 @@ func (r *planReplay) step(ctx context.Context, step ReadStep, results []AnyResul
 	// itself if it needs them.
 	sel.ReadVerifyManifest = true
 	observes := (meta.Repeatable || meta.PlannedReads) && step.Frontier
-	if observes || meta.PlannedReads || meta.Repeatable && !takes {
-		// A handle that is only derived from the commit reads nothing. A field's hook reads
-		// what it does (ReadMetadata.PlannedReads) whether or not the plan compares it.
+	if meta.readsWorldAgain(step.Frontier, takes) {
 		if ctx, err = r.repeat(ctx); err != nil {
 			return nil, false, "", err
 		}

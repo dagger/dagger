@@ -834,10 +834,11 @@ collector only decides whether they leave the function a record
 - The steps are in the same order for the same reads, whatever order the calls
   returned in (`finish`): by depth, and by the digests of the steps within it.
   A plan that is made again makes the steps of one depth at once
-  (`ReadStep.WithPrevious`), since the function made none of them that read the world,
-  or that call another function, after another had returned. Which plan answers a call
-  of a function isn't known before it is made again, and one can ask a remote though the
-  last did not. A step that changes what the client is served is made by itself.
+  (`ReadStep.WithPrevious`), since the function made none of them that can read the
+  world again after another had returned (`recordedReadStep.asks`). What a step read when
+  the function ran doesn't say that: a call of another function can be answered by a plan
+  that asks a remote though the last did not, and a checkout can have a remote that the
+  last did not have. A step that changes what the client is served is made by itself.
 - Anything else the function does with its commit that a plan cannot make again pins the
   function: it has no record that answers a call at another commit. The reasons are
   listed at the top of the file.

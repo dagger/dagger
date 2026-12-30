@@ -635,12 +635,15 @@ type recordedReadStep struct {
 	// whose calls had not returned when its call was made (orderLocked).
 	effect bool
 	// world is whether the step read the world, and began and ended when its call
-	// was made and had returned, on the collector's clock (tick). A plan makes such
-	// a step, and one that canFail, after those that had ended when it began
-	// (orderLocked). The step that reads the workspace lock has no time, and comes
-	// before them.
+	// was made and had returned, on the collector's clock (tick). A plan makes a step
+	// that asks after those that had ended when it began (orderLocked). The step that
+	// reads the workspace lock has no time, and comes before them.
 	world        bool
 	began, ended int64
+	// asks is whether the step can read the world where a plan makes it again, whatever it
+	// read here: one that did, one that canFail or has an effect, or one of a field that a
+	// plan calls as a client of its own (ReadMetadata.readsWorldAgain).
+	asks bool
 	// ofLock is whether the step says what the workspace's lock pins: one that reads the
 	// lock, or one of a call that did, which makes the lookups of the call again.
 	ofLock bool
@@ -1850,11 +1853,13 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 	rc.keys[stepKey] = at
 	world := cr.told&^readLock != 0
 	through := slices.ContainsFunc(readStepRefs(step), func(at uint16) bool { return rc.steps[at].handsOn })
+	canFail := module || meta.ReadsOwner && !derives
 	rc.steps = append(rc.steps, recordedReadStep{
 		step: step, base: base,
-		canFail: module || meta.ReadsOwner && !derives,
+		canFail: canFail,
 		effect:  effect,
 		world:   world, began: cr.began, ended: rc.tick(),
+		asks:    world || canFail || effect || meta.readsWorldAgain(step.Frontier, takesTainted || meta.AmbientHandle),
 		ofLock:  stepOfLock,
 		through: through, handsOn: handle && (world || through),
 		result: result, answer: answer,
@@ -2158,21 +2163,21 @@ func (rc *ReadCollector) keptLocked(ret ReadReturn) []bool {
 // take only those, each depth by the digests of the steps (canonical order), so that the
 // same reads are one plan.
 //
-// A step that read the world comes after those that had read it, or whose answer the plan
-// compares, when its call was made, though it takes no result of theirs: the function can
-// have made the call for what they returned, as it fetches a URL that has the version in it
-// that it read, or looks up a remote for one commit only. A plan that has another answer
-// there needn't ask the remote. So does a step that can come out in another way where it is
-// made again (canFail), whatever it read here: a call of a function can be answered by any
-// plan that the function has, and another plan of it can ask a remote.
+// A step that can read the world where it is made again (asks) comes after those that had
+// read it, or whose answer the plan compares, when its call was made, though it takes no
+// result of theirs: the function can have made the call for what they returned, as it
+// fetches a URL that has the version in it that it read, or looks up a remote for one commit
+// only. A plan that has another answer there needn't ask the remote. That the step read
+// nothing of the world here says nothing of the next time: a call of a function can be
+// answered by any plan that the function has, and another plan of it can ask a remote, as a
+// checkout can have one that this one doesn't.
 //
-// And so does a step that changes what the client is served, whatever it read: it loads what
-// it serves. Every step whose call had not returned when that one was made comes after it,
-// since a call of what it served says nothing of it.
+// Every step whose call had not returned when one was made that changes what the client is
+// served comes after that one, since a call of what it served says nothing of it.
 //
 // depth is that of each step, by its place in the collector. Of two steps of one depth
-// that read the world or can fail, neither call was made after the other had returned, so a
-// plan can make them at once (ReadStep.WithPrevious).
+// that ask, neither call was made after the other had returned, so a plan can make them at
+// once (ReadStep.WithPrevious).
 func (rc *ReadCollector) orderLocked(needed []bool) (order, depth []int) {
 	// Each step's digest and depth are found after those of the steps that it comes
 	// after: one that serves comes before what returned after it was made, and any other
@@ -2210,7 +2215,7 @@ func (rc *ReadCollector) orderLocked(needed []bool) (order, depth []int) {
 			h = h.WithString(canonical[at])
 			after(i, int(at))
 		}
-		if recorded.world || recorded.canFail || recorded.effect {
+		if recorded.asks {
 			for _, at := range order[:n] {
 				before := rc.steps[at]
 				if (before.world || before.canFail || before.step.Frontier) && before.ended < recorded.began {

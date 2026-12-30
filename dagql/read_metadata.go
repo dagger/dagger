@@ -145,6 +145,15 @@ func (m ReadMetadata) readsCovered(compared bool) bool {
 		m.Repeatable && compared
 }
 
+// readsWorldAgain is whether a call of the field can read the world where a plan makes it
+// again, whatever the call that the plan is of read, so that the plan makes it as a client
+// of its own (planReplay.step). It is for a step that is Repeatable, but for a handle that
+// is only derived from what the commit changes (takes): that one reads nothing. A hook
+// reads what it does (PlannedReads) whether or not the plan compares the call.
+func (m ReadMetadata) readsWorldAgain(compared, takes bool) bool {
+	return m.PlannedReads || m.Repeatable && (compared || !takes)
+}
+
 // readAnswer is what a plan compares of a result that the field returned, if the field
 // says that it isn't the whole of it (ReadAnswer).
 func (m ReadMetadata) readAnswer(res AnyResult) (string, bool) {

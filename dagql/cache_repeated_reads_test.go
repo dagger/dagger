@@ -236,6 +236,14 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 			}
 			return w.selectInt(ctx, self, "versionIfNamed")
 		}),
+		// reads the tag of a commit only if a file of it says so
+		functionOf("tagIfNamed", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			n, err := w.readInt(ctx, self, "a")
+			if err != nil || n != 1 {
+				return n, err
+			}
+			return w.selectInt(ctx, self, "tagged")
+		}),
 		// lists its commit, and then reads the head
 		functionOf("listingVersion", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			n, err := list(ctx, self)
@@ -385,6 +393,15 @@ func (w *remoteWorld) installReads() {
 			w.listings.Add(1)
 			return NewInt(w.file(self.Self().Value, "a")), nil
 		}).DoNotCache("it is listed each time").World(WorldInherited),
+		// the head of the remote that a commit has, or 0 for one that has none, for which
+		// nothing outside is asked
+		NodeFunc("tagged", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{ Tag string }) (Int, error) {
+			if w.file(self.Self().Value, "origin") != 1 {
+				return 0, nil
+			}
+			MarkExternalRead(ctx)
+			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
+		}).WithInput(PerSessionInput).World(WorldInherited).Repeatable(),
 		// what the owner of the receiver has, which its key says nothing of
 		NodeFunc("status", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
 			return readRemote(ctx, &w.statuses, &w.replayStatuses, func() int { return int(w.status.Load()) })
@@ -904,6 +921,27 @@ func TestAFunctionThatWouldNotBeCalledAsksNoRemote(t *testing.T) {
 	require.Equal(t, 0, other%1000)
 	require.Zero(t, w.replayHeads.Load())
 	require.Zero(t, w.clientsOpened.Load())
+}
+
+// Nor does a read that asked none there because that commit has no remote.
+func TestAReadThatWouldNotBeMadeAsksNoRemote(t *testing.T) {
+	t.Parallel()
+	w := newRemoteWorld(t)
+	w.head.Store(3)
+	w.set(1, map[string]int{"a": 1})
+	w.set(2, map[string]int{"a": 2, "origin": 1})
+	w.set(3, map[string]int{"a": 1, "origin": 1})
+
+	first, _ := w.valueIn(w.session("a", false), 1, "tagIfNamed", "t")
+	require.Equal(t, 1000, first)
+	other, _ := w.valueIn(w.session("b", false), 2, "tagIfNamed", "t")
+	require.Equal(t, 2002, other)
+	require.Zero(t, w.replayHeads.Load())
+	require.Zero(t, w.clientsOpened.Load())
+
+	asked, _ := w.valueIn(w.session("c", false), 3, "tagIfNamed", "t")
+	require.Equal(t, 3003, asked)
+	require.EqualValues(t, 1, w.replayHeads.Load())
 }
 
 // A function that does something with its commit that no plan makes again is answered in
