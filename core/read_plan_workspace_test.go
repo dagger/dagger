@@ -285,7 +285,7 @@ func TestAReturnedObjectIsNamedAlikeThroughModulesOfOneImplementation(t *testing
 				f := newModuleOwnershipTest(t)
 				f.runtime.newResult = returns
 				ctx := f.session(session)
-				mod := f.module(ctx, "example", moduleOwnershipModuleOpts{explicitConstructor: true, sourceAlone: true})
+				mod := f.module(ctx, "example", moduleOwnershipModuleOpts{explicitConstructor: true})
 				f.install(ctx, f.dag, mod)
 				var obj dagql.ObjectResult[*ModuleObject]
 				require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &obj, dagql.Selector{Field: "example"}))

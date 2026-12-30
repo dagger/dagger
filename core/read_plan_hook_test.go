@@ -229,8 +229,14 @@ func (s *readStateServer) CurrentServedDeps(ctx context.Context) (*SchemaBuilder
 	return s.inner.CurrentServedDeps(ctx)
 }
 
+func (s *readStateServer) CurrentWorkspace(ctx context.Context) (*Workspace, error) {
+	s.ask(ctx)
+	return nil, ErrNoCurrentWorkspace
+}
+
 // The engine asks which module a call runs in, and which function call made
-// it, to report the call and to note its result. Neither is a read of the
+// it, to report the call and to note its result, and which workspace declares
+// clients for a module on a host, to key the call by them. None is a read of the
 // commit by the function that is collecting what it reads, so it asks under no
 // read state: otherwise a replay of any nested module function would fail
 // every plan, since it runs under the plan's marks.
@@ -264,6 +270,13 @@ func TestTheEnginesBookkeepingOfACallIsNoReadOfTheCommit(t *testing.T) {
 	})
 	run("the analytics of a call", func() {
 		fn.recordCall(ContextWithQuery(ctx, f.root))
+	})
+	run("the key of a call of a module on a host", func() {
+		src := localGitClientsSource("/repo", "modules/example")
+		src.Local.GitClients = &LocalGitClients{}
+		local := &Module{Source: dagql.NonNull(newTypeDefDetachedResult(t, f.dag, "bookkeeping-source", src))}
+		req := &dagql.CallRequest{ResultCall: &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "example"}}
+		require.NoError(t, setDeclaredClientsInputs(ContextWithQuery(ctx, f.root), local, req))
 	})
 	require.Zero(t, srv.underReadState.Load(), "an accessor was asked under the function's read state")
 }

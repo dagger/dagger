@@ -926,9 +926,10 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 // setDeclaredClientsInputs puts the clients declared for mod into the cache
 // identity of req, a call whose work runs mod's code.
 func setDeclaredClientsInputs(ctx context.Context, mod *Module, req *dagql.CallRequest) error {
-	// The declarations decide what mod's code may serve, whichever call runs it,
-	// and are no read of the run that makes the call.
-	ctx = dagql.WithoutWorldReads(ctx)
+	// The declarations decide what mod's code may serve, whichever call runs it. The
+	// call's key says what they are, and whoever makes the call again reads them again
+	// for it, so they are no read of the run that makes the call.
+	ctx = dagql.WithoutReadState(ctx)
 	clientsDigest, err := declaredClientsDigest(ctx, mod)
 	if err != nil {
 		return err

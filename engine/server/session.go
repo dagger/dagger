@@ -3884,9 +3884,8 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 	// workspace and the binding only changes which lock they return. A plan
 	// checks it with a step of its own (dagql.ReadStepWorkspaceLock), whose
 	// answer is the identity of the lock the commit gives
-	// (core.Workspace.LockIdentity). That identity is also what refuses a host's
-	// workspace, whose lock is a file on the client's disk that changes between
-	// calls whatever the commit is: the function that read it has no record.
+	// (core.Workspace.LockIdentity), or of the lock the session holds for a host's
+	// workspace.
 	dagql.MarkWorkspaceLockRead(ctx)
 	if !requireWritable {
 		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)

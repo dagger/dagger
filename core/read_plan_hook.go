@@ -38,7 +38,8 @@ import (
 //     results, which a record is keyed by as any call is.
 //   - The server and the context make the calls of a plan again as the
 //     function makes them, from the module as it is at the commit
-//     (ActiveModuleCall).
+//     (ActiveModuleCall), and those that read the world again, by a client that
+//     is what the function's own would be (Server.OpenReplayClient).
 type moduleReadHook struct {
 	fn *ModuleFunction
 }
@@ -51,23 +52,21 @@ func newModuleReadHook(fn *ModuleFunction) dagql.ReadPlanHook {
 }
 
 // Prepare says what fixes a call of the function that is about to run, or
-// nil for a call that can leave no record: one whose inputs a plan cannot
-// take, and one of a module that carries no revision, called by a client whose
-// workspace is not identified by its content: no commit of a Git tree is read,
-// and a local checkout keeps the exact keys of its calls. dagql asks no hook
-// for a call keyed to its session, as one of a function with a cache policy of
-// "session" or "never" is. A call with no receiver, the constructor of a
-// module, has no slot: the module it runs in is the commit, which a plan makes
-// its calls under (ActiveModuleCall).
+// nil for a call that can leave no record, one whose inputs a plan cannot
+// take. A call of a module that carries no revision, made by a client whose
+// workspace is not identified by its content, reads no commit of a Git tree, so
+// its exact key answers it at every one, unless it read the world
+// (ReadPlanCall.OnlyWorld). dagql asks no hook for a call keyed to its session, as
+// one of a function with a cache policy of "session" or "never" is. A call with
+// no receiver, the constructor of a module, has no slot: the module it runs in is
+// the commit, which a plan makes its calls under (ActiveModuleCall).
 func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*dagql.ReadPlanCall, error) {
 	fn := h.fn
 	mod := fn.mod
 	if mod.Self() == nil || fn.metadata == nil {
 		return nil, nil
 	}
-	if !mod.Self().GetSource().CarriesRevision() && !clientWorkspaceHasContentIdentity(ctx) {
-		return nil, nil
-	}
+	onlyWorld := !mod.Self().GetSource().CarriesRevision() && !clientWorkspaceHasContentIdentity(ctx)
 	srv := dagql.CurrentDagqlServer(ctx)
 	static, err := mod.Self().StaticImplementationDigest(ctx)
 	if err != nil {
@@ -154,6 +153,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 	call := &dagql.ReadPlanCall{
 		BaseSelfDigest: digest.Digest(base.DigestAndClose()),
 		NonRevInputs:   inputs,
+		OnlyWorld:      onlyWorld,
 		// The schema is built when a plan is made again, and from the modules
 		// the replay serves at that step, which start as the module's own
 		// dependencies (ActiveModuleCall).
@@ -171,6 +171,7 @@ func (h *moduleReadHook) Prepare(ctx context.Context, req *dagql.CallRequest) (*
 			return server, nil
 		},
 		Context: ReplayContext(mod, deps),
+		Client:  replayClient(mod),
 		// The lock of the client's workspace is the commit's where the
 		// workspace is a Git ref's, which a function's lookups that the lock
 		// pins read.
@@ -223,6 +224,33 @@ func (h *moduleReadHook) servedDeps(ctx context.Context) (*SchemaBuilder, error)
 		deps = deps.Append(NewUserMod(mod))
 	}
 	return deps.ClientOwned(), nil
+}
+
+// replayClient opens the client that a plan of a function of mod makes the reads of
+// the world again by (dagql.ReadPlanCall.Client). Its calls are those of the plan
+// they are made for, which serves them what it does the others (ActiveModuleCall).
+func replayClient(mod dagql.ObjectResult[*Module]) func(context.Context) (func(context.Context) (context.Context, error), func() error, error) {
+	return func(ctx context.Context) (func(context.Context) (context.Context, error), func() error, error) {
+		query, err := CurrentQuery(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		as, done, err := query.OpenReplayClient(ctx, mod)
+		if err != nil {
+			return nil, nil, err
+		}
+		return func(ctx context.Context) (context.Context, error) {
+			active, ok := ActiveModuleCallFromContext(ctx)
+			if !ok {
+				return nil, errors.New("the client of a plan makes a call outside of one")
+			}
+			req, err := as(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return WithActiveModuleCall(req, active), nil
+		}, done, nil
+	}
 }
 
 // passObjectThrough declares the result of a method that returns an object of
@@ -280,8 +308,8 @@ func clientWorkspaceHasContentIdentity(ctx context.Context) bool {
 }
 
 // clientWorkspaceLockIdentity identifies the lock that applies to the lookups of
-// the client of ctx (Workspace.LockIdentity). It reads without taking the read
-// for the function that asks.
+// the client of ctx (Workspace.LockIdentity, hostWorkspaceLockIdentity). It reads
+// without taking the read for the function that asks.
 func clientWorkspaceLockIdentity(ctx context.Context) (string, error) {
 	ctx = dagql.WithoutReadState(ctx)
 	query, err := CurrentQuery(ctx)
@@ -295,7 +323,29 @@ func clientWorkspaceLockIdentity(ctx context.Context) (string, error) {
 	case err != nil:
 		return "", err
 	}
+	if ws != nil && ws.HostPath() != "" {
+		return hostWorkspaceLockIdentity(ctx, query)
+	}
 	return ws.LockIdentity(ctx)
+}
+
+// hostWorkspaceLockIdentity identifies the lock of a workspace on a client's disk
+// by all that it pins now: what its file said when the session read it, and what
+// the lookups of the session have pinned since, which the file says once the session
+// has ended. A lock that pins nothing yet is no missing lock: a lookup writes to it.
+func hostWorkspaceLockIdentity(ctx context.Context, query *Query) (string, error) {
+	lock, ok, err := query.CurrentWorkspaceLock(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return workspaceLockNone, nil
+	}
+	pins, err := lock.Digest()
+	if err != nil {
+		return "", err
+	}
+	return hashutil.HashStrings("workspace-lock", "host", pins).String(), nil
 }
 
 // isEncodedCallID is whether a string is the encoded ID of a result, and

@@ -106,6 +106,10 @@ func (*mockServer) WithHostlessClient(context.Context, func(context.Context) err
 	panic("unexpected WithHostlessClient")
 }
 
+func (*mockServer) OpenReplayClient(context.Context, dagql.ObjectResult[*Module]) (func(context.Context) (context.Context, error), func() error, error) {
+	panic("unexpected OpenReplayClient")
+}
+
 func (*mockServer) SharedCloudArtifactClient(context.Context, string) (*engineclient.Client, error) {
 	panic("unexpected SharedCloudArtifactClient")
 }

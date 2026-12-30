@@ -345,12 +345,12 @@ func (ws *Workspace) GitSparseTree() (*GitSparseTree, bool) {
 // to read when it has no lock path, or is not a Git ref's: its lookups are live.
 // The lock of a Git ref's workspace is the file its commit holds (see
 // GitSparseTree.LockIdentity), and it fails where the lists can't say which.
-// It fails for a host's workspace, whose lock is a file on the client's disk
-// that no commit decides.
+// It fails for a host's workspace, whose lock the session holds
+// (hostWorkspaceLockIdentity).
 func (ws *Workspace) LockIdentity(ctx context.Context) (string, error) {
 	switch {
 	case ws != nil && ws.HostPath() != "":
-		return "", errors.New("the lock is a file of the client's host")
+		return "", errors.New("the lock of a host's workspace is the session's to tell")
 	case ws == nil || ws.LockFile == "":
 		return workspaceLockNone, nil
 	}
