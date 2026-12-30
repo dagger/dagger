@@ -10,6 +10,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/util/hashutil"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -224,16 +225,57 @@ func (s *directorySchema) changesetMergeForWorkspaceCommit(ctx context.Context, 
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
 }
 
-func (s *workspaceSchema) workspaceGitDirectory(ctx context.Context, parent dagql.ObjectResult[*core.WorkspaceGit], _ struct{}) (inst dagql.ObjectResult[*core.Directory], err error) {
+type workspaceGitDirectoryArgs struct {
+	// Tags is the listing that the directory's tags are chosen from.
+	Tags dagql.Optional[core.JSONValueID] `internal:"true"`
+}
+
+// workspaceGitDirectoryCacheKey has the call take the tags that the repository
+// lists now, and names the directory by its checkout, as captureGitTreeTags does
+// for the checkout itself.
+func (s *workspaceSchema) workspaceGitDirectoryCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.WorkspaceGit], args workspaceGitDirectoryArgs, req *dagql.CallRequest) error {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return err
+	}
+	head, err := workspaceGitCheckoutRef(ctx, srv, parent)
+	if err != nil {
+		return err
+	}
+	checkout, err := gitTreeTagsInput(ctx, req, gitTreeOfRef(head, 0, true), args.Tags)
+	if err != nil {
+		return err
+	}
+	if checkout != "" {
+		withManifestDigest(req, hashutil.HashStrings("directory", checkout.String(), ".git"))
+	}
+	return nil
+}
+
+func (s *workspaceSchema) workspaceGitDirectory(ctx context.Context, parent dagql.ObjectResult[*core.WorkspaceGit], args workspaceGitDirectoryArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
 	}
-	err = srv.Select(ctx, parent, &inst,
-		dagql.Selector{Field: "__checkout"},
+	head, err := workspaceGitCheckoutRef(ctx, srv, parent)
+	if err != nil {
+		return inst, err
+	}
+	_, tags, err := loadGitTags(ctx, srv, head.Self().Repo, true, args.Tags)
+	if err != nil {
+		return inst, err
+	}
+	return selectTaggedCheckout(ctx, srv, head, tags,
 		dagql.Selector{Field: "directory", Args: []dagql.NamedInput{{Name: "path", Value: dagql.NewString(".git")}}},
 	)
-	return inst, err
+}
+
+// workspaceGitCheckoutRef is the ref that a checkout of the workspace is of.
+func workspaceGitCheckoutRef(ctx context.Context, srv *dagql.Server, parent dagql.ObjectResult[*core.WorkspaceGit]) (head dagql.ObjectResult[*core.GitRef], _ error) {
+	if err := srv.Select(ctx, parent, &head, dagql.Selector{Field: "head"}); err != nil {
+		return head, fmt.Errorf("workspace Git checkout requires a HEAD commit: %w", err)
+	}
+	return head, nil
 }
 
 func (s *workspaceSchema) workspaceGitFullCheckout(ctx context.Context, parent dagql.ObjectResult[*core.WorkspaceGit], _ struct{}) (inst dagql.ObjectResult[*core.Directory], err error) {
@@ -241,9 +283,9 @@ func (s *workspaceSchema) workspaceGitFullCheckout(ctx context.Context, parent d
 	if err != nil {
 		return inst, err
 	}
-	var head dagql.ObjectResult[*core.GitRef]
-	if err := srv.Select(ctx, parent, &head, dagql.Selector{Field: "head"}); err != nil {
-		return inst, fmt.Errorf("workspace Git checkout requires a HEAD commit: %w", err)
+	head, err := workspaceGitCheckoutRef(ctx, srv, parent)
+	if err != nil {
+		return inst, err
 	}
 	// Cache the retained full checkout on the resolved GitRef, not on workspace
 	// state: public trees and workspaces with pending edits share its snapshot.
@@ -253,6 +295,7 @@ func (s *workspaceSchema) workspaceGitFullCheckout(ctx context.Context, parent d
 
 // workspaceGitCheckout materializes HEAD once, with full history and Git
 // metadata regardless of the public repository's shallow/discard-Git defaults.
+// It has no tags: what is stored of it takes core.GitStorageCheckout.
 func workspaceGitCheckout(ctx context.Context, srv *dagql.Server, ws dagql.ObjectResult[*core.Workspace]) (inst dagql.ObjectResult[*core.Directory], err error) {
 	err = srv.Select(ctx, ws, &inst,
 		dagql.Selector{Field: "git"},

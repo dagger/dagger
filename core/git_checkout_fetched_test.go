@@ -182,7 +182,7 @@ func TestGitCheckoutFetchedPackNotAfterNamedRetry(t *testing.T) {
 		return cmd.Run()
 	}))
 	refs := []*RemoteGitRef{{Ref: &gitutil.Ref{Name: "refs/heads/main", SHA: pinned}}}
-	retried, err := repo.fetchObjects(ctx, git, 2, false, refs)
+	retried, err := repo.fetchObjects(ctx, git, 2, refs)
 	require.NoError(t, err)
 	require.True(t, retried)
 
@@ -201,7 +201,7 @@ func TestGitCheckoutFetchedPackNotAfterNamedRetry(t *testing.T) {
 	fetchedDir, _ := checkout(nil)
 	require.NotEqual(t, gitTestObjects(t, fetchedDir), gitTestObjects(t, packed))
 
-	fetched, err := gitMirrorFetchedForCheckout(mirror, true, 2, false, refs, retried)
+	fetched, err := gitMirrorFetchedForCheckout(mirror, true, 2, refs, retried)
 	require.NoError(t, err)
 	require.Nil(t, fetched)
 	_, method := checkout(fetched)

@@ -57,15 +57,7 @@ func newGitRevisionFixture(t *testing.T, remote *gitutil.Remote, walked string, 
 	u, err := gitutil.ParseURL("https://unreachable.invalid/repository.git")
 	require.NoError(t, err)
 	if remote != nil {
-		clientMetadata, err := engine.ClientMetadataFromContext(ctx)
-		require.NoError(t, err)
-		_, err = cache.GetOrInitArbitrary(ctx, clientMetadata.SessionID,
-			hashutil.HashStrings(clientMetadata.SessionID, u.Remote()).String(),
-			func(context.Context) (any, error) {
-				payload, err := json.Marshal(remote)
-				return string(payload), err
-			})
-		require.NoError(t, err)
+		cacheGitRemoteListing(t, ctx, cache, u, remote)
 	}
 	f.repo = &core.GitRepository{
 		Backend: &core.RemoteGitRepository{URL: u},
@@ -153,6 +145,21 @@ func TestAPlanKeepsNoCredentialOfAGitRemote(t *testing.T) {
 			require.Equal(t, tc.unrecorded, evidence.ReadUnrecorded, evidence.ReadUnrecordedCall)
 		})
 	}
+}
+
+// cacheGitRemoteListing has the remote at u list what listing says, for ctx's
+// session.
+func cacheGitRemoteListing(t *testing.T, ctx context.Context, cache *dagql.Cache, u *gitutil.GitURL, listing *gitutil.Remote) {
+	t.Helper()
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	require.NoError(t, err)
+	_, err = cache.GetOrInitArbitrary(ctx, clientMetadata.SessionID,
+		hashutil.HashStrings(clientMetadata.SessionID, u.Remote()).String(),
+		func(context.Context) (any, error) {
+			payload, err := json.Marshal(listing)
+			return string(payload), err
+		})
+	require.NoError(t, err)
 }
 
 func (f *gitRevisionFixture) ref(ctx context.Context, name string, extra ...dagql.NamedInput) (dagql.ObjectResult[*core.GitRef], error) {

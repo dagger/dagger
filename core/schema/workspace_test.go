@@ -31,11 +31,33 @@ import (
 // snapshot panics through the deliberately unimplemented embedded interface.
 type workspaceExportTestSnapshot struct{ bkcache.ImmutableRef }
 
+// workspaceCheckoutSnapshot is what one materialization of workspaceCheckoutBackend
+// made. A tree that shares it opens it by its ID.
+type workspaceCheckoutSnapshot struct {
+	bkcache.ImmutableRef
+	id string
+}
+
+func (s *workspaceCheckoutSnapshot) SnapshotID() string            { return s.id }
+func (s *workspaceCheckoutSnapshot) Release(context.Context) error { return nil }
+
+type workspaceCheckoutServer struct{ *currentTypeDefsTestServer }
+
+func (workspaceCheckoutServer) SnapshotManager() bkcache.SnapshotManager {
+	return workspaceCheckoutSnapshots{}
+}
+
+type workspaceCheckoutSnapshots struct{ bkcache.SnapshotManager }
+
+func (workspaceCheckoutSnapshots) GetBySnapshotID(_ context.Context, id string, _ ...bkcache.RefOption) (bkcache.ImmutableRef, error) {
+	return &workspaceCheckoutSnapshot{id: id}, nil
+}
+
 type workspaceCheckoutRequest struct {
-	discard     bool
-	depth       int
-	includeTags bool
-	remotes     []core.GitRemote
+	discard bool
+	depth   int
+	ownTag  bool
+	remotes []core.GitRemote
 }
 
 type workspaceCheckoutBackend struct {
@@ -45,9 +67,10 @@ type workspaceCheckoutBackend struct {
 	allowCheckout <-chan struct{}
 }
 
-func (b *workspaceCheckoutBackend) Tree(ctx context.Context, _ *dagql.Server, discard bool, depth int, includeTags bool, remotes []core.GitRemote, _ *string) (*core.Directory, error) {
+func (b *workspaceCheckoutBackend) Tree(ctx context.Context, _ *dagql.Server, discard bool, depth int, ownTag bool, remotes []core.GitRemote, _ *string) (*core.Directory, error) {
 	b.mu.Lock()
-	b.requests = append(b.requests, workspaceCheckoutRequest{discard, depth, includeTags, remotes})
+	b.requests = append(b.requests, workspaceCheckoutRequest{discard, depth, ownTag, remotes})
+	id := fmt.Sprintf("checkout-%d", len(b.requests))
 	b.mu.Unlock()
 	if b.allowCheckout != nil {
 		select {
@@ -64,7 +87,7 @@ func (b *workspaceCheckoutBackend) Tree(ctx context.Context, _ *dagql.Server, di
 	// completed producer requires.
 	dir := &core.Directory{Dir: new(core.LazyAccessor[string, *core.Directory]), Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory])}
 	dir.Dir.SetValue("/")
-	dir.Snapshot.SetValue(&workspaceExportTestSnapshot{})
+	dir.Snapshot.SetValue(&workspaceCheckoutSnapshot{id: id})
 	return dir, nil
 }
 
@@ -87,18 +110,22 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 	require.NoError(t, err)
 	ctx = dagql.ContextWithCache(ctx, cache)
 	// Main's shallow tree path reads the platform from the current query.
-	query := core.NewRoot(&currentTypeDefsTestServer{platform: core.Platform{OS: "linux", Architecture: "arm64"}})
+	server := workspaceCheckoutServer{&currentTypeDefsTestServer{platform: core.Platform{OS: "linux", Architecture: "arm64"}}}
+	query := core.NewRoot(server)
 	ctx = core.ContextWithQuery(ctx, query)
 	srv, err := dagql.NewServer(ctx, query)
 	require.NoError(t, err)
+	server.dag = srv
 	srv.InstallObject(dagql.NewClass[*core.Directory](srv))
 	srv.InstallObject(dagql.NewClass[*core.GitRepository](srv))
 	srv.InstallObject(dagql.NewClass[*core.Workspace](srv))
 	git := &gitSchema{}
 	wsSchema := &workspaceSchema{}
+	installGitTagSnapshot(srv)
 	dagql.Fields[*core.GitRef]{
 		dagql.NodeFuncWithDynamicInputs("tree", git.tree, git.treeCacheKey),
-		dagql.NodeFunc("__fullCheckout", git.fullCheckout),
+		dagql.NodeFuncWithDynamicInputs("__fullCheckout", git.fullCheckout, git.fullCheckoutCacheKey),
+		dagql.NodeFuncWithDynamicInputs("__taggedCheckout", git.taggedCheckout, git.taggedCheckoutCacheKey),
 	}.Install(srv)
 	dagql.Fields[*core.WorkspaceGit]{
 		dagql.NodeFunc("head", wsSchema.workspaceGitHead),
@@ -107,8 +134,16 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 	backend := &workspaceCheckoutBackend{}
 	remotes := []core.GitRemote{{Name: "upstream", URL: "https://example.com/upstream.git"}}
 	sha := strings.Repeat("a", 40)
+	url, err := gitutil.ParseURL("https://unreachable.invalid/repository.git")
+	require.NoError(t, err)
+	cacheGitRemoteListing(t, ctx, cache, url, &gitutil.Remote{})
 	ref := objectResult(t, srv, "checkout-ref", &core.GitRef{
-		Repo:    objectResult(t, srv, "checkout-repo", &core.GitRepository{DiscardGitDir: discard, Remotes: remotes}),
+		Repo: objectResult(t, srv, "checkout-repo", &core.GitRepository{
+			Backend:       &core.RemoteGitRepository{URL: url},
+			URL:           dagql.NonNull(dagql.String(url.Remote())),
+			DiscardGitDir: discard,
+			Remotes:       remotes,
+		}),
 		Backend: backend,
 		Ref:     &gitutil.Ref{Name: sha, SHA: sha},
 	})
@@ -128,11 +163,17 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 	var tree dagql.ObjectResult[*core.Directory]
 	checkouts := make([]dagql.ObjectResult[*core.Directory], len(workspaces))
 	selectTree := func(ctx context.Context) error {
-		return srv.Select(ctx, ref, &tree, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{
+		if err := srv.Select(ctx, ref, &tree, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{
 			{Name: "depth", Value: dagql.NewInt(0)},
 			{Name: "discardGitDir", Value: dagql.NewBoolean(false)},
 			{Name: "includeTags", Value: dagql.NewBoolean(false)},
-		}})
+		}}); err != nil || discard {
+			return err
+		}
+		if tree.Self().Lazy.IsEvaluated() {
+			return errors.New("a tree is checked out when it is read")
+		}
+		return cache.Evaluate(ctx, tree)
 	}
 	selectWorkspace := func(ctx context.Context, i int) error {
 		return srv.Select(ctx, workspaces[i], &checkouts[i], dagql.Selector{Field: "__checkout"})
@@ -198,7 +239,7 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 	retained, discarded := 0, 0
 	for _, req := range backend.requests {
 		require.Zero(t, req.depth)
-		require.False(t, req.includeTags)
+		require.False(t, req.ownTag)
 		require.Equal(t, remotes, req.remotes)
 		if req.discard {
 			discarded++
@@ -215,7 +256,11 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 		require.NotSame(t, tree.Self(), checkouts[0].Self())
 	} else {
 		require.Zero(t, discarded)
-		require.Same(t, tree.Self(), checkouts[0].Self())
+		public, ok := tree.Self().Snapshot.Peek()
+		require.True(t, ok)
+		full, ok := checkouts[0].Self().Snapshot.Peek()
+		require.True(t, ok)
+		require.Equal(t, full.SnapshotID(), public.SnapshotID(), "a full tree without tags is the workspace's checkout")
 	}
 	// A default source tree is still shallow, not the full checkout.
 	var shallow dagql.ObjectResult[*core.Directory]
@@ -251,8 +296,7 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 	}}))
 	require.Same(t, shallow.Self(), explicitShallow.Self(), "explicit defaults share the materialization")
 	require.NotSame(t, tree.Self(), tagged.Self())
-	require.NoError(t, cache.Evaluate(ctx, tagged))
-	require.True(t, backend.requests[len(backend.requests)-1].includeTags)
+	require.False(t, tagged.Self().Lazy.(*core.DirectoryGitTreeLazy).IsEvaluated(), "tags are added when the tree is read")
 	// Without .git, depth and tags shape nothing in the tree.
 	var discarded1, discarded2 dagql.ObjectResult[*core.Directory]
 	require.NoError(t, srv.Select(ctx, ref, &discarded1, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{

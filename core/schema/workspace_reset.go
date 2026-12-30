@@ -48,12 +48,12 @@ func (s *workspaceSchema) withReset(ctx context.Context, parent dagql.ObjectResu
 	// Start with the frozen workspace's reachable objects, then materialize
 	// the target's reachable history. This validates the target locally and
 	// prevents a later reset from recovering orphaned descendant commits.
-	base, err := workspaceGitCheckout(ctx, srv, frozen)
-	if err != nil {
-		return inst, err
-	}
 	var head dagql.ObjectResult[*core.GitRef]
 	if err := srv.Select(ctx, frozen, &head, dagql.Selector{Field: "git"}, dagql.Selector{Field: "head"}); err != nil {
+		return inst, err
+	}
+	base, err := core.GitStorageCheckout(ctx, srv, head)
+	if err != nil {
 		return inst, err
 	}
 	sha, err := resolveWorkspaceResetTarget(ctx, srv, base, head.Self().Repo, args.Commit)

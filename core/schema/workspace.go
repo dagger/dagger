@@ -672,10 +672,10 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("head", s.workspaceGitHead).PassthroughHandle().
 			Doc("The checked-out HEAD of this workspace."),
 		dagql.NodeFunc("__checkout", s.workspaceGitFullCheckout).
-			WithInput(core.GitCheckoutTimesInput).
+			WithInput(core.GitCheckoutTimesInput, core.GitCheckoutTagsInput).
 			IsPersistable().
-			Doc("(Internal-only) Materialize a clean full-history checkout with Git metadata retained."),
-		dagql.NodeFunc("directory", s.workspaceGitDirectory).
+			Doc("(Internal-only) Materialize a clean full-history checkout with Git metadata retained, without tags."),
+		dagql.NodeFuncWithDynamicInputs("directory", s.workspaceGitDirectory, s.workspaceGitDirectoryCacheKey).
 			IsPersistable().
 			Doc("Return a self-contained Git metadata directory for this workspace's HEAD, including its full reachable history and an index matching HEAD.",
 				"Mount this directory at .git alongside workspace.directory(\"/\") to create a usable checkout. Pending workspace edits remain uncommitted; the original checkout's staging state is not preserved.",
@@ -4847,6 +4847,7 @@ func (s *workspaceSchema) liveCheckoutRepository(
 	return core.NewLiveGitRepository(&core.LiveGitCheckout{
 		Git:       workspaceGit,
 		SessionID: owner.SessionID,
+		Owner:     core.HostGitCheckoutOwner(owner),
 		ClientID:  owner.ClientID,
 		Epoch:     epoch,
 		State:     state,

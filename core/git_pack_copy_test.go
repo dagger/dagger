@@ -17,23 +17,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// gitPackTestMirror is a warm, complete mirror of a source with followable
-// and unfollowable tags of every kind, as the engine leaves it after
-// fetching a ref and its tags.
+// gitPackTestMirror is a warm, complete mirror of a source, with tags that point
+// into the history of a checkout of base.
 func gitPackTestMirror(t *testing.T) (source, mirror string, git *gitutil.GitCLI, base, next string) {
 	t.Helper()
 	source, base, next = gitMirrorTestSource(t)
-	gitBundleTestRun(t, source, "tag", "-a", "v-base", "-m", "annotated base", base)
-	gitBundleTestRun(t, source, "tag", "-a", "v-tree", "-m", "annotated tree", base+"^{tree}")
-	gitBundleTestRun(t, source, "tag", "-a", "v-next", "-m", "annotated next", next)
-	gitBundleTestRun(t, source, "tag", "l-next", next)
-	orphan := gitBundleTestRun(t, source, "commit-tree", base+"^{tree}", "-m", "orphan")
-	gitBundleTestRun(t, source, "tag", "-a", "v-orphan", "-m", "unrelated", orphan)
 	repo, git, mirror := gitMirrorTestRepo(t, source)
 	refs, err := gitRefsToFetch(t.Context(), git, 0, []*RemoteGitRef{{Ref: &gitutil.Ref{SHA: next}}})
 	require.NoError(t, err)
-	_, err = repo.fetchObjects(t.Context(), git, 0, true, refs)
+	_, err = repo.fetchObjects(t.Context(), git, 0, refs)
 	require.NoError(t, err)
+	gitBundleTestRun(t, mirror, "tag", "l-base", base)
+	gitBundleTestRun(t, mirror, "tag", "-a", "v-base", "-m", "annotated base", base)
 	return source, mirror, git, base, next
 }
 
@@ -63,8 +58,7 @@ func gitPackTestCheckoutFrom(t *testing.T, mirror string, mirrorGit *gitutil.Git
 	return gitPackTestCheckout{dir: dir, git: gitutil.NewEngineGitCLI(gitutil.WithWorkTree(dir), gitutil.WithGitDir(gitDir)), method: method}
 }
 
-// state is everything about a checkout a caller can observe: refs (followed
-// tags included), HEAD, configuration, the exact object inventory, and a
+// state is everything about a checkout a caller can observe: refs, HEAD, configuration, the exact object inventory, and a
 // clean worktree. fsck must pass unless the checkout is known to be broken.
 func (c gitPackTestCheckout) state(t *testing.T) map[string]string {
 	t.Helper()
@@ -102,8 +96,8 @@ func gitPackTestPacks(t *testing.T, dir string) []string {
 	return packs
 }
 
-// The pack-objects copy must produce exactly the checkout the fetch does,
-// including the tags the fetch follows automatically.
+// The pack-objects copy must produce exactly the checkout the fetch does, and
+// neither takes a tag from the source.
 func TestGitCheckoutPackMatchesFetch(t *testing.T) {
 	_, mirror, mirrorGit, base, _ := gitPackTestMirror(t)
 	for _, name := range []string{"refs/heads/main", ""} {
@@ -114,14 +108,7 @@ func TestGitCheckoutPackMatchesFetch(t *testing.T) {
 			require.Equal(t, "pack", packed.method)
 			want := fetched.state(t)
 			require.Equal(t, want, packed.state(t))
-			// Tags into base's history (including one of its tree) follow;
-			// tags of later or unrelated history do not.
-			for _, tag := range []string{"base", "v-base", "v-tree"} {
-				require.Contains(t, want["refs"], "refs/tags/"+tag+" ")
-			}
-			for _, tag := range []string{"v-next", "l-next", "v-orphan"} {
-				require.NotContains(t, want["refs"], "refs/tags/"+tag+" ")
-			}
+			require.NotContains(t, want["refs"], "refs/tags/")
 			require.Equal(t, "false", want["shallow"])
 			require.NoFileExists(t, filepath.Join(packed.dir, ".git", "objects", "info", "alternates"))
 		})
@@ -148,32 +135,6 @@ func TestGitCheckoutPackFallsBackToFetch(t *testing.T) {
 		require.Empty(t, gitPackTestPacks(t, fetched.dir))
 		require.Empty(t, gitPackTestPacks(t, packed.dir))
 		require.Equal(t, fetched.state(t), packed.state(t))
-	})
-	t.Run("tag of a tag", func(t *testing.T) {
-		source, base, _ := gitMirrorTestSource(t)
-		gitBundleTestRun(t, source, "tag", "-a", "v-base", "-m", "annotated base", base)
-		gitBundleTestRun(t, source, "tag", "-a", "v-nested", "-m", "tag of a tag", "v-base")
-		repo, mirrorGit, mirror := gitMirrorTestRepo(t, source)
-		refs, err := gitRefsToFetch(t.Context(), mirrorGit, 0, []*RemoteGitRef{{Ref: &gitutil.Ref{SHA: base}}})
-		require.NoError(t, err)
-		_, err = repo.fetchObjects(t.Context(), mirrorGit, 0, true, refs)
-		require.NoError(t, err)
-		ref := &gitutil.Ref{SHA: base}
-		// The tags are checked before packing: the fallback must not follow
-		// a full-history pack it then throws away.
-		packs := 0
-		countPacks := gitutil.WithExec(func(_ context.Context, cmd *exec.Cmd) error {
-			if slices.Contains(cmd.Args, "pack-objects") {
-				packs++
-			}
-			return cmd.Run()
-		})
-		packed := gitPackTestCheckoutFrom(t, mirror, mirrorGit, ref, true, countPacks)
-		require.Equal(t, "fetch", packed.method)
-		require.Zero(t, packs, "pack-objects ran before the tag check refused the copy")
-		fetched := gitPackTestCheckoutFrom(t, mirror, mirrorGit, ref, false)
-		require.Equal(t, fetched.state(t), packed.state(t))
-		require.Contains(t, fetched.state(t)["refs"], "refs/tags/v-nested ")
 	})
 	t.Run("shallow mirror", func(t *testing.T) {
 		source, _, next := gitMirrorTestSource(t)

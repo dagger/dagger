@@ -650,12 +650,12 @@ func resolveGitConfigRemote(ctx context.Context, git *gitutil.GitCLI, remote Git
 	return remote, nil
 }
 
-func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
+func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, ownTag bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
 	stored, err := ref.repo.stored(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ref = &LocalGitRef{Ref: ref.Ref, repo: stored}
+	ref = &LocalGitRef{Ref: gitCheckoutRef(ref.Ref, ownTag), repo: stored}
 	if discardGitDir {
 		var finish func(path, detail string, skipped []string, err error)
 		ctx, finish = startGitSourceTree(ctx)
@@ -711,7 +711,7 @@ func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitD
 	if discardGitDir {
 		mountDepth = 1
 	}
-	err = ref.mount(ctx, mountDepth, includeTags, func(ctx context.Context, git *gitutil.GitCLI) error {
+	err = ref.mount(ctx, mountDepth, false, func(ctx context.Context, git *gitutil.GitCLI) error {
 		gitURL, err := git.URL(ctx)
 		if err != nil {
 			return fmt.Errorf("could not find git url: %w", err)

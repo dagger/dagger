@@ -228,7 +228,7 @@ var persistedDirectoryLazyVisitors = map[string]persistedLazyVisitor{
 		if err := w.child("commitResultID", &p.CommitResultID); err != nil {
 			return err
 		}
-		return nil
+		return w.child("tagsResultID", &p.TagsResultID)
 	}),
 
 	persistedDirectoryLazyKindGitTree:         persistedLazyStructVisitor(visitPersistedDirectoryGitTreeLazy),
@@ -925,5 +925,8 @@ func visitPersistedDirectoryGitTreeLazy(p *persistedDirectoryGitTreeLazy, w *per
 	if err := p.validate(); err != nil {
 		return err
 	}
-	return w.child("refResultID", &p.RefResultID)
+	if err := w.child("refResultID", &p.RefResultID); err != nil {
+		return err
+	}
+	return w.child("tagsResultID", &p.TagsResultID)
 }

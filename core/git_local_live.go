@@ -5,12 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/opencontainers/go-digest"
+	"google.golang.org/grpc/connectivity"
+
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	gitsession "github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/hashutil"
 )
 
 // LiveGitCheckout is a checkout on a client's host, as its client described it:
@@ -33,6 +39,10 @@ type LiveGitCheckout struct {
 	SessionID string
 	ClientID  string
 	Epoch     string
+	// Owner is whose checkout it is (HostGitCheckoutOwner). A later session has
+	// no record of the client, and reads the checkout through its own client if
+	// that is the same owner's.
+	Owner string
 	// State is the state of the checkout, at a commit.
 	State *gitsession.CheckoutMetadata
 }
@@ -96,6 +106,7 @@ type persistedLiveGitCheckout struct {
 	SessionID   string `json:"sessionID,omitempty"`
 	ClientID    string `json:"clientID"`
 	Epoch       string `json:"epoch,omitempty"`
+	Owner       string `json:"owner,omitempty"`
 	// State is an encoded CheckoutMetadata message, because the names of its
 	// refs need not be UTF-8. The repository's listing is made of it.
 	State []byte `json:"state"`
@@ -126,6 +137,7 @@ func (checkout *LiveGitCheckout) encodePersisted(enc *dagql.PersistEncodeContext
 		SessionID:   checkout.SessionID,
 		ClientID:    checkout.ClientID,
 		Epoch:       checkout.Epoch,
+		Owner:       checkout.Owner,
 		State:       state,
 	}
 	if listing != nil && listing.Head != nil {
@@ -149,6 +161,7 @@ func (persisted *persistedLiveGitCheckout) decode(ctx context.Context, dec *dagq
 		SessionID: persisted.SessionID,
 		ClientID:  persisted.ClientID,
 		Epoch:     persisted.Epoch,
+		Owner:     persisted.Owner,
 		State:     state,
 	}
 	if err := checkout.validate(); err != nil {
@@ -181,7 +194,7 @@ func (checkout *LiveGitCheckout) GitDir(ctx context.Context) (dir dagql.ObjectRe
 	if err != nil {
 		return dir, err
 	}
-	clientCtx, err := WorkspaceClientContext(ctx, ws)
+	clientCtx, err := checkout.clientContext(ctx)
 	if err != nil {
 		return dir, err
 	}
@@ -200,6 +213,109 @@ func (checkout *LiveGitCheckout) GitDir(ctx context.Context) (dir dagql.ObjectRe
 			ws.HostPath(), checkout.State.HeadSha, err)
 	}
 	return dir, err
+}
+
+// clientContext is ctx as the client that the checkout is read through: the one
+// that described it, or once that has gone, the one that asks, if it is on the
+// same host. No other host has the checkout at that path.
+func (checkout *LiveGitCheckout) clientContext(ctx context.Context) (context.Context, error) {
+	ws := checkout.Git.Self().Workspace.Self()
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	clientCtx, err := WorkspaceClientContext(ctx, ws)
+	if err != nil && !errors.Is(err, ErrClientRecordNotFound) {
+		return nil, err
+	}
+	if err == nil && checkout.clientConnected(ctx, query) {
+		return clientCtx, nil
+	}
+	reader, readerErr := query.NonModuleParentClientMetadata(ctx)
+	if readerErr != nil {
+		return nil, readerErr
+	}
+	if checkout.Owner != "" && HostGitCheckoutOwner(reader) == checkout.Owner {
+		return engine.ContextWithClientMetadata(ctx, reader), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the checkout at %s was read in a session that has ended, and this client is on another host: %w", ws.HostPath(), err)
+	}
+	// It can still be connecting, which the read waits for. If it has gone, the
+	// read fails with that.
+	return clientCtx, nil
+}
+
+// clientConnected reports whether the client that the checkout is of can be asked
+// now. The session keeps its record of a client that has gone, and for a while the
+// broken connection to one that didn't close it, such as a nested exec's.
+func (checkout *LiveGitCheckout) clientConnected(ctx context.Context, query *Query) bool {
+	conn, ok, err := query.SpecificClientAttachableConn(ctx, checkout.ClientID, SpecificClientAttachableConnOpts{IfAvailable: true})
+	if err != nil || !ok {
+		return false
+	}
+	state := conn.GetState()
+	return state == connectivity.Ready || state == connectivity.Connecting
+}
+
+// TreeManifest names a tree of ref with .git, in repo, a repository of the
+// checkout, by what shapes the tree. That says nothing of whose checkout it is,
+// where it is, what else it holds or what is uncommitted in it, so a checkout
+// that names it the same gives the same tree.
+func (checkout *LiveGitCheckout) TreeManifest(repo *GitRepository, ref *gitutil.Ref, depth int, tags GitTags) digest.Digest {
+	inputs := []string{
+		"liveCheckoutTree", GitCheckoutTimesDigestEntry,
+		ref.Name, ref.SHA, strconv.Itoa(max(depth, 0)), tags.Digest().String(),
+		// A tree is as shallow as its checkout, whose boundaries are in no
+		// particular order.
+		"shallow",
+	}
+	inputs = append(inputs, slices.Sorted(slices.Values(checkout.State.Shallow))...)
+	inputs = append(inputs, "remotes")
+	for _, remote := range repo.Remotes {
+		inputs = append(inputs, remote.Name, remote.URL, remote.PushURL, strconv.FormatBool(remote.Implicit))
+	}
+	if repo.UpstreamRemote != nil {
+		inputs = append(inputs, "upstreamRemote", *repo.UpstreamRemote)
+	}
+	return hashutil.HashStrings(inputs...)
+}
+
+// sessionGitRepository is the repository to read a tree of ref from that was
+// asked for with the tags of a listing: repo, unless that is another client's
+// checkout. A call can be answered by a tree that such a client asked for and never
+// read, and the checkout of the client that asks now is then the one to read. One
+// that has none, having been given the tree, reads any whose client is still
+// connected.
+func sessionGitRepository(ctx context.Context, repo dagql.ObjectResult[*GitRepository], ref *gitutil.Ref, depth int, tags GitTags) (dagql.ObjectResult[*GitRepository], error) {
+	local, ok := repo.Self().Backend.(*LocalGitRepository)
+	if !ok || local.Checkout == nil {
+		return repo, nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return repo, err
+	}
+	reader, err := query.NonModuleParentClientMetadata(ctx)
+	if err != nil {
+		return repo, err
+	}
+	if reader.ClientID == local.Checkout.ClientID {
+		return repo, nil
+	}
+	known := query.liveGitTrees(local.Checkout.TreeManifest(repo.Self(), ref, depth, tags))
+	if own, ok := known[reader.ClientID]; ok {
+		return own, nil
+	}
+	if local.Checkout.clientConnected(ctx, query) {
+		return repo, nil
+	}
+	for _, other := range known {
+		if other.Self().Backend.(*LocalGitRepository).Checkout.clientConnected(ctx, query) {
+			return other, nil
+		}
+	}
+	return repo, nil
 }
 
 // DigestInputs is what a ref or commit of the checkout's repository is

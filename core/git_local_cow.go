@@ -411,8 +411,6 @@ type cowCheckoutDelta struct {
 //     a checkout at the snapshot root or a bare repository selected there,
 //     as native commits produce. Moving a lower directory elsewhere would
 //     copy it up.
-//   - no hidden refs: a fresh fetch only sees the refs the source advertises.
-//   - tags all peel to commits; see cowGitCheckoutTags.
 func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, remotes []GitRemote, upstreamRemote *string, ref *gitutil.Ref, delta *cowCheckoutDelta) error {
 	root = filepath.Clean(root)
 	sourceGitDir, err := nativeCommitGitDir(ctx, source.Dir())
@@ -434,8 +432,7 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 		}
 	}
 	// Grafts rewrite history for every walk, upload-pack's included: rare
-	// and deprecated, so fall back rather than model them. upload-pack
-	// ignores replace refs; the tag walk below does too.
+	// and deprecated, so fall back rather than model them.
 	if err := gitLstatErr(source, filepath.Join(sourceGitDir, "info", "grafts")); err == nil {
 		return nativeCommitUnsupportedReason("grafts")
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -452,17 +449,6 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 	if strings.TrimSpace(string(out)) != ref.SHA {
 		return fmt.Errorf("commit %s is not in the local repository", ref.SHA)
 	}
-	hidden, err := source.New(gitutil.WithIgnoreError()).Run(ctx, "config", "--get-regexp", `^(transfer|uploadpack)\.hiderefs$`)
-	if err != nil {
-		return err
-	}
-	if len(hidden) != 0 {
-		return nativeCommitUnsupportedReason("hidden-refs")
-	}
-	tags, err := cowGitCheckoutTags(ctx, source.New(gitutil.WithArgs("--no-replace-objects")), ref.SHA)
-	if err != nil {
-		return err
-	}
 	checkoutRemotes, upstream, err := localCheckoutRemotes(ctx, source, ref.Name, remotes, upstreamRemote)
 	if err != nil {
 		return err
@@ -477,7 +463,7 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 	reuse := gitCheckoutInheritedObjects
 	if delta != nil {
 		reuse = gitCheckoutInheritedWorktree
-		if err := cowCheckoutDeltaWorktree(ctx, root, source, checkoutGit, gitURL, ref, tags, delta); err != nil {
+		if err := cowCheckoutDeltaWorktree(ctx, root, source, checkoutGit, gitURL, ref, delta); err != nil {
 			return err
 		}
 	}
@@ -489,19 +475,12 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 	}
 	// No fetch here: every object is already present. Even with nothing to
 	// transfer, fetch would verify connectivity by walking every object
-	// reachable from ref (there are no refs yet to stop at), and auto-follow
-	// every source tag rather than only the reachable ones. Record what it
-	// would: the reachable tags and the temporary ref finishGitCheckout
-	// deletes again (which leaves its namespace directory behind, as after a
-	// fetch).
+	// reachable from ref (there are no refs yet to stop at). Record what it
+	// would: the temporary ref finishGitCheckout deletes again (which leaves its
+	// namespace directory behind, as after a fetch).
 	tmpref := "refs/dagger.tmp/" + rand.Text()
-	var stdin strings.Builder
-	stdin.WriteString("create " + tmpref + " " + ref.SHA + "\n")
-	for _, tag := range tags {
-		stdin.WriteString("create " + tag.name + " " + tag.oid + "\n")
-	}
-	if _, err := checkoutGit.RunWithStdin(ctx, strings.NewReader(stdin.String()), "update-ref", "--stdin"); err != nil {
-		return fmt.Errorf("failed to record fetched refs: %w", err)
+	if _, err := checkoutGit.Run(ctx, "update-ref", tmpref, ref.SHA); err != nil {
+		return fmt.Errorf("failed to record fetched ref: %w", err)
 	}
 	if err := finishGitCheckout(ctx, checkoutGit, checkoutRemotes, gitURL, ref, false, tmpref, reuse); err != nil {
 		return err
@@ -513,7 +492,7 @@ func cowGitCheckout(ctx context.Context, root string, source *gitutil.GitCLI, re
 // to ref's worktree, and completes its object database from source while the
 // base's refs are still there to negotiate (and stop the connectivity check)
 // from. Its metadata is rebuilt afterwards.
-func cowCheckoutDeltaWorktree(ctx context.Context, root string, source, checkoutGit *gitutil.GitCLI, sourceURL string, ref *gitutil.Ref, tags []cowGitCheckoutTag, delta *cowCheckoutDelta) error {
+func cowCheckoutDeltaWorktree(ctx context.Context, root string, source, checkoutGit *gitutil.GitCLI, sourceURL string, ref *gitutil.Ref, delta *cowCheckoutDelta) error {
 	head, err := checkoutGit.Run(ctx, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return err
@@ -521,86 +500,12 @@ func cowCheckoutDeltaWorktree(ctx context.Context, root string, source, checkout
 	if strings.TrimSpace(string(head)) != delta.base {
 		return nativeCommitUnsupportedReason("base-head")
 	}
-	// Fetch only what the base lacks: ref's history and any reachable tag
-	// object it does not have. Keep every received pack whole (index-pack
-	// never rewrites existing objects; unpacking loose ones could freshen
-	// an inherited pack and copy it up) and never repack or write graphs.
-	refspecs := []string{ref.SHA + ":refs/dagger.tmp/delta"}
-	if len(tags) > 0 {
-		var oids strings.Builder
-		for _, tag := range tags {
-			oids.WriteString(tag.oid + "\n")
-		}
-		out, err := checkoutGit.RunWithStdin(ctx, strings.NewReader(oids.String()), "cat-file", "--batch-check=%(objectname) %(objecttype)")
-		if err != nil {
-			return err
-		}
-		missing := map[string]bool{}
-		for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
-			if oid, ok := strings.CutSuffix(line, " missing"); ok {
-				missing[oid] = true
-			}
-		}
-		for _, tag := range tags {
-			if missing[tag.oid] {
-				refspecs = append(refspecs, tag.name+":refs/dagger.tmp/delta-tags/"+strings.TrimPrefix(tag.name, "refs/tags/"))
-			}
-		}
-	}
-	fetchGit := checkoutGit.New(gitutil.WithArgs(
-		"-c", "gc.auto=0",
-		"-c", "maintenance.auto=false",
-		"-c", "fetch.unpackLimit=1",
-		"-c", "transfer.unpackLimit=1",
-		"-c", "fetch.writeCommitGraph=false",
-	))
-	// Negotiate from HEAD: a full checkout's HEAD is usually detached, and
-	// fetch otherwise only offers refs as common history (here at most a few
-	// tags), so it would receive almost everything again.
-	if _, err := fetchGit.Run(ctx, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--negotiation-tip=HEAD", sourceURL}, refspecs...)...); err != nil {
+	// Fetch only what the base lacks of ref's history.
+	fetch := append(gitCheckoutFetchArgs(), sourceURL, ref.SHA+":refs/dagger.tmp/delta")
+	if _, err := gitCheckoutFetcher(checkoutGit).Run(ctx, fetch...); err != nil {
 		return fmt.Errorf("fetch delta objects: %w", err)
 	}
 	return applyIncrementalGitCheckout(ctx, source, root, ref.SHA, delta.plan)
-}
-
-type cowGitCheckoutTag struct {
-	name, oid string
-}
-
-// cowGitCheckoutTags lists the tags a fresh checkout's fetch would create by
-// auto-following: those whose peeled object it received, which at depth 0 is
-// exactly the history of sha. --merged computes that for commits (a commit
-// walk, not the object walk fetch's connectivity check costs). A tag peeling
-// to a tree or blob could be in that history too: rare enough to fall back.
-func cowGitCheckoutTags(ctx context.Context, source *gitutil.GitCLI, sha string) ([]cowGitCheckoutTag, error) {
-	out, err := source.Run(ctx, "for-each-ref", "--format=%(objecttype) %(*objecttype)", "refs/tags/")
-	if err != nil {
-		return nil, err
-	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
-		if line != "commit " && line != "tag commit" {
-			return nil, nativeCommitUnsupportedReason("tag-target")
-		}
-	}
-	out, err = source.Run(ctx, "for-each-ref", "--merged="+sha, "--format=%(objectname) %(refname)", "refs/tags/")
-	if err != nil {
-		return nil, err
-	}
-	var tags []cowGitCheckoutTag
-	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
-		if line == "" {
-			continue
-		}
-		oid, name, ok := strings.Cut(line, " ")
-		if !ok || !strings.HasPrefix(name, "refs/tags/") {
-			return nil, fmt.Errorf("invalid tag listing %q", line)
-		}
-		tags = append(tags, cowGitCheckoutTag{name: name, oid: oid})
-	}
-	return tags, nil
 }
 
 // overlayUpperBytes measures the disk usage of an overlay mount's writable

@@ -86,7 +86,7 @@ func gitMirrorTestFetch(t *testing.T, repo *RemoteGitRepository, git *gitutil.Gi
 	ctx := context.Background()
 	refs, err := gitRefsToFetch(ctx, git, depth, []*RemoteGitRef{{Ref: &gitutil.Ref{SHA: sha}}})
 	require.NoError(t, err)
-	_, err = repo.fetchObjects(ctx, git, depth, false, refs)
+	_, err = repo.fetchObjects(ctx, git, depth, refs)
 	require.NoError(t, err)
 }
 
@@ -319,7 +319,7 @@ func TestGitMirrorFetchNamedFallback(t *testing.T) {
 			}))
 			// The branch moved to next after base was resolved. Only a full
 			// fallback fetch can materialize the pinned base in this fixture.
-			_, err := repo.fetchObjects(context.Background(), git, depth, false, []*RemoteGitRef{{Ref: &gitutil.Ref{Name: "refs/heads/main", SHA: base}}})
+			_, err := repo.fetchObjects(context.Background(), git, depth, []*RemoteGitRef{{Ref: &gitutil.Ref{Name: "refs/heads/main", SHA: base}}})
 			require.Equal(t, 1, rejections)
 			if depth == 0 {
 				require.NoError(t, err)
@@ -719,7 +719,7 @@ func TestGitMirrorFetchSHARefusals(t *testing.T) {
 	fetch := func(t *testing.T, protocol string, ref *gitutil.Ref) (bool, error) {
 		repo, git, _ := gitMirrorTestRepo(t, source)
 		git = git.New(gitutil.WithArgs("-c", "protocol.version="+protocol))
-		return repo.fetchObjects(context.Background(), git, 0, false, []*RemoteGitRef{{Ref: ref}})
+		return repo.fetchObjects(context.Background(), git, 0, []*RemoteGitRef{{Ref: ref}})
 	}
 
 	t.Run("missing commit", func(t *testing.T) {

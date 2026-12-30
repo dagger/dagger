@@ -1,17 +1,26 @@
 package core
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	gitsession "github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 func liveGitCheckoutForTest(git dagql.ObjectResult[*WorkspaceGit]) *LiveGitCheckout {
@@ -20,6 +29,7 @@ func liveGitCheckoutForTest(git dagql.ObjectResult[*WorkspaceGit]) *LiveGitCheck
 		SessionID: "session",
 		ClientID:  "client",
 		Epoch:     "1",
+		Owner:     "host:here",
 		State: &gitsession.CheckoutMetadata{
 			StateDigest: strings.Repeat("d", 64),
 			HeadSha:     strings.Repeat("a", 40),
@@ -77,7 +87,7 @@ func TestLiveGitCheckoutPersistence(t *testing.T) {
 		require.NotNil(t, restored)
 		require.Equal(t, gitID, persistedRowID(t, cache, restored.Git))
 		require.Equal(t, "/checkout", restored.Git.Self().Workspace.Self().HostPath())
-		require.Equal(t, []string{checkout.SessionID, checkout.ClientID, checkout.Epoch}, []string{restored.SessionID, restored.ClientID, restored.Epoch})
+		require.Equal(t, []string{checkout.SessionID, checkout.ClientID, checkout.Epoch, checkout.Owner}, []string{restored.SessionID, restored.ClientID, restored.Epoch, restored.Owner})
 		require.Equal(t, checkout.State, restored.State)
 		listing, err := loadedRepo.LoadRemote(ctx)
 		require.NoError(t, err)
@@ -147,6 +157,224 @@ func TestLiveGitCheckoutDigestInputs(t *testing.T) {
 		incomplete := liveGitCheckoutForTest(git)
 		clear(incomplete)
 		require.Error(t, incomplete.validate(), name)
+	}
+}
+
+// A checkout names a tree of a ref by what shapes the tree, so another client's
+// checkout of the same commits, with other work in it, names it the same.
+func TestLiveGitCheckoutTreeManifest(t *testing.T) {
+	ref := &gitutil.Ref{Name: "refs/heads/main", SHA: strings.Repeat("a", 40)}
+	tags := GitTags{{Name: "refs/tags/v1", Object: strings.Repeat("b", 40), Peeled: ref.SHA}}
+	type tree struct {
+		checkout *LiveGitCheckout
+		repo     *GitRepository
+		ref      gitutil.Ref
+		depth    int
+		tags     GitTags
+	}
+	manifest := func(change func(*tree)) string {
+		tree := tree{
+			checkout: liveGitCheckoutForTest(dagql.ObjectResult[*WorkspaceGit]{}),
+			repo:     &GitRepository{Remotes: []GitRemote{{Name: "origin", URL: "https://example.com/repo"}}},
+			ref:      *ref, tags: tags,
+		}
+		tree.checkout.State.Shallow = []string{strings.Repeat("1", 40), strings.Repeat("2", 40)}
+		change(&tree)
+		return tree.checkout.TreeManifest(tree.repo, &tree.ref, tree.depth, tree.tags).String()
+	}
+	want := manifest(func(*tree) {})
+	upstream := "origin"
+	for name, change := range map[string]func(*tree){
+		"client and session": func(tree *tree) {
+			tree.checkout.ClientID, tree.checkout.SessionID, tree.checkout.Epoch, tree.checkout.Owner = "other", "other", "2", "host:elsewhere"
+		},
+		"other refs": func(tree *tree) {
+			tree.checkout.State.StateDigest, tree.checkout.State.Refs = strings.Repeat("e", 64), nil
+		},
+		"boundaries in another order": func(tree *tree) { slices.Reverse(tree.checkout.State.Shallow) },
+		"negative depth":              func(tree *tree) { tree.depth = -1 },
+	} {
+		require.Equal(t, want, manifest(change), name)
+	}
+	seen := map[string]string{want: "the tree"}
+	for name, change := range map[string]func(*tree){
+		"commit":   func(tree *tree) { tree.ref.SHA = strings.Repeat("c", 40) },
+		"ref name": func(tree *tree) { tree.ref.Name = "" },
+		"depth":    func(tree *tree) { tree.depth = 1 },
+		"no tags":  func(tree *tree) { tree.tags = nil },
+		"tag made anew": func(tree *tree) {
+			tree.tags = GitTags{{Name: "refs/tags/v1", Object: strings.Repeat("c", 40), Peeled: ref.SHA}}
+		},
+		"boundaries":      func(tree *tree) { tree.checkout.State.Shallow = tree.checkout.State.Shallow[:1] },
+		"remote URL":      func(tree *tree) { tree.repo.Remotes[0].URL = "https://example.com/fork" },
+		"push URL":        func(tree *tree) { tree.repo.Remotes[0].PushURL = "https://example.com/fork" },
+		"upstream remote": func(tree *tree) { tree.repo.UpstreamRemote = &upstream },
+	} {
+		got := manifest(change)
+		require.Empty(t, seen[got], name)
+		seen[got] = name
+	}
+}
+
+// liveGitClientsServer is an engine that has a record of the clients in known,
+// and the connection of each that it still has one of. caller is the one that asks.
+type liveGitClientsServer struct {
+	*mockServer
+	caller *engine.ClientMetadata
+	known  map[string]*grpc.ClientConn
+}
+
+// clientConnForTest is the connection of a client, which breaks when the client is
+// gone.
+func clientConnForTest(t *testing.T, gone bool) *grpc.ClientConn {
+	t.Helper()
+	listener, server := bufconn.Listen(1<<10), grpc.NewServer()
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient("passthrough:///client", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	conn.Connect()
+	for state := conn.GetState(); state != connectivity.Ready; state = conn.GetState() {
+		require.True(t, conn.WaitForStateChange(t.Context(), state))
+	}
+	if gone {
+		server.Stop()
+		require.True(t, conn.WaitForStateChange(t.Context(), connectivity.Ready))
+	}
+	return conn
+}
+
+func (s *liveGitClientsServer) NonModuleParentClientMetadata(context.Context) (*engine.ClientMetadata, error) {
+	return s.caller, nil
+}
+
+func (s *liveGitClientsServer) SpecificClientMetadata(_ context.Context, id string) (*engine.ClientMetadata, error) {
+	if _, ok := s.known[id]; !ok {
+		return nil, ErrClientRecordNotFound
+	}
+	return &engine.ClientMetadata{ClientID: id}, nil
+}
+
+func (s *liveGitClientsServer) SpecificClientAttachableConn(_ context.Context, id string, opts SpecificClientAttachableConnOpts) (*grpc.ClientConn, bool, error) {
+	conn, ok := s.known[id]
+	if !ok {
+		return nil, false, ErrClientRecordNotFound
+	}
+	if conn == nil && !opts.IfAvailable {
+		return nil, false, errors.New("waits for a client that has gone")
+	}
+	return conn, conn != nil, nil
+}
+
+// A checkout is read through the client that described it. When that has gone,
+// from its session or with it, one on the same host stands in for it.
+func TestLiveGitCheckoutClientContext(t *testing.T) {
+	env := newPersistedFamiliesTestEnv(t, "live-checkout-client")
+	envCtx, cache, srv := env.open(t)
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*WorkspaceGit]{}))
+	ws := env.attach(t, envCtx, cache, srv, "workspace", &Workspace{ClientID: "client", hostPath: "/checkout"}).(dagql.ObjectResult[*Workspace])
+	checkout := liveGitCheckoutForTest(env.attach(t, envCtx, cache, srv, "workspace-git", &WorkspaceGit{Workspace: ws}).(dagql.ObjectResult[*WorkspaceGit]))
+	readBy := func(caller *engine.ClientMetadata, known map[string]*grpc.ClientConn) (string, error) {
+		server := &liveGitClientsServer{mockServer: &mockServer{}, caller: caller, known: known}
+		ctx := engine.ContextWithClientMetadata(ContextWithQuery(t.Context(), &Query{Server: server}), caller)
+		clientCtx, err := checkout.clientContext(ctx)
+		if err != nil {
+			return "", err
+		}
+		client, err := engine.ClientMetadataFromContext(clientCtx)
+		require.NoError(t, err)
+		return client.ClientID, nil
+	}
+	here := &engine.ClientMetadata{ClientID: "later", SessionID: "later", ClientStableID: "here"}
+	elsewhere := &engine.ClientMetadata{ClientID: "elsewhere", SessionID: "later", ClientStableID: "elsewhere"}
+
+	type clients = map[string]*grpc.ClientConn
+	got, err := readBy(elsewhere, clients{"client": clientConnForTest(t, false)})
+	require.NoError(t, err)
+	require.Equal(t, "client", got)
+	for name, known := range map[string]clients{
+		"of another session":                  nil,
+		"gone":                                {"client": nil},
+		"gone without closing its connection": {"client": clientConnForTest(t, true)},
+	} {
+		got, err = readBy(here, known)
+		require.NoError(t, err, name)
+		require.Equal(t, "later", got, name)
+	}
+	_, err = readBy(elsewhere, nil)
+	require.ErrorIs(t, err, ErrClientRecordNotFound)
+	require.ErrorContains(t, err, "/checkout")
+	got, err = readBy(elsewhere, clients{"client": nil})
+	require.NoError(t, err)
+	require.Equal(t, "client", got, "a client that is still connecting is waited for")
+	checkout.Owner = ""
+	_, err = readBy(here, nil)
+	require.ErrorIs(t, err, ErrClientRecordNotFound, "a checkout of no known owner")
+}
+
+// A tree that another client asked for is read from the checkout that the reader
+// has of the same tree, whichever session that client is of. A reader that has none
+// reads one whose client is still connected.
+func TestSessionGitRepository(t *testing.T) {
+	env := newPersistedFamiliesTestEnv(t, "live-checkout-session")
+	ctx, cache, srv := env.open(t)
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*WorkspaceGit]{}))
+	live := func(session, client string) dagql.ObjectResult[*GitRepository] {
+		ws := env.attach(t, ctx, cache, srv, client+"-workspace", &Workspace{ClientID: client, hostPath: "/" + client}).(dagql.ObjectResult[*Workspace])
+		checkout := liveGitCheckoutForTest(env.attach(t, ctx, cache, srv, client+"-git", &WorkspaceGit{Workspace: ws}).(dagql.ObjectResult[*WorkspaceGit]))
+		checkout.SessionID, checkout.ClientID = session, client
+		repo, err := NewLiveGitRepository(checkout)
+		require.NoError(t, err)
+		return env.attach(t, ctx, cache, srv, client+"-repo", repo).(dagql.ObjectResult[*GitRepository])
+	}
+	ref := &gitutil.Ref{Name: "refs/heads/main", SHA: strings.Repeat("a", 40)}
+	tags := GitTags{{Name: "refs/tags/v1", Object: strings.Repeat("b", 40), Peeled: ref.SHA}}
+	ended := live("earlier", "ended")
+	exited, first, second := live(env.session, "exited"), live(env.session, "first"), live(env.session, "second")
+	connected := map[string]*grpc.ClientConn{
+		"exited": clientConnForTest(t, true), "first": clientConnForTest(t, false),
+		"second": clientConnForTest(t, false), "given": clientConnForTest(t, false),
+	}
+
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	remember := func(query *Query, repos ...dagql.ObjectResult[*GitRepository]) {
+		for _, repo := range repos {
+			checkout := repo.Self().Backend.(*LocalGitRepository).Checkout
+			query.RememberLiveGitTree(checkout.TreeManifest(repo.Self(), ref, 0, tags), checkout.ClientID, repo)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		reader string
+		repo   dagql.ObjectResult[*GitRepository]
+		depth  int
+		tags   GitTags
+		known  []dagql.ObjectResult[*GitRepository]
+		want   dagql.ObjectResult[*GitRepository]
+	}{
+		{"nothing else gives the tree", "first", ended, 0, tags, nil, ended},
+		{"its own", "first", first, 0, tags, []dagql.ObjectResult[*GitRepository]{first, second}, first},
+		{"of an ended session", "first", ended, 0, tags, []dagql.ObjectResult[*GitRepository]{first}, first},
+		{"of a client that has gone", "second", exited, 0, tags, []dagql.ObjectResult[*GitRepository]{exited, second}, second},
+		{"of a client that is there", "second", first, 0, tags, []dagql.ObjectResult[*GitRepository]{first, second}, second},
+		{"given to a client without a checkout", "given", first, 0, tags, []dagql.ObjectResult[*GitRepository]{first, second}, first},
+		{"given by a client that has gone", "given", exited, 0, tags, []dagql.ObjectResult[*GitRepository]{exited, second}, second},
+		{"another tree", "first", ended, 1, tags, []dagql.ObjectResult[*GitRepository]{first}, ended},
+		{"a tree with other tags", "first", ended, 0, nil, []dagql.ObjectResult[*GitRepository]{first}, ended},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &engine.ClientMetadata{ClientID: tc.reader, SessionID: env.session}
+			query := &Query{Server: &liveGitClientsServer{mockServer: query.Server.(*persistedFamiliesTestQueryServer).mockServer, caller: reader, known: connected}}
+			remember(query, tc.known...)
+			got, err := sessionGitRepository(engine.ContextWithClientMetadata(ContextWithQuery(ctx, query), reader), tc.repo, ref, tc.depth, tc.tags)
+			require.NoError(t, err)
+			require.Same(t, tc.want.Self(), got.Self())
+		})
 	}
 }
 

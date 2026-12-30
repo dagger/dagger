@@ -11,6 +11,14 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 )
 
+// installGitTagSnapshot gives srv the field that trees with tags list them by.
+func installGitTagSnapshot(srv *dagql.Server) {
+	srv.InstallObject(dagql.NewClass[*core.JSONValue](srv))
+	dagql.Fields[*core.GitRepository]{
+		dagql.NodeFunc("__tagSnapshot", (&gitSchema{}).tagSnapshot).WithInput(dagql.PerSessionInput).View(AllVersion),
+	}.Install(srv)
+}
+
 func TestGitTagSnapshot(t *testing.T) {
 	one, two, tagObject := strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("a", 40)
 	f := newGitRevisionFixture(t, &gitutil.Remote{Refs: []*gitutil.Ref{
@@ -19,10 +27,7 @@ func TestGitTagSnapshot(t *testing.T) {
 		{Name: "refs/tags/v2^{}", SHA: two},
 		{Name: "refs/tags/v1", SHA: one},
 	}}, "", nil)
-	f.srv.InstallObject(dagql.NewClass[*core.JSONValue](f.srv))
-	dagql.Fields[*core.GitRepository]{
-		dagql.NodeFunc("__tagSnapshot", f.schema.tagSnapshot).WithInput(dagql.PerSessionInput).View(AllVersion),
-	}.Install(f.srv)
+	installGitTagSnapshot(f.srv)
 	v1 := core.GitTag{Name: "refs/tags/v1", Object: one, Peeled: one}
 	v2 := core.GitTag{Name: "refs/tags/v2", Object: tagObject, Peeled: two}
 

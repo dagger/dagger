@@ -146,8 +146,8 @@ func (ref *LocalGitRef) contentsCheckoutTree(ctx context.Context, srv *dagql.Ser
 // repository's storage, from the recipe that produced it, and the selector of
 // its worktree in that checkout's snapshot:
 //
-//   - the checkout itself (GitRef.__fullCheckout, WorkspaceGit.__checkout):
-//     kind "checkout";
+//   - the checkout itself (GitRef.__fullCheckout, GitRef.__taggedCheckout,
+//     WorkspaceGit.__checkout): kind "checkout";
 //   - its .git directory (Directory.directory(path: ".git") of one, which
 //     shares its snapshot): kind "checkout-git-dir";
 //   - a pull's scratch repository (Workspace.__pullDirectory), a
@@ -169,7 +169,9 @@ func gitContentsCheckoutBase(ctx context.Context, srv *dagql.Server, contents da
 	if err != nil || frame == nil {
 		return base, "", "contents-recipe", nil //nolint:nilerr // deliberate: an unreadable recipe means no base, not a failure
 	}
-	isCheckout := func(field string) bool { return field == "__fullCheckout" || field == "__checkout" }
+	isCheckout := func(field string) bool {
+		return slices.Contains([]string{"__fullCheckout", "__taggedCheckout", "__checkout"}, field)
+	}
 	// A checkout an older engine saved has the same field and arguments, and
 	// files that carry the fixed time. A child keeps the files it does not
 	// change as the parent has them, so such a parent is no base.
