@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -84,35 +83,7 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 	t.Helper()
 	w := &remoteWorld{serveWorld: newServeWorld(t)}
 	type tagged struct{ Tag string }
-	type at struct{ N Int }
-
-	noted := func(ctx context.Context, runs, replays *atomic.Int32) {
-		runs.Add(1)
-		if ctx.Value(replayClient{}) != nil {
-			replays.Add(1)
-		}
-	}
-	readRemote := func(ctx context.Context, runs, replays *atomic.Int32, read func() int) (Int, error) {
-		noted(ctx, runs, replays)
-		if w.down.Load() {
-			return 0, errors.New("the remote is down")
-		}
-		return NewInt(read()), nil
-	}
-
-	Fields[cacheTestQuery]{
-		NodeFunc("remote", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
-			w.repos.Add(1)
-			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1})
-			if err != nil {
-				return Result[*cacheTestObject]{}, err
-			}
-			return res.WithContentDigest(ctx, digest.FromString("remote"))
-		}).Repeatable(),
-		NodeFunc("remoteAt", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{ URL string }) (Result[*cacheTestObject], error) {
-			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1})
-		}).Repeatable(),
-	}.Install(w.srv)
+	w.installReads()
 
 	selInt := func(ctx context.Context, sels ...Selector) (int, error) {
 		var out Int
@@ -191,113 +162,6 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		return int(n), err
 	}
 	Fields[*cacheTestObject]{
-		NodeFunc("head", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
-			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
-		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
-		NodeFunc("fetch", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (Int, error) {
-			w.hold("fetch")
-			if w.fetching != nil {
-				if err := w.fetching(ctx, int(args.N)); err != nil {
-					return 0, err
-				}
-			}
-			return readRemote(ctx, &w.fetches, &w.replayFetches, func() int { return int(args.N) * 10 })
-		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
-		// a value made from a file of the commit, whose resolver runs for each call
-		NodeFunc("listing", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
-			w.listings.Add(1)
-			return NewInt(w.file(self.Self().Value, "a")), nil
-		}).DoNotCache("it is listed each time").World(WorldInherited),
-		// what the owner of the receiver has, which its key says nothing of
-		NodeFunc("status", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
-			return readRemote(ctx, &w.statuses, &w.replayStatuses, func() int { return int(w.status.Load()) })
-		}).WithInput(PerClientInput).World(WorldExternal).ReadsOwner(),
-		// a handle that some commits have and others don't
-		NodeFunc("checkout", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
-			if w.file(self.Self().Value, "checkout") != 1 {
-				return Result[*cacheTestObject]{}, errors.New("there is no checkout")
-			}
-			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value})
-		}).ReadsOwner().PassthroughHandle(),
-		// the head as a checkout has it, with its edits: a plan compares the head alone
-		NodeFunc("checkedOut", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Nullable[Result[*cacheTestObject]], error) {
-			head := int(w.head.Load())
-			if head == 0 {
-				return Null[Result[*cacheTestObject]](), nil
-			}
-			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: head*100 + int(w.edits.Load())})
-			return NonNull(res), err
-		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable().ReadAnswer(func(val Typed) (string, bool) {
-			obj, ok := UnwrapAs[*cacheTestObject](val)
-			if !ok {
-				return "", false
-			}
-			return strconv.Itoa(obj.Value / 100), true
-		}),
-		NodeFunc("name", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
-			return NewInt(self.Self().Value / 100), nil
-		}),
-		NodeFunc("dirt", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
-			return NewInt(self.Self().Value % 100), nil
-		}),
-		NodeFunc("headOf", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ URL string }) (Int, error) {
-			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
-		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
-		// the head, and with it a file of the commit that the caller runs at, which nothing
-		// that the call is given says
-		NodeFunc("headSeen", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
-			MarkAmbientRevision(ctx)
-			commit, ok := ctx.Value(activeCommit{}).(int)
-			if !ok {
-				return 0, errors.New("the caller runs at no commit")
-			}
-			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load())*10 + w.file(commit, "seen") })
-		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
-		// the files at the head, which its hook reads and names the result by
-		NodeFuncWithDynamicInputs("tree", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (ObjectResult[*cacheTestObject], error) {
-			w.trees.Add(1)
-			return NewObjectResultForCurrentCall(ctx, w.srv, &cacheTestObject{Value: int(args.N)})
-		}, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ at, req *CallRequest) error {
-			var n Int
-			if err := w.srv.Select(ctx, self, &n, Selector{Field: "head"}); err != nil {
-				return err
-			}
-			req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
-				Label:  call.ExtraDigestLabelManifest,
-				Digest: digest.FromString(fmt.Sprint("the tree at ", n)),
-			})
-			return req.SetArgInput(ctx, "n", n, false)
-		}).PlannedReads(),
-		Func("size", func(_ context.Context, self *cacheTestObject, _ struct{}) (Int, error) {
-			return NewInt(self.Value), nil
-		}),
-		// the files of a commit, which its hook names only where the commit has a name for
-		// them, as it does those of a Git tree with .git
-		NodeFuncWithDynamicInputs("treeHere", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
-			noted(ctx, &w.trees, &w.replayTrees)
-			files := w.file(self.Self().Value, "a")
-			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: files})
-			if err != nil {
-				return Result[*cacheTestObject]{}, err
-			}
-			return res.WithContentDigest(ctx, digest.FromString(fmt.Sprint("the files ", files)))
-		}, func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}, req *CallRequest) error {
-			if w.file(self.Self().Value, "named") == 1 {
-				req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
-					Label:  call.ExtraDigestLabelManifest,
-					Digest: digest.FromString(fmt.Sprint("the tree of ", w.file(self.Self().Value, "a"))),
-				})
-			}
-			return nil
-		}).PlannedReads(),
-		NodeFunc("plus", func(ctx context.Context, self ObjectResult[*cacheTestObject], args struct{ ID ID[*cacheTestObject] }) (Int, error) {
-			other, err := args.ID.Load(ctx, w.srv)
-			if err != nil {
-				return 0, err
-			}
-			return NewInt(w.file(self.Self().Value, "a") + other.Self().Value), nil
-		}),
-
 		functionOf("treeHereSize", func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
 			var n Int
 			err := w.srv.Select(ctx, self, &n, Selector{Field: "treeHere"}, Selector{Field: "size"})
@@ -456,6 +320,149 @@ func newRemoteWorld(t *testing.T) *remoteWorld {
 		}),
 	}.Install(w.srv)
 	return w
+}
+
+// installReads installs the fields that the world's functions read: the remote, and what
+// they find there and on a commit.
+func (w *remoteWorld) installReads() {
+	type at struct{ N Int }
+
+	noted := func(ctx context.Context, runs, replays *atomic.Int32) {
+		runs.Add(1)
+		if ctx.Value(replayClient{}) != nil {
+			replays.Add(1)
+		}
+	}
+	readRemote := func(ctx context.Context, runs, replays *atomic.Int32, read func() int) (Int, error) {
+		noted(ctx, runs, replays)
+		if w.down.Load() {
+			return 0, errors.New("the remote is down")
+		}
+		return NewInt(read()), nil
+	}
+
+	Fields[cacheTestQuery]{
+		NodeFunc("remote", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Result[*cacheTestObject], error) {
+			w.repos.Add(1)
+			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1})
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return res.WithContentDigest(ctx, digest.FromString("remote"))
+		}).Repeatable(),
+		NodeFunc("remoteAt", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{ URL string }) (Result[*cacheTestObject], error) {
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: 1})
+		}).Repeatable(),
+	}.Install(w.srv)
+
+	Fields[*cacheTestObject]{
+		NodeFunc("head", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		NodeFunc("fetch", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (Int, error) {
+			w.hold("fetch")
+			if w.fetching != nil {
+				if err := w.fetching(ctx, int(args.N)); err != nil {
+					return 0, err
+				}
+			}
+			return readRemote(ctx, &w.fetches, &w.replayFetches, func() int { return int(args.N) * 10 })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// a value made from a file of the commit, whose resolver runs for each call
+		NodeFunc("listing", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			w.listings.Add(1)
+			return NewInt(w.file(self.Self().Value, "a")), nil
+		}).DoNotCache("it is listed each time").World(WorldInherited),
+		// what the owner of the receiver has, which its key says nothing of
+		NodeFunc("status", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return readRemote(ctx, &w.statuses, &w.replayStatuses, func() int { return int(w.status.Load()) })
+		}).WithInput(PerClientInput).World(WorldExternal).ReadsOwner(),
+		// a handle that some commits have and others don't
+		NodeFunc("checkout", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
+			if w.file(self.Self().Value, "checkout") != 1 {
+				return Result[*cacheTestObject]{}, errors.New("there is no checkout")
+			}
+			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: self.Self().Value})
+		}).ReadsOwner().PassthroughHandle(),
+		// the head as a checkout has it, with its edits: a plan compares the head alone
+		NodeFunc("checkedOut", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Nullable[Result[*cacheTestObject]], error) {
+			head := int(w.head.Load())
+			if head == 0 {
+				return Null[Result[*cacheTestObject]](), nil
+			}
+			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: head*100 + int(w.edits.Load())})
+			return NonNull(res), err
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable().ReadAnswer(func(val Typed) (string, bool) {
+			obj, ok := UnwrapAs[*cacheTestObject](val)
+			if !ok {
+				return "", false
+			}
+			return strconv.Itoa(obj.Value / 100), true
+		}),
+		NodeFunc("name", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return NewInt(self.Self().Value / 100), nil
+		}),
+		NodeFunc("dirt", func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			return NewInt(self.Self().Value % 100), nil
+		}),
+		NodeFunc("headOf", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ URL string }) (Int, error) {
+			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load()) })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// the head, and with it a file of the commit that the caller runs at, which nothing
+		// that the call is given says
+		NodeFunc("headSeen", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Int, error) {
+			MarkAmbientRevision(ctx)
+			commit, ok := ctx.Value(activeCommit{}).(int)
+			if !ok {
+				return 0, errors.New("the caller runs at no commit")
+			}
+			return readRemote(ctx, &w.heads, &w.replayHeads, func() int { return int(w.head.Load())*10 + w.file(commit, "seen") })
+		}).WithInput(PerSessionInput).World(WorldExternal).Repeatable(),
+		// the files at the head, which its hook reads and names the result by
+		NodeFuncWithDynamicInputs("tree", func(ctx context.Context, _ ObjectResult[*cacheTestObject], args at) (ObjectResult[*cacheTestObject], error) {
+			w.trees.Add(1)
+			return NewObjectResultForCurrentCall(ctx, w.srv, &cacheTestObject{Value: int(args.N)})
+		}, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ at, req *CallRequest) error {
+			var n Int
+			if err := w.srv.Select(ctx, self, &n, Selector{Field: "head"}); err != nil {
+				return err
+			}
+			req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+				Label:  call.ExtraDigestLabelManifest,
+				Digest: digest.FromString(fmt.Sprint("the tree at ", n)),
+			})
+			return req.SetArgInput(ctx, "n", n, false)
+		}).PlannedReads(),
+		Func("size", func(_ context.Context, self *cacheTestObject, _ struct{}) (Int, error) {
+			return NewInt(self.Value), nil
+		}),
+		// the files of a commit, which its hook names only where the commit has a name for
+		// them, as it does those of a Git tree with .git
+		NodeFuncWithDynamicInputs("treeHere", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
+			noted(ctx, &w.trees, &w.replayTrees)
+			files := w.file(self.Self().Value, "a")
+			res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: files})
+			if err != nil {
+				return Result[*cacheTestObject]{}, err
+			}
+			return res.WithContentDigest(ctx, digest.FromString(fmt.Sprint("the files ", files)))
+		}, func(_ context.Context, self ObjectResult[*cacheTestObject], _ struct{}, req *CallRequest) error {
+			if w.file(self.Self().Value, "named") == 1 {
+				req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{
+					Label:  call.ExtraDigestLabelManifest,
+					Digest: digest.FromString(fmt.Sprint("the tree of ", w.file(self.Self().Value, "a"))),
+				})
+			}
+			return nil
+		}).PlannedReads(),
+		NodeFunc("plus", func(ctx context.Context, self ObjectResult[*cacheTestObject], args struct{ ID ID[*cacheTestObject] }) (Int, error) {
+			other, err := args.ID.Load(ctx, w.srv)
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(w.file(self.Self().Value, "a") + other.Self().Value), nil
+		}),
+	}.Install(w.srv)
 }
 
 // A function that read where a remote is runs again in another session only when it is
@@ -1012,8 +1019,7 @@ func TestAReadThatFailsStopsThoseThatAreMadeAgainWithIt(t *testing.T) {
 	require.Equal(t, 1000+30+40+50, first)
 
 	again := w.gate("fetch", filesTogether)
-	var stopped sync.WaitGroup
-	stopped.Add(filesTogether - 1)
+	stopped := make(chan bool, filesTogether-1)
 	w.fetching = func(ctx context.Context, n int) error {
 		switch {
 		case ctx.Value(replayClient{}) == nil:
@@ -1023,9 +1029,10 @@ func TestAReadThatFailsStopsThoseThatAreMadeAgainWithIt(t *testing.T) {
 		}
 		select {
 		case <-ctx.Done():
-			stopped.Done()
+			stopped <- true
 			return context.Cause(ctx)
 		case <-time.After(gateWait):
+			stopped <- false
 			return errors.New("nothing stopped the read")
 		}
 	}
@@ -1033,7 +1040,9 @@ func TestAReadThatFailsStopsThoseThatAreMadeAgainWithIt(t *testing.T) {
 	require.Equal(t, 2000+30+40+50, ran)
 	require.False(t, res.HitCache())
 	require.True(t, again.met())
-	stopped.Wait()
+	for range filesTogether - 1 {
+		require.True(t, <-stopped)
+	}
 	require.Equal(t, w.clientsOpened.Load(), w.clientsEnded.Load())
 }
 
