@@ -86,12 +86,14 @@ func TestAFileLostAfterTwoRunsJoined(t *testing.T) {
 		// step and copied say whose files the session gets for the step, and
 		// for the copy of it.
 		step, copied string
-		mixed        bool
+		// recopied says that the engine computes the copy itself, since no
+		// copy of the run that the session holds is the same as its own.
+		recopied, mixed bool
 	}{
 		{name: "nothing is lost", second: "written", step: secondRun, copied: firstRun},
 		{name: "the held run's file is lost", second: "written", lost: []string{secondRun}, step: firstRun, copied: firstRun},
 		{name: "both runs' files are lost", second: "written", lost: []string{firstRun, secondRun}, step: newRun, copied: firstRun, mixed: true},
-		{name: "the held run's file is lost, and the runs wrote other bytes", second: "written otherwise", lost: []string{secondRun}, step: firstRun, copied: firstRun, mixed: true},
+		{name: "the held run's file is lost, and the runs wrote other bytes", second: "written otherwise", lost: []string{secondRun}, step: firstRun, copied: firstRun, recopied: true, mixed: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -129,6 +131,9 @@ func TestAFileLostAfterTwoRunsJoined(t *testing.T) {
 				require.Equal(t, named[test.step], stepFile)
 			}
 			require.Equal(t, "copy of "+named[test.copied], third.file(holder, copied))
+			value, ok := UnwrapAs[*adoptTestValue](copied)
+			require.True(t, ok)
+			require.Equal(t, test.recopied, value.ran.Load())
 			require.Equal(t, test.mixed, testRowName(t, holder, third.c, step.cacheSharedResult()).Mixed)
 			require.Equal(t, test.mixed, testRowName(t, holder, third.c, copied.cacheSharedResult()).Mixed)
 			require.Equal(t, test.mixed, third.c.sessionTainted("holder"))
