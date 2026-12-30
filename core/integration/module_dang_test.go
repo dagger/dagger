@@ -467,6 +467,47 @@ func (DangSuite) TestCollections(ctx context.Context, t *testctx.T) {
 	}
 }
 
+// TestExtendedInAnotherFile covers a type that a second file extends: its
+// methods are functions of the module, which the type's own can call, whichever
+// file is read first.
+func (DangSuite) TestExtendedInAnotherFile(ctx context.Context, t *testctx.T) {
+	for order, file := range map[string]string{"extension first": "a.dang", "type first": "z.dang"} {
+		t.Run(order, func(ctx context.Context, t *testctx.T) {
+			ctr := goGitBase(t, connect(ctx, t)).
+				WithNewFile("/work/dagger.json", `{"name":"greeter","engineVersion":"latest","sdk":{"source":"dang"}}`).
+				WithNewFile("/work/main.dang", `type Greeter {
+  let name: String! = "Ann"
+  withName(name: String!): Greeter! { self.name = name; self }
+  hello: String! { greeting + "!" }
+}
+`).
+				WithNewFile("/work/"+file, `extend type Greeter {
+  greeting(word: String! = "Hi"): String! @cache(policy: FunctionCachePolicy.NEVER) { word + ", " + who }
+  let who: String! { name }
+}
+`).
+				WithWorkdir("/work")
+
+			for _, tc := range []struct {
+				args []string
+				want string
+			}{
+				{[]string{"hello"}, "Hi, Ann!"},
+				{[]string{"greeting"}, "Hi, Ann"},
+				{[]string{"with-name", "--name", "Bob", "greeting", "--word", "Yo"}, "Yo, Bob"},
+				{[]string{"with-name", "--name", "Bob", "hello"}, "Hi, Bob!"},
+			} {
+				out, err := ctr.With(daggerCall(tc.args...)).Stdout(ctx)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, strings.TrimSpace(out), tc.args)
+			}
+
+			_, err := ctr.With(daggerCall("who")).Stdout(ctx)
+			requireErrOut(t, err, `unknown command "who"`)
+		})
+	}
+}
+
 func (DangSuite) TestScalars(_ context.Context, t *testctx.T) {
 	t.Run("timestamp", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
