@@ -86,3 +86,22 @@ func TestLayerHashOfAnEmptyRoot(t *testing.T) {
 	require.True(t, known)
 	require.Equal(t, first, second)
 }
+
+// A walking differ takes a file with its base file's size and modification
+// time for unchanged without reading it, so a layer it made over another has no
+// hash.
+func TestNoLayerHashFromAWalkingDiffer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := testutil.NewStore(t)
+	parent, _ := store.Build(t, nil, "file", "base")
+	child, _ := store.Build(t, parent, "file", "once")
+	exportChains(t, []bkcache.ImmutableRef{child}, listingsConfig(compression.New(compression.Zstd)))
+
+	_, known, err := store.Manager.LayerHash(ctx, child.SnapshotID())
+	require.NoError(t, err)
+	require.False(t, known)
+	_, known, err = store.Manager.LayerHash(ctx, parent.SnapshotID())
+	require.NoError(t, err)
+	require.True(t, known, "a layer with nothing below it")
+}

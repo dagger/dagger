@@ -578,7 +578,7 @@ func (cm *snapshotManager) recordImportedLayer(ctx context.Context, ref Immutabl
 
 	// Before the blob metadata: a failed label leaves no reusable blob
 	// record behind.
-	if err := cm.labelSnapshotBlob(ctx, ref.SnapshotID(), desc.Digest); err != nil {
+	if err := cm.labelSnapshotBlob(ctx, ref.SnapshotID(), desc.Digest, ""); err != nil {
 		_ = ref.Release(context.WithoutCancel(ctx))
 		return nil, err
 	}

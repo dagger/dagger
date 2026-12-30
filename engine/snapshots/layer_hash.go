@@ -17,10 +17,14 @@ import (
 // leave out the modification time (tarsum.WriteV1TarsumHeaders), and the bytes
 // of a file. Two layers of one hash made the same changes, whenever they were
 // made. The split of a layer into its listing takes the hash from the bytes it
-// reads anyway (splitLayerTar), and the content store keeps it as a label of
-// the listing, so a layer built as a listing is read once for it.
+// reads anyway (splitLayerTar), and the layer's snapshot keeps it, so a layer
+// built as a listing is read once for it.
+//
+// The hash is the snapshot's and not the listing blob's. Two snapshots can have
+// one listing though only one of them had a change left out of it, by a differ
+// that doesn't read every file it could have to (ensureExportBlob).
 
-// layerHashLabel labels a listing blob with its layer's hash. A hash made any
+// layerHashLabel labels a snapshot with its layer's hash. A hash made any
 // other way takes another label: hashes of two schemes must not be compared.
 const layerHashLabel = "dagger.io/snapshot.layer-hash.v1"
 
@@ -43,35 +47,26 @@ func (h *layerHasher) digest() digest.Digest {
 }
 
 // LayerHash returns the hash of the layer of a snapshot, and false where it
-// isn't known: the layer hasn't been built as a listing here. A root snapshot
-// that holds nothing has no layer to build, and the hash of a layer of no
-// entries.
+// isn't known: the layer hasn't been built as a listing here, by a differ that
+// leaves no change out. A root snapshot that holds nothing has no layer to
+// build, and the hash of a layer of no entries.
 func (cm *snapshotManager) LayerHash(ctx context.Context, snapshotID string) (digest.Digest, bool, error) {
 	info, err := cm.Snapshotter.Stat(ctx, snapshotID)
 	if err != nil {
 		return "", false, fmt.Errorf("layer hash of snapshot %s: %w", snapshotID, err)
 	}
-	blob := digest.Digest(info.Labels[snapshotBlobGCLabel])
-	if blob == "" {
-		if info.Parent != "" {
-			return "", false, nil
-		}
-		usage, err := cm.Snapshotter.Usage(ctx, snapshotID)
-		if cerrdefs.IsNotFound(err) || (err == nil && usage.Size == 0 && usage.Inodes == 0) {
-			return newLayerHasher().digest(), true, nil
-		}
-		if err != nil {
-			return "", false, fmt.Errorf("layer hash of snapshot %s: %w", snapshotID, err)
-		}
+	if sum := digest.Digest(info.Labels[layerHashLabel]); sum != "" {
+		return sum, true, nil
+	}
+	if info.Parent != "" || info.Labels[snapshotBlobGCLabel] != "" {
 		return "", false, nil
 	}
-	content, err := cm.ContentStore.Info(ctx, blob)
-	if cerrdefs.IsNotFound(err) {
-		return "", false, nil
+	usage, err := cm.Snapshotter.Usage(ctx, snapshotID)
+	if cerrdefs.IsNotFound(err) || (err == nil && usage.Size == 0 && usage.Inodes == 0) {
+		return newLayerHasher().digest(), true, nil
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("layer hash of snapshot %s: %w", snapshotID, err)
 	}
-	sum := digest.Digest(content.Labels[layerHashLabel])
-	return sum, sum != "", nil
+	return "", false, nil
 }

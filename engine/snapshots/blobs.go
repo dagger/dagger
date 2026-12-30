@@ -55,16 +55,22 @@ type ensureExportBlobResult struct {
 // at a time; a new diff replaces the label.
 const snapshotBlobGCLabel = "containerd.io/gc.ref.content.blob"
 
-// labelSnapshotBlob binds blob to the snapshot for garbage collection.
-func (cm *snapshotManager) labelSnapshotBlob(ctx context.Context, snapshotID string, blob digest.Digest) error {
+// labelSnapshotBlob binds blob to the snapshot for garbage collection, and
+// keeps the hash of the snapshot's layer where it is given one.
+func (cm *snapshotManager) labelSnapshotBlob(ctx context.Context, snapshotID string, blob, layerHash digest.Digest) error {
 	if snapshotID == "" || blob == "" {
 		return nil
 	}
-	_, err := cm.Snapshotter.Update(ctx, snapshots.Info{
+	info := snapshots.Info{
 		Name:   snapshotID,
 		Labels: map[string]string{snapshotBlobGCLabel: blob.String()},
-	}, "labels."+snapshotBlobGCLabel)
-	if err != nil {
+	}
+	fields := []string{"labels." + snapshotBlobGCLabel}
+	if layerHash != "" {
+		info.Labels[layerHashLabel] = layerHash.String()
+		fields = append(fields, "labels."+layerHashLabel)
+	}
+	if _, err := cm.Snapshotter.Update(ctx, info, fields...); err != nil {
 		return errors.Wrapf(err, "label snapshot %s with blob %s", snapshotID, blob)
 	}
 	return nil
@@ -202,7 +208,7 @@ func (cm *snapshotManager) ensureExportBlob(
 				// export may have returned: the variant is a separate blob
 				// linked to the recorded one, and the next ordinary export
 				// asks for the recorded one.
-				if err := cm.labelSnapshotBlob(ctx, ref.SnapshotID(), blobDigest); err != nil {
+				if err := cm.labelSnapshotBlob(ctx, ref.SnapshotID(), blobDigest, ""); err != nil {
 					return ensureExportBlobResult{}, err
 				}
 				if err := cm.recordSnapshotContent(ctx, ref.SnapshotID(), desc); err != nil {
@@ -312,6 +318,8 @@ func (cm *snapshotManager) ensureExportBlob(
 		}
 		var desc ocispecs.Descriptor
 		var enableOverlay, fallback, logWarnOnErr bool
+		// byOverlay is set when the overlay differ made the blob.
+		byOverlay := false
 		if forceOvlStr := os.Getenv("BUILDKIT_DEBUG_FORCE_OVERLAY_DIFF"); forceOvlStr != "" {
 			enableOverlay, err = strconv.ParseBool(forceOvlStr)
 			if err != nil {
@@ -340,7 +348,7 @@ func (cm *snapshotManager) ensureExportBlob(
 					bklog.G(diffCtx).Warnf("failed to compute blob by overlay differ (ok=%v): %v", ok, err)
 				}
 			} else {
-				desc = computed
+				desc, byOverlay = computed, true
 			}
 		}
 
@@ -399,9 +407,6 @@ func (cm *snapshotManager) ensureExportBlob(
 			return ensureExportBlobResult{}, errors.Errorf("unknown layer compression type")
 		}
 		info = addBlobDescToInfo(desc, info)
-		if splitRes.hash != "" {
-			info.Labels[layerHashLabel] = splitRes.hash.String()
-		}
 		if _, err := cm.ContentStore.Update(ctx, info, fieldsFromLabels(info.Labels)...); err != nil {
 			return ensureExportBlobResult{}, err
 		}
@@ -412,7 +417,15 @@ func (cm *snapshotManager) ensureExportBlob(
 		}
 		// Before the blob metadata is committed: a failed label leaves no
 		// reusable blob behind, and the next export diffs again.
-		if err := cm.labelSnapshotBlob(ctx, ref.SnapshotID(), desc.Digest); err != nil {
+		// The hash says what the layer changed, so only a diff that leaves no
+		// change out gives one: the overlay differ, or any differ on a layer
+		// with nothing below it. The walking differs take a file with its base
+		// file's size and modification time for unchanged without reading it.
+		var layerHash digest.Digest
+		if byOverlay || parentSnapshotID == "" {
+			layerHash = splitRes.hash
+		}
+		if err := cm.labelSnapshotBlob(ctx, ref.SnapshotID(), desc.Digest, layerHash); err != nil {
 			return ensureExportBlobResult{}, err
 		}
 		ref.mu.Lock()
