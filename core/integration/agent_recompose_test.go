@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 
 	"dagger.io/dagger/core"
 
@@ -1896,7 +1895,9 @@ type Swapper {
 // Spawning mints a new agent every time, and its entries run again on a
 // conversation owned by that agent. The module calls they make that do not
 // depend on the agent, such as tool constructors and helpers, must still be
-// cached across spawns and sessions like any other module call.
+// cached across spawns and sessions like any other module call. An ID that a run
+// generates tells it from another run, and is no read that has the function run
+// each time, as the current time is.
 func (LLMSuite) TestSpawnCompositionCaches(ctx context.Context, t *testctx.T) {
 	fixture := func(c *dagger.Client) *core.Workspace {
 		return core.NewQuery(c).Directory().
@@ -1905,7 +1906,7 @@ func (LLMSuite) TestSpawnCompositionCaches(ctx context.Context, t *testctx.T) {
 			WithNewFile("probe/main.dang", `
 type Probe {
   agent(base: LLM!): LLM! @agent {
-    base.withSystemPrompt("entry: " + currentTimestamp + "; helper: " + stamper.stamp)
+    base.withSystemPrompt("entry: " + UUID.v7 + "; helper: " + stamper.stamp)
   }
   worker(base: LLM!, me: Agent!): LLM! {
     base.withSystemPrompt("worker " + me.name + "; helper: " + stamper.stamp)
@@ -1915,7 +1916,7 @@ type Probe {
 			WithNewFile("probe/stamper/dagger.json", `{"name":"stamper","engineVersion":"v1.0.0-0","sdk":"dang"}`).
 			WithNewFile("probe/stamper/main.dang", `
 type Stamper {
-  stamp: String! { currentTimestamp }
+  stamp: String! { UUID.v7 }
 }
 `).AsWorkspace()
 	}
@@ -1926,9 +1927,6 @@ type Stamper {
 		require.Len(t, entries, 1)
 		agent := spawnWithExpertise(ctx, t, c, core.NewQuery(c).LLM().WithWorkspace(ws), name, entries)
 		seed := core.Ref[*core.LLM](core.NewQuery(c), core.ID(agent.mustRun(ctx, t, "snapshot { id }").Get("snapshot.id").String()))
-		// Timestamps have a resolution of one second: a call that runs again
-		// must be able to tell itself apart from the first run.
-		time.Sleep(1100 * time.Millisecond)
 		prompts := recomposeSystemPrompts(ctx, t, c, seed)
 		require.Len(t, prompts, 1)
 		entry, helper, ok := strings.Cut(prompts[0], "; helper: ")
