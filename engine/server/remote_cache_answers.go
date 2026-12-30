@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"time"
@@ -103,6 +104,12 @@ func (p *setPreferences) sessionEnded(session string) {
 // sets answered.
 func (a *RemoteCacheAdapter) PreferSets(claims []protocol.ClaimSets) {
 	a.sets.name(claims)
+}
+
+// SweepAnswers drops what the files of set answered with values that are gone
+// (dagql.Cache.SweepAnswers).
+func (a *RemoteCacheAdapter) SweepAnswers(ctx context.Context, set string) {
+	a.sets.cache.SweepAnswers(ctx, a.sets.index(set))
 }
 
 // RecordAnswers has the merge of a checked part of a file of set record what it

@@ -157,10 +157,14 @@ type Adapter interface {
 	// their sets answered (protocol.ClaimSets), those live and those to
 	// come.
 	PreferSets(claims []protocol.ClaimSets)
+	// SweepAnswers drops what the files of a set answered with values that
+	// are gone (dagql.Cache.SweepAnswers). It is called as a file of the set
+	// starts to record.
+	SweepAnswers(ctx context.Context, set string)
 	// RecordAnswers has the merge of a checked part of a set's file record
 	// what the part answers as the set's (protocol.RestoreSet.Set), as of
-	// the set's build that was made at built
-	// (dagql.CheckedValues.RecordAnswers). It is called before RestorePart.
+	// built, when the file was built (dagql.CheckedValues.RecordAnswers). It
+	// is called before RestorePart.
 	RecordAnswers(checked *dagql.CheckedValues, set string, built time.Time)
 	// PlanPartFetch plans a fetch ahead of entry number's part, or the whole
 	// entry when part is empty (dagql.Cache.PlanPartFetch).

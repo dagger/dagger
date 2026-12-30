@@ -185,9 +185,10 @@ type fakeAdapter struct {
 	fillVolumes func([]protocol.VolumeCopy, VolumeGetter)
 	// volumeSaves are the saves TakeVolumeSave returns, in order.
 	volumeSaves chan *VolumeSave
-	// preferred receives the claims of each PreferSets call, and recorded
-	// each RecordAnswers call.
+	// preferred receives the claims of each PreferSets call, swept the set
+	// of each SweepAnswers call, and recorded each RecordAnswers call.
 	preferred chan []protocol.ClaimSets
+	swept     chan string
 	recorded  chan recordedSet
 }
 
@@ -222,6 +223,7 @@ func newFakeAdapter() *fakeAdapter {
 		sourceSeen:     make(chan string, 1),
 
 		preferred: make(chan []protocol.ClaimSets, 8),
+		swept:     make(chan string, 64),
 		recorded:  make(chan recordedSet, 64),
 	}
 }
@@ -281,6 +283,8 @@ func (a *fakeAdapter) LateMisses(before time.Time, entries map[uint64]struct{}) 
 func (a *fakeAdapter) Restored(report RestoreReport) { a.restored <- report }
 
 func (a *fakeAdapter) PreferSets(claims []protocol.ClaimSets) { a.preferred <- claims }
+
+func (a *fakeAdapter) SweepAnswers(_ context.Context, set string) { a.swept <- set }
 
 func (a *fakeAdapter) RecordAnswers(_ *dagql.CheckedValues, set string, built time.Time) {
 	a.recorded <- recordedSet{set: set, built: built.UTC()}

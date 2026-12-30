@@ -239,9 +239,10 @@ func TestRestoreMergesAFilesParts(t *testing.T) {
 }
 
 // A restore says whose answers claims' sessions take before any of its parts
-// merges, and records what each set's files answer as of one build for the
-// set: that of the first of them it opens, which is its latest segment's.
-func TestRestoreRecordsASetsAnswersAsOfOneBuild(t *testing.T) {
+// merges, and records what each set's file answers as of when that file was
+// built, which is its latest segment's time. Each file first drops the set's
+// answers that are gone.
+func TestRestoreRecordsASetsAnswersAsOfEachFilesBuild(t *testing.T) {
 	t.Parallel()
 	adapter := newFakeAdapter()
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
@@ -274,12 +275,37 @@ func TestRestoreRecordsASetsAnswersAsOfOneBuild(t *testing.T) {
 	require.Equal(t, []uint64{12, 13}, seen(t, adapter, 2))
 	require.Equal(t, protocol.TypeRestored, conn.next(t).Type)
 
-	var recorded []recordedSet
-	for len(adapter.recorded) > 0 {
-		recorded = append(recorded, <-adapter.recorded)
+	// drain takes what was swept and recorded since it was last called.
+	drain := func() (swept []string, recorded []recordedSet) {
+		for len(adapter.swept) > 0 {
+			swept = append(swept, <-adapter.swept)
+		}
+		for len(adapter.recorded) > 0 {
+			recorded = append(recorded, <-adapter.recorded)
+		}
+		return swept, recorded
 	}
-	a, b := recordedSet{"a", at(100)}, recordedSet{"b", at(400)}
-	require.ElementsMatch(t, []recordedSet{a, a, a, b, b}, recorded)
+	swept, recorded := drain()
+	require.ElementsMatch(t, []string{"a", "a", "b"}, swept, "once for each file")
+	require.ElementsMatch(t, []recordedSet{{"a", at(100)}, {"a", at(300)}, {"a", at(300)}, {"b", at(400)}, {"b", at(400)}}, recorded)
+
+	// A later restore's file records as of its own build, whether that is
+	// later than what the set recorded before, or earlier.
+	for i, file := range []struct {
+		head, built int64
+	}{{head: 600, built: 700}, {head: 900, built: 800}} {
+		id := uint64(10 + 2*i)
+		head := files.add(fmt.Sprintf("head%d", i), built(file.head, 41))
+		whole := files.add(fmt.Sprintf("whole%d", i), built(file.built, 42))
+		for j, set := range []protocol.RestoreSet{{Set: "d", Head: &head}, {Set: "d", Whole: &whole}} {
+			s.dispatch(request(t, id+uint64(j), protocol.TypeRestore, protocol.Restore{Sets: []protocol.RestoreSet{set}}))
+			seen(t, adapter, 1)
+			require.Equal(t, protocol.TypeRestored, conn.next(t).Type)
+		}
+		swept, recorded := drain()
+		require.Equal(t, []string{"d", "d"}, swept)
+		require.Equal(t, []recordedSet{{"d", at(file.head)}, {"d", at(file.built)}}, recorded)
+	}
 
 	// A restore can name no file, to say the claims' sets alone.
 	later := []protocol.ClaimSets{{Claim: "later", Sets: []string{"b"}}}
