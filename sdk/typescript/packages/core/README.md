@@ -1,6 +1,7 @@
 # `@dagger.io/core`
 
-The generated Dagger API bindings, `dag`, and the typed `connect`.
+The generated Dagger API bindings, `core` (also exported as `dag`, its earlier
+name), and the typed `connect`.
 
 `client.gen.ts` is **generated** — 23k lines of it — by
 `typescript-client:engine:core-bindings`, which renders this engine's schema through
