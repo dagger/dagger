@@ -206,16 +206,16 @@ func (ClientSuite) TestClientStableID(ctx context.Context, t *testctx.T) {
 	// just run any dagger cli command that connects to the engine.
 	// `dagger query` reads the GraphQL document from --doc (the positional arg
 	// is an optional operation name), so point it at a trivially valid query.
-	stableID, err := clientCtr.
+	cacheID, err := clientCtr.
 		WithExec([]string{"adduser", "-u", "1234", "-D", "auser"}).
 		WithUser("auser").
 		WithWorkdir("/work").
 		WithNewFile("/query.graphql", `{ version }`).
 		WithExec([]string{"dagger", "query", "--doc", "/query.graphql"}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
-		File("/home/auser/.local/state/dagger/stable_client_id").
+		File("/home/auser/.local/state/dagger/filesync_cache_id").
 		Contents(ctx)
 	require.NoError(t, err)
-	require.NotEmpty(t, stableID)
+	require.NotEmpty(t, cacheID)
 }
 
 // TestQuerySchemaVersion checks that we can set the QueryOptions.Version
