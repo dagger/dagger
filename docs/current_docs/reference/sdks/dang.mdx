@@ -958,9 +958,14 @@ sessionId: String! @cache(policy: FunctionCachePolicy.PER_SESSION) { ... }
 
 # Never cache (always re-execute)
 currentTime: String! @cache(policy: FunctionCachePolicy.NEVER) { ... }
+
+# Pin the result in dagger.lock
+plan(packages: [String!]!): String! @cache(policy: FunctionCachePolicy.LOCK) { ... }
 ```
 
-`policy` accepts `FunctionCachePolicy.DEFAULT`, `FunctionCachePolicy.PER_SESSION` or `FunctionCachePolicy.NEVER`. Only `DEFAULT` accepts a `ttl` duration. A function cache hit skips the function body. Even with `NEVER`, individual container operations can reuse cached results.
+`policy` accepts `FunctionCachePolicy.DEFAULT`, `FunctionCachePolicy.PER_SESSION`, `FunctionCachePolicy.NEVER` or `FunctionCachePolicy.LOCK`. Only `DEFAULT` accepts a `ttl` duration. A function cache hit skips the function body. Even with `NEVER`, individual container operations can reuse cached results.
+
+A function with the `LOCK` policy sees only its arguments, and fails if it reads a field of its object. See [module functions in `dagger.lock`](../config-files/dagger-lock.mdx#module-functions).
 
 ## Collections {#collections}
 
