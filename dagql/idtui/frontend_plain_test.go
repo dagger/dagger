@@ -134,11 +134,12 @@ func (w *stallingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// A render that outlasts its frame leaves the reader of telemetry as long as
-// it took before the next one: rendering again at once, a view that takes
-// seconds would let the reader in for one batch at a time.
+// A render that takes a while leaves the reader of telemetry, and the build,
+// nine times as long before the next one: rendering again at once, a view that
+// takes seconds would let the reader in for one batch at a time, and keep a
+// core busy.
 func TestPlainSlowRenderLeavesTheReaderItsTurn(t *testing.T) {
-	const slow = 200 * time.Millisecond
+	const slow = 40 * time.Millisecond
 	out := &stallingWriter{stall: slow, then: "later", first: make(chan struct{}), next: make(chan struct{})}
 	fe := NewPlain(out).(*frontendPlain)
 	t.Cleanup(fe.ticker.Stop)
@@ -169,7 +170,14 @@ func TestPlainSlowRenderLeavesTheReaderItsTurn(t *testing.T) {
 		return nil, wait(out.next)
 	})
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, out.saw.Sub(out.stalled), slow)
+	require.GreaterOrEqual(t, out.saw.Sub(out.stalled), 9*slow)
+}
+
+// However long a render takes, the next one follows within seconds.
+func TestPlainPauseIsBounded(t *testing.T) {
+	require.Equal(t, 90*time.Millisecond, plainPause(10*time.Millisecond))
+	require.Equal(t, 2*time.Second, plainPause(time.Minute))
+	require.Less(t, plainPause(time.Millisecond), plainFrame, "a quick render doesn't hold back the next frame")
 }
 
 // Only a render's own work makes it slow: one that waited for telemetry to be

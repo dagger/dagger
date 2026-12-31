@@ -128,6 +128,16 @@ type spanData struct {
 // plainFrame is how often the plain frontend renders what changed.
 const plainFrame = 50 * time.Millisecond
 
+// plainPause is how long the plain frontend waits after a render that took
+// this long. A render walks every span the view holds, and holds the lock that
+// telemetry is taken in under. With the many thousands of spans of a large
+// build, which change all the time, rendering on every frame would keep a core
+// busy that the build could use. So rendering gets a tenth of the time, and a
+// line waits two seconds at most.
+func plainPause(took time.Duration) time.Duration {
+	return min(9*took, 2*time.Second)
+}
+
 type logLine struct {
 	line cursorBuffer
 	time time.Time
@@ -235,12 +245,9 @@ func (fe *frontendPlain) Run(ctx context.Context, opts dagui.FrontendOpts, run f
 					break loop
 				}
 
-				// A render holds the lock telemetry is taken in under. One
-				// that outlasts its frame would take it again at once, so
-				// leave the lock for as long as the render took.
-				if took := fe.render(); took > plainFrame {
+				if pause := plainPause(fe.render()); pause > plainFrame {
 					select {
-					case <-time.After(took):
+					case <-time.After(pause):
 					case <-fe.done:
 						break loop
 					case <-ctx.Done():
