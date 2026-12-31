@@ -475,10 +475,11 @@ func (dangCallClient) MakeRequest(ctx context.Context, req *graphql.Request, res
 
 // dangDeclarationsOnly reports whether the module source in dir only declares,
 // so that evaluating it once or again for each call comes to the same: no
-// top-level value or statement, and no statement in a type body, which runs
-// each time an object is built. A type body's field values are computed once for
-// an object and kept with it. (Dang does not prepare a source with scalars or
-// self blocks, which is evaluated for each call.)
+// top-level value or statement, and no statement in a type body or in an
+// extension of one, which runs each time an object is built. A type body's
+// field values are computed once for an object and kept with it. (Dang does not
+// prepare a source with scalars or self blocks, which is evaluated for each
+// call.)
 func dangDeclarationsOnly(ctx context.Context, dir string) bool {
 	files, complete := readDangSourceFiles(dir)
 	if !complete || len(files) == 0 {
@@ -495,6 +496,10 @@ func dangDeclarationsOnly(ctx context.Context, dir string) bool {
 				if !dangTypeBodyDeclaresOnly(decl.Value) {
 					return false
 				}
+			case *dang.ExtendDecl:
+				if !dangExtensionDeclaresOnly(decl.Value) {
+					return false
+				}
 			case *dang.InterfaceDecl, *dang.EnumDecl, *dang.UnionDecl, *dang.DirectiveDecl, *dang.ImportDecl:
 			case *dang.FieldDecl:
 				if _, isFunction := decl.Value.(*dang.FunDecl); !isFunction {
@@ -503,6 +508,21 @@ func dangDeclarationsOnly(ctx context.Context, dir string) bool {
 			default:
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// dangExtensionDeclaresOnly is dangTypeBodyDeclaresOnly for an extension, which
+// adds methods and computed fields to a type, and nothing an object holds.
+func dangExtensionDeclaresOnly(body *dang.Block) bool {
+	if body == nil {
+		return true
+	}
+	for _, form := range body.Forms {
+		field, ok := form.(*dang.FieldDecl)
+		if !ok || field.BlockField || !isMethod(field) {
+			return false
 		}
 	}
 	return true

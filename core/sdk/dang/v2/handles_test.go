@@ -530,6 +530,30 @@ type Nest {
   got: Int! { held.total }
 }
 `, `Nest`, ""},
+
+		{"methods of an extension", `
+extend type W {
+  got: String! { shown(prefix) }
+  let shown(p: String!): String! { p + text }
+}
+type W {
+  text: String!
+  let prefix: String! = "p"
+}
+`, `W("x")`, ""},
+		{"methods of an extension of some instances", `
+type Box[a] { value: a }
+extend type Box[a] { twice: [a]! { [value, value] } }
+extend type Box[a: Ordered!] { most(other: a): a { if (value > other) { value } else { other } } }
+type W {
+  let held: Box[Int!]! = Box(3)
+  got: Int! { held.most(2) * 10 + held.twice.length }
+}
+`, `W`, ""},
+		{"nested type, a field it reads changed by an extension", nest + "extend type Nest { changed(n: Int!): Nest! { self.n = n; self } }\n",
+			`Nest(2).changed(5)`, nChanged},
+		{"nested type, a field it reads set to what it was by an extension", nest + "extend type Nest { changed(n: Int!): Nest! { self.n = n; self } }\n",
+			`Nest(2).changed(2)`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

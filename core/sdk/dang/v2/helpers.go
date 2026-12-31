@@ -1120,10 +1120,12 @@ func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope,
 }
 
 // createFunction builds a core.Function for the named slot. directiveScope is the
-// file-local scope used to evaluate directive arguments; it must be the owning
-// type's captured closure (ConstructorFunction.Closure) so that directive args
-// referencing imported symbols (e.g. @cache(policy: FunctionCachePolicy.Never))
-// resolve the same way the type's own source does. See issue #13440.
+// file-local scope used to evaluate directive arguments; it must be the scope
+// the slot is declared in, which for a type's member is that of its file or of
+// the file extending the type with it (ConstructorFunction.MemberScope), so that
+// directive args referencing imported symbols (e.g.
+// @cache(policy: FunctionCachePolicy.Never)) resolve the same way the slot's own
+// source does. See issue #13440.
 func createFunction(ctx context.Context, srv *dagql.Server, mod *dang.Type, name string, fn *hm.FunctionType, directiveScope dang.ValueScope, localTypes dangLocalTypes) (dagql.ObjectResult[*core.Function], error) {
 	var res dagql.ObjectResult[*core.Function]
 
@@ -1403,7 +1405,7 @@ func createObjectTypeDef(ctx context.Context, srv *dagql.Server, name string, mo
 		}
 		switch x := slotType.(type) {
 		case *hm.FunctionType:
-			fnDef, err := createFunction(ctx, srv, classMod, bindingName, x, module.Closure, localTypes)
+			fnDef, err := createFunction(ctx, srv, classMod, bindingName, x, module.MemberScope(bindingName), localTypes)
 			if err != nil {
 				return res, fmt.Errorf("failed to create method %s for %s: %w", bindingName, name, err)
 			}
