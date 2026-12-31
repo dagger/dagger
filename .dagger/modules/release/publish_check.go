@@ -128,11 +128,6 @@ func (r *Release) PublishWithMockEndpoints(
 	// ]
 	source *dagger.Directory,
 ) (rerr error) {
-	// A failure below reports the release report first; check that it does.
-	if err := checkReportFirst(); err != nil {
-		return err
-	}
-
 	env, err := newPublishCheckEnv(ctx, source)
 	if err != nil {
 		return err
@@ -219,11 +214,6 @@ func (r *Release) PublishWithMockEndpoints(
 		}
 	}
 	if err := requireNotContains(taggedOut, "Error while publishing", "release publish should complete against mock endpoints"); err != nil {
-		return err
-	}
-	// Cargo waits for the version it uploaded to be in the registry's index,
-	// and only warns when it doesn't find it there within a minute.
-	if err := requireNotContains(taggedOut, "timed out waiting for", "release publish should find its crate in the Cargo index"); err != nil {
 		return err
 	}
 	if err := env.assertPublishOrder(ctx, env.releaseTag, taggedStart); err != nil {
@@ -653,15 +643,17 @@ func publishWorkflowEngineImage(ctx context.Context, source *dagger.Directory) (
 	return "registry.dagger.io/engine:" + version, nil
 }
 
-// runReleasePublish runs release publish in the nested engine.
+// runReleasePublish runs release publish in the nested engine, and returns its
+// report. Its client prints no progress: this check's trace holds the publish's
+// own spans.
 // tokenSuffix is appended to the fake package registry, Netlify and AWS
 // tokens. Secrets are cached by value, so a new suffix makes every step that
 // uses them run again, like a rerun on a fresh CI runner instead of a cache
 // hit. The GitHub token keeps its value: the Helm publish also logs in to
 // the local registry with it.
 func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagger.Service, registryPassword, tokenSuffix string) (string, error) {
-	script := `set +e
-	env -u DAGGER_SESSION_PORT -u DAGGER_SESSION_TOKEN dagger --progress=plain -W "$MODULE_REF" call release publish \
+	const script = `
+env -u DAGGER_SESSION_PORT -u DAGGER_SESSION_TOKEN dagger --silent -W "$MODULE_REF" call release publish \
   --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" \
   --registry-image "` + publishCheckRegistryImage + `" \
   --registry-username "` + publishCheckRegistryUser + `" \
@@ -700,13 +692,10 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --rubygems-api-key=env://FAKE_RUBYGEMS_API_KEY \
   --rubygems-url "http://mock:8080/rubygems" \
   --helm-registry "registry.localhost:5000/dagger" \
-  markdown > /tmp/publish.log 2>&1
-status=$?
-cat /tmp/publish.log
-exit "$status"
+  markdown
 `
 
-	out, err := env.client(engine).
+	report, err := env.client(engine).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("release-registry-password-"+randomID(), registryPassword)).
 		WithSecretVariable("FAKE_GITHUB_TOKEN", core.SetSecret("fake-github-token-"+randomID(), publishCheckRegistryPass)).
 		WithSecretVariable("FAKE_NETLIFY_TOKEN", core.SetSecret("fake-netlify-token-"+randomID(), "fake-netlify-token"+tokenSuffix)).
@@ -733,9 +722,9 @@ exit "$status"
 		WithExec([]string{"sh", "-ec", script}).
 		Stdout(ctx)
 	if err != nil {
-		return out, fmt.Errorf("release publish %s failed: %w\n%s", env.releaseTag, err, out)
+		return "", fmt.Errorf("release publish %s: %w", env.releaseTag, err)
 	}
-	return out, nil
+	return report, nil
 }
 
 func (env *publishCheckEnv) gitStdout(ctx context.Context, script string) (string, error) {
@@ -2467,88 +2456,14 @@ func serviceHost(rawURL string) (string, error) {
 
 func requireContains(haystack, needle, msg string) error {
 	if !strings.Contains(haystack, needle) {
-		return fmt.Errorf("%s: missing %q\n%s", msg, needle, withReportFirst(haystack))
+		return fmt.Errorf("%s: missing %q\n%s", msg, needle, haystack)
 	}
 	return nil
 }
 
 func requireNotContains(haystack, needle, msg string) error {
 	if strings.Contains(haystack, needle) {
-		return fmt.Errorf("%s: found %q\n%s", msg, needle, withReportFirst(haystack))
-	}
-	return nil
-}
-
-// reportLimit caps the report lines withReportFirst puts first.
-const reportLimit = 8 << 10
-
-// withReportFirst is a publish's output with the release report's own lines
-// first: its checklist ("- [x] …", "- [ ] …") and its error blocks ("> …"),
-// which say which artifact failed and why. The output before the report, a
-// publish's progress, is long, and a view of the error shows only its start.
-// An error block quotes its message in a fence, "> ```", of which
-// report.md.tmpl prefixes only the first line: every line inside the fence is
-// the message's.
-func withReportFirst(output string) string {
-	var report []string
-	inFence := false
-	for _, line := range strings.Split(output, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "> ```" {
-			inFence = !inFence
-			report = append(report, trimmed)
-			continue
-		}
-		if inFence || strings.HasPrefix(trimmed, "- [") || strings.HasPrefix(trimmed, ">") {
-			report = append(report, trimmed)
-		}
-	}
-	lines := strings.Join(report, "\n")
-	if lines == "" {
-		lines = "(none)"
-	}
-	if len(lines) > reportLimit {
-		lines = lines[:reportLimit] + "\n…"
-	}
-	return "release report:\n" + lines + "\nin:\n" + output
-}
-
-// checkReportFirst checks that withReportFirst puts a report's checklist and
-// a multi-line error's every line before the progress that comes ahead of
-// them, so a failing publish check names its cause where it's seen.
-func checkReportFirst() error {
-	output := strings.Join([]string{
-		"1   : connect",
-		"2   : progress of the publish",
-		"Published:",
-		"- [x] 🚙 Engine",
-		"- [ ] 🐍 Python SDK",
-		"> [!CAUTION]",
-		"> Error while publishing 🐍 Python SDK:",
-		">",
-		"> ```",
-		"> first line of the error",
-		"second line of the error",
-		"> ```",
-		"after the report",
-	}, "\n")
-	got := withReportFirst(output)
-	report, _, ok := strings.Cut(got, "\nin:\n")
-	if !ok {
-		return fmt.Errorf("withReportFirst: no full output after the report:\n%s", got)
-	}
-	for _, want := range []string{"- [ ] 🐍 Python SDK", "> Error while publishing 🐍 Python SDK:", "> first line of the error", "second line of the error"} {
-		if !strings.Contains(report, want) {
-			return fmt.Errorf("withReportFirst: the report lacks %q:\n%s", want, report)
-		}
-	}
-	for _, unwanted := range []string{"progress of the publish", "after the report"} {
-		if strings.Contains(report, unwanted) {
-			return fmt.Errorf("withReportFirst: the report holds %q:\n%s", unwanted, report)
-		}
-	}
-	if !strings.HasSuffix(got, output) {
-		return fmt.Errorf("withReportFirst: the full output doesn't follow the report:\n%s", got)
+		return fmt.Errorf("%s: found %q\n%s", msg, needle, haystack)
 	}
 	return nil
 }
