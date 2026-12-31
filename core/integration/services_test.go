@@ -48,6 +48,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"dagger.io/dagger"
+	"github.com/dagger/dagger/engine/config"
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/dagger/network"
 	"github.com/dagger/testctx"
@@ -1141,6 +1142,52 @@ func (ServiceSuite) TestStartExecError(ctx context.Context, t *testctx.T) {
 	require.Equal(t, []string{"sh", "-c", "echo 'stdout message'; echo 'stderr message' >&2; exit 42"}, execErr.Cmd)
 	require.Contains(t, execErr.Stdout, "stdout message")
 	require.Contains(t, execErr.Stderr, "stderr message")
+}
+
+// A service that the engine refuses to run fails to start with the reason.
+func (ServiceSuite) TestStartRefused(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	devEngine := devEngineContainerAsService(devEngineContainer(c,
+		engineWithConfig(ctx, t, func(_ context.Context, _ *testctx.T, cfg config.Config) config.Config {
+			cfg.Security = &config.Security{InsecureRootCapabilities: ptr(false)}
+			return cfg
+		}),
+	))
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngine, 0, "tcp")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
+
+	c2, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.NewTWriter(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c2.Close() })
+
+	serve := func(insecure bool) *core.Service {
+		return core.NewQuery(c2).Container().
+			From(alpineImage).
+			WithExposedPort(8080).
+			AsService(core.ContainerAsServiceOpts{
+				Args:                     []string{"nc", "-lk", "-p", "8080", "-e", "cat"},
+				InsecureRootCapabilities: insecure,
+			})
+	}
+
+	// The same service starts without the capabilities.
+	_, err = serve(false).Start(ctx)
+	require.NoError(t, err)
+
+	startCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	_, err = serve(true).Start(startCtx)
+	require.ErrorContains(t, err, "security.insecure is not allowed")
+
+	// An exec that needs the service fails with the same reason.
+	_, err = core.NewQuery(c2).Container().
+		From(alpineImage).
+		WithServiceBinding("svc", serve(true)).
+		WithExec([]string{"true"}).
+		Sync(startCtx)
+	require.ErrorContains(t, err, "security.insecure is not allowed")
 }
 
 func (ServiceSuite) TestServiceNoExec(ctx context.Context, t *testctx.T) {

@@ -1,0 +1,6 @@
+kind: Fixed
+body: Starting a service that needs `insecureRootCapabilities` on an engine that does not allow them now fails with the reason instead of hanging
+time: 2026-12-31T16:14:10Z
+custom:
+    Author: marcosnils
+    PR: "15740"
