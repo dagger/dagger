@@ -1,9 +1,0 @@
-kind: Added
-body: |
-  `Container.withExec` has a new argument `reproducible`, a promise that the command gives the same result every time it runs
-
-  Dagger keeps the results of different runs of a command apart in its cache, because they can differ. With `reproducible: true` it can use them together, so more of what other runs have computed is found in the cache. Dagger doesn't check the promise. Adding the argument to a command, or removing it, runs the command again.
-time: 2026-12-28T03:00:00Z
-custom:
-  Author: sipsma
-  PR: "15707"

@@ -1,9 +1,0 @@
-kind: Fixed
-body: |
-  `sync` no longer runs a command again that another engine has already run
-
-  This happened on an engine that uses a remote cache, if the other engine had sent the result to the cache before it ran the command, as when a function returns a container that nothing has read yet. If the result's files were stored, `sync` downloaded them instead, although nothing read them.
-time: 2026-12-27T18:30:00Z
-custom:
-  Author: sipsma
-  PR: "15707"

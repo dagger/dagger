@@ -1,6 +1,0 @@
-kind: Fixed
-body: Go modules on the built-in Go SDK now build with dagger/go v0.7.2, whose module downloads use the engine's `_DAGGER_ENGINE_SYSTEMENV_GOPROXY`, so they work where `proxy.golang.org` is blocked.
-time: 2026-12-29T19:00:00.000000000-03:00
-custom:
-    Author: marcosnils
-    PR: "15719"

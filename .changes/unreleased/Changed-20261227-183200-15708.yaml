@@ -1,7 +1,0 @@
-kind: Changed
-body: |
-  Modules whose Dang entrypoints declare a `runtime` member and take a nullable `runtime` argument on `call` now build that runtime container once per module implementation instead of rebuilding it on every call, and compile their Dang entrypoint once per session. A custom base image referenced by a mutable tag stays at the image resolved when built until the module or `dagger.lock` changes or the cache entry is pruned.
-time: 2026-12-27T18:32:00Z
-custom:
-  Author: sipsma
-  PR: "15708"

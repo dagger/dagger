@@ -1,8 +1,0 @@
-kind: Fixed
-body: |-
-  `dagger` no longer downloads the release it is already running when `--x-release` or `DAGGER_X_RELEASE` names it
-  A CLI that is the release named by `--x-release` or `DAGGER_X_RELEASE` used to download that release's CLI again and run it in its own place. It now continues as it is. A build of `main`, a commit build and a build with uncommitted changes still download the release.
-time: 2026-12-29T19:20:14.000000000+00:00
-custom:
-    Author: sipsma
-    PR: "15721"
