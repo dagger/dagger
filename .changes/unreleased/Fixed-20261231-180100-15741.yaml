@@ -2,7 +2,7 @@ kind: Fixed
 body: |
   Exported images no longer miss a file that a command rewrote without changing its size and modification time
 
-  A layer left such a file out, so the image had the file's old content. Layers in the remote cache had the same fault.
+  On an engine that uses overlayfs, a layer left such a file out, so the image had the file's old content. Layers in the remote cache had the same fault.
 time: 2026-12-31T18:01:00Z
 custom:
   Author: sipsma
