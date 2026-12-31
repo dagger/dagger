@@ -48,7 +48,7 @@ run in CI). They run tlx, a native checker that reads the same `.tla` and
 `.cfg` files as TLC:
 
 ```sh
-# every configuration that takes seconds, from all the specs (~2 minutes):
+# every configuration that takes seconds, from all the specs (~3 minutes):
 # the right default while iterating
 dagger --env dev check tla-check:quick
 
@@ -66,7 +66,8 @@ dagger --env dev check tla-check:cache-lifecycle
 The module runs tlx 0.3.3 as
 `tlx check MODEL.tla -config X.cfg -workers N -deadlock -tlc -checkpoint 0 -maxmem 4000`.
 `-tlc` gives TLC's verdicts and state counts. `-maxmem` is a soft limit, not a
-cap: with it set to 4000, `shared_claims` still went past 10 GiB.
+cap: with it set to 4000, `shared_claims` without its `CONSTRAINT` still went
+past 10 GiB.
 
 Configuration budget: target every configuration under ~20 minutes on a
 dev box. The scenario-scoping constants (`ReleaseSessions`,
@@ -831,15 +832,14 @@ publication ran in the waiter's `sync.Once`; the model now follows the run.
 
 What the model describes now, and what changed in it:
 
-- A run holds an operation on its producer's session from its start to its
-  end (`CreateOc`, `RunEnd`, `RunFinishOp`), so that session's cleanup waits
-  for the run. A released session starts no run (`CreateOcRefused`). Refusing
-  is a forward step of the calling invocation, so it sits in `WaiterProgress`
-  with the other steps that fairness requires. `liveness_release` checks it:
-  without that one line in `WaiterProgress`, TLC reports an
-  `EventuallyTerminal` violation in which two invocations stay in `join` for
-  ever, because their session is released and `CreateOcRefused` is their only
-  enabled step.
+- A run holds an operation on its producer's session from `CreateOc` until
+  `endRun` (below), so that session's cleanup waits for the run. A released
+  session starts no run (`CreateOcRefused`). Refusing is a forward step of the
+  calling invocation, so it sits in `WaiterProgress` with the other steps that
+  fairness requires. `liveness_release` checks it: without that one line in
+  `WaiterProgress`, TLC reports an `EventuallyTerminal` violation in which two
+  invocations stay in `join` for ever, because their session is released and
+  `CreateOcRefused` is their only enabled step.
 - A waiter that leaves does not stop a publication. The run reads the waiter
   count when it leaves the index (`PubUnregister`), and if no waiter is left,
   it releases the hold on the published result itself (`RunReleaseHold`).
@@ -855,17 +855,14 @@ What the model describes now, and what changed in it:
 - A canceled executor always ends (`FnWindDown` no longer depends on
   `ModelNestedCalls`), because the run it belongs to holds an operation on its
   session.
-- `endRun` has two orders. If the producer's session was released, `waitCh`
-  closes first and the operation ends after, because ending it can start the
-  session's cleanup (`RunEnd`, then `RunFinishOp`). Otherwise the operation
-  ends and `waitCh` closes in one step (`RunEnd`). The read of the session and
-  the first step are one action; the session's cleanup is a separate set of
-  actions in either order.
+- `endRun` wakes the waiters (it closes `waitCh`) and ends the run's
+  operation, in one of two orders. If the producer's session was released,
+  `waitCh` closes first and the operation ends after, because ending it can
+  start the session's cleanup. Otherwise the operation ends first.
 - The mutation constant `DelegatedReleaseOnly` became `AbandonKeepsLeases`:
   a run that publishes nothing never releases its leases.
 
-Four steps are merged, each because the gap between them shows nothing the
-model does not already reach:
+Some steps of the code are one step in the model:
 
 - `FnComplete` also makes `runCall`'s decision to publish. A fn that is
   running has a waiter (the last waiter to leave cancels it), so a success is
@@ -873,23 +870,60 @@ model does not already reach:
   the publication under way just as well.
 - `PubUnregister` also sets `published`. There is no foreign waiter yet for
   the run to decide for between the two.
-- When the producer's session is live, `RunEnd` ends the run's operation and
-  closes `waitCh` in one step. In the gap, a waiter that is left holds an
-  operation of its own, so a release that marks the session there only defers
-  its cleanup, exactly as it does right after `waitCh` closes. With no waiter
-  left, nobody observes `waitCh`. A waiter's cancellation needs no closed
-  `waitCh`. When the session was released, the two steps stay apart
-  (`RunEnd`, `RunFinishOp`), because the cleanup that ending the operation
-  starts is the part a woken waiter can overlap.
-- `FnWindDown` also releases the leases and ends the run (`RunEnd`'s step),
-  because a canceled run has nothing in the gap to show. Between the release
-  of the leases and `endRun`, `runCall` takes no lock, touches no result and
-  wakes no waiter, and a canceled run has no waiter left and is out of the
-  index. The window in which the executor can still issue nested calls is the
+- `endRun` has no step of its own. The step that ends the run's work does it
+  too: `FnComplete`'s error arms, `FnWindDown`, or the last step of the
+  publication (`PubUnregister`, `RunPublished` or `RunReleaseHold`). The model
+  keeps the operation apart from `waitCh` in one case only: the producer's
+  session was released, and under `ModelSharedRuns` a waiter is left.
+  `RunFinishOp` then ends the operation.
+- `WaiterClaim` claims the session edge and also does `waiters--`, which the
+  code does in a second critical section, under `callsMu`.
+
+Folding `endRun` into the step before it adds no behavior, and loses little:
+
+- No action needs `waitCh` still open, so whatever could happen between the
+  two can happen after `endRun`.
+- A release that marks the producer's session between them can mark just
+  before the step instead, because the step reads nothing that the mark
+  changes.
+- With the session released, a waiter of the producer's session holds an
+  operation of its own until it has left, so the session's cleanup cannot
+  start before then, whichever of `waitCh` and the run's operation ends first.
+  A foreign waiter holds none on that session, so with `ModelSharedRuns` the
+  two stay apart while a waiter is left. With no waiter left, nobody observes
+  `waitCh`.
+- A canceled run has no waiter left and is out of the index, and between the
+  release of its leases and `endRun`, `runCall` takes no lock and touches no
+  result. The window in which the executor can still issue nested calls is the
   one `FnWindDown` closes, and `SpawnNested` still admits a call while the
   executor is `canceled`. A run that keeps its leases (`orphaned_lease`) is
   still caught, because `SharedLeaseReleasedWhenRetired` is checked in the
   step that ends the run.
+
+In `WaiterClaim`, decrementing right after the claim is one of the orders the
+two critical sections allow, so the one step reaches nothing they do not. In
+the other orders, a waiter that has claimed is still counted while other
+waiters act, which changes only which waiter is last and drops the hold.
+
+**What the model gives up.** The merged steps skip a few orderings, and no
+current check fails in them:
+
+- A waiter that claimed before a release cannot be the last to leave after a
+  waiter that the release refused. `release_claim_race` reaches 32 such
+  settled states only with the two steps apart.
+- A run of the same call and session cannot start before the older run has
+  ended, so a release never finds the older run still holding the session
+  after the newer one finished. `attach_error_restart` reaches 288 such settled
+  states only with `endRun` as its own step.
+- With the session released and no foreign waiter possible, the model does not
+  reach the state in which every waiter is gone and only the run's operation
+  still holds the session.
+
+The two counts compare every reachable state of the models with and without
+these two merges, symmetry and liveness off, on six small configurations,
+leaving out the states inside a merged step. The merged model reached nothing
+that the other does not, and it missed none in the other four (`attach_error`,
+`drain_orphan`, `shared_runs_fail` and `shared_runs_live_release`).
 
 One state difference is removed rather than a step. `PubUnregister` sets
 `runReleases` only when the handoff hold is still held, and `RunReleaseHold`
@@ -910,172 +944,184 @@ Restricting a leaving waiter to the start and the end of a publication, which
 its departure does not otherwise affect, changes no count: it only removes
 transitions. With the merges above, the configurations that make calls still
 have more states than on the model before the run lifecycle: typically about
-3 times as many, and up to 9 times (`attach_release_reader` went from 27 to
-246 million). Most lazy-evaluation ones barely grow, but `lazy`,
-`lazy_import` and `lazy_parts_delegate` have 2 to 3 times as many.
+twice as many, and up to 4.4 times (`persist_decline_restart` went from
+114,269 to 499,899). Most lazy-evaluation ones have fewer states than before,
+but `lazy` and `lazy_parts_delegate` have 1.5 to 2 times as many. The four
+narrowed configurations are left out of this comparison.
 
 ### The full suite on the current model
 
-The tla-check module's `expectedOutcome` map has 132 configurations. On tlx
-0.3.3, 131 of them gave their expected outcome. `shared_claims` had 10 GiB of
-memory and ran out of it after 575,781,884 distinct states. It had found no
-violation, but that is not a pass. The runs were on AMD Ryzen 9 9955HX
-machines. The configurations in `Quick` ran one at a time with one worker on
-2 shared CPUs, and each of the others had 4 shared CPUs. Shared cores make
-the times rough. A configuration that must fail stops at its first violation,
-so its count is where tlx stopped and can vary from run to run.
+The tla-check module's `expectedOutcome` map has 148 configurations. On tlx
+0.3.3, all 148 gave their expected outcome. The runs were on AMD Ryzen 9 9955HX
+machines. The configurations in `Quick` ran one at a time with one
+worker on 2 shared CPUs, and each of the others had 4 shared CPUs. Shared
+cores make the times rough. A configuration that must fail stops at its first
+violation, so its count is where tlx stopped and can vary from run to run.
 
 Like TLC, tlx recognizes a state by a 64-bit fingerprint, and it skips a new
 state whose fingerprint it has already seen. With n distinct states, the
-expected number of such skips is about n²/2^65. That gives
-`shared_claims_prune` a chance of about 15% that a state was skipped, and
-`resources_restart` about 6%. For every other configuration that passed, the
-chance is below 0.4%. tlx prints higher values (1.3 and 0.37 for these two)
-because its formula also counts repeated visits to the same state.
+expected number of such skips is about n²/2^65. For every configuration that
+passed, that gives a chance below 0.1% that a state was skipped. tlx prints
+higher values because its formula also counts repeated visits to the same
+state.
 
 | Configuration | Expected outcome | Distinct states | Wall seconds |
 | --- | --- | ---: | ---: |
-| `snapshot_import` | clean | 478,905 | 11.2 |
-| `snapshot_export` | clean | 2,168,363 | 10.7 |
-| `snapshot_download` | clean | 1,116,045 | 6.5 |
-| `snapshot_download_droppin` | violates `JoinedBlobPresent` | 116 | 0.5 |
+| `snapshot_import` | clean | 478,905 | 11.3 |
+| `snapshot_export` | clean | 2,168,363 | 11.7 |
+| `snapshot_download` | clean | 1,116,045 | 5.8 |
+| `snapshot_download_droppin` | violates `JoinedBlobPresent` | 116 | 0.6 |
 | `snapshot_download_leaveearly` | violates `ApplyHasBytes` | 941 | 0.5 |
 | `snapshot_download_ownretry` | violates `NoOwnRetry` | 469 | 0.4 |
-| `snapshot_download_aheadreuse` | violates `ReuseBeforeBytes` | 44,929 | 1.6 |
-| `snapshot_download_window` | clean | 857,223 | 5.8 |
-| `snapshot_download_window_keepahead` | violates `CleanupComplete` | 72 | 0.4 |
-| `snapshot_apart` | clean | 170,309 | 3.4 |
-| `snapshot_apart_window` | clean | 39,285 | 2.0 |
-| `snapshot_apart_export` | clean | 173,580 | 3.1 |
-| `snapshot_apart_keeplater` | violates `CleanupComplete` | 930 | 0.4 |
-| `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 26,998 | 0.9 |
-| `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 61,572 | 2.1 |
-| `snapshot_prefetch` | clean | 2,708,333 | 18.8 |
-| `snapshot_prefetch_apart` | clean | 8,204,663 | 44.2 |
-| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 703 | 0.6 |
-| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 181,473 | 3.5 |
-| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 230,179 | 4.3 |
+| `snapshot_download_aheadreuse` | violates `ReuseBeforeBytes` | 44,929 | 1.4 |
+| `snapshot_download_window` | clean | 857,223 | 5.1 |
+| `snapshot_download_window_keepahead` | violates `CleanupComplete` | 72 | 0.6 |
+| `snapshot_apart` | clean | 170,309 | 4.0 |
+| `snapshot_apart_window` | clean | 39,285 | 1.8 |
+| `snapshot_apart_export` | clean | 173,580 | 4.0 |
+| `snapshot_apart_keeplater` | violates `CleanupComplete` | 930 | 0.6 |
+| `snapshot_apart_nolock` | violates `ChainApplyExclusive` | 26,998 | 0.8 |
+| `snapshot_apart_skipreuse` | violates `ReuseBeforeBytes` | 61,572 | 1.8 |
+| `snapshot_prefetch` | clean | 2,708,333 | 12.5 |
+| `snapshot_prefetch_apart` | clean | 8,204,663 | 34.8 |
+| `snapshot_prefetch_leaveearly` | violates `PrefetchHeldPresent` | 703 | 0.3 |
+| `snapshot_prefetch_keptgone` | violates `AheadRefTracked` | 181,473 | 3.1 |
+| `snapshot_prefetch_closedropped` | violates `PrefetchClosed` | 230,179 | 3.8 |
 | `snapshot_prefetch_await_underlock` | violates `AwaitHoldsNoLock` | 2,239 | 0.3 |
-| `snapshot_prefetch_await_liveness` | clean | 986,375 | 15.4 |
-| `snapshot_prefetch_await_ignoresindex` | violates `AwaitEnds` | 305,391 | 4.8 |
-| `snapshot_prefetch_await_nogiveup` | violates `AwaitEnds` | 312,909 | 4.9 |
-| `release_prune` | clean | 285,687,208 | 2,061.0 |
-| `liveness` | clean | 16,113 | 3.3 |
-| `liveness_release` | clean | 399,954 | 17.3 |
-| `lazy` | clean | 4,243,535 | 24.2 |
-| `lazy_liveness` | clean | 3,731 | 2.2 |
-| `lazy_stale_cancel` | clean | 14,571 | 1.0 |
-| `lazy_import` | clean | 362,844,235 | 3,872.0 |
-| `persist` | clean | 26,084,908 | 161.0 |
-| `persist_liveness` | clean | 5,092,595 | 74.0 |
-| `flush_roundtrip` | clean | 243,446 | 5.4 |
-| `orphan_edges` | clean | 1,030 | 0.3 |
-| `release_claim_race` | clean | 389,818 | 6.6 |
-| `drain_orphan` | clean | 85,735 | 2.3 |
-| `rollback` | clean | 361,495,210 | 1,649.0 |
-| `rollback_decode` | clean | 325,999,354 | 1,670.0 |
-| `lost_cancel` | clean | 73 | 0.3 |
-| `attach_error` | clean | 20,701 | 1.1 |
-| `attach_error_adoption` | clean | 131,349,109 | 882.0 |
-| `attach_error_restart` | clean | 113,408 | 2.7 |
-| `flush_closure` | clean | 745,918 | 15.5 |
-| `release_inflight` | clean | 389,818 | 17.7 |
-| `drain_nested_call` | clean | 85,735 | 6.8 |
-| `flush_inflight` | clean | 1,155,696 | 19.5 |
-| `flush_drained` | clean | 234,360 | 4.6 |
-| `lazy_release` | clean | 3,688 | 1.6 |
-| `release_wait` | clean | 1,030 | 0.4 |
+| `snapshot_prefetch_await_liveness` | clean | 986,375 | 14.7 |
+| `snapshot_prefetch_await_ignoresindex` | violates `AwaitEnds` | 305,391 | 4.5 |
+| `snapshot_prefetch_await_nogiveup` | violates `AwaitEnds` | 312,909 | 4.5 |
+| `release_prune` | clean | 105,300,536 | 707.0 |
+| `liveness` | clean | 10,031 | 2.1 |
+| `liveness_release` | clean | 142,008 | 6.0 |
+| `lazy` | clean | 2,566,479 | 13.8 |
+| `lazy_liveness` | clean | 2,987 | 0.9 |
+| `lazy_stale_cancel` | clean | 11,659 | 0.5 |
+| `lazy_import` | clean | 41,968,232 | 226.0 |
+| `persist` | clean | 16,882,194 | 76.0 |
+| `persist_liveness` | clean | 3,547,629 | 41.7 |
+| `flush_roundtrip` | clean | 147,830 | 3.6 |
+| `orphan_edges` | clean | 708 | 0.2 |
+| `release_claim_race` | clean | 139,536 | 2.6 |
+| `drain_orphan` | clean | 43,709 | 1.4 |
+| `rollback` | clean | 79,141,278 | 315.0 |
+| `rollback_decode` | clean | 142,082,314 | 613.0 |
+| `lost_cancel` | clean | 63 | 0.1 |
+| `attach_error` | clean | 12,753 | 1.6 |
+| `attach_error_adoption` | clean | 61,525,457 | 283.0 |
+| `attach_error_restart` | clean | 69,668 | 2.0 |
+| `flush_closure` | clean | 467,382 | 8.9 |
+| `release_inflight` | clean | 139,536 | 8.3 |
+| `drain_nested_call` | clean | 43,709 | 5.1 |
+| `flush_inflight` | clean | 435,536 | 6.9 |
+| `flush_drained` | clean | 124,760 | 2.7 |
+| `lazy_release` | clean | 2,820 | 0.9 |
+| `release_wait` | clean | 708 | 0.2 |
 | `orphaned_lease` | violates `SharedLeaseReleasedWhenRetired` | 176 | 0.3 |
-| `lazy_parts` | clean | 1,932,451 | 17.0 |
-| `lazy_parts_prereq` | clean | 4,149,211 | 31.9 |
-| `lazy_parts_liveness` | clean | 75,071 | 8.3 |
-| `lazy_parts_delegate` | clean | 25,683,201 | 219.0 |
-| `lazy_parts_release` | clean | 424,996 | 15.6 |
-| `container_part_restart` | clean | 59,613,726 | 668.0 |
-| `container_sweep_restart` | clean | 970,880 | 22.5 |
-| `container_joint_restore` | clean | 24,969,748 | 275.0 |
-| `decode_cancel` | clean | 4,747,799 | 22.2 |
-| `decode_cancel_liveness` | clean | 4,747,799 | 66.0 |
-| `resources` | clean | 173,752,470 | 1,264.0 |
-| `resources_restart` | clean | 1,482,972,410 | 12,323.0 |
-| `resources_latedep` | clean | 19,489,572 | 94.0 |
-| `resources_requirement_growth` | clean | 33,468,731 | 263.0 |
-| `resources_latedep_recheck` | clean | 124,484,413 | 924.0 |
-| `resources_latedep_cascade` | clean | 40,409,892 | 225.0 |
-| `attach_release_reader` | clean | 245,800,150 | 462.0 |
-| `recipe_adopt` | clean | 16,859,544 | 91.0 |
-| `recipe_adopt_filter` | clean | 604,979 | 12.0 |
-| `recipe_adopt_liveness` | clean | 118,617 | 10.5 |
-| `recipe_expiry` | clean | 68,712,152 | 600.0 |
-| `recipe_expiry_deps` | clean | 1,616,365 | 12.6 |
-| `recipe_expiry_restart` | clean | 265,542 | 6.1 |
-| `recipe_merge` | clean | 5,346,190 | 116.0 |
-| `recipe_merge_taught` | clean | 7,604,686 | 110.0 |
-| `shared_claims` | clean | 575,781,884, then out of memory | 6,082.0 |
-| `shared_claims_prune` | clean | 2,468,023,767 | 29,129.0 |
-| `shared_claims_resources` | clean | 136,173,757 | 1,173.0 |
-| `shared_claims_stale_edge` | violates `OwnershipExact` | 23,207 | 1.5 |
-| `shared_claims_prune_stale_edge` | violates `OwnershipExact` | 133,411 | 3.4 |
-| `persist_decline_live` | clean | 39,604,104 | 226.0 |
-| `persist_decline_expiry` | clean | 75,940,960 | 513.0 |
-| `persist_decline_restart` | clean | 623,839 | 15.3 |
-| `persist_decline_hitguard` | violates `DeclinedNeverPersisted` | 20,670 | 1.3 |
-| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 527,864 | 3.8 |
-| `persist_decline_retire` | violates `DeclinedNeverPersisted` | 504,884 | 3.4 |
-| `persist_decline_flush` | violates `DeclinedNeverPersisted` | 82,870 | 2.8 |
-| `shared_runs` | clean | 121,801 | 4.8 |
-| `shared_runs_fail` | clean | 220,941 | 8.4 |
-| `shared_runs_bind` | clean | 691,245 | 19.2 |
-| `shared_runs_expire` | clean | 406,211 | 14.4 |
-| `shared_runs_hit` | clean | 8,700,912 | 87.0 |
-| `shared_runs_attach` | clean | 935,677 | 9.2 |
-| `shared_runs_borrow` | clean | 902,464 | 7.7 |
-| `shared_runs_release` | clean | 4,192,562 | 35.3 |
-| `shared_runs_live` | clean | 29,001 | 4.8 |
-| `shared_runs_live_release` | clean | 519,794 | 10.0 |
-| `shared_runs_closing` | clean | 5,170,227 | 42.0 |
-| `shared_runs_closing_live` | clean | 631,595 | 10.8 |
-| `shared_runs_closing_joins` | violates `NoJoinOnClosingRun` | 2,338 | 0.5 |
-| `probe_shared_runs_closing_served` | violates `ProbeNoServedWhileClosing` | 574,469 | 13.7 |
-| `probe_shared_runs_closing_own_run` | violates `ProbeNoOwnRunAfterClosingFail` | 2,522,325 | 13.6 |
-| `shared_runs_decide_under_producer` | violates `ReturnedOwned` | 53,560 | 1.5 |
-| `shared_runs_takes_failure` | violates `ForeignFailureIsOwn` | 3,501 | 0.6 |
-| `shared_runs_bind_keeps` | violates `NoForeignWaiterOnBoundRun` | 1,357 | 0.6 |
-| `shared_runs_decide_ignores` | violates `ReturnedHitSatisfied` | 330,935 | 4.5 |
-| `shared_runs_served_no_persist` | violates `ForeignPersistIntentDurable` | 56,423 | 2.8 |
-| `shared_runs_attach_nohold` | violates `ReleaseRefusalNeverFailsSharedRun` | 5,246 | 1.2 |
-| `shared_runs_join_unchecked` | violates `ForeignWaitersHoldRequired` | 5,800 | 1.4 |
-| `probe_shared_runs_served` | violates `ProbeNoServed` | 33,554 | 1.8 |
-| `probe_shared_runs_live_served` | violates `ProbeNoServed` | 9,146 | 1.2 |
-| `probe_shared_runs_hit` | violates `ProbeNoHitDecision` | 62,291 | 3.2 |
-| `probe_shared_runs_not_found` | violates `ProbeNoNotFound` | 20,107 | 1.7 |
-| `probe_shared_runs_attach_held` | violates `ProbeNoAttachHeld` | 5,246 | 1.4 |
-| `probe_shared_runs_bind_excluded` | violates `ProbeNoExcluded` | 1,357 | 0.4 |
-| `probe_shared_runs_borrow_excluded` | violates `ProbeNoExcluded` | 5,781 | 1.1 |
-| `probe_shared_runs_own_run` | violates `ProbeNoOwnRun` | 174,435 | 5.2 |
-| `probe_shared_runs_producer_left` | violates `ProbeNoFnCompleteAfterProducerLeft` | 1,214 | 0.5 |
-| `probe_shared_runs_publish_after_release` | violates `ProbeNoPublishAfterProducerRelease` | 25,381 | 1.5 |
-| `probe_shared_runs_served_during_cleanup` | violates `ProbeNoServedDuringCleanup` | 1,474,902 | 7.0 |
-| `part_sources_merge` | clean | 49,244 | 3.1 |
-| `part_sources_import` | clean | 23,387,334 | 423.0 |
+| `lazy_parts` | clean | 1,545,963 | 12.4 |
+| `lazy_parts_prereq` | clean | 3,319,371 | 22.4 |
+| `lazy_parts_liveness` | clean | 60,059 | 7.3 |
+| `lazy_parts_delegate` | clean | 15,498,167 | 113.0 |
+| `lazy_parts_release` | clean | 353,648 | 15.4 |
+| `container_part_restart` | clean | 49,792,174 | 416.0 |
+| `container_sweep_restart` | clean | 968,467 | 29.9 |
+| `container_joint_restore` | clean | 14,422,154 | 127.0 |
+| `decode_cancel` | clean | 3,260,977 | 13.3 |
+| `decode_cancel_liveness` | clean | 3,260,977 | 37.2 |
+| `resources` | clean | 65,042,726 | 416.0 |
+| `resources_restart` | clean | 62,604,726 | 288.0 |
+| `resources_latedep` | clean | 9,182,662 | 36.5 |
+| `resources_requirement_growth` | clean | 15,790,553 | 97.0 |
+| `resources_latedep_recheck` | clean | 84,942,329 | 553.0 |
+| `resources_latedep_cascade` | clean | 25,388,858 | 129.0 |
+| `attach_release_reader` | clean | 76,612,986 | 116.0 |
+| `recipe_adopt` | clean | 6,669,040 | 33.3 |
+| `recipe_adopt_filter` | clean | 378,979 | 6.4 |
+| `recipe_adopt_liveness` | clean | 74,833 | 5.1 |
+| `recipe_expiry` | clean | 26,440,952 | 156.0 |
+| `recipe_expiry_deps` | clean | 1,313,829 | 8.2 |
+| `recipe_expiry_restart` | clean | 226,362 | 3.7 |
+| `recipe_merge` | clean | 4,352,370 | 77.0 |
+| `recipe_merge_taught` | clean | 6,213,742 | 83.0 |
+| `shared_claims` | clean | 7,865,862 | 44.8 |
+| `shared_claims_prune` | clean | 16,253,577 | 89.0 |
+| `shared_claims_resources` | clean | 94,645,089 | 524.0 |
+| `shared_claims_stale_edge` | violates `OwnershipExact` | 5,892 | 0.6 |
+| `shared_claims_prune_stale_edge` | violates `OwnershipExact` | 10,137 | 0.7 |
+| `persist_decline_live` | clean | 14,899,960 | 78.0 |
+| `persist_decline_expiry` | clean | 28,311,680 | 154.0 |
+| `persist_decline_restart` | clean | 499,899 | 10.6 |
+| `persist_decline_hitguard` | violates `DeclinedNeverPersisted` | 20,170 | 0.7 |
+| `persist_decline_adopt` | violates `DeclinedNeverPersisted` | 469,797 | 3.2 |
+| `persist_decline_retire` | violates `DeclinedNeverPersisted` | 450,079 | 3.1 |
+| `persist_decline_flush` | violates `DeclinedNeverPersisted` | 59,122 | 1.7 |
+| `shared_runs` | clean | 77,295 | 2.6 |
+| `shared_runs_fail` | clean | 136,543 | 4.2 |
+| `shared_runs_bind` | clean | 429,543 | 11.1 |
+| `shared_runs_expire` | clean | 248,543 | 7.5 |
+| `shared_runs_hit` | clean | 4,177,638 | 37.6 |
+| `shared_runs_attach` | clean | 623,289 | 5.4 |
+| `shared_runs_borrow` | clean | 571,457 | 15.1 |
+| `shared_runs_release` | clean | 2,640,344 | 17.5 |
+| `shared_runs_live` | clean | 18,819 | 3.3 |
+| `shared_runs_live_release` | clean | 343,280 | 15.2 |
+| `shared_runs_closing` | clean | 3,239,299 | 20.8 |
+| `shared_runs_closing_live` | clean | 418,637 | 16.8 |
+| `shared_runs_closing_joins` | violates `NoJoinOnClosingRun` | 2,342 | 0.4 |
+| `probe_shared_runs_closing_served` | violates `ProbeNoServedWhileClosing` | 379,839 | 7.8 |
+| `probe_shared_runs_closing_own_run` | violates `ProbeNoOwnRunAfterClosingFail` | 926,733 | 18.1 |
+| `shared_runs_decide_under_producer` | violates `ReturnedOwned` | 37,735 | 1.1 |
+| `shared_runs_takes_failure` | violates `ForeignFailureIsOwn` | 1,643 | 0.4 |
+| `shared_runs_bind_keeps` | violates `NoForeignWaiterOnBoundRun` | 1,357 | 0.4 |
+| `shared_runs_decide_ignores` | violates `ReturnedHitSatisfied` | 225,126 | 2.7 |
+| `shared_runs_served_no_persist` | violates `ForeignPersistIntentDurable` | 39,770 | 2.0 |
+| `shared_runs_attach_nohold` | violates `ReleaseRefusalNeverFailsSharedRun` | 5,034 | 1.1 |
+| `shared_runs_join_unchecked` | violates `ForeignWaitersHoldRequired` | 5,756 | 0.8 |
+| `probe_shared_runs_served` | violates `ProbeNoServed` | 23,766 | 1.4 |
+| `probe_shared_runs_live_served` | violates `ProbeNoServed` | 6,610 | 0.8 |
+| `probe_shared_runs_hit` | violates `ProbeNoHitDecision` | 59,881 | 2.5 |
+| `probe_shared_runs_not_found` | violates `ProbeNoNotFound` | 19,504 | 1.1 |
+| `probe_shared_runs_attach_held` | violates `ProbeNoAttachHeld` | 5,034 | 0.6 |
+| `probe_shared_runs_bind_excluded` | violates `ProbeNoExcluded` | 1,357 | 0.3 |
+| `probe_shared_runs_borrow_excluded` | violates `ProbeNoExcluded` | 5,737 | 0.9 |
+| `probe_shared_runs_own_run` | violates `ProbeNoOwnRun` | 90,157 | 2.8 |
+| `probe_shared_runs_producer_left` | violates `ProbeNoFnCompleteAfterProducerLeft` | 1,214 | 0.4 |
+| `probe_shared_runs_publish_after_release` | violates `ProbeNoPublishAfterProducerRelease` | 24,762 | 1.2 |
+| `probe_shared_runs_served_during_cleanup` | violates `ProbeNoServedDuringCleanup` | 653,180 | 12.6 |
+| `part_sources_merge` | clean | 45,176 | 2.6 |
+| `part_sources_import` | clean | 19,991,666 | 372.0 |
 | `part_sources_late_offer_over_native` | violates `OnePartWriter` | 38,115 | 3.0 |
-| `part_sources_not_sticky` | clean | 52,104 | 3.3 |
-| `part_sources_imported_predicate` | violates `ManagedOnlyWithSource` | 1,085 | 0.4 |
-| `probe_part_sources_armed_native` | violates `ProbeArmedCloudNative` | 832 | 0.4 |
-| `probe_part_sources_late_offer` | violates `ProbeLateOfferInstalled` | 11,443 | 2.1 |
-| `probe_part_sources_shell` | violates `ProbeShellAcquired` | 528 | 0.5 |
-| `probe_part_sources_armed_managed` | violates `ProbeArmedWithOfferManaged` | 5,688 | 2.1 |
-| `part_sources_running_guard_off` | violates `NativeRunStaysNative` | 21,389 | 2.3 |
-| `part_sources_tryacquire_guard_only_off` | clean | 23,387,334 | 470.0 |
+| `part_sources_not_sticky` | clean | 47,860 | 2.5 |
+| `part_sources_imported_predicate` | violates `ManagedOnlyWithSource` | 1,085 | 0.3 |
+| `probe_part_sources_armed_native` | violates `ProbeArmedCloudNative` | 834 | 0.3 |
+| `probe_part_sources_late_offer` | violates `ProbeLateOfferInstalled` | 11,443 | 1.5 |
+| `probe_part_sources_shell` | violates `ProbeShellAcquired` | 528 | 0.4 |
+| `probe_part_sources_armed_managed` | violates `ProbeArmedWithOfferManaged` | 5,688 | 1.2 |
+| `part_sources_running_guard_off` | violates `NativeRunStaysNative` | 21,389 | 2.0 |
+| `part_sources_tryacquire_guard_only_off` | clean | 19,991,666 | 383.0 |
+| `mixed_keeps` | clean | 3,624,675 | 42.8 |
+| `mixed_keeps_circle` | clean | 20,907,783 | 339.0 |
+| `mixed_keeps_expiry` | clean | 15,053,388 | 234.0 |
+| `mixed_closing` | clean | 31,355,238 | 211.0 |
+| `mixed_closing_above` | clean | 56,559,286 | 475.0 |
+| `mixed_closing_restart` | clean | 1,177,894 | 8.3 |
+| `mixed_restart` | clean | 3,744,519 | 31.1 |
+| `mixed_keeps_no_circle_check` | violates `NoOwnerCircle` | 22,474 | 1.9 |
+| `mixed_keeps_no_give_way` | violates `NoOwnerCircle` | 400,295 | 14.1 |
+| `mixed_keeps_keeper_holds` | violates `OwnershipExact` | 22,546 | 2.0 |
+| `mixed_closing_not_above` | violates `RequiredExact` | 355,795 | 8.8 |
+| `mixed_closing_retains` | violates `ClosedNotRetained` | 39,276 | 1.9 |
+| `mixed_closing_forgotten` | violates `ClosedNeverServedAfterRestart` | 2,883 | 0.5 |
+| `mixed_closing_claim_no_handle` | violates `HolderHasHandle` | 216,421 | 5.6 |
+| `probe_mixed_keeps_give_way` | violates `NoKeepGivesWayAndCollects` | 2,319,037 | 54.5 |
+| `probe_mixed_keeps_expiry_replaced` | violates `NoKeeperReplaced` | 586,302 | 25.0 |
 
-`release_prune`, `lazy_import`, `rollback`, `rollback_decode`, `resources`,
-`resources_restart`, `shared_claims` and `shared_claims_prune` take more than
-the 20-minute budget above.
+Every configuration finishes within the 20-minute budget above.
 
-`Quick` runs the 81 configurations of `CacheLifecycle` and `SnapshotChain`
-that take at most 20 seconds on one core, and the 7 of `ClientLifecycle`. On
-four dedicated CPUs with nothing cached, it took 2 minutes 16 seconds and
-about 2.5 GiB of memory.
+`Quick` runs the 95 configurations of `CacheLifecycle` and `SnapshotChain`
+that take at most 20 seconds on one dedicated core, and the 7 of
+`ClientLifecycle`. On four dedicated CPUs with nothing cached, it took 2
+minutes 20 seconds and about 1.7 GiB of memory.
 
 ## Shared runs
 
@@ -1204,19 +1250,16 @@ recipes of one class, persistable requests and no session releasing, judges
 both; `shared_runs_served_no_persist` drops the waiter's own application and
 must violate `ForeignPersistIntentDurable`.
 
-### Why `RunEnd` stays one step with foreign waiters
+### `endRun` with foreign waiters
 
-The merged `RunEnd` of [The run lifecycle](#the-run-lifecycle) rests on this: a
-waiter left in the gap holds an operation of its own in the producer's
-session. A foreign waiter's operation is in its own session instead. When
-only foreign waiters are left, ending the run's operation can bring the
-producer's operation count to zero, and a release that marks the producer's
-session in the gap starts its cleanup before `waitCh` closes. The merge still
-loses nothing, because no waiter action has a `~waitClosed` guard: every step
-a foreign waiter can take in the gap (its cancellation, its exclusion, its
-session's release), it can take after `waitCh` closes, and the cleanup steps
-are separate actions that interleave with a woken waiter in either case.
-`RunEnd` is the only action guarded by `~waitClosed`.
+`endRun` is part of the run's last step when foreign waiters are left too. A
+foreign waiter's operation is in its own session, so when only foreign waiters
+are left and the producer's session is live, that step can bring the producer's
+operation count to zero, and a release that marks the session afterwards
+starts its cleanup at once. A release that marks it before the step leaves
+`RunFinishOp` to end the operation after `waitCh` closed, so a foreign waiter
+can still be served while the cleanup is held back
+(`probe_shared_runs_served_during_cleanup` reaches that).
 
 ### Properties
 
@@ -1254,18 +1297,18 @@ because TLC's symmetry is unsound with liveness.
 
 | Configuration | What it covers | Outcome | States |
 | --- | --- | --- | ---: |
-| `shared_runs` | two sessions, two calls of one class; the run decides for the foreign waiter; persistence intent on; no release | clean | 121,801 |
-| `shared_runs_fail` | the run's fn and its publication's attachment may fail | clean | 220,941 |
-| `shared_runs_bind` | the run binds its result to its session (`BindToSession`, handle `h1`) | clean | 691,245 |
-| `shared_runs_expire` | the run's result may expire before the decision | clean | 406,211 |
-| `shared_runs_attach` | an earlier entry, and the producer's release in the attachment window (`SharedEarlierScenario`) | clean | 935,677 |
-| `shared_runs_borrow` | the run's resolver borrows a result that requires `h1` (`SharedEarlierScenario`) | clean | 902,464 |
-| `shared_runs_hit` | an earlier entry of the class that the decision may pick over the run's result (`SharedThreeScenario`) | clean | 8,700,912 |
-| `shared_runs_release` | the first session's release at any point, either session as the producer | clean | 4,192,562 |
-| `shared_runs_live` | fair scheduling, one call (`SharedTwoScenario`), `EventuallyTerminal` | clean | 29,001 |
-| `shared_runs_live_release` | as `shared_runs_live`, and the producer's session may be released | clean | 519,794 |
-| `shared_runs_closing` | as `shared_runs_release`, and the first session begins to close before its release: its run's fn may fail, and no call of the other session joins its runs afterwards | clean | 5,170,227 |
-| `shared_runs_closing_live` | as `shared_runs_live_release`, with the closing | clean | 631,595 |
+| `shared_runs` | two sessions, two calls of one class; the run decides for the foreign waiter; persistence intent on; no release | clean | 77,295 |
+| `shared_runs_fail` | the run's fn and its publication's attachment may fail | clean | 136,543 |
+| `shared_runs_bind` | the run binds its result to its session (`BindToSession`, handle `h1`) | clean | 429,543 |
+| `shared_runs_expire` | the run's result may expire before the decision | clean | 248,543 |
+| `shared_runs_attach` | an earlier entry, and the producer's release in the attachment window (`SharedEarlierScenario`) | clean | 623,289 |
+| `shared_runs_borrow` | the run's resolver borrows a result that requires `h1` (`SharedEarlierScenario`) | clean | 571,457 |
+| `shared_runs_hit` | an earlier entry of the class that the decision may pick over the run's result (`SharedThreeScenario`) | clean | 4,177,638 |
+| `shared_runs_release` | the first session's release at any point, either session as the producer | clean | 2,640,344 |
+| `shared_runs_live` | fair scheduling, one call (`SharedTwoScenario`), `EventuallyTerminal` | clean | 18,819 |
+| `shared_runs_live_release` | as `shared_runs_live`, and the producer's session may be released | clean | 343,280 |
+| `shared_runs_closing` | as `shared_runs_release`, and the first session begins to close before its release: its run's fn may fail, and no call of the other session joins its runs afterwards | clean | 3,239,299 |
+| `shared_runs_closing_live` | as `shared_runs_live_release`, with the closing | clean | 418,637 |
 
 Sizes are tlx's distinct states, and [The full suite on the current
 model](#the-full-suite-on-the-current-model) has each configuration's time. A
@@ -1281,14 +1324,14 @@ at the first violation, so their counts vary from run to run.
 
 | Configuration | Rule dropped | Violates | States |
 | --- | --- | --- | ---: |
-| `shared_runs_decide_under_producer` | the decision claims the entry for the producer's session | `ReturnedOwned` | 53,560 |
-| `shared_runs_takes_failure` | a foreign waiter returns the run's failure | `ForeignFailureIsOwn` | 3,501 |
+| `shared_runs_decide_under_producer` | the decision claims the entry for the producer's session | `ReturnedOwned` | 37,735 |
+| `shared_runs_takes_failure` | a foreign waiter returns the run's failure | `ForeignFailureIsOwn` | 1,643 |
 | `shared_runs_bind_keeps` | binding the run to its session does not exclude its foreign waiters | `NoForeignWaiterOnBoundRun` | 1,357 |
-| `shared_runs_decide_ignores` | the decision skips the session-resource filter | `ReturnedHitSatisfied` | 330,935 |
-| `shared_runs_served_no_persist` | a served foreign waiter does not apply its own persistence request | `ForeignPersistIntentDurable` | 56,423 |
-| `shared_runs_attach_nohold` | the producer's release fails the attachment while a foreign waiter waits | `ReleaseRefusalNeverFailsSharedRun` | 5,246 |
-| `shared_runs_join_unchecked` | a call joins a run without checking the handles its result requires | `ForeignWaitersHoldRequired` | 5,800 |
-| `shared_runs_closing_joins` | a call joins a run whose producer's session is closing | `NoJoinOnClosingRun` | 2,338 |
+| `shared_runs_decide_ignores` | the decision skips the session-resource filter | `ReturnedHitSatisfied` | 225,126 |
+| `shared_runs_served_no_persist` | a served foreign waiter does not apply its own persistence request | `ForeignPersistIntentDurable` | 39,770 |
+| `shared_runs_attach_nohold` | the producer's release fails the attachment while a foreign waiter waits | `ReleaseRefusalNeverFailsSharedRun` | 5,034 |
+| `shared_runs_join_unchecked` | a call joins a run without checking the handles its result requires | `ForeignWaitersHoldRequired` | 5,756 |
+| `shared_runs_closing_joins` | a call joins a run whose producer's session is closing | `NoJoinOnClosingRun` | 2,342 |
 
 Probes: each probe configuration defines a witness for a path of a pass
 configuration and must violate it, so that the scenario of that configuration
@@ -1297,16 +1340,164 @@ at the first violation, so their counts vary too.
 
 | Probe configuration | Path reached | States |
 | --- | --- | ---: |
-| `probe_shared_runs_served` | the run serves a foreign waiter its result (`ProbeNoServed`) | 33,554 |
-| `probe_shared_runs_live_served` | the same, in the scenario of `shared_runs_live` (`ProbeNoServed`) | 9,146 |
-| `probe_shared_runs_not_found` | the decision finds nothing because the result expired (`ProbeNoNotFound`) | 20,107 |
+| `probe_shared_runs_served` | the run serves a foreign waiter its result (`ProbeNoServed`) | 23,766 |
+| `probe_shared_runs_live_served` | the same, in the scenario of `shared_runs_live` (`ProbeNoServed`) | 6,610 |
+| `probe_shared_runs_not_found` | the decision finds nothing because the result expired (`ProbeNoNotFound`) | 19,504 |
 | `probe_shared_runs_bind_excluded` | binding excludes a foreign waiter (`ProbeNoExcluded`) | 1,357 |
-| `probe_shared_runs_borrow_excluded` | a borrowed result excludes a foreign waiter (`ProbeNoExcluded`) | 5,781 |
-| `probe_shared_runs_own_run` | a foreign waiter runs the call itself and completes (`ProbeNoOwnRun`) | 174,435 |
+| `probe_shared_runs_borrow_excluded` | a borrowed result excludes a foreign waiter (`ProbeNoExcluded`) | 5,737 |
+| `probe_shared_runs_own_run` | a foreign waiter runs the call itself and completes (`ProbeNoOwnRun`) | 90,157 |
 | `probe_shared_runs_producer_left` | the fn returns after the producer's own call left, a foreign waiter still waiting (`ProbeNoFnCompleteAfterProducerLeft`) | 1,214 |
-| `probe_shared_runs_publish_after_release` | the run publishes while its producer's session is released, a foreign waiter still waiting (`ProbeNoPublishAfterProducerRelease`) | 25,381 |
-| `probe_shared_runs_served_during_cleanup` | a foreign waiter is served while the run still holds its operation on the released producer's session (`ProbeNoServedDuringCleanup`) | 1,474,902 |
-| `probe_shared_runs_hit` | the decision picks an earlier entry, not the run's result (`ProbeNoHitDecision`) | 62,291 |
-| `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,246 |
-| `probe_shared_runs_closing_served` | the run still serves a foreign waiter while its producer's session is closing (`ProbeNoServedWhileClosing`) | 574,469 |
-| `probe_shared_runs_closing_own_run` | the closing failed the run, and a foreign waiter ran the call itself and completed (`ProbeNoOwnRunAfterClosingFail`) | 2,522,325 |
+| `probe_shared_runs_publish_after_release` | the run publishes while its producer's session is released, a foreign waiter still waiting (`ProbeNoPublishAfterProducerRelease`) | 24,762 |
+| `probe_shared_runs_served_during_cleanup` | a foreign waiter is served while the run still holds its operation on the released producer's session (`ProbeNoServedDuringCleanup`) | 653,180 |
+| `probe_shared_runs_hit` | the decision picks an earlier entry, not the run's result (`ProbeNoHitDecision`) | 59,881 |
+| `probe_shared_runs_attach_held` | the refused attachment claim is held by the run's temporary hold (`ProbeNoAttachHeld`) | 5,034 |
+| `probe_shared_runs_closing_served` | the run still serves a foreign waiter while its producer's session is closing (`ProbeNoServedWhileClosing`) | 379,839 |
+| `probe_shared_runs_closing_own_run` | the closing failed the run, and a foreign waiter ran the call itself and completed (`ProbeNoOwnRunAfterClosingFail`) | 926,733 |
+
+## Mixed runs
+
+A step can be run again, or an entry can take another entry's run, so the parts
+of one entry can come from more than one run. The code has two rules for that.
+An entry that takes parts from another keeps the other
+(`cache_run_adoption.go`, `cache_row_holds.go`), and an entry whose parts come
+from more than one run closes to new sessions (`cache_mixed_run.go`).
+
+The model has both under the constant `ModelMixedRuns`, which a mixed-run
+configuration turns on with `ModelMixedRuns <- MixedRunsOn`. It is `FALSE` in
+every other configuration, where the five new result fields (`keeps`,
+`closed`, `dropEdge`, `run` and `closedTruth`) each have one fixed value, so
+they add no state. `MixedKeeping <- GuardOff` leaves out the keeps, for a
+configuration about closing alone, and `MixedClosing <- GuardOff` leaves out
+the closing, for one about keeps alone.
+
+### What the actions stand for
+
+- `TakeRun(u, s)` stands for `adoptRunsLocked` and `keepRowLocked`. `u`, which
+  hasn't run, takes the run of `s`, an entry of an equivalent call, and keeps
+  `s`. `s` must be attached and unexpired (`servesRunLocked`), require no
+  handle that `u` doesn't, and not own `u` (`mayKeepLocked`). Where `s` hasn't
+  run its step, the action also stands for that run.
+- A keep is one ownership unit, so `OwnershipExact` counts keepers. A collected
+  entry releases what it keeps (`dropRowHoldsLocked`, the model's `Cascade`),
+  and so does an expired entry that is replaced in place
+  (`PubReplaceInPlace`).
+- A dependency that closes a circle of owners through a keep releases the keep
+  in the same step, and collects what that leaves unowned (`giveWayLocked`).
+  The model does so when a publication attaches a dependency
+  (`PubAttachAddDep`) and when a late one is added (`AddDepLate`).
+- `CloseMixed(r)` stands for `closeMixedLocked`. It adds the mixed handle of `r`,
+  which no session can bind, to what `r` and every result computed from it
+  require, takes them out of the recipe index, and gives the handle to every
+  session with a claim on any of them.
+- `FinishClosing(r)` stands for `finishClosing`, which removes the retention
+  edges of the closed results after `closeMixedLocked` has unlocked, one at a
+  time. A flush can come in between.
+- A waiter's claim and a publication's attachment claim give their session the
+  mixed handles that the claimed result requires (`giveMixedHandles`), because
+  a result can close while a caller waits for it. Lookups and loads of a value
+  give no handle, because they check the handles first. Loads of only a call
+  (`ResultCallByResultID`, `RecipeIDByResultID`, `resultCallRefByResultID`)
+  claim the result without checking the handles, and give no handle and no value.
+- A result that requires a mixed handle gets no retention edge
+  (`mayRetainLocked`).
+- A flush saves that a result is closed (`savedBoundSession`) and each entry's
+  run, the one `capturedRunLocked` names, and a restart restores both. It closes
+  the result again, so it and everything computed from it require its handle. A
+  flush doesn't save keeps, so a result that only a keep holds isn't saved.
+
+### What the model leaves out
+
+- Taint, and the binding of a session to what it computes over a mixed run
+  (`bindOverMixed`).
+- A closing together with expiry or late dependencies, so every configuration
+  with closings keeps `AllowExpire` and `ModelLateDeps` `FALSE`. With either
+  one, a result that already has a retention edge can come to require a mixed
+  handle. For an entry replaced in place, the code drops the inherited edge in
+  `bindOverMixed`, which the model doesn't have. For a late dependency on a
+  closed result, the code keeps the parent's edge, so `ClosedNotRetained`
+  doesn't hold there. No other session is served the parent, and a prune takes
+  it.
+- Loads of only a call. The model has only loads that check the handles.
+- Merges, offers and part installs as causes: in the code they are why a run is
+  taken or an entry closes, and in the model `TakeRun` and `CloseMixed` happen
+  at any time that their conditions allow.
+- Lazy evaluation in the same configuration. `ModelMixedRuns` requires
+  `ModelLazy`, `ModelMerge` and `ModelOffers` to be `FALSE`.
+- The value name (V) that an entry takes over with another's run, the joining
+  of their classes (`adoptRunLocked`), and the choice of the source of each
+  part.
+- Overlapping calls, in the configurations that name `CallsDontOverlap` or a
+  scenario built on it. There a call starts only once every earlier one has
+  finished, and only the last may be canceled.
+
+### Properties
+
+- `NoOwnerCircle`: no result owns itself through dependencies and keeps, which
+  would keep it from ever being collected.
+- `OwnershipExact` and `RequiredExact`, the older invariants, count keepers and
+  mixed handles too.
+- `ClosedNotRetained`: a result that requires a mixed handle has no retention
+  edge. Two are excused: one that `finishClosing` has still to remove, and after
+  a restart one that the flush saved as persisted while the result, or one it is
+  computed from, was closed.
+- `ClosedNotCurrent`: a closed result is not in the recipe index.
+- `ClosedNeverServedAfterRestart`: after a restart no session is handed a result
+  that was closed before it, nor one computed from such a result.
+- `HolderHasHandle`: a live session that was handed a result holds every mixed
+  handle that the result requires, so it can load the result by its ID.
+- `NoReplaceUnderUser` (an action property): no entry is replaced in place while
+  something uses it, a keeper included.
+
+### Configurations
+
+Sizes are tlx's distinct states, and [The full suite on the current
+model](#the-full-suite-on-the-current-model) has each configuration's time.
+
+| Configuration | What it covers | Outcome | States |
+| --- | --- | --- | ---: |
+| `mixed_keeps` | keeps alone: one session, two calls of one class and one of another, late dependencies, release and prune | clean | 3,624,675 |
+| `mixed_keeps_circle` | two sessions and a fourth call (`KeepsCircleScenario`): a keep gives way and leaves what it kept unowned | clean | 20,907,783 |
+| `mixed_keeps_expiry` | keeps and expiry (`KeepsExpiryScenario`): an expired keeper that nothing uses is replaced in place | clean | 15,053,388 |
+| `mixed_closing` | closing alone: two sessions, two calls, persistable requests and prune | clean | 31,355,238 |
+| `mixed_closing_above` | a third invocation, so that one session can hit a result while what it is computed from closes | clean | 56,559,286 |
+| `mixed_closing_restart` | a flush between a closing and `finishClosing`, then a restart | clean | 1,177,894 |
+| `mixed_restart` | keeps, closings and a restart together: one session, two calls of one class | clean | 3,744,519 |
+
+Three of these are narrower than their questions, because the wider form did not
+finish in 10 minutes:
+
+- `mixed_closing_above` has the first call finish before the others start, and
+  the others are of the other call (`ClosingAboveScenario`). So it misses a
+  closing while the first call is still attaching or unclaimed, which
+  `mixed_closing` checks, and later calls of the first one's recipe.
+- `mixed_keeps_expiry` makes its first two calls in one session and the third
+  in the other, all three from the class of two calls (`KeepsExpiryScenario`), and
+  releases the first session only. Its calls don't overlap, and it has no prune.
+- `mixed_keeps_circle` fixes the sessions and the classes of its four calls
+  (`KeepsCircleScenario`).
+
+Mutations: each drops one rule and must violate the named property. They stop at
+the first violation, so their counts vary from run to run.
+
+| Configuration | Rule dropped | Violates | States |
+| --- | --- | --- | ---: |
+| `mixed_keeps_no_circle_check` | `TakeRun` takes a run from a result that owns the taker | `NoOwnerCircle` | 22,474 |
+| `mixed_keeps_no_give_way` | a keep stays when a dependency closes a circle of owners through it | `NoOwnerCircle` | 400,295 |
+| `mixed_keeps_keeper_holds` | a collected keeper doesn't release what it keeps | `OwnershipExact` | 22,546 |
+| `mixed_closing_not_above` | a closing skips the results computed from the closed one | `RequiredExact` | 355,795 |
+| `mixed_closing_retains` | a result that requires a mixed handle gets a retention edge | `ClosedNotRetained` | 39,276 |
+| `mixed_closing_forgotten` | a restart forgets that a saved result was closed | `ClosedNeverServedAfterRestart` | 2,883 |
+| `mixed_closing_claim_no_handle` | a waiter's or an attachment's claim gives its session no handle | `HolderHasHandle` | 216,421 |
+
+Probes: each must violate its property, which shows that the scenario of a pass
+configuration reaches the path.
+
+| Probe configuration | Path reached | States |
+| --- | --- | ---: |
+| `probe_mixed_keeps_give_way` | a keep gives way and what it kept is collected, in `mixed_keeps_circle` | 2,319,037 |
+| `probe_mixed_keeps_expiry_replaced` | an entry that keeps another is replaced in place, in `mixed_keeps_expiry` | 586,302 |
+
+`mixed_restart` was also checked once, with the probe option of `tla-check
+one`, to reach two states that no configuration keeps a probe for: after a
+restart, an entry that took a run from an entry that wasn't saved, and an open
+result that keeps a closed one.

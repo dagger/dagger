@@ -263,6 +263,29 @@ var expectedOutcome = map[string]string{
 	"probe_part_sources_armed_managed":       "ProbeArmedWithOfferManaged",
 	"part_sources_running_guard_off":         "NativeRunStaysNative",
 	"part_sources_tryacquire_guard_only_off": "",
+
+	// green: mixed runs. A row whose value took another row's run keeps
+	// that row, unless keeping it would close a circle of owners; a row
+	// whose parts would mix runs closes, with every row above it; a closed
+	// row takes no retention edge and stays closed across a restart. Each
+	// mutation drops one rule; each probe must reach its witness. See the
+	// config headers.
+	"mixed_keeps":                       "",
+	"mixed_keeps_circle":                "",
+	"mixed_keeps_expiry":                "",
+	"mixed_closing":                     "",
+	"mixed_closing_above":               "",
+	"mixed_closing_restart":             "",
+	"mixed_restart":                     "",
+	"mixed_keeps_no_circle_check":       "NoOwnerCircle",
+	"mixed_keeps_no_give_way":           "NoOwnerCircle",
+	"mixed_keeps_keeper_holds":          "OwnershipExact",
+	"mixed_closing_not_above":           "RequiredExact",
+	"mixed_closing_retains":             "ClosedNotRetained",
+	"mixed_closing_forgotten":           "ClosedNeverServedAfterRestart",
+	"mixed_closing_claim_no_handle":     "HolderHasHandle",
+	"probe_mixed_keeps_give_way":        "NoKeepGivesWayAndCollects",
+	"probe_mixed_keeps_expiry_replaced": "NoKeeperReplaced",
 }
 
 var clientExpectedOutcome = map[string]string{
@@ -337,12 +360,10 @@ func runTLX(ctx context.Context, ctr *dagger.Container, model, cfg, workers stri
 }
 
 // quickConfigs lists the CacheLifecycle and SnapshotChain configurations that
-// take at most 20 seconds on one core. Quick runs them along with all of
-// ClientLifecycle's, and every run gives each of them one worker. Two
-// configurations that must fail take longer, so only the full run checks them:
-// probe_shared_runs_closing_own_run and
-// probe_shared_runs_served_during_cleanup. Keep the list in sync when
-// configurations are added or their costs change materially.
+// take at most 20 seconds on one dedicated core. Quick runs them along with
+// all of ClientLifecycle's, and every run gives each of them one worker. Keep
+// the list in sync when configurations are added or their costs change
+// materially.
 var quickConfigs = []string{
 	"attach_error",
 	"attach_error_restart",
@@ -359,6 +380,13 @@ var quickConfigs = []string{
 	"liveness",
 	"liveness_release",
 	"lost_cancel",
+	"mixed_closing_claim_no_handle",
+	"mixed_closing_forgotten",
+	"mixed_closing_not_above",
+	"mixed_closing_retains",
+	"mixed_keeps_keeper_holds",
+	"mixed_keeps_no_circle_check",
+	"mixed_keeps_no_give_way",
 	"orphan_edges",
 	"orphaned_lease",
 	"part_sources_imported_predicate",
@@ -371,6 +399,7 @@ var quickConfigs = []string{
 	"persist_decline_hitguard",
 	"persist_decline_restart",
 	"persist_decline_retire",
+	"probe_mixed_keeps_expiry_replaced",
 	"probe_part_sources_armed_managed",
 	"probe_part_sources_armed_native",
 	"probe_part_sources_late_offer",
@@ -378,6 +407,7 @@ var quickConfigs = []string{
 	"probe_shared_runs_attach_held",
 	"probe_shared_runs_bind_excluded",
 	"probe_shared_runs_borrow_excluded",
+	"probe_shared_runs_closing_own_run",
 	"probe_shared_runs_closing_served",
 	"probe_shared_runs_hit",
 	"probe_shared_runs_live_served",
@@ -386,10 +416,12 @@ var quickConfigs = []string{
 	"probe_shared_runs_producer_left",
 	"probe_shared_runs_publish_after_release",
 	"probe_shared_runs_served",
+	"probe_shared_runs_served_during_cleanup",
 	"recipe_adopt_filter",
 	"recipe_adopt_liveness",
 	"recipe_expiry_restart",
 	"release_claim_race",
+	"release_inflight",
 	"release_wait",
 	"shared_claims_prune_stale_edge",
 	"shared_claims_stale_edge",
@@ -397,13 +429,16 @@ var quickConfigs = []string{
 	"shared_runs_attach_nohold",
 	"shared_runs_bind",
 	"shared_runs_bind_keeps",
+	"shared_runs_borrow",
 	"shared_runs_closing_joins",
+	"shared_runs_closing_live",
 	"shared_runs_decide_ignores",
 	"shared_runs_decide_under_producer",
 	"shared_runs_expire",
 	"shared_runs_fail",
 	"shared_runs_join_unchecked",
 	"shared_runs_live",
+	"shared_runs_live_release",
 	"shared_runs_served_no_persist",
 	"shared_runs_takes_failure",
 	"snapshot_apart",
@@ -443,10 +478,10 @@ func (m *TlaCheck) CacheLifecycle(ctx context.Context) error {
 	return runConfigs(ctx, "cache", configs)
 }
 
-// Quick model-checks the configurations that finish in seconds, from all three
-// specs, with their expectations enforced. It finishes in about two minutes and is
-// the right default while iterating; it does not replace the full
-// CacheLifecycle run.
+// Quick model-checks the configurations that finish in seconds, from all
+// three specs, with their expectations enforced. It finishes in about three
+// minutes and is the right default while iterating; it does not replace the
+// full CacheLifecycle run.
 // +check
 func (m *TlaCheck) Quick(ctx context.Context) error {
 	configs := m.clientConfigs()
