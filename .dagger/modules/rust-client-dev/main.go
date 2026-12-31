@@ -272,11 +272,22 @@ func (t *RustClientDev) Release(
 		ctr = ctr.WithSecretVariable("CARGO_REGISTRY_TOKEN", cargoRegistryToken)
 	}
 
-	_, err = ctr.
-		WithExec(args).
-		Sync(ctx)
-
-	return err
+	ctr = ctr.WithExec(args)
+	if cargoRegistryIndex == "" {
+		_, err = ctr.Sync(ctx)
+		return err
+	}
+	// Cargo waits up to a minute for its upload to be in the registry's index,
+	// and then only warns. That suits crates.io, whose index can lag, but would
+	// hide an index that Cargo can't read.
+	stderr, err := ctr.Stderr(ctx)
+	if err != nil {
+		return err
+	}
+	if published := fmt.Sprintf("Published %s %s at registry", rustSdkCrate, version); !strings.Contains(stderr, published) {
+		return fmt.Errorf("cargo didn't find its upload in the registry's index: its output has no %q", published)
+	}
+	return nil
 }
 
 // releaseContainer is the SDK source, its version set to version, in a
