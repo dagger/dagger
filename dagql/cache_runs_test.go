@@ -236,7 +236,19 @@ func TestCacheDeclarationsSharingALookupOnlyDigest(t *testing.T) {
 // value with what it was answered with.
 func TestCacheLookupOnlyHitTeachesNothing(t *testing.T) {
 	t.Parallel()
+	t.Run("a call that follows from its inputs", func(t *testing.T) {
+		t.Parallel()
+		testCacheLookupOnlyHitTeachesNothing(t, true)
+	})
+	// A session that is answered as it was before (PreferAnswers) is answered
+	// by the digest only where it asks by it.
+	t.Run("a call that can differ", func(t *testing.T) {
+		t.Parallel()
+		testCacheLookupOnlyHitTeachesNothing(t, false)
+	})
+}
 
+func testCacheLookupOnlyHitTeachesNothing(t *testing.T, follows bool) {
 	ctx := cacheTestContext(t.Context())
 	c, err := NewCache(ctx, "", nil, nil)
 	require.NoError(t, err)
@@ -245,17 +257,19 @@ func TestCacheLookupOnlyHitTeachesNothing(t *testing.T) {
 	declaration := digest.FromString("cache-runs-declared")
 	// declare declares command over no run, found by one digest whatever the
 	// command. A request of one that looks it up by that digest carries it.
-	declare := func(session, command string, byDeclaration bool) AnyResult {
+	declareSaying := func(session, command string, byDeclaration bool) (AnyResult, *CacheDecision) {
 		t.Helper()
 		frame := &ResultCall{
-			Kind: ResultCallKindField, Field: "declare", Type: NewResultCallType(String("").Type()), FollowsFromInputs: true,
+			Kind: ResultCallKindField, Field: "declare", Type: NewResultCallType(String("").Type()), FollowsFromInputs: follows,
 			Args: []*ResultCallArg{{Name: "command", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: command}}},
 		}
 		if byDeclaration {
 			frame.ExtraDigests = []call.ExtraDigest{{Label: call.ExtraDigestLabelLookupOnly, Digest: declaration}}
 		}
 		sctx := currentEntryTestSession(ctx, c, session)
-		res, err := c.GetOrInitCall(sctx, session, srv, &CallRequest{ResultCall: frame}, func(ctx context.Context) (AnyResult, error) {
+		c.PreferAnswers(session)
+		said := NewCacheDecision()
+		res, err := c.GetOrInitCall(sctx, session, srv, &CallRequest{ResultCall: frame, CacheEvidence: said}, func(ctx context.Context) (AnyResult, error) {
 			res, err := NewResultForCall(String(command), frame)
 			if err != nil {
 				return nil, err
@@ -263,6 +277,11 @@ func TestCacheLookupOnlyHitTeachesNothing(t *testing.T) {
 			return res.WithContentDigest(ctx, declaration, call.ExtraDigestLabelLookupOnly)
 		})
 		require.NoError(t, err)
+		return res, said
+	}
+	declare := func(session, command string, byDeclaration bool) AnyResult {
+		t.Helper()
+		res, _ := declareSaying(session, command, byDeclaration)
 		return res
 	}
 
@@ -272,8 +291,26 @@ func TestCacheLookupOnlyHitTeachesNothing(t *testing.T) {
 		found := declare("declaring-a", "second", true)
 		require.Equal(t, first.cacheSharedResult().id, found.cacheSharedResult().id, "the digest finds the other declaration")
 	}
+	again := declare("declaring-a", "second", false)
+	require.Equal(t, String("second"), again.Unwrap(), "a request without the digest is not answered by it")
 	ran := declare("declaring-b", "second", false)
 	require.Equal(t, String("second"), ran.Unwrap(), "the call's own key was taught nothing")
+	// A session that the digest answered is answered the same again after
+	// another has made the call. A call that follows from its inputs has one
+	// value, which the made one is.
+	found, said := declareSaying("declaring-a", "third", true)
+	require.Equal(t, first.cacheSharedResult().id, found.cacheSharedResult().id)
+	require.True(t, said.HitFoundOnly)
+	made := declare("declaring-b", "third", false)
+	require.Equal(t, String("third"), made.Unwrap())
+	kept, said := declareSaying("declaring-a", "third", true)
+	if follows {
+		require.Equal(t, made.cacheSharedResult().id, kept.cacheSharedResult().id)
+		require.False(t, said.HitFoundOnly)
+	} else {
+		require.Equal(t, first.cacheSharedResult().id, kept.cacheSharedResult().id, "the session's answer")
+		require.True(t, said.HitFoundOnly, "only the digest reaches it")
+	}
 	c.egraphMu.Lock()
 	defer c.egraphMu.Unlock()
 	require.False(t, c.sharesClassLocked(first.cacheSharedResult().id, ran.cacheSharedResult().id))

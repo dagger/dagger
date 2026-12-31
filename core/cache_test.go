@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
+	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -86,6 +87,10 @@ func (m *cacheVolumeTestSnapshotManager) SnapshotSize(ctx context.Context, snaps
 		return 0, context.Canceled
 	}
 	return size, nil
+}
+
+func (*cacheVolumeTestSnapshotManager) LayerHash(context.Context, string) (digest.Digest, bool, error) {
+	panic("unexpected LayerHash call")
 }
 
 func (*cacheVolumeTestSnapshotManager) SnapshotParent(context.Context, string) (string, error) {

@@ -13,6 +13,7 @@ import (
 	"gotest.tools/v3/assert"
 
 	"github.com/docker/docker/pkg/idtools"
+	digest "github.com/opencontainers/go-digest"
 
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -64,6 +65,7 @@ type fakeSnapshotManager struct {
 	snapshotParents     map[string]string
 	snapshotParentCalls []string
 	snapshotMetadata    map[string]bkcache.SnapshotRecordMetadata
+	layerHashes         map[string]digest.Digest
 	snapshotSizeCalls   []string
 	// leaseMu guards attachCalls, removeCalls and attachBlockDone: the cache
 	// attaches owner leases concurrently.
@@ -105,6 +107,11 @@ func (m *fakeSnapshotManager) SnapshotSize(ctx context.Context, snapshotID strin
 	}
 	m.snapshotSizeCalls = append(m.snapshotSizeCalls, snapshotID)
 	return sizeBytes, nil
+}
+
+func (m *fakeSnapshotManager) LayerHash(_ context.Context, snapshotID string) (digest.Digest, bool, error) {
+	hash, ok := m.layerHashes[snapshotID]
+	return hash, ok, nil
 }
 
 func (m *fakeSnapshotManager) SnapshotParent(ctx context.Context, snapshotID string) (string, error) {

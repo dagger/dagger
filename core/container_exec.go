@@ -785,6 +785,8 @@ type execMountState struct {
 	// it has an input snapshot that the output may keep (see
 	// keepUnchangedOutput).
 	OutputKind execOutputKind
+	// Part is the output that ApplyOutput installs.
+	Part dagql.PartKey
 
 	ActiveRef       bkcache.MutableRef
 	OutputMutable   bkcache.MutableRef
@@ -1794,16 +1796,20 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			return releaseErr
 		}
 		applyOutputs := func() error {
+			var outputs dagql.StepOutputs
 			for _, state := range mountStates {
 				if state.ApplyOutput == nil {
 					continue
 				}
 
-				if state.OutputMutable != nil {
+				if state.OutputMutable == nil {
+					outputs.Unchanged = append(outputs.Unchanged, state.Part)
+				} else {
 					if kept := keepUnchangedOutput(ctx, cache, state); kept != nil {
 						unused := state.OutputMutable
 						state.OutputMutable = nil
 						state.OutputImmutable = kept
+						outputs.Unchanged = append(outputs.Unchanged, state.Part)
 						if err := unused.Release(ctx); err != nil {
 							return fmt.Errorf("error releasing unchanged %s: %w", unused.ID(), err)
 						}
@@ -1814,6 +1820,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 						}
 						state.OutputMutable = nil
 						state.OutputImmutable = committed
+						outputs.Written = append(outputs.Written, state.Part)
 					}
 				}
 
@@ -1826,6 +1833,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				}
 				state.OutputImmutable = nil
 			}
+			container.stepOutputs.Store(&outputs)
 			return nil
 		}
 
@@ -1995,6 +2003,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			MountType:   pb.MountType_BIND,
 			ApplyOutput: rootOutputBinding,
 			OutputKind:  execOutputRootfs,
+			Part:        ContainerPartFS,
 		}
 		if inputRootFS != nil {
 			if rootfs, ok := inputRootFS.Peek(); ok && rootfs != nil {
@@ -2017,6 +2026,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			Selector:    "/",
 			MountType:   pb.MountType_BIND,
 			ApplyOutput: metaOutputBinding,
+			Part:        ContainerPartExecMeta,
 		}
 		if err := materializeState(metaState); err != nil {
 			return failPrepare(err)
@@ -2027,6 +2037,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				Dest:      ctrMount.Target,
 				MountType: pb.MountType_BIND,
 				Readonly:  ctrMount.Readonly,
+				Part:      ContainerPartMount(ctrMount.Target),
 			}
 
 			switch {

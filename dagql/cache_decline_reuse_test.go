@@ -112,6 +112,9 @@ func TestDeclineReuseKeepsEveryCallApart(t *testing.T) {
 	s := newDeclineReuseTest(t)
 	var runs atomic.Int64
 	s1, s2 := s.session("session-1"), s.session("session-2")
+	// A session that is answered as it was before (PreferAnswers) is no
+	// different.
+	s.c.PreferAnswers("session-1")
 
 	first, firstReport := s.ask(s1, "session-1", "ask", &runs)
 	second, secondReport := s.ask(s1, "session-1", "ask", &runs)
@@ -182,6 +185,7 @@ func TestDeclineReuseResultsCacheTheCallsMadeOnThem(t *testing.T) {
 func TestDeclineReuseLeavesAHeldResultAlone(t *testing.T) {
 	s := newDeclineReuseTest(t)
 	s1 := s.session("session-1")
+	s.c.PreferAnswers("session-1")
 	var heldRuns, asks atomic.Int64
 	held, _ := s.plain(s1, "session-1", "held", 3600, &heldRuns)
 	expiry := s.expiresAt(held)

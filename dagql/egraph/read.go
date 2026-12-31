@@ -93,6 +93,29 @@ next:
 	return out, -1
 }
 
+// TermsOfCall are the terms of calls like this one, over inputs equal to these,
+// each with the class that it gave. It sets no time of last use.
+func (g *Graph) TermsOfCall(self digest.Digest, inputs []digest.Digest) iter.Seq2[TermID, Class] {
+	return func(yield func(TermID, Class) bool) {
+		roots := make([]uint32, len(inputs))
+		for i, d := range inputs {
+			n := parse(d)
+			r := g.lookup(&n, 0)
+			if r == 0 || g.loose(r) {
+				return
+			}
+			roots[i] = g.root(r)
+		}
+		n := parse(self)
+		it := g.byKey.find(keyHashOf(&n, roots))
+		for t := it.next(); t != 0; t = it.next() {
+			if g.hasKey(t, &n, roots) && !yield(TermID(t), g.classOf(g.terms.at(t).out)) {
+				return
+			}
+		}
+	}
+}
+
 // Knows reports whether the graph has the entry, and Teach would change nothing
 // but times of last use.
 func (g *Graph) Knows(id EntryID, c *Call, now int64) bool {

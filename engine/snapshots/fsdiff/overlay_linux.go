@@ -108,16 +108,28 @@ func WriteUpperdir(ctx context.Context, w io.Writer, upperdir string, lower []mo
 	}}
 	return mount.WithTempMount(ctx, lower, func(lowerRoot string) error {
 		return mount.WithTempMount(ctx, upperView, func(upperViewRoot string) error {
-			cw := archive.NewChangeWriter(&cancellableWriter{ctx, w}, upperViewRoot)
-			if err := WalkUpperdirChanges(ctx, cw.HandleChange, upperdir, upperViewRoot, lowerRoot, CompareCompat); err != nil {
-				if err2 := cw.Close(); err2 != nil {
-					return errors.Wrapf(err, "failed to record upperdir changes (close error: %v)", err2)
-				}
-				return errors.Wrapf(err, "failed to record upperdir changes")
-			}
-			return cw.Close()
+			return WriteUpperdirTar(ctx, w, upperdir, upperViewRoot, lowerRoot)
 		})
 	})
+}
+
+// WriteUpperdirTar writes the tar of what an upper directory changes in the
+// tree below it, lower. upperdirView shows the upper directory's files as
+// overlayfs reads them.
+//
+// A file with its base file's size, owner, mode and modification time is
+// compared by its bytes. A process can rewrite a file and restore its time,
+// and a layer that left the write out would give the base's bytes wherever it
+// was applied.
+func WriteUpperdirTar(ctx context.Context, w io.Writer, upperdir, upperdirView, lower string) error {
+	cw := archive.NewChangeWriter(&cancellableWriter{ctx, w}, upperdirView)
+	if err := WalkUpperdirChanges(ctx, cw.HandleChange, upperdir, upperdirView, lower, CompareContentOnMetadataMatch); err != nil {
+		if err2 := cw.Close(); err2 != nil {
+			return errors.Wrapf(err, "failed to record upperdir changes (close error: %v)", err2)
+		}
+		return errors.Wrapf(err, "failed to record upperdir changes")
+	}
+	return cw.Close()
 }
 
 type cancellableWriter struct {

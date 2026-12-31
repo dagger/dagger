@@ -1,4 +1,5 @@
-package contenthash
+// Package tarsum writes a tar header the way a content hash takes it.
+package tarsum
 
 import (
 	"archive/tar"

@@ -116,6 +116,9 @@ type RemoteCacheAdapter struct {
 	saver *volumeSaver
 	// saves hands the saver's copies to the connection that sends them.
 	saves chan *remotecache.VolumeSave
+	// sets are what the restored sets' files answered, and whose answers
+	// each claim's sessions take first (remote_cache_answers.go).
+	sets *setPreferences
 	// stopReserve is remoteCacheStopReserve. A test shortens it.
 	stopReserve time.Duration
 }
@@ -321,6 +324,7 @@ func newRemoteCacheAdapter(cache *dagql.Cache, bridge *dagql.RemoteCacheBridge) 
 		checkRestore:  cache.CheckRestoreValues,
 		restoreValues: cache.RestoreCheckedValues,
 		saves:         make(chan *remotecache.VolumeSave),
+		sets:          newSetPreferences(cache),
 		stopReserve:   remoteCacheStopReserve,
 	}
 }

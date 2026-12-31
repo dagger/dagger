@@ -218,6 +218,11 @@ type restoreFile struct {
 	head  bool
 	check string
 	file  protocol.SetFile
+	// set names the file's set (protocol.RestoreSet.Set), "" for a set with
+	// no name, and built is when the file was built, as of which its parts
+	// record their answers; open sets it.
+	set   string
+	built time.Time
 
 	// fetched closes once segments or err is set; nothing else writes them.
 	fetched      chan struct{}
@@ -333,7 +338,7 @@ func (r *restorer) handleRestore(env protocol.Envelope) {
 		if file == nil {
 			return
 		}
-		f := &restoreFile{req: req, index: len(req.files), head: head, check: set.Check, file: *file, fetched: make(chan struct{})}
+		f := &restoreFile{req: req, index: len(req.files), head: head, check: set.Check, set: set.Set, file: *file, fetched: make(chan struct{})}
 		f.result = protocol.RestoredFile{Digest: file.Digest}
 		f.report = RestoreReport{Check: set.Check, Kind: fileKind(head), Digest: file.Digest, Bytes: file.Size, Arrived: arrived}
 		req.files = append(req.files, f)
@@ -344,6 +349,9 @@ func (r *restorer) handleRestore(env protocol.Envelope) {
 			return
 		}
 		queue = append(queue, f)
+	}
+	if len(restore.Claims) > 0 {
+		r.s.adapter.PreferSets(restore.Claims)
 	}
 	for _, set := range restore.Sets {
 		add(set, set.Head, true)
@@ -549,6 +557,11 @@ func (r *restorer) open(f *restoreFile) error {
 		if header.Pool != dagql.Pool() {
 			return fmt.Errorf("set file of cache pool %q, this engine's is %q", header.Pool, dagql.Pool())
 		}
+		// A file built again starts with the segments of the builds before
+		// it.
+		if header.Built.After(f.built) {
+			f.built = header.Built
+		}
 		role := f.file.Segments[i].Role
 		if (role == protocol.SetFileFirst || role == protocol.SetFileLead) && f.firstParts == len(parts) {
 			f.firstParts = len(parts) + len(segmentParts)
@@ -704,6 +717,12 @@ func (r *restorer) mergePart(ctx context.Context, f *restoreFile) error {
 	}
 	records := len(bundle.Rows)
 	next.checked.NameHeldRows(f.heldAs)
+	if f.set != "" {
+		if f.next == 0 {
+			r.s.adapter.SweepAnswers(ctx, f.set)
+		}
+		r.s.adapter.RecordAnswers(next.checked, f.set, f.built)
+	}
 	reply, priorityWait, err := r.s.adapter.RestorePart(ctx, bundle, next.checked, f.unretained[f.next], r.s.known, f.source())
 	f.report.Prepare += reply.Prepare
 	f.report.Commit += reply.Commit

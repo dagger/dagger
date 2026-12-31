@@ -38,7 +38,8 @@
 {"id":1,"type":"merged","body":{"generation":0,"engineTime":0,"values":[{"ordinal":0,"number":0,"replacements":0,"expiresAtUnix":0,"deps":null,"complete":null,"offered":null},{"ordinal":0,"number":0,"replacements":0,"expiresAtUnix":0,"deps":null,"complete":null,"offered":null,"run":{"cache":"","number":0}}],"retained":[{"ordinal":0,"expiresAtUnix":0}],"skipped":[{"ordinal":0,"reason":""}],"stale":null,"adopted":[{"number":0,"replacements":0,"value":""},{"number":0,"replacements":0,"value":"","run":{"cache":"","number":0}}]}}
 {"id":1,"type":"offer","body":{"items":[{"number":0,"offers":[{"offer":{"address":{"part":""},"value":{"kind":"","record":null},"chain":{"layers":null},"owner":{}},"cloudNumber":0,"cloudExpiresAtUnix":0,"cloudStored":false}]}]}}
 {"id":1,"type":"offered","body":{"items":[{"number":0,"parts":[{"address":{"part":""},"outcome":""}]}]}}
-{"id":1,"type":"restore","body":{"sets":[{"check":"","head":{"digest":"","size":0,"segments":[{"digest":"","size":0,"address":{"url":""}}],"table":{}}}]}}
+{"id":1,"type":"restore","body":{"sets":[{"check":"","head":{"digest":"","size":0,"segments":[{"digest":"","size":0,"address":{"url":""}}],"table":{}}}],"claims":[{"claim":"","sets":null}]}}
+{"id":1,"type":"claimed","body":{"claims":[{"claim":"","sets":null}]}}
 {"id":1,"type":"restored","body":{"generation":0,"engineTime":0,"files":[{"digest":"","parts":0,"records":0,"rows":{},"partsTable":[{"part":""}],"adopted":[{"number":0,"replacements":0,"value":""}],"others":[{"number":0}]}]}}
 {"id":1,"type":"lookup","body":{"misses":[{"key":"","inputs":[{"digests":null}]}]}}
 {"id":1,"type":"fillVolumes","body":{"copies":[{"volume":{"key":"","platform":""},"objects":[{"digest":"","size":0}]}]}}

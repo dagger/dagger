@@ -463,6 +463,9 @@ type cacheSessionLifecycle struct {
 	// tainted is set for good once a mixed run taints the session
 	// (sessionTainted).
 	tainted atomic.Bool
+	// answers is how the session is answered the calls that can differ
+	// (PreferAnswers), or nil. It is set and cleared under releaseMu.
+	answers atomic.Pointer[sessionAnswers]
 
 	releaseMu      sync.Mutex
 	releasePlan    *cacheSessionReleasePlan
@@ -2132,6 +2135,7 @@ func (c *Cache) ReleaseSession(ctx context.Context, sessionID string) error {
 		return nil
 	}
 	close(state.released)
+	state.answers.Store(nil)
 
 	c.sessionMu.Lock()
 	resultIDs := maps.Clone(c.sessionResultIDsBySession[sessionID])
@@ -7970,6 +7974,10 @@ func (c *Cache) GetOrInitCall(
 			ctx = withHitLoad(ctx, ev.hitLoad)
 		}
 		c.recordCallResultExpiry(ctx, scopes, req, res)
+		if res != nil {
+			// A call that ran answers its session as a hit does.
+			c.noteSessionAnswer(sessionID, cr.answerKey, res.cacheSharedResult())
+		}
 	}
 	// A call that declined reuse and failed stands alone as one that didn't.
 	scopes.recordCallReuseDeclined(req, cr.reuseDeclined)
@@ -8349,6 +8357,7 @@ func (c *Cache) getOrInitCallInner(
 			ev.PairingDigest = pairingDig
 		}
 	}
+	cr.answerKey = answerKey(req.ResultCall, requestKey, ownKey)
 	callKey := requestKey.String()
 	// Profiles name the call by its recipe, as its span does.
 	profOp.SetIdent(callDigest.String())

@@ -43,6 +43,20 @@ type adoptTestValue struct {
 	lastOnly atomic.Bool
 	// busy is how many more captures of the value find it in use.
 	busy atomic.Int64
+	// ran is that the value's step ran here.
+	ran atomic.Bool
+}
+
+// StepOutputs has a "step" call be a step that runs a command, whose one output
+// is the value's snapshot (StepOutputsHolder).
+func (v *adoptTestValue) StepOutputs(call *ResultCall) (*StepOutputs, bool) {
+	if call.Field != "step" {
+		return nil, false
+	}
+	if !v.ran.Load() {
+		return nil, true
+	}
+	return &StepOutputs{Written: []PartKey{"snapshot"}}, true
 }
 
 func (v *adoptTestValue) EncodePersistedObject(ctx context.Context, enc *PersistEncodeContext) (PersistedObjectEncoding, error) {
@@ -205,10 +219,12 @@ func (v *adoptTestValue) LazyEvalFunc() LazyEvalFunc {
 				snapshot, err := v.makes(ctx)
 				if err == nil {
 					v.fill(snapshot, parts)
+					v.ran.Store(true)
 				}
 				return err
 			}
 			v.run(parts...)
+			v.ran.Store(true)
 			return nil
 		})
 	}

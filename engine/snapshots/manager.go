@@ -125,6 +125,9 @@ type SnapshotManager interface {
 	// SnapshotParent returns the snapshot's parent ID, or "" for a base
 	// snapshot. Owner leases retain the whole parent chain.
 	SnapshotParent(ctx context.Context, snapshotID string) (string, error)
+	// LayerHash returns the hash of the snapshot's layer (layer_hash.go),
+	// and false where it isn't known.
+	LayerHash(ctx context.Context, snapshotID string) (digest.Digest, bool, error)
 	SnapshotRecordMetadata(ctx context.Context, snapshotID string) (SnapshotRecordMetadata, bool, error)
 	AttachLease(ctx context.Context, leaseID, snapshotID string) error
 	RemoveLease(ctx context.Context, leaseID string) error

@@ -49,6 +49,8 @@ type testStoreEntry struct {
 	parts  protocol.RecordParts
 	// run names the run that made the value, if the record does.
 	run *RunName
+	// wrote is the first Wrote that the store was sent of the entry.
+	wrote digest.Digest
 	// deps are the record's dependencies, and more are those that the entry has besides:
 	// what its parts name.
 	deps []testStoreDep
@@ -170,6 +172,7 @@ func (s *testStore) mergeFrom(from CacheID, bundle ValueBundle) []uint64 {
 			require.Nil(s.t, row.About, "held row %d", row.Ordinal)
 			require.Nil(s.t, row.Parts, "held row %d", row.Ordinal)
 			require.Nil(s.t, row.Run, "held row %d", row.Ordinal)
+			s.takeWrote(had, row.Wrote)
 			entries[row.Ordinal] = had.number
 			continue
 		}
@@ -181,6 +184,7 @@ func (s *testStore) mergeFrom(from CacheID, bundle ValueBundle) []uint64 {
 		live := had != nil && (had.expiresAtUnix == 0 || had.expiresAtUnix > now)
 		ran := had != nil && had.run == nil && row.Run != nil
 		if live && !ran {
+			s.takeWrote(had, row.Wrote)
 			entries[row.Ordinal] = had.number
 			continue
 		}
@@ -192,7 +196,7 @@ func (s *testStore) mergeFrom(from CacheID, bundle ValueBundle) []uint64 {
 			}
 			entry.calls, entry.returned = had.calls, had.returned
 		}
-		entry.v, entry.run = v, row.Run
+		entry.v, entry.run, entry.wrote = v, row.Run, row.Wrote
 		entry.about, entry.record, entry.parts = *row.About, row.Record, *row.Parts
 		entry.reads, entry.expiresAtUnix = row.Reads, row.ExpiresAtUnix
 		s.numbers[v], s.entries[entry.number] = entry.number, entry
@@ -216,6 +220,14 @@ func (s *testStore) mergeFrom(from CacheID, bundle ValueBundle) []uint64 {
 
 // equalDigestsOf are the digests that name the value of an entry with the extras, and
 // not those that only find it.
+// takeWrote keeps what the store is first sent of what an entry's step wrote.
+func (s *testStore) takeWrote(entry *testStoreEntry, wrote digest.Digest) {
+	if entry.wrote == "" && wrote != "" {
+		entry.wrote = wrote
+		s.changed(entry)
+	}
+}
+
 func equalDigestsOf(extras []call.ExtraDigest) []digest.Digest {
 	var out []digest.Digest
 	for _, extra := range extras {
@@ -467,7 +479,7 @@ func (s *testStore) built(held map[uint64]HeldRow, roots ...uint64) protocol.Bun
 				}
 			}
 			row.Stamp, row.Record, row.Contents, row.Parts, row.Reads = entry.stamp, entry.record, entry.contents, &entry.parts, entry.reads
-			row.Run = entry.run
+			row.Run, row.Wrote = entry.run, entry.wrote
 			row.Completed = entry.completed
 			for _, dep := range entry.deps {
 				row.Deps, row.DepNumbers = append(row.Deps, ordinals[dep.entry]), append(row.DepNumbers, dep.sender)

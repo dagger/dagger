@@ -474,8 +474,14 @@ func (c *Cache) CommitValueMerge(ctx context.Context, p *PreparedValueMerge) (Me
 		}
 		if errors.Is(err, errMergeNeedsFullPrep) {
 			c.egraphMu.Unlock()
-			waited, others := prep.lockWaits, prep.heldOther
-			if prep, err = c.prepareValueMerge(ctx, from, input, false, restore); err != nil {
+			waited, others, answers := prep.lockWaits, prep.heldOther, prep.answers
+			if prep, err = c.checkValueMerge(from, input, restore); err != nil {
+				return MergeReply{}, err
+			}
+			// Before the held rows are resolved, which derives the calls that
+			// they answer.
+			prep.answers = answers
+			if prep, err = c.prepareCheckedValueMerge(ctx, prep, false); err != nil {
 				return MergeReply{}, err
 			}
 			prep.lockWaits.addAll(waited)
@@ -782,6 +788,9 @@ type valueMergePrep struct {
 	// calls are the bundle's calls, each with its identity, for the rows of
 	// the entries they returned.
 	calls []mergedCall
+	// answers is where the merge records what the bundle answers, or nil
+	// (CheckedValues.RecordAnswers).
+	answers *answersToRecord
 	// reads are the records of the calls that made each row's entry, made
 	// again, by ordinal, and returned those of the calls that returned it
 	// (prepareMergedReads).
@@ -1433,6 +1442,9 @@ type heldRowEntry struct {
 	res          *sharedResult
 	replacements uint64
 	recipe       digest.Digest
+	// term is the call that made the entry, for what the merge records it
+	// answers, where that call can differ.
+	term *frameTerm
 }
 
 // heldEntryLocked returns the entry a held row stands for, or nil. The
@@ -1505,6 +1517,14 @@ func (c *Cache) resolveHeldRows(ctx context.Context, prep *valueMergePrep) map[u
 		}
 		held := prep.heldRows[id]
 		held.recipe = recipe
+		if prep.answers != nil && frame.canDiffer() {
+			term, err := c.frameTermOf(frame)
+			if err != nil {
+				prep.markStale(TransferOrdinal(id), fmt.Sprintf("term: %v", err))
+				continue
+			}
+			held.term = &term
+		}
 		prep.heldRows[id] = held
 	}
 	slices.Sort(prep.stale)
@@ -3085,6 +3105,7 @@ func (c *Cache) commitValueMergeLocked(ctx context.Context, commit *valueMergeCo
 
 	// Identity, and the sender's holdings.
 	c.applyMergedIdentitiesLocked(ctx, commit)
+	c.recordMergedAnswersLocked(commit)
 	commit.steps.done("identities")
 
 	// Retention, but for a root the caller left unretained (Unretained).
@@ -3191,6 +3212,11 @@ func (c *Cache) teachMergedRowLocked(ctx context.Context, row *mergeRow) {
 		taught.Own, taught.Value = true, row.v
 	}
 	c.teachGraphLocked(ctx, row.res, taught)
+	// A record that names no run is of a step that hasn't run, whatever it
+	// says was written.
+	if row.value.Wrote != "" && row.value.Run != nil && row.plan.frame.canDiffer() {
+		c.teachGraphLocked(ctx, row.res, graphCall("", nil, protocol.WroteSelf(row.plan.self, row.value.Wrote), row.inputs, row.plan.provenance, false))
+	}
 }
 
 // rowsByEntry are the commit's rows in the order of their entries' numbers, once

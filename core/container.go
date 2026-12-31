@@ -90,6 +90,9 @@ type Container struct {
 	// changes after. Schema children are built field by field, so it stays
 	// with the container the record made.
 	completedElsewhere bool
+	// stepOutputs are what the exec that made the container wrote and what it
+	// left unchanged, once it has run here.
+	stepOutputs atomic.Pointer[dagql.StepOutputs]
 
 	// Allocated only when the internal container-part diagnostic is enabled.
 	partDiagnostics *containerPartDiagnostics
@@ -1273,6 +1276,17 @@ func materializeContainerStateFromParent(ctx context.Context, dst *Container, pa
 	return nil
 }
 
+// StepOutputs reports whether call is the withExec that made the container,
+// and what its run here gave (dagql.StepOutputsHolder). A module function that
+// returns such a container is not that step.
+func (container *Container) StepOutputs(call *dagql.ResultCall) (*dagql.StepOutputs, bool) {
+	if call.Module != nil || call.Field != "withExec" {
+		return nil, false
+	}
+	return container.stepOutputs.Load(), true
+}
+
+var _ dagql.StepOutputsHolder = (*Container)(nil)
 var _ dagql.OnReleaser = (*Container)(nil)
 var _ dagql.HasDependencyResults = (*Container)(nil)
 var _ dagql.HasDependencyResultsKinds = (*Container)(nil)

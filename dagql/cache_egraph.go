@@ -119,6 +119,9 @@ type lookupMatch struct {
 	// hitOwnKey is set when the call's key over own names found the match
 	// (lookupMatchByOwnKeyLocked).
 	hitOwnKey bool
+	// preferred is set where hit is the session's own answer, in the place of
+	// what the lookup found for any session (preferAnswerLocked).
+	preferred bool
 	// route records what found hit — the cache-evidence hit provenance
 	// (CacheHitRouteRecipe/Digest/Structural).
 	route CacheHitRoute
@@ -558,6 +561,9 @@ func (c *Cache) lookupCacheForRequestLocked(
 	if !byOwnKey {
 		match = c.lookupMatchForCallLocked(sessionID, req.ResultCall, requestKey, requestSelf, requestInputs, nowUnix)
 	}
+	if req.ResultCall.canDiffer() {
+		c.preferAnswerLocked(&match, sessionID, req.ResultCall, requestKey, ownKey, requestSelf, requestInputs, nowUnix)
+	}
 	c.traceLookupAttempt(ctx, requestKey.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
 	hitRes := match.hit
 
@@ -627,10 +633,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 	if ev := req.CacheEvidence; ev != nil {
 		ev.HitFoundOnly = foundOnly
 	}
-	// Nor does a tainted session's hit (cache_mixed_run.go), or a hit on an
-	// entry still attaching: until it has attached, it can turn out to be over a
-	// mixed run, and what is taught of it stays.
-	teachesNoIdentity := foundOnly || c.sessionTainted(sessionID) || hitRes.attachmentState() != resultAttachmentClean
+	teachesNoIdentity := c.hitTeachesNoIdentity(sessionID, match, req.ResultCall, foundOnly)
 	if readOnly {
 		// A repeat hit usually finds its identity already taught: then the
 		// write path below would change nothing, and the hit is answered
@@ -677,6 +680,18 @@ func (c *Cache) lookupCacheForRequestLocked(
 	}
 	c.traceLookupHit(ctx, requestKey.String(), res)
 	return retRes, true, persistedEdgeExpiresAtUnix, false, nil
+}
+
+// hitTeachesNoIdentity reports whether the hit of match teaches nothing of the
+// identity of the call of frame: only a digest that only finds results reaches
+// it (foundOnly), or the session is tainted (cache_mixed_run.go), or the entry
+// is still attaching (until it has attached, it can turn out to be over a mixed
+// run, and what is taught of it stays). Nor is a digest that names a value
+// taught on a session's own answer: it would join that answer's run with the
+// one that any session is given.
+func (c *Cache) hitTeachesNoIdentity(sessionID string, match lookupMatch, frame *ResultCall, foundOnly bool) bool {
+	return foundOnly || c.sessionTainted(sessionID) || match.hit.attachmentState() != resultAttachmentClean ||
+		match.preferred && len(frame.ExtraDigests) > 0
 }
 
 // foundOnlyLocked reports whether, of the digests of frame's call of key
@@ -748,6 +763,8 @@ type claimedHit struct {
 	requiredGen uint64
 	// persistedEdgeExpiresAtUnix is the expiry the hit's persisted edge takes.
 	persistedEdgeExpiresAtUnix int64
+	// answerKey is what the session's answer is kept by (answerKey).
+	answerKey digest.Digest
 }
 
 // lookupCacheForRequest looks a call up. missInputs, when not nil, takes the
@@ -842,6 +859,7 @@ func (c *Cache) selectAndClaim(
 	return claimedHit{
 		res:                        retRes,
 		shared:                     hitShared,
+		answerKey:                  answerKey(req.ResultCall, requestKey, ownKey),
 		trackedCount:               trackedCount,
 		requiredGen:                requiredGenAtSelection,
 		persistedEdgeExpiresAtUnix: persistedEdgeExpiresAtUnix,
@@ -932,6 +950,7 @@ func (c *Cache) finishHit(
 		}
 	}
 
+	c.noteSessionAnswer(sessionID, hit.answerKey, hitShared)
 	if c.traceEnabled() {
 		c.traceSessionResultTracked(ctx, sessionID, loadedHit, true, hit.trackedCount)
 	}
@@ -1179,7 +1198,11 @@ func (c *Cache) resultIDForCall(ctx context.Context, sessionID string, frame *Re
 	if !byOwnKey {
 		match = c.lookupMatchForCallLocked(sessionID, frame, term.key, term.self, term.inputs, nowUnix)
 	}
+	if frame.canDiffer() {
+		c.preferAnswerLocked(&match, sessionID, frame, term.key, term.ownKey, term.self, term.inputs, nowUnix)
+	}
 	if match.hit != nil {
+		c.noteSessionAnswer(sessionID, answerKey(frame, term.key, term.ownKey), match.hit)
 		return match.hit.id, nil
 	}
 	return 0, fmt.Errorf("resolve result ID for call: no attached result for %s", term.key)

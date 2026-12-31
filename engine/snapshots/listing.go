@@ -174,6 +174,9 @@ type splitResult struct {
 	recompressed contentsRecompressed
 	// memoized is what the split found in the memo instead of compressing.
 	memoized contentsMemoized
+	// hash is the layer's hash (layerHasher), or none where a file's digest
+	// isn't known.
+	hash digest.Digest
 }
 
 // contentsRecompressed counts the content blobs a layer's split compressed
@@ -416,6 +419,8 @@ type splitEntry struct {
 	hdr  *tar.Header
 	body []byte
 	held int64
+	// sum is the SHA-256 of body, for the layer's hash.
+	sum contentSum
 	// For a content blob: closed once desc or err is set. existed says
 	// whether the store already held the blob when the split compressed and
 	// committed it (writeCompressedBlob), and memoized that the split did not
@@ -590,6 +595,11 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 					held.Release(e.held)
 					return errors.Wrapf(err, "read %s", hdr.Name)
 				}
+				// Taken here rather than where the listing is written, whose
+				// compression is the slower of the two.
+				if !isContent {
+					e.sum = sha256.Sum256(e.body)
+				}
 				if isContent {
 					e.done = make(chan struct{})
 					select {
@@ -615,55 +625,10 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 			}
 		}
 	})
-	res := splitResult{compressed: map[digest.Digest]bool{}}
-	eg.Go(func() error {
-		seen := map[digest.Digest]bool{}
-		tw := tar.NewWriter(listing)
-		for e := range entries {
-			if e.done == nil {
-				err := tw.WriteHeader(e.hdr)
-				if err == nil {
-					err = writeSplitBody(tw, e.body)
-				}
-				held.Release(e.held)
-				if err != nil {
-					return err
-				}
-				continue
-			}
-			select {
-			case <-e.done:
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			}
-			if e.err != nil {
-				return e.err
-			}
-			switch {
-			case e.memoized:
-				res.memoized.Contents++
-				res.memoized.BlobBytes += e.desc.Size
-				res.memoized.RawBytes += e.hdr.Size
-			case e.existed:
-				res.compressed[e.desc.Digest] = true
-				res.recompressed.Contents++
-				res.recompressed.BlobBytes += e.desc.Size
-				res.recompressed.RawBytes += e.hdr.Size
-			default:
-				res.compressed[e.desc.Digest] = true
-			}
-			if !seen[e.desc.Digest] {
-				seen[e.desc.Digest] = true
-				res.contents = append(res.contents, e.desc)
-			}
-			if err := tw.WriteHeader(contentHeader(e.hdr, e.desc)); err != nil {
-				return err
-			}
-		}
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		return tw.Close()
+	var res splitResult
+	eg.Go(func() (err error) {
+		res, err = writeListing(ctx, listing, entries, held)
+		return err
 	})
 	if err := eg.Wait(); err != nil {
 		return splitResult{}, err
@@ -672,6 +637,71 @@ func splitLayerTar(ctx context.Context, r io.Reader, listing io.Writer, sink lis
 	res.memoized.Checked = int(s.checked.Load())
 	res.memoized.Mismatch = int(s.mismatch.Load())
 	return res, nil
+}
+
+// writeListing writes a layer's listing from its split entries, which come in
+// the tar's order, each content's once its blob is known. It lets go of what
+// an entry holds of held once it has written it, and returns what the split
+// made, but for the memo's counts.
+func writeListing(ctx context.Context, listing io.Writer, entries <-chan *splitEntry, held *semaphore.Weighted) (splitResult, error) {
+	res := splitResult{compressed: map[digest.Digest]bool{}}
+	seen := map[digest.Digest]bool{}
+	tw := tar.NewWriter(listing)
+	layer, unhashed := newLayerHasher(), false
+	for e := range entries {
+		if e.done == nil {
+			layer.add(e.hdr, e.sum)
+			err := tw.WriteHeader(e.hdr)
+			if err == nil {
+				err = writeSplitBody(tw, e.body)
+			}
+			held.Release(e.held)
+			if err != nil {
+				return splitResult{}, err
+			}
+			continue
+		}
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			return splitResult{}, context.Cause(ctx)
+		}
+		if e.err != nil {
+			return splitResult{}, e.err
+		}
+		if sum, ok := uncompressedOf(e.desc); ok {
+			layer.add(e.hdr, sum)
+		} else {
+			unhashed = true
+		}
+		switch {
+		case e.memoized:
+			res.memoized.Contents++
+			res.memoized.BlobBytes += e.desc.Size
+			res.memoized.RawBytes += e.hdr.Size
+		case e.existed:
+			res.compressed[e.desc.Digest] = true
+			res.recompressed.Contents++
+			res.recompressed.BlobBytes += e.desc.Size
+			res.recompressed.RawBytes += e.hdr.Size
+		default:
+			res.compressed[e.desc.Digest] = true
+		}
+		if !seen[e.desc.Digest] {
+			seen[e.desc.Digest] = true
+			res.contents = append(res.contents, e.desc)
+		}
+		if err := tw.WriteHeader(contentHeader(e.hdr, e.desc)); err != nil {
+			return splitResult{}, err
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return splitResult{}, err
+	}
+	if !unhashed {
+		res.hash = layer.digest()
+	}
+	return res, tw.Close()
 }
 
 // contentHeader is the listing's entry for a file whose body is desc: the
