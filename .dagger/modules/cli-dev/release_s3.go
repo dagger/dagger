@@ -47,16 +47,6 @@ func (cli *CliDev) publishReleaseArtifactsToS3(
 	awsBucket string,
 	awsEndpointURL string,
 ) error {
-	var manifest strings.Builder
-	for _, set := range cliS3UploadSets(tag, commit) {
-		for _, file := range set.Files {
-			manifest.WriteString(set.Dir)
-			manifest.WriteByte('\t')
-			manifest.WriteString(file)
-			manifest.WriteByte('\n')
-		}
-	}
-
 	ctr := alpine.
 		New(alpine.AlpineOpts{
 			Branch:   "3.22",
@@ -64,45 +54,51 @@ func (cli *CliDev) publishReleaseArtifactsToS3(
 		}).
 		Container().
 		WithMountedDirectory("/dist", dist).
-		WithNewFile("/upload-manifest", manifest.String()).
 		With(optSecretVariable("AWS_ACCESS_KEY_ID", awsAccessKeyID)).
 		With(optSecretVariable("AWS_SECRET_ACCESS_KEY", awsSecretAccessKey)).
 		WithEnvVariable("AWS_REGION", awsRegion).
 		WithEnvVariable("AWS_BUCKET", awsBucket).
 		With(optEnvVariable("AWS_ENDPOINT_URL", awsEndpointURL)).
-		WithEnvVariable("AWS_EC2_METADATA_DISABLED", "true").
-		WithExec([]string{"sh", "-ec", s3UploadScript})
+		WithEnvVariable("AWS_EC2_METADATA_DISABLED", "true")
+	for _, set := range cliS3UploadSets(tag, commit) {
+		ctr = ctr.WithExec(append([]string{"sh", "-ec", s3UploadScript, "upload", set.Dir}, set.Files...))
+	}
 
 	_, err := ctr.Sync(ctx)
 	return err
 }
 
-const s3UploadScript = `set -eu
-	while IFS='	' read -r dir file; do
-		[ -n "$dir" ] || continue
-		aws_args=""
-		if [ -n "${AWS_ENDPOINT_URL:-}" ]; then
-			aws_args="--endpoint-url $AWS_ENDPOINT_URL"
-		fi
-		case "$file" in
-			*.tar.gz)
-				content_type="application/x-gzip"
-				;;
-			*.zip)
-				content_type="application/zip"
-				;;
-			checksums.txt)
-				content_type="text/plain; charset=utf-8"
-				;;
-			*)
-				echo "unknown release artifact type: $file" >&2
-				exit 1
-				;;
-		esac
-		# shellcheck disable=SC2086
-		aws $aws_args s3 cp "/dist/$file" "s3://$AWS_BUCKET/$dir/$file" \
-			--content-disposition "attachment;filename=$file" \
-			--content-type "$content_type" \
-			--no-guess-mime-type
-	done < /upload-manifest
-	`
+// s3UploadScript uploads the files named by its other arguments to the
+// directory named by its first, all at once. When one fails, it fails once the
+// others are done.
+const s3UploadScript = `
+upload() {
+	case "$1" in
+		*.tar.gz) content_type="application/x-gzip" ;;
+		*.zip) content_type="application/zip" ;;
+		checksums.txt) content_type="text/plain; charset=utf-8" ;;
+		*)
+			echo "unknown release artifact type: $1" >&2
+			return 1
+			;;
+	esac
+	aws ${AWS_ENDPOINT_URL:+--endpoint-url "$AWS_ENDPOINT_URL"} \
+		s3 cp "/dist/$1" "s3://$AWS_BUCKET/$dir/$1" \
+		--content-disposition "attachment;filename=$1" \
+		--content-type "$content_type" \
+		--no-guess-mime-type
+}
+
+dir=$1
+shift
+uploads=""
+for file; do
+	upload "$file" &
+	uploads="$uploads $!"
+done
+status=0
+for upload in $uploads; do
+	wait "$upload" || status=$?
+done
+exit "$status"
+`
