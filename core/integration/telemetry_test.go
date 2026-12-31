@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -113,8 +114,10 @@ func (TelemetrySuite) TestSetSessionTitleSilentSession(ctx context.Context, t *t
 	engine, err := devEngineContainerAsService(telemetrySplitEngine(c, devEngineContainer(c), cloud)).Start(ctx)
 	require.NoError(t, err)
 
-	// `dagger session` serves until its stdin closes.
+	// `dagger session` serves until its stdin closes. The engine points every
+	// exec's OTEL_* at itself, which to this CLI is a collector: unset them.
 	const script = `set -e
+unset $(env | sed -n 's/^\(OTEL_[A-Z_]*\)=.*/\1/p')
 mkfifo /tmp/stdin /tmp/params
 dagger session --silent < /tmp/stdin > /tmp/params &
 session=$!
@@ -138,11 +141,10 @@ wait "$session"
 	require.NoError(t, err)
 	require.Contains(t, out, `"setSessionTitle":null`)
 
-	var names []string
-	for _, span := range readTelemetrySplit(ctx, t, cloud).spans {
-		if span.Service == "dagger-cli" && span.Ingested != "" {
-			names = append(names, span.Name)
-		}
-	}
-	require.Contains(t, names, title, "the engine publishes the CLI's command span under the title")
+	// The engine can still be publishing after the session has exited.
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(readTelemetrySplit(ctx, t, cloud).spans, func(span telemetrySplitSpan) bool {
+			return span.Service == "dagger-cli" && span.Ingested != "" && span.Name == title
+		})
+	}, time.Minute, time.Second, "the engine publishes the CLI's command span under the title")
 }

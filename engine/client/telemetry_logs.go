@@ -48,8 +48,12 @@ func (c *Client) LogsPresence() bool {
 // records and the subscriptions poll for it, so a span (or presence) for work
 // that just ended reaches EngineTrace/EngineLogs a little later. A frontend
 // reading display text on demand waits for them at exit, before choosing what
-// its final render reads, while the session can still serve the reads.
+// its final render reads, while the session can still serve the reads. With
+// both closed as unread there is nothing to wait for.
 func (c *Client) WaitTelemetryIdle(ctx context.Context, quiet time.Duration) {
+	if c.traceDelivered.isSkipped() && c.logsDelivered.isSkipped() {
+		return
+	}
 	start := time.Now().UnixNano()
 	for {
 		last := max(start, c.telemetryFrameAt.Load())
@@ -130,7 +134,10 @@ type deliveredCursor struct {
 	mu     sync.Mutex
 	cursor int64
 	// ended is set once the subscription stops consuming.
-	ended   bool
+	ended bool
+	// skipped is set when the subscription was closed because nothing reads
+	// it: nothing is owed on it.
+	skipped bool
 	changed chan struct{}
 }
 
@@ -155,13 +162,24 @@ func (d *deliveredCursor) end() {
 	d.update(func() { d.ended = true })
 }
 
+func (d *deliveredCursor) skip() {
+	d.update(func() { d.skipped = true })
+}
+
+func (d *deliveredCursor) isSkipped() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.skipped
+}
+
 // wait blocks until the subscription has delivered through cursor, ctx
-// ends, or the subscription stops short of it.
+// ends, or the subscription stops short of it. It does not wait for one
+// closed as unread.
 func (d *deliveredCursor) wait(ctx context.Context, cursor int64) error {
 	for {
 		d.mu.Lock()
 		at, ended := d.cursor, d.ended
-		if at >= cursor {
+		if d.skipped || at >= cursor {
 			d.mu.Unlock()
 			return nil
 		}

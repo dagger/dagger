@@ -1257,6 +1257,11 @@ type flushableSpanForwarder struct {
 	telemetry.SpanForwarder
 }
 
+// Discards implements client.TelemetryDiscarder.
+func (f flushableSpanForwarder) Discards() bool {
+	return len(f.Processors) == 0
+}
+
 func (f flushableSpanForwarder) ForceFlush(ctx context.Context) error {
 	var errs error
 	for _, p := range f.Processors {

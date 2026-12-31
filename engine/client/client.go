@@ -120,6 +120,9 @@ type Params struct {
 	// decides where a line goes.
 	EngineWaitCallback func(line string)
 
+	// EngineTrace, EngineLogs and EngineMetrics receive what the engine sends
+	// on the session's live telemetry streams. The client closes a stream
+	// whose exporter has nowhere to send it (see TelemetryDiscarder).
 	EngineTrace   sdktrace.SpanExporter
 	EngineLogs    sdklog.Exporter
 	EngineMetrics []sdkmetric.Exporter
@@ -1345,6 +1348,10 @@ type otlpConsumer struct {
 	// delivered, when set, tracks the cursor of the last frame the
 	// callback returned from.
 	delivered *deliveredCursor
+	// unread, when set, reports whether nothing would read the stream, given
+	// whether the engine confirmed that it publishes to Cloud. Consume then
+	// closes the stream after its first response, before decoding any of it.
+	unread func(enginePublishes bool) bool
 }
 
 // liveTelemetryFeatures parses a subscription response's LiveFeaturesHeader.
@@ -1404,6 +1411,11 @@ func (c *otlpConsumer) Consume(ctx context.Context, cb func([]byte, liveTelemetr
 	c.features = liveTelemetryFeatures(resp)
 	c.engineIngests = resp.Header.Get(engine.ClientTelemetryIngestHeader) == engine.ClientTelemetryIngestStore
 	span.SetAttributes(attribute.Bool("dagger.io/telemetry.engine_publishes", c.enginePublishes))
+	if c.unread != nil && c.unread(c.enginePublishes) {
+		_ = resp.Body.Close()
+		c.delivered.skip()
+		return nil
+	}
 
 	c.eg.Go(func() error {
 		defer c.delivered.end()
@@ -1670,6 +1682,18 @@ func (c *Client) engineMetrics(confirmed bool) []sdkmetric.Exporter {
 	return c.EngineMetrics
 }
 
+// TelemetryDiscarder is implemented by an EngineTrace or EngineLogs exporter
+// that can tell it has nowhere to send what it is given. An exporter without it
+// always counts as a reader of its stream.
+type TelemetryDiscarder interface {
+	Discards() bool
+}
+
+func discards(exporter any) bool {
+	d, ok := exporter.(TelemetryDiscarder)
+	return ok && d.Discards()
+}
+
 func (c *Client) exportTraces(ctx context.Context, httpClient *httpClient) error {
 	exp := &otlpConsumer{
 		path:       "/v1/traces",
@@ -1678,6 +1702,9 @@ func (c *Client) exportTraces(ctx context.Context, httpClient *httpClient) error
 		httpClient: httpClient,
 		eg:         c.telemetry,
 		delivered:  &c.traceDelivered,
+		unread: func(enginePublishes bool) bool {
+			return discards(c.engineTrace(enginePublishes))
+		},
 	}
 
 	if err := exp.Consume(ctx, func(data []byte, encoding liveTelemetryEncoding) error {
@@ -1728,6 +1755,9 @@ func (c *Client) exportLogs(ctx context.Context, httpClient *httpClient) error {
 		httpClient: httpClient,
 		eg:         c.telemetry,
 		delivered:  &c.logsDelivered,
+		unread: func(enginePublishes bool) bool {
+			return discards(c.engineLogs(enginePublishes))
+		},
 	}
 	if c.logsPresence {
 		exp.query = url.Values{enginetel.LiveDisplayParam: {enginetel.LiveDisplayPresence}}.Encode()
@@ -1754,6 +1784,9 @@ func (c *Client) exportMetrics(ctx context.Context, httpClient *httpClient) erro
 		clientID:   c.ID,
 		httpClient: httpClient,
 		eg:         c.telemetry,
+		unread: func(enginePublishes bool) bool {
+			return len(c.engineMetrics(enginePublishes)) == 0
+		},
 	}
 
 	return exp.Consume(ctx, func(data []byte, encoding liveTelemetryEncoding) error {
