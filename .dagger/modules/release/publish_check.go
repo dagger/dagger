@@ -822,6 +822,13 @@ func (env *publishCheckEnv) awsCLI(pkgs ...string) *dagger.Container {
 }
 
 func (env *publishCheckEnv) createAWSFixtures(ctx context.Context) (string, error) {
+	// The mock keeps what it is given in memory. Start it for the rest of the
+	// session: left to its bindings, it would stop ten seconds after the
+	// container below, and a release engine that starts later than that would
+	// get another one, without the bucket.
+	if _, err := env.motoSvc.Start(ctx); err != nil {
+		return "", fmt.Errorf("start mock AWS service: %w", err)
+	}
 	out, err := env.awsCLI().
 		WithEnvVariable("AWS_BUCKET", env.awsBucket).
 		WithNewFile("/tmp/distribution.json", `{
