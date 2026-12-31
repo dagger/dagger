@@ -517,20 +517,7 @@ gpg --armor --export > /public.asc
 `})
 	env.mavenKeys = keys
 
-	env.certs = newReleaseCheckCerts("ca")
-	githubCert, githubKey := env.certs.newServerCerts("github.test")
-	env.mockRecords = core.NewCacheVolume("release-mock-records-" + randomID())
-	env.mockSvc = core.NewContainer().
-		From("python:3.12-alpine").
-		WithMountedFile("/certs/github.test.crt", githubCert).
-		WithMountedFile("/certs/github.test.key", githubKey).
-		WithMountedCache("/records", env.mockRecords).
-		WithNewFile("/server.py", releaseMockServerScript).
-		WithEnvVariable("PUBLISH_CHECK_TAG", env.releaseTag).
-		WithExposedPort(443, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		WithExposedPort(8080, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		WithEntrypoint([]string{"python", "/server.py"}).
-		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+	env.mockSvc = env.newMockServer().AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 
 	// The git repository and the Maven signing key both take a while to make,
 	// and neither needs the other.
@@ -560,6 +547,24 @@ gpg --armor --export > /public.asc
 	}
 
 	return env, nil
+}
+
+// newMockServer is the server that stands in for GitHub, Netlify and the package
+// registries but npm's. It records what it's sent in mockRecords.
+func (env *publishCheckEnv) newMockServer() *dagger.Container {
+	env.certs = newReleaseCheckCerts("ca")
+	githubCert, githubKey := env.certs.newServerCerts("github.test")
+	env.mockRecords = core.NewCacheVolume("release-mock-records-" + randomID())
+	return core.NewContainer().
+		From("python:3.12-alpine").
+		WithMountedFile("/certs/github.test.crt", githubCert).
+		WithMountedFile("/certs/github.test.key", githubKey).
+		WithMountedCache("/records", env.mockRecords).
+		WithNewFile("/server.py", releaseMockServerScript).
+		WithEnvVariable("PUBLISH_CHECK_TAG", env.releaseTag).
+		WithExposedPort(443, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
+		WithExposedPort(8080, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
+		WithEntrypoint([]string{"python", "/server.py"})
 }
 
 func publishCheckRelease(ctx context.Context, source *dagger.Directory) (tag, version string, rerr error) {
