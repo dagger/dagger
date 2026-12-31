@@ -23,6 +23,11 @@ import (
 // entries, beside its blobs (dagql.ImageBlobPath).
 const EngineImageBundleFile = "bundle.json"
 
+// EngineImageBundleFiles matches the names of every bundle an engine merges at
+// start from that directory. An engine image has the one, and an engine that
+// makes another platform's image starts from the entries of two.
+const EngineImageBundleFiles = "bundle*.json"
+
 type engineImageBundleArgs struct {
 	Results         dagql.ArrayInput[dagql.AnyID]
 	SourceDateEpoch dagql.Optional[dagql.Int]

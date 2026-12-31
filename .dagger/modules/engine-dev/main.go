@@ -429,9 +429,11 @@ func (dev *EngineDev) withEngine(ctx context.Context, checks *errgroup.Group, ct
 // never exported, and a remote cache's offers, which carry keys the image's
 // engine refuses at start, never reach the image. With the Go builds, that
 // engine starts holding the entries of the release the engine running this
-// build is (releaseEntries), and builds whatever they don't hold; what it
-// takes from them through an equivalent result it exports under its own
-// recipe or with its contents. builder builds what runs here.
+// build is (releaseEntries), platform's and its own platform's, and builds
+// whatever they don't hold; what it takes from them through an equivalent
+// result it exports under its own recipe or with its contents. It exports
+// only what it is asked for, so none of its own platform's entries reach
+// another platform's image. builder builds what runs here.
 func (dev *EngineDev) imageEntries(ctx context.Context, checks *errgroup.Group, builder *Builder, platform string, payloads []clientPayload, goBuilds bool) (*dagger.Directory, map[string]string, error) {
 	engine, err := dev.engine(ctx, checks, builder, "", "")
 	if err != nil {
@@ -441,13 +443,18 @@ func (dev *EngineDev) imageEntries(ctx context.Context, checks *errgroup.Group, 
 	if err != nil {
 		return nil, nil, err
 	}
-	var seed seedEntries
+	var seeds []seedEntries
 	if goBuilds {
-		seed = releaseEntries(ctx, platform)
+		seeds = append(seeds, releaseEntries(ctx, platform))
+		// dagger/go's own programs run on the platform of the engine here, and
+		// only that platform's image ships them built for it.
+		if host := builder.Platform(); host != platform {
+			seeds = append(seeds, releaseEntries(ctx, host))
+		}
 	}
 	const out = "/entries"
 	const payloadDigests = "/sdk-digests.json"
-	ran := dev.withSeedEngine(ctr, seed, append(exporter, "-out", out, "-sdk-digests", payloadDigests))
+	ran := dev.withSeedEngine(ctr, seeds, append(exporter, "-out", out, "-sdk-digests", payloadDigests))
 	if err := entriesExported(ctx, ran, exporter); err != nil {
 		return nil, nil, err
 	}
@@ -592,15 +599,21 @@ func firstLine(s string) string {
 // it. The engine's state is a temporary mount on the outer engine's disk: a
 // plain directory there, so the engine inside can put its overlays on it, and
 // no output of the exec, so nothing keeps or uploads the state, which is
-// removed once the exec ends. The engine starts holding seed's entries as its
-// own image's when ctr's engine-image-entries finds their bundle of the
-// version it merges, and otherwise, or with none, starts without any and says
-// why.
-func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cmd []string) *dagger.Container {
-	if seed.entries != nil {
-		ctr = ctr.WithMountedDirectory(releaseEntriesPath, seed.entries, core.ContainerWithMountedDirectoryOpts{ReadOnly: true})
-	} else if seed.none != "" {
-		ctr = ctr.WithEnvVariable("SEED_ENTRIES_NONE", seed.none)
+// removed once the exec ends. The engine starts holding the entries of each of
+// seeds as its own image's when ctr's engine-image-entries finds their bundle
+// of the version it merges. It starts without the others, or without any, and
+// says why.
+func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seeds []seedEntries, cmd []string) *dagger.Container {
+	var none []string
+	for i, seed := range seeds {
+		if seed.entries != nil {
+			ctr = ctr.WithMountedDirectory(fmt.Sprintf("%s/%d", releaseEntriesPath, i), seed.entries, core.ContainerWithMountedDirectoryOpts{ReadOnly: true})
+		} else {
+			none = append(none, seed.none)
+		}
+	}
+	if len(none) > 0 {
+		ctr = ctr.WithEnvVariable("SEED_ENTRIES_NONE", strings.Join(none, "; "))
 	}
 	return ctr.
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", settings.DaggerCLIPath).
@@ -621,24 +634,36 @@ func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cm
 
 // seedEngineScript starts the container's engine on network $1, waits until
 // its socket, $3, is there, runs the rest of its arguments as its client, and
-// stops the engine. The engine starts holding the release's entries mounted
-// at releaseEntriesPath as its own image's, at $2, when engine-image-entries
-// finds their bundle of the version it merges. The engine's log goes to the
+// stops the engine. The engine starts holding the releases' entries mounted
+// below releaseEntriesPath as its own image's, at $2, where an overlay shows
+// the blobs of them all beside the bundle of each, when engine-image-entries
+// finds the bundle of the version it merges. The engine's log goes to the
 // exec's stderr as it is written, so the exec's output holds it whether the
 // exec succeeds, fails or is cancelled.
 const seedEngineScript = `set -eu
 network_cidr=$1 entries=$2 socket=$3
 shift 3
-release=` + releaseEntriesPath + `
-if [ -d "$release" ]; then
+# The bundles, each under a name of its own, over the blobs of them all.
+bundles=$(mktemp -d)
+releases=
+for release in ` + releaseEntriesPath + `/*; do
+	[ -d "$release" ] || continue
 	if engine-image-entries -check-bundle "$release/bundle.json"; then
-		mkdir -p "${entries%/*}"
-		ln -s "$release" "$entries"
-		echo "starting from the release's entries" >&2
+		cp "$release/bundle.json" "$bundles/bundle${releases:+-${release##*/}}.json"
+		releases=$releases:$release
 	else
-		echo "starting without the release's entries" >&2
+		echo "starting without a release's entries, $release" >&2
 	fi
-elif [ -n "${SEED_ENTRIES_NONE:-}" ]; then
+done
+if [ -n "$releases" ]; then
+	mkdir -p "$entries"
+	if mount -t overlay overlay -o "ro,lowerdir=$bundles$releases" "$entries"; then
+		echo "starting from the release's entries, $(ls "$bundles" | tr '\n' ' ')" >&2
+	else
+		echo "starting without a release's entries: can't mount them as an overlay" >&2
+	fi
+fi
+if [ -n "${SEED_ENTRIES_NONE:-}" ]; then
 	echo "starting without a release's entries: $SEED_ENTRIES_NONE" >&2
 fi
 # Its bridge is the name and "0": at most 15 characters.
@@ -716,7 +741,7 @@ func (dev *EngineDev) ImageEntriesAfterPrune(ctx context.Context) (rerr error) {
 	if err != nil {
 		return err
 	}
-	ran := dev.withSeedEngine(ctr, seedEntries{}, append([]string{"sh", "-c", `set -e
+	ran := dev.withSeedEngine(ctr, nil, append([]string{"sh", "-c", `set -e
 "$@" -out /entries-before -sdk-digests /sdk-digests-before.json
 size=$(echo '{ engine { localCache { entrySet { diskSpaceBytes } } } }' | dagger query | grep -o '"diskSpaceBytes": *[0-9]*' | grep -o '[0-9]*$')
 half=$((size / 2 / 1048576))MB
