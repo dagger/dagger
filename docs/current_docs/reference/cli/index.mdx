@@ -26,6 +26,7 @@ dagger [options] [subcommand | file...]
 * [dagger check](#dagger-check)	 - Verify your project — tests, linters, type checks, security scans, etc.
 * [dagger cloud](#dagger-cloud)	 - Manage Dagger Cloud (checks, engines, traces, billing, etc.)
 * [dagger generate](#dagger-generate)	 - Generate derived files for your project — code, SDKs, types, docs, etc.
+* [dagger identity](#dagger-identity)	 - Print the public fingerprint of this Dagger client
 * [dagger init](#dagger-init)	 - Initialize a workspace and show the next commands
 * [dagger install](#dagger-install)	 - Install a module into your workspace
 * [dagger list](#dagger-list)	 - List artifacts or collection items
@@ -1239,6 +1240,32 @@ dagger generate [MATRIX | LINK]... [OPTIONS]
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -w, --web                     Open trace URL in a web browser
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
+```
+
+### SEE ALSO
+
+* [dagger](#dagger)	 - A tool to run composable workflows in containers
+
+## dagger identity
+
+Print the public fingerprint of this Dagger client
+
+### Synopsis
+
+Print the public fingerprint of this Dagger client.
+
+The first run creates a private key in the user's Dagger state directory.
+Set DAGGER_IDENTITY to the path of an existing private key to use it instead.
+This command runs locally and does not connect to an engine.
+
+```
+dagger identity
+```
+
+### Options inherited from parent commands
+
+```
+  -v, --verbose count   Increase verbosity (use -vv or -vvv for more)
 ```
 
 ### SEE ALSO

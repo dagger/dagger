@@ -198,6 +198,7 @@ func init() {
 	rootCmd.AddCommand(
 		listenCmd,
 		versionRoot,
+		identityCmd(),
 		queryCmd,
 		apiCmd,
 		traceCmd,
