@@ -14,6 +14,7 @@ import (
 	otlpcommonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	otlpmetricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
 	otlpresourcev1 "go.opentelemetry.io/proto/otlp/resource/v1"
+	otlptracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dagger/dagger/engine/clientdb"
@@ -59,11 +60,44 @@ func (ps *PubSub) ingestClientTraces(r *http.Request, record *clientRecord) erro
 	for _, rs := range req.GetResourceSpans() {
 		rs.Resource = withClientIngested(rs.GetResource(), record.clientID)
 	}
+	titleCommandSpan(record, req.GetResourceSpans())
 	spans := telemetry.SpansFromPB(req.GetResourceSpans())
 	if err := record.daggerSession.postedSpanExporter(record.clientID).ExportSpans(r.Context(), spans); err != nil {
 		return fmt.Errorf("export %d spans: %w", len(spans), err)
 	}
 	return nil
+}
+
+// titleCommandSpan gives the session's title to the main client's own command
+// span, its primary span, in what that client posts. The client renames its
+// span only if it reads the span-name record from its log stream, so the
+// engine names the span it stores and publishes itself.
+func titleCommandSpan(record *clientRecord, resourceSpans []*otlptracev1.ResourceSpans) {
+	sess := record.daggerSession
+	title := sess.title.Load()
+	if title == nil || record.clientID != sess.mainClientCallerID {
+		return
+	}
+	sess.scopeMu.Lock()
+	md := record.clientMetadata
+	sess.scopeMu.Unlock()
+	if md == nil {
+		return
+	}
+	primary, ok := primarySpanContext(md)
+	if !ok {
+		return
+	}
+	traceID, spanID := primary.TraceID(), primary.SpanID()
+	for _, rs := range resourceSpans {
+		for _, ss := range rs.GetScopeSpans() {
+			for _, span := range ss.GetSpans() {
+				if bytes.Equal(span.GetTraceId(), traceID[:]) && bytes.Equal(span.GetSpanId(), spanID[:]) {
+					span.Name = *title
+				}
+			}
+		}
+	}
 }
 
 // ingestClientLogs stores the log records a client posts about itself.

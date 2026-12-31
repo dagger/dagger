@@ -19,6 +19,7 @@ import (
 	otlpmetricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/clientdb"
 	telemetry "github.com/dagger/otel-go"
 )
@@ -133,6 +134,40 @@ func TestClientTelemetryIngest(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{"exec.metric"}, streamedMetrics)
+}
+
+// The session's title names the main client's command span as that client
+// posts it, whether or not the client read the span-name record.
+func TestClientTelemetryIngestTitlesCommandSpan(t *testing.T) {
+	t.Parallel()
+	srv, sess := otlpHandlerFixture(t)
+	sess.mainClientCallerID = "client"
+	record := sess.clientRecords["client"]
+	record.clientMetadata = &engine.ClientMetadata{
+		PrimaryTraceID: trace.TraceID{7}.String(),
+		PrimarySpanID:  trace.SpanID{1}.String(),
+	}
+
+	ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{SessionID: sess.sessionID, ClientID: "client"})
+	ctx = trace.ContextWithSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{7}, SpanID: trace.SpanID{3},
+	}))
+	require.NoError(t, srv.SetSessionTitle(ctx, "Deploy the docs"))
+
+	for _, req := range []*coltracepb.ExportTraceServiceRequest{
+		ingestTestSpans("dagger session", 1),
+		ingestTestSpans("connect", 2),
+	} {
+		resp := postClientOTLP(t, srv, record, "/v1/traces", req)
+		require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+	}
+
+	db, err := srv.clientDBs.Open(t.Context(), "client")
+	require.NoError(t, err)
+	defer db.Close()
+	_, stored, _, err := fetchSpanBatch(t.Context(), db, 0, 100, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"Deploy the docs", "connect"}, spanNames(stored))
 }
 
 // A client cannot pass its records off as another client's, or as not
