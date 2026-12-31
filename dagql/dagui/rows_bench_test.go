@@ -158,3 +158,71 @@ func BenchmarkRowsView(b *testing.B) {
 		run(b, db, opts)
 	})
 }
+
+// newBusyBlockerDB builds a DB where rows wait on a call that waited on the
+// same busy call again and again, waits times, while that ran as many steps:
+// the shape of a build of many packages. It returns the DB and a row's ID.
+func newBusyBlockerDB(tb testing.TB, rows, waits int) (*DB, SpanID) {
+	tb.Helper()
+	traceID := TraceID{TraceID: trace.TraceID{1}}
+	var next uint64
+	newID := func() SpanID {
+		next++
+		var id trace.SpanID
+		binary.BigEndian.PutUint64(id[:], next)
+		return SpanID{SpanID: id}
+	}
+	end := at(float64(waits))
+	rootID, busyID, callID := newID(), newID(), newID()
+	call := SpanSnapshot{ID: callID, TraceID: traceID, ParentID: rootID, Name: "call", StartTime: at(0), EndTime: end}
+	snaps := []SpanSnapshot{
+		{ID: rootID, TraceID: traceID, Name: "root", StartTime: at(0), EndTime: end},
+		{ID: busyID, TraceID: traceID, ParentID: rootID, Name: "busy", StartTime: at(0), EndTime: end},
+	}
+	for i := range waits {
+		// apart, so that each is a stretch of waiting of its own
+		from, to := at(float64(i)), at(float64(i)+0.75)
+		call.Links = append(call.Links, waitLink(busyID, "singleflight", from, to))
+		snaps = append(snaps, SpanSnapshot{ID: newID(), TraceID: traceID, ParentID: busyID, Name: "step", StartTime: from, EndTime: to})
+	}
+	snaps = append(snaps, call)
+	var rowID SpanID
+	for range rows {
+		rowID = newID()
+		snaps = append(snaps, SpanSnapshot{
+			ID: rowID, TraceID: traceID, ParentID: rootID, Name: "row", StartTime: at(0), EndTime: end,
+			Links: []SpanLink{waitLink(callID, "singleflight", at(0), end)},
+		})
+	}
+	db := NewDB()
+	db.ImportSnapshots(snaps)
+	db.SetPrimarySpan(rootID)
+	if hb := db.Spans.Map[rowID].TimeBreakdown(end); hb.DominantTarget != busyID {
+		tb.Fatalf("the row waits on %q, want busy", hb.DominantLabel)
+	}
+	return db, rowID
+}
+
+// BenchmarkBusyBlocker measures the breakdown of a row whose waiting leads to
+// the same busy call over and over, as printing the row does, and of every
+// row, as a final report does.
+func BenchmarkBusyBlocker(b *testing.B) {
+	const rows, waits = 10, 2000
+	now := at(waits)
+	b.Run("row", func(b *testing.B) {
+		db, rowID := newBusyBlockerDB(b, rows, waits)
+		b.ReportAllocs()
+		for b.Loop() {
+			clear(db.breakdowns)
+			db.Spans.Map[rowID].TimeBreakdown(now)
+		}
+	})
+	b.Run("all", func(b *testing.B) {
+		db, _ := newBusyBlockerDB(b, rows, waits)
+		b.ReportAllocs()
+		for b.Loop() {
+			db.rowWaits = nil
+			db.UpdateRowWaits(now, 0)
+		}
+	})
+}

@@ -78,6 +78,8 @@ type rowWaitsState struct {
 	// computed again, deepest first; pending maps each to its depth.
 	queue   []*Span
 	pending map[*Span]int
+	// waits holds what the wait chains of one update read (breakdownClock).
+	waits map[*Span]*chainWaits
 }
 
 // waitSummary is one span's summary of the waiting in its subtree.
@@ -217,8 +219,9 @@ func (db *DB) UpdateRowWaits(now time.Time, budget time.Duration) (changed []*Sp
 	}
 
 	st.labels = map[*Span]string{}
+	st.waits = map[*Span]*chainWaits{}
 	st.publishing = true
-	defer func() { st.publishing = false }()
+	defer func() { st.publishing, st.waits = false, nil }()
 	done := 0
 	for _, span := range st.queue {
 		if budget > 0 && done > 0 && time.Since(started) >= budget {
@@ -346,7 +349,7 @@ func (st *rowWaitsState) compute(span *Span) *waitSummary {
 		return &waitSummary{}
 	}
 	sum := &waitSummary{loaded: true, resolved: true}
-	clk := &breakdownClock{now: st.now}
+	clk := &breakdownClock{now: st.now, waits: st.waits}
 	sum.painted = span.paintedIntervals(clk)
 
 	var own []waitStretch
@@ -420,23 +423,27 @@ func (st *rowWaitsState) compute(span *Span) *waitSummary {
 	return sum
 }
 
-// chainWaits returns target's waits from below as wait windows, so that a
-// wait chain reaching target continues through them. A call's execution span
-// stands for the call: a module function's body runs its requests beneath the
-// call's own span, beside the execution span. Each is resolved already, to
-// the op working during it, so the chain ends there.
-func (st *rowWaitsState) chainWaits(target *Span) []waitWindow {
-	var out []waitWindow
-	add := func(s *Span) {
+// chainWaits returns target's waits from below within win as wait windows, so
+// that a wait chain reaching target continues through them. A call's execution
+// span stands for the call: a module function's body runs its requests beneath
+// the call's own span, beside the execution span, whose waits come second.
+// Each is resolved already, to the op working during it, so the chain ends
+// there.
+func (st *rowWaitsState) chainWaits(target *Span, win waitWindow) [][]waitWindow {
+	within := func(s *Span) []waitWindow {
+		// disjoint, and in time order
 		rising := st.summary(s).rising
-		for i := range rising {
+		first := sort.Search(len(rising), func(i int) bool { return rising[i].end().After(win.start) })
+		var out []waitWindow
+		for i := first; i < len(rising) && rising[i].start().Before(win.end); i++ {
 			w := &rising[i]
 			out = append(out, waitWindow{start: w.start(), end: w.end(), target: w.blocker, below: w})
 		}
+		return appendClipped(out[:0], out, win)
 	}
-	add(target)
+	out := [][]waitWindow{within(target)}
 	if target.isCallExec() && target.ParentSpan != nil {
-		add(target.ParentSpan)
+		out = append(out, within(target.ParentSpan))
 	}
 	return out
 }

@@ -151,6 +151,70 @@ const sessionWaitLabel = "another session"
 type breakdownClock struct {
 	now  time.Time
 	live bool
+	// waits holds the waits collected so far of the spans wait chains reach,
+	// as of now. Clocks of the same now share it while the DB doesn't change.
+	waits map[*Span]*chainWaits
+}
+
+// chainWaits is a span's waits as a wait chain through it reads them. A
+// chain comes back to a blocker for every stretch it blocked, and what it
+// waited on is found among everything it ran, so it is collected once.
+type chainWaits struct {
+	// recorded are the waits recorded on the span and its execution twins,
+	// inferred those inferred from the deferred work it triggered.
+	recorded, inferred *collectedWaits
+}
+
+type collectedWaits struct {
+	wins []waitWindow
+	// live reports whether they depend on the clock's now.
+	live bool
+}
+
+// chainWaits returns the waits collected so far for span.
+func (clk *breakdownClock) chainWaits(span *Span) *chainWaits {
+	waits := clk.waits[span]
+	if waits == nil {
+		waits = &chainWaits{}
+		if clk.waits == nil {
+			clk.waits = map[*Span]*chainWaits{}
+		}
+		clk.waits[span] = waits
+	}
+	return waits
+}
+
+// recordedWaits returns the waits recorded on span and its execution twins.
+// Callers must not modify them.
+func (clk *breakdownClock) recordedWaits(span *Span) []waitWindow {
+	return clk.collected(&clk.chainWaits(span).recorded, func(dst *[]waitWindow, clk *breakdownClock) {
+		span.collectWaitWindows(dst, span, clk)
+		for _, child := range span.ChildSpans.Spans() {
+			if child.Name == span.Name {
+				child.collectWaitWindows(dst, span, clk)
+			}
+		}
+	})
+}
+
+// inferredWaits returns the waits inferred from the deferred work span
+// triggered. Callers must not modify them.
+func (clk *breakdownClock) inferredWaits(span *Span) []waitWindow {
+	return clk.collected(&clk.chainWaits(span).inferred, span.collectInferredWaits)
+}
+
+func (clk *breakdownClock) collected(waits **collectedWaits, collect func(*[]waitWindow, *breakdownClock)) []waitWindow {
+	if *waits == nil {
+		own := &breakdownClock{now: clk.now}
+		c := &collectedWaits{}
+		collect(&c.wins, own)
+		c.live = own.live
+		*waits = c
+	}
+	if (*waits).live {
+		clk.live = true
+	}
+	return (*waits).wins
 }
 
 // clip returns t, or now if t is later.
@@ -539,29 +603,23 @@ func resolveWaitChain(win waitWindow, viaLabel string, blockers []*Span, depth i
 	defer delete(visited, win.target)
 
 	// The target's own waits, including those recorded on its execution twins.
-	var subs []waitWindow
-	win.target.collectWaitWindows(&subs, win.target, clk)
-	for _, child := range win.target.ChildSpans.Spans() {
-		if child.Name == win.target.Name {
-			child.collectWaitWindows(&subs, win.target, clk)
-		}
-	}
+	subs := appendClipped(nil, clk.recordedWaits(win.target), win)
 	// Live analog of the closed-edge descent: the window's target — and the
 	// op it stands for, whose row carries the next deferred-work marker down
 	// the chain — may itself be blocked right now with no wait edge emitted
 	// yet. Descend through their inferred blocked state so live labels
 	// resolve to the op actually working this instant, not the next hop.
-	win.target.collectInferredWaits(&subs, clk)
+	subs = appendClipped(subs, clk.inferredWaits(win.target), win)
 	if resolved := resolveBlocker(win.target); resolved != nil && resolved != win.target && !visited[resolved] {
-		resolved.collectInferredWaits(&subs, clk)
+		subs = appendClipped(subs, clk.inferredWaits(resolved), win)
 	}
-	mergedSubs := mergeWaitWindows(clipWaitWindows(subs, win))
+	mergedSubs := mergeWaitWindows(subs)
 	if below != nil {
 		// A step that waited on work outside it from below, while nothing
 		// under it worked, was waiting too: the chain goes on there, where
 		// the step's own waits don't cover. Those stretches are resolved
 		// already, each to its own blocker, so they aren't merged.
-		mergedSubs = overlayWaitWindows(mergedSubs, clipWaitWindows(below.chainWaits(win.target), win))
+		mergedSubs = overlayWaitWindows(mergedSubs, below.chainWaits(win.target, win)...)
 	}
 	if len(mergedSubs) == 0 {
 		return []resolvedWait{self}
@@ -1250,9 +1308,8 @@ func mergeSpanIntervals(ivals []Interval) []Interval {
 	return out
 }
 
-// clipWaitWindows clips wins to win, in place.
-func clipWaitWindows(wins []waitWindow, win waitWindow) []waitWindow {
-	clipped := wins[:0]
+// appendClipped appends the parts of wins within win to dst.
+func appendClipped(dst, wins []waitWindow, win waitWindow) []waitWindow {
 	for _, w := range wins {
 		if w.start.Before(win.start) {
 			w.start = win.start
@@ -1261,34 +1318,39 @@ func clipWaitWindows(wins []waitWindow, win waitWindow) []waitWindow {
 			w.end = win.end
 		}
 		if w.end.After(w.start) {
-			clipped = append(clipped, w)
+			dst = append(dst, w)
 		}
 	}
-	return clipped
+	return dst
 }
 
-// overlayWaitWindows returns the disjoint windows base plus the parts of
-// extra neither base nor an earlier window of extra covers, in time order.
-func overlayWaitWindows(base, extra []waitWindow) []waitWindow {
-	if len(extra) == 0 {
-		return base
-	}
-	out := slices.Clone(base)
-	covered := make([]Interval, 0, len(base)+len(extra))
-	for _, w := range base {
-		covered = append(covered, Interval{Start: w.start, End: w.end})
-	}
-	for _, w := range extra {
-		covered = mergeSpanIntervals(covered)
-		for _, ival := range subtractIntervals([]Interval{{Start: w.start, End: w.end}}, covered) {
-			part := w
-			part.start, part.end = ival.Start, ival.End
-			out = append(out, part)
-			covered = append(covered, ival)
+// overlayWaitWindows returns base plus the parts of each of extras neither
+// base nor an earlier one covers. Each is disjoint windows in time order, and
+// so is the result.
+func overlayWaitWindows(base []waitWindow, extras ...[]waitWindow) []waitWindow {
+	for _, extra := range extras {
+		if len(extra) == 0 {
+			continue
 		}
+		covered := make([]Interval, len(base))
+		for i, w := range base {
+			covered[i] = Interval{Start: w.start, End: w.end}
+		}
+		out := slices.Clone(base)
+		for _, w := range extra {
+			for len(covered) > 0 && !covered[0].End.After(w.start) {
+				covered = covered[1:]
+			}
+			for _, ival := range subtractIntervals([]Interval{{Start: w.start, End: w.end}}, covered) {
+				part := w
+				part.start, part.end = ival.Start, ival.End
+				out = append(out, part)
+			}
+		}
+		slices.SortStableFunc(out, func(a, b waitWindow) int { return a.start.Compare(b.start) })
+		base = out
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].start.Before(out[j].start) })
-	return out
+	return base
 }
 
 // prefersSpanOverSession narrows the contributors of a stretch that includes a
