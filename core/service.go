@@ -980,7 +980,7 @@ func (svc *Service) startContainer(
 	if !logTargetCtx.IsValid() {
 		logTargetCtx = span.SpanContext()
 	}
-	runErr := make(chan error)
+	runErr := make(chan error, 1)
 	go func() {
 		err := bk.Run(
 			ctx,
@@ -1011,6 +1011,16 @@ func (svc *Service) startContainer(
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	case <-started:
+	case err := <-runErr:
+		select {
+		case <-started:
+			// The run got far enough to signal, and its end is handled below.
+			runErr <- err
+		default:
+			// The engine refused the run, e.g. for capabilities that its
+			// configuration does not allow: started is never signaled.
+			return trackOriginIfMissing(err, originCtx)
+		}
 	}
 
 	checked := make(chan error, 1)
