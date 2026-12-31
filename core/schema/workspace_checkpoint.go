@@ -667,6 +667,13 @@ func checkpointWorkspaceMetadataComposition(
 		}
 		inst = withOverlay
 	}
+	if outside, ok := metadata.Outside(); ok {
+		withOutside, err := core.WorkspaceWithOutside(ctx, srv, inst, outside)
+		if err != nil {
+			return inst, err
+		}
+		inst = withOutside
+	}
 	if mounts, ok := metadata.MountsDir(); ok {
 		for _, mountPath := range metadata.MountPoints() {
 			stat, err := mounts.Self().Stat(ctx, mounts, srv, mountPath, true)

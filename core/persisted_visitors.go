@@ -715,6 +715,9 @@ var persistedWorkspaceVisitor = persistedStructVisitor("", func(p *persistedWork
 	if err := w.child("rootfsResultID", &p.RootfsResultID); err != nil {
 		return err
 	}
+	if err := w.child("outsideResultID", &p.OutsideResultID); err != nil {
+		return err
+	}
 	if err := w.child("mountsResultID", &p.MountsResultID); err != nil {
 		return err
 	}

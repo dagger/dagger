@@ -906,12 +906,21 @@ func (obj *CoreModObject) ConvertFromSDKResult(ctx context.Context, value any) (
 	if err != nil {
 		return nil, fmt.Errorf("load module return ID: %w", err)
 	}
+	if ws, ok := val.(dagql.ObjectResult[*core.Workspace]); ok {
+		return core.WorkspaceAtDefaultRoot(ctx, dag, ws)
+	}
 	return val, nil
 }
 
 func (obj *CoreModObject) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
 	if value == nil {
 		return nil, nil
+	}
+	if obj.name == "Workspace" {
+		var err error
+		if value, err = workspaceSDKInput(ctx, value); err != nil {
+			return nil, err
+		}
 	}
 	switch x := value.(type) {
 	case dagql.Input:
@@ -928,6 +937,34 @@ func (obj *CoreModObject) ConvertToSDKInput(ctx context.Context, value dagql.Typ
 	default:
 		return nil, fmt.Errorf("%T.ConvertToSDKInput: unknown type %T", obj, value)
 	}
+}
+
+// workspaceSDKInput gives a module a workspace with its project at "/", which
+// is what the module's paths are written for, whatever its caller did.
+func workspaceSDKInput(ctx context.Context, value dagql.Typed) (dagql.Typed, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	switch x := value.(type) {
+	case dagql.ObjectResult[*core.Workspace]:
+		return core.WorkspaceAtDefaultRoot(ctx, srv, x)
+	case dagql.IDable:
+		id, err := x.ID()
+		if err != nil || id == nil {
+			return value, err
+		}
+		loaded, err := srv.Load(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		ws, ok := loaded.(dagql.ObjectResult[*core.Workspace])
+		if !ok || ws.Self().ProjectRoot() == "" {
+			return value, nil
+		}
+		return core.WorkspaceAtDefaultRoot(ctx, srv, ws)
+	}
+	return value, nil
 }
 
 func (obj *CoreModObject) CollectContent(ctx context.Context, value dagql.AnyResult, content *core.CollectedContent) error {

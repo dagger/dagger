@@ -74,6 +74,13 @@ func TestWorkspaceContentIdentity(t *testing.T) {
 			ws.mountPoints = []string{"vendor"}
 			return ws
 		},
+		"outside files": func(ws *Workspace) *Workspace {
+			outside := directoryWorkspace(f.directory("outside"), "dir://outside")
+			return ws.WithOutside(volumeTestCachedObjectResult(t, f.ctx, f.cache, f.srv, "workspace-relation", "outside-ws", outside))
+		},
+		"project root": func(ws *Workspace) *Workspace {
+			return ws.WithProjectRoot("/workspace")
+		},
 		"selected env": func(ws *Workspace) *Workspace {
 			ws.SetSelectedEnv("ci")
 			return ws
@@ -158,6 +165,7 @@ func TestWorkspaceContentIdentityCoversEveryField(t *testing.T) {
 	t.Parallel()
 	covered := map[string]bool{
 		"source": true, "rootfs": true, "mounts": true, "mountPoints": true,
+		"outside": true, "projectRoot": true,
 		"compatWorkspace": true, "userConfigKey": true, "userConfigOverlay": true,
 		"selectedEnv": true, "moduleClients": true, "clientModules": true,
 		"Address": true, "Cwd": true, "ConfigFile": true, "LockFile": true,

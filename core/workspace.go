@@ -121,6 +121,19 @@ type Workspace struct {
 	// mounts instead of the overlay.
 	mountPoints []string
 
+	// outside is the filesystem around the project, as an in-engine workspace
+	// of its own: files an agent keeps that are not the project's, and mounts
+	// that stay out of it. Only code that puts the project somewhere other than
+	// "/" (projectRoot) can address it. Like mounts, it is persisted and
+	// dependency-tracked, and is never part of the workspace's changes, commits
+	// or exports. Nil when never written.
+	outside dagql.ObjectResult[*Workspace]
+
+	// projectRoot is where the project sits in that filesystem, or empty for
+	// "/". It holds within one function: a workspace is passed to a module,
+	// returned from one and bound to a conversation with the project at "/".
+	projectRoot string
+
 	// compatWorkspace stores the originating compat-workspace projection when
 	// this workspace was loaded from a legacy dagger.json instead of an explicit
 	// dagger.toml. Internal only.
@@ -691,6 +704,100 @@ func (ws *Workspace) WithMountsDir(newMounts dagql.ObjectResult[*Directory]) *Wo
 	return cp
 }
 
+// Outside returns the workspace of the files outside the project, or false when
+// nothing was ever put there.
+func (ws *Workspace) Outside() (dagql.ObjectResult[*Workspace], bool) {
+	if ws == nil || ws.outside.Self() == nil {
+		return dagql.ObjectResult[*Workspace]{}, false
+	}
+	return ws.outside, true
+}
+
+func (ws *Workspace) WithOutside(outside dagql.ObjectResult[*Workspace]) *Workspace {
+	cp := ws.Clone()
+	cp.outside = outside
+	return cp
+}
+
+// ProjectRoot is where the project sits in the workspace's filesystem, or
+// empty for "/".
+func (ws *Workspace) ProjectRoot() string {
+	if ws == nil {
+		return ""
+	}
+	return ws.projectRoot
+}
+
+func (ws *Workspace) WithProjectRoot(root string) *Workspace {
+	cp := ws.Clone()
+	cp.projectRoot = root
+	return cp
+}
+
+// WorkspaceAtDefaultRoot returns ws with its project at "/", as every
+// workspace that crosses into or out of a module has it.
+func WorkspaceAtDefaultRoot(ctx context.Context, srv *dagql.Server, ws dagql.ObjectResult[*Workspace]) (dagql.ObjectResult[*Workspace], error) {
+	if ws.Self().ProjectRoot() == "" {
+		return ws, nil
+	}
+	// No View: this is engine-internal plumbing, whatever the caller's view.
+	err := srv.Select(ctx, ws, &ws, dagql.Selector{
+		Field: "withRoot",
+		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.NewString("/")}},
+	})
+	return ws, err
+}
+
+// OutsideWorkspace returns the workspace of the files outside ws's project. One
+// that was never written holds an empty /tmp, as any system does.
+func OutsideWorkspace(ctx context.Context, srv *dagql.Server, ws *Workspace) (outside dagql.ObjectResult[*Workspace], _ error) {
+	if outside, ok := ws.Outside(); ok {
+		return outside, nil
+	}
+	err := srv.Select(ctx, srv.Root(), &outside,
+		dagql.Selector{Field: "directory"},
+		dagql.Selector{Field: "withNewDirectory", Args: []dagql.NamedInput{
+			{Name: "path", Value: dagql.NewString("tmp")},
+			{Name: "permissions", Value: dagql.NewInt(0o777)},
+		}},
+		dagql.Selector{Field: "asWorkspace"},
+	)
+	return outside, err
+}
+
+// WorkspaceWithOutside returns ws with the given workspace of files outside
+// its project.
+func WorkspaceWithOutside(ctx context.Context, srv *dagql.Server, ws, outside dagql.ObjectResult[*Workspace]) (dagql.ObjectResult[*Workspace], error) {
+	outsideID, err := outside.ID()
+	if err != nil {
+		return ws, err
+	}
+	err = srv.Select(ctx, ws, &ws, dagql.Selector{
+		Field: "__withOutside",
+		Args:  []dagql.NamedInput{{Name: "source", Value: dagql.NewID[*Workspace](outsideID)}},
+	})
+	return ws, err
+}
+
+// conversationWorkspace prepares a workspace to be bound to a conversation in
+// place of prev. Files outside the project are the conversation's rather than
+// the project's: a workspace that has none of its own, such as another
+// repository's checkout, takes prev's.
+func conversationWorkspace(ctx context.Context, srv *dagql.Server, prev, ws dagql.ObjectResult[*Workspace]) (dagql.ObjectResult[*Workspace], error) {
+	ws, err := WorkspaceAtDefaultRoot(ctx, srv, ws)
+	if err != nil {
+		return ws, err
+	}
+	if _, has := ws.Self().Outside(); has {
+		return ws, nil
+	}
+	outside, ok := prev.Self().Outside()
+	if !ok {
+		return ws, nil
+	}
+	return WorkspaceWithOutside(ctx, srv, ws, outside)
+}
+
 // IsMountPoint reports whether a workspace-root-relative path is exactly one
 // of the workspace's mount points.
 func (ws *Workspace) IsMountPoint(resolvedPath string) bool {
@@ -800,6 +907,8 @@ type persistedWorkspacePayload struct {
 	RootfsResultID  uint64                        `json:"rootfsResultID,omitempty"`
 	MountsResultID  uint64                        `json:"mountsResultID,omitempty"`
 	MountPoints     []string                      `json:"mountPoints,omitempty"`
+	OutsideResultID uint64                        `json:"outsideResultID,omitempty"`
+	ProjectRoot     string                        `json:"projectRoot,omitempty"`
 	Source          *persistedWorkspaceSource     `json:"source,omitempty"`
 	CompatWorkspace *workspacepkg.CompatWorkspace `json:"compatWorkspace,omitempty"`
 	Address         string                        `json:"address,omitempty"`
@@ -1022,6 +1131,14 @@ func (ws *Workspace) EncodePersistedObject(ctx context.Context, enc *dagql.Persi
 		payload.MountsResultID = mountsID
 		payload.MountPoints = ws.mountPoints
 	}
+	payload.ProjectRoot = ws.projectRoot
+	if ws.outside.Self() != nil {
+		outsideID, err := encodePersistedObjectRef(enc, ws.outside, "workspace outside files")
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+		payload.OutsideResultID = outsideID
+	}
 	if ws.Source() != nil {
 		source, err := encodePersistedWorkspaceSource(enc, ws.Source())
 		if err != nil {
@@ -1061,6 +1178,15 @@ func (*Workspace) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 		}
 	}
 
+	var outside dagql.ObjectResult[*Workspace]
+	if persisted.OutsideResultID != 0 {
+		var err error
+		outside, err = loadPersistedObjectResultByResultID[*Workspace](ctx, dec, persisted.OutsideResultID, "workspace outside files")
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	cwd := persisted.Cwd
 	if cwd == "" {
 		cwd = persisted.LegacyPath
@@ -1079,6 +1205,8 @@ func (*Workspace) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 		rootfs:          rootfs,
 		mounts:          mounts,
 		mountPoints:     persisted.MountPoints,
+		outside:         outside,
+		projectRoot:     persisted.ProjectRoot,
 		compatWorkspace: persisted.CompatWorkspace,
 		Address:         persisted.Address,
 		Cwd:             cwd,
@@ -1149,6 +1277,19 @@ func (ws *Workspace) AttachDependencyResults(
 			return nil, fmt.Errorf("attach workspace mounts: unexpected result %T", attached)
 		}
 		ws.mounts = typed
+		deps = append(deps, typed)
+	}
+
+	if ws.outside.Self() != nil {
+		attached, err := attach(ws.outside)
+		if err != nil {
+			return nil, fmt.Errorf("attach workspace outside files: %w", err)
+		}
+		typed, ok := attached.(dagql.ObjectResult[*Workspace])
+		if !ok {
+			return nil, fmt.Errorf("attach workspace outside files: unexpected result %T", attached)
+		}
+		ws.outside = typed
 		deps = append(deps, typed)
 	}
 
