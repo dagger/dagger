@@ -32,6 +32,21 @@ type remoteFS struct {
 	filesByID   map[uint32]*remoteFile
 }
 
+// clearUmaskGroupWrite clears the group write bit of a host entry's stat. That
+// bit usually comes from the umask the entry was created under (git checks out
+// 0664 under umask 002 and 0644 under 022), so without it both checkouts mirror
+// the same modes and get the same digest. World-writable entries keep their
+// mode: imports are owned by root, and containers running as another user may
+// rely on that bit to write to them.
+//
+// Every stat that reaches the mirror has to go through this. Overlapping syncs
+// of a directory fail with a conflict if they disagree on its mode.
+func clearUmaskGroupWrite(stat *types.Stat) {
+	if stat.Mode&0o002 == 0 {
+		stat.Mode &^= 0o020
+	}
+}
+
 func newRemoteFS(
 	callerConn *grpc.ClientConn,
 	clientPath string,
@@ -132,6 +147,7 @@ func (fs *remoteFS) Walk(ctx context.Context, path string, walkFn fs.WalkDirFunc
 
 				pkt.Stat.Path = path
 				pkt.Stat.Linkname = filepath.FromSlash(pkt.Stat.Linkname)
+				clearUmaskGroupWrite(pkt.Stat)
 
 				if !pkt.Stat.GitIgnored && os.FileMode(pkt.Stat.Mode)&os.ModeType == 0 {
 					r, w := io.Pipe()

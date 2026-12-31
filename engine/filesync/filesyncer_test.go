@@ -2,12 +2,15 @@ package filesync
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
@@ -138,4 +141,122 @@ func TestSnapshotRelativePathPrefixingAParent(t *testing.T) {
 		require.NoError(t, ref.Release(context.Background()))
 		require.NoError(t, releaseOp(context.Background()))
 	}
+}
+
+// makeCheckout creates a directory holding src/notes.md, with the given modes.
+func makeCheckout(t *testing.T, fileMode, dirMode os.FileMode) string {
+	t.Helper()
+	root := writeTree(t, map[string]string{"src/notes.md": "hello"})
+	require.NoError(t, os.Chmod(filepath.Join(root, "src", "notes.md"), fileMode))
+	require.NoError(t, os.Chmod(filepath.Join(root, "src"), dirMode))
+	return root
+}
+
+// The group write bit comes from the umask a checkout was made under: git
+// writes 0664 and 0775 under umask 002, and 0644 and 0755 under 022. Two such
+// checkouts mirror the same modes and sync to the same digest, on a cold mirror
+// and on a warm one. World-writable entries keep their mode.
+func TestSyncDigestIgnoresUmaskGroupWrite(t *testing.T) {
+	t.Parallel()
+
+	type synced struct {
+		cold, warm        digest.Digest
+		fileMode, dirMode os.FileMode
+	}
+	syncCheckout := func(fileMode, dirMode os.FileMode) (got synced) {
+		t.Helper()
+
+		root := makeCheckout(t, fileMode, dirMode)
+		store := testutil.NewStore(t)
+		conn := serveFilesync(t, client.FilesyncSource{})
+		local, err := newLocalFS(NewMirrorSharedState(t.TempDir()), "", nil, nil, nil, "")
+		require.NoError(t, err)
+		ctx, releaseOp, err := bkcache.WithLazyLease(context.Background(), store.Leases, bkcache.MakeTemporary)
+		require.NoError(t, err)
+		defer releaseOp(context.Background())
+
+		syncOnce := func() digest.Digest {
+			ref, dgst, err := local.Sync(ctx, newRemoteFS(conn, root, nil, nil, nil, false), store.Manager, false)
+			require.NoError(t, err)
+			defer ref.Release(context.Background())
+			file, err := os.Lstat(filepath.Join(testutil.Root(t, ref), "src", "notes.md"))
+			require.NoError(t, err)
+			dir, err := os.Lstat(filepath.Join(testutil.Root(t, ref), "src"))
+			require.NoError(t, err)
+			got.fileMode, got.dirMode = file.Mode().Perm(), dir.Mode().Perm()
+			return dgst
+		}
+		got.cold = syncOnce()
+		got.warm = syncOnce()
+		return got
+	}
+
+	umask022 := syncCheckout(0o644, 0o755)
+	require.Equal(t, os.FileMode(0o644), umask022.fileMode)
+	require.Equal(t, os.FileMode(0o755), umask022.dirMode)
+	require.Equal(t, umask022.cold, umask022.warm)
+	require.Equal(t, umask022, syncCheckout(0o664, 0o775))
+
+	worldWritable := syncCheckout(0o666, 0o777)
+	require.Equal(t, os.FileMode(0o666), worldWritable.fileMode)
+	require.Equal(t, os.FileMode(0o777), worldWritable.dirMode)
+	require.NotEqual(t, umask022.cold, worldWritable.cold)
+}
+
+// heldFS blocks its first file read until release is closed.
+type heldFS struct {
+	ReadFS
+	reading, release chan struct{}
+	once             sync.Once
+}
+
+func (fs *heldFS) ReadFile(ctx context.Context, path string) (io.ReadCloser, error) {
+	fs.once.Do(func() { close(fs.reading) })
+	<-fs.release
+	return fs.ReadFS.ReadFile(ctx, path)
+}
+
+// A sync of a directory and the parent sync of a directory inside it can
+// overlap, and both write that directory to the mirror. They have to agree on
+// its mode, or the second fails as if the client had changed it meanwhile.
+func TestOverlappingSyncsAgreeOnGroupWritableDir(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	root := makeCheckout(t, 0o664, 0o775)
+	store := testutil.NewStore(t)
+	conn := serveFilesync(t, client.FilesyncSource{})
+	mirror := NewMirrorSharedState(t.TempDir())
+	syncer := NewFileSyncer(FileSyncerOpt{CacheAccessor: store.Manager})
+	ctx, releaseOp, err := bkcache.WithLazyLease(ctx, store.Leases, bkcache.MakeTemporary)
+	require.NoError(t, err)
+	defer releaseOp(context.Background())
+
+	require.NoError(t, syncer.syncParentDirs(ctx, mirror, conn, root, ""))
+	local, err := newLocalFS(mirror, root, nil, nil, nil, "")
+	require.NoError(t, err)
+	held := &heldFS{
+		ReadFS:  newRemoteFS(conn, root, nil, nil, nil, false),
+		reading: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	outer := make(chan error, 1)
+	go func() {
+		ref, _, err := local.Sync(ctx, held, store.Manager, false)
+		if err == nil {
+			err = ref.Release(context.Background())
+		}
+		outer <- err
+	}()
+
+	select {
+	case <-held.reading:
+	case err := <-outer:
+		require.FailNow(t, "the outer sync ended before reading a file", "%v", err)
+	}
+	inner := syncer.syncParentDirs(ctx, mirror, conn, filepath.Join(root, "src"), "")
+	close(held.release)
+	require.NoError(t, inner)
+	require.NoError(t, <-outer)
 }
