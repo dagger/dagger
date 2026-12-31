@@ -307,12 +307,20 @@ func (r *Release) Publish( //nolint:gocyclo
 	if version == "" {
 		javaLink = "https://central.sonatype.com/repository/maven-snapshots/io/dagger/dagger-clients-core/maven-metadata.xml"
 	}
+	// A tagged release stops waiting once the Central Portal has validated the
+	// Java libraries, so the report says they may not be listed yet.
+	javaNote := ""
+	if version != "" {
+		javaNote = "validated by the Central Portal, Maven Central may list it later"
+	}
 	components := []struct {
-		name    string
-		path    string
-		tag     string
-		link    string
-		dev     bool
+		name string
+		path string
+		tag  string
+		link string
+		dev  bool
+		// note is what the report says after release succeeds.
+		note    string
 		release func(context.Context) error
 		dryRun  func(context.Context) error
 		// published reports whether the registry already has everything
@@ -481,6 +489,7 @@ func (r *Release) Publish( //nolint:gocyclo
 			path: "sdk/java/",
 			link: javaLink,
 			dev:  true,
+			note: javaNote,
 			release: func(ctx context.Context) error {
 				if version == "" {
 					if mavenCentralToken == nil {
@@ -606,6 +615,7 @@ func (r *Release) Publish( //nolint:gocyclo
 							if err := component.release(ctx); err != nil {
 								return err
 							}
+							artifact.Note = component.note
 						}
 					}
 					return nil

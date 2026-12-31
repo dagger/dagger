@@ -207,6 +207,9 @@ func (r *Release) PublishWithMockEndpoints(
 	if err := requireContains(initialOut, "- [x] ☕ Java SDK", "initial main publish should publish the Java SDK snapshot"); err != nil {
 		return err
 	}
+	if err := requireNotContains(initialOut, "validated by the Central Portal", "a main publish uploads nothing to the Central Portal"); err != nil {
+		return err
+	}
 	if err := env.assertPublishOrder(ctx, "main", initialStart); err != nil {
 		return err
 	}
@@ -244,7 +247,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		{"- [x] 🧪 Elixir SDK", "release publish should publish the Elixir SDK"},
 		{"- [x] ⚙️ Rust SDK", "release publish should publish the Rust SDK"},
 		{"- [x] 🐘 PHP SDK", "release publish should publish the PHP SDK"},
-		{"- [x] ☕ Java SDK", "release publish should publish the Java SDK"},
+		{"- [x] ☕ Java SDK (validated by the Central Portal, Maven Central may list it later)", "release publish should publish the Java SDK, and say Maven Central may not list it yet"},
 		{"- [x] 💎 Ruby SDK", "release publish should publish the Ruby SDK"},
 		{"- [x] ☸️ Helm Chart", "release publish should publish the Helm chart"},
 	}
@@ -1951,6 +1954,10 @@ events = [json.loads(line) for line in open("/records/events.jsonl", encoding="u
 uploads = [e for e in events if e.get("kind") == "central_upload"]
 need(len(uploads) == 1, f"expected one Central Portal upload, got {len(uploads)}")
 need("publishingType=AUTOMATIC" in uploads[0]["path"], f"the bundle should publish once it validates: {uploads[0]['path']}")
+# The mock Portal answers PUBLISHING, which it reports once a bundle has
+# passed validation: the release should not wait for more than that.
+statuses = [e for e in events if e.get("kind") == "central_status"]
+need(len(statuses) == 1, f"expected one status request, got {len(statuses)}")
 bundle = zipfile.ZipFile("/records/" + uploads[0]["bundle"])
 names = sorted(n for n in bundle.namelist() if not n.endswith("/"))
 want = sorted(f + ext for f in files for ext in ("", ".asc", ".md5", ".sha1"))
@@ -3134,7 +3141,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path.startswith("/central/api/v1/publisher/status"):
             record("central_status", self, body)
-            self.send_json(200, {"deploymentId": "deployment-1", "deploymentState": "PUBLISHED"})
+            self.send_json(200, {"deploymentId": "deployment-1", "deploymentState": "PUBLISHING"})
             return
         if self.path.startswith("/pypi/"):
             name = multipart_field(body, "name").lower().replace("_", "-")

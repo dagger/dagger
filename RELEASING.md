@@ -256,10 +256,10 @@ dagger -W "$W" -c "rust-client | release $ENGINE_VERSION env://CARGO_REGISTRY_TO
 
 - Never publish the Java libraries again while their deployment is
   `PUBLISHING`: a second upload makes a second deployment of the same version.
-  The report checks `☕ Java SDK` when the deployment is still `PUBLISHING`
-  after 10 minutes, and the Java release log prints
-  `deployment <id> is still PUBLISHING`. The Central Portal finishes that
-  deployment on its own. Check the deployment's state on
+  The report checks `☕ Java SDK` once the Central Portal has validated the
+  deployment, and the Java release log then prints
+  `deployment <id> passed validation: the Portal finishes it on its own`. Check
+  the deployment's state on
   `https://central.sonatype.com/publishing/deployments`, or with
   `POST https://central.sonatype.com/api/v1/publisher/status?id=<id>`.
   Publish the Java libraries again only when no deployment of the version is
@@ -307,6 +307,12 @@ after a successful publish job.
 - [ ] Double-check that all the above packages have been correctly published
       and updated to their latest versions.
       _Note_: the [Go package](https://pkg.go.dev/dagger.io/dagger) may not be instantly updated due to caching.
+      _Note_: the publish workflow does not wait for Maven Central. Don't tick
+      Java off until
+      `https://repo1.maven.org/maven2/io/dagger/dagger-clients-core/<version>/`
+      (the version without its `v`) exists. If it is still missing after an
+      hour, check the deployment on
+      `https://central.sonatype.com/publishing/deployments`.
 
 - [ ] For a stable release, double-check that git tags + github releases have been made for each component.
 

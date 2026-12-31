@@ -145,7 +145,8 @@ type JavaClientDevReleaseOpts struct {
 }
 
 // Publish the libraries to Maven Central through the Central Portal, as one
-// bundle published once it validates, and wait until it is published
+// bundle published once it validates, and wait until the Portal has validated
+// it
 func (r *JavaClientDev) Release(ctx context.Context, sourceTag string, token *Secret, signingKey *Secret, signingPassphrase *Secret, opts ...JavaClientDevReleaseOpts) error { // java-client-dev (../../:0:0)
 	assertNotNil("token", token)
 	assertNotNil("signingKey", signingKey)

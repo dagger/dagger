@@ -70,12 +70,12 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("Notify", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)
-            .withSourceMap(sourceMap("main.go", 691, 1))
-            .withArg("repository", typeDef.withKind(TypeDefKind.STRING_KIND), description: "GitHub repository URL", sourceMap: sourceMap("main.go", 694, 2))
-            .withArg("target", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The target tag for the release\ne.g. sdk/typescript/v0.14.0", sourceMap: sourceMap("main.go", 697, 2))
-            .withArg("name", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Name of the component to release", sourceMap: sourceMap("main.go", 699, 2))
-            .withArg("discordWebhook", typeDef.withObject("Secret").withOptional(true), description: "Discord webhook", sourceMap: sourceMap("main.go", 702, 2))
-            .withArg("dryRun", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Whether to perform a dry run without creating the release", sourceMap: sourceMap("main.go", 706, 2))
+            .withSourceMap(sourceMap("main.go", 701, 1))
+            .withArg("repository", typeDef.withKind(TypeDefKind.STRING_KIND), description: "GitHub repository URL", sourceMap: sourceMap("main.go", 704, 2))
+            .withArg("target", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The target tag for the release\ne.g. sdk/typescript/v0.14.0", sourceMap: sourceMap("main.go", 707, 2))
+            .withArg("name", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Name of the component to release", sourceMap: sourceMap("main.go", 709, 2))
+            .withArg("discordWebhook", typeDef.withObject("Secret").withOptional(true), description: "Discord webhook", sourceMap: sourceMap("main.go", 712, 2))
+            .withArg("dryRun", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Whether to perform a dry run without creating the release", sourceMap: sourceMap("main.go", 716, 2))
         )
         .withFunction(
           function("PhpSdkTargetVersion", typeDef.withObject("Changeset"))
