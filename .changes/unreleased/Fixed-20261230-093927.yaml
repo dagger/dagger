@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  Plain and interactive progress output now shows the byte count for string arguments longer than 256 bytes. Shorter arguments and those exactly 256 bytes long still appear in full.
+time: 2026-12-30T09:39:27Z
+custom:
+  Author: Roshan931
