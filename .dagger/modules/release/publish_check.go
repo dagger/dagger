@@ -264,6 +264,11 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := requireNotContains(taggedOut, "Error while publishing", "release publish should complete against mock endpoints"); err != nil {
 		return err
 	}
+	// Cargo waits for the version it uploaded to be in the registry's index,
+	// and only warns when it doesn't find it there within a minute.
+	if err := requireNotContains(taggedOut, "timed out waiting for", "release publish should find its crate in the Cargo index"); err != nil {
+		return err
+	}
 	if err := env.assertPublishOrder(ctx, env.releaseTag, taggedStart); err != nil {
 		return err
 	}
@@ -2848,8 +2853,28 @@ def cargo_index_path(crate_name):
         return "3/" + crate_name[:1] + "/" + crate_name
     return crate_name[:2] + "/" + crate_name[2:4] + "/" + crate_name
 
+def cargo_index_dep(dep):
+    # The index names a dependency's fields differently than the publish
+    # request does: the requirement is "req", and a renamed dependency has its
+    # new name in "name" and the crate's in "package".
+    entry = {
+        "name": dep["name"],
+        "req": dep["version_req"],
+        "features": dep.get("features") or [],
+        "optional": dep.get("optional", False),
+        "default_features": dep.get("default_features", True),
+        "target": dep.get("target"),
+        "kind": dep.get("kind") or "normal",
+        "registry": dep.get("registry"),
+    }
+    renamed = dep.get("explicit_name_in_toml")
+    if renamed:
+        entry["name"] = renamed
+        entry["package"] = dep["name"]
+    return entry
+
 def cargo_index_entry(crate_name, meta, checksum):
-    deps = meta.get("deps") or []
+    deps = [cargo_index_dep(dep) for dep in meta.get("deps") or []]
     return json.dumps({
         "name": crate_name,
         "vers": meta.get("vers"),
