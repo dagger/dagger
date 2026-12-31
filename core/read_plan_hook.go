@@ -347,7 +347,7 @@ func hostWorkspaceLockIdentity(ctx context.Context, query *Query) (string, error
 // client's workspace or nil if that has none, can pin: value is what it found, in the
 // lock or by itself, or "" if it found nothing that the lock pins or would.
 func NoteWorkspaceLookup(ctx context.Context, lock *workspace.Lock, operation string, inputs []any, value string) {
-	name, err := workspace.LookupName(operation, inputs)
+	name, err := workspace.LookupName(workspace.CoreLockNamespace, operation, inputs)
 	if err != nil {
 		// Nothing tells the lookup from the others.
 		dagql.MarkWorkspaceLockRead(ctx)

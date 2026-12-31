@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -294,4 +295,80 @@ func TestLockTellsWhatItPinnedWhenItWasRead(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "sha256:b", value)
 	require.False(t, (*Lock)(nil).PinnedWhenRead(LockOperationOCISHA, had))
+}
+
+// A lookup is found again by the name it was given, whatever namespace it is in, and by the
+// name that one in the core namespace always had.
+func TestNamedLookup(t *testing.T) {
+	t.Parallel()
+	const module = "github.com/dagger/alpine"
+	inputs := []any{[]any{"packages", []any{"git", "curl"}}, []any{"seed", json.Number("9007199254740993")}, []any{"branch", nil}}
+	lock := NewLock()
+	require.NoError(t, lock.SetLookup(module, "plan", inputs, "planned"))
+	require.NoError(t, lock.SetLookup(CoreLockNamespace, LockOperationOCISHA, []any{"alpine:3"}, "sha256:a"))
+
+	name, err := LookupName(module, "plan", inputs)
+	require.NoError(t, err)
+	value, ok, err := lock.NamedLookup(name)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "planned", value)
+
+	core, err := LookupName(CoreLockNamespace, LockOperationOCISHA, []any{"alpine:3"})
+	require.NoError(t, err)
+	require.Equal(t, `["oci-sha",["alpine:3"]]`, core)
+	value, ok, err = lock.NamedLookup(core)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "sha256:a", value)
+
+	for _, other := range []struct {
+		namespace, operation string
+		inputs               []any
+	}{
+		{CoreLockNamespace, "plan", inputs},
+		{"github.com/dagger/wolfi", "plan", inputs},
+		{module, "other", inputs},
+		// A float64 holds this one and the one that was set as the same number.
+		{module, "plan", []any{inputs[0], []any{"seed", json.Number("9007199254740992")}, inputs[2]}},
+	} {
+		name, err := LookupName(other.namespace, other.operation, other.inputs)
+		require.NoError(t, err)
+		_, ok, err := lock.NamedLookup(name)
+		require.NoError(t, err)
+		require.False(t, ok, "%s", name)
+	}
+	for _, malformed := range []string{"", "[]", `["plan"]`, `[1,"plan",[]]`, `["m",1,[]]`, `["m","plan","inputs"]`, `["m","plan",[],[]]`} {
+		_, _, err := lock.NamedLookup(malformed)
+		require.Error(t, err, "%s", malformed)
+	}
+}
+
+// Of the values that are set for a lookup at once where there is none, all get the first.
+func TestGetOrSetLookup(t *testing.T) {
+	t.Parallel()
+	lock := NewLock()
+	const writers = 32
+	got := make([]string, writers)
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got[i], _ = lock.GetOrSetLookup("module", "plan", []any{"input"}, fmt.Sprintf("value-%d", i))
+		}()
+	}
+	wg.Wait()
+	value, ok := lock.GetLookup("module", "plan", []any{"input"})
+	require.True(t, ok)
+	for _, had := range got {
+		require.Equal(t, value, had)
+	}
+
+	require.NoError(t, lock.SetLookup("module", "plan", []any{"input"}, "refreshed"))
+	had, err := lock.GetOrSetLookup("module", "plan", []any{"input"}, "late")
+	require.NoError(t, err)
+	require.Equal(t, "refreshed", had)
+	_, err = lock.GetOrSetLookup("module", "plan", []any{"input"}, "")
+	require.Error(t, err)
 }

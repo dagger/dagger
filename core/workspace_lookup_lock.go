@@ -51,6 +51,26 @@ func (l *WorkspaceLookupLock) SetLookup(namespace, operation string, inputs []an
 	return nil
 }
 
+// GetOrSetLookup is the value that the lock has for a lookup by now, or value, recorded there,
+// if it has none. Two lookups of the same that ran at once both get the value of the first.
+func (l *WorkspaceLookupLock) GetOrSetLookup(namespace, operation string, inputs []any, value string) (string, error) {
+	if l == nil {
+		return "", fmt.Errorf("workspace lock is required")
+	}
+	if l.ReadOnly {
+		return "", fmt.Errorf("workspace lock is read-only")
+	}
+	if l.query == nil {
+		return l.Lock.GetOrSetLookup(namespace, operation, inputs, value)
+	}
+	value, err := l.query.GetOrSetCurrentWorkspaceLookup(l.ctx, namespace, operation, inputs, value)
+	if err != nil {
+		return "", err
+	}
+	// Lock is a copy of the lock that the session holds.
+	return value, l.Lock.SetLookup(namespace, operation, inputs, value)
+}
+
 type workspaceLookupLockOverrideKey struct{}
 type workspaceLookupLockDisabledKey struct{}
 type workspaceLookupLockRefreshKey struct{}

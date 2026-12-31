@@ -228,6 +228,10 @@ type Server interface {
 	// Stage a lockfile value for the current workspace's live lock state.
 	SetCurrentWorkspaceLookup(context.Context, string, string, []any, string) error
 
+	// The value that the current workspace's live lock state has for a lookup, or the
+	// given one, staged there, if it has none.
+	GetOrSetCurrentWorkspaceLookup(ctx context.Context, namespace, operation string, inputs []any, value string) (string, error)
+
 	// The Client metadata of a specific client ID within the same session as the
 	// current client.
 	SpecificClientMetadata(context.Context, string) (*engine.ClientMetadata, error)

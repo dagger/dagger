@@ -98,7 +98,7 @@ func TestALookupIsFoundAgainByTheNameItWasNotedBy(t *testing.T) {
 		{workspacepkg.LockOperationGitSHA, []any{"https://github.com/dagger/dagger.git", "main"}, []any{"git@github.com:dagger/dagger", "main"}},
 		{workspacepkg.LockOperationVanityURL, []any{"https://dagger.io/go"}, []any{"https://dagger.io/go"}},
 	} {
-		name, err := workspacepkg.LookupName(tc.operation, tc.inputs)
+		name, err := workspacepkg.LookupName(workspacepkg.CoreLockNamespace, tc.operation, tc.inputs)
 		require.NoError(t, err)
 		lock := workspacepkg.NewLock()
 		_, pinned, err := clientWorkspaceLockPin(hostLockContext(t, lock), name)

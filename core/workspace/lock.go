@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -244,7 +245,7 @@ func (l *Lock) Merge(other *Lock) error {
 	}
 	entries := other.Entries()
 	for _, entry := range entries {
-		if err := l.setLookup(entry.Namespace, entry.Operation, entry.Inputs, entry.Value); err != nil {
+		if err := l.SetLookup(entry.Namespace, entry.Operation, entry.Inputs, entry.Value); err != nil {
 			return err
 		}
 	}
@@ -268,9 +269,15 @@ func (l *Lock) GetLookup(namespace, operation string, inputs []any) (string, boo
 	return value, true
 }
 
-// LookupName names a lookup in the core namespace of a lock (NamedLookup).
-func LookupName(operation string, inputs []any) (string, error) {
-	name, err := json.Marshal([]any{operation, normalizeLookupInputs(operation, inputs)})
+// LookupName names a lookup of a lock, for NamedLookup to find it again. The name of one in
+// the core namespace leaves that out, as every name did before there were others: the cache
+// keeps names.
+func LookupName(namespace, operation string, inputs []any) (string, error) {
+	tuple := []any{operation, normalizeLookupInputs(operation, inputs)}
+	if namespace != CoreLockNamespace {
+		tuple = append([]any{namespace}, tuple...)
+	}
+	name, err := json.Marshal(tuple)
 	if err != nil {
 		return "", fmt.Errorf("name %s lookup: %w", operation, err)
 	}
@@ -279,19 +286,32 @@ func LookupName(operation string, inputs []any) (string, error) {
 
 // NamedLookup retrieves the value of the lookup that LookupName named.
 func (l *Lock) NamedLookup(name string) (string, bool, error) {
-	var tuple []any
+	var tuple []json.RawMessage
 	if err := json.Unmarshal([]byte(name), &tuple); err != nil {
 		return "", false, fmt.Errorf("lookup name %q: %w", name, err)
+	}
+	namespace := CoreLockNamespace
+	if len(tuple) == 3 {
+		if err := json.Unmarshal(tuple[0], &namespace); err != nil {
+			return "", false, fmt.Errorf("lookup name %q: namespace: %w", name, err)
+		}
+		tuple = tuple[1:]
 	}
 	if len(tuple) != 2 {
 		return "", false, fmt.Errorf("lookup name %q is not an operation and its inputs", name)
 	}
-	operation, isOperation := tuple[0].(string)
-	inputs, isInputs := tuple[1].([]any)
-	if !isOperation || !isInputs {
-		return "", false, fmt.Errorf("lookup name %q is not an operation and its inputs", name)
+	var operation string
+	if err := json.Unmarshal(tuple[0], &operation); err != nil {
+		return "", false, fmt.Errorf("lookup name %q: operation: %w", name, err)
 	}
-	value, ok := l.GetLookup(CoreLockNamespace, operation, inputs)
+	// The numbers stay as they were written: a float64 can't hold them all.
+	var inputs []any
+	decoder := json.NewDecoder(bytes.NewReader(tuple[1]))
+	decoder.UseNumber()
+	if err := decoder.Decode(&inputs); err != nil {
+		return "", false, fmt.Errorf("lookup name %q: inputs: %w", name, err)
+	}
+	value, ok := l.GetLookup(namespace, operation, inputs)
 	return value, ok, nil
 }
 
@@ -313,25 +333,38 @@ func (l *Lock) PinnedWhenRead(operation string, inputs []any) bool {
 
 // SetLookup sets the value for a generic lookup tuple.
 func (l *Lock) SetLookup(namespace, operation string, inputs []any, value string) error {
-	return l.setLookup(namespace, operation, inputs, value)
+	_, err := l.setLookup(namespace, operation, inputs, value, true)
+	return err
 }
 
-func (l *Lock) setLookup(namespace, operation string, inputs []any, value string) error {
+// GetOrSetLookup is the value that the lock has for the lookup tuple, or value, set there, if
+// it has none.
+func (l *Lock) GetOrSetLookup(namespace, operation string, inputs []any, value string) (string, error) {
+	return l.setLookup(namespace, operation, inputs, value, false)
+}
+
+func (l *Lock) setLookup(namespace, operation string, inputs []any, value string, replace bool) (string, error) {
 	if l == nil {
-		return fmt.Errorf("nil lock")
+		return "", fmt.Errorf("nil lock")
 	}
 	if value == "" {
-		return fmt.Errorf("lookup value is required")
+		return "", fmt.Errorf("lookup value is required")
 	}
+	inputs = normalizeLookupInputs(operation, inputs)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file == nil {
-		return fmt.Errorf("nil lock")
+		return "", fmt.Errorf("nil lock")
+	}
+	if !replace {
+		if had, ok := l.file.Get(namespace, operation, inputs); ok {
+			return had, nil
+		}
 	}
 	if l.read == nil {
 		l.read = l.file.Clone()
 	}
-	return l.file.Set(namespace, operation, normalizeLookupInputs(operation, inputs), value)
+	return value, l.file.Set(namespace, operation, inputs, value)
 }
 
 func normalizeLookupInputs(operation string, inputs []any) []any {
