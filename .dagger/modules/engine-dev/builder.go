@@ -16,7 +16,6 @@ import (
 	"dagger/engine-dev/internal/dagger"
 	cniplugins "dagger/engine-dev/internal/dagger/clients/cni-plugins"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
-	"dagger/engine-dev/internal/dagger/clients/sshfs"
 	"dagger/engine-dev/internal/dagger/clients/tini"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 )
@@ -138,7 +137,7 @@ func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*
 		// for git
 		"git", "openssh-client",
 		// for SSHFS-backed volumes
-		"fuse3", "glib",
+		"fuse3", "glib", "sshfs",
 		// for compression/decompression, containerd prefers igzip from the isa-l package as it's fastest
 		"isa-l", "pigz", "xz",
 		// for CNI (use nft variants for compatibility with kernels lacking legacy xtables)
@@ -175,7 +174,6 @@ func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*
 	}
 
 	bins := []binAndPath{
-		{path: "/usr/bin/sshfs", file: build.sshfsBin()},
 		{path: settings.TiniPath, file: build.tini()},
 	}
 	if entire := build.gitRemoteEntireBin(); entire != nil {
@@ -410,15 +408,6 @@ func (build *Builder) gitRemoteEntireBin() *dagger.File {
 		WithMountedFile("/git-remote-entire.tar.gz", archive).
 		WithExec([]string{"tar", "xzf", "/git-remote-entire.tar.gz", "-C", "/", "git-remote-entire"}).
 		File("/git-remote-entire")
-}
-
-func (build *Builder) sshfsBin() *dagger.File {
-	// Wolfi's sshfs package currently lags upstream at 3.7.4, so the sshfs
-	// module builds a known-good release from source. Prefer the Wolfi package
-	// again once it catches up.
-	return sshfs.New().Binary(sshfs.SSHFSBinaryOpts{
-		Platform: build.Platform(),
-	})
 }
 
 // cniPlugin is a CNI plugin binary and the name the engine image installs it

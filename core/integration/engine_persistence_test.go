@@ -2561,7 +2561,7 @@ git commit -am next
 		// The workspace lists only the module this calls: the source the tests
 		// run in holds engine-dev and the local modules its generated clients
 		// serve (testSourceExclude in .dagger/modules/engine-tests/test.go:
-		// cli-dev, cni-plugins, python-client-payload, qemu, sshfs and tini),
+		// cli-dev, cni-plugins, python-client-payload, qemu and tini),
 		// not every module the repository's dagger.toml lists.
 		repoDir := core.NewQuery(c).Host().Directory("/app", core.HostDirectoryOpts{Exclude: []string{".git"}}).
 			WithNewFile(".git", "gitdir: /nonexistent\n").
