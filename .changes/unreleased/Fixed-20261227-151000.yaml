@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+  Keep the settings of an installed module that another installed module depends on
+
+  A module's settings in `dagger.toml` were ignored when the entrypoint module depended on it and loaded first. Commands then failed with errors like `required flag(s) "greeting" not set`.
+time: 2026-12-27T15:10:00.000000000+01:00
+custom:
+    Author: Tharun2075
+    PR: "15715"

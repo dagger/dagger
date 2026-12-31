@@ -497,6 +497,9 @@ func (b *SchemaBuilder) With(mod Mod, opts InstallOpts) *SchemaBuilder {
 			promoted := e.opts
 			if promoted.SkipConstructor && !opts.SkipConstructor {
 				promoted.SkipConstructor = false
+				// The entry was only there for its types. Serve the module being
+				// installed instead: its constructor carries the workspace settings.
+				cp.entries[i].mod = mod
 			}
 			if !promoted.Main && opts.Main {
 				promoted.Main = true

@@ -478,6 +478,43 @@ func TestSchemaBuilderWithCoreMod(t *testing.T) {
 	require.Equal(t, []Mod{oldCore, dependency}, original.Mods())
 }
 
+// A module served only for its types gives way to the one installed with a
+// constructor, which carries its settings. Otherwise the first one served stays.
+func TestSchemaBuilderWithSameName(t *testing.T) {
+	typesOnly := &memoTestMod{name: "dep"}
+	installed := &memoTestMod{name: "dep"}
+	last := &memoTestMod{name: "last"}
+
+	for _, tc := range []struct {
+		name          string
+		first, second InstallOpts
+		want          Mod
+		wantOpts      InstallOpts
+	}{
+		{"types only, then installed", InstallOpts{SkipConstructor: true}, InstallOpts{}, installed, InstallOpts{}},
+		{"types only, then main", InstallOpts{SkipConstructor: true}, InstallOpts{Main: true}, installed, InstallOpts{Main: true}},
+		{"types only twice", InstallOpts{SkipConstructor: true}, InstallOpts{SkipConstructor: true}, typesOnly, InstallOpts{SkipConstructor: true}},
+		{"installed, then types only", InstallOpts{}, InstallOpts{SkipConstructor: true}, typesOnly, InstallOpts{}},
+		{"installed twice", InstallOpts{}, InstallOpts{}, typesOnly, InstallOpts{}},
+		{"installed, then main", InstallOpts{}, InstallOpts{Main: true}, typesOnly, InstallOpts{Main: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := NewSchemaBuilder(&Query{}, nil).With(typesOnly, tc.first).With(last, InstallOpts{})
+			got := base.With(installed, tc.second)
+
+			require.Len(t, got.Mods(), 2)
+			require.Same(t, tc.want, got.Mods()[0], "the entry keeps its place")
+			require.Same(t, last, got.Mods()[1])
+			opts, _ := got.InstallOpts("dep")
+			require.Equal(t, tc.wantOpts, opts)
+
+			require.Same(t, typesOnly, base.Mods()[0], "the builder itself is unchanged")
+			opts, _ = base.InstallOpts("dep")
+			require.Equal(t, tc.first, opts)
+		})
+	}
+}
+
 // A conversation's Dang scope serves the modules its workspace installs as of
 // the call: a module installed since is added, a changed one replaced, an
 // uninstalled one dropped, and an unchanged one kept as it was, so the schema

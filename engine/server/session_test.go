@@ -6153,6 +6153,131 @@ func sessionTestModuleResultWithGitSource(t *testing.T, name, cloneRef, commit s
 	return res
 }
 
+// A workspace's main module may depend on a module the workspace also installs
+// with settings. The dependency is served for its types, without settings; the
+// installed one must be what the client gets, whichever is served first.
+func TestServeModuleLoadsKeepsInstalledSettings(t *testing.T) {
+	t.Parallel()
+
+	const depRef, depCommit = "https://github.com/acme/dep", "1111"
+	settings := map[string]any{
+		"greeting": "hello",
+		"count":    int64(3),
+		"verbose":  true,
+		"tags":     []any{"a", "b"},
+		"token":    "env://TOKEN",
+	}
+	plainDep := func(t *testing.T) dagql.ObjectResult[*core.Module] {
+		return sessionTestModuleResultWithGitSource(t, "dep", depRef, depCommit)
+	}
+	installedDep := func(t *testing.T) resolvedModuleLoad {
+		mod := plainDep(t)
+		mod.Self().WorkspaceConfig = settings
+		return resolvedModuleLoad{primary: mod}
+	}
+	mainDependingOn := func(t *testing.T, name string, dep dagql.ObjectResult[*core.Module]) resolvedModuleLoad {
+		mod := sessionTestModuleResultWithGitSource(t, name, "https://github.com/acme/"+name, "2222")
+		mod.Self().Deps = core.NewSchemaBuilder(&core.Query{}, []core.Mod{core.NewUserMod(dep)})
+		return resolvedModuleLoad{primary: mod, primaryMain: true}
+	}
+	serve := func(client *clientRuntime, loads ...resolvedModuleLoad) error {
+		return (&Server{}).serveResolvedModuleLoadsLocked(client, make([]moduleLoadRequest, len(loads)), loads)
+	}
+	newClient := func() *clientRuntime {
+		return &clientRuntime{servedMods: core.NewSchemaBuilder(&core.Query{}, nil)}
+	}
+	served := func(t *testing.T, client *clientRuntime, name string) (*core.Module, core.InstallOpts) {
+		t.Helper()
+		mod, ok := client.servedMods.Lookup(name)
+		require.True(t, ok, "%s is served", name)
+		opts, ok := client.servedMods.InstallOpts(name)
+		require.True(t, ok)
+		return mod.ModuleResult().Self(), opts
+	}
+
+	t.Run("main module first", func(t *testing.T) {
+		client := newClient()
+		dep := plainDep(t)
+		main := mainDependingOn(t, "app", dep)
+		require.NoError(t, serve(client, main, installedDep(t)))
+
+		mod, opts := served(t, client, "dep")
+		require.Equal(t, settings, mod.WorkspaceConfig)
+		require.Equal(t, core.InstallOpts{}, opts)
+		require.Len(t, client.servedMods.Mods(), 2)
+
+		own, ok := main.primary.Self().Deps.Lookup("dep")
+		require.True(t, ok)
+		require.Same(t, dep.Self(), own.ModuleResult().Self(), "the main module keeps its own dependency")
+		require.Nil(t, own.ModuleResult().Self().WorkspaceConfig)
+	})
+
+	t.Run("main module last", func(t *testing.T) {
+		client := newClient()
+		require.NoError(t, serve(client, installedDep(t), mainDependingOn(t, "app", plainDep(t))))
+
+		mod, opts := served(t, client, "dep")
+		require.Equal(t, settings, mod.WorkspaceConfig)
+		require.Equal(t, core.InstallOpts{}, opts)
+	})
+
+	t.Run("served by separate loads", func(t *testing.T) {
+		client := newClient()
+		require.NoError(t, serve(client, mainDependingOn(t, "app", plainDep(t))))
+		require.NoError(t, serve(client, installedDep(t)))
+
+		mod, _ := served(t, client, "dep")
+		require.Equal(t, settings, mod.WorkspaceConfig)
+	})
+
+	t.Run("dependency of two main modules", func(t *testing.T) {
+		client := newClient()
+		require.NoError(t, serve(client,
+			mainDependingOn(t, "app", plainDep(t)),
+			installedDep(t),
+			mainDependingOn(t, "web", plainDep(t)),
+		))
+
+		mod, opts := served(t, client, "dep")
+		require.Equal(t, settings, mod.WorkspaceConfig)
+		require.Equal(t, core.InstallOpts{}, opts)
+		require.Len(t, client.servedMods.Mods(), 3)
+	})
+
+	t.Run("installed as an entrypoint", func(t *testing.T) {
+		client := newClient()
+		dep := installedDep(t)
+		dep.primary.Self().Deps = core.NewSchemaBuilder(&core.Query{}, nil)
+		dep.primaryMain = true
+		require.NoError(t, serve(client, mainDependingOn(t, "app", plainDep(t)), dep))
+
+		mod, opts := served(t, client, "dep")
+		require.Equal(t, settings, mod.WorkspaceConfig)
+		require.Equal(t, core.InstallOpts{Main: true}, opts)
+	})
+
+	t.Run("dependency that is not installed", func(t *testing.T) {
+		client := newClient()
+		require.NoError(t, serve(client, mainDependingOn(t, "app", plainDep(t))))
+
+		mod, opts := served(t, client, "dep")
+		require.Nil(t, mod.WorkspaceConfig)
+		require.True(t, opts.SkipConstructor)
+	})
+
+	t.Run("same name from a different source", func(t *testing.T) {
+		client := newClient()
+		dep := plainDep(t)
+		other := resolvedModuleLoad{primary: sessionTestModuleResultWithGitSource(t, "dep", "https://github.com/other/dep", "3333")}
+		other.primary.Self().WorkspaceConfig = settings
+		err := serve(client, mainDependingOn(t, "app", dep), other)
+		require.ErrorContains(t, err, "already exists with different source")
+
+		mod, _ := served(t, client, "dep")
+		require.Same(t, dep.Self(), mod)
+	})
+}
+
 func TestIsCoreRootFieldCoversEveryCoreQueryField(t *testing.T) {
 	t.Parallel()
 
