@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  A silent CLI session no longer downloads the engine's telemetry when nothing displays or exports it, so calls with very large arguments don't raise its memory use
+  A Go SDK program that sets no log output runs such a session. With an older engine, `setSessionTitle` no longer renames the command's span in it.
+time: 2026-12-31T21:06:00Z
+custom:
+    Author: sipsma
+    PR: "15743"
