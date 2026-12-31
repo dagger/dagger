@@ -1,6 +1,0 @@
-kind: Fixed
-body: Checks selected by collection key no longer fail with "cannot assign *core.ModuleObject to dagql.AnyObjectResult" when they get an object of a type that only a dependency's own dependency defines
-time: 2026-12-29T12:00:00.000000000+00:00
-custom:
-    Author: vito
-    PR: "15712"

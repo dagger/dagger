@@ -35,8 +35,8 @@ kinds:
 headerFormat: |-
   This SDK uses 🚙 Engine + 🚗 CLI version `{{.Env.ENGINE_VERSION}}`. [See what changed in that release](https://github.com/dagger/dagger/releases/tag/{{.Env.ENGINE_VERSION}}).
 
-  ⬢ https://www.npmjs.com/package/@dagger.io/dagger
-  📒 https://docs.dagger.io/reference/typescript/modules/api_client_gen
+  ⬢ https://www.npmjs.com/package/@dagger.io/core
+  📒 https://docs.dagger.io/reference/sdks/typescript
 footerFormat: |-
   {{- $contributorSet := dict }}
   {{- $maintainers := list "dependabot[bot]" }}
@@ -63,7 +63,7 @@ footerFormat: |-
   {{ end -}}
 
   ### What to do next
-  - Read the [documentation](https://docs.dagger.io/sdk/nodejs)
+  - Read the [documentation](https://docs.dagger.io/reference/sdks/typescript)
   - Join our [Discord server](https://discord.gg/dagger-io)
   - Follow us on [Twitter](https://twitter.com/dagger_io)
 newlines:
