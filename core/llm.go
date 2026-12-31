@@ -3205,6 +3205,16 @@ func (llm *LLM) WithWorkspace(ws dagql.ObjectResult[*Workspace]) *LLM {
 	return llm
 }
 
+// WithConversationWorkspace binds ws, keeping the files the conversation has
+// outside the project when ws brings none (see conversationWorkspace).
+func (llm *LLM) WithConversationWorkspace(ctx context.Context, srv *dagql.Server, ws dagql.ObjectResult[*Workspace]) (*LLM, error) {
+	ws, err := conversationWorkspace(ctx, srv, llm.mcp.workspace, ws)
+	if err != nil {
+		return nil, err
+	}
+	return llm.WithWorkspace(ws), nil
+}
+
 func (llm *LLM) Workspace() dagql.ObjectResult[*Workspace] {
 	return llm.mcp.workspace
 }

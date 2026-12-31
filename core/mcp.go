@@ -944,6 +944,10 @@ func (m *MCP) rebindWorkspace(ctx context.Context, srv *dagql.Server, ws dagql.O
 		return "", err
 	}
 	prev := m.workspace
+	ws, err := conversationWorkspace(ctx, srv, prev, ws)
+	if err != nil {
+		return "", err
+	}
 	m.workspace = ws
 	m.markStateChanged()
 	if prev.Self() == nil {
@@ -962,24 +966,30 @@ func (m *MCP) rebindWorkspace(ctx context.Context, srv *dagql.Server, ws dagql.O
 // file diff between two different repositories, or two distant points of one,
 // would upload the old host tree in full and hand the model a patch that
 // describes nothing it can act on.
+//
+// What it changed outside the project is told in every case: those files are
+// not the repository's.
 func (m *MCP) summarizeWorkspaceChange(ctx context.Context, srv *dagql.Server, prev, ws dagql.ObjectResult[*Workspace]) (string, error) {
+	outside := summarizeOutsideChange(ctx, srv, prev.Self(), ws.Self())
+	var parts []string
 	switch WorkspaceRelation(ctx, prev.Self(), ws.Self()) {
 	case WorkspaceRelationSameBase:
 		summary, err := m.summarizeWorkspaceEdits(ctx, srv, prev, ws)
 		if err != nil {
 			return "", err
 		}
-		parts := []string{
-			summarizeMountChanges(prev.Self(), ws.Self()),
-			summarizeMountEdits(ctx, srv, prev.Self(), ws.Self()),
+		parts = []string{
+			summarizeMountChanges(prev.Self(), ws.Self(), ""),
+			summarizeMountEdits(ctx, srv, prev.Self(), ws.Self(), ""),
+			outside,
 			summary,
 		}
-		return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), "\n\n"), nil
 	case WorkspaceRelationSameOrigin:
-		return m.summarizeWorkspaceMove(ctx, srv, prev, ws), nil
+		parts = []string{m.summarizeWorkspaceMove(ctx, srv, prev, ws), outside}
 	default:
-		return summarizeWorkspaceReplaced(prev.Self(), ws.Self()), nil
+		parts = []string{summarizeWorkspaceReplaced(prev.Self(), ws.Self()), outside}
 	}
+	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), "\n\n"), nil
 }
 
 // summarizeWorkspaceEdits renders the patch between two workspaces on the
@@ -1084,17 +1094,18 @@ func withoutMountPoints(ctx context.Context, srv *dagql.Server, dir dagql.Object
 
 // summarizeMountChanges reports topology, never the attached files. Replacing
 // content at an existing mount point does not turn it into a pending edit.
-func summarizeMountChanges(prev, next *Workspace) string {
+// Paths are shown with prefix: "/" for mounts outside the project.
+func summarizeMountChanges(prev, next *Workspace, prefix string) string {
 	before, after := prev.MountPoints(), next.MountPoints()
 	var lines []string
 	for _, point := range after {
 		if !slices.Contains(before, point) {
-			lines = append(lines, fmt.Sprintf("Mounted: %s", point))
+			lines = append(lines, fmt.Sprintf("Mounted: %s", prefix+point))
 		}
 	}
 	for _, point := range before {
 		if !slices.Contains(after, point) {
-			lines = append(lines, fmt.Sprintf("Unmounted: %s", point))
+			lines = append(lines, fmt.Sprintf("Unmounted: %s", prefix+point))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -1107,7 +1118,7 @@ func summarizeMountChanges(prev, next *Workspace) string {
 // where, never the mounted files, which may be whole attached trees; mounts on
 // one side only are summarizeMountChanges' to report. Best-effort: a failure
 // leaves the summary out.
-func summarizeMountEdits(ctx context.Context, srv *dagql.Server, prev, next *Workspace) string {
+func summarizeMountEdits(ctx context.Context, srv *dagql.Server, prev, next *Workspace, prefix string) string {
 	before, ok := prev.MountsDir()
 	if !ok {
 		return ""
@@ -1184,7 +1195,7 @@ func summarizeMountEdits(ctx context.Context, srv *dagql.Server, prev, next *Wor
 	}
 	lines := make([]string, len(changed))
 	for i, point := range changed {
-		lines[i] = fmt.Sprintf("Mounted content changed: %s", point)
+		lines[i] = fmt.Sprintf("Mounted content changed: %s", prefix+point)
 	}
 	return strings.Join(lines, "\n")
 }
