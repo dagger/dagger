@@ -1638,6 +1638,16 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 	// Each batch is encoded into the buffer the last written one used: a
 	// frame's bytes are written out before the next batch is fetched.
 	var payloadBuf []byte
+	// writeFailed ends a stream that could not be written to. A client closes
+	// a stream it has no reader for, and a write can find that out before the
+	// wait for the next batch does: that is not a failed request.
+	writeFailed := func(what string, err error) error {
+		if r.Context().Err() != nil {
+			logger.ExtraDebug("client went away")
+			return nil //nolint:nilerr // the client left: there is nothing to report
+		}
+		return fmt.Errorf("%s: %w", what, err)
+	}
 	// failStream ends the stream for good: the client must not reconnect at
 	// this cursor. Reserved for protocol violations the next attempt would
 	// only repeat (an inconsistent fetcher, an unmarshalable batch).
@@ -1676,7 +1686,7 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 			if terminating {
 				if binary {
 					if err := enginetel.WriteLiveTerminal(w, since); err != nil {
-						return fmt.Errorf("write terminal frame: %w", err)
+						return writeFailed("write terminal frame", err)
 					}
 					flush()
 				}
@@ -1719,7 +1729,7 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 					// after it, and the terminal frame's cursor still matches).
 					logger.Warn("skipping oversized telemetry row", "cursor", next, "bytes", payloadSize, "maxBytes", maxPayloadSize)
 					if err := enginetel.WriteLiveFrame(w, next, nil); err != nil {
-						return fmt.Errorf("write OTLP skip frame: %w", err)
+						return writeFailed("write OTLP skip frame", err)
 					}
 					since = next
 					batchLimit = otlpBatchSize
@@ -1736,7 +1746,7 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 
 		if binary {
 			if err := enginetel.WriteLiveFrame(w, next, payload); err != nil {
-				return fmt.Errorf("write OTLP frame: %w", err)
+				return writeFailed("write OTLP frame", err)
 			}
 		} else {
 			if err := (sse.Event{
@@ -1744,7 +1754,7 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 				ID:   strconv.FormatInt(next, 10),
 				Data: payload,
 			}).Write(w); err != nil {
-				return fmt.Errorf("write SSE event: %w", err)
+				return writeFailed("write SSE event", err)
 			}
 		}
 		payloadBuf = payload
