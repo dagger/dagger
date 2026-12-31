@@ -146,6 +146,10 @@ func (s *currentTypeDefsTestServer) SessionSchemaBuilderMemo(context.Context) (*
 	return nil, nil
 }
 
+func (s *currentTypeDefsTestServer) SessionWorkspaceReadBases(context.Context) (*core.WorkspaceReadBases, error) {
+	return nil, nil
+}
+
 func (s *currentTypeDefsTestServer) TelemetrySeenKeyStore(context.Context) (dagql.TelemetrySeenKeyStore, error) {
 	return nil, nil
 }

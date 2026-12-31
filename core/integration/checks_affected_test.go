@@ -636,6 +636,55 @@ func (ChecksAffectedSuite) TestSinceGitRefWorkspace(ctx context.Context, t *test
 	})
 }
 
+// A comparison makes some reads of the changed side from the tree of the other.
+// A check that then runs reads the changed files as they are.
+func (ChecksAffectedSuite) TestReadsOfAffectedChecks(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	feature := gitRepoBase(t, c).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader\"\n").
+		WithNewFile("reader/dagger-module.toml", "name = \"reader\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("reader/main.dang", `type Reader {
+  """Fails with what it reads."""
+  pub verifyRead(ws: Workspace!): Void @check {
+    let changed = ws.directory("/", include: ["changed/**"]).file("changed/a.txt").contents
+    let kept = ws.directory("/", include: ["kept/**"]).file("kept/a.txt").contents
+    raise "read changed=" + changed + " kept=" + kept
+  }
+}`).
+		WithNewFile("changed/a.txt", "before").
+		WithNewFile("kept/a.txt", "same").
+		WithExec([]string{"git", "branch", "-M", "main"}).
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "base"}).
+		WithExec([]string{"git", "checkout", "-b", "feature"}).
+		WithNewFile("changed/a.txt", "committed").
+		WithExec([]string{"git", "commit", "-am", "change"})
+
+	t.Run("by Git URL", func(ctx context.Context, t *testctx.T) {
+		remote := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, feature.Directory("/work"), "feature"))
+		out, err := core.NewQuery(c).Container().From(alpineImage).
+			WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+			WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+			With(nonNestedDevEngine(c)).
+			WithWorkdir("/caller").
+			With(daggerNonNestedExecFail("-W", remote+"#feature", "check", "--since=main")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "read changed=committed kept=same")
+	})
+
+	t.Run("a checkout with uncommitted changes", func(ctx context.Context, t *testctx.T) {
+		out, err := feature.
+			WithNewFile("changed/a.txt", "uncommitted").
+			With(daggerNonNestedExecFail("check", "--since=main")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "read changed=uncommitted kept=same")
+	})
+}
+
 // A CI checkout is a shallow clone. Its changes are read as those of any
 // checkout. --since finds the merge base in the history the clone holds, and
 // once the clone is deepened, in the history it gained.

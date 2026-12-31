@@ -35,6 +35,9 @@ type changesetDelta struct {
 	removedFiles       []string
 	addedDirs          []string
 	removedDirs        []string
+	// dirsDiffer reports that a directory which both trees have differs in its
+	// mode, owner or capability. A bounded walk compares none of them.
+	dirsDiffer bool
 	// limit, when non-negative, is the entry budget a bounded walk aborts
 	// past; see collectChangesetDeltaBounded.
 	limit int
@@ -301,7 +304,8 @@ func walkChangesetDelta(beforeDir string, limit int, walk func(continuityfs.Chan
 			switch {
 			case beforeFi.IsDir() && f.IsDir():
 				// Attribute-only directory change; path-level diffs ignore
-				// directories that exist on both sides.
+				// directories that exist on both sides, so it is noted apart.
+				delta.dirsDiffer = true
 			case beforeFi.IsDir():
 				// Directory replaced by a file.
 				if err := delta.appendRemovedTree(beforeDir, rel); err != nil {
@@ -385,15 +389,16 @@ func changesetDeltaExceeds(ctx context.Context, beforeDir, afterDir string, laye
 	return exceeded, nil
 }
 
-// copyDifferences is Changeset.CopyDifferences over mounted trees.
-func copyDifferences(ctx context.Context, beforeDir, afterDir string, layers *fsdiff.LayerDelta) ([]string, error) {
+// copyDifferences is Changeset.CopyDifferences and
+// Changeset.DirectoryAttributesDiffer over mounted trees.
+func copyDifferences(ctx context.Context, beforeDir, afterDir string, layers *fsdiff.LayerDelta) (paths []string, dirsDiffer bool, _ error) {
 	delta, err := collectChangesetDelta(ctx, beforeDir, afterDir, layers)
 	if err != nil {
-		return nil, fmt.Errorf("collect delta: %w", err)
+		return nil, false, fmt.Errorf("collect delta: %w", err)
 	}
 	// The candidates unverified: what makes a file's copy differ is more than
 	// what makes it modified to Git.
-	return slices.Concat(delta.addedFiles, delta.addedDirs, delta.modifiedCandidates, delta.removedFiles, delta.removedDirs), nil
+	return slices.Concat(delta.addedFiles, delta.addedDirs, delta.modifiedCandidates, delta.removedFiles, delta.removedDirs), delta.dirsDiffer, nil
 }
 
 // verifyModifiedFiles filters metadata-suspect candidates down to files whose

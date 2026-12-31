@@ -92,6 +92,11 @@ type daggerSession struct {
 	// is cleared once the session's client scopes have drained.
 	schemaBuilderMemo atomic.Pointer[core.SchemaBuilderMemo]
 
+	// workspaceReadBases holds the trees that the session's comparisons found
+	// filtered workspace reads can be made from. It is cleared with
+	// schemaBuilderMemo, as it holds results.
+	workspaceReadBases atomic.Pointer[core.WorkspaceReadBases]
+
 	// checkoutRepos records the repositories made of the clients' own
 	// checkouts, which the Query of every client shares. It is allocated on
 	// its own: the engine's cached modules keep the Query of the client that
@@ -1602,6 +1607,7 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 	// with. Their saves are counted before the session ends below.
 	srv.saveSessionVolumes(sess.sessionID, sess.cloudClaimID)
 	sess.schemaBuilderMemo.Store(nil)
+	sess.workspaceReadBases.Store(nil)
 	afterDagqlEntries := srv.engineCache.Size()
 	afterDagqlStats := srv.engineCache.EntryStats()
 	if afterDagqlEntries != beforeDagqlEntries {
@@ -1725,6 +1731,7 @@ func (srv *Server) getOrCreateSessionLocked(sessionID, clientID string) (*dagger
 		checkoutRepos:  &core.CheckoutRegistry{},
 	}
 	sess.schemaBuilderMemo.Store(core.NewSchemaBuilderMemo())
+	sess.workspaceReadBases.Store(&core.WorkspaceReadBases{})
 	sess.lifecycleMu.Lock()
 	srv.daggerSessions[sessionID] = sess
 	return sess, true, nil
@@ -4775,6 +4782,17 @@ func (srv *Server) SessionSchemaBuilderMemo(ctx context.Context) (*core.SchemaBu
 		return nil, err
 	}
 	return client.daggerSession.schemaBuilderMemo.Load(), nil
+}
+
+// SessionWorkspaceReadBases returns the current session's record of the trees
+// that filtered workspace reads can be made from, or nil once the session is
+// tearing down.
+func (srv *Server) SessionWorkspaceReadBases(ctx context.Context) (*core.WorkspaceReadBases, error) {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return client.daggerSession.workspaceReadBases.Load(), nil
 }
 
 func (srv *Server) TelemetrySeenKeyStore(ctx context.Context) (dagql.TelemetrySeenKeyStore, error) {

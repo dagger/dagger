@@ -229,7 +229,8 @@ func changesetPathCount(paths *ChangesetPaths) int {
 // CopyDifferences lists the paths at which copies of the changeset's two sides
 // can differ. Unlike ComputePaths, which reports what Git would, that includes
 // a file that only its permissions or owner set apart. A directory ends with a
-// slash.
+// slash. One that both sides have is not listed, whatever sets it apart (see
+// DirectoryAttributesDiffer).
 func (ch *Changeset) CopyDifferences(ctx context.Context) (paths []string, _ error) {
 	memo := ch.paths
 	memo.copiesMu.Lock()
@@ -246,17 +247,31 @@ func (ch *Changeset) CopyDifferences(ctx context.Context) (paths []string, _ err
 	if err != nil {
 		return nil, fmt.Errorf("after held digest: %w", err)
 	}
+	var dirsDiffer bool
 	if beforeDigest != afterDigest {
 		if err := ch.withMountedDirs(ctx, func(ctx context.Context, beforeDir, afterDir string, layers *fsdiff.LayerDelta) (err error) {
-			paths, err = copyDifferences(ctx, beforeDir, afterDir, layers)
+			paths, dirsDiffer, err = copyDifferences(ctx, beforeDir, afterDir, layers)
 			return err
 		}); err != nil {
 			// Not memoized: the failure may be the caller's cancellation.
 			return nil, err
 		}
 	}
-	memo.copiesKnown, memo.copyPaths = true, paths
+	memo.copiesKnown, memo.copyPaths, memo.copyDirsDiffer = true, paths, dirsDiffer
 	return paths, nil
+}
+
+// DirectoryAttributesDiffer reports whether a directory that both sides of the
+// changeset have differs in its mode, owner or capability, which a copy takes
+// from the side it is made of.
+func (ch *Changeset) DirectoryAttributesDiffer(ctx context.Context) (bool, error) {
+	// The walk that lists the differences notes these too.
+	if _, err := ch.CopyDifferences(ctx); err != nil {
+		return false, err
+	}
+	ch.paths.copiesMu.Lock()
+	defer ch.paths.copiesMu.Unlock()
+	return ch.paths.copyDirsDiffer, nil
 }
 
 // PathCountExceeds reports whether the changeset touches more than limit
@@ -631,11 +646,12 @@ type changesetPathsMemo struct {
 	boundExceeds bool
 	boundKnown   bool
 
-	// copies memoizes CopyDifferences, which every filtered read of an edited
-	// workspace asks.
-	copiesMu    sync.Mutex
-	copiesKnown bool
-	copyPaths   []string
+	// copies memoizes CopyDifferences and DirectoryAttributesDiffer, which
+	// filtered reads of a workspace ask.
+	copiesMu       sync.Mutex
+	copiesKnown    bool
+	copyPaths      []string
+	copyDirsDiffer bool
 }
 
 type changesetJSONEnvelope struct {

@@ -235,6 +235,11 @@ type Server interface {
 	// disables memoization.
 	SessionSchemaBuilderMemo(context.Context) (*SchemaBuilderMemo, error)
 
+	// The current session's record of the trees that filtered workspace reads
+	// can be made from, shared by all of the session's clients and dropped with
+	// the session. Nil once the session is tearing down.
+	SessionWorkspaceReadBases(context.Context) (*WorkspaceReadBases, error)
+
 	// The telemetry seen-key store for the current client's session.
 	TelemetrySeenKeyStore(context.Context) (dagql.TelemetrySeenKeyStore, error)
 

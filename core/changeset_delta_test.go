@@ -400,8 +400,40 @@ func TestCopyDifferences(t *testing.T) {
 	require.NoError(t, os.Chmod(filepath.Join(after, "app/mode.txt"), 0o600))
 	require.NoError(t, os.Mkdir(filepath.Join(after, "empty"), 0o755))
 
-	paths, err := copyDifferences(ctx, before, after, nil)
+	paths, dirsDiffer, err := copyDifferences(ctx, before, after, nil)
 	require.NoError(t, err)
 	require.Contains(t, paths, "app/mode.txt", "a permission Git does not track")
 	require.Contains(t, paths, "empty/")
+	require.False(t, dirsDiffer, "a file's mode and an added directory")
+}
+
+// A copy takes a directory's mode from the tree it is made of, so one that both
+// trees have with different modes sets them apart, though no path lists it.
+func TestCopyDifferencesOfADirectoryMode(t *testing.T) {
+	// The views are plain directories, and layer is what the upper one has
+	// above the lower.
+	before, after, layer := t.TempDir(), t.TempDir(), t.TempDir()
+	for root, mode := range map[string]os.FileMode{before: 0o755, after: 0o777, layer: 0o777} {
+		require.NoError(t, os.Mkdir(filepath.Join(root, "app"), 0o755))
+		require.NoError(t, os.Chmod(filepath.Join(root, "app"), mode))
+	}
+	// No layer holds this file, so only a walk of both trees finds it.
+	writeDeltaTestFile(t, after, "unlisted", "u")
+
+	for _, tc := range []struct {
+		name   string
+		layers *fsdiff.LayerDelta
+		paths  []string
+	}{
+		{name: "both trees", paths: []string{"unlisted"}},
+		{name: "one layer", layers: &fsdiff.LayerDelta{Upper: []string{layer}}},
+		{name: "several layers", layers: &fsdiff.LayerDelta{Upper: []string{t.TempDir(), layer}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths, dirsDiffer, err := copyDifferences(context.Background(), before, after, tc.layers)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.paths, paths)
+			require.True(t, dirsDiffer)
+		})
+	}
 }
