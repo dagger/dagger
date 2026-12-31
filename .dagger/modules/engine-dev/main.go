@@ -359,7 +359,9 @@ func (dev *EngineDev) engine(ctx context.Context, checks *errgroup.Group, builde
 }
 
 // engineBase is the engine container builder builds, with its configuration,
-// without the binaries a commit of the source changes (withEngine).
+// without the binaries a commit of the source changes (withEngine). It is
+// built in checks, unless nil: what else goes in the image is added by a call
+// that waits for each file it adds first.
 func (dev *EngineDev) engineBase(ctx context.Context, checks *errgroup.Group, builder *Builder) (*dagger.Container, error) {
 	cfg, err := generateConfig()
 	if err != nil {
@@ -382,11 +384,18 @@ func (dev *EngineDev) engineBase(ctx context.Context, checks *errgroup.Group, bu
 		ctr = ctr.WithEnvVariable("DAGGER_EBPF_PROG_"+strings.ToUpper(prog), "y")
 	}
 
-	return ctr.
+	ctr = ctr.
 		WithFile(engineJSONPath, cfg).
 		WithFile(engineTOMLPath, engineTOML).
 		WithFile(engineEntrypointPath, entrypoint).
-		WithEntrypoint([]string{filepath.Base(engineEntrypointPath)}), nil
+		WithEntrypoint([]string{filepath.Base(engineEntrypointPath)})
+	if checks != nil {
+		checks.Go(func() error {
+			_, err := ctr.Sync(ctx)
+			return err
+		})
+	}
+	return ctr, nil
 }
 
 // withEngine is ctr with the binaries a commit of the source changes: the
