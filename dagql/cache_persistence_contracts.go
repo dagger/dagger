@@ -41,6 +41,7 @@ type persistResultSnapshot struct {
 	boundSession          SessionResourceHandle
 	run                   *RunName
 	runOfImage            bool
+	lacks                 *PersistedLacks
 	pendingOffers         []PersistedPartOffer
 	resultID              sharedResultID
 	frame                 *ResultCall

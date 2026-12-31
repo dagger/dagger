@@ -260,21 +260,52 @@ func TestAnEntryOfEqualContentAnswersForARunThatAwaitsItsFiles(t *testing.T) {
 	require.EqualValues(t, 1, b.calls.Load())
 }
 
-// An image ships the records below its results without their files. Those answer
-// their calls all the same: what stands on them would never answer otherwise.
-func TestAnImagesRecordWithoutItsFileAnswersItsCall(t *testing.T) {
+// An image ships the records below its results without their files, such as the
+// command a build ran. Such a record answers no call, so what needs a file of it
+// takes it from a run of the engine's own, as on an engine whose image ships no
+// such record, and taints no session. What the image made of it, and has the
+// files of, is found all the same, by the identity it is declared under. So it is
+// after a restart, which merges the image again: what was computed over the
+// image's entries before it is still found too.
+func TestAnImagesRecordWithoutItsFileAnswersNoCall(t *testing.T) {
 	t.Parallel()
-	builder, d := landingTestEngine(t, "builder"), landingTestEngine(t, "d")
+	builder := landingTestEngine(t, "builder")
+	builder.steps.name = "builder"
 	xb := unboundTestStep(builder)
-	mb := builder.sel(xb, "made")
-	image := landingTestFromCloud(t, exportTestBundle(t, builder.ctx, builder.c, mb), xb, false)
-	require.Empty(t, image.Outputs)
-	onD := imageTestMerge(t, d, image, xb)
-	xd := unboundTestStep(d)
-	require.Equal(t, onD, d.id(xd))
-	d.sel(xd, "made")
-	require.Zero(t, d.calls.Load())
-	require.Zero(t, d.steps.runs.Load())
+	shipped := builder.sel(xb, "declared")
+	builder.evaluate(shipped)
+	image := imageTestBundle(t, landingTestFromCloud(t, exportTestBundle(t, builder.ctx, builder.c, shipped), xb, false), shipped)
+	require.Len(t, image.Outputs, 1, "the image has the file of its result alone")
+
+	path := filepath.Join(t.TempDir(), "d.db")
+	for _, engine := range []string{"first", "restarted"} {
+		d := newAdoptTest(t, path)
+		require.Empty(t, d.c.PersistenceResetReason())
+		d.steps.name = engine
+		manager, ok := d.c.snapshotManager.(*partTestManager)
+		require.True(t, ok)
+		d.c.snapshotManager = imageBlobs{manager}
+		onD := imageTestMerge(t, d, image, shipped)
+
+		xd := unboundTestStep(d)
+		found := d.sel(xd, "declared")
+		require.Equal(t, onD, d.id(found), "%s: the image's result is found", engine)
+		d.sel(found, "made")
+		require.Zero(t, d.steps.runs.Load(), "%s: with its file, so the step doesn't run", engine)
+
+		other := d.sel(xd, "proj")
+		if engine == "first" {
+			require.EqualValues(t, 1, d.calls.Load(), "the step's call misses the image's record")
+			require.Equal(t, "of-first-1", d.evaluate(other))
+			require.EqualValues(t, 1, d.steps.runs.Load())
+		} else {
+			require.Zero(t, d.calls.Load(), "the step's call hits the engine's own run")
+			require.Equal(t, "of-first-1", d.evaluate(other))
+			require.Zero(t, d.steps.runs.Load())
+		}
+		require.False(t, d.c.sessionTainted("test-session"), engine)
+		require.NoError(t, d.c.Close(d.ctx))
+	}
 }
 
 // A value that takes the place of an image's keeps the mark where it is of the

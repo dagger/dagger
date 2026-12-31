@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"hash/maphash"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -200,15 +201,19 @@ type keptRecordInputs struct {
 	HasRun          bool
 	Run             RunName
 	RunOfImage      bool
+	Lacks           string
 	Offers          uint64
 }
 
 // recordInputsPrint fingerprints keptRecordInputs. Offers are rare, and
 // fingerprinted by their JSON when there are any.
-func recordInputsPrint(seed maphash.Seed, persistDeclined bool, boundSession SessionResourceHandle, run *RunName, runOfImage bool, offers []PersistedPartOffer) (uint64, error) {
+func recordInputsPrint(seed maphash.Seed, persistDeclined bool, boundSession SessionResourceHandle, run *RunName, runOfImage bool, lacks *PersistedLacks, offers []PersistedPartOffer) (uint64, error) {
 	in := keptRecordInputs{PersistDeclined: persistDeclined, BoundSession: boundSession, RunOfImage: runOfImage}
 	if run != nil {
 		in.HasRun, in.Run = true, *run
+	}
+	if lacks != nil {
+		in.Lacks = strings.Join(lacks.Parts, "\n") + "\n\n" + strings.Join(lacks.Files, "\n")
 	}
 	if len(offers) > 0 {
 		raw, err := json.Marshal(offers)

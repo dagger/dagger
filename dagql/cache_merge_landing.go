@@ -538,6 +538,10 @@ type landedParts struct {
 	// files are those of lacking that are files of the run: the record declares
 	// them pending, and they are not metadata.
 	files []string
+	// ofImage says that the engine image ships the record: its call is passed
+	// by for want of the files, and what the image made of them, which it
+	// ships with files of its own, isn't (awaitsFilesLocked).
+	ofImage bool
 }
 
 // landedPartsOf reads the parts of a record from its outputs, the offers it
@@ -646,10 +650,8 @@ func (c *Cache) landRunLocked(prep *valueMergePrep, row *mergeRow) {
 	case row.value.Run != nil:
 		if len(parts.lacking) > 0 {
 			res.runState = entryAdopted
-			if c.lackingParts == nil {
-				c.lackingParts = map[sharedResultID]landedParts{}
-			}
-			c.lackingParts[res.id] = parts
+			parts.ofImage = prep.from == imageCacheID
+			c.lacksLocked(res.id, parts)
 		} else {
 			res.runState = entryRan
 		}
@@ -661,6 +663,25 @@ func (c *Cache) landRunLocked(prep *valueMergePrep, row *mergeRow) {
 	default:
 		res.runState = entryRunNone
 	}
+}
+
+// lacksLocked notes the parts of its run that the entry id lacks. Requires
+// egraphMu for writing.
+func (c *Cache) lacksLocked(id sharedResultID, parts landedParts) {
+	if c.lackingParts == nil {
+		c.lackingParts = map[sharedResultID]landedParts{}
+	}
+	c.lackingParts[id] = parts
+}
+
+// savedLacksLocked is what a save says the entry id lacks of its run: nothing,
+// but for an entry the engine image ships. Requires egraphMu.
+func (c *Cache) savedLacksLocked(id sharedResultID) *PersistedLacks {
+	parts := c.lackingParts[id]
+	if !parts.ofImage {
+		return nil
+	}
+	return &PersistedLacks{Parts: parts.lacking, Files: parts.files}
 }
 
 // completeLandedRunLocked has an entry that a record installed with a part of
@@ -708,13 +729,17 @@ func (c *Cache) forgetLackingLocked(res *sharedResult) {
 }
 
 // noteAwaitingLocked brings awaitingFiles up to date for res, and for what
-// depends on it, after what res lacks, what it depends on or whether the image
-// holds it may have changed. A lookup passes an awaiting entry by, and what was
-// computed over it: a session that took what was read out of a run with a file
-// that isn't there to take would hold a second run of the step as soon as it
-// needed that file. So the call runs again, as on an engine that was sent no
-// record. An image has the files of its own entries at hand. Requires egraphMu
+// depends on it, after what res lacks or what it depends on may have changed. A
+// lookup passes an awaiting entry by, and what was computed over it: a session
+// that took what was read out of a run with a file that isn't there to take
+// would hold a second run of the step as soon as it needed that file. So the
+// call runs again, as on an engine that was sent no record. Requires egraphMu
 // for writing.
+//
+// An image ships the records below its results without their files, such as the
+// commands that made them. Those await their files too, but what the image made
+// of them doesn't: a result it ships has its own files at hand, and is found
+// without them by the platform it is declared for or by its content.
 func (c *Cache) noteAwaitingLocked(res *sharedResult) {
 	if len(c.lackingParts) == 0 && len(c.awaitingFiles) == 0 {
 		return
@@ -747,14 +772,12 @@ func (c *Cache) noteAwaitingLocked(res *sharedResult) {
 // awaitsFilesLocked reports whether res is one of awaitingFiles, by what it
 // lacks itself or by what its dependencies await. Requires egraphMu.
 func (c *Cache) awaitsFilesLocked(res *sharedResult) bool {
-	if parts := c.lackingParts[res.id]; len(parts.files) > 0 {
-		if res.imageHoldingLocked() == nil && unbackedPartsLocked(res, parts.files) {
-			return true
-		}
+	if parts := c.lackingParts[res.id]; len(parts.files) > 0 && unbackedPartsLocked(res, parts.files) {
+		return true
 	}
 	return slices.ContainsFunc(res.deps, func(dep sharedResultID) bool {
 		_, awaiting := c.awaitingFiles[dep]
-		return awaiting
+		return awaiting && !c.lackingParts[dep].ofImage
 	})
 }
 
