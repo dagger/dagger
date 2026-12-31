@@ -388,6 +388,7 @@ func (cli *GitCLI) run(ctx context.Context, stdin io.Reader, out *os.File, args 
 		cmd.Env = append(cmd.Env, "SSH_AUTH_SOCK="+cli.sshAuthSock)
 	}
 
+	cmd.Env = append(cmd.Env, urlRewriteEnv...)
 	if len(cli.config) > 0 {
 		cmd.Env = MergeGitConfigEnv(cmd.Env, cli.config)
 	}
