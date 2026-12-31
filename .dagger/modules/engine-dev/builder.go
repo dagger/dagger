@@ -36,8 +36,6 @@ type Builder struct {
 	vcsCommit string
 	vcsDirty  bool
 
-	version string
-
 	platform     dagger.Platform
 	platformSpec ocispecs.Platform
 
@@ -52,7 +50,6 @@ type Builder struct {
 
 func newBuilder(
 	source *dagger.Directory,
-	version string,
 	vcsCommit string,
 	vcsDirty bool,
 ) *Builder {
@@ -62,7 +59,6 @@ func newBuilder(
 		vcsDirty:     vcsDirty,
 		platform:     dagger.Platform(platforms.DefaultString()),
 		platformSpec: platforms.Normalize(platforms.DefaultSpec()),
-		version:      version,
 	}
 }
 
@@ -163,10 +159,6 @@ func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*
 		base = base.
 			WithExec([]string{"/usr/bin/nvidia-container-runtime-hook", "--version"}).
 			WithExec([]string{"/usr/bin/nvidia-container-cli", "--version"})
-	}
-
-	if build.version != "" {
-		base = base.WithAnnotation(versionAnnotation, build.version)
 	}
 
 	bins := []binAndPath{

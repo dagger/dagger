@@ -128,9 +128,9 @@ func goSDK(ctx context.Context, ws *dagger.Workspace) (*dagger.Directory, error)
 	return nil, nil
 }
 
-// builder builds the engine's source for version, stamped with dev's commit.
-func (dev *EngineDev) builder(version string) *Builder {
-	return newBuilder(dev.Source, version, dev.VCSCommit, dev.VCSDirty)
+// builder builds the engine's source, stamped with dev's commit.
+func (dev *EngineDev) builder() *Builder {
+	return newBuilder(dev.Source, dev.VCSCommit, dev.VCSDirty)
 }
 
 // cli builds the CLI of the engine's source for version, stamped as the
@@ -263,7 +263,7 @@ func (dev *EngineDev) Container(
 	// +optional
 	version string,
 ) (_ *dagger.Container, rerr error) {
-	builder := dev.builder(version)
+	builder := dev.builder()
 	if platform != "" {
 		builder = builder.withPlatform(platform)
 	}
@@ -303,7 +303,7 @@ func (dev *EngineDev) Container(
 	// The entries are made by an engine of this build that runs here, for
 	// the image's platform: an engine runs its own platform's binaries, and
 	// every build the entries hold compiles for any platform.
-	native := dev.builder("")
+	native := dev.builder()
 	// The image's engine and its CLI build while the entries are made, and
 	// nothing in them waits for the entries.
 	engine := dev.withEngine(ctx, builds, base, builder, platform, version)
@@ -333,6 +333,11 @@ func (dev *EngineDev) Container(
 	for _, variable := range dev.EnvVariables {
 		name, value, _ := strings.Cut(variable, "=")
 		ctr = ctr.WithEnvVariable(name, value)
+	}
+	// The version is set after everything else, so that a commit's image and
+	// the image of a release tag on it share every layer but the CLI's.
+	if version != "" {
+		ctr = ctr.WithAnnotation(versionAnnotation, version)
 	}
 	return ctr, nil
 }
@@ -681,7 +686,7 @@ func tailLines(s string, n int) string {
 // that holds one image pulls only what the next one changed. ReleaseDryRun
 // checks it.
 func (dev *EngineDev) ImageEntriesAfterPrune(ctx context.Context) (rerr error) {
-	builder := dev.builder("")
+	builder := dev.builder()
 	checks, ctx := errgroup.WithContext(ctx)
 	defer func() {
 		if err := checks.Wait(); err != nil {
@@ -727,7 +732,7 @@ echo "the two makings ship the same $(wc -l < /blobs) blobs"
 // image, and the cache can serve what one built on it to the other.
 // ReleaseDryRun checks it.
 func (dev *EngineDev) ReproducibleBuild(ctx context.Context) error {
-	builder := dev.builder("")
+	builder := dev.builder()
 	// The qemu and python-client-payload modules check their own builds.
 	// The checks run apart and none stops another, so one error names all
 	// the builds that differ.
@@ -996,7 +1001,7 @@ func withoutOuterSession(args ...string) []string {
 // from dagger/go's archives, so the go command compiles none of it.
 func (dev *EngineDev) ExportDriver() *dagger.File {
 	// Unstamped: the driver doesn't read the commit.
-	builder := newBuilder(dev.Source, "", "", false)
+	builder := newBuilder(dev.Source, "", false)
 	return builder.exportDriver()
 }
 
