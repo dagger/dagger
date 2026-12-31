@@ -20,8 +20,8 @@ import (
 
 const lockedTestCommit = "0123456789abcdef0123456789abcdef01234567"
 
-// lockedRuntime runs the functions of a lockedModuleTest: plan, a locked one, install and daily,
-// whose code calls plan by a request of its own, and overDaily, whose code calls daily. The
+// lockedRuntime runs the functions of a lockedModuleTest: plan and build, locked ones, install and
+// daily, whose code calls plan by a request of its own, and overDaily, whose code calls daily. The
 // result of daily has a TTL.
 type lockedRuntime struct {
 	*moduleOwnershipRuntime
@@ -48,7 +48,7 @@ func (r *lockedRuntime) Call(ctx context.Context, md *engineutil.ExecutionMetada
 	// A request of the function's code carries nothing of ctx but what the call hands on.
 	request := call.ContextForRequests(r.f.session(r.f.current))
 	switch call.Name {
-	case "plan":
+	case "plan", "build":
 		r.mu.Lock()
 		r.planned = append(r.planned, call)
 		r.started = append(r.started, ctx)
@@ -134,10 +134,22 @@ func (f *lockedModuleTest) open(session string, lock *workspace.Lock, writable b
 		newTypeDefDetachedResult(f.t, f.dag, "locked-arg-arch", NewFunctionArg("arch", str, "", JSON(`"x86_64"`), "", "", nil, nil)),
 		newTypeDefDetachedResult(f.t, f.dag, "locked-arg-branch", NewFunctionArg("branch", optional, "", nil, "", "", nil, nil)),
 	}
+	member := newTypeDefDetachedResult(f.t, f.dag, "locked-arch-member", NewEnumMemberTypeDef("Arm", "arm64", "", nil, dagql.ObjectResult[*SourceMap]{}))
+	enum := NewEnumTypeDef("Arch", "", dagql.ObjectResult[*SourceMap]{})
+	enum.Members = dagql.ObjectResultArray[*EnumMemberTypeDef]{member}
+	arch := attached("locked-arch", (&TypeDef{}).WithEnum(newTypeDefDetachedResult(f.t, f.dag, "locked-arch-enum", enum)))
+	mod.Self().EnumDefs = dagql.ObjectResultArray[*TypeDef]{arch}
+	arches := newTypeDefAttachedResult(f.t, ctx, f.cache, f.dag, "locked-arch-list", &ListTypeDef{ElementTypeDef: arch})
+	build := NewFunction("build", str)
+	build.CachePolicy = FunctionCachePolicyLock
+	build.Args = dagql.ObjectResultArray[*FunctionArg]{
+		newTypeDefDetachedResult(f.t, f.dag, "locked-arg-arches", NewFunctionArg("arches", attached("locked-arches", (&TypeDef{}).WithListOf(arches)), "", JSON(`["ARM"]`), "", "", nil, nil)),
+	}
 	daily := NewFunction("daily", str)
 	daily.CacheTTLSeconds = dagql.NonNull(dagql.Int(3600))
 	main := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
 	main.Functions = append(main.Functions,
+		newTypeDefDetachedResult(f.t, f.dag, "locked-build", build),
 		newTypeDefDetachedResult(f.t, f.dag, "locked-daily", daily),
 		newTypeDefDetachedResult(f.t, f.dag, "locked-over-daily", NewFunction("overDaily", str)),
 		newTypeDefDetachedResult(f.t, f.dag, "locked-plan", plan),
@@ -263,6 +275,28 @@ func TestALockedFunctionIsGivenItsArgumentsAlone(t *testing.T) {
 		require.Equal(t, "example", call.ParentName)
 		require.Nil(t, call.ParentTyped())
 	}
+}
+
+// A call that leaves an argument out has the entry of one that is given the default, also where
+// that is a list of members of an enum of the module's, which the function has other names for.
+func TestALockedFunctionLooksUpItsDefaults(t *testing.T) {
+	t.Parallel()
+	f := newLockedModuleTest(t)
+	lock := workspace.NewLock()
+	ctx := f.open("session", lock, true, "")
+	arch := func(name string) *dagql.EnumValueName { return &dagql.EnumValueName{Enum: "Arch", Name: name} }
+	for _, args := range [][]dagql.NamedInput{nil, {{
+		Name: "arches", Value: dagql.DynamicArrayInput{Elem: arch(""), Values: []dagql.Input{arch("ARM")}},
+	}}} {
+		var value dagql.String
+		require.NoError(t, f.dag.Select(ctx, f.receiver(ctx, "example"), &value, dagql.Selector{Field: "build", Args: args}))
+		require.Equal(t, "plan 1", value.String())
+	}
+	require.Len(t, f.runtime.planned, 1, "the second call finds the entry of the first")
+	require.Len(t, f.runtime.planned[0].InputArgs, 1)
+	require.JSONEq(t, `["Arm"]`, string(f.runtime.planned[0].InputArgs[0].Value))
+	require.Len(t, lock.Entries(), 1)
+	require.Equal(t, []any{[]any{"arches", []any{"Arm"}}}, lock.Entries()[0].Inputs)
 }
 
 // Each address that a module is loaded by has entries of its own, in one session as well.
@@ -539,12 +573,8 @@ func TestRecordedInput(t *testing.T) {
 	ctx := dagql.ContextWithCall(f.open("session", nil, true, ""), moduleObjectTestSyntheticCall("update", dagql.String("")))
 	fn := &ModuleFunction{mod: f.mod}
 
-	member := newTypeDefDetachedResult(t, f.dag, "member", NewEnumMemberTypeDef("Ready", "ready", "", nil, dagql.ObjectResult[*SourceMap]{}))
-	enum := NewEnumTypeDef("Status", "", dagql.ObjectResult[*SourceMap]{})
-	enum.Members = dagql.ObjectResultArray[*EnumMemberTypeDef]{member}
-	enumRes := newTypeDefDetachedResult(t, f.dag, "enum", enum)
-	f.mod.Self().EnumDefs = dagql.ObjectResultArray[*TypeDef]{newTypeDefDetachedResult(t, f.dag, "enum-type", (&TypeDef{}).WithEnum(enumRes))}
-
+	enumDef := f.mod.Self().EnumDefs[0]
+	enum := &ModuleEnumType{typeDef: enumDef.Self().AsEnum.Value.Self(), mod: f.mod}
 	primitive := func(kind TypeDefKind) *PrimitiveType { return &PrimitiveType{Def: &TypeDef{Kind: kind}} }
 	optional := func(inner *PrimitiveType) *NullableType {
 		return &NullableType{InnerDef: newTypeDefDetachedResult(t, f.dag, "inner-"+inner.Def.Kind.String(), inner.Def), Inner: inner}
@@ -560,7 +590,8 @@ func TestRecordedInput(t *testing.T) {
 		{primitive(TypeDefKindBoolean), []string{`true`, `false`}, []string{`"true"`, `1`, `null`}},
 		{optional(primitive(TypeDefKindString)), []string{`"a"`, `null`}, []string{`1`}},
 		{list, []string{`[]`, `[1,2]`}, []string{`1`, `["1"]`, `[1,"2"]`, `null`}},
-		{&ModuleEnumType{typeDef: enum, mod: f.mod}, []string{`"Ready"`}, []string{`"Gone"`, `1`, `null`}},
+		{enum, []string{`"Arm"`}, []string{`"Gone"`, `1`, `null`}},
+		{&ListType{Elem: enumDef, Underlying: enum}, []string{`["Arm"]`}, []string{`["Arm","Gone"]`, `"Arm"`}},
 	} {
 		recorded := func(value string) any {
 			lock := workspace.NewLock()

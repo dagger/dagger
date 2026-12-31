@@ -28,6 +28,23 @@ func TestModuleWithLockedFunction(t *testing.T) {
 		}},
 		dagql.Selector{Field: "withCachePolicy", Args: []dagql.NamedInput{{Name: "policy", Value: core.FunctionCachePolicyLock}}},
 	))
+	var arch, arches dagql.ObjectResult[*core.TypeDef]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &arch,
+		dagql.Selector{Field: "typeDef"},
+		dagql.Selector{Field: "withEnum", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String("Arch")}}},
+		dagql.Selector{Field: "withEnumMember", Args: []dagql.NamedInput{
+			{Name: "name", Value: dagql.String("Arm")}, {Name: "value", Value: dagql.String("arm64")},
+		}},
+	))
+	require.NoError(t, dag.Select(ctx, dag.Root(), &arches,
+		dagql.Selector{Field: "typeDef"},
+		dagql.Selector{Field: "withListOf", Args: []dagql.NamedInput{{Name: "elementType", Value: idInput(arch)}}},
+	))
+	for name, value := range map[string]string{"arches": `["Arm"]`, "named": `["ARM"]`, "none": `null`} {
+		require.NoError(t, dag.Select(ctx, plan, &plan, dagql.Selector{Field: "withArg", Args: []dagql.NamedInput{
+			{Name: "name", Value: dagql.String(name)}, {Name: "typeDef", Value: idInput(arches)}, {Name: "defaultValue", Value: core.JSON(value)},
+		}}))
+	}
 	var obj dagql.ObjectResult[*core.TypeDef]
 	require.NoError(t, dag.Select(ctx, dag.Root(), &obj,
 		dagql.Selector{Field: "typeDef"},
@@ -37,6 +54,7 @@ func TestModuleWithLockedFunction(t *testing.T) {
 	var defined dagql.ObjectResult[*core.Module]
 	require.NoError(t, dag.Select(ctx, dag.Root(), &defined,
 		dagql.Selector{Field: "module"},
+		dagql.Selector{Field: "withEnum", Args: []dagql.NamedInput{{Name: "enum", Value: idInput(arch)}}},
 		dagql.Selector{Field: "withObject", Args: []dagql.NamedInput{{Name: "object", Value: idInput(obj)}}},
 	))
 
@@ -50,11 +68,19 @@ func TestModuleWithLockedFunction(t *testing.T) {
 		mod := query.NewModule()
 		mod.NameField, mod.OriginalName = name, name
 		mod.Source = dagql.NonNull(objectResult(t, dag, "source", &core.ModuleSource{}))
-		_, err := withNamespacedDefinition(ctx, mod, defined.Self(), name)
-		if fails == "" {
-			require.NoError(t, err, name)
-		} else {
+		mod, err := withNamespacedDefinition(ctx, mod, defined.Self(), name)
+		if fails != "" {
 			require.ErrorContains(t, err, fails, name)
+			continue
 		}
+		require.NoError(t, err, name)
+		main, ok := mod.MainObject()
+		require.True(t, ok)
+		defaults := map[string]string{}
+		for _, arg := range main.Functions[0].Self().Args {
+			defaults[arg.Self().Name] = string(arg.Self().DefaultValue)
+		}
+		require.Equal(t, map[string]string{"arches": `["ARM"]`, "named": `["ARM"]`, "none": `null`}, defaults,
+			"the members of an enum in the default of a list have the names that they have in the API")
 	}
 }

@@ -2152,6 +2152,34 @@ type EnumTypeDef struct {
 	OriginalName string
 }
 
+// memberByOriginalName is the member that the SDK that defined the enum calls name.
+func (enum *EnumTypeDef) memberByOriginalName(name string) (*EnumMemberTypeDef, bool) {
+	for _, member := range enum.Members {
+		if member.Self().OriginalName == name {
+			return member.Self(), true
+		}
+	}
+	return nil, false
+}
+
+// withMemberNames is elems, the default of a list of the enum, with the names that the members
+// have in the API in place of those that the SDK has for them. Any other element stays: a list
+// can have the API's names already.
+func (enum *EnumTypeDef) withMemberNames(elems []any) []any {
+	named := slices.Clone(elems)
+	for i, elem := range elems {
+		switch elem := elem.(type) {
+		case []any:
+			named[i] = enum.withMemberNames(elem)
+		case string:
+			if member, ok := enum.memberByOriginalName(elem); ok {
+				named[i] = member.Name
+			}
+		}
+	}
+	return named
+}
+
 func (*EnumTypeDef) Type() *ast.Type {
 	return &ast.Type{
 		NamedType: "EnumTypeDef",

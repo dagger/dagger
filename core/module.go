@@ -2411,12 +2411,16 @@ func (mod *Module) Patch(ctx context.Context) error {
 			if argSelf.DefaultValue == nil {
 				continue
 			}
-			if argSelf.TypeDef.Self().Kind != TypeDefKindEnum {
+			typeDef := argSelf.TypeDef.Self()
+			for typeDef.Kind == TypeDefKindList {
+				typeDef = typeDef.AsList.Value.Self().ElementTypeDef.Self()
+			}
+			if typeDef.Kind != TypeDefKindEnum {
 				continue
 			}
 			var enumTypeDef *EnumTypeDef
 			for _, enum := range mod.EnumDefs {
-				if enum.Self().AsEnum.Value.Self().Name == argSelf.TypeDef.Self().AsEnum.Value.Self().Name {
+				if enum.Self().AsEnum.Value.Self().Name == typeDef.AsEnum.Value.Self().Name {
 					enumTypeDef = enum.Self().AsEnum.Value.Self()
 					break
 				}
@@ -2432,24 +2436,23 @@ func (mod *Module) Patch(ctx context.Context) error {
 				continue
 			}
 
-			var val string
-			dec := json.NewDecoder(bytes.NewReader(argSelf.DefaultValue.Bytes()))
-			dec.UseNumber()
-			if err := dec.Decode(&val); err != nil {
-				return updated, fmt.Errorf("failed to decode default value for arg %q: %w", argSelf.Name, err)
-			}
-
-			found := false
-			for _, member := range enumTypeDef.Members {
-				memberSelf := member.Self()
-				if val == memberSelf.OriginalName {
-					val = memberSelf.Name
-					found = true
-					break
+			var val any
+			if argSelf.TypeDef.Self().Kind == TypeDefKindList {
+				var elems []any
+				if err := json.Unmarshal(argSelf.DefaultValue.Bytes(), &elems); err != nil {
+					return updated, fmt.Errorf("failed to decode default value for arg %q: %w", argSelf.Name, err)
 				}
-			}
-			if !found {
-				return updated, fmt.Errorf("enum name %q not found", val)
+				val = enumTypeDef.withMemberNames(elems)
+			} else {
+				var name string
+				if err := json.Unmarshal(argSelf.DefaultValue.Bytes(), &name); err != nil {
+					return updated, fmt.Errorf("failed to decode default value for arg %q: %w", argSelf.Name, err)
+				}
+				member, ok := enumTypeDef.memberByOriginalName(name)
+				if !ok {
+					return updated, fmt.Errorf("enum name %q not found", name)
+				}
+				val = member.Name
 			}
 
 			res, err := json.Marshal(val)
