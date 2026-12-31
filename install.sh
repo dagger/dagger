@@ -180,16 +180,72 @@ http_copy() {
   rm -f "${tmp}"
   echo "$body"
 }
-github_release() {
-  owner_repo=$1
-  version=$2
-  test -z "$version" && version="latest"
-  giturl="https://github.com/${owner_repo}/releases/${version}"
-  json=$(http_copy "$giturl" "Accept:application/json")
-  test -z "$json" && return 1
-  version=$(echo "$json" | tr -s '\n' ' ' | sed 's/.*"tag_name":"//' | sed 's/".*//')
-  test -z "$version" && return 1
-  echo "$version"
+github_api_download() {
+  destination=$1
+  endpoint=$2
+  accept=$3
+  headers="${tmpdir}/github-headers"
+  authorization="Authorization: Bearer ${github_token}"
+
+  # Do not let curl or wget forward the token to the asset download host.
+  if is_command curl; then
+    curl --disable -sS -D "$headers" -H "$authorization" -H "Accept: $accept" \
+      -o "$destination" "https://api.github.com/repos/dagger/dagger/releases/$endpoint" || return 1
+  else
+    wget --no-config --no-verbose --server-response --max-redirect=0 \
+      --header="$authorization" --header="Accept: $accept" \
+      -O "$destination" "https://api.github.com/repos/dagger/dagger/releases/$endpoint" \
+      2>"$headers" || test "$?" -eq 8 || return 1
+  fi
+
+  status=$(awk '/^[[:space:]]*HTTP\// {code = $2} END {print code}' "$headers")
+  case "$status" in
+    200) return 0 ;;
+    302)
+      location=$(awk 'tolower($1) == "location:" {sub(/\r$/, "", $2); url = $2} END {print url}' "$headers")
+      case "$location" in
+        https://*)
+          if is_command curl; then
+            http_download_curl "$destination" "$location" ""
+          else
+            http_download_wget "$destination" "$location" ""
+          fi
+          return
+          ;;
+      esac
+      ;;
+  esac
+  log_err "GitHub Releases request failed (HTTP ${status:-unknown}): $endpoint"
+  return 1
+}
+
+download_github_release() {
+  if ! is_command jq; then
+    log_err "Authenticated release downloads require jq; unset GH_TOKEN and GITHUB_TOKEN to use dl.dagger.io"
+    return 1
+  fi
+
+  case "$DAGGER_VERSION" in
+    ""|latest) endpoint=latest ;;
+    *) endpoint="tags/$(jq -rn --arg tag "v$DAGGER_VERSION" '$tag | @uri')" ;;
+  esac
+  metadata="${tmpdir}/release.json"
+  github_api_download "$metadata" "$endpoint" application/vnd.github+json
+  tag=$(jq -er '.tag_name' "$metadata")
+  tarball="${name}_${tag}_$(uname_os)_$(uname_arch)"
+  case "$(uname_os)" in
+    windows) tarball="${tarball}.zip" ;;
+    *) tarball="${tarball}.tar.gz" ;;
+  esac
+
+  for asset in "$tarball" checksums.txt; do
+    id=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .id' "$metadata")
+    if [ -z "$id" ]; then
+      log_err "GitHub release $tag does not contain $asset"
+      return 1
+    fi
+    github_api_download "${tmpdir}/${asset}" "assets/$id" application/octet-stream
+  done
 }
 hash_sha256() {
   TARGET=${1:-/dev/stdin}
@@ -247,6 +303,9 @@ Install to <path/to/dir>:
 
 Install specified version <vX.Y.Z>:
   DAGGER_VERSION=<vX.Y.Z> $0
+
+For published releases, set GH_TOKEN or GITHUB_TOKEN to download from
+GitHub Releases instead of dl.dagger.io (requires jq).
 
 Install latest dev build:
   DAGGER_COMMIT=head $0
@@ -370,27 +429,28 @@ execute() {
     DAGGER_COMMIT="$(resolve_head_commit)"
     log_debug "resolved head to commit ${DAGGER_COMMIT}"
   fi
-  base_url="$(base_url)"
-  tarball="$(tarball)"
-  tarball_url="${base_url}/${tarball}"
-  checksum="checksums.txt"
-  checksum_url="${base_url}/${checksum}"
   bin_dir="${BIN_DIR:-./bin}"
   binexe="dagger"
+  github_token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 
   tmpdir=$(mktemp -d)
+  trap 'rm -rf "$tmpdir"' EXIT
   log_debug "downloading files into ${tmpdir}"
-  http_download "${tmpdir}/${tarball}" "${tarball_url}"
-  http_download "${tmpdir}/${checksum}" "${checksum_url}"
-  hash_sha256_verify "${tmpdir}/${tarball}" "${tmpdir}/${checksum}"
-  srcdir="${tmpdir}"
+  if [ -n "$github_token" ] && [ -z "$DAGGER_COMMIT" ]; then
+    download_github_release
+  else
+    base_url="$(base_url)"
+    tarball="$(tarball)"
+    http_download "${tmpdir}/${tarball}" "${base_url}/${tarball}"
+    http_download "${tmpdir}/checksums.txt" "${base_url}/checksums.txt"
+  fi
+  hash_sha256_verify "${tmpdir}/${tarball}" "${tmpdir}/checksums.txt"
   (cd "${tmpdir}" && untar "${tarball}")
   test ! -d "${bin_dir}" && install -d "${bin_dir}"
-  install "${srcdir}/${binexe}" "${bin_dir}"
+  install "${tmpdir}/${binexe}" "${bin_dir}"
   log_debug "display shell completion instructions"
   install_shell_completion
   log_info "installed ${bin_dir}/${binexe}"
-  rm -rf "${tmpdir}"
 }
 
 if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
