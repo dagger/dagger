@@ -62,8 +62,8 @@ func (cli *CloudCLI) loadCloudCheckQueryForWorkspace(ctx context.Context, addres
 
 	var orgs []cloudauth.Org
 	commitsByOrg := map[string][]cloudapi.CheckCommit{}
-	if cloudOrgFlag != "" {
-		org, err := client.OrgByName(ctx, cloudOrgFlag)
+	if name := cloudChecksOrg(); name != "" {
+		org, err := client.OrgByName(ctx, name)
 		if err != nil {
 			return nil, cloudCheckSelectorFlags{}, err
 		}
