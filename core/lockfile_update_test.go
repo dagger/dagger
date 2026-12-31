@@ -22,7 +22,7 @@ func TestUpdateWorkspaceLockEntry(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.ErrorContains(t, err, `unsupported lock entry "acme" "resolve"`)
-	require.ErrorIs(t, err, errUnsupportedLockEntry)
+	require.ErrorIs(t, err, ErrUnsupportedLockEntry)
 }
 
 func TestUpdateWorkspaceLockIgnoresUnsupportedEntries(t *testing.T) {
@@ -49,6 +49,30 @@ func TestUpdateWorkspaceLockIgnoresUnsupportedEntries(t *testing.T) {
 	require.Len(t, lock.Entries(), 2)
 }
 
+func TestSplitModuleAddress(t *testing.T) {
+	t.Parallel()
+
+	for address, want := range map[string][3]string{
+		"github.com/acme/alpine":                               {"github.com/acme/alpine", "alpine", ""},
+		"github.com/acme/alpine@v1.2.3":                        {"github.com/acme/alpine", "alpine", "v1.2.3"},
+		"github.com/acme/alpine@feat/some-branch":              {"github.com/acme/alpine", "alpine", "feat/some-branch"},
+		"github.com/acme/daggerverse/alpine@main":              {"github.com/acme/daggerverse/alpine", "alpine", "main"},
+		"https://git.example.com/repo.git/ci@v1":               {"https://git.example.com/repo.git/ci", "ci", "v1"},
+		"ssh://git@git.example.com:2222/acme/repo.git@v1":      {"ssh://git@git.example.com:2222/acme/repo.git", "repo", "v1"},
+		"ssh://git@git.example.com/acme/repo.git":              {"ssh://git@git.example.com/acme/repo.git", "repo", ""},
+		"git@git.example.com:acme/repo.git/ci@v1":              {"git@git.example.com:acme/repo.git/ci", "ci", "v1"},
+		"https://git.example.com/acme/repo.git#feat/x:ci/lint": {"https://git.example.com/acme/repo.git/ci/lint", "lint", "feat/x"},
+		"https://git.example.com/acme/repo.git#main":           {"https://git.example.com/acme/repo.git", "repo", "main"},
+		"https://github.com/acme/repo#v1:ci":                   {"https://github.com/acme/repo/ci", "ci", "v1"},
+		"./ci/tools":                                           {"./ci/tools", "tools", ""},
+		"./ci/@scope":                                          {"./ci/@scope", "@scope", ""},
+		".":                                                    {".", ".", ""},
+	} {
+		unversioned, name, version := splitModuleAddress(address)
+		require.Equal(t, want, [3]string{unversioned, name, version}, address)
+	}
+}
+
 func TestSelectWorkspaceLockEntries(t *testing.T) {
 	t.Parallel()
 
@@ -65,19 +89,39 @@ func TestSelectWorkspaceLockEntries(t *testing.T) {
 		[]any{"github.com/dagger/dagger", "refs/tags/v1.0.0"},
 		"0123456789012345678901234567890123456789",
 	))
-	require.NoError(t, lock.SetLookup("acme", "resolve", []any{"ignored"}, "value"))
+	require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, "resolve", []any{"ignored"}, "value"))
+	const commit = "0123456789012345678901234567890123456789"
+	require.NoError(t, lock.SetLookup("github.com/acme/alpine@"+commit, "plan", []any{[]any{"packages", []any{"git"}}}, "value"))
 
 	t.Run("all supported", func(t *testing.T) {
 		entries, err := SelectWorkspaceLockEntries(lock, nil)
 		require.NoError(t, err)
-		require.Len(t, entries, 2)
+		require.Len(t, entries, 3)
 		require.Equal(t, []string{
 			"github.com/dagger/dagger@refs/tags/v1.0.0",
 			"docker.io/library/node:lts-alpine",
+			"github.com/acme/alpine@" + commit + "#plan",
 		}, []string{
 			WorkspaceLockEntrySelector(entries[0]),
 			WorkspaceLockEntrySelector(entries[1]),
+			WorkspaceLockEntrySelector(entries[2]),
 		})
+	})
+
+	t.Run("locked functions", func(t *testing.T) {
+		require.NoError(t, lock.SetLookup("https://git.example.com/acme/tools.git#main", "plan", nil, "value"))
+		for _, selector := range []string{
+			"github.com/acme/alpine@" + commit + "#plan", "github.com/acme/alpine@" + commit,
+			"github.com/acme/alpine#plan", "github.com/acme/alpine",
+			"alpine@" + commit + "#plan", "alpine@012*", "alpine#plan", "alpine", "*alpine*#plan",
+			"https://git.example.com/acme/tools.git#main#plan", "https://git.example.com/acme/tools.git#plan",
+			"https://git.example.com/acme/tools.git", "tools#plan", "tools@main",
+		} {
+			entries, err := SelectWorkspaceLockEntries(lock, []string{selector})
+			require.NoError(t, err, selector)
+			require.Len(t, entries, 1, selector)
+			require.Equal(t, "plan", entries[0].Operation)
+		}
 	})
 
 	t.Run("multiple selectors", func(t *testing.T) {
@@ -405,7 +449,7 @@ func TestParseGitLookupInputsRejectsUnknownOption(t *testing.T) {
 		`cannot update git-sha: unsupported option "depth"; `+
 			`upgrade Dagger or remove the option`,
 	)
-	require.True(t, errors.Is(err, errUnsupportedLockEntry))
+	require.True(t, errors.Is(err, ErrUnsupportedLockEntry))
 }
 
 func TestParseOCILockInputs(t *testing.T) {

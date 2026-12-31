@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/vcs"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/parallel"
 )
 
 // Locked functions (FunctionCachePolicyLock).
@@ -365,6 +366,130 @@ func (fn *ModuleFunction) runLocked(
 		recordable = false
 	}
 	return value, recordable, result, nil
+}
+
+// UpdateLockedFunctionEntries runs the functions that entries, which are of the lock, have what
+// they returned of again, as UpdateWorkspaceLockEntries does the other lookups, and sets what
+// they return now. load loads the module at an address, for work under ctx.
+func UpdateLockedFunctionEntries(
+	ctx context.Context,
+	lock *workspace.Lock,
+	entries []workspace.LookupEntry,
+	load func(ctx context.Context, address string) (dagql.ObjectResult[*Module], error),
+) error {
+	jobs := parallel.New().WithContextualTracer(true).WithFailFast(true)
+	for _, entry := range entries {
+		if !isLockedFunctionEntry(entry) {
+			continue
+		}
+		selector := WorkspaceLockEntrySelector(entry)
+		jobs = jobs.WithJob(selector, func(ctx context.Context) error {
+			mod, err := load(ctx, entry.Namespace)
+			var value string
+			if err == nil {
+				value, err = runLockedFunctionEntry(ctx, mod, entry)
+			}
+			if err != nil {
+				if ignoreUnsupportedLockEntry(ctx, entry, err) {
+					return nil
+				}
+				return fmt.Errorf("update %s: %w", selector, err)
+			}
+			return lock.SetLookup(entry.Namespace, entry.Operation, entry.Inputs, value)
+		})
+	}
+	return jobs.Run(ctx)
+}
+
+// runLockedFunctionEntry runs the function of the module that the entry has a call of, and
+// returns what it returned. No call finds an entry of a function that the module doesn't have,
+// or whose arguments are others by now, or of other types.
+func runLockedFunctionEntry(ctx context.Context, mod dagql.ObjectResult[*Module], entry workspace.LookupEntry) (string, error) {
+	var metadata *Function
+	main, ok := mod.Self().MainObject()
+	if ok {
+		for fn := range main.functions() {
+			if fn.locked() && fn.Name == entry.Operation {
+				metadata = fn
+			}
+		}
+	}
+	if metadata == nil {
+		return "", fmt.Errorf("%w: the module has no function %q with the cache policy %s", ErrUnsupportedLockEntry, entry.Operation, FunctionCachePolicyLock)
+	}
+
+	fn, err := NewModFunction(ctx, mod, main, metadata)
+	if err != nil {
+		return "", err
+	}
+	_, given, err := workspace.ParseLookupInputs(entry.Inputs)
+	if err != nil {
+		return "", err
+	}
+	var args []*FunctionCallArgValue
+	for _, argRes := range metadata.Args {
+		arg := argRes.Self()
+		value, ok := given[arg.Name]
+		if !ok {
+			return "", fmt.Errorf("%w: it has no value for the argument %q", ErrUnsupportedLockEntry, arg.Name)
+		}
+		input, err := fn.recordedInput(ctx, fn.args[arg.Name].modType, value)
+		if err != nil {
+			return "", fmt.Errorf("%w: its value for the argument %q: %w", ErrUnsupportedLockEntry, arg.Name, err)
+		}
+		if value == nil && arg.DefaultValue == nil {
+			// left out, as the caller did
+			continue
+		}
+		args = append(args, &FunctionCallArgValue{Name: arg.OriginalName, Value: input})
+	}
+	if len(given) != len(metadata.Args) {
+		return "", fmt.Errorf("%w: it has a value for an argument that the function doesn't take", ErrUnsupportedLockEntry)
+	}
+
+	execMD, err := functionExecutionMetadata(ctx)
+	if err != nil {
+		return "", err
+	}
+	value, recordable, _, err := fn.runLocked(ctx, execMD, args)
+	if err != nil {
+		return "", err
+	}
+	if !recordable {
+		return "", errors.New("the workspace's lock can't hold what the function returned: it has credentials in it, or depends on an answer or a secret of the user's")
+	}
+	return value, nil
+}
+
+// recordedInput is the value that an entry of the lock has for an argument of the type, as the
+// function is given it. It fails if no call gives the function that value: the entry is of
+// when the argument had another type.
+func (fn *ModuleFunction) recordedInput(ctx context.Context, typ ModType, value any) (JSON, error) {
+	recorded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	// Core enum values are spelled as the module's own schema spells them.
+	ctx = fn.mod.Self().contextWithSDKView(ctx)
+	typed, err := typ.ConvertFromSDKResult(ctx, value)
+	if err != nil {
+		return nil, err
+	}
+	if typed == nil {
+		return nil, errors.New("it can't be null")
+	}
+	input, err := typ.ConvertToSDKInput(ctx, typed.Unwrap())
+	if err != nil {
+		return nil, err
+	}
+	given, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(given, recorded) {
+		return nil, fmt.Errorf("a call gives it %s and not %s", given, recorded)
+	}
+	return recorded, nil
 }
 
 // urlCredentials matches the start of a URL that has credentials in it. The user of an SSH URL

@@ -781,12 +781,19 @@ func (s *workspaceSchema) withUpdatedLockEntries(
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
+	refreshCtx, refreshSpan := core.Tracer(operationCtx).Start(operationCtx, "update lock entries", telemetry.Reveal())
 	// The update loop writes refreshed values itself. Keep the lock visible to
 	// credential discovery, but make nested resolver calls ignore stale pins
 	// and avoid writing entries of their own.
-	updateCtx := core.WithWorkspaceLookupLockRefresh(operationCtx)
-	refreshCtx, refreshSpan := core.Tracer(updateCtx).Start(updateCtx, "update lock entries", telemetry.Reveal())
-	_, err = core.UpdateWorkspaceLockEntries(refreshCtx, query, lock, selectors)
+	entries, err := core.UpdateWorkspaceLockEntries(core.WithWorkspaceLookupLockRefresh(refreshCtx), query, lock, selectors)
+	if err == nil {
+		// The modules whose functions are in the lock load as its refreshed
+		// entries pin them.
+		err = core.UpdateLockedFunctionEntries(core.WithWorkspaceLookupLockOverride(refreshCtx, lock), lock, entries,
+			func(ctx context.Context, address string) (dagql.ObjectResult[*core.Module], error) {
+				return s.lockedFunctionModule(ctx, parent, address)
+			})
+	}
 	telemetry.EndWithCause(refreshSpan, &err)
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, fmt.Errorf("update workspace lock: %w", err)
@@ -805,6 +812,44 @@ func (s *workspaceSchema) withUpdatedLockEntries(
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
 	return s.generateSDKModuleClientSelections(ctx, updated, staged, selections)
+}
+
+// lockedFunctionModule loads the module that entries of the workspace's lock
+// have the address of. It fails with core.ErrUnsupportedLockEntry if that is of a
+// directory of the workspace that holds no module any more.
+func (s *workspaceSchema) lockedFunctionModule(
+	ctx context.Context,
+	ws dagql.ObjectResult[*core.Workspace],
+	address string,
+) (mod dagql.ObjectResult[*core.Module], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return mod, err
+	}
+	src, err := s.resolveClientTargetModule(ctx, ws, address)
+	if err != nil {
+		kind, ok := moduleAddressKind(address)
+		if !ok || kind == core.ModuleSourceKindLocal && lacksModule(ctx, srv, ws, address) {
+			return mod, fmt.Errorf("%w: %w", core.ErrUnsupportedLockEntry, err)
+		}
+		return mod, err
+	}
+	err = srv.Select(ctx, src, &mod, dagql.Selector{Field: "asModule"})
+	return mod, err
+}
+
+// lacksModule is whether the directory dir of the workspace, from its root, is
+// known to hold no module.
+func lacksModule(ctx context.Context, srv *dagql.Server, ws dagql.ObjectResult[*core.Workspace], dir string) bool {
+	var src dagql.ObjectResult[*core.ModuleSource]
+	err := srv.Select(ctx, ws, &src, dagql.Selector{
+		Field: "moduleSource",
+		Args: []dagql.NamedInput{
+			{Name: "path", Value: dagql.String(filepath.ToSlash(filepath.Join("/", dir)))},
+			{Name: "allowNotExists", Value: dagql.Boolean(true)},
+		},
+	})
+	return err == nil && !src.Self().ConfigExists
 }
 
 type workspaceModuleUpdateArgs struct {

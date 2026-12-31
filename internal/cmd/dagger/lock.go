@@ -63,7 +63,11 @@ identity or repository name, optionally followed by a ref. "dagger@main" and
 "dagger@m*" match both "refs/heads/main" and "refs/tags/main" in repositories
 named dagger. Use a qualified ref such as
 "github.com/dagger/dagger@refs/heads/main" to select only that branch. Vanity
-URL entries match their full URL or final path component.
+URL entries match their full URL or final path component. The entries of module
+functions match the module's address or its final path component, with or
+without the version, optionally followed by the function, as in
+"github.com/acme/packages#plan" or "packages@v1#plan". Updating one runs the
+function again with the arguments that the entry records.
 
 Selectors support shell-style patterns, with "*" matching across "/". Multiple
 selectors are ORed together, but every selector must match at least one entry.

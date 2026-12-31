@@ -1235,6 +1235,25 @@ func (fn *ModuleFunction) loadFunctionRuntime(ctx context.Context) (_ ModuleRunt
 	return runtime, nil
 }
 
+// functionExecutionMetadata is the metadata of the execution of a function that the call of ctx
+// runs.
+func functionExecutionMetadata(ctx context.Context) (*engineutil.ExecutionMetadata, error) {
+	execMD := &engineutil.ExecutionMetadata{
+		Internal: true,
+	}
+	if curCall := dagql.CurrentCall(ctx); curCall != nil {
+		callDigest, err := curCall.RecipeDigest(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("compute function exec call digest: %w", err)
+		}
+		execMD.CallDigest = callDigest
+		// The runtime execution runs the user's function: give it the
+		// function call's identity, not the runtime container's.
+		SetExecutionIdentity(ctx, execMD)
+	}
+	return execMD, nil
+}
+
 func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.AnyResult, rerr error) {
 	mod := fn.mod.Self()
 
@@ -1248,19 +1267,9 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// Calls without function name are internal and excluded.
 	fn.recordCall(ctx)
 
-	curCall := dagql.CurrentCall(ctx)
-	execMD := engineutil.ExecutionMetadata{
-		Internal: true,
-	}
-	if curCall != nil {
-		callDigest, err := curCall.RecipeDigest(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("compute function exec call digest: %w", err)
-		}
-		execMD.CallDigest = callDigest
-		// The runtime execution runs the user's function: give it the
-		// function call's identity, not the runtime container's.
-		SetExecutionIdentity(ctx, &execMD)
+	execMD, err := functionExecutionMetadata(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	callInputs, err := fn.setCallInputs(ctx, opts)
@@ -1277,7 +1286,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	}()
 
 	if fn.metadata.locked() {
-		return fn.callLocked(ctx, &execMD, callInputs)
+		return fn.callLocked(ctx, execMD, callInputs)
 	}
 
 	parentJSON, err := moduleFunctionReceiver(ctx, fn.mod, fn.objDef, opts)
@@ -1296,7 +1305,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	if obj, ok := opts.ParentTyped.(dagql.AnyObjectResult); ok {
 		fnCall.parentTyped = obj
 	}
-	return fn.run(ctx, &execMD, fnCall)
+	return fn.run(ctx, execMD, fnCall)
 }
 
 // run runs the function for fnCall, which has the receiver and the arguments that it is given,

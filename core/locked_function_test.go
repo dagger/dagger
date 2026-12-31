@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -93,8 +94,9 @@ type lockedModuleTest struct {
 	*moduleOwnershipTest
 	runtime *lockedRuntime
 	server  *mockServer
-	// current is the session that is open.
+	// current is the session that is open, and mod the module that it is served.
 	current string
+	mod     dagql.ObjectResult[*Module]
 }
 
 func newLockedModuleTest(t *testing.T) *lockedModuleTest {
@@ -142,6 +144,7 @@ func (f *lockedModuleTest) open(session string, lock *workspace.Lock, writable b
 		newTypeDefDetachedResult(f.t, f.dag, "locked-install", NewFunction("install", str)),
 	)
 	f.install(ctx, f.dag, mod)
+	f.mod = mod
 	return ctx
 }
 
@@ -450,6 +453,136 @@ func TestLockedFunctionsThatRunAtOnceReturnOneValue(t *testing.T) {
 	value, err := f.plan(ctx, f.receiver(ctx, "example"), "curl")
 	require.NoError(t, err)
 	require.Equal(t, "first", value)
+}
+
+// An update runs the function that each entry is of again, with the arguments that the entry has,
+// and leaves an entry that no call finds by now as it is.
+func TestUpdateLockedFunctionEntries(t *testing.T) {
+	t.Parallel()
+	const namespace = "github.com/acme/module"
+	written := workspace.NewLock()
+	for _, entry := range []workspace.LookupEntry{
+		{Namespace: namespace, Operation: "plan", Inputs: lockedInputs("curl")},
+		{Namespace: namespace, Operation: "plan", Inputs: lockedInputs("git", "curl")},
+		{Namespace: namespace, Operation: "plan", Inputs: lockedInputs("without arch")[1:]},
+		{Namespace: namespace, Operation: "plan", Inputs: append(lockedInputs("with another"), []any{"zone", 1})},
+		{Namespace: namespace, Operation: "plan", Inputs: []any{[]any{"arch", "x86_64"}, []any{"branch", nil}, []any{"packages", "no list"}}},
+		{Namespace: namespace, Operation: "plan", Inputs: []any{[]any{"arch", "x86_64"}, []any{"branch", nil}, []any{"packages", nil}}},
+		{Namespace: namespace, Operation: "plan", Inputs: []any{[]any{"arch", nil}, []any{"branch", nil}, []any{"packages", []any{"no arch"}}}},
+		{Namespace: namespace, Operation: "plan", Inputs: lockedInputs(1)},
+		{Namespace: namespace, Operation: "install"},
+		{Namespace: "./gone", Operation: "plan", Inputs: lockedInputs("curl")},
+		{Namespace: workspace.CoreLockNamespace, Operation: workspace.LockOperationOCISHA, Inputs: []any{"docker.io/library/alpine:3"}},
+	} {
+		require.NoError(t, written.SetLookup(entry.Namespace, entry.Operation, entry.Inputs, "old"))
+	}
+	data, err := written.Marshal()
+	require.NoError(t, err)
+
+	update := func(plans func(packages string) (string, error)) (map[string]string, error) {
+		f := newLockedModuleTest(t)
+		lock, err := workspace.ParseLock(data)
+		require.NoError(t, err)
+		f.runtime.plans = func(request context.Context, _ int, call *FunctionCall) (string, error) {
+			require.True(t, dagql.LiveLookups(request))
+			args := map[string]string{}
+			for _, arg := range call.InputArgs {
+				args[arg.Name] = string(arg.Value)
+			}
+			packages := args["packages"]
+			require.Equal(t, map[string]string{"arch": `"x86_64"`, "packages": packages}, args)
+			return plans(packages)
+		}
+		dagql.Fields[*Query]{
+			dagql.Func("update", func(ctx context.Context, _ *Query, _ struct{}) (dagql.Boolean, error) {
+				return true, UpdateLockedFunctionEntries(ctx, lock, lock.Entries(), func(_ context.Context, address string) (mod dagql.ObjectResult[*Module], _ error) {
+					if address != namespace {
+						return mod, fmt.Errorf("%w: no module at %s", ErrUnsupportedLockEntry, address)
+					}
+					return f.mod, nil
+				})
+			}).DoNotCache("It changes the lock."),
+		}.Install(f.dag)
+		ctx := f.open("session", workspace.NewLock(), true, "")
+		var updated dagql.Boolean
+		err = f.dag.Select(ctx, f.dag.Root(), &updated, dagql.Selector{Field: "update"})
+		values := map[string]string{}
+		for _, entry := range lock.Entries() {
+			if entry.Value != "old" {
+				values[fmt.Sprint(entry.Namespace, "#", entry.Operation, entry.Inputs)] = entry.Value
+			}
+		}
+		require.Len(t, lock.Entries(), len(written.Entries()))
+		return values, err
+	}
+
+	values, err := update(func(packages string) (string, error) { return "new " + packages, nil })
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		namespace + "#plan[[arch x86_64] [branch <nil>] [packages [curl]]]":     `new ["curl"]`,
+		namespace + "#plan[[arch x86_64] [branch <nil>] [packages [git curl]]]": `new ["git","curl"]`,
+	}, values)
+
+	_, err = update(func(string) (string, error) { return "", errors.New("no index") })
+	require.ErrorContains(t, err, "update "+namespace+"#plan: ")
+	require.ErrorContains(t, err, "no index")
+	values, err = update(func(string) (string, error) { return "https://token@example.com/curl.apk", nil })
+	require.ErrorContains(t, err, "can't hold what the function returned")
+	require.Empty(t, values)
+}
+
+// An entry's value for an argument is one that a call can give it, as the function is given it, or
+// none that the argument has any more.
+func TestRecordedInput(t *testing.T) {
+	t.Parallel()
+	f := newLockedModuleTest(t)
+	ctx := dagql.ContextWithCall(f.open("session", nil, true, ""), moduleObjectTestSyntheticCall("update", dagql.String("")))
+	fn := &ModuleFunction{mod: f.mod}
+
+	member := newTypeDefDetachedResult(t, f.dag, "member", NewEnumMemberTypeDef("Ready", "ready", "", nil, dagql.ObjectResult[*SourceMap]{}))
+	enum := NewEnumTypeDef("Status", "", dagql.ObjectResult[*SourceMap]{})
+	enum.Members = dagql.ObjectResultArray[*EnumMemberTypeDef]{member}
+	enumRes := newTypeDefDetachedResult(t, f.dag, "enum", enum)
+	f.mod.Self().EnumDefs = dagql.ObjectResultArray[*TypeDef]{newTypeDefDetachedResult(t, f.dag, "enum-type", (&TypeDef{}).WithEnum(enumRes))}
+
+	primitive := func(kind TypeDefKind) *PrimitiveType { return &PrimitiveType{Def: &TypeDef{Kind: kind}} }
+	optional := func(inner *PrimitiveType) *NullableType {
+		return &NullableType{InnerDef: newTypeDefDetachedResult(t, f.dag, "inner-"+inner.Def.Kind.String(), inner.Def), Inner: inner}
+	}
+	list := &ListType{Elem: newTypeDefDetachedResult(t, f.dag, "elem", &TypeDef{Kind: TypeDefKindInteger}), Underlying: primitive(TypeDefKindInteger)}
+	for _, tc := range []struct {
+		typ           ModType
+		valid, others []string
+	}{
+		{primitive(TypeDefKindString), []string{`"a <b>"`, `""`}, []string{`1`, `true`, `["a"]`, `null`}},
+		{primitive(TypeDefKindInteger), []string{`0`, `9007199254740993`}, []string{`1.5`, `"1"`, `true`, `null`}},
+		{primitive(TypeDefKindFloat), []string{`1`, `1.5`, `1e+21`}, []string{`"1.5"`, `null`}},
+		{primitive(TypeDefKindBoolean), []string{`true`, `false`}, []string{`"true"`, `1`, `null`}},
+		{optional(primitive(TypeDefKindString)), []string{`"a"`, `null`}, []string{`1`}},
+		{list, []string{`[]`, `[1,2]`}, []string{`1`, `["1"]`, `[1,"2"]`, `null`}},
+		{&ModuleEnumType{typeDef: enum, mod: f.mod}, []string{`"Ready"`}, []string{`"Gone"`, `1`, `null`}},
+	} {
+		recorded := func(value string) any {
+			lock := workspace.NewLock()
+			require.NoError(t, lock.SetLookup("m", "f", []any{[]any{"arg", json.RawMessage(value)}}, "value"))
+			data, err := lock.Marshal()
+			require.NoError(t, err)
+			lock, err = workspace.ParseLock(data)
+			require.NoError(t, err)
+			_, given, err := workspace.ParseLookupInputs(lock.Entries()[0].Inputs)
+			require.NoError(t, err)
+			return given["arg"]
+		}
+		for _, value := range tc.valid {
+			input, err := fn.recordedInput(ctx, tc.typ, recorded(value))
+			require.NoError(t, err, "%T %s", tc.typ, value)
+			require.JSONEq(t, value, string(input))
+		}
+		for _, value := range tc.others {
+			_, err := fn.recordedInput(ctx, tc.typ, recorded(value))
+			require.Error(t, err, "%T %s", tc.typ, value)
+		}
+	}
 }
 
 // An address loads the module again wherever the workspace is, in one spelling, and there is
