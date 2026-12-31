@@ -17,8 +17,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -169,6 +169,10 @@ type Adapter interface {
 	// Restored records what a restore did with one file, for the engine's
 	// stop event.
 	Restored(RestoreReport)
+	// UploadKeptByResend counts, for the engine's stop event, an upload that
+	// only a second send got to the blob store: connection is the one the
+	// first send had (UploadConnReused, UploadConnNew or UploadConnNone).
+	UploadKeptByResend(connection string)
 	// RestoresIdle reports that the connection's restores went idle: the last
 	// file queued ended, or was abandoned as the connection ended. The engine
 	// gives back the memory the restores held. It returns at once.
@@ -253,7 +257,7 @@ type BlobSource interface {
 type settings struct {
 	Config
 	dial       func(context.Context) (wsConn, error)
-	put        func(ctx context.Context, url string, body io.Reader, size int64) error
+	put        func(ctx context.Context, url string, open uploadSource) (keptByResend string, _ error)
 	getFile    func(context.Context, protocol.SetFileSegment) ([]byte, fetchTiming, error)
 	getVolume  VolumeGetter
 	decode     func([]byte) (dagql.ValueBundle, error)
@@ -276,7 +280,7 @@ func newSettings(cfg Config) *settings {
 	}
 	s := &settings{
 		Config:        cfg,
-		put:           httpPut(uploadClient(uploadResponseTimeout), uploadConnectTimeout, uploadIdleTimeout),
+		put:           httpPut(uploadClient(uploadResponseTimeout), uploadConnectTimeout, uploadIdleTimeout, cfg.Logger),
 		getFile:       getSetFile(&http.Client{}, restoreIdleTimeout),
 		getVolume:     getVolumeRange(volumeClient(), volumeIdleTimeout),
 		decode:        decodePart,
@@ -477,6 +481,17 @@ func uploadClient(responseTimeout time.Duration) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
+// The connection the first send of an upload had, when only a second send got
+// the upload to the blob store (Adapter.UploadKeptByResend).
+const (
+	// A connection the engine had pooled.
+	UploadConnReused = "reused"
+	// A connection dialled for the send.
+	UploadConnNew = "new"
+	// None: the dial or the TLS handshake failed.
+	UploadConnNone = "no_connection"
+)
+
 // errUploadStalled is the error of an upload whose body the blob store
 // stopped reading.
 var errUploadStalled = errors.New("the blob store stopped reading the body")
@@ -485,13 +500,70 @@ var errUploadStalled = errors.New("the blob store stopped reading the body")
 // the blob store in time.
 var errUploadNoConnection = errors.New("no connection to the blob store in time")
 
+// An uploadSource opens a PUT's body from its start, and says its size. Each
+// attempt at the PUT opens a body of its own, and closes it.
+type uploadSource func() (body io.ReadCloser, size int64, err error)
+
 // httpPut uploads a blob to a presigned URL. Its errors never include the URL,
-// which carries a signature. The upload is cancelled if the transport has no
-// connection for it within connect. From then until the request is written,
-// it is cancelled once no bytes of the body have been read for idle: setting
-// up the connection isn't the blob store reading slowly.
-func httpPut(client *http.Client, connect, idle time.Duration) func(context.Context, string, io.Reader, int64) error {
-	return func(ctx context.Context, address string, body io.Reader, size int64) error {
+// which carries a signature, and say what the upload's connection did
+// (uploadTrace). A PUT that got no response (unanswered) is sent once more, on
+// a new connection: the pooled connection it took may have been dropped without
+// the engine knowing yet. When the second send kept an upload, log says so,
+// and the PUT returns the first send's connection (keptByResend).
+//
+// Each attempt is cancelled if the transport has no connection for it within
+// connect. From then until the request is written, it is cancelled once no
+// bytes of the body have been read for idle: setting up the connection isn't
+// the blob store reading slowly.
+func httpPut(client *http.Client, connect, idle time.Duration, log *slog.Logger) func(context.Context, string, uploadSource) (keptByResend string, _ error) {
+	fresh := onNewConnection(client)
+	put := putOnce(connect, idle)
+	return func(ctx context.Context, address string, open uploadSource) (string, error) {
+		err := put(ctx, client, address, open)
+		var lost unanswered
+		if !errors.As(err, &lost) {
+			return "", err
+		}
+		if again := put(ctx, fresh, address, open); again != nil {
+			return "", fmt.Errorf("%w; sent again on a new connection: %w", err, again)
+		}
+		log.WarnContext(ctx, "remote cache upload arrived on a second send", "error", err.Error())
+		return lost.connection, nil
+	}
+}
+
+// unanswered is the error of a PUT that got no response, for none of the
+// reasons that a second PUT would fail for too: it did not time out, the
+// engine did not end it, and its body was read.
+type unanswered struct {
+	error
+	// connection is the one the PUT had (UploadConnReused and the others).
+	connection string
+}
+
+func (u unanswered) Unwrap() error { return u.error }
+
+// onNewConnection is client with a connection of its own for every request: a
+// PUT sent again must not take another pooled connection.
+func onNewConnection(client *http.Client) *http.Client {
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		return client
+	}
+	transport = transport.Clone()
+	transport.DisableKeepAlives = true
+	fresh := *client
+	fresh.Transport = transport
+	return &fresh
+}
+
+// putOnce makes one attempt at a PUT.
+func putOnce(connect, idle time.Duration) func(context.Context, *http.Client, string, uploadSource) error {
+	return func(ctx context.Context, client *http.Client, address string, open uploadSource) error {
+		body, size, err := open()
+		if err != nil {
+			return err
+		}
 		ctx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
 		// One timer bounds both waits, and expired is the error of the one
@@ -500,46 +572,61 @@ func httpPut(client *http.Client, connect, idle time.Duration) func(context.Cont
 		expired.Store(&errUploadNoConnection)
 		stalled := time.AfterFunc(connect, func() { cancel(*expired.Load()) })
 		defer stalled.Stop()
-		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			// GotConn comes before the transport writes any of the request,
-			// for a new connection once it is set up and for an idle one it
-			// reuses alike. If the timer has fired, its callback may not
-			// have run yet, so the cause changes only once Stop has kept it
-			// from running.
-			GotConn: func(httptrace.GotConnInfo) {
-				if stalled.Stop() {
-					expired.Store(&errUploadStalled)
-					stalled.Reset(idle)
-				}
-			},
-			// The body's end isn't the request's: the transport reads the
-			// end before it has sent the last bytes, which wait for the
-			// blob store.
-			WroteRequest: func(httptrace.WroteRequestInfo) { stalled.Stop() },
-		})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, address, &idleBody{Reader: body, timer: stalled, idle: idle})
+		trace := &uploadTrace{start: time.Now()}
+		hooks := trace.hooks()
+		gotConn := hooks.GotConn
+		// GotConn comes before the transport writes any of the request,
+		// for a new connection once it is set up and for an idle one it
+		// reuses alike. If the timer has fired, its callback may not have
+		// run yet, so the cause changes only once Stop has kept it from
+		// running.
+		hooks.GotConn = func(info httptrace.GotConnInfo) {
+			gotConn(info)
+			if stalled.Stop() {
+				expired.Store(&errUploadStalled)
+				stalled.Reset(idle)
+			}
+		}
+		// The body's end isn't the request's: the transport reads the end
+		// before it has sent the last bytes, which wait for the blob store.
+		hooks.WroteRequest = func(httptrace.WroteRequestInfo) { stalled.Stop() }
+		ctx = httptrace.WithClientTrace(ctx, hooks)
+		sent := &idleBody{Reader: body, timer: stalled, idle: idle}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, address, putBody{sent, body})
 		if err != nil {
+			_ = body.Close()
 			return errors.New("invalid upload address")
 		}
 		req.ContentLength = size
-		resp, err := client.Do(req)
+		failed := func(err error) error {
+			return fmt.Errorf("upload: %w (%s)", err, trace.report(sent.read.Load(), size))
+		}
+		// One round trip: a client follows a redirect with a GET, whose
+		// answer would then stand for the PUT's.
+		resp, err := client.Transport.RoundTrip(req)
 		if err != nil {
 			if cause := context.Cause(ctx); errors.Is(cause, errUploadStalled) || errors.Is(cause, errUploadNoConnection) {
-				return fmt.Errorf("upload: %w", cause)
+				return failed(cause)
 			}
-			var urlErr *url.Error
-			if errors.As(err, &urlErr) {
-				err = urlErr.Err
+			var timeout net.Error
+			if ctx.Err() != nil || sent.failed.Load() || errors.As(err, &timeout) && timeout.Timeout() {
+				return failed(err)
 			}
-			return fmt.Errorf("upload: %w", err)
+			return unanswered{failed(err), trace.connection()}
 		}
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, resp.Body)
 		if resp.StatusCode/100 != 2 {
-			return fmt.Errorf("upload: %s", resp.Status)
+			return failed(errors.New(resp.Status))
 		}
 		return nil
 	}
+}
+
+// putBody is an attempt's request body: the transport closes it.
+type putBody struct {
+	*idleBody
+	io.Closer
 }
 
 // idleBody is an upload's body. A read that returns bytes restarts timer with
@@ -550,12 +637,99 @@ type idleBody struct {
 	io.Reader
 	timer *time.Timer
 	idle  time.Duration
+	// read counts the bytes read; failed is set when a read failed.
+	read   atomic.Int64
+	failed atomic.Bool
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
 	n, err := b.Reader.Read(p)
 	if n > 0 {
+		b.read.Add(int64(n))
 		b.timer.Reset(b.idle)
 	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.failed.Store(true)
+	}
 	return n, err
+}
+
+// uploadTrace records how an upload's request got its connection, for the
+// error of a failed upload.
+type uploadTrace struct {
+	start time.Time
+
+	// The transport dials on its own goroutine.
+	mu sync.Mutex
+	// dialling is the stage of a dial that started and has not succeeded.
+	dialling string
+	conn     httptrace.GotConnInfo
+	// got is when the request had its connection, zero while it has none.
+	got time.Time
+}
+
+func (t *uploadTrace) hooks() *httptrace.ClientTrace {
+	set := func(stage string) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.dialling = stage
+	}
+	done := func(err error) {
+		if err == nil {
+			set("")
+		}
+	}
+	return &httptrace.ClientTrace{
+		DNSStart:          func(httptrace.DNSStartInfo) { set("DNS lookup") },
+		DNSDone:           func(info httptrace.DNSDoneInfo) { done(info.Err) },
+		ConnectStart:      func(string, string) { set("connect") },
+		ConnectDone:       func(_, _ string, err error) { done(err) },
+		TLSHandshakeStart: func() { set("TLS handshake") },
+		TLSHandshakeDone:  func(_ tls.ConnectionState, err error) { done(err) },
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.conn, t.got = info, time.Now()
+		},
+	}
+}
+
+// connection is the kind of connection the request had (UploadConnReused and
+// the others).
+func (t *uploadTrace) connection() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case t.got.IsZero():
+		return UploadConnNone
+	case t.conn.Reused:
+		return UploadConnReused
+	}
+	return UploadConnNew
+}
+
+// report says which connection a failed upload had, how long the upload then
+// took to fail, and how much of the body the transport had read. It names no
+// address.
+func (t *uploadTrace) report(read, size int64) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	after := func(since time.Time) string { return time.Since(since).Round(100 * time.Microsecond).String() }
+	var conn string
+	switch {
+	case !t.got.IsZero():
+		conn = "new connection"
+		if t.conn.Reused {
+			conn = "reused connection"
+		}
+		if t.conn.WasIdle {
+			conn += ", idle " + t.conn.IdleTime.Round(time.Millisecond).String()
+		}
+		conn += "; failed " + after(t.got) + " after getting it"
+	case t.dialling != "":
+		conn = "no connection: " + t.dialling + " failed after " + after(t.start)
+	default:
+		conn = "no connection after " + after(t.start)
+	}
+	return fmt.Sprintf("%s; %d of %d body bytes read", conn, read, size)
 }

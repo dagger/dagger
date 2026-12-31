@@ -81,6 +81,11 @@ type RemoteCacheAdapter struct {
 	// stop event.
 	restoresMu sync.Mutex
 	restores   []remotecache.RestoreReport
+	// resent counts the uploads that only a second send got to the blob
+	// store, by the connection the first one had (UploadKeptByResend), for
+	// the engine's stop event.
+	resentMu sync.Mutex
+	resent   map[string]uint64
 	// uncounted is the cache's count of misses dropped uncounted
 	// (dagql.Cache.TrimmedRemoteMisses), taken as close detaches the bridge
 	// that keeps it.

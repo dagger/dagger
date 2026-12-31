@@ -1593,6 +1593,12 @@ type EngineStopEvent struct {
 	// request for the rest failed, which fails the read
 	// (dagql.PartContentSource.PackReads).
 	PackReads map[string]uint64 `json:"packReads,omitempty"`
+	// UploadsKeptByResend counts, over the engine's life, the uploads to the
+	// remote cache's blob store that only a second send got there, by the
+	// connection the first send had: reused, one the engine had pooled; new;
+	// or no_connection, when its dial or TLS handshake failed. An upload that
+	// failed both times is not counted: its error reaches the service.
+	UploadsKeptByResend map[string]uint64 `json:"uploadsKeptByResend,omitempty"`
 	// UncountedMisses counts the lookup misses the engine dropped before a
 	// restored part could count them as late (EngineRestorePart.Late): a
 	// run with any undercounts its late lookups.

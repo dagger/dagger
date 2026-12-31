@@ -185,7 +185,11 @@ type fakeAdapter struct {
 	fillVolumes func([]protocol.VolumeCopy, VolumeGetter)
 	// volumeSaves are the saves TakeVolumeSave returns, in order.
 	volumeSaves chan *VolumeSave
+	// resent receives each UploadKeptByResend's connection.
+	resent chan string
 }
+
+func (a *fakeAdapter) UploadKeptByResend(connection string) { a.resent <- connection }
 
 type settledCall struct {
 	period   uint64
@@ -203,6 +207,7 @@ func newFakeAdapter() *fakeAdapter {
 		ready:    make(chan []uint64, 8),
 
 		volumeSaves: make(chan *VolumeSave, 8),
+		resent:      make(chan string, 64),
 
 		readyEnded: make(chan struct{}),
 
@@ -540,13 +545,13 @@ func TestExportUpload(t *testing.T) {
 	}
 	s, conn := testSession(t, adapter)
 	var puts sync.Map
-	s.cfg.put = func(_ context.Context, address string, body io.Reader, size int64) error {
+	s.cfg.put = sending(func(_ context.Context, address string, body io.Reader, size int64) error {
 		data, err := io.ReadAll(body)
 		require.NoError(t, err)
 		require.Equal(t, int64(len(data)), size)
 		puts.Store(address, string(data))
 		return nil
-	}
+	})
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
 	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 	require.NotEmpty(t, exported.ExportID)
@@ -584,11 +589,11 @@ func TestUploadRefusesBytesThatDontMatchTheDigest(t *testing.T) {
 	}
 	s, conn := testSession(t, adapter)
 	var received sync.Map
-	s.cfg.put = func(_ context.Context, address string, body io.Reader, _ int64) error {
+	s.cfg.put = sending(func(_ context.Context, address string, body io.Reader, _ int64) error {
 		got, err := io.ReadAll(body)
 		received.Store(address, string(got))
 		return err
-	}
+	})
 	members := []pack.Member{{Digest: good, Size: 4}, {Digest: member, Size: 6}}
 	id, err := pack.ID(members)
 	require.NoError(t, err)
@@ -637,7 +642,7 @@ func TestCutUploadAnswersWithWhatArrived(t *testing.T) {
 	}
 	s, conn := testSession(t, adapter)
 	put, putting := make(chan struct{}), make(chan struct{})
-	s.cfg.put = func(ctx context.Context, address string, body io.Reader, size int64) error {
+	s.cfg.put = sending(func(ctx context.Context, address string, body io.Reader, size int64) error {
 		if address == "put-1" {
 			close(put)
 			return nil
@@ -645,7 +650,7 @@ func TestCutUploadAnswersWithWhatArrived(t *testing.T) {
 		close(putting)
 		<-ctx.Done()
 		return context.Cause(ctx)
-	}
+	})
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
 	exported := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t))
 
@@ -681,11 +686,11 @@ func TestCutUploadAnswersForBlobsWaitingForASlot(t *testing.T) {
 	}
 	s, conn := testSession(t, adapter)
 	putting := make(chan string, 2)
-	s.cfg.put = func(ctx context.Context, address string, body io.Reader, size int64) error {
+	s.cfg.put = sending(func(ctx context.Context, address string, body io.Reader, size int64) error {
 		putting <- address
 		<-ctx.Done()
 		return errPut
-	}
+	})
 	// Every slot but one is taken, as by other exports' PUTs: the first
 	// blob PUTs, and the second waits.
 	for range UploadConcurrency - 1 {
@@ -735,7 +740,7 @@ func TestExportUploadPack(t *testing.T) {
 	}
 	s, conn := testSession(t, adapter)
 	var puts, attempts sync.Map
-	s.cfg.put = func(_ context.Context, address string, body io.Reader, size int64) error {
+	s.cfg.put = sending(func(_ context.Context, address string, body io.Reader, size int64) error {
 		attempts.Store(address, true)
 		got, err := io.ReadAll(body)
 		if err != nil {
@@ -744,7 +749,7 @@ func TestExportUploadPack(t *testing.T) {
 		require.Equal(t, int64(len(got)), size)
 		puts.Store(address, string(got))
 		return nil
-	}
+	})
 	packOf := func(members ...pack.Member) protocol.UploadPack {
 		id, err := pack.ID(members)
 		require.NoError(t, err)
@@ -822,7 +827,7 @@ func TestUploadConcurrencyIsPerEngine(t *testing.T) {
 	// cleanup waits for them.
 	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseAll)
-	s.cfg.put = func(context.Context, string, io.Reader, int64) error {
+	s.cfg.put = sending(func(context.Context, string, io.Reader, int64) error {
 		n := running.Add(1)
 		defer running.Add(-1)
 		for {
@@ -836,7 +841,7 @@ func TestUploadConcurrencyIsPerEngine(t *testing.T) {
 		}
 		<-release
 		return nil
-	}
+	})
 	var exportIDs []string
 	for root := uint64(1); root <= ExportsInFlight; root++ {
 		s.dispatch(request(t, root, protocol.TypeExport, outputsExport(root)))
@@ -960,10 +965,10 @@ func TestUploadLogged(t *testing.T) {
 		urls[dgst] = "put-" + dgst.String()
 	}
 	s, conn, logs, exportID := uploadSession(t, data)
-	s.cfg.put = func(_ context.Context, _ string, body io.Reader, _ int64) error {
+	s.cfg.put = sending(func(_ context.Context, _ string, body io.Reader, _ int64) error {
 		_, err := io.Copy(io.Discard, body)
 		return err
-	}
+	})
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: urls}))
 	require.Len(t, decode[protocol.Uploaded](t, conn.next(t)).Done, len(data))
 	lines := logs.lines(t, "remote cache blob uploaded")
@@ -1008,13 +1013,13 @@ func TestUploadLoggedQueued(t *testing.T) {
 	)
 	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseAll)
-	s.cfg.put = func(context.Context, string, io.Reader, int64) error {
+	s.cfg.put = sending(func(context.Context, string, io.Reader, int64) error {
 		if running.Add(1) == UploadConcurrency {
 			once.Do(func() { close(reached) })
 		}
 		<-release
 		return nil
-	}
+	})
 	dispatched := time.Now()
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: urls}))
 	select {
@@ -1046,7 +1051,7 @@ func TestUploadLoggedQueued(t *testing.T) {
 func TestUploadLoggedFailure(t *testing.T) {
 	dgst := digest.FromString("one")
 	s, conn, logs, exportID := uploadSession(t, blobs{dgst: "one"})
-	s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute)
+	s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute, noLog)
 	address := "https://blobs.example/put?X-Amz-Signature=secret"
 	s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{dgst: address}}))
 	require.Len(t, decode[protocol.Uploaded](t, conn.next(t)).Failed, 1)
@@ -1083,7 +1088,7 @@ func TestExportEndedLogged(t *testing.T) {
 			adapter := newFakeAdapter()
 			adapter.export = exportOf(blobs{d1: "first", d2: "second"})
 			s, conn, logs := loggedSession(t, adapter)
-			s.cfg.put = okPut
+			s.cfg.put = sending(okPut)
 			requested := time.Now()
 			s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12, 13}}))
 			exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
@@ -1157,7 +1162,7 @@ func TestExportEndedLogged(t *testing.T) {
 			return err
 		}
 		s, conn, logs := loggedSession(t, adapter)
-		s.cfg.put = okPut
+		s.cfg.put = sending(okPut)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
 		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{d1: "put-1"}}))
@@ -1177,7 +1182,7 @@ func TestExportEndedLogged(t *testing.T) {
 			return err
 		}
 		s, conn, logs := loggedSession(t, adapter)
-		s.cfg.put = okPut
+		s.cfg.put = sending(okPut)
 		conn.afterWrite = func(env protocol.Envelope) {
 			if env.Type == protocol.TypeUploaded {
 				s.cancel(errors.New("session ended"))
@@ -1195,7 +1200,7 @@ func TestExportEndedLogged(t *testing.T) {
 		adapter := newFakeAdapter()
 		adapter.export = exportOf(blobs{d1: "first"})
 		s, conn, logs := loggedSession(t, adapter)
-		s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute)
+		s.cfg.put = httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute, noLog)
 		s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}}))
 		exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 		s.dispatch(request(t, 8, protocol.TypeUpload, protocol.Upload{ExportID: exportID, URLs: map[digest.Digest]string{d1: "https://blobs.example/put?X-Amz-Signature=secret"}}))
@@ -1948,6 +1953,25 @@ func TestRunReturnsWhenCancelled(t *testing.T) {
 	})
 }
 
+// sending is s.cfg.put for a fake that takes the body.
+func sending(fake func(context.Context, string, io.Reader, int64) error) func(context.Context, string, uploadSource) (string, error) {
+	return func(ctx context.Context, address string, open uploadSource) (string, error) {
+		body, size, err := open()
+		if err != nil {
+			return "", err
+		}
+		defer body.Close()
+		return "", fake(ctx, address, body, size)
+	}
+}
+
+// once is an uploadSource over body, for a PUT with one attempt.
+func once(body io.Reader, size int64) uploadSource {
+	return func() (io.ReadCloser, int64, error) {
+		return io.NopCloser(body), size, nil
+	}
+}
+
 type failingTransport struct{}
 
 func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
@@ -1956,8 +1980,8 @@ func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 
 // An upload's error names the blob's failure, never the signed address.
 func TestHTTPPutHidesTheAddress(t *testing.T) {
-	put := httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute)
-	err := put(t.Context(), "https://blobs.example/put?X-Amz-Signature=secret", bytes.NewReader(nil), 0)
+	put := httpPut(&http.Client{Transport: failingTransport{}}, time.Minute, time.Minute, noLog)
+	_, err := put(t.Context(), "https://blobs.example/put?X-Amz-Signature=secret", once(bytes.NewReader(nil), 0))
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "secret")
 }

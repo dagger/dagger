@@ -85,7 +85,7 @@ func TestUploadsTakeAConnectionEach(t *testing.T) {
 	cfg.RootCAs = roots
 	transport.TLSClientConfig = cfg
 	t.Cleanup(transport.CloseIdleConnections)
-	put := httpPut(client, uploadConnectTimeout, testUploadPatient)
+	put := httpPut(client, uploadConnectTimeout, testUploadPatient, noLog)
 
 	// upload makes k uploads at once, and returns how many connections they
 	// used and the HTTP versions they spoke.

@@ -92,10 +92,10 @@ func TestExportProfiled(t *testing.T) {
 		return consume(ctx, Export{Bundle: testBundle(), Blobs: data})
 	}
 	s, conn := profiledSession(t, adapter)
-	s.cfg.put = func(_ context.Context, _ string, body io.Reader, _ int64) error {
+	s.cfg.put = sending(func(_ context.Context, _ string, body io.Reader, _ int64) error {
 		_, err := io.Copy(io.Discard, body)
 		return err
-	}
+	})
 	s.dispatch(request(t, 7, protocol.TypeExport, protocol.Export{Roots: []uint64{12}, Outputs: []protocol.ExportOutput{{Number: 12}}}))
 	exportID := decode[protocol.Exported[dagql.PersistedRecord]](t, conn.next(t)).ExportID
 	require.NotEmpty(t, exportID)

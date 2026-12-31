@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sync"
@@ -208,17 +209,19 @@ func (s *session) uploadVolumeObjects(ctx context.Context, job *VolumeSave, urls
 // uploadVolumeObject PUTs one object's file, which must be the object's size
 // and have its digest.
 func (s *session) uploadVolumeObject(ctx context.Context, path string, dgst digest.Digest, size int64, address string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() != size {
-		return fmt.Errorf("the file has %d bytes, the copy says %d", info.Size(), size)
-	}
-	return s.cfg.put(ctx, address, newVerifiedBlob(f, dgst, size), size)
+	return s.put(ctx, address, func() (io.ReadCloser, int64, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, 0, err
+		}
+		info, err := f.Stat()
+		if err == nil && info.Size() != size {
+			err = fmt.Errorf("the file has %d bytes, the copy says %d", info.Size(), size)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, 0, err
+		}
+		return blobBody{newVerifiedBlob(f, dgst, size), f}, size, nil
+	})
 }

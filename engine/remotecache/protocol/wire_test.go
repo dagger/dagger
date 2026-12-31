@@ -1032,6 +1032,7 @@ func wireEngineEvents() map[string]any {
 			PartsWithoutSource:   map[string]uint64{"call_run": 1},
 			RecordRerunsNoOffers: 2,
 			PackReads:            map[string]uint64{"resumed": 3},
+			UploadsKeptByResend:  map[string]uint64{"reused": 1},
 			UncountedMisses:      4,
 			FirstUse: telemetryattrs.EngineFirstUse{
 				Prepared: 1, Refused: 2, Total: 3, Longest: 4, LongestRecipe: dgst("recipe").String(),
