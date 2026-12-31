@@ -1,0 +1,61 @@
+"""
+Exercises lists and maps through the engine, beside a module's own types named
+List and Map, a type declared in another's body, and a type extended in another
+file.
+"""
+type TestCollections {
+  type Inner {
+    x: Int!
+    double: Int! { x * 2 }
+  }
+
+  let inner = Inner(1)
+  let nested: [[String!]!]! = [["x"], []]
+  let byName = ["k": ["v", null], "none": []]
+  let own: [List!]! = [List("one"), List("two")]
+
+  bump: TestCollections! {
+    inner = Inner(inner.x + 1)
+    nested[1] = ["y"]
+    byName["added"] = ["w"]
+    self
+  }
+
+  state: String! {
+    JSON.encode({{x: inner.x + Inner(10).x, nested: nested, byName: byName}})
+  }
+
+  # A stored object of the type declared here keeps its methods.
+  heldDouble: Int! { inner.double }
+
+  nestedOut: [[String!]!]! { nested }
+
+  empty: [String!]! { [] }
+
+  joined(xs: [String!]! = ["a", "b"]): String! { xs.join(",") }
+
+  count(xs: [String]): Int! { if (xs == null) { -1 } else { xs.length } }
+
+  lists: [List!]! { own }
+
+  map: Map! { Map("m") }
+
+  # The module's own objects go through the engine and back.
+  names(ls: [List!]!): String! { ls.map { l => l.name }.join(",") }
+
+  roundTrip: String! { names(lists) }
+}
+
+# Not the Inner that TestCollections declares.
+type Inner {
+  x: Int!
+  double: Int! { x * 100 }
+}
+
+type List {
+  name: String!
+}
+
+type Map {
+  name: String!
+}

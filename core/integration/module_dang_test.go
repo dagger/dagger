@@ -432,6 +432,41 @@ func (DangSuite) TestMapFields(_ context.Context, t *testctx.T) {
 	})
 }
 
+// TestCollections covers what the SDK makes of Dang's types: lists and maps,
+// which are types named List and Map as a module's own can be, a type declared
+// in another's body, and a type extended in another file.
+func (DangSuite) TestCollections(ctx context.Context, t *testctx.T) {
+	ctr := dangModule(t, connect(ctx, t), "test-collections")
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"nested and empty lists returned", []string{"--json", "nested-out"}, `[["x"], []]`},
+		{"empty list returned", []string{"--json", "empty"}, `[]`},
+		{"state", []string{"state"}, `{"x": 11, "nested": [["x"], []], "byName": {"k": ["v", null], "none": []}}`},
+		{"state changed across calls", []string{"bump", "bump", "state"}, `{"x": 13, "nested": [["x"], ["y"]], "byName": {"k": ["v", null], "none": [], "added": ["w"]}}`},
+		{"method of a stored object of a nested type", []string{"held-double"}, `2`},
+		{"method of a changed object of a nested type", []string{"bump", "held-double"}, `4`},
+		{"list argument", []string{"--json", "joined", "--xs", "c,d"}, `"c,d"`},
+		{"list argument default", []string{"--json", "joined"}, `"a,b"`},
+		{"nullable list argument left out", []string{"count"}, `-1`},
+		{"the module's own List", []string{"--json", "lists", "name"}, `[{"name": "one"}, {"name": "two"}]`},
+		{"the module's own Map", []string{"--json", "map", "name"}, `"m"`},
+		{"the module's own List as an argument", []string{"--json", "round-trip"}, `"one,two"`},
+		{"method of another file", []string{"--json", "extended"}, `"a,b-x"`},
+		{"argument of another file's method", []string{"--json", "extended", "--suffix", "z"}, `"a,b-z"`},
+		{"another file's method of List", []string{"--json", "lists", "shout"}, `[{"shout": "ONE"}, {"shout": "TWO"}]`},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			out, err := ctr.With(daggerCall(tc.args...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, out)
+		})
+	}
+}
+
 func (DangSuite) TestScalars(_ context.Context, t *testctx.T) {
 	t.Run("timestamp", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)

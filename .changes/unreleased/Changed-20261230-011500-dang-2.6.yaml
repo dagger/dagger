@@ -1,0 +1,22 @@
+kind: Changed
+body: |
+  The embedded Dang is now v2.6. The language version stays 2.5, so these
+  changes reach every module: null passed for a non-null field with a default
+  (`n: Int! = 3`) now takes the default; a method can no longer be assigned
+  over (declare a block field instead); `assert` takes a `Boolean!`; a bare
+  type-variable parameter (`x: a`) is required; interpolating a function is an
+  error; and list types are inferred more precisely. It adds generic types,
+  typed effects (`emit` and `handle`), several named blocks per call, indexed
+  assignment (`xs[0] = y`), and list methods such as `compact`, `min` and
+  `max`. What the engine's API can't express stays inside a module: a top-level
+  type can't be generic (declare it in another type's body), and a public
+  function can't take a named block besides its last. A callback given to a
+  block field can't be stored between calls, which is an error. A field's
+  default function can, unless a field it reads has changed since the object was
+  made: that is an error too, for block fields and any other
+  (`let hook = if (loud) { &a } else { &b }`), where before the default was
+  silently evaluated again. The upgrade guide is at https://danglang.org/v2.6.
+time: 2026-12-30T01:15:00Z
+custom:
+  Author: vito
+  PR: ""

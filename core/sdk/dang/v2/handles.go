@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"sync"
 	"weak"
 
@@ -259,20 +260,70 @@ func jsonForm(val any) (any, error) {
 
 // encodeDangResult is what a function's result val marshals to as JSON: as val
 // marshals itself, except that an object still equal to an engine object is
-// that object's ID, and that an engine value's ID is asked for with the call's
-// context.
-func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
+// that object's ID, that an engine value's ID is asked for with the call's
+// context, and that a function which would be lost is refused. env is the
+// module's scope.
+func encodeDangResult(ctx context.Context, env dang.ValueScope, val dang.Value) (any, error) {
+	return dangResultEncoder{env: env}.encode(ctx, val)
+}
+
+// dangResultEncoder is one run of encodeDangResult.
+type dangResultEncoder struct {
+	env dang.ValueScope
+	// within are the objects around the value being encoded, outermost first.
+	// A type's statics can hold themselves (`self { let all = [self] }`), and
+	// every way back to a value goes through an object. Following one would
+	// never end, which kills the engine.
+	within []*dang.Object
+	// enclosing is the nearest of them whose type declares types in its body,
+	// as rebuilding the value will find it.
+	enclosing *enclosingObject
+}
+
+func (e dangResultEncoder) encode(ctx context.Context, val dang.Value) (any, error) {
 	switch v := val.(type) {
 	case *dang.Object:
 		if id, ok := dangHandleID(v); ok {
 			return id, nil
 		}
+		if slices.Contains(e.within, v) {
+			return nil, fmt.Errorf("%s contains itself, which the engine cannot store", v.Mod)
+		}
+		constructor, enclosing, err := constructorIn(ctx, e.env, e.enclosing, v.Mod)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkOwner(ctx, v, constructor, enclosing); err != nil {
+			return nil, err
+		}
+		var types []dang.Node
+		if constructor != nil {
+			types, _ = splitTypeDeclarations(constructor.ObjectBodyForms)
+		}
+		writes := writesTo(v)
+		if err := checkTypesUnchanged(types, writes); err != nil {
+			return nil, err
+		}
+		inner := e
+		inner.within = append(slices.Clip(e.within), v)
+		inner.enclosing = enclosing
+		if len(types) > 0 {
+			inner.enclosing = &enclosingObject{obj: v, types: types, outer: enclosing}
+		}
 		fields := map[string]any{}
 		for _, kv := range v.Bindings(dang.PrivateVisibility) {
-			if _, isFn := kv.Value.(dang.FunctionValue); isFn {
+			// Evaluating the class body declares the types in it again, and
+			// binds the object's methods. Neither is data.
+			if declaresName(types, kv.Key) {
 				continue
 			}
-			encoded, err := encodeDangResult(ctx, kv.Value)
+			if fn, isFn := kv.Value.(dang.Callable); isFn {
+				if err := checkRebuilt(v, writes, constructor, kv.Key, fn); err != nil {
+					return nil, fmt.Errorf("field %q: %w", kv.Key, err)
+				}
+				continue
+			}
+			encoded, err := inner.encode(ctx, kv.Value)
 			if err != nil {
 				return nil, fmt.Errorf("field %q: %w", kv.Key, err)
 			}
@@ -282,7 +333,7 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 	case dang.ListValue:
 		items := make([]any, len(v.Elements))
 		for i, item := range v.Elements {
-			encoded, err := encodeDangResult(ctx, item)
+			encoded, err := e.encode(ctx, item)
 			if err != nil {
 				return nil, fmt.Errorf("item %d: %w", i, err)
 			}
@@ -292,7 +343,7 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 	case dang.MapValue:
 		entries := orderedResult{keys: v.Keys, values: make(map[string]any, len(v.Keys))}
 		for _, key := range v.Keys {
-			encoded, err := encodeDangResult(ctx, v.Entries[key])
+			encoded, err := e.encode(ctx, v.Entries[key])
 			if err != nil {
 				return nil, fmt.Errorf("entry %q: %w", key, err)
 			}
@@ -301,9 +352,76 @@ func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
 		return entries, nil
 	case dang.GraphQLValue:
 		return v.ID(ctx)
+	case dang.Callable:
+		// Dang refuses to marshal one too, but its error doesn't name it.
+		return nil, functionNotStored(v)
 	default:
 		return v, nil
 	}
+}
+
+func functionNotStored(fn dang.Callable) error {
+	return fmt.Errorf("%s is a function, which the engine cannot store", fn)
+}
+
+// checkRebuilt reports an error unless fn, which obj's field or method name
+// holds, is what rebuilding obj from its stored fields makes again: a method,
+// or a field's default. Any other function would be lost without a word.
+func checkRebuilt(obj *dang.Object, writes objectWrites, constructor *dang.ConstructorFunction, name string, fn dang.Callable) error {
+	var decl *dang.FieldDecl
+	if constructor != nil {
+		for _, form := range constructor.ObjectBodyForms {
+			if field, ok := form.(*dang.FieldDecl); ok && field.Name.Name == name {
+				decl = field
+			}
+		}
+	}
+	if decl == nil {
+		// Not a field, as far as can be told: a record has no methods, and a
+		// block field is known without its declaration.
+		typ, ok := obj.Mod.(*dang.Type)
+		if !ok || typ.Named == "" || typ.IsBlockField(name) {
+			return functionNotStored(fn)
+		}
+		switch fn.(type) {
+		case dang.FunctionValue, *dang.ConstructorFunction:
+			return nil
+		}
+		return functionNotStored(fn)
+	}
+
+	if isMethod(decl) {
+		return nil
+	}
+	if _, written := writes.written(name); decl.Value == nil || written {
+		return functionNotStored(fn)
+	}
+	// It is the default, unless a caller of the constructor can give another.
+	switch {
+	case constructor.NewBody != nil:
+	case !decl.BlockField:
+		if slices.Contains(constructor.Parameters, decl) {
+			return functionNotStored(fn)
+		}
+	default:
+		block, _ := uncoerced(decl.Value).(*dang.BlockArg)
+		given, ok := fn.(dang.FunctionValue)
+		if !ok || block == nil || given.FnType != block.Inferred {
+			return functionNotStored(fn)
+		}
+		// Another object's default block reads that object's fields.
+		if self, _ := given.Closure.Self(); self != dang.Value(writes.root) {
+			return functionNotStored(fn)
+		}
+	}
+	// A default is chosen by the fields the object was made with, and keeps
+	// reading those, where a rebuilt one would go by what they are now.
+	for _, read := range freeNames(decl.Value) {
+		if writes.changed(read) {
+			return fmt.Errorf("its default reads %q, which has changed since the object was made, so the engine cannot store it", read)
+		}
+	}
+	return nil
 }
 
 // orderedResult is a JSON object whose keys keep their order, as a Dang map's

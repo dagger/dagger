@@ -1,0 +1,6 @@
+kind: Fixed
+body: Calling a function of a Dang module whose type declares another type in its body no longer ends the engine, and every session on it, with a stack overflow, and an object of the inner type keeps its methods between calls. Storing the outer object is an error once a field that the inner type reads has changed, as the inner type reads what the field was
+time: 2026-12-30T01:16:00Z
+custom:
+  Author: vito
+  PR: ""

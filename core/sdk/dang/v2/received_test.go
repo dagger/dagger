@@ -82,7 +82,7 @@ func TestConvertRebuildsSharedObjectOnce(t *testing.T) {
 	entryType.Add("module", hm.NewScheme(nil, hm.NonNullType{Type: moduleType}))
 	collType := dang.NewType("Coll", dang.ObjectKind)
 	collType.Add("module", hm.NewScheme(nil, hm.NonNullType{Type: moduleType}))
-	collType.Add("entries", hm.NewScheme(nil, hm.NonNullType{Type: dang.ListType{Type: hm.NonNullType{Type: entryType}}}))
+	collType.Add("entries", hm.NewScheme(nil, hm.NonNullType{Type: dang.ListOf(hm.NonNullType{Type: entryType})}))
 
 	val, err := decodeReceivedJSON([]byte(receivedCollectionJSON))
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestConvertSharedObjectsWithHandlesCompareEqual(t *testing.T) {
 	val, err := decodeReceivedJSON(data)
 	require.NoError(t, err)
 	conv := dangConverter{env: env, objects: map[receivedObjectKey]dang.Value{}}
-	list, err := conv.convert(t.Context(), val, hm.NonNullType{Type: dang.ListType{Type: hm.NonNullType{Type: childType}}})
+	list, err := conv.convert(t.Context(), val, hm.NonNullType{Type: dang.ListOf(hm.NonNullType{Type: childType})})
 	require.NoError(t, err)
 
 	children := list.(dang.ListValue).Elements
@@ -162,7 +162,7 @@ func TestConvertSharedDecodedValuePerCall(t *testing.T) {
 	dirType := dang.NewType("Directory", dang.ObjectKind)
 	childType := dang.NewType("Child", dang.ObjectKind)
 	childType.Add("dir", hm.NewScheme(nil, hm.NonNullType{Type: dirType}))
-	listType := hm.NonNullType{Type: dang.ListType{Type: hm.NonNullType{Type: childType}}}
+	listType := hm.NonNullType{Type: dang.ListOf(hm.NonNullType{Type: childType})}
 
 	handle, err := call.NewEngineResultID(7, call.NewType(&ast.Type{NamedType: "Directory", NonNull: true})).Encode()
 	require.NoError(t, err)

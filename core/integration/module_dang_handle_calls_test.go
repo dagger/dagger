@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"time"
 
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
@@ -82,6 +83,81 @@ type View {
     let got = me.yielded { minted => "got " + minted }
     if (got.hasPrefix("got ") == false) { raise "the block was not given: " + got }
     if (got == me.yielded { minted => "got " + minted }) { raise "a call with a block went through the engine" }
+    null
+  }
+
+  announced: String! emits Announced! {
+    let minted = UUID.v7
+    emit Announced(minted)
+    minted
+  }
+
+  # What a function emits reaches the caller's handler: it runs in place.
+  handlerCalls: Void {
+    let me = self
+    let heard: [String!]! = []
+    let got = me.announced handle {
+      a: Announced! => heard += [a.text]
+    }
+    if (heard != [got]) { raise "the handler heard " + heard.join(",") }
+    null
+  }
+
+  plainFrame: Frame! { Frame("x") }
+
+  customFrame: Frame! { Frame("x") { text => "<" + text + ">" } }
+
+  # The engine can't store a callback, so what returns one runs in place.
+  callbackCalls: Void {
+    let me = self
+    if (me.plainFrame.show != "x") { raise "wrong default: " + me.plainFrame.show }
+    if (me.customFrame.show != "<x>") { raise "the callback was lost: " + me.customFrame.show }
+    null
+  }
+
+  hooked: Hooked! { Hooked("h") }
+
+  hold: Hold! { Hold }
+
+  nest: Nest! { Nest(n: 2) }
+
+  pick: Pick! { Pick }
+
+  outer: Outer! { Outer }
+
+  grow: Grow! { Grow }
+
+  # Each result is stored apart from the other calls'.
+  reports: Reports! {
+    let files = directory.withNewFile("f", "hello")
+    Reports(Report("a", files), Report("b", files), Report("c", directory.withNewFile("f", "bye")))
+  }
+
+  # What an object holds that the engine would lose or change is as it is when
+  # nothing goes through the engine.
+  heldCalls: Void {
+    let me = self
+    let same(what: String!, onHandle: String!, direct: String!, want: String!): Void {
+      if (direct != want) { raise what + " called directly: " + direct }
+      if (onHandle != want) { raise what + " called on a handle: " + onHandle }
+      null
+    }
+    same("a function written", me.hooked.asking.show, Hooked("h").asking.show, "h?")
+    same("a nested type's callback", toString(me.hold.total), toString(Hold.total), "1003")
+    same("a nested type reading a changed field", toString(me.nest.withN(n: 5).got), toString(Nest(n: 2).withN(n: 5).got), "6")
+    same("a default reading a changed field", me.pick.withLoud.show, Pick.withLoud.show, "x?")
+    let outer = me.outer
+    if (outer.mint != outer.mint) { raise "a call returning a type with a self-contained nested type ran in place" }
+    if (outer.got != 6) { raise "wrong nested object: " + toString(outer.got) }
+    null
+  }
+
+  growCalls: Void {
+    let me = self
+    let grow = me.grow
+    if (grow.mint != grow.mint) { raise "a call returning a type with a growing generic ran in place" }
+    if (grow.got != 1) { raise "called on a handle: " + toString(grow.got) }
+    if (Grow.got != 1) { raise "called directly: " + toString(Grow.got) }
     null
   }
 
@@ -197,6 +273,127 @@ type Thing implements Named {
   mint: String! { UUID.v7 }
 }
 
+type Announced {
+  text: String!
+}
+
+type Frame {
+  text: String!
+  &render(text: String!): String! = { text => text }
+
+  show: String! { render(text) }
+}
+
+let shout(s: String!): String! { s + "!" }
+
+let ask(s: String!): String! { s + "?" }
+
+type Hooked {
+  text: String!
+  let hook = &shout
+
+  asking: Hooked! { hook = &ask; self }
+  show: String! { hook(text) }
+}
+
+type Hold {
+  type Adder {
+    &add(x: Int!): Int! = { x => x }
+    f: Int! { add(3) }
+  }
+
+  let held = Adder { x => x + 1000 }
+
+  total: Int! { held.f }
+}
+
+type Nest {
+  n: Int!
+  label: String! = ""
+
+  type Inner {
+    x: Int!
+    scaled: Int! { x * n }
+  }
+
+  let held = Inner(3)
+
+  withN(n: Int!): Nest! { self.n = n; self }
+  withLabel(label: String!): Nest! { self.label = label; self }
+  got: Int! { held.scaled }
+}
+
+# Its nested type reads none of its fields.
+type Outer {
+  n: Int! = 5
+
+  type Inner {
+    x: Int!
+    n: Int! = 2
+    scaled: Int! { x * n }
+  }
+
+  let held = Inner(3)
+
+  mint: String! { UUID.v7 }
+  got: Int! { held.scaled }
+}
+
+# Its nested type has no end of instances.
+type Grow {
+  type Tree[a] {
+    value: a
+    more: Tree[[a]] = null
+    depth: Int! { if (more == null) { 1 } else { 1 + more.depth } }
+  }
+
+  let held = Tree(3)
+
+  mint: String! { UUID.v7 }
+  got: Int! { held.depth }
+}
+
+# Its sections read its files.
+type Report {
+  title: String!
+  let files: Directory!
+
+  type Section {
+    title: String!
+    text: String! { title + " " + files.file("f").contents }
+  }
+
+  let sections = [Section(title)]
+
+  merge(other: Report!): Report! { sections += other.sections; self }
+  got: String! { sections.map { section => section.text }.join(",") }
+}
+
+type Reports {
+  let a: Report!
+  let b: Report!
+  let c: Report!
+
+  got: String! { a.merge(b).got }
+  gotOther: String! { a.merge(c).got }
+  merged: Report! { a.merge(b) }
+  mergedOther: Report! { a.merge(c) }
+  mergedAtOnce: Report! {
+    let files = directory.withNewFile("f", "hello")
+    Report("a", files).merge(Report("b", files))
+  }
+}
+
+type Pick {
+  let loud = false
+  let label = ""
+  let hook = if (loud) { &shout } else { &ask }
+
+  withLoud: Pick! { loud = true; self }
+  withLabel: Pick! { label = "y"; self }
+  show: String! { hook("x") }
+}
+
 type Boxed {
   let thing: Named!
 
@@ -266,12 +463,49 @@ func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := artifactViewWorkspace(t, c, handleCallsSource)
 
-	out, err := base.With(daggerQuery(`{ selfCalls handleCalls blockCalls returned plainValues answers encodes failingCheck }`)).Stdout(ctx)
+	out, err := base.With(daggerQuery(`{ selfCalls handleCalls blockCalls handlerCalls callbackCalls heldCalls returned plainValues answers encodes failingCheck }`)).Stdout(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "bad check")
 
 	out, err = base.With(daggerQuery(`{ keeper { stored } }`)).Stdout(ctx)
 	require.NoError(t, err, out)
+
+	// A default callback is made again for each call. One the engine would
+	// lose is an error.
+	out, err = base.With(daggerQuery(`{ plainFrame { show } }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{"plainFrame":{"show":"x"}}`, out)
+	_, err = base.With(daggerQuery(`{ customFrame { show } }`)).Stdout(ctx)
+	requireErrOut(t, err, "is a function, which the engine cannot store")
+
+	// Each stored between calls: as it was, or refused.
+	out, err = base.With(daggerQuery(`{
+	  hooked { show }
+	  nest { got withLabel(label: "y") { got } }
+	  pick { show withLabel { show } }
+	  reports { got gotOther mergedAtOnce { got } }
+	}`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{
+	  "hooked": {"show": "h!"},
+	  "nest": {"got": 6, "withLabel": {"got": 6}},
+	  "pick": {"show": "x?", "withLabel": {"show": "x?"}},
+	  "reports": {"got": "a hello,b hello", "gotOther": "a hello,c bye", "mergedAtOnce": {"got": "a hello,b hello"}}
+	}`, out)
+	for query, refused := range map[string]string{
+		`{ hooked { asking { show } } }`:   `is a function, which the engine cannot store`,
+		`{ hold { total } }`:               `is a function, which the engine cannot store`,
+		`{ nest { withN(n: 5) { got } } }`: `reads "n", which has changed since the object was made, so the engine cannot store it`,
+		`{ pick { withLoud { show } } }`:   `reads "loud", which has changed since the object was made, so the engine cannot store it`,
+		// Reports stored apart may hold the same directory, which isn't
+		// known without asking the engine.
+		`{ reports { merged { got } } }`:      `it belongs to another Report, whose "files" its methods read, so the engine cannot store it here`,
+		`{ reports { mergedOther { got } } }`: `it belongs to another Report, whose "files" its methods read, so the engine cannot store it here`,
+	} {
+		out, err := base.With(daggerQuery(query)).Stdout(ctx)
+		require.Error(t, err, "%s: %s", query, out)
+		requireErrOut(t, err, refused)
+	}
 
 	// An object the module built, holding engine values not run yet.
 	out, err = base.With(daggerQuery(`{ wrap { files { entries } inner } }`)).Stdout(ctx)
@@ -290,6 +524,22 @@ func (DangSuite) TestModuleObjectCalls(ctx context.Context, t *testctx.T) {
 	out, err = base.
 		WithNewFile("view/dagger-module.toml", "name = \"view\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
 		With(daggerQuery(`{ generatorCalls }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+}
+
+// Whether a call goes through the engine is settled in the end for a type with
+// no end of instances. It once wasn't, so this has a time to finish in.
+func (DangSuite) TestModuleObjectCallsGrowingGeneric(ctx context.Context, t *testctx.T) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, handleCallsSource)
+
+	out, err := base.With(daggerQuery(`{ grow { got } }`)).Stdout(ctx)
+	require.NoError(t, err, out)
+	require.JSONEq(t, `{"grow":{"got":1}}`, out)
+
+	out, err = base.With(daggerQuery(`{ growCalls }`)).Stdout(ctx)
 	require.NoError(t, err, out)
 }
 

@@ -67,6 +67,54 @@ modules only declare them (`dang.DeclareDir`).
 - `v2/` (package `dangv2`) — the implementation, importing
   `github.com/vito/dang/v2`.
 
+## What the engine can't hold
+
+A module's top-level types and their public functions are its API, which has no
+generics and gives a function no callbacks. So a module with a generic
+top-level type, or a public function that takes a named block besides its last
+one, does not load. A generic type declared in another type's body is not part
+of the API, and works.
+
+Between calls the engine keeps an object as its fields' values, from which the
+SDK rebuilds it (`dangConverter.convertObject`), evaluating its type's body
+again. What would not come back as it was is an error when the object is encoded
+(`encodeDangResult`):
+
+- A function held in a field, unless it is the field's default (`checkRebuilt`).
+- A field's default function, even one never written, once a field it reads has
+  changed. A default reads the fields its object was made with, so in
+  `let hook = if (loud) { &shout } else { &ask }`, writing `loud` later doesn't
+  change `hook`, where evaluating the default again would.
+- An object whose type declares a type that reads a field which has changed
+  since, for the same reason (`checkTypesUnchanged`). It is refused whether or
+  not it holds an object of that type, since its methods can make one.
+- An object of a type declared in another type's body, moved to another object
+  of the latter, if its methods read a field that isn't certain to be the same
+  in the two (`checkOwner`). It is rebuilt as part of the object it is in.
+
+  Data, such as a string or a list of numbers, is compared. An object, a
+  `Directory` say, counts as the same only if both hold the very same value,
+  passed on from one variable (`sameValue`). Values rebuilt from two stored
+  objects don't, even if their IDs match. So where `merge` moves such objects
+  over, `Report(src).merge(Report(src))` can be stored, but storing `a.merge(b)`
+  can fail for the same two reports once they have been stored themselves. What
+  it answers within the function is right either way.
+
+A field is written by an explicit `new()` too, so what `new()` sets has changed
+from its default. Writing the value a field already has is no change. To be
+stored, such a function or type has to be given what it needs instead of reading
+the field: as an argument, a field of its own, or in a method.
+
+An object of a type declared in another type's body that is held by an unrelated
+type is rebuilt with its fields alone, and calling its methods is an error.
+
+A call whose answer may not survive the engine runs in place instead
+(`dangDispatcher`): one that takes a block, emits effects, or returns a type
+that `survivesEngine` can't vouch for. A generic type can use a larger instance
+of itself (`more: Tree[[a]]`), so anything that walks types, rather than a
+value, has to look at a generic type's fields as declared and never instantiate
+them in turn: it would not end, and nothing stops it but the engine's exit.
+
 ## A new Dang language version
 
 Bump `github.com/vito/dang/v2`. Dang reads source whose version nothing
@@ -91,7 +139,14 @@ may now be unreachable (an error), and a string holding `${` displays with the
 shape satisfies it, a module can `raise` a `Dagger.Error!`: the function then
 fails with that Error, values and all, as with `FunctionCall.returnError`, and
 a rescued GraphQL error raised again as it was keeps its extensions (see
-`v2/errors.go`).
+`v2/errors.go`). From vito/dang v2.6.0, which is still language version 2.5,
+null passed for a field such as `n: Int! = 3` takes the default, methods can no
+longer be assigned over, and `assert` takes a `Boolean!`.
+
+In Go, a list or map is a `*dang.Type` from v2.6.0 on, as an object type is, and
+a module can declare types of its own named `List` and `Map`. Ask
+`dang.ListElem` and `dang.MapElem` before a `case *dang.Type`, and never go by
+the name.
 
 The Dang tools (`DangEval`, `DangCheck`) parse a snippet in the workspace
 scope as `dang.CurrentVersion`, so their language moves with every bump; a

@@ -1,0 +1,6 @@
+kind: Fixed
+body: A Dang function whose result holds a value that contains itself, as a type's statics do with `self { let all = [self] }`, now fails with an error instead of ending the engine with a stack overflow
+time: 2026-12-30T03:00:00Z
+custom:
+  Author: vito
+  PR: ""

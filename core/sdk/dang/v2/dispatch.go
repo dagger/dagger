@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/vito/dang/v2/pkg/dang"
 	"github.com/vito/dang/v2/pkg/hm"
@@ -19,21 +20,26 @@ import (
 // A module's code calls a public function of a handle through the engine, as
 // any other caller does: cached by the function's @cache policy, traced, and
 // answered as the API answers. Calls through `self` or by bare name (which Dang
-// never asks about), calls of private functions, and calls on or with a value
-// the engine can't name run in place.
+// never asks about), calls of private functions, calls on or with a value the
+// engine can't name, and calls that take a block or emit effects, which only
+// Dang can hand to the caller, run in place.
 
 type dangDispatcher struct {
 	conv dangConverter
+	// bodies finds the bodies of the module's types, once a call needs them.
+	bodies func() map[*dang.Type]dangTypeBody
 }
 
 // newDangDispatch dispatches the calls of the functions of conv's module.
-func newDangDispatch(conv dangConverter) dang.MethodDispatch {
-	return (&dangDispatcher{conv: conv}).dispatch
+func newDangDispatch(ctx context.Context, conv dangConverter) dang.MethodDispatch {
+	return (&dangDispatcher{conv: conv, bodies: sync.OnceValue(func() map[*dang.Type]dangTypeBody {
+		return collectDangTypeBodies(ctx, conv.env, conv.local)
+	})}).dispatch
 }
 
 func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dang.FunctionValue) (dang.Callable, bool) {
 	typ, ok := receiver.Mod.(*dang.Type)
-	if !ok || !d.conv.local.contains(typ) || method.BlockParamName != "" {
+	if !ok || !d.conv.local.contains(typ) || method.BlockParamName != "" || len(method.FnType.Emits()) > 0 {
 		return nil, false
 	}
 	def, ok := d.conv.defs[typ.Named]
@@ -45,7 +51,7 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 		return nil, false
 	}
 	id, ok := dangHandleID(receiver)
-	if !ok || !d.survivesEngine(method.FnType.Ret(false), map[*dang.Type]bool{}) {
+	if !ok || !d.survivesEngine(method.FnType.Ret(false)) {
 		return nil, false
 	}
 	return &dangEngineCall{
@@ -58,34 +64,172 @@ func (d *dangDispatcher) dispatch(receiver *dang.Object, name string, method dan
 }
 
 // survivesEngine reports whether what a function returning a t returns comes
-// back from the engine as it was. An object the module built, in a slot of an
-// interface or union type, does not: the engine has only its fields, which say
-// nothing of its type. Such a function runs in place.
-func (d *dangDispatcher) survivesEngine(t hm.Type, seen map[*dang.Type]bool) bool {
+// back from the engine as it was, as can be told from the type. A function
+// whose result may not runs in place. The engine has only an object's fields,
+// so these may not:
+//
+//   - an object the module built in a slot of an interface or union type: the
+//     fields say nothing of its type
+//   - one with a field that holds a function, which can't be stored
+//   - one whose type declares a type that reads its fields: it can't be stored
+//     once such a field has changed
+//   - one of a type declared in another's body, outside an object of the other
+//
+// A generic type can use a larger instance of itself (`more: Tree[[a]]`), which
+// has a larger one still, without end. So its fields are looked at as they are
+// declared, never as an instance has them, and what its parameters are given is
+// looked at apart, wherever a field holds the parameter. That ends: every type
+// looked at is part of t or of a field's declared type, and each is looked at
+// once for each type it is found within.
+func (d *dangDispatcher) survivesEngine(t hm.Type) bool {
+	return (&survival{
+		bodies:    d.bodies,
+		seen:      map[survivor]bool{},
+		instances: map[*dang.Type]bool{},
+		declared:  map[*dang.Type]bool{},
+		given:     map[hm.TypeVariable][]hm.Type{},
+		heldIn:    map[hm.TypeVariable][]*dang.Type{},
+	}).check(t, nil)
+}
+
+// survival is one run of survivesEngine.
+type survival struct {
+	bodies func() map[*dang.Type]dangTypeBody
+	// seen are the object types looked at, instances the generic ones whose
+	// arguments were, and declared the types whose declared fields were.
+	seen                map[survivor]bool
+	instances, declared map[*dang.Type]bool
+	// given are the arguments seen for a generic type's parameter, and heldIn
+	// the types with a field that holds the parameter. Each argument is
+	// checked in each of the types, whichever is found first.
+	given  map[hm.TypeVariable][]hm.Type
+	heldIn map[hm.TypeVariable][]*dang.Type
+}
+
+// survivor is an object type, and the type it was found within.
+type survivor struct {
+	typ, around *dang.Type
+}
+
+// check reports whether a value of type t survives. around is the type whose
+// field, or whose field's elements, are of type t.
+func (s *survival) check(t hm.Type, around *dang.Type) bool {
+	// A list or map is a *dang.Type too, so what it holds is asked for first.
+	if elem, ok := dang.ListElem(t); ok {
+		return s.check(elem, around)
+	}
+	if elem, ok := dang.MapElem(t); ok {
+		return s.check(elem, around)
+	}
+	if holdsFunction(t) {
+		return false
+	}
 	switch t := t.(type) {
 	case hm.NonNullType:
-		return d.survivesEngine(t.Type, seen)
-	case dang.ListType:
-		return d.survivesEngine(t.Type, seen)
-	case dang.MapType:
-		return d.survivesEngine(t.Type, seen)
+		return s.check(t.Type, around)
+	case hm.NullableTypeVariable:
+		return s.checkVariable(t.TypeVariable, around)
+	case hm.TypeVariable:
+		return s.checkVariable(t, around)
 	case *dang.Type:
-		if t.Kind == dang.InterfaceKind || t.Kind == dang.UnionKind {
+		switch t.Kind {
+		case dang.InterfaceKind, dang.UnionKind:
 			return false
+		case dang.ObjectKind:
+			return s.checkObject(t, around)
 		}
-		// An object the module can build: one of its types, or a record.
-		if seen[t] || (t.Named != "" && !d.conv.local.contains(t)) || t.Kind != dang.ObjectKind {
-			return true
-		}
-		seen[t] = true
-		for _, scheme := range t.Bindings(dang.PrivateVisibility) {
-			field, mono := scheme.Type()
-			if _, isFn := field.(*hm.FunctionType); isFn || !mono {
-				continue
-			}
-			if !d.survivesEngine(field, seen) {
+	}
+	return true
+}
+
+func (s *survival) checkObject(typ, around *dang.Type) bool {
+	if s.seen[survivor{typ, around}] {
+		return true
+	}
+	s.seen[survivor{typ, around}] = true
+	if typ.Named == "" {
+		// A record.
+		for _, scheme := range typ.Bindings(dang.PrivateVisibility) {
+			if field, _ := scheme.Type(); !s.check(field, around) {
 				return false
 			}
+		}
+		return true
+	}
+
+	bodies := s.bodies()
+	origin := typ.Origin()
+	body, own := bodies[origin]
+	if !own {
+		return true
+	}
+	if body.readsFields {
+		return false
+	}
+	if body.in != nil {
+		for around != nil && around != body.in {
+			around = bodies[around].in
+		}
+		if around == nil {
+			return false
+		}
+	}
+	if !s.checkArguments(typ) {
+		return false
+	}
+	if s.declared[origin] {
+		return true
+	}
+	s.declared[origin] = true
+	for _, form := range body.forms {
+		decl, ok := form.(*dang.FieldDecl)
+		if !ok || isMethod(decl) {
+			continue
+		}
+		scheme, found := origin.SchemeOf(decl.Name.Name)
+		if !found {
+			continue
+		}
+		if field, _ := scheme.Type(); decl.BlockField || !s.check(field, origin) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkArguments checks what the instance typ of a generic type gives its
+// parameters, in the types known to hold them.
+func (s *survival) checkArguments(typ *dang.Type) bool {
+	if s.instances[typ] {
+		return true
+	}
+	s.instances[typ] = true
+	params := typ.TypeParams()
+	for i, arg := range typ.TypeArgs() {
+		s.given[params[i]] = append(s.given[params[i]], arg)
+		for _, around := range s.heldIn[params[i]] {
+			if !s.check(arg, around) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// checkVariable checks what is known to be given for the type variable tv,
+// which a field of around holds.
+func (s *survival) checkVariable(tv hm.TypeVariable, around *dang.Type) bool {
+	// One left to inference may have been settled since.
+	if settled := hm.ResolveWeak(tv); settled != hm.Type(tv) {
+		return s.check(settled, around)
+	}
+	if slices.Contains(s.heldIn[tv], around) {
+		return true
+	}
+	s.heldIn[tv] = append(s.heldIn[tv], around)
+	for _, arg := range s.given[tv] {
+		if !s.check(arg, around) {
+			return false
 		}
 	}
 	return true
@@ -320,14 +464,14 @@ func (d *dangDispatcher) result(ctx context.Context, def *core.TypeDef, t hm.Typ
 	switch def.Kind {
 	case core.TypeDefKindList:
 		items, ok := raw.([]any)
-		listType, isList := t.(dang.ListType)
+		elemType, isList := dang.ListElem(t)
 		if !ok || !isList || !def.AsList.Valid {
 			return nil, fmt.Errorf("expected a list of %s, got %T", t, raw)
 		}
-		list := dang.ListValue{ElemType: listType.Type, Elements: make([]dang.Value, len(items))}
+		list := dang.ListValue{ElemType: elemType, Elements: make([]dang.Value, len(items))}
 		elem := def.AsList.Value.Self().ElementTypeDef.Self()
 		for i, item := range items {
-			val, err := d.result(ctx, elem, listType.Type, item)
+			val, err := d.result(ctx, elem, elemType, item)
 			if err != nil {
 				return nil, fmt.Errorf("item %d: %w", i, err)
 			}

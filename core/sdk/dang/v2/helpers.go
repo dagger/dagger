@@ -106,7 +106,7 @@ func (r *runtime) eval(
 			slog.Debug("failed to flush telemetry after Dang eval", "error", flushErr)
 		}
 
-		encoded, err := encodeDangResult(ctx, result)
+		encoded, err := encodeDangResult(ctx, env, result)
 		if err != nil {
 			return nil, fmt.Errorf("encode result: %w", err)
 		}
@@ -773,7 +773,7 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 	// engine objects go through the engine.
 	calling := ctx
 	if module.result.Self() != nil {
-		calling = dang.ContextWithMethodDispatch(ctx, newDangDispatch(conv))
+		calling = dang.ContextWithMethodDispatch(ctx, newDangDispatch(ctx, conv))
 	}
 
 	var fnType *hm.FunctionType
@@ -832,12 +832,6 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 
 	bodyEnv := dang.CreateOverlayValueScope(selfEnv, parentClosure)
 	bodyEnv.EnterSelf(selfEnv)
-	if parentID == "" {
-		_, err = dang.EvaluateFormsWithPhases(ctx, parentConstructor.ObjectBodyForms, bodyEnv)
-		if err != nil {
-			return nil, fmt.Errorf("evaluating class body for %s: %w", parentConstructor.ObjectName, err)
-		}
-	}
 
 	// The function the engine asked for is entered here: selecting it is not a
 	// call the module makes, which would go back to the engine.
@@ -868,33 +862,15 @@ func (c dangConverter) receiver(ctx context.Context, constructor *dang.Construct
 		return obj, obj.Derive(true).(*dang.Object), nil
 	}
 
-	parentModType := constructor.ObjectType
-	parentModEnv := dang.NewObject(parentModType)
-
-	for name, value := range state {
-		if name == "__daggerCollectionBase" {
-			base, ok := value.(string)
-			if !ok {
-				return nil, nil, fmt.Errorf("invalid collection base %T", value)
-			}
-			parentModEnv.Bind(name, dang.StringValue{Val: base}, dang.PrivateVisibility)
-			continue
-		}
-		scheme, found := parentModType.SchemeOf(name)
-		if !found {
-			return nil, nil, fmt.Errorf("unknown field: %s", name)
-		}
-		fieldType, isMono := scheme.Type()
-		if !isMono {
-			return nil, nil, fmt.Errorf("non-monotype field %s", name)
-		}
-		dangVal, err := c.convert(ctx, value, fieldType)
-		if err != nil {
-			return nil, nil, fmt.Errorf("convert field %s: %w", name, err)
-		}
-		parentModEnv.Bind(name, dangVal, dang.PrivateVisibility)
+	val, err := c.convertObject(ctx, &receivedObject{fields: state}, constructor.ObjectType)
+	if err != nil {
+		return nil, nil, fmt.Errorf("receiver: %w", err)
 	}
-	return parentModEnv, parentModEnv, nil
+	obj, ok := val.(*dang.Object)
+	if !ok {
+		return nil, nil, fmt.Errorf("receiver: expected an object, got %T", val)
+	}
+	return obj, obj, nil
 }
 
 // dangObjectDefs are mod's object types, by their names in its source.
@@ -1527,11 +1503,13 @@ func dangTypeToTypeDef(ctx context.Context, srv *dagql.Server, dangType hm.Type,
 		Args:  []dagql.NamedInput{{Name: "optional", Value: dagql.Boolean(true)}},
 	})
 
-	switch t := dangType.(type) {
-	case dang.MapType:
-		return res, fmt.Errorf("%s cannot be exposed via GraphQL; store maps in private (let) fields instead", t)
-	case dang.ListType:
-		elemTypeDef, err := dangTypeToTypeDef(ctx, srv, t.Type, localTypes)
+	// Lists and maps are types named List and Map, which a module can declare
+	// types of its own under, so they are told apart by identity, before names.
+	if _, isMap := dang.MapElem(dangType); isMap {
+		return res, fmt.Errorf("%s cannot be exposed via GraphQL; store maps in private (let) fields instead", dangType)
+	}
+	if elemType, isList := dang.ListElem(dangType); isList {
+		elemTypeDef, err := dangTypeToTypeDef(ctx, srv, elemType, localTypes)
 		if err != nil {
 			return res, fmt.Errorf("failed to convert list element type: %w", err)
 		}
@@ -1545,6 +1523,13 @@ func dangTypeToTypeDef(ctx context.Context, srv *dagql.Server, dangType hm.Type,
 				{Name: "elementType", Value: dagql.NewID[*core.TypeDef](elemTypeDefID)},
 			},
 		})
+		if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+			return res, fmt.Errorf("failed to select typedef: %w", err)
+		}
+		return res, nil
+	}
+
+	switch t := dangType.(type) {
 	case *dang.Type:
 		switch t.Named {
 		case "String":
@@ -1770,11 +1755,27 @@ type dangConverter struct {
 	handles    *sync.Map // by type name and ID
 	// defs are the module's object types, by their names in its source.
 	defs map[string]*core.ObjectTypeDef
+
+	// within is the object whose fields are being converted, if its type
+	// declares types in its body, or the nearest object around it whose does.
+	within *enclosingObject
+}
+
+// enclosingObject is an object being rebuilt whose type declares types in its
+// body. Each such object has constructors of its own for them, whose methods
+// read its fields.
+type enclosingObject struct {
+	obj   *dang.Object
+	types []dang.Node // the declarations
+	outer *enclosingObject
 }
 
 type receivedObjectKey struct {
 	obj *receivedObject
 	mod dang.TypeScope
+	// within tells apart equal objects of a type declared in another's body
+	// that belong to different objects of the other.
+	within *enclosingObject
 }
 
 // convert turns a decoded JSON value into the Dang value expected by fieldType.
@@ -1813,6 +1814,8 @@ func (c dangConverter) convertString(ctx context.Context, val string, fieldType 
 	}
 
 	switch modType.Kind {
+	case dang.CollectionKind:
+		return nil, fmt.Errorf("expected %s, got a string", modType)
 	case dang.EnumKind:
 		return c.convertEnum(ctx, val, modType)
 	case dang.ScalarKind:
@@ -1826,6 +1829,12 @@ func (c dangConverter) convertString(ctx context.Context, val string, fieldType 
 }
 
 func (c dangConverter) convertEnum(ctx context.Context, val string, modType *dang.Type) (dang.Value, error) {
+	for in := c.within; in != nil; in = in.outer {
+		nested, _ := in.obj.LookupLocal(modType.Named)
+		if enumMod, ok := nested.(*dang.Object); ok && enumMod.Mod == dang.TypeScope(modType) {
+			return enumMember(ctx, enumMod, val, modType)
+		}
+	}
 	enumVal, found, err := c.env.Lookup(ctx, modType.Named)
 	if err != nil {
 		return nil, fmt.Errorf("lookup enum type %s: %w", modType.Named, err)
@@ -1838,7 +1847,10 @@ func (c dangConverter) convertEnum(ctx context.Context, val string, modType *dan
 	if !ok {
 		return nil, fmt.Errorf("enum type %s not found in environment", modType.Named)
 	}
+	return enumMember(ctx, enumMod, val, modType)
+}
 
+func enumMember(ctx context.Context, enumMod *dang.Object, val string, modType *dang.Type) (dang.Value, error) {
 	member, found, err := enumMod.Lookup(ctx, val)
 	if err != nil {
 		return nil, fmt.Errorf("lookup enum value %s.%s: %w", modType.Named, val, err)
@@ -1924,14 +1936,14 @@ func (c dangConverter) schemaTypeName(schema *introspection.Schema, typ *dang.Ty
 }
 
 func (c dangConverter) convertList(ctx context.Context, vals []any, fieldType hm.Type) (dang.Value, error) {
-	listT, isList := fieldType.(dang.ListType)
+	elemType, isList := dang.ListElem(fieldType)
 	if !isList {
-		return nil, fmt.Errorf("expected list type, got %T", fieldType)
+		return nil, fmt.Errorf("expected list type, got %s", fieldType)
 	}
 
-	listVal := dang.ListValue{ElemType: listT.Type}
+	listVal := dang.ListValue{ElemType: elemType}
 	for _, item := range vals {
-		itemVal, err := c.convert(ctx, item, listT.Type)
+		itemVal, err := c.convert(ctx, item, elemType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert list item: %w", err)
 		}
@@ -1940,17 +1952,17 @@ func (c dangConverter) convertList(ctx context.Context, vals []any, fieldType hm
 	return listVal, nil
 }
 
-// convertMap rehydrates a Map-typed field from its serialized JSON object.
+// convertMap rehydrates a map of valType from its serialized JSON object.
 // JSON decoding does not preserve key order, so keys are sorted to keep
 // rehydrated maps deterministic.
-func (c dangConverter) convertMap(ctx context.Context, vals map[string]any, mapT dang.MapType) (dang.Value, error) {
+func (c dangConverter) convertMap(ctx context.Context, vals map[string]any, valType hm.Type) (dang.Value, error) {
 	mapVal := dang.MapValue{
 		Keys:    make([]string, 0, len(vals)),
 		Entries: make(map[string]dang.Value, len(vals)),
-		ValType: mapT.Type,
+		ValType: valType,
 	}
 	for _, key := range slices.Sorted(maps.Keys(vals)) {
-		entryVal, err := c.convert(ctx, vals[key], mapT.Type)
+		entryVal, err := c.convert(ctx, vals[key], valType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert map entry %q: %w", key, err)
 		}
@@ -1961,8 +1973,12 @@ func (c dangConverter) convertMap(ctx context.Context, vals map[string]any, mapT
 }
 
 func (c dangConverter) convertObject(ctx context.Context, obj *receivedObject, fieldType hm.Type) (dang.Value, error) {
-	if mapT, isMap := fieldType.(dang.MapType); isMap {
-		return c.convertMap(ctx, obj.fields, mapT)
+	if valType, isMap := dang.MapElem(fieldType); isMap {
+		return c.convertMap(ctx, obj.fields, valType)
+	}
+	// A list type is a scope as an object type is, holding List's methods.
+	if _, isList := dang.ListElem(fieldType); isList {
+		return nil, fmt.Errorf("expected %s, got an object", fieldType)
 	}
 
 	mod, isMod := fieldType.(dang.TypeScope)
@@ -1970,68 +1986,147 @@ func (c dangConverter) convertObject(ctx context.Context, obj *receivedObject, f
 		return nil, fmt.Errorf("expected module type, got %T", fieldType)
 	}
 
-	key := receivedObjectKey{obj: obj, mod: mod}
+	constructor, within, err := constructorIn(ctx, c.env, c.within, mod)
+	if err != nil {
+		return nil, err
+	}
+	key := receivedObjectKey{obj: obj, mod: mod, within: within}
 	if modVal, ok := c.objects[key]; ok {
 		return modVal, nil
 	}
 
 	modVal := dang.NewObject(mod)
+	fields := c
+	fields.within = within
+	var types, members []dang.Node
+	var body dang.ValueScope
+	if constructor != nil {
+		// The class is built in the scope of the file declaring it, whichever
+		// call builds the object: its methods keep that scope.
+		body = dang.CreateOverlayValueScope(modVal, constructor.Closure)
+		body.EnterSelf(modVal)
+		types, members = splitTypeDeclarations(constructor.ObjectBodyForms)
+	}
+	if len(types) > 0 {
+		fields.within = &enclosingObject{obj: modVal, types: types, outer: within}
+	}
+
 	for name, val := range obj.fields {
-		if name == "__daggerCollectionBase" {
-			base, ok := val.(string)
-			if !ok {
-				return nil, fmt.Errorf("invalid collection base %T", val)
-			}
-			modVal.Bind(name, dang.StringValue{Val: base}, dang.PrivateVisibility)
+		convert, err := fields.fieldConversion(mod, name, val)
+		if err != nil {
+			return nil, err
+		}
+		if len(types) > 0 {
+			// Converted once the types it may be of are declared, or when
+			// declaring them reads it.
+			modVal.BindLazy(name, convert, dang.PrivateVisibility)
 			continue
 		}
-		expectedT, found := mod.SchemeOf(name)
-		if !found {
-			return nil, fmt.Errorf("module %q does not have a scheme for %q", mod.Name(), name)
-		}
-		t, isMono := expectedT.Type()
-		if !isMono {
-			return nil, fmt.Errorf("expected monomorphic type, got %T", t)
-		}
-		dangVal, err := c.convert(ctx, val, t)
+		dangVal, err := convert(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert map item %q: %w", name, err)
+			return nil, err
 		}
 		modVal.Bind(name, dangVal, dang.PrivateVisibility)
 	}
-
-	if err := evaluateDangClassBody(ctx, c.env, mod, modVal); err != nil {
-		return nil, err
+	if len(types) > 0 {
+		if _, err := dang.EvaluateFormsWithPhases(ctx, types, body); err != nil {
+			return nil, fmt.Errorf("evaluating class body for %s: %w", mod.Name(), err)
+		}
+		for name := range obj.fields {
+			if _, _, err := modVal.Lookup(ctx, name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(members) > 0 {
+		if _, err := dang.EvaluateFormsWithPhases(ctx, members, body); err != nil {
+			return nil, fmt.Errorf("evaluating class body for %s: %w", mod.Name(), err)
+		}
 	}
 	c.objects[key] = modVal
 	return modVal, nil
 }
 
-func evaluateDangClassBody(ctx context.Context, env dang.ValueScope, mod dang.TypeScope, modVal *dang.Object) error {
-	if mod.Name() == "" {
-		return nil
+// fieldConversion returns what converts val to the value of mod's field name.
+func (c dangConverter) fieldConversion(mod dang.TypeScope, name string, val any) (func(context.Context) (dang.Value, error), error) {
+	if name == "__daggerCollectionBase" {
+		base, ok := val.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid collection base %T", val)
+		}
+		return func(context.Context) (dang.Value, error) { return dang.StringValue{Val: base}, nil }, nil
 	}
-
-	constructor, found, err := env.Lookup(ctx, mod.Name())
-	if err != nil {
-		return fmt.Errorf("lookup constructor %s: %w", mod.Name(), err)
-	}
+	scheme, found := mod.SchemeOf(name)
 	if !found {
-		return nil
+		return nil, fmt.Errorf("module %q does not have a scheme for %q", mod.Name(), name)
 	}
-
-	constructorFn, ok := constructor.(*dang.ConstructorFunction)
-	if !ok {
-		return nil
+	t, isMono := scheme.Type()
+	if !isMono {
+		return nil, fmt.Errorf("expected monomorphic type, got %T", t)
 	}
+	return func(ctx context.Context) (dang.Value, error) {
+		dangVal, err := c.convert(ctx, val, t)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert map item %q: %w", name, err)
+		}
+		return dangVal, nil
+	}, nil
+}
 
-	// The class is built in the scope of the file declaring it, whichever call
-	// builds the object: its methods keep that scope.
-	bodyEnv := dang.CreateOverlayValueScope(modVal, constructorFn.Closure)
-	bodyEnv.EnterSelf(modVal)
-	_, err = dang.EvaluateFormsWithPhases(ctx, constructorFn.ObjectBodyForms, bodyEnv)
+// constructorIn finds the constructor of mod for a value within the given
+// object, nil if it has none, and the object whose type declares mod in its
+// body, if one does. Without a constructor, the value belongs to the object
+// around it.
+func constructorIn(ctx context.Context, env dang.ValueScope, within *enclosingObject, mod dang.TypeScope) (*dang.ConstructorFunction, *enclosingObject, error) {
+	typ, ok := mod.(*dang.Type)
+	if !ok || typ.Named == "" {
+		return nil, within, nil
+	}
+	for in := within; in != nil; in = in.outer {
+		if constructor, ok := boundConstructor(in.obj, typ); ok {
+			return constructor, in, nil
+		}
+	}
+	constructor, err := dangConstructor(ctx, env, typ)
+	if err != nil || constructor == nil {
+		return nil, within, err
+	}
+	return constructor, nil, nil
+}
+
+func boundConstructor(scope dang.ValueScope, typ *dang.Type) (*dang.ConstructorFunction, bool) {
+	found, _ := scope.LookupConstructor(typ.Origin())
+	constructor, ok := found.(*dang.ConstructorFunction)
+	return constructor, ok
+}
+
+// dangConstructor finds the constructor of typ in env, or nil. A type imported
+// from another Dang module has its constructor bound there, so it is found by
+// its name, which another type can have too.
+func dangConstructor(ctx context.Context, env dang.ValueScope, typ *dang.Type) (*dang.ConstructorFunction, error) {
+	if constructor, ok := boundConstructor(env, typ); ok {
+		return constructor, nil
+	}
+	found, _, err := env.Lookup(ctx, typ.Named)
 	if err != nil {
-		return fmt.Errorf("evaluating class body for %s: %w", mod.Name(), err)
+		return nil, fmt.Errorf("lookup constructor %s: %w", typ.Named, err)
 	}
-	return nil
+	if constructor, ok := found.(*dang.ConstructorFunction); ok && constructor.ObjectType == typ.Origin() {
+		return constructor, nil
+	}
+	return nil, nil
+}
+
+// splitTypeDeclarations separates the types a type body declares from its
+// members.
+func splitTypeDeclarations(forms []dang.Node) (types, members []dang.Node) {
+	for _, form := range forms {
+		switch form.(type) {
+		case *dang.ObjectDecl, *dang.InterfaceDecl, *dang.EnumDecl, *dang.UnionDecl, *dang.ScalarDecl, *dang.FragmentDecl:
+			types = append(types, form)
+		default:
+			members = append(members, form)
+		}
+	}
+	return types, members
 }
