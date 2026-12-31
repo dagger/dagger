@@ -519,7 +519,7 @@ Use `@DefaultPath` on a `Directory`, `File`, `GitRepository` or `GitRef` paramet
 
 ### Ignore patterns {#ignore-patterns}
 
-Use `@Ignore` on a `Directory` parameter. Patterns follow Git ignore syntax. A leading `!` brings matching paths back into the selection. This example reads Java files under the module's `src/`, including generated Java files.
+Use `@Ignore` on a `Directory` parameter. The last pattern that matches a file, or one of its parent directories, decides whether the file is left out. A leading `!` brings matching paths back into the selection. The [`Directory` filters](../api/directory.mdx#pre-call-filtering) section has the other pattern rules. This example reads Java files under the module's `src/`, including generated Java files.
 
 ```java
   /**
@@ -1001,7 +1001,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: mvn -B test
         working-directory: .dagger/modules/build-tools
-      - uses: dagger/dagger-for-github@v6
+      - uses: dagger/dagger-for-github@v8.4.1
         with:
           version: "v{{ version }}"
           verb: check

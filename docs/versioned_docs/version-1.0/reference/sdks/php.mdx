@@ -854,7 +854,7 @@ public function readDir(
 }
 ```
 
-`#[Ignore]` filters paths loaded for a `Directory` argument using Git ignore patterns. Use a `Workspace` argument to read the project from the invocation directory.
+`#[Ignore]` filters paths loaded for a `Directory` argument. The last pattern that matches a file, or one of its parent directories, decides whether the file is left out. The [`Directory` filters](../api/directory.mdx#pre-call-filtering) section has the other pattern rules. Use a `Workspace` argument to read the project from the invocation directory.
 
 ### Secrets
 
@@ -1308,7 +1308,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dagger/dagger-for-github@v6
+      - uses: dagger/dagger-for-github@v8.4.1
         with:
           version: "1.0.0-beta.32"
           verb: check
