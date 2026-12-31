@@ -1,8 +1,14 @@
 package core
 
 import (
+	"context"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	fsutiltypes "github.com/dagger/dagger/internal/fsutil/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,4 +138,35 @@ func TestChangesetConflicts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChangesetExportFSStampsFiles(t *testing.T) {
+	root := t.TempDir()
+	for _, p := range []string{"dir/changed.txt", "dir/unchanged.txt", "other.txt"} {
+		name := filepath.Join(root, filepath.FromSlash(p))
+		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0o755))
+		require.NoError(t, os.WriteFile(name, []byte(p), 0o644))
+		require.NoError(t, os.Chtimes(name, gitCheckoutTime, gitCheckoutTime))
+	}
+	require.NoError(t, os.Chtimes(filepath.Join(root, "dir"), gitCheckoutTime, gitCheckoutTime))
+
+	now := time.Now().UnixNano()
+	exportFS, err := changesetExportFS(root, map[string]struct{}{"dir": {}, "dir/changed.txt": {}}, now)
+	require.NoError(t, err)
+	mtimes := map[string]int64{}
+	require.NoError(t, exportFS.Walk(context.Background(), "/", func(p string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		mtimes[filepath.ToSlash(p)] = info.Sys().(*fsutiltypes.Stat).ModTime
+		return nil
+	}))
+	require.Equal(t, map[string]int64{
+		"dir":             gitCheckoutTime.UnixNano(),
+		"dir/changed.txt": now,
+	}, mtimes)
 }
